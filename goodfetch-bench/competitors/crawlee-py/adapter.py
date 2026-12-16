@@ -9,18 +9,13 @@ and canonical `CHROME_BIN` version parity for browser-backed mode).
 from __future__ import annotations
 
 import asyncio
-import json
-import os
-import re
-import subprocess
 import sys
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urlparse
 
 from crawlee import ConcurrencySettings, service_locator
 from crawlee.configuration import Configuration
@@ -33,75 +28,11 @@ from lxml import html as lxml_html
 if TYPE_CHECKING:
     from crawlee.crawlers import HttpCrawlingContext, PlaywrightCrawlingContext
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scaffolds" / "python"))
 
-_CHROME_VERSION_RE = re.compile(r"\b(\d+\.\d+\.\d+\.\d+)\b")
+import runtime as rt
 
-
-@dataclass(frozen=True)
-class ChromeBinaryInfo:
-    """Verified canonical Chromium executable and probed `--version` metadata."""
-
-    executable_path: str
-    version_string: str
-    numeric_version: str | None
-
-
-_CHROME_VERSION_CACHE: dict[str, ChromeBinaryInfo] = {}
-
-
-def _extract_chrome_numeric_version(version_text: str) -> str | None:
-    match = _CHROME_VERSION_RE.search(version_text or "")
-    return match.group(1) if match else None
-
-
-def _probe_chrome_version(executable_path: str) -> ChromeBinaryInfo:
-    cached = _CHROME_VERSION_CACHE.get(executable_path)
-    if cached is not None:
-        return cached
-    try:
-        proc = subprocess.run(
-            [executable_path, "--version"],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        msg = f"failed to probe Chrome version via `{executable_path} --version`: {exc}"
-        raise RuntimeError(msg) from exc
-
-    version_string = proc.stdout.strip()
-    if not version_string:
-        msg = f"`{executable_path} --version` returned an empty version string"
-        raise RuntimeError(msg)
-
-    info = ChromeBinaryInfo(
-        executable_path=executable_path,
-        version_string=version_string,
-        numeric_version=_extract_chrome_numeric_version(version_string),
-    )
-    _CHROME_VERSION_CACHE[executable_path] = info
-    return info
-
-
-def _assert_chrome_version_matches(actual: ChromeBinaryInfo, expected_raw: str) -> None:
-    expected = expected_raw.strip()
-    if not expected:
-        return
-    expected_numeric = _extract_chrome_numeric_version(expected)
-    matches_full = actual.version_string == expected
-    matches_numeric = (
-        expected_numeric is not None
-        and actual.numeric_version is not None
-        and expected == expected_numeric
-        and actual.numeric_version == expected_numeric
-    )
-    if not matches_full and not matches_numeric:
-        msg = (
-            f"CHROME_BIN version mismatch for `{actual.executable_path}`: "
-            f"expected `{expected}`, got `{actual.version_string}`"
-        )
-        raise RuntimeError(msg)
+ChromeBinaryInfo = rt.ChromeBinaryInfo
 
 
 def resolve_canonical_chrome(
@@ -110,64 +41,14 @@ def resolve_canonical_chrome(
     env: Mapping[str, str] | None = None,
 ) -> ChromeBinaryInfo:
     """Resolve and verify the canonical Chromium executable and its `--version`."""
-    source_env = os.environ if env is None else env
-    env_bin = source_env.get("CHROME_BIN", "").strip()
-    if env_bin:
-        if not Path(env_bin).is_file():
-            msg = f"injected CHROME_BIN does not exist: {env_bin}"
-            raise RuntimeError(msg)
-        executable_path = env_bin
-    else:
-        msg = (
+    return rt.resolve_canonical_chrome(
+        spec,
+        env=env,
+        missing_bin_message=(
             "no canonical Chromium binary available for crawlee-py browser mode "
             "(set CHROME_BIN)"
-        )
-        raise RuntimeError(msg)
-
-    info = _probe_chrome_version(executable_path)
-    extra = spec.get("extra") if isinstance(spec, dict) else None
-    spec_expected = (
-        str(extra.get("expected_chrome_version", ""))
-        if isinstance(extra, dict) and extra.get("expected_chrome_version")
-        else ""
+        ),
     )
-    expected_version = (
-        spec_expected
-        or source_env.get("GOODFETCH_EXPECTED_CHROME_VERSION", "")
-        or source_env.get("EXPECTED_CHROME_VERSION", "")
-    )
-    _assert_chrome_version_matches(info, expected_version)
-    return info
-
-
-def _parse_disallow_rules(robots_txt: str) -> list[str]:
-    """Parse `Disallow:` rules for `User-agent: *` (RFC 9309 wildcard-aware)."""
-    rules: list[str] = []
-    applies = False
-    for raw in robots_txt.splitlines():
-        line = raw.split("#", 1)[0].strip()
-        if not line:
-            continue
-        low = line.lower()
-        if low.startswith("user-agent:"):
-            applies = line[len("user-agent:") :].strip() == "*"
-        elif applies and low.startswith("disallow:"):
-            pat = line[len("disallow:") :].strip()
-            if pat:
-                rules.append(pat)
-    return rules
-
-
-def _is_disallowed(pathname: str, rules: list[str]) -> bool:
-    """Return True when `pathname` matches any RFC 9309 `Disallow:` rule."""
-    for rule in rules:
-        if "*" in rule:
-            pattern = "^" + re.escape(rule).replace(r"\*", ".*")
-            if re.search(pattern, pathname):
-                return True
-        elif pathname.startswith(rule):
-            return True
-    return False
 
 
 async def _fetch_robots(seed_url: str) -> list[str]:
@@ -185,7 +66,7 @@ async def _fetch_robots(seed_url: str) -> list[str]:
     except OSError:
         return []
     else:
-        return _parse_disallow_rules(text)
+        return rt.parse_disallow_rules(text)
 
 
 def _extract_links_lxml(body: bytes) -> list[str]:
@@ -199,67 +80,15 @@ def _extract_links_lxml(body: bytes) -> list[str]:
     return [str(href) for href in doc.xpath("//a[@href]/@href")]
 
 
-def _collapse_ws(text: str) -> str:
-    return " ".join(text.split())
-
-
-_ARTICLE_ITEM_XPATH = (
-    "//article[contains(concat(' ', normalize-space(@class), ' '), ' item ')]"
-)
-_PAGES_LIST_XPATH = (
-    "//ul[contains(concat(' ', normalize-space(@class), ' '), ' pages ')]"
-)
-
-_NAME_HEADING_XPATH = (
-    f"{_ARTICLE_ITEM_XPATH}"
-    "/h1[contains(concat(' ', normalize-space(@class), ' '), ' name ')]"
-)
-
-_HANDLED_FIELD_XPATHS: tuple[tuple[str, str, str | None], ...] = (
-    ("title", "//title", None),
-    ("name", _NAME_HEADING_XPATH, None),
-    ("id", _ARTICLE_ITEM_XPATH, "data-id"),
-    ("home", "//nav/a", "href"),
-    ("home_label", "//nav/a", None),
-    ("header", "//header/p", None),
-    ("nav", "//nav/p", None),
-    ("footer", "//footer/p", None),
-    ("first_child", f"{_PAGES_LIST_XPATH}/li[1]/a", "href"),
-    ("first_child_name", f"{_PAGES_LIST_XPATH}/li[1]/a", None),
-    ("second_child", f"{_PAGES_LIST_XPATH}/li[2]/a", "href"),
-    ("second_child_name", f"{_PAGES_LIST_XPATH}/li[2]/a", None),
-    ("paragraph_1", f"{_ARTICLE_ITEM_XPATH}/p[1]", None),
-    ("paragraph_2", f"{_ARTICLE_ITEM_XPATH}/p[2]", None),
-    ("paragraph_3", f"{_ARTICLE_ITEM_XPATH}/p[3]", None),
-    ("paragraph_4", f"{_ARTICLE_ITEM_XPATH}/p[4]", None),
-    ("paragraph_5", f"{_ARTICLE_ITEM_XPATH}/p[5]", None),
-    ("paragraph_6", f"{_ARTICLE_ITEM_XPATH}/p[6]", None),
-    ("paragraph_7", f"{_ARTICLE_ITEM_XPATH}/p[7]", None),
-    ("paragraph_8", f"{_ARTICLE_ITEM_XPATH}/p[8]", None),
-)
-
-
 def extract_handled_fields_lxml(body: bytes) -> dict[str, str | None]:
     """Extract all 20 handled fields from an `article.localhost` page via `lxml`."""
     if not body or not body.strip():
-        return {name: None for name, _, _ in _HANDLED_FIELD_XPATHS}
+        return rt.empty_handled_fields()
     try:
         doc = lxml_html.fromstring(body)
     except (etree.ParserError, etree.XMLSyntaxError, ValueError):
-        return {name: None for name, _, _ in _HANDLED_FIELD_XPATHS}
-    fields: dict[str, str | None] = {}
-    for name, expr, attr in _HANDLED_FIELD_XPATHS:
-        matches = doc.xpath(expr)
-        if not matches:
-            fields[name] = None
-            continue
-        el = matches[0]
-        if attr is not None:
-            raw = el.get(attr)
-            fields[name] = _collapse_ws(str(raw)) if raw is not None else None
-        else:
-            fields[name] = _collapse_ws(el.text_content())
-    return fields
+        return rt.empty_handled_fields()
+    return rt.extract_handled_fields_from_lxml(doc)
 
 
 async def _run_browser_trial(spec: dict[str, Any], started: float) -> dict[str, Any]:
@@ -290,7 +119,7 @@ async def _run_browser_trial(spec: dict[str, Any], started: float) -> dict[str, 
         launch_args.append(
             f"--host-resolver-rules=MAP *.test {host_ip},MAP *.localhost {host_ip}",
         )
-    sandbox = {"state": "disabled" if "--no-sandbox" in launch_args else "full"}
+    sandbox = rt.sandbox_from_launch_args(launch_args)
 
     items: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -386,7 +215,6 @@ async def _run_browser_trial(spec: dict[str, Any], started: float) -> dict[str, 
     await crawler.run([seed_url])
     close_completed_ms = (time.perf_counter() - started) * 1000.0
     fetched = len(items)
-    steady_rate_per_sec = _steady_rate(fetched, first_result_ms, last_consumed_ms)
     ok = fetched >= target
     return {
         "ok": ok,
@@ -395,28 +223,13 @@ async def _run_browser_trial(spec: dict[str, Any], started: float) -> dict[str, 
         "items": items,
         "browser_launched": True,
         "elapsed_ms": close_completed_ms,
-        "delivery_timing": {
-            "first_result_ms": first_result_ms,
-            "last_consumed_ms": last_consumed_ms,
-            "close_completed_ms": close_completed_ms,
-            "steady_rate_per_sec": steady_rate_per_sec,
-        },
+        "delivery_timing": rt.build_delivery_timing(
+            fetched,
+            first_result_ms,
+            last_consumed_ms,
+            close_completed_ms,
+        ),
     }
-
-
-def _steady_rate(
-    fetched: int,
-    first_result_ms: float | None,
-    last_consumed_ms: float | None,
-) -> float | None:
-    if (
-        fetched < 2
-        or first_result_ms is None
-        or last_consumed_ms is None
-        or last_consumed_ms <= first_result_ms
-    ):
-        return None
-    return (fetched - 1) / ((last_consumed_ms - first_result_ms) / 1000.0)
 
 
 async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
@@ -433,7 +246,7 @@ async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
 
     robots_cache: dict[str, list[str]] = {}
     parsed_seed = urlparse(seed_url)
-    seed_origin = parsed_seed.netloc
+    seed_origin = f"{parsed_seed.scheme}://{parsed_seed.netloc}"
     seed_port = parsed_seed.port
 
     async def _robots_for(url: str) -> list[str]:
@@ -506,18 +319,17 @@ async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
 
         next_urls: list[str] = []
         for href in _extract_links_lxml(body):
-            resolved = urljoin(url, href).split("#", 1)[0]
-            parsed = urlparse(resolved)
-            if parsed.scheme not in {"http", "https"}:
-                continue
-            if scenario == "polite":
-                host = parsed.hostname or ""
-                if not host.endswith(".localhost") or parsed.port != seed_port:
-                    continue
-            elif parsed.netloc != seed_origin:
+            resolved = rt.normalize_in_scope_url(
+                url,
+                href,
+                seed_origin=seed_origin,
+                seed_port=seed_port,
+                allow_localhost_subdomains=(scenario == "polite"),
+            )
+            if resolved is None:
                 continue
             rules = await _robots_for(resolved)
-            if rules and _is_disallowed(parsed.path, rules):
+            if rules and rt.is_disallowed(urlparse(resolved).path, rules):
                 continue
             if resolved not in seen:
                 next_urls.append(resolved)
@@ -528,7 +340,6 @@ async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
 
     close_completed_ms = (time.perf_counter() - started) * 1000.0
     fetched = len(items)
-    steady_rate_per_sec = _steady_rate(fetched, first_result_ms, last_consumed_ms)
     ok = fetched >= target
     return {
         "ok": ok,
@@ -537,69 +348,28 @@ async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
         "items": items,
         "browser_launched": False,
         "elapsed_ms": close_completed_ms,
-        "delivery_timing": {
-            "first_result_ms": first_result_ms,
-            "last_consumed_ms": last_consumed_ms,
-            "close_completed_ms": close_completed_ms,
-            "steady_rate_per_sec": steady_rate_per_sec,
-        },
+        "delivery_timing": rt.build_delivery_timing(
+            fetched,
+            first_result_ms,
+            last_consumed_ms,
+            close_completed_ms,
+        ),
     }
 
 
-def _arg_value(args: list[str], flag: str) -> str | None:
-    try:
-        idx = args.index(flag)
-    except ValueError:
-        return None
-    if idx + 1 >= len(args):
-        return None
-    return args[idx + 1]
-
-
-def _emit(payload: dict[str, Any]) -> None:
-    sys.stdout.write(json.dumps(payload) + "\n")
-    sys.stdout.flush()
-
-
-async def _run_warm_loop() -> int:
-    _emit({"type": "ready", "protocol": 1, "pid": os.getpid()})
-    for raw in sys.stdin:
-        trimmed = raw.strip()
-        if not trimmed:
-            continue
-        try:
-            msg = json.loads(trimmed)
-        except json.JSONDecodeError:
-            continue
-        kind = msg.get("type")
-        if kind == "quit":
-            break
-        if kind == "run":
-            try:
-                result = await run_trial(msg["spec"])
-                _emit({"type": "done", "id": msg["id"], "result": result})
-            except Exception as exc:
-                _emit({"type": "error", "id": msg["id"], "message": str(exc)})
-    return 0
+async def _run_trial_entry(
+    spec: dict[str, Any],
+    _warm_engine_instance_id: str | None,
+) -> dict[str, Any]:
+    return await run_trial(spec)
 
 
 def main() -> int:
     """CLI entry point for the Crawlee Python Layer 3 adapter."""
-    args = sys.argv[1:]
-    if "--warm" in args:
-        return asyncio.run(_run_warm_loop())
-
-    spec_path = _arg_value(args, "--spec")
-    out_path = _arg_value(args, "--out")
-    if not spec_path or not out_path:
-        sys.stderr.write(
-            "usage: adapter.py --spec <in.json> --out <out.json> | --warm\n",
-        )
-        return 2
-    spec = json.loads(Path(spec_path).read_text(encoding="utf-8"))
-    result = asyncio.run(run_trial(spec))
-    Path(out_path).write_text(json.dumps(result, indent=2), encoding="utf-8")
-    return 0
+    return rt.run_async_adapter_cli(
+        _run_trial_entry,
+        ignore_invalid_json=True,
+    )
 
 
 if __name__ == "__main__":

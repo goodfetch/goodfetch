@@ -9,15 +9,13 @@ Speaks symmetric `cold` (`--spec <in> --out <out>`) and `warm` (`--warm` NDJSON
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
-import os
 import sys
 import time
 from collections import deque
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urlparse
 
 from protego import Protego
 from scrapling.fetchers import FetcherSession
@@ -25,17 +23,15 @@ from scrapling.fetchers import FetcherSession
 if TYPE_CHECKING:
     from scrapling.engines.toolbelt.custom import Response
 
-_PROTO_OUT = sys.stdout
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scaffolds" / "python"))
 
-
-def _collapse_ws(text: str) -> str:
-    return " ".join(text.split())
+import runtime as rt
 
 
 def _opt_text(raw: str | None) -> str | None:
     if raw is None:
         return None
-    cleaned = _collapse_ws(raw)
+    cleaned = rt.collapse_ws(raw)
     return cleaned or None
 
 
@@ -92,41 +88,28 @@ def _extract_handled_fields(page: Response) -> dict[str, str | None]:
 def _extract_main_article(page: Response, requested_format: str) -> tuple[str, str]:
     """Extract title and multi-paragraph main content via Scrapling selectors."""
     title_nodes = page.css("title")
-    title = _collapse_ws(title_nodes[0].get_all_text()) if title_nodes else ""
+    title = rt.collapse_ws(title_nodes[0].get_all_text()) if title_nodes else ""
 
     paragraphs = [
-        _collapse_ws(node.get_all_text())
+        rt.collapse_ws(node.get_all_text())
         for node in page.css("article.item > p")
-        if _collapse_ws(node.get_all_text())
+        if rt.collapse_ws(node.get_all_text())
     ]
     if not paragraphs:
         paragraphs = [
-            _collapse_ws(node.get_all_text())
+            rt.collapse_ws(node.get_all_text())
             for node in page.css("main p")
-            if not node.css(".ad-slot") and _collapse_ws(node.get_all_text())
+            if not node.css(".ad-slot") and rt.collapse_ws(node.get_all_text())
         ]
 
     if requested_format == "markdown":
         heading_nodes = page.css("article.item h1.name")
-        heading = _collapse_ws(heading_nodes[0].get_all_text()) if heading_nodes else ""
+        heading = (
+            rt.collapse_ws(heading_nodes[0].get_all_text()) if heading_nodes else ""
+        )
         parts = ([f"# {heading}"] if heading else []) + paragraphs
         return title, "\n\n".join(parts)
     return title, "\n\n".join(paragraphs)
-
-
-def _steady_rate(
-    fetched: int,
-    first_result_ms: float | None,
-    last_consumed_ms: float | None,
-) -> float | None:
-    if (
-        fetched < 2
-        or first_result_ms is None
-        or last_consumed_ms is None
-        or last_consumed_ms <= first_result_ms
-    ):
-        return None
-    return (fetched - 1) / ((last_consumed_ms - first_result_ms) / 1000.0)
 
 
 async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
@@ -147,7 +130,7 @@ async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
     req_format = "markdown" if raw_format == "markdown" else "text"
 
     parsed_seed = urlparse(seed_url)
-    seed_origin = parsed_seed.netloc
+    seed_origin = f"{parsed_seed.scheme}://{parsed_seed.netloc}"
     seed_port = parsed_seed.port
 
     items: list[dict[str, Any]] = []
@@ -253,17 +236,14 @@ async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
                     return
 
                 for href in resp.css("a[href]::attr(href)").getall():
-                    resolved = urljoin(final_url, str(href)).split("#", 1)[0]
-                    parsed = urlparse(resolved)
-                    if parsed.scheme not in {"http", "https"}:
-                        continue
-                    if scenario == "polite":
-                        host = parsed.hostname or ""
-                        if not host.endswith(".localhost") or parsed.port != seed_port:
-                            continue
-                    elif parsed.netloc != seed_origin:
-                        continue
-                    if resolved not in queued:
+                    resolved = rt.normalize_in_scope_url(
+                        final_url,
+                        str(href),
+                        seed_origin=seed_origin,
+                        seed_port=seed_port,
+                        allow_localhost_subdomains=(scenario == "polite"),
+                    )
+                    if resolved is not None and resolved not in queued:
                         queued.add(resolved)
                         queue.append(resolved)
 
@@ -289,76 +269,33 @@ async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
         "items": items,
         "browser_launched": False,
         "elapsed_ms": close_completed_ms,
-        "delivery_timing": {
-            "first_result_ms": first_result_ms,
-            "last_consumed_ms": last_consumed_ms,
-            "close_completed_ms": close_completed_ms,
-            "steady_rate_per_sec": _steady_rate(
-                fetched,
-                first_result_ms,
-                last_consumed_ms,
-            ),
-        },
+        "delivery_timing": rt.build_delivery_timing(
+            fetched,
+            first_result_ms,
+            last_consumed_ms,
+            close_completed_ms,
+        ),
     }
     if scenario == "handled":
         result["handler_calls"] = handler_calls
     return result
 
 
-def _arg_value(args: list[str], flag: str) -> str | None:
-    try:
-        idx = args.index(flag)
-    except ValueError:
-        return None
-    return args[idx + 1] if idx + 1 < len(args) else None
-
-
-def _emit(payload: dict[str, Any]) -> None:
-    _PROTO_OUT.write(json.dumps(payload) + "\n")
-    _PROTO_OUT.flush()
-
-
-async def _run_warm_loop() -> int:
-    _emit({"type": "ready", "protocol": 1, "pid": os.getpid()})
-    for raw in sys.stdin:
-        trimmed = raw.strip()
-        if not trimmed:
-            continue
-        try:
-            msg = json.loads(trimmed)
-        except json.JSONDecodeError:
-            continue
-        kind = msg.get("type")
-        if kind == "quit":
-            break
-        if kind == "run":
-            try:
-                result = await run_trial(msg["spec"])
-                _emit({"type": "done", "id": msg["id"], "result": result})
-            except Exception as exc:
-                _emit({"type": "error", "id": msg["id"], "message": str(exc)})
-    return 0
+async def _run_trial_entry(
+    spec: dict[str, Any],
+    _warm_engine_instance_id: str | None,
+) -> dict[str, Any]:
+    return await run_trial(spec)
 
 
 def main() -> int:
     """CLI entry point for the Scrapling Layer 3 adapter."""
-    sys.stdout = sys.stderr
     logging.getLogger("scrapling").setLevel(logging.CRITICAL)
-    args = sys.argv[1:]
-    if "--warm" in args:
-        return asyncio.run(_run_warm_loop())
-
-    spec_path = _arg_value(args, "--spec")
-    out_path = _arg_value(args, "--out")
-    if not spec_path or not out_path:
-        sys.stderr.write(
-            "usage: adapter.py --spec <in.json> --out <out.json> | --warm\n",
-        )
-        return 2
-    spec = json.loads(Path(spec_path).read_text(encoding="utf-8"))
-    result = asyncio.run(run_trial(spec))
-    Path(out_path).write_text(json.dumps(result, indent=2), encoding="utf-8")
-    return 0
+    return rt.run_async_adapter_cli(
+        _run_trial_entry,
+        redirect_stdout_to_stderr=True,
+        ignore_invalid_json=True,
+    )
 
 
 if __name__ == "__main__":

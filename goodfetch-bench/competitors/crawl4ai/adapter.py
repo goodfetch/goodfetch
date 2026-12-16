@@ -10,15 +10,13 @@ and `Matched` axes without launching a browser.
 from __future__ import annotations
 
 import asyncio
-import json
 import os
-import re
 import sys
 import time
 from collections import deque
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urlparse
 
 from crawl4ai import (
     AsyncWebCrawler,
@@ -32,96 +30,19 @@ from crawl4ai.async_logger import AsyncLogger
 from lxml import etree
 from lxml import html as lxml_html
 
-_PROTO_OUT = sys.stdout
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scaffolds" / "python"))
 
-
-def _collapse_ws(text: str) -> str:
-    return " ".join(text.split())
-
-
-def _parse_disallow_rules(robots_txt: str) -> list[str]:
-    rules: list[str] = []
-    applies = False
-    for raw in robots_txt.splitlines():
-        line = raw.split("#", 1)[0].strip()
-        if not line:
-            continue
-        low = line.lower()
-        if low.startswith("user-agent:"):
-            applies = line[len("user-agent:") :].strip() == "*"
-        elif applies and low.startswith("disallow:"):
-            pat = line[len("disallow:") :].strip()
-            if pat:
-                rules.append(pat)
-    return rules
-
-
-def _is_disallowed(pathname: str, rules: list[str]) -> bool:
-    for rule in rules:
-        if "*" in rule:
-            pattern = "^" + re.escape(rule).replace(r"\*", ".*")
-            if re.search(pattern, pathname):
-                return True
-        elif pathname.startswith(rule):
-            return True
-    return False
-
-
-_ARTICLE_ITEM_XPATH = (
-    "//article[contains(concat(' ', normalize-space(@class), ' '), ' item ')]"
-)
-_PAGES_LIST_XPATH = (
-    "//ul[contains(concat(' ', normalize-space(@class), ' '), ' pages ')]"
-)
-_NAME_HEADING_XPATH = (
-    f"{_ARTICLE_ITEM_XPATH}"
-    "/h1[contains(concat(' ', normalize-space(@class), ' '), ' name ')]"
-)
-
-_HANDLED_FIELD_XPATHS: tuple[tuple[str, str, str | None], ...] = (
-    ("title", "//title", None),
-    ("name", _NAME_HEADING_XPATH, None),
-    ("id", _ARTICLE_ITEM_XPATH, "data-id"),
-    ("home", "//nav/a", "href"),
-    ("home_label", "//nav/a", None),
-    ("header", "//header/p", None),
-    ("nav", "//nav/p", None),
-    ("footer", "//footer/p", None),
-    ("first_child", f"{_PAGES_LIST_XPATH}/li[1]/a", "href"),
-    ("first_child_name", f"{_PAGES_LIST_XPATH}/li[1]/a", None),
-    ("second_child", f"{_PAGES_LIST_XPATH}/li[2]/a", "href"),
-    ("second_child_name", f"{_PAGES_LIST_XPATH}/li[2]/a", None),
-    ("paragraph_1", f"{_ARTICLE_ITEM_XPATH}/p[1]", None),
-    ("paragraph_2", f"{_ARTICLE_ITEM_XPATH}/p[2]", None),
-    ("paragraph_3", f"{_ARTICLE_ITEM_XPATH}/p[3]", None),
-    ("paragraph_4", f"{_ARTICLE_ITEM_XPATH}/p[4]", None),
-    ("paragraph_5", f"{_ARTICLE_ITEM_XPATH}/p[5]", None),
-    ("paragraph_6", f"{_ARTICLE_ITEM_XPATH}/p[6]", None),
-    ("paragraph_7", f"{_ARTICLE_ITEM_XPATH}/p[7]", None),
-    ("paragraph_8", f"{_ARTICLE_ITEM_XPATH}/p[8]", None),
-)
+import runtime as rt
 
 
 def _extract_handled_fields(html_text: str) -> dict[str, str | None]:
     if not html_text or not html_text.strip():
-        return {name: None for name, _, _ in _HANDLED_FIELD_XPATHS}
+        return rt.empty_handled_fields()
     try:
         doc = lxml_html.fromstring(html_text)
     except (etree.ParserError, etree.XMLSyntaxError, ValueError):
-        return {name: None for name, _, _ in _HANDLED_FIELD_XPATHS}
-    fields: dict[str, str | None] = {}
-    for name, expr, attr in _HANDLED_FIELD_XPATHS:
-        matches = doc.xpath(expr)
-        if not matches:
-            fields[name] = None
-            continue
-        el = matches[0]
-        if attr is not None:
-            raw = el.get(attr)
-            fields[name] = _collapse_ws(str(raw)) if raw is not None else None
-        else:
-            fields[name] = _collapse_ws(el.text_content())
-    return fields
+        return rt.empty_handled_fields()
+    return rt.extract_handled_fields_from_lxml(doc)
 
 
 def _extract_links(html_text: str) -> list[str]:
@@ -142,22 +63,7 @@ def _extract_title(html_text: str) -> str:
     except (etree.ParserError, etree.XMLSyntaxError, ValueError):
         return ""
     matches = doc.xpath("//title")
-    return _collapse_ws(matches[0].text_content()) if matches else ""
-
-
-def _steady_rate(
-    fetched: int,
-    first_result_ms: float | None,
-    last_consumed_ms: float | None,
-) -> float | None:
-    if (
-        fetched < 2
-        or first_result_ms is None
-        or last_consumed_ms is None
-        or last_consumed_ms <= first_result_ms
-    ):
-        return None
-    return (fetched - 1) / ((last_consumed_ms - first_result_ms) / 1000.0)
+    return rt.collapse_ws(matches[0].text_content()) if matches else ""
 
 
 async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
@@ -176,7 +82,7 @@ async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
     req_format = "markdown" if raw_format == "markdown" else "text"
 
     parsed_seed = urlparse(seed_url)
-    seed_origin = parsed_seed.netloc
+    seed_origin = f"{parsed_seed.scheme}://{parsed_seed.netloc}"
     seed_port = parsed_seed.port
 
     logger = AsyncLogger(verbose=False)
@@ -227,7 +133,7 @@ async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
                                 ),
                             )
                             if res.status_code == 200 and res.html:
-                                robots_cache[origin] = _parse_disallow_rules(res.html)
+                                robots_cache[origin] = rt.parse_disallow_rules(res.html)
                             else:
                                 robots_cache[origin] = []
                         except Exception:
@@ -247,7 +153,7 @@ async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
                     return
                 parsed_url = urlparse(url)
                 rules = await _robots_for(url)
-                if rules and _is_disallowed(parsed_url.path or "/", rules):
+                if rules and rt.is_disallowed(parsed_url.path or "/", rules):
                     return
                 try:
                     res = await crawler.arun(url, config=run_config)
@@ -300,17 +206,14 @@ async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
                     return
 
                 for href in _extract_links(raw_html):
-                    resolved = urljoin(final_url, href).split("#", 1)[0]
-                    parsed = urlparse(resolved)
-                    if parsed.scheme not in {"http", "https"}:
-                        continue
-                    if scenario == "polite":
-                        host = parsed.hostname or ""
-                        if not host.endswith(".localhost") or parsed.port != seed_port:
-                            continue
-                    elif parsed.netloc != seed_origin:
-                        continue
-                    if resolved not in queued:
+                    resolved = rt.normalize_in_scope_url(
+                        final_url,
+                        href,
+                        seed_origin=seed_origin,
+                        seed_port=seed_port,
+                        allow_localhost_subdomains=(scenario == "polite"),
+                    )
+                    if resolved is not None and resolved not in queued:
                         queued.add(resolved)
                         queue.append(resolved)
 
@@ -336,76 +239,33 @@ async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
         "items": items,
         "browser_launched": False,
         "elapsed_ms": close_completed_ms,
-        "delivery_timing": {
-            "first_result_ms": first_result_ms,
-            "last_consumed_ms": last_consumed_ms,
-            "close_completed_ms": close_completed_ms,
-            "steady_rate_per_sec": _steady_rate(
-                fetched,
-                first_result_ms,
-                last_consumed_ms,
-            ),
-        },
+        "delivery_timing": rt.build_delivery_timing(
+            fetched,
+            first_result_ms,
+            last_consumed_ms,
+            close_completed_ms,
+        ),
     }
     if scenario == "handled":
         result["handler_calls"] = handler_calls
     return result
 
 
-def _arg_value(args: list[str], flag: str) -> str | None:
-    try:
-        idx = args.index(flag)
-    except ValueError:
-        return None
-    return args[idx + 1] if idx + 1 < len(args) else None
-
-
-def _emit(payload: dict[str, Any]) -> None:
-    _PROTO_OUT.write(json.dumps(payload) + "\n")
-    _PROTO_OUT.flush()
-
-
-async def _run_warm_loop() -> int:
-    _emit({"type": "ready", "protocol": 1, "pid": os.getpid()})
-    for raw in sys.stdin:
-        trimmed = raw.strip()
-        if not trimmed:
-            continue
-        try:
-            msg = json.loads(trimmed)
-        except json.JSONDecodeError:
-            continue
-        kind = msg.get("type")
-        if kind == "quit":
-            break
-        if kind == "run":
-            try:
-                result = await run_trial(msg["spec"])
-                _emit({"type": "done", "id": msg["id"], "result": result})
-            except Exception as exc:
-                _emit({"type": "error", "id": msg["id"], "message": str(exc)})
-    return 0
+async def _run_trial_entry(
+    spec: dict[str, Any],
+    _warm_engine_instance_id: str | None,
+) -> dict[str, Any]:
+    return await run_trial(spec)
 
 
 def main() -> int:
     """CLI entry point for the Crawl4AI Layer 3 adapter."""
-    sys.stdout = sys.stderr
     os.environ.setdefault("CRAWL4AI_NO_CLOUD_NOTICE", "1")
-    args = sys.argv[1:]
-    if "--warm" in args:
-        return asyncio.run(_run_warm_loop())
-
-    spec_path = _arg_value(args, "--spec")
-    out_path = _arg_value(args, "--out")
-    if not spec_path or not out_path:
-        sys.stderr.write(
-            "usage: adapter.py --spec <in.json> --out <out.json> | --warm\n",
-        )
-        return 2
-    spec = json.loads(Path(spec_path).read_text(encoding="utf-8"))
-    result = asyncio.run(run_trial(spec))
-    Path(out_path).write_text(json.dumps(result, indent=2), encoding="utf-8")
-    return 0
+    return rt.run_async_adapter_cli(
+        _run_trial_entry,
+        redirect_stdout_to_stderr=True,
+        ignore_invalid_json=True,
+    )
 
 
 if __name__ == "__main__":

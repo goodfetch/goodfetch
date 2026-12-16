@@ -45,6 +45,7 @@ use crate::run_state::{RunStateOptions, RunStateTables};
 use crate::tasks::BlockingPolicy;
 
 mod critical_destination;
+mod essential_stop;
 mod pressure_warnings;
 mod trace_loss;
 

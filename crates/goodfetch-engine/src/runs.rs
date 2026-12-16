@@ -2110,6 +2110,11 @@ struct LiveRun {
 struct Shared {
     /// What asks it to stop, which its identity's stop signal reads.
     stop: StopAsker,
+    /// First actual essential write failure (run state, Usage ledger,
+    /// Politeness file, or WARC output), distinguishing a failed write from a
+    /// proactive `critical` storage sample so controlled-Page handback stops
+    /// immediately once an essential write fails (ADR 0122).
+    essential_write_failed: Arc<watch::Sender<Option<StopReason>>>,
     /// Its end, with whether `run.finish` let it finish (ADR 0145).
     end: RunEnd,
     /// Its charging, the ledger's charging module's (ADR 0145).
@@ -2268,6 +2273,7 @@ fn watch_safe_points(run: &LiveRun, timeout: Option<Duration>, ended_by: EndedBy
     stop_on_failures(
         &run.identity,
         &run.shared.stop,
+        &run.shared.essential_write_failed,
         run.state.storage_failures(),
         Some(run.identity.folder()),
     );
@@ -2289,10 +2295,79 @@ fn watch_safe_points(run: &LiveRun, timeout: Option<Duration>, ended_by: EndedBy
             tokio::select! {
                 () = stopped.owner.cancelled() => {}
                 reason = stopped.identity.stopping() => {
+                    if matches!(
+                        reason,
+                        StopReason::Resources {
+                            resource: goodfetch_protocol::run::Resource::Storage,
+                            ..
+                        }
+                    ) {
+                        wait_for_handback_or_essential_failure(&stopped).await;
+                        if stopped.owner.token().is_cancelled() {
+                            return;
+                        }
+                    }
                     stopped.shared.end.end(Ending::Stopped(reason)).await;
                 }
             }
         });
+    }
+}
+
+/// Records the first actual essential write failure on `sender` so a
+/// proactive storage safe-point stop waiting for controlled-Page or
+/// Human-pause handback ends immediately once an essential write fails
+/// (ADR 0122).
+fn record_essential_write_failed(sender: &watch::Sender<Option<StopReason>>, reason: StopReason) {
+    sender.send_if_modified(|current| {
+        if current.is_some() {
+            false
+        } else {
+            *current = Some(reason);
+            true
+        }
+    });
+}
+
+/// Keeps the handback rule on a proactive `critical` storage stop while a
+/// person holds a controlled Page (`PageHold::Person`) or an active Human
+/// pause, waiting until both release — unless an essential write fails first,
+/// which ends the wait immediately without inferring approval (ADRs 0040,
+/// 0092, and 0122).
+async fn wait_for_handback_or_essential_failure(run: &LiveRun) {
+    let mut pause_watcher = run.shared.progress.pause_watcher();
+    let mut person_holds = run.shared.governor.share().person_hold_changes();
+    let mut essential_failed = run.shared.essential_write_failed.subscribe();
+    loop {
+        if essential_failed.borrow_and_update().is_some() {
+            return;
+        }
+        let paused = pause_watcher.is_paused();
+        // Mark the current generation seen BEFORE reading `weight()` so any
+        // handback racing with `weight()` cannot be missed.
+        let _ = *person_holds.borrow_and_update();
+        let held_by_person = run.shared.governor.share().weight().held_by_person;
+        if !paused && !held_by_person {
+            return;
+        }
+        tokio::select! {
+            () = run.owner.cancelled() => return,
+            changed = essential_failed.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+            changed = pause_watcher.changed(), if paused => {
+                if !changed {
+                    return;
+                }
+            }
+            changed = person_holds.changed(), if held_by_person => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+        }
     }
 }
 
@@ -5764,13 +5839,12 @@ impl Registry {
     /// an I/O error (ADR 0122).
     fn storage_failed(&self, folder: &Path) {
         for run in self.live.values().filter_map(|live| live.run.as_ref()) {
-            stop_at_safe_point(
-                run,
-                StopReason::Resources {
-                    resource: goodfetch_protocol::run::Resource::Storage,
-                    folder: Some(folder.display().to_string()),
-                },
-            );
+            let reason = StopReason::Resources {
+                resource: goodfetch_protocol::run::Resource::Storage,
+                folder: Some(folder.display().to_string()),
+            };
+            record_essential_write_failed(&run.shared.essential_write_failed, reason.clone());
+            stop_at_safe_point(run, reason);
         }
     }
 
@@ -5844,13 +5918,12 @@ impl Registry {
         let Some(run) = self.live.get(run_id).and_then(|live| live.run.as_ref()) else {
             return;
         };
-        stop_at_safe_point(
-            run,
-            StopReason::Resources {
-                resource: goodfetch_protocol::run::Resource::Storage,
-                folder: Some(folder.display().to_string()),
-            },
-        );
+        let reason = StopReason::Resources {
+            resource: goodfetch_protocol::run::Resource::Storage,
+            folder: Some(folder.display().to_string()),
+        };
+        record_essential_write_failed(&run.shared.essential_write_failed, reason.clone());
+        stop_at_safe_point(run, reason);
     }
 
     /// Takes no Run from now on, stops each live Run for the drain with a
@@ -6678,14 +6751,18 @@ impl Registry {
             read_interval,
             thresholds,
         });
-        let commands = self
-            .runs
-            .upgrade()
-            .expect("invariant: the registry runs while a handle sends to it");
-        let (let_finish, finish) = watch::channel(false);
+        let (let_finish, end, send_window) =
+            self.build_run_end(args.run_id, &identity, &args.state);
+        let essential_write_failed = Arc::new(watch::Sender::new(None));
         let keys = self.run_keys(args.keys, &identity, &args.state);
-        let politeness =
-            self.build_run_politeness(args.kind, &identity, &args.state, &stop, &warnings);
+        let politeness = self.build_run_politeness(
+            args.kind,
+            &identity,
+            &args.state,
+            &stop,
+            &essential_write_failed,
+            &warnings,
+        );
         let governor = self.setup.governor.join_run(share, folder.to_owned());
         let files = RunFiles::new(
             identity.clone(),
@@ -6693,31 +6770,23 @@ impl Registry {
             args.state.clone(),
             self.setup.masks.clone(),
         );
-        let send_window = RunSendWindow::new(
-            self.setup.send_window.clone(),
-            identity.clone(),
-            args.state.clone(),
-        );
+        let plugins = self.plugins(RunPluginsArgs {
+            secrets: keys.secrets(),
+            identity: &identity,
+            owner: &owner,
+            charging: &charging,
+            warnings: &warnings,
+            trace: &trace,
+            state: &args.state,
+            sdk_handlers: self.sdk_handlers.get(&args.connection).cloned(),
+            behind_gateway: args.behind_gateway,
+        });
         let run = LiveRun {
             shared: Arc::new(Shared {
                 stop,
-                end: RunEnd::new(
-                    args.run_id.clone(),
-                    Arc::new(CommandEndSender(commands)),
-                    finish,
-                    send_window.clone(),
-                ),
-                plugins: self.plugins(RunPluginsArgs {
-                    secrets: keys.secrets(),
-                    identity: &identity,
-                    owner: &owner,
-                    charging: &charging,
-                    warnings: &warnings,
-                    trace: &trace,
-                    state: &args.state,
-                    sdk_handlers: self.sdk_handlers.get(&args.connection).cloned(),
-                    behind_gateway: args.behind_gateway,
-                }),
+                essential_write_failed,
+                end,
+                plugins,
                 charging,
                 keys,
                 warnings,
@@ -6737,6 +6806,32 @@ impl Registry {
             engine: self.setup.engine.clone(),
         };
         (run, let_finish)
+    }
+
+    /// Builds a live Run's finish trigger, [`RunEnd`], and [`RunSendWindow`].
+    fn build_run_end(
+        &self,
+        run_id: &RunId,
+        identity: &RunIdentity,
+        state: &RunState,
+    ) -> (watch::Sender<bool>, RunEnd, RunSendWindow) {
+        let commands = self
+            .runs
+            .upgrade()
+            .expect("invariant: the registry runs while a handle sends to it");
+        let (let_finish, finish) = watch::channel(false);
+        let send_window = RunSendWindow::new(
+            self.setup.send_window.clone(),
+            identity.clone(),
+            state.clone(),
+        );
+        let end = RunEnd::new(
+            run_id.clone(),
+            Arc::new(CommandEndSender(commands)),
+            finish,
+            send_window.clone(),
+        );
+        (let_finish, end, send_window)
     }
 
     /// Builds the live Run's `RunIdentity` and `StopAsker`.
@@ -6772,6 +6867,7 @@ impl Registry {
         identity: &RunIdentity,
         state: &RunState,
         stop: &StopAsker,
+        essential_write_failed: &Arc<watch::Sender<Option<StopReason>>>,
         warnings: &ReportWarnings,
     ) -> RunPoliteness {
         RunPoliteness::new(RunPolitenessParts {
@@ -6780,7 +6876,11 @@ impl Registry {
             epoch: state.epoch(),
             folder: identity.folder().to_owned(),
             admits: self.driving(kind).admits,
-            on_storage_failures: stop_on_politeness_failures(identity.clone(), stop.clone()),
+            on_storage_failures: stop_on_politeness_failures(
+                identity.clone(),
+                stop.clone(),
+                Arc::clone(essential_write_failed),
+            ),
             on_store_degraded: Some(watch_politeness_store_degraded(
                 identity.clone(),
                 self.setup.events.clone(),
@@ -9726,19 +9826,26 @@ mod writer;
 fn stop_on_failures(
     identity: &RunIdentity,
     stop: &StopAsker,
+    essential_write_failed: &Arc<watch::Sender<Option<StopReason>>>,
     mut failures: watch::Receiver<Option<String>>,
     folder: Option<&Path>,
 ) {
     let folder = folder.map(|folder| folder.display().to_string());
-    let (stop, cancelled) = (stop.clone(), identity.owner().child_token());
+    let (stop, essential_write_failed, cancelled) = (
+        stop.clone(),
+        Arc::clone(essential_write_failed),
+        identity.owner().child_token(),
+    );
     let watch = async move {
         tokio::select! {
             () = cancelled.cancelled() => {}
             failed = failures.wait_for(Option::is_some) => if failed.is_ok() {
-                stop.at_safe_point(StopReason::Resources {
+                let reason = StopReason::Resources {
                     resource: goodfetch_protocol::run::Resource::Storage,
                     folder,
-                });
+                };
+                record_essential_write_failed(&essential_write_failed, reason.clone());
+                stop.at_safe_point(reason);
             },
         }
     };
@@ -9764,8 +9871,14 @@ fn report_storage_failed(registry: mpsc::WeakSender<Command>) -> StorageFailed {
 /// What the Politeness of the Run of `identity` does as it opens the
 /// Politeness file: [`stop_on_failures`] on the file's failures, through
 /// `stop`.
-fn stop_on_politeness_failures(identity: RunIdentity, stop: StopAsker) -> OnStorageFailures {
-    Box::new(move |failures, folder| stop_on_failures(&identity, &stop, failures, folder))
+fn stop_on_politeness_failures(
+    identity: RunIdentity,
+    stop: StopAsker,
+    essential_write_failed: Arc<watch::Sender<Option<StopReason>>>,
+) -> OnStorageFailures {
+    Box::new(move |failures, folder| {
+        stop_on_failures(&identity, &stop, &essential_write_failed, failures, folder);
+    })
 }
 
 /// Watches the Politeness store's degraded status for the Run of `identity`,

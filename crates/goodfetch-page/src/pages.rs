@@ -740,6 +740,15 @@ async fn gesture(
     acted
 }
 
+/// Maps a passage validation failure into a `PASSAGE_INVALID` call error.
+fn passage_invalid_error(details: &goodfetch_protocol::page::PassageInvalidDetails) -> CallError {
+    CallError::new(
+        &goodfetch_protocol::page::PASSAGE_INVALID,
+        details.message.clone(),
+        details,
+    )
+}
+
 /// Records a `page.formats` Provenance entry, marking it unguarded while
 /// external code (raw CDP session or Lent page) may read the page (ADR 0085).
 async fn record_formats_provenance(page: &OpenPage, mut entry: Value) {
@@ -3791,6 +3800,18 @@ impl Pages {
                 page_reads::document(&cdp, page.run.identity.settings()),
             )
             .await?;
+        self.read_browser_formats(&page, params, document).await
+    }
+
+    /// Reads requested formats from an already-serialized browser `document`,
+    /// running the built-in analysis pass and finishing through any configured
+    /// Extractor Plugin.
+    async fn read_browser_formats(
+        &self,
+        page: &OpenPage,
+        params: FormatsParams,
+        document: SerializedDocument,
+    ) -> Result<PageFormats, CallError> {
         let (request, resolve, selection) = (params.formats, params.resolve, params.selection);
         let (_, session) = self.sessions.own_settings(&page.session)?;
         let resolved = page.run.identity.settings().map(RunSettings::resolved);
@@ -3850,19 +3871,13 @@ impl Pages {
                 (read, raw, source_digest)
             })
             .await;
-        let (formats, read) = read_result.map_err(|d| {
-            CallError::new(
-                &goodfetch_protocol::page::PASSAGE_INVALID,
-                d.message.clone(),
-                &d,
-            )
-        })?;
+        let (formats, read) = read_result.map_err(|details| passage_invalid_error(&details))?;
         if let Some(read) = read {
             page.owner
                 .interception()
                 .record_removed_fields(read.removed_fields());
             if let Some(entry) = read.entry(&params.page_id, Some(&page.session)) {
-                record_formats_provenance(&page, entry).await;
+                record_formats_provenance(page, entry).await;
             }
         }
         plugin_extractor::answered(plugin_extractor::AnsweredInput {
@@ -3966,13 +3981,7 @@ impl Pages {
                 identity.owner().analysis(counted, move || read(None)).await
             }
         };
-        let (formats, read) = read_result.map_err(|details| {
-            CallError::new(
-                &goodfetch_protocol::page::PASSAGE_INVALID,
-                details.message.clone(),
-                &details,
-            )
-        })?;
+        let (formats, read) = read_result.map_err(|details| passage_invalid_error(&details))?;
         if let Some(read) = read {
             served.removed_fields.record(read.removed_fields());
             if let Some(entry) = read.entry(page_id, None) {

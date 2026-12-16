@@ -175,7 +175,50 @@ pub(super) async fn answered(input: AnsweredInput<'_>) -> Result<PageFormats, Ca
         Some(HtmlKind::Raw) => raw,
         Some(HtmlKind::Main) | None => None,
     };
-    let url = Url::parse(&read.url).map_err(|error| {
+    let ExtractContentResult { text, markdown, .. } =
+        invoke_plugin_extractor(run, name, &read.url, cleaned).await?;
+    let found = !text.trim().is_empty() || !markdown.trim().is_empty();
+    let reports_main_content =
+        asked.reads_main_content() || selection_needs_main(asked, selection.as_ref());
+    let (markdown_out, passages, resolved) = post_process_plugin_output(
+        PluginPostProcessInput {
+            run,
+            name,
+            asked,
+            resolve,
+            selection,
+            found,
+            markdown,
+            source_digest,
+            clean_up_version,
+        },
+        &mut read,
+    )
+    .await?;
+
+    let main_content = reports_main_content.then_some(if found {
+        MainContent::Found
+    } else {
+        MainContent::None
+    });
+    Ok(PageFormats {
+        main_content,
+        markdown: markdown_out,
+        html,
+        text: asked.text.map(|Asked| text),
+        passages,
+        resolved,
+        ..read
+    })
+}
+
+async fn invoke_plugin_extractor(
+    run: &BrowserRun,
+    name: &str,
+    page_url: &str,
+    cleaned: String,
+) -> Result<ExtractContentResult, CallError> {
+    let url = Url::parse(page_url).map_err(|error| {
         CallError::protocol(
             ProtocolFailure::InternalError,
             format!("the page's URL does not parse: {error}"),
@@ -197,16 +240,41 @@ pub(super) async fn answered(input: AnsweredInput<'_>) -> Result<PageFormats, Ca
         charging: &run.charging,
         trace: &run.trace,
     };
-    let ExtractContentResult { text, markdown, .. } =
-        ExtractorDriver::new(&extractor, &accounts, &clock, &deadline)
-            .content(&url, cleaned)
-            .await
-            .map_err(Failure::into_error)?;
+    let result = ExtractorDriver::new(&extractor, &accounts, &clock, &deadline)
+        .content(&url, cleaned)
+        .await
+        .map_err(Failure::into_error)?;
     record_extract_provenance(&run.trace, name, &extractor, &url).await;
-    let found = !text.trim().is_empty() || !markdown.trim().is_empty();
+    Ok(result)
+}
 
-    let reports_main_content =
-        asked.reads_main_content() || selection_needs_main(asked, selection.as_ref());
+struct PluginPostProcessInput<'a> {
+    run: &'a BrowserRun,
+    name: &'a str,
+    asked: FormatsRequest,
+    resolve: Option<PassageRef>,
+    selection: Option<PassageSelection>,
+    found: bool,
+    markdown: String,
+    source_digest: Option<String>,
+    clean_up_version: Option<String>,
+}
+
+async fn post_process_plugin_output(
+    input: PluginPostProcessInput<'_>,
+    read: &mut PageFormats,
+) -> Result<(Option<String>, Option<Passages>, Option<ResolvedPassage>), CallError> {
+    let PluginPostProcessInput {
+        run,
+        name,
+        asked,
+        resolve,
+        selection,
+        found,
+        markdown,
+        source_digest,
+        clean_up_version,
+    } = input;
     let wants_plugin_passages = (asked.passages.is_some() || selection.is_some())
         && asked.passages_content() != MarkdownContent::Full;
     let resolve_for_plugin = resolve.filter(|citation| resolve_needs_main(Some(citation)));
@@ -215,72 +283,54 @@ pub(super) async fn answered(input: AnsweredInput<'_>) -> Result<PageFormats, Ca
         .markdown
         .is_some_and(|f| f.content() != MarkdownContent::Full && f.numbered_links());
 
-    let (markdown_out, passages, resolved) = if needs_numbering || needs_plugin_passages {
-        let plugin_name = name.to_owned();
-        let existing_markdown = read.markdown.take();
-        let existing_passages = read.passages.take();
-        let existing_resolved = read.resolved.take();
-        run.identity
-            .owner()
-            .analysis(
-                run.identity.metrics().counted_work(),
-                move || -> Result<_, CallError> {
-                    let markdown_out = match asked.markdown {
-                        Some(format) if format.content() == MarkdownContent::Full => {
-                            existing_markdown
-                        }
-                        Some(format) => Some(if format.numbered_links() {
-                            goodfetch_extractor::number_markdown_links(&markdown)
-                        } else {
-                            markdown.clone()
-                        }),
-                        None => None,
-                    };
-                    if needs_plugin_passages {
-                        let digest = source_digest.unwrap_or_default();
-                        let (passages, resolved) =
-                            plugin_passages_and_resolve(PluginPassagesInput {
-                                name: &plugin_name,
-                                asked,
-                                resolve: resolve_for_plugin.as_ref(),
-                                selection: selection.as_ref(),
-                                found,
-                                digest: &digest,
-                                clean_up_version: clean_up_version.as_deref(),
-                                canonical_plugin_md: markdown,
-                                existing_passages,
-                                existing_resolved,
-                            })?;
-                        Ok((markdown_out, passages, resolved))
-                    } else {
-                        Ok((markdown_out, existing_passages, existing_resolved))
-                    }
-                },
-            )
-            .await?
-    } else {
+    if !(needs_numbering || needs_plugin_passages) {
         let markdown_out = match asked.markdown {
             Some(format) if format.content() == MarkdownContent::Full => read.markdown.take(),
             Some(_) => Some(markdown),
             None => None,
         };
-        (markdown_out, read.passages.take(), read.resolved.take())
-    };
+        return Ok((markdown_out, read.passages.take(), read.resolved.take()));
+    }
 
-    let main_content = reports_main_content.then_some(if found {
-        MainContent::Found
-    } else {
-        MainContent::None
-    });
-    Ok(PageFormats {
-        main_content,
-        markdown: markdown_out,
-        html,
-        text: asked.text.map(|Asked| text),
-        passages,
-        resolved,
-        ..read
-    })
+    let plugin_name = name.to_owned();
+    let existing_markdown = read.markdown.take();
+    let existing_passages = read.passages.take();
+    let existing_resolved = read.resolved.take();
+    run.identity
+        .owner()
+        .analysis(
+            run.identity.metrics().counted_work(),
+            move || -> Result<_, CallError> {
+                let markdown_out = match asked.markdown {
+                    Some(format) if format.content() == MarkdownContent::Full => existing_markdown,
+                    Some(format) => Some(if format.numbered_links() {
+                        goodfetch_extractor::number_markdown_links(&markdown)
+                    } else {
+                        markdown.clone()
+                    }),
+                    None => None,
+                };
+                if needs_plugin_passages {
+                    let digest = source_digest.unwrap_or_default();
+                    let (passages, resolved) = plugin_passages_and_resolve(PluginPassagesInput {
+                        name: &plugin_name,
+                        asked,
+                        resolve: resolve_for_plugin.as_ref(),
+                        selection: selection.as_ref(),
+                        found,
+                        digest: &digest,
+                        clean_up_version: clean_up_version.as_deref(),
+                        canonical_plugin_md: markdown,
+                        existing_passages,
+                        existing_resolved,
+                    })?;
+                    Ok((markdown_out, passages, resolved))
+                } else {
+                    Ok((markdown_out, existing_passages, existing_resolved))
+                }
+            },
+        )
+        .await
 }
 
 async fn record_extract_provenance(

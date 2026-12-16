@@ -720,7 +720,7 @@ fn disabled_selection_performs_zero_ranking_tokenization_or_extra_f1_work() {
         .passages
         .expect("passages present");
     assert!(unranked.passages.iter().all(|p| p.score.is_none()));
-    assert!(unranked.chunks.is_empty());
+    assert_eq!(unranked.chunks, Vec::new());
     assert!(unranked.budget.is_none());
 
     // Selection enabled runs in the exact same single parse / readability pass

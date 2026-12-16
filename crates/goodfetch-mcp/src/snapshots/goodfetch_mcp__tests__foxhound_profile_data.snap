@@ -98,6 +98,23 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
     },
     {
       "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "include_assets",
+        "max_bytes",
+        "max_pages",
+        "path",
+        "run_id"
+      ],
+      "name": "run_export_static",
+      "operation": "run.export_static"
+    },
+    {
+      "annotations": {
         "openWorldHint": false,
         "readOnlyHint": true
       },
@@ -163,5 +180,5 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       "operation": "run.report"
     }
   ],
-  "tools_list_bytes": 15877
+  "tools_list_bytes": 16673
 }

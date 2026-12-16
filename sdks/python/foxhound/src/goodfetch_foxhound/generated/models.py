@@ -3111,6 +3111,29 @@ class RunExportParams(BaseModel):
     """
 
 
+class RunExportStaticParams(BaseModel):
+    """
+    What `run.export_static` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+        arbitrary_types_allowed=True,
+    )
+    include_assets: bool | None = None
+    """Include assets (default true)."""
+    max_bytes: Annotated[int | None, Field(ge=0)] = None
+    """Max bytes."""
+    max_pages: Annotated[int | None, Field(ge=0)] = None
+    """Max pages."""
+    path: str | None = None
+    """Output folder (Attached); omit to stage."""
+    run_id: RunId
+    """Run ID."""
+
+
 class RunFailedRequestsParams(BaseModel):
     """
     What `run.failed_requests` takes.
@@ -4270,6 +4293,117 @@ class StartedPartition(BaseModel):
     """Zero-based Partition index."""
     run_id: RunId
     """The Partition's Run ID."""
+
+
+class StaticExportSaveAsParams(BaseModel):
+    """
+    What `static_export.save_as` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    export_id: ExportId
+    """The static Export ID returned by `run.export_static`."""
+    path: str | None = None
+    """
+    Destination directory path, absolute, written directly by an Attached
+    engine; omit on a Daemon to receive a framed bundle over `$/chunk`.
+    """
+
+
+class StaticExportSaved(BaseModel):
+    """
+    What `static_export.save_as` answers once the folder is whole.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    files: Annotated[int, Field(ge=0)]
+    """Number of files in the published static folder."""
+    manifest_sha256: str
+    """Lowercase hex SHA-256 of `manifest.json`."""
+    run_epoch: Annotated[int, Field(ge=0)]
+    """Run epoch the static Export was written under (ADR 0003)."""
+    size: Annotated[int, Field(ge=0)]
+    """Total bytes across all published files (or streamed bundle bytes)."""
+    written: bool
+    """
+    Whether the Attached engine switched `path` directly; when false,
+    `$/chunk` notifications carried the framed bundle for the SDK to switch.
+    """
+
+
+class StaticExportedFile(BaseModel):
+    """
+    One exported file inside a static HTML folder, keeping source and rewritten
+    hashes separate.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    content_type: str
+    """Media type of the captured response."""
+    local_path: str
+    """Collision-safe relative path inside the static folder."""
+    redirect_from: list[str] | None = None
+    """Captured redirect source URLs resolved to this file."""
+    rewritten_sha256: str
+    """Lowercase hex SHA-256 of the sanitized, rewritten file written to disk."""
+    source_sha256: str
+    """Lowercase hex SHA-256 of the original captured body."""
+    url: str
+    """Canonical captured URL."""
+
+
+class StaticMissingReason(StrEnum):
+    """
+    Why a referenced dependency was omitted or neutralized in the static Export.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    not_captured = "not_captured"
+    """Not present in the Run's bounded capture snapshot."""
+    unauthorized = "unauthorized"
+    """Capture was excluded by authorization or bounds."""
+    active_code_removed = "active_code_removed"
+    """Active code was stripped during sanitization."""
+    external_reference_stripped = "external_reference_stripped"
+    """Automatic network reference was stripped to prevent offline requests."""
+
+
+class StaticResourceKind(StrEnum):
+    """
+    Kind of dependency listed in a static Export's missing-resource report.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    document = "document"
+    """Linked HTML document."""
+    stylesheet = "stylesheet"
+    """CSS stylesheet."""
+    image = "image"
+    """Image or icon."""
+    script_stripped = "script_stripped"
+    """Removed script reference."""
+    frame = "frame"
+    """Frame or embedded document."""
+    font = "font"
+    """Web font."""
+    media = "media"
+    """Audio or video media."""
+    other = "other"
+    """Any other resource reference."""
 
 
 class SyndicationSeed(BaseModel):
@@ -6433,6 +6567,26 @@ class SinkReport(BaseModel):
     """
 
 
+class StaticMissingResource(BaseModel):
+    """
+    One missing or neutralized resource referenced by exported documents.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    kind: StaticResourceKind
+    """Resource kind."""
+    reason: StaticMissingReason
+    """Why it was omitted or stripped."""
+    referenced_by: list[str]
+    """Relative local paths of exported files that referenced it."""
+    url: str
+    """Referenced URL or target."""
+
+
 class TransformProvenance(BaseModel):
     """How a Value transform gave one field (ADR 0123)."""
 
@@ -7437,6 +7591,39 @@ class SinkList(BaseModel):
     )
     sinks: list[SinkListEntry]
     """Each Sink, in name order."""
+
+
+class StaticExport(BaseModel):
+    """
+    What `run.export_static` answers once the static folder or staged bundle is
+    whole.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    captured_files: Annotated[int, Field(ge=0)]
+    """Number of committed capture files read for the snapshot."""
+    entry_point: str
+    """Relative path to the entry HTML document inside the folder."""
+    export_id: ExportId
+    """Export ID passed to `static_export.save_as`."""
+    files: list[StaticExportedFile] | None = None
+    """Exported pages and assets with distinct source and rewritten hashes."""
+    manifest_sha256: str
+    """Lowercase hex SHA-256 of `manifest.json`."""
+    missing: list[StaticMissingResource] | None = None
+    """Missing or stripped dependencies reported without fetching."""
+    run_epoch: Annotated[int, Field(ge=0)]
+    """Run epoch of the state read for this Export (ADR 0003)."""
+    snapshot_sequence: Annotated[int, Field(ge=0)]
+    """Highest committed WARC sequence included in the bounded snapshot."""
+    total_bytes: Annotated[int, Field(ge=0)]
+    """Total bytes across all files in the static folder."""
+    written: bool
+    """Whether an Attached engine switched `path` directly."""
 
 
 class BatchDeliveriesPage(BaseModel):

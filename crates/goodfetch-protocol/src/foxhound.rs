@@ -116,6 +116,7 @@ pub mod session_pool;
 pub mod settings;
 pub mod sink;
 pub mod sql_tab;
+pub mod static_export;
 pub mod usage;
 pub mod warc;
 

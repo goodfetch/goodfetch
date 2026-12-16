@@ -2205,7 +2205,10 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "A Schedule's target sets `cache.mode` to `replay`, whose replayed pages would hide a change from the Baseline. Set `revalidate` or `off` for a scheduled target.",
+      "description": "Replay is not allowed for this target or Run setup: a Schedule or Watch target sets `cache.mode: \"replay\"` or a Response recording, or a `strict_replay` Run inherits an incompatible outbound service, loopback mapping, unconfined Plugin, or unapproved remote transfer. Remove the incompatible setting, service, or recording input before starting or resuming.",
+      "details": {
+        "$ref": "#/$defs/ReplayNotAllowedDetails"
+      },
       "exit_code": null,
       "group": "program",
       "json_rpc_class": -32001,
@@ -7764,6 +7767,25 @@
     },
     {
       "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "idempotent_write",
+      "deprecated": null,
+      "description": "Export a crawl Run's captures to a sanitized offline static HTML folder with hashes and missing report.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "run.export_static",
+      "params": {
+        "$ref": "#/$defs/RunExportStaticParams"
+      },
+      "product": "foxhound",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/StaticExport"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
       "cancellable": false,
       "class": "read",
       "deprecated": null,
@@ -8634,6 +8656,25 @@
       "reach": "all_surfaces",
       "result": {
         "$ref": "#/$defs/SinkProbe"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "idempotent_write",
+      "deprecated": null,
+      "description": "Publishes a staged static HTML Export folder whole or not at all (ADR 0116). An Attached engine stages a complete sibling folder and switches `path` directly; any other engine streams a framed bundle in `$/chunk` notifications of at most 64 KiB under `$/credit` for the SDK to stage and switch. Before replacement, bad paths raise `path_not_writable` and storage failures `file_write_failed` with prior output intact; a parent-folder sync failure after switch raises `file_write_failed` with `replaced: true` and `durability: \"uncertain\"`.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "static_export.save_as",
+      "params": {
+        "$ref": "#/$defs/StaticExportSaveAsParams"
+      },
+      "product": "foxhound",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/StaticExportSaved"
       },
       "stability": "experimental"
     },

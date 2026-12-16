@@ -272,7 +272,7 @@ fn every_catalog_operation_has_a_daemon_group_route() {
                 | "engine" | "events" | "export" | "identity" | "key_value_store" | "locator"
                 | "notification" | "page" | "plugin" | "recipe" | "record" | "recording"
                 | "response" | "route" | "run" | "sample" | "schedule" | "session"
-                | "signing_key" | "sink" | "trace" => GroupRouting::RunOwner,
+                | "signing_key" | "sink" | "static_export" | "trace" => GroupRouting::RunOwner,
                 _ => panic!("choose a Group route for {name}"),
             },
         };

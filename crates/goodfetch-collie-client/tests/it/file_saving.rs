@@ -1651,7 +1651,7 @@ mod saver {
     #[cfg(unix)]
     #[test]
     fn daemon_recording_run_endings_report_write_failure_warnings_without_masking_run_error() {
-        use goodfetch_protocol::run::{Recording, RecordingMode};
+        use goodfetch_protocol::run::Recording;
         use std::os::unix::fs::PermissionsExt as _;
 
         let folder = tempfile::tempdir().unwrap();
@@ -1801,10 +1801,7 @@ mod saver {
                 async move {
                     let run = connection
                         .start()
-                        .recording(Recording {
-                            mode: RecordingMode::Record,
-                            path: dir_target.display().to_string(),
-                        })
+                        .recording(Recording::record(dir_target.display().to_string()))
                         .await
                         .unwrap();
                     let run_id = run.id().clone();
@@ -1815,10 +1812,7 @@ mod saver {
 
                     let ok_run = connection
                         .start()
-                        .recording(Recording {
-                            mode: RecordingMode::Record,
-                            path: good_target.display().to_string(),
-                        })
+                        .recording(Recording::record(good_target.display().to_string()))
                         .await
                         .unwrap();
                     ok_run.finish().await.unwrap();
@@ -1951,10 +1945,7 @@ mod saver {
                 async move {
                     let run = connection
                         .start()
-                        .recording(Recording {
-                            mode: RecordingMode::Record,
-                            path: post_target.display().to_string(),
-                        })
+                        .recording(Recording::record(post_target.display().to_string()))
                         .await
                         .unwrap();
                     let run_id = run.id().clone();

@@ -518,6 +518,7 @@ fn in_crawl_profile(operation: &Operation) -> bool {
                 | "run.records"
                 | "run.rejected_records"
                 | "run.export"
+                | "run.export_static"
                 | "run.add_seed"
                 | "run.report"
         )
@@ -533,6 +534,7 @@ fn in_data_profile(operation: &Operation) -> bool {
         "run.records"
             | "run.rejected_records"
             | "run.export"
+            | "run.export_static"
             | "dataset.query"
             | "run.list"
             | "run.report"

@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use goodfetch_collie::settings::{Settings, cache, network};
 use goodfetch_collie::{
     Collie, ConnectOptions, EngineChoice, EngineKind, FieldLocator, FieldTransform, PageField,
-    Recording, RecordingMode, RunReport, ValueField,
+    Recording, RunReport, ValueField,
 };
 use goodfetch_protocol::result_document::ResultDocument;
 use goodfetch_test_support::{
@@ -209,10 +209,7 @@ fn sdk_rust() {
     run.step(
         "Record a Response recording of the program against the site",
         |run| {
-            let recording = Recording {
-                mode: RecordingMode::Record,
-                path: warc_path.clone(),
-            };
+            let recording = Recording::record(warc_path.clone());
             let _ = runtime.block_on(run_program(&collie, &product_url, None, Some(recording)));
             requests_after_record = total_requests(run);
         },
@@ -221,10 +218,7 @@ fn sdk_rust() {
         "Run the same program offline from the Response recording",
         |run| {
             let offline_settings = Settings::new().set(network::RESOLVE, BTreeMap::new());
-            let recording = Recording {
-                mode: RecordingMode::Replay,
-                path: warc_path.clone(),
-            };
+            let recording = Recording::replay(warc_path.clone());
             let (values, report) = runtime.block_on(run_program(
                 &collie,
                 &product_url,

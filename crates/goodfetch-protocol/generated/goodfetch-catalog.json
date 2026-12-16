@@ -26274,14 +26274,19 @@
       "additionalProperties": false,
       "description": "A Response recording a start names (ADR 0105): an input of the Run,\nnever a setting.",
       "properties": {
+        "allow_remote_transfer": {
+          "arrived_in": "0.1",
+          "description": "Allow transfer to a remote engine in `strict_replay`.",
+          "type": "boolean"
+        },
         "mode": {
           "$ref": "#/$defs/RecordingMode",
           "arrived_in": "0.1",
-          "description": "Whether the Run replays the file or records it."
+          "description": "Recording mode."
         },
         "path": {
           "arrived_in": "0.1",
-          "description": "The WARC 1.1 file, on the program's machine, relative to its working\ndirectory.",
+          "description": "WARC 1.1 file path.",
           "type": "string"
         }
       },
@@ -26316,12 +26321,17 @@
       "oneOf": [
         {
           "const": "replay",
-          "description": "Every request the Run would send to a site is answered from the\nfile, and one it lacks is refused, never sent.",
+          "description": "Answer requests from the file; misses fail without sending.",
+          "type": "string"
+        },
+        {
+          "const": "strict_replay",
+          "description": "Zero-egress local replay; refuses outbound services and missing robots.txt.",
           "type": "string"
         },
         {
           "const": "record",
-          "description": "The Run fetches as usual and, when it ends, replaces the file with\nevery response it received.",
+          "description": "Fetch normally and replace the file with received responses.",
           "type": "string"
         }
       ]
@@ -26863,6 +26873,52 @@
         "next",
         "ended"
       ],
+      "type": "object"
+    },
+    "ReplayNotAllowedDetails": {
+      "description": "What `replay_not_allowed` details (ADRs 0036, 0046 and 0105).",
+      "properties": {
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "What to change before starting or resuming.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "layer": {
+          "arrived_in": "0.1",
+          "description": "The settings layer that supplied the incompatible value, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "arrived_in": "0.1",
+          "description": "Why replay was refused.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "service": {
+          "arrived_in": "0.1",
+          "description": "The incompatible service, resource, or target input.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "setting": {
+          "arrived_in": "0.1",
+          "description": "The incompatible setting key, when a setting caused the refusal.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
       "type": "object"
     },
     "Reported": {
@@ -28586,6 +28642,61 @@
         "run_id",
         "dataset",
         "format"
+      ],
+      "type": "object"
+    },
+    "RunExportStaticParams": {
+      "additionalProperties": false,
+      "description": "What `run.export_static` takes.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "include_assets": {
+          "arrived_in": "0.1",
+          "description": "Include assets (default true).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "max_bytes": {
+          "arrived_in": "0.1",
+          "description": "Max bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_pages": {
+          "arrived_in": "0.1",
+          "description": "Max pages.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "path": {
+          "arrived_in": "0.1",
+          "description": "Output folder (Attached); omit to stage.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "Run ID."
+        }
+      },
+      "required": [
+        "run_id"
       ],
       "type": "object"
     },
@@ -35997,6 +36108,308 @@
       ],
       "type": "object"
     },
+    "StaticExport": {
+      "description": "What `run.export_static` answers once the static folder or staged bundle is\nwhole.",
+      "properties": {
+        "captured_files": {
+          "arrived_in": "0.1",
+          "description": "Number of committed capture files read for the snapshot.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "entry_point": {
+          "arrived_in": "0.1",
+          "description": "Relative path to the entry HTML document inside the folder.",
+          "type": "string"
+        },
+        "export_id": {
+          "$ref": "#/$defs/ExportId",
+          "arrived_in": "0.1",
+          "description": "Export ID passed to `static_export.save_as`."
+        },
+        "files": {
+          "arrived_in": "0.1",
+          "description": "Exported pages and assets with distinct source and rewritten hashes.",
+          "items": {
+            "$ref": "#/$defs/StaticExportedFile"
+          },
+          "type": "array"
+        },
+        "manifest_sha256": {
+          "arrived_in": "0.1",
+          "description": "Lowercase hex SHA-256 of `manifest.json`.",
+          "type": "string"
+        },
+        "missing": {
+          "arrived_in": "0.1",
+          "description": "Missing or stripped dependencies reported without fetching.",
+          "items": {
+            "$ref": "#/$defs/StaticMissingResource"
+          },
+          "type": "array"
+        },
+        "run_epoch": {
+          "arrived_in": "0.1",
+          "description": "Run epoch of the state read for this Export (ADR 0003).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "snapshot_sequence": {
+          "arrived_in": "0.1",
+          "description": "Highest committed WARC sequence included in the bounded snapshot.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total_bytes": {
+          "arrived_in": "0.1",
+          "description": "Total bytes across all files in the static folder.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "written": {
+          "arrived_in": "0.1",
+          "description": "Whether an Attached engine switched `path` directly.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "export_id",
+        "run_epoch",
+        "snapshot_sequence",
+        "captured_files",
+        "entry_point",
+        "manifest_sha256",
+        "total_bytes",
+        "written"
+      ],
+      "type": "object"
+    },
+    "StaticExportSaveAsParams": {
+      "additionalProperties": false,
+      "description": "What `static_export.save_as` takes.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "export_id": {
+          "$ref": "#/$defs/ExportId",
+          "arrived_in": "0.1",
+          "description": "The static Export ID returned by `run.export_static`."
+        },
+        "path": {
+          "arrived_in": "0.1",
+          "description": "Destination directory path, absolute, written directly by an Attached\nengine; omit on a Daemon to receive a framed bundle over `$/chunk`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "export_id"
+      ],
+      "type": "object"
+    },
+    "StaticExportSaved": {
+      "description": "What `static_export.save_as` answers once the folder is whole.",
+      "properties": {
+        "files": {
+          "arrived_in": "0.1",
+          "description": "Number of files in the published static folder.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "manifest_sha256": {
+          "arrived_in": "0.1",
+          "description": "Lowercase hex SHA-256 of `manifest.json`.",
+          "type": "string"
+        },
+        "run_epoch": {
+          "arrived_in": "0.1",
+          "description": "Run epoch the static Export was written under (ADR 0003).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "size": {
+          "arrived_in": "0.1",
+          "description": "Total bytes across all published files (or streamed bundle bytes).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "written": {
+          "arrived_in": "0.1",
+          "description": "Whether the Attached engine switched `path` directly; when false,\n`$/chunk` notifications carried the framed bundle for the SDK to switch.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "size",
+        "manifest_sha256",
+        "files",
+        "written",
+        "run_epoch"
+      ],
+      "type": "object"
+    },
+    "StaticExportedFile": {
+      "description": "One exported file inside a static HTML folder, keeping source and rewritten\nhashes separate.",
+      "properties": {
+        "content_type": {
+          "arrived_in": "0.1",
+          "description": "Media type of the captured response.",
+          "type": "string"
+        },
+        "local_path": {
+          "arrived_in": "0.1",
+          "description": "Collision-safe relative path inside the static folder.",
+          "type": "string"
+        },
+        "redirect_from": {
+          "arrived_in": "0.1",
+          "description": "Captured redirect source URLs resolved to this file.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "rewritten_sha256": {
+          "arrived_in": "0.1",
+          "description": "Lowercase hex SHA-256 of the sanitized, rewritten file written to disk.",
+          "type": "string"
+        },
+        "source_sha256": {
+          "arrived_in": "0.1",
+          "description": "Lowercase hex SHA-256 of the original captured body.",
+          "type": "string"
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "Canonical captured URL.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url",
+        "local_path",
+        "content_type",
+        "source_sha256",
+        "rewritten_sha256"
+      ],
+      "type": "object"
+    },
+    "StaticMissingReason": {
+      "description": "Why a referenced dependency was omitted or neutralized in the static Export.",
+      "oneOf": [
+        {
+          "const": "not_captured",
+          "description": "Not present in the Run's bounded capture snapshot.",
+          "type": "string"
+        },
+        {
+          "const": "unauthorized",
+          "description": "Capture was excluded by authorization or bounds.",
+          "type": "string"
+        },
+        {
+          "const": "active_code_removed",
+          "description": "Active code was stripped during sanitization.",
+          "type": "string"
+        },
+        {
+          "const": "external_reference_stripped",
+          "description": "Automatic network reference was stripped to prevent offline requests.",
+          "type": "string"
+        }
+      ]
+    },
+    "StaticMissingResource": {
+      "description": "One missing or neutralized resource referenced by exported documents.",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/StaticResourceKind",
+          "arrived_in": "0.1",
+          "description": "Resource kind."
+        },
+        "reason": {
+          "$ref": "#/$defs/StaticMissingReason",
+          "arrived_in": "0.1",
+          "description": "Why it was omitted or stripped."
+        },
+        "referenced_by": {
+          "arrived_in": "0.1",
+          "description": "Relative local paths of exported files that referenced it.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "Referenced URL or target.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url",
+        "referenced_by",
+        "kind",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "StaticResourceKind": {
+      "description": "Kind of dependency listed in a static Export's missing-resource report.",
+      "oneOf": [
+        {
+          "const": "document",
+          "description": "Linked HTML document.",
+          "type": "string"
+        },
+        {
+          "const": "stylesheet",
+          "description": "CSS stylesheet.",
+          "type": "string"
+        },
+        {
+          "const": "image",
+          "description": "Image or icon.",
+          "type": "string"
+        },
+        {
+          "const": "script_stripped",
+          "description": "Removed script reference.",
+          "type": "string"
+        },
+        {
+          "const": "frame",
+          "description": "Frame or embedded document.",
+          "type": "string"
+        },
+        {
+          "const": "font",
+          "description": "Web font.",
+          "type": "string"
+        },
+        {
+          "const": "media",
+          "description": "Audio or video media.",
+          "type": "string"
+        },
+        {
+          "const": "other",
+          "description": "Any other resource reference.",
+          "type": "string"
+        }
+      ]
+    },
     "StopReason": {
       "description": "Why a Run stopped (ADRs 0029, 0080 and 0102).",
       "oneOf": [
@@ -40807,7 +41220,10 @@
       },
       {
         "arrived_in": "0.1",
-        "description": "A Schedule's target sets `cache.mode` to `replay`, whose replayed pages would hide a change from the Baseline. Set `revalidate` or `off` for a scheduled target.",
+        "description": "Replay is not allowed for this target or Run setup: a Schedule or Watch target sets `cache.mode: \"replay\"` or a Response recording, or a `strict_replay` Run inherits an incompatible outbound service, loopback mapping, unconfined Plugin, or unapproved remote transfer. Remove the incompatible setting, service, or recording input before starting or resuming.",
+        "details": {
+          "$ref": "#/$defs/ReplayNotAllowedDetails"
+        },
         "exit_code": null,
         "group": "program",
         "json_rpc_class": -32001,
@@ -46366,6 +46782,25 @@
       },
       {
         "arrived_in": "0.1",
+        "cancellable": true,
+        "class": "idempotent_write",
+        "deprecated": null,
+        "description": "Export a crawl Run's captures to a sanitized offline static HTML folder with hashes and missing report.",
+        "events": [],
+        "kind": "round_trip",
+        "name": "run.export_static",
+        "params": {
+          "$ref": "#/$defs/RunExportStaticParams"
+        },
+        "product": "foxhound",
+        "reach": "all_surfaces",
+        "result": {
+          "$ref": "#/$defs/StaticExport"
+        },
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
         "cancellable": false,
         "class": "read",
         "deprecated": null,
@@ -47236,6 +47671,25 @@
         "reach": "all_surfaces",
         "result": {
           "$ref": "#/$defs/SinkProbe"
+        },
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
+        "cancellable": true,
+        "class": "idempotent_write",
+        "deprecated": null,
+        "description": "Publishes a staged static HTML Export folder whole or not at all (ADR 0116). An Attached engine stages a complete sibling folder and switches `path` directly; any other engine streams a framed bundle in `$/chunk` notifications of at most 64 KiB under `$/credit` for the SDK to stage and switch. Before replacement, bad paths raise `path_not_writable` and storage failures `file_write_failed` with prior output intact; a parent-folder sync failure after switch raises `file_write_failed` with `replaced: true` and `durability: \"uncertain\"`.",
+        "events": [],
+        "kind": "round_trip",
+        "name": "static_export.save_as",
+        "params": {
+          "$ref": "#/$defs/StaticExportSaveAsParams"
+        },
+        "product": "foxhound",
+        "reach": "sdk_only",
+        "result": {
+          "$ref": "#/$defs/StaticExportSaved"
         },
         "stability": "experimental"
       },

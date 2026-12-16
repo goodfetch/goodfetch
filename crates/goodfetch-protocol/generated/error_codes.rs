@@ -784,7 +784,7 @@ impl ErrorCode {
 
     /// `replay_not_allowed`, in the `program` group, not retryable.
     ///
-    /// A Schedule's target sets `cache.mode` to `replay`, whose replayed pages would hide a change from the Baseline. Set `revalidate` or `off` for a scheduled target.
+    /// Replay is not allowed for this target or Run setup: a Schedule or Watch target sets `cache.mode: "replay"` or a Response recording, or a `strict_replay` Run inherits an incompatible outbound service, loopback mapping, unconfined Plugin, or unapproved remote transfer. Remove the incompatible setting, service, or recording input before starting or resuming.
     pub const REPLAY_NOT_ALLOWED: Self = ErrorCode::from_static("replay_not_allowed");
 
     /// `resources_exhausted`, in the `unavailable` group, not retryable.

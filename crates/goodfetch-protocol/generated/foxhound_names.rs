@@ -24,6 +24,7 @@ pub const COMMANDS: &[&str] = &[
     "run.add-seeds",
     "run.erase",
     "run.export",
+    "run.export-static",
     "run.failed-requests",
     "run.outcomes",
     "run.records",
@@ -147,6 +148,7 @@ pub const OPERATIONS: &[&str] = &[
     "run.add_seeds",
     "run.erase",
     "run.export",
+    "run.export_static",
     "run.failed_requests",
     "run.outcomes",
     "run.records",
@@ -158,6 +160,7 @@ pub const OPERATIONS: &[&str] = &[
     "sink.deliver",
     "sink.list",
     "sink.probe",
+    "static_export.save_as",
 ];
 
 /// The plugin kinds only Foxhound carries.

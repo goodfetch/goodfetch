@@ -123,9 +123,9 @@ impl Start {
     ///
     /// ```no_run
     /// # fn start(connection: &goodfetch_collie_client::blocking::ClientConnection) -> Result<(), goodfetch_collie_client::Error> {
-    /// use goodfetch_protocol::run::{Recording, RecordingMode};
+    /// use goodfetch_protocol::run::Recording;
     ///
-    /// let recording = Recording { mode: RecordingMode::Replay, path: "site.warc".to_owned() };
+    /// let recording = Recording::replay("site.warc");
     /// let run = connection.start().recording(recording).send()?;
     /// # Ok(())
     /// # }

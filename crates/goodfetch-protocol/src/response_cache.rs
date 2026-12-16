@@ -112,16 +112,41 @@ pub const CACHE_MAX_AGE_CEILING: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
-/// A Schedule whose target sets `cache.mode: "replay"` (ADRs 0036 and
-/// 0046).
+/// Replay is refused for a Schedule/Watch target or an incompatible
+/// `strict_replay` Run setup (ADRs 0036, 0046 and 0105).
 pub const REPLAY_NOT_ALLOWED: ErrorCodeDefinition = ErrorCodeDefinition {
     name: "replay_not_allowed",
-    description: "A Schedule's target sets `cache.mode` to `replay`, whose replayed pages would hide a change from the Baseline. Set `revalidate` or `off` for a scheduled target.",
+    description: "Replay is not allowed for this target or Run setup: a Schedule or Watch target sets `cache.mode: \"replay\"` or a Response recording, or a `strict_replay` Run inherits an incompatible outbound service, loopback mapping, unconfined Plugin, or unapproved remote transfer. Remove the incompatible setting, service, or recording input before starting or resuming.",
     group: ErrorGroup::Program,
     retryable: false,
     exit_code: None,
     arrived_in: ARRIVED_IN,
 };
+
+/// What `replay_not_allowed` details (ADRs 0036, 0046 and 0105).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReplayNotAllowedDetails {
+    /// Why replay was refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub reason: Option<String>,
+    /// The incompatible setting key, when a setting caused the refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub setting: Option<String>,
+    /// The incompatible service, resource, or target input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub service: Option<String>,
+    /// The settings layer that supplied the incompatible value, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub layer: Option<String>,
+    /// What to change before starting or resuming.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub fix: Option<String>,
+}
 
 /// One entry of the Response cache's index, as its rows hold it (ADR
 /// 0046): the request it answers, the response's head, where its body

@@ -10,8 +10,8 @@ use serde_json::json;
 
 use super::{URL, read};
 use crate::{
-    Attempts, BuiltIn, Chosen, CleanUp, Context, Document, DocumentPage, Extractor,
-    ExtractorIdentity, Found, Serialization, canonical_from_pages, extract_passages,
+    Attempts, BuiltIn, CanonicalExtraction, Chosen, CleanUp, Context, Document, DocumentPage,
+    Extractor, ExtractorIdentity, Found, Serialization, canonical_from_pages, extract_passages,
     extraction_identity, formats, measured_formats, measured_formats_with_resolve,
     number_markdown_links, resolve_in_canonical, resolve_passage, source_sha256,
 };
@@ -82,7 +82,7 @@ impl CleanUp for VersionedCleanUp {
     }
 }
 
-/// Covers: spec #4757 / ticket #4864
+/// Spec #4757 / ticket #4864
 #[test]
 fn resolves_identical_multibyte_excerpts_on_pages_2_and_7_separately_and_rejects_unavailable_page_3()
  {
@@ -156,7 +156,7 @@ fn resolves_identical_multibyte_excerpts_on_pages_2_and_7_separately_and_rejects
     assert_eq!(err.reason, PassageRejectionReason::UnavailableContent);
 }
 
-/// Covers: spec #4757 / ticket #4864
+/// Spec #4757 / ticket #4864
 #[test]
 fn rejects_range_bisecting_utf8_accented_character_source_change_and_extractor_or_version_change() {
     let request: FormatsRequest =
@@ -221,7 +221,7 @@ fn rejects_range_bisecting_utf8_accented_character_source_change_and_extractor_o
     assert_eq!(err.reason, PassageRejectionReason::ExtractionMismatch);
 }
 
-/// Covers: spec #4757 / ticket #4864
+/// Spec #4757 / ticket #4864
 #[test]
 fn link_numbering_is_independent_of_passage_identity_and_preserves_default_markdown_bytes() {
     let default_md = read(MULTIPAGE_FIXTURE, json!({ "markdown": true }))
@@ -268,7 +268,7 @@ fn link_numbering_is_independent_of_passage_identity_and_preserves_default_markd
     );
 }
 
-/// Covers: spec #4757 / ticket #4864
+/// Spec #4757 / ticket #4864
 #[test]
 fn preserves_distinction_between_absent_main_content_and_supported_fallback() {
     let no_main = include_str!("../fixtures/no-main-content.html");
@@ -296,7 +296,7 @@ fn preserves_distinction_between_absent_main_content_and_supported_fallback() {
     assert_eq!(fallback_passages.passages[0].excerpt, "Fly the kite");
 }
 
-/// Covers: spec #4757 / ticket #4864 (Foxhound file-reader structured pages seam)
+/// Spec #4757 / ticket #4864 (Foxhound file-reader structured pages seam)
 #[test]
 fn structured_paged_documents_resolve_occurrences_and_reject_unavailable_ranges() {
     let pages = [
@@ -352,7 +352,7 @@ fn structured_paged_documents_resolve_occurrences_and_reject_unavailable_ranges(
     assert_eq!(err.reason, PassageRejectionReason::UnavailableContent);
 }
 
-/// Covers: spec #4757 / ticket #4864 (F1 counted work on 3+ units enabled & disabled)
+/// Spec #4757 / ticket #4864 (F1 counted work on 3+ units enabled & disabled)
 #[test]
 fn f1_counted_work_adds_zero_parses_copies_selectors_or_readability_runs_on_enabled_and_disabled() {
     let fixtures = [
@@ -427,7 +427,7 @@ fn f1_counted_work_adds_zero_parses_copies_selectors_or_readability_runs_on_enab
     }
 }
 
-/// Covers: spec #4757 / ticket #4864 (images and code spans stay intact in numbered links)
+/// Spec #4757 / ticket #4864 (images and code spans stay intact in numbered links)
 #[test]
 fn numbered_links_preserve_images_inline_code_and_fenced_code() {
     let md = "![Logo](https://a.test/logo.png) `[code](https://a.test/c)` [Site](https://a.test/s)\n\n```md\n[fenced](https://a.test/f)\n```\n";
@@ -437,4 +437,330 @@ fn numbered_links_preserve_images_inline_code_and_fenced_code() {
     assert!(out.contains("[Site][1]"), "{out}");
     assert!(out.contains("[fenced](https://a.test/f)"), "{out}");
     assert!(out.ends_with("\n\n[1]: https://a.test/s\n"), "{out}");
+}
+
+/// Spec #4757 / ticket #4866 — exact final-unit boundary fit vs 1 token
+/// too large including repeated headings, numbered link references, and
+/// distinct `truncated` vs `oversized_units` reporting.
+#[test]
+fn selection_exact_boundary_includes_repeated_headings_and_numbered_links() {
+    use crate::{
+        EXACT_TOKEN_COUNTER, count_tokens, extract_passages_with_selection, extraction_identity,
+    };
+    use goodfetch_protocol::page::{
+        MainContentSource, MarkdownContent, PassageSelection, TokenCountMode,
+    };
+
+    let canonical = CanonicalExtraction {
+        markdown: "# Policy Section\n\nRead the [terms](https://example.test/terms) carefully.\n\nSecond short paragraph for truncation testing.\n".to_owned(),
+        page_spans: Vec::new(),
+        unavailable_ranges: Vec::new(),
+    };
+    let identity = extraction_identity(
+        crate::ExtractorIdentity::borrowed("dom_smoothie", "0.18", "retry"),
+        MarkdownContent::Main,
+        None,
+        MainContentSource::Extractor,
+    );
+
+    // Exact serialized text for the first unit with repeated heading + numbered link ref.
+    let expected_first = number_markdown_links(
+        "# Policy Section\n\nRead the [terms](https://example.test/terms) carefully.",
+    );
+    let exact_first = count_tokens(&expected_first, TokenCountMode::Exact);
+    assert_eq!(exact_first.mode, TokenCountMode::Exact);
+    assert_eq!(exact_first.counter, EXACT_TOKEN_COUNTER);
+    let exact_limit = u32::try_from(exact_first.tokens).expect("small token count");
+
+    // 1) Exact fit for unit 1: unit 1 fits cleanly; unit 2 is eligible but truncated.
+    let fit_res = extract_passages_with_selection(
+        &canonical,
+        "a".repeat(64),
+        identity.clone(),
+        Some(&PassageSelection {
+            max_tokens: Some(exact_limit),
+            token_count: Some(TokenCountMode::Exact),
+            numbered_links: true,
+            ..PassageSelection::default()
+        }),
+    );
+    assert_eq!(fit_res.chunks.len(), 1);
+    assert_eq!(fit_res.chunks[0].text, expected_first);
+    assert_eq!(fit_res.chunks[0].token_count.tokens, exact_first.tokens);
+    let fit_budget = fit_res.budget.expect("budget present");
+    assert_eq!(fit_budget.used.tokens, exact_first.tokens);
+    assert_eq!(fit_budget.used.mode, TokenCountMode::Exact);
+    assert_eq!(fit_budget.used.counter, EXACT_TOKEN_COUNTER);
+    assert!(fit_budget.truncated);
+    assert_eq!(fit_budget.omitted_passages, 1);
+    assert_eq!(fit_budget.oversized_units, Vec::new());
+
+    // 2) One token smaller: unit 1 (with its repeated heading + numbered reference)
+    // cannot fit even alone -> reported as OversizedUnit, NOT silently truncated.
+    let tight_res = extract_passages_with_selection(
+        &canonical,
+        "a".repeat(64),
+        identity,
+        Some(&PassageSelection {
+            max_tokens: Some(exact_limit - 1),
+            token_count: Some(TokenCountMode::Exact),
+            numbered_links: true,
+            ..PassageSelection::default()
+        }),
+    );
+    let tight_budget = tight_res.budget.expect("budget present");
+    assert!(tight_budget.used.tokens <= u64::from(exact_limit - 1));
+    assert_eq!(tight_budget.oversized_units.len(), 1);
+    assert_eq!(
+        tight_budget.oversized_units[0].required.tokens,
+        exact_first.tokens
+    );
+    assert_eq!(tight_budget.oversized_units[0].max_tokens, exact_limit - 1);
+}
+
+/// Spec #4757 / ticket #4866 — repeated table headers and repeated code
+/// fences are included in the serialized chunk and its exact token count.
+#[test]
+fn selection_repeats_table_headers_and_code_fences_within_budget() {
+    use crate::{count_tokens, extract_passages_with_selection, extraction_identity};
+    use goodfetch_protocol::page::{
+        MainContentSource, MarkdownContent, PassageSelection, TokenCountMode,
+    };
+
+    let identity = extraction_identity(
+        crate::ExtractorIdentity::borrowed("dom_smoothie", "0.18", "retry"),
+        MarkdownContent::Main,
+        None,
+        MainContentSource::Extractor,
+    );
+
+    let table_md = "# Pricing\n\n| Plan | Price |\n| --- | --- |\n| Starter | $10 |\n| Pro | $25 |\n| Enterprise | $99 |\n";
+    let table_canonical = CanonicalExtraction {
+        markdown: table_md.to_owned(),
+        page_spans: Vec::new(),
+        unavailable_ranges: Vec::new(),
+    };
+    let two_rows = "# Pricing\n\n| Plan | Price |\n| --- | --- |\n| Starter | $10 |\n| Pro | $25 |";
+    let two_rows_tokens =
+        u32::try_from(count_tokens(two_rows, TokenCountMode::Exact).tokens).expect("small count");
+    let one_row = "# Pricing\n\n| Plan | Price |\n| --- | --- |\n| Starter | $10 |";
+    let one_row_tokens =
+        u32::try_from(count_tokens(one_row, TokenCountMode::Exact).tokens).expect("small count");
+
+    let table_fit = extract_passages_with_selection(
+        &table_canonical,
+        "b".repeat(64),
+        identity.clone(),
+        Some(&PassageSelection {
+            max_tokens: Some(two_rows_tokens),
+            token_count: Some(TokenCountMode::Exact),
+            ..PassageSelection::default()
+        }),
+    );
+    assert_eq!(table_fit.chunks.len(), 1);
+    assert_eq!(table_fit.chunks[0].text, two_rows);
+    let table_budget = table_fit.budget.expect("table budget");
+    assert!(table_budget.truncated);
+    assert_eq!(table_budget.oversized_units, Vec::new());
+
+    let table_too_small = extract_passages_with_selection(
+        &table_canonical,
+        "b".repeat(64),
+        identity.clone(),
+        Some(&PassageSelection {
+            max_tokens: Some(one_row_tokens - 1),
+            token_count: Some(TokenCountMode::Exact),
+            ..PassageSelection::default()
+        }),
+    );
+    let small_budget = table_too_small.budget.expect("small table budget");
+    assert_eq!(table_too_small.chunks, Vec::new());
+    assert_eq!(small_budget.oversized_units.len(), 1);
+    assert!(!small_budget.truncated);
+
+    // Code block split preserves opening and closing fences inside budget.
+    let code_md = "# Example\n\n```rust\nlet alpha = 1;\nlet beta = 2;\nlet gamma = 3;\n```\n";
+    let code_canonical = CanonicalExtraction {
+        markdown: code_md.to_owned(),
+        page_spans: Vec::new(),
+        unavailable_ranges: Vec::new(),
+    };
+    let two_lines = "# Example\n\n```rust\nlet alpha = 1;\nlet beta = 2;\n```";
+    let two_lines_tokens =
+        u32::try_from(count_tokens(two_lines, TokenCountMode::Exact).tokens).expect("small count");
+    let code_fit = extract_passages_with_selection(
+        &code_canonical,
+        "c".repeat(64),
+        identity,
+        Some(&PassageSelection {
+            max_tokens: Some(two_lines_tokens),
+            token_count: Some(TokenCountMode::Exact),
+            ..PassageSelection::default()
+        }),
+    );
+    assert_eq!(code_fit.chunks.len(), 1);
+    assert_eq!(code_fit.chunks[0].text, two_lines);
+    assert!(code_fit.budget.expect("code budget").truncated);
+}
+
+/// Spec #4757 / ticket #4866 — keyword vs local similarity ranking with
+/// deterministic ties by canonical `range.start`, independent of chunking, and
+/// zero tokenization in estimate or unbudgeted ranking modes.
+#[test]
+fn selection_ranks_keyword_and_similarity_deterministically_without_network() {
+    use crate::{
+        ESTIMATE_TOKEN_COUNTER, exact_tokenizer_calls, extract_passages_with_selection,
+        extraction_identity,
+    };
+    use goodfetch_protocol::page::{
+        MainContentSource, MarkdownContent, PassageRankMode, PassageSelection, TokenCountMode,
+    };
+
+    let canonical = CanonicalExtraction {
+        markdown: "# Overview\n\nAlpha beta kite line.\n\nAlpha beta kite line.\n\nCancel tokens cleanly before streaming.\n".to_owned(),
+        page_spans: Vec::new(),
+        unavailable_ranges: Vec::new(),
+    };
+    let identity = extraction_identity(
+        crate::ExtractorIdentity::borrowed("dom_smoothie", "0.18", "retry"),
+        MarkdownContent::Main,
+        None,
+        MainContentSource::Extractor,
+    );
+
+    // Keyword ranking without budgeting: deterministic ties by citation.start, 0 tokenizer calls.
+    let before_tok = exact_tokenizer_calls();
+    let kw = extract_passages_with_selection(
+        &canonical,
+        "d".repeat(64),
+        identity.clone(),
+        Some(&PassageSelection {
+            query: Some("alpha kite".to_owned()),
+            rank: Some(PassageRankMode::Keyword),
+            ..PassageSelection::default()
+        }),
+    );
+    assert_eq!(exact_tokenizer_calls(), before_tok);
+    assert_eq!(kw.chunks, Vec::new());
+    assert!(kw.budget.is_none());
+    assert_eq!(kw.passages.len(), 3);
+    assert_eq!(kw.passages[0].score, kw.passages[1].score);
+    assert!(kw.passages[0].score.unwrap_or(0) > kw.passages[2].score.unwrap_or(0));
+    assert!(kw.passages[0].citation.start < kw.passages[1].citation.start);
+
+    // Local similarity ranking handles morphological variants ("cancelling tokenization")
+    // and Estimate mode performs zero exact tokenizer calls.
+    let sim = extract_passages_with_selection(
+        &canonical,
+        "d".repeat(64),
+        identity.clone(),
+        Some(&PassageSelection {
+            query: Some("cancelling tokenization".to_owned()),
+            rank: Some(PassageRankMode::Similarity),
+            max_tokens: Some(40),
+            token_count: Some(TokenCountMode::Estimate),
+            ..PassageSelection::default()
+        }),
+    );
+    assert_eq!(
+        exact_tokenizer_calls(),
+        before_tok,
+        "Estimate mode must never invoke exact o200k_base tokenizer"
+    );
+    assert!(sim.passages[0].excerpt.contains("Cancel tokens"));
+    let budget = sim.budget.expect("estimate budget");
+    assert_eq!(budget.used.mode, TokenCountMode::Estimate);
+    assert_eq!(budget.used.counter, ESTIMATE_TOKEN_COUNTER);
+
+    // Missing evidence returns zero scores locally with no error or network request.
+    let missing = extract_passages_with_selection(
+        &canonical,
+        "d".repeat(64),
+        identity,
+        Some(&PassageSelection {
+            query: Some("nonexistent quantum sprocket".to_owned()),
+            rank: Some(PassageRankMode::Keyword),
+            ..PassageSelection::default()
+        }),
+    );
+    assert!(missing.passages.iter().all(|p| p.score == Some(0)));
+}
+
+/// Spec #4757 / ticket #4866 — ordinary Markdown and plain passages
+/// execute zero ranking, zero tokenization, and zero extra F1 counted work.
+#[test]
+fn disabled_selection_performs_zero_ranking_tokenization_or_extra_f1_work() {
+    use crate::{
+        exact_tokenizer_calls, measured_formats, measured_formats_with_options, ranking_calls,
+    };
+    use goodfetch_protocol::page::{PassageRankMode, PassageSelection, TokenCountMode};
+
+    let html = "<!doctype html><html><head><title>Budget</title></head><body><article>\
+        <h1>Budgeting</h1>\
+        <p>Braided polyester handles gusty winds with predictable stretch.</p>\
+        <p>Dyneema line offers low stretch for precision kite control.</p>\
+        </article></body></html>";
+
+    let plain_req: FormatsRequest = serde_json::from_value(json!({ "markdown": true })).unwrap();
+    let before_tok = exact_tokenizer_calls();
+    let before_rank = ranking_calls();
+    let plain_work = CountedWork::default();
+    let plain = measured_formats(
+        &doc(html),
+        &plain_req,
+        &Context {
+            work: plain_work.clone(),
+            ..Context::default()
+        },
+    );
+    assert!(plain.formats.passages.is_none());
+    assert_eq!(
+        exact_tokenizer_calls(),
+        before_tok,
+        "ordinary Markdown must not tokenize"
+    );
+    assert_eq!(
+        ranking_calls(),
+        before_rank,
+        "ordinary Markdown must not rank"
+    );
+
+    // Selection enabled runs in the exact same single parse / readability pass.
+    let sel_work = CountedWork::default();
+    let selected = measured_formats_with_options(
+        &doc(html),
+        &FormatsRequest::default(),
+        None,
+        Some(&PassageSelection {
+            query: Some("dyneema precision".to_owned()),
+            rank: Some(PassageRankMode::Keyword),
+            max_tokens: Some(64),
+            token_count: Some(TokenCountMode::Exact),
+            numbered_links: false,
+        }),
+        &Context {
+            work: sel_work.clone(),
+            ..Context::default()
+        },
+    )
+    .expect("selection succeeds");
+    assert_eq!(
+        sel_work.read(Row::PageParses),
+        plain_work.read(Row::PageParses)
+    );
+    assert_eq!(
+        sel_work.read(Row::PageTreeCopies),
+        plain_work.read(Row::PageTreeCopies)
+    );
+    assert_eq!(
+        sel_work.read(Row::PageReadabilityRuns),
+        plain_work.read(Row::PageReadabilityRuns)
+    );
+    let passages = selected
+        .formats
+        .passages
+        .expect("selection populates passages");
+    assert!(passages.passages[0].excerpt.contains("Dyneema"));
+    assert_ne!(passages.chunks.len(), 0);
+    assert!(passages.budget.is_some());
 }

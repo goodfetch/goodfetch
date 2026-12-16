@@ -8,13 +8,14 @@
 //! hashing, segmentation, link numbering, or tokenizer work.
 
 pub mod links;
+pub mod selection;
 
 use dom_query::{NodeData, NodeRef};
 use goodfetch_counted_work::ParsedHtml;
 use goodfetch_protocol::page::{
     ExtractionIdentity, MainContentSource, MarkdownContent, Passage, PassageInvalidDetails,
-    PassageKind, PassageRef, PassageRejectionReason, Passages, RangeUnit, ResolvedPassage,
-    UnavailableRange,
+    PassageKind, PassageRef, PassageRejectionReason, PassageSelection, Passages, RangeUnit,
+    ResolvedPassage, UnavailableRange,
 };
 use sha2::{Digest as _, Sha256};
 
@@ -341,8 +342,21 @@ pub fn extract_passages(
     source_digest: String,
     extraction: ExtractionIdentity,
 ) -> Passages {
+    extract_passages_with_selection(canonical, source_digest, extraction, None)
+}
+
+/// Like [`extract_passages`], optionally applying local ranking and token
+/// budgeting (`#4866`). When `selection` is `None`, performs zero ranking,
+/// chunking, or tokenization work.
+#[must_use]
+pub fn extract_passages_with_selection(
+    canonical: &CanonicalExtraction,
+    source_digest: String,
+    extraction: ExtractionIdentity,
+    selection: Option<&PassageSelection>,
+) -> Passages {
     let blocks = segment_markdown(&canonical.markdown, &canonical.page_spans);
-    let passages = blocks
+    let entries: Vec<selection::PassageEntry> = blocks
         .into_iter()
         .map(|block| {
             let excerpt = canonical.markdown[block.start..block.end].to_owned();
@@ -355,21 +369,36 @@ pub fn extract_passages(
                 page: block.page,
                 excerpt: Some(excerpt.clone()),
             };
-            Passage {
-                citation,
-                kind: block.kind,
-                heading_path: block.heading_path,
-                page: block.page,
-                excerpt,
+            selection::PassageEntry {
+                passage: Passage {
+                    citation,
+                    kind: block.kind,
+                    heading_path: block.heading_path,
+                    page: block.page,
+                    excerpt,
+                    score: None,
+                },
+                heading_lines: block.heading_lines,
             }
         })
         .collect();
+
+    let (passages, chunks, budget) = match selection {
+        Some(selection) => selection::apply_selection(entries, selection),
+        None => (
+            entries.into_iter().map(|entry| entry.passage).collect(),
+            Vec::new(),
+            None,
+        ),
+    };
 
     Passages {
         source_sha256: source_digest,
         extraction,
         passages,
         unavailable_ranges: canonical.unavailable_ranges.clone(),
+        chunks,
+        budget,
     }
 }
 

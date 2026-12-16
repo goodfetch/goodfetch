@@ -1843,6 +1843,15 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::FormatsParams> {
     pub fn resolve(self, resolve: ::goodfetch_protocol::page::passages::PassageRef) -> Self {
         self.edit(move |request| request.resolve = Some(resolve))
     }
+    /// Select and budget passages.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn selection(
+        self,
+        selection: ::goodfetch_protocol::page::passages::PassageSelection,
+    ) -> Self {
+        self.edit(move |request| request.selection = Some(selection))
+    }
 }
 
 impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::GotoParams> {

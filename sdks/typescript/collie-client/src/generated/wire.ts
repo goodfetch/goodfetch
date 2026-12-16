@@ -21,6 +21,7 @@ export type CollieWireType =
   | "BrowserLaunchParams"
   | "BrowserLaunchResult"
   | "BrowserNotInstalledDetails"
+  | "BudgetReport"
   | "CacheClearParams"
   | "CacheDamage"
   | "CacheStats"
@@ -191,6 +192,7 @@ export type CollieWireType =
   | "NotificationHandlerFailedDetails"
   | "NotificationPayload"
   | "NotificationSendParams"
+  | "OversizedUnit"
   | "PageAriaSnapshotParams"
   | "PageAttempt"
   | "PageBodyParams"
@@ -221,7 +223,9 @@ export type CollieWireType =
   | "PageStorageParams"
   | "PageWebSocket"
   | "Passage"
+  | "PassageChunk"
   | "PassageRef"
+  | "PassageSelection"
   | "Passages"
   | "PathNotWritableDetails"
   | "PaymentMark"
@@ -401,6 +405,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "BrowserLaunchParams": f("session_id"),
     "BrowserLaunchResult": f("cdp_url"),
     "BrowserNotInstalledDetails": f(["missing", t("MissingBrowser")]),
+    "BudgetReport": f("max_tokens", "omitted_passages", ["oversized_units", i(t("OversizedUnit"))]),
     "CacheClearParams": f("run_id"),
     "CacheDamage": f("body_sha256", "run_id"),
     "CacheStats": f("body_bytes", "held_bytes"),
@@ -479,7 +484,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "FileWriteFailedDetails": f("os_code"),
     "FillParams": f(["locator", t("Locator")]),
     "ForceLocatorParams": f(["locator", t("Locator")]),
-    "FormatsParams": f(["formats", t("FormatsRequest")], "page_id", ["resolve", t("PassageRef")]),
+    "FormatsParams": f(["formats", t("FormatsRequest")], "page_id", ["resolve", t("PassageRef")], ["selection", t("PassageSelection")]),
     "FormatsRequest": f(["markdown", t("MarkdownFormat")]),
     "FullNotification": f("event_id", "run_id", "schedule_id"),
     "GotoParams": f("page_id", "wait_until"),
@@ -571,6 +576,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "NotificationHandlerFailedDetails": f("event_id", "exception_message", "exception_stack", "exception_type"),
     "NotificationPayload": f(["data", t("NotificationData")], ["timestamp", "time"]),
     "NotificationSendParams": f("event_id"),
+    "OversizedUnit": f(["citation", t("PassageRef")], "max_tokens"),
     "PageAriaSnapshotParams": f("page_id"),
     "PageAttempt": f("crawl_request_id", "lease_epoch"),
     "PageBodyParams": f("run_id"),
@@ -601,8 +607,10 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "PageStorageParams": f("page_id"),
     "PageWebSocket": f("page_id", "web_socket_id"),
     "Passage": f(["citation", t("PassageRef")], "heading_path"),
+    "PassageChunk": f(["citations", i(t("PassageRef"))], "token_count"),
     "PassageRef": f("source_sha256"),
-    "Passages": f(["extraction", t("ExtractionIdentity")], ["passages", i(t("Passage"))], "source_sha256", "unavailable_ranges"),
+    "PassageSelection": f("max_tokens", "numbered_links", "token_count"),
+    "Passages": f(["budget", t("BudgetReport")], ["chunks", i(t("PassageChunk"))], ["extraction", t("ExtractionIdentity")], ["passages", i(t("Passage"))], "source_sha256", "unavailable_ranges"),
     "PathNotWritableDetails": f("os_code"),
     "PaymentMark": f("payee_domain"),
     "Period": f("time_zone"),

@@ -644,7 +644,7 @@ class AsyncPage(AsyncPageLocators):
             params.world = None if world is None else models.World(world)
         return result_of(models.Evaluated, await self._host.call("page.evaluate", params)).value
 
-    async def formats(self, formats: models.FormatsRequest, *, resolve: models.PassageRef | NotGiven = not_given) -> models.PageFormats:
+    async def formats(self, formats: models.FormatsRequest, *, resolve: models.PassageRef | NotGiven = not_given, selection: models.PassageSelection | NotGiven = not_given) -> models.PageFormats:
         """Reads requested formats and optional cited passages from one serialization of the page's document, returning `url`, `base_url`, and `main_content` (`found`|`none`) when main content is read. Optionally resolves a passage citation. Works on every tier.
 
         Experimental: outside semver until it is promoted (ADR 0030).
@@ -653,6 +653,8 @@ class AsyncPage(AsyncPageLocators):
         params = models.FormatsParams(page_id=self._host.id, formats=formats)
         if not isinstance(resolve, NotGiven):
             params.resolve = resolve
+        if not isinstance(selection, NotGiven):
+            params.selection = selection
         return result_of(models.PageFormats, await self._host.call("page.formats", params))
 
     async def go_back(self, *, timeout: timedelta | None | NotGiven = not_given) -> AsyncResponse | None:
@@ -1954,7 +1956,7 @@ class Page(PageLocators):
             params.world = None if world is None else models.World(world)
         return result_of(models.Evaluated, self._host.call("page.evaluate", params)).value
 
-    def formats(self, formats: models.FormatsRequest, *, resolve: models.PassageRef | NotGiven = not_given) -> models.PageFormats:
+    def formats(self, formats: models.FormatsRequest, *, resolve: models.PassageRef | NotGiven = not_given, selection: models.PassageSelection | NotGiven = not_given) -> models.PageFormats:
         """Reads requested formats and optional cited passages from one serialization of the page's document, returning `url`, `base_url`, and `main_content` (`found`|`none`) when main content is read. Optionally resolves a passage citation. Works on every tier.
 
         Experimental: outside semver until it is promoted (ADR 0030).
@@ -1963,6 +1965,8 @@ class Page(PageLocators):
         params = models.FormatsParams(page_id=self._host.id, formats=formats)
         if not isinstance(resolve, NotGiven):
             params.resolve = resolve
+        if not isinstance(selection, NotGiven):
+            params.selection = selection
         return result_of(models.PageFormats, self._host.call("page.formats", params))
 
     def go_back(self, *, timeout: timedelta | None | NotGiven = not_given) -> Response | None:

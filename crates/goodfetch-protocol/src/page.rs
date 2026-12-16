@@ -97,9 +97,10 @@ use self::functions::{
     PAGE_FUNCTION_FAILED, PAGE_VALUE_INVALID,
 };
 pub use self::passages::{
-    ExtractionIdentity, MainContentSource, PASSAGE_INVALID, Passage, PassageInvalidDetails,
-    PassageKind, PassageRef, PassageRejectionReason, Passages, RangeUnit, ResolvedPassage,
-    UnavailableRange,
+    BudgetReport, ExtractionIdentity, MainContentSource, OversizedUnit, PASSAGE_INVALID, Passage,
+    PassageChunk, PassageInvalidDetails, PassageKind, PassageRankMode, PassageRef,
+    PassageRejectionReason, PassageSelection, Passages, RangeUnit, ResolvedPassage, TokenCount,
+    TokenCountMode, UnavailableRange,
 };
 use self::route::{
     PAGE_HANDLER_FAILED, PAGE_ROUTE, ROUTE_ABORT, ROUTE_ALREADY_HANDLED, ROUTE_CONTINUE,
@@ -2177,8 +2178,8 @@ pub struct Contacts {
     pub social: Vec<SocialProfile>,
 }
 
-/// What `page.formats` takes: the page, the formats it asks for, and an
-/// optional passage citation to resolve.
+/// What `page.formats` takes: the page, formats, optional citation to resolve,
+/// and optional passage selection/budget.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FormatsParams {
@@ -2192,6 +2193,10 @@ pub struct FormatsParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "PassageRef", extend("arrived_in" = "0.1"))]
     pub resolve: Option<PassageRef>,
+    /// Select and budget passages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PassageSelection", extend("arrived_in" = "0.1"))]
+    pub selection: Option<PassageSelection>,
 }
 
 /// Whether the extractor found the document's main content.

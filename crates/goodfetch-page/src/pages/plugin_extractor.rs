@@ -20,7 +20,7 @@ use goodfetch_extractor::BuiltIn;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::{
     Asked, CONTENT_EXTRACTOR, FormatsRequest, HtmlFormat, HtmlKind, HtmlOptions, MainContent,
-    MainContentSource, MarkdownContent, PASSAGE_INVALID, PageFormats, PassageRef,
+    MainContentSource, MarkdownContent, PASSAGE_INVALID, PageFormats, PassageRef, PassageSelection,
 };
 use goodfetch_protocol::plugin::extractor::ExtractContentResult;
 use goodfetch_protocol::settings::TIMEOUT_PLUGIN;
@@ -114,6 +114,7 @@ pub(super) async fn answered(
     plugin: Option<&str>,
     asked: FormatsRequest,
     resolve: Option<&PassageRef>,
+    selection: Option<&PassageSelection>,
     mut read: PageFormats,
     raw: Option<String>,
 ) -> Result<PageFormats, CallError> {
@@ -148,9 +149,9 @@ pub(super) async fn answered(
         charging: &run.charging,
         trace: &run.trace,
     };
-    let needs_plugin_passages = (asked.passages.is_some()
-        && asked.passages_content() != MarkdownContent::Full)
-        || resolve.is_some();
+    let wants_plugin_passages = (asked.passages.is_some() || selection.is_some())
+        && asked.passages_content() != MarkdownContent::Full;
+    let needs_plugin_passages = wants_plugin_passages || resolve.is_some();
     let source_digest = needs_plugin_passages.then(|| {
         let source_bytes = raw.as_deref().unwrap_or(&cleaned).as_bytes();
         goodfetch_extractor::source_sha256(source_bytes)
@@ -160,24 +161,7 @@ pub(super) async fn answered(
             .content(&url, cleaned)
             .await
             .map_err(Failure::into_error)?;
-    let confinement = extractor.confinement();
-    let (form, confined) = if extractor.is_sdk_handler() {
-        ("sdk_handler", false)
-    } else {
-        ("process", true)
-    };
-    crate::trace::provenance(
-        &run.trace,
-        serde_json::json!({
-            "action": "extract_content",
-            "extractor": name,
-            "form": form,
-            "confined": confined,
-            "confinement": confinement.as_str(),
-            "url": url.as_str(),
-        }),
-    )
-    .await;
+    record_extract_provenance(&run.trace, name, &extractor, &url).await;
     let found = !text.trim().is_empty() || !markdown.trim().is_empty();
     let canonical_plugin_md = needs_plugin_passages.then(|| markdown.clone());
     let markdown_out = match asked.markdown {
@@ -194,6 +178,7 @@ pub(super) async fn answered(
             name,
             asked,
             resolve,
+            selection,
             found,
             &digest,
             canonical_plugin_md,
@@ -202,12 +187,13 @@ pub(super) async fn answered(
         )?,
         _ => (read.passages, read.resolved),
     };
+    let main_content = Some(if found {
+        MainContent::Found
+    } else {
+        MainContent::None
+    });
     Ok(PageFormats {
-        main_content: Some(if found {
-            MainContent::Found
-        } else {
-            MainContent::None
-        }),
+        main_content,
         markdown: markdown_out,
         html,
         text: asked.text.map(|Asked| text),
@@ -215,6 +201,31 @@ pub(super) async fn answered(
         resolved,
         ..read
     })
+}
+
+async fn record_extract_provenance(
+    trace: &goodfetch_engine::run_trace::RunTrace,
+    name: &str,
+    extractor: &goodfetch_engine::plugin_kinds::extractor::RunExtractor,
+    url: &Url,
+) {
+    let (form, confined) = if extractor.is_sdk_handler() {
+        ("sdk_handler", false)
+    } else {
+        ("process", true)
+    };
+    crate::trace::provenance(
+        trace,
+        serde_json::json!({
+            "action": "extract_content",
+            "extractor": name,
+            "form": form,
+            "confined": confined,
+            "confinement": extractor.confinement().as_str(),
+            "url": url.as_str(),
+        }),
+    )
+    .await;
 }
 
 #[expect(
@@ -225,6 +236,7 @@ fn plugin_passages_and_resolve(
     name: &str,
     asked: FormatsRequest,
     resolve: Option<&PassageRef>,
+    selection: Option<&PassageSelection>,
     found: bool,
     digest: &str,
     canonical_plugin_md: String,
@@ -258,15 +270,17 @@ fn plugin_passages_and_resolve(
         page_spans: Vec::new(),
         unavailable_ranges: Vec::new(),
     };
-    let passages = if asked.passages.is_some() && content != MarkdownContent::Full {
-        Some(goodfetch_extractor::extract_passages(
-            &canonical,
-            digest.to_owned(),
-            identity.clone(),
-        ))
-    } else {
-        existing_passages
-    };
+    let passages =
+        if (asked.passages.is_some() || selection.is_some()) && content != MarkdownContent::Full {
+            Some(goodfetch_extractor::extract_passages_with_selection(
+                &canonical,
+                digest.to_owned(),
+                identity.clone(),
+                selection,
+            ))
+        } else {
+            existing_passages
+        };
     let resolved = if let Some(citation) = resolve {
         let resolved =
             goodfetch_extractor::resolve_in_canonical(citation, &canonical, digest, identity)

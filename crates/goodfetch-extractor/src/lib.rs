@@ -41,12 +41,19 @@ pub use extractor::{
 pub use formats::{
     CleanUp, Context, Document, Measured, Serialization, formats, fuzz_formats,
     main_content_length, main_content_length_of, measured_formats, measured_formats_of,
-    measured_formats_of_with_resolve, measured_formats_with_resolve, resolve_passage,
+    measured_formats_of_with_options, measured_formats_of_with_resolve,
+    measured_formats_with_options, measured_formats_with_resolve, resolve_passage,
 };
 pub use main_content::compile_selectors;
 pub use passages::{
     CanonicalExtraction, DocumentPage, PASSAGE_RULES_VERSION, PageByteSpan, canonical_from_pages,
-    extract_passages, extraction_identity, links::number_markdown_links, resolve_in_canonical,
+    extract_passages, extract_passages_with_selection, extraction_identity,
+    links::number_markdown_links,
+    resolve_in_canonical,
+    selection::{
+        ESTIMATE_TOKEN_COUNTER, EXACT_TOKEN_COUNTER, count_tokens, exact_tokenizer_calls,
+        ranking_calls,
+    },
     source_sha256,
 };
 pub use plan::{Demand, Plan, Product, Reader};

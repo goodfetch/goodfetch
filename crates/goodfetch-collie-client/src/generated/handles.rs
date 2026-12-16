@@ -1088,6 +1088,7 @@ impl Page {
                 page_id: self.host.id().clone(),
                 formats,
                 resolve: None,
+                selection: None,
             },
         )
     }
@@ -2538,6 +2539,15 @@ impl<T> crate::Call<T, ::goodfetch_protocol::page::FormatsParams> {
     /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn resolve(self, resolve: ::goodfetch_protocol::page::passages::PassageRef) -> Self {
         self.edit(move |request| request.resolve = Some(resolve))
+    }
+    /// Select and budget passages.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn selection(
+        self,
+        selection: ::goodfetch_protocol::page::passages::PassageSelection,
+    ) -> Self {
+        self.edit(move |request| request.selection = Some(selection))
     }
 }
 

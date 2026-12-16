@@ -28,7 +28,7 @@ use goodfetch_extractor::{
 };
 use goodfetch_protocol::page::{
     EXTRACTION_REMOVAL_SHARE, FormatsRequest, PageFormats, PageId, PassageInvalidDetails,
-    PassageRef, SessionId,
+    PassageRef, PassageSelection, SessionId,
 };
 use serde_json::{Value, json};
 
@@ -205,19 +205,20 @@ pub(super) struct ReadRequest<'a> {
 /// tree, `req.kept`, reads a copy of it, never a parse of its HTML, and leaves
 /// it as it was.
 pub(super) fn read(req: ReadRequest<'_>) -> (PageFormats, Option<FormatsRead>) {
-    read_with_resolve(req, None)
+    read_with_options(req, None, None)
         .expect("invariant: read without resolve cannot fail passage resolution")
 }
 
-/// Like [`read`], also resolving an optional [`PassageRef`] against the same
-/// single-pass extraction (`#4864`).
+/// Like [`read`], also resolving an optional [`PassageRef`] (`#4864`) and
+/// applying optional [`PassageSelection`] ranking/budgeting (`#4866`).
 ///
 /// # Errors
 ///
 /// Returns [`PassageInvalidDetails`] when `resolve` fails verification.
-pub(super) fn read_with_resolve(
+pub(super) fn read_with_options(
     req: ReadRequest<'_>,
     resolve: Option<&PassageRef>,
+    selection: Option<&PassageSelection>,
 ) -> Result<(PageFormats, Option<FormatsRead>), PassageInvalidDetails> {
     let ReadRequest {
         document,
@@ -251,17 +252,19 @@ pub(super) fn read_with_resolve(
         formats,
         main_content_length,
     } = match kept {
-        Some(kept) => goodfetch_extractor::measured_formats_of_with_resolve(
+        Some(kept) => goodfetch_extractor::measured_formats_of_with_options(
             &of(&document.html),
             kept,
             &request,
             resolve,
+            selection,
             &context,
         )?,
-        None => goodfetch_extractor::measured_formats_with_resolve(
+        None => goodfetch_extractor::measured_formats_with_options(
             &of(&document.html),
             &request,
             resolve,
+            selection,
             &context,
         )?,
     };
@@ -274,7 +277,8 @@ pub(super) fn read_with_resolve(
         learning: false,
     })
     .runs(Reader::CleanUp)
-        || resolve.is_some();
+        || resolve.is_some()
+        || selection.is_some();
     let removed_fields = if took_any {
         RemovedFields::of_request(&request)
     } else {

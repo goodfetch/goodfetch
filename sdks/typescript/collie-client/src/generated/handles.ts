@@ -768,9 +768,9 @@ export class Page extends PageLocators implements AsyncDisposable {
    *
    * @experimental
    */
-  async formats(formats: types.FormatsParams["formats"], options: { readonly resolve?: types.FormatsParams["resolve"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.PageFormats> {
+  async formats(formats: types.FormatsParams["formats"], options: { readonly resolve?: types.FormatsParams["resolve"] | undefined; readonly selection?: types.FormatsParams["selection"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.PageFormats> {
     warnExperimental("page.formats");
-    return this.#host.call("page.formats", defined({ pageId: this.#host.id, formats, resolve: options.resolve }), { signal: options.signal });
+    return this.#host.call("page.formats", defined({ pageId: this.#host.id, formats, resolve: options.resolve, selection: options.selection }), { signal: options.signal });
   }
 
   /**

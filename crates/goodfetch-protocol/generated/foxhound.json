@@ -2865,6 +2865,51 @@
       ],
       "type": "object"
     },
+    "BudgetReport": {
+      "additionalProperties": false,
+      "description": "Budget accounting for budgeted passage selection (`#4866`).",
+      "properties": {
+        "max_tokens": {
+          "arrived_in": "0.1",
+          "description": "Declared token budget.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "omitted_passages": {
+          "arrived_in": "0.1",
+          "description": "Eligible passages omitted because remaining budget was exhausted.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "oversized_units": {
+          "arrived_in": "0.1",
+          "description": "Required units that could not fit even alone inside `max_tokens`.",
+          "items": {
+            "$ref": "#/$defs/OversizedUnit"
+          },
+          "type": "array"
+        },
+        "truncated": {
+          "arrived_in": "0.1",
+          "description": "True when eligible passages were omitted after the budget filled up.",
+          "type": "boolean"
+        },
+        "used": {
+          "$ref": "#/$defs/TokenCount",
+          "arrived_in": "0.1",
+          "description": "Total tokens across all returned chunks."
+        }
+      },
+      "required": [
+        "max_tokens",
+        "used",
+        "truncated",
+        "omitted_passages"
+      ],
+      "type": "object"
+    },
     "CacheBodyProblem": {
       "description": "What `cache.verify` found wrong with a body file.",
       "oneOf": [
@@ -12927,7 +12972,7 @@
     },
     "FormatsParams": {
       "additionalProperties": false,
-      "description": "What `page.formats` takes: the page, the formats it asks for, and an\noptional passage citation to resolve.",
+      "description": "What `page.formats` takes: the page, formats, optional citation to resolve,\nand optional passage selection/budget.",
       "properties": {
         "_meta": {
           "$ref": "#/$defs/RequestMeta",
@@ -12947,6 +12992,11 @@
           "$ref": "#/$defs/PassageRef",
           "arrived_in": "0.1",
           "description": "Resolve a passage citation."
+        },
+        "selection": {
+          "$ref": "#/$defs/PassageSelection",
+          "arrived_in": "0.1",
+          "description": "Select and budget passages."
         }
       },
       "required": [
@@ -20465,6 +20515,35 @@
         }
       ]
     },
+    "OversizedUnit": {
+      "additionalProperties": false,
+      "description": "A required unit that could not fit even alone inside `max_tokens` (`#4866`).",
+      "properties": {
+        "citation": {
+          "$ref": "#/$defs/PassageRef",
+          "arrived_in": "0.1",
+          "description": "Citation of the unit that exceeded the budget."
+        },
+        "max_tokens": {
+          "arrived_in": "0.1",
+          "description": "Declared token budget that was exceeded.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "required": {
+          "$ref": "#/$defs/TokenCount",
+          "arrived_in": "0.1",
+          "description": "Token count required for this unit with repeated labels and context."
+        }
+      },
+      "required": [
+        "citation",
+        "required",
+        "max_tokens"
+      ],
+      "type": "object"
+    },
     "PageAriaSnapshotParams": {
       "additionalProperties": false,
       "description": "What `page.aria_snapshot` takes: the page and optional snapshot options\n(ADR 0091).",
@@ -21968,6 +22047,13 @@
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
+        },
+        "score": {
+          "arrived_in": "0.1",
+          "description": "Local relevance score in basis points (`0..=10000`) when ranked by a query.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
         }
       },
       "required": [
@@ -21975,6 +22061,36 @@
         "kind",
         "heading_path",
         "excerpt"
+      ],
+      "type": "object"
+    },
+    "PassageChunk": {
+      "additionalProperties": false,
+      "description": "One complete, self-contained passage chunk under a declared token budget (`#4866`).",
+      "properties": {
+        "citations": {
+          "arrived_in": "0.1",
+          "description": "Verifiable canonical citations for every passage included in this chunk.",
+          "items": {
+            "$ref": "#/$defs/PassageRef"
+          },
+          "type": "array"
+        },
+        "text": {
+          "arrived_in": "0.1",
+          "description": "Final serialized Markdown chunk including repeated headings, table headers, code fences, separators, and numbered link references.",
+          "type": "string"
+        },
+        "token_count": {
+          "$ref": "#/$defs/TokenCount",
+          "arrived_in": "0.1",
+          "description": "Token count of `text` (exact or labeled estimate)."
+        }
+      },
+      "required": [
+        "text",
+        "citations",
+        "token_count"
       ],
       "type": "object"
     },
@@ -22034,42 +22150,57 @@
         }
       ]
     },
+    "PassageRankMode": {
+      "description": "Local passage ranking method (`#4866`).",
+      "oneOf": [
+        {
+          "const": "keyword",
+          "description": "Keyword matching.",
+          "type": "string"
+        },
+        {
+          "const": "similarity",
+          "description": "Local similarity.",
+          "type": "string"
+        }
+      ]
+    },
     "PassageRef": {
       "additionalProperties": false,
-      "description": "A verifiable reference to one exact occurrence inside an identified\nextraction, using half-open UTF-8 byte offsets before link numbering,\nranking, or added context.",
+      "description": "Verifiable reference to one exact passage occurrence.",
       "properties": {
         "end": {
           "arrived_in": "0.1",
-          "description": "Exclusive end byte offset in UTF-8 bytes.",
+          "description": "End UTF-8 byte.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
         "excerpt": {
           "arrived_in": "0.1",
-          "description": "Expected exact excerpt at `[start, end)`; verified when supplied.",
+          "description": "Expected excerpt.",
           "type": "string"
         },
         "extraction": {
           "arrived_in": "0.1",
-          "description": "Canonical extraction identity (`ExtractionIdentity::id`).",
+          "description": "Extraction id.",
           "type": "string"
         },
         "page": {
           "arrived_in": "0.1",
-          "description": "1-based page number when the document carries page structure.",
+          "description": "1-based page.",
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
         },
         "source_sha256": {
           "arrived_in": "0.1",
-          "description": "Observed source document SHA-256 hex digest.",
+          "description": "Source SHA-256 hex.",
           "type": "string"
         },
         "start": {
           "arrived_in": "0.1",
-          "description": "Inclusive start byte offset in UTF-8 bytes.",
+          "description": "Start UTF-8 byte.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -22077,7 +22208,7 @@
         "unit": {
           "$ref": "#/$defs/RangeUnit",
           "arrived_in": "0.1",
-          "description": "Explicit offset unit (`utf8_bytes`)."
+          "description": "Offset unit."
         }
       },
       "required": [
@@ -22119,10 +22250,57 @@
         }
       ]
     },
+    "PassageSelection": {
+      "additionalProperties": false,
+      "description": "Local passage ranking and token budget (`#4866`).",
+      "properties": {
+        "max_tokens": {
+          "arrived_in": "0.1",
+          "description": "Token budget.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "numbered_links": {
+          "arrived_in": "0.1",
+          "description": "Numbered links.",
+          "type": "boolean"
+        },
+        "query": {
+          "arrived_in": "0.1",
+          "description": "Ranking query.",
+          "type": "string"
+        },
+        "rank": {
+          "$ref": "#/$defs/PassageRankMode",
+          "arrived_in": "0.1",
+          "description": "Rank mode."
+        },
+        "token_count": {
+          "$ref": "#/$defs/TokenCountMode",
+          "arrived_in": "0.1",
+          "description": "Count mode."
+        }
+      },
+      "type": "object"
+    },
     "Passages": {
       "additionalProperties": false,
       "description": "The passages extracted from one observation of a page, returned when\n`formats.passages` is requested.",
       "properties": {
+        "budget": {
+          "$ref": "#/$defs/BudgetReport",
+          "arrived_in": "0.1",
+          "description": "Budget accounting when `selection.max_tokens` was supplied."
+        },
+        "chunks": {
+          "arrived_in": "0.1",
+          "description": "Complete budgeted chunks when `selection.max_tokens` was supplied.",
+          "items": {
+            "$ref": "#/$defs/PassageChunk"
+          },
+          "type": "array"
+        },
         "extraction": {
           "$ref": "#/$defs/ExtractionIdentity",
           "arrived_in": "0.1",
@@ -25691,11 +25869,11 @@
       ]
     },
     "RangeUnit": {
-      "description": "The explicit offset unit of a passage citation range.",
+      "description": "Passage citation offset unit.",
       "oneOf": [
         {
           "const": "utf8_bytes",
-          "description": "Half-open byte offsets (`[start, end)`) in UTF-8 bytes at valid character\nboundaries of the canonical extracted Markdown.",
+          "description": "Half-open UTF-8 byte offsets.",
           "type": "string"
         }
       ]
@@ -36888,6 +37066,50 @@
         }
       },
       "type": "object"
+    },
+    "TokenCount": {
+      "additionalProperties": false,
+      "description": "Token count labeled as exact or estimate (`#4866`).",
+      "properties": {
+        "counter": {
+          "arrived_in": "0.1",
+          "description": "Tokenizer or estimator name (`o200k_base` or `utf8_chars_div_4`).",
+          "type": "string"
+        },
+        "mode": {
+          "$ref": "#/$defs/TokenCountMode",
+          "arrived_in": "0.1",
+          "description": "Whether the count is exact or a labeled estimate."
+        },
+        "tokens": {
+          "arrived_in": "0.1",
+          "description": "Measured token count.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "tokens",
+        "mode",
+        "counter"
+      ],
+      "type": "object"
+    },
+    "TokenCountMode": {
+      "description": "Token counting mode (`#4866`).",
+      "oneOf": [
+        {
+          "const": "exact",
+          "description": "Exact `o200k_base`.",
+          "type": "string"
+        },
+        {
+          "const": "estimate",
+          "description": "Labeled estimate.",
+          "type": "string"
+        }
+      ]
     },
     "TokenNotAuthorizedDetails": {
       "description": "What `token_not_authorized` details.",

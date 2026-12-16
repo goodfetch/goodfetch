@@ -23,12 +23,11 @@ pub const PASSAGE_INVALID: ErrorCodeDefinition = ErrorCodeDefinition {
     arrived_in: ARRIVED_IN,
 };
 
-/// The explicit offset unit of a passage citation range.
+/// Passage citation offset unit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RangeUnit {
-    /// Half-open byte offsets (`[start, end)`) in UTF-8 bytes at valid character
-    /// boundaries of the canonical extracted Markdown.
+    /// Half-open UTF-8 byte offsets.
     #[default]
     Utf8Bytes,
 }
@@ -81,32 +80,30 @@ pub struct ExtractionIdentity {
     pub main_content_source: MainContentSource,
 }
 
-/// A verifiable reference to one exact occurrence inside an identified
-/// extraction, using half-open UTF-8 byte offsets before link numbering,
-/// ranking, or added context.
+/// Verifiable reference to one exact passage occurrence.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PassageRef {
-    /// Observed source document SHA-256 hex digest.
+    /// Source SHA-256 hex.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub source_sha256: String,
-    /// Canonical extraction identity (`ExtractionIdentity::id`).
+    /// Extraction id.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub extraction: String,
-    /// Inclusive start byte offset in UTF-8 bytes.
+    /// Start UTF-8 byte.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub start: u64,
-    /// Exclusive end byte offset in UTF-8 bytes.
+    /// End UTF-8 byte.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub end: u64,
-    /// Explicit offset unit (`utf8_bytes`).
+    /// Offset unit.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub unit: RangeUnit,
-    /// 1-based page number when the document carries page structure.
+    /// 1-based page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "u32", extend("arrived_in" = "0.1"))]
     pub page: Option<u32>,
-    /// Expected exact excerpt at `[start, end)`; verified when supplied.
+    /// Expected excerpt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String", extend("arrived_in" = "0.1"))]
     pub excerpt: Option<String>,
@@ -174,6 +171,125 @@ pub struct Passage {
     /// Exact UTF-8 slice at `[citation.start, citation.end)`.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub excerpt: String,
+    /// Local relevance score in basis points (`0..=10000`) when ranked by a query.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u32", extend("arrived_in" = "0.1"))]
+    pub score: Option<u32>,
+}
+
+/// Local passage ranking method (`#4866`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PassageRankMode {
+    /// Keyword matching.
+    #[default]
+    Keyword,
+    /// Local similarity.
+    Similarity,
+}
+
+/// Token counting mode (`#4866`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenCountMode {
+    /// Exact `o200k_base`.
+    #[default]
+    Exact,
+    /// Labeled estimate.
+    Estimate,
+}
+
+/// Local passage ranking and token budget (`#4866`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PassageSelection {
+    /// Ranking query.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String", extend("arrived_in" = "0.1"))]
+    pub query: Option<String>,
+    /// Rank mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PassageRankMode", extend("arrived_in" = "0.1"))]
+    pub rank: Option<PassageRankMode>,
+    /// Token budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u32", extend("arrived_in" = "0.1"))]
+    pub max_tokens: Option<u32>,
+    /// Count mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "TokenCountMode", extend("arrived_in" = "0.1"))]
+    pub token_count: Option<TokenCountMode>,
+    /// Numbered links.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub numbered_links: bool,
+}
+
+/// Token count labeled as exact or estimate (`#4866`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TokenCount {
+    /// Measured token count.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub tokens: u64,
+    /// Whether the count is exact or a labeled estimate.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub mode: TokenCountMode,
+    /// Tokenizer or estimator name (`o200k_base` or `utf8_chars_div_4`).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub counter: String,
+}
+
+/// A required unit that could not fit even alone inside `max_tokens` (`#4866`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OversizedUnit {
+    /// Citation of the unit that exceeded the budget.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub citation: PassageRef,
+    /// Token count required for this unit with repeated labels and context.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub required: TokenCount,
+    /// Declared token budget that was exceeded.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub max_tokens: u32,
+}
+
+/// One complete, self-contained passage chunk under a declared token budget (`#4866`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PassageChunk {
+    /// Final serialized Markdown chunk including repeated headings, table headers, code fences, separators, and numbered link references.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub text: String,
+    /// Verifiable canonical citations for every passage included in this chunk.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub citations: Vec<PassageRef>,
+    /// Token count of `text` (exact or labeled estimate).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub token_count: TokenCount,
+}
+
+/// Budget accounting for budgeted passage selection (`#4866`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BudgetReport {
+    /// Declared token budget.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub max_tokens: u32,
+    /// Total tokens across all returned chunks.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub used: TokenCount,
+    /// True when eligible passages were omitted after the budget filled up.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub truncated: bool,
+    /// Eligible passages omitted because remaining budget was exhausted.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub omitted_passages: u32,
+    /// Required units that could not fit even alone inside `max_tokens`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub oversized_units: Vec<OversizedUnit>,
 }
 
 /// The passages extracted from one observation of a page, returned when
@@ -194,6 +310,14 @@ pub struct Passages {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub unavailable_ranges: Vec<UnavailableRange>,
+    /// Complete budgeted chunks when `selection.max_tokens` was supplied.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub chunks: Vec<PassageChunk>,
+    /// Budget accounting when `selection.max_tokens` was supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "BudgetReport", extend("arrived_in" = "0.1"))]
+    pub budget: Option<BudgetReport>,
 }
 
 /// A passage citation resolved against an authorized original document and

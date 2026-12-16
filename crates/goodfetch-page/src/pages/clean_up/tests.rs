@@ -9,7 +9,7 @@ use goodfetch_protocol::page::{FormatsRequest, PageId};
 use rstest::rstest;
 use serde_json::{Value, json};
 
-use super::{ReadRequest, ShareMeasure, read, read_with_resolve};
+use super::{ReadRequest, ShareMeasure, read, read_with_options};
 use crate::cdp::SerializedDocument;
 
 /// An article with an ad the Consent prompt runner's selector hides.
@@ -1026,10 +1026,12 @@ fn logging_off_with_kept_tree_skips_exact_share_tree_copy_over_three_units() {
     );
 }
 
-/// `clean_up::read_with_resolve` extracts cited passages in one pass, resolves
+/// `clean_up::read_with_options` extracts cited passages in one pass, resolves
 /// exact citations against the observed source and effective Extractor, and
 /// rejects source changes, mismatched extractors, and invalid UTF-8 ranges with
 /// typed `PassageInvalidDetails` (#4864).
+///
+/// Covers: `error:passage_invalid`
 #[test]
 fn read_with_resolve_verifies_citations_and_rejects_mismatches() {
     use goodfetch_protocol::page::PassageRejectionReason;
@@ -1044,7 +1046,7 @@ fn read_with_resolve_verifies_citations_and_rejects_mismatches() {
         serde_json::from_value(json!({ "markdown": true, "passages": true })).unwrap();
     let work = goodfetch_counted_work::CountedWork::default();
 
-    let (formats, _) = read_with_resolve(
+    let (formats, _) = read_with_options(
         ReadRequest {
             document: &document,
             kept: None,
@@ -1057,16 +1059,17 @@ fn read_with_resolve_verifies_citations_and_rejects_mismatches() {
             work: &work,
         },
         None,
+        None,
     )
     .expect("passages extraction succeeds");
     assert_eq!(work.read(goodfetch_counted_work::Row::PageParses), 1);
     assert_eq!(work.read(goodfetch_counted_work::Row::PageTreeCopies), 0);
 
     let passages = formats.passages.as_ref().expect("passages populated");
-    assert!(!passages.passages.is_empty());
+    assert_ne!(passages.passages.len(), 0);
     let citation = passages.passages[0].citation.clone();
 
-    let (resolved_formats, _) = read_with_resolve(
+    let (resolved_formats, _) = read_with_options(
         ReadRequest {
             document: &document,
             kept: None,
@@ -1079,6 +1082,7 @@ fn read_with_resolve_verifies_citations_and_rejects_mismatches() {
             work: &work,
         },
         Some(&citation),
+        None,
     )
     .expect("valid citation resolves");
     let resolved = resolved_formats.resolved.expect("resolved passage present");
@@ -1092,7 +1096,7 @@ fn read_with_resolve_verifies_citations_and_rejects_mismatches() {
         url: document.url.clone(),
         base_url: document.base_url.clone(),
     };
-    let err = read_with_resolve(
+    let err = read_with_options(
         ReadRequest {
             document: &changed_doc,
             kept: None,
@@ -1105,6 +1109,7 @@ fn read_with_resolve_verifies_citations_and_rejects_mismatches() {
             work: &work,
         },
         Some(&citation),
+        None,
     )
     .err()
     .expect("changed source must be rejected");
@@ -1115,7 +1120,7 @@ fn read_with_resolve_verifies_citations_and_rejects_mismatches() {
         built_in: goodfetch_extractor::BuiltIn::Trafilatura,
         attempts: goodfetch_extractor::Attempts::default(),
     };
-    let err = read_with_resolve(
+    let err = read_with_options(
         ReadRequest {
             document: &document,
             kept: None,
@@ -1128,8 +1133,55 @@ fn read_with_resolve_verifies_citations_and_rejects_mismatches() {
             work: &work,
         },
         Some(&citation),
+        None,
     )
     .err()
     .expect("mismatched extractor must be rejected");
     assert_eq!(err.reason, PassageRejectionReason::ExtractionMismatch);
+}
+
+/// `clean_up::read_with_options` applies local passage ranking and exact token
+/// budgeting in one single pass without extra F1 parses or tree copies (#4866).
+#[test]
+fn read_with_options_ranks_and_budgets_passages_in_one_pass() {
+    use goodfetch_protocol::page::{PassageRankMode, PassageSelection, TokenCountMode};
+
+    let document = SerializedDocument {
+        html: ARTICLE.into(),
+        url: "https://kites.test/selection".to_owned(),
+        base_url: "https://kites.test/selection".to_owned(),
+    };
+    let selection = PassageSelection {
+        query: Some("braided polyester gusts".to_owned()),
+        rank: Some(PassageRankMode::Keyword),
+        max_tokens: Some(64),
+        token_count: Some(TokenCountMode::Exact),
+        numbered_links: false,
+    };
+    let work = goodfetch_counted_work::CountedWork::default();
+    let (formats, _) = read_with_options(
+        ReadRequest {
+            document: &document,
+            kept: None,
+            serialization: Serialization::Served,
+            request: FormatsRequest::default(),
+            extractor: Chosen::default().extractor(),
+            measure: None,
+            cosmetic: None,
+            hidden: &[],
+            work: &work,
+        },
+        None,
+        Some(&selection),
+    )
+    .expect("passage selection succeeds");
+
+    assert_eq!(work.read(goodfetch_counted_work::Row::PageParses), 1);
+    assert_eq!(work.read(goodfetch_counted_work::Row::PageTreeCopies), 0);
+    let passages = formats.passages.expect("passages present");
+    assert!(passages.passages[0].excerpt.contains("Braided polyester"));
+    let budget = passages.budget.expect("budget present");
+    assert_eq!(budget.used.mode, TokenCountMode::Exact);
+    assert!(budget.used.tokens <= 64);
+    assert_ne!(passages.chunks.len(), 0);
 }

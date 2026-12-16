@@ -2009,6 +2009,7 @@ impl BrowserPages for Opener {
                 page_id: page_id.clone(),
                 formats: request,
                 resolve: None,
+                selection: None,
             },
             None,
         ))
@@ -3773,6 +3774,7 @@ impl Pages {
                     &params.page_id,
                     params.formats,
                     params.resolve.as_ref(),
+                    params.selection.as_ref(),
                     &served,
                 )
                 .await;
@@ -3789,13 +3791,10 @@ impl Pages {
                 page_reads::document(&cdp, page.run.identity.settings()),
             )
             .await?;
-        let request = params.formats;
-        let resolve = params.resolve;
+        let (request, resolve, selection) = (params.formats, params.resolve, params.selection);
         let (_, session) = self.sessions.own_settings(&page.session)?;
         let resolved = page.run.identity.settings().map(RunSettings::resolved);
         let label = page.driver.value().extractor();
-        // An Extractor Plugin reads the main content of the page the same
-        // one read cleaned (spec #596).
         let (plugin, read_request, raw) =
             plugin_extractor::chosen(request, resolved, (&session, label), &page.settings)?;
         let extractor = extractor::chosen(resolved, (&session, label), &page.settings);
@@ -3807,20 +3806,21 @@ impl Pages {
         let cosmetic = page.owner.interception().cosmetic();
         let hidden = page.owner.hiding().runner_hidden();
         let work = page.run.identity.metrics().counted_work().clone();
-        let resolve_for_built_in = if plugin.is_some() {
-            None
-        } else {
-            resolve.clone()
-        };
-        let keep_raw =
-            raw || (plugin.is_some() && (request.passages.is_some() || resolve.is_some()));
+        let resolve_for_built_in = plugin.is_none().then(|| resolve.clone()).flatten();
+        let selection_for_built_in = (plugin.is_none()
+            || request.passages_content() == goodfetch_protocol::page::MarkdownContent::Full)
+            .then(|| selection.clone())
+            .flatten();
+        let keep_raw = raw
+            || (plugin.is_some()
+                && (request.passages.is_some() || resolve.is_some() || selection.is_some()));
         let (read_result, raw) = page
             .run
             .identity
             .owner()
             .analysis(page.run.identity.metrics().counted_work(), move || {
                 let raw = keep_raw.then(|| Serialization::Dom.as_content(&document.html));
-                let read = clean_up::read_with_resolve(
+                let read = clean_up::read_with_options(
                     clean_up::ReadRequest {
                         document: &document,
                         kept: None,
@@ -3833,15 +3833,16 @@ impl Pages {
                         work: &work,
                     },
                     resolve_for_built_in.as_ref(),
+                    selection_for_built_in.as_ref(),
                 );
                 (read, raw)
             })
             .await;
-        let (formats, read) = read_result.map_err(|details| {
+        let (formats, read) = read_result.map_err(|d| {
             CallError::new(
                 &goodfetch_protocol::page::PASSAGE_INVALID,
-                details.message.clone(),
-                &details,
+                d.message.clone(),
+                &d,
             )
         })?;
         if let Some(read) = read {
@@ -3857,6 +3858,7 @@ impl Pages {
             plugin.as_deref(),
             request,
             resolve.as_ref(),
+            selection.as_ref(),
             formats,
             raw,
         )
@@ -3870,6 +3872,7 @@ impl Pages {
         page_id: &PageId,
         request: FormatsRequest,
         resolve: Option<&goodfetch_protocol::page::PassageRef>,
+        selection: Option<&goodfetch_protocol::page::PassageSelection>,
         served: &crate::page_value::ServedDocument,
     ) -> Result<PageFormats, CallError> {
         let identity = &served.run.identity;
@@ -3877,6 +3880,7 @@ impl Pages {
         // Formats read ahead in the document's hand-off answer a call
         // asking for them (issue 2189).
         if resolve.is_none()
+            && selection.is_none()
             && let Some(ahead) = &served.formats
             && let Some(formats) = ahead.answers(request)
         {
@@ -3900,7 +3904,8 @@ impl Pages {
             .trace
             .logs_provenance()
             .then(|| clean_up::ShareMeasure::of(resolved));
-        let reads_nothing = clean_up::reads_nothing(&request) && resolve.is_none();
+        let reads_nothing =
+            clean_up::reads_nothing(&request) && resolve.is_none() && selection.is_none();
         // A request that reads nothing takes no cosmetic rule, so it
         // loads no Filter list (#2573).
         let cosmetic = if reads_nothing {
@@ -3912,8 +3917,9 @@ impl Pages {
         };
         let work = identity.metrics().counted_work().clone();
         let resolve_owned = resolve.cloned();
+        let selection_owned = selection.cloned();
         let read = move |kept: Option<&ParsedHtml>| {
-            clean_up::read_with_resolve(
+            clean_up::read_with_options(
                 clean_up::ReadRequest {
                     document: &document,
                     kept,
@@ -3926,6 +3932,7 @@ impl Pages {
                     work: &work,
                 },
                 resolve_owned.as_ref(),
+                selection_owned.as_ref(),
             )
         };
         // A page whose handler's reads keep its untouched tree reads a

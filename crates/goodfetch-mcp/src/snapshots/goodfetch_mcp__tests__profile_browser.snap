@@ -400,7 +400,8 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       "input_schema_keys": [
         "formats",
         "page_id",
-        "resolve"
+        "resolve",
+        "selection"
       ],
       "name": "page_formats",
       "operation": "page.formats"
@@ -831,5 +832,5 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       "operation": "session.pages"
     }
   ],
-  "tools_list_bytes": 135565
+  "tools_list_bytes": 135961
 }

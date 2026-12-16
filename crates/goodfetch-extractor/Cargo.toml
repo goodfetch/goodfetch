@@ -29,6 +29,7 @@ regex.workspace = true
 rs-trafilatura.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tiktoken-rs.workspace = true
 url.workspace = true
 writeable.workspace = true
 goodfetch-sync.workspace = true

@@ -470,6 +470,24 @@ export type ChromeChannel = "stable" | "beta" | "dev" | "canary";
 export type SandboxEnvironment =
   "wsl1" | "docker_default_seccomp" | "kubernetes_runtime_default" | "apparmor_userns" | "unknown";
 /**
+ * Passage citation offset unit.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "RangeUnit".
+ */
+export type RangeUnit = "utf8_bytes";
+/**
+ * Token counting mode (`#4866`).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "TokenCountMode".
+ */
+export type TokenCountMode = "exact" | "estimate";
+/**
  * What `cache.verify` found wrong with a body file.
  *
  * @experimental
@@ -1534,14 +1552,14 @@ export type HtmlKind = "raw" | "cleaned" | "main";
  */
 export type MarkdownFormat = Asked | MarkdownOptions;
 /**
- * The explicit offset unit of a passage citation range.
+ * Local passage ranking method (`#4866`).
  *
  * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
- * via the `definition` "RangeUnit".
+ * via the `definition` "PassageRankMode".
  */
-export type RangeUnit = "utf8_bytes";
+export type PassageRankMode = "keyword" | "similarity";
 /**
  * A Notification event's `snake_case` name: one of Collie's, or another Product's or a newer engine's, which a reader keeps as received.
  *
@@ -3865,6 +3883,118 @@ export interface BrowserSandboxUnavailableDetails {
    * What refuses the sandbox.
    */
   environment: SandboxEnvironment;
+}
+/**
+ * Budget accounting for budgeted passage selection (`#4866`).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "BudgetReport".
+ */
+export interface BudgetReport {
+  /**
+   * Declared token budget.
+   */
+  maxTokens: number;
+  /**
+   * Eligible passages omitted because remaining budget was exhausted.
+   */
+  omittedPassages: number;
+  /**
+   * Required units that could not fit even alone inside `max_tokens`.
+   */
+  oversizedUnits?: OversizedUnit[];
+  /**
+   * True when eligible passages were omitted after the budget filled up.
+   */
+  truncated: boolean;
+  /**
+   * Total tokens across all returned chunks.
+   */
+  used: TokenCount;
+}
+/**
+ * A required unit that could not fit even alone inside `max_tokens` (`#4866`).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "OversizedUnit".
+ */
+export interface OversizedUnit {
+  /**
+   * Citation of the unit that exceeded the budget.
+   */
+  citation: PassageRef;
+  /**
+   * Declared token budget that was exceeded.
+   */
+  maxTokens: number;
+  /**
+   * Token count required for this unit with repeated labels and context.
+   */
+  required: TokenCount;
+}
+/**
+ * Verifiable reference to one exact passage occurrence.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PassageRef".
+ */
+export interface PassageRef {
+  /**
+   * End UTF-8 byte.
+   */
+  end: number;
+  /**
+   * Expected excerpt.
+   */
+  excerpt?: string;
+  /**
+   * Extraction id.
+   */
+  extraction: string;
+  /**
+   * 1-based page.
+   */
+  page?: number;
+  /**
+   * Source SHA-256 hex.
+   */
+  sourceSha256: string;
+  /**
+   * Start UTF-8 byte.
+   */
+  start: number;
+  /**
+   * Offset unit.
+   */
+  unit: RangeUnit;
+}
+/**
+ * Token count labeled as exact or estimate (`#4866`).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "TokenCount".
+ */
+export interface TokenCount {
+  /**
+   * Tokenizer or estimator name (`o200k_base` or `utf8_chars_div_4`).
+   */
+  counter: string;
+  /**
+   * Whether the count is exact or a labeled estimate.
+   */
+  mode: TokenCountMode;
+  /**
+   * Measured token count.
+   */
+  tokens: number;
 }
 /**
  * What `cache.clear` takes: which of the caller's entries leave, each
@@ -7511,8 +7641,8 @@ export interface FormatVersionUnsupportedDetails {
   supported: string;
 }
 /**
- * What `page.formats` takes: the page, the formats it asks for, and an
- * optional passage citation to resolve.
+ * What `page.formats` takes: the page, formats, optional citation to resolve,
+ * and optional passage selection/budget.
  *
  * @experimental
  *
@@ -7532,6 +7662,10 @@ export interface FormatsParams {
    * Resolve a passage citation.
    */
   resolve?: PassageRef;
+  /**
+   * Select and budget passages.
+   */
+  selection?: PassageSelection;
 }
 /**
  * The formats a `page.formats` call asks for, each `true` or its options:
@@ -7621,44 +7755,34 @@ export interface MarkdownOptions {
   numberedLinks?: boolean;
 }
 /**
- * A verifiable reference to one exact occurrence inside an identified
- * extraction, using half-open UTF-8 byte offsets before link numbering,
- * ranking, or added context.
+ * Local passage ranking and token budget (`#4866`).
  *
  * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
- * via the `definition` "PassageRef".
+ * via the `definition` "PassageSelection".
  */
-export interface PassageRef {
+export interface PassageSelection {
   /**
-   * Exclusive end byte offset in UTF-8 bytes.
+   * Token budget.
    */
-  end: number;
+  maxTokens?: number;
   /**
-   * Expected exact excerpt at `[start, end)`; verified when supplied.
+   * Numbered links.
    */
-  excerpt?: string;
+  numberedLinks?: boolean;
   /**
-   * Canonical extraction identity (`ExtractionIdentity::id`).
+   * Ranking query.
    */
-  extraction: string;
+  query?: string;
   /**
-   * 1-based page number when the document carries page structure.
+   * Rank mode.
    */
-  page?: number;
+  rank?: PassageRankMode;
   /**
-   * Observed source document SHA-256 hex digest.
+   * Count mode.
    */
-  sourceSha256: string;
-  /**
-   * Inclusive start byte offset in UTF-8 bytes.
-   */
-  start: number;
-  /**
-   * Explicit offset unit (`utf8_bytes`).
-   */
-  unit: RangeUnit;
+  tokenCount?: TokenCountMode;
 }
 /**
  * The whole Notification.
@@ -11604,6 +11728,14 @@ export interface PageFormats {
  */
 export interface Passages {
   /**
+   * Budget accounting when `selection.max_tokens` was supplied.
+   */
+  budget?: BudgetReport;
+  /**
+   * Complete budgeted chunks when `selection.max_tokens` was supplied.
+   */
+  chunks?: PassageChunk[];
+  /**
    * Extraction rules and version that produced the canonical Markdown.
    */
   extraction: ExtractionIdentity;
@@ -11619,6 +11751,28 @@ export interface Passages {
    * Unavailable spans in canonical coordinates (empty when all content is available).
    */
   unavailableRanges?: UnavailableRange[];
+}
+/**
+ * One complete, self-contained passage chunk under a declared token budget (`#4866`).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PassageChunk".
+ */
+export interface PassageChunk {
+  /**
+   * Verifiable canonical citations for every passage included in this chunk.
+   */
+  citations: PassageRef[];
+  /**
+   * Final serialized Markdown chunk including repeated headings, table headers, code fences, separators, and numbered link references.
+   */
+  text: string;
+  /**
+   * Token count of `text` (exact or labeled estimate).
+   */
+  tokenCount: TokenCount;
 }
 /**
  * One passage of the document's canonical extraction, carrying its verifiable
@@ -11650,6 +11804,10 @@ export interface Passage {
    * 1-based page number when present.
    */
   page?: number;
+  /**
+   * Local relevance score in basis points (`0..=10000`) when ranked by a query.
+   */
+  score?: number;
 }
 /**
  * A range in canonical extraction coordinates that represents unavailable

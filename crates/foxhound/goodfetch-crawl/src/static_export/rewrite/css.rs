@@ -66,13 +66,29 @@ pub(in crate::static_export) fn rewrite_css_text(
                         );
                     }
                     "image-set" | "-webkit-image-set" => {
-                        i = rewrite_css_image_set(
-                            css, &lower, open_end, base_url, local_path, ns, missing, &mut out,
+                        i = rewrite_css_image_container(
+                            css,
+                            &lower,
+                            open_end,
+                            ImageFnMode::ImageSet,
+                            base_url,
+                            local_path,
+                            ns,
+                            missing,
+                            &mut out,
                         );
                     }
                     "image" | "cross-fade" | "-webkit-cross-fade" => {
-                        i = rewrite_css_image_fn(
-                            css, &lower, open_end, base_url, local_path, ns, missing, &mut out,
+                        i = rewrite_css_image_container(
+                            css,
+                            &lower,
+                            open_end,
+                            ImageFnMode::ImageOrCrossFade,
+                            base_url,
+                            local_path,
+                            ns,
+                            missing,
+                            &mut out,
                         );
                     }
                     "src" => {
@@ -239,14 +255,21 @@ fn rewrite_css_src(
     close_end
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImageFnMode {
+    ImageSet,
+    ImageOrCrossFade,
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "CSS rewriter passes document context slices explicitly without allocating a wrapper struct"
 )]
-fn rewrite_css_image_set(
+fn rewrite_css_image_container(
     css: &str,
     normalized_name: &str,
     open_end: usize,
+    mode: ImageFnMode,
     base_url: &str,
     local_path: &str,
     ns: &Namespace,
@@ -269,161 +292,7 @@ fn rewrite_css_image_set(
             i = end;
             continue;
         }
-        // Top-level bare quoted strings inside `image-set()` are image URLs.
-        if bytes[i] == b'"' || bytes[i] == b'\'' {
-            let end = find_string_end(bytes, i).min(inner_end);
-            let raw_url = unescape_css_string(&css[i..end]);
-            match resolve_css_target(
-                &raw_url,
-                base_url,
-                local_path,
-                ns,
-                missing,
-                StaticResourceKind::Image,
-                true,
-            ) {
-                Some(target) => {
-                    out.push('"');
-                    out.push_str(&escape_css_string(&target));
-                    out.push('"');
-                }
-                None => out.push_str("\"data:,\""),
-            }
-            i = end;
-            continue;
-        }
-        if let Some((ident, ident_end)) = read_css_ident(&css[..inner_end], i) {
-            if ident_end < inner_end && bytes[ident_end] == b'(' {
-                i = rewrite_image_set_function(
-                    &css[..inner_end],
-                    i,
-                    &ident,
-                    ident_end + 1,
-                    base_url,
-                    local_path,
-                    ns,
-                    missing,
-                    out,
-                );
-            } else {
-                out.push_str(&css[i..ident_end]);
-                i = ident_end;
-            }
-            continue;
-        }
-        let ch = css[i..inner_end].chars().next().unwrap_or('\0');
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-
-    if has_close {
-        out.push(')');
-    }
-    close_end
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "CSS rewriter passes document context slices explicitly without allocating a wrapper struct"
-)]
-fn rewrite_image_set_function(
-    slice: &str,
-    ident_start: usize,
-    ident: &str,
-    fn_open_end: usize,
-    base_url: &str,
-    local_path: &str,
-    ns: &Namespace,
-    missing: &mut MissingCollector,
-    out: &mut String,
-) -> usize {
-    let bytes = slice.as_bytes();
-    let lower = ident.to_ascii_lowercase();
-    match lower.as_str() {
-        "url" => rewrite_css_url(slice, fn_open_end, base_url, local_path, ns, missing, out),
-        "src" => rewrite_css_src(slice, fn_open_end, base_url, local_path, ns, missing, out),
-        "image-set" | "-webkit-image-set" => rewrite_css_image_set(
-            slice,
-            &lower,
-            fn_open_end,
-            base_url,
-            local_path,
-            ns,
-            missing,
-            out,
-        ),
-        // Preserve `type("image/png")` MIME descriptors verbatim.
-        "type" => {
-            let fn_close = find_matching_paren(bytes, fn_open_end);
-            out.push_str("type(");
-            out.push_str(&slice[fn_open_end..fn_close]);
-            fn_close
-        }
-        "expression" => {
-            out.push_str("none");
-            find_matching_paren(bytes, fn_open_end)
-        }
-        name if is_pure_gradient_fn(name) => {
-            let fn_close = find_matching_paren(bytes, fn_open_end);
-            let fn_inner_end = trim_closing_paren(bytes, fn_open_end, fn_close);
-            out.push_str(name);
-            out.push('(');
-            out.push_str(&rewrite_css_text(
-                &slice[fn_open_end..fn_inner_end],
-                base_url,
-                local_path,
-                ns,
-                missing,
-            ));
-            if fn_inner_end < fn_close {
-                out.push(')');
-            }
-            fn_close
-        }
-        _ => {
-            let fn_close = find_matching_paren(bytes, fn_open_end);
-            missing.record(
-                slice[ident_start..fn_close].trim().to_owned(),
-                local_path,
-                StaticResourceKind::Image,
-                StaticMissingReason::ExternalReferenceStripped,
-            );
-            out.push_str("\"data:,\"");
-            fn_close
-        }
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "CSS rewriter passes document context slices explicitly without allocating a wrapper struct"
-)]
-fn rewrite_css_image_fn(
-    css: &str,
-    normalized_name: &str,
-    open_end: usize,
-    base_url: &str,
-    local_path: &str,
-    ns: &Namespace,
-    missing: &mut MissingCollector,
-    out: &mut String,
-) -> usize {
-    let bytes = css.as_bytes();
-    let close_end = find_matching_paren(bytes, open_end);
-    let inner_end = trim_closing_paren(bytes, open_end, close_end);
-    let has_close = inner_end < close_end;
-
-    out.push_str(normalized_name);
-    out.push('(');
-
-    let mut i = open_end;
-    while i < inner_end {
-        if i + 1 < inner_end && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            let end = find_comment_end(bytes, i + 2).min(inner_end);
-            out.push_str(&css[i..end]);
-            i = end;
-            continue;
-        }
+        // Top-level bare quoted strings inside `image-set()` / `image()` / `cross-fade()` are image URLs.
         if bytes[i] == b'"' || bytes[i] == b'\'' {
             let end = find_string_end(bytes, i).min(inner_end);
             let raw_url = unescape_css_string(&css[i..end]);
@@ -453,6 +322,7 @@ fn rewrite_css_image_fn(
                     i,
                     &ident,
                     ident_end + 1,
+                    mode,
                     base_url,
                     local_path,
                     ns,
@@ -485,6 +355,7 @@ fn rewrite_nested_image_fn(
     ident_start: usize,
     ident: &str,
     fn_open_end: usize,
+    mode: ImageFnMode,
     base_url: &str,
     local_path: &str,
     ns: &Namespace,
@@ -496,31 +367,44 @@ fn rewrite_nested_image_fn(
     match lower.as_str() {
         "url" => rewrite_css_url(slice, fn_open_end, base_url, local_path, ns, missing, out),
         "src" => rewrite_css_src(slice, fn_open_end, base_url, local_path, ns, missing, out),
-        "image-set" | "-webkit-image-set" => rewrite_css_image_set(
+        "image-set" | "-webkit-image-set" => rewrite_css_image_container(
             slice,
             &lower,
             fn_open_end,
+            ImageFnMode::ImageSet,
             base_url,
             local_path,
             ns,
             missing,
             out,
         ),
-        "image" | "cross-fade" | "-webkit-cross-fade" => rewrite_css_image_fn(
-            slice,
-            &lower,
-            fn_open_end,
-            base_url,
-            local_path,
-            ns,
-            missing,
-            out,
-        ),
+        "image" | "cross-fade" | "-webkit-cross-fade" if mode == ImageFnMode::ImageOrCrossFade => {
+            rewrite_css_image_container(
+                slice,
+                &lower,
+                fn_open_end,
+                ImageFnMode::ImageOrCrossFade,
+                base_url,
+                local_path,
+                ns,
+                missing,
+                out,
+            )
+        }
+        // Preserve `type("image/png")` MIME descriptors verbatim inside `image-set()`.
+        "type" if mode == ImageFnMode::ImageSet => {
+            let fn_close = find_matching_paren(bytes, fn_open_end);
+            out.push_str("type(");
+            out.push_str(&slice[fn_open_end..fn_close]);
+            fn_close
+        }
         "expression" => {
             out.push_str("none");
             find_matching_paren(bytes, fn_open_end)
         }
-        name if is_pure_gradient_fn(name) || is_pure_color_or_math_fn(name) => {
+        name if is_pure_gradient_fn(name)
+            || (mode == ImageFnMode::ImageOrCrossFade && is_pure_color_or_math_fn(name)) =>
+        {
             let fn_close = find_matching_paren(bytes, fn_open_end);
             let fn_inner_end = trim_closing_paren(bytes, fn_open_end, fn_close);
             out.push_str(name);
@@ -545,7 +429,10 @@ fn rewrite_nested_image_fn(
                 StaticResourceKind::Image,
                 StaticMissingReason::ExternalReferenceStripped,
             );
-            out.push_str("url(\"data:,\")");
+            match mode {
+                ImageFnMode::ImageSet => out.push_str("\"data:,\""),
+                ImageFnMode::ImageOrCrossFade => out.push_str("url(\"data:,\")"),
+            }
             fn_close
         }
     }

@@ -620,7 +620,9 @@ mod tests {
     };
     use goodfetch_protocol::catalog::PROTOCOL_VERSION;
     use goodfetch_protocol::connection::HelloParams;
-    use goodfetch_protocol::foxhound::crawl::{CrawlExtraction, FormatsRequest};
+    use goodfetch_protocol::foxhound::crawl::{CrawlExtraction, ExtractionFollow};
+    use goodfetch_protocol::foxhound::declaration::ExtractionFields;
+    use goodfetch_protocol::page::{Asked, FormatsRequest, MarkdownFormat};
     use serde_json::{Value, json};
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream};
     use tokio::sync::Notify;
@@ -656,14 +658,15 @@ mod tests {
     fn code_free_spec() -> SelectedCrawlSpec {
         let extraction = CrawlExtraction {
             formats: FormatsRequest {
-                markdown: true,
+                markdown: Some(MarkdownFormat::Asked(Asked)),
                 ..FormatsRequest::default()
             },
-            ..CrawlExtraction::default()
+            follow: ExtractionFollow::default(),
+            fields: ExtractionFields::default(),
         };
         SelectedCrawlSpec::new(
             extraction,
-            [Seed::url("https://example.test/start", "page")],
+            [Seed::named("https://example.test/start", "page")],
         )
         .expect("valid code-free crawl spec")
         .detached(true)

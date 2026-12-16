@@ -813,20 +813,30 @@ mod tests {
     #[test]
     fn duplicate_run_ids_in_inspect_both_resolve_to_row() {
         use std::collections::HashMap;
+        use std::time::SystemTime;
 
-        use goodfetch_protocol::run::{Presence, RunId, RunIndexRow};
-        use serde_json::json;
+        use goodfetch_protocol::catalog::Product;
+        use goodfetch_protocol::run::{Lifecycle, Presence, RunId, RunIndexRow, RunKind, Tags};
 
         let run_id = RunId::parse("run-dup").unwrap();
-        let row: RunIndexRow = serde_json::from_value(json!({
-            "run_id": "run-dup",
-            "kind": "collie",
-            "lifecycle": "running",
-            "started_at": "2026-12-01T00:00:00Z",
-            "presence": "present",
-            "needs": "collie",
-        }))
-        .unwrap();
+        let row = RunIndexRow {
+            run_id: run_id.clone(),
+            location: "runs/run-dup".to_owned(),
+            kind: RunKind::Collie,
+            needs: Product::Collie,
+            tags: Tags::default(),
+            lifecycle: Lifecycle::Running,
+            verdict: None,
+            completeness: None,
+            started_at: SystemTime::UNIX_EPOCH,
+            ended_at: None,
+            owner: None,
+            presence: Presence::Present,
+            progress_message: None,
+            stop_reason: None,
+            replayed: false,
+            run_instance: None,
+        };
         assert_eq!(row.presence, Presence::Present);
         let rows_by_id = HashMap::from([(run_id.clone(), row)]);
         let mut outcomes = Vec::new();

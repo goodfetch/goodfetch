@@ -1,219 +1,223 @@
-//! DOM page-marker collection, unavailable-element redaction, and canonical
-//! Markdown alignment (`#4757` / `#4864`): walks an already-parsed DOM tree in
-//! document order without compiling CSS selectors or re-parsing HTML, strips
-//! `data-goodfetch-unavailable` / `data-page-unavailable` nodes before Markdown
-//! conversion or readability runs, and aligns page spans and zero-width
-//! unavailable boundaries onto canonical Markdown.
+//! DOM page-marker collection and unavailable-element redaction (`#4757` /
+//! `#4864`): walks an already-parsed DOM tree once in pre-order without
+//! compiling CSS selectors or re-parsing HTML, assigns monotonic document
+//! indices and enclosing page numbers to surviving nodes, removes
+//! `data-goodfetch-unavailable` / `data-page-unavailable` elements in place,
+//! and records byte split offsets when adjacent text nodes are merged across
+//! redacted inline boundaries.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use dom_query::{NodeData, NodeId, NodeRef};
 use goodfetch_counted_work::ParsedHtml;
-use goodfetch_protocol::page::{RangeUnit, UnavailableRange};
 
-use super::{CanonicalExtraction, PageByteSpan};
-use crate::markdown::markdown;
+/// Document-order position and page attribution of one surviving DOM node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NodeMeta {
+    /// Monotonically increasing pre-order document index assigned during the
+    /// single pre-redaction walk.
+    pub(crate) ord: u32,
+    /// Enclosing 1-based page number (`data-goodfetch-page` / `data-page`), if any.
+    pub(crate) page: Option<u32>,
+}
 
-/// Raw page marker collected from a parsed DOM tree before the main-content
-/// step consumes it.
+/// An inline boundary inside a merged text node where a redacted element or
+/// page boundary previously sat before adjacent text nodes were merged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TextSplit {
+    /// UTF-8 byte offset in the merged text node's raw contents where the right
+    /// text segment begins.
+    pub(crate) raw_byte_offset: usize,
+    /// Pre-order `ord` of the right text segment.
+    pub(crate) right_ord: u32,
+    /// Page attribution of the right text segment.
+    pub(crate) right_page: Option<u32>,
+}
+
+/// An unavailable element removed from the DOM, positioned by its pre-order
+/// document index so the Markdown renderer places its zero-width boundary at
+/// the exact emitted byte offset without scanning rendered text.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum RawPageMarker {
-    Available {
-        page: u32,
-        markdown: String,
-        /// Whether this chunk continues the immediately preceding available
-        /// span from the same `data-goodfetch-page` element without an
-        /// unavailable or unannotated break in between.
-        continue_span: bool,
-    },
-    /// Kept unannotated content preceding an unavailable element, advancing the
-    /// alignment cursor without emitting a [`PageByteSpan`].
-    ContentAnchor {
-        markdown: String,
-    },
-    Unavailable {
-        page: Option<u32>,
-        reason: String,
-    },
+pub(crate) struct UnavailableMark {
+    pub(crate) ord: u32,
+    pub(crate) page: Option<u32>,
+    pub(crate) reason: String,
+}
+
+/// Per-node document order, page attribution, unavailable marks, and merged
+/// text-node split points collected in a single pre-order walk of a parsed DOM.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DomMarkerMap {
+    pub(crate) nodes: HashMap<NodeId, NodeMeta>,
+    pub(crate) unavailable: Vec<UnavailableMark>,
+    pub(crate) splits: HashMap<NodeId, Vec<TextSplit>>,
 }
 
 enum WalkStep<'a> {
     Enter(NodeRef<'a>),
-    ExitPage { previous_page: Option<u32> },
-    FlushPending,
+    ExitPage(Option<u32>),
 }
 
-struct MarkerWalk<'a> {
-    ancestors_of_marker: HashSet<NodeId>,
-    remaining_unavailable: usize,
-    markers: Vec<RawPageMarker>,
-    pending_nodes: Vec<NodeRef<'a>>,
-    current_page: Option<u32>,
-    can_continue_span: bool,
-    removed_any: bool,
-}
-
-impl<'a> MarkerWalk<'a> {
-    fn flush_pending(&mut self) {
-        if self.pending_nodes.is_empty() {
-            return;
-        }
-        if self.current_page.is_none() && self.remaining_unavailable == 0 {
-            self.pending_nodes.clear();
-            return;
-        }
-        let rendered = markdown(self.pending_nodes.drain(..));
-        if rendered.is_empty() {
-            return;
-        }
-        if let Some(page) = self.current_page {
-            let continue_span = self.can_continue_span;
-            self.can_continue_span = true;
-            self.markers.push(RawPageMarker::Available {
-                page,
-                markdown: rendered,
-                continue_span,
-            });
-        } else {
-            self.can_continue_span = false;
-            self.markers
-                .push(RawPageMarker::ContentAnchor { markdown: rendered });
-        }
-    }
-
-    fn visit_element(&mut self, node: NodeRef<'a>, stack: &mut Vec<WalkStep<'a>>) {
-        match page_marker_attrs(node) {
-            Some((page, Some(reason))) => {
-                self.flush_pending();
-                node.remove_from_parent();
-                self.removed_any = true;
-                self.remaining_unavailable = self.remaining_unavailable.saturating_sub(1);
-                self.can_continue_span = false;
-                self.markers
-                    .push(RawPageMarker::Unavailable { page, reason });
-            }
-            Some((Some(page), None)) => {
-                self.flush_pending();
-                self.can_continue_span = false;
-                if self.ancestors_of_marker.contains(&node.id) {
-                    let previous_page = self.current_page.replace(page);
-                    stack.push(WalkStep::ExitPage { previous_page });
-                    stack.extend(node.children_it(true).map(WalkStep::Enter));
-                } else {
-                    let rendered = markdown(std::iter::once(node));
-                    if !rendered.is_empty() {
-                        self.markers.push(RawPageMarker::Available {
-                            page,
-                            markdown: rendered,
-                            continue_span: false,
-                        });
-                    }
-                }
-            }
-            Some((None, None)) | None => {
-                if self.ancestors_of_marker.contains(&node.id) {
-                    self.flush_pending();
-                    stack.push(WalkStep::FlushPending);
-                    stack.extend(node.children_it(true).map(WalkStep::Enter));
-                } else {
-                    self.pending_nodes.push(node);
-                }
-            }
-        }
-    }
-}
-
-fn mark_ancestors(node: NodeRef<'_>, stop_id: NodeId, ancestors: &mut HashSet<NodeId>) {
-    let mut cur = node.parent();
-    while let Some(parent) = cur {
-        if !ancestors.insert(parent.id) || parent.id == stop_id {
-            break;
-        }
-        cur = parent.parent();
-    }
-}
-
-fn scan_marker_ancestors(body: NodeRef<'_>) -> (HashSet<NodeId>, bool, usize) {
-    let mut ancestors = HashSet::new();
-    let mut has_any_page = false;
-    let mut unavailable_count = 0usize;
-    let mut stack: Vec<NodeRef<'_>> = body.children_it(true).collect();
-
-    while let Some(node) = stack.pop() {
-        if !node.is_element() {
-            continue;
-        }
-        match page_marker_attrs(node) {
-            Some((_, Some(_))) => {
-                unavailable_count += 1;
-                mark_ancestors(node, body.id, &mut ancestors);
-            }
-            Some((Some(_), None)) => {
-                has_any_page = true;
-                mark_ancestors(node, body.id, &mut ancestors);
-                stack.extend(node.children_it(true));
-            }
-            Some((None, None)) | None => {
-                stack.extend(node.children_it(true));
-            }
-        }
-    }
-
-    (ancestors, has_any_page, unavailable_count)
-}
-
-/// Collects page-annotated sections (`data-goodfetch-page` / `data-page`) and
-/// unavailable markers (`data-goodfetch-unavailable` / `data-page-unavailable`)
-/// directly from an already-parsed DOM tree without compiling CSS selectors or
-/// re-parsing HTML, removing every unavailable element (including nested
-/// unavailable descendants inside available sections) in true document order
-/// before Markdown conversion or readability runs. Returns `(markers, removed_any)`.
-pub(crate) fn collect_and_redact_page_markers(tree: &ParsedHtml) -> (Vec<RawPageMarker>, bool) {
+/// Walks `tree`'s `<body>` in pre-order, removing every unavailable element
+/// (`data-goodfetch-unavailable` / `data-page-unavailable`) and recording
+/// [`NodeMeta`] for every surviving node plus [`TextSplit`] boundaries when
+/// redaction merges adjacent text nodes. Returns `(Some(map), removed_any)`
+/// when at least one page or unavailable marker exists, else `(None, false)`.
+pub(crate) fn collect_and_redact_dom_markers(tree: &ParsedHtml) -> (Option<DomMarkerMap>, bool) {
     let Some(body) = tree.body() else {
-        return (Vec::new(), false);
+        return (None, false);
     };
-    let (ancestors_of_marker, has_any_page, remaining_unavailable) = scan_marker_ancestors(body);
-    if !has_any_page && remaining_unavailable == 0 {
-        return (Vec::new(), false);
-    }
+    collect_from_root(body, false)
+}
 
-    let mut walk = MarkerWalk {
-        ancestors_of_marker,
-        remaining_unavailable,
-        markers: Vec::new(),
-        pending_nodes: Vec::new(),
-        current_page: None,
-        can_continue_span: false,
-        removed_any: false,
+/// Collects page and unavailable markers directly from a detached [`Article`]
+/// root (such as `Found::of_html` from `trafilatura` or an Extractor Plugin)
+/// whose [`NodeId`]s do not share the original page's arena.
+pub(crate) fn collect_article_page_markers(root: NodeRef<'_>) -> Option<DomMarkerMap> {
+    collect_from_root(root, root.is_element()).0
+}
+
+fn collect_from_root(root: NodeRef<'_>, include_root: bool) -> (Option<DomMarkerMap>, bool) {
+    let mut map = DomMarkerMap::default();
+    let mut stack: Vec<WalkStep<'_>> = if include_root {
+        vec![WalkStep::Enter(root)]
+    } else {
+        root.children_it(true).map(WalkStep::Enter).collect()
     };
-    let mut stack: Vec<WalkStep<'_>> = body.children_it(true).map(WalkStep::Enter).collect();
+
+    let mut next_ord = 0u32;
+    let mut current_page: Option<u32> = None;
+    let mut has_any_page = false;
+    let mut removed_any = false;
 
     while let Some(step) = stack.pop() {
         match step {
-            WalkStep::ExitPage { previous_page } => {
-                walk.flush_pending();
-                walk.current_page = previous_page;
-                walk.can_continue_span = false;
-            }
-            WalkStep::FlushPending => {
-                walk.flush_pending();
+            WalkStep::ExitPage(previous_page) => {
+                current_page = previous_page;
             }
             WalkStep::Enter(node) => {
                 if node.is_element() {
-                    walk.visit_element(node, &mut stack);
+                    let ord = next_ord;
+                    next_ord = next_ord.saturating_add(1);
+                    match page_marker_attrs(node) {
+                        Some((page_attr, Some(reason))) => {
+                            node.remove_from_parent();
+                            removed_any = true;
+                            map.unavailable.push(UnavailableMark {
+                                ord,
+                                page: page_attr,
+                                reason,
+                            });
+                        }
+                        Some((Some(page), None)) => {
+                            has_any_page = true;
+                            map.nodes.insert(
+                                node.id,
+                                NodeMeta {
+                                    ord,
+                                    page: Some(page),
+                                },
+                            );
+                            let previous = current_page.replace(page);
+                            stack.push(WalkStep::ExitPage(previous));
+                            stack.extend(node.children_it(true).map(WalkStep::Enter));
+                        }
+                        Some((None, None)) | None => {
+                            map.nodes.insert(
+                                node.id,
+                                NodeMeta {
+                                    ord,
+                                    page: current_page,
+                                },
+                            );
+                            stack.extend(node.children_it(true).map(WalkStep::Enter));
+                        }
+                    }
                 } else if node.is_text() {
-                    walk.pending_nodes.push(node);
+                    let ord = next_ord;
+                    next_ord = next_ord.saturating_add(1);
+                    map.nodes.insert(
+                        node.id,
+                        NodeMeta {
+                            ord,
+                            page: current_page,
+                        },
+                    );
                 }
             }
         }
     }
-    walk.flush_pending();
 
-    (walk.markers, walk.removed_any)
+    if !has_any_page && map.unavailable.is_empty() {
+        return (None, false);
+    }
+
+    if removed_any {
+        merge_texts_with_markers(root, &mut map);
+    }
+
+    (Some(map), removed_any)
+}
+
+/// Merges adjacent text nodes left side by side after redaction while recording
+/// [`TextSplit`] boundaries whenever an unavailable element or page boundary
+/// separated the merged text nodes.
+fn merge_texts_with_markers(root: NodeRef<'_>, map: &mut DomMarkerMap) {
+    let mut next = vec![root];
+    while let Some(node) = next.pop() {
+        let mut previous: Option<(NodeRef<'_>, Option<NodeMeta>)> = None;
+        for child in node.children_it(false).collect::<Vec<_>>() {
+            if child.is_text() {
+                let child_meta = map.nodes.get(&child.id).copied();
+                if let Some((prev_node, prev_meta)) = previous {
+                    let prev_text = prev_node.text();
+                    let prev_len = prev_text.len();
+                    let joined = format!("{prev_text}{}", child.text());
+                    prev_node.set_text(joined);
+                    child.remove_from_parent();
+                    if let Some(right) = child_meta {
+                        let needs_split = match prev_meta {
+                            Some(left) => {
+                                left.page != right.page
+                                    || has_unavailable_between(
+                                        &map.unavailable,
+                                        left.ord,
+                                        right.ord,
+                                    )
+                            }
+                            None => true,
+                        };
+                        if needs_split {
+                            map.splits.entry(prev_node.id).or_default().push(TextSplit {
+                                raw_byte_offset: prev_len,
+                                right_ord: right.ord,
+                                right_page: right.page,
+                            });
+                        }
+                        previous = Some((prev_node, Some(right)));
+                    }
+                    continue;
+                }
+                previous = Some((child, child_meta));
+            } else {
+                if child.is_element() {
+                    next.push(child);
+                }
+                previous = None;
+            }
+        }
+    }
+}
+
+fn has_unavailable_between(unavailable: &[UnavailableMark], left_ord: u32, right_ord: u32) -> bool {
+    let idx = unavailable.partition_point(|mark| mark.ord <= left_ord);
+    unavailable
+        .get(idx)
+        .is_some_and(|mark| mark.ord < right_ord)
 }
 
 /// Removes elements annotated with `data-goodfetch-unavailable` or
-/// `data-page-unavailable` from `tree` without rendering any page markdown.
+/// `data-page-unavailable` from `tree` without building a [`DomMarkerMap`].
 /// Returns `true` when at least one element was removed.
 pub(crate) fn redact_unavailable_nodes(tree: &ParsedHtml) -> bool {
     let Some(body) = tree.body() else {
@@ -235,142 +239,32 @@ pub(crate) fn redact_unavailable_nodes(tree: &ParsedHtml) -> bool {
     removed_any
 }
 
-/// Aligns collected DOM [`RawPageMarker`]s onto `canonical_markdown` in
-/// ascending document order so both `full` and `main`/`fit` extractions retain
-/// exact per-page byte spans and zero-width unavailable-page boundaries.
-pub(crate) fn align_page_markers(
-    canonical_markdown: String,
-    markers: &[RawPageMarker],
-) -> CanonicalExtraction {
-    if markers.is_empty() {
-        return CanonicalExtraction {
-            markdown: canonical_markdown,
-            page_spans: Vec::new(),
-            unavailable_ranges: Vec::new(),
-        };
-    }
-
-    let mut page_spans: Vec<PageByteSpan> = Vec::new();
-    let mut unavailable_ranges = Vec::new();
-    let mut cursor = 0usize;
-    let mut separated = true;
-
-    for marker in markers {
-        match marker {
-            RawPageMarker::Unavailable { page, reason } => {
-                let pos = cursor as u64;
-                unavailable_ranges.push(UnavailableRange {
-                    start: pos,
-                    end: pos,
-                    unit: RangeUnit::Utf8Bytes,
-                    page: *page,
-                    reason: reason.clone(),
-                });
-                separated = true;
-            }
-            RawPageMarker::ContentAnchor { markdown } => {
-                if let Some((_, end)) = align_markdown_span(&canonical_markdown, cursor, markdown) {
-                    cursor = end;
-                }
-                separated = true;
-            }
-            RawPageMarker::Available {
-                page,
-                markdown,
-                continue_span,
-            } => {
-                if let Some((start, end)) =
-                    align_markdown_span(&canonical_markdown, cursor, markdown)
-                {
-                    if *continue_span
-                        && !separated
-                        && let Some(last) = page_spans.last_mut()
-                        && last.page == *page
-                    {
-                        last.end = end;
-                    } else {
-                        page_spans.push(PageByteSpan {
-                            page: *page,
-                            start,
-                            end,
-                        });
-                    }
-                    cursor = end;
-                    separated = false;
-                }
-            }
-        }
-    }
-
-    CanonicalExtraction {
-        markdown: canonical_markdown,
-        page_spans,
-        unavailable_ranges,
-    }
+/// Fast ASCII case-insensitive hint check for whether `html` may contain any
+/// page or unavailable marker attribute (`data-goodfetch-page`, `data-page`,
+/// `data-goodfetch-unavailable`, or `data-page-unavailable`).
+pub(crate) fn has_marker_attr_hint(html: &str) -> bool {
+    let bytes = html.as_bytes();
+    contains_ascii_ignore_case(bytes, b"data-goodfetch-page")
+        || contains_ascii_ignore_case(bytes, b"data-page")
+        || contains_ascii_ignore_case(bytes, b"goodfetch-unavailable")
 }
 
-fn find_line_bounded(haystack: &str, from: usize, needle: &str) -> Option<usize> {
-    let bytes = haystack.as_bytes();
-    let mut search_from = from;
-    while search_from <= haystack.len() {
-        let rel = haystack[search_from..].find(needle)?;
-        let start = search_from + rel;
-        let end = start + needle.len();
-        let starts_at_line = start == 0 || bytes[start - 1] == b'\n';
-        let ends_at_line = end == bytes.len() || matches!(bytes[end], b'\n' | b'\r');
-        if starts_at_line && ends_at_line {
-            return Some(start);
-        }
-        let step = haystack[start..].chars().next().map_or(1, char::len_utf8);
-        search_from = start + step;
-    }
-    None
+/// Fast ASCII case-insensitive hint check for whether `html` may contain an
+/// unavailable marker attribute (`data-goodfetch-unavailable` or
+/// `data-page-unavailable`).
+pub(crate) fn has_unavailable_attr_hint(html: &str) -> bool {
+    let bytes = html.as_bytes();
+    contains_ascii_ignore_case(bytes, b"goodfetch-unavailable")
+        || contains_ascii_ignore_case(bytes, b"page-unavailable")
 }
 
-fn find_aligned_line(canonical_markdown: &str, scan: usize, line: &str) -> Option<(usize, usize)> {
-    if let Some(start) = find_line_bounded(canonical_markdown, scan, line) {
-        return Some((start, start + line.len()));
-    }
-    // `dom_smoothie` demotes `<h1>` to `<h2>` in main-content output, so a
-    // pre-readability `# Heading` line aligns to `## Heading`.
-    if line.starts_with("# ") {
-        let demoted = format!("#{line}");
-        if let Some(start) = find_line_bounded(canonical_markdown, scan, &demoted) {
-            return Some((start, start + demoted.len()));
-        }
-    }
-    None
-}
-
-fn align_markdown_span(
-    canonical_markdown: &str,
-    cursor: usize,
-    section_markdown: &str,
-) -> Option<(usize, usize)> {
-    let trimmed = section_markdown.trim_matches(['\r', '\n']);
-    if trimmed.is_empty() || cursor >= canonical_markdown.len() {
-        return None;
-    }
-    if let Some(start) = find_line_bounded(canonical_markdown, cursor, trimmed) {
-        return Some((start, start + trimmed.len()));
-    }
-    // Fallback line-by-line alignment when an extractor altered spacing,
-    // demoted `<h1>` to `<h2>`, or dropped boilerplate inside a page section.
-    let mut page_start: Option<usize> = None;
-    let mut page_end = cursor;
-    let mut scan = cursor;
-    for line in trimmed
-        .lines()
-        .map(str::trim_end)
-        .filter(|l| !l.trim().is_empty())
-    {
-        if let Some((start, end)) = find_aligned_line(canonical_markdown, scan, line) {
-            page_start.get_or_insert(start);
-            page_end = end;
-            scan = end;
-        }
-    }
-    page_start.map(|start| (start, page_end))
+fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
+    let Some((&first, rest)) = needle.split_first() else {
+        return true;
+    };
+    haystack.windows(needle.len()).any(|window| {
+        window[0].eq_ignore_ascii_case(&first) && window[1..].eq_ignore_ascii_case(rest)
+    })
 }
 
 fn page_marker_attrs(node: NodeRef<'_>) -> Option<(Option<u32>, Option<String>)> {

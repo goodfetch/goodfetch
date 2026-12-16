@@ -178,6 +178,7 @@ impl Found {
                 root,
                 whole: false,
                 html: Some(html),
+                preserves_node_ids: false,
             },
             text,
         }
@@ -215,6 +216,9 @@ pub(crate) struct Article {
     pub(crate) whole: bool,
     /// Its HTML as a step wrote it; none when it wrote none.
     pub(crate) html: Option<String>,
+    /// Whether `tree`'s [`NodeId`]s match the cleaned page tree from which DOM
+    /// markers were collected (`false` for detached `Found::of_html` fragments).
+    pub(crate) preserves_node_ids: bool,
 }
 
 impl Article {
@@ -226,6 +230,7 @@ impl Article {
             root,
             whole: false,
             html: None,
+            preserves_node_ids: true,
         }
     }
 
@@ -448,6 +453,7 @@ fn found_in(tree: ParsedHtml, article: &dom_smoothie::Article) -> Option<Found> 
             root,
             whole: true,
             html: None,
+            preserves_node_ids: true,
         },
         text: article.text_content.to_string(),
     })

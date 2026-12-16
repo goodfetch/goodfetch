@@ -1849,3 +1849,617 @@ fn multi_slice_matrix_uppercase_and_shadow_dom_unavailable_redaction() {
     let pass = with_pass.passages.expect("passages");
     assert_eq!(pass.unavailable_ranges.len(), 2);
 }
+
+/// Regression (R4 B1 / `adv_r4_01a` & `adv_r4_01b`): `<h1>` demoted to `<h2>`
+/// by `dom_smoothie` keeps exact `PageByteSpan` and `UnavailableRange` offsets
+/// even when a later fenced code block contains a `# Heading` comment matching
+/// the original `<h1>` text.
+#[test]
+fn demoted_h1_does_not_misalign_to_code_block_comment_in_main_content() {
+    let md_only: FormatsRequest = serde_json::from_value(json!({ "markdown": true })).unwrap();
+    let req: FormatsRequest =
+        serde_json::from_value(json!({ "markdown": true, "passages": true })).unwrap();
+
+    // adv_r4_01a: Page 1 h1 + redacted Page 2 + Page 3 fenced `# Setup Guide` + body.
+    let html_a = r#"<!doctype html><html><head><title>Install</title></head><body><article>
+<section data-goodfetch-page="1"><h1>Setup Guide</h1></section>
+<section data-goodfetch-page="2" data-goodfetch-unavailable="Redacted"><p>Secret instructions.</p></section>
+<section data-goodfetch-page="3">
+<pre><code># Setup Guide
+echo ready</code></pre>
+<p>Long body paragraph describing installation steps in sufficient detail so readability preserves every section cleanly without stripping anything.</p>
+</section>
+</article></body></html>"#;
+    let res_a = formats(&doc(html_a), &req, &Context::default());
+    assert_eq!(
+        res_a.markdown,
+        formats(&doc(html_a), &md_only, &Context::default()).markdown
+    );
+    let md_a = res_a.markdown.as_deref().expect("markdown a");
+    let pass_a = res_a.passages.expect("passages a");
+
+    let heading_start = md_a.find("## Setup Guide").expect("demoted h2");
+    let heading_end = heading_start + "## Setup Guide".len();
+    let heading_ref = goodfetch_protocol::page::PassageRef {
+        source_sha256: pass_a.source_sha256.clone(),
+        extraction: pass_a.extraction.id.clone(),
+        start: heading_start as u64,
+        end: heading_end as u64,
+        unit: RangeUnit::Utf8Bytes,
+        page: Some(1),
+        excerpt: Some("## Setup Guide".to_owned()),
+    };
+    let resolved_h =
+        resolve_passage(&doc(html_a), &heading_ref, &Context::default()).expect("p1 heading");
+    assert_eq!(resolved_h.page, Some(1));
+
+    assert_eq!(pass_a.unavailable_ranges.len(), 1);
+    assert_eq!(pass_a.unavailable_ranges[0].page, Some(2));
+    assert_eq!(pass_a.unavailable_ranges[0].start, heading_end as u64);
+    assert_eq!(pass_a.unavailable_ranges[0].end, heading_end as u64);
+
+    let code_p = pass_a
+        .passages
+        .iter()
+        .find(|p| p.excerpt.contains("# Setup Guide"))
+        .expect("page 3 code block must remain in passages");
+    assert_eq!(code_p.page, Some(3));
+    let resolved_code = resolve_passage(&doc(html_a), &code_p.citation, &Context::default())
+        .expect("page 3 code block resolves");
+    assert_eq!(resolved_code.page, Some(3));
+
+    let crossing = goodfetch_protocol::page::PassageRef {
+        source_sha256: pass_a.source_sha256,
+        extraction: pass_a.extraction.id,
+        start: heading_start as u64,
+        end: code_p.citation.end,
+        unit: RangeUnit::Utf8Bytes,
+        page: None,
+        excerpt: None,
+    };
+    let err = resolve_passage(&doc(html_a), &crossing, &Context::default())
+        .expect_err("crossing redacted page 2 into code block must fail");
+    assert_eq!(err.reason, PassageRejectionReason::UnavailableContent);
+
+    // adv_r4_01b: single page with h1 + fenced `# Overview` comment + body.
+    let html_b = r#"<!doctype html><html><head><title>Doc</title></head><body><article>
+<section data-goodfetch-page="1">
+<h1>Overview</h1>
+<pre><code># Overview
+echo hi</code></pre>
+<p>Detailed overview paragraph with enough prose for readability extraction to keep both the heading and the code sample on page one.</p>
+</section>
+</article></body></html>"#;
+    let res_b = formats(&doc(html_b), &req, &Context::default());
+    let md_b = res_b.markdown.as_deref().expect("markdown b");
+    let pass_b = res_b.passages.expect("passages b");
+    let ov_start = md_b.find("## Overview").expect("demoted overview");
+    let ov_end = ov_start + "## Overview".len();
+    let ov_ref = goodfetch_protocol::page::PassageRef {
+        source_sha256: pass_b.source_sha256.clone(),
+        extraction: pass_b.extraction.id.clone(),
+        start: ov_start as u64,
+        end: ov_end as u64,
+        unit: RangeUnit::Utf8Bytes,
+        page: Some(1),
+        excerpt: Some("## Overview".to_owned()),
+    };
+    assert_eq!(
+        resolve_passage(&doc(html_b), &ov_ref, &Context::default())
+            .expect("p1 overview resolves")
+            .page,
+        Some(1)
+    );
+    let code_b = pass_b
+        .passages
+        .iter()
+        .find(|p| p.excerpt.contains("# Overview"))
+        .expect("p1 code block");
+    assert_eq!(code_b.page, Some(1));
+    assert_eq!(
+        resolve_passage(&doc(html_b), &code_b.citation, &Context::default())
+            .expect("p1 code resolves")
+            .page,
+        Some(1)
+    );
+}
+
+/// Regression (R4 B1 / `adv_r4_02a` & `adv_r4_02b`): headings or sidebars
+/// stripped by Readability on Page 1 never hijack alignment to an identical
+/// heading on Page 3 across a redacted Page 2.
+#[test]
+fn readability_dropped_heading_or_aside_never_jumps_alignment_across_redacted_page() {
+    let req: FormatsRequest =
+        serde_json::from_value(json!({ "markdown": true, "passages": true })).unwrap();
+
+    // adv_r4_02a: `<title>Overview</title>` causes Readability to strip Page 1 `<h1>Overview</h1>`.
+    let html_a = r#"<!doctype html><html><head><title>Overview</title></head><body><article>
+<section data-goodfetch-page="1">
+<h1>Overview</h1>
+<p>Page one body paragraph with sufficient length so readability retains the article content intact.</p>
+</section>
+<section data-goodfetch-page="2" data-goodfetch-unavailable="Redacted"><p>Secret page two.</p></section>
+<section data-goodfetch-page="3">
+<h2>Overview</h2>
+<p>Page three body paragraph with sufficient length so readability retains the closing content intact.</p>
+</section>
+</article></body></html>"#;
+    let pass_a = formats(&doc(html_a), &req, &Context::default())
+        .passages
+        .expect("passages a");
+    let p1_a = pass_a
+        .passages
+        .iter()
+        .find(|p| p.excerpt.starts_with("Page one body"))
+        .expect("p1 a");
+    let p3_a = pass_a
+        .passages
+        .iter()
+        .find(|p| p.excerpt.starts_with("Page three body"))
+        .expect("p3 a");
+    assert_eq!(p1_a.page, Some(1));
+    assert_eq!(p3_a.page, Some(3));
+    assert_eq!(pass_a.unavailable_ranges.len(), 1);
+    assert_eq!(pass_a.unavailable_ranges[0].start, p1_a.citation.end);
+    assert_eq!(pass_a.unavailable_ranges[0].end, p1_a.citation.end);
+    resolve_passage(&doc(html_a), &p1_a.citation, &Context::default()).expect("p1 a resolves");
+    resolve_passage(&doc(html_a), &p3_a.citation, &Context::default()).expect("p3 a resolves");
+    let cross_a = goodfetch_protocol::page::PassageRef {
+        source_sha256: pass_a.source_sha256,
+        extraction: pass_a.extraction.id,
+        start: p1_a.citation.start,
+        end: p3_a.citation.end,
+        unit: RangeUnit::Utf8Bytes,
+        page: None,
+        excerpt: None,
+    };
+    let err_a = resolve_passage(&doc(html_a), &cross_a, &Context::default())
+        .expect_err("crossing redacted page 2 must fail");
+    assert_eq!(err_a.reason, PassageRejectionReason::UnavailableContent);
+
+    // adv_r4_02b: Readability strips `<aside class="sidebar"><h2>Summary</h2></aside>` on Page 1.
+    let html_b = r#"<!doctype html><html><head><title>Report</title></head><body><article>
+<section data-goodfetch-page="1">
+<aside class="sidebar"><h2>Summary</h2></aside>
+<p>Page one analytical paragraph with enough prose for readability extraction to keep it.</p>
+</section>
+<section data-goodfetch-page="2" data-goodfetch-unavailable="Redacted"><p>Secret page two.</p></section>
+<section data-goodfetch-page="3">
+<h2>Summary</h2>
+<p>Page three concluding paragraph with enough prose for readability extraction to keep it.</p>
+</section>
+</article></body></html>"#;
+    let pass_b = formats(&doc(html_b), &req, &Context::default())
+        .passages
+        .expect("passages b");
+    let p1_b = pass_b
+        .passages
+        .iter()
+        .find(|p| p.excerpt.starts_with("Page one analytical"))
+        .expect("p1 b");
+    let p3_b = pass_b
+        .passages
+        .iter()
+        .find(|p| p.excerpt.starts_with("Page three concluding"))
+        .expect("p3 b");
+    assert_eq!(p1_b.page, Some(1));
+    assert_eq!(p3_b.page, Some(3));
+    assert_eq!(pass_b.unavailable_ranges.len(), 1);
+    assert_eq!(pass_b.unavailable_ranges[0].start, p1_b.citation.end);
+    assert_eq!(pass_b.unavailable_ranges[0].end, p1_b.citation.end);
+    resolve_passage(&doc(html_b), &p1_b.citation, &Context::default()).expect("p1 b resolves");
+    resolve_passage(&doc(html_b), &p3_b.citation, &Context::default()).expect("p3 b resolves");
+    let cross_b = goodfetch_protocol::page::PassageRef {
+        source_sha256: pass_b.source_sha256,
+        extraction: pass_b.extraction.id,
+        start: p1_b.citation.start,
+        end: p3_b.citation.end,
+        unit: RangeUnit::Utf8Bytes,
+        page: None,
+        excerpt: None,
+    };
+    let err_b = resolve_passage(&doc(html_b), &cross_b, &Context::default())
+        .expect_err("crossing redacted page 2 after dropped aside must fail");
+    assert_eq!(err_b.reason, PassageRejectionReason::UnavailableContent);
+}
+
+/// Regression (R4 N1 / `adv_r4_03`): duplicate unannotated paragraph before a
+/// page-annotated identical paragraph never steals `page: Some(1)` even when
+/// no unavailable elements are present.
+#[test]
+fn duplicate_unannotated_paragraph_does_not_steal_later_page_attribution() {
+    let html = r#"<!doctype html><html><head><title>Dup</title></head><body><article>
+<p>Repeated summary paragraph with enough words so readability retains every occurrence.</p>
+<section data-goodfetch-page="1"><p>Repeated summary paragraph with enough words so readability retains every occurrence.</p></section>
+</article></body></html>"#;
+
+    let full_req: FormatsRequest =
+        serde_json::from_value(json!({ "markdown": { "content": "full" }, "passages": true }))
+            .unwrap();
+    let full_pass = formats(&doc(html), &full_req, &Context::default())
+        .passages
+        .expect("full passages");
+    assert_eq!(full_pass.passages.len(), 2);
+    assert_eq!(full_pass.passages[0].page, None);
+    assert_eq!(full_pass.passages[1].page, Some(1));
+    assert_eq!(
+        resolve_passage(
+            &doc(html),
+            &full_pass.passages[1].citation,
+            &Context::default()
+        )
+        .expect("full p1 resolves")
+        .page,
+        Some(1)
+    );
+
+    let main_req: FormatsRequest =
+        serde_json::from_value(json!({ "markdown": true, "passages": true })).unwrap();
+    let main_pass = formats(&doc(html), &main_req, &Context::default())
+        .passages
+        .expect("main passages");
+    assert_eq!(main_pass.passages.len(), 2);
+    assert_eq!(main_pass.passages[0].page, None);
+    assert_eq!(main_pass.passages[1].page, Some(1));
+    assert_eq!(
+        resolve_passage(
+            &doc(html),
+            &main_pass.passages[1].citation,
+            &Context::default()
+        )
+        .expect("main p1 resolves")
+        .page,
+        Some(1)
+    );
+}
+
+fn assert_adv_r4_04_ol(md_only: &FormatsRequest, req: &FormatsRequest) {
+    // adv_r4_04a: `<ol>` with page 1, redacted page 2, page 3.
+    let ol_html = r#"<!doctype html><html><head><title>Ordered</title></head><body><article>
+<p>Introductory paragraph ensuring readability retains the ordered list in full.</p>
+<ol>
+<li data-goodfetch-page="1">First ordered item public text with sufficient detail.</li>
+<li data-goodfetch-page="2" data-goodfetch-unavailable="Redacted">Second ordered secret text.</li>
+<li data-goodfetch-page="3">Third ordered item public text with sufficient detail.</li>
+</ol>
+</article></body></html>"#;
+    let ol_res = formats(&doc(ol_html), req, &Context::default());
+    assert_eq!(
+        ol_res.markdown,
+        formats(&doc(ol_html), md_only, &Context::default()).markdown
+    );
+    let ol_pass = ol_res.passages.expect("ol passages");
+    let ol1 = ol_pass
+        .passages
+        .iter()
+        .find(|p| p.excerpt.contains("First ordered item"))
+        .expect("ol item 1");
+    let ol3 = ol_pass
+        .passages
+        .iter()
+        .find(|p| p.excerpt.contains("Third ordered item"))
+        .expect("ol item 3");
+    assert_eq!(ol1.page, Some(1));
+    assert_eq!(ol3.page, Some(3));
+    assert_eq!(ol_pass.unavailable_ranges.len(), 1);
+    assert_eq!(ol_pass.unavailable_ranges[0].start, ol1.citation.end);
+    assert_eq!(ol_pass.unavailable_ranges[0].end, ol1.citation.end);
+    resolve_passage(&doc(ol_html), &ol1.citation, &Context::default()).expect("ol1 resolves");
+    resolve_passage(&doc(ol_html), &ol3.citation, &Context::default()).expect("ol3 resolves");
+    let ol_cross = goodfetch_protocol::page::PassageRef {
+        source_sha256: ol_pass.source_sha256,
+        extraction: ol_pass.extraction.id,
+        start: ol1.citation.start,
+        end: ol3.citation.end,
+        unit: RangeUnit::Utf8Bytes,
+        page: None,
+        excerpt: None,
+    };
+    assert_eq!(
+        resolve_passage(&doc(ol_html), &ol_cross, &Context::default())
+            .expect_err("ol crossing redacted page 2 must fail")
+            .reason,
+        PassageRejectionReason::UnavailableContent
+    );
+}
+
+fn assert_adv_r4_04_table(md_only: &FormatsRequest, req: &FormatsRequest) {
+    // adv_r4_04b: `<table>` with `<tr>` page 1, redacted page 2, page 3 (plus hoisted `<thead>`).
+    let table_html = r#"<!doctype html><html><head><title>Table</title></head><body><article>
+<p>Introductory paragraph ensuring readability retains the data table and every row.</p>
+<table>
+<tbody>
+<tr data-goodfetch-page="1"><td>Alpha</td><td>Public row one details</td></tr>
+<tr data-goodfetch-page="2" data-goodfetch-unavailable="Redacted"><td>Secret</td><td>Hidden row two</td></tr>
+<tr data-goodfetch-page="3"><td>Gamma</td><td>Public row three details</td></tr>
+</tbody>
+<thead><tr><th>Name</th><th>Notes</th></tr></thead>
+</table>
+</article></body></html>"#;
+    let tbl_res = formats(&doc(table_html), req, &Context::default());
+    assert_eq!(
+        tbl_res.markdown,
+        formats(&doc(table_html), md_only, &Context::default()).markdown
+    );
+    let tbl_pass = tbl_res.passages.expect("table passages");
+    let row1 = tbl_pass
+        .passages
+        .iter()
+        .find(|p| p.excerpt.contains("Public row one"))
+        .expect("table row 1");
+    let row3 = tbl_pass
+        .passages
+        .iter()
+        .find(|p| p.excerpt.contains("Public row three"))
+        .expect("table row 3");
+    assert_eq!(row1.page, Some(1));
+    assert_eq!(row3.page, Some(3));
+    assert_eq!(tbl_pass.unavailable_ranges.len(), 1);
+    assert_eq!(tbl_pass.unavailable_ranges[0].start, row1.citation.end);
+    assert_eq!(tbl_pass.unavailable_ranges[0].end, row1.citation.end);
+    resolve_passage(&doc(table_html), &row1.citation, &Context::default()).expect("row1 resolves");
+    resolve_passage(&doc(table_html), &row3.citation, &Context::default()).expect("row3 resolves");
+    let tbl_cross = goodfetch_protocol::page::PassageRef {
+        source_sha256: tbl_pass.source_sha256,
+        extraction: tbl_pass.extraction.id,
+        start: row1.citation.start,
+        end: row3.citation.end,
+        unit: RangeUnit::Utf8Bytes,
+        page: None,
+        excerpt: None,
+    };
+    assert_eq!(
+        resolve_passage(&doc(table_html), &tbl_cross, &Context::default())
+            .expect_err("table crossing redacted row 2 must fail")
+            .reason,
+        PassageRejectionReason::UnavailableContent
+    );
+}
+
+fn assert_adv_r4_04_blockquote(md_only: &FormatsRequest, req: &FormatsRequest) {
+    // adv_r4_04c: `<blockquote>` with redacted middle `<p>`.
+    let quote_html = r#"<!doctype html><html><head><title>Quote</title></head><body><article>
+<p>Introductory paragraph ensuring readability retains the multi-paragraph blockquote.</p>
+<blockquote>
+<p>First quoted paragraph with public prose preserved cleanly.</p>
+<p data-goodfetch-unavailable="Redacted">Secret quoted paragraph that must never appear.</p>
+<p>Third quoted paragraph with public prose preserved cleanly.</p>
+</blockquote>
+</article></body></html>"#;
+    let q_res = formats(&doc(quote_html), req, &Context::default());
+    assert_eq!(
+        q_res.markdown,
+        formats(&doc(quote_html), md_only, &Context::default()).markdown
+    );
+    let q_pass = q_res.passages.expect("quote passages");
+    let q1 = q_pass
+        .passages
+        .iter()
+        .find(|p| p.excerpt.contains("First quoted paragraph"))
+        .expect("quote 1");
+    let q3 = q_pass
+        .passages
+        .iter()
+        .find(|p| p.excerpt.contains("Third quoted paragraph"))
+        .expect("quote 3");
+    assert!(
+        q_pass.passages.iter().all(|p| p.excerpt.trim() != ">"),
+        "bare quote separator leaked as passage: {:#?}",
+        q_pass.passages
+    );
+    assert_eq!(q_pass.unavailable_ranges.len(), 1);
+    assert_eq!(q_pass.unavailable_ranges[0].start, q1.citation.end);
+    resolve_passage(&doc(quote_html), &q1.citation, &Context::default()).expect("q1 resolves");
+    resolve_passage(&doc(quote_html), &q3.citation, &Context::default()).expect("q3 resolves");
+    let q_cross = goodfetch_protocol::page::PassageRef {
+        source_sha256: q_pass.source_sha256,
+        extraction: q_pass.extraction.id,
+        start: q1.citation.start,
+        end: q3.citation.end,
+        unit: RangeUnit::Utf8Bytes,
+        page: None,
+        excerpt: None,
+    };
+    assert_eq!(
+        resolve_passage(&doc(quote_html), &q_cross, &Context::default())
+            .expect_err("blockquote crossing redacted paragraph must fail")
+            .reason,
+        PassageRejectionReason::UnavailableContent
+    );
+}
+
+fn assert_adv_r4_04_inline_span(md_only: &FormatsRequest, req: &FormatsRequest) {
+    // adv_r4_04d: inline `<span data-goodfetch-unavailable="Redacted">` inside `<p>`.
+    let inline_html = r#"<!doctype html><html><head><title>Inline</title></head><body><article>
+<p>Opening public context paragraph with plenty of words for readability extraction.</p>
+<p>Public prefix text <span data-goodfetch-unavailable="Redacted">SECRET INLINE</span> public suffix text.</p>
+<p>Closing public context paragraph with plenty of words for readability extraction.</p>
+</article></body></html>"#;
+    let in_res = formats(&doc(inline_html), req, &Context::default());
+    assert_eq!(
+        in_res.markdown,
+        formats(&doc(inline_html), md_only, &Context::default()).markdown
+    );
+    let in_md = in_res.markdown.as_deref().expect("inline md");
+    assert!(!in_md.contains("SECRET INLINE"), "{in_md}");
+    let line = "Public prefix text public suffix text.";
+    let line_start = in_md.find(line).expect("merged inline line");
+    let line_end = line_start + line.len();
+    let in_pass = in_res.passages.expect("inline passages");
+    assert_eq!(in_pass.unavailable_ranges.len(), 1);
+    let u = &in_pass.unavailable_ranges[0];
+    assert_eq!(u.start, u.end);
+    let u_pos = usize::try_from(u.start).unwrap();
+    assert!(
+        u_pos > line_start && u_pos < line_end,
+        "inline unavailable offset {u_pos} must sit inside [{line_start}, {line_end})"
+    );
+    assert!(in_md.is_char_boundary(u_pos));
+    assert!(
+        in_pass
+            .passages
+            .iter()
+            .all(|p| !p.excerpt.contains("Public prefix text")),
+        "tainted inline paragraph must be excluded from passages"
+    );
+    let in_cross = goodfetch_protocol::page::PassageRef {
+        source_sha256: in_pass.source_sha256.clone(),
+        extraction: in_pass.extraction.id.clone(),
+        start: line_start as u64,
+        end: line_end as u64,
+        unit: RangeUnit::Utf8Bytes,
+        page: None,
+        excerpt: None,
+    };
+    assert_eq!(
+        resolve_passage(&doc(inline_html), &in_cross, &Context::default())
+            .expect_err("inline redacted span must reject full line")
+            .reason,
+        PassageRejectionReason::UnavailableContent
+    );
+    let in_prefix = goodfetch_protocol::page::PassageRef {
+        source_sha256: in_pass.source_sha256,
+        extraction: in_pass.extraction.id,
+        start: line_start as u64,
+        end: u.start,
+        unit: RangeUnit::Utf8Bytes,
+        page: None,
+        excerpt: None,
+    };
+    resolve_passage(&doc(inline_html), &in_prefix, &Context::default())
+        .expect("public prefix before inline redaction resolves");
+}
+
+fn assert_adv_r4_04_nested_ul(md_only: &FormatsRequest, req: &FormatsRequest) {
+    // adv_r4_04e: nested `<ul>` with redacted inner `<li>`.
+    let nested_ul_html = r#"<!doctype html><html><head><title>NestedList</title></head><body><article>
+<p>Introductory paragraph ensuring readability retains the nested unordered list.</p>
+<ul>
+<li>Outer item public text
+  <ul>
+    <li>Inner first item public text with sufficient length.</li>
+    <li data-goodfetch-unavailable="Redacted">Inner secret item that must not appear.</li>
+    <li>Inner third item public text with sufficient length.</li>
+  </ul>
+</li>
+</ul>
+</article></body></html>"#;
+    let nu_res = formats(&doc(nested_ul_html), req, &Context::default());
+    assert_eq!(
+        nu_res.markdown,
+        formats(&doc(nested_ul_html), md_only, &Context::default()).markdown
+    );
+    let nu_pass = nu_res.passages.expect("nested ul passages");
+    let inner1 = nu_pass
+        .passages
+        .iter()
+        .find(|p| p.excerpt.contains("Inner first item"))
+        .expect("nested inner 1");
+    let inner3 = nu_pass
+        .passages
+        .iter()
+        .find(|p| p.excerpt.contains("Inner third item"))
+        .expect("nested inner 3");
+    assert_eq!(nu_pass.unavailable_ranges.len(), 1);
+    assert_eq!(nu_pass.unavailable_ranges[0].start, inner1.citation.end);
+    resolve_passage(&doc(nested_ul_html), &inner1.citation, &Context::default())
+        .expect("nested inner 1 resolves");
+    resolve_passage(&doc(nested_ul_html), &inner3.citation, &Context::default())
+        .expect("nested inner 3 resolves");
+    let nu_cross = goodfetch_protocol::page::PassageRef {
+        source_sha256: nu_pass.source_sha256,
+        extraction: nu_pass.extraction.id,
+        start: inner1.citation.start,
+        end: inner3.citation.end,
+        unit: RangeUnit::Utf8Bytes,
+        page: None,
+        excerpt: None,
+    };
+    assert_eq!(
+        resolve_passage(&doc(nested_ul_html), &nu_cross, &Context::default())
+            .expect_err("crossing redacted nested ul item must fail")
+            .reason,
+        PassageRejectionReason::UnavailableContent
+    );
+}
+
+fn assert_adv_r4_04_containers_for_slice(content_slice: &str) {
+    let md_only: FormatsRequest = serde_json::from_value(json!({
+        "markdown": { "content": content_slice }
+    }))
+    .unwrap();
+    let req: FormatsRequest = serde_json::from_value(json!({
+        "markdown": { "content": content_slice },
+        "passages": true
+    }))
+    .unwrap();
+    assert_adv_r4_04_ol(&md_only, &req);
+    assert_adv_r4_04_table(&md_only, &req);
+    assert_adv_r4_04_blockquote(&md_only, &req);
+    assert_adv_r4_04_inline_span(&md_only, &req);
+    assert_adv_r4_04_nested_ul(&md_only, &req);
+}
+
+/// Regression (R4 B2 / `adv_r4_04a..e`): `<ol>`, `<table>` (including hoisted
+/// `<thead>`), `<blockquote>`, inline `<p><span>`, and nested `<ul>` preserve
+/// exact page attribution and zero-width unavailable boundaries in both `full`
+/// and `main` extractions.
+#[test]
+fn container_and_inline_redactions_preserve_exact_boundaries_in_full_and_main() {
+    assert_adv_r4_04_containers_for_slice("full");
+    assert_adv_r4_04_containers_for_slice("main");
+}
+
+/// Regression (R4 N2 / `adv_r4_05a..f`): `CommonMark` §6.3 inline link
+/// validation and paragraph-block scanning prevent collisions with malformed
+/// destinations, trailing tokens, multi-line inline code spans, and multi-line
+/// numeric link reference definitions.
+#[test]
+fn numbered_links_enforces_commonmark_6_3_and_multiline_code_and_labels() {
+    // adv_r4_05a: unescaped space in image bare destination keeps `1` reserved.
+    let out_a = number_markdown_links("See ![1](foo bar) and [New](https://new.test).");
+    assert!(out_a.contains("![1](foo bar)"), "{out_a}");
+    assert!(out_a.contains("[New][2]"), "{out_a}");
+    assert!(out_a.contains("[2]: https://new.test\n"), "{out_a}");
+    assert!(!out_a.contains("[1]: "), "{out_a}");
+
+    // adv_r4_05b: trailing token after quoted title keeps `1` reserved.
+    let out_b = number_markdown_links(
+        "See ![1](https://img.test \"title\" extra) and [New](https://new.test).",
+    );
+    assert!(
+        out_b.contains("![1](https://img.test \"title\" extra)"),
+        "{out_b}"
+    );
+    assert!(out_b.contains("[New][2]"), "{out_b}");
+    assert!(!out_b.contains("[1]: "), "{out_b}");
+
+    // adv_r4_05c: unescaped space in link bare destination is not rewritten and reserves `1`.
+    let out_c = number_markdown_links("See [1](foo bar) and [New](https://new.test).");
+    assert!(out_c.contains("[1](foo bar)"), "{out_c}");
+    assert!(out_c.contains("[New][2]"), "{out_c}");
+    assert!(!out_c.contains("[1]: "), "{out_c}");
+
+    // adv_r4_05d: multi-line inline code span does not swallow `[1]` on line 2,
+    // and inline links inside multi-line code spans stay untouched.
+    let out_d = number_markdown_links("Start `code\nend` [1] `more` and [New](https://new.test).");
+    assert!(out_d.contains("[New][2]"), "{out_d}");
+    assert!(!out_d.contains("[1]: "), "{out_d}");
+    let out_d2 = number_markdown_links(
+        "Start `code\n[Skip](https://skip.test)` and [Keep](https://keep.test).",
+    );
+    assert!(out_d2.contains("[Skip](https://skip.test)"), "{out_d2}");
+    assert!(out_d2.contains("[Keep][1]"), "{out_d2}");
+
+    // adv_r4_05e: multi-line CommonMark §4.7 numeric link label `[\n1]:` reserves `1`.
+    let out_e = number_markdown_links("[\n1]: https://old.test\n\nSee [New](https://new.test).");
+    assert!(out_e.contains("[New][2]"), "{out_e}");
+    assert!(!out_e.contains("[1]: "), "{out_e}");
+
+    // adv_r4_05f: trailing non-title token after `<...>` destination keeps `1` reserved.
+    let out_f =
+        number_markdown_links("See ![1](<https://img.test> extra) and [New](https://new.test).");
+    assert!(out_f.contains("![1](<https://img.test> extra)"), "{out_f}");
+    assert!(out_f.contains("[New][2]"), "{out_f}");
+    assert!(!out_f.contains("[1]: "), "{out_f}");
+}

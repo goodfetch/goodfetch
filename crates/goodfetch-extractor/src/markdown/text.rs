@@ -110,34 +110,6 @@ pub(super) fn append_normalized_content(output: &mut String, content: &str, is_p
     output.push_str(slice);
 }
 
-pub(super) fn join_blocks(contents: &[String]) -> String {
-    let capacity = contents.iter().map(String::len).sum();
-    let mut result = String::with_capacity(capacity);
-
-    for content in contents {
-        let content_len = content.len();
-        if content_len == 0 {
-            continue;
-        }
-
-        let result_len = result.len();
-        let left = result.trim_end_matches('\n');
-        let right = content.trim_start_matches('\n');
-
-        let max_trimmed_newlines = (result_len - left.len()).max(content_len - right.len());
-        let separator_newlines = max_trimmed_newlines.min(2);
-
-        result.truncate(left.len());
-        if separator_newlines == 1 {
-            result.push('\n');
-        } else if separator_newlines == 2 {
-            result.push_str("\n\n");
-        }
-        result.push_str(right);
-    }
-    result
-}
-
 pub(super) fn indent_text_except_first_line(
     text: &str,
     indent: usize,

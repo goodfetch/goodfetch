@@ -19,7 +19,9 @@ use goodfetch_protocol::page::{
 use sha2::{Digest as _, Sha256};
 
 pub(crate) use self::markers::{
-    RawPageMarker, align_page_markers, collect_and_redact_page_markers, redact_unavailable_nodes,
+    DomMarkerMap, NodeMeta, TextSplit, UnavailableMark, collect_and_redact_dom_markers,
+    collect_article_page_markers, has_marker_attr_hint, has_unavailable_attr_hint,
+    redact_unavailable_nodes,
 };
 use crate::extractor::ExtractorIdentity;
 
@@ -422,6 +424,37 @@ fn breaks_for_unavailable(block_end: usize, cur_end: usize, ranges: &[Unavailabl
     })
 }
 
+/// Whether appending the line `[cur_start, cur_end)` to a block spanning
+/// `[block_start, block_end)` crosses a page-span boundary.
+fn breaks_for_page(
+    block_start: usize,
+    block_end: usize,
+    cur_start: usize,
+    cur_end: usize,
+    page_spans: &[PageByteSpan],
+) -> bool {
+    if page_spans.is_empty() {
+        return false;
+    }
+    let prev_page = page_for_range(page_spans, block_start, block_end);
+    let next_page = page_for_range(page_spans, cur_start, cur_end);
+    prev_page != next_page
+        || (prev_page.is_some() && page_for_range(page_spans, block_start, cur_end) != prev_page)
+}
+
+/// Whether `line` consists only of blockquote `>` markers and spaces/tabs
+/// (e.g. a bare `> ` separator line inside a multi-paragraph blockquote).
+pub(crate) fn is_bare_blockquote_line(line: &str) -> bool {
+    let mut saw_gt = false;
+    for byte in line.bytes() {
+        match byte {
+            b'>' => saw_gt = true,
+            b' ' | b'\t' => {}
+            _ => return false,
+        }
+    }
+    saw_gt
+}
 /// Computes the active heading hierarchy at `offset` in canonical `markdown`,
 /// ignoring lines covered by non-empty unavailable ranges.
 fn heading_path_at(
@@ -512,10 +545,11 @@ pub(crate) fn segment_markdown(
     let len = markdown.len();
 
     while pos < len {
-        // Skip blank lines between blocks.
+        // Skip blank lines and leading bare blockquote separators between blocks.
         let line_end = next_line_end(markdown, pos);
         let line = strip_line_ending(&markdown[pos..line_end]);
         if line.trim().is_empty()
+            || is_bare_blockquote_line(line)
             || overlaps_non_empty_unavailable(pos, pos + line.len(), unavailable_ranges)
         {
             pos = line_end;
@@ -565,6 +599,7 @@ pub(crate) fn segment_markdown(
                 pos,
                 line_end,
                 line.len(),
+                page_spans,
                 unavailable_ranges,
                 |cur_line, _, _| cur_line.trim_start().starts_with('|'),
             );
@@ -593,6 +628,7 @@ pub(crate) fn segment_markdown(
             pos,
             line_end,
             line.len(),
+            page_spans,
             unavailable_ranges,
             |cur_line, cursor, next_end| {
                 parse_atx_heading(cur_line).is_none()
@@ -646,6 +682,7 @@ fn consume_lines_while(
     pos: usize,
     line_end: usize,
     first_len: usize,
+    page_spans: &[PageByteSpan],
     unavailable_ranges: &[UnavailableRange],
     mut should_continue: impl FnMut(&str, usize, usize) -> bool,
 ) -> (usize, usize) {
@@ -658,6 +695,7 @@ fn consume_lines_while(
         let cur_end = cursor + cur_line.len();
         if cur_line.trim().is_empty()
             || breaks_for_unavailable(block_end, cur_end, unavailable_ranges)
+            || breaks_for_page(pos, block_end, cursor, cur_end, page_spans)
             || !should_continue(cur_line, cursor, next_end)
         {
             break;
@@ -682,7 +720,7 @@ fn next_line_end(text: &str, pos: usize) -> usize {
 
 /// Parses a `CommonMark` §4.2 ATX heading (0..=3 leading spaces, 1..=6 `#`,
 /// space/tab/EOL, optional closing `#` sequence preceded by space/tab).
-fn parse_atx_heading(line: &str) -> Option<(u8, &str)> {
+pub(crate) fn parse_atx_heading(line: &str) -> Option<(u8, &str)> {
     let line = strip_line_ending(line);
     let spaces = line.bytes().take_while(|&b| b == b' ').count();
     if spaces > 3 {

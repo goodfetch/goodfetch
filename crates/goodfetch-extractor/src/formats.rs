@@ -10,10 +10,11 @@ use crate::contacts::contacts;
 use crate::extractor::{Article, Chosen, Extractor, ExtractorIdentity};
 use crate::light::light;
 use crate::main_content::{main_content, main_text_length};
-use crate::markdown::markdown;
+use crate::markdown::{markdown, markdown_with_markers};
 use crate::passages::{
-    self, RawPageMarker, align_page_markers, collect_and_redact_page_markers,
-    content_from_extraction_id, extraction_identity, links::number_markdown_links,
+    self, CanonicalExtraction, DomMarkerMap, collect_and_redact_dom_markers,
+    collect_article_page_markers, content_from_extraction_id, extraction_identity,
+    has_marker_attr_hint, has_unavailable_attr_hint, links::number_markdown_links,
     redact_unavailable_nodes, resolve_in_canonical, source_sha256,
 };
 use crate::plan::{Demand, Plan, Reader};
@@ -285,7 +286,7 @@ fn measured(
         || plan.runs(Reader::CleanedTree)
         || plan.runs(Reader::MainContent))
     .then(tree_of);
-    let (cleaned, references, page_markers, whole) = read_cleaned_tree(&TreeReadInput {
+    let (cleaned, references, dom_markers, whole) = read_cleaned_tree(&TreeReadInput {
         document,
         request,
         plan,
@@ -322,7 +323,7 @@ fn measured(
             main_source,
             lists: whole.lists.as_ref(),
             full: whole.full,
-            page_markers: &page_markers,
+            dom_markers: dom_markers.as_ref(),
             clean_up_version: clean_up.and_then(CleanUp::version),
             extractor_identity: context.extractor.identity(),
             work,
@@ -372,7 +373,7 @@ struct TreeReadInput<'a> {
 
 fn read_cleaned_tree(
     input: &TreeReadInput<'_>,
-) -> (Option<String>, References, Vec<RawPageMarker>, Whole) {
+) -> (Option<String>, References, Option<DomMarkerMap>, Whole) {
     let &TreeReadInput {
         document,
         request,
@@ -397,20 +398,17 @@ fn read_cleaned_tree(
     {
         merge_texts(tree);
     }
-    let page_markers = if let Some(tree) = tree {
-        let (markers, redacted) = if needs_canonical {
-            collect_and_redact_page_markers(tree)
-        } else if has_unavailable_attr_hint(document.html) {
-            (Vec::new(), redact_unavailable_nodes(tree))
+    let dom_markers = if let Some(tree) = tree {
+        if needs_canonical && has_marker_attr_hint(document.html) {
+            collect_and_redact_dom_markers(tree).0
         } else {
-            (Vec::new(), false)
-        };
-        if redacted {
-            merge_texts(tree);
+            if has_unavailable_attr_hint(document.html) && redact_unavailable_nodes(tree) {
+                merge_texts(tree);
+            }
+            None
         }
-        markers
     } else {
-        Vec::new()
+        None
     };
     let whole = tree
         .map(|tree| {
@@ -420,12 +418,13 @@ fn read_cleaned_tree(
                 full_markdown,
                 resolve_content,
                 wants_passages,
+                dom_markers.as_ref(),
                 document.base_url,
                 work,
             )
         })
         .unwrap_or_default();
-    (cleaned, references, page_markers, whole)
+    (cleaned, references, dom_markers, whole)
 }
 
 #[expect(
@@ -496,29 +495,14 @@ struct MarkdownPassagesInput<'a> {
     main: Option<&'a Article>,
     main_source: Option<MainContentSource>,
     lists: Option<&'a PageLists>,
-    full: Option<String>,
-    page_markers: &'a [RawPageMarker],
+    full: Option<CanonicalExtraction>,
+    dom_markers: Option<&'a DomMarkerMap>,
     clean_up_version: Option<&'a str>,
     extractor_identity: ExtractorIdentity,
     work: &'a CountedWork,
 }
 
 type MarkdownPassagesOutput = (Option<String>, Option<Passages>, Option<ResolvedPassage>);
-
-fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
-    let Some((&first, rest)) = needle.split_first() else {
-        return true;
-    };
-    haystack.windows(needle.len()).any(|window| {
-        window[0].eq_ignore_ascii_case(&first) && window[1..].eq_ignore_ascii_case(rest)
-    })
-}
-
-fn has_unavailable_attr_hint(html: &str) -> bool {
-    let bytes = html.as_bytes();
-    contains_ascii_ignore_case(bytes, b"goodfetch-unavailable")
-        || contains_ascii_ignore_case(bytes, b"page-unavailable")
-}
 
 fn wants_slice(
     request: &FormatsRequest,
@@ -531,34 +515,66 @@ fn wants_slice(
         || resolve_content == Some(slice)
 }
 
-fn take_or_clone_slice(
-    canonical_main: &mut Option<String>,
-    canonical_fit: &mut Option<String>,
-    canonical_full: &mut Option<String>,
-    slice: MarkdownContent,
-    take: bool,
-) -> String {
-    let slot = match slice {
-        MarkdownContent::Main => canonical_main,
-        MarkdownContent::Full => canonical_full,
-        MarkdownContent::Fit => canonical_fit,
-    };
-    if take {
-        slot.take().unwrap_or_default()
-    } else {
-        slot.as_deref().unwrap_or_default().to_owned()
+struct CanonicalSlices {
+    main: Option<CanonicalExtraction>,
+    fit: Option<CanonicalExtraction>,
+    full: Option<CanonicalExtraction>,
+}
+
+impl CanonicalSlices {
+    fn get(&self, slice: MarkdownContent) -> Option<&CanonicalExtraction> {
+        match slice {
+            MarkdownContent::Main => self.main.as_ref(),
+            MarkdownContent::Full => self.full.as_ref(),
+            MarkdownContent::Fit => self.fit.as_ref(),
+        }
+    }
+
+    fn slot_mut(&mut self, slice: MarkdownContent) -> &mut Option<CanonicalExtraction> {
+        match slice {
+            MarkdownContent::Main => &mut self.main,
+            MarkdownContent::Full => &mut self.full,
+            MarkdownContent::Fit => &mut self.fit,
+        }
     }
 }
 
+fn render_article_canonical(
+    article: &Article,
+    dom_markers: Option<&DomMarkerMap>,
+    needs_canonical: bool,
+) -> CanonicalExtraction {
+    if article.preserves_node_ids {
+        if let Some(markers) = dom_markers {
+            return markdown_with_markers(article.nodes(), markers);
+        }
+    } else if needs_canonical
+        && let Some(article_markers) = collect_article_page_markers(article.root())
+    {
+        return markdown_with_markers(article.nodes(), &article_markers);
+    }
+    CanonicalExtraction {
+        markdown: markdown(article.nodes()),
+        page_spans: Vec::new(),
+        unavailable_ranges: Vec::new(),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal slice builder sharing already-collected DOM state"
+)]
 fn build_canonical_slices(
     request: &FormatsRequest,
     resolve_content: Option<MarkdownContent>,
     wants_passages: bool,
+    needs_canonical: bool,
     main: Option<&Article>,
     lists: Option<&PageLists>,
-    full: Option<String>,
+    full: Option<CanonicalExtraction>,
+    dom_markers: Option<&DomMarkerMap>,
     work: &CountedWork,
-) -> (Option<String>, Option<String>, Option<String>) {
+) -> CanonicalSlices {
     let canonical_main = wants_slice(
         request,
         resolve_content,
@@ -566,7 +582,7 @@ fn build_canonical_slices(
         MarkdownContent::Main,
     )
     .then(|| {
-        main.map(|article| markdown(article.nodes()))
+        main.map(|article| render_article_canonical(article, dom_markers, needs_canonical))
             .unwrap_or_default()
     });
     let canonical_fit = wants_slice(
@@ -576,17 +592,21 @@ fn build_canonical_slices(
         MarkdownContent::Fit,
     )
     .then(|| match (main, lists) {
-        (Some(article), Some(lists)) if fit(article, lists, work) => markdown(article.nodes()),
-        _ => String::new(),
+        (Some(article), Some(lists)) if fit(article, lists, work) => {
+            render_article_canonical(article, dom_markers, needs_canonical)
+        }
+        _ => CanonicalExtraction::default(),
     });
-    (canonical_main, canonical_fit, full)
+    CanonicalSlices {
+        main: canonical_main,
+        fit: canonical_fit,
+        full,
+    }
 }
 
 fn render_requested_markdown(
     request: &FormatsRequest,
-    canonical_main: &mut Option<String>,
-    canonical_fit: &mut Option<String>,
-    canonical_full: &mut Option<String>,
+    slices: &mut CanonicalSlices,
     passages_slice: Option<MarkdownContent>,
     resolve_slice: Option<MarkdownContent>,
 ) -> Option<String> {
@@ -594,20 +614,17 @@ fn render_requested_markdown(
         let slice = format.content();
         let still_needed = passages_slice == Some(slice) || resolve_slice == Some(slice);
         if format.numbered_links() {
-            let raw = match slice {
-                MarkdownContent::Main => canonical_main.as_deref().unwrap_or_default(),
-                MarkdownContent::Full => canonical_full.as_deref().unwrap_or_default(),
-                MarkdownContent::Fit => canonical_fit.as_deref().unwrap_or_default(),
-            };
+            let raw = slices.get(slice).map_or("", |c| c.markdown.as_str());
             number_markdown_links(raw)
         } else {
-            take_or_clone_slice(
-                canonical_main,
-                canonical_fit,
-                canonical_full,
-                slice,
-                !still_needed,
-            )
+            let slot = slices.slot_mut(slice);
+            if still_needed {
+                slot.as_ref()
+                    .map(|c| c.markdown.clone())
+                    .unwrap_or_default()
+            } else {
+                slot.take().map(|c| c.markdown).unwrap_or_default()
+            }
         }
     })
 }
@@ -625,47 +642,37 @@ fn build_markdown_and_passages(
         main_source,
         lists,
         full,
-        page_markers,
+        dom_markers,
         clean_up_version,
         extractor_identity,
         work,
     } = input;
 
     let wants_passages = request.passages.is_some() || selection.is_some();
-    let (mut canonical_main, mut canonical_fit, mut canonical_full) = build_canonical_slices(
+    let needs_canonical = wants_passages || resolve.is_some();
+    let mut slices = build_canonical_slices(
         request,
         resolve_content,
         wants_passages,
+        needs_canonical,
         main,
         lists,
         full,
+        dom_markers,
         work,
     );
 
     // Fast path for ordinary F1 reads: move the owned Markdown String directly
     // with zero extra allocation or clone.
-    if !wants_passages && resolve.is_none() {
-        let markdown_out = render_requested_markdown(
-            request,
-            &mut canonical_main,
-            &mut canonical_fit,
-            &mut canonical_full,
-            None,
-            None,
-        );
+    if !needs_canonical {
+        let markdown_out = render_requested_markdown(request, &mut slices, None, None);
         return Ok((markdown_out, None, None));
     }
 
     let passages_slice = wants_passages.then(|| request.passages_content());
     let resolve_slice = resolve.map(|_| resolve_content.unwrap_or(MarkdownContent::Main));
-    let markdown_out = render_requested_markdown(
-        request,
-        &mut canonical_main,
-        &mut canonical_fit,
-        &mut canonical_full,
-        passages_slice,
-        resolve_slice,
-    );
+    let markdown_out =
+        render_requested_markdown(request, &mut slices, passages_slice, resolve_slice);
 
     let source_digest = source_sha256(document_html.as_bytes());
     let identity_for = |slice: MarkdownContent| {
@@ -677,18 +684,12 @@ fn build_markdown_and_passages(
         };
         extraction_identity(extractor_identity.clone(), slice, clean_up_version, src)
     };
+    let empty_canonical = CanonicalExtraction::default();
 
     let passages_out = passages_slice.map(|slice| {
-        let md = take_or_clone_slice(
-            &mut canonical_main,
-            &mut canonical_fit,
-            &mut canonical_full,
-            slice,
-            resolve_slice != Some(slice),
-        );
-        let canonical = align_page_markers(md, page_markers);
+        let canonical = slices.get(slice).unwrap_or(&empty_canonical);
         passages::extract_passages_with_selection(
-            &canonical,
+            canonical,
             source_digest.clone(),
             identity_for(slice),
             selection,
@@ -697,17 +698,10 @@ fn build_markdown_and_passages(
 
     let resolved_out = match (resolve, resolve_slice) {
         (Some(citation), Some(slice)) => {
-            let md = take_or_clone_slice(
-                &mut canonical_main,
-                &mut canonical_fit,
-                &mut canonical_full,
-                slice,
-                true,
-            );
-            let canonical = align_page_markers(md, page_markers);
+            let canonical = slices.get(slice).unwrap_or(&empty_canonical);
             Some(resolve_in_canonical(
                 citation,
-                &canonical,
+                canonical,
                 &source_digest,
                 identity_for(slice),
             )?)
@@ -755,8 +749,8 @@ fn as_it_stands(
 /// the main-content step consumes its tree.
 #[derive(Default)]
 struct Whole {
-    /// Its Markdown, of its whole body.
-    full: Option<String>,
+    /// Its Markdown (and tracked page/unavailable spans when requested), of its whole body.
+    full: Option<CanonicalExtraction>,
     tables: Option<Vec<Table>>,
     /// Its JSON-LD and microdata.
     structured: Option<(Vec<serde_json::Value>, Vec<MicrodataItem>)>,
@@ -768,12 +762,17 @@ struct Whole {
 impl Whole {
     /// What `request` reads of `tree`, the page whose base URL is
     /// `base_url`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal whole-tree reader mirroring TreeReadInput fields"
+    )]
     fn read(
         tree: &ParsedHtml,
         request: &FormatsRequest,
         full_markdown: bool,
         resolve_content: Option<MarkdownContent>,
         wants_passages: bool,
+        dom_markers: Option<&DomMarkerMap>,
         base_url: &str,
         work: &CountedWork,
     ) -> Self {
@@ -786,7 +785,14 @@ impl Whole {
         Self {
             full: full_markdown.then(|| {
                 tree.body()
-                    .map(|body| markdown(body.children_it(false)))
+                    .map(|body| match dom_markers {
+                        Some(markers) => markdown_with_markers(body.children_it(false), markers),
+                        None => CanonicalExtraction {
+                            markdown: markdown(body.children_it(false)),
+                            page_spans: Vec::new(),
+                            unavailable_ranges: Vec::new(),
+                        },
+                    })
                     .unwrap_or_default()
             }),
             tables: request.tables.map(|Asked| tables(tree, work)),

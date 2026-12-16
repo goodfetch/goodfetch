@@ -7,12 +7,11 @@
 //! without a `<code>` element is a fenced code block, a table whose rows
 //! start with a row header (`<th>` beside `<td>`) keeps every cell, and a
 //! heading containing `<br>` stays on one line.
-//!
-//! Size: one concern, direct `dom_query` Markdown traversal and element
-//! rendering (headings, blocks, lists, code, links, images, and GFM tables)
-//! sharing one depth-bounded `WalkContext` state machine.
 
+mod elements;
+mod table;
 mod text;
+mod track;
 
 #[cfg(test)]
 mod tests;
@@ -21,14 +20,21 @@ use std::borrow::Cow;
 
 use dom_query::{NodeData as PageData, NodeRef};
 
-use self::text::{
-    append_normalized_content, compress_whitespace, decimal_digits, escape_if_needed,
-    escape_link_destination, escape_pre_text_if_needed, indent_text_except_first_line,
-    inline_code_delimiter, is_plain_text, join_blocks, longest_run, process_anchor_title,
-    strip_leading_whitespace, strip_trailing_document_whitespace, strip_trailing_whitespace,
-    trim_document_whitespace, trim_end_document_whitespace, trim_newlines, trim_output_end,
-    trim_output_end_spaces, trim_start_document_whitespace,
+use self::elements::{
+    anchor_attrs, build_inlined_anchor, format_code_block_content,
+    format_code_block_content_tracked, format_emphasis_tracked, format_inline_code_tracked,
+    math_span_text, render_anchor, render_block, render_blockquote, render_code, render_emphasis,
+    render_heading, render_img, render_li, render_ol, render_pre, render_span, render_ul,
 };
+use self::table::render_table;
+use self::text::{
+    compress_whitespace, escape_if_needed, escape_link_destination, escape_pre_text_if_needed,
+    is_plain_text, process_anchor_title, trim_newlines, trim_output_end, trim_output_end_spaces,
+};
+use self::track::{
+    NoTrack, SpanTrack, TrackSink, append_normalized_tracked, finalize_canonical_extraction,
+};
+use crate::passages::{CanonicalExtraction, DomMarkerMap, NodeMeta};
 
 /// How deep the converter walks recursively before flattening deeper
 /// descendants iteratively into their nearest ancestor that writes any
@@ -40,26 +46,49 @@ const MAX_DEPTH: usize = 256;
 /// one newline; empty when they hold no text. They are written as the body
 /// of a document of their own, as a parse of their HTML would hold them.
 pub(crate) fn markdown<'a>(nodes: impl IntoIterator<Item = NodeRef<'a>>) -> String {
+    render_nodes(nodes, &NoTrack).0
+}
+
+/// Like [`markdown`], additionally recording exact UTF-8 byte spans for every
+/// surviving DOM node in `markers` and placing zero-width unavailable
+/// boundaries in document order without post-hoc string scanning.
+pub(crate) fn markdown_with_markers<'a>(
+    nodes: impl IntoIterator<Item = NodeRef<'a>>,
+    markers: &DomMarkerMap,
+) -> CanonicalExtraction {
+    let sink = SpanTrack::new(markers);
+    let (md, spans) = render_nodes(nodes, &sink);
+    finalize_canonical_extraction(md, &spans, &markers.unavailable)
+}
+
+fn render_nodes<'a, S: TrackSink>(
+    nodes: impl IntoIterator<Item = NodeRef<'a>>,
+    sink: &S,
+) -> (String, S::Buf) {
     let mut output = String::new();
+    let mut buf = sink.new_buf();
     let mut deferred = Vec::new();
     let ctx = WalkContext {
         parent_tag: Some(TagKind::Body),
         depth: 0,
         is_pre: false,
         in_cell: false,
+        inherited_meta: None,
     };
-    walk_siblings(nodes, &mut output, &mut deferred, ctx, true);
+    walk_siblings(nodes, &mut output, &mut buf, &mut deferred, ctx, true, sink);
     if !deferred.is_empty() {
-        walk_flattened(&deferred, &mut output, ctx, false);
+        walk_flattened(&deferred, &mut output, &mut buf, ctx, false, sink);
     }
     trim_output_end(&mut output);
+    sink.truncate(&mut buf, output.len());
+    let lead = output.len() - output.trim_start_matches('\n').len();
+    let end = output.trim_end_matches('\n').len();
     trim_newlines(&mut output);
-    if output.is_empty() {
-        output
-    } else {
+    sink.trim_range(&mut buf, lead, end);
+    if !output.is_empty() {
         output.push('\n');
-        output
     }
+    (output, buf)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,10 +179,6 @@ impl TagKind {
         )
     }
 
-    /// Whether this element writes whatever child it holds: a table, a row
-    /// group, and a row write only their rows and cells, so deeper nodes
-    /// flattened past [`MAX_DEPTH`] must bubble up to an ancestor that keeps
-    /// arbitrary children.
     fn writes_any_child(self) -> bool {
         !matches!(
             self,
@@ -168,6 +193,7 @@ struct WalkContext {
     depth: usize,
     is_pre: bool,
     in_cell: bool,
+    inherited_meta: Option<NodeMeta>,
 }
 
 fn tag_of(node: NodeRef<'_>) -> Option<TagKind> {
@@ -178,12 +204,35 @@ fn tag_of(node: NodeRef<'_>) -> Option<TagKind> {
     .flatten()
 }
 
-fn walk_siblings<'a>(
+fn collect_text_segments<S: TrackSink>(
+    node: NodeRef<'_>,
+    base_offset: usize,
+    inherited: Option<NodeMeta>,
+    sink: &S,
+    segments: &mut Vec<(usize, Option<NodeMeta>)>,
+) {
+    segments.push((base_offset, sink.resolve_meta(node, inherited)));
+    if let Some(splits) = sink.node_splits(node) {
+        for split in splits {
+            segments.push((
+                base_offset + split.raw_byte_offset,
+                Some(NodeMeta {
+                    ord: split.right_ord,
+                    page: split.right_page,
+                }),
+            ));
+        }
+    }
+}
+
+fn walk_siblings<'a, S: TrackSink>(
     nodes: impl IntoIterator<Item = NodeRef<'a>>,
     output: &mut String,
+    buf: &mut S::Buf,
     deferred: &mut Vec<NodeRef<'a>>,
     ctx: WalkContext,
     is_parent_block: bool,
+    sink: &S,
 ) {
     let mut trim_leading_spaces = !ctx.is_pre && is_parent_block;
     let mut iter = nodes.into_iter().peekable();
@@ -193,13 +242,38 @@ fn walk_siblings<'a>(
             let output_len = output.len();
             if iter.peek().is_some_and(NodeRef::is_text) {
                 let mut combined = String::new();
+                let mut segments = Vec::new();
+                if sink.is_tracked() {
+                    collect_text_segments(child, 0, ctx.inherited_meta, sink, &mut segments);
+                }
                 append_text_node(child, &mut combined);
                 while let Some(next) = iter.next_if(NodeRef::is_text) {
+                    if sink.is_tracked() {
+                        collect_text_segments(
+                            next,
+                            combined.len(),
+                            ctx.inherited_meta,
+                            sink,
+                            &mut segments,
+                        );
+                    }
                     append_text_node(next, &mut combined);
                 }
-                write_text(&combined, output, ctx, trim_leading_spaces);
+                if sink.is_tracked() {
+                    sink.write_text_segments(
+                        &combined,
+                        &segments,
+                        output,
+                        buf,
+                        ctx.is_pre,
+                        ctx.parent_tag == Some(TagKind::Pre),
+                        trim_leading_spaces,
+                    );
+                } else {
+                    write_text(&combined, output, ctx, trim_leading_spaces);
+                }
             } else {
-                write_text_node(child, output, ctx, trim_leading_spaces);
+                write_text_node(child, output, buf, ctx, trim_leading_spaces, sink);
             }
             if output.len() > output_len {
                 trim_leading_spaces = false;
@@ -214,6 +288,7 @@ fn walk_siblings<'a>(
         let is_block = kind.is_block();
         if is_block {
             trim_output_end_spaces(output);
+            sink.truncate(buf, output.len());
         }
 
         let output_len = output.len();
@@ -229,19 +304,32 @@ fn walk_siblings<'a>(
                 .is_some_and(|next| can_combine_inline(child, *next))
         {
             let mut combined = first_text;
+            let mut segments = Vec::new();
+            if sink.is_tracked() {
+                let el_meta = sink.resolve_meta(child, ctx.inherited_meta);
+                if let Some(tc) = child.first_child() {
+                    collect_text_segments(tc, 0, el_meta, sink, &mut segments);
+                }
+            }
             while let Some(next) = iter.next_if(|next| can_combine_inline(child, *next)) {
                 if let Some(next_text) = single_text_child(next) {
+                    if sink.is_tracked() {
+                        let el_meta = sink.resolve_meta(next, ctx.inherited_meta);
+                        if let Some(tc) = next.first_child() {
+                            collect_text_segments(tc, combined.len(), el_meta, sink, &mut segments);
+                        }
+                    }
                     combined.push_str(&next_text);
                 }
             }
-            render_combined_inline(child, kind, &combined, output, ctx);
+            render_combined_inline(child, kind, &combined, &segments, output, buf, ctx, sink);
         } else {
-            walk_element(child, kind, output, deferred, ctx);
+            walk_element(child, kind, output, buf, deferred, ctx, sink);
         }
 
         if ctx.parent_tag.is_none_or(TagKind::writes_any_child) && !deferred.is_empty() {
             let drained = std::mem::take(deferred);
-            walk_flattened(&drained, output, ctx, false);
+            walk_flattened(&drained, output, buf, ctx, false, sink);
         }
 
         if output.len() > output_len {
@@ -258,16 +346,42 @@ fn append_text_node(node: NodeRef<'_>, buf: &mut String) {
     });
 }
 
-fn write_text_node(
+fn write_text_node<S: TrackSink>(
     node: NodeRef<'_>,
     output: &mut String,
+    buf: &mut S::Buf,
     ctx: WalkContext,
     trim_leading_spaces: bool,
+    sink: &S,
 ) {
     let _ = node.query(|n| {
-        if let PageData::Text { contents } = &n.data {
+        let PageData::Text { contents } = &n.data else {
+            return;
+        };
+        if !sink.is_tracked() {
             write_text(contents, output, ctx, trim_leading_spaces);
+            return;
         }
+        if let Some(splits) = sink.node_splits(node)
+            && !splits.is_empty()
+        {
+            let mut segments = Vec::with_capacity(splits.len() + 1);
+            collect_text_segments(node, 0, ctx.inherited_meta, sink, &mut segments);
+            sink.write_text_segments(
+                contents,
+                &segments,
+                output,
+                buf,
+                ctx.is_pre,
+                ctx.parent_tag == Some(TagKind::Pre),
+                trim_leading_spaces,
+            );
+            return;
+        }
+        let before = output.len();
+        write_text(contents, output, ctx, trim_leading_spaces);
+        let meta = sink.resolve_meta(node, ctx.inherited_meta);
+        sink.push_span(buf, before, output.len(), meta);
     });
 }
 
@@ -353,60 +467,93 @@ fn can_combine_inline(first: NodeRef<'_>, second: NodeRef<'_>) -> bool {
         .unwrap_or(false)
 }
 
-fn render_combined_inline(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal inline-merge helper mirroring walk_siblings state"
+)]
+fn render_combined_inline<S: TrackSink>(
     node: NodeRef<'_>,
     kind: TagKind,
     combined_text: &str,
+    segments: &[(usize, Option<NodeMeta>)],
     output: &mut String,
+    buf: &mut S::Buf,
     ctx: WalkContext,
+    sink: &S,
 ) {
+    let node_meta = sink.resolve_meta(node, ctx.inherited_meta);
     let child_ctx = WalkContext {
         parent_tag: Some(kind),
         depth: ctx.depth + 1,
         is_pre: ctx.is_pre || kind == TagKind::Code,
         in_cell: ctx.in_cell,
+        inherited_meta: node_meta,
     };
     let mut inner = String::new();
-    write_text(combined_text, &mut inner, child_ctx, false);
+    let mut inner_buf = sink.new_buf();
+    if sink.is_tracked() {
+        sink.write_text_segments(
+            combined_text,
+            segments,
+            &mut inner,
+            &mut inner_buf,
+            child_ctx.is_pre,
+            child_ctx.parent_tag == Some(TagKind::Pre),
+            false,
+        );
+    } else {
+        write_text(combined_text, &mut inner, child_ctx, false);
+    }
     match kind {
         TagKind::Strong => {
-            if let Some(rendered) = format_emphasis(&inner, "**") {
-                append_normalized_content(output, &rendered, ctx.is_pre);
+            if let Some((rendered, rbuf)) =
+                format_emphasis_tracked(&inner, &inner_buf, "**", node_meta, sink)
+            {
+                append_normalized_tracked(output, buf, &rendered, &rbuf, ctx.is_pre, sink);
             }
         }
         TagKind::Em => {
-            if let Some(rendered) = format_emphasis(&inner, "*") {
-                append_normalized_content(output, &rendered, ctx.is_pre);
+            if let Some((rendered, rbuf)) =
+                format_emphasis_tracked(&inner, &inner_buf, "*", node_meta, sink)
+            {
+                append_normalized_tracked(output, buf, &rendered, &rbuf, ctx.is_pre, sink);
             }
         }
         TagKind::Code => {
-            let rendered = if ctx.parent_tag == Some(TagKind::Pre) {
-                format_code_block_content(node, &inner)
+            let (rendered, rbuf) = if ctx.parent_tag == Some(TagKind::Pre) {
+                format_code_block_content_tracked(node, &inner, &inner_buf, node_meta, sink)
             } else {
-                format_inline_code(&inner)
+                format_inline_code_tracked(&inner, &inner_buf, node_meta, sink)
             };
-            append_normalized_content(output, &rendered, ctx.is_pre);
+            append_normalized_tracked(output, buf, &rendered, &rbuf, ctx.is_pre, sink);
         }
         TagKind::Span => {
             if let Some(math) = math_span_text(node, combined_text) {
-                append_normalized_content(output, &math, ctx.is_pre);
+                let mut mbuf = sink.new_buf();
+                sink.push_span(&mut mbuf, 0, math.len(), node_meta);
+                append_normalized_tracked(output, buf, &math, &mbuf, ctx.is_pre, sink);
                 return;
             }
             if !ctx.is_pre {
+                let lead = inner.len() - inner.trim_start_matches('\n').len();
+                let end = inner.trim_end_matches('\n').len();
                 trim_newlines(&mut inner);
+                sink.trim_range(&mut inner_buf, lead, end);
             }
-            append_normalized_content(output, &inner, ctx.is_pre);
+            append_normalized_tracked(output, buf, &inner, &inner_buf, ctx.is_pre, sink);
         }
-        _ => append_normalized_content(output, &inner, ctx.is_pre),
+        _ => append_normalized_tracked(output, buf, &inner, &inner_buf, ctx.is_pre, sink),
     }
 }
 
-fn walk_element<'a>(
+fn walk_element<'a, S: TrackSink>(
     node: NodeRef<'a>,
     kind: TagKind,
     output: &mut String,
+    buf: &mut S::Buf,
     deferred: &mut Vec<NodeRef<'a>>,
     ctx: WalkContext,
+    sink: &S,
 ) {
     let depth = ctx.depth + 1;
     let at_limit = depth >= MAX_DEPTH;
@@ -416,11 +563,13 @@ fn walk_element<'a>(
         return;
     }
 
+    let node_meta = sink.resolve_meta(node, ctx.inherited_meta);
     let child_ctx = WalkContext {
         parent_tag: Some(kind),
         depth,
         is_pre: ctx.is_pre || matches!(kind, TagKind::Pre | TagKind::Code),
         in_cell: ctx.in_cell || matches!(kind, TagKind::Td | TagKind::Th),
+        inherited_meta: node_meta,
     };
 
     let mut local_deferred = Vec::new();
@@ -430,8 +579,34 @@ fn walk_element<'a>(
         deferred
     };
 
-    let rendered = match kind {
-        TagKind::Heading(level) => Some(render_heading(node, level, child_ctx, active_deferred)),
+    let rendered =
+        render_element_kind(node, kind, ctx, child_ctx, node_meta, active_deferred, sink);
+
+    if let Some((content, cbuf)) = rendered {
+        append_normalized_tracked(output, buf, &content, &cbuf, ctx.is_pre, sink);
+    }
+    if !local_deferred.is_empty() {
+        walk_flattened(&local_deferred, output, buf, child_ctx, false, sink);
+    }
+}
+
+fn render_element_kind<'a, S: TrackSink>(
+    node: NodeRef<'a>,
+    kind: TagKind,
+    ctx: WalkContext,
+    child_ctx: WalkContext,
+    node_meta: Option<NodeMeta>,
+    active_deferred: &mut Vec<NodeRef<'a>>,
+    sink: &S,
+) -> Option<(String, S::Buf)> {
+    match kind {
+        TagKind::Heading(level) => Some(render_heading(
+            node,
+            level,
+            child_ctx,
+            active_deferred,
+            sink,
+        )),
         TagKind::P
         | TagKind::Body
         | TagKind::BlockContainer
@@ -441,58 +616,89 @@ fn walk_element<'a>(
         | TagKind::Tfoot
         | TagKind::Tr
         | TagKind::Th
-        | TagKind::Td => Some(render_block(node, child_ctx, active_deferred)),
-        TagKind::Pre => render_pre(node, child_ctx, active_deferred),
+        | TagKind::Td => Some(render_block(node, child_ctx, active_deferred, sink)),
+        TagKind::Pre => render_pre(node, child_ctx, active_deferred, sink),
         TagKind::Code => Some(render_code(
             node,
             ctx.parent_tag,
             child_ctx,
             active_deferred,
+            sink,
         )),
-        TagKind::A => Some(render_anchor(node, child_ctx, active_deferred)),
-        TagKind::Img => render_img(node),
-        TagKind::Ul => render_ul(node, ctx.parent_tag, child_ctx, active_deferred),
-        TagKind::Ol => render_ol(node, ctx.parent_tag, child_ctx, active_deferred),
-        TagKind::Li => Some(render_li(node, ctx.parent_tag, child_ctx, active_deferred)),
-        TagKind::Blockquote => Some(render_blockquote(node, child_ctx, active_deferred)),
-        TagKind::Strong => render_emphasis(node, "**", child_ctx, active_deferred),
-        TagKind::Em => render_emphasis(node, "*", child_ctx, active_deferred),
-        TagKind::Br => Some("  \n".to_owned()),
-        TagKind::Hr => Some("\n\n* * *\n\n".to_owned()),
-        TagKind::Table => render_table(node, ctx.in_cell, child_ctx, active_deferred),
-        TagKind::Span => Some(render_span(node, ctx.is_pre, child_ctx, active_deferred)),
+        TagKind::A => Some(render_anchor(node, child_ctx, active_deferred, sink)),
+        TagKind::Img => render_img(node).map(|s| {
+            let mut img_buf = sink.new_buf();
+            sink.push_span(&mut img_buf, 0, s.len(), node_meta);
+            (s, img_buf)
+        }),
+        TagKind::Ul => render_ul(node, ctx.parent_tag, child_ctx, active_deferred, sink),
+        TagKind::Ol => render_ol(node, ctx.parent_tag, child_ctx, active_deferred, sink),
+        TagKind::Li => Some(render_li(
+            node,
+            ctx.parent_tag,
+            child_ctx,
+            active_deferred,
+            sink,
+        )),
+        TagKind::Blockquote => Some(render_blockquote(node, child_ctx, active_deferred, sink)),
+        TagKind::Strong => render_emphasis(node, "**", child_ctx, active_deferred, sink),
+        TagKind::Em => render_emphasis(node, "*", child_ctx, active_deferred, sink),
+        TagKind::Br => {
+            let mut break_buf = sink.new_buf();
+            sink.push_span(&mut break_buf, 0, 2, node_meta);
+            Some(("  \n".to_owned(), break_buf))
+        }
+        TagKind::Hr => {
+            let mut hr_buf = sink.new_buf();
+            sink.push_span(&mut hr_buf, 2, 7, node_meta);
+            Some(("\n\n* * *\n\n".to_owned(), hr_buf))
+        }
+        TagKind::Table => render_table(node, ctx.in_cell, child_ctx, active_deferred, sink),
+        TagKind::Span => Some(render_span(
+            node,
+            ctx.is_pre,
+            child_ctx,
+            active_deferred,
+            sink,
+        )),
         TagKind::OtherInline => {
             let mut inner = String::new();
-            walk_element_children(node, &mut inner, active_deferred, child_ctx, false);
-            Some(inner)
+            let mut inline_buf = sink.new_buf();
+            walk_element_children(
+                node,
+                &mut inner,
+                &mut inline_buf,
+                active_deferred,
+                child_ctx,
+                false,
+                sink,
+            );
+            Some((inner, inline_buf))
         }
-    };
-
-    if let Some(content) = rendered {
-        append_normalized_content(output, &content, ctx.is_pre);
-    }
-    if !local_deferred.is_empty() {
-        walk_flattened(&local_deferred, output, child_ctx, false);
     }
 }
 
-fn walk_element_children<'a>(
+fn walk_element_children<'a, S: TrackSink>(
     node: NodeRef<'a>,
     output: &mut String,
+    buf: &mut S::Buf,
     deferred: &mut Vec<NodeRef<'a>>,
     child_ctx: WalkContext,
     is_parent_block: bool,
+    sink: &S,
 ) {
     if child_ctx.depth >= MAX_DEPTH {
         let children: Vec<NodeRef<'a>> = node.children_it(false).collect();
-        walk_flattened(&children, output, child_ctx, is_parent_block);
+        walk_flattened(&children, output, buf, child_ctx, is_parent_block, sink);
     } else {
         walk_siblings(
             node.children_it(false),
             output,
+            buf,
             deferred,
             child_ctx,
             is_parent_block,
+            sink,
         );
     }
 }
@@ -500,18 +706,30 @@ fn walk_element_children<'a>(
 /// Iteratively walks nodes lying deeper than [`MAX_DEPTH`], emitting each
 /// element empty followed by its children in document order so a 2 MiB
 /// stack can convert arbitrarily deep trees without losing text.
-fn walk_flattened<'a>(
+fn walk_flattened<'a, S: TrackSink>(
     roots: &[NodeRef<'a>],
     output: &mut String,
+    buf: &mut S::Buf,
     ctx: WalkContext,
     is_parent_block: bool,
+    sink: &S,
 ) {
     let mut stack: Vec<NodeRef<'a>> = roots.iter().rev().copied().collect();
     let mut trim_leading_spaces = !ctx.is_pre && is_parent_block;
     let mut pending_text = String::new();
+    let mut pending_segments: Vec<(usize, Option<NodeMeta>)> = Vec::new();
 
     while let Some(node) = stack.pop() {
         if node.is_text() {
+            if sink.is_tracked() {
+                collect_text_segments(
+                    node,
+                    pending_text.len(),
+                    ctx.inherited_meta,
+                    sink,
+                    &mut pending_segments,
+                );
+            }
             append_text_node(node, &mut pending_text);
             continue;
         }
@@ -521,7 +739,20 @@ fn walk_flattened<'a>(
 
         if !pending_text.is_empty() {
             let output_len = output.len();
-            write_text(&pending_text, output, ctx, trim_leading_spaces);
+            if sink.is_tracked() {
+                sink.write_text_segments(
+                    &pending_text,
+                    &pending_segments,
+                    output,
+                    buf,
+                    ctx.is_pre,
+                    ctx.parent_tag == Some(TagKind::Pre),
+                    trim_leading_spaces,
+                );
+                pending_segments.clear();
+            } else {
+                write_text(&pending_text, output, ctx, trim_leading_spaces);
+            }
             pending_text.clear();
             if output.len() > output_len {
                 trim_leading_spaces = false;
@@ -531,10 +762,20 @@ fn walk_flattened<'a>(
         let is_block = kind.is_block();
         if is_block {
             trim_output_end_spaces(output);
+            sink.truncate(buf, output.len());
         }
         let output_len = output.len();
         if let Some(empty_rendered) = render_empty_element(node, kind, ctx) {
-            append_normalized_content(output, &empty_rendered, ctx.is_pre);
+            let mut ebuf = sink.new_buf();
+            if sink.is_tracked() {
+                let trimmed = empty_rendered.trim_matches('\n');
+                if !trimmed.is_empty() {
+                    let lead = empty_rendered.len() - empty_rendered.trim_start_matches('\n').len();
+                    let meta = sink.resolve_meta(node, ctx.inherited_meta);
+                    sink.push_span(&mut ebuf, lead, lead + trimmed.len(), meta);
+                }
+            }
+            append_normalized_tracked(output, buf, &empty_rendered, &ebuf, ctx.is_pre, sink);
         }
         if output.len() > output_len {
             trim_leading_spaces = is_block;
@@ -544,7 +785,19 @@ fn walk_flattened<'a>(
     }
 
     if !pending_text.is_empty() {
-        write_text(&pending_text, output, ctx, trim_leading_spaces);
+        if sink.is_tracked() {
+            sink.write_text_segments(
+                &pending_text,
+                &pending_segments,
+                output,
+                buf,
+                ctx.is_pre,
+                ctx.parent_tag == Some(TagKind::Pre),
+                trim_leading_spaces,
+            );
+        } else {
+            write_text(&pending_text, output, ctx, trim_leading_spaces);
+        }
     }
 }
 
@@ -596,647 +849,4 @@ fn render_empty_element(node: NodeRef<'_>, kind: TagKind, ctx: WalkContext) -> O
         | TagKind::Span
         | TagKind::OtherInline => None,
     }
-}
-
-fn render_block<'a>(
-    node: NodeRef<'a>,
-    child_ctx: WalkContext,
-    deferred: &mut Vec<NodeRef<'a>>,
-) -> String {
-    let mut inner = String::new();
-    walk_element_children(node, &mut inner, deferred, child_ctx, true);
-    let content = inner.trim_matches('\n');
-    let mut out = String::with_capacity(content.len() + 4);
-    out.push_str("\n\n");
-    out.push_str(content);
-    out.push_str("\n\n");
-    out
-}
-
-fn render_heading<'a>(
-    node: NodeRef<'a>,
-    level: u8,
-    child_ctx: WalkContext,
-    deferred: &mut Vec<NodeRef<'a>>,
-) -> String {
-    let mut inner = String::new();
-    walk_element_children(node, &mut inner, deferred, child_ctx, true);
-    let content = trim_document_whitespace(&inner).trim_matches('\n');
-    let mut heading = String::with_capacity(usize::from(level) + 1 + content.len());
-    for _ in 0..level {
-        heading.push('#');
-    }
-    heading.push(' ');
-    heading.push_str(content);
-
-    let line = heading
-        .trim_matches('\n')
-        .lines()
-        .map(str::trim_end)
-        .collect::<Vec<_>>()
-        .join(" ");
-    format!("\n\n{line}\n\n")
-}
-
-fn render_pre<'a>(
-    node: NodeRef<'a>,
-    child_ctx: WalkContext,
-    deferred: &mut Vec<NodeRef<'a>>,
-) -> Option<String> {
-    let one_code = node.first_child().is_some_and(|first| {
-        first.next_sibling().is_none() && tag_of(first) == Some(TagKind::Code)
-    });
-    if one_code {
-        return Some(render_block(node, child_ctx, deferred));
-    }
-
-    let mut raw = String::new();
-    collect_raw_text(node, &mut raw);
-    let text = raw.trim_end_matches('\n');
-    if text.is_empty() {
-        return None;
-    }
-    let fence = "`".repeat(longest_run(text, '`').max(2) + 1);
-    Some(format!("\n\n{fence}\n{text}\n{fence}\n\n"))
-}
-
-fn collect_raw_text(root: NodeRef<'_>, text: &mut String) {
-    let mut stack: Vec<NodeRef<'_>> = root.children_it(true).collect();
-    while let Some(node) = stack.pop() {
-        let _ = node.query(|n| {
-            if let PageData::Text { contents } = &n.data {
-                text.push_str(contents);
-            }
-        });
-        if node.is_element() {
-            stack.extend(node.children_it(true));
-        }
-    }
-}
-
-fn render_code<'a>(
-    node: NodeRef<'a>,
-    parent_tag: Option<TagKind>,
-    child_ctx: WalkContext,
-    deferred: &mut Vec<NodeRef<'a>>,
-) -> String {
-    let mut inner = String::new();
-    walk_element_children(node, &mut inner, deferred, child_ctx, false);
-    if parent_tag == Some(TagKind::Pre) {
-        format_code_block_content(node, &inner)
-    } else {
-        format_inline_code(&inner)
-    }
-}
-
-fn format_code_block_content(node: NodeRef<'_>, content: &str) -> String {
-    let content = content.strip_suffix('\n').unwrap_or(content);
-    let fence = "`".repeat(longest_run(content, '`').max(2) + 1);
-    let language = find_language(node).or_else(|| node.parent().and_then(find_language));
-    let mut result = String::with_capacity(
-        fence.len() * 2 + language.as_ref().map_or(0, String::len) + content.len() + 2,
-    );
-    result.push_str(&fence);
-    if let Some(lang) = language {
-        result.push_str(&lang);
-    }
-    result.push('\n');
-    result.push_str(content);
-    result.push('\n');
-    result.push_str(&fence);
-    result
-}
-
-fn find_language(node: NodeRef<'_>) -> Option<String> {
-    node.query(|n| {
-        let PageData::Element(el) = &n.data else {
-            return None;
-        };
-        el.attrs
-            .iter()
-            .find(|attr| attr.name.local.as_ref() == "class")
-            .and_then(|attr| {
-                attr.value
-                    .split(' ')
-                    .find_map(|cls| cls.strip_prefix("language-"))
-                    .map(str::to_owned)
-            })
-    })
-    .flatten()
-}
-
-fn format_inline_code(content: &str) -> String {
-    let trimmed = trim_document_whitespace(content);
-    let delimiter = inline_code_delimiter(trimmed);
-    let needs_padding = trimmed.starts_with('`') || trimmed.ends_with('`');
-    if needs_padding {
-        format!("{delimiter} {trimmed} {delimiter}")
-    } else {
-        format!("{delimiter}{trimmed}{delimiter}")
-    }
-}
-
-fn anchor_attrs(node: NodeRef<'_>) -> (Option<String>, Option<String>) {
-    node.query(|n| {
-        let PageData::Element(el) = &n.data else {
-            return (None, None);
-        };
-        let mut href = None;
-        let mut title = None;
-        for attr in &el.attrs {
-            match attr.name.local.as_ref() {
-                "href" => href = Some(attr.value.to_string()),
-                "title" => title = Some(attr.value.to_string()),
-                _ => {}
-            }
-        }
-        (href, title)
-    })
-    .unwrap_or((None, None))
-}
-
-fn render_anchor<'a>(
-    node: NodeRef<'a>,
-    child_ctx: WalkContext,
-    deferred: &mut Vec<NodeRef<'a>>,
-) -> String {
-    let (href, title) = anchor_attrs(node);
-    let mut content = String::new();
-    walk_element_children(node, &mut content, deferred, child_ctx, false);
-    let Some(href) = href else {
-        return content;
-    };
-    let title = title.map(|t| process_anchor_title(&t));
-    let link = escape_link_destination(&href);
-    build_inlined_anchor(&content, link.as_ref(), title.as_deref())
-}
-
-fn build_inlined_anchor(content: &str, link: &str, title: Option<&str>) -> String {
-    let has_spaces = link.contains(' ');
-    let content = trim_start_document_whitespace(content);
-    let (content, trailing_ws) = strip_trailing_document_whitespace(content);
-    let mut result = String::with_capacity(
-        content.len()
-            + link.len()
-            + title.map_or(0, |t| t.len() + 3)
-            + trailing_ws.map_or(0, str::len)
-            + usize::from(has_spaces) * 2
-            + 4,
-    );
-    result.push('[');
-    result.push_str(content);
-    result.push_str("](");
-    if has_spaces {
-        result.push('<');
-    }
-    result.push_str(link);
-    if has_spaces {
-        result.push('>');
-    }
-    if let Some(title) = title {
-        result.push_str(" \"");
-        result.push_str(title);
-        result.push('"');
-    }
-    result.push(')');
-    if let Some(ws) = trailing_ws {
-        result.push_str(ws);
-    }
-    result
-}
-
-fn render_img(node: NodeRef<'_>) -> Option<String> {
-    let (link, alt, title) = node.query(|n| {
-        let PageData::Element(el) = &n.data else {
-            return (None, None, None);
-        };
-        let mut link = None;
-        let mut alt = None;
-        let mut title = None;
-        for attr in &el.attrs {
-            match attr.name.local.as_ref() {
-                "href" | "src" => link = Some(attr.value.to_string()),
-                "alt" => alt = Some(attr.value.to_string()),
-                "title" => title = Some(attr.value.to_string()),
-                _ => {}
-            }
-        }
-        (link, alt, title)
-    })?;
-    let link = link?;
-    let link = escape_link_destination(&link);
-    let has_spaces = link.contains(' ');
-    let alt = alt.map(|text| process_anchor_title(&text));
-    let title = title.map(|text| process_anchor_title(&text));
-
-    let mut result = String::with_capacity(
-        alt.as_ref().map_or(0, String::len)
-            + link.len()
-            + title.as_ref().map_or(0, |t| t.len() + 3)
-            + usize::from(has_spaces) * 2
-            + 5,
-    );
-    result.push_str("![");
-    if let Some(alt) = &alt {
-        result.push_str(alt);
-    }
-    result.push_str("](");
-    if has_spaces {
-        result.push('<');
-    }
-    result.push_str(link.as_ref());
-    if has_spaces {
-        result.push('>');
-    }
-    if let Some(title) = &title {
-        result.push_str(" \"");
-        result.push_str(title);
-        result.push('"');
-    }
-    result.push(')');
-    Some(result)
-}
-
-fn render_ul<'a>(
-    node: NodeRef<'a>,
-    parent_tag: Option<TagKind>,
-    child_ctx: WalkContext,
-    deferred: &mut Vec<NodeRef<'a>>,
-) -> Option<String> {
-    let mut inner = String::new();
-    walk_element_children(node, &mut inner, deferred, child_ctx, true);
-    wrap_list(&inner, parent_tag)
-}
-
-fn render_ol<'a>(
-    node: NodeRef<'a>,
-    parent_tag: Option<TagKind>,
-    child_ctx: WalkContext,
-    deferred: &mut Vec<NodeRef<'a>>,
-) -> Option<String> {
-    let start_idx: usize = node
-        .query(|n| {
-            let PageData::Element(el) = &n.data else {
-                return 1;
-            };
-            el.attrs
-                .iter()
-                .find(|attr| attr.name.local.as_ref() == "start")
-                .and_then(|attr| attr.value.parse::<i32>().ok())
-                .map_or(1, |value| usize::try_from(value.max(1)).unwrap_or(1))
-        })
-        .unwrap_or(1);
-
-    let mut items: Vec<(String, bool)> = Vec::new();
-    let mut li_count = 0usize;
-
-    if child_ctx.depth >= MAX_DEPTH {
-        let mut inner = String::new();
-        walk_element_children(node, &mut inner, deferred, child_ctx, true);
-        return wrap_list(&inner, parent_tag);
-    }
-
-    for child in node.children_it(false) {
-        let mut item_output = String::new();
-        let child_kind = tag_of(child);
-        if child.is_text() {
-            write_text_node(child, &mut item_output, child_ctx, true);
-            items.push((item_output, false));
-        } else if let Some(kind) = child_kind {
-            walk_element(child, kind, &mut item_output, deferred, child_ctx);
-            if !deferred.is_empty() {
-                let drained = std::mem::take(deferred);
-                walk_flattened(&drained, &mut item_output, child_ctx, false);
-            }
-            let is_li = kind == TagKind::Li;
-            if is_li {
-                li_count += 1;
-            }
-            items.push((item_output, is_li));
-        }
-    }
-
-    let highest_index = start_idx.saturating_add(li_count).saturating_sub(1);
-    let max_digits = decimal_digits(highest_index);
-    let mut curr_li_idx = start_idx.saturating_sub(1);
-
-    let contents: Vec<String> = items
-        .into_iter()
-        .map(|(text, is_li)| {
-            if !is_li {
-                return text;
-            }
-            curr_li_idx += 1;
-            let index_str = curr_li_idx.to_string();
-            let spacing_len = 1 + max_digits.saturating_sub(index_str.len());
-            let spacing = " ".repeat(spacing_len);
-            let body = text.trim_start_matches('\n');
-            let indented =
-                indent_text_except_first_line(body, index_str.len() + 1 + spacing_len, true);
-            format!("\n{index_str}.{spacing}{indented}")
-        })
-        .collect();
-
-    let joined = join_blocks(&contents);
-    wrap_list(&joined, parent_tag)
-}
-
-fn wrap_list(content: &str, parent_tag: Option<TagKind>) -> Option<String> {
-    let trimmed = content.trim_matches('\n');
-    if trimmed.is_empty() {
-        return None;
-    }
-    if parent_tag == Some(TagKind::Li) {
-        Some(format!("\n{trimmed}\n"))
-    } else {
-        Some(format!("\n\n{trimmed}\n\n"))
-    }
-}
-
-fn render_li<'a>(
-    node: NodeRef<'a>,
-    parent_tag: Option<TagKind>,
-    child_ctx: WalkContext,
-    deferred: &mut Vec<NodeRef<'a>>,
-) -> String {
-    let mut inner = String::new();
-    walk_element_children(node, &mut inner, deferred, child_ctx, true);
-    let trimmed = trim_start_document_whitespace(&inner);
-    if parent_tag == Some(TagKind::Ol) {
-        format!("\n{trimmed}\n")
-    } else {
-        let indented = indent_text_except_first_line(trimmed, 2, true);
-        format!("\n- {indented}")
-    }
-}
-
-fn render_blockquote<'a>(
-    node: NodeRef<'a>,
-    child_ctx: WalkContext,
-    deferred: &mut Vec<NodeRef<'a>>,
-) -> String {
-    let mut inner = String::new();
-    walk_element_children(node, &mut inner, deferred, child_ctx, true);
-    let content = trim_end_document_whitespace(inner.trim_start_matches('\n'));
-    let mut out = String::with_capacity(content.len() + 16);
-    out.push_str("\n\n");
-    for (idx, line) in content.lines().enumerate() {
-        if idx > 0 {
-            out.push('\n');
-        }
-        out.push_str("> ");
-        out.push_str(line);
-    }
-    out.push_str("\n\n");
-    out
-}
-
-fn render_emphasis<'a>(
-    node: NodeRef<'a>,
-    marker: &str,
-    child_ctx: WalkContext,
-    deferred: &mut Vec<NodeRef<'a>>,
-) -> Option<String> {
-    let mut inner = String::new();
-    walk_element_children(node, &mut inner, deferred, child_ctx, false);
-    format_emphasis(&inner, marker)
-}
-
-fn format_emphasis(content: &str, marker: &str) -> Option<String> {
-    if content.is_empty() {
-        return None;
-    }
-    let (content, leading) = strip_leading_whitespace(content);
-    let (content, trailing) = strip_trailing_whitespace(content);
-    if content.is_empty() {
-        return None;
-    }
-    let mut out = String::with_capacity(
-        leading.map_or(0, str::len)
-            + marker.len() * 2
-            + content.len()
-            + trailing.map_or(0, str::len),
-    );
-    if let Some(lead) = leading {
-        out.push_str(lead);
-    }
-    out.push_str(marker);
-    out.push_str(content);
-    out.push_str(marker);
-    if let Some(trail) = trailing {
-        out.push_str(trail);
-    }
-    Some(out)
-}
-
-fn math_span_text(node: NodeRef<'_>, text: &str) -> Option<String> {
-    node.query(|n| {
-        let PageData::Element(el) = &n.data else {
-            return None;
-        };
-        if el.attrs.len() != 1 || el.attrs[0].name.local.as_ref() != "class" {
-            return None;
-        }
-        match el.attrs[0].value.as_ref() {
-            "math math-inline" => Some(format!("${text}$")),
-            "math math-display" => Some(format!("$${text}$$")),
-            _ => None,
-        }
-    })
-    .flatten()
-}
-
-fn render_span<'a>(
-    node: NodeRef<'a>,
-    is_pre: bool,
-    child_ctx: WalkContext,
-    deferred: &mut Vec<NodeRef<'a>>,
-) -> String {
-    if let Some(text) = single_text_child(node)
-        && let Some(math) = math_span_text(node, &text)
-    {
-        return math;
-    }
-    let mut inner = String::new();
-    walk_element_children(node, &mut inner, deferred, child_ctx, false);
-    if !is_pre {
-        trim_newlines(&mut inner);
-    }
-    inner
-}
-
-/// A `<table>` with headers: every row's cells in order, row headers
-/// included, its first row (its `<thead>`'s when it has one) as the header
-/// row GFM requires. A table with no header cell is a layout table, and a
-/// table inside a cell cannot be a GFM table: both fall back to walking
-/// their children as block content.
-fn render_table<'a>(
-    node: NodeRef<'a>,
-    in_cell: bool,
-    child_ctx: WalkContext,
-    deferred: &mut Vec<NodeRef<'a>>,
-) -> Option<String> {
-    let remaining_depth = MAX_DEPTH.saturating_sub(child_ctx.depth);
-    if in_cell || !has_header_cell(node, remaining_depth) {
-        let mut fallback = String::new();
-        walk_element_children(node, &mut fallback, deferred, child_ctx, true);
-        return Some(fallback);
-    }
-
-    let mut caption = None;
-    let mut head = Vec::new();
-    let mut body = Vec::new();
-
-    for child in node.children_it(false) {
-        match tag_of(child) {
-            Some(TagKind::Caption) => {
-                caption = Some(table_cell_text(child, TagKind::Caption, child_ctx));
-            }
-            Some(TagKind::Thead) => {
-                collect_table_rows(child, TagKind::Thead, child_ctx, deferred, &mut head);
-            }
-            Some(TagKind::Tbody) => {
-                collect_table_rows(child, TagKind::Tbody, child_ctx, deferred, &mut body);
-            }
-            Some(TagKind::Tfoot) => {
-                collect_table_rows(child, TagKind::Tfoot, child_ctx, deferred, &mut body);
-            }
-            Some(TagKind::Tr) => {
-                let row = collect_table_cells(child, child_ctx, deferred);
-                body.push(row);
-            }
-            _ => {}
-        }
-    }
-
-    let mut rows = head.into_iter().chain(body).filter(|row| !row.is_empty());
-    let header = rows.next()?;
-    let rows: Vec<Vec<String>> = rows.collect();
-    let columns = rows.iter().map(Vec::len).fold(header.len(), usize::max);
-
-    let mut written = String::from("\n\n");
-    if let Some(caption) = caption.filter(|c| !c.is_empty()) {
-        written.push_str(&caption);
-        written.push_str("\n\n");
-    }
-    push_row_line(&mut written, &header, columns);
-    push_separator_line(&mut written, columns);
-    for row in &rows {
-        push_row_line(&mut written, row, columns);
-    }
-    written.push('\n');
-    Some(written)
-}
-
-fn collect_table_rows<'a>(
-    group: NodeRef<'a>,
-    group_kind: TagKind,
-    table_ctx: WalkContext,
-    deferred: &mut Vec<NodeRef<'a>>,
-    rows: &mut Vec<Vec<String>>,
-) {
-    let group_depth = table_ctx.depth + 1;
-    if group_depth >= MAX_DEPTH {
-        deferred.extend(group.children_it(false));
-        return;
-    }
-    let group_ctx = WalkContext {
-        parent_tag: Some(group_kind),
-        depth: group_depth,
-        is_pre: table_ctx.is_pre,
-        in_cell: table_ctx.in_cell,
-    };
-    for child in group.children_it(false) {
-        if tag_of(child) == Some(TagKind::Tr) {
-            rows.push(collect_table_cells(child, group_ctx, deferred));
-        }
-    }
-}
-
-fn collect_table_cells<'a>(
-    row: NodeRef<'a>,
-    parent_ctx: WalkContext,
-    deferred: &mut Vec<NodeRef<'a>>,
-) -> Vec<String> {
-    let row_depth = parent_ctx.depth + 1;
-    if row_depth >= MAX_DEPTH {
-        deferred.extend(row.children_it(false));
-        return Vec::new();
-    }
-    let row_ctx = WalkContext {
-        parent_tag: Some(TagKind::Tr),
-        depth: row_depth,
-        is_pre: parent_ctx.is_pre,
-        in_cell: parent_ctx.in_cell,
-    };
-    let mut cells = Vec::new();
-    for cell in row.children_it(false) {
-        if let Some(kind @ (TagKind::Th | TagKind::Td)) = tag_of(cell) {
-            cells.push(table_cell_text(cell, kind, row_ctx));
-        }
-    }
-    cells
-}
-
-fn table_cell_text(cell: NodeRef<'_>, kind: TagKind, parent_ctx: WalkContext) -> String {
-    let cell_ctx = WalkContext {
-        parent_tag: Some(kind),
-        depth: parent_ctx.depth + 1,
-        is_pre: parent_ctx.is_pre,
-        in_cell: matches!(kind, TagKind::Th | TagKind::Td) || parent_ctx.in_cell,
-    };
-    let mut local_deferred = Vec::new();
-    let mut content = String::new();
-    walk_element_children(cell, &mut content, &mut local_deferred, cell_ctx, true);
-    if !local_deferred.is_empty() {
-        walk_flattened(&local_deferred, &mut content, cell_ctx, false);
-    }
-    content
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .replace('|', "\\|")
-}
-
-fn push_row_line(out: &mut String, cells: &[String], columns: usize) {
-    out.push('|');
-    for column in 0..columns {
-        out.push(' ');
-        if let Some(cell) = cells.get(column) {
-            out.push_str(cell);
-        }
-        out.push_str(" |");
-    }
-    out.push('\n');
-}
-
-fn push_separator_line(out: &mut String, columns: usize) {
-    out.push('|');
-    for _ in 0..columns {
-        out.push_str(" --- |");
-    }
-    out.push('\n');
-}
-
-/// Whether `table` has a `<th>` or `<thead>` of its own within the depth
-/// budget, outside any nested `<table>`.
-fn has_header_cell(table: NodeRef<'_>, remaining_depth: usize) -> bool {
-    if remaining_depth == 0 {
-        return false;
-    }
-    let mut stack: Vec<(NodeRef<'_>, usize)> = table
-        .children_it(true)
-        .map(|child| (child, remaining_depth - 1))
-        .collect();
-    while let Some((node, rem)) = stack.pop() {
-        match tag_of(node) {
-            Some(TagKind::Thead | TagKind::Th) => return true,
-            Some(TagKind::Table) => {}
-            Some(_) if rem > 0 => {
-                stack.extend(node.children_it(true).map(|child| (child, rem - 1)));
-            }
-            _ => {}
-        }
-    }
-    false
 }

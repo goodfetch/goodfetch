@@ -24,6 +24,7 @@ import {
   openEngine,
   openOver,
   refuseHandlersOnEdge,
+  startCallOptions,
   timeoutOf,
   toWire,
   type ClientConnection,
@@ -134,6 +135,12 @@ export interface StartCrawlOptions {
   readonly settings?: CrawlSettings | undefined;
   /** Cancels the wait for `crawl.start` to answer. */
   readonly signal?: AbortSignal | undefined;
+  /** When `false`, suppresses automatic transport resend across reconnects (ADR 0081). */
+  readonly resend?: boolean | undefined;
+  /** Optional client-side wait/dispatch timeout in milliseconds for `crawl.start`. */
+  readonly dispatchTimeout?: number | undefined;
+  /** Invoked once `crawl.start` has been written to the wire. */
+  readonly onDispatch?: (() => void) | undefined;
   /** The Response recording the crawl replays or records (ADR 0105). */
   readonly recording?: Recording | undefined;
   /**
@@ -375,7 +382,7 @@ export class Foxhound extends BaseConnection<
     const detached = options.detached === true;
     const prepared = await this.#connection.prepareRecording(options.recording);
     const recordPath = prepared.recording?.mode === "record" ? prepared.recording.path : undefined;
-    const { signal } = options;
+    const callOptions = startCallOptions(options);
     // The start carries the project file `connect()` read (ADR 0083).
     const project = this.#connection.project();
     const params: CrawlStartParams = {
@@ -400,11 +407,7 @@ export class Foxhound extends BaseConnection<
       "crawl.start",
       () => {
         warnDeprecatedSettings(params.settings);
-        return this.#crawlHost.calls.call(
-          "crawl.start",
-          params,
-          signal === undefined ? {} : { signal },
-        );
+        return this.#crawlHost.calls.call("crawl.start", params, callOptions);
       },
       (host, started) => {
         const run = new CrawlRun(host, started, crawl, this.#crawlHost, detached, recordPath);

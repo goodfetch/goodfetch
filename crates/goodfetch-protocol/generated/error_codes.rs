@@ -1053,6 +1053,11 @@ impl ErrorCode {
     /// The element the locator matched is of the wrong kind for this action, after following a `<label>` to its control where the action follows it (for example, `fill` on a `<div>`, `select_option` on an `<input>`, `set_input_files` on a `<button>`, or `uncheck` on a radio button). Fails at once without waiting; `action`, `accepts` and `found` name what was asked, what the action takes and what matched.
     pub const TARGET_UNSUPPORTED: Self = ErrorCode::from_static("target_unsupported");
 
+    /// `token_not_authorized`, in the `refused` group, not retryable.
+    ///
+    /// The Connection's Named token is revoked or its scope does not allow this operation (for example, a read-only token cannot start or stop a Run). Reconnect with an authorized token.
+    pub const TOKEN_NOT_AUTHORIZED: Self = ErrorCode::from_static("token_not_authorized");
+
     /// `too_many_calls`, in the `refused` group, retryable.
     ///
     /// The Connection already has as many calls in flight as the engine serves on one, which `max` gives, so the engine refused this call at once and did nothing for it; the calls in flight go on, and the engine still reads their `$/cancel`, their `$/credit` and the replies to its own requests. Make the call again once an earlier call ended, cancel the calls no longer needed, or open another Connection.
@@ -1286,6 +1291,7 @@ impl ErrorCode {
         Self::SKILL_INSTALL_REFUSED,
         Self::TARGET_NOT_UNIQUE,
         Self::TARGET_UNSUPPORTED,
+        Self::TOKEN_NOT_AUTHORIZED,
         Self::TOO_MANY_CALLS,
         Self::TOO_MANY_REDIRECTS,
         Self::UPGRADE_SOURCE_UNSUPPORTED,

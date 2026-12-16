@@ -14,7 +14,7 @@ use std::future::IntoFuture as _;
 use std::sync::Arc;
 use std::time::Duration;
 
-use goodfetch_collie_client::{Answer, BoxError, Error, Limits};
+use goodfetch_collie_client::{Answer, BoxError, DispatchFlag, Error, Limits};
 use goodfetch_protocol::foxhound::export::ExportFormat;
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::frontier::{Enqueued, EnqueuedLinks, HttpMethod};
@@ -901,6 +901,33 @@ impl StartCrawl {
         }
     }
 
+    /// Suppresses automatic transport replay on reconnect (ADR 0081).
+    #[doc(hidden)]
+    pub fn no_resend(self) -> Self {
+        Self {
+            start: self.start.no_resend(),
+            ..self
+        }
+    }
+
+    /// Bounds the client wait for this start RPC call (#4870).
+    #[doc(hidden)]
+    pub fn dispatch_timeout(self, timeout: Duration) -> Self {
+        Self {
+            start: self.start.dispatch_timeout(timeout),
+            ..self
+        }
+    }
+
+    /// Sets `flag` once the start request has been written to the connection.
+    #[doc(hidden)]
+    pub fn on_dispatch(self, flag: DispatchFlag) -> Self {
+        Self {
+            start: self.start.on_dispatch(flag),
+            ..self
+        }
+    }
+
     /// Starts the crawl's Run and blocks the calling thread until it is
     /// started.
     ///
@@ -1062,6 +1089,17 @@ pub struct CrawlRun {
 }
 
 impl CrawlRun {
+    pub(super) fn from_async(
+        inner: crate::CrawlRun,
+        connection: blocking::ClientConnection,
+    ) -> Self {
+        Self {
+            run: Run::from(inner.run().clone()),
+            inner,
+            connection,
+        }
+    }
+
     /// The Run's ID.
     pub fn id(&self) -> &RunId {
         self.inner.id()

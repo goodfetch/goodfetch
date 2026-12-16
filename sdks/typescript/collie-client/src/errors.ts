@@ -6,6 +6,7 @@
 // And the other way, the JSON-RPC error a request the engine sent is
 // answered with.
 import { isRecord } from "./framing.ts";
+import { markEngineReply } from "./goodfetch-error.ts";
 import {
   errorGroupClasses,
   errorGroupOfProtocolFailure,
@@ -185,7 +186,7 @@ export function errorOfReply(error: unknown, classes: ErrorClasses): GoodfetchEr
     if (retryable === false && failure.retryable) {
       Object.defineProperty(failure, "retryable", { value: false });
     }
-    return failure;
+    return markEngineReply(failure);
   }
   // A group's wire class, or a code JSON-RPC predefines, which a failure of
   // the protocol itself takes, such as `-32602` for invalid params (ADR 0079).
@@ -194,12 +195,14 @@ export function errorOfReply(error: unknown, classes: ErrorClasses): GoodfetchEr
     (wireClass === undefined
       ? undefined
       : (errorGroupOfWireClass[wireClass] ?? errorGroupOfProtocolFailure[wireClass])) ?? "internal";
-  return new errorGroupClasses[group](message, {
-    ...fields,
-    code: typeof code === "string" ? code : NO_CODE,
-    group,
-    retryable: retryable === true,
-  });
+  return markEngineReply(
+    new errorGroupClasses[group](message, {
+      ...fields,
+      code: typeof code === "string" ? code : NO_CODE,
+      group,
+      retryable: retryable === true,
+    }),
+  );
 }
 
 /** The wire class of each group (ADR 0038): `errorGroupOfWireClass` read the other way. */

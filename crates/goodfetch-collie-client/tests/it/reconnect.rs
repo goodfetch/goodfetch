@@ -1038,3 +1038,193 @@ fn a_dropped_link_loses_a_page_listener() {
         "{lost:?}"
     );
 }
+
+/// Dropping a selected Run's start reply across a reconnect preserves its
+/// planned Run ID and explicit `Uncertain` outcome with ZERO automatic
+/// transport replay, while ordinary single `connection.start()` still replays
+/// unchanged (#4832 AC2, AC4).
+#[test]
+fn selected_start_dropped_reply_preserves_uncertainty_without_replay_on_reconnect() {
+    use goodfetch_collie_client::{
+        RunSelection, SelectedRunSpec, StartRunOutcome, StartSelectionOptions,
+    };
+    use goodfetch_protocol::run::RunId;
+
+    let runtime = goodfetch_test_support::runtime();
+
+    let (selected_wire_starts, single_wire_starts, reconciled_ok) = runtime.block_on(async {
+        let (connection, mut peer, mut link1) = opened(ConnectTimeout::Off).await;
+
+        let mut selection = RunSelection::new();
+        selection.add(SelectedRunSpec::run().label("ok-before-drop"));
+        selection.add(SelectedRunSpec::run().label("lost-reply"));
+        let review = selection.review();
+        let planned_0 = review.planned()[0].run_id.clone();
+        let planned_1 = review.planned()[1].run_id.clone();
+
+        let (outcomes, (mut link2, mut peer)) = tokio::join!(
+            connection.start_selection(&selection, &review, StartSelectionOptions::new()),
+            async move {
+                // Entry 0 arrives and succeeds on link 1.
+                let start0 = link1.line().await;
+                let req0: Value = serde_json::from_str(&start0).unwrap();
+                assert_eq!(req0["method"], "run.start");
+                assert_eq!(req0["params"]["run_id"], planned_0.as_str());
+                link1
+                    .writer
+                    .write_all(&reply(
+                        &start0,
+                        &json!({
+                            "run_id": planned_0.as_str(),
+                            "started_as": "new",
+                            "lifecycle": "running",
+                            "needs": "collie",
+                        }),
+                    ))
+                    .await
+                    .unwrap();
+
+                // Entry 1 arrives on link 1; drop the link WITHOUT replying!
+                let start1 = link1.line().await;
+                let req1: Value = serde_json::from_str(&start1).unwrap();
+                assert_eq!(req1["method"], "run.start");
+                assert_eq!(req1["params"]["run_id"], planned_1.as_str());
+                drop(link1);
+
+                // Reconnect on link 2; greet and serve reconciliation read.
+                let mut next = peer.accept().await;
+                next.greeted().await;
+                (next, peer)
+            }
+        );
+
+        let outcomes = outcomes.unwrap();
+        assert_eq!(outcomes.len(), 2);
+        assert!(matches!(
+            &outcomes[0],
+            StartRunOutcome::Started { run_id, .. } if run_id == &review.planned()[0].run_id
+        ));
+        match &outcomes[1] {
+            StartRunOutcome::Uncertain {
+                position,
+                run_id,
+                error,
+            } => {
+                assert_eq!(*position, 1);
+                assert_eq!(run_id, &review.planned()[1].run_id);
+                assert_eq!(error.code(), ErrorCode::CONNECTION_LOST);
+            }
+            other => panic!("expected Uncertain for dropped reply, got {other:?}"),
+        }
+
+        // Reconcile through an authorized read (`RunView::report`) on link 2,
+        // and verify link 2 received ZERO replayed `run.start` for entry 1!
+        let view = connection.open_run(&review.planned()[1].run_id).unwrap();
+        let planned_1_for_peer = review.planned()[1].run_id.as_str().to_owned();
+        let (report_res, (replayed_selected, mut link2)) = tokio::join!(view.report(), async move {
+            let mut replayed = 0_usize;
+            loop {
+                let line = link2.line().await;
+                let req: Value = serde_json::from_str(&line).unwrap();
+                match req["method"].as_str().unwrap_or_default() {
+                    "run.start" => {
+                        replayed += 1;
+                    }
+                    "run.report" => {
+                        assert_eq!(req["params"]["run_id"], planned_1_for_peer);
+                        link2
+                            .writer
+                            .write_all(&reply(
+                                &line,
+                                &json!({
+                                    "run_id": planned_1_for_peer,
+                                    "lifecycle": "finished",
+                                    "verdict": "verified",
+                                    "completeness": "complete",
+                                    "started_at": "2026-01-01T00:00:00Z",
+                                    "ended_at": "2026-01-01T00:00:01Z",
+                                    "usage": {
+                                        "model": {"calls": 0, "tokens": 0, "input_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0, "price": null},
+                                        "browser_time": 0,
+                                        "proxy_bytes": 0,
+                                        "requests": 0,
+                                    },
+                                }),
+                            ))
+                            .await
+                            .unwrap();
+                        break;
+                    }
+                    _ => {
+                        link2
+                            .writer
+                            .write_all(&reply(&line, &json!({})))
+                            .await
+                            .unwrap();
+                    }
+                }
+            }
+            (replayed, link2)
+        });
+        let reconciled_ok = report_res.is_ok();
+        view.close();
+
+        // Also verify ordinary single `connection.start()` still replays on reconnect!
+        let single_id = RunId::parse("ordinary-single-start").unwrap();
+        let (single_res, (single_count, mut link3)) = tokio::join!(
+            connection.start().run_id(&single_id),
+            async move {
+                let first = link2.line().await;
+                let req: Value = serde_json::from_str(&first).unwrap();
+                assert_eq!(req["method"], "run.start");
+                assert_eq!(req["params"]["run_id"], "ordinary-single-start");
+                drop(link2);
+
+                let mut link3 = peer.accept().await;
+                link3.greeted().await;
+                let second = link3.line().await;
+                let req2: Value = serde_json::from_str(&second).unwrap();
+                assert_eq!(req2["method"], "run.start");
+                assert_eq!(req2["params"]["run_id"], "ordinary-single-start");
+                link3
+                    .writer
+                    .write_all(&reply(
+                        &second,
+                        &json!({
+                            "run_id": "ordinary-single-start",
+                            "started_as": "new",
+                            "lifecycle": "running",
+                            "needs": "collie",
+                        }),
+                    ))
+                    .await
+                    .unwrap();
+                (2_usize, link3)
+            }
+        );
+        let single_run = single_res.unwrap();
+        drop(single_run);
+        drop(outcomes);
+        let (close_res, ()) = tokio::join!(connection.close(), async move {
+            while let Some(line) = link3.lines.next_line().await.unwrap() {
+                let req: Value = serde_json::from_str(&line).unwrap();
+                if req.get("id").is_some() {
+                    let _ = link3.writer.write_all(&reply(&line, &json!({}))).await;
+                }
+            }
+        });
+        close_res.unwrap();
+
+        (1 + replayed_selected, single_count, reconciled_ok)
+    });
+
+    assert_eq!(
+        selected_wire_starts, 1,
+        "selected start must hit the wire exactly once with zero automatic replay across reconnect"
+    );
+    assert_eq!(
+        single_wire_starts, 2,
+        "ordinary single start keeps existing reconnect replay unchanged"
+    );
+    assert!(reconciled_ok);
+}

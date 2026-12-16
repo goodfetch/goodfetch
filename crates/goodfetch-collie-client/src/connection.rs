@@ -970,6 +970,7 @@ impl Core {
             notified: Some(notified),
             on_sent: None,
             streams_itself: true,
+            resend: true,
         });
         let result = loop {
             tokio::select! {
@@ -1003,6 +1004,7 @@ impl Core {
                     notified: Some(notified),
                     on_sent: None,
                     streams_itself: true,
+                    resend: true,
                 });
                 let redir_result = loop {
                     tokio::select! {
@@ -1135,6 +1137,7 @@ impl Core {
             notified: None,
             on_sent: None,
             streams_itself: false,
+            resend: true,
         });
     }
 }

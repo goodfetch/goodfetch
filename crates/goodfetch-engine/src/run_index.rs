@@ -65,7 +65,8 @@ const SCHEMA: &[&str] = &[
         presence TEXT NOT NULL,
         progress_message TEXT,
         stop_reason TEXT,
-        replayed INTEGER NOT NULL DEFAULT 0
+        replayed INTEGER NOT NULL DEFAULT 0,
+        run_instance TEXT
     ) STRICT",
     "CREATE TABLE IF NOT EXISTS needs_you_dismissed (
         item TEXT NOT NULL PRIMARY KEY,
@@ -90,7 +91,7 @@ const SCHEMA: &[&str] = &[
 /// A row's columns, in the order [`row_of`] reads them.
 macro_rules! columns {
     () => {
-        "run_id, location, kind, needs, tags, lifecycle, verdict, completeness, started_at, ended_at, owner, presence, progress_message, stop_reason, replayed"
+        "run_id, location, kind, needs, tags, lifecycle, verdict, completeness, started_at, ended_at, owner, presence, progress_message, stop_reason, replayed, run_instance"
     };
 }
 
@@ -99,14 +100,14 @@ const INSERT: &str = concat!(
     "INSERT INTO runs (",
     columns!(),
     ")
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
      ON CONFLICT (run_id) DO UPDATE SET
         location = excluded.location, kind = excluded.kind, needs = excluded.needs,
         tags = excluded.tags, lifecycle = excluded.lifecycle, verdict = excluded.verdict,
         completeness = excluded.completeness, started_at = excluded.started_at,
         ended_at = excluded.ended_at, owner = excluded.owner, presence = excluded.presence,
         progress_message = excluded.progress_message, stop_reason = excluded.stop_reason,
-        replayed = excluded.replayed"
+        replayed = excluded.replayed, run_instance = excluded.run_instance"
 );
 
 /// One Run's row.
@@ -685,6 +686,7 @@ impl StoreFile for IndexFile {
         for statement in SCHEMA {
             sqlite_store::run_cached(&connection, statement).map_err(|error| failed(&error))?;
         }
+        ensure_run_instance_column(&connection).map_err(|error| failed(&error))?;
         let marked = lowest_minor::read_sqlite(&connection, RUN_INDEX.name)
             .map_err(|error| failed(&error))?;
         if marked.is_some() {
@@ -969,6 +971,9 @@ fn insert(connection: &Connection, row: &RunIndexRow) -> rusqlite::Result<()> {
             .as_ref()
             .map(|reason| serde_json::to_string(reason).expect("invariant: a stop reason encodes")),
         row.replayed,
+        row.run_instance
+            .as_ref()
+            .map(goodfetch_protocol::run::RunInstance::as_str),
     ))?;
     Ok(())
 }
@@ -1011,7 +1016,29 @@ fn row_of(row: &Row<'_>) -> rusqlite::Result<RunIndexRow> {
             })
             .transpose()?,
         replayed: row.get(14)?,
+        run_instance: row
+            .get::<_, Option<String>>(15)?
+            .as_deref()
+            .map(parsed)
+            .transpose()?,
     })
+}
+
+/// Ensures older pre-release `run-index.sqlite` files carry the `run_instance`
+/// column on `runs`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "one-time DDL schema migration runs once when opening the run index"
+)]
+fn ensure_run_instance_column(connection: &Connection) -> rusqlite::Result<()> {
+    let mut statement = connection.prepare("PRAGMA table_info(runs)")?;
+    let columns: Vec<String> = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<_>>()?;
+    if !columns.iter().any(|name| name == "run_instance") {
+        connection.execute("ALTER TABLE runs ADD COLUMN run_instance TEXT", [])?;
+    }
+    Ok(())
 }
 
 /// The format version and lowest minor the Run index at `path` records

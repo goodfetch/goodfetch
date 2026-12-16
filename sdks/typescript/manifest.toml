@@ -693,6 +693,14 @@ form = "round_trip"
 [[member]]
 package = "@goodfetch/collie-client"
 receiver = "RunView"
+member = "stop"
+entry = "run.stop"
+words = ["stop"]
+form = "round_trip"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "RunView"
 member = "trace"
 entry = "run.trace"
 words = ["trace"]

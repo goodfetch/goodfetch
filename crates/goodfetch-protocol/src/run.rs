@@ -175,6 +175,90 @@ impl JsonSchema for RunId {
     }
 }
 
+/// The pattern a Run instance continuity token matches: 32 lowercase hex digits
+/// encoding a 128-bit per-Run-instance identifier drawn once on initial start.
+pub const RUN_INSTANCE_PATTERN: &str = "^[0-9a-f]{32}$";
+
+/// Immutable continuity identity of one Run instance (distinct from [`RunId`]
+/// and run epoch): drawn once when a new Run starts, preserved unchanged across
+/// valid resumes, and regenerated if a discarded Run ID is reused (ADR 0081).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RunInstance(String);
+
+/// Why a text is no Run instance token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("a Run instance token matches `{RUN_INSTANCE_PATTERN}`")]
+pub struct RunInstanceInvalid;
+
+impl RunInstance {
+    /// Parses `text` as a Run instance token.
+    ///
+    /// # Errors
+    ///
+    /// [`RunInstanceInvalid`] when `text` is not 32 lowercase hexadecimal
+    /// digits.
+    pub fn parse(text: &str) -> Result<Self, RunInstanceInvalid> {
+        let bytes = text.as_bytes();
+        let valid = bytes.len() == 32
+            && bytes
+                .iter()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'));
+        if !valid {
+            return Err(RunInstanceInvalid);
+        }
+        Ok(Self(text.to_owned()))
+    }
+
+    /// Encodes a 128-bit engine `instance_id` as a [`RunInstance`] token.
+    pub fn from_bytes(bytes: [u8; 16]) -> Self {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(32);
+        for byte in bytes {
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+        Self(out)
+    }
+
+    /// The continuity token as written.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for RunInstance {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl Serialize for RunInstance {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for RunInstance {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = Cow::<str>::deserialize(deserializer)?;
+        Self::parse(&text).map_err(serde::de::Error::custom)
+    }
+}
+
+impl JsonSchema for RunInstance {
+    fn schema_name() -> Cow<'static, str> {
+        "RunInstance".into()
+    }
+
+    fn json_schema(_generator: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "Continuity identity of one Run instance across resumes.",
+            "type": "string",
+            "pattern": RUN_INSTANCE_PATTERN,
+        })
+    }
+}
+
 /// One opaque text a program or a Schedule tags a Run with (ADR 0036):
 /// stored in run state and shown in its Run index row, at most
 /// [`MAX_TAG_CHARACTERS`] characters.
@@ -844,6 +928,10 @@ pub struct RunStopParams {
     )]
     #[schemars(extend("arrived_in" = "0.1", "setting" = "timeout.close"))]
     pub timeout: Option<Option<u64>>,
+    /// Required Run instance continuity token verified atomically with the stop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub expected_instance: Option<RunInstance>,
 }
 
 /// What `run.abort` takes: the Run, and whether the abort was forwarded.
@@ -1130,6 +1218,18 @@ pub enum StartInput {
     Recipe,
 }
 
+/// Why a selected `run.stop` failed continuity verification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum RunConflictReason {
+    /// The Run ID now names a different Run instance (for example, after discard
+    /// and ID reuse).
+    RunReplaced,
+    /// The Run lacks stored continuity proof matching the requested instance.
+    ContinuityUnproved,
+}
+
 /// What `run_conflict` details.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunConflictDetails {
@@ -1137,8 +1237,14 @@ pub struct RunConflictDetails {
     #[schemars(extend("arrived_in" = "0.1"))]
     pub run_id: RunId,
     /// Each input that differs from the Run's.
+    #[serde(default)]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub differences: Vec<StartInput>,
+    /// Why a selected stop failed continuity verification, when `run_conflict`
+    /// came from `run.stop`'s `expected_instance` check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub reason: Option<RunConflictReason>,
 }
 
 /// A Run this engine knows nothing of (ADR 0102).
@@ -1436,6 +1542,11 @@ pub struct RunIndexRow {
     /// Whether it replayed a Response recording (ADR 0105), which marks
     /// its row so that no one reads it as a live run.
     pub replayed: bool,
+    /// Immutable continuity identity of this Run instance, preserved across
+    /// valid resumes and regenerated if a discarded Run ID is reused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub run_instance: Option<RunInstance>,
 }
 
 /// Where the engine that owns a live Run is reached (ADR 0031).

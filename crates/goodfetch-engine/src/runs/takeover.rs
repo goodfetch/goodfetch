@@ -13,7 +13,9 @@ use std::sync::Arc;
 
 use goodfetch_counted_work::CountedWork;
 use goodfetch_protocol::catalog::Product;
-use goodfetch_protocol::run::{Lifecycle, Presence, RunAxes, RunId, RunIndexRow, RunReport};
+use goodfetch_protocol::run::{
+    Lifecycle, Presence, RunAxes, RunConflictReason, RunId, RunIndexRow, RunInstance, RunReport,
+};
 
 use super::folder::{Recorded, read_recorded, write_end};
 use super::lifecycle::{self, Next, RunEvent};
@@ -50,6 +52,9 @@ pub(super) struct TakeOver {
     pub(super) parts: Vec<Arc<dyn ReportPart>>,
     /// Where the Run trace counts its work when recording a taken-over raw abort.
     pub(super) work: CountedWork,
+    /// Optional expected Run continuity token verified atomically under the
+    /// Run's writer lock before mutating Run state (ADR 0081).
+    pub(super) expected_instance: Option<RunInstance>,
 }
 
 /// What an abort does to the Run its state holds.
@@ -100,6 +105,7 @@ impl TakeOver {
         let Some(recorded) = self.recorded().await? else {
             return Err(RunError::NotFound(self.run_id));
         };
+        self.check_continuity(&recorded)?;
         let recorded = match self.decide(recorded)? {
             Decided::Report(report) => return Ok(*report),
             Decided::Stop(recorded, _) => *recorded,
@@ -120,10 +126,13 @@ impl TakeOver {
                 });
             }
         };
-        // Another engine may have ended it before this one took the lock.
+        // Another engine may have ended, discarded, or replaced it before this
+        // one took the writer lock: re-verify continuity atomically under the
+        // lock before writing anything.
         let Some(recorded) = self.recorded().await? else {
             return Err(RunError::NotFound(self.run_id));
         };
+        self.check_continuity(&recorded)?;
         let (recorded, lifecycle) = match self.decide(recorded)? {
             Decided::Report(report) => return Ok(*report),
             Decided::Stop(recorded, lifecycle) => (*recorded, lifecycle),
@@ -145,6 +154,7 @@ impl TakeOver {
             progress_message: recorded.progress_message.clone(),
             stop_reason: report.stop_reason.clone(),
             replayed: report.replayed(),
+            run_instance: recorded.run_instance,
         };
         if let Err(error) = self.index.write(row).await {
             tracing::warn!(%error, "the Run index row was not written; `runs reindex` restores it");
@@ -159,6 +169,25 @@ impl TakeOver {
             })
             .await;
         Ok(report)
+    }
+
+    /// Verifies `expected_instance` against `recorded.run_instance`, returning
+    /// `ContinuityMismatch` if the Run was replaced or lacks continuity proof.
+    fn check_continuity(&self, recorded: &Recorded) -> Result<(), RunError> {
+        let Some(expected) = &self.expected_instance else {
+            return Ok(());
+        };
+        match &recorded.run_instance {
+            Some(actual) if actual == expected => Ok(()),
+            Some(_) => Err(RunError::ContinuityMismatch {
+                run_id: self.run_id.clone(),
+                reason: RunConflictReason::RunReplaced,
+            }),
+            None => Err(RunError::ContinuityMismatch {
+                run_id: self.run_id.clone(),
+                reason: RunConflictReason::ContinuityUnproved,
+            }),
+        }
     }
 
     /// What the Run's table makes of the abort of the Run `recorded`

@@ -784,3 +784,52 @@ fn the_first_draw_draws_the_icon_and_the_menu() {
         })
     );
 }
+
+#[test]
+fn a_resync_absence_reconciles_unfiltered_without_assuming_terminal_outcome() {
+    let mut state = reached(Product::Foxhound);
+    state.apply(Input::Events(vec![axes("live-crawl", "running")]));
+
+    // Resync omits `live-crawl`: disappearance cannot prove a terminal outcome.
+    state.apply(Input::Events(vec![resync(&[], &[])]));
+    assert_eq!(state.wanted().reconcile_runs, runs(&["live-crawl"]));
+    assert!(
+        state.notices(origin()).send.is_empty(),
+        "disappearance alone must not emit a terminal desktop notice"
+    );
+
+    // Authorized unfiltered Run index confirms it is still running: it returns to live.
+    state.apply(Input::ReconciledRuns {
+        requested: runs(&["live-crawl"]),
+        rows: vec![row("live-crawl", &[], None)],
+    });
+    assert_eq!(state.wanted().reconcile_runs, runs(&[]));
+    assert_eq!(state.view().verdict, Verdict::Running);
+}
+
+#[test]
+fn an_earlier_reconciled_reply_preserves_run_ids_added_by_a_later_resync() {
+    let mut state = reached(Product::Foxhound);
+    state.apply(Input::Events(vec![
+        axes("first-run", "running"),
+        axes("second-run", "running"),
+    ]));
+
+    // First resync omits `first-run` while `second-run` stays live.
+    state.apply(Input::Events(vec![resync(&["second-run"], &[])]));
+    assert_eq!(state.wanted().reconcile_runs, runs(&["first-run"]));
+
+    // Second resync arrives before the first reconcile call answers and omits `second-run`.
+    state.apply(Input::Events(vec![resync(&[], &[])]));
+    assert_eq!(
+        state.wanted().reconcile_runs,
+        runs(&["first-run", "second-run"])
+    );
+
+    // First reconcile reply answers only for `first-run` (unknown to index).
+    state.apply(Input::ReconciledRuns {
+        requested: runs(&["first-run"]),
+        rows: vec![],
+    });
+    assert_eq!(state.wanted().reconcile_runs, runs(&["second-run"]));
+}

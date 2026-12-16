@@ -2468,6 +2468,18 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::run::RunAbortParams> {
     }
 }
 
+impl<T> crate::blocking::Call<T, ::goodfetch_protocol::run::RunStopParams> {
+    /// Required Run instance continuity token verified atomically with the stop.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn expected_instance(
+        self,
+        expected_instance: ::goodfetch_protocol::run::RunInstance,
+    ) -> Self {
+        self.edit(move |request| request.expected_instance = Some(expected_instance))
+    }
+}
+
 /// Blocking faces of the event markers in [`crate::events`], implemented
 /// only for this crate's markers.
 #[expect(

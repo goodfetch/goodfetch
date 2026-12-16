@@ -2,7 +2,7 @@
 # `settings` is Collie's settings with Foxhound's own typed keys beside
 # them, which `xtask codegen` writes from Foxhound's catalog (ADR 0083).
 [modules]
-blocking = ["crawl", "crawl_requests", "foxhound", "settings"]
+blocking = ["crawl", "crawl_requests", "foxhound", "selection", "settings"]
 composition = ["sample"]
 crawl = ["crawl_requests", "foxhound", "settings", "sync"]
 crawl_requests = ["sync"]
@@ -10,6 +10,7 @@ docs_samples = []
 executable = []
 foxhound = ["composition", "crawl_requests", "settings"]
 sample = []
+selection = ["crawl", "crawl_requests", "foxhound", "settings"]
 settings = []
 sync = []
 testing = ["crawl", "foxhound", "settings"]

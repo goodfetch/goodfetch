@@ -41,6 +41,7 @@ fn sample_row(id: &str) -> RunIndexRow {
         progress_message: None,
         stop_reason: None,
         replayed: false,
+        run_instance: None,
     }
 }
 

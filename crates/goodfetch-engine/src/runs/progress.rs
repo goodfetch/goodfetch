@@ -109,6 +109,7 @@ impl TypedParts {
 pub(super) struct Progressing {
     /// Its position, which each change raises.
     position: u64,
+    run_instance: Option<goodfetch_protocol::run::RunInstance>,
     lifecycle: Lifecycle,
     writer: RunWriter,
     epoch: u64,
@@ -128,9 +129,15 @@ impl Progressing {
     /// `lifecycle`, with the program's status line `message`. Its positions
     /// start in the epoch's own range, so they keep going up across a
     /// resume.
-    pub(super) fn live(epoch: u64, lifecycle: Lifecycle, message: Option<ProgressMessage>) -> Self {
+    pub(super) fn live(
+        epoch: u64,
+        lifecycle: Lifecycle,
+        message: Option<ProgressMessage>,
+        run_instance: Option<goodfetch_protocol::run::RunInstance>,
+    ) -> Self {
         Self {
             position: epoch_floor(epoch),
+            run_instance,
             lifecycle,
             writer: RunWriter::Live,
             epoch,
@@ -262,6 +269,7 @@ impl Progressing {
     pub(super) fn unencoded(&self, run_id: &RunId, at: SystemTime) -> Unencoded {
         let value = RunProgress {
             run_id: run_id.clone(),
+            run_instance: self.run_instance.clone(),
             position: self.position,
             at,
             lifecycle: self.lifecycle,
@@ -572,7 +580,9 @@ pub(super) fn committed(
     at: SystemTime,
 ) -> rusqlite::Result<Option<RunProgress>> {
     let found = connection
-        .prepare_cached("SELECT run_id, epoch, lifecycle, stop_reason, progress_message FROM run")?
+        .prepare_cached(
+            "SELECT run_id, epoch, lifecycle, stop_reason, progress_message, instance_id FROM run",
+        )?
         .query_row([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -580,17 +590,23 @@ pub(super) fn committed(
                 row.get::<_, String>(2)?,
                 row.get::<_, Option<String>>(3)?,
                 row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<Vec<u8>>>(5)?,
             ))
         })
         .optional()?;
-    let Some((run_id, epoch, lifecycle, stop_reason, message)) = found else {
+    let Some((run_id, epoch, lifecycle, stop_reason, message, instance_id)) = found else {
         return Ok(None);
     };
+    let run_instance = instance_id
+        .as_deref()
+        .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok())
+        .map(goodfetch_protocol::run::RunInstance::from_bytes);
     let decode =
         |error: serde_json::Error| rusqlite::Error::ToSqlConversionFailure(Box::new(error));
     let epoch = u64::try_from(epoch).unwrap_or_default();
     Ok(Some(RunProgress {
         run_id: serde_json::from_value(Value::String(run_id)).map_err(decode)?,
+        run_instance,
         // Past every value of its epoch a live reader read.
         position: epoch_floor(epoch.saturating_add(1)).saturating_sub(1),
         at,

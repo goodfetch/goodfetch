@@ -38,7 +38,7 @@ use serde_json::{Map, Value};
 
 use tokio_util::sync::CancellationToken;
 
-use crate::accounts::Principal;
+use crate::accounts::{NamedTokenGrant, Principal, TokenScope};
 use crate::admission::Gates;
 use crate::call_error::CallError;
 use crate::client::Client;
@@ -162,6 +162,62 @@ impl ConnectionContext {
             _ => false,
         }
     }
+
+    /// The resolved principal of this Connection, once `hello` succeeded.
+    pub(crate) fn principal(&self) -> Option<&Principal> {
+        self.principal.get()
+    }
+
+    /// Authority scope of this Connection (`TokenScope::Full` before `hello`
+    /// or for OS/program tokens).
+    pub(crate) fn token_scope(&self) -> TokenScope {
+        self.principal
+            .get()
+            .map_or(TokenScope::Full, Principal::scope)
+    }
+
+    /// Whether this Connection's Named token has been revoked (in-memory check,
+    /// zero store reads).
+    pub(crate) fn is_revoked(&self) -> bool {
+        self.principal.get().is_some_and(Principal::is_revoked)
+    }
+
+    /// Checks in memory whether this Connection's principal is authorized to
+    /// call `operation` (`E1.store_reads = 0`).
+    ///
+    /// # Errors
+    ///
+    /// `token_not_authorized` when the Named token has been revoked or its
+    /// scope is read-only for a mutating operation.
+    pub(crate) fn check_authority(&self, operation: &'static Operation) -> Result<(), CallError> {
+        let Some(principal) = self.principal.get() else {
+            return Ok(());
+        };
+        principal.check_operation(operation).map_err(|reason| {
+            let message = match reason {
+                goodfetch_protocol::accounts::TokenRefusalReason::Revoked => format!(
+                    "The Named token for this Connection has been revoked and cannot call `{}`.",
+                    operation.name
+                ),
+                goodfetch_protocol::accounts::TokenRefusalReason::ReadOnlyScope => format!(
+                    "The Named token for this Connection is read-only and cannot call `{}`.",
+                    operation.name
+                ),
+                _ => format!(
+                    "The Named token for this Connection is not authorized to call `{}`.",
+                    operation.name
+                ),
+            };
+            CallError::new(
+                &goodfetch_protocol::accounts::TOKEN_NOT_AUTHORIZED,
+                message,
+                &goodfetch_protocol::accounts::TokenNotAuthorizedDetails {
+                    reason,
+                    operation: operation.name.to_owned(),
+                },
+            )
+        })
+    }
 }
 
 /// Whether a Client's Connection holds the Daemon it reaches (ADR 0141).
@@ -179,14 +235,17 @@ pub(crate) enum Holding {
 pub(crate) type Answering<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// How a Daemon's listener accepted or rejected a token in `hello`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TokenAcceptance {
     /// The token matches neither the Daemon's token, any configured program
-    /// token, nor an active setup code.
+    /// token, any active Named token, nor an active setup code.
     Rejected,
     /// The token authenticates a normal Client (persistent token or program
     /// token).
     Program,
+    /// The token authenticates an active Named token with its resolved scope
+    /// and in-memory revocation registry (ADR 0149).
+    NamedToken(NamedTokenGrant),
     /// The token is the active, unexpired one-time setup code of a fresh
     /// Exposed Daemon: the Connection may call `daemon.setup` alone.
     SetupOnly,
@@ -325,6 +384,45 @@ impl CallContext {
     /// it acts for in what it does (ADR 0149).
     pub(crate) fn answers_as_a_person(&self) -> bool {
         self.connection.answers_as_a_person()
+    }
+
+    /// The resolved principal of the call's Connection, once `hello` succeeded.
+    pub fn principal(&self) -> Option<&Principal> {
+        self.connection.principal()
+    }
+
+    /// Authority scope of the call's Connection (`TokenScope::Full` for the OS
+    /// user or program tokens; `TokenScope::ReadOnly` for read-only Named
+    /// tokens). Checked in memory with zero store reads.
+    pub fn token_scope(&self) -> TokenScope {
+        self.connection.token_scope()
+    }
+
+    /// Whether the call's Connection's Named token has been revoked. Checked
+    /// in memory with zero store reads.
+    pub fn is_revoked(&self) -> bool {
+        self.connection.is_revoked()
+    }
+
+    /// Whether this call's Connection currently holds mutation authority
+    /// (neither revoked nor read-only). Checked in memory with zero store reads.
+    pub fn allows_mutation(&self) -> bool {
+        !self.is_revoked() && self.token_scope().allows_mutation()
+    }
+
+    /// The Named token's name if this Connection authenticated with one.
+    pub fn principal_token_name(&self) -> Option<&str> {
+        self.connection.principal().and_then(Principal::token_name)
+    }
+
+    /// Checks in memory whether the call's Connection is authorized for its
+    /// operation (`E1.store_reads = 0`).
+    ///
+    /// # Errors
+    ///
+    /// `token_not_authorized` when revoked or read-only on a mutating operation.
+    pub fn check_authority(&self) -> Result<(), CallError> {
+        self.connection.check_authority(self.operation)
     }
 
     /// The form the Connection's Client writes names in, which the engine

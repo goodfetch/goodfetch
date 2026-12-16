@@ -294,6 +294,7 @@ impl Run {
                 ::goodfetch_protocol::run::RunStopParams {
                     run_id: self.host.id().clone(),
                     timeout: None,
+                    expected_instance: None,
                 },
             )
             .wire_timeout("timeout.close")
@@ -3153,5 +3154,17 @@ impl<T> crate::Call<T, ::goodfetch_protocol::run::RunAbortParams> {
     /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn forwarded(self, forwarded: bool) -> Self {
         self.edit(move |request| request.forwarded = forwarded)
+    }
+}
+
+impl<T> crate::Call<T, ::goodfetch_protocol::run::RunStopParams> {
+    /// Required Run instance continuity token verified atomically with the stop.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn expected_instance(
+        self,
+        expected_instance: ::goodfetch_protocol::run::RunInstance,
+    ) -> Self {
+        self.edit(move |request| request.expected_instance = Some(expected_instance))
     }
 }

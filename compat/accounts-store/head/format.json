@@ -82,6 +82,20 @@
             "description": "Its name, unique in the Account.",
             "type": "string"
           },
+          "revoked": {
+            "arrived_in": "0.1",
+            "description": "When it was revoked, as RFC 3339; none while active.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scope": {
+            "arrived_in": "0.1",
+            "default": "full",
+            "description": "Its authority scope (`\"full\"` or `\"read_only\"`).",
+            "type": "string"
+          },
           "sha256": {
             "arrived_in": "0.1",
             "description": "The SHA-256 of its value, in lowercase hex.",

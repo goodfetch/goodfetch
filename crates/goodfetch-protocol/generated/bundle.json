@@ -7578,6 +7578,18 @@
           "arrived_in": "0.1",
           "description": "The Run's ID."
         },
+        "run_instance": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunInstance"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Immutable continuity identity of this Run instance, preserved across\nvalid resumes and regenerated if a discarded Run ID is reused."
+        },
         "sitemaps": {
           "arrived_in": "0.1",
           "description": "Each sitemap seed's sitemaps.",
@@ -31818,11 +31830,24 @@
       "properties": {
         "differences": {
           "arrived_in": "0.1",
+          "default": [],
           "description": "Each input that differs from the Run's.",
           "items": {
             "$ref": "#/$defs/StartInput"
           },
           "type": "array"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunConflictReason"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Why a selected stop failed continuity verification, when `run_conflict`\ncame from `run.stop`'s `expected_instance` check."
         },
         "run_id": {
           "$ref": "#/$defs/RunId",
@@ -31831,10 +31856,24 @@
         }
       },
       "required": [
-        "run_id",
-        "differences"
+        "run_id"
       ],
       "type": "object"
+    },
+    "RunConflictReason": {
+      "description": "Why a selected `run.stop` failed continuity verification.",
+      "oneOf": [
+        {
+          "const": "run_replaced",
+          "description": "The Run ID now names a different Run instance (for example, after discard\nand ID reuse).",
+          "type": "string"
+        },
+        {
+          "const": "continuity_unproved",
+          "description": "The Run lacks stored continuity proof matching the requested instance.",
+          "type": "string"
+        }
+      ]
     },
     "RunDetails": {
       "description": "What `run_not_found`, `run_in_use`, `run_busy`, `run_not_owned`, `run_live` and\n`run_state_unavailable` detail.",
@@ -32176,6 +32215,18 @@
           "$ref": "#/$defs/RunId",
           "description": "The Run's ID."
         },
+        "run_instance": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunInstance"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Immutable continuity identity of this Run instance, preserved across\nvalid resumes and regenerated if a discarded Run ID is reused."
+        },
         "started_at": {
           "$ref": "#/$defs/PointInTime",
           "description": "When it started."
@@ -32219,6 +32270,11 @@
         "replayed"
       ],
       "type": "object"
+    },
+    "RunInstance": {
+      "description": "Continuity identity of one Run instance across resumes.",
+      "pattern": "^[0-9a-f]{32}$",
+      "type": "string"
     },
     "RunInterruptedDetails": {
       "description": "What `run_interrupted`'s details hold.",
@@ -32424,6 +32480,14 @@
             "string",
             "null"
           ]
+        },
+        "run_ids": {
+          "arrived_in": "0.1",
+          "description": "Exact Run IDs to look up, keeping `missing` and `erased` rows.",
+          "items": {
+            "$ref": "#/$defs/RunId"
+          },
+          "type": "array"
         },
         "schedule": {
           "arrived_in": "0.1",
@@ -32772,6 +32836,18 @@
           "$ref": "#/$defs/RunId",
           "arrived_in": "0.1",
           "description": "The Run's ID."
+        },
+        "run_instance": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunInstance"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Immutable continuity identity of this Run instance, preserved across\nvalid resumes and regenerated if a discarded Run ID is reused."
         },
         "stop_reason": {
           "anyOf": [
@@ -34092,6 +34168,18 @@
         "_meta": {
           "$ref": "#/$defs/RequestMeta",
           "arrived_in": "0.1"
+        },
+        "expected_instance": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunInstance"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Required Run instance continuity token verified atomically with the stop."
         },
         "run_id": {
           "$ref": "#/$defs/RunId",
@@ -40369,6 +40457,20 @@
           "description": "Its name, unique in the Account.",
           "type": "string"
         },
+        "revoked": {
+          "arrived_in": "0.1",
+          "description": "When it was revoked, as RFC 3339; none while active.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scope": {
+          "arrived_in": "0.1",
+          "default": "full",
+          "description": "Its authority scope (`\"full\"` or `\"read_only\"`).",
+          "type": "string"
+        },
         "sha256": {
           "arrived_in": "0.1",
           "description": "The SHA-256 of its value, in lowercase hex.",
@@ -41179,6 +41281,41 @@
         }
       },
       "type": "object"
+    },
+    "TokenNotAuthorizedDetails": {
+      "description": "What `token_not_authorized` details.",
+      "properties": {
+        "operation": {
+          "arrived_in": "0.1",
+          "description": "The operation that was refused.",
+          "type": "string"
+        },
+        "reason": {
+          "$ref": "#/$defs/TokenRefusalReason",
+          "arrived_in": "0.1",
+          "description": "Why the token was refused."
+        }
+      },
+      "required": [
+        "reason",
+        "operation"
+      ],
+      "type": "object"
+    },
+    "TokenRefusalReason": {
+      "description": "Why a Named token was refused authority for an operation.",
+      "oneOf": [
+        {
+          "const": "read_only_scope",
+          "description": "The token's scope is read-only and the operation mutates state.",
+          "type": "string"
+        },
+        {
+          "const": "revoked",
+          "description": "The token has been revoked.",
+          "type": "string"
+        }
+      ]
     },
     "TokenRotated": {
       "description": "What `daemon rotate-token --json` prints: when it replaced the\npersistent token of the major's Daemon and the HTTP listener's token.",

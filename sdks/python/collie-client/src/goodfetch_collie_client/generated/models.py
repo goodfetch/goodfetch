@@ -7052,6 +7052,18 @@ class RouteRequest(BaseModel):
     """Its URL."""
 
 
+class RunConflictReason(StrEnum):
+    """Why a selected `run.stop` failed continuity verification."""
+
+    run_replaced = "run_replaced"
+    """
+    The Run ID now names a different Run instance (for example, after discard
+    and ID reuse).
+    """
+    continuity_unproved = "continuity_unproved"
+    """The Run lacks stored continuity proof matching the requested instance."""
+
+
 class RunDetails(BaseModel):
     """
     What `run_not_found`, `run_in_use`, `run_busy`, `run_not_owned`, `run_live` and
@@ -7078,6 +7090,17 @@ class RunIdInvalidDetails(BaseModel):
     )
     pattern: str
     """The pattern a Run ID matches."""
+
+
+class RunInstance(RootModel[str]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
+    root: Annotated[str, Field(pattern="^[0-9a-f]{32}$")]
+    """
+    Continuity identity of one Run instance across resumes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class RunInterruptedDetails(BaseModel):
@@ -7430,6 +7453,12 @@ class RunStopParams(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
     )
+    expected_instance: RunInstance | None = None
+    """
+    Required Run instance continuity token verified atomically with the stop.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     run_id: RunId
     """The Run's ID."""
     timeout: Annotated[int | None, Field(ge=0)] = None
@@ -9716,6 +9745,15 @@ class TimeRange(BaseModel):
 
     Experimental: outside semver until it is promoted (ADR 0030).
     """
+
+
+class TokenRefusalReason(StrEnum):
+    """Why a Named token was refused authority for an operation."""
+
+    read_only_scope = "read_only_scope"
+    """The token's scope is read-only and the operation mutates state."""
+    revoked = "revoked"
+    """The token has been revoked."""
 
 
 class TooManyCallsDetails(BaseModel):
@@ -14850,8 +14888,13 @@ class RunConflictDetails(BaseModel):
     model_config = ConfigDict(
         extra="allow",
     )
-    differences: list[StartInput]
+    differences: list[StartInput] | None = []
     """Each input that differs from the Run's."""
+    reason: RunConflictReason | None = None
+    """
+    Why a selected stop failed continuity verification, when `run_conflict`
+    came from `run.stop`'s `expected_instance` check.
+    """
 
 
 class RunDiscarded(BaseModel):
@@ -14939,6 +14982,8 @@ class RunListParams(BaseModel):
     The Recipe the Runs ran, by its name, as their reserved
     `goodfetch.recipe` tag names it.
     """
+    run_ids: list[RunId] | None = None
+    """Exact Run IDs to look up, keeping `missing` and `erased` rows."""
     schedule: str | None = None
     """The Schedule that started the Runs, by its ID."""
     sort: RunSortKey | None = None
@@ -15721,6 +15766,16 @@ class SystemInfo(BaseModel):
 
     Experimental: outside semver until it is promoted (ADR 0030).
     """
+
+
+class TokenNotAuthorizedDetails(BaseModel):
+    """What `token_not_authorized` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    reason: TokenRefusalReason
+    """Why the token was refused."""
 
 
 class TransformProvenance(BaseModel):
@@ -17098,6 +17153,13 @@ class RunIndexRow(BaseModel):
     """
     run_id: RunId
     """The Run's ID."""
+    run_instance: RunInstance | None = None
+    """
+    Immutable continuity identity of this Run instance, preserved across
+    valid resumes and regenerated if a discarded Run ID is reused.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     started_at: PointInTime
     """When it started."""
     stop_reason: StopReason | None = None
@@ -17179,6 +17241,13 @@ class RunProgress(BaseModel):
     """
     run_id: RunId
     """The Run's ID."""
+    run_instance: RunInstance | None = None
+    """
+    Immutable continuity identity of this Run instance, preserved across
+    valid resumes and regenerated if a discarded Run ID is reused.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     stop_reason: StopReason | None = None
     """
     Why it stopped, once it did.

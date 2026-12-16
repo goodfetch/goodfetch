@@ -566,6 +566,16 @@ impl Foxhound {
     pub async fn close(&self) -> Result<(), Error> {
         self.linked.close().await
     }
+
+    pub(crate) fn from_parts(
+        linked: ProductConnection,
+        crawl_requests: Arc<CrawlRequests>,
+    ) -> Self {
+        Self {
+            linked,
+            crawl_requests,
+        }
+    }
 }
 
 /// The Connection both Products' connections implement (ADRs 0095 and

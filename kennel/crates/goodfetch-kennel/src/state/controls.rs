@@ -152,6 +152,7 @@ impl State {
             Control::Stop => Call::Stop(RunStopParams {
                 run_id: run,
                 timeout: None,
+                expected_instance: None,
             }),
             Control::Abort => Call::Abort(RunAbortParams {
                 run_id: run,

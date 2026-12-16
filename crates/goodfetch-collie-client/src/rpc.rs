@@ -131,6 +131,10 @@ pub(crate) struct Outgoing {
     /// Whether its items come on the call itself, as a page's listener's,
     /// not on the event stream: a new link resumes it only as `relink` says.
     pub(crate) streams_itself: bool,
+    /// Whether reconnect may resend this call when `relink::resend` allows it
+    /// (ADR 0081). `false` suppresses automatic transport replay for selected
+    /// starts and selected stops.
+    pub(crate) resend: bool,
 }
 
 impl Outgoing {
@@ -477,6 +481,7 @@ struct Held {
     /// The credits it is granted once sent, if any.
     credits: Option<u32>,
     streams_itself: bool,
+    resend: bool,
 }
 
 /// The Connection's calls, sent and queued, their deadlines and the
@@ -586,7 +591,12 @@ impl Calls {
             );
         }
         if !id_heard && self.relinking.is_some() {
-            again = Again::of(&held.waiting.method, line.line(), held.streams_itself);
+            again = Again::of(
+                &held.waiting.method,
+                line.line(),
+                held.streams_itself,
+                held.resend,
+            );
         }
         if self.writes.send_frame(line).is_err() {
             self.deadlines.stop(held.waiting.timer_key());

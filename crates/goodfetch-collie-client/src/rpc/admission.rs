@@ -345,6 +345,7 @@ impl Commands {
                     on_sent: call.on_sent,
                     credits,
                     streams_itself: call.streams_itself,
+                    resend: call.resend,
                 },
                 call.timeout,
             ),

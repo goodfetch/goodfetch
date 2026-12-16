@@ -11,9 +11,12 @@ INSERT INTO "format" VALUES('accounts-store','0.1');
 CREATE TABLE named_tokens (
         name TEXT NOT NULL PRIMARY KEY,
         sha256 TEXT NOT NULL UNIQUE,
-        created TEXT NOT NULL
+        created TEXT NOT NULL,
+        scope TEXT NOT NULL DEFAULT 'full',
+        revoked TEXT
     ) STRICT;
-INSERT INTO "named_tokens" VALUES('ci','8bc0c2cb9b979aede8947c887db9f351d765719bc4f1d8cbc5f4b072572cbb11','2026-01-05T09:00:00Z');
+INSERT INTO "named_tokens" VALUES('ci','8bc0c2cb9b979aede8947c887db9f351d765719bc4f1d8cbc5f4b072572cbb11','2026-01-05T09:00:00Z','full',NULL);
+INSERT INTO "named_tokens" VALUES('retired','38849a90d10318262e573150f83f12ffbddb65b5f2f1bc6656764abf04a7e4c7','2026-01-05T09:00:00Z','full','2026-01-05T10:00:00Z');
 CREATE TABLE passkeys (
         credential_id TEXT NOT NULL PRIMARY KEY,
         public_key TEXT NOT NULL,

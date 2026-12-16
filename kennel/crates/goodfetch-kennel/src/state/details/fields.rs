@@ -11,7 +11,7 @@ use goodfetch_protocol::governor::{
 };
 use goodfetch_protocol::point_in_time;
 use goodfetch_protocol::run::{
-    Lifecycle, RunIndexRow, RunProgress, RunReport, RunUsage, StopReason,
+    Lifecycle, Presence, RunIndexRow, RunProgress, RunReport, RunUsage, StopReason,
 };
 use goodfetch_protocol::settings::{
     ExplainedSetting, RunOrigin, SettingsExplanation, SettingsLayer,
@@ -254,6 +254,15 @@ pub(super) fn progress_fields(
     let Some(progress) = progress else {
         if let Some(row) = row {
             fields.push(Field::new("Lifecycle", lifecycle(row.lifecycle)));
+            if let Some(verdict) = &row.verdict {
+                fields.push(Field::new("Verdict", verdict.as_str()));
+            }
+            if let Some(completeness) = row.completeness {
+                fields.push(Field::new("Completeness", completeness.as_str()));
+            }
+            if row.presence != Presence::Present {
+                fields.push(Field::new("Presence", presence(row.presence)));
+            }
             if let Some(message) = &row.progress_message {
                 fields.push(Field::new("Message", message));
             }
@@ -382,5 +391,14 @@ pub(super) fn lifecycle(lifecycle: Lifecycle) -> &'static str {
         Lifecycle::Stopped => "Stopped",
         Lifecycle::Finished => "Finished",
         Lifecycle::Failed => "Failed",
+    }
+}
+
+/// What the window says of a Run index row's presence when not present.
+pub(super) fn presence(presence: Presence) -> &'static str {
+    match presence {
+        Presence::Present => "present",
+        Presence::Missing => "missing",
+        Presence::Erased => "erased",
     }
 }

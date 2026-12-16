@@ -223,10 +223,26 @@ export interface StartOptions {
    * signal's reason.
    */
   readonly signal?: AbortSignal | undefined;
+  /**
+   * When `false`, suppresses automatic transport resend across reconnects
+   * (ADR 0081). Defaults to `true` for direct single-Run starts.
+   */
+  readonly resend?: boolean | undefined;
+  /**
+   * Optional client-side wait/dispatch timeout in milliseconds for the start
+   * RPC call (bounds queued wait behind `max_calls_in_flight` or `hello`
+   * without altering `timeout.run`).
+   */
+  readonly dispatchTimeout?: number | undefined;
+  /**
+   * Invoked once the start RPC request has been written to the wire (never
+   * called if rejected locally or expired while queued).
+   */
+  readonly onDispatch?: (() => void) | undefined;
 }
 
 /** What every start takes, a Run its program drives or a handler-less one. */
-type CommonStartOptions = Omit<StartOptions, "plan" | "acceptPluginChange" | "signal">;
+type CommonStartOptions = Omit<StartOptions, "plan" | "acceptPluginChange">;
 
 /**
  * What starting a handler-less Run takes, a Recipe's or a code-free catalog
@@ -617,8 +633,8 @@ export class ClientConnection implements AsyncDisposable {
     warnEntry(collieOperations, "run.start");
     const prepared = await prepareRecording(options.recording, this.#defaultEmptyReplay);
     const params = startParams(options, this.project(), prepared);
+    const callOptions = startCallOptions(options);
     const recordPath = prepared.recording?.mode === "record" ? prepared.recording.path : undefined;
-    const { signal } = options;
     return this.startRun(
       "run.start",
       // `run.start` is not cancellable at the engine, so its generated call
@@ -626,11 +642,7 @@ export class ClientConnection implements AsyncDisposable {
       // tells the engine with `$/cancel`, which it may ignore.
       () => {
         warnDeprecatedSettings(params.settings);
-        return this.#runHost.calls.call(
-          "run.start",
-          params,
-          signal === undefined ? {} : { signal },
-        );
+        return this.#runHost.calls.call("run.start", params, callOptions);
       },
       (host, started) => new Run(host, started, false, recordPath),
     );
@@ -652,9 +664,13 @@ export class ClientConnection implements AsyncDisposable {
       recipe,
       ...handlerlessParams(options, this.project(), prepared),
     };
+    const callOptions = startCallOptions(options);
     return this.startRun(
       "recipe.start",
-      () => this.#operations.recipeStart(params),
+      () => {
+        warnDeprecatedSettings(params.settings);
+        return this.#runHost.calls.call("recipe.start", params, callOptions);
+      },
       (host, started) => new Run(host, started, options.detached === true, recordPath),
     );
   }
@@ -681,9 +697,13 @@ export class ClientConnection implements AsyncDisposable {
       target,
       ...handlerlessParams(options, this.project(), prepared),
     };
+    const callOptions = startCallOptions(options);
     return this.startRun(
       "catalog_run.start",
-      () => this.#operations.catalogRunStart(params),
+      () => {
+        warnDeprecatedSettings(params.settings);
+        return this.#runHost.calls.call("catalog_run.start", params, callOptions);
+      },
       (host, started) => new Run(host, started, options.detached === true, recordPath),
     );
   }
@@ -1539,6 +1559,27 @@ function commonParams(
     ...(prepared.recordingBytes === undefined ? {} : { recordingBytes: prepared.recordingBytes }),
     ...(timeout === undefined ? {} : { timeout }),
     ...(options.groupMember === undefined ? {} : { groupMember: options.groupMember }),
+  };
+}
+
+/** Builds `CallOptions` for a start RPC call, checking `dispatchTimeout` up front. */
+export function startCallOptions(options: {
+  readonly signal?: AbortSignal | undefined;
+  readonly resend?: boolean | undefined;
+  readonly dispatchTimeout?: number | undefined;
+  readonly onDispatch?: (() => void) | undefined;
+}): CallOptions {
+  const dispatchTimeout =
+    options.dispatchTimeout === undefined
+      ? undefined
+      : timeoutOf(options.dispatchTimeout, "timeout.run");
+  return {
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+    ...(options.resend === undefined ? {} : { resend: options.resend }),
+    ...(options.onDispatch === undefined ? {} : { onDispatch: options.onDispatch }),
+    ...(dispatchTimeout === undefined
+      ? {}
+      : { deadline: { key: "timeout.run", value: dispatchTimeout, rewriteTimeoutParam: false } }),
   };
 }
 

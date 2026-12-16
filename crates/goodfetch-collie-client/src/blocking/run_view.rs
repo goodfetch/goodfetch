@@ -2,7 +2,9 @@
 
 use std::path::Path;
 
-use goodfetch_protocol::run::{RecordingSaved, RunId, RunParams, RunProgress, RunReport};
+use goodfetch_protocol::run::{
+    RecordingSaved, RunId, RunParams, RunProgress, RunReport, RunStopParams,
+};
 
 use super::{Call, EventIter, KeyValueStoreView, RunTrace, SaveFile};
 use crate::answer::Answer;
@@ -19,6 +21,11 @@ impl RunView {
     /// The blocking face of `inner`.
     pub(crate) fn new(inner: crate::RunView) -> Self {
         Self { inner }
+    }
+
+    /// Unwraps the underlying async [`crate::RunView`].
+    pub(crate) fn into_inner(self) -> crate::RunView {
+        self.inner
     }
 
     /// The Run's ID, which names it for good. Read without a round trip.
@@ -53,6 +60,25 @@ impl RunView {
     /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn report(&self) -> Call<Answer<RunReport>, RunParams> {
         Call::new(self.inner.report(), self.inner.runtime())
+    }
+
+    /// Stops a Run at its next safe point with a Checkpoint, `stopped` and
+    /// `incomplete` as an abort by its program, resumable by its Run ID, and
+    /// answers its Run report; an ended Run's report is answered as it is. By
+    /// default, waiting for the safe point is bounded by `timeout.close` and
+    /// the safe point then waits up to `timeout.close` for any running Effect
+    /// bodies to settle; an explicit `timeout` bounds the whole wait (or
+    /// `null` for no bound). Past the bound, the call fails with
+    /// `deadline_exceeded` and the Run still stops. A Run that ended `failed`
+    /// fails the call as `run.finish` does.
+    ///
+    /// Takes no writer role on the view, blocking the calling thread; call
+    /// `.expected_instance(...)` to verify Run instance continuity atomically
+    /// at the applying owner (ADR 0081).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn stop(&self) -> Call<Answer<RunReport>, RunStopParams> {
+        Call::new(self.inner.stop(), self.inner.runtime())
     }
 
     /// Reads a Run's trace copy as recorded so far, or null when the Run keeps

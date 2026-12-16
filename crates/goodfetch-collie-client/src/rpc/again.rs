@@ -51,10 +51,18 @@ pub(super) struct Retry {
 
 impl Again {
     /// What a call of `method`, first sent as `line`, is sent again with;
-    /// none when it never is (see [`relink::resend`]), nor when it
-    /// `streams_itself` items no new link resumes after, as a page's
-    /// listener does.
-    pub(super) fn of(method: &str, line: &[u8], streams_itself: bool) -> Option<Self> {
+    /// none when `resend` is false, when it never is (see [`relink::resend`]),
+    /// nor when it `streams_itself` items no new link resumes after, as a
+    /// page's listener does.
+    pub(super) fn of(
+        method: &str,
+        line: &[u8],
+        streams_itself: bool,
+        resend: bool,
+    ) -> Option<Self> {
+        if !resend {
+            return None;
+        }
         let resumed = match relink::resend(method) {
             relink::Resend::Never => return None,
             relink::Resend::AsItWas if streams_itself => return None,
@@ -171,6 +179,7 @@ impl Calls {
                     on_sent: None,
                     credits: None,
                     streams_itself: false,
+                    resend: true,
                 },
             );
         }

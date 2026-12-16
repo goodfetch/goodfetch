@@ -16,7 +16,7 @@ use crate::catalog::{
     Operation, OperationClass, OperationKind, Product, ProtocolVersion, Reach, Stability, schema_of,
 };
 
-use super::{Completeness, Lifecycle, RunIndexRow, Tag, Tags, Verdict};
+use super::{Completeness, Lifecycle, RunId, RunIndexRow, Tag, Tags, Verdict};
 
 const ARRIVED_IN: ProtocolVersion = ProtocolVersion { major: 0, minor: 1 };
 
@@ -180,6 +180,10 @@ pub struct RunListParams {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub tags: Vec<Tag>,
+    /// Exact Run IDs to look up, keeping `missing` and `erased` rows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub run_ids: Vec<RunId>,
     /// The Recipe the Runs ran, by its name, as their reserved
     /// `goodfetch.recipe` tag names it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

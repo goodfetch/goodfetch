@@ -202,6 +202,7 @@ fn run_progress_vectors() -> Result<Value> {
 
     let paused_live = RunProgress {
         run_id: run_id.clone(),
+        run_instance: None,
         position: 3,
         at,
         lifecycle: Lifecycle::Running,
@@ -240,6 +241,7 @@ fn run_progress_vectors() -> Result<Value> {
 
     let stopped_absent = RunProgress {
         run_id,
+        run_instance: None,
         position: 9,
         at: deadline_program,
         lifecycle: Lifecycle::Stopped,

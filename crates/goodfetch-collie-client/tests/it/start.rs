@@ -142,6 +142,7 @@ fn a_start_reaches_the_run_its_run_id_names_logs_a_resume_and_an_end_and_fails_e
                     StartInput::Caller,
                     StartInput::Seeds
                 ],
+                reason: None,
             }
         )
     );

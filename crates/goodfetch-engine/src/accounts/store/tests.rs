@@ -198,3 +198,82 @@ fn no_recovery_code_or_token_value_reaches_the_disk(#[case] closed: bool) {
     assert!(holds(&hash(&code)));
     assert!(holds(&hash(&token)));
 }
+
+/// Scoped Named tokens enforce read-only vs full scope and immediate in-memory
+/// revocation (`E1.store_reads = 0`, #4833 AC1).
+/// Covers: `error:token_not_authorized`
+#[test]
+fn scoped_named_tokens_enforce_read_only_and_immediate_in_memory_revocation() {
+    use goodfetch_protocol::accounts::TokenRefusalReason;
+    use goodfetch_protocol::run::{RUN_LIST, RUN_STOP};
+
+    use crate::accounts::{NamedTokenGrant, NamedTokenLookup, Principal, TokenScope};
+
+    let env = TestEnv::new();
+    let path = store_file(&env);
+    let store = open(&path);
+    let reader_secret = secret("reader-token-secret");
+    let writer_secret = secret("writer-token-secret");
+
+    store
+        .add_scoped_named_token("observer", &reader_secret, TokenScope::ReadOnly, now())
+        .unwrap();
+    store
+        .add_scoped_named_token("operator", &writer_secret, TokenScope::Full, now())
+        .unwrap();
+
+    let reader_record = store
+        .named_token_record(NamedTokenLookup::Secret(&reader_secret))
+        .unwrap()
+        .expect("observer token exists");
+    assert_eq!(reader_record.scope, TokenScope::ReadOnly);
+    assert!(!reader_record.revoked);
+
+    let reader = Principal::named_token(NamedTokenGrant {
+        name: std::sync::Arc::from(reader_record.name),
+        scope: reader_record.scope,
+        revocations: store.revocations(),
+    });
+    let writer = Principal::named_token(NamedTokenGrant {
+        name: std::sync::Arc::from("operator"),
+        scope: TokenScope::Full,
+        revocations: store.revocations(),
+    });
+
+    // Read-only scope allows Read operations and refuses mutating operations.
+    assert_eq!(reader.check_operation(&RUN_LIST), Ok(()));
+    assert_eq!(
+        reader.check_operation(&RUN_STOP),
+        Err(TokenRefusalReason::ReadOnlyScope)
+    );
+    assert_eq!(writer.check_operation(&RUN_STOP), Ok(()));
+
+    // Revoking `operator` immediately blocks already-open Connections via in-memory set.
+    assert!(
+        store
+            .revoke_named_token("operator", now() + SignedDuration::from_mins(1))
+            .unwrap()
+    );
+    assert!(writer.is_revoked());
+    assert_eq!(
+        writer.check_operation(&RUN_LIST),
+        Err(TokenRefusalReason::Revoked)
+    );
+    assert_eq!(
+        writer.check_operation(&RUN_STOP),
+        Err(TokenRefusalReason::Revoked)
+    );
+    // Unrevoked `observer` remains unaffected.
+    assert!(!reader.is_revoked());
+    assert_eq!(reader.check_operation(&RUN_LIST), Ok(()));
+    // Reopening the store preserves the revoked set from SQLite.
+    assert_eq!(
+        store
+            .named_token(NamedTokenLookup::Secret(&writer_secret))
+            .unwrap(),
+        None
+    );
+    let reopened = open(&path);
+    assert!(reopened.revocations().is_revoked("operator"));
+    assert!(!reopened.revocations().is_revoked("observer"));
+}

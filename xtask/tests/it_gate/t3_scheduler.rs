@@ -320,7 +320,8 @@ fn write_sleeping_phase_runner(phase_runner: &Path, pids_dir: &Path) {
              done\n\
              sleep 60 &\n\
              bg_pid=$!\n\
-             printf '%s\\n' \"$bg_pid\" >\"{pids}/$phase.pid\"\n\
+             printf '%s\\n' \"$bg_pid\" >\"{pids}/$phase.pid.tmp\"\n\
+             mv \"{pids}/$phase.pid.tmp\" \"{pids}/$phase.pid\"\n\
              wait \"$bg_pid\"\n",
             pids = pids_dir.display(),
         ),
@@ -1258,7 +1259,8 @@ fn write_real_sigterm_stand_ins(fx: &RunPhaseFixture, pids_dir: &Path, systemd_l
              set -euo pipefail\n\
              sleep 60 &\n\
              gp=$!\n\
-             printf '%s\\n' \"$gp\" >\"{pids}/fuzz-build.pid\"\n\
+             printf '%s\\n' \"$gp\" >\"{pids}/fuzz-build.pid.tmp\"\n\
+             mv \"{pids}/fuzz-build.pid.tmp\" \"{pids}/fuzz-build.pid\"\n\
              wait \"$gp\"\n",
             pids = pids_dir.display(),
         ),

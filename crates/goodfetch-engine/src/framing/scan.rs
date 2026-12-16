@@ -2,6 +2,7 @@
 //! nesting-depth validation without allocating a DOM (ADR 0140's E1).
 
 use std::borrow::Cow;
+use std::ops::Range;
 
 use super::MAX_DEPTH;
 
@@ -21,11 +22,36 @@ pub(super) enum ScanError {
     Syntax(&'static str),
 }
 
-#[inline]
-fn skip_ws(bytes: &[u8], pos: &mut usize) {
-    let mut i = *pos;
+/// One top-level object key: either an unescaped byte range in `line` or an
+/// already-unescaped string.
+pub(super) enum RawKey {
+    Plain(Range<usize>),
+    Unescaped(String),
+}
+
+impl RawKey {
+    /// The key's bytes when unescaped, else the unescaped string's bytes.
+    #[inline]
+    pub(super) fn as_bytes<'a>(&'a self, bytes: &'a [u8]) -> &'a [u8] {
+        match self {
+            Self::Plain(range) => &bytes[range.clone()],
+            Self::Unescaped(text) => text.as_bytes(),
+        }
+    }
+
+    /// Converts the key to a [`Cow`] referencing `line` when plain.
+    pub(super) fn into_cow(self, line: &str) -> Cow<'_, str> {
+        match self {
+            Self::Plain(range) => Cow::Borrowed(&line[range]),
+            Self::Unescaped(text) => Cow::Owned(text),
+        }
+    }
+}
+
+#[inline(always)]
+fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
     if bytes.get(i).is_none_or(|&b| b > b' ') {
-        return;
+        return i;
     }
     while let Some(&b) = bytes.get(i) {
         if b > b' ' || !matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
@@ -33,28 +59,44 @@ fn skip_ws(bytes: &[u8], pos: &mut usize) {
         }
         i += 1;
     }
-    *pos = i;
+    i
 }
 
-/// Returns a bitmask with bit 7 set in each little-endian byte lane of `word`
-/// holding an unescaped control byte (`< 0x20`), `"` (`0x22`), or `\` (`0x5C`).
-/// Plain bytes (including high-bit UTF-8 bytes `0x80..=0xFF`) produce neither a
-/// borrow nor a high bit, so `(mask.trailing_zeros() >> 3) as usize` is the
-/// exact lane offset `0..8` of the first stop byte whenever `mask != 0`.
+/// Fast 8-byte SWAR stop mask setting bit 7 of any byte lane holding `< 0x23`
+/// (control bytes `0x00..=0x1F`, `' '`, `'!'`, and `'"'`) or `'\\'` (`0x5C`).
+/// Plain bytes `>= 0x23` (including UTF-8 high bytes `0x80..=0xFF`) produce
+/// neither a borrow nor a high bit, so `((mask.trailing_zeros() >> 3) as usize) & 7`
+/// is the exact first stop lane whenever `mask != 0`.
+#[inline(always)]
+const fn string_stop_mask_fast(word: u64) -> u64 {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGHS: u64 = 0x8080_8080_8080_8080;
+    const BELOW_HASH: u64 = 0x2323_2323_2323_2323;
+    const SLASH: u64 = 0x5C5C_5C5C_5C5C_5C5C;
+
+    let low = word.wrapping_sub(BELOW_HASH) & !word;
+    let slash_xor = word ^ SLASH;
+    let slash = slash_xor.wrapping_sub(ONES) & !slash_xor;
+    (low | slash) & HIGHS
+}
+
+/// Exact 8-byte SWAR stop mask setting bit 7 only on control bytes (`< 0x20`),
+/// `"` (`0x22`), or `\` (`0x5C`), used in [`scan_string_slow`] so strings with
+/// spaces or `!` still advance 8 bytes at a time.
 #[inline]
-const fn string_stop_mask(word: u64) -> u64 {
+const fn string_stop_mask_exact(word: u64) -> u64 {
     const ONES: u64 = 0x0101_0101_0101_0101;
     const HIGHS: u64 = 0x8080_8080_8080_8080;
     const CTRL: u64 = 0x2020_2020_2020_2020;
     const QUOTE: u64 = 0x2222_2222_2222_2222;
     const SLASH: u64 = 0x5C5C_5C5C_5C5C_5C5C;
 
-    let ctrl = word.wrapping_sub(CTRL) & !word & HIGHS;
+    let ctrl = word.wrapping_sub(CTRL) & !word;
     let quote_xor = word ^ QUOTE;
-    let quote = quote_xor.wrapping_sub(ONES) & !quote_xor & HIGHS;
+    let quote = quote_xor.wrapping_sub(ONES) & !quote_xor;
     let slash_xor = word ^ SLASH;
-    let slash = slash_xor.wrapping_sub(ONES) & !slash_xor & HIGHS;
-    ctrl | quote | slash
+    let slash = slash_xor.wrapping_sub(ONES) & !slash_xor;
+    (ctrl | quote | slash) & HIGHS
 }
 
 /// Lookup table marking bytes that terminate a plain JSON string run:
@@ -69,41 +111,87 @@ const STRING_STOP: [bool; 256] = {
     table
 };
 
-/// Scans a JSON string starting at `bytes[*pos] == b'"'`, rejecting unescaped
-/// control characters and malformed escapes. Returns whether any backslash
-/// escape appeared inside the string.
-fn scan_string(bytes: &[u8], pos: &mut usize) -> Result<bool, ScanError> {
-    let mut i = *pos;
-    if bytes.get(i) != Some(&b'"') {
+/// Scans a JSON string starting at `bytes[pos] == b'"'`, rejecting unescaped
+/// control characters and malformed escapes. Returns `(next_pos, escaped)`.
+#[inline(always)]
+fn scan_string(bytes: &[u8], pos: usize) -> Result<(usize, bool), ScanError> {
+    let Some((&b'"', mut rest)) = bytes.get(pos..).and_then(<[u8]>::split_first) else {
         return Err(ScanError::Syntax("expected a JSON string"));
-    }
-    i += 1;
-    let mut escaped = false;
-    loop {
-        let stop = loop {
-            if let Some(&chunk) = bytes.get(i..).and_then(<[u8]>::first_chunk::<8>) {
-                let mask = string_stop_mask(u64::from_le_bytes(chunk));
-                if mask != 0 {
-                    let offset = (mask.trailing_zeros() >> 3) as usize;
-                    i += offset;
-                    break chunk[offset];
-                }
-                i += 8;
-            } else {
-                while let Some(&b) = bytes.get(i) {
-                    if STRING_STOP[usize::from(b)] {
-                        break;
-                    }
-                    i += 1;
-                }
-                break *bytes
-                    .get(i)
-                    .ok_or(ScanError::Syntax("EOF while parsing a string"))?;
+    };
+    let total = bytes.len();
+    while let Some((&chunk, next)) = rest.split_first_chunk::<8>() {
+        let mask = string_stop_mask_fast(u64::from_le_bytes(chunk));
+        if mask != 0 {
+            let offset = ((mask.trailing_zeros() >> 3) as usize) & 7;
+            let stop = chunk[offset];
+            let stop_pos = total - rest.len() + offset;
+            if stop == b'"' {
+                return Ok((stop_pos + 1, false));
             }
+            return scan_string_slow(bytes, stop_pos);
+        }
+        rest = next;
+    }
+    scan_string_tail(bytes, total - rest.len())
+}
+
+/// Tail byte loop for the final `< 8` bytes of `bytes` inside a plain string.
+#[inline]
+fn scan_string_tail(bytes: &[u8], mut i: usize) -> Result<(usize, bool), ScanError> {
+    while let Some(&b) = bytes.get(i) {
+        if STRING_STOP[usize::from(b)] {
+            if b == b'"' {
+                return Ok((i + 1, false));
+            }
+            return scan_string_slow(bytes, i);
+        }
+        i += 1;
+    }
+    Err(ScanError::Syntax("EOF while parsing a string"))
+}
+
+/// Cold continuation of [`scan_string`] once a space, `!`, backslash escape,
+/// or control byte is encountered. Uses [`string_stop_mask_exact`] so strings
+/// containing spaces or escapes still scan linearly at 8 bytes per iteration.
+#[cold]
+#[inline(never)]
+fn scan_string_slow(bytes: &[u8], mut i: usize) -> Result<(usize, bool), ScanError> {
+    let mut escaped = false;
+    let total = bytes.len();
+    loop {
+        let stop = match bytes.get(i) {
+            Some(&b) if STRING_STOP[usize::from(b)] => b,
+            Some(_) => {
+                i += 1;
+                let mut rest = bytes.get(i..).unwrap_or(&[]);
+                let found = loop {
+                    if let Some((&chunk, next)) = rest.split_first_chunk::<8>() {
+                        let mask = string_stop_mask_exact(u64::from_le_bytes(chunk));
+                        if mask != 0 {
+                            let offset = ((mask.trailing_zeros() >> 3) as usize) & 7;
+                            i = total - rest.len() + offset;
+                            break chunk[offset];
+                        }
+                        rest = next;
+                    } else {
+                        i = total - rest.len();
+                        while let Some(&b) = bytes.get(i) {
+                            if STRING_STOP[usize::from(b)] {
+                                break;
+                            }
+                            i += 1;
+                        }
+                        break *bytes
+                            .get(i)
+                            .ok_or(ScanError::Syntax("EOF while parsing a string"))?;
+                    }
+                };
+                found
+            }
+            None => return Err(ScanError::Syntax("EOF while parsing a string")),
         };
         if stop == b'"' {
-            *pos = i + 1;
-            return Ok(escaped);
+            return Ok((i + 1, escaped));
         }
         if stop == b'\\' {
             escaped = true;
@@ -132,10 +220,10 @@ fn scan_string(bytes: &[u8], pos: &mut usize) -> Result<bool, ScanError> {
     }
 }
 
-/// Scans an RFC 8259 JSON number starting at `*pos`, verifying overflow on
+/// Scans an RFC 8259 JSON number starting at `start`, verifying overflow on
 /// long or exponentiated numbers against `serde_json`.
-fn scan_number(bytes: &[u8], pos: &mut usize) -> Result<(), ScanError> {
-    let start = *pos;
+#[inline]
+fn scan_number(bytes: &[u8], start: usize) -> Result<usize, ScanError> {
     let mut i = start;
     if bytes.get(i) == Some(&b'-') {
         i += 1;
@@ -173,96 +261,90 @@ fn scan_number(bytes: &[u8], pos: &mut usize) -> Result<(), ScanError> {
             i += 1;
         }
     }
-    *pos = i;
     if has_exp || (i - start) > 20 {
         serde_json::from_slice::<serde::de::IgnoredAny>(&bytes[start..i])
             .map_err(|_| ScanError::Syntax("number out of range"))?;
     }
-    Ok(())
+    Ok(i)
 }
 
-#[inline]
-fn scan_object_key(bytes: &[u8], pos: &mut usize) -> Result<(), ScanError> {
-    scan_string(bytes, pos)?;
-    skip_ws(bytes, pos);
-    if bytes.get(*pos) != Some(&b':') {
+#[inline(always)]
+fn scan_object_key(bytes: &[u8], pos: usize) -> Result<usize, ScanError> {
+    let (next, _) = scan_string(bytes, pos)?;
+    let next = skip_ws(bytes, next);
+    if bytes.get(next) != Some(&b':') {
         return Err(ScanError::Syntax("expected `:` after object key"));
     }
-    *pos += 1;
-    Ok(())
+    Ok(next + 1)
 }
 
-/// Validates one JSON value starting at `*pos` and nesting depth `start_depth`,
-/// fast-pathing scalar values without setting up container nesting state.
+/// Validates one JSON value starting at `pos` (after leading whitespace) and
+/// nesting depth `start_depth`, fast-pathing scalar values without setting up
+/// container nesting state. Returns `(next_pos, string_escaped)`.
+#[inline]
 fn scan_value(
     bytes: &[u8],
-    pos: &mut usize,
+    pos: usize,
     start_depth: usize,
     max_depth: usize,
-) -> Result<(), ScanError> {
-    skip_ws(bytes, pos);
-    match bytes.get(*pos) {
-        Some(b'"') => {
-            scan_string(bytes, pos)?;
-            Ok(())
-        }
-        Some(b'-' | b'0'..=b'9') => scan_number(bytes, pos),
+) -> Result<(usize, bool), ScanError> {
+    match bytes.get(pos) {
+        Some(b'"') => scan_string(bytes, pos),
+        Some(b'-' | b'0'..=b'9') => scan_number(bytes, pos).map(|next| (next, false)),
         Some(b't')
             if bytes
-                .get(*pos..)
+                .get(pos..)
                 .is_some_and(|rest| rest.starts_with(b"true")) =>
         {
-            *pos += 4;
-            Ok(())
+            Ok((pos + 4, false))
         }
         Some(b'f')
             if bytes
-                .get(*pos..)
+                .get(pos..)
                 .is_some_and(|rest| rest.starts_with(b"false")) =>
         {
-            *pos += 5;
-            Ok(())
+            Ok((pos + 5, false))
         }
         Some(b'n')
             if bytes
-                .get(*pos..)
+                .get(pos..)
                 .is_some_and(|rest| rest.starts_with(b"null")) =>
         {
-            *pos += 4;
-            Ok(())
+            Ok((pos + 4, false))
         }
-        Some(b'{' | b'[') => scan_container(bytes, pos, start_depth, max_depth),
+        Some(b'{' | b'[') => {
+            scan_container(bytes, pos, start_depth, max_depth).map(|next| (next, false))
+        }
         _ => Err(ScanError::Syntax("expected a JSON value")),
     }
 }
 
-/// Iteratively validates a JSON object or array starting at `*pos` and nesting
-/// depth `start_depth`, tracking container kinds in one 64-bit register
-/// (`MAX_DEPTH == 64`: bit `d` set means object at depth `d`, clear means array).
+/// Iteratively validates a JSON object or array starting at `pos` (pointing at
+/// `{` or `[`) and nesting depth `start_depth`, tracking container kinds in one
+/// 64-bit register (`MAX_DEPTH == 64`: bit `d` set means object at depth `d`,
+/// clear means array).
 fn scan_container(
     bytes: &[u8],
-    pos: &mut usize,
+    mut i: usize,
     start_depth: usize,
     max_depth: usize,
-) -> Result<(), ScanError> {
+) -> Result<usize, ScanError> {
     let limit = max_depth.min(MAX_DEPTH);
     let mut is_object = 0_u64;
     let mut depth = start_depth;
     'value: loop {
-        skip_ws(bytes, pos);
-        match bytes.get(*pos) {
+        match bytes.get(i) {
             Some(b'{') => {
                 if depth >= limit {
                     return Err(ScanError::TooDeep);
                 }
-                *pos += 1;
-                skip_ws(bytes, pos);
-                if bytes.get(*pos) == Some(&b'}') {
-                    *pos += 1;
+                i = skip_ws(bytes, i + 1);
+                if bytes.get(i) == Some(&b'}') {
+                    i += 1;
                 } else {
                     is_object |= 1_u64 << depth;
                     depth += 1;
-                    scan_object_key(bytes, pos)?;
+                    i = skip_ws(bytes, scan_object_key(bytes, i)?);
                     continue 'value;
                 }
             }
@@ -270,10 +352,9 @@ fn scan_container(
                 if depth >= limit {
                     return Err(ScanError::TooDeep);
                 }
-                *pos += 1;
-                skip_ws(bytes, pos);
-                if bytes.get(*pos) == Some(&b']') {
-                    *pos += 1;
+                i = skip_ws(bytes, i + 1);
+                if bytes.get(i) == Some(&b']') {
+                    i += 1;
                 } else {
                     is_object &= !(1_u64 << depth);
                     depth += 1;
@@ -281,116 +362,99 @@ fn scan_container(
                 }
             }
             Some(b'"') => {
-                scan_string(bytes, pos)?;
+                (i, _) = scan_string(bytes, i)?;
             }
-            Some(b't')
-                if bytes
-                    .get(*pos..)
-                    .is_some_and(|rest| rest.starts_with(b"true")) =>
-            {
-                *pos += 4;
+            Some(b't') if bytes.get(i..).is_some_and(|rest| rest.starts_with(b"true")) => {
+                i += 4;
             }
             Some(b'f')
                 if bytes
-                    .get(*pos..)
+                    .get(i..)
                     .is_some_and(|rest| rest.starts_with(b"false")) =>
             {
-                *pos += 5;
+                i += 5;
             }
-            Some(b'n')
-                if bytes
-                    .get(*pos..)
-                    .is_some_and(|rest| rest.starts_with(b"null")) =>
-            {
-                *pos += 4;
+            Some(b'n') if bytes.get(i..).is_some_and(|rest| rest.starts_with(b"null")) => {
+                i += 4;
             }
             Some(b'-' | b'0'..=b'9') => {
-                scan_number(bytes, pos)?;
+                i = scan_number(bytes, i)?;
             }
             _ => return Err(ScanError::Syntax("expected a JSON value")),
         }
 
         while depth > start_depth {
-            skip_ws(bytes, pos);
+            i = skip_ws(bytes, i);
             if (is_object & (1_u64 << (depth - 1))) != 0 {
-                match bytes.get(*pos) {
+                match bytes.get(i) {
                     Some(b',') => {
-                        *pos += 1;
-                        skip_ws(bytes, pos);
-                        scan_object_key(bytes, pos)?;
+                        i = skip_ws(bytes, i + 1);
+                        i = skip_ws(bytes, scan_object_key(bytes, i)?);
                         continue 'value;
                     }
                     Some(b'}') => {
-                        *pos += 1;
+                        i += 1;
                         depth -= 1;
                     }
                     _ => return Err(ScanError::Syntax("expected `,` or `}`")),
                 }
             } else {
-                match bytes.get(*pos) {
+                match bytes.get(i) {
                     Some(b',') => {
-                        *pos += 1;
+                        i = skip_ws(bytes, i + 1);
                         continue 'value;
                     }
                     Some(b']') => {
-                        *pos += 1;
+                        i += 1;
                         depth -= 1;
                     }
                     _ => return Err(ScanError::Syntax("expected `,` or `]`")),
                 }
             }
         }
-        return Ok(());
+        return Ok(i);
     }
 }
 
-/// Scans a top-level JSON object and invokes `on_field` with each decoded key
-/// and raw value slice in one pass.
-pub(super) fn parse_object_fields<'a>(
-    line: &'a str,
+/// Scans the body of a top-level JSON object starting just after `{` at `pos`
+/// and invokes `on_field` with each decoded key, raw value byte range, and
+/// whether a string value contained a backslash escape.
+fn parse_object_body(
+    line: &str,
+    mut pos: usize,
     max_depth: usize,
-    mut on_field: impl FnMut(Cow<'a, str>, &'a str),
+    mut on_field: impl FnMut(RawKey, Range<usize>, bool),
 ) -> Result<(), ScanError> {
-    let bytes = line.as_bytes();
-    let mut pos = 0;
-    skip_ws(bytes, &mut pos);
-    if bytes.get(pos) != Some(&b'{') {
-        return Err(ScanError::Syntax("expected a JSON object"));
-    }
     if max_depth == 0 {
         return Err(ScanError::TooDeep);
     }
-    pos += 1;
-    skip_ws(bytes, &mut pos);
+    let bytes = line.as_bytes();
+    pos = skip_ws(bytes, pos);
     if bytes.get(pos) == Some(&b'}') {
         pos += 1;
     } else {
         loop {
             let key_start = pos;
-            let escaped = scan_string(bytes, &mut pos)?;
-            let key_end = pos;
-            let key = if escaped {
+            let (key_end, key_escaped) = scan_string(bytes, pos)?;
+            let key = if key_escaped {
                 let unescaped = serde_json::from_str::<String>(&line[key_start..key_end])
                     .map_err(|_| ScanError::Syntax("invalid escaped object key"))?;
-                Cow::Owned(unescaped)
+                RawKey::Unescaped(unescaped)
             } else {
-                Cow::Borrowed(&line[key_start + 1..key_end - 1])
+                RawKey::Plain(key_start + 1..key_end - 1)
             };
-            skip_ws(bytes, &mut pos);
+            pos = skip_ws(bytes, key_end);
             if bytes.get(pos) != Some(&b':') {
                 return Err(ScanError::Syntax("expected `:` after object key"));
             }
-            pos += 1;
-            skip_ws(bytes, &mut pos);
+            pos = skip_ws(bytes, pos + 1);
             let value_start = pos;
-            scan_value(bytes, &mut pos, 1, max_depth)?;
-            let value_end = pos;
-            on_field(key, &line[value_start..value_end]);
-            skip_ws(bytes, &mut pos);
+            let (value_end, value_escaped) = scan_value(bytes, pos, 1, max_depth)?;
+            on_field(key, value_start..value_end, value_escaped);
+            pos = skip_ws(bytes, value_end);
             match bytes.get(pos) {
                 Some(b',') => {
-                    pos += 1;
-                    skip_ws(bytes, &mut pos);
+                    pos = skip_ws(bytes, pos + 1);
                 }
                 Some(b'}') => {
                     pos += 1;
@@ -400,53 +464,63 @@ pub(super) fn parse_object_fields<'a>(
             }
         }
     }
-    skip_ws(bytes, &mut pos);
+    pos = skip_ws(bytes, pos);
     if pos != bytes.len() {
         return Err(ScanError::Syntax("trailing characters"));
     }
     Ok(())
 }
 
+/// Scans a top-level JSON object and invokes `on_field` with each decoded key
+/// and raw value byte range in one pass.
+pub(super) fn parse_object_fields(
+    line: &str,
+    max_depth: usize,
+    on_field: impl FnMut(RawKey, Range<usize>, bool),
+) -> Result<(), ScanError> {
+    let bytes = line.as_bytes();
+    let pos = skip_ws(bytes, 0);
+    if bytes.get(pos) != Some(&b'{') {
+        return Err(ScanError::Syntax("expected a JSON object"));
+    }
+    parse_object_body(line, pos + 1, max_depth, on_field)
+}
+
 /// Validates a JSON line in a single pass while enforcing `max_depth` and
 /// passing top-level object members to `on_field`.
-pub(super) fn parse_top_level<'a>(
-    line: &'a str,
+pub(super) fn parse_top_level(
+    line: &str,
     max_depth: usize,
-    on_field: impl FnMut(Cow<'a, str>, &'a str),
+    on_field: impl FnMut(RawKey, Range<usize>, bool),
 ) -> Result<TopLevel, ScanError> {
     let bytes = line.as_bytes();
-    let mut pos = 0;
-    skip_ws(bytes, &mut pos);
+    let pos = skip_ws(bytes, 0);
     match bytes.get(pos) {
         Some(b'{') => {
-            parse_object_fields(line, max_depth, on_field)?;
+            parse_object_body(line, pos + 1, max_depth, on_field)?;
             Ok(TopLevel::Object)
         }
         Some(b'[') => {
-            scan_value(bytes, &mut pos, 0, max_depth)?;
-            skip_ws(bytes, &mut pos);
-            if pos != bytes.len() {
+            let next = scan_container(bytes, pos, 0, max_depth)?;
+            if skip_ws(bytes, next) != bytes.len() {
                 return Err(ScanError::Syntax("trailing characters"));
             }
             Ok(TopLevel::Batch)
         }
         Some(b'"') => {
-            let start = pos;
-            let escaped = scan_string(bytes, &mut pos)?;
+            let (next, escaped) = scan_string(bytes, pos)?;
             if escaped {
-                serde_json::from_str::<String>(&line[start..pos])
+                serde_json::from_str::<String>(&line[pos..next])
                     .map_err(|_| ScanError::Syntax("invalid escaped scalar string"))?;
             }
-            skip_ws(bytes, &mut pos);
-            if pos != bytes.len() {
+            if skip_ws(bytes, next) != bytes.len() {
                 return Err(ScanError::Syntax("trailing characters"));
             }
             Ok(TopLevel::Scalar)
         }
         Some(_) => {
-            scan_value(bytes, &mut pos, 0, max_depth)?;
-            skip_ws(bytes, &mut pos);
-            if pos != bytes.len() {
+            let (next, _) = scan_value(bytes, pos, 0, max_depth)?;
+            if skip_ws(bytes, next) != bytes.len() {
                 return Err(ScanError::Syntax("trailing characters"));
             }
             Ok(TopLevel::Scalar)

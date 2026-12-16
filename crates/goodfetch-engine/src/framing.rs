@@ -20,7 +20,7 @@ use serde_json::Map;
 
 mod scan;
 
-use scan::{ScanError, TopLevel, nesting_exceeds, parse_object_fields, parse_top_level};
+use scan::{RawKey, ScanError, TopLevel, nesting_exceeds, parse_object_fields, parse_top_level};
 
 pub use crate::wire::Received;
 
@@ -265,7 +265,9 @@ pub fn decode(line: Vec<u8>) -> Result<Incoming, DecodeError> {
         }
     };
     let mut envelope = Envelope::default();
-    match parse_top_level(&line, MAX_DEPTH, |key, value| envelope.record(key, value)) {
+    match parse_top_level(&line, MAX_DEPTH, |key, value, escaped| {
+        envelope.record(&line, key, value, escaped);
+    }) {
         Ok(TopLevel::Object) => {}
         Ok(TopLevel::Batch) => {
             return Err(DecodeError::new(
@@ -327,31 +329,32 @@ enum Parsed {
 /// lexicographically smallest unknown key for request/notification validation.
 #[derive(Default)]
 struct Envelope<'a> {
-    jsonrpc: Option<&'a str>,
-    id: Option<&'a str>,
-    method: Option<&'a str>,
-    params: Option<&'a str>,
-    result: Option<&'a str>,
-    error: Option<&'a str>,
+    jsonrpc: Option<Range<usize>>,
+    id: Option<Range<usize>>,
+    method: Option<(Range<usize>, bool)>,
+    params: Option<Range<usize>>,
+    result: Option<Range<usize>>,
+    error: Option<Range<usize>>,
     min_extra: Option<Cow<'a, str>>,
 }
 
 impl<'a> Envelope<'a> {
-    fn record(&mut self, key: Cow<'a, str>, value: &'a str) {
-        match key.as_ref() {
-            "jsonrpc" => self.jsonrpc = Some(value),
-            "id" => self.id = Some(value),
-            "method" => self.method = Some(value),
-            "params" => self.params = Some(value),
-            "result" => {
+    #[inline]
+    fn record(&mut self, line: &'a str, key: RawKey, value: Range<usize>, escaped: bool) {
+        match key.as_bytes(line.as_bytes()) {
+            b"jsonrpc" => self.jsonrpc = Some(value),
+            b"id" => self.id = Some(value),
+            b"method" => self.method = Some((value, escaped)),
+            b"params" => self.params = Some(value),
+            b"result" => {
                 self.result = Some(value);
-                self.note_extra(key);
+                self.note_extra(key.into_cow(line));
             }
-            "error" => {
+            b"error" => {
                 self.error = Some(value);
-                self.note_extra(key);
+                self.note_extra(key.into_cow(line));
             }
-            _ => self.note_extra(key),
+            _ => self.note_extra(key.into_cow(line)),
         }
     }
 
@@ -363,14 +366,15 @@ impl<'a> Envelope<'a> {
     }
 
     fn parse(&self, line: &str) -> Result<Parsed, DecodeError> {
-        let id = self.id.and_then(request_id);
+        let bytes = line.as_bytes();
+        let id = self.id.as_ref().and_then(|range| request_id(line, range));
         if self.method.is_none()
             && let Some(id) = id.clone()
             && let Some(answer) = self.answer(line)
         {
             return Ok(Parsed::Reply { id, answer });
         }
-        let Some(method) = self.method else {
+        let Some((method_range, method_escaped)) = self.method.as_ref() else {
             return Err(DecodeError::new(
                 ProtocolFailure::InvalidRequest,
                 id,
@@ -389,22 +393,31 @@ impl<'a> Envelope<'a> {
             let error: serde_json::Error = de::Error::unknown_field(unknown, fields);
             return Err(invalid(error.to_string()));
         }
-        let Some(jsonrpc) = self.jsonrpc else {
+        let Some(jsonrpc) = self.jsonrpc.as_ref() else {
             let error: serde_json::Error = de::Error::missing_field("jsonrpc");
             return Err(invalid(error.to_string()));
         };
-        if jsonrpc != "\"2.0\"" && json_string(jsonrpc).as_deref() != Some("2.0") {
+        if &bytes[jsonrpc.clone()] != b"\"2.0\""
+            && json_string(&line[jsonrpc.clone()]).as_deref() != Some("2.0")
+        {
             return Err(invalid("`jsonrpc` is not \"2.0\"".to_owned()));
         }
-        let method = match json_string(method) {
-            Some(Cow::Borrowed(method)) => Text::At(range_in(line, method)),
-            Some(Cow::Owned(method)) => Text::Unescaped(method),
-            None => return Err(invalid("`method` is a string".to_owned())),
+        let method = if !method_escaped
+            && bytes.get(method_range.start) == Some(&b'"')
+            && method_range.len() >= 2
+        {
+            Text::At(method_range.start + 1..method_range.end - 1)
+        } else {
+            match json_string(&line[method_range.clone()]) {
+                Some(Cow::Borrowed(method)) => Text::At(range_in(line, method)),
+                Some(Cow::Owned(method)) => Text::Unescaped(method),
+                None => return Err(invalid("`method` is a string".to_owned())),
+            }
         };
         let params = self
             .params
-            .filter(|params| *params != "null")
-            .map(|params| range_in(line, params));
+            .clone()
+            .filter(|range| &bytes[range.clone()] != b"null");
         match (has_id, id) {
             (false, _) => Ok(Parsed::Call {
                 id: None,
@@ -428,24 +441,27 @@ impl<'a> Envelope<'a> {
     /// read as the handler's own `handler_failed` when it names no Error
     /// code.
     fn answer(&self, line: &str) -> Option<Result<Range<usize>, ErrorObject>> {
-        if let Some(result) = self.result {
-            return Some(Ok(range_in(line, result)));
+        if let Some(result) = self.result.clone() {
+            return Some(Ok(result));
         }
-        let error = self.error?;
+        let error = &line[self.error.clone()?];
         if let Ok(error) = serde_json::from_str::<ErrorObject>(error) {
             return Some(Err(error));
         }
         let (mut message_raw, mut code_raw) = (None, None);
-        let _ = parse_object_fields(error, MAX_DEPTH, |key, value| match key.as_ref() {
-            "message" => message_raw = Some(value),
-            "code" => code_raw = Some(value),
-            _ => {}
+        let error_bytes = error.as_bytes();
+        let _ = parse_object_fields(error, MAX_DEPTH, |key, value, _| {
+            match key.as_bytes(error_bytes) {
+                b"message" => message_raw = Some(value),
+                b"code" => code_raw = Some(value),
+                _ => {}
+            }
         });
         let message = message_raw
-            .and_then(json_string)
+            .and_then(|range| json_string(&error[range]))
             .map_or_else(|| "the handler failed".to_owned(), Cow::into_owned);
         let code = code_raw
-            .and_then(|code| serde_json::from_str::<i64>(code).ok())
+            .and_then(|range| serde_json::from_str::<i64>(&error[range]).ok())
             .and_then(|code| i32::try_from(code).ok())
             .unwrap_or(-32000);
         Some(Err(ErrorObject {
@@ -477,22 +493,27 @@ fn json_string(json: &str) -> Option<Cow<'_, str>> {
 /// byte loop; strings, negative numbers, 19-digit values, and non-integers
 /// preserve `serde_json` semantics without error-formatting overhead on
 /// non-numeric scalars (issue 3324).
-fn request_id(id: &str) -> Option<RequestId> {
-    let bytes = id.as_bytes();
+#[inline]
+fn request_id(line: &str, range: &Range<usize>) -> Option<RequestId> {
+    let bytes = &line.as_bytes()[range.clone()];
     match *bytes.first()? {
         b'0' if bytes.len() == 1 => Some(RequestId::Number(0)),
         b'1'..=b'9' if bytes.len() <= 18 => {
             let mut value = 0_i64;
             for &byte in bytes {
                 if !byte.is_ascii_digit() {
-                    return serde_json::from_str::<i64>(id).ok().map(RequestId::Number);
+                    return serde_json::from_str::<i64>(&line[range.clone()])
+                        .ok()
+                        .map(RequestId::Number);
                 }
                 value = value * 10 + i64::from(byte - b'0');
             }
             Some(RequestId::Number(value))
         }
-        b'"' => json_string(id).map(|text| RequestId::Text(text.into_owned())),
-        b'-' | b'0'..=b'9' => serde_json::from_str::<i64>(id).ok().map(RequestId::Number),
+        b'"' => json_string(&line[range.clone()]).map(|text| RequestId::Text(text.into_owned())),
+        b'-' | b'0'..=b'9' => serde_json::from_str::<i64>(&line[range.clone()])
+            .ok()
+            .map(RequestId::Number),
         _ => None,
     }
 }

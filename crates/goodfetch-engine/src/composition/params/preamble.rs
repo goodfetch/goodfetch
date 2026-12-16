@@ -99,6 +99,196 @@ impl<'a> Found<'a> {
     }
 }
 
+/// Fast-path parser for plain, unescaped `_meta`-only params objects such as
+/// `{"_meta":{"traceparent":"...","tracestate":"..."}}`. Returns `None` on
+/// escapes, `form`, unknown/duplicate keys, extra top-level members, or any
+/// malformed syntax so the caller falls back to `Strict` + [`MetaSeed`] with
+/// 100% identical error reporting and last-member-wins semantics.
+pub(super) fn parse_simple_meta_only(json: &str) -> Option<RequestMeta> {
+    let bytes = json.as_bytes();
+    if bytes.len() > 1024 {
+        return None;
+    }
+    let mut i = skip_json_ws(bytes, 0);
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    i = skip_json_ws(bytes, i + 1);
+    if !bytes.get(i..)?.starts_with(b"\"_meta\"") {
+        return None;
+    }
+    i = skip_json_ws(bytes, i + 7);
+    if bytes.get(i) != Some(&b':') {
+        return None;
+    }
+    i = skip_json_ws(bytes, i + 1);
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    i = skip_json_ws(bytes, i + 1);
+
+    let mut traceparent: Option<Option<&str>> = None;
+    let mut tracestate: Option<Option<&str>> = None;
+    let mut raw: Option<bool> = None;
+
+    if bytes.get(i) == Some(&b'}') {
+        i += 1;
+    } else {
+        loop {
+            let (ks, ke) = scan_plain_str(bytes, i)?;
+            let key = &bytes[ks..ke];
+            i = skip_json_ws(bytes, ke + 1);
+            if bytes.get(i) != Some(&b':') {
+                return None;
+            }
+            i = skip_json_ws(bytes, i + 1);
+            match key {
+                b"traceparent" => {
+                    if traceparent.is_some() {
+                        return None;
+                    }
+                    let (value, next) = parse_opt_plain_str(json, bytes, i)?;
+                    traceparent = Some(value);
+                    i = next;
+                }
+                b"tracestate" => {
+                    if tracestate.is_some() {
+                        return None;
+                    }
+                    let (value, next) = parse_opt_plain_str(json, bytes, i)?;
+                    tracestate = Some(value);
+                    i = next;
+                }
+                b"raw" => {
+                    if raw.is_some() {
+                        return None;
+                    }
+                    let (value, next) = parse_json_bool(bytes, i)?;
+                    raw = Some(value);
+                    i = next;
+                }
+                _ => return None,
+            }
+            i = skip_json_ws(bytes, i);
+            match bytes.get(i) {
+                Some(b',') => i = skip_json_ws(bytes, i + 1),
+                Some(b'}') => {
+                    i += 1;
+                    break;
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    i = skip_json_ws(bytes, i);
+    if bytes.get(i) != Some(&b'}') {
+        return None;
+    }
+    if skip_json_ws(bytes, i + 1) != bytes.len() {
+        return None;
+    }
+
+    Some(RequestMeta {
+        traceparent: traceparent.flatten().map(str::to_owned),
+        tracestate: tracestate.flatten().map(str::to_owned),
+        raw: raw.unwrap_or(false),
+        form: None,
+    })
+}
+
+#[inline(always)]
+fn skip_json_ws(bytes: &[u8], mut i: usize) -> usize {
+    if bytes.get(i).is_none_or(|&b| b > b' ') {
+        return i;
+    }
+    while let Some(&b) = bytes.get(i) {
+        if b > b' ' || !matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+#[inline(always)]
+const fn meta_str_stop_mask(word: u64) -> u64 {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGHS: u64 = 0x8080_8080_8080_8080;
+    const CTRL: u64 = 0x2020_2020_2020_2020;
+    const QUOTE: u64 = 0x2222_2222_2222_2222;
+    const SLASH: u64 = 0x5C5C_5C5C_5C5C_5C5C;
+
+    let ctrl = word.wrapping_sub(CTRL) & !word;
+    let quote_xor = word ^ QUOTE;
+    let quote = quote_xor.wrapping_sub(ONES) & !quote_xor;
+    let slash_xor = word ^ SLASH;
+    let slash = slash_xor.wrapping_sub(ONES) & !slash_xor;
+    (ctrl | quote | slash) & HIGHS
+}
+
+/// Scans an unescaped JSON string starting at `bytes[pos] == b'"'`, returning
+/// `(inner_start, closing_quote_pos)`. Returns `None` on escapes, control
+/// bytes, or EOF.
+#[inline(always)]
+fn scan_plain_str(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
+    let (&b'"', mut rest) = bytes.get(pos..).and_then(<[u8]>::split_first)? else {
+        return None;
+    };
+    let start = pos + 1;
+    let total = bytes.len();
+    while let Some((&chunk, next)) = rest.split_first_chunk::<8>() {
+        let mask = meta_str_stop_mask(u64::from_le_bytes(chunk));
+        if mask != 0 {
+            let offset = ((mask.trailing_zeros() >> 3) as usize) & 7;
+            if chunk[offset] == b'"' {
+                return Some((start, total - rest.len() + offset));
+            }
+            return None;
+        }
+        rest = next;
+    }
+    let mut i = total - rest.len();
+    while let Some(&b) = bytes.get(i) {
+        if b == b'"' {
+            return Some((start, i));
+        }
+        if b < 0x20 || b == b'\\' {
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline(always)]
+fn parse_opt_plain_str<'a>(
+    json: &'a str,
+    bytes: &[u8],
+    pos: usize,
+) -> Option<(Option<&'a str>, usize)> {
+    match bytes.get(pos) {
+        Some(b'"') => {
+            let (start, end) = scan_plain_str(bytes, pos)?;
+            Some((Some(&json[start..end]), end + 1))
+        }
+        Some(b'n') if bytes.get(pos..)?.starts_with(b"null") => Some((None, pos + 4)),
+        _ => None,
+    }
+}
+
+#[inline(always)]
+fn parse_json_bool(bytes: &[u8], pos: usize) -> Option<(bool, usize)> {
+    let rest = bytes.get(pos..)?;
+    if rest.starts_with(b"true") {
+        Some((true, pos + 4))
+    } else if rest.starts_with(b"false") {
+        Some((false, pos + 5))
+    } else {
+        None
+    }
+}
+
 /// Parses a request's `_meta` directly in one pass without buffering through
 /// `&RawValue`, returning `Ok(Err(CallError))` for semantic `_meta` refusals
 /// while draining any malformed nested containers so the outer params
@@ -220,6 +410,7 @@ impl<'de> Visitor<'de> for MetaVisitor {
     }
 }
 
+#[inline]
 fn read_meta_field<'de, A, S, T>(
     map: &mut A,
     slot: &mut Option<T>,

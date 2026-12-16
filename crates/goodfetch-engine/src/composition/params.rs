@@ -30,7 +30,7 @@ use crate::wire::{Key, KeySeed, text};
 
 mod preamble;
 
-use preamble::{Found, MetaSeed, Noted};
+use preamble::{Found, MetaSeed, Noted, parse_simple_meta_only};
 pub(crate) use preamble::{Preamble, without_position};
 
 /// A request's params as they arrived, held by dispatch while the call
@@ -133,7 +133,13 @@ impl<'a> Params<'a> {
     pub fn read<P: DeserializeOwned>(&self) -> Result<P, CallError> {
         self.0.work.count(Row::MessageDecodes);
         let mut noted = Noted::default();
-        let mut json = serde_json::Deserializer::from_str(self.0.json);
+        let json_str = if let Some(meta) = parse_simple_meta_only(self.0.json) {
+            noted.found.meta = Some(Ok(meta));
+            "{}"
+        } else {
+            self.0.json
+        };
+        let mut json = serde_json::Deserializer::from_str(json_str);
         let params = P::deserialize(Strict::new(&mut json, Outer::params(&mut noted)))
             .and_then(|params| json.end().map(|()| params))
             .map_err(|error| {
@@ -171,6 +177,17 @@ impl<'a> Params<'a> {
 /// every other member. Params that are no object hold none, and their handler
 /// refuses them.
 fn scan_noted(params: &str) -> Noted<'_> {
+    if let Some(meta) = parse_simple_meta_only(params) {
+        return Noted {
+            found: Found {
+                meta: Some(Ok(meta)),
+                ids: Default::default(),
+                whole: true,
+            },
+            page: None,
+            located: None,
+        };
+    }
     let mut noted = Noted::default();
     let mut json = serde_json::Deserializer::from_str(params);
     let scanned = Strict::new(&mut json, Outer::params(&mut noted)).deserialize_any(IgnoredAny);

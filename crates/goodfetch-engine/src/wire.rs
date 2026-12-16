@@ -88,6 +88,7 @@ struct Outgoing<'a, P> {
 
 /// Writes `value` in base 10 directly into `out` without `fmt::Display`
 /// overhead.
+#[inline]
 fn write_i64(out: &mut Vec<u8>, value: i64) {
     let mut digits = [0_u8; 20];
     let mut cursor = digits.len();
@@ -107,6 +108,7 @@ fn write_i64(out: &mut Vec<u8>, value: i64) {
 }
 
 /// Writes a JSON-RPC [`RequestId`] directly into `out`, matching `serde_json`.
+#[inline]
 fn write_request_id(out: &mut Vec<u8>, id: &RequestId) -> Result<(), serde_json::Error> {
     match id {
         RequestId::Number(number) => {

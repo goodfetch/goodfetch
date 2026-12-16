@@ -3758,3 +3758,802 @@ fn proxy_permit_sent_on_continue_request_error_releases_permits() {
         tokio::join!(engine, connection);
     });
 }
+
+/// Shared fixture for Service Worker carried-navigation proxy Permit tests.
+struct SwCarriedFixture {
+    page_driver: PageDriver,
+    page_state: Arc<PageState>,
+    sw_context: PageContext,
+    sw_cdp: CdpPage,
+    sw_played: Played,
+    _page_played: Played,
+    _page_events: PageEvents,
+    _base_ctx: PageContext,
+    _sw_driver: PageDriver,
+}
+
+fn build_sw_carried_fixture(
+    live: &LiveRun,
+    proxy: &Arc<crate::proxy::SessionProxy>,
+    page_name: &str,
+    session_name: &str,
+) -> (
+    SwCarriedFixture,
+    std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>,
+    std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>,
+) {
+    use goodfetch_engine::run_trace::RequestLog;
+    use goodfetch_protocol::page::SessionId;
+
+    use crate::interception::navigations::{NavigatingPage, Pending};
+
+    let (page_driver, page_played, page_conn) = played_page();
+    let page_driver = page_driver.with_proxy(Arc::clone(proxy));
+    let (sw_driver, sw_played, sw_conn) = played_page();
+    let sw_driver = sw_driver.with_proxy(Arc::clone(proxy));
+
+    let page_cell = watch::Sender::new(PageId(page_name.to_owned()));
+    let page_refusals = Refusals::default();
+    let page_events = crate::page_events::tests::started(page_cell.subscribe(), &page_driver, live);
+    let base_ctx = page_context(
+        live,
+        &page_driver,
+        &page_events,
+        page_cell.subscribe(),
+        None,
+    );
+    let page_state = Arc::new(PageState {
+        routes: Arc::default(),
+        session: Arc::clone(&base_ctx.state.session),
+        own_settings: base_ctx.state.own_settings.clone(),
+        failure: LeftFailure::default(),
+        session_failure: Arc::clone(&base_ctx.state.session_failure),
+        cosmetic: None,
+        engine_requests: base_ctx.state.engine_requests.clone(),
+        navigation: PendingNavigation::default(),
+        navigating: Some(NavigatingPage {
+            driver: page_driver.clone(),
+            refusals: page_refusals,
+        }),
+        files: Mutex::new(None),
+        own: Mutex::new(None),
+        lists_on: false,
+        filter_lists_off: AtomicBool::new(false),
+        lists_version: None,
+        scriptlets: None,
+        retrying: AtomicBool::new(false),
+        navigation_cache_hit: AtomicBool::new(false),
+        lists_blocked: AtomicU64::new(0),
+        lists_blocked_wall: AtomicU64::new(0),
+        removed_fields: std::sync::atomic::AtomicU16::new(0),
+        learned: Arc::new(Learned::default()),
+        hook_blocked: Mutex::new(Vec::new()),
+        has_hook_blocks: AtomicBool::new(false),
+        on_document: None,
+        charset_refetch: None,
+        bodies: crate::page_events::PageBodies::default(),
+        discovery: Mutex::new(None),
+        caching: None,
+        pending_cache: Mutex::new(None),
+        wall_refetch_domain: Mutex::new(None),
+        set_cookie_headers: Mutex::new(std::collections::BTreeMap::new()),
+        blocks: Arc::new(crate::blocks::NoBlocks),
+        fetch_wanted: AtomicBool::new(true),
+        fetch_active: tokio::sync::OnceCell::new(),
+        deferred_driver: Mutex::new(None),
+        deferred_frames: Mutex::new(crate::interception::DeferredFrames {
+            fetch_enabled: true,
+            frames: Vec::new(),
+        }),
+        suppress_favicon: false,
+        closed: tokio_util::sync::CancellationToken::new(),
+    });
+    let pending = Arc::new(Pending::default());
+    pending.join(&page_state);
+
+    let sw_context = PageContext::new(
+        sw_driver.clone(),
+        Sender::ServiceWorker {
+            session: SessionId(session_name.to_owned()),
+            log: Arc::new(RequestLog::new(&live.run.trace)),
+            pending,
+        },
+        Arc::clone(&base_ctx.state),
+        Answers::default(),
+        base_ctx.policy.clone(),
+        base_ctx.blocking.clone(),
+        Refusals::default(),
+        base_ctx.run.clone(),
+    );
+    let sw_cdp = CdpPage::of(&sw_driver);
+    (
+        SwCarriedFixture {
+            page_driver,
+            page_state,
+            sw_context,
+            sw_cdp,
+            sw_played,
+            _page_played: page_played,
+            _page_events: page_events,
+            _base_ctx: base_ctx,
+            _sw_driver: sw_driver,
+        },
+        Box::pin(page_conn),
+        Box::pin(sw_conn),
+    )
+}
+
+fn paused_sw_redirect_params(req_id: &str, net_id: &str, url: &str, from: Option<&str>) -> Value {
+    let mut params = json!({
+        "requestId": req_id,
+        "networkId": net_id,
+        "frameId": replay::FRAME,
+        "resourceType": "Other",
+        "request": {
+            "url": url,
+            "method": "GET",
+            "headers": {},
+            "initialPriority": "High",
+            "referrerPolicy": "strict-origin-when-cross-origin",
+        },
+    });
+    if let Some(from) = from {
+        params["redirectedRequestId"] = json!(from);
+    }
+    params
+}
+
+fn paused_sw_response_params(
+    req_id: &str,
+    net_id: &str,
+    url: &str,
+    status: u16,
+    headers: &[(&str, &str)],
+) -> Value {
+    json!({
+        "requestId": req_id,
+        "networkId": net_id,
+        "frameId": replay::FRAME,
+        "resourceType": "Other",
+        "responseStatusCode": status,
+        "responseStatusText": "",
+        "responseHeaders": headers
+            .iter()
+            .map(|(name, value)| json!({ "name": name, "value": value }))
+            .collect::<Vec<_>>(),
+        "request": {
+            "url": url,
+            "method": "GET",
+            "headers": {},
+            "initialPriority": "High",
+            "referrerPolicy": "strict-origin-when-cross-origin",
+        },
+    })
+}
+
+/// Service-worker-carried navigation redirects re-enter `admit_for_worker` on
+/// every hop (both automatic CDP redirects and `redirect: "manual"` fresh
+/// fetches), release the prior hop's `concurrency: 1` proxy Permit on 3xx,
+/// withhold proxied redirect hops unsent on `OpenFailed` and `IoFault::Full`,
+/// and run `proxy_answered_carried` on Hop 2 proxy 429 refusals (#4904, B2 + S4).
+#[test]
+fn proxy_permit_sw_carried_redirects_withhold_and_release() {
+    use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+    use goodfetch_protocol::page::SessionId;
+    use goodfetch_protocol::run::RUN_STATE_UNAVAILABLE;
+    use goodfetch_test_support::{CrashVfs, IoFault};
+
+    use crate::proxy::{Opening, RunPowers as ProxyRunPowers, SessionProxy};
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start(&env).await;
+        let store_owner_open = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let open_politeness = test_run_politeness(
+            &env,
+            &live,
+            env.home().to_path_buf(),
+            &store_owner_open,
+            None,
+            None,
+        );
+        let open_powers = ProxyRunPowers {
+            identity: live.run.identity.clone(),
+            secrets: live.run.keys.secrets().clone(),
+            politeness: open_politeness,
+            charging: live.run.charging.clone(),
+            refusals: live.run.engine.refusals(),
+            plugins: Arc::clone(&live.run.plugins),
+        };
+        let settings = proxy_test_settings(json!({
+            "proxy": { "server": "http://127.0.0.1:3128", "bypass": "direct.test" },
+            "politeness": { "delegation": false, "proxy": { "concurrency": 1 } },
+        }));
+        let open_proxy = Arc::new(
+            SessionProxy::open(
+                &settings,
+                &open_powers,
+                &Opening {
+                    session: &SessionId("s-sw-open".to_owned()),
+                    ordinal: 1,
+                    currencies: &[],
+                    proxy_kind: None,
+                },
+            )
+            .await
+            .unwrap()
+            .expect("SessionProxy opens with OpenFailed"),
+        );
+
+        // 1. OpenFailed: `direct.test/r` -> 302 -> `proxied.test/after` withholds Hop 2 unsent.
+        let (mut fx_open, mut page_conn_1, mut sw_conn_1) =
+            build_sw_carried_fixture(&live, &open_proxy, "page-sw-open", "s-sw-open");
+        let case_open = async {
+            let _waiting = fx_open.page_driver.navigation_waiting();
+            fx_open
+                .page_state
+                .navigation
+                .started("http://direct.test/r");
+            let hop1_req = send_paused(
+                &fx_open.sw_cdp,
+                &mut fx_open.sw_played,
+                paused_sw_redirect_params("req-o1", "net-o1", "http://direct.test/r", None),
+            )
+            .await;
+            tokio::join!(fx_open.sw_context.intercept(hop1_req), async {
+                let cmd = fx_open.sw_played.command().await;
+                assert_eq!(cmd["method"], "Fetch.continueRequest", "{cmd}");
+                assert_eq!(cmd["params"]["interceptResponse"], json!(true), "{cmd}");
+                assert!(fx_open.sw_played.send(&[answer(&cmd, json!({}))]).await);
+            },);
+            let hop1_resp = send_paused(
+                &fx_open.sw_cdp,
+                &mut fx_open.sw_played,
+                paused_sw_response_params(
+                    "req-o1",
+                    "net-o1",
+                    "http://direct.test/r",
+                    302,
+                    &[("Location", "http://proxied.test/after")],
+                ),
+            )
+            .await;
+            tokio::join!(
+                fx_open.sw_context.responded(&hop1_resp),
+                ack_command(&mut fx_open.sw_played, "Fetch.continueResponse"),
+            );
+            let hop2_req = send_paused(
+                &fx_open.sw_cdp,
+                &mut fx_open.sw_played,
+                paused_sw_redirect_params(
+                    "req-o2",
+                    "net-o1",
+                    "http://proxied.test/after",
+                    Some("req-o1"),
+                ),
+            )
+            .await;
+            tokio::join!(
+                fx_open.sw_context.intercept(hop2_req),
+                expect_fail_request(&mut fx_open.sw_played, "Failed"),
+            );
+            let err = lock(&fx_open.page_state.failure)
+                .take()
+                .expect("withheld SW redirect hop under OpenFailed must leave page failure");
+            assert_eq!(err.code(), RUN_STATE_UNAVAILABLE.name);
+            assert!(!err.retryable());
+        };
+        tokio::select! {
+            biased;
+            () = case_open => {}
+            () = &mut engine => panic!("engine ended before case_open"),
+            () = &mut page_conn_1 => panic!("page_conn_1 ended"),
+            () = &mut sw_conn_1 => panic!("sw_conn_1 ended"),
+        }
+        drop(fx_open);
+        tokio::join!(page_conn_1, sw_conn_1);
+        store_owner_open.stop().await;
+
+        // 2. Active CrashVfs store (`concurrency: 1`): Hop 1 302 releases Permit 1,
+        //    Hop 2a acquires Permit 2 + handles proxy 429, then IoFault::Full withholds
+        //    both automatic and `redirect: "manual"` SW redirect hops.
+        let store_owner_take = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let vfs = CrashVfs::register(&env.unique_name("sw-redir-take"), env.seed()).unwrap();
+        let take_politeness = test_run_politeness(
+            &env,
+            &live,
+            env.home().join("sw-redir-take.sqlite"),
+            &store_owner_take,
+            Some(vfs.name().to_owned()),
+            None,
+        );
+        let take_powers = ProxyRunPowers {
+            identity: live.run.identity.clone(),
+            secrets: live.run.keys.secrets().clone(),
+            politeness: take_politeness,
+            charging: live.run.charging.clone(),
+            refusals: live.run.engine.refusals(),
+            plugins: Arc::clone(&live.run.plugins),
+        };
+        let take_proxy = Arc::new(
+            SessionProxy::open(
+                &settings,
+                &take_powers,
+                &Opening {
+                    session: &SessionId("s-sw-take".to_owned()),
+                    ordinal: 2,
+                    currencies: &[],
+                    proxy_kind: None,
+                },
+            )
+            .await
+            .unwrap()
+            .expect("SessionProxy opens with CrashVfs"),
+        );
+
+        let (mut fx_take, mut page_conn_2, mut sw_conn_2) =
+            build_sw_carried_fixture(&live, &take_proxy, "page-sw-take", "s-sw-take");
+        let case_take = async {
+            let _waiting = fx_take.page_driver.navigation_waiting();
+            fx_take
+                .page_state
+                .navigation
+                .started("http://proxied.test/h1");
+            // Hop 1 takes Permit 1.
+            let h1_req = send_paused(
+                &fx_take.sw_cdp,
+                &mut fx_take.sw_played,
+                paused_sw_redirect_params("req-t1", "net-t1", "http://proxied.test/h1", None),
+            )
+            .await;
+            tokio::join!(
+                fx_take.sw_context.intercept(h1_req),
+                ack_command(&mut fx_take.sw_played, "Fetch.continueRequest"),
+            );
+            // Hop 1 responds 302 -> releases Permit 1 immediately.
+            let h1_resp = send_paused(
+                &fx_take.sw_cdp,
+                &mut fx_take.sw_played,
+                paused_sw_response_params(
+                    "req-t1",
+                    "net-t1",
+                    "http://proxied.test/h1",
+                    302,
+                    &[("Location", "http://proxied.test/h2")],
+                ),
+            )
+            .await;
+            tokio::join!(
+                fx_take.sw_context.responded(&h1_resp),
+                ack_command(&mut fx_take.sw_played, "Fetch.continueResponse"),
+            );
+            // Prove Permit 1 was released before Hop 2 runs.
+            let slot = tokio::time::timeout(std::time::Duration::from_secs(2), take_proxy.permit())
+                .await
+                .expect("302 response on carried SW hop must release concurrency: 1 permit")
+                .expect("permit must succeed");
+            drop(slot);
+
+            // Hop 2a takes Permit 2 cleanly and meets proxy 429 -> proxy_answered_carried releases Permit 2.
+            let h2_req = send_paused(
+                &fx_take.sw_cdp,
+                &mut fx_take.sw_played,
+                paused_sw_redirect_params(
+                    "req-t2",
+                    "net-t1",
+                    "http://proxied.test/h2",
+                    Some("req-t1"),
+                ),
+            )
+            .await;
+            tokio::join!(
+                fx_take.sw_context.intercept(h2_req),
+                ack_command(&mut fx_take.sw_played, "Fetch.continueRequest"),
+            );
+            let h2_resp = send_paused(
+                &fx_take.sw_cdp,
+                &mut fx_take.sw_played,
+                paused_sw_response_params(
+                    "req-t2",
+                    "net-t1",
+                    "http://proxied.test/h2",
+                    429,
+                    &[("Proxy-Status", "goodfetch; error=proxy_internal_error")],
+                ),
+            )
+            .await;
+            tokio::join!(
+                fx_take.sw_context.responded(&h2_resp),
+                ack_command(&mut fx_take.sw_played, "Fetch.continueResponse"),
+            );
+            assert!(
+                fx_take.page_state.navigation.take_proxy().is_none(),
+                "Hop 2 proxy 429 must consume carried proxy permit via proxy_answered_carried"
+            );
+
+            // Hop 3 (`proxied.test/h3`) -> 302 -> `proxied.test/h4`, then IoFault::Full:
+            // automatic redirect withholds unsent.
+            fx_take
+                .page_state
+                .navigation
+                .started("http://proxied.test/h3");
+            let h3_req = send_paused(
+                &fx_take.sw_cdp,
+                &mut fx_take.sw_played,
+                paused_sw_redirect_params("req-t3", "net-t3", "http://proxied.test/h3", None),
+            )
+            .await;
+            tokio::join!(
+                fx_take.sw_context.intercept(h3_req),
+                ack_command(&mut fx_take.sw_played, "Fetch.continueRequest"),
+            );
+            let h3_resp = send_paused(
+                &fx_take.sw_cdp,
+                &mut fx_take.sw_played,
+                paused_sw_response_params(
+                    "req-t3",
+                    "net-t3",
+                    "http://proxied.test/h3",
+                    302,
+                    &[("Location", "http://proxied.test/h4")],
+                ),
+            )
+            .await;
+            tokio::join!(
+                fx_take.sw_context.responded(&h3_resp),
+                ack_command(&mut fx_take.sw_played, "Fetch.continueResponse"),
+            );
+
+            // Inject IoFault::Full -> Hop 4 (redirect: "manual", fresh network_id, no redirectedRequestId)
+            // matches via `redirect_to` and withholds unsent with `run_state_unavailable`.
+            vfs.fail_at(vfs.operations(), IoFault::Full);
+            let h4_manual = send_paused(
+                &fx_take.sw_cdp,
+                &mut fx_take.sw_played,
+                paused_sw_redirect_params(
+                    "req-t4m",
+                    "net-t4-manual",
+                    "http://proxied.test/h4",
+                    None,
+                ),
+            )
+            .await;
+            tokio::join!(
+                fx_take.sw_context.intercept(h4_manual),
+                expect_fail_request(&mut fx_take.sw_played, "Failed"),
+            );
+            let manual_err = lock(&fx_take.page_state.failure)
+                .take()
+                .expect("manual SW redirect hop under IoFault::Full must leave failure");
+            assert_eq!(manual_err.code(), RUN_STATE_UNAVAILABLE.name);
+
+            // Also prove automatic redirect (`net-t3` + `redirectedRequestId: req-t3`) withholds unsent.
+            let h4_auto = send_paused(
+                &fx_take.sw_cdp,
+                &mut fx_take.sw_played,
+                paused_sw_redirect_params(
+                    "req-t4a",
+                    "net-t3",
+                    "http://proxied.test/h4",
+                    Some("req-t3"),
+                ),
+            )
+            .await;
+            tokio::join!(
+                fx_take.sw_context.intercept(h4_auto),
+                expect_fail_request(&mut fx_take.sw_played, "Failed"),
+            );
+            let auto_err = lock(&fx_take.page_state.failure)
+                .take()
+                .expect("auto SW redirect hop under IoFault::Full must leave failure");
+            assert_eq!(auto_err.code(), RUN_STATE_UNAVAILABLE.name);
+        };
+        tokio::select! {
+            biased;
+            () = case_take => {}
+            () = &mut engine => panic!("engine ended before case_take"),
+            () = &mut page_conn_2 => panic!("page_conn_2 ended"),
+            () = &mut sw_conn_2 => panic!("sw_conn_2 ended"),
+        }
+        drop(fx_take);
+        tokio::join!(page_conn_2, sw_conn_2);
+        store_owner_take.stop().await;
+        drop(live);
+        engine.await;
+    });
+}
+
+/// Service-worker-carried `!paused.responded()` transport failure, `clear_on_close`,
+/// and `act_fetch` (`route.fetch()`) all release `concurrency: 1` proxy permits and
+/// preserve redirect tracking, and `proxy_refused` skips duplicate Run outcomes when
+/// `waiting == true` and `network_id == None` (#4904, S2 + S3 + NIT 1 + NIT 4).
+#[test]
+fn proxy_permit_sw_carried_error_close_and_route_fetch_release() {
+    use goodfetch_engine::runs::outcome::OUTCOME_TARGET;
+    use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+    use goodfetch_protocol::page::SessionId;
+    use goodfetch_protocol::run::RUN_STATE_UNAVAILABLE;
+    use goodfetch_test_support::{CrashVfs, IoFault};
+
+    use crate::proxy::{Opening, RunPowers as ProxyRunPowers, SessionProxy};
+
+    let (subscriber, captured) =
+        goodfetch_test_support::capturing_with_exercise(&[(OUTCOME_TARGET, tracing::Level::TRACE)]);
+    tracing::subscriber::with_default(subscriber, || {
+        runtime().block_on(async {
+            let env = TestEnv::new();
+            let (live, mut engine) = LiveRun::start(&env).await;
+            let store_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+            let vfs = CrashVfs::register(&env.unique_name("sw-release"), env.seed()).unwrap();
+            let politeness = test_run_politeness(
+                &env,
+                &live,
+                env.home().join("sw-release.sqlite"),
+                &store_owner,
+                Some(vfs.name().to_owned()),
+                None,
+            );
+            let powers = ProxyRunPowers {
+                identity: live.run.identity.clone(),
+                secrets: live.run.keys.secrets().clone(),
+                politeness,
+                charging: live.run.charging.clone(),
+                refusals: live.run.engine.refusals(),
+                plugins: Arc::clone(&live.run.plugins),
+            };
+            let settings = proxy_test_settings(json!({
+                "proxy": { "server": "http://127.0.0.1:3128" },
+                "politeness": { "delegation": false, "proxy": { "concurrency": 1 } },
+            }));
+            let proxy = Arc::new(
+                SessionProxy::open(
+                    &settings,
+                    &powers,
+                    &Opening {
+                        session: &SessionId("s-sw-rel".to_owned()),
+                        ordinal: 1,
+                        currencies: &[],
+                        proxy_kind: None,
+                    },
+                )
+                .await
+                .unwrap()
+                .expect("SessionProxy opens with CrashVfs"),
+            );
+
+            let (mut fx, mut page_conn, mut sw_conn) =
+                build_sw_carried_fixture(&live, &proxy, "page-sw-rel", "s-sw-rel");
+            let case_sw = async {
+                let _waiting = fx.page_driver.navigation_waiting();
+
+                // 1. NIT 1: `!paused.responded()` (responseErrorReason) releases permit immediately.
+                fx.page_state.navigation.started("http://proxied.test/err");
+                let err_req = send_paused(
+                    &fx.sw_cdp,
+                    &mut fx.sw_played,
+                    paused_sw_redirect_params(
+                        "req-err",
+                        "net-err",
+                        "http://proxied.test/err",
+                        None,
+                    ),
+                )
+                .await;
+                tokio::join!(
+                    fx.sw_context.intercept(err_req),
+                    ack_command(&mut fx.sw_played, "Fetch.continueRequest"),
+                );
+                let err_resp = send_paused(
+                    &fx.sw_cdp,
+                    &mut fx.sw_played,
+                    json!({
+                        "requestId": "req-err",
+                        "networkId": "net-err",
+                        "frameId": replay::FRAME,
+                        "resourceType": "Other",
+                        "responseErrorReason": "Failed",
+                        "request": {
+                            "url": "http://proxied.test/err",
+                            "method": "GET",
+                            "headers": {},
+                            "initialPriority": "High",
+                            "referrerPolicy": "strict-origin-when-cross-origin",
+                        },
+                    }),
+                )
+                .await;
+                tokio::join!(
+                    fx.sw_context.responded(&err_resp),
+                    ack_command(&mut fx.sw_played, "Fetch.continueResponse"),
+                );
+                let slot1 = tokio::time::timeout(std::time::Duration::from_secs(2), proxy.permit())
+                    .await
+                    .expect(
+                        "!paused.responded() on carried SW hop must release concurrency: 1 permit",
+                    )
+                    .expect("permit must succeed");
+                drop(slot1);
+
+                // 2. S2: `act_fetch` (`route.fetch()`) on carried 302 releases Hop 1 permit
+                //    AND arms redirect tracking so Hop 2 withholds under IoFault::Full.
+                fx.page_state.navigation.started("http://proxied.test/rf1");
+                let rf1_req = send_paused(
+                    &fx.sw_cdp,
+                    &mut fx.sw_played,
+                    paused_sw_redirect_params(
+                        "req-rf1",
+                        "net-rf1",
+                        "http://proxied.test/rf1",
+                        None,
+                    ),
+                )
+                .await;
+                let mut held = Held {
+                    paused: rf1_req,
+                    overrides: Overrides::default(),
+                    navigation: false,
+                    own_fetch: false,
+                };
+                let mut stage = Stage::Unanswered;
+                let rf1_resp = send_paused(
+                    &fx.sw_cdp,
+                    &mut fx.sw_played,
+                    paused_sw_response_params(
+                        "req-rf1",
+                        "net-rf1",
+                        "http://proxied.test/rf1",
+                        302,
+                        &[("Location", "http://proxied.test/rf2")],
+                    ),
+                )
+                .await;
+                let (sent_tx, sent_rx) = tokio::sync::oneshot::channel();
+                let ((reply, _), (), ()) = tokio::join!(
+                    fx.sw_context
+                        .act_fetch(&mut held, &mut stage, Overrides::default()),
+                    async {
+                        // Answer `Fetch.continueRequest` from `act_fetch`, then signal response delivery,
+                        // then answer `Fetch.getResponseBody`.
+                        let cont = fx.sw_played.command().await;
+                        assert_eq!(cont["method"], "Fetch.continueRequest", "{cont}");
+                        assert!(fx.sw_played.send(&[answer(&cont, json!({}))]).await);
+                        let _ = sent_tx.send(());
+                        let stream_cmd = fx.sw_played.command().await;
+                        assert_eq!(
+                            stream_cmd["method"], "Fetch.takeResponseBodyAsStream",
+                            "{stream_cmd}"
+                        );
+                        assert!(
+                            fx.sw_played
+                                .send(&[answer(&stream_cmd, json!({ "stream": "stream-rf1" }))])
+                                .await
+                        );
+                        let read_cmd = fx.sw_played.command().await;
+                        assert_eq!(read_cmd["method"], "IO.read", "{read_cmd}");
+                        assert!(
+                            fx.sw_played
+                                .send(&[answer(
+                                    &read_cmd,
+                                    json!({ "data": "", "eof": true, "base64Encoded": false }),
+                                )])
+                                .await
+                        );
+                        let close_cmd = fx.sw_played.command().await;
+                        assert_eq!(close_cmd["method"], "IO.close", "{close_cmd}");
+                        assert!(fx.sw_played.send(&[answer(&close_cmd, json!({}))]).await);
+                    },
+                    async {
+                        let _ = sent_rx.await;
+                        let waiting = lock(&fx.sw_context.responses)
+                            .remove(rf1_resp.id())
+                            .expect("act_fetch must register response waiter");
+                        let _ = waiting.response.send(rf1_resp);
+                    },
+                );
+                assert!(
+                    reply.is_ok(),
+                    "act_fetch on carried 302 must succeed: {reply:?}"
+                );
+                assert!(
+                    lock(&fx.sw_context.carried_redirects).contains_key("net-rf1"),
+                    "act_fetch on carried 302 must arm carried_redirects for Hop 2"
+                );
+                let slot2 = tokio::time::timeout(std::time::Duration::from_secs(2), proxy.permit())
+                    .await
+                    .expect("act_fetch on carried 302 must release concurrency: 1 permit")
+                    .expect("permit must succeed");
+                drop(slot2);
+
+                // 3. S3: `clear_on_close()` releases carried permit and clears `carried_redirects`.
+                fx.page_state
+                    .navigation
+                    .started("http://proxied.test/close");
+                let close_req = send_paused(
+                    &fx.sw_cdp,
+                    &mut fx.sw_played,
+                    paused_sw_redirect_params(
+                        "req-close",
+                        "net-close",
+                        "http://proxied.test/close",
+                        None,
+                    ),
+                )
+                .await;
+                tokio::join!(
+                    fx.sw_context.intercept(close_req),
+                    ack_command(&mut fx.sw_played, "Fetch.continueRequest"),
+                );
+                fx.sw_context.clear_on_close();
+                assert!(lock(&fx.sw_context.carried_redirects).is_empty());
+                let slot3 = tokio::time::timeout(std::time::Duration::from_secs(2), proxy.permit())
+                    .await
+                    .expect("clear_on_close must release carried concurrency: 1 permit")
+                    .expect("permit must succeed");
+                drop(slot3);
+
+                // 4. NIT 4: `Sender::Page(_)` with `waiting == true` and NO `networkId`
+                //    withholds via `proxy_refused` with 0 duplicate Run outcomes.
+                vfs.fail_at(vfs.operations(), IoFault::Full);
+                let (p_driver, mut p_played, mut p_conn) = played_page();
+                let p_driver = p_driver.with_proxy(Arc::clone(&proxy));
+                let p_cell = watch::Sender::new(PageId("page-nit4".to_owned()));
+                let p_events =
+                    crate::page_events::tests::started(p_cell.subscribe(), &p_driver, &live);
+                let p_ctx = page_context(&live, &p_driver, &p_events, p_cell.subscribe(), None);
+                let p_cdp = CdpPage::of(&p_driver);
+                let nit4_case = async {
+                    let _w = p_driver.navigation_waiting();
+                    let no_net = send_paused(
+                        &p_cdp,
+                        &mut p_played,
+                        json!({
+                            "requestId": "req-no-net",
+                            "frameId": replay::FRAME,
+                            "resourceType": "Document",
+                            "request": {
+                                "url": "http://proxied.test/no-net",
+                                "method": "GET",
+                                "headers": {},
+                                "initialPriority": "VeryHigh",
+                                "referrerPolicy": "strict-origin-when-cross-origin",
+                            },
+                        }),
+                    )
+                    .await;
+                    tokio::join!(
+                        p_ctx.intercept(no_net),
+                        expect_fail_request(&mut p_played, "Failed"),
+                    );
+                    let err = lock(&p_ctx.state.failure)
+                        .take()
+                        .expect("waiting page without network_id must leave run_state_unavailable");
+                    assert_eq!(err.code(), RUN_STATE_UNAVAILABLE.name);
+                    assert_eq!(
+                        count_recorded_outcomes(&captured, RUN_STATE_UNAVAILABLE.name),
+                        0,
+                        "waiting page without network_id must not emit duplicate Run outcome"
+                    );
+                };
+                tokio::select! {
+                    biased;
+                    () = nit4_case => {}
+                    () = &mut p_conn => panic!("p_conn ended"),
+                }
+                drop((p_ctx, p_cdp, p_events, p_driver, p_played));
+                p_conn.await;
+            };
+            tokio::select! {
+                biased;
+                () = case_sw => {}
+                () = &mut engine => panic!("engine ended before case_sw"),
+                () = &mut page_conn => panic!("page_conn ended"),
+                () = &mut sw_conn => panic!("sw_conn ended"),
+            }
+            drop(fx);
+            tokio::join!(page_conn, sw_conn);
+            store_owner.stop().await;
+            drop(live);
+            engine.await;
+        });
+    });
+}

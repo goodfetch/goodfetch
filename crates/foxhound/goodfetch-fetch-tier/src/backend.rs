@@ -703,6 +703,7 @@ impl FetchBackendTransport {
         addresses: AddressCheck,
         timeout: Deadline,
         fallback: Arc<dyn Transport>,
+        session_proxy: Option<Arc<Proxied>>,
     ) -> Self {
         let authenticated_session = resolved_carries_session_credentials(&settings);
         Self {
@@ -712,7 +713,7 @@ impl FetchBackendTransport {
             addresses,
             timeout,
             fallback,
-            session_proxy: None,
+            session_proxy,
             lease: None,
             authenticated_session,
         }
@@ -788,15 +789,19 @@ impl Transport for FetchBackendTransport {
                 return self.fallback.send(hop, reuse).await;
             }
 
-            let (proxy, _proxy_permit) = match &self.session_proxy {
+            let (proxy, proxy_permit, forwarded) = match &self.session_proxy {
                 Some(proxied) => match proxied.proxy_for_backend(&hop.url).await? {
-                    BackendProxyPermit::None => (None, None),
-                    BackendProxyPermit::Plain { url, permit } => (Some(url), Some(permit)),
+                    BackendProxyPermit::None => (None, None, false),
+                    BackendProxyPermit::Plain {
+                        url,
+                        permit,
+                        forwarded,
+                    } => (Some(url), Some(permit), forwarded),
                     BackendProxyPermit::Credentialed => {
                         return self.fallback.send(hop, reuse).await;
                     }
                 },
-                None => (None, None),
+                None => (None, None, false),
             };
 
             let resolved = self
@@ -847,11 +852,16 @@ impl Transport for FetchBackendTransport {
                     TransportFailure::Backend(DriverCallFailure(failure.into_error()))
                 })?;
 
-            let headers = result
+            let headers: crate::headers::Headers = result
                 .headers
                 .into_iter()
                 .map(|header| (header.name.to_ascii_lowercase(), header.value))
                 .collect();
+            if let (Some(proxied), Some(permit)) = (&self.session_proxy, proxy_permit) {
+                proxied
+                    .classify_backend_response(hop.url.as_str(), result.status, &headers, permit)
+                    .await?;
+            }
             Ok(Sent {
                 status: result.status,
                 headers,
@@ -861,7 +871,7 @@ impl Transport for FetchBackendTransport {
                 certificate_exception: None,
                 custom_tls: false,
                 origin: None,
-                forwarded: false,
+                forwarded,
             })
         })
     }
@@ -2282,6 +2292,7 @@ mod tests {
             addresses.clone(),
             deadline.clone(),
             Arc::clone(&fallback) as Arc<dyn Transport>,
+            None,
         )
         .for_session(
             addresses.clone(),
@@ -2329,8 +2340,51 @@ mod tests {
             .proxy_for_backend(&proxied_hop.url)
             .await
             .expect("active plain proxy grants Permit");
-        assert!(matches!(granted, BackendProxyPermit::Plain { .. }));
-        drop(granted);
+        let BackendProxyPermit::Plain {
+            permit: granted_permit,
+            forwarded,
+            ..
+        } = granted
+        else {
+            panic!("expected BackendProxyPermit::Plain for http: URL");
+        };
+        assert!(
+            forwarded,
+            "http: hop through plain HTTP proxy must mark forwarded = true"
+        );
+        // Proxy 429 with `Proxy-Status` reports refusal via `classify_backend_response`.
+        let proxy_429_headers: crate::headers::Headers =
+            [("proxy-status", "goodfetch; error=proxy_internal_error")]
+                .into_iter()
+                .collect();
+        let refusal = take_session
+            .classify_backend_response(
+                proxied_hop.url.as_str(),
+                429,
+                &proxy_429_headers,
+                granted_permit,
+            )
+            .await
+            .expect_err("proxy 429 with Proxy-Status must fail as TransportFailure::Proxy");
+        assert!(
+            matches!(refusal, TransportFailure::Proxy(_)),
+            "expected TransportFailure::Proxy, got {refusal:?}"
+        );
+        // An https: hop tunnels through the plain HTTP proxy (`forwarded == false`).
+        let https_url = Url::parse("https://proxied.test/item").unwrap();
+        let granted_https = take_session
+            .proxy_for_backend(&https_url)
+            .await
+            .expect("active plain proxy grants Permit for https:");
+        let BackendProxyPermit::Plain {
+            forwarded: https_forwarded,
+            ..
+        } = granted_https
+        else {
+            panic!("expected BackendProxyPermit::Plain for https: URL");
+        };
+        assert!(!https_forwarded);
+        drop(granted_https);
 
         vfs.fail_at(vfs.operations(), IoFault::Full);
         let take_transport = super::FetchBackendTransport::new(
@@ -2340,6 +2394,7 @@ mod tests {
             addresses.clone(),
             deadline,
             Arc::clone(&fallback) as Arc<dyn Transport>,
+            None,
         )
         .for_session(
             addresses,

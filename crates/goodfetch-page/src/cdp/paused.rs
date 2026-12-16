@@ -117,6 +117,11 @@ impl PausedRequest {
         self.event.redirected_request_id.is_some()
     }
 
+    /// The prior paused request ID that redirected into this request, if any.
+    pub(crate) fn redirected_from(&self) -> Option<&str> {
+        self.event.redirected_request_id.as_deref()
+    }
+
     /// Whether it paused at its response, one that came or one that failed.
     pub(crate) fn at_response(&self) -> bool {
         self.event.response_status_code.is_some() || self.event.response_error_reason.is_some()

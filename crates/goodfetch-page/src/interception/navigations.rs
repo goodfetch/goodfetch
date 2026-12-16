@@ -186,6 +186,40 @@ impl PendingNavigation {
             .as_mut()
             .and_then(|entry| entry.proxy_permit.take())
     }
+
+    /// Releases the current hop's site gate and mandatory proxy Permits while
+    /// keeping the pending navigation active for any redirect hop.
+    pub(super) fn release_hop(&self) {
+        let released = lock(&self.0)
+            .as_mut()
+            .map(|entry| (entry.permit.take(), entry.proxy_permit.take()));
+        drop(released);
+    }
+
+    /// Marks the pending navigation taken for a carried redirect hop and
+    /// releases any prior hop's permits before the redirect hop is admitted.
+    pub(super) fn mark_taken(&self) {
+        let released = lock(&self.0).as_mut().map(|entry| {
+            entry.taken = true;
+            (entry.permit.take(), entry.proxy_permit.take())
+        });
+        drop(released);
+    }
+
+    /// Releases the current hop's permits after a carried 3xx response and,
+    /// when `url` is known, advances the pending URL with `taken = false` so a
+    /// service worker following redirects manually (`redirect: "manual"`) is
+    /// still matched on its next request.
+    pub(super) fn redirect_to(&self, url: Option<&str>) {
+        let released = lock(&self.0).as_mut().map(|entry| {
+            if let Some(next) = url {
+                entry.url = without_fragment(next).to_owned();
+                entry.taken = false;
+            }
+            (entry.permit.take(), entry.proxy_permit.take())
+        });
+        drop(released);
+    }
 }
 
 #[cfg(test)]

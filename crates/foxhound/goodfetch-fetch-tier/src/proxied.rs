@@ -208,10 +208,12 @@ pub(crate) enum BackendProxyPermit {
     /// The Session has no proxy or `proxy.bypass` excludes this URL.
     None,
     /// An unauthenticated proxy server URL paired with its mandatory Permit,
-    /// held across the backend request.
+    /// held across the backend request, and whether `http:` requests are
+    /// forwarded (rather than tunneled) through it.
     Plain {
         url: String,
         permit: TransportPermit,
+        forwarded: bool,
     },
     /// A proxy whose route carries credentials; the engine sends the hop itself
     /// through its fallback transport (which takes its own Permit).
@@ -279,15 +281,42 @@ impl Proxied {
         match BackendProxy::from_route(&opened.proxy.route()) {
             BackendProxy::None => Ok(BackendProxyPermit::None),
             BackendProxy::Credentialed => Ok(BackendProxyPermit::Credentialed),
-            BackendProxy::Plain(url) => {
+            BackendProxy::Plain(proxy_url) => {
                 let permit = opened
                     .proxy
                     .permit()
                     .await
                     .map_err(|error| TransportFailure::Proxy(CallFailure(error)))?;
-                Ok(BackendProxyPermit::Plain { url, permit })
+                let forwarded = opened.proxy.forwarded(url.as_str());
+                Ok(BackendProxyPermit::Plain {
+                    url: proxy_url,
+                    permit,
+                    forwarded,
+                })
             }
         }
+    }
+
+    /// Classifies a Fetch backend's response through a plain proxy and records
+    /// a proxy refusal on `permit` when the proxy answered 429/502.
+    pub(crate) async fn classify_backend_response(
+        &self,
+        url: &str,
+        status: u16,
+        headers: &Headers,
+        permit: TransportPermit,
+    ) -> Result<(), TransportFailure> {
+        let Some(Some(opened)) = self.opened.get() else {
+            return Ok(());
+        };
+        let proxy_status = headers.get("proxy-status");
+        if let Some(error) = opened.proxy.answered(url, status, proxy_status) {
+            if opened.proxy.refused_response(url, status, proxy_status) {
+                permit.refused().await;
+            }
+            return Err(TransportFailure::Proxy(CallFailure(error)));
+        }
+        Ok(())
     }
 
     /// Warns the Run, once, when the Session outlived its provider's sticky

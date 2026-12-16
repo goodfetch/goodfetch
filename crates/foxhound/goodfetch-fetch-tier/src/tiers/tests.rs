@@ -3459,41 +3459,275 @@ async fn http_tier_robots_txt_withheld_proxy_permit_preserves_local_failure_with
     let copies = RobotsTxtCopies::of(&browser_run.identity, &live.parts.own_robots_txt);
     let page_url = Url::parse("http://proxied.test/articles/1").unwrap();
     let fetch_calls = Arc::new(AtomicUsize::new(0));
-    for expected_calls in [1usize, 2usize] {
+    let check_withheld_uncached = |expected_calls: usize| {
         let calls = Arc::clone(&fetch_calls);
+        let observed = Arc::clone(&fetch_calls);
         let tier = http_tier.clone();
         let identity = browser_run.identity.clone();
-        let reading = preferences
-            .read_robots_txt(&copies, &live.parts.trace, &page_url, |loc| async move {
-                calls.fetch_add(1, Ordering::SeqCst);
-                tier.robots_txt(&identity, &loc).await
-            })
-            .await;
-        let err = preferences
-            .judged(
-                Request::CrawlRequest,
-                &page_url,
-                reading.as_ref(),
-                |_| async { unreachable!("judged must stop at Withheld robots.txt") },
-            )
-            .await
-            .expect_err("withheld robots.txt must fail judged with NotAllowed::Withheld");
-        match err {
-            NotAllowed::Withheld(withheld) => {
-                assert_eq!(withheld.0.code(), RUN_STATE_UNAVAILABLE.name);
+        let preferences = &preferences;
+        let copies = &copies;
+        let trace = &live.parts.trace;
+        let page_url = &page_url;
+        async move {
+            let reading = preferences
+                .read_robots_txt(copies, trace, page_url, |loc| async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    tier.robots_txt(&identity, &loc).await
+                })
+                .await;
+            let err = preferences
+                .judged(
+                    Request::CrawlRequest,
+                    page_url,
+                    reading.as_ref(),
+                    |_| async { unreachable!("judged must stop at Withheld robots.txt") },
+                )
+                .await
+                .expect_err("withheld robots.txt must fail judged with NotAllowed::Withheld");
+            match err {
+                NotAllowed::Withheld(withheld) => {
+                    assert_eq!(withheld.0.code(), RUN_STATE_UNAVAILABLE.name);
+                }
+                other => panic!("expected NotAllowed::Withheld, got {other:?}"),
             }
-            other => panic!("expected NotAllowed::Withheld, got {other:?}"),
+            assert_eq!(
+                observed.load(Ordering::SeqCst),
+                expected_calls,
+                "withheld robots.txt must never be cached"
+            );
         }
-        assert_eq!(
-            fetch_calls.load(Ordering::SeqCst),
-            expected_calls,
-            "withheld robots.txt must never be cached"
-        );
-    }
+    };
+    check_withheld_uncached(1).await;
+    check_withheld_uncached(2).await;
     assert_eq!(proxy_hits.load(Ordering::SeqCst), 0);
 
     proxy_task.abort();
     store_owner.stop().await;
     drop((http_tier, browser_run, parts));
+    live.finish().await;
+}
+
+/// Run-level `HttpTier::build` (without `of_session`) wires the Run's
+/// `SessionProxies::of_run()` into `FetchBackendTransport`, so Run-level
+/// `fetch_hop` and `websub_subscribe` withhold proxied hops unsent under both
+/// Politeness store-open failure and permit-take failure (`IoFault::Full`)
+/// while `proxy.bypass` still reaches the Fetch backend (#4904, B1 + S1).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test drives in-memory HttpTier with loopback proxy listener and CrashVfs"
+)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "loopback TcpListener asserts zero connections reached the proxy (ADR 0060)"
+)]
+#[tokio::test]
+async fn run_level_http_tier_with_fetch_backend_withholds_proxied_hops_unsent() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use goodfetch_engine::entropy::Entropy;
+    use goodfetch_engine::home::Home;
+    use goodfetch_engine::politeness::{
+        PolitenessOptions, PolitenessTables, RunPoliteness, RunPolitenessParts, SharedPoliteness,
+        SharedPolitenessParts,
+    };
+    use goodfetch_engine::settings::{Layers, Values, resolve};
+    use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::run::RUN_STATE_UNAVAILABLE;
+    use goodfetch_protocol::settings::SettingsLayer;
+    use goodfetch_test_support::{CrashVfs, IoFault};
+    use serde_json::{Value, json};
+    use tokio::net::TcpListener;
+    use url::Url;
+
+    use super::{HttpTier, WebSubSubscribeError};
+    use crate::driver::Hop;
+
+    let live = LiveRun::start().await;
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_hits = Arc::new(AtomicUsize::new(0));
+    let hits_c = Arc::clone(&proxy_hits);
+    let proxy_task = tokio::spawn(async move {
+        while proxy_listener.accept().await.is_ok() {
+            hits_c.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let make_politeness =
+        |path: std::path::PathBuf, owner: &Arc<TaskOwner>, vfs: Option<String>| {
+            let tables = PolitenessTables {
+                name: "goodfetch-page",
+                statements: &["CREATE TABLE IF NOT EXISTS proxy_limits (
+                    key TEXT NOT NULL PRIMARY KEY,
+                    ready_at INTEGER,
+                    backoff INTEGER,
+                    ceiling INTEGER,
+                    ceiling_changed_at INTEGER,
+                    last_start INTEGER
+                ) STRICT"],
+                prepared: &[],
+            };
+            let home = Home::new(live.env.home().to_path_buf());
+            let secrets = goodfetch_engine::secrets::Secrets::new(
+                goodfetch_engine::secrets::Carried {
+                    environment: std::collections::BTreeMap::new(),
+                    keychain: goodfetch_engine::secrets::Keychain::absent(),
+                    home: home.clone(),
+                    entropy: Entropy::seeded(1),
+                },
+                Arc::new(goodfetch_engine::audit::AuditLog::of(
+                    &home,
+                    None,
+                    Arc::clone(owner),
+                )),
+                Arc::clone(owner),
+                live.parts.identity.clock(),
+            );
+            let shared = Arc::new(SharedPoliteness::new(SharedPolitenessParts {
+                path,
+                options: PolitenessOptions {
+                    vfs,
+                    ..PolitenessOptions::default()
+                },
+                tables: vec![tables],
+                holder_gone: |_, _| false,
+                engine: "test-run-level-backend".to_owned(),
+                clock: live.parts.identity.clock(),
+                secrets,
+                owner: owner.part("Politeness store"),
+            }));
+            RunPoliteness::new(RunPolitenessParts {
+                shared,
+                run_id: live.parts.identity.id().to_string(),
+                epoch: 1,
+                folder: live.parts.identity.folder().to_owned(),
+                admits: false,
+                on_storage_failures: Box::new(|_, _| {}),
+                on_store_degraded: None,
+                owner: live.parts.identity.owner().state_owner(),
+            })
+        };
+
+    let Value::Object(run_map) = json!({
+        "proxy": {
+            "server": format!("http://{proxy_addr}"),
+            "bypass": "direct.test",
+        },
+        "fetch": { "backend": "nonexistent-backend" },
+        "politeness": { "delegation": false, "proxy": { "concurrency": 1 } },
+        "network": { "resolve": { "proxied.test": ["127.0.0.1"], "direct.test": ["127.0.0.1"] } },
+        "egress": { "private_ranges": ["127.0.0.0/8"] },
+    }) else {
+        unreachable!()
+    };
+    let settings = resolve(
+        &Layers {
+            run: Values::read(SettingsLayer::Run, &run_map, Product::Foxhound).unwrap(),
+            ..Layers::default()
+        },
+        Product::Foxhound,
+        Product::Foxhound,
+    )
+    .unwrap();
+    let clock = live.parts.identity.clock();
+    let proxied_url = Url::parse("http://proxied.test/websub").unwrap();
+    let bypass_url = Url::parse("http://direct.test/websub").unwrap();
+
+    // 1. Store-open failure on Run-level HttpTier (no `of_session`) withholds
+    //    `fetch_hop` and `websub_subscribe` unsent before invoking the backend,
+    //    while `proxy.bypass` still reaches the Fetch backend.
+    let store_owner_open = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let broken_dir = live.env.home().join("run-backend-broken-store");
+    std::fs::create_dir_all(&broken_dir).unwrap();
+    let mut open_parts = live.parts.clone();
+    open_parts.politeness = make_politeness(broken_dir, &store_owner_open, None);
+    let open_run = goodfetch_page::BrowserRun::of(&open_parts, &live.engine);
+    let open_tier = HttpTier::build(None, None, &open_run, &live.context, &settings, None)
+        .await
+        .expect("Run-level HttpTier builds under OpenFailed");
+
+    let hop_err = open_tier
+        .fetch_hop(&Hop::get(proxied_url.clone()), &clock)
+        .await
+        .expect_err("Run-level fetch_hop must withhold proxied hop under OpenFailed");
+    assert_eq!(hop_err.error().code(), RUN_STATE_UNAVAILABLE.name);
+    assert!(!hop_err.error().retryable());
+
+    let sub_err = open_tier
+        .websub_subscribe(&proxied_url, b"hub.mode=subscribe".to_vec(), &clock)
+        .await
+        .expect_err("Run-level websub_subscribe must withhold proxied hop under OpenFailed");
+    match sub_err {
+        WebSubSubscribeError::Transport { code, .. } => {
+            assert_eq!(code, RUN_STATE_UNAVAILABLE.name);
+        }
+        other => panic!("expected WebSubSubscribeError::Transport, got {other:?}"),
+    }
+
+    let bypass_err = open_tier
+        .fetch_hop(&Hop::get(bypass_url), &clock)
+        .await
+        .expect_err("proxy.bypass hop reaches nonexistent backend instead of withholding");
+    assert_ne!(
+        bypass_err.error().code(),
+        RUN_STATE_UNAVAILABLE.name,
+        "proxy.bypass must not be withheld by proxy Permit"
+    );
+    assert_eq!(proxy_hits.load(Ordering::SeqCst), 0);
+
+    // 2. Permit-take failure (`IoFault::Full`) on Run-level HttpTier (no `of_session`)
+    //    also withholds `fetch_hop` and `websub_subscribe` unsent.
+    let store_owner_take = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let vfs = CrashVfs::register(
+        &live.env.unique_name("run-level-backend-take"),
+        live.env.seed(),
+    )
+    .unwrap();
+    let mut take_parts = live.parts.clone();
+    take_parts.politeness = make_politeness(
+        live.env.home().join("run-backend-take.sqlite"),
+        &store_owner_take,
+        Some(vfs.name().to_owned()),
+    );
+    let take_run = goodfetch_page::BrowserRun::of(&take_parts, &live.engine);
+    let take_tier = HttpTier::build(None, None, &take_run, &live.context, &settings, None)
+        .await
+        .expect("Run-level HttpTier builds with CrashVfs");
+
+    // Warm the store open (first hop grants Permit, then fails on missing backend).
+    let warmup_err = take_tier
+        .fetch_hop(&Hop::get(proxied_url.clone()), &clock)
+        .await
+        .expect_err("warmup hop reaches nonexistent backend after acquiring Permit");
+    assert_ne!(warmup_err.error().code(), RUN_STATE_UNAVAILABLE.name);
+
+    // Inject IoFault::Full -> Run-level `fetch_hop` and `websub_subscribe` withhold unsent.
+    vfs.fail_at(vfs.operations(), IoFault::Full);
+    let take_err = take_tier
+        .fetch_hop(&Hop::get(proxied_url.clone()), &clock)
+        .await
+        .expect_err("Run-level fetch_hop must withhold on IoFault::Full");
+    assert_eq!(take_err.error().code(), RUN_STATE_UNAVAILABLE.name);
+    assert!(!take_err.error().retryable());
+
+    let take_sub_err = take_tier
+        .websub_subscribe(&proxied_url, b"hub.mode=subscribe".to_vec(), &clock)
+        .await
+        .expect_err("Run-level websub_subscribe must withhold on IoFault::Full");
+    match take_sub_err {
+        WebSubSubscribeError::Transport { code, .. } => {
+            assert_eq!(code, RUN_STATE_UNAVAILABLE.name);
+        }
+        other => panic!("expected WebSubSubscribeError::Transport, got {other:?}"),
+    }
+    assert_eq!(proxy_hits.load(Ordering::SeqCst), 0);
+
+    proxy_task.abort();
+    store_owner_open.stop().await;
+    store_owner_take.stop().await;
+    drop((
+        open_tier, open_run, open_parts, take_tier, take_run, take_parts,
+    ));
     live.finish().await;
 }

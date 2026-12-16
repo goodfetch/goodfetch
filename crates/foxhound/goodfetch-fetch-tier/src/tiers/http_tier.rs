@@ -45,7 +45,7 @@ use crate::driver::{
     fetch_with,
 };
 use crate::gate::{Admitted, HandOver, Lease, RobotsTxtFetch};
-use crate::proxied::SessionProxies;
+use crate::proxied::{Proxied, SessionProxies};
 use crate::redundant::{OfRun, Redundant, Requester};
 use crate::sync::Mutex;
 use crate::transports::{
@@ -120,6 +120,7 @@ fn configured_backend(
     addresses: &AddressCheck,
     bounds: &FetchBounds,
     fallback: Arc<dyn Transport>,
+    run_proxy: Option<Arc<Proxied>>,
 ) -> Option<Arc<FetchBackendTransport>> {
     if has_transport_override {
         return None;
@@ -140,6 +141,7 @@ fn configured_backend(
         addresses.clone(),
         timeout,
         fallback,
+        run_proxy,
     )))
 }
 
@@ -590,20 +592,26 @@ impl HttpTier {
             .presenting(presents.clone());
         let addresses = reqwest.address_check();
         let bridge_upstream = reqwest.bridge_upstream();
-        let (site_transport, proxies): (Arc<dyn Transport>, _) = match transport_override {
-            Some(transport) => (Arc::clone(transport), None),
-            None if proxied(settings).is_some() => {
-                let proxies = SessionProxies::new(
-                    run,
-                    settings,
-                    config.clone(),
-                    presents.clone(),
-                    Arc::new(reqwest),
-                );
-                (proxies.of_run(), Some(Arc::new(proxies)))
-            }
-            None => (Arc::new(reqwest), None),
-        };
+        let (site_transport, proxies, run_proxy): (Arc<dyn Transport>, _, _) =
+            match transport_override {
+                Some(transport) => (Arc::clone(transport), None, None),
+                None if proxied(settings).is_some() => {
+                    let proxies = SessionProxies::new(
+                        run,
+                        settings,
+                        config.clone(),
+                        presents.clone(),
+                        Arc::new(reqwest),
+                    );
+                    let run_proxy = proxies.of_run();
+                    (
+                        Arc::clone(&run_proxy) as Arc<dyn Transport>,
+                        Some(Arc::new(proxies)),
+                        Some(run_proxy),
+                    )
+                }
+                None => (Arc::new(reqwest), None, None),
+            };
         let bounds = FetchBounds::of(settings);
         let backend = configured_backend(
             transport_override.is_some(),
@@ -612,6 +620,7 @@ impl HttpTier {
             &addresses,
             &bounds,
             Arc::clone(&site_transport),
+            run_proxy,
         );
         let uncached: Arc<dyn Transport> = match &backend {
             Some(backend) => Arc::clone(backend) as Arc<dyn Transport>,

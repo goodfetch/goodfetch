@@ -10,6 +10,36 @@ use std::collections::HashMap;
 
 use dom_query::{NodeData, NodeId, NodeRef};
 use goodfetch_counted_work::ParsedHtml;
+use goodfetch_protocol::page::{RangeUnit, UnavailableRange};
+
+use super::CanonicalExtraction;
+use crate::extractor::Article;
+
+/// Prepared marker state for a detached [`Article`] (`preserves_node_ids == false`)
+/// so both `main` and `fit` slices share one sentinel-stripping walk and fail
+/// closed if any source-tree unavailable mark was dropped by the extractor.
+pub(crate) struct DetachedMarkers {
+    pub(crate) markers: Option<DomMarkerMap>,
+    pub(crate) unlocalized: Vec<UnavailableMark>,
+}
+
+/// Collects page and unavailable markers from a detached `article` once,
+/// clearing any cached raw HTML when sentinel elements were removed, and
+/// computes any source-tree unavailable marks missing from `article`.
+pub(crate) fn prepare_detached_markers(
+    article: &mut Article,
+    source_markers: Option<&DomMarkerMap>,
+) -> DetachedMarkers {
+    let (markers, removed_any) = collect_article_page_markers(article.root());
+    if removed_any {
+        article.html = None;
+    }
+    let unlocalized = collect_unlocalized_unavailable(source_markers, markers.as_ref());
+    DetachedMarkers {
+        markers,
+        unlocalized,
+    }
+}
 
 /// Document-order position and page attribution of one surviving DOM node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +72,9 @@ pub(crate) struct UnavailableMark {
     pub(crate) ord: u32,
     pub(crate) page: Option<u32>,
     pub(crate) reason: String,
+    pub(crate) parent: Option<NodeId>,
+    pub(crate) sentinel_tag: &'static str,
+    pub(crate) sentinel_id: Option<usize>,
 }
 
 /// Per-node document order, page attribution, unavailable marks, and merged
@@ -51,11 +84,17 @@ pub(crate) struct DomMarkerMap {
     pub(crate) nodes: HashMap<NodeId, NodeMeta>,
     pub(crate) unavailable: Vec<UnavailableMark>,
     pub(crate) splits: HashMap<NodeId, Vec<TextSplit>>,
+    /// Exclusive upper-bound pre-order index (`end_ord`) for table subtrees
+    /// (`<thead>`, `<caption>`) that the Markdown renderer may hoist ahead of
+    /// earlier DOM siblings, so unavailable marks inside hoisted subtrees are
+    /// pinned at their rendered position.
+    pub(crate) subtree_end: HashMap<NodeId, u32>,
 }
 
 enum WalkStep<'a> {
     Enter(NodeRef<'a>),
     ExitPage(Option<u32>),
+    ExitSubtree(NodeId),
 }
 
 /// Walks `tree`'s `<body>` in pre-order, removing every unavailable element
@@ -72,9 +111,217 @@ pub(crate) fn collect_and_redact_dom_markers(tree: &ParsedHtml) -> (Option<DomMa
 
 /// Collects page and unavailable markers directly from a detached [`Article`]
 /// root (such as `Found::of_html` from `trafilatura` or an Extractor Plugin)
-/// whose [`NodeId`]s do not share the original page's arena.
-pub(crate) fn collect_article_page_markers(root: NodeRef<'_>) -> Option<DomMarkerMap> {
-    collect_from_root(root, root.is_element()).0
+/// whose [`NodeId`]s do not share the original page's arena. Returns
+/// `(markers, removed_any)`.
+pub(crate) fn collect_article_page_markers(root: NodeRef<'_>) -> (Option<DomMarkerMap>, bool) {
+    collect_from_root(root, root.is_element())
+}
+
+/// Re-inserts empty, non-rendering unavailable sentinel elements into `tree`
+/// right before a detached extractor (`BuiltIn::Trafilatura` or custom
+/// `Found::of_html`) runs, preserving exact block/inline/table boundary
+/// positions without leaking any redacted child text.
+pub(crate) fn insert_unavailable_sentinels(tree: &ParsedHtml, markers: &mut DomMarkerMap) {
+    if markers.unavailable.is_empty() {
+        return;
+    }
+    let mut node_ords: HashMap<NodeId, u32> = markers
+        .nodes
+        .iter()
+        .map(|(&id, meta)| (id, meta.ord))
+        .collect();
+    let mut node_splits = markers.splits.clone();
+
+    for (idx, mark) in markers.unavailable.iter().enumerate() {
+        let Some(parent) = mark.parent.and_then(|id| tree.tree.get(&id)) else {
+            continue;
+        };
+        let sentinel = tree.tree.new_element(mark.sentinel_tag);
+        sentinel.set_attr("data-goodfetch-unavailable", &mark.reason);
+        sentinel.set_attr("data-goodfetch-unavailable-id", &idx.to_string());
+        if let Some(page) = mark.page {
+            sentinel.set_attr("data-goodfetch-page", &page.to_string());
+        }
+
+        let mut inserted = false;
+        let children: Vec<NodeRef<'_>> = parent.children_it(false).collect();
+        for child in children {
+            let child_ord = node_ords.get(&child.id).copied();
+            if child_ord.is_some_and(|ord| ord > mark.ord) {
+                child.insert_before(&sentinel);
+                node_ords.insert(sentinel.id, mark.ord);
+                inserted = true;
+                break;
+            }
+            if child.is_text()
+                && let Some(splits) = node_splits.get(&child.id)
+                && let Some(split_pos) = splits.iter().position(|s| s.right_ord > mark.ord)
+            {
+                let split = splits[split_pos];
+                let full_text = child.text().to_string();
+                if split.raw_byte_offset <= full_text.len()
+                    && full_text.is_char_boundary(split.raw_byte_offset)
+                {
+                    let (left, right) = full_text.split_at(split.raw_byte_offset);
+                    child.set_text(left);
+                    let right_node = tree.tree.new_text(right);
+                    if let Some(next) = child.next_sibling() {
+                        next.insert_before(&sentinel);
+                        next.insert_before(&right_node);
+                    } else {
+                        parent.append_child(&sentinel);
+                        parent.append_child(&right_node);
+                    }
+                    node_ords.insert(sentinel.id, mark.ord);
+                    node_ords.insert(right_node.id, split.right_ord);
+                    markers.nodes.insert(
+                        right_node.id,
+                        NodeMeta {
+                            ord: split.right_ord,
+                            page: split.right_page,
+                        },
+                    );
+                    let remaining: Vec<TextSplit> = splits[split_pos + 1..]
+                        .iter()
+                        .map(|s| TextSplit {
+                            raw_byte_offset: s.raw_byte_offset - split.raw_byte_offset,
+                            right_ord: s.right_ord,
+                            right_page: s.right_page,
+                        })
+                        .collect();
+                    if let Some(cur) = node_splits.get_mut(&child.id) {
+                        cur.truncate(split_pos);
+                    }
+                    if let Some(cur) = markers.splits.get_mut(&child.id) {
+                        cur.truncate(split_pos);
+                    }
+                    if !remaining.is_empty() {
+                        node_splits.insert(right_node.id, remaining.clone());
+                        markers.splits.insert(right_node.id, remaining);
+                    }
+                    inserted = true;
+                    break;
+                }
+            }
+        }
+        if !inserted {
+            parent.append_child(&sentinel);
+            node_ords.insert(sentinel.id, mark.ord);
+        }
+    }
+}
+
+/// Removes any injected `data-goodfetch-unavailable-id` sentinels from `root`
+/// (used when a custom wrapper delegating to a node-ID-preserving extractor
+/// returned `preserves_node_ids = true` after sentinels were injected).
+pub(crate) fn strip_injected_sentinels(root: NodeRef<'_>) {
+    let mut stack: Vec<NodeRef<'_>> = root.children_it(true).collect();
+    while let Some(node) = stack.pop() {
+        if !node.is_element() {
+            continue;
+        }
+        if node.attr("data-goodfetch-unavailable-id").is_some() {
+            node.remove_from_parent();
+            continue;
+        }
+        stack.extend(node.children_it(true));
+    }
+}
+
+/// Returns every source-tree [`UnavailableMark`] that was not localized in a
+/// detached article's collected markers (for example when a custom
+/// `Found::of_html` extractor stripped unavailable markers after source-tree
+/// redaction).
+pub(crate) fn collect_unlocalized_unavailable(
+    source_markers: Option<&DomMarkerMap>,
+    article_markers: Option<&DomMarkerMap>,
+) -> Vec<UnavailableMark> {
+    let Some(source) = source_markers else {
+        return Vec::new();
+    };
+    if source.unavailable.is_empty() {
+        return Vec::new();
+    }
+    let mut matched = vec![false; source.unavailable.len()];
+    if let Some(article) = article_markers {
+        for mark in &article.unavailable {
+            if let Some(id) = mark.sentinel_id
+                && let Some(slot) = matched.get_mut(id)
+            {
+                *slot = true;
+            }
+        }
+        for mark in &article.unavailable {
+            if mark.sentinel_id.is_none()
+                && let Some(idx) = source
+                    .unavailable
+                    .iter()
+                    .enumerate()
+                    .find(|(i, s)| !matched[*i] && s.page == mark.page && s.reason == mark.reason)
+                    .map(|(i, _)| i)
+            {
+                matched[idx] = true;
+            }
+        }
+    }
+    source
+        .unavailable
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !matched[*i])
+        .map(|(_, mark)| mark.clone())
+        .collect()
+}
+
+/// Fails closed for any unlocalized source-tree unavailable marks on a detached
+/// article by covering the entire rendered Markdown span so `resolve_passage`
+/// never accepts citations spanning redacted content.
+pub(crate) fn append_unlocalized_unavailable(
+    canonical: &mut CanonicalExtraction,
+    unlocalized: &[UnavailableMark],
+) {
+    if unlocalized.is_empty() {
+        return;
+    }
+    let end = canonical.markdown.len() as u64;
+    for mark in unlocalized {
+        canonical.unavailable_ranges.push(UnavailableRange {
+            start: 0,
+            end,
+            unit: RangeUnit::Utf8Bytes,
+            page: mark.page,
+            reason: mark.reason.clone(),
+        });
+    }
+    canonical
+        .unavailable_ranges
+        .sort_by_key(|range| (range.start, range.end));
+}
+
+fn sentinel_tag_for(node: NodeRef<'_>) -> &'static str {
+    node.query(|n| {
+        let NodeData::Element(el) = &n.data else {
+            return "span";
+        };
+        match el.name.local.as_ref() {
+            "tr" => "tr",
+            "td" => "td",
+            "th" => "th",
+            "li" => "li",
+            _ => "span",
+        }
+    })
+    .unwrap_or("span")
+}
+
+fn tracks_subtree_end(node: NodeRef<'_>) -> bool {
+    node.query(|n| {
+        let NodeData::Element(el) = &n.data else {
+            return false;
+        };
+        matches!(el.name.local.as_ref(), "thead" | "caption")
+    })
+    .unwrap_or(false)
 }
 
 fn collect_from_root(root: NodeRef<'_>, include_root: bool) -> (Option<DomMarkerMap>, bool) {
@@ -95,21 +342,29 @@ fn collect_from_root(root: NodeRef<'_>, include_root: bool) -> (Option<DomMarker
             WalkStep::ExitPage(previous_page) => {
                 current_page = previous_page;
             }
+            WalkStep::ExitSubtree(id) => {
+                map.subtree_end.insert(id, next_ord);
+            }
             WalkStep::Enter(node) => {
                 if node.is_element() {
                     let ord = next_ord;
                     next_ord = next_ord.saturating_add(1);
                     match page_marker_attrs(node) {
-                        Some((page_attr, Some(reason))) => {
+                        Some((page_attr, Some(reason), sentinel_id)) => {
+                            let parent = node.parent().map(|p| p.id);
+                            let sentinel_tag = sentinel_tag_for(node);
                             node.remove_from_parent();
                             removed_any = true;
                             map.unavailable.push(UnavailableMark {
                                 ord,
-                                page: page_attr,
+                                page: page_attr.or(current_page),
                                 reason,
+                                parent,
+                                sentinel_tag,
+                                sentinel_id,
                             });
                         }
-                        Some((Some(page), None)) => {
+                        Some((Some(page), None, _)) => {
                             has_any_page = true;
                             map.nodes.insert(
                                 node.id,
@@ -118,11 +373,14 @@ fn collect_from_root(root: NodeRef<'_>, include_root: bool) -> (Option<DomMarker
                                     page: Some(page),
                                 },
                             );
+                            if tracks_subtree_end(node) {
+                                stack.push(WalkStep::ExitSubtree(node.id));
+                            }
                             let previous = current_page.replace(page);
                             stack.push(WalkStep::ExitPage(previous));
                             stack.extend(node.children_it(true).map(WalkStep::Enter));
                         }
-                        Some((None, None)) | None => {
+                        Some((None, None, _)) | None => {
                             map.nodes.insert(
                                 node.id,
                                 NodeMeta {
@@ -130,6 +388,9 @@ fn collect_from_root(root: NodeRef<'_>, include_root: bool) -> (Option<DomMarker
                                     page: current_page,
                                 },
                             );
+                            if tracks_subtree_end(node) {
+                                stack.push(WalkStep::ExitSubtree(node.id));
+                            }
                             stack.extend(node.children_it(true).map(WalkStep::Enter));
                         }
                     }
@@ -229,7 +490,7 @@ pub(crate) fn redact_unavailable_nodes(tree: &ParsedHtml) -> bool {
         if !node.is_element() {
             continue;
         }
-        if let Some((_, Some(_))) = page_marker_attrs(node) {
+        if let Some((_, Some(_), _)) = page_marker_attrs(node) {
             node.remove_from_parent();
             removed_any = true;
             continue;
@@ -267,13 +528,14 @@ fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
     })
 }
 
-fn page_marker_attrs(node: NodeRef<'_>) -> Option<(Option<u32>, Option<String>)> {
+fn page_marker_attrs(node: NodeRef<'_>) -> Option<(Option<u32>, Option<String>, Option<usize>)> {
     node.query(|n| {
         let NodeData::Element(el) = &n.data else {
             return None;
         };
         let mut page: Option<u32> = None;
         let mut unavailable: Option<String> = None;
+        let mut sentinel_id: Option<usize> = None;
         for attr in &el.attrs {
             match attr.name.local.as_ref() {
                 "data-goodfetch-page" | "data-page" => {
@@ -288,10 +550,13 @@ fn page_marker_attrs(node: NodeRef<'_>) -> Option<(Option<u32>, Option<String>)>
                     };
                     unavailable = Some(reason);
                 }
+                "data-goodfetch-unavailable-id" => {
+                    sentinel_id = attr.value.trim().parse::<usize>().ok();
+                }
                 _ => {}
             }
         }
-        (page.is_some() || unavailable.is_some()).then_some((page, unavailable))
+        (page.is_some() || unavailable.is_some()).then_some((page, unavailable, sentinel_id))
     })
     .flatten()
 }

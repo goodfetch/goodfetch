@@ -100,13 +100,14 @@ pub(super) fn render_pre<'a, S: TrackSink>(
     let out = format!("\n\n{fence}\n{text}\n{fence}\n\n");
     let mut obuf = sink.new_buf();
     if sink.is_tracked() {
+        let open_meta = sink.inherit_page_in(child_ctx.inherited_meta, &raw_buf, 0, text.len());
         let open_start = 2;
         let open_end = open_start + fence.len();
-        sink.push_span(&mut obuf, open_start, open_end, child_ctx.inherited_meta);
+        sink.push_span(&mut obuf, open_start, open_end, open_meta);
         let text_start = open_end + 1;
         sink.append_shifted(&mut obuf, &raw_buf, 0, text.len(), text_start);
         let close_start = text_start + text.len() + 1;
-        let end_meta = sink.max_ord(&obuf, child_ctx.inherited_meta);
+        let end_meta = sink.max_ord(&obuf, open_meta);
         sink.push_span(&mut obuf, close_start, close_start + fence.len(), end_meta);
     }
     Some((out, obuf))
@@ -217,9 +218,10 @@ pub(super) fn format_code_block_content_tracked<S: TrackSink>(
 
     let mut obuf = sink.new_buf();
     if sink.is_tracked() {
-        sink.push_span(&mut obuf, 0, open_end, node_meta);
+        let open_meta = sink.inherit_page_in(node_meta, content_buf, 0, trimmed.len());
+        sink.push_span(&mut obuf, 0, open_end, open_meta);
         sink.append_shifted(&mut obuf, content_buf, 0, trimmed.len(), body_start);
-        let end_meta = sink.max_ord(&obuf, node_meta);
+        let end_meta = sink.max_ord(&obuf, open_meta);
         sink.push_span(&mut obuf, close_start, result.len(), end_meta);
     }
     (result, obuf)
@@ -260,9 +262,10 @@ pub(super) fn format_inline_code_tracked<S: TrackSink>(
     };
     let mut obuf = sink.new_buf();
     if sink.is_tracked() {
+        let open_meta = sink.inherit_page_in(node_meta, content_buf, lead, lead + trimmed.len());
         let pad = usize::from(needs_padding);
         let body_start = delimiter.len() + pad;
-        sink.push_span(&mut obuf, 0, body_start, node_meta);
+        sink.push_span(&mut obuf, 0, body_start, open_meta);
         sink.append_shifted(
             &mut obuf,
             content_buf,
@@ -271,7 +274,7 @@ pub(super) fn format_inline_code_tracked<S: TrackSink>(
             body_start,
         );
         let close_start = body_start + trimmed.len();
-        let end_meta = sink.max_ord(&obuf, node_meta);
+        let end_meta = sink.max_ord(&obuf, open_meta);
         sink.push_span(&mut obuf, close_start, out.len(), end_meta);
     }
     (out, obuf)
@@ -326,11 +329,12 @@ pub(super) fn render_anchor<'a, S: TrackSink>(
         let (trimmed, trailing_ws) = strip_trailing_document_whitespace(&content[lead..]);
         let trimmed_end = lead + trimmed.len();
         let trailing_len = trailing_ws.map_or(0, str::len);
-        sink.push_span(&mut obuf, 0, 1, child_ctx.inherited_meta);
+        let open_meta = sink.inherit_page_in(child_ctx.inherited_meta, &cbuf, lead, trimmed_end);
+        sink.push_span(&mut obuf, 0, 1, open_meta);
         sink.append_shifted(&mut obuf, &cbuf, lead, trimmed_end, 1);
         let close_start = 1 + trimmed.len();
         let close_end = out.len() - trailing_len;
-        let end_meta = sink.max_ord(&obuf, child_ctx.inherited_meta);
+        let end_meta = sink.max_ord(&obuf, open_meta);
         sink.push_span(&mut obuf, close_start, close_end, end_meta);
         if trailing_len > 0 {
             sink.append_shifted(&mut obuf, &cbuf, trimmed_end, content.len(), close_end);
@@ -438,6 +442,20 @@ pub(super) fn render_ul<'a, S: TrackSink>(
     wrap_list(&inner, &ibuf, parent_tag, sink)
 }
 
+fn ol_start_index(node: NodeRef<'_>) -> usize {
+    node.query(|n| {
+        let PageData::Element(el) = &n.data else {
+            return 1;
+        };
+        el.attrs
+            .iter()
+            .find(|attr| attr.name.local.as_ref() == "start")
+            .and_then(|attr| attr.value.parse::<i32>().ok())
+            .map_or(1, |value| usize::try_from(value.max(1)).unwrap_or(1))
+    })
+    .unwrap_or(1)
+}
+
 pub(super) fn render_ol<'a, S: TrackSink>(
     node: NodeRef<'a>,
     parent_tag: Option<TagKind>,
@@ -445,18 +463,7 @@ pub(super) fn render_ol<'a, S: TrackSink>(
     deferred: &mut Vec<NodeRef<'a>>,
     sink: &S,
 ) -> Option<(String, S::Buf)> {
-    let start_idx: usize = node
-        .query(|n| {
-            let PageData::Element(el) = &n.data else {
-                return 1;
-            };
-            el.attrs
-                .iter()
-                .find(|attr| attr.name.local.as_ref() == "start")
-                .and_then(|attr| attr.value.parse::<i32>().ok())
-                .map_or(1, |value| usize::try_from(value.max(1)).unwrap_or(1))
-        })
-        .unwrap_or(1);
+    let start_idx = ol_start_index(node);
 
     if child_ctx.depth >= MAX_DEPTH {
         let mut inner = String::new();
@@ -535,7 +542,9 @@ pub(super) fn render_ol<'a, S: TrackSink>(
             if sink.is_tracked() {
                 let mut trimmed_buf = sink.new_buf();
                 sink.append_shifted(&mut trimmed_buf, &ibuf, lead, text.len(), 0);
-                sink.push_span(&mut obuf, 1, 1 + prefix_len, child_meta);
+                let first_line_end = body.find('\n').unwrap_or(body.len());
+                let open_meta = sink.inherit_page_in(child_meta, &trimmed_buf, 0, first_line_end);
+                sink.push_span(&mut obuf, 1, 1 + prefix_len, open_meta);
                 sink.remap_indented(
                     &trimmed_buf,
                     body,
@@ -607,7 +616,10 @@ pub(super) fn render_li<'a, S: TrackSink>(
         if sink.is_tracked() {
             let mut trimmed_buf = sink.new_buf();
             sink.append_shifted(&mut trimmed_buf, &ibuf, lead, inner.len(), 0);
-            sink.push_span(&mut obuf, 1, 3, child_ctx.inherited_meta);
+            let first_line_end = trimmed.find('\n').unwrap_or(trimmed.len());
+            let open_meta =
+                sink.inherit_page_in(child_ctx.inherited_meta, &trimmed_buf, 0, first_line_end);
+            sink.push_span(&mut obuf, 1, 3, open_meta);
             sink.remap_indented(&trimmed_buf, trimmed, 2, true, 3, &mut obuf);
         }
         (format!("\n- {indented}"), obuf)
@@ -689,10 +701,12 @@ pub(super) fn format_emphasis_tracked<S: TrackSink>(
     }
     let mut obuf = sink.new_buf();
     if sink.is_tracked() {
+        let open_meta =
+            sink.inherit_page_in(node_meta, content_buf, lead_len, lead_len + trimmed.len());
         if lead_len > 0 {
             sink.append_shifted(&mut obuf, content_buf, 0, lead_len, 0);
         }
-        sink.push_span(&mut obuf, lead_len, lead_len + marker.len(), node_meta);
+        sink.push_span(&mut obuf, lead_len, lead_len + marker.len(), open_meta);
         let body_start = lead_len + marker.len();
         sink.append_shifted(
             &mut obuf,
@@ -702,7 +716,7 @@ pub(super) fn format_emphasis_tracked<S: TrackSink>(
             body_start,
         );
         let close_start = body_start + trimmed.len();
-        let end_meta = sink.max_ord(&obuf, node_meta);
+        let end_meta = sink.max_ord(&obuf, open_meta);
         sink.push_span(&mut obuf, close_start, close_start + marker.len(), end_meta);
         if trail_len > 0 {
             sink.append_shifted(
@@ -717,7 +731,7 @@ pub(super) fn format_emphasis_tracked<S: TrackSink>(
     Some((out, obuf))
 }
 
-pub(super) fn math_span_text(node: NodeRef<'_>, text: &str) -> Option<String> {
+pub(super) fn math_span_delimiter(node: NodeRef<'_>) -> Option<&'static str> {
     node.query(|n| {
         let PageData::Element(el) = &n.data else {
             return None;
@@ -726,12 +740,49 @@ pub(super) fn math_span_text(node: NodeRef<'_>, text: &str) -> Option<String> {
             return None;
         }
         match el.attrs[0].value.as_ref() {
-            "math math-inline" => Some(format!("${text}$")),
-            "math math-display" => Some(format!("$${text}$$")),
+            "math math-inline" => Some("$"),
+            "math math-display" => Some("$$"),
             _ => None,
         }
     })
     .flatten()
+}
+
+pub(super) fn format_math_span_tracked<S: TrackSink>(
+    delim: &str,
+    raw_text: &str,
+    segments: &[(usize, Option<NodeMeta>)],
+    node_meta: Option<NodeMeta>,
+    sink: &S,
+) -> (String, S::Buf) {
+    let mut out = String::with_capacity(delim.len() * 2 + raw_text.len());
+    out.push_str(delim);
+    out.push_str(raw_text);
+    out.push_str(delim);
+
+    let mut mbuf = sink.new_buf();
+    if sink.is_tracked() {
+        let delim_len = delim.len();
+        let open_meta = sink.inherit_page_segments(node_meta, segments);
+        sink.push_span(&mut mbuf, 0, delim_len, open_meta);
+        if segments.is_empty() {
+            sink.push_span(&mut mbuf, delim_len, delim_len + raw_text.len(), open_meta);
+        } else {
+            for (idx, &(seg_start, seg_meta)) in segments.iter().enumerate() {
+                let seg_end = segments.get(idx + 1).map_or(raw_text.len(), |s| s.0);
+                sink.push_span(
+                    &mut mbuf,
+                    delim_len + seg_start,
+                    delim_len + seg_end,
+                    seg_meta,
+                );
+            }
+        }
+        let close_start = delim_len + raw_text.len();
+        let end_meta = sink.max_ord(&mbuf, open_meta);
+        sink.push_span(&mut mbuf, close_start, close_start + delim_len, end_meta);
+    }
+    (out, mbuf)
 }
 
 pub(super) fn render_span<'a, S: TrackSink>(
@@ -741,12 +792,16 @@ pub(super) fn render_span<'a, S: TrackSink>(
     deferred: &mut Vec<NodeRef<'a>>,
     sink: &S,
 ) -> (String, S::Buf) {
-    if let Some(text) = single_text_child(node)
-        && let Some(math) = math_span_text(node, &text)
+    if let Some(delim) = math_span_delimiter(node)
+        && let Some(text) = single_text_child(node)
     {
-        let mut mbuf = sink.new_buf();
-        sink.push_span(&mut mbuf, 0, math.len(), child_ctx.inherited_meta);
-        return (math, mbuf);
+        let mut segments = Vec::new();
+        if sink.is_tracked()
+            && let Some(tc) = node.first_child()
+        {
+            collect_text_segments(tc, 0, child_ctx.inherited_meta, sink, &mut segments);
+        }
+        return format_math_span_tracked(delim, &text, &segments, child_ctx.inherited_meta, sink);
     }
     let mut inner = String::new();
     let mut ibuf = sink.new_buf();

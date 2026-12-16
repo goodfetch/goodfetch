@@ -77,6 +77,14 @@ pub trait Extractor: Sync {
         ExtractorIdentity::borrowed("custom", "1", "none")
     }
 
+    /// Whether this extractor returns an [`Article`] whose DOM [`NodeId`]s come
+    /// directly from the handed [`ParsedHtml`] tree rather than re-parsing HTML
+    /// via [`Found::of_html`].
+    #[doc(hidden)]
+    fn preserves_node_ids(&self) -> bool {
+        false
+    }
+
     /// The main content of `document`, the tree of the page at `url`; none
     /// when the step finds none. A document with no text outside its
     /// navigation landmarks never reaches it: the composition answers none
@@ -358,6 +366,10 @@ impl Extractor for DomSmoothie {
                 Attempts::SingleAttempt => "single_attempt",
             },
         )
+    }
+
+    fn preserves_node_ids(&self) -> bool {
+        true
     }
 
     #[expect(

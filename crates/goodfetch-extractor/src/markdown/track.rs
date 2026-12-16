@@ -4,18 +4,11 @@
 //! records exact UTF-8 byte spans, pre-order DOM indices, and page numbers
 //! directly as Markdown is emitted—eliminating post-hoc string alignment.
 
-use std::borrow::Cow;
-
 use dom_query::NodeRef;
-use goodfetch_protocol::page::{RangeUnit, UnavailableRange};
 
-use super::text::{
-    append_normalized_content, escape_if_needed, escape_pre_text_if_needed,
-    trim_end_document_whitespace,
-};
-use crate::passages::{
-    CanonicalExtraction, DomMarkerMap, NodeMeta, PageByteSpan, TextSplit, UnavailableMark,
-};
+use super::finalize::write_text_tracked;
+use super::text::{append_normalized_content, trim_end_document_whitespace};
+use crate::passages::{DomMarkerMap, NodeMeta, TextSplit};
 
 /// One contiguous UTF-8 byte span in rendered Markdown mapped to its source
 /// DOM node's pre-order index and optional 1-based page number.
@@ -25,6 +18,21 @@ pub(super) struct EmittedSpan {
     pub(super) end: usize,
     pub(super) ord: u32,
     pub(super) page: Option<u32>,
+}
+
+/// An unavailable boundary pinned to a specific rendered byte offset (used when
+/// a table `<thead>` or `<caption>` is hoisted ahead of earlier DOM siblings).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PinnedUnavailable {
+    pub(super) offset: usize,
+    pub(super) mark_idx: usize,
+}
+
+/// Tracked span buffer collected by [`SpanTrack`].
+#[derive(Default)]
+pub(super) struct SpanBuf {
+    pub(super) spans: Vec<EmittedSpan>,
+    pub(super) pinned: Vec<PinnedUnavailable>,
 }
 
 /// Sink parameterized on the Markdown renderer so plain Markdown (`NoTrack`)
@@ -60,6 +68,35 @@ pub(super) trait TrackSink {
     fn trim_range(&self, buf: &mut Self::Buf, start: usize, end: usize);
 
     fn max_ord(&self, buf: &Self::Buf, fallback: Option<NodeMeta>) -> Option<NodeMeta>;
+
+    fn inherit_page_in(
+        &self,
+        meta: Option<NodeMeta>,
+        inner: &Self::Buf,
+        start: usize,
+        end: usize,
+    ) -> Option<NodeMeta>;
+
+    fn inherit_page_segments(
+        &self,
+        meta: Option<NodeMeta>,
+        segments: &[(usize, Option<NodeMeta>)],
+    ) -> Option<NodeMeta>;
+
+    fn inherit_table_row_page(
+        &self,
+        meta: Option<NodeMeta>,
+        end_meta: Option<NodeMeta>,
+        cells: &[(String, Self::Buf)],
+    ) -> (Option<NodeMeta>, Option<NodeMeta>);
+
+    fn pin_subtree_unavailable(
+        &self,
+        subtree: NodeRef<'_>,
+        buf: &mut Self::Buf,
+        range_start: usize,
+        range_end: usize,
+    );
 
     fn remap_heading(
         &self,
@@ -154,6 +191,46 @@ impl TrackSink for NoTrack {
     }
 
     #[inline]
+    fn inherit_page_in(
+        &self,
+        _meta: Option<NodeMeta>,
+        _inner: &(),
+        _start: usize,
+        _end: usize,
+    ) -> Option<NodeMeta> {
+        None
+    }
+
+    #[inline]
+    fn inherit_page_segments(
+        &self,
+        _meta: Option<NodeMeta>,
+        _segments: &[(usize, Option<NodeMeta>)],
+    ) -> Option<NodeMeta> {
+        None
+    }
+
+    #[inline]
+    fn inherit_table_row_page(
+        &self,
+        meta: Option<NodeMeta>,
+        end_meta: Option<NodeMeta>,
+        _cells: &[(String, ())],
+    ) -> (Option<NodeMeta>, Option<NodeMeta>) {
+        (meta, end_meta)
+    }
+
+    #[inline]
+    fn pin_subtree_unavailable(
+        &self,
+        _subtree: NodeRef<'_>,
+        _buf: &mut (),
+        _range_start: usize,
+        _range_end: usize,
+    ) {
+    }
+
+    #[inline]
     fn remap_heading(
         &self,
         _node_meta: Option<NodeMeta>,
@@ -215,7 +292,7 @@ impl<'m> SpanTrack<'m> {
 }
 
 impl TrackSink for SpanTrack<'_> {
-    type Buf = Vec<EmittedSpan>;
+    type Buf = SpanBuf;
 
     #[inline]
     fn is_tracked(&self) -> bool {
@@ -243,50 +320,172 @@ impl TrackSink for SpanTrack<'_> {
         self.markers.splits.get(&node.id).map(Vec::as_slice)
     }
 
-    fn push_span(
-        &self,
-        buf: &mut Vec<EmittedSpan>,
-        start: usize,
-        end: usize,
-        meta: Option<NodeMeta>,
-    ) {
-        push_span_vec(buf, start, end, meta);
+    fn push_span(&self, buf: &mut SpanBuf, start: usize, end: usize, meta: Option<NodeMeta>) {
+        push_span_vec(&mut buf.spans, start, end, meta);
     }
 
     fn append_shifted(
         &self,
-        dst: &mut Vec<EmittedSpan>,
-        src: &Vec<EmittedSpan>,
+        dst: &mut SpanBuf,
+        src: &SpanBuf,
         trim_start: usize,
         trim_end: usize,
         offset: usize,
     ) {
-        append_shifted_vec(dst, src, trim_start, trim_end, offset);
+        append_shifted_vec(&mut dst.spans, &src.spans, trim_start, trim_end, offset);
+        append_shifted_pinned(&mut dst.pinned, &src.pinned, trim_start, trim_end, offset);
     }
 
-    fn truncate(&self, buf: &mut Vec<EmittedSpan>, new_len: usize) {
-        truncate_spans(buf, new_len);
+    fn truncate(&self, buf: &mut SpanBuf, new_len: usize) {
+        truncate_spans(&mut buf.spans, new_len);
+        for p in &mut buf.pinned {
+            if p.offset > new_len {
+                p.offset = new_len;
+            }
+        }
     }
 
-    fn trim_range(&self, buf: &mut Vec<EmittedSpan>, start: usize, end: usize) {
-        let mut out = Vec::with_capacity(buf.len());
-        append_shifted_vec(&mut out, buf, start, end, 0);
-        *buf = out;
+    fn trim_range(&self, buf: &mut SpanBuf, start: usize, end: usize) {
+        let mut out = Vec::with_capacity(buf.spans.len());
+        append_shifted_vec(&mut out, &buf.spans, start, end, 0);
+        buf.spans = out;
+        if !buf.pinned.is_empty() {
+            let mut out_pinned = Vec::with_capacity(buf.pinned.len());
+            append_shifted_pinned(&mut out_pinned, &buf.pinned, start, end, 0);
+            buf.pinned = out_pinned;
+        }
     }
 
-    fn max_ord(&self, buf: &Vec<EmittedSpan>, fallback: Option<NodeMeta>) -> Option<NodeMeta> {
-        let max_span_ord = buf.iter().map(|s| s.ord).max();
+    fn max_ord(&self, buf: &SpanBuf, fallback: Option<NodeMeta>) -> Option<NodeMeta> {
+        let max_span_ord = buf.spans.iter().map(|s| s.ord).max();
         match (fallback, max_span_ord) {
             (Some(meta), Some(ord)) => Some(NodeMeta {
                 ord: meta.ord.max(ord),
                 page: meta.page,
             }),
             (Some(meta), None) => Some(meta),
-            (None, Some(_)) => buf.last().map(|s| NodeMeta {
+            (None, Some(_)) => buf.spans.last().map(|s| NodeMeta {
                 ord: s.ord,
                 page: s.page,
             }),
             (None, None) => None,
+        }
+    }
+
+    fn inherit_page_in(
+        &self,
+        meta: Option<NodeMeta>,
+        inner: &SpanBuf,
+        start: usize,
+        end: usize,
+    ) -> Option<NodeMeta> {
+        inherit_page_meta_in(meta, &inner.spans, start, end)
+    }
+
+    fn inherit_page_segments(
+        &self,
+        meta: Option<NodeMeta>,
+        segments: &[(usize, Option<NodeMeta>)],
+    ) -> Option<NodeMeta> {
+        let m = meta?;
+        if m.page.is_some() {
+            return Some(m);
+        }
+        let mut uniform: Option<u32> = None;
+        for &(_, seg_meta) in segments {
+            let page = seg_meta?.page?;
+            match uniform {
+                None => uniform = Some(page),
+                Some(prev) if prev == page => {}
+                Some(_) => return Some(m),
+            }
+        }
+        Some(NodeMeta {
+            ord: m.ord,
+            page: uniform,
+        })
+    }
+
+    fn inherit_table_row_page(
+        &self,
+        meta: Option<NodeMeta>,
+        end_meta: Option<NodeMeta>,
+        cells: &[(String, SpanBuf)],
+    ) -> (Option<NodeMeta>, Option<NodeMeta>) {
+        let Some(m) = meta else {
+            return (meta, end_meta);
+        };
+        if m.page.is_some() {
+            return (meta, end_meta);
+        }
+        let mut uniform: Option<u32> = None;
+        for (_, cell_buf) in cells {
+            for span in &cell_buf.spans {
+                let Some(page) = span.page else {
+                    return (meta, end_meta);
+                };
+                match uniform {
+                    None => uniform = Some(page),
+                    Some(prev) if prev == page => {}
+                    Some(_) => return (meta, end_meta),
+                }
+            }
+        }
+        let Some(page) = uniform else {
+            return (meta, end_meta);
+        };
+        (
+            Some(NodeMeta {
+                ord: m.ord,
+                page: Some(page),
+            }),
+            end_meta.map(|em| NodeMeta {
+                ord: em.ord,
+                page: em.page.or(Some(page)),
+            }),
+        )
+    }
+
+    fn pin_subtree_unavailable(
+        &self,
+        subtree: NodeRef<'_>,
+        buf: &mut SpanBuf,
+        range_start: usize,
+        range_end: usize,
+    ) {
+        if self.markers.unavailable.is_empty() {
+            return;
+        }
+        let Some(&sub_meta) = self.markers.nodes.get(&subtree.id) else {
+            return;
+        };
+        let Some(&sub_end_ord) = self.markers.subtree_end.get(&subtree.id) else {
+            return;
+        };
+        let first = self
+            .markers
+            .unavailable
+            .partition_point(|mark| mark.ord < sub_meta.ord);
+        for (mark_idx, mark) in self.markers.unavailable.iter().enumerate().skip(first) {
+            if mark.ord >= sub_end_ord {
+                break;
+            }
+            let mut pin_offset = range_end;
+            let mut prev_end = range_start;
+            for span in &buf.spans {
+                if span.end <= range_start || span.start >= range_end {
+                    continue;
+                }
+                if span.ord > mark.ord {
+                    pin_offset = prev_end;
+                    break;
+                }
+                prev_end = span.end.min(range_end);
+            }
+            buf.pinned.push(PinnedUnavailable {
+                offset: pin_offset,
+                mark_idx,
+            });
         }
     }
 
@@ -295,12 +494,18 @@ impl TrackSink for SpanTrack<'_> {
         node_meta: Option<NodeMeta>,
         level: u8,
         content: &str,
-        src: &Vec<EmittedSpan>,
-        dst: &mut Vec<EmittedSpan>,
+        src: &SpanBuf,
+        dst: &mut SpanBuf,
     ) {
+        let open_meta = inherit_page_meta_in(node_meta, &src.spans, 0, content.len());
         let mut out_pos = 2usize;
         if content.is_empty() {
-            push_span_vec(dst, out_pos, out_pos + usize::from(level), node_meta);
+            push_span_vec(
+                &mut dst.spans,
+                out_pos,
+                out_pos + usize::from(level),
+                open_meta,
+            );
             return;
         }
         let prefix_len = usize::from(level) + 1;
@@ -309,17 +514,29 @@ impl TrackSink for SpanTrack<'_> {
             if idx == 0 {
                 if trimmed.is_empty() {
                     let hash_len = usize::from(level);
-                    push_span_vec(dst, out_pos, out_pos + hash_len, node_meta);
+                    push_span_vec(&mut dst.spans, out_pos, out_pos + hash_len, open_meta);
                     out_pos += hash_len;
                 } else {
-                    push_span_vec(dst, out_pos, out_pos + prefix_len, node_meta);
+                    push_span_vec(&mut dst.spans, out_pos, out_pos + prefix_len, open_meta);
                     out_pos += prefix_len;
-                    append_shifted_vec(dst, src, line_start, line_start + trimmed.len(), out_pos);
+                    append_shifted_vec(
+                        &mut dst.spans,
+                        &src.spans,
+                        line_start,
+                        line_start + trimmed.len(),
+                        out_pos,
+                    );
                     out_pos += trimmed.len();
                 }
             } else {
                 out_pos += 1;
-                append_shifted_vec(dst, src, line_start, line_start + trimmed.len(), out_pos);
+                append_shifted_vec(
+                    &mut dst.spans,
+                    &src.spans,
+                    line_start,
+                    line_start + trimmed.len(),
+                    out_pos,
+                );
                 out_pos += trimmed.len();
             }
         }
@@ -327,15 +544,22 @@ impl TrackSink for SpanTrack<'_> {
 
     fn remap_indented(
         &self,
-        src: &Vec<EmittedSpan>,
+        src: &SpanBuf,
         text: &str,
         indent: usize,
         trim_line_end: bool,
         first_line_offset: usize,
-        dst: &mut Vec<EmittedSpan>,
+        dst: &mut SpanBuf,
     ) {
         if indent == 0 {
-            append_shifted_vec(dst, src, 0, text.len(), first_line_offset);
+            append_shifted_vec(&mut dst.spans, &src.spans, 0, text.len(), first_line_offset);
+            append_shifted_pinned(
+                &mut dst.pinned,
+                &src.pinned,
+                0,
+                text.len(),
+                first_line_offset,
+            );
             return;
         }
         let mut out_pos = first_line_offset;
@@ -350,22 +574,30 @@ impl TrackSink for SpanTrack<'_> {
                 out_pos += 1;
             }
             if idx > 0 && !line.is_empty() {
-                if let Some(meta) = first_span_in(src, line_start, line_end) {
-                    push_span_vec(dst, out_pos, out_pos + indent, Some(meta));
+                if let Some(meta) = first_span_in(&src.spans, line_start, line_end) {
+                    push_span_vec(&mut dst.spans, out_pos, out_pos + indent, Some(meta));
                 }
                 out_pos += indent;
             }
-            append_shifted_vec(dst, src, line_start, line_end, out_pos);
+            append_shifted_vec(&mut dst.spans, &src.spans, line_start, line_end, out_pos);
+            remap_line_pinned(
+                &mut dst.pinned,
+                &src.pinned,
+                line_start,
+                line_start + raw_line.len(),
+                line.len(),
+                out_pos,
+            );
             out_pos += line.len();
         }
     }
 
     fn remap_blockquote(
         &self,
-        src: &Vec<EmittedSpan>,
+        src: &SpanBuf,
         content: &str,
         prefix_offset: usize,
-        dst: &mut Vec<EmittedSpan>,
+        dst: &mut SpanBuf,
     ) {
         let mut out_pos = prefix_offset;
         for (idx, (line_start, line)) in lines_with_offsets(content).into_iter().enumerate() {
@@ -374,21 +606,25 @@ impl TrackSink for SpanTrack<'_> {
             }
             let line_end = line_start + line.len();
             if !line.is_empty()
-                && let Some(meta) = first_span_in(src, line_start, line_end)
+                && let Some(meta) = first_span_in(&src.spans, line_start, line_end)
             {
-                push_span_vec(dst, out_pos, out_pos + 2, Some(meta));
+                push_span_vec(&mut dst.spans, out_pos, out_pos + 2, Some(meta));
             }
             out_pos += 2;
-            append_shifted_vec(dst, src, line_start, line_end, out_pos);
+            append_shifted_vec(&mut dst.spans, &src.spans, line_start, line_end, out_pos);
+            remap_line_pinned(
+                &mut dst.pinned,
+                &src.pinned,
+                line_start,
+                line_end,
+                line.len(),
+                out_pos,
+            );
             out_pos += line.len();
         }
     }
 
-    fn remap_table_cell(
-        &self,
-        src: &Vec<EmittedSpan>,
-        raw_content: &str,
-    ) -> (String, Vec<EmittedSpan>) {
+    fn remap_table_cell(&self, src: &SpanBuf, raw_content: &str) -> (String, SpanBuf) {
         let mut out = String::with_capacity(raw_content.len());
         let mut spans = Vec::new();
         let mut span_idx = 0usize;
@@ -407,10 +643,10 @@ impl TrackSink for SpanTrack<'_> {
                 in_word = true;
                 wrote_word = true;
             }
-            while span_idx < src.len() && src[span_idx].end <= byte_idx {
+            while span_idx < src.spans.len() && src.spans[span_idx].end <= byte_idx {
                 span_idx += 1;
             }
-            let meta = src.get(span_idx).and_then(|s| {
+            let meta = src.spans.get(span_idx).and_then(|s| {
                 (byte_idx >= s.start && byte_idx < s.end).then_some(NodeMeta {
                     ord: s.ord,
                     page: s.page,
@@ -425,7 +661,13 @@ impl TrackSink for SpanTrack<'_> {
             let out_end = out.len();
             push_span_vec(&mut spans, out_start, out_end, meta);
         }
-        (out, spans)
+        (
+            out,
+            SpanBuf {
+                spans,
+                pinned: Vec::new(),
+            },
+        )
     }
 
     fn write_text_segments(
@@ -433,7 +675,7 @@ impl TrackSink for SpanTrack<'_> {
         raw: &str,
         segments: &[(usize, Option<NodeMeta>)],
         output: &mut String,
-        buf: &mut Vec<EmittedSpan>,
+        buf: &mut SpanBuf,
         is_pre: bool,
         parent_is_pre: bool,
         trim_leading_spaces: bool,
@@ -442,7 +684,7 @@ impl TrackSink for SpanTrack<'_> {
             raw,
             segments,
             output,
-            buf,
+            &mut buf.spans,
             is_pre,
             parent_is_pre,
             trim_leading_spaces,
@@ -450,7 +692,12 @@ impl TrackSink for SpanTrack<'_> {
     }
 }
 
-fn push_span_vec(buf: &mut Vec<EmittedSpan>, start: usize, end: usize, meta: Option<NodeMeta>) {
+pub(super) fn push_span_vec(
+    buf: &mut Vec<EmittedSpan>,
+    start: usize,
+    end: usize,
+    meta: Option<NodeMeta>,
+) {
     if start >= end {
         return;
     }
@@ -509,6 +756,77 @@ fn truncate_spans(buf: &mut Vec<EmittedSpan>, new_len: usize) {
                 last.end = new_len;
             }
             break;
+        }
+    }
+}
+
+fn inherit_page_meta_in(
+    meta: Option<NodeMeta>,
+    spans: &[EmittedSpan],
+    start: usize,
+    end: usize,
+) -> Option<NodeMeta> {
+    let m = meta?;
+    if m.page.is_some() || start >= end {
+        return Some(m);
+    }
+    let mut uniform: Option<u32> = None;
+    for span in spans {
+        if span.end <= start || span.start >= end {
+            continue;
+        }
+        let Some(page) = span.page else {
+            return Some(m);
+        };
+        match uniform {
+            None => uniform = Some(page),
+            Some(prev) if prev == page => {}
+            Some(_) => return Some(m),
+        }
+    }
+    Some(NodeMeta {
+        ord: m.ord,
+        page: uniform,
+    })
+}
+
+fn append_shifted_pinned(
+    dst: &mut Vec<PinnedUnavailable>,
+    src: &[PinnedUnavailable],
+    trim_start: usize,
+    trim_end: usize,
+    offset: usize,
+) {
+    if src.is_empty() {
+        return;
+    }
+    for &p in src {
+        if p.offset >= trim_start && p.offset <= trim_end {
+            dst.push(PinnedUnavailable {
+                offset: offset + (p.offset - trim_start),
+                mark_idx: p.mark_idx,
+            });
+        }
+    }
+}
+
+fn remap_line_pinned(
+    dst: &mut Vec<PinnedUnavailable>,
+    src: &[PinnedUnavailable],
+    line_start: usize,
+    raw_line_end: usize,
+    trimmed_len: usize,
+    out_pos: usize,
+) {
+    if src.is_empty() {
+        return;
+    }
+    for &p in src {
+        if p.offset >= line_start && p.offset <= raw_line_end {
+            dst.push(PinnedUnavailable {
+                offset: out_pos + (p.offset - line_start).min(trimmed_len),
+                mark_idx: p.mark_idx,
+            });
         }
     }
 }
@@ -618,195 +936,4 @@ pub(super) fn join_blocks_tracked<S: TrackSink>(
         sink.append_shifted(&mut result_buf, content_buf, lead, content_len, insert_pos);
     }
     (result, result_buf)
-}
-
-/// Appends `raw` partitioned into `segments` `(start_byte_offset, meta)` while
-/// emitting byte-identical Markdown to `write_text` and mapping each output
-/// byte back to its originating segment's `(ord, page)`.
-fn write_text_tracked(
-    raw: &str,
-    segments: &[(usize, Option<NodeMeta>)],
-    output: &mut String,
-    buf: &mut Vec<EmittedSpan>,
-    is_pre: bool,
-    parent_is_pre: bool,
-    trim_leading_spaces: bool,
-) {
-    if raw.is_empty() {
-        return;
-    }
-    if is_pre {
-        if parent_is_pre {
-            let escaped = escape_pre_text_if_needed(raw);
-            let added_slash = escaped.len() > raw.len();
-            let base = output.len();
-            output.push_str(escaped.as_ref());
-            let mut pos = base;
-            for (idx, &(seg_start, meta)) in segments.iter().enumerate() {
-                let seg_end = segments.get(idx + 1).map_or(raw.len(), |s| s.0);
-                let len = (seg_end - seg_start) + usize::from(idx == 0 && added_slash);
-                push_span_vec(buf, pos, pos + len, meta);
-                pos += len;
-            }
-        } else {
-            let base = output.len();
-            output.push_str(raw);
-            for (idx, &(seg_start, meta)) in segments.iter().enumerate() {
-                let seg_end = segments.get(idx + 1).map_or(raw.len(), |s| s.0);
-                push_span_vec(buf, base + seg_start, base + seg_end, meta);
-            }
-        }
-        return;
-    }
-
-    let escaped = escape_if_needed(Cow::Borrowed(raw));
-    let escaped_str = escaped.as_ref();
-    let mut escaped_segs: Vec<u32> = Vec::with_capacity(escaped_str.len());
-    let mut e_pos = 0usize;
-    let mut seg_idx = 0usize;
-
-    for (raw_idx, ch) in raw.char_indices() {
-        while seg_idx + 1 < segments.len() && segments[seg_idx + 1].0 <= raw_idx {
-            seg_idx += 1;
-        }
-        let tag = u32::try_from(seg_idx).unwrap_or(u32::MAX);
-        let ch_len = ch.len_utf8();
-        let consumed = if ch == '\\' {
-            2
-        } else if escaped_str[e_pos..].starts_with(ch) {
-            ch_len
-        } else {
-            1 + ch_len
-        };
-        escaped_segs.resize(escaped_segs.len() + consumed, tag);
-        e_pos += consumed;
-    }
-
-    // Compress ASCII whitespace identically to `text::compress_whitespace`.
-    let mut compressed = String::with_capacity(escaped_str.len());
-    let mut comp_segs: Vec<u32> = Vec::with_capacity(escaped_str.len());
-    let mut in_whitespace = false;
-    for (byte_idx, ch) in escaped_str.char_indices() {
-        let tag = escaped_segs.get(byte_idx).copied().unwrap_or(0);
-        if ch.is_ascii_whitespace() {
-            if !in_whitespace {
-                in_whitespace = true;
-                compressed.push(' ');
-                comp_segs.push(tag);
-            }
-        } else {
-            in_whitespace = false;
-            let ch_len = ch.len_utf8();
-            compressed.push(ch);
-            comp_segs.resize(comp_segs.len() + ch_len, tag);
-        }
-    }
-
-    let last_ends_with_space = output.ends_with(' ');
-    let drop_lead = if trim_leading_spaces || (compressed.starts_with(' ') && last_ends_with_space)
-    {
-        compressed.len() - compressed.trim_start_matches(' ').len()
-    } else {
-        0
-    };
-    let to_add = &compressed[drop_lead..];
-    if to_add.is_empty() {
-        return;
-    }
-    let seg_slice = &comp_segs[drop_lead..];
-    let base = output.len();
-    output.push_str(to_add);
-
-    let mut run_start = 0usize;
-    while run_start < seg_slice.len() {
-        let tag = seg_slice[run_start];
-        let mut run_end = run_start + 1;
-        while run_end < seg_slice.len() && seg_slice[run_end] == tag {
-            run_end += 1;
-        }
-        let meta = usize::try_from(tag)
-            .ok()
-            .and_then(|idx| segments.get(idx))
-            .and_then(|s| s.1);
-        push_span_vec(buf, base + run_start, base + run_end, meta);
-        run_start = run_end;
-    }
-}
-
-/// Converts final rendered Markdown + emitted spans + pre-order unavailable
-/// marks into a [`CanonicalExtraction`] in one O(N) pass, using suffix-min
-/// document order so hoisted `<thead>` rows never pull earlier unavailable
-/// boundaries past later body rows.
-pub(super) fn finalize_canonical_extraction(
-    markdown: String,
-    spans: &[EmittedSpan],
-    unavailable: &[UnavailableMark],
-) -> CanonicalExtraction {
-    let mut suffix_min_ord = vec![0u32; spans.len()];
-    let mut min_ord = u32::MAX;
-    for i in (0..spans.len()).rev() {
-        min_ord = min_ord.min(spans[i].ord);
-        suffix_min_ord[i] = min_ord;
-    }
-
-    let mut page_spans: Vec<PageByteSpan> = Vec::new();
-    let mut unavailable_ranges: Vec<UnavailableRange> = Vec::new();
-    let mut prev_end = 0usize;
-    let mut separated = true;
-    let mut u_idx = 0usize;
-
-    for (i, span) in spans.iter().enumerate() {
-        let next_min_ord = suffix_min_ord[i];
-        while u_idx < unavailable.len() && unavailable[u_idx].ord < next_min_ord {
-            let mark = &unavailable[u_idx];
-            let pos = prev_end as u64;
-            unavailable_ranges.push(UnavailableRange {
-                start: pos,
-                end: pos,
-                unit: RangeUnit::Utf8Bytes,
-                page: mark.page,
-                reason: mark.reason.clone(),
-            });
-            separated = true;
-            u_idx += 1;
-        }
-
-        if let Some(page) = span.page {
-            if !separated
-                && let Some(last) = page_spans.last_mut()
-                && last.page == page
-            {
-                last.end = span.end;
-            } else {
-                page_spans.push(PageByteSpan {
-                    page,
-                    start: span.start,
-                    end: span.end,
-                });
-            }
-            separated = false;
-        } else {
-            separated = true;
-        }
-        prev_end = span.end;
-    }
-
-    while u_idx < unavailable.len() {
-        let mark = &unavailable[u_idx];
-        let pos = prev_end as u64;
-        unavailable_ranges.push(UnavailableRange {
-            start: pos,
-            end: pos,
-            unit: RangeUnit::Utf8Bytes,
-            page: mark.page,
-            reason: mark.reason.clone(),
-        });
-        u_idx += 1;
-    }
-
-    CanonicalExtraction {
-        markdown,
-        page_spans,
-        unavailable_ranges,
-    }
 }

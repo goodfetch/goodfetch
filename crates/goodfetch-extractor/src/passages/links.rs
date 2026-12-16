@@ -9,9 +9,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use super::{
-    is_bare_blockquote_line, is_closing_fence, opening_fence, parse_atx_heading, strip_line_ending,
-};
+use super::{is_bare_blockquote_line, parse_atx_heading, strip_line_ending};
 
 /// Shared numbering state so links are numbered consistently across multiple
 /// chunks of a selected output without colliding with pre-existing numeric
@@ -98,11 +96,10 @@ impl LinkNumberer {
         let mut i = 0usize;
 
         while i < bytes.len() {
-            // Backslash escape: copy both bytes verbatim.
-            if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                let next_char_len = block[i + 1..].chars().next().map_or(0, char::len_utf8);
-                out.push_str(&block[i..i + 1 + next_char_len]);
-                i += 1 + next_char_len;
+            // CommonMark §2.4 backslash escape: only ASCII punctuation is escapable.
+            if bytes[i] == b'\\' && bytes.get(i + 1).is_some_and(u8::is_ascii_punctuation) {
+                out.push_str(&block[i..i + 2]);
+                i += 2;
                 continue;
             }
 
@@ -167,13 +164,144 @@ pub fn number_markdown_links(markdown: &str) -> String {
     LinkNumberer::for_document(markdown).number_text(markdown)
 }
 
+#[derive(Clone, Copy)]
+struct ActiveFence {
+    blockquote_depth: usize,
+    min_indent: usize,
+    fence_char: char,
+    fence_len: usize,
+}
+
+fn strip_blockquote_prefixes(mut line: &str) -> (usize, &str) {
+    let mut depth = 0usize;
+    loop {
+        let lead = line.bytes().take(3).take_while(|&b| b == b' ').count();
+        let after_spaces = &line[lead..];
+        let Some(after_gt) = after_spaces.strip_prefix('>') else {
+            break;
+        };
+        depth += 1;
+        line = after_gt
+            .strip_prefix(' ')
+            .or_else(|| after_gt.strip_prefix('\t'))
+            .unwrap_or(after_gt);
+    }
+    (depth, line)
+}
+
+fn strip_n_blockquote_prefixes(mut line: &str, count: usize) -> Option<&str> {
+    for _ in 0..count {
+        let lead = line.bytes().take(3).take_while(|&b| b == b' ').count();
+        let after_gt = line[lead..].strip_prefix('>')?;
+        line = after_gt
+            .strip_prefix(' ')
+            .or_else(|| after_gt.strip_prefix('\t'))
+            .unwrap_or(after_gt);
+    }
+    Some(line)
+}
+
+fn leading_indent_columns(line: &str) -> (usize, usize) {
+    let mut bytes = 0usize;
+    let mut cols = 0usize;
+    for b in line.bytes() {
+        match b {
+            b' ' => {
+                bytes += 1;
+                cols += 1;
+            }
+            b'\t' => {
+                bytes += 1;
+                cols += 4 - (cols % 4);
+            }
+            _ => break,
+        }
+    }
+    (bytes, cols)
+}
+
+fn strip_list_marker_prefix(line: &str) -> Option<(usize, &str)> {
+    let (lead_bytes, lead_cols) = leading_indent_columns(line);
+    let rest = &line[lead_bytes..];
+    let bytes = rest.as_bytes();
+    let marker_len = if matches!(bytes.first(), Some(b'-' | b'*' | b'+'))
+        && matches!(bytes.get(1), Some(b' ' | b'\t'))
+    {
+        1
+    } else {
+        let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+        if (1..=9).contains(&digits)
+            && matches!(bytes.get(digits), Some(b'.' | b')'))
+            && matches!(bytes.get(digits + 1), Some(b' ' | b'\t'))
+        {
+            digits + 1
+        } else {
+            return None;
+        }
+    };
+    let (after_ws_bytes, after_ws_cols) = leading_indent_columns(&rest[marker_len..]);
+    let total_cols = lead_cols + marker_len + after_ws_cols;
+    Some((total_cols, &rest[marker_len + after_ws_bytes..]))
+}
+
+fn parse_fence_opener(trimmed: &str) -> Option<(char, usize)> {
+    let first = trimmed.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let count = trimmed.chars().take_while(|&c| c == first).count();
+    if count < 3 {
+        return None;
+    }
+    if first == '`' && trimmed[count..].contains('`') {
+        return None;
+    }
+    Some((first, count))
+}
+
+fn opening_fence_in_container(line: &str) -> Option<ActiveFence> {
+    let line = strip_line_ending(line);
+    let (blockquote_depth, rest) = strip_blockquote_prefixes(line);
+    let (min_indent, candidate) = if let Some((cols, after_marker)) = strip_list_marker_prefix(rest)
+    {
+        (if cols >= 4 { cols } else { 0 }, after_marker)
+    } else {
+        let (lead_bytes, lead_cols) = leading_indent_columns(rest);
+        (
+            if lead_cols >= 4 { lead_cols } else { 0 },
+            &rest[lead_bytes..],
+        )
+    };
+    let (fence_char, fence_len) = parse_fence_opener(candidate)?;
+    Some(ActiveFence {
+        blockquote_depth,
+        min_indent,
+        fence_char,
+        fence_len,
+    })
+}
+
+fn is_closing_fence_in_container(rest: &str, fence: ActiveFence) -> bool {
+    let (lead_bytes, lead_cols) = leading_indent_columns(rest);
+    if lead_cols > fence.min_indent + 3 {
+        return false;
+    }
+    let trimmed = &rest[lead_bytes..];
+    let count = trimmed
+        .chars()
+        .take_while(|&c| c == fence.fence_char)
+        .count();
+    count >= fence.fence_len && trimmed[count..].chars().all(|c| c == ' ' || c == '\t')
+}
+
 /// Partitions `markdown` into contiguous segments, invoking `on_segment(slice, verbatim)`.
-/// Fenced code blocks, blank lines, and bare blockquote separators are yielded with
-/// `verbatim = true`; ATX headings and non-fenced paragraph blocks are yielded with
-/// `verbatim = false` so inline code spans carry across wrapped lines without
-/// crossing block boundaries (`CommonMark` §6.1).
+/// Fenced code blocks (including fences nested inside blockquotes and ordered/unordered
+/// lists), blank lines, and bare blockquote separators are yielded with `verbatim = true`;
+/// ATX headings and non-fenced paragraph blocks are yielded with `verbatim = false` so
+/// inline code spans carry across wrapped lines without crossing block boundaries
+/// (`CommonMark` §6.1).
 fn for_each_markdown_segment(markdown: &str, mut on_segment: impl FnMut(&str, bool)) {
-    let mut active_fence: Option<(char, usize)> = None;
+    let mut active_fence: Option<ActiveFence> = None;
     let mut block_start: Option<usize> = None;
     let mut pos = 0usize;
     let len = markdown.len();
@@ -186,16 +314,24 @@ fn for_each_markdown_segment(markdown: &str, mut on_segment: impl FnMut(&str, bo
         let line = &markdown[pos..line_end];
         let line_no_nl = strip_line_ending(line);
 
-        if let Some((fc, fl)) = active_fence {
-            on_segment(line, true);
-            if is_closing_fence(line_no_nl, fc, fl) {
-                active_fence = None;
+        if let Some(fence) = active_fence {
+            if let Some(rest) = strip_n_blockquote_prefixes(line_no_nl, fence.blockquote_depth) {
+                let stays_in_container = rest.trim().is_empty()
+                    || fence.min_indent < 4
+                    || leading_indent_columns(rest).1 >= fence.min_indent;
+                if stays_in_container {
+                    on_segment(line, true);
+                    if is_closing_fence_in_container(rest, fence) {
+                        active_fence = None;
+                    }
+                    pos = line_end;
+                    continue;
+                }
             }
-            pos = line_end;
-            continue;
+            active_fence = None;
         }
 
-        if let Some(fence) = opening_fence(line_no_nl) {
+        if let Some(fence) = opening_fence_in_container(line_no_nl) {
             if let Some(bs) = block_start.take() {
                 on_segment(&markdown[bs..pos], false);
             }
@@ -248,9 +384,8 @@ fn collect_reserved_numbers(markdown: &str) -> BTreeSet<usize> {
         let lb = block.as_bytes();
         let mut i = 0usize;
         while i < lb.len() {
-            if lb[i] == b'\\' && i + 1 < lb.len() {
-                let next_len = block[i + 1..].chars().next().map_or(1, char::len_utf8);
-                i += 1 + next_len;
+            if lb[i] == b'\\' && lb.get(i + 1).is_some_and(u8::is_ascii_punctuation) {
+                i += 2;
                 continue;
             }
             if lb[i] == b'`' {
@@ -352,9 +487,8 @@ fn parse_inline_link(block: &str, start: usize) -> Option<(&str, &str, usize)> {
     let mut i = start + 1;
     let mut bracket_depth = 1usize;
     while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            let next_len = block[i + 1..].chars().next().map_or(1, char::len_utf8);
-            i += 1 + next_len;
+        if bytes[i] == b'\\' && bytes.get(i + 1).is_some_and(u8::is_ascii_punctuation) {
+            i += 2;
             continue;
         }
         if bytes[i] == b'`' {
@@ -434,10 +568,7 @@ fn parse_angle_destination(bytes: &[u8], open: usize) -> Option<usize> {
     let inner_start = j;
     while j < bytes.len() {
         match bytes[j] {
-            b'\\' if j + 1 < bytes.len() => {
-                if matches!(bytes[j + 1], b'\r' | b'\n') {
-                    return None;
-                }
+            b'\\' if bytes.get(j + 1).is_some_and(u8::is_ascii_punctuation) => {
                 j += 2;
             }
             b'<' | b'\r' | b'\n' => return None,
@@ -458,10 +589,7 @@ fn parse_bare_destination(bytes: &[u8], start: usize) -> Option<usize> {
     let mut paren_depth = 0usize;
     while j < bytes.len() {
         let b = bytes[j];
-        if b == b'\\' && j + 1 < bytes.len() {
-            if matches!(bytes[j + 1], b'\r' | b'\n') {
-                return None;
-            }
+        if b == b'\\' && bytes.get(j + 1).is_some_and(u8::is_ascii_punctuation) {
             j += 2;
             continue;
         }
@@ -496,14 +624,28 @@ fn parse_link_title(bytes: &[u8], start: usize) -> Option<usize> {
     let mut j = start + 1;
     while j < bytes.len() {
         let b = bytes[j];
-        if b == b'\\' && j + 1 < bytes.len() {
-            if matches!(bytes[j + 1], b'\r' | b'\n') {
-                return None;
-            }
+        if b == b'\\' && bytes.get(j + 1).is_some_and(u8::is_ascii_punctuation) {
             j += 2;
             continue;
         }
-        if matches!(b, b'\r' | b'\n') || forbid_open == Some(b) {
+        if b == b'\r' || b == b'\n' {
+            if b == b'\r' && bytes.get(j + 1) == Some(&b'\n') {
+                j += 2;
+            } else {
+                j += 1;
+            }
+            // CommonMark §6.3: link titles may contain single line breaks,
+            // never a blank line.
+            let mut k = j;
+            while k < bytes.len() && matches!(bytes[k], b' ' | b'\t') {
+                k += 1;
+            }
+            if k >= bytes.len() || matches!(bytes[k], b'\r' | b'\n') {
+                return None;
+            }
+            continue;
+        }
+        if forbid_open == Some(b) {
             return None;
         }
         if b == close {

@@ -9,6 +9,7 @@
 //! heading containing `<br>` stays on one line.
 
 mod elements;
+mod finalize;
 mod table;
 mod text;
 mod track;
@@ -23,17 +24,17 @@ use dom_query::{NodeData as PageData, NodeRef};
 use self::elements::{
     anchor_attrs, build_inlined_anchor, format_code_block_content,
     format_code_block_content_tracked, format_emphasis_tracked, format_inline_code_tracked,
-    math_span_text, render_anchor, render_block, render_blockquote, render_code, render_emphasis,
-    render_heading, render_img, render_li, render_ol, render_pre, render_span, render_ul,
+    format_math_span_tracked, math_span_delimiter, render_anchor, render_block, render_blockquote,
+    render_code, render_emphasis, render_heading, render_img, render_li, render_ol, render_pre,
+    render_span, render_ul,
 };
+use self::finalize::finalize_canonical_extraction;
 use self::table::render_table;
 use self::text::{
     compress_whitespace, escape_if_needed, escape_link_destination, escape_pre_text_if_needed,
     is_plain_text, process_anchor_title, trim_newlines, trim_output_end, trim_output_end_spaces,
 };
-use self::track::{
-    NoTrack, SpanTrack, TrackSink, append_normalized_tracked, finalize_canonical_extraction,
-};
+use self::track::{NoTrack, SpanTrack, TrackSink, append_normalized_tracked};
 use crate::passages::{CanonicalExtraction, DomMarkerMap, NodeMeta};
 
 /// How deep the converter walks recursively before flattening deeper
@@ -528,9 +529,9 @@ fn render_combined_inline<S: TrackSink>(
             append_normalized_tracked(output, buf, &rendered, &rbuf, ctx.is_pre, sink);
         }
         TagKind::Span => {
-            if let Some(math) = math_span_text(node, combined_text) {
-                let mut mbuf = sink.new_buf();
-                sink.push_span(&mut mbuf, 0, math.len(), node_meta);
+            if let Some(delim) = math_span_delimiter(node) {
+                let (math, mbuf) =
+                    format_math_span_tracked(delim, combined_text, segments, node_meta, sink);
                 append_normalized_tracked(output, buf, &math, &mbuf, ctx.is_pre, sink);
                 return;
             }

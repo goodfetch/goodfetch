@@ -2700,6 +2700,32 @@ fn extract_filtered_html_allow_boilerplate(root: &Selection, options: &Options) 
     extract_filtered_html_inner(root, options, false)
 }
 
+const GOODFETCH_MARKER_ATTRS: [&str; 5] = [
+    "data-goodfetch-page",
+    "data-page",
+    "data-goodfetch-unavailable",
+    "data-page-unavailable",
+    "data-goodfetch-unavailable-id",
+];
+
+fn has_goodfetch_marker_attrs(el: &Selection) -> bool {
+    GOODFETCH_MARKER_ATTRS
+        .iter()
+        .any(|attr| el.attr(attr).is_some())
+}
+
+fn push_goodfetch_marker_attrs(el: &Selection, out: &mut String) {
+    for attr in GOODFETCH_MARKER_ATTRS {
+        if let Some(val) = el.attr(attr) {
+            out.push(' ');
+            out.push_str(attr);
+            out.push_str("=\"");
+            out.push_str(&escape_html(&val));
+            out.push('"');
+        }
+    }
+}
+
 fn extract_filtered_html_inner(
     root: &Selection,
     options: &Options,
@@ -2708,6 +2734,12 @@ fn extract_filtered_html_inner(
     let mut out = String::new();
     let tag = dom::tag_name(root).unwrap_or_default().to_ascii_lowercase();
     let inside_article_or_main = matches!(tag.as_str(), "article" | "main");
+    let wrap_root = has_goodfetch_marker_attrs(root);
+    if wrap_root {
+        out.push_str("<div");
+        push_goodfetch_marker_attrs(root, &mut out);
+        out.push('>');
+    }
     push_filtered_html_children(
         root,
         &mut out,
@@ -2716,6 +2748,9 @@ fn extract_filtered_html_inner(
         options,
         filter_named_boilerplate,
     );
+    if wrap_root {
+        out.push_str("</div>");
+    }
     out.trim().to_string()
 }
 
@@ -2794,26 +2829,56 @@ fn push_filtered_html_children(
                         | "col"
                 )
             {
-                push_filtered_html_children(
-                    &el,
-                    out,
-                    next_inside_article_or_main,
-                    true,
-                    options,
-                    filter_named_boilerplate,
-                );
+                if has_goodfetch_marker_attrs(&el) {
+                    out.push_str("<span");
+                    push_goodfetch_marker_attrs(&el, out);
+                    out.push('>');
+                    push_filtered_html_children(
+                        &el,
+                        out,
+                        next_inside_article_or_main,
+                        true,
+                        options,
+                        filter_named_boilerplate,
+                    );
+                    out.push_str("</span>");
+                } else {
+                    push_filtered_html_children(
+                        &el,
+                        out,
+                        next_inside_article_or_main,
+                        true,
+                        options,
+                        filter_named_boilerplate,
+                    );
+                }
                 continue;
             }
 
             if tag == "table" && (!options.include_tables || is_layout_table(&el)) {
-                push_filtered_html_children(
-                    &el,
-                    out,
-                    next_inside_article_or_main,
-                    true,
-                    options,
-                    filter_named_boilerplate,
-                );
+                if has_goodfetch_marker_attrs(&el) {
+                    out.push_str("<span");
+                    push_goodfetch_marker_attrs(&el, out);
+                    out.push('>');
+                    push_filtered_html_children(
+                        &el,
+                        out,
+                        next_inside_article_or_main,
+                        true,
+                        options,
+                        filter_named_boilerplate,
+                    );
+                    out.push_str("</span>");
+                } else {
+                    push_filtered_html_children(
+                        &el,
+                        out,
+                        next_inside_article_or_main,
+                        true,
+                        options,
+                        filter_named_boilerplate,
+                    );
+                }
                 continue;
             }
 
@@ -2883,6 +2948,7 @@ fn push_filtered_html_children(
                         out.push('"');
                     }
                 }
+                push_goodfetch_marker_attrs(&el, out);
                 out.push('>');
 
                 push_filtered_html_children(
@@ -2899,6 +2965,19 @@ fn push_filtered_html_children(
                 out.push('>');
             } else if tag == "br" {
                 out.push_str("<br>");
+            } else if has_goodfetch_marker_attrs(&el) {
+                out.push_str("<span");
+                push_goodfetch_marker_attrs(&el, out);
+                out.push('>');
+                push_filtered_html_children(
+                    &el,
+                    out,
+                    next_inside_article_or_main,
+                    inside_layout_table,
+                    options,
+                    filter_named_boilerplate,
+                );
+                out.push_str("</span>");
             } else {
                 push_filtered_html_children(
                     &el,

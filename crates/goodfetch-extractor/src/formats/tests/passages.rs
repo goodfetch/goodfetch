@@ -2463,3 +2463,637 @@ fn numbered_links_enforces_commonmark_6_3_and_multiline_code_and_labels() {
     assert!(out_f.contains("[New][2]"), "{out_f}");
     assert!(!out_f.contains("[1]: "), "{out_f}");
 }
+
+/// Custom `Found::of_html` extractor returning the document's `<body>` HTML.
+struct BodyHtmlExtractor;
+
+impl Extractor for BodyHtmlExtractor {
+    fn identity(&self) -> ExtractorIdentity {
+        ExtractorIdentity::borrowed("body_html_plugin", "1", "none")
+    }
+
+    fn main_content(&self, document: ParsedHtml, _url: &str) -> Option<Found> {
+        let html = document.body()?.inner_html().to_string();
+        Some(Found::of_html(html))
+    }
+}
+
+/// Custom `Found::of_html` extractor that strips all `data-goodfetch-unavailable`
+/// markers after source-tree redaction, verifying fail-closed behavior.
+struct SentinelStrippingExtractor;
+
+impl Extractor for SentinelStrippingExtractor {
+    fn identity(&self) -> ExtractorIdentity {
+        ExtractorIdentity::borrowed("stripping_plugin", "1", "none")
+    }
+
+    fn main_content(&self, document: ParsedHtml, _url: &str) -> Option<Found> {
+        let body = document.body()?;
+        let mut stack: Vec<_> = body.children_it(true).collect();
+        while let Some(node) = stack.pop() {
+            if !node.is_element() {
+                continue;
+            }
+            if node.attr("data-goodfetch-unavailable").is_some()
+                || node.attr("data-page-unavailable").is_some()
+            {
+                node.remove_from_parent();
+                continue;
+            }
+            stack.extend(node.children_it(true));
+        }
+        let html = body.inner_html().to_string();
+        Some(Found::of_html(html))
+    }
+}
+
+fn assert_detached_multipage_preserves_pages_and_unavailable(ctx: &Context<'_>, label: &str) {
+    let md_only: FormatsRequest = serde_json::from_value(json!({ "markdown": true })).unwrap();
+    let full_req: FormatsRequest = serde_json::from_value(json!({
+        "markdown": true,
+        "passages": true,
+        "html": { "kind": "main" },
+        "text": true
+    }))
+    .unwrap();
+
+    let plain = formats(&doc(MULTIPAGE_FIXTURE), &md_only, ctx);
+    let result = formats(&doc(MULTIPAGE_FIXTURE), &full_req, ctx);
+
+    // Zero Markdown/HTML/text leakage from unavailable sentinel carrier.
+    assert_eq!(
+        result.markdown, plain.markdown,
+        "{label}: canonical markdown must match plain markdown byte-for-byte"
+    );
+    let text_out = result.text.as_deref().unwrap_or("");
+    assert!(
+        !text_out.contains("Page 3 scan unreadable"),
+        "{label}: text leaked sentinel: {text_out}"
+    );
+    let html_out = result.html.as_deref().unwrap_or("");
+    assert!(
+        !html_out.contains("data-goodfetch-unavailable-id"),
+        "{label}: html.main leaked internal sentinel id: {html_out}"
+    );
+
+    let passages = result.passages.expect("passages requested");
+    assert_eq!(
+        passages.unavailable_ranges.len(),
+        1,
+        "{label}: expected 1 unavailable range, got {:?}",
+        passages.unavailable_ranges
+    );
+    let unavail = &passages.unavailable_ranges[0];
+    assert_eq!(unavail.start, unavail.end, "{label}: expected zero-width");
+    assert_eq!(unavail.page, Some(3), "{label}: expected page 3");
+    assert_eq!(unavail.reason, "Page 3 scan unreadable", "{label}");
+
+    let cafe: Vec<_> = passages
+        .passages
+        .iter()
+        .filter(|p| p.excerpt.starts_with("Café resonance"))
+        .collect();
+    assert_eq!(cafe.len(), 2, "{label}: {cafe:#?}");
+    assert_eq!(cafe[0].page, Some(2), "{label}");
+    assert_eq!(cafe[1].page, Some(7), "{label}");
+    assert!(
+        unavail.start >= cafe[0].citation.end && unavail.start <= cafe[1].citation.start,
+        "{label}: unavailable boundary {:?} must sit between page 2 ({}..{}) and page 7 ({}..{})",
+        unavail,
+        cafe[0].citation.start,
+        cafe[0].citation.end,
+        cafe[1].citation.start,
+        cafe[1].citation.end,
+    );
+
+    let p2 = resolve_passage(&doc(MULTIPAGE_FIXTURE), &cafe[0].citation, ctx)
+        .expect("page 2 citation resolves");
+    let p7 = resolve_passage(&doc(MULTIPAGE_FIXTURE), &cafe[1].citation, ctx)
+        .expect("page 7 citation resolves");
+    assert_eq!(p2.page, Some(2), "{label}");
+    assert_eq!(p7.page, Some(7), "{label}");
+
+    let mut crossing = cafe[0].citation.clone();
+    crossing.end = cafe[1].citation.end;
+    crossing.page = None;
+    crossing.excerpt = None;
+    let err = resolve_passage(&doc(MULTIPAGE_FIXTURE), &crossing, ctx)
+        .expect_err("crossing redacted page 3 must fail");
+    assert_eq!(
+        err.reason,
+        PassageRejectionReason::UnavailableContent,
+        "{label}"
+    );
+}
+
+/// Regression (R5 B1 / `adv_r5_01a/b`): `BuiltIn::Trafilatura` and custom
+/// `Found::of_html` extractors preserve `page_spans` and exact zero-width
+/// `unavailable_ranges` with zero Markdown/text/HTML sentinel leakage, and
+/// arbitrary `Found::of_html` extractors that strip unavailable markers fail
+/// closed rather than returning `Ok` across redacted content.
+#[test]
+fn trafilatura_and_found_of_html_preserve_markers_and_fail_closed_when_stripped() {
+    // adv_r5_01a: BuiltIn::Trafilatura on MULTIPAGE_FIXTURE.
+    let trafilatura_ctx = Context {
+        extractor: Chosen {
+            built_in: BuiltIn::Trafilatura,
+            attempts: Attempts::Retry,
+        }
+        .extractor(),
+        ..Context::default()
+    };
+    assert_detached_multipage_preserves_pages_and_unavailable(&trafilatura_ctx, "trafilatura");
+
+    // adv_r5_01b (preserving Found::of_html): BodyHtmlExtractor on MULTIPAGE_FIXTURE.
+    let body_ctx = Context {
+        extractor: &BodyHtmlExtractor,
+        ..Context::default()
+    };
+    assert_detached_multipage_preserves_pages_and_unavailable(&body_ctx, "body_html");
+
+    // adv_r5_01b (inline redaction inside Found::of_html).
+    let inline_html = r#"<!doctype html><html><body><article>
+<p>Before <span data-goodfetch-unavailable="Redacted">SECRET</span> after in one sentence.</p>
+</article></body></html>"#;
+    let req: FormatsRequest =
+        serde_json::from_value(json!({ "markdown": true, "passages": true })).unwrap();
+    let inline_res = formats(&doc(inline_html), &req, &body_ctx);
+    let inline_md = inline_res.markdown.as_deref().unwrap();
+    assert!(!inline_md.contains("SECRET"), "{inline_md}");
+    let inline_pass = inline_res.passages.expect("inline passages");
+    assert_eq!(inline_pass.unavailable_ranges.len(), 1);
+    let cross_inline = goodfetch_protocol::page::PassageRef {
+        source_sha256: inline_pass.source_sha256,
+        extraction: inline_pass.extraction.id,
+        start: 0,
+        end: inline_md.trim_end().len() as u64,
+        unit: RangeUnit::Utf8Bytes,
+        page: None,
+        excerpt: None,
+    };
+    assert_eq!(
+        resolve_passage(&doc(inline_html), &cross_inline, &body_ctx)
+            .expect_err("inline redaction crossing under Found::of_html must fail")
+            .reason,
+        PassageRejectionReason::UnavailableContent
+    );
+
+    // adv_r5_01b (sentinel-stripping Found::of_html): fails closed cleanly.
+    let strip_ctx = Context {
+        extractor: &SentinelStrippingExtractor,
+        ..Context::default()
+    };
+    let stripped_res = formats(&doc(MULTIPAGE_FIXTURE), &req, &strip_ctx);
+    let stripped_md = stripped_res.markdown.as_deref().unwrap();
+    let stripped_pass = stripped_res.passages.expect("stripped passages");
+    assert!(
+        stripped_pass.unavailable_ranges.iter().any(|u| {
+            u.start == 0
+                && u.end == stripped_md.len() as u64
+                && u.page == Some(3)
+                && u.reason == "Page 3 scan unreadable"
+        }),
+        "expected fail-closed full-span unavailable range, got {:?}",
+        stripped_pass.unavailable_ranges
+    );
+    let stripped_cross = goodfetch_protocol::page::PassageRef {
+        source_sha256: stripped_pass.source_sha256,
+        extraction: stripped_pass.extraction.id,
+        start: 0,
+        end: stripped_md.trim_end().len() as u64,
+        unit: RangeUnit::Utf8Bytes,
+        page: None,
+        excerpt: None,
+    };
+    assert_eq!(
+        resolve_passage(&doc(MULTIPAGE_FIXTURE), &stripped_cross, &strip_ctx)
+            .expect_err("stripped Found::of_html must fail closed with UnavailableContent")
+            .reason,
+        PassageRejectionReason::UnavailableContent
+    );
+}
+
+/// Regression (R5 B2 / `adv_r5_02a/b`): math spans with inline redactions
+/// (`render_span`) and adjacent combined math spans across a redacted element
+/// (`render_combined_inline`) place zero-width unavailable boundaries inside
+/// the math expression rather than after it.
+#[test]
+fn math_spans_place_inline_and_inter_span_unavailable_boundaries_inside_delimiters() {
+    let md_only: FormatsRequest =
+        serde_json::from_value(json!({ "markdown": { "content": "full" } })).unwrap();
+    let req: FormatsRequest = serde_json::from_value(json!({
+        "markdown": { "content": "full" },
+        "passages": true
+    }))
+    .unwrap();
+
+    // adv_r5_02a: redacted element inside single math span (`TextSplit`).
+    let html_a = r#"<!doctype html><html><body><article>
+<p>Opening context paragraph.</p>
+<p><span class="math math-inline">x + <span data-goodfetch-unavailable="Redacted">SECRET</span> y</span></p>
+<p>Closing context paragraph.</p>
+</article></body></html>"#;
+    let res_a = formats(&doc(html_a), &req, &Context::default());
+    assert_eq!(
+        res_a.markdown,
+        formats(&doc(html_a), &md_only, &Context::default()).markdown
+    );
+    let md_a = res_a.markdown.as_deref().unwrap();
+    let math_start_a = md_a.find("$x +  y$").expect("math span present");
+    let math_end_a = math_start_a + "$x +  y$".len();
+    let pass_a = res_a.passages.expect("passages");
+    assert!(
+        !pass_a.passages.iter().any(|p| p.excerpt.contains("$x +")),
+        "tainted math span must not leak into passages: {:#?}",
+        pass_a.passages
+    );
+    assert_eq!(pass_a.unavailable_ranges.len(), 1);
+    let u_a = &pass_a.unavailable_ranges[0];
+    assert!(
+        u_a.start > math_start_a as u64 && u_a.start < math_end_a as u64,
+        "unavailable boundary {u_a:?} must sit inside $x +  y$ ({math_start_a}..{math_end_a})"
+    );
+    let cite_a = goodfetch_protocol::page::PassageRef {
+        source_sha256: pass_a.source_sha256,
+        extraction: pass_a.extraction.id,
+        start: math_start_a as u64,
+        end: math_end_a as u64,
+        unit: RangeUnit::Utf8Bytes,
+        page: None,
+        excerpt: None,
+    };
+    assert_eq!(
+        resolve_passage(&doc(html_a), &cite_a, &Context::default())
+            .expect_err("crossing redacted interior of math span must fail")
+            .reason,
+        PassageRejectionReason::UnavailableContent
+    );
+
+    // adv_r5_02b: redacted element between two adjacent math spans (`render_combined_inline`).
+    let html_b = r#"<!doctype html><html><body><article>
+<p>Opening context paragraph.</p>
+<p><span class="math math-inline">a</span><span data-goodfetch-unavailable="Redacted">SECRET</span><span class="math math-inline">b</span></p>
+<p>Closing context paragraph.</p>
+</article></body></html>"#;
+    let res_b = formats(&doc(html_b), &req, &Context::default());
+    assert_eq!(
+        res_b.markdown,
+        formats(&doc(html_b), &md_only, &Context::default()).markdown
+    );
+    let md_b = res_b.markdown.as_deref().unwrap();
+    let math_start_b = md_b.find("$ab$").expect("combined math span present");
+    let math_end_b = math_start_b + "$ab$".len();
+    let pass_b = res_b.passages.expect("passages");
+    assert!(
+        !pass_b.passages.iter().any(|p| p.excerpt.contains("$ab$")),
+        "tainted combined math span must not leak into passages: {:#?}",
+        pass_b.passages
+    );
+    assert_eq!(pass_b.unavailable_ranges.len(), 1);
+    let u_b = &pass_b.unavailable_ranges[0];
+    assert!(
+        u_b.start > math_start_b as u64 && u_b.start < math_end_b as u64,
+        "unavailable boundary {u_b:?} must sit between a and b inside $ab$ ({math_start_b}..{math_end_b})"
+    );
+    let cite_b = goodfetch_protocol::page::PassageRef {
+        source_sha256: pass_b.source_sha256,
+        extraction: pass_b.extraction.id,
+        start: math_start_b as u64,
+        end: math_end_b as u64,
+        unit: RangeUnit::Utf8Bytes,
+        page: None,
+        excerpt: None,
+    };
+    assert_eq!(
+        resolve_passage(&doc(html_b), &cite_b, &Context::default())
+            .expect_err("crossing redacted boundary between combined math spans must fail")
+            .reason,
+        PassageRejectionReason::UnavailableContent
+    );
+}
+
+/// Regression (R5 B2 / `adv_r5_05a`): hoisted `<thead>` and hoisted `<caption>`
+/// unavailable boundaries are pinned at their rendered position without
+/// duplication or displacement to the end of the table.
+#[test]
+fn hoisted_thead_and_caption_pin_unavailable_boundaries_at_rendered_position() {
+    let req: FormatsRequest = serde_json::from_value(json!({
+        "markdown": { "content": "full" },
+        "passages": true
+    }))
+    .unwrap();
+
+    // adv_r5_05a: <thead> after <tbody> containing a redacted header row.
+    let thead_html = r#"<!doctype html><html><body><table>
+<tbody>
+  <tr data-goodfetch-page="1"><td>Row 1</td><td>A</td></tr>
+  <tr data-goodfetch-page="2"><td>Row 2</td><td>B</td></tr>
+</tbody>
+<thead>
+  <tr><th>Col 1</th><th>Col 2</th></tr>
+  <tr data-goodfetch-unavailable="Redacted"><th>Hidden</th><th>X</th></tr>
+</thead>
+</table></body></html>"#;
+    let res = formats(&doc(thead_html), &req, &Context::default());
+    let md = res.markdown.as_deref().unwrap();
+    let pass = res.passages.expect("passages");
+    assert_eq!(
+        pass.unavailable_ranges.len(),
+        1,
+        "hoisted thead boundary must not duplicate: {:?}",
+        pass.unavailable_ranges
+    );
+    let col_pos = md.find("| Col 1 | Col 2 |").expect("header row");
+    let row1_pos = md.find("| Row 1 | A |").expect("row 1");
+    let row1_end = row1_pos + "| Row 1 | A |".len();
+    let u_pos = usize::try_from(pass.unavailable_ranges[0].start).unwrap();
+    assert!(
+        u_pos > col_pos && u_pos <= row1_pos,
+        "hoisted thead unavailable boundary ({u_pos}) must sit between header ({col_pos}) and Row 1 ({row1_pos}), md={md:?}"
+    );
+    let cross_header_to_row1 = goodfetch_protocol::page::PassageRef {
+        source_sha256: pass.source_sha256.clone(),
+        extraction: pass.extraction.id.clone(),
+        start: col_pos as u64,
+        end: row1_end as u64,
+        unit: RangeUnit::Utf8Bytes,
+        page: None,
+        excerpt: None,
+    };
+    assert_eq!(
+        resolve_passage(&doc(thead_html), &cross_header_to_row1, &Context::default())
+            .expect_err("crossing redacted hoisted thead row must fail")
+            .reason,
+        PassageRejectionReason::UnavailableContent
+    );
+    let row1_cite = goodfetch_protocol::page::PassageRef {
+        source_sha256: pass.source_sha256,
+        extraction: pass.extraction.id,
+        start: row1_pos as u64,
+        end: row1_end as u64,
+        unit: RangeUnit::Utf8Bytes,
+        page: Some(1),
+        excerpt: None,
+    };
+    let resolved_row1 =
+        resolve_passage(&doc(thead_html), &row1_cite, &Context::default()).expect("row 1 resolves");
+    assert_eq!(resolved_row1.page, Some(1));
+
+    // Hoisted <caption> after <tbody> containing an inline redacted span.
+    let caption_html = r#"<!doctype html><html><body><table>
+<tbody>
+  <tr><td>Row 1</td><td>A</td></tr>
+</tbody>
+<thead>
+  <tr><th>Col 1</th><th>Col 2</th></tr>
+</thead>
+<caption>Table <span data-goodfetch-unavailable="Redacted">SECRET</span> Summary</caption>
+</table></body></html>"#;
+    let cap_res = formats(&doc(caption_html), &req, &Context::default());
+    let cap_md = cap_res.markdown.as_deref().unwrap();
+    let cap_pass = cap_res.passages.expect("caption passages");
+    assert_eq!(cap_pass.unavailable_ranges.len(), 1);
+    let cap_start = cap_md.find("Table").expect("caption start");
+    let cap_end = cap_md.find("Summary").expect("caption end") + "Summary".len();
+    let cap_u = usize::try_from(cap_pass.unavailable_ranges[0].start).unwrap();
+    assert!(
+        cap_u > cap_start && cap_u < cap_end,
+        "hoisted caption unavailable boundary ({cap_u}) must sit inside caption ({cap_start}..{cap_end}), md={cap_md:?}"
+    );
+    let cross_cap = goodfetch_protocol::page::PassageRef {
+        source_sha256: cap_pass.source_sha256,
+        extraction: cap_pass.extraction.id,
+        start: cap_start as u64,
+        end: cap_end as u64,
+        unit: RangeUnit::Utf8Bytes,
+        page: None,
+        excerpt: None,
+    };
+    assert_eq!(
+        resolve_passage(&doc(caption_html), &cross_cap, &Context::default())
+            .expect_err("crossing redacted hoisted caption must fail")
+            .reason,
+        PassageRejectionReason::UnavailableContent
+    );
+}
+
+/// Regression (R5 N2 / `adv_r5_03`): unavailable element nested inside a
+/// `data-goodfetch-page` ancestor inherits `current_page` when it has no page
+/// attribute of its own.
+#[test]
+fn nested_unavailable_element_inherits_enclosing_page_number() {
+    let html = r#"<!doctype html><html><body><article>
+<section data-goodfetch-page="2">
+  <p>Opening context paragraph on page two.</p>
+  <p data-goodfetch-unavailable="Redacted">Secret paragraph on page two.</p>
+  <p>Closing context paragraph on page two.</p>
+</section>
+</article></body></html>"#;
+    let req: FormatsRequest =
+        serde_json::from_value(json!({ "markdown": true, "passages": true })).unwrap();
+    let res = formats(&doc(html), &req, &Context::default());
+    let pass = res.passages.expect("passages");
+    assert_eq!(pass.unavailable_ranges.len(), 1);
+    assert_eq!(pass.unavailable_ranges[0].page, Some(2));
+    assert_eq!(pass.unavailable_ranges[0].reason, "Redacted");
+}
+
+/// Regression (R5 N3 / `adv_r5_04`): prefix-emitting containers whose own
+/// `page` is `None` inherit a uniform child `data-goodfetch-page` onto their
+/// opening and closing Markdown syntax tokens while keeping mixed containers
+/// unannotated.
+#[test]
+fn child_annotated_page_inherits_onto_container_markdown_syntax_tokens() {
+    let html = r#"<!doctype html><html><body>
+<h1><span data-goodfetch-page="1">Heading One</span></h1>
+<ul><li><p data-goodfetch-page="1">Unordered item text</p></li></ul>
+<ol><li><p data-goodfetch-page="1">Ordered item text</p></li></ol>
+<table>
+  <thead><tr><th data-goodfetch-page="1">Col A</th><th data-goodfetch-page="1">Col B</th></tr></thead>
+  <tbody><tr><td data-goodfetch-page="1">Val 1</td><td data-goodfetch-page="1">Val 2</td></tr></tbody>
+</table>
+<p><strong><span data-goodfetch-page="1">Strong text</span></strong></p>
+<p><em><span data-goodfetch-page="1">Italic text</span></em></p>
+<p><code><span data-goodfetch-page="1">code_ident</span></code></p>
+<p><a href="https://example.test"><span data-goodfetch-page="1">Anchor label</span></a></p>
+<h2><span data-goodfetch-page="1">Mixed</span> <span data-goodfetch-page="2">Pages</span></h2>
+<h3><span data-goodfetch-page="1">Partial</span> plain</h3>
+</body></html>"#;
+    let req: FormatsRequest = serde_json::from_value(json!({
+        "markdown": { "content": "full" },
+        "passages": true
+    }))
+    .unwrap();
+    let res = formats(&doc(html), &req, &Context::default());
+    let pass = res.passages.expect("passages");
+
+    let ul_p = pass
+        .passages
+        .iter()
+        .find(|p| p.excerpt.contains("Unordered item text"))
+        .expect("ul passage");
+    assert_eq!(ul_p.page, Some(1), "ul: {ul_p:#?}");
+    assert_eq!(
+        resolve_passage(&doc(html), &ul_p.citation, &Context::default())
+            .expect("ul resolves")
+            .page,
+        Some(1)
+    );
+
+    let ol_p = pass
+        .passages
+        .iter()
+        .find(|p| p.excerpt.contains("Ordered item text"))
+        .expect("ol passage");
+    assert_eq!(ol_p.page, Some(1), "ol: {ol_p:#?}");
+
+    let table_p = pass
+        .passages
+        .iter()
+        .find(|p| p.excerpt.contains("Col A"))
+        .expect("table passage");
+    assert_eq!(table_p.page, Some(1), "table: {table_p:#?}");
+
+    let strong_p = pass
+        .passages
+        .iter()
+        .find(|p| p.excerpt == "**Strong text**")
+        .expect("strong passage");
+    assert_eq!(strong_p.page, Some(1), "strong: {strong_p:#?}");
+
+    let em_p = pass
+        .passages
+        .iter()
+        .find(|p| p.excerpt == "*Italic text*")
+        .expect("em passage");
+    assert_eq!(em_p.page, Some(1), "em: {em_p:#?}");
+
+    let code_p = pass
+        .passages
+        .iter()
+        .find(|p| p.excerpt == "`code_ident`")
+        .expect("code passage");
+    assert_eq!(code_p.page, Some(1), "code: {code_p:#?}");
+
+    let anchor_p = pass
+        .passages
+        .iter()
+        .find(|p| p.excerpt == "[Anchor label](https://example.test)")
+        .expect("anchor passage");
+    assert_eq!(anchor_p.page, Some(1), "anchor: {anchor_p:#?}");
+
+    // Verify heading `# Heading One` also gets page 1 on resolution.
+    let md = res.markdown.as_deref().unwrap();
+    let h1_start = md.find("# Heading One").expect("h1");
+    let h1_end = h1_start + "# Heading One".len();
+    let h1_cite = goodfetch_protocol::page::PassageRef {
+        source_sha256: pass.source_sha256.clone(),
+        extraction: pass.extraction.id.clone(),
+        start: h1_start as u64,
+        end: h1_end as u64,
+        unit: RangeUnit::Utf8Bytes,
+        page: Some(1),
+        excerpt: None,
+    };
+    assert_eq!(
+        resolve_passage(&doc(html), &h1_cite, &Context::default())
+            .expect("h1 resolves with page 1")
+            .page,
+        Some(1)
+    );
+
+    // Mixed and partial headings must NOT inherit a false uniform page.
+    let h2_p = pass
+        .passages
+        .iter()
+        .find(|p| p.excerpt == "## Mixed Pages")
+        .expect("mixed h2");
+    assert_eq!(h2_p.page, None, "mixed heading must stay page=None");
+    let h3_p = pass
+        .passages
+        .iter()
+        .find(|p| p.excerpt == "### Partial plain")
+        .expect("partial h3");
+    assert_eq!(h3_p.page, None, "partial heading must stay page=None");
+}
+
+/// Regression (R5 N1 / `adv_r5_06a/b/c/f/h/i`): `CommonMark` §2.4 ASCII
+/// punctuation backslash escapes, §6.3 multi-line link titles (rejecting blank
+/// lines), and fenced code blocks nested inside blockquotes and 4-space
+/// ordered lists.
+#[test]
+fn numbered_links_enforces_ascii_punct_escapes_multiline_titles_and_container_fences() {
+    // adv_r5_06a: `\ ` does NOT escape space in image bare destination -> reserves `1`.
+    let out_a = number_markdown_links("See ![1](foo\\ bar) and [New](https://new.test).");
+    assert!(out_a.contains("![1](foo\\ bar)"), "{out_a}");
+    assert!(out_a.contains("[New][2]"), "{out_a}");
+    assert!(!out_a.contains("[1]: "), "{out_a}");
+
+    // adv_r5_06b: `\ ` does NOT escape space in link bare destination -> not rewritten, reserves `1`.
+    let out_b = number_markdown_links("See [1](foo\\ bar) and [New](https://new.test).");
+    assert!(out_b.contains("[1](foo\\ bar)"), "{out_b}");
+    assert!(out_b.contains("[New][2]"), "{out_b}");
+    assert!(!out_b.contains("[1]: "), "{out_b}");
+
+    // adv_r5_06c: `\` before ASCII control char does NOT escape it -> reserves `1`.
+    let out_c = number_markdown_links("See ![1](foo\\\x01bar) and [New](https://new.test).");
+    assert!(out_c.contains("[New][2]"), "{out_c}");
+    assert!(!out_c.contains("[1]: "), "{out_c}");
+
+    // adv_r5_06f: multi-line link title rendered by Goodfetch is numbered cleanly;
+    // blank line inside title is rejected and reserves `1`.
+    let title_html = r#"<!doctype html><html><body><article>
+<p><a href="https://a.test" title="Line 1&#10;Line 2">Link</a></p>
+</article></body></html>"#;
+    let numbered_req: FormatsRequest = serde_json::from_value(json!({
+        "markdown": { "content": "full", "numbered_links": true }
+    }))
+    .unwrap();
+    let title_md = formats(&doc(title_html), &numbered_req, &Context::default())
+        .markdown
+        .unwrap();
+    assert!(title_md.contains("[Link][1]"), "{title_md}");
+    assert!(
+        title_md.contains("[1]: https://a.test \"Line 1\nLine 2\"\n"),
+        "{title_md}"
+    );
+    let blank_title_out = number_markdown_links(
+        "See [1](https://a.test \"Line 1\n\nLine 2\") and [New](https://new.test).",
+    );
+    assert!(blank_title_out.contains("[New][2]"), "{blank_title_out}");
+    assert!(!blank_title_out.contains("[1]: "), "{blank_title_out}");
+
+    // adv_r5_06h: fenced code block inside blockquote stays verbatim across blank `> ` line.
+    let bq_html = r#"<!doctype html><html><body>
+<blockquote><pre><code>let a = 1;
+
+let b = "[Fake](https://fake.test)";</code></pre></blockquote>
+<p><a href="https://real.test">Real</a></p>
+</body></html>"#;
+    let bq_md = formats(&doc(bq_html), &numbered_req, &Context::default())
+        .markdown
+        .unwrap();
+    assert!(
+        bq_md.contains("> let b = \"[Fake](https://fake.test)\";"),
+        "blockquote fenced code was corrupted: {bq_md}"
+    );
+    assert!(bq_md.contains("[Real][1]"), "{bq_md}");
+    assert!(!bq_md.contains("https://fake.test\n"), "{bq_md}");
+
+    // adv_r5_06i: fenced code block inside 4-space-indented `<ol start="10">` stays verbatim across blank line.
+    let ol_html = r#"<!doctype html><html><body>
+<ol start="10"><li>Item ten<pre><code>let a = 1;
+
+let b = "[Fake](https://fake.test)";</code></pre></li></ol>
+<p><a href="https://real.test">Real</a></p>
+</body></html>"#;
+    let ol_md = formats(&doc(ol_html), &numbered_req, &Context::default())
+        .markdown
+        .unwrap();
+    assert!(
+        ol_md.contains("    let b = \"[Fake](https://fake.test)\";"),
+        "ordered-list fenced code was corrupted: {ol_md}"
+    );
+    assert!(ol_md.contains("[Real][1]"), "{ol_md}");
+    assert!(!ol_md.contains("https://fake.test\n"), "{ol_md}");
+}

@@ -42,51 +42,46 @@ pub(super) fn render_table<'a, S: TrackSink>(
         return Some((fallback, fallback_buf));
     }
 
-    let mut caption: Option<(String, S::Buf)> = None;
-    let mut head: Vec<TableRow<S::Buf>> = Vec::new();
-    let mut body: Vec<TableRow<S::Buf>> = Vec::new();
+    let TableSections {
+        caption,
+        head,
+        head_groups,
+        body,
+    } = collect_table_sections(node, child_ctx, deferred, sink);
 
-    for child in node.children_it(false) {
-        match tag_of(child) {
-            Some(TagKind::Caption) => {
-                caption = Some(table_cell_text(child, TagKind::Caption, child_ctx, sink));
-            }
-            Some(TagKind::Thead) => {
-                collect_table_rows(child, TagKind::Thead, child_ctx, deferred, &mut head, sink);
-            }
-            Some(TagKind::Tbody) => {
-                collect_table_rows(child, TagKind::Tbody, child_ctx, deferred, &mut body, sink);
-            }
-            Some(TagKind::Tfoot) => {
-                collect_table_rows(child, TagKind::Tfoot, child_ctx, deferred, &mut body, sink);
-            }
-            Some(TagKind::Tr) => {
-                let row = collect_table_cells(child, child_ctx, deferred, sink);
-                body.push(row);
-            }
-            _ => {}
-        }
-    }
-
-    let mut rows = head
+    let head_indexed: Vec<(Option<usize>, TableRow<S::Buf>)> = head
         .into_iter()
-        .chain(body)
-        .filter(|row| !row.cells.is_empty());
-    let header = rows.next()?;
-    let rows: Vec<TableRow<S::Buf>> = rows.collect();
+        .enumerate()
+        .filter(|(_, row)| !row.cells.is_empty())
+        .map(|(idx, row)| (Some(idx), row))
+        .collect();
+    let mut all_rows = head_indexed.into_iter().chain(
+        body.into_iter()
+            .filter(|row| !row.cells.is_empty())
+            .map(|row| (None, row)),
+    );
+    let (header_head_idx, header) = all_rows.next()?;
+    let rows: Vec<(Option<usize>, TableRow<S::Buf>)> = all_rows.collect();
     let columns = rows
         .iter()
-        .map(|row| row.cells.len())
+        .map(|(_, row)| row.cells.len())
         .fold(header.cells.len(), usize::max);
 
     let mut written = String::from("\n\n");
     let mut written_buf = sink.new_buf();
-    if let Some((cap_text, cap_buf)) = caption.filter(|(c, _)| !c.is_empty()) {
-        let base = written.len();
-        written.push_str(&cap_text);
-        sink.append_shifted(&mut written_buf, &cap_buf, 0, cap_text.len(), base);
-        written.push_str("\n\n");
+    if let Some((cap_text, cap_buf, cap_node, cap_hoisted)) = caption {
+        write_table_caption(
+            &mut written,
+            &mut written_buf,
+            &cap_text,
+            &cap_buf,
+            cap_node,
+            cap_hoisted,
+            sink,
+        );
     }
+    let table_rows_start = written.len();
+    let mut head_row_ranges: Vec<(usize, usize, usize)> = Vec::new();
     push_row_line(&mut written, &mut written_buf, &header, columns, sink);
     push_separator_line(
         &mut written,
@@ -95,11 +90,137 @@ pub(super) fn render_table<'a, S: TrackSink>(
         header.end_meta,
         sink,
     );
-    for row in &rows {
+    if let Some(h_idx) = header_head_idx {
+        let end_without_nl = written.len().saturating_sub(1);
+        head_row_ranges.push((h_idx, table_rows_start, end_without_nl));
+    }
+    for (head_idx, row) in &rows {
+        let row_start = written.len();
         push_row_line(&mut written, &mut written_buf, row, columns, sink);
+        if let Some(h_idx) = *head_idx {
+            let end_without_nl = written.len().saturating_sub(1);
+            head_row_ranges.push((h_idx, row_start, end_without_nl));
+        }
+    }
+    if sink.is_tracked() {
+        pin_hoisted_thead_groups(
+            &head_groups,
+            &head_row_ranges,
+            table_rows_start,
+            &mut written_buf,
+            sink,
+        );
     }
     written.push('\n');
     Some((written, written_buf))
+}
+
+struct TableSections<'a, B> {
+    caption: Option<(String, B, NodeRef<'a>, bool)>,
+    head: Vec<TableRow<B>>,
+    head_groups: Vec<(NodeRef<'a>, bool, usize, usize)>,
+    body: Vec<TableRow<B>>,
+}
+
+fn collect_table_sections<'a, S: TrackSink>(
+    node: NodeRef<'a>,
+    child_ctx: WalkContext,
+    deferred: &mut Vec<NodeRef<'a>>,
+    sink: &S,
+) -> TableSections<'a, S::Buf> {
+    let mut caption: Option<(String, S::Buf, NodeRef<'a>, bool)> = None;
+    let mut head: Vec<TableRow<S::Buf>> = Vec::new();
+    let mut head_groups: Vec<(NodeRef<'a>, bool, usize, usize)> = Vec::new();
+    let mut body: Vec<TableRow<S::Buf>> = Vec::new();
+    let mut saw_body = false;
+
+    for child in node.children_it(false) {
+        match tag_of(child) {
+            Some(TagKind::Caption) => {
+                let (cap_text, cap_buf) = table_cell_text(child, TagKind::Caption, child_ctx, sink);
+                let hoisted = saw_body || !head.is_empty();
+                caption = Some((cap_text, cap_buf, child, hoisted));
+            }
+            Some(TagKind::Thead) => {
+                let start_idx = head.len();
+                collect_table_rows(child, TagKind::Thead, child_ctx, deferred, &mut head, sink);
+                let end_idx = head.len();
+                if sink.is_tracked() && saw_body {
+                    head_groups.push((child, true, start_idx, end_idx));
+                }
+            }
+            Some(TagKind::Tbody) => {
+                saw_body = true;
+                collect_table_rows(child, TagKind::Tbody, child_ctx, deferred, &mut body, sink);
+            }
+            Some(TagKind::Tfoot) => {
+                saw_body = true;
+                collect_table_rows(child, TagKind::Tfoot, child_ctx, deferred, &mut body, sink);
+            }
+            Some(TagKind::Tr) => {
+                saw_body = true;
+                let row = collect_table_cells(child, child_ctx, deferred, sink);
+                body.push(row);
+            }
+            _ => {}
+        }
+    }
+
+    TableSections {
+        caption,
+        head,
+        head_groups,
+        body,
+    }
+}
+
+fn write_table_caption<S: TrackSink>(
+    written: &mut String,
+    written_buf: &mut S::Buf,
+    cap_text: &str,
+    cap_buf: &S::Buf,
+    cap_node: NodeRef<'_>,
+    cap_hoisted: bool,
+    sink: &S,
+) {
+    if !cap_text.is_empty() {
+        let base = written.len();
+        written.push_str(cap_text);
+        sink.append_shifted(written_buf, cap_buf, 0, cap_text.len(), base);
+        let cap_end = written.len();
+        if cap_hoisted {
+            sink.pin_subtree_unavailable(cap_node, written_buf, base, cap_end);
+        }
+        written.push_str("\n\n");
+    } else if cap_hoisted {
+        let base = written.len();
+        sink.pin_subtree_unavailable(cap_node, written_buf, base, base);
+    }
+}
+
+fn pin_hoisted_thead_groups<S: TrackSink>(
+    head_groups: &[(NodeRef<'_>, bool, usize, usize)],
+    head_row_ranges: &[(usize, usize, usize)],
+    table_rows_start: usize,
+    written_buf: &mut S::Buf,
+    sink: &S,
+) {
+    for &(thead_node, hoisted, g_start, g_end) in head_groups {
+        if !hoisted {
+            continue;
+        }
+        let mut range: Option<(usize, usize)> = None;
+        for &(h_idx, r_start, r_end) in head_row_ranges {
+            if h_idx >= g_start && h_idx < g_end {
+                range = Some(match range {
+                    Some((s, e)) => (s.min(r_start), e.max(r_end)),
+                    None => (r_start, r_end),
+                });
+            }
+        }
+        let (range_start, range_end) = range.unwrap_or((table_rows_start, table_rows_start));
+        sink.pin_subtree_unavailable(thead_node, written_buf, range_start, range_end);
+    }
 }
 
 fn collect_table_rows<'a, S: TrackSink>(
@@ -174,9 +295,10 @@ fn collect_table_cells<'a, S: TrackSink>(
             cells.push((cell_text, cell_buf));
         }
     }
+    let (meta, end_meta) = sink.inherit_table_row_page(row_meta, end_meta, &cells);
     TableRow {
         cells,
-        meta: row_meta,
+        meta,
         end_meta,
     }
 }

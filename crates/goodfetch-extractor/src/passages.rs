@@ -19,9 +19,10 @@ use goodfetch_protocol::page::{
 use sha2::{Digest as _, Sha256};
 
 pub(crate) use self::markers::{
-    DomMarkerMap, NodeMeta, TextSplit, UnavailableMark, collect_and_redact_dom_markers,
-    collect_article_page_markers, has_marker_attr_hint, has_unavailable_attr_hint,
-    redact_unavailable_nodes,
+    DetachedMarkers, DomMarkerMap, NodeMeta, TextSplit, UnavailableMark,
+    append_unlocalized_unavailable, collect_and_redact_dom_markers, has_marker_attr_hint,
+    has_unavailable_attr_hint, insert_unavailable_sentinels, prepare_detached_markers,
+    redact_unavailable_nodes, strip_injected_sentinels,
 };
 use crate::extractor::ExtractorIdentity;
 

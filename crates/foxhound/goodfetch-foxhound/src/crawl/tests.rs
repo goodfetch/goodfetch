@@ -1724,3 +1724,196 @@ fn exhausted_crawl_requests_stream_kept_in_scope_does_not_block_resumed_stop_dra
 
     assert!(cancelled_after_resume);
 }
+
+#[cfg(unix)]
+#[test]
+fn export_save_as_over_daemon_streams_without_path_and_reports_post_install_eacces() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    use goodfetch_collie_client::transport::{Endpoint, Network};
+    use goodfetch_collie_client::{ClientConnection, ConnectionRuntime, ErrorCode};
+    use goodfetch_protocol::checkpoint::{FileWriteFailedDetails, WriteDurability, WriteSide};
+    use goodfetch_protocol::connection::DaemonEndpoint;
+    use goodfetch_protocol::foxhound::export::{
+        Export as WireExport, ExportCompression, ExportFormat, ExportId,
+    };
+    use goodfetch_protocol::run::RunId;
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("daemon.sock");
+    let out_path = folder.path().join("nested/export.jsonl");
+    let eacces_dir = folder.path().join("write-only");
+    std::fs::create_dir(&eacces_dir).unwrap();
+    let eacces_path = eacces_dir.join("export.jsonl");
+    std::fs::write(&eacces_path, b"prior-export").unwrap();
+    let test_eacces = std::fs::metadata(folder.path()).unwrap().uid() != 0;
+    if test_eacces {
+        std::fs::set_permissions(&eacces_dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+    }
+
+    struct Restore(std::path::PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let guard = Restore(eacces_dir.clone());
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (sent_params, saved_async, eacces_err) = rt.block_on(async {
+        #[expect(
+            clippy::disallowed_types,
+            reason = "test stands in for a local Daemon on a Unix socket"
+        )]
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let daemon = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut lines = BufReader::new(reader).lines();
+            async fn send(writer: &mut tokio::net::unix::OwnedWriteHalf, msg: Value) {
+                let mut bytes = serde_json::to_vec(&msg).unwrap();
+                bytes.push(b'\n');
+                writer.write_all(&bytes).await.unwrap();
+            }
+            let hello: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            send(
+                &mut writer,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": hello["id"],
+                    "result": {
+                        "protocol_version": "0.1",
+                        "product": "foxhound",
+                        "product_version": "0.0.0",
+                        "engine_instance": "01J0000000000000000000000",
+                    },
+                }),
+            )
+            .await;
+
+            let expected_calls = if test_eacces { 2 } else { 1 };
+            let mut params_seen = Vec::new();
+            for idx in 0..expected_calls {
+                let req: Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert_eq!(req["method"], "export.save_as");
+                params_seen.push(req["params"].clone());
+                let credit: Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert_eq!(credit["method"], "$/credit");
+                let payload = if idx == 1 {
+                    "eyJpZCI6ImVhY2NlcyJ9Cg=="
+                } else {
+                    "eyJpZCI6MX0K"
+                };
+                send(
+                    &mut writer,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "$/chunk",
+                        "params": { "id": req["id"], "offset": 0, "data": payload },
+                    }),
+                )
+                .await;
+                let _credit_after = lines.next_line().await.unwrap().unwrap();
+                send(
+                    &mut writer,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": req["id"],
+                        "result": {
+                            "size": if idx == 1 { 16 } else { 9 },
+                            "sha256": "0000000000000000000000000000000000000000000000000000000000000001",
+                            "written": false,
+                            "run_epoch": 1,
+                        },
+                    }),
+                )
+                .await;
+            }
+            assert!(lines.next_line().await.unwrap().is_none());
+            writer.shutdown().await.unwrap();
+            params_seen
+        };
+
+        let client = async {
+            let mut hello = foxhound_hello();
+            hello.token = Some("tok".to_owned());
+            let (connection, _) = ClientConnection::open(
+                ConnectionRuntime::driven(tokio::runtime::Handle::current()),
+                &Network::Os,
+                &Endpoint::Daemon(DaemonEndpoint::Unix(socket.clone())),
+                hello,
+            )
+            .await
+            .unwrap();
+            let sha = "0000000000000000000000000000000000000000000000000000000000000001";
+            let descriptor = WireExport {
+                export_id: ExportId::of(&RunId::parse("run-daemon-1").unwrap(), 1, sha),
+                format: ExportFormat::Jsonl,
+                compression: ExportCompression::None,
+                records: 1,
+                last_number: 1,
+                size: 9,
+                sha256: sha.to_owned(),
+                run_epoch: 1,
+                personal_columns: Vec::new(),
+            };
+            let export = super::export::Export::new(connection.clone(), descriptor);
+            let saved_async = export.save_as(&out_path).await.unwrap();
+
+            let eacces_err = if test_eacces {
+                Some(export.save_as(&eacces_path).await.unwrap_err())
+            } else {
+                None
+            };
+            connection.close().await.unwrap();
+            (saved_async, eacces_err)
+        };
+
+        let (sent_params, (saved_async, eacces_err)) = tokio::join!(daemon, client);
+        (sent_params, saved_async, eacces_err)
+    });
+    drop(guard);
+
+    assert!(!saved_async.written);
+    assert_eq!(std::fs::read(&out_path).unwrap(), b"{\"id\":1}\n");
+    for params in &sent_params {
+        assert!(
+            params.get("path").is_none(),
+            "Daemon export.save_as must not send client path: {params}"
+        );
+    }
+    if let Some(err) = eacces_err {
+        assert_eq!(err.code(), ErrorCode::FILE_WRITE_FAILED);
+        assert!(!err.retryable());
+        let details = err.details::<FileWriteFailedDetails>().unwrap();
+        assert_eq!(
+            (
+                details.reason.as_str(),
+                details.os_code.as_deref(),
+                details.side,
+                details.replaced,
+                details.durability,
+            ),
+            (
+                "permission_denied",
+                Some("EACCES"),
+                WriteSide::Program,
+                true,
+                Some(WriteDurability::Uncertain),
+            )
+        );
+        assert!(std::error::Error::source(&err).is_some());
+        assert_eq!(
+            std::fs::read(&eacces_path).unwrap(),
+            b"{\"id\":\"eacces\"}\n"
+        );
+    }
+}

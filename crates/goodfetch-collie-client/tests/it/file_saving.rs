@@ -15,7 +15,9 @@ use std::path::{Path, PathBuf};
 
 use goodfetch_collie_client::Error;
 use goodfetch_collie_client::file_saving::FileSaving;
-use goodfetch_protocol::checkpoint::{FileWriteFailedDetails, PathNotWritableDetails, WriteSide};
+use goodfetch_protocol::checkpoint::{
+    FileWriteFailedDetails, PathNotWritableDetails, WriteDurability, WriteSide,
+};
 
 /// The call a failure's fix names.
 const CALL: &str = "download.saveAs";
@@ -42,6 +44,8 @@ struct Failure {
     reason: String,
     os_code: Option<String>,
     side: Option<&'static str>,
+    replaced: bool,
+    durability: Option<WriteDurability>,
     path: PathBuf,
     fix: String,
 }
@@ -66,6 +70,14 @@ impl Failure {
         self.side
     }
 
+    fn replaced(&self) -> bool {
+        self.replaced
+    }
+
+    fn durability(&self) -> Option<WriteDurability> {
+        self.durability
+    }
+
     fn path(&self) -> &Path {
         &self.path
     }
@@ -82,6 +94,8 @@ fn failure(error: &Error) -> (Failure, bool) {
             reason: details.reason,
             os_code: details.os_code,
             side: None,
+            replaced: false,
+            durability: None,
             path: details.path.into(),
             fix: details.fix,
         };
@@ -97,6 +111,8 @@ fn failure(error: &Error) -> (Failure, bool) {
             WriteSide::Engine => "engine",
             WriteSide::Program => "program",
         }),
+        replaced: details.replaced,
+        durability: details.durability,
         path: details.path.unwrap_or_default().into(),
         fix: error.fix().unwrap_or_default().to_owned(),
     };
@@ -255,6 +271,115 @@ fn a_folder_the_user_cannot_write_is_the_path_s_failure_with_the_os_error_as_its
         std::io::ErrorKind::PermissionDenied
     );
     assert_eq!(names(&locked), Vec::<String>::new());
+}
+
+/// Restores readable/writable permissions on a Unix directory when dropped.
+#[cfg(unix)]
+struct RestoreMode {
+    dir: PathBuf,
+}
+
+#[cfg(unix)]
+impl Drop for RestoreMode {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn post_install_dir_open_eacces_reports_replaced_uncertain_durability_without_rollback() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if rustix_is_root() {
+        return;
+    }
+    let folder = tempfile::tempdir().unwrap();
+    let dir = folder.path().join("write-only");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("report.csv");
+    std::fs::write(&path, b"prior contents before replacement").unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let guard = RestoreMode { dir: dir.clone() };
+
+    let mut saving = FileSaving::create(&path, CALL).unwrap();
+    saving.write(b"installed-bytes").unwrap();
+    let error = saving.finish().unwrap_err();
+
+    drop(guard);
+
+    let (details, of_path) = failure(&error);
+    assert!(
+        !of_path,
+        "post-install EACCES must not be path_not_writable: {error:?}"
+    );
+    assert!(!error.retryable());
+    assert_eq!(
+        (
+            details.reason(),
+            details.os_code(),
+            details.side(),
+            details.replaced(),
+            details.durability(),
+        ),
+        (
+            "permission_denied",
+            Some("EACCES"),
+            Some("program"),
+            true,
+            Some(WriteDurability::Uncertain),
+        ),
+        "{error:?}"
+    );
+    assert_eq!(details.path(), path);
+    assert!(details.fix().contains(CALL), "{}", details.fix());
+    assert!(
+        !error.message().contains("holds what it held before"),
+        "post-install failure must not claim prior bytes survived: {}",
+        error.message()
+    );
+    let source = std::error::Error::source(&error).unwrap();
+    assert_eq!(
+        source.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), b"installed-bytes");
+    assert_eq!(names(&dir), ["report.csv"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn post_install_failure_leaves_an_intervening_writer_untouched() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if rustix_is_root() {
+        return;
+    }
+    let folder = tempfile::tempdir().unwrap();
+    let dir = folder.path().join("intervening");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("shared.csv");
+    std::fs::write(&path, b"initial").unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let guard = RestoreMode { dir: dir.clone() };
+
+    let mut writer_a = FileSaving::create(&path, CALL).unwrap();
+    writer_a.write(b"writer-A").unwrap();
+    let err_a = writer_a.finish().unwrap_err();
+    let (details, of_path) = failure(&err_a);
+    assert!(!of_path);
+    assert!(details.replaced());
+    assert_eq!(details.durability(), Some(WriteDurability::Uncertain));
+    assert_eq!(std::fs::read(&path).unwrap(), b"writer-A");
+
+    let mut writer_b = FileSaving::create(&path, CALL).unwrap();
+    writer_b.write(b"writer-B").unwrap();
+    let _ = writer_b.finish();
+    drop(guard);
+
+    assert_eq!(std::fs::read(&path).unwrap(), b"writer-B");
+    assert_eq!(names(&dir), ["shared.csv"]);
 }
 
 /// Whether the test runs as root, whom no permission stops.
@@ -510,16 +635,223 @@ mod saver {
     }
 
     #[test]
-    fn the_daemon_on_the_program_s_machine_is_given_the_absolute_path_and_writes_it() {
+    fn a_daemon_never_receives_the_client_path_and_streams_credited_chunks() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("report.csv");
         let (given, saved): (Value, Result<Value, Error>) = with_daemon(
             |mut daemon| async move {
                 let call = daemon.read().await;
-                // The credits come with every save, whoever writes the file.
                 let _granted = daemon.read().await;
-                daemon.answer(&call, json!({"written": true})).await;
+                daemon.chunk(&call, 0, "YSxiCg==").await;
+                let _granted = daemon.read().await;
+                daemon.answer(&call, json!({"written": false})).await;
                 daemon.closed().await;
+                call["params"].clone()
+            },
+            |connection| {
+                let path = path.clone();
+                async move {
+                    connection
+                        .save_file("download.save_as", &json!({"download": "d1"}), &path, CALL)
+                        .await
+                }
+            },
+        );
+
+        assert_eq!(saved.unwrap(), json!({"written": false}));
+        assert_eq!(given, json!({"download": "d1"}));
+        assert!(
+            given.get("path").is_none(),
+            "Daemon must not receive client path: {given}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"a,b\n");
+    }
+
+    #[test]
+    fn a_daemon_post_install_dir_open_eacces_reports_replaced_uncertain_durability() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if super::rustix_is_root() {
+            return;
+        }
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path().join("write-only");
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("report.csv");
+        std::fs::write(&path, b"before-daemon").unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let guard = super::RestoreMode { dir: dir.clone() };
+
+        let ((), saved): ((), Result<Value, Error>) = with_daemon(
+            |mut daemon| async move {
+                let call = daemon.read().await;
+                let _granted = daemon.read().await;
+                daemon.chunk(&call, 0, "YWZ0ZXItZGFlbW9u").await;
+                let _granted = daemon.read().await;
+                daemon.answer(&call, json!({"written": false})).await;
+                daemon.closed().await;
+            },
+            |connection| {
+                let path = path.clone();
+                async move {
+                    connection
+                        .save_file(
+                            "checkpoint.save_as",
+                            &json!({"run_id": "r1"}),
+                            &path,
+                            "checkpoint.save_as",
+                        )
+                        .await
+                }
+            },
+        );
+        drop(guard);
+
+        let error = saved.unwrap_err();
+        let (details, of_path) = super::failure(&error);
+        assert!(!of_path, "{error:?}");
+        assert_eq!(error.code(), ErrorCode::FILE_WRITE_FAILED);
+        assert!(!error.retryable());
+        assert_eq!(
+            (
+                details.reason(),
+                details.os_code(),
+                details.side(),
+                details.replaced(),
+                details.durability(),
+            ),
+            (
+                "permission_denied",
+                Some("EACCES"),
+                Some("program"),
+                true,
+                Some(goodfetch_protocol::checkpoint::WriteDurability::Uncertain),
+            ),
+            "{error:?}"
+        );
+        assert!(std::error::Error::source(&error).is_some());
+        assert_eq!(std::fs::read(&path).unwrap(), b"after-daemon");
+        assert_eq!(names(&dir), ["report.csv"]);
+    }
+
+    /// Runs `script` as an Attached (in-memory) engine after `hello`, and
+    /// `program` with a Connection to it, on the test helper's runtime.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "test dialer hands off a single in-memory duplex link"
+    )]
+    fn with_attached<D, P, S, T>(
+        script: impl FnOnce(AttachedPeer) -> D,
+        program: impl FnOnce(ClientConnection) -> P,
+    ) -> (S, T)
+    where
+        D: Future<Output = S>,
+        P: Future<Output = T>,
+    {
+        struct DuplexNetwork(tokio::sync::Mutex<Option<goodfetch_collie_client::transport::Link>>);
+        impl goodfetch_collie_client::transport::Dial for DuplexNetwork {
+            fn dial(
+                &self,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn Future<Output = std::io::Result<goodfetch_collie_client::transport::Link>>
+                        + Send
+                        + '_,
+                >,
+            > {
+                Box::pin(async move {
+                    self.0
+                        .lock()
+                        .await
+                        .take()
+                        .ok_or_else(|| std::io::Error::other("in-memory link already taken"))
+                })
+            }
+        }
+        let runtime = goodfetch_test_support::runtime();
+        runtime.block_on(async {
+            let (client_end, engine_end) = tokio::io::duplex(64 * 1024);
+            let (client_reader, client_writer) = tokio::io::split(client_end);
+            let (engine_reader, engine_writer) = tokio::io::split(engine_end);
+            let link = goodfetch_collie_client::transport::Link::new(client_reader, client_writer);
+            let network = Network::in_memory(DuplexNetwork(tokio::sync::Mutex::new(Some(link))));
+            let engine = async {
+                let mut peer = AttachedPeer {
+                    lines: BufReader::new(engine_reader).lines(),
+                    writer: engine_writer,
+                };
+                let hello = peer.read().await;
+                peer.answer(
+                    &hello,
+                    json!({
+                        "protocol_version": "0.1",
+                        "product": "collie",
+                        "product_version": "0.0.0",
+                        "engine_instance": "01J0000000000000000000000",
+                    }),
+                )
+                .await;
+                script(peer).await
+            };
+            let client = async {
+                let hello = HelloParams {
+                    needs: Some(Product::Collie),
+                    ..HelloParams::new(Surface::Rust, ProductVersion::parse("0.0.0").unwrap())
+                };
+                let (connection, _) = ClientConnection::open(
+                    ConnectionRuntime::driven(tokio::runtime::Handle::current()),
+                    &network,
+                    &Endpoint::InMemory,
+                    hello,
+                )
+                .await
+                .unwrap();
+                let out = program(connection.clone()).await;
+                connection.close().await.unwrap();
+                out
+            };
+            tokio::join!(engine, client)
+        })
+    }
+
+    struct AttachedPeer {
+        lines: Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+        writer: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    }
+
+    impl AttachedPeer {
+        async fn read(&mut self) -> Value {
+            serde_json::from_str(&self.lines.next_line().await.unwrap().unwrap()).unwrap()
+        }
+
+        async fn answer(&mut self, request: &Value, result: Value) {
+            let mut line = serde_json::to_vec(
+                &json!({"jsonrpc": "2.0", "id": request["id"], "result": result}),
+            )
+            .unwrap();
+            line.push(b'\n');
+            self.writer.write_all(&line).await.unwrap();
+        }
+
+        async fn closed(mut self) {
+            assert!(
+                self.lines.next_line().await.unwrap().is_none(),
+                "closing ends the input"
+            );
+            self.writer.shutdown().await.unwrap();
+        }
+    }
+
+    #[test]
+    fn an_attached_engine_is_given_the_absolute_path_and_writes_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("report.csv");
+        let (given, saved): (Value, Result<Value, Error>) = with_attached(
+            |mut engine| async move {
+                let call = engine.read().await;
+                let _granted = engine.read().await;
+                engine.answer(&call, json!({"written": true})).await;
+                engine.closed().await;
                 call["params"].clone()
             },
             |connection| {
@@ -647,6 +979,51 @@ mod saver {
     }
 
     #[test]
+    fn a_save_cancelled_mid_stream_over_existing_file_preserves_prior_bytes() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("report.csv");
+        std::fs::write(&path, b"prior-intact").unwrap();
+        let (written, chunk_written) = tokio::sync::oneshot::channel::<()>();
+        let mut written = Some(written);
+        let ((call_id, cancel), left): ((Value, Value), Vec<String>) = with_daemon(
+            |mut daemon| async move {
+                let call = daemon.read().await;
+                let _granted = daemon.read().await;
+                daemon.chunk(&call, 0, "cGFydGlhbA==").await;
+                let _granted = daemon.read().await;
+                written.take().unwrap().send(()).unwrap();
+                let cancel = daemon.read().await;
+                daemon.closed().await;
+                (call["id"].clone(), cancel)
+            },
+            |connection| {
+                let path = path.clone();
+                let folder = folder.path().to_owned();
+                async move {
+                    let saving = connection.save_file::<Value>(
+                        "checkpoint.save_as",
+                        &json!({}),
+                        &path,
+                        CALL,
+                    );
+                    tokio::select! {
+                        saved = saving => panic!("the save ended: {saved:?}"),
+                        _ = chunk_written => {}
+                    }
+                    names(&folder)
+                }
+            },
+        );
+
+        assert_eq!(left, ["report.csv"]);
+        assert_eq!(std::fs::read(&path).unwrap(), b"prior-intact");
+        assert_eq!(
+            cancel,
+            json!({"jsonrpc": "2.0", "method": "$/cancel", "params": {"id": call_id}})
+        );
+    }
+
+    #[test]
     fn a_save_cancelled_mid_stream_removes_its_partial_file() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("report.csv");
@@ -684,6 +1061,219 @@ mod saver {
             cancel,
             json!({"jsonrpc": "2.0", "method": "$/cancel", "params": {"id": call_id}})
         );
+    }
+
+    #[test]
+    fn public_checkpoint_and_trace_save_as_stream_over_daemon_and_report_post_install_eacces() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let folder = tempfile::tempdir().unwrap();
+        let cp_path = folder.path().join("nested/cp.sqlite");
+        let trace_path = folder.path().join("nested/trace.zip");
+        let eacces_dir = folder.path().join("write-only");
+        std::fs::create_dir(&eacces_dir).unwrap();
+        let eacces_path = eacces_dir.join("cp-eacces.sqlite");
+        std::fs::write(&eacces_path, b"prior-cp").unwrap();
+        let test_eacces = !super::rustix_is_root();
+        if test_eacces {
+            std::fs::set_permissions(&eacces_dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        }
+        let guard = super::RestoreMode {
+            dir: eacces_dir.clone(),
+        };
+
+        let (sent_params, (cp_saved, trace_saved, eacces_err)): (
+            Vec<Value>,
+            (
+                goodfetch_protocol::checkpoint::CheckpointSaved,
+                goodfetch_protocol::run_trace::TraceSaved,
+                Option<Error>,
+            ),
+        ) = with_daemon(
+            |mut daemon| async move {
+                let mut save_params = Vec::new();
+                // 1. run.start
+                let start = daemon.read().await;
+                daemon
+                    .answer(
+                        &start,
+                        json!({
+                            "run_id": "daemon-pub-1",
+                            "lifecycle": "running",
+                            "needs": "collie",
+                            "started_as": "new",
+                        }),
+                    )
+                    .await;
+                // 2. run.checkpoint
+                let cp_req = daemon.read().await;
+                daemon
+                    .answer(
+                        &cp_req,
+                        json!({
+                            "run_id": "daemon-pub-1",
+                            "location": "/engine/cp.sqlite",
+                            "size": 10,
+                            "digest": "0000000000000000000000000000000000000000000000000000000000000001",
+                            "run_epoch": 1,
+                            "journal_position": 1,
+                            "time": "2026-12-16T00:00:00Z",
+                        }),
+                    )
+                    .await;
+                // 3. checkpoint.save_as (normal)
+                let cp_save = daemon.read().await;
+                save_params.push(cp_save["params"].clone());
+                let _ = daemon.read().await;
+                daemon.chunk(&cp_save, 0, "Y3AtYnl0ZXMhIQ==").await;
+                let _ = daemon.read().await;
+                daemon
+                    .answer(
+                        &cp_save,
+                        json!({
+                            "size": 10,
+                            "digest": "0000000000000000000000000000000000000000000000000000000000000001",
+                            "written": false,
+                            "run_epoch": 1,
+                        }),
+                    )
+                    .await;
+                // 4. run.trace
+                let tr_req = daemon.read().await;
+                daemon
+                    .answer(
+                        &tr_req,
+                        json!({
+                            "trace": {
+                                "run_id": "daemon-pub-1",
+                                "location": "/engine/trace.zip",
+                                "size": 12,
+                                "digest": "0000000000000000000000000000000000000000000000000000000000000002",
+                            }
+                        }),
+                    )
+                    .await;
+                // 5. trace.save_as (normal)
+                let tr_save = daemon.read().await;
+                save_params.push(tr_save["params"].clone());
+                let _ = daemon.read().await;
+                daemon.chunk(&tr_save, 0, "dHJhY2UtYnl0ZXMh").await;
+                let _ = daemon.read().await;
+                daemon
+                    .answer(
+                        &tr_save,
+                        json!({
+                            "size": 12,
+                            "digest": "0000000000000000000000000000000000000000000000000000000000000002",
+                            "written": false,
+                        }),
+                    )
+                    .await;
+                // 6. checkpoint.save_as (0o300 EACCES)
+                if test_eacces {
+                    let eacces_save = daemon.read().await;
+                    save_params.push(eacces_save["params"].clone());
+                    let _ = daemon.read().await;
+                    daemon.chunk(&eacces_save, 0, "bmV3LWNwLWJ5dGVz").await;
+                    let _ = daemon.read().await;
+                    daemon
+                        .answer(
+                            &eacces_save,
+                            json!({
+                                "size": 12,
+                                "digest": "0000000000000000000000000000000000000000000000000000000000000003",
+                                "written": false,
+                                "run_epoch": 1,
+                            }),
+                        )
+                        .await;
+                }
+                // 7. run.finish
+                let finish = daemon.read().await;
+                assert_eq!(finish["method"], "run.finish");
+                daemon
+                    .answer(
+                        &finish,
+                        json!({
+                            "run_id": "daemon-pub-1",
+                            "kind": "collie",
+                            "lifecycle": "finished",
+                            "verdict": "verified",
+                            "completeness": "complete",
+                            "started_at": "2026-12-16T00:00:00Z",
+                            "ended_at": "2026-12-16T00:00:01Z",
+                            "usage": {
+                                "model": {
+                                    "calls": 0, "tokens": 0, "input_tokens": 0,
+                                    "cache_read_tokens": 0, "cache_write_tokens": 0,
+                                    "output_tokens": 0, "reasoning_tokens": 0, "price": null
+                                },
+                                "browser_time": 0, "proxy_bytes": 0, "requests": 0
+                            }
+                        }),
+                    )
+                    .await;
+                daemon.closed().await;
+                save_params
+            },
+            |connection| {
+                let cp_path = cp_path.clone();
+                let trace_path = trace_path.clone();
+                let eacces_path = eacces_path.clone();
+                async move {
+                    let run = connection.start().await.unwrap();
+                    let cp = run.checkpoint().await.unwrap();
+                    let cp_saved = cp.save_as(&cp_path).await.unwrap();
+                    let trace = run.trace().await.unwrap().expect("trace present");
+                    let trace_saved = trace.save_as(&trace_path).await.unwrap();
+                    let eacces_err = if test_eacces {
+                        Some(cp.save_as(&eacces_path).await.unwrap_err())
+                    } else {
+                        None
+                    };
+                    run.finish().await.unwrap();
+                    (cp_saved, trace_saved, eacces_err)
+                }
+            },
+        );
+        drop(guard);
+
+        assert!(!cp_saved.written);
+        assert!(!trace_saved.written);
+        assert_eq!(std::fs::read(&cp_path).unwrap(), b"cp-bytes!!");
+        assert_eq!(std::fs::read(&trace_path).unwrap(), b"trace-bytes!");
+        for params in &sent_params {
+            assert!(
+                params.get("path").is_none(),
+                "Daemon save_as must not send client path: {params}"
+            );
+        }
+        if let Some(error) = eacces_err {
+            let (details, of_path) = super::failure(&error);
+            assert!(!of_path, "{error:?}");
+            assert_eq!(error.code(), ErrorCode::FILE_WRITE_FAILED);
+            assert!(!error.retryable());
+            assert_eq!(
+                (
+                    details.reason(),
+                    details.os_code(),
+                    details.side(),
+                    details.replaced(),
+                    details.durability(),
+                ),
+                (
+                    "permission_denied",
+                    Some("EACCES"),
+                    Some("program"),
+                    true,
+                    Some(goodfetch_protocol::checkpoint::WriteDurability::Uncertain),
+                ),
+                "{error:?}"
+            );
+            assert!(std::error::Error::source(&error).is_some());
+            assert_eq!(std::fs::read(&eacces_path).unwrap(), b"new-cp-bytes");
+            assert_eq!(names(&eacces_dir), ["cp-eacces.sqlite"]);
+        }
     }
 
     #[test]

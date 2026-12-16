@@ -381,6 +381,138 @@ fn saving_preserves_prior_on_rename_failure_and_intervening_writer_after_install
     assert_eq!(hidden_in(&dir), Vec::<String>::new());
 }
 
+/// Quality register check on `E1` across three credited Daemon saves
+/// (`checkpoint.save_as` returning `written: false` via `$/credit` + `$/chunk`)
+/// and three disabled control calls (`engine.info`): `E1.encodes <= 1`,
+/// `E1.decodes <= 1`, `E1.deep_copies == 0`, `E1.store_reads == 0` per message.
+#[test]
+fn daemon_credited_saves_preserve_e1_counted_work_limits() {
+    let env = TestEnv::new();
+    let metrics = Metrics::none();
+    let work = metrics.counted_work().clone();
+    let engine = collie_engine().with_metrics(metrics);
+
+    let (save_deltas, control_deltas) =
+        super::super::layout::per_install_on(&engine, &env, |mut talk| {
+            let work = work.clone();
+            async move {
+                talk.ok(1, "run.start", json!({ "run_id": "daemon-e1" }))
+                    .await;
+                let cp = talk
+                    .ok(2, "run.checkpoint", json!({ "run_id": "daemon-e1" }))
+                    .await;
+                let cp_loc = cp["location"].as_str().unwrap().to_owned();
+
+                let mut save_deltas = Vec::new();
+                for idx in 0..3 {
+                    let call_id = 10 + i64::from(idx);
+                    let before = (
+                        work.read(Row::MessageEncodes),
+                        work.read(Row::MessageDecodes),
+                        work.read(Row::MessageDeepCopies),
+                        work.read(Row::MessageStoreReads),
+                    );
+                    let client = talk.client();
+                    client
+                        .send(&[
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": call_id,
+                                "method": "checkpoint.save_as",
+                                "params": { "run_id": "daemon-e1", "location": cp_loc },
+                            }),
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "$/credit",
+                                "params": { "id": call_id, "credits": 16 },
+                            }),
+                        ])
+                        .await;
+                    let mut messages_dispatched: u64 = 2;
+                    let mut chunks = 0_u64;
+                    let reply = loop {
+                        let msg = client.next().await.unwrap();
+                        if msg.get("method").and_then(Value::as_str) == Some("$/chunk") {
+                            chunks += 1;
+                            client
+                                .send(&[json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "$/credit",
+                                    "params": { "id": call_id, "credits": 1 },
+                                })])
+                                .await;
+                            messages_dispatched += 1;
+                            continue;
+                        }
+                        if msg.get("id").and_then(Value::as_i64) == Some(call_id) {
+                            break msg;
+                        }
+                    };
+                    assert_eq!(reply["result"]["written"], json!(false), "{reply}");
+                    assert!(chunks >= 1, "expected credited chunks from Daemon");
+                    save_deltas.push((
+                        messages_dispatched,
+                        chunks,
+                        work.read(Row::MessageEncodes) - before.0,
+                        work.read(Row::MessageDecodes) - before.1,
+                        work.read(Row::MessageDeepCopies) - before.2,
+                        work.read(Row::MessageStoreReads) - before.3,
+                    ));
+                }
+
+                let mut control_deltas = Vec::new();
+                for idx in 0..3 {
+                    let before = (
+                        work.read(Row::MessageEncodes),
+                        work.read(Row::MessageDecodes),
+                        work.read(Row::MessageDeepCopies),
+                        work.read(Row::MessageStoreReads),
+                    );
+                    let reply = talk
+                        .reply(
+                            20 + i64::from(idx),
+                            "engine.info",
+                            Value::Object(serde_json::Map::default()),
+                        )
+                        .await;
+                    assert!(reply.get("result").is_some(), "{reply}");
+                    control_deltas.push((
+                        1_u64,
+                        0_u64,
+                        work.read(Row::MessageEncodes) - before.0,
+                        work.read(Row::MessageDecodes) - before.1,
+                        work.read(Row::MessageDeepCopies) - before.2,
+                        work.read(Row::MessageStoreReads) - before.3,
+                    ));
+                }
+                (save_deltas, control_deltas)
+            }
+        });
+
+    for (dispatched, chunks, encodes, decodes, deep_copies, store_reads) in
+        save_deltas.iter().chain(&control_deltas)
+    {
+        // Outgoing frames: 1 reply + `chunks` notifications (`<= 1` encode each).
+        assert!(
+            *encodes <= 1 + *chunks,
+            "E1.encodes exceeded 1/frame: {save_deltas:?} / {control_deltas:?}"
+        );
+        // Incoming frames: request + `$/credit` notifications (`<= 1` decode each).
+        assert!(
+            *decodes <= *dispatched,
+            "E1.decodes exceeded 1/frame: {save_deltas:?} / {control_deltas:?}"
+        );
+        assert_eq!(
+            *deep_copies, 0,
+            "E1.deep_copies exceeded 0: {save_deltas:?} / {control_deltas:?}"
+        );
+        assert_eq!(
+            *store_reads, 0,
+            "E1.store_reads exceeded 0: {save_deltas:?} / {control_deltas:?}"
+        );
+    }
+}
+
 /// Quality register check on `E1` across three public Attached saves and three
 /// disabled control calls (`engine.info`): `E1.encodes <= 1`, `E1.decodes <= 1`,
 /// `E1.deep_copies == 0`, `E1.store_reads == 0` per dispatched message.

@@ -139,15 +139,16 @@ impl FileSaving {
     ///
     /// # Errors
     ///
-    /// As [`FileSaving::write`]'s; the path then holds what it held before.
+    /// Before replacement, as [`FileSaving::write`]'s, with the path holding
+    /// what it held before. If syncing the destination folder fails after the
+    /// rename installed the file, fails with nonretryable `file_write_failed`
+    /// carrying `side = program`, `replaced = true`, and
+    /// `durability = uncertain`, without rolling back the installed file.
     pub fn finish(self) -> Result<(), Error> {
         self.partial
             .install(|error, doing| classify(error, &self.given, &self.call, doing))?;
-        // The complete file is in place by now. That a power cut may still
-        // undo it when its folder cannot be synced is not reported yet
-        // (#4881).
-        let _ = sync_folder(&self.folder);
-        Ok(())
+        sync_folder(&self.folder)
+            .map_err(|error| replaced_durability_uncertain(error, &self.given, &self.call))
     }
 }
 
@@ -184,6 +185,30 @@ fn classify(error: io::Error, path: &Path, call: &str, doing: &str) -> Error {
     let os_code = error.raw_os_error().and_then(os_code);
     let detail = format!("could not {doing}: {error}");
     failure(reason, os_code, path, call, &detail, Some(error))
+}
+
+/// A failure syncing `path`'s folder after the file already replaced `path`:
+/// always `file_write_failed` with `side = program`, `replaced = true`, and
+/// `durability = uncertain` (never `path_not_writable`, even on `EACCES`).
+fn replaced_durability_uncertain(error: io::Error, path: &Path, call: &str) -> Error {
+    let reason = reason_of(error.kind());
+    let os_code = error.raw_os_error().and_then(os_code);
+    let shown = path.display();
+    let message = format!(
+        "The file replaced `{shown}`, but synchronizing its folder failed (could not sync the folder: {error}); survival of a power cut is not confirmed, and a later writer may have changed that path since."
+    );
+    let fix = format!("Inspect `{shown}` or issue an explicit new `{call}` call.");
+    Error::file_write_failed(
+        &FileWriteFailedDetails::after_replacement(
+            reason,
+            os_code.map(str::to_owned),
+            Some(shown.to_string()),
+            WriteSide::Program,
+        ),
+        message,
+        fix,
+        Some(error),
+    )
 }
 
 /// The error of `reason` while `call` wrote `path`, which `detail` tells.

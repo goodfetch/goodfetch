@@ -593,29 +593,7 @@ fn handle_element(
 
     // Buffer full `<style>` / `<*:style>` contents across text/CDATA/comment chunks.
     if local == "style" && !el.is_self_closing() {
-        let is_html_style = {
-            let mut guard = state.lock();
-            let is_xml_or_svg =
-                guard.doc_kind == DocumentKind::Svg || guard.svg_depth > 0 || raw_tag.contains(':');
-            let is_html_style = !is_xml_or_svg;
-            guard.style_stack.push(StyleFrame {
-                node_buf: String::new(),
-                node_text_type: None,
-                full_css: String::new(),
-                xml_entities: is_xml_or_svg,
-                is_html_style,
-            });
-            is_html_style
-        };
-        let end_state = Arc::clone(state);
-        el.on_end_tag(Box::new(move |end_tag| {
-            let frame = end_state.lock().style_stack.pop();
-            if let Some(frame) = frame {
-                let rewritten = rewrite_buffered_style(&end_state, frame);
-                emit_style_before_end_tag(end_tag, &rewritten, is_html_style);
-            }
-            Ok(())
-        }))?;
+        enter_style_element(state, el, &raw_tag)?;
     }
 
     // 2. Strip inline event handlers (`on*`), `ping`, `attributionsrc`,
@@ -654,29 +632,9 @@ fn handle_element(
         }
         "use" | "image" | "feimage" | "pattern" | "lineargradient" | "radialgradient"
         | "filter" | "cursor" | "font-face-uri" | "color-profile" | "tref" | "altglyph" => {
-            for attr_name in href_attr_names(el) {
-                rewrite_or_strip_attr(
-                    state,
-                    el,
-                    &attr_name,
-                    StaticResourceKind::Image,
-                    false,
-                    true,
-                );
-            }
+            rewrite_svg_href_attrs(state, el);
         }
-        _ if in_svg => {
-            for attr_name in href_attr_names(el) {
-                rewrite_or_strip_attr(
-                    state,
-                    el,
-                    &attr_name,
-                    StaticResourceKind::Image,
-                    false,
-                    true,
-                );
-            }
-        }
+        _ if in_svg => rewrite_svg_href_attrs(state, el),
         _ => {}
     }
 
@@ -692,6 +650,50 @@ fn handle_element(
         );
     }
     Ok(())
+}
+
+fn enter_style_element(
+    state: &Arc<Mutex<RewriteState>>,
+    el: &mut Element<'_, '_>,
+    raw_tag: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let is_html_style = {
+        let mut guard = state.lock();
+        let is_xml_or_svg =
+            guard.doc_kind == DocumentKind::Svg || guard.svg_depth > 0 || raw_tag.contains(':');
+        let is_html_style = !is_xml_or_svg;
+        guard.style_stack.push(StyleFrame {
+            node_buf: String::new(),
+            node_text_type: None,
+            full_css: String::new(),
+            xml_entities: is_xml_or_svg,
+            is_html_style,
+        });
+        is_html_style
+    };
+    let end_state = Arc::clone(state);
+    el.on_end_tag(Box::new(move |end_tag| {
+        let frame = end_state.lock().style_stack.pop();
+        if let Some(frame) = frame {
+            let rewritten = rewrite_buffered_style(&end_state, frame);
+            emit_style_before_end_tag(end_tag, &rewritten, is_html_style);
+        }
+        Ok(())
+    }))?;
+    Ok(())
+}
+
+fn rewrite_svg_href_attrs(state: &Arc<Mutex<RewriteState>>, el: &mut Element<'_, '_>) {
+    for attr_name in href_attr_names(el) {
+        rewrite_or_strip_attr(
+            state,
+            el,
+            &attr_name,
+            StaticResourceKind::Image,
+            false,
+            true,
+        );
+    }
 }
 
 fn handle_link(state: &Arc<Mutex<RewriteState>>, el: &mut Element<'_, '_>) {

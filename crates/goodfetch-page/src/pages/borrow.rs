@@ -64,28 +64,7 @@ impl Pages {
         check_borrow_browser(params.browser.as_deref())?;
 
         let run = self.sessions.live_run(&params.run_id, &context).await?;
-        if run.identity.is_strict_replay() {
-            return Err(CallError::new(
-                &REPLAY_NOT_ALLOWED,
-                "Strict replay refuses `run.borrow()` because an external client browser cannot be confined to zero egress.",
-                &ReplayNotAllowedDetails {
-                    reason: Some("strict_replay_incompatible".to_owned()),
-                    setting: None,
-                    service: Some("client_browser".to_owned()),
-                    layer: None,
-                    fix: Some(
-                        "Omit `run.borrow()` on a `strict_replay` Run so strict replay uses its confined local browser."
-                            .to_owned(),
-                    ),
-                },
-            ));
-        }
-        crate::sessions::no_certificate_exception_on(
-            &run,
-            &goodfetch_engine::settings::Values::default(),
-            crate::sessions::lifecycle::Source::Borrowed,
-            "client_browser",
-        )?;
+        validate_borrow_run(&run)?;
         self.approve_borrow(&run, &context).await?;
         // Effect window counts bodies as sent from the start of run.borrow and
         // for any Effect opened while borrowed (ADR 0106, D35).
@@ -458,6 +437,31 @@ fn check_borrow_browser(browser: Option<&str>) -> Result<(), CallError> {
             fix: "Borrow a Chromium-family browser (Chrome, Edge, Brave, or Playwright Chromium), or use `cdp_url`.".to_owned(),
         },
     ))
+}
+
+fn validate_borrow_run(run: &crate::browser_run::BrowserRun) -> Result<(), CallError> {
+    if run.identity.is_strict_replay() {
+        return Err(CallError::new(
+            &REPLAY_NOT_ALLOWED,
+            "Strict replay refuses `run.borrow()` because an external client browser cannot be confined to zero egress.",
+            &ReplayNotAllowedDetails {
+                reason: Some("strict_replay_incompatible".to_owned()),
+                setting: None,
+                service: Some("client_browser".to_owned()),
+                layer: None,
+                fix: Some(
+                    "Omit `run.borrow()` on a `strict_replay` Run so strict replay uses its confined local browser."
+                        .to_owned(),
+                ),
+            },
+        ));
+    }
+    crate::sessions::no_certificate_exception_on(
+        run,
+        &goodfetch_engine::settings::Values::default(),
+        crate::sessions::lifecycle::Source::Borrowed,
+        "client_browser",
+    )
 }
 
 async fn record_borrow_audit(

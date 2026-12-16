@@ -1135,7 +1135,7 @@ fn assert_label_strict_refused(
     engine: &mut Attached,
     run_id: &str,
     warc_path: &Path,
-    label_settings: Value,
+    label_settings: &Value,
     expected_setting: &str,
     expected_service: &str,
 ) {
@@ -1211,7 +1211,7 @@ fn strict_replay_refuses_incompatible_per_label_session_source_and_pool_sources(
         &mut engine,
         "lbl-cdp",
         &warc_path,
-        json!({ "session": { "source": cdp_source } }),
+        &json!({ "session": { "source": cdp_source } }),
         "session.source",
         "cdp_url",
     );
@@ -1219,7 +1219,7 @@ fn strict_replay_refuses_incompatible_per_label_session_source_and_pool_sources(
         &mut engine,
         "lbl-profile",
         &warc_path,
-        json!({ "session": { "source": profile_source } }),
+        &json!({ "session": { "source": profile_source } }),
         "session.source",
         "profile_directory",
     );
@@ -1227,7 +1227,7 @@ fn strict_replay_refuses_incompatible_per_label_session_source_and_pool_sources(
         &mut engine,
         "lbl-state-ext-key",
         &warc_path,
-        json!({ "session": { "source": external_state_source } }),
+        &json!({ "session": { "source": external_state_source } }),
         "session.source",
         "secret_provider",
     );
@@ -1235,7 +1235,7 @@ fn strict_replay_refuses_incompatible_per_label_session_source_and_pool_sources(
         &mut engine,
         "lbl-pool-cdp",
         &warc_path,
-        json!({ "session": { "pool": { "sources": [cdp_source] } } }),
+        &json!({ "session": { "pool": { "sources": [cdp_source] } } }),
         "session.pool.sources",
         "cdp_url",
     );
@@ -1243,7 +1243,7 @@ fn strict_replay_refuses_incompatible_per_label_session_source_and_pool_sources(
         &mut engine,
         "lbl-pool-profile",
         &warc_path,
-        json!({ "session": { "pool": { "sources": [profile_source] } } }),
+        &json!({ "session": { "pool": { "sources": [profile_source] } } }),
         "session.pool.sources",
         "profile_directory",
     );
@@ -1251,7 +1251,7 @@ fn strict_replay_refuses_incompatible_per_label_session_source_and_pool_sources(
         &mut engine,
         "lbl-pool-ext-key",
         &warc_path,
-        json!({ "session": { "pool": { "sources": [external_state_source] } } }),
+        &json!({ "session": { "pool": { "sources": [external_state_source] } } }),
         "session.pool.sources",
         "secret_provider",
     );
@@ -1493,8 +1493,8 @@ fn strict_replay_retry_failed_verifies_and_reattaches_recording() {
     let _ = ok_engine.finish();
 }
 
-fn assert_replay_not_allowed(engine: &mut Attached, id: &str, method: &str, params: Value) {
-    let reply = engine.call(id, method, &params, &mut |_| None);
+fn assert_replay_not_allowed(engine: &mut Attached, id: &str, method: &str, params: &Value) {
+    let reply = engine.call(id, method, params, &mut |_| None);
     assert_eq!(
         reply["error"]["data"]["code"], "replay_not_allowed",
         "{id} ({method}): expected replay_not_allowed, got {reply}"
@@ -1543,7 +1543,7 @@ fn strict_replay_live_run_refuses_incompatible_session_page_and_borrow_overrides
         &mut engine,
         "ns-cdp",
         "run.new_session",
-        json!({
+        &json!({
             "run_id": "strict-live-overrides",
             "source": { "kind": "cdp_url", "url": "ws://127.0.0.1:9222/devtools/browser/live" }
         }),
@@ -1552,7 +1552,7 @@ fn strict_replay_live_run_refuses_incompatible_session_page_and_borrow_overrides
         &mut engine,
         "ns-profile",
         "run.new_session",
-        json!({
+        &json!({
             "run_id": "strict-live-overrides",
             "source": {
                 "kind": "profile_directory",
@@ -1566,7 +1566,7 @@ fn strict_replay_live_run_refuses_incompatible_session_page_and_borrow_overrides
         &mut engine,
         "ns-proxy",
         "run.new_session",
-        json!({
+        &json!({
             "run_id": "strict-live-overrides",
             "settings": { "proxy": { "server": "http://proxy.example.test:8080" } }
         }),
@@ -1575,7 +1575,7 @@ fn strict_replay_live_run_refuses_incompatible_session_page_and_borrow_overrides
         &mut engine,
         "ns-secret",
         "run.new_session",
-        json!({
+        &json!({
             "run_id": "strict-live-overrides",
             "settings": {
                 "secrets": {
@@ -1590,7 +1590,7 @@ fn strict_replay_live_run_refuses_incompatible_session_page_and_borrow_overrides
         &mut engine,
         "ns-extractor",
         "run.new_session",
-        json!({
+        &json!({
             "run_id": "strict-live-overrides",
             "settings": { "content": { "extractor": "network-extractor" } }
         }),
@@ -1599,7 +1599,7 @@ fn strict_replay_live_run_refuses_incompatible_session_page_and_borrow_overrides
         &mut engine,
         "np-extractor",
         "run.new_page",
-        json!({
+        &json!({
             "run_id": "strict-live-overrides",
             "settings": { "content": { "extractor": "network-extractor" } }
         }),
@@ -1624,7 +1624,7 @@ fn strict_replay_live_run_refuses_incompatible_session_page_and_borrow_overrides
         &mut engine,
         "sp-extractor",
         "session.new_page",
-        json!({
+        &json!({
             "session_id": session_id,
             "settings": { "content": { "extractor": "network-extractor" } }
         }),
@@ -1633,7 +1633,7 @@ fn strict_replay_live_run_refuses_incompatible_session_page_and_borrow_overrides
         &mut engine,
         "borrow",
         "run.borrow",
-        json!({ "run_id": "strict-live-overrides", "browser": "chromium" }),
+        &json!({ "run_id": "strict-live-overrides", "browser": "chromium" }),
     );
 
     let _ = engine.call(

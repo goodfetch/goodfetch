@@ -541,9 +541,9 @@ fn prefixed_svg_xml_tags_attrs_doctype_and_split_style_chunks_strip_leaks() {
     );
 
     // Inline `<svg><style>` comment-split and CDATA-split CSS tokens + HTML `<style>` combinator.
-    let html = br#"<html><head><style>div > p { color: red; } .x { background: url(https://evil.test/h.png); }</style></head>
+    let html = br"<html><head><style>div > p { color: red; } .x { background: url(https://evil.test/h.png); }</style></head>
 <body><svg><style>a { background: u<!--x-->rl(https://evil.test/comment-split.png); }</style>
-<style>b { background: u<![CDATA[rl(https://evil.test/cdata-split.png)]]>; }</style></svg></body></html>"#;
+<style>b { background: u<![CDATA[rl(https://evil.test/cdata-split.png)]]>; }</style></svg></body></html>";
     let html_out = String::from_utf8(
         sanitizer
             .rewrite_document(

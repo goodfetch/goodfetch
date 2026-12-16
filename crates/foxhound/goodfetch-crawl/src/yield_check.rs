@@ -592,19 +592,6 @@ pub(crate) fn read_domain_identities(
         .collect()
 }
 
-/// Reads all recorded minimal identity digests in deterministic sorted order
-/// (returns empty when `useful_documents` is absent; used for tests).
-#[cfg(test)]
-pub(crate) fn read_identities(connection: &Connection) -> rusqlite::Result<Vec<String>> {
-    if !has_table(connection, "useful_documents")? {
-        return Ok(Vec::new());
-    }
-    connection
-        .prepare_cached("SELECT identity FROM useful_documents ORDER BY identity")?
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect()
-}
-
 /// Reads the exact count of recorded qualifying documents when `useful_documents`
 /// exists; returns `Ok(None)` when the table is missing so missing evidence is
 /// reported as `Unavailable` rather than invented as proven zero (#4846).

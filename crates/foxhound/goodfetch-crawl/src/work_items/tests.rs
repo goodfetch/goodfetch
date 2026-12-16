@@ -1769,7 +1769,13 @@ fn domain_handoff_preserves_useful_identities_without_duplicates() {
     );
 
     super::install_domain_handoff(&dst_conn, &mut dst_positions, &dst_inv, &exported[0]).unwrap();
-    let merged = crate::yield_check::read_identities(&dst_conn).unwrap();
+    let merged: Vec<String> = dst_conn
+        .prepare("SELECT identity FROM useful_documents ORDER BY identity")
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
     assert_eq!(
         merged,
         vec![shared_hash, src_only_1, src_only_2, dst_only],

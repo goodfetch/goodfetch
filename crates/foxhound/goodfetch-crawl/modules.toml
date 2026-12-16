@@ -23,7 +23,7 @@ partition = ["yield_check"]
 policy = []
 progress = ["crawl_run", "report", "run_state", "sync", "work_items"]
 push = ["serving"]
-quality_compare = ["report", "yield_check"]
+quality_compare = ["batch_ledger", "report", "yield_check"]
 redeclare = ["code_free", "hooks", "labels", "serving", "sync"]
 report = ["work_items", "yield_check"]
 retry = ["redeclare", "run_state", "serving", "work_items"]
@@ -60,6 +60,9 @@ links = []
 
 [submodules.map]
 fetch = []
+
+[submodules.quality_compare]
+scoring = []
 
 [submodules.delivery]
 attempt = ["document_answer", "failure", "watch"]

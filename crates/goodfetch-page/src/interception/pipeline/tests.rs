@@ -3772,16 +3772,14 @@ struct SwCarriedFixture {
     _sw_driver: PageDriver,
 }
 
+type ConnectionDriver = std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>;
+
 fn build_sw_carried_fixture(
     live: &LiveRun,
     proxy: &Arc<crate::proxy::SessionProxy>,
     page_name: &str,
     session_name: &str,
-) -> (
-    SwCarriedFixture,
-    std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>,
-    std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>,
-) {
+) -> (SwCarriedFixture, ConnectionDriver, ConnectionDriver) {
     use goodfetch_engine::run_trace::RequestLog;
     use goodfetch_protocol::page::SessionId;
 

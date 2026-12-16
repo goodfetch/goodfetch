@@ -3662,7 +3662,9 @@ async fn run_level_http_tier_with_fetch_backend_withholds_proxied_hops_unsent() 
         WebSubSubscribeError::Transport { code, .. } => {
             assert_eq!(code, RUN_STATE_UNAVAILABLE.name);
         }
-        other => panic!("expected WebSubSubscribeError::Transport, got {other:?}"),
+        other @ WebSubSubscribeError::UnexpectedStatus { .. } => {
+            panic!("expected WebSubSubscribeError::Transport, got {other:?}");
+        }
     }
 
     let bypass_err = open_tier
@@ -3719,7 +3721,9 @@ async fn run_level_http_tier_with_fetch_backend_withholds_proxied_hops_unsent() 
         WebSubSubscribeError::Transport { code, .. } => {
             assert_eq!(code, RUN_STATE_UNAVAILABLE.name);
         }
-        other => panic!("expected WebSubSubscribeError::Transport, got {other:?}"),
+        other @ WebSubSubscribeError::UnexpectedStatus { .. } => {
+            panic!("expected WebSubSubscribeError::Transport, got {other:?}");
+        }
     }
     assert_eq!(proxy_hits.load(Ordering::SeqCst), 0);
 

@@ -213,7 +213,7 @@ impl PendingNavigation {
     pub(super) fn redirect_to(&self, url: Option<&str>) {
         let released = lock(&self.0).as_mut().map(|entry| {
             if let Some(next) = url {
-                entry.url = without_fragment(next).to_owned();
+                without_fragment(next).clone_into(&mut entry.url);
                 entry.taken = false;
             }
             (entry.permit.take(), entry.proxy_permit.take())

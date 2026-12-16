@@ -71,8 +71,8 @@ use crate::cdp::{
 use crate::errors::{Closed, closed, gate_failure, gate_refused};
 use crate::page_events::{Refusals, StagedBody};
 use crate::page_value::{
-    DocumentResponse, Navigation, NavigationKind, Permit, ReadDocument, Reader, Reading,
-    RedirectAction, RedirectResponse, Refusal, SiteResponse,
+    DocumentResponse, Navigation, NavigationGate, NavigationKind, Permit, ReadDocument, Reader,
+    Reading, RedirectAction, RedirectResponse, Refusal, SiteResponse,
 };
 use crate::paused_body;
 use crate::proxy::{self, PROXY_STATUS, ProxyPermit};
@@ -2338,7 +2338,7 @@ impl PageContext {
             redirects.remove(&oldest);
         }
         if let Some(network_id) = paused.network_id() {
-            redirects.insert(network_id.as_str().to_owned(), weak.clone());
+            redirects.insert(network_id.as_str().to_owned(), Weak::clone(&weak));
         }
         redirects.insert(paused.id().as_str().to_owned(), weak);
     }
@@ -2641,47 +2641,9 @@ impl PageContext {
             && (300..400).contains(&status)
             && let Some(gate) = self.driver.value().gate()
         {
-            let headers = paused.response_header_list();
-            let redirect = RedirectResponse {
-                url: paused.url(),
-                method: paused.method(),
-                status,
-                headers: &headers,
-            };
-            match gate.judge_redirect(&redirect).await {
-                RedirectAction::Follow => {
-                    self.stored_or_sent_on(paused, storing, None).await;
-                    return;
-                }
-                RedirectAction::Handle => {
-                    if let Some(reader) = self.driver.reader() {
-                        self.read_document(&reader, paused, status, true, storing)
-                            .await;
-                    } else {
-                        let read = self.read_paused_body(paused.id()).await;
-                        if let Some(storing) = storing {
-                            self.record_live_read_body(paused, storing, &read).await;
-                        }
-                        self.stage_read_paused(paused, &read);
-                        let entries = paused.response_headers_without(&[
-                            "location",
-                            "content-encoding",
-                            "content-length",
-                        ]);
-                        self.fulfill_whole(paused.id(), status, entries, read.as_slice())
-                            .await;
-                    }
-                    return;
-                }
-                RedirectAction::Abort(message) => {
-                    self.fail_navigation(
-                        paused,
-                        gate_refused(paused.url(), &Refusal::Aborted { message }),
-                    )
-                    .await;
-                    return;
-                }
-            }
+            self.judge_own_redirect(gate.as_ref(), paused, status, storing)
+                .await;
+            return;
         }
         if let Some(refused) = hops::redirect(
             paused.url(),
@@ -2723,6 +2685,55 @@ impl PageContext {
             None
         };
         self.stored_or_sent_on(paused, storing, already_read).await;
+    }
+
+    /// Asks the page's navigation `gate` how to handle a 3xx redirect
+    /// response on an own-fetch document and applies its verdict.
+    async fn judge_own_redirect(
+        &self,
+        gate: &dyn NavigationGate,
+        paused: &PausedRequest,
+        status: u16,
+        storing: Option<cached::Storing>,
+    ) {
+        let headers = paused.response_header_list();
+        let redirect = RedirectResponse {
+            url: paused.url(),
+            method: paused.method(),
+            status,
+            headers: &headers,
+        };
+        match gate.judge_redirect(&redirect).await {
+            RedirectAction::Follow => {
+                self.stored_or_sent_on(paused, storing, None).await;
+            }
+            RedirectAction::Handle => {
+                if let Some(reader) = self.driver.reader() {
+                    self.read_document(&reader, paused, status, true, storing)
+                        .await;
+                } else {
+                    let read = self.read_paused_body(paused.id()).await;
+                    if let Some(storing) = storing {
+                        self.record_live_read_body(paused, storing, &read).await;
+                    }
+                    self.stage_read_paused(paused, &read);
+                    let entries = paused.response_headers_without(&[
+                        "location",
+                        "content-encoding",
+                        "content-length",
+                    ]);
+                    self.fulfill_whole(paused.id(), status, entries, read.as_slice())
+                        .await;
+                }
+            }
+            RedirectAction::Abort(message) => {
+                self.fail_navigation(
+                    paused,
+                    gate_refused(paused.url(), &Refusal::Aborted { message }),
+                )
+                .await;
+            }
+        }
     }
 
     /// Reads the main frame's document whose response is paused at

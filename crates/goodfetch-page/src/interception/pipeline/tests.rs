@@ -2882,183 +2882,211 @@ fn paused_redirect_params(req_id: &str, net_id: &str, target: &str, from: &str) 
     })
 }
 
+/// Counts `goodfetch::run::outcome` trace lines emitted for `error_code`.
+fn count_recorded_outcomes(
+    captured: &goodfetch_test_support::CapturedLog,
+    error_code: &str,
+) -> usize {
+    String::from_utf8_lossy(&captured.written())
+        .lines()
+        .filter(|line| line.contains(error_code))
+        .count()
+}
+
 /// Collie navigation interception withholds proxied hops unsent on store-open
 /// failure — both on an initial proxied request and after a permitted redirect
 /// from a `proxy.bypass` direct route — while the bypassed direct hop succeeds,
-/// zero proxied `Fetch.continueRequest` commands leave, and the error is
-/// `run_state_unavailable` ("withheld unsent"), never `proxy_unavailable` or
+/// zero proxied `Fetch.continueRequest` commands leave, Run outcome counting
+/// records each withheld `!waiting` hop exactly once (never double-counted),
+/// and the error is `run_state_unavailable`, never `proxy_unavailable` or
 /// `blocked` (#4904).
 #[test]
 fn proxy_permit_store_open_failure_withholds_initial_and_redirect_hops_unsent() {
+    use goodfetch_engine::runs::outcome::OUTCOME_TARGET;
     use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
     use goodfetch_protocol::page::SessionId;
     use goodfetch_protocol::run::RUN_STATE_UNAVAILABLE;
 
     use crate::proxy::{Opening, RunPowers as ProxyRunPowers, SessionProxy};
 
-    runtime().block_on(async {
-        let env = TestEnv::new();
-        let (live, mut engine) = LiveRun::start(&env).await;
-        // Point SharedPoliteness at an existing directory so SQLite open fails deterministically.
-        let broken_path = env.home().to_path_buf();
-        let store_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
-        let politeness = test_run_politeness(&env, &live, broken_path, &store_owner, None, None);
-        let powers = ProxyRunPowers {
-            identity: live.run.identity.clone(),
-            secrets: live.run.keys.secrets().clone(),
-            politeness,
-            charging: live.run.charging.clone(),
-            refusals: live.run.engine.refusals(),
-            plugins: Arc::clone(&live.run.plugins),
-        };
-        let settings = proxy_test_settings(json!({
-            "proxy": { "server": "http://127.0.0.1:3128", "bypass": "direct.test" },
-            "politeness": { "proxy": { "concurrency": 1 } },
-        }));
-        let proxy = Arc::new(
-            SessionProxy::open(
-                &settings,
-                &powers,
-                &Opening {
-                    session: &SessionId("s-open-fail".to_owned()),
-                    ordinal: 1,
-                    currencies: &[],
-                    proxy_kind: None,
-                },
-            )
-            .await
-            .unwrap()
-            .expect("SessionProxy opens with OpenFailed"),
-        );
-
-        let (driver, mut played, mut connection) = played_page();
-        let driver = driver.with_proxy(proxy).with_value(
-            PageValue::new(BodyReadingGate { refuse: None }, AlwaysHoldLease),
-            live.run.identity.clock(),
-        );
-        let cell = watch::Sender::new(PageId("page-1".to_owned()));
-        let refusals = Refusals::default();
-        let events = PageEvents::start(
-            cell.subscribe(),
-            driver.clone(),
-            crate::sessions::events_run(&live.run),
-            live.events.clone(),
-            refusals.clone(),
-            goodfetch_engine::deadline::Deadline::of_resolved(
-                live.run
-                    .identity
-                    .settings()
-                    .map(goodfetch_engine::settings::RunSettings::resolved),
-                &goodfetch_protocol::settings::TIMEOUT_WAIT,
-            ),
-            None,
-        );
-        let mut failed_events = events.listen(PageEventName::RequestFailed, false);
-        let context = page_context_with_favicon(
-            &live,
-            &driver,
-            &events,
-            cell.subscribe(),
-            None,
-            false,
-            refusals,
-        );
-        let cdp = CdpPage::of(&driver);
-
-        let run_case = async {
-            // 1. Initial proxied hop -> withheld unsent with Fetch.failRequest(Failed).
-            let req1 = send_paused(
-                &cdp,
-                &mut played,
-                paused_request_params("req-init", "net-init", "http://proxied.test/start"),
-            )
-            .await;
-            tokio::join!(
-                context.intercept(req1),
-                expect_fail_request(&mut played, "Failed"),
-            );
-            assert!(
-                played
-                    .send(&network_failed_events(
-                        "net-init",
-                        "http://proxied.test/start",
-                        "http://proxied.test/start",
-                    ))
-                    .await
-            );
-            let initial_failed = failed_events
-                .heard()
+    let (subscriber, captured) =
+        goodfetch_test_support::capturing_with_exercise(&[(OUTCOME_TARGET, tracing::Level::TRACE)]);
+    tracing::subscriber::with_default(subscriber, || {
+        runtime().block_on(async {
+            let env = TestEnv::new();
+            let (live, mut engine) = LiveRun::start(&env).await;
+            // Point SharedPoliteness at an existing directory so SQLite open fails deterministically.
+            let broken_path = env.home().to_path_buf();
+            let store_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+            let politeness =
+                test_run_politeness(&env, &live, broken_path, &store_owner, None, None);
+            let powers = ProxyRunPowers {
+                identity: live.run.identity.clone(),
+                secrets: live.run.keys.secrets().clone(),
+                politeness,
+                charging: live.run.charging.clone(),
+                refusals: live.run.engine.refusals(),
+                plugins: Arc::clone(&live.run.plugins),
+            };
+            let settings = proxy_test_settings(json!({
+                "proxy": { "server": "http://127.0.0.1:3128", "bypass": "direct.test" },
+                "politeness": { "proxy": { "concurrency": 1 } },
+            }));
+            let proxy = Arc::new(
+                SessionProxy::open(
+                    &settings,
+                    &powers,
+                    &Opening {
+                        session: &SessionId("s-open-fail".to_owned()),
+                        ordinal: 1,
+                        currencies: &[],
+                        proxy_kind: None,
+                    },
+                )
                 .await
-                .expect("withheld initial hop must emit RequestFailed");
-            assert_eq!(
-                initial_failed["failure"]["error"]["code"],
-                RUN_STATE_UNAVAILABLE.name
-            );
-            assert!(
-                lock(&context.permit).is_none(),
-                "site gate permit must be released when proxy permit fails"
+                .unwrap()
+                .expect("SessionProxy opens with OpenFailed"),
             );
 
-            // 2. Policy-authorized direct route (`proxy.bypass`) -> allowed & continued.
-            let req_direct = send_paused(
-                &cdp,
-                &mut played,
-                paused_request_params("req-direct", "net-redir", "http://direct.test/start"),
-            )
-            .await;
-            tokio::join!(
-                context.intercept(req_direct),
-                ack_command(&mut played, "Fetch.continueRequest"),
+            let (driver, mut played, mut connection) = played_page();
+            let driver = driver.with_proxy(proxy).with_value(
+                PageValue::new(BodyReadingGate { refuse: None }, AlwaysHoldLease),
+                live.run.identity.clock(),
             );
-
-            // 3. Permitted redirect from bypassed direct hop to proxied host -> withheld unsent!
-            let req_redirect = send_paused(
-                &cdp,
-                &mut played,
-                paused_redirect_params(
-                    "req-redir-2",
-                    "net-redir",
-                    "http://proxied.test/after",
-                    "req-direct",
+            let cell = watch::Sender::new(PageId("page-1".to_owned()));
+            let refusals = Refusals::default();
+            let events = PageEvents::start(
+                cell.subscribe(),
+                driver.clone(),
+                crate::sessions::events_run(&live.run),
+                live.events.clone(),
+                refusals.clone(),
+                goodfetch_engine::deadline::Deadline::of_resolved(
+                    live.run
+                        .identity
+                        .settings()
+                        .map(goodfetch_engine::settings::RunSettings::resolved),
+                    &goodfetch_protocol::settings::TIMEOUT_WAIT,
                 ),
-            )
-            .await;
-            tokio::join!(
-                context.intercept(req_redirect),
-                expect_fail_request(&mut played, "Failed"),
+                None,
             );
-            assert!(
-                played
-                    .send(&network_failed_events(
-                        "net-redir",
-                        "http://direct.test/start",
-                        "http://proxied.test/after",
-                    ))
-                    .await
+            let mut failed_events = events.listen(PageEventName::RequestFailed, false);
+            let context = page_context_with_favicon(
+                &live,
+                &driver,
+                &events,
+                cell.subscribe(),
+                None,
+                false,
+                refusals,
             );
-            let redirect_failed = failed_events
-                .heard()
-                .await
-                .expect("withheld redirect hop must emit RequestFailed");
-            assert_eq!(
-                redirect_failed["failure"]["error"]["code"],
-                RUN_STATE_UNAVAILABLE.name
-            );
-            assert!(
-                lock(&context.permit).is_none(),
-                "site gate permit must be released when redirect proxy permit fails"
-            );
-        };
+            let cdp = CdpPage::of(&driver);
 
-        tokio::select! {
-            biased;
-            () = run_case => {}
-            () = &mut engine => panic!("engine ended before test"),
-            () = &mut connection => panic!("connection ended before test"),
-        }
-        store_owner.stop().await;
-        drop((context, cdp, events, driver, played, live));
-        tokio::join!(engine, connection);
+            let run_case = async {
+                // 1. Initial proxied hop -> withheld unsent with Fetch.failRequest(Failed).
+                let req1 = send_paused(
+                    &cdp,
+                    &mut played,
+                    paused_request_params("req-init", "net-init", "http://proxied.test/start"),
+                )
+                .await;
+                tokio::join!(
+                    context.intercept(req1),
+                    expect_fail_request(&mut played, "Failed"),
+                );
+                assert!(
+                    played
+                        .send(&network_failed_events(
+                            "net-init",
+                            "http://proxied.test/start",
+                            "http://proxied.test/start",
+                        ))
+                        .await
+                );
+                let initial_failed = failed_events
+                    .heard()
+                    .await
+                    .expect("withheld initial hop must emit RequestFailed");
+                assert_eq!(
+                    initial_failed["failure"]["error"]["code"],
+                    RUN_STATE_UNAVAILABLE.name
+                );
+                assert_eq!(
+                    count_recorded_outcomes(&captured, RUN_STATE_UNAVAILABLE.name),
+                    1,
+                    "withheld !waiting initial hop must record Run outcome exactly once"
+                );
+                assert!(
+                    lock(&context.permit).is_none(),
+                    "site gate permit must be released when proxy permit fails"
+                );
+
+                // 2. Policy-authorized direct route (`proxy.bypass`) -> allowed & continued.
+                let req_direct = send_paused(
+                    &cdp,
+                    &mut played,
+                    paused_request_params("req-direct", "net-redir", "http://direct.test/start"),
+                )
+                .await;
+                tokio::join!(
+                    context.intercept(req_direct),
+                    ack_command(&mut played, "Fetch.continueRequest"),
+                );
+
+                // 3. Permitted redirect from bypassed direct hop to proxied host -> withheld unsent!
+                let req_redirect = send_paused(
+                    &cdp,
+                    &mut played,
+                    paused_redirect_params(
+                        "req-redir-2",
+                        "net-redir",
+                        "http://proxied.test/after",
+                        "req-direct",
+                    ),
+                )
+                .await;
+                tokio::join!(
+                    context.intercept(req_redirect),
+                    expect_fail_request(&mut played, "Failed"),
+                );
+                assert!(
+                    played
+                        .send(&network_failed_events(
+                            "net-redir",
+                            "http://direct.test/start",
+                            "http://proxied.test/after",
+                        ))
+                        .await
+                );
+                let redirect_failed = failed_events
+                    .heard()
+                    .await
+                    .expect("withheld redirect hop must emit RequestFailed");
+                assert_eq!(
+                    redirect_failed["failure"]["error"]["code"],
+                    RUN_STATE_UNAVAILABLE.name
+                );
+                assert_eq!(
+                    count_recorded_outcomes(&captured, RUN_STATE_UNAVAILABLE.name),
+                    2,
+                    "withheld !waiting redirect hop must record Run outcome exactly once more"
+                );
+                assert!(
+                    lock(&context.permit).is_none(),
+                    "site gate permit must be released when redirect proxy permit fails"
+                );
+            };
+
+            tokio::select! {
+                biased;
+                () = run_case => {}
+                () = &mut engine => panic!("engine ended before test"),
+                () = &mut connection => panic!("connection ended before test"),
+            }
+            store_owner.stop().await;
+            drop((context, cdp, events, driver, played, live));
+            tokio::join!(engine, connection);
+        });
     });
 }
 
@@ -3269,6 +3297,463 @@ fn proxy_permit_take_failure_and_cancellation_contrast_ordinary_grant() {
         }
         store_owner.stop().await;
         session_owner.stop().await;
+        drop((context, cdp, events, driver, played, live));
+        tokio::join!(engine, connection);
+    });
+}
+
+/// When a navigation call is waiting (`driver.navigation_waiting()`, as in
+/// `page.goto`), a withheld mandatory proxy Permit leaves `run_state_unavailable`
+/// on the page's failure slot (for `PageInterception::take_failure`) without
+/// emitting a duplicate Run outcome on `Network.loadingFailed`, and cancelling
+/// the Session while `intercept()` runs leaves `call_cancelled` (#4904).
+#[test]
+fn proxy_permit_waiting_navigation_leaves_failure_and_cancellation_through_intercept() {
+    use goodfetch_engine::runs::outcome::OUTCOME_TARGET;
+    use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+    use goodfetch_protocol::connection::CALL_CANCELLED;
+    use goodfetch_protocol::page::SessionId;
+    use goodfetch_protocol::run::RUN_STATE_UNAVAILABLE;
+
+    use crate::proxy::{Opening, RunPowers as ProxyRunPowers, SessionProxy};
+
+    let (subscriber, captured) =
+        goodfetch_test_support::capturing_with_exercise(&[(OUTCOME_TARGET, tracing::Level::TRACE)]);
+    tracing::subscriber::with_default(subscriber, || {
+        runtime().block_on(async {
+            let env = TestEnv::new();
+            let (live, mut engine) = LiveRun::start(&env).await;
+            let broken_path = env.home().to_path_buf();
+            let store_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+            let session_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+            let politeness =
+                test_run_politeness(&env, &live, broken_path, &store_owner, None, None);
+            let powers = ProxyRunPowers {
+                identity: live.run.identity.starting_on(&session_owner),
+                secrets: live.run.keys.secrets().clone(),
+                politeness,
+                charging: live.run.charging.clone(),
+                refusals: live.run.engine.refusals(),
+                plugins: Arc::clone(&live.run.plugins),
+            };
+            let settings = proxy_test_settings(json!({
+                "proxy": { "server": "http://127.0.0.1:3128" },
+                "politeness": { "proxy": { "concurrency": 1 } },
+            }));
+            let proxy = Arc::new(
+                SessionProxy::open(
+                    &settings,
+                    &powers,
+                    &Opening {
+                        session: &SessionId("s-waiting".to_owned()),
+                        ordinal: 1,
+                        currencies: &[],
+                        proxy_kind: None,
+                    },
+                )
+                .await
+                .unwrap()
+                .expect("SessionProxy opens with OpenFailed"),
+            );
+
+            let (driver, mut played, mut connection) = played_page();
+            let driver = driver.with_proxy(proxy);
+            let cell = watch::Sender::new(PageId("page-waiting".to_owned()));
+            let refusals = Refusals::default();
+            let events = PageEvents::start(
+                cell.subscribe(),
+                driver.clone(),
+                crate::sessions::events_run(&live.run),
+                live.events.clone(),
+                refusals.clone(),
+                goodfetch_engine::deadline::Deadline::of_resolved(
+                    live.run
+                        .identity
+                        .settings()
+                        .map(goodfetch_engine::settings::RunSettings::resolved),
+                    &goodfetch_protocol::settings::TIMEOUT_WAIT,
+                ),
+                None,
+            );
+            let mut failed_events = events.listen(PageEventName::RequestFailed, false);
+            let context = page_context_with_favicon(
+                &live,
+                &driver,
+                &events,
+                cell.subscribe(),
+                None,
+                false,
+                refusals,
+            );
+            let cdp = CdpPage::of(&driver);
+
+            let run_case = async {
+                // 1. Active navigation call (`waiting == true`): withheld hop leaves
+                //    `run_state_unavailable` on `state.failure` (read by `take_failure`)
+                //    and does not record a separate non-reply Run outcome.
+                let _waiting = driver.navigation_waiting();
+                let req1 = send_paused(
+                    &cdp,
+                    &mut played,
+                    paused_request_params("req-w1", "net-w1", "http://proxied.test/goto"),
+                )
+                .await;
+                tokio::join!(
+                    context.intercept(req1),
+                    expect_fail_request(&mut played, "Failed"),
+                );
+                let left = lock(&context.state.failure)
+                    .take()
+                    .expect("waiting navigation must leave failure on PageState");
+                assert_eq!(left.code(), RUN_STATE_UNAVAILABLE.name);
+                assert!(!left.retryable());
+                assert!(
+                    played
+                        .send(&network_failed_events(
+                            "net-w1",
+                            "http://proxied.test/goto",
+                            "http://proxied.test/goto",
+                        ))
+                        .await
+                );
+                let failed = failed_events
+                    .heard()
+                    .await
+                    .expect("RequestFailed event still carries the error");
+                assert_eq!(
+                    failed["failure"]["error"]["code"],
+                    RUN_STATE_UNAVAILABLE.name
+                );
+                assert_eq!(
+                    count_recorded_outcomes(&captured, RUN_STATE_UNAVAILABLE.name),
+                    0,
+                    "waiting navigation returns error via page.goto reply, not non-reply outcome"
+                );
+
+                // 2. Cancelling the Session while `waiting == true` drives `context.intercept`
+                //    to leave `call_cancelled` on `state.failure` even under OpenFailed.
+                session_owner.cancel();
+                let req2 = send_paused(
+                    &cdp,
+                    &mut played,
+                    paused_request_params("req-w2", "net-w2", "http://proxied.test/cancel"),
+                )
+                .await;
+                tokio::join!(
+                    context.intercept(req2),
+                    expect_fail_request(&mut played, "Failed"),
+                );
+                let cancelled = lock(&context.state.failure)
+                    .take()
+                    .expect("cancelled waiting navigation must leave call_cancelled");
+                assert_eq!(cancelled.code(), CALL_CANCELLED.name);
+            };
+
+            tokio::select! {
+                biased;
+                () = run_case => {}
+                () = &mut engine => panic!("engine ended before test"),
+                () = &mut connection => panic!("connection ended before test"),
+            }
+            store_owner.stop().await;
+            session_owner.stop().await;
+            drop((context, cdp, events, driver, played, live));
+            tokio::join!(engine, connection);
+        });
+    });
+}
+
+/// A service-worker-carried navigation on a proxied Session without a site
+/// navigation gate (`gate() == None`) still enters interception (`request_waits`)
+/// and withholds the hop unsent with `run_state_unavailable` on the carried
+/// page when mandatory proxy Permit acquisition fails (#4904).
+#[test]
+fn proxy_permit_service_worker_carried_navigation_withholds_without_gate() {
+    use goodfetch_engine::run_trace::RequestLog;
+    use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+    use goodfetch_protocol::page::SessionId;
+    use goodfetch_protocol::run::RUN_STATE_UNAVAILABLE;
+
+    use crate::interception::navigations::{NavigatingPage, Pending};
+    use crate::proxy::{Opening, RunPowers as ProxyRunPowers, SessionProxy};
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start(&env).await;
+        let broken_path = env.home().to_path_buf();
+        let store_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let politeness = test_run_politeness(&env, &live, broken_path, &store_owner, None, None);
+        let powers = ProxyRunPowers {
+            identity: live.run.identity.clone(),
+            secrets: live.run.keys.secrets().clone(),
+            politeness,
+            charging: live.run.charging.clone(),
+            refusals: live.run.engine.refusals(),
+            plugins: Arc::clone(&live.run.plugins),
+        };
+        let settings = proxy_test_settings(json!({
+            "proxy": { "server": "http://127.0.0.1:3128" },
+            "politeness": { "proxy": { "concurrency": 1 } },
+        }));
+        let proxy = Arc::new(
+            SessionProxy::open(
+                &settings,
+                &powers,
+                &Opening {
+                    session: &SessionId("s-sw".to_owned()),
+                    ordinal: 1,
+                    currencies: &[],
+                    proxy_kind: None,
+                },
+            )
+            .await
+            .unwrap()
+            .expect("SessionProxy opens with OpenFailed"),
+        );
+
+        let (page_driver, _page_played, mut page_conn) = played_page();
+        let page_driver = page_driver.with_proxy(Arc::clone(&proxy));
+        assert!(
+            page_driver.value().gate().is_none(),
+            "test requires gate() == None"
+        );
+        let (sw_driver, mut sw_played, mut sw_conn) = played_page();
+        let sw_driver = sw_driver.with_proxy(Arc::clone(&proxy));
+        assert!(sw_driver.value().gate().is_none());
+
+        let page_cell = watch::Sender::new(PageId("page-sw".to_owned()));
+        let page_refusals = Refusals::default();
+        let page_events =
+            crate::page_events::tests::started(page_cell.subscribe(), &page_driver, &live);
+        let base_ctx = page_context(
+            &live,
+            &page_driver,
+            &page_events,
+            page_cell.subscribe(),
+            None,
+        );
+        let page_state = Arc::new(PageState {
+            routes: Arc::default(),
+            session: Arc::clone(&base_ctx.state.session),
+            own_settings: base_ctx.state.own_settings.clone(),
+            failure: LeftFailure::default(),
+            session_failure: Arc::clone(&base_ctx.state.session_failure),
+            cosmetic: None,
+            engine_requests: base_ctx.state.engine_requests.clone(),
+            navigation: PendingNavigation::default(),
+            navigating: Some(NavigatingPage {
+                driver: page_driver.clone(),
+                refusals: page_refusals,
+            }),
+            files: Mutex::new(None),
+            own: Mutex::new(None),
+            lists_on: false,
+            filter_lists_off: AtomicBool::new(false),
+            lists_version: None,
+            scriptlets: None,
+            retrying: AtomicBool::new(false),
+            navigation_cache_hit: AtomicBool::new(false),
+            lists_blocked: AtomicU64::new(0),
+            lists_blocked_wall: AtomicU64::new(0),
+            removed_fields: std::sync::atomic::AtomicU16::new(0),
+            learned: Arc::new(Learned::default()),
+            hook_blocked: Mutex::new(Vec::new()),
+            has_hook_blocks: AtomicBool::new(false),
+            on_document: None,
+            charset_refetch: None,
+            bodies: crate::page_events::PageBodies::default(),
+            discovery: Mutex::new(None),
+            caching: None,
+            pending_cache: Mutex::new(None),
+            wall_refetch_domain: Mutex::new(None),
+            set_cookie_headers: Mutex::new(std::collections::BTreeMap::new()),
+            blocks: Arc::new(crate::blocks::NoBlocks),
+            fetch_wanted: AtomicBool::new(true),
+            fetch_active: tokio::sync::OnceCell::new(),
+            deferred_driver: Mutex::new(None),
+            deferred_frames: Mutex::new(crate::interception::DeferredFrames {
+                fetch_enabled: true,
+                frames: Vec::new(),
+            }),
+            suppress_favicon: false,
+            closed: tokio_util::sync::CancellationToken::new(),
+        });
+        let pending = Arc::new(Pending::default());
+        pending.join(&page_state);
+
+        let sw_context = PageContext::new(
+            sw_driver.clone(),
+            Sender::ServiceWorker {
+                session: SessionId("s-sw".to_owned()),
+                log: Arc::new(RequestLog::new(&live.run.trace)),
+                pending,
+            },
+            Arc::clone(&base_ctx.state),
+            Answers::default(),
+            base_ctx.policy.clone(),
+            base_ctx.blocking.clone(),
+            Refusals::default(),
+            base_ctx.run.clone(),
+        );
+        let sw_cdp = CdpPage::of(&sw_driver);
+
+        let run_case = async {
+            let _waiting = page_driver.navigation_waiting();
+            page_state.navigation.started("http://proxied.test/sw-nav");
+            let paused = send_paused(
+                &sw_cdp,
+                &mut sw_played,
+                paused_subresource_params(
+                    "req-sw-1",
+                    "net-sw-1",
+                    "http://proxied.test/sw-nav",
+                    "Other",
+                ),
+            )
+            .await;
+            assert!(
+                sw_context.request_waits(&paused),
+                "proxied ServiceWorker request must wait even when gate() is None"
+            );
+            tokio::join!(
+                sw_context.intercept(paused),
+                expect_fail_request(&mut sw_played, "Failed"),
+            );
+            let carried_err = lock(&page_state.failure)
+                .take()
+                .expect("withheld SW-carried navigation must leave failure on carried page");
+            assert_eq!(carried_err.code(), RUN_STATE_UNAVAILABLE.name);
+        };
+
+        tokio::select! {
+            biased;
+            () = run_case => {}
+            () = &mut engine => panic!("engine ended before test"),
+            () = &mut page_conn => panic!("page connection ended before test"),
+            () = &mut sw_conn => panic!("sw connection ended before test"),
+        }
+        store_owner.stop().await;
+        drop((
+            sw_context,
+            base_ctx,
+            sw_cdp,
+            page_events,
+            sw_driver,
+            page_driver,
+            sw_played,
+            _page_played,
+            live,
+        ));
+        tokio::join!(engine, page_conn, sw_conn);
+    });
+}
+
+/// If CDP rejects `Fetch.continueRequest` in `sent_on` (for example after the
+/// paused navigation already vanished while waiting for a Permit), both the
+/// mandatory `proxy_permit` and site `permit` are released immediately so a
+/// `concurrency: 1` proxy slot is never starved (#4904).
+#[test]
+fn proxy_permit_sent_on_continue_request_error_releases_permits() {
+    use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+    use goodfetch_protocol::page::SessionId;
+
+    use crate::proxy::{Opening, RunPowers as ProxyRunPowers, SessionProxy};
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start(&env).await;
+        let politeness_path = env.home().join("politeness-sent-on-err.sqlite");
+        let store_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let politeness =
+            test_run_politeness(&env, &live, politeness_path, &store_owner, None, None);
+        let powers = ProxyRunPowers {
+            identity: live.run.identity.clone(),
+            secrets: live.run.keys.secrets().clone(),
+            politeness,
+            charging: live.run.charging.clone(),
+            refusals: live.run.engine.refusals(),
+            plugins: Arc::clone(&live.run.plugins),
+        };
+        let settings = proxy_test_settings(json!({
+            "proxy": { "server": "http://127.0.0.1:3128", "username": "slot-check" },
+            "politeness": { "delegation": false, "proxy": { "concurrency": 1 } },
+        }));
+        let proxy = Arc::new(
+            SessionProxy::open(
+                &settings,
+                &powers,
+                &Opening {
+                    session: &SessionId("s-sent-on-err".to_owned()),
+                    ordinal: 1,
+                    currencies: &[],
+                    proxy_kind: None,
+                },
+            )
+            .await
+            .unwrap()
+            .expect("SessionProxy opens cleanly"),
+        );
+
+        let (driver, mut played, mut connection) = played_page();
+        let driver = driver.with_proxy(Arc::clone(&proxy)).with_value(
+            PageValue::new(BodyReadingGate { refuse: None }, AlwaysHoldLease),
+            live.run.identity.clock(),
+        );
+        let cell = watch::Sender::new(PageId("page-sent-err".to_owned()));
+        let events = crate::page_events::tests::started(cell.subscribe(), &driver, &live);
+        let context = page_context(&live, &driver, &events, cell.subscribe(), None);
+        let cdp = CdpPage::of(&driver);
+
+        let run_case = async {
+            let paused = send_paused(
+                &cdp,
+                &mut played,
+                paused_request_params("req-gone", "net-gone", "http://proxied.test/aborted"),
+            )
+            .await;
+            let reject_continue = async {
+                let command = played.command().await;
+                assert_eq!(command["method"], "Fetch.continueRequest", "{command}");
+                assert!(
+                    played
+                        .send(&[json!({
+                            "id": command["id"],
+                            "sessionId": replay::SESSION,
+                            "error": {
+                                "code": -32000,
+                                "message": "Invalid InterceptionId."
+                            }
+                        })])
+                        .await
+                );
+            };
+            tokio::join!(context.intercept(paused), reject_continue);
+
+            assert!(
+                lock(&context.proxy_permit).is_none(),
+                "proxy_permit must be released on continue_request error"
+            );
+            assert!(
+                lock(&context.permit).is_none(),
+                "site gate permit must be released on continue_request error"
+            );
+
+            // Prove the single `concurrency: 1` slot was actually returned to Politeness.
+            let reacquired =
+                tokio::time::timeout(std::time::Duration::from_secs(2), proxy.permit())
+                    .await
+                    .expect("proxy concurrency slot must not starve after continue_request error")
+                    .expect("reacquiring mandatory proxy permit must succeed");
+            drop(reacquired);
+        };
+
+        tokio::select! {
+            biased;
+            () = run_case => {}
+            () = &mut engine => panic!("engine ended before test"),
+            () = &mut connection => panic!("connection ended before test"),
+        }
+        store_owner.stop().await;
         drop((context, cdp, events, driver, played, live));
         tokio::join!(engine, connection);
     });

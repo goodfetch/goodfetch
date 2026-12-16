@@ -3311,3 +3311,189 @@ async fn fetch_tiers_open_served_preserves_non_document_redirects_and_saved_resp
 
     fx.live.finish().await;
 }
+
+/// When a mandatory proxy Permit cannot be acquired during `HttpTier::robots_txt`,
+/// `HttpTier::robots_txt` returns `Answer::Withheld` (zero proxy hits, never
+/// `Answer::Unreachable`), `SitePreferences` returns `NotAllowed::Withheld`
+/// (never `RefusedBy::UnreachableRobotsTxt` / `SkipReason::RobotsTxt`), and
+/// `RobotsTxtCopies` never caches the transient local withholding (#4904).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test drives in-memory HttpTier + SitePreferences with loopback proxy listener"
+)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "loopback TcpListener asserts zero connections reached the proxy (ADR 0060)"
+)]
+#[tokio::test]
+async fn http_tier_robots_txt_withheld_proxy_permit_preserves_local_failure_without_caching() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use goodfetch_engine::entropy::Entropy;
+    use goodfetch_engine::home::Home;
+    use goodfetch_engine::politeness::{
+        PolitenessOptions, PolitenessTables, RunPoliteness, RunPolitenessParts, SharedPoliteness,
+        SharedPolitenessParts,
+    };
+    use goodfetch_engine::robots_txt::Answer;
+    use goodfetch_engine::settings::{Layers, Values, resolve};
+    use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::run::RUN_STATE_UNAVAILABLE;
+    use goodfetch_protocol::settings::SettingsLayer;
+    use serde_json::{Value, json};
+    use tokio::net::TcpListener;
+    use url::Url;
+
+    use super::HttpTier;
+    use crate::site_preferences::{NotAllowed, Request, RobotsTxtCopies, SitePreferences};
+
+    let live = LiveRun::start().await;
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_hits = Arc::new(AtomicUsize::new(0));
+    let hits_c = Arc::clone(&proxy_hits);
+    let proxy_task = tokio::spawn(async move {
+        while proxy_listener.accept().await.is_ok() {
+            hits_c.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    // Broken Politeness store path -> SessionProxy opens in `OpenFailed`.
+    let broken_dir = live._env.home().join("robots-txt-broken-store");
+    std::fs::create_dir_all(&broken_dir).unwrap();
+    let store_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let tables = PolitenessTables {
+        name: "goodfetch-page",
+        statements: &["CREATE TABLE IF NOT EXISTS proxy_limits (
+            key TEXT NOT NULL PRIMARY KEY,
+            ready_at INTEGER,
+            backoff INTEGER,
+            ceiling INTEGER,
+            ceiling_changed_at INTEGER,
+            last_start INTEGER
+        ) STRICT"],
+        prepared: &[],
+    };
+    let home = Home::new(live._env.home().to_path_buf());
+    let secrets = goodfetch_engine::secrets::Secrets::new(
+        goodfetch_engine::secrets::Carried {
+            environment: std::collections::BTreeMap::new(),
+            keychain: goodfetch_engine::secrets::Keychain::absent(),
+            home: home.clone(),
+            entropy: Entropy::seeded(1),
+        },
+        Arc::new(goodfetch_engine::audit::AuditLog::of(
+            &home,
+            None,
+            Arc::clone(&store_owner),
+        )),
+        Arc::clone(&store_owner),
+        live.parts.identity.clock(),
+    );
+    let shared = Arc::new(SharedPoliteness::new(SharedPolitenessParts {
+        path: broken_dir,
+        options: PolitenessOptions::default(),
+        tables: vec![tables],
+        holder_gone: |_, _| false,
+        engine: "test-robots-txt".to_owned(),
+        clock: live.parts.identity.clock(),
+        secrets,
+        owner: store_owner.part("Politeness store"),
+    }));
+    let politeness = RunPoliteness::new(RunPolitenessParts {
+        shared,
+        run_id: live.parts.identity.id().to_string(),
+        epoch: 1,
+        folder: live.parts.identity.folder().to_owned(),
+        admits: false,
+        on_storage_failures: Box::new(|_, _| {}),
+        on_store_degraded: None,
+        owner: live.parts.identity.owner().state_owner(),
+    });
+    let mut parts = live.parts.clone();
+    parts.politeness = politeness;
+    let browser_run = goodfetch_page::BrowserRun::of(&parts, &live.engine);
+
+    let Value::Object(run_map) = json!({
+        "proxy": { "server": format!("http://{proxy_addr}") },
+        "politeness": { "proxy": { "concurrency": 1 } },
+        "network": { "resolve": { "proxied.test": ["127.0.0.1"] } },
+        "egress": { "private_ranges": ["127.0.0.0/8"] },
+    }) else {
+        unreachable!()
+    };
+    let settings = resolve(
+        &Layers {
+            run: Values::read(SettingsLayer::Run, &run_map, Product::Foxhound).unwrap(),
+            ..Layers::default()
+        },
+        Product::Foxhound,
+        Product::Foxhound,
+    )
+    .unwrap();
+    let http_tier = HttpTier::build(None, None, &browser_run, &live.context, &settings, None)
+        .await
+        .expect("HttpTier builds with OpenFailed SessionProxy");
+
+    let robots_url = Url::parse("http://proxied.test/robots.txt").unwrap();
+    let answer = http_tier
+        .robots_txt(&browser_run.identity, &robots_url)
+        .await;
+    match &answer {
+        Answer::Withheld(withheld) => {
+            assert_eq!(withheld.0.code(), RUN_STATE_UNAVAILABLE.name);
+            assert!(!withheld.0.retryable());
+        }
+        other => panic!("expected Answer::Withheld, got {other:?}"),
+    }
+    assert_eq!(
+        proxy_hits.load(Ordering::SeqCst),
+        0,
+        "withheld robots.txt must send zero bytes to proxy"
+    );
+
+    // SitePreferences propagates `NotAllowed::Withheld` (never `UnreachableRobotsTxt`)
+    // and never caches the withheld result in `RobotsTxtCopies`.
+    let preferences = SitePreferences::of(&settings);
+    let copies = RobotsTxtCopies::of(&browser_run.identity, &live.parts.own_robots_txt);
+    let page_url = Url::parse("http://proxied.test/articles/1").unwrap();
+    let fetch_calls = Arc::new(AtomicUsize::new(0));
+    for expected_calls in [1usize, 2usize] {
+        let calls = Arc::clone(&fetch_calls);
+        let tier = http_tier.clone();
+        let identity = browser_run.identity.clone();
+        let reading = preferences
+            .read_robots_txt(&copies, &live.parts.trace, &page_url, |loc| async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                tier.robots_txt(&identity, &loc).await
+            })
+            .await;
+        let err = preferences
+            .judged(
+                Request::CrawlRequest,
+                &page_url,
+                reading.as_ref(),
+                |_| async { unreachable!("judged must stop at Withheld robots.txt") },
+            )
+            .await
+            .expect_err("withheld robots.txt must fail judged with NotAllowed::Withheld");
+        match err {
+            NotAllowed::Withheld(withheld) => {
+                assert_eq!(withheld.0.code(), RUN_STATE_UNAVAILABLE.name);
+            }
+            other => panic!("expected NotAllowed::Withheld, got {other:?}"),
+        }
+        assert_eq!(
+            fetch_calls.load(Ordering::SeqCst),
+            expected_calls,
+            "withheld robots.txt must never be cached"
+        );
+    }
+    assert_eq!(proxy_hits.load(Ordering::SeqCst), 0);
+
+    proxy_task.abort();
+    store_owner.stop().await;
+    drop((http_tier, browser_run, parts));
+    live.finish().await;
+}

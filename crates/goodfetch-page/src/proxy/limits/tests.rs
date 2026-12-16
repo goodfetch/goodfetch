@@ -501,6 +501,7 @@ fn store_open_failure_withholds_proxied_hops_while_bypass_and_unproxied_stay_cle
             let broken_path = env.home().join("not-a-politeness-file");
             std::fs::create_dir_all(&broken_path).unwrap();
             let store_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+            let session_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
             let home = goodfetch_engine::home::Home::new(env.home().to_path_buf());
             let secrets = goodfetch_engine::secrets::Secrets::new(
                 goodfetch_engine::secrets::Carried {
@@ -543,7 +544,7 @@ fn store_open_failure_withholds_proxied_hops_while_bypass_and_unproxied_stay_cle
                 owner: live.run.identity.owner().state_owner(),
             });
             let powers = RunPowers {
-                identity: live.run.identity.clone(),
+                identity: live.run.identity.starting_on(&session_owner),
                 secrets: live.run.keys.secrets().clone(),
                 politeness: broken_politeness,
                 charging: live.run.charging.clone(),
@@ -609,7 +610,22 @@ fn store_open_failure_withholds_proxied_hops_while_bypass_and_unproxied_stay_cle
                 withheld.message()
             );
 
+            // 4. Cancellation takes precedence over cached OpenFailed, distinguishing
+            //    Session close (`closed: "session"`) from Run stop.
+            session_owner.cancel();
+            let cancelled = proxy.permit().await.unwrap_err();
+            assert_eq!(
+                cancelled.code(),
+                goodfetch_protocol::connection::CALL_CANCELLED.name
+            );
+            assert_eq!(
+                cancelled.details().and_then(|d| d.get("closed")),
+                Some(&json!("session")),
+                "{cancelled:?}"
+            );
+
             store_owner.stop().await;
+            session_owner.stop().await;
         };
 
         tokio::select! {

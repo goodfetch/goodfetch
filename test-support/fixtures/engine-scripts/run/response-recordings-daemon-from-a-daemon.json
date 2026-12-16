@@ -49,7 +49,6 @@
         "method": "recording.save_as",
         "params": {
           "run_id": "run-rec-ts",
-          "path": "/work/out/saved.warc",
           "filename": "saved.warc"
         }
       }
@@ -78,7 +77,6 @@
         "method": "recording.save_as",
         "params": {
           "run_id": "run-rec-ts",
-          "path": "/work/out/saved-view.warc",
           "filename": "saved-view.warc"
         }
       }
@@ -183,7 +181,6 @@
         "method": "recording.save_as",
         "params": {
           "run_id": "run-rec-ts-finish",
-          "path": "/work/out/auto-saved.warc",
           "filename": "auto-saved.warc"
         }
       }
@@ -259,7 +256,6 @@
         "method": "recording.save_as",
         "params": {
           "run_id": "run-rec-ts-close",
-          "path": "/work/out/auto-closed.warc",
           "filename": "auto-closed.warc"
         }
       }

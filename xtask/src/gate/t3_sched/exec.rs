@@ -18,7 +18,7 @@
 //! teardown, and serialized recording adapter for `xtask gate t3 schedule`.
 
 use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions, TryLockError};
+use std::fs::File;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result};
 use jiff::Timestamp;
 use serde::Deserialize;
 
@@ -48,6 +48,7 @@ use crate::gate::dag::{
     StepExecutionRequest,
 };
 use crate::gate::t3_common::{T3Mode, no_resume_enabled};
+use crate::quiet_host::{HostLockGuard, QUIET_SHARE_LOCK_HELD_ENV};
 use crate::{git, output, sweep_target};
 
 const DEFAULT_SHUTDOWN_GRACE_MS: u64 = 5_000;
@@ -111,68 +112,6 @@ mod signals {
     pub(super) fn signal_group(_pgid: i32, _sig: i32) -> bool {
         false
     }
-}
-
-/// Exclusive `quiet share` host lock guard released automatically on `Drop`.
-struct QuietShareLockGuard {
-    file: File,
-    holder_path: PathBuf,
-}
-
-impl QuietShareLockGuard {
-    fn acquire(lock_path: &Path, owner_label: &str) -> Result<Self> {
-        if let Some(parent) = lock_path.parent() {
-            std::fs::create_dir_all(parent).with_context(|| {
-                format!("creating quiet-share lock folder {}", parent.display())
-            })?;
-        }
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(lock_path)
-            .with_context(|| format!("opening quiet-share lock {}", lock_path.display()))?;
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
-                let holder_path = holder_path_for(lock_path);
-                let holder = std::fs::read_to_string(&holder_path)
-                    .ok()
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "unknown holder".to_owned());
-                bail!(
-                    "the shared quiet-share host lock ({}) is held ({holder})",
-                    lock_path.display()
-                );
-            }
-            Err(TryLockError::Error(err)) => {
-                return Err(err).with_context(|| {
-                    format!("acquiring quiet-share lock {}", lock_path.display())
-                });
-            }
-        }
-        let holder_path = holder_path_for(lock_path);
-        let _ = std::fs::write(
-            &holder_path,
-            format!("pid={} owner={owner_label}\n", std::process::id()),
-        );
-        Ok(Self { file, holder_path })
-    }
-}
-
-impl Drop for QuietShareLockGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.holder_path);
-        let _ = self.file.unlock();
-    }
-}
-
-fn holder_path_for(lock_path: &Path) -> PathBuf {
-    let mut raw = lock_path.as_os_str().to_os_string();
-    raw.push(".holder");
-    PathBuf::from(raw)
 }
 
 #[derive(Clone, Debug)]
@@ -746,7 +685,7 @@ impl SystemdPhaseRunner {
         cmd.stdin(Stdio::null());
         child_cargo::set_own_process_group(&mut cmd);
         cmd.env("GOODFETCH_XTASK_BIN", &self.xtask_bin);
-        cmd.env("GOODFETCH_QUIET_SHARE_LOCK_HELD", "1");
+        cmd.env(QUIET_SHARE_LOCK_HELD_ENV, "1");
         cmd.env("GOODFETCH_GATE_IN_CGROUP", "1");
         cmd.env("GOODFETCH_GATE_RUNTIME_T3_DEFER_RECORD_FILE", defer_file);
         cmd.env("GOODFETCH_GATE_RUNTIME_T3_PHASE_META_FILE", meta_file);
@@ -2148,20 +2087,13 @@ pub(super) fn run_schedule_cli(
             .as_deref()
             .expect("invariant: checked by check_print_plan_or_records"),
     );
-    let _lock_guard = if let Some(ref lock_path) = args.quiet_share_lock
-        && std::env::var("GOODFETCH_QUIET_SHARE_LOCK_HELD")
-            .ok()
-            .as_deref()
-            .is_none_or(str::is_empty)
-    {
-        let resolved = environment.path(lock_path);
-        Some(QuietShareLockGuard::acquire(
-            &resolved,
-            &format!("t3-schedule:{}", args.mode.as_str()),
-        )?)
-    } else {
-        None
-    };
+    let lock_held = std::env::var(QUIET_SHARE_LOCK_HELD_ENV).ok();
+    let _lock_guard = acquire_schedule_lock(
+        args.quiet_share_lock.as_deref(),
+        lock_held.as_deref(),
+        &root,
+        args.mode,
+    )?;
 
     for note in &plan.fallback_notes {
         output::line(&format!("T3 schedule notice: {note}"));
@@ -2373,9 +2305,64 @@ fn build_systemd_runner(
     })
 }
 
+fn acquire_schedule_lock(
+    lock_path: Option<&Path>,
+    lock_held_env: Option<&str>,
+    root: &Path,
+    mode: T3Mode,
+) -> Result<Option<HostLockGuard>> {
+    let Some(path) = lock_path else {
+        return Ok(None);
+    };
+    if !lock_held_env.is_none_or(str::is_empty) {
+        return Ok(None);
+    }
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    };
+    HostLockGuard::acquire(&resolved, &format!("t3-schedule:{}", mode.as_str())).map(Some)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acquire_schedule_lock_uses_unified_host_lock_and_respects_held_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_rel = Path::new("locks/host.lock");
+        let lock_abs = dir.path().join(lock_rel);
+
+        let guard = acquire_schedule_lock(Some(lock_rel), None, dir.path(), T3Mode::QuietWindow)
+            .expect("initial lock acquisition must succeed")
+            .expect("lock guard must be returned when not already held");
+        let holder = std::fs::read_to_string(format!("{}.holder", lock_abs.display())).unwrap();
+        assert!(
+            holder.contains("owner=t3-schedule:quiet-window"),
+            "unexpected holder metadata: {holder}"
+        );
+
+        let err = acquire_schedule_lock(Some(lock_rel), Some(""), dir.path(), T3Mode::QuietWindow)
+            .expect_err("contended lock must fail closed");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("exclusive host lock at") && msg.contains("t3-schedule:quiet-window"),
+            "expected unified quiet_host contention error with holder, got: {msg}"
+        );
+
+        let inherited =
+            acquire_schedule_lock(Some(lock_rel), Some("1"), dir.path(), T3Mode::QuietWindow)
+                .expect("inherited lock must not contend");
+        assert!(inherited.is_none());
+
+        drop(guard);
+        assert!(
+            !PathBuf::from(format!("{}.holder", lock_abs.display())).exists(),
+            "dropping guard must clean up .holder metadata"
+        );
+    }
 
     #[test]
     fn deferred_record_phase_ownership_allows_exact_and_known_subphases_only() {

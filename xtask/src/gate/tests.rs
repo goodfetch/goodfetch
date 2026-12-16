@@ -9302,3 +9302,42 @@ fn resolve_lint_scope_with_empty_crates_skips_clippy_and_exclusive_checks() {
         }) if c.is_empty()
     ));
 }
+
+#[test]
+fn resolve_host_check_lock_path_delegates_to_quiet_host_and_anchors_relative_paths() {
+    let root = Path::new("/workspace/root");
+    let git_common = Path::new("/workspace/.git");
+
+    assert_eq!(
+        super::resolve_host_check_lock_path(
+            root,
+            Some(Path::new("rel/explicit.lock")),
+            Some(std::ffi::OsStr::new("/env/ignored.lock")),
+            Some(git_common),
+        ),
+        root.join("rel/explicit.lock")
+    );
+    assert_eq!(
+        super::resolve_host_check_lock_path(
+            root,
+            Some(Path::new("")),
+            Some(std::ffi::OsStr::new("rel/env.lock")),
+            Some(git_common),
+        ),
+        root.join("rel/env.lock")
+    );
+    assert_eq!(
+        super::resolve_host_check_lock_path(
+            root,
+            None,
+            Some(std::ffi::OsStr::new("   ")),
+            Some(git_common),
+        ),
+        git_common.join(crate::quiet_host::DEFAULT_LOCK_FILE)
+    );
+    assert_eq!(
+        super::resolve_host_check_lock_path(root, None, None, None),
+        root.join("target")
+            .join(crate::quiet_host::DEFAULT_LOCK_FILE)
+    );
+}

@@ -63,15 +63,16 @@ path = "junit.xml"
 # browser is installed. They run on every other cell. A test of the pinned
 # build added later joins this list; on those cells it fails with `NoBuild`
 # until it does.
-# On Linux aarch64, Chrome for Testing has no build (`NoBuild`); engine tests
+# On Linux aarch64 and Linux musl (`linux-arm64-gnu`, `linux-arm64-musl`,
+# `linux-x64-musl`), Chrome for Testing has no build (`NoBuild`); engine tests
 # run against the distribution's Chromium (`browser_cache` / `goodfetch-test-env
 # --browser` succeed as a no-op returning an empty cache dir), while tests that
-# directly launch Chrome for Testing binaries (`chrome_for_testing*`,
+# directly require Chrome for Testing binaries (`chrome_for_testing*`,
 # `chrome_headless`, `browser_builds`, `browser_cache_with_headless_shell`,
 # `browser_cache::*`) are excluded here. Never exclude `journeys::`,
 # `navigation_egress::`, `request_kinds::`, or `discovered_api::`.
 [[profile.ci.overrides]]
-platform = 'cfg(all(target_os = "linux", target_arch = "aarch64"))'
+platform = 'cfg(all(target_os = "linux", any(target_arch = "aarch64", target_env = "musl")))'
 default-filter = """
 not (kind(test) & test(/^lazyfs::/))
 and not (
@@ -98,28 +99,6 @@ and not (
   | (binary_id(goodfetch-conformance::it) & test(/^protocol::the_reset_gate_is_proved_against_collie_in_either_layout/))
   | (binary_id(goodfetch-proving-ground::it) & test(/^rungs::(a_browser_identity_page_answers_the_pinned_browser|a_pinned_browser_s_crawl_reads_exactly_the_manifest_s_records)/))
   | (binary_id(goodfetch-test-support::it) & (test(/^(browser_cache|chromium_probe_pages)::/) | test(=journey_run::a_run_downloading_its_browser_starts_on_an_empty_cache_with_the_proving_grounds_mirror)))
-)
-"""
-
-[[profile.ci.overrides]]
-platform = 'cfg(all(target_os = "linux", any(target_arch = "aarch64", target_env = "musl")))'
-default-filter = """
-not (kind(test) & test(/^lazyfs::/))
-and not (
-  (binary_id(goodfetch-collie::it) & (
-    test(/^(background_traffic|browser_pool|launch|virtual_display)::/)
-    | test(=journeys::j015::cli)
-    | test(=browsers::browsers_install_makes_sure_of_each_build_the_version_pins)
-    | test(/^sdk::product_and_provisioning::first_use_/)
-    | (test(/^(locator|page|page_events|sessions)::/) & not test(/no_engine_holds|run_not_found|run_ended/))
-    | test(/^ops::(daemon_health_answers_whether_the_foreground_daemon_is_ready_or_live|metrics_answer_the_ops_token|the_ops_listener_passes_its_endpoint_table_rows|the_probes_answer_whether_the_daemon_is_live_and_ready)/)
-    | test(/^proxy::(a_failing_proxy_raises_a_proxy_error|two_sessions_of_one_run_reach_the_site|a_host_proxy_bypass_names_is_reached|the_credentials_of_a_socks5_proxy_reach_it)/)
-  ))
-  | (binary_id(goodfetch-page::it) & (test(=installed_browser::chrome_for_testing_read_as_an_installed_browser_presents_its_pinned_request) | test(=page_reuse::real_chromium_runtime_disable_at_release_reads_like_never_enabled) | test(/^(borrow|cdp_session|code_sources|gesture_input|guard_isolation|human_pause|input_no_target|profile_directory|recovery_consent|run_only_imports|saved_identities|secrets_and_auth|turns|wall_allowance)::/)))
-  | (binary_id(goodfetch-conformance::it) & test(/^cdp_conformance_browser::/))
-  | (binary_id(goodfetch-conformance::it) & test(/^page::the_page_suite_proves_/))
-  | (binary_id(goodfetch-conformance::it) & test(/^protocol::the_reset_gate_is_proved_against_collie_in_either_layout/))
-  | (binary_id(goodfetch-proving-ground::it) & test(/^rungs::(a_browser_identity_page_answers_the_pinned_browser|a_pinned_browser_s_crawl_reads_exactly_the_manifest_s_records)/))
 )
 """
 

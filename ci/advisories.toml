@@ -6,7 +6,7 @@
 # what its commit changed. `xtask advisories fetch` keeps the snapshot in
 # target/advisories/, downloading only what is missing or differs.
 #
-# RustSec's commit taken on 2026-10-31 (#1785), OSV's databases on 2026-11-01.
+# RustSec's commit taken on 2026-12-16, OSV's databases on 2026-12-15.
 #
 # To refresh it, in one pull request, from the repository root (with the
 # fix that answers a failing live audit, or at any time):
@@ -32,14 +32,14 @@
 # `max_age_days` (OD-11; manual `just audit-live` remains the live check per
 # ADR 0135).
 [snapshot]
-date = "2026-11-01"
+date = "2026-12-15"
 max_age_days = 30
 
 # RustSec's advisory database, read by cargo-deny and cargo-audit: a commit
 # of its Git repository, fetched alone.
 [rustsec]
 repository = "https://github.com/rustsec/advisory-db"
-commit = "2295466c4e9df26647fd67d8fa1c705ac2fc7f81"
+commit = "6ec1da012ca7d3ca50dbd106194d42cbf6d84f3b"
 
 # OSV's databases, read by OSV-Scanner: each named `<ecosystem>.zip`, the
 # ecosystem as OSV spells it.
@@ -50,5 +50,5 @@ sha256 = "65d269692742af80b9ac69e759d733fd4c7bab94738041c9751a8d6faad3c304"
 
 [[osv]]
 name = "PyPI.zip"
-release = { repository = "goodfetch/goodfetch", tag = "advisories-2026-11-01", asset = "osv-PyPI-2026-11-01.zip" }
-sha256 = "8fd7138ad08c733316d229a05ac5a8a9fdcba4f6439d80cdab97fe4e18445dde"
+release = { repository = "goodfetch/goodfetch", tag = "advisories-2026-12-15", asset = "osv-PyPI-2026-12-15.zip" }
+sha256 = "cd908f91b6ac728db5fccd41b9ec6eccfad6f8080b3a85c6a251412b35f5955a"

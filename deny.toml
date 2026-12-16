@@ -82,6 +82,53 @@ ignore = [
   # when phonenumber's postcard leaves heapless 0.7 or its `cas` feature.
   # Agent decision of #787, pending owner review.
   { id = "RUSTSEC-2023-0089", reason = "re-exports core atomics on every Product target; through phonenumber's postcard default heapless-cas; removed when that drops heapless 0.7's cas" },
+  # libsqlite3-sys 0.38.2 (bundled SQLite < 3.54.0, CVE-2026-119375): only
+  # affects opening an untrusted database file paired with a crafted sibling
+  # `-wal` of mismatched page size; Goodfetch opens daemon-owned SQLite files
+  # inside GOODFETCH_HOME. Fixed in libsqlite3-sys >= 0.39.0 via rusqlite
+  # 0.41, which changes `wal_hook`/`commit_hook`/`update_hook`/`rollback_hook`
+  # to `&mut Wal` / `&mut Connection` across engine, dataset, frontier, and
+  # counts; removed in the dedicated rusqlite >= 0.41 upgrade PR. Agent
+  # decision, pending owner review.
+  { id = "RUSTSEC-2026-0459", reason = "local untrusted db+-wal mismatch only (Goodfetch opens daemon-owned files); requires breaking rusqlite 0.41 hook migration; removed with rusqlite >= 0.41" },
+  # curve25519-dalek 4.1.3 (AVX-512 scalar multiplication bug): the 5.x copy
+  # is already upgraded to 5.1.0; 4.1.3 remains through age 0.11.5
+  # (x25519-dalek 2.0.1) and ed25519-dalek 2.2.0. Per advisory, 4.0.0-4.1.3
+  # only enables the AVX-512 backend when compiled on nightly (official
+  # workaround: compile on stable; Products build on stable Rust 1.99 / MSRV
+  # 1.97), and x25519-dalek is unaffected. Removed when age moves to >= 0.13
+  # and ed25519-dalek moves to >= 3.0. Agent decision, pending owner review.
+  { id = "RUSTSEC-2026-0620", reason = "5.x already upgraded to 5.1.0; 4.1.3 is unaffected on stable Rust per advisory workaround (x25519-dalek unaffected); removed with age 0.13 + ed25519-dalek 3.0" },
+  # chrono 0.4.45, unmaintained (no patched release): required by latest
+  # arrow-rs/parquet 60.2.0, object_store 0.14.3, and vendor/rs-trafilatura;
+  # Goodfetch's own crates use jiff. Removed when upstream arrow-rs,
+  # object_store, and rs-trafilatura drop chrono. Agent decision, pending
+  # owner review.
+  { id = "RUSTSEC-2026-0543", reason = "unmaintained with no upstream fix; required by arrow-rs/parquet 60.2.0, object_store 0.14.3, and rs-trafilatura (Goodfetch uses jiff)" },
+  # pin-utils 0.1.1, unmaintained (no patched release): test-only transitive
+  # dependency through expectrl 0.9.0 -> nix 0.26.4 (and ptyprocess 0.5.0) in
+  # goodfetch-test-support, which is banned from Collie and Foxhound
+  # executables. Removed when expectrl/ptyprocess upgrade off nix 0.26. Agent
+  # decision, pending owner review.
+  { id = "RUSTSEC-2026-0441", reason = "test-only via goodfetch-test-support -> expectrl 0.9.0 -> nix 0.26.4 (never shipped); removed when expectrl/ptyprocess upgrade nix" },
+  # heapless 0.7.17, 9 unsound advisories (patched in >= 0.9.4): same
+  # phonenumber 0.3.10 -> postcard 1.1 default `heapless-cas` chain as
+  # RUSTSEC-2023-0089 (postcard 1.2.0 still defaults to heapless 0.7).
+  # phonenumber only calls postcard::from_bytes / postcard::to_io and never
+  # constructs any heapless type; postcard's non-test heapless code uses only
+  # heapless::Vec<u8, N> (trivial Drop), never SortedLinkedList, Spsc,
+  # IndexMap, Deque, or Treiber stack. Removed when phonenumber drops
+  # postcard's default heapless-cas or postcard drops heapless 0.7. Agent
+  # decision, pending owner review.
+  { id = "RUSTSEC-2026-0574", reason = "unreachable SortedLinkedList::FindMutView::pop in heapless 0.7.17 via phonenumber -> postcard default heapless-cas; removed when postcard drops heapless 0.7" },
+  { id = "RUSTSEC-2026-0575", reason = "unreachable Spsc::peek in heapless 0.7.17 via phonenumber -> postcard default heapless-cas; removed when postcard drops heapless 0.7" },
+  { id = "RUSTSEC-2026-0576", reason = "unreachable IndexMap::truncate in heapless 0.7.17 via phonenumber -> postcard default heapless-cas; removed when postcard drops heapless 0.7" },
+  { id = "RUSTSEC-2026-0577", reason = "unreachable panicking Drop in heapless 0.7.17 via phonenumber -> postcard default heapless-cas (postcard only wraps u8 Vec); removed when postcard drops heapless 0.7" },
+  { id = "RUSTSEC-2026-0578", reason = "unreachable SortedLinkedList::zeroize in heapless 0.7.17 via phonenumber -> postcard default heapless-cas; removed when postcard drops heapless 0.7" },
+  { id = "RUSTSEC-2026-0579", reason = "unreachable Deque TryFrom in heapless 0.7.17 via phonenumber -> postcard default heapless-cas; removed when postcard drops heapless 0.7" },
+  { id = "RUSTSEC-2026-0580", reason = "unreachable Treiber stack in heapless 0.7.17 via phonenumber -> postcard default heapless-cas; removed when postcard drops heapless 0.7" },
+  { id = "RUSTSEC-2026-0581", reason = "unreachable Deque::make_contiguous in heapless 0.7.17 via phonenumber -> postcard default heapless-cas; removed when postcard drops heapless 0.7" },
+  { id = "RUSTSEC-2026-0582", reason = "unreachable IndexMap::insert in heapless 0.7.17 via phonenumber -> postcard default heapless-cas; removed when postcard drops heapless 0.7" },
 ]
 
 # Only crates.io; a git or other registry source fails until it is listed

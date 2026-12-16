@@ -1,0 +1,32 @@
+# OSV-Scanner advisory exceptions for the root Python workspace (`uv.lock`).
+# `ci/audit.sh` runs each lockfile with a sibling `osv-scanner.toml` in its
+# own invocation so exceptions stay explicit and time-boxed.
+#
+# `orjson 3.13.0` is the latest release on PyPI with no upstream fix
+# (`FIXED VERSION: --` in OSV 2026-12-15) and is pulled transitively through
+# `langchain-core` -> `langsmith` and `langgraph` -> `langgraph-sdk` (the
+# optional LangChain adapter/test dependency group; neither Collie nor
+# Foxhound core SDKs depend on `orjson`). Time-boxed to 30 days (matching
+# `ci/advisories.toml`'s `max_age_days = 30`) so this fails closed once an
+# upstream fix ships or the window expires. Agent decision, pending owner
+# review.
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-4403"
+ignoreUntil = 2027-01-15
+reason = "orjson 3.13.0 has no upstream fix on PyPI (CVE-2026-111182); pulled transitively only by langchain-core/langsmith and langgraph-sdk; removed when a patched orjson releases"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-4404"
+ignoreUntil = 2027-01-15
+reason = "orjson 3.13.0 has no upstream fix on PyPI (CVE-2026-111186); pulled transitively only by langchain-core/langsmith and langgraph-sdk; removed when a patched orjson releases"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-4405"
+ignoreUntil = 2027-01-15
+reason = "orjson 3.13.0 has no upstream fix on PyPI (CVE-2026-111189); pulled transitively only by langchain-core/langsmith and langgraph-sdk; removed when a patched orjson releases"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-4406"
+ignoreUntil = 2027-01-15
+reason = "orjson 3.13.0 has no upstream fix on PyPI (CVE-2026-120506); pulled transitively only by langchain-core/langsmith and langgraph-sdk; removed when a patched orjson releases"

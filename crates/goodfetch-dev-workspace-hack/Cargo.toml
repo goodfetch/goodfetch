@@ -132,7 +132,7 @@ primeorder = { version = "0.14", default-features = false, features = ["basepoin
 proc-macro2 = { version = "1", default-features = false, features = ["span-locations"] }
 proptest = { version = "1" }
 psl = { version = "2" }
-quick-xml = { version = "0.41", features = ["overlapped-lists", "serialize"] }
+quick-xml-4beaf6d1349630b6 = { package = "quick-xml", version = "0.41" }
 rand-274715c4dabd11b0 = { package = "rand", version = "0.9" }
 rand-93f6ce9d446188ac = { package = "rand", version = "0.10" }
 rand-c38e5c1d305a1b54 = { package = "rand", version = "0.8" }
@@ -219,6 +219,7 @@ libc = { version = "0.2", default-features = false, features = ["extra_traits"] 
 nix = { version = "0.31", features = ["fs", "mman", "poll", "signal"] }
 objc2-core-foundation = { version = "0.3" }
 objc2-system-configuration = { version = "0.3", default-features = false, features = ["SCDynamicStore", "SCDynamicStoreCopySpecific", "SCNetworkConfiguration"] }
+quick-xml-b32c9ddb6d93a9d2 = { package = "quick-xml", version = "0.42", features = ["overlapped-lists", "serialize"] }
 rustix = { version = "1", features = ["fs", "system"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "aws_lc_rs"] }
 rustls-webpki = { version = "0.103", default-features = false, features = ["aws-lc-rs", "ring", "std"] }

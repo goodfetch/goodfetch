@@ -440,6 +440,7 @@ fn run_extractor_builtin(
     let request = FormatsRequest {
         markdown: Some(MarkdownFormat::Options(MarkdownOptions {
             content: MarkdownContent::Fit,
+            numbered_links: false,
         })),
         ..Default::default()
     };
@@ -520,6 +521,7 @@ fn run_serialize_html_md(options: &BrickRunOptions) -> Result<WorkerOutput, Micr
         html: Some(HtmlFormat::Asked(Asked)),
         markdown: Some(MarkdownFormat::Options(MarkdownOptions {
             content: MarkdownContent::Fit,
+            numbered_links: false,
         })),
         ..Default::default()
     };

@@ -3908,6 +3908,26 @@ class MainContent(StrEnum):
     """
 
 
+class MainContentSource(StrEnum):
+    """
+    Which source produced the extracted Markdown content for an extraction.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    extractor = "extractor"
+    """The chosen built-in or plugin Extractor found Main content."""
+    fallback = "fallback"
+    """
+    The Extractor found nothing, so the supported landmarks fallback
+    supplied Main content.
+    """
+    full = "full"
+    """Whole cleaned body (`content: "full"`)."""
+    none = "none"
+    """The document has no Main content (`main_content: "none"`)."""
+
+
 class ManifestBrowser(BaseModel):
     """
     A browser a Plugin adds (ADR 0033), which the engine downloads, checks
@@ -3956,6 +3976,8 @@ class MarkdownOptions(BaseModel):
     )
     content: MarkdownContent
     """How much of the page it holds."""
+    numbered_links: bool | None = None
+    """Render stable numbered reference links and a reference list."""
 
 
 class MediaKind(StrEnum):
@@ -5080,6 +5102,48 @@ class PanicEnded(StrEnum):
     """A Connection, which ends as when its Client goes away."""
     engine = "engine"
     """The engine, which stops."""
+
+
+class PassageKind(StrEnum):
+    """
+    The structural kind of an extracted passage unit.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    heading = "heading"
+    """An ATX heading when a section has no body block."""
+    paragraph = "paragraph"
+    """A prose paragraph."""
+    code_block = "code_block"
+    """A fenced code block."""
+    table = "table"
+    """A GFM table."""
+    list = "list"
+    """A Markdown list."""
+    blockquote = "blockquote"
+    """A Markdown blockquote."""
+
+
+class PassageRejectionReason(StrEnum):
+    """Why resolving a [`PassageRef`] was rejected."""
+
+    source_changed = "source_changed"
+    """The observed source digest differs from the citation's `source_sha256`."""
+    extraction_mismatch = "extraction_mismatch"
+    """
+    The effective Extractor, its version, content mode, readability mode,
+    rules version, or Clean-up rules version differs from the citation.
+    """
+    invalid_range = "invalid_range"
+    """
+    The range is empty, out of bounds, bisects a UTF-8 character, or does
+    not match the cited page.
+    """
+    unavailable_content = "unavailable_content"
+    """The range overlaps or crosses unavailable content."""
+    excerpt_mismatch = "excerpt_mismatch"
+    """The resolved slice does not match the citation's expected excerpt."""
 
 
 class PathHazard(StrEnum):
@@ -6405,6 +6469,20 @@ class PublicSigningKey(BaseModel):
     """The key type, `OKP`."""
     x: str
     """The public key, in unpadded Base64url."""
+
+
+class RangeUnit(StrEnum):
+    """
+    The explicit offset unit of a passage citation range.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    utf8_bytes = "utf8_bytes"
+    """
+    Half-open byte offsets (`[start, end)`) in UTF-8 bytes at valid character
+    boundaries of the canonical extracted Markdown.
+    """
 
 
 class Reached(BaseModel):
@@ -9896,6 +9974,29 @@ class TriggerDescription(BaseModel):
     """The structured form of the trigger, for a Client's own translation."""
 
 
+class UnavailableRange(BaseModel):
+    """
+    A range in canonical extraction coordinates that represents unavailable
+    content (for example an unavailable page in a multi-page document).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    end: Annotated[int, Field(ge=0)]
+    """Exclusive end byte offset in UTF-8 bytes."""
+    page: Annotated[int | None, Field(ge=0)] = None
+    """1-based page number when the unavailable span belongs to a page."""
+    reason: str
+    """Human-readable reason the span is unavailable."""
+    start: Annotated[int, Field(ge=0)]
+    """Inclusive start byte offset in UTF-8 bytes."""
+    unit: RangeUnit
+    """Explicit offset unit (`utf8_bytes`)."""
+
+
 class UncertainEffect(BaseModel):
     """An Effect a Run left uncertain (ADR 0106), until a person reconciles it."""
 
@@ -11966,6 +12067,38 @@ class ExportedAuditEntry(BaseModel):
     """When it was recorded."""
 
 
+class ExtractionIdentity(BaseModel):
+    """
+    The extraction rules and version that produced a document's canonical
+    Markdown before link numbering, ranking, or context repetition.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    clean_up_version: str | None = None
+    """Clean-up rules version digest when cosmetic removal ran; `null` when none ran."""
+    content: MarkdownContent
+    """Markdown content slice (`main`, `full`, or `fit`)."""
+    extractor: str
+    """Effective Extractor name (e.g. `dom_smoothie`, `trafilatura`, or plugin name)."""
+    extractor_version: str
+    """Extractor version string."""
+    id: str
+    """
+    Canonical stable identifier encoding extractor, version, content mode,
+    readability mode, rules version, and Clean-up rules version.
+    """
+    main_content_source: MainContentSource
+    """Whether Main content came from the Extractor, supported fallback, full body, or none."""
+    readability: str
+    """Effective readability attempt mode (`retry`, `single_attempt`, or `none`)."""
+    rules_version: str
+    """Passage and Markdown extraction rules version."""
+
+
 class FileWriteFailedDetails(BaseModel):
     """What `file_write_failed` details."""
 
@@ -13770,6 +13903,46 @@ class PageValueInvalidDetails(BaseModel):
     """
 
 
+class PassageInvalidDetails(BaseModel):
+    """Typed details carried by [`PASSAGE_INVALID`]."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    message: str
+    """Diagnostic explanation."""
+    reason: PassageRejectionReason
+    """Machine-readable rejection reason."""
+
+
+class PassageRef(BaseModel):
+    """
+    A verifiable reference to one exact occurrence inside an identified
+    extraction, using half-open UTF-8 byte offsets before link numbering,
+    ranking, or added context.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    end: Annotated[int, Field(ge=0)]
+    """Exclusive end byte offset in UTF-8 bytes."""
+    excerpt: str | None = None
+    """Expected exact excerpt at `[start, end)`; verified when supplied."""
+    extraction: str
+    """Canonical extraction identity (`ExtractionIdentity::id`)."""
+    page: Annotated[int | None, Field(ge=0)] = None
+    """1-based page number when the document carries page structure."""
+    source_sha256: str
+    """Observed source document SHA-256 hex digest."""
+    start: Annotated[int, Field(ge=0)]
+    """Inclusive start byte offset in UTF-8 bytes."""
+    unit: RangeUnit
+    """Explicit offset unit (`utf8_bytes`)."""
+
+
 class PauseUntil2(BaseModel):
     """
     The page's URL matches `url`.
@@ -14597,6 +14770,35 @@ class RequestSeed(BaseModel):
     """
     url: str
     """Its URL."""
+
+
+class ResolvedPassage(BaseModel):
+    """
+    A passage citation resolved against an authorized original document and
+    matching extraction.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    end: Annotated[int, Field(ge=0)]
+    """Exclusive end byte offset in UTF-8 bytes."""
+    excerpt: str
+    """Exact resolved excerpt at `[start, end)`."""
+    extraction: ExtractionIdentity
+    """Verified extraction rules and version."""
+    heading_path: list[str]
+    """Enclosing heading hierarchy from outermost to innermost."""
+    page: Annotated[int | None, Field(ge=0)] = None
+    """1-based page number when present."""
+    source_sha256: str
+    """Verified observed source SHA-256 hex digest."""
+    start: Annotated[int, Field(ge=0)]
+    """Inclusive start byte offset in UTF-8 bytes."""
+    unit: RangeUnit
+    """Explicit offset unit (`utf8_bytes`)."""
 
 
 class ResponseOrigin1(BaseModel):
@@ -16404,6 +16606,8 @@ class FormatsRequest(BaseModel):
 
     Experimental: outside semver until it is promoted (ADR 0030).
     """
+    passages: Asked | None = None
+    """Cited passages with source and extraction identity and UTF-8 byte ranges."""
     tables: Asked | None = None
     """
     The page's tables, as rows of cells.
@@ -16893,6 +17097,50 @@ class PageReadParams(BaseModel):
     """The fields, by name."""
     page_id: PageId
     """The page."""
+
+
+class Passage(BaseModel):
+    """
+    One passage of the document's canonical extraction, carrying its verifiable
+    citation, heading hierarchy, optional page number, and exact excerpt.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    citation: PassageRef
+    """Verifiable citation reference for this exact occurrence."""
+    excerpt: str
+    """Exact UTF-8 slice at `[citation.start, citation.end)`."""
+    heading_path: list[str]
+    """Enclosing heading hierarchy from outermost to innermost."""
+    kind: PassageKind
+    """Structural block kind."""
+    page: Annotated[int | None, Field(ge=0)] = None
+    """1-based page number when present."""
+
+
+class Passages(BaseModel):
+    """
+    The passages extracted from one observation of a page, returned when
+    `formats.passages` is requested.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    extraction: ExtractionIdentity
+    """Extraction rules and version that produced the canonical Markdown."""
+    passages: list[Passage]
+    """Extracted passages in document order (or ranked order when a query is set)."""
+    source_sha256: str
+    """Observed source document SHA-256 hex digest."""
+    unavailable_ranges: list[UnavailableRange] | None = None
+    """Unavailable spans in canonical coordinates (empty when all content is available)."""
 
 
 class PluginIndex(BaseModel):
@@ -17583,7 +17831,8 @@ class DatasetRecord(BaseModel):
 
 class FormatsParams(BaseModel):
     """
-    What `page.formats` takes: the page, and the formats it asks for.
+    What `page.formats` takes: the page, the formats it asks for, and an
+    optional passage citation to resolve.
 
     Experimental: outside semver until it is promoted (ADR 0030).
     """
@@ -17595,6 +17844,8 @@ class FormatsParams(BaseModel):
     """The formats."""
     page_id: PageId
     """The page."""
+    resolve: PassageRef | None = None
+    """Resolve a passage citation."""
 
 
 class PluginIndexImportParams(BaseModel):
@@ -18346,6 +18597,10 @@ class PageFormats(BaseModel):
     """Its media sources, when the request asked for them."""
     metadata: Metadata | None = None
     """Its metadata, when the request asked for it."""
+    passages: Passages | None = None
+    """Cited passages of the extraction, when requested."""
+    resolved: ResolvedPassage | None = None
+    """Resolved passage when `resolve` was supplied on `page.formats`."""
     tables: list[Table] | None = None
     """Its tables, when the request asked for them."""
     text: str | None = None

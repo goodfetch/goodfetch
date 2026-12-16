@@ -590,6 +590,11 @@ impl ErrorCode {
     /// A page function's result, or its argument, holds a value outside JSON, such as a DOM node, `NaN`, `Infinity`, a function, a `Map`, a `BigInt` or a cycle, which Playwright would have turned into `undefined`, silently. The details name the first such value's path from `$`, its kind and the fix: return the JSON the program needs, such as an element's text or attribute instead of the element.
     pub const PAGE_VALUE_INVALID: Self = ErrorCode::from_static("page_value_invalid");
 
+    /// `passage_invalid`, in the `program` group, not retryable.
+    ///
+    /// The passage citation cannot be resolved against the observed document and extraction (changed source, mismatched extraction rules or version, invalid UTF-8 byte range, unavailable content, or excerpt mismatch).
+    pub const PASSAGE_INVALID: Self = ErrorCode::from_static("passage_invalid");
+
     /// `path_not_writable`, in the `program` group, not retryable.
     ///
     /// The path the program chose cannot be written for a reason the path causes: permission denied, a read-only filesystem, a folder at the path, a file where a parent folder should be, a name the filesystem refuses, a file too large for that filesystem, or a path not found once its parents are made. No partial file is left. Change the path.
@@ -1201,6 +1206,7 @@ impl ErrorCode {
         Self::PAGE_MEMORY_EXCEEDED,
         Self::PAGE_NAVIGATED_DURING_CALL,
         Self::PAGE_VALUE_INVALID,
+        Self::PASSAGE_INVALID,
         Self::PATH_NOT_WRITABLE,
         Self::PATH_UNSAFE,
         Self::PATTERN_UNSUPPORTED,

@@ -20,7 +20,7 @@ use goodfetch_extractor::BuiltIn;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::{
     Asked, CONTENT_EXTRACTOR, FormatsRequest, HtmlFormat, HtmlKind, HtmlOptions, MainContent,
-    MarkdownContent, MarkdownFormat, PageFormats,
+    MainContentSource, MarkdownContent, PASSAGE_INVALID, PageFormats, PassageRef,
 };
 use goodfetch_protocol::plugin::extractor::ExtractContentResult;
 use goodfetch_protocol::settings::TIMEOUT_PLUGIN;
@@ -88,6 +88,9 @@ pub(super) fn cleaned_request(
             kind: HtmlKind::Cleaned,
         })),
         text: None,
+        passages: asked
+            .passages
+            .filter(|_| asked.passages_content() == MarkdownContent::Full),
         ..asked
     })
 }
@@ -110,6 +113,7 @@ pub(super) async fn answered(
     run: &BrowserRun,
     plugin: Option<&str>,
     asked: FormatsRequest,
+    resolve: Option<&PassageRef>,
     mut read: PageFormats,
     raw: Option<String>,
 ) -> Result<PageFormats, CallError> {
@@ -119,7 +123,7 @@ pub(super) async fn answered(
     let cleaned = read.html.take().unwrap_or_default();
     let html = match asked.html.map(HtmlFormat::kind) {
         Some(HtmlKind::Cleaned) => Some(cleaned.clone()),
-        Some(HtmlKind::Raw) => raw,
+        Some(HtmlKind::Raw) => raw.clone(),
         Some(HtmlKind::Main) | None => None,
     };
     let url = Url::parse(&read.url).map_err(|error| {
@@ -144,6 +148,13 @@ pub(super) async fn answered(
         charging: &run.charging,
         trace: &run.trace,
     };
+    let needs_plugin_passages = (asked.passages.is_some()
+        && asked.passages_content() != MarkdownContent::Full)
+        || resolve.is_some();
+    let source_digest = needs_plugin_passages.then(|| {
+        let source_bytes = raw.as_deref().unwrap_or(&cleaned).as_bytes();
+        goodfetch_extractor::source_sha256(source_bytes)
+    });
     let ExtractContentResult { text, markdown, .. } =
         ExtractorDriver::new(&extractor, &accounts, &clock, &deadline)
             .content(&url, cleaned)
@@ -168,21 +179,105 @@ pub(super) async fn answered(
     )
     .await;
     let found = !text.trim().is_empty() || !markdown.trim().is_empty();
+    let canonical_plugin_md = needs_plugin_passages.then(|| markdown.clone());
+    let markdown_out = match asked.markdown {
+        Some(format) if format.content() == MarkdownContent::Full => read.markdown,
+        Some(format) => Some(if format.numbered_links() {
+            goodfetch_extractor::number_markdown_links(&markdown)
+        } else {
+            markdown
+        }),
+        None => None,
+    };
+    let (passages, resolved) = match (source_digest, canonical_plugin_md) {
+        (Some(digest), Some(canonical_plugin_md)) => plugin_passages_and_resolve(
+            name,
+            asked,
+            resolve,
+            found,
+            &digest,
+            canonical_plugin_md,
+            read.passages,
+            read.resolved,
+        )?,
+        _ => (read.passages, read.resolved),
+    };
     Ok(PageFormats {
         main_content: Some(if found {
             MainContent::Found
         } else {
             MainContent::None
         }),
-        markdown: match asked.markdown.map(MarkdownFormat::content) {
-            Some(MarkdownContent::Full) => read.markdown,
-            Some(MarkdownContent::Main | MarkdownContent::Fit) => Some(markdown),
-            None => None,
-        },
+        markdown: markdown_out,
         html,
         text: asked.text.map(|Asked| text),
+        passages,
+        resolved,
         ..read
     })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper isolating plugin passage extraction and citation resolution"
+)]
+fn plugin_passages_and_resolve(
+    name: &str,
+    asked: FormatsRequest,
+    resolve: Option<&PassageRef>,
+    found: bool,
+    digest: &str,
+    canonical_plugin_md: String,
+    existing_passages: Option<goodfetch_protocol::page::Passages>,
+    existing_resolved: Option<goodfetch_protocol::page::ResolvedPassage>,
+) -> Result<
+    (
+        Option<goodfetch_protocol::page::Passages>,
+        Option<goodfetch_protocol::page::ResolvedPassage>,
+    ),
+    CallError,
+> {
+    let content = asked.passages_content();
+    let src = if found {
+        MainContentSource::Extractor
+    } else {
+        MainContentSource::None
+    };
+    let identity = goodfetch_extractor::passages::extraction_identity(
+        goodfetch_extractor::ExtractorIdentity {
+            name: std::borrow::Cow::Owned(name.to_owned()),
+            version: std::borrow::Cow::Borrowed("plugin"),
+            readability: std::borrow::Cow::Borrowed("none"),
+        },
+        content,
+        None,
+        src,
+    );
+    let canonical = goodfetch_extractor::CanonicalExtraction {
+        markdown: canonical_plugin_md,
+        page_spans: Vec::new(),
+        unavailable_ranges: Vec::new(),
+    };
+    let passages = if asked.passages.is_some() && content != MarkdownContent::Full {
+        Some(goodfetch_extractor::extract_passages(
+            &canonical,
+            digest.to_owned(),
+            identity.clone(),
+        ))
+    } else {
+        existing_passages
+    };
+    let resolved = if let Some(citation) = resolve {
+        let resolved =
+            goodfetch_extractor::resolve_in_canonical(citation, &canonical, digest, identity)
+                .map_err(|details| {
+                    CallError::new(&PASSAGE_INVALID, details.message.clone(), &details)
+                })?;
+        Some(resolved)
+    } else {
+        existing_resolved
+    };
+    Ok((passages, resolved))
 }
 
 #[cfg(test)]

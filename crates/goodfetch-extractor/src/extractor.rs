@@ -13,11 +13,46 @@
 //! they were handed it, which the composition reads its landmarks fallback
 //! from when they find nothing, so it copies no tree for it (#2639).
 
+use std::borrow::Cow;
 use std::fmt::{self, Debug, Formatter};
 
 use dom_query::{NodeId, NodeRef};
 use dom_smoothie::{Kept, ParsePolicy, Readability};
 use goodfetch_counted_work::{CountedWork, ParsedHtml, Row};
+
+/// Version string of the built-in `dom_smoothie` Extractor rules (`#4864`).
+pub const DOM_SMOOTHIE_EXTRACTOR_VERSION: &str = "1";
+
+/// Version string of the built-in `trafilatura` Extractor rules (`#4864`).
+pub const TRAFILATURA_EXTRACTOR_VERSION: &str = "1";
+
+/// Name, version, and readability mode identifying an [`Extractor`] for passage
+/// citations (`#4864`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtractorIdentity {
+    /// Extractor name (`dom_smoothie`, `trafilatura`, or plugin/custom name).
+    pub name: Cow<'static, str>,
+    /// Extractor version string.
+    pub version: Cow<'static, str>,
+    /// Readability attempt mode (`retry`, `single_attempt`, or `none`).
+    pub readability: Cow<'static, str>,
+}
+
+impl ExtractorIdentity {
+    /// Zero-allocation static identity for built-in extractors.
+    #[must_use]
+    pub const fn borrowed(
+        name: &'static str,
+        version: &'static str,
+        readability: &'static str,
+    ) -> Self {
+        Self {
+            name: Cow::Borrowed(name),
+            version: Cow::Borrowed(version),
+            readability: Cow::Borrowed(readability),
+        }
+    }
+}
 
 /// The outcome of a text-only main-content pass that never copies the
 /// document tree (`F1.tree_copies` stays 0).
@@ -36,6 +71,12 @@ pub enum MainText {
 /// A main-content step: the document's tree in, which it consumes, its
 /// main content out as a tree and as text.
 pub trait Extractor: Sync {
+    /// Name, version, and readability mode identifying this extraction step for
+    /// passage citations (`#4864`).
+    fn identity(&self) -> ExtractorIdentity {
+        ExtractorIdentity::borrowed("custom", "1", "none")
+    }
+
     /// The main content of `document`, the tree of the page at `url`; none
     /// when the step finds none. A document with no text outside its
     /// navigation landmarks never reaches it: the composition answers none
@@ -303,6 +344,17 @@ impl DomSmoothie {
 }
 
 impl Extractor for DomSmoothie {
+    fn identity(&self) -> ExtractorIdentity {
+        ExtractorIdentity::borrowed(
+            "dom_smoothie",
+            DOM_SMOOTHIE_EXTRACTOR_VERSION,
+            match self.0 {
+                Attempts::Retry => "retry",
+                Attempts::SingleAttempt => "single_attempt",
+            },
+        )
+    }
+
     #[expect(
         clippy::disallowed_methods,
         reason = "ADR 0138: re-wraps the tree dom-smoothie took through into_inner"
@@ -430,6 +482,10 @@ impl Trafilatura {
 }
 
 impl Extractor for Trafilatura {
+    fn identity(&self) -> ExtractorIdentity {
+        ExtractorIdentity::borrowed("trafilatura", TRAFILATURA_EXTRACTOR_VERSION, "none")
+    }
+
     fn main_content(&self, document: ParsedHtml, url: &str) -> Option<Found> {
         rs_trafilatura::extract_document_with_options(document.into_inner(), &Self::options(url))
             .ok()?

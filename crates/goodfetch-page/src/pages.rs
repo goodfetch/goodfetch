@@ -2008,6 +2008,7 @@ impl BrowserPages for Opener {
             FormatsParams {
                 page_id: page_id.clone(),
                 formats: request,
+                resolve: None,
             },
             None,
         ))
@@ -3768,7 +3769,12 @@ impl Pages {
     ) -> Result<PageFormats, CallError> {
         if let Some(served) = self.product.document(&params.page_id) {
             return self
-                .served_formats(&params.page_id, params.formats, &served)
+                .served_formats(
+                    &params.page_id,
+                    params.formats,
+                    params.resolve.as_ref(),
+                    &served,
+                )
                 .await;
         }
         let deadline = |page: &OpenPage| page.driver.navigation_deadline(None);
@@ -3784,6 +3790,7 @@ impl Pages {
             )
             .await?;
         let request = params.formats;
+        let resolve = params.resolve;
         let (_, session) = self.sessions.own_settings(&page.session)?;
         let resolved = page.run.identity.settings().map(RunSettings::resolved);
         let label = page.driver.value().extractor();
@@ -3800,26 +3807,43 @@ impl Pages {
         let cosmetic = page.owner.interception().cosmetic();
         let hidden = page.owner.hiding().runner_hidden();
         let work = page.run.identity.metrics().counted_work().clone();
-        let ((formats, read), raw) = page
+        let resolve_for_built_in = if plugin.is_some() {
+            None
+        } else {
+            resolve.clone()
+        };
+        let keep_raw =
+            raw || (plugin.is_some() && (request.passages.is_some() || resolve.is_some()));
+        let (read_result, raw) = page
             .run
             .identity
             .owner()
             .analysis(page.run.identity.metrics().counted_work(), move || {
-                let raw = raw.then(|| Serialization::Dom.as_content(&document.html));
-                let read = clean_up::read(clean_up::ReadRequest {
-                    document: &document,
-                    kept: None,
-                    serialization: Serialization::Dom,
-                    request: read_request,
-                    extractor: extractor.extractor(),
-                    measure,
-                    cosmetic: cosmetic.as_ref(),
-                    hidden: &hidden,
-                    work: &work,
-                });
+                let raw = keep_raw.then(|| Serialization::Dom.as_content(&document.html));
+                let read = clean_up::read_with_resolve(
+                    clean_up::ReadRequest {
+                        document: &document,
+                        kept: None,
+                        serialization: Serialization::Dom,
+                        request: read_request,
+                        extractor: extractor.extractor(),
+                        measure,
+                        cosmetic: cosmetic.as_ref(),
+                        hidden: &hidden,
+                        work: &work,
+                    },
+                    resolve_for_built_in.as_ref(),
+                );
                 (read, raw)
             })
             .await;
+        let (formats, read) = read_result.map_err(|details| {
+            CallError::new(
+                &goodfetch_protocol::page::PASSAGE_INVALID,
+                details.message.clone(),
+                &details,
+            )
+        })?;
         if let Some(read) = read {
             page.owner
                 .interception()
@@ -3828,7 +3852,15 @@ impl Pages {
                 record_formats_provenance(&page, entry).await;
             }
         }
-        plugin_extractor::answered(&page.run, plugin.as_deref(), request, formats, raw).await
+        plugin_extractor::answered(
+            &page.run,
+            plugin.as_deref(),
+            request,
+            resolve.as_ref(),
+            formats,
+            raw,
+        )
+        .await
     }
 
     /// Reads `request` from a fetch-tier `served` document, using any
@@ -3837,13 +3869,15 @@ impl Pages {
         &self,
         page_id: &PageId,
         request: FormatsRequest,
+        resolve: Option<&goodfetch_protocol::page::PassageRef>,
         served: &crate::page_value::ServedDocument,
     ) -> Result<PageFormats, CallError> {
         let identity = &served.run.identity;
         tracing::Span::current().record("run_id", identity.id().as_str());
         // Formats read ahead in the document's hand-off answer a call
         // asking for them (issue 2189).
-        if let Some(ahead) = &served.formats
+        if resolve.is_none()
+            && let Some(ahead) = &served.formats
             && let Some(formats) = ahead.answers(request)
         {
             served.removed_fields.record(ahead.removed_fields());
@@ -3866,9 +3900,10 @@ impl Pages {
             .trace
             .logs_provenance()
             .then(|| clean_up::ShareMeasure::of(resolved));
+        let reads_nothing = clean_up::reads_nothing(&request) && resolve.is_none();
         // A request that reads nothing takes no cosmetic rule, so it
         // loads no Filter list (#2573).
-        let cosmetic = if clean_up::reads_nothing(&request) {
+        let cosmetic = if reads_nothing {
             None
         } else {
             self.interception
@@ -3876,25 +3911,29 @@ impl Pages {
                 .await
         };
         let work = identity.metrics().counted_work().clone();
+        let resolve_owned = resolve.cloned();
         let read = move |kept: Option<&ParsedHtml>| {
-            clean_up::read(clean_up::ReadRequest {
-                document: &document,
-                kept,
-                serialization: Serialization::Served,
-                request,
-                extractor: extractor.extractor(),
-                measure,
-                cosmetic: cosmetic.as_ref(),
-                hidden: &[],
-                work: &work,
-            })
+            clean_up::read_with_resolve(
+                clean_up::ReadRequest {
+                    document: &document,
+                    kept,
+                    serialization: Serialization::Served,
+                    request,
+                    extractor: extractor.extractor(),
+                    measure,
+                    cosmetic: cosmetic.as_ref(),
+                    hidden: &[],
+                    work: &work,
+                },
+                resolve_owned.as_ref(),
+            )
         };
         // A page whose handler's reads keep its untouched tree reads a
         // copy of it, on its owner (ADR 0138); any other parses it.
-        let (formats, read) = match &served.tree {
+        let read_result = match &served.tree {
             // A request that reads nothing of the page needs no tree
             // and no blocking thread (issue 2189).
-            _ if clean_up::reads_nothing(&request) => read(None),
+            _ if reads_nothing => read(None),
             // Its tree is gone only as its Run stops, or after a read
             // of it panicked.
             Some(tree) => tree
@@ -3906,6 +3945,13 @@ impl Pages {
                 identity.owner().analysis(counted, move || read(None)).await
             }
         };
+        let (formats, read) = read_result.map_err(|details| {
+            CallError::new(
+                &goodfetch_protocol::page::PASSAGE_INVALID,
+                details.message.clone(),
+                &details,
+            )
+        })?;
         if let Some(read) = read {
             served.removed_fields.record(read.removed_fields());
             if let Some(entry) = read.entry(page_id, None) {

@@ -111,9 +111,13 @@ impl Demand<'_> {
             Product::CleanedHtml => formats
                 .html
                 .is_some_and(|format| format.kind() == HtmlKind::Cleaned),
-            Product::FullMarkdown => formats
-                .markdown
-                .is_some_and(|format| format.content() == MarkdownContent::Full),
+            Product::FullMarkdown => {
+                formats
+                    .markdown
+                    .is_some_and(|format| format.content() == MarkdownContent::Full)
+                    || (formats.passages.is_some()
+                        && formats.passages_content() == MarkdownContent::Full)
+            }
             Product::Images => formats.images.is_some(),
             Product::Media => formats.media.is_some(),
             Product::Tables => formats.tables.is_some(),

@@ -256,6 +256,7 @@ fn run_dhat_per_page(options: &BrickRunOptions) -> Result<WorkerOutput, MicroErr
         html: Some(HtmlFormat::Asked(Asked)),
         markdown: Some(MarkdownFormat::Options(MarkdownOptions {
             content: MarkdownContent::Fit,
+            numbered_links: false,
         })),
         text: Some(Asked),
         ..FormatsRequest::default()

@@ -20,7 +20,7 @@ use goodfetch_protocol::foxhound::read::{CrawlReadParams, CrawlReadResult};
 use goodfetch_protocol::foxhound::settings::DATASET_RECORDS;
 use goodfetch_protocol::page::{
     Asked, Contacts, FormatsRequest, Image, Link, MainContent, MarkdownFormat, Media, Metadata,
-    Table,
+    Passages, Table,
 };
 use goodfetch_protocol::point_in_time;
 use goodfetch_protocol::settings::{
@@ -291,6 +291,11 @@ fn assemble(
     } else {
         None
     };
+    let passages = if requested.passages.is_some() {
+        take_typed::<Passages>(&mut map, "passages")
+    } else {
+        None
+    };
 
     let (title, metadata) = if effective.metadata.is_some() {
         match take_typed::<Metadata>(&mut map, "metadata") {
@@ -320,6 +325,7 @@ fn assemble(
         tables,
         metadata,
         contacts,
+        passages,
         fields: map,
         seed,
         outcome,

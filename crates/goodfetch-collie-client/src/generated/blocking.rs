@@ -782,7 +782,7 @@ impl Page {
         crate::blocking::Call::new(self.inner.evaluate(function), self.inner.host.runtime())
     }
 
-    /// Reads the formats a request names from the page's current document, each read from one serialization of it, and answers only those, with the document's URL, its base URL and, when a format it names is read from the main content (`markdown` of the main content or fit, `html` of the main content, `text`), whether the document has main content. A document with no main content answers those formats empty and `main_content: "none"`, a value. It needs neither layout nor pixels, so every tier serves it.
+    /// Reads requested formats and optional cited passages from one serialization of the page's document, returning `url`, `base_url`, and `main_content` (`found`|`none`) when main content is read. Optionally resolves a passage citation. Works on every tier.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
     ///
@@ -1833,6 +1833,15 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::FillParams> {
     /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn force(self, force: bool) -> Self {
         self.edit(move |request| request.force = Some(force))
+    }
+}
+
+impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::FormatsParams> {
+    /// Resolve a passage citation.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn resolve(self, resolve: ::goodfetch_protocol::page::passages::PassageRef) -> Self {
+        self.edit(move |request| request.resolve = Some(resolve))
     }
 }
 

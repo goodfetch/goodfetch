@@ -644,13 +644,16 @@ class AsyncPage(AsyncPageLocators):
             params.world = None if world is None else models.World(world)
         return result_of(models.Evaluated, await self._host.call("page.evaluate", params)).value
 
-    async def formats(self, formats: models.FormatsRequest) -> models.PageFormats:
-        """Reads the formats a request names from the page's current document, each read from one serialization of it, and answers only those, with the document's URL, its base URL and, when a format it names is read from the main content (`markdown` of the main content or fit, `html` of the main content, `text`), whether the document has main content. A document with no main content answers those formats empty and `main_content: "none"`, a value. It needs neither layout nor pixels, so every tier serves it.
+    async def formats(self, formats: models.FormatsRequest, *, resolve: models.PassageRef | NotGiven = not_given) -> models.PageFormats:
+        """Reads requested formats and optional cited passages from one serialization of the page's document, returning `url`, `base_url`, and `main_content` (`found`|`none`) when main content is read. Optionally resolves a passage citation. Works on every tier.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("page.formats")
-        return result_of(models.PageFormats, await self._host.call("page.formats", models.FormatsParams(page_id=self._host.id, formats=formats)))
+        params = models.FormatsParams(page_id=self._host.id, formats=formats)
+        if not isinstance(resolve, NotGiven):
+            params.resolve = resolve
+        return result_of(models.PageFormats, await self._host.call("page.formats", params))
 
     async def go_back(self, *, timeout: timedelta | None | NotGiven = not_given) -> AsyncResponse | None:
         """Goes back one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go back to. The back/forward cache is off, so a document always loads again (ADR 0121). A navigation past its `timeout`, or `timeout.navigation` without one, raises `deadline_exceeded`.
@@ -1951,13 +1954,16 @@ class Page(PageLocators):
             params.world = None if world is None else models.World(world)
         return result_of(models.Evaluated, self._host.call("page.evaluate", params)).value
 
-    def formats(self, formats: models.FormatsRequest) -> models.PageFormats:
-        """Reads the formats a request names from the page's current document, each read from one serialization of it, and answers only those, with the document's URL, its base URL and, when a format it names is read from the main content (`markdown` of the main content or fit, `html` of the main content, `text`), whether the document has main content. A document with no main content answers those formats empty and `main_content: "none"`, a value. It needs neither layout nor pixels, so every tier serves it.
+    def formats(self, formats: models.FormatsRequest, *, resolve: models.PassageRef | NotGiven = not_given) -> models.PageFormats:
+        """Reads requested formats and optional cited passages from one serialization of the page's document, returning `url`, `base_url`, and `main_content` (`found`|`none`) when main content is read. Optionally resolves a passage citation. Works on every tier.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("page.formats")
-        return result_of(models.PageFormats, self._host.call("page.formats", models.FormatsParams(page_id=self._host.id, formats=formats)))
+        params = models.FormatsParams(page_id=self._host.id, formats=formats)
+        if not isinstance(resolve, NotGiven):
+            params.resolve = resolve
+        return result_of(models.PageFormats, self._host.call("page.formats", params))
 
     def go_back(self, *, timeout: timedelta | None | NotGiven = not_given) -> Response | None:
         """Goes back one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go back to. The back/forward cache is off, so a document always loads again (ADR 0121). A navigation past its `timeout`, or `timeout.navigation` without one, raises `deadline_exceeded`.

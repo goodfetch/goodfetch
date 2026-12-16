@@ -1,0 +1,259 @@
+//! Passage citations and resolution contracts (spec #4757, ticket #4864):
+//! versioned references to exact occurrences inside a named extraction, with
+//! observed source digest, extraction rules and version, heading hierarchy,
+//! optional page identity, half-open UTF-8 byte ranges, and typed rejection
+//! reasons.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use super::MarkdownContent;
+use crate::catalog::{ErrorCodeDefinition, ErrorGroup, ProtocolVersion};
+
+const ARRIVED_IN: ProtocolVersion = ProtocolVersion { major: 0, minor: 1 };
+
+/// `passage_invalid`: a passage citation could not be resolved against the
+/// observed document or extraction.
+pub const PASSAGE_INVALID: ErrorCodeDefinition = ErrorCodeDefinition {
+    name: "passage_invalid",
+    description: "The passage citation cannot be resolved against the observed document and extraction (changed source, mismatched extraction rules or version, invalid UTF-8 byte range, unavailable content, or excerpt mismatch).",
+    group: ErrorGroup::Program,
+    retryable: false,
+    exit_code: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// The explicit offset unit of a passage citation range.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RangeUnit {
+    /// Half-open byte offsets (`[start, end)`) in UTF-8 bytes at valid character
+    /// boundaries of the canonical extracted Markdown.
+    #[default]
+    Utf8Bytes,
+}
+
+/// Which source produced the extracted Markdown content for an extraction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MainContentSource {
+    /// The chosen built-in or plugin Extractor found Main content.
+    Extractor,
+    /// The Extractor found nothing, so the supported landmarks fallback
+    /// supplied Main content.
+    Fallback,
+    /// Whole cleaned body (`content: "full"`).
+    Full,
+    /// The document has no Main content (`main_content: "none"`).
+    None,
+}
+
+/// The extraction rules and version that produced a document's canonical
+/// Markdown before link numbering, ranking, or context repetition.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExtractionIdentity {
+    /// Canonical stable identifier encoding extractor, version, content mode,
+    /// readability mode, rules version, and Clean-up rules version.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub id: String,
+    /// Effective Extractor name (e.g. `dom_smoothie`, `trafilatura`, or plugin name).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub extractor: String,
+    /// Extractor version string.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub extractor_version: String,
+    /// Markdown content slice (`main`, `full`, or `fit`).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub content: MarkdownContent,
+    /// Effective readability attempt mode (`retry`, `single_attempt`, or `none`).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub readability: String,
+    /// Passage and Markdown extraction rules version.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub rules_version: String,
+    /// Clean-up rules version digest when cosmetic removal ran; `null` when none ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String", extend("arrived_in" = "0.1"))]
+    pub clean_up_version: Option<String>,
+    /// Whether Main content came from the Extractor, supported fallback, full body, or none.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub main_content_source: MainContentSource,
+}
+
+/// A verifiable reference to one exact occurrence inside an identified
+/// extraction, using half-open UTF-8 byte offsets before link numbering,
+/// ranking, or added context.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PassageRef {
+    /// Observed source document SHA-256 hex digest.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub source_sha256: String,
+    /// Canonical extraction identity (`ExtractionIdentity::id`).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub extraction: String,
+    /// Inclusive start byte offset in UTF-8 bytes.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub start: u64,
+    /// Exclusive end byte offset in UTF-8 bytes.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub end: u64,
+    /// Explicit offset unit (`utf8_bytes`).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub unit: RangeUnit,
+    /// 1-based page number when the document carries page structure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u32", extend("arrived_in" = "0.1"))]
+    pub page: Option<u32>,
+    /// Expected exact excerpt at `[start, end)`; verified when supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String", extend("arrived_in" = "0.1"))]
+    pub excerpt: Option<String>,
+}
+
+/// A range in canonical extraction coordinates that represents unavailable
+/// content (for example an unavailable page in a multi-page document).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UnavailableRange {
+    /// Inclusive start byte offset in UTF-8 bytes.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub start: u64,
+    /// Exclusive end byte offset in UTF-8 bytes.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub end: u64,
+    /// Explicit offset unit (`utf8_bytes`).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub unit: RangeUnit,
+    /// 1-based page number when the unavailable span belongs to a page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u32", extend("arrived_in" = "0.1"))]
+    pub page: Option<u32>,
+    /// Human-readable reason the span is unavailable.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub reason: String,
+}
+
+/// The structural kind of an extracted passage unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PassageKind {
+    /// An ATX heading when a section has no body block.
+    Heading,
+    /// A prose paragraph.
+    Paragraph,
+    /// A fenced code block.
+    CodeBlock,
+    /// A GFM table.
+    Table,
+    /// A Markdown list.
+    List,
+    /// A Markdown blockquote.
+    Blockquote,
+}
+
+/// One passage of the document's canonical extraction, carrying its verifiable
+/// citation, heading hierarchy, optional page number, and exact excerpt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Passage {
+    /// Verifiable citation reference for this exact occurrence.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub citation: PassageRef,
+    /// Structural block kind.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub kind: PassageKind,
+    /// Enclosing heading hierarchy from outermost to innermost.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub heading_path: Vec<String>,
+    /// 1-based page number when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u32", extend("arrived_in" = "0.1"))]
+    pub page: Option<u32>,
+    /// Exact UTF-8 slice at `[citation.start, citation.end)`.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub excerpt: String,
+}
+
+/// The passages extracted from one observation of a page, returned when
+/// `formats.passages` is requested.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Passages {
+    /// Observed source document SHA-256 hex digest.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub source_sha256: String,
+    /// Extraction rules and version that produced the canonical Markdown.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub extraction: ExtractionIdentity,
+    /// Extracted passages in document order (or ranked order when a query is set).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub passages: Vec<Passage>,
+    /// Unavailable spans in canonical coordinates (empty when all content is available).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub unavailable_ranges: Vec<UnavailableRange>,
+}
+
+/// A passage citation resolved against an authorized original document and
+/// matching extraction.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ResolvedPassage {
+    /// Verified observed source SHA-256 hex digest.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub source_sha256: String,
+    /// Verified extraction rules and version.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub extraction: ExtractionIdentity,
+    /// Enclosing heading hierarchy from outermost to innermost.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub heading_path: Vec<String>,
+    /// 1-based page number when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u32", extend("arrived_in" = "0.1"))]
+    pub page: Option<u32>,
+    /// Explicit offset unit (`utf8_bytes`).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub unit: RangeUnit,
+    /// Inclusive start byte offset in UTF-8 bytes.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub start: u64,
+    /// Exclusive end byte offset in UTF-8 bytes.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub end: u64,
+    /// Exact resolved excerpt at `[start, end)`.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub excerpt: String,
+}
+
+/// Why resolving a [`PassageRef`] was rejected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PassageRejectionReason {
+    /// The observed source digest differs from the citation's `source_sha256`.
+    SourceChanged,
+    /// The effective Extractor, its version, content mode, readability mode,
+    /// rules version, or Clean-up rules version differs from the citation.
+    ExtractionMismatch,
+    /// The range is empty, out of bounds, bisects a UTF-8 character, or does
+    /// not match the cited page.
+    InvalidRange,
+    /// The range overlaps or crosses unavailable content.
+    UnavailableContent,
+    /// The resolved slice does not match the citation's expected excerpt.
+    ExcerptMismatch,
+}
+
+/// Typed details carried by [`PASSAGE_INVALID`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PassageInvalidDetails {
+    /// Machine-readable rejection reason.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub reason: PassageRejectionReason,
+    /// Diagnostic explanation.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub message: String,
+}

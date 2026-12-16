@@ -232,6 +232,7 @@ details! {
     crate::page::functions::PageValueInvalidDetails => ErrorCode::PAGE_VALUE_INVALID,
     crate::page::identity::SavedIdentityMismatchDetails => ErrorCode::SAVED_IDENTITY_MISMATCH,
     crate::page::identity::SavedIdentityNotFoundDetails => ErrorCode::SAVED_IDENTITY_NOT_FOUND,
+    crate::page::passages::PassageInvalidDetails => ErrorCode::PASSAGE_INVALID,
     crate::page::pause::HumanPauseDeclinedDetails => ErrorCode::HUMAN_PAUSE_DECLINED,
     crate::page::session::DomainNotAllowedDetails => ErrorCode::DOMAIN_NOT_ALLOWED,
     crate::page::session::SessionNotSavableDetails => ErrorCode::SESSION_NOT_SAVABLE,

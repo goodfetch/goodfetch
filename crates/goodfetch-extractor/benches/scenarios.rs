@@ -113,6 +113,7 @@ fn every_format() -> FormatsRequest {
     FormatsRequest {
         markdown: Some(MarkdownFormat::Options(MarkdownOptions {
             content: MarkdownContent::Fit,
+            numbered_links: false,
         })),
         html: Some(HtmlFormat::Asked(Asked)),
         text: Some(Asked),
@@ -122,12 +123,16 @@ fn every_format() -> FormatsRequest {
         tables: Some(Asked),
         metadata: Some(Asked),
         contacts: Some(Asked),
+        passages: None,
     }
 }
 
 fn markdown_only(content: MarkdownContent) -> FormatsRequest {
     FormatsRequest {
-        markdown: Some(MarkdownFormat::Options(MarkdownOptions { content })),
+        markdown: Some(MarkdownFormat::Options(MarkdownOptions {
+            content,
+            numbered_links: false,
+        })),
         ..FormatsRequest::default()
     }
 }

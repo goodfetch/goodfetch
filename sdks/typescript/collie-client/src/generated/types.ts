@@ -1396,6 +1396,24 @@ export type World = "main" | "isolated";
  */
 export type Position = number;
 /**
+ * How much of the page a Markdown format holds.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "MarkdownContent".
+ */
+export type MarkdownContent = "main" | "full" | "fit";
+/**
+ * Which source produced the extracted Markdown content for an extraction.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "MainContentSource".
+ */
+export type MainContentSource = "extractor" | "fallback" | "full" | "none";
+/**
  * What finds a field's element, named by `kind`: a CSS selector or an
  * `XPath` expression, each read alike on every tier, a page a fetch tier
  * serves from its document reading it as a browser reads it.
@@ -1516,14 +1534,14 @@ export type HtmlKind = "raw" | "cleaned" | "main";
  */
 export type MarkdownFormat = Asked | MarkdownOptions;
 /**
- * How much of the page a Markdown format holds.
+ * The explicit offset unit of a passage citation range.
  *
  * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
- * via the `definition` "MarkdownContent".
+ * via the `definition` "RangeUnit".
  */
-export type MarkdownContent = "main" | "full" | "fit";
+export type RangeUnit = "utf8_bytes";
 /**
  * A Notification event's `snake_case` name: one of Collie's, or another Product's or a newer engine's, which a reader keeps as received.
  *
@@ -2212,6 +2230,15 @@ export type PageEventName =
  */
 export type PageField = ValueField | ListField | RowsField;
 /**
+ * The structural kind of an extracted passage unit.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PassageKind".
+ */
+export type PassageKind = "heading" | "paragraph" | "code_block" | "table" | "list" | "blockquote";
+/**
  * The handlers a program gives a page, which `page_handler_failed` names.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -2379,6 +2406,14 @@ export type PageValueKind =
   | "regexp"
   | "error"
   | "object";
+/**
+ * Why resolving a [`PassageRef`] was rejected.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PassageRejectionReason".
+ */
+export type PassageRejectionReason =
+  "source_changed" | "extraction_mismatch" | "invalid_range" | "unavailable_content" | "excerpt_mismatch";
 /**
  * What makes a name or path unsafe.
  *
@@ -7291,6 +7326,50 @@ export interface ExtractHandlerFailedDetails {
   handler?: string | null;
 }
 /**
+ * The extraction rules and version that produced a document's canonical
+ * Markdown before link numbering, ranking, or context repetition.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ExtractionIdentity".
+ */
+export interface ExtractionIdentity {
+  /**
+   * Clean-up rules version digest when cosmetic removal ran; `null` when none ran.
+   */
+  cleanUpVersion?: string;
+  /**
+   * Markdown content slice (`main`, `full`, or `fit`).
+   */
+  content: MarkdownContent;
+  /**
+   * Effective Extractor name (e.g. `dom_smoothie`, `trafilatura`, or plugin name).
+   */
+  extractor: string;
+  /**
+   * Extractor version string.
+   */
+  extractorVersion: string;
+  /**
+   * Canonical stable identifier encoding extractor, version, content mode,
+   * readability mode, rules version, and Clean-up rules version.
+   */
+  id: string;
+  /**
+   * Whether Main content came from the Extractor, supported fallback, full body, or none.
+   */
+  mainContentSource: MainContentSource;
+  /**
+   * Effective readability attempt mode (`retry`, `single_attempt`, or `none`).
+   */
+  readability: string;
+  /**
+   * Passage and Markdown extraction rules version.
+   */
+  rulesVersion: string;
+}
+/**
  * What `extractor_unavailable` details.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -7432,7 +7511,8 @@ export interface FormatVersionUnsupportedDetails {
   supported: string;
 }
 /**
- * What `page.formats` takes: the page, and the formats it asks for.
+ * What `page.formats` takes: the page, the formats it asks for, and an
+ * optional passage citation to resolve.
  *
  * @experimental
  *
@@ -7448,6 +7528,10 @@ export interface FormatsParams {
    * The page.
    */
   pageId: PageId;
+  /**
+   * Resolve a passage citation.
+   */
+  resolve?: PassageRef;
 }
 /**
  * The formats a `page.formats` call asks for, each `true` or its options:
@@ -7492,6 +7576,10 @@ export interface FormatsRequest {
    */
   metadata?: Asked | null;
   /**
+   * Cited passages with source and extraction identity and UTF-8 byte ranges.
+   */
+  passages?: Asked;
+  /**
    * The page's tables, as rows of cells.
    */
   tables?: Asked | null;
@@ -7527,6 +7615,50 @@ export interface MarkdownOptions {
    * How much of the page it holds.
    */
   content: MarkdownContent;
+  /**
+   * Render stable numbered reference links and a reference list.
+   */
+  numberedLinks?: boolean;
+}
+/**
+ * A verifiable reference to one exact occurrence inside an identified
+ * extraction, using half-open UTF-8 byte offsets before link numbering,
+ * ranking, or added context.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PassageRef".
+ */
+export interface PassageRef {
+  /**
+   * Exclusive end byte offset in UTF-8 bytes.
+   */
+  end: number;
+  /**
+   * Expected exact excerpt at `[start, end)`; verified when supplied.
+   */
+  excerpt?: string;
+  /**
+   * Canonical extraction identity (`ExtractionIdentity::id`).
+   */
+  extraction: string;
+  /**
+   * 1-based page number when the document carries page structure.
+   */
+  page?: number;
+  /**
+   * Observed source document SHA-256 hex digest.
+   */
+  sourceSha256: string;
+  /**
+   * Inclusive start byte offset in UTF-8 bytes.
+   */
+  start: number;
+  /**
+   * Explicit offset unit (`utf8_bytes`).
+   */
+  unit: RangeUnit;
 }
 /**
  * The whole Notification.
@@ -11441,6 +11573,14 @@ export interface PageFormats {
    */
   metadata?: Metadata;
   /**
+   * Cited passages of the extraction, when requested.
+   */
+  passages?: Passages;
+  /**
+   * Resolved passage when `resolve` was supplied on `page.formats`.
+   */
+  resolved?: ResolvedPassage;
+  /**
    * Its tables, when the request asked for them.
    */
   tables?: Table[];
@@ -11452,6 +11592,138 @@ export interface PageFormats {
    * The document's URL, after redirects.
    */
   url: string;
+}
+/**
+ * The passages extracted from one observation of a page, returned when
+ * `formats.passages` is requested.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "Passages".
+ */
+export interface Passages {
+  /**
+   * Extraction rules and version that produced the canonical Markdown.
+   */
+  extraction: ExtractionIdentity;
+  /**
+   * Extracted passages in document order (or ranked order when a query is set).
+   */
+  passages: Passage[];
+  /**
+   * Observed source document SHA-256 hex digest.
+   */
+  sourceSha256: string;
+  /**
+   * Unavailable spans in canonical coordinates (empty when all content is available).
+   */
+  unavailableRanges?: UnavailableRange[];
+}
+/**
+ * One passage of the document's canonical extraction, carrying its verifiable
+ * citation, heading hierarchy, optional page number, and exact excerpt.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "Passage".
+ */
+export interface Passage {
+  /**
+   * Verifiable citation reference for this exact occurrence.
+   */
+  citation: PassageRef;
+  /**
+   * Exact UTF-8 slice at `[citation.start, citation.end)`.
+   */
+  excerpt: string;
+  /**
+   * Enclosing heading hierarchy from outermost to innermost.
+   */
+  headingPath: string[];
+  /**
+   * Structural block kind.
+   */
+  kind: PassageKind;
+  /**
+   * 1-based page number when present.
+   */
+  page?: number;
+}
+/**
+ * A range in canonical extraction coordinates that represents unavailable
+ * content (for example an unavailable page in a multi-page document).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "UnavailableRange".
+ */
+export interface UnavailableRange {
+  /**
+   * Exclusive end byte offset in UTF-8 bytes.
+   */
+  end: number;
+  /**
+   * 1-based page number when the unavailable span belongs to a page.
+   */
+  page?: number;
+  /**
+   * Human-readable reason the span is unavailable.
+   */
+  reason: string;
+  /**
+   * Inclusive start byte offset in UTF-8 bytes.
+   */
+  start: number;
+  /**
+   * Explicit offset unit (`utf8_bytes`).
+   */
+  unit: RangeUnit;
+}
+/**
+ * A passage citation resolved against an authorized original document and
+ * matching extraction.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ResolvedPassage".
+ */
+export interface ResolvedPassage {
+  /**
+   * Exclusive end byte offset in UTF-8 bytes.
+   */
+  end: number;
+  /**
+   * Exact resolved excerpt at `[start, end)`.
+   */
+  excerpt: string;
+  /**
+   * Verified extraction rules and version.
+   */
+  extraction: ExtractionIdentity;
+  /**
+   * Enclosing heading hierarchy from outermost to innermost.
+   */
+  headingPath: string[];
+  /**
+   * 1-based page number when present.
+   */
+  page?: number;
+  /**
+   * Verified observed source SHA-256 hex digest.
+   */
+  sourceSha256: string;
+  /**
+   * Inclusive start byte offset in UTF-8 bytes.
+   */
+  start: number;
+  /**
+   * Explicit offset unit (`utf8_bytes`).
+   */
+  unit: RangeUnit;
 }
 /**
  * A table of the page, in document order, a table inside another listed
@@ -11934,6 +12206,22 @@ export interface PageWebSocket {
    * The browser's ID for the socket, which its events name.
    */
   webSocketId: string;
+}
+/**
+ * Typed details carried by [`PASSAGE_INVALID`].
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PassageInvalidDetails".
+ */
+export interface PassageInvalidDetails {
+  /**
+   * Diagnostic explanation.
+   */
+  message: string;
+  /**
+   * Machine-readable rejection reason.
+   */
+  reason: PassageRejectionReason;
 }
 /**
  * What `path_not_writable` details (ADR 0116).

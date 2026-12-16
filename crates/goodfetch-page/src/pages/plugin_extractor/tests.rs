@@ -33,6 +33,14 @@ fn request(asked: Value) -> FormatsRequest {
     json!({ "html": { "kind": "raw" }, "text": true }),
     json!({ "html": { "kind": "cleaned" } })
 )]
+#[case::passages_main(
+    json!({ "passages": true, "links": true }),
+    json!({ "html": { "kind": "cleaned" }, "links": true })
+)]
+#[case::passages_full(
+    json!({ "markdown": { "content": "full" }, "passages": true }),
+    json!({ "markdown": { "content": "full" }, "html": { "kind": "cleaned" }, "passages": true })
+)]
 fn the_read_takes_the_cleaned_page_for_the_plugin(#[case] asked: Value, #[case] read: Value) {
     assert_eq!(
         cleaned_request(request(asked), "kettle").unwrap(),

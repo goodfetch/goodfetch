@@ -155,6 +155,22 @@ pub(crate) const TABLES: RunStateTables = RunStateTables {
             state_json TEXT NOT NULL,
             PRIMARY KEY (domain_key, area)
         ) STRICT",
+        // Minimal hashed identities of distinct qualifying documents committed
+        // when `crawl.yield.min_documents` is declared (spec #4752, #4846, #4847).
+        // Never written or read when yield checking is disabled.
+        "CREATE TABLE IF NOT EXISTS useful_documents (
+            identity TEXT NOT NULL PRIMARY KEY,
+            recorded_at INTEGER NOT NULL
+        ) STRICT",
+        // Preserved ending snapshots for yield evaluation across stop/resume
+        // cycles (spec #4752, #4846). Never written or read when disabled.
+        "CREATE TABLE IF NOT EXISTS yield_endings (
+            position INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+            ended_at INTEGER NOT NULL,
+            lifecycle TEXT NOT NULL,
+            verdict TEXT NOT NULL,
+            yield_json TEXT NOT NULL
+        ) STRICT",
     ],
 };
 
@@ -910,6 +926,8 @@ pub(crate) struct Fetched {
     /// disallows, fetched while `site_preferences.respect_robots_txt` was
     /// off (ADR 0086).
     pub(crate) robots_txt: Option<RobotsTxtMark>,
+    /// Final URL after redirects/navigation for yield deduplication (spec #4752).
+    pub(crate) final_url: Option<String>,
 }
 
 /// What a code-free crawl's attempt read of its page's fields, as its
@@ -945,6 +963,8 @@ pub(crate) struct Committed<'a> {
     /// The Clean-up rules its Run holds to, which its Records' Provenance
     /// names.
     pub(crate) clean_up_rules: &'a CleanUpRules,
+    /// Optional fixed-for-run useful-document yield policy; `None` when disabled.
+    pub(crate) yield_policy: Option<&'a crate::yield_check::YieldPolicy>,
 }
 
 /// Cached state of a Run's Clean-up rules digest: unread until the first
@@ -1037,6 +1057,23 @@ pub(crate) fn commit_counting(
         (Vec::new(), 0)
     };
     mark_work_item_ended(connection, SUCCEEDED, id)?;
+    if let Some(policy) = committed.yield_policy {
+        let label = label_of(connection, id)?.unwrap_or_default();
+        if policy.qualifies(&label, &counted, committed.records) {
+            let final_url = match committed.fetched.final_url.as_deref() {
+                Some(url) => Some(url.to_owned()),
+                None => url_of(connection, id)?,
+            };
+            if let Some(url) = final_url {
+                crate::yield_check::record_useful_document(
+                    connection,
+                    policy,
+                    &url,
+                    committed.ended_at,
+                )?;
+            }
+        }
+    }
     let nothing_committed = nothing_committed_reason(committed.keeps_records, &counted);
     write_outcome(
         &mut EndWrite {
@@ -1808,21 +1845,27 @@ pub(crate) fn readmitted_labels(
     connection
         .prepare_cached(
             "SELECT DISTINCT label FROM work_items
-             WHERE status IN (SELECT value FROM json_each(?1)) AND label <> '' ORDER BY label",
+             WHERE status IN (SELECT value FROM json_each(?1))
+               AND label <> ''
+               AND EXISTS (SELECT 1 FROM outcomes WHERE outcomes.work_item = work_items.id)
+             ORDER BY label",
         )?
         .query_map([statuses_json(blocked)], |row| row.get(0))?
         .collect()
 }
 
 /// How many work items [`readmit`] would re-admit with `blocked` now: none
-/// in a run file no crawl wrote.
+/// in a run file no crawl wrote. Matches `run.failed_requests` by excluding
+/// source-only fetches that have no visible page outcome (spec #4752, #4846).
 pub(crate) fn readmittable(connection: &Connection, blocked: bool) -> rusqlite::Result<u64> {
     if !work_items_table_exists(connection)? {
         return Ok(0);
     }
     connection
         .prepare_cached(
-            "SELECT COUNT(*) FROM work_items WHERE status IN (SELECT value FROM json_each(?1))",
+            "SELECT COUNT(*) FROM work_items
+             WHERE status IN (SELECT value FROM json_each(?1))
+               AND EXISTS (SELECT 1 FROM outcomes WHERE outcomes.work_item = work_items.id)",
         )
         .and_then(|mut cached| cached.query_row([statuses_json(blocked)], |row| parse_u64(row, 0)))
 }
@@ -1858,6 +1901,7 @@ pub(crate) fn readmit(
         .prepare_cached(
             "UPDATE work_items SET status = 'pending', error_code = NULL, retried_from = attempts
              WHERE status IN (SELECT value FROM json_each(?1))
+               AND EXISTS (SELECT 1 FROM outcomes WHERE outcomes.work_item = work_items.id)
              RETURNING id, position",
         )?
         .query_map([statuses_json(blocked)], |row| {
@@ -1887,6 +1931,7 @@ pub(crate) fn filter_readmittable_ids(
             "SELECT id FROM work_items
              WHERE id IN (SELECT value FROM json_each(?1))
                AND status IN (SELECT value FROM json_each(?2))
+               AND EXISTS (SELECT 1 FROM outcomes WHERE outcomes.work_item = work_items.id)
              ORDER BY position ASC",
         )?
         .query_map((ids_json, statuses_json(blocked)), |row| row.get(0))?

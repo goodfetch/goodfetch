@@ -82,12 +82,24 @@ async fn retry_failed(
     }
     let failed = |error: RunError| run_error(error, &context);
     let blocked = params.blocked;
+    let run_id_for_check = params.run_id.clone();
     let waiting = context
         .runs()
         .reader(params.run_id.clone())
         .await
         .map_err(failed)?
-        .read(move |connection| readmittable(connection, blocked))
+        .read(move |connection| {
+            // Check interruption before returning a zero count (spec #4752, #4846):
+            // a Run whose state still says `running` with no live owner must be
+            // resumed before any retry check can claim 0 failures.
+            if matches!(
+                goodfetch_engine::run_state::run_row::lifecycle(connection),
+                Ok(Lifecycle::Running)
+            ) {
+                return Ok(Err(interrupted(&run_id_for_check)));
+            }
+            readmittable(connection, blocked)
+        })
         .await
         .map_err(failed)??;
     if waiting == 0 {

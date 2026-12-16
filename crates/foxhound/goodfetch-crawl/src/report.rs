@@ -157,7 +157,22 @@ impl ReportPart for CrawlParts {
             "records".to_owned(),
             serde_json::to_value(records).expect("invariant: Record counts encode"),
         );
-        let continuous = run_row::fixed_setting_bool(connection, CRAWL_CONTINUOUS.name)?;
+        let fixed_raw: String = connection
+            .prepare_cached("SELECT fixed_settings FROM run")
+            .and_then(|mut cached| cached.query_row([], |row| row.get(0)))?;
+        let fixed: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&fixed_raw)
+            .map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?;
+        let continuous = fixed
+            .get(CRAWL_CONTINUOUS.name)
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+        let yield_policy = crate::yield_check::YieldPolicy::from_fixed_settings(&fixed);
         report.kind_parts.insert(
             "learned_rules".to_owned(),
             serde_json::to_value(goodfetch_frontier::learned_rules_with_totals(
@@ -197,6 +212,9 @@ impl ReportPart for CrawlParts {
                 serde_json::to_value(freshness).expect("invariant: freshness encodes"),
             );
         }
+        if let Some(policy) = yield_policy {
+            crate::yield_check::apply_report(connection, &policy, report);
+        }
         let handled: bool = connection
             .prepare_cached("SELECT EXISTS (SELECT 1 FROM work_items WHERE attempts > 0)")
             .and_then(|mut cached| cached.query_row([], |row| row.get(0)))?;
@@ -211,6 +229,7 @@ impl ReportPart for CrawlParts {
     fn fill_without_state(&self, kind: RunKind, report: &mut RunReport) {
         if kind == RunKind::Crawl {
             apply_weakened_verdict(report);
+            crate::yield_check::apply_without_state(report);
         }
     }
 }

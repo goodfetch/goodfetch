@@ -118,6 +118,7 @@ pub mod sink;
 pub mod sql_tab;
 pub mod usage;
 pub mod warc;
+pub mod yield_check;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

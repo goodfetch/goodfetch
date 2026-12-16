@@ -341,6 +341,7 @@ impl Subject {
                         keeps_records: true,
                         indexes_records: true,
                         clean_up_rules: &super::CleanUpRules::default(),
+                        yield_policy: None,
                     },
                     &mut Changed::default(),
                 )

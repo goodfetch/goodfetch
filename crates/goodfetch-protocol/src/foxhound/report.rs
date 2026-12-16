@@ -33,6 +33,7 @@ use super::frontier::{
 use super::outcomes::{DatasetRecords, RESPONSE_UNAVAILABLE};
 use super::sink::GuaranteeClass;
 pub use super::sink::SinkStatus;
+use super::yield_check::YieldReport;
 
 const ARRIVED_IN: ProtocolVersion = ProtocolVersion { major: 0, minor: 1 };
 
@@ -140,6 +141,7 @@ macro_rules! with_crawl_report_fields {
             sources_doc = $sources_doc:literal,
             revisits_at_min_doc = $revisits_at_min_doc:literal,
             freshness_doc = $freshness_doc:literal,
+            yield_report_doc = $yield_report_doc:literal,
             prefix { $( $prefix:tt )* }
         }
     ) => {
@@ -180,6 +182,10 @@ macro_rules! with_crawl_report_fields {
                     #[serde(default, skip_serializing_if = "Option::is_none")]
                     #[schemars(extend("arrived_in" = "0.1"))]
                     pub freshness: Option<FreshnessReport>,
+                    #[doc = $yield_report_doc]
+                    #[serde(default, skip_serializing_if = "Option::is_none")]
+                    #[schemars(extend("arrived_in" = "0.1"))]
+                    pub yield_report: Option<YieldReport>,
                 }
             }
         }
@@ -226,6 +232,7 @@ with_crawl_report_fields! {
         sources_doc = "Each syndication source's reads, failures and entry counts (ADR 0139).",
         revisits_at_min_doc = "URLs in a Continuous crawl changing faster than their Revisit policy's\n`min` interval allows, each clamped to `min` (ADR 0139).",
         freshness_doc = "Freshness metrics of a Continuous crawl: revisits overdue, lag,\nrevisit outcome counts and trusted `<lastmod>` hosts, overall and\nper domain (ADR 0139). Absent on a batch crawl.",
+        yield_report_doc = "Useful-document yield assessment when `crawl.yield.min_documents` is declared (spec #4752).",
         prefix {}
     }
 }
@@ -362,6 +369,7 @@ with_crawl_report_fields! {
         sources_doc = "Each syndication source's reads, failures and entry counts so far (ADR 0139).",
         revisits_at_min_doc = "URLs changing faster than their Revisit policy's `min` interval allows (ADR 0139).",
         freshness_doc = "Freshness metrics overall and per domain (ADR 0139).",
+        yield_report_doc = "Useful-document yield progress so far when `crawl.yield.min_documents` is declared (spec #4752).",
         prefix {
             lifecycle_doc = "Where it stands in its lifecycle (`running` while live).",
             stop_reason_doc = "Why it stopped, if it already ended stopped.",
@@ -394,6 +402,7 @@ impl RunReportSoFar {
             sources,
             revisits_at_min,
             freshness,
+            yield_report,
             report,
         } = crawl;
         Self {
@@ -422,6 +431,7 @@ impl RunReportSoFar {
             sources,
             revisits_at_min,
             freshness,
+            yield_report,
         }
     }
 }

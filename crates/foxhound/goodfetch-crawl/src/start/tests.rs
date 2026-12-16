@@ -41,6 +41,7 @@ mod staging;
 mod start_table;
 mod verdict;
 mod wal;
+mod yield_check;
 
 use std::path::PathBuf;
 use std::sync::mpsc;

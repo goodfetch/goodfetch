@@ -570,15 +570,25 @@ impl Staging {
     }
 
     /// Notes how `attempt` fetched its run's document, in place of what an
-    /// earlier run of it noted, its robots.txt mark kept unless `fetched`
-    /// names one; nothing once the attempt ended.
+    /// earlier run of it noted, its robots.txt mark and final URL kept unless
+    /// `fetched` names one; nothing once the attempt ended.
     pub(crate) fn fetched(&self, attempt: AttemptKey<&str>, fetched: Fetched) {
         if let Some(entry) = self.entries().get_mut(&attempt.owned()) {
             let robots_txt = fetched.robots_txt.or(entry.fetched.robots_txt);
+            let final_url = fetched.final_url.or_else(|| entry.fetched.final_url.take());
             entry.fetched = Fetched {
                 robots_txt,
+                final_url,
                 ..fetched
             };
+        }
+    }
+
+    /// Records the final post-redirect/post-navigation URL of `attempt` for
+    /// useful-document yield deduplication (spec #4752).
+    pub(crate) fn set_final_url(&self, attempt: AttemptKey<&str>, url: String) {
+        if let Some(entry) = self.entries().get_mut(&attempt.owned()) {
+            entry.fetched.final_url = Some(url);
         }
     }
 

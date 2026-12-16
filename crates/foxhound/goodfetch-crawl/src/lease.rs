@@ -115,6 +115,8 @@ pub(crate) struct Leases {
     /// The Run's `timeout.handler`, which each handler call sent under a
     /// lease waits under.
     handler_timeout: Arc<Deadline>,
+    /// Optional fixed-for-run useful-document yield policy; `None` when disabled.
+    yield_policy: Option<crate::yield_check::YieldPolicy>,
 }
 
 impl Leases {
@@ -132,7 +134,18 @@ impl Leases {
             keys: None,
             clean_up_rules: CleanUpRules::default(),
             handler_timeout: Arc::new(Deadline::declared(&TIMEOUT_HANDLER)),
+            yield_policy: None,
         }
+    }
+
+    /// Attaches the Run's optional useful-document yield policy (spec #4752).
+    #[must_use]
+    pub(crate) fn with_yield_policy(
+        mut self,
+        policy: Option<crate::yield_check::YieldPolicy>,
+    ) -> Self {
+        self.yield_policy = policy;
+        self
     }
 
     /// The same, each handler call sent under a lease waiting under
@@ -289,6 +302,7 @@ pub(crate) struct Commit {
     keys: Option<Keys>,
     masks: Masks,
     clean_up_rules: CleanUpRules,
+    yield_policy: Option<crate::yield_check::YieldPolicy>,
     folder: std::path::PathBuf,
     ended_at: SystemTime,
 }
@@ -320,6 +334,7 @@ impl Commit {
             keys,
             masks,
             clean_up_rules,
+            yield_policy,
             folder,
             ended_at,
         } = self;
@@ -347,6 +362,7 @@ impl Commit {
             keeps_records: declared.keeps_records(),
             indexes_records: declared.indexes_records(),
             clean_up_rules: &clean_up_rules,
+            yield_policy: yield_policy.as_ref(),
         };
         let Some(record_bytes) =
             work_items::commit_counting(connection, &work_item, epoch, committed, changed)?
@@ -681,6 +697,11 @@ impl WorkItemLease {
         self.0.leases.staging.fetched(self.attempt(), fetched);
     }
 
+    /// Notes the final post-redirect/post-navigation URL of this attempt.
+    pub(crate) fn set_final_url(&self, url: String) {
+        self.0.leases.staging.set_final_url(self.attempt(), url);
+    }
+
     /// Notes what its attempt read of its page's fields, which the
     /// Provenance of the Record it commits names (ADR 0123).
     pub(crate) fn fields_read(&self, fields: FieldsRead) {
@@ -794,6 +815,7 @@ impl WorkItemLease {
             keys: leases.keys.clone(),
             masks: masks.clone(),
             clean_up_rules: leases.clean_up_rules.clone(),
+            yield_policy: leases.yield_policy.clone(),
             folder: state
                 .path()
                 .parent()

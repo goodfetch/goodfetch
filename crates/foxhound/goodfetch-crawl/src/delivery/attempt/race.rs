@@ -210,6 +210,9 @@ impl On<'_> {
                     origin: None,
                 })
                 .await;
+                if let Some(ref resp) = response {
+                    self.lease.set_final_url(resp.url.clone());
+                }
                 let forwarded = match &response {
                     Some(response) => tiers.browser_forwarded(&page_id, response).await,
                     None => false,
@@ -286,6 +289,9 @@ impl On<'_> {
             origin: facts.origin,
         })
         .await;
+        if let Some(ref resp) = facts.response {
+            self.lease.set_final_url(resp.url.clone());
+        }
         let answer = first.handle(page_id, FetchTier::Http, facts.response).await;
         let escalated = self.escalated(served.close());
         // An escalation runs again in the browser, in the attempt's Session,

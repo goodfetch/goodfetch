@@ -1336,6 +1336,7 @@ async fn validate_crawl_config(
     let labels = labels::Declared::of(&params.labels, fragments.clone(), settings.resolved())?;
     labels.sends_from_login_pools(settings.resolved())?;
     let datasets = pages.map_or_else(|| Datasets::declare(&params.datasets), Ok)?;
+    crate::yield_check::validate(settings.resolved(), &params.labels, &datasets)?;
     hooks::validate(
         &params.hooks,
         &params.labels,

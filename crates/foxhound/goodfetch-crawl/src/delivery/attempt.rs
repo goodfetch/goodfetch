@@ -2455,6 +2455,9 @@ impl On<'_> {
             ..
         } = facts;
         let url = response.as_ref().map(|response| response.url.clone());
+        if let Some(ref final_url) = url {
+            self.lease.set_final_url(final_url.clone());
+        }
         let params = self.params(choice.tier.clone(), page_id.clone(), response);
         let answer = self.page_ready(&params).await;
         let closed = served.close();
@@ -2573,12 +2576,16 @@ impl On<'_> {
         let sample_facts = served.sample_facts().await;
         let lesson = self.light_redirects_lesson(&answer, &hand_over, how);
         served.close().await;
+        let final_url = ended_at.or(url);
+        if let Some(ref final_url) = final_url {
+            self.lease.set_final_url(final_url.clone());
+        }
         Ok(HttpRun {
             answer,
             escalated,
             document: true,
             encoding: encoding.map(|encoding| encoding.encoding),
-            url: ended_at.or(url),
+            url: final_url,
             removed_fields: sample_facts.removed_fields,
             lesson,
         })
@@ -3409,6 +3416,12 @@ impl On<'_> {
             self.note_redirects(&hand_over.browser_chain.redirects(), how);
         }
         let ended_at = tiers.browser_ended_at(&page_id);
+        if let Some(final_url) = ended_at
+            .clone()
+            .or_else(|| document.as_ref().map(|doc| doc.response.url.clone()))
+        {
+            lease.set_final_url(final_url);
+        }
         let sample_facts = tiers.browser_sample_facts(&page_id).await;
         let healthy = matches!(answer, Answer::Handled(_));
         tiers
@@ -4153,6 +4166,7 @@ async fn record_tier(args: RecordTierArgs<'_>) {
         certificate_exception,
         origin,
         robots_txt: None,
+        final_url: None,
     });
 }
 

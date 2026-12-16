@@ -12,11 +12,13 @@ use goodfetch_engine::run_state::run_row;
 use goodfetch_engine::runs::{CompletenessReason, ReportPart};
 use goodfetch_frontier::{completeness_reasons, learned_completeness_reasons};
 use goodfetch_protocol::foxhound::block::BlockCause;
+use goodfetch_protocol::foxhound::continuous::CRAWL_CONTINUOUS;
 use goodfetch_protocol::foxhound::crawl::RESPONSE_UNAVAILABLE;
 use goodfetch_protocol::foxhound::report::{CountOf, FAILED_REQUESTS, MODEL_ALLOWANCE};
+use goodfetch_protocol::foxhound::yield_check::SOURCE_FAILED;
 use goodfetch_protocol::run::completeness::STOPPED;
 use goodfetch_protocol::run::{AxisReason, Completeness, Lifecycle, RunKind, RunReport};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension as _};
 
 use crate::report;
 use crate::work_items;
@@ -85,8 +87,77 @@ pub(crate) fn short_of_scope(connection: &Connection) -> rusqlite::Result<Vec<Co
             unavailable,
         )));
     }
+    let continuous = matches!(
+        run_row::fixed_setting_bool(connection, CRAWL_CONTINUOUS.name),
+        Ok(true)
+    );
+    if !continuous {
+        let failed_sources = failed_admitted_sources(connection)?;
+        if failed_sources > 0 {
+            reasons.push(CompletenessReason::incomplete(counted(
+                SOURCE_FAILED,
+                format!(
+                    "{failed_sources} admitted discovery {} definitively failed to fetch or parse, so URLs only {} listed may be missing.",
+                    plural(failed_sources, "source", "sources"),
+                    plural(failed_sources, "it", "they"),
+                ),
+                failed_sources,
+            )));
+        }
+    }
     reasons.sort_by(|one, other| one.reason.code.cmp(&other.reason.code));
     Ok(reasons)
+}
+
+/// Counts definitively failed admitted discovery sources (sitemaps, nested
+/// sitemaps, and syndication feeds) once per affected source, excluding
+/// policy/bound refusals (`domain_policy`, `out_of_scope`, `robots_txt`,
+/// bounds/caps) which stay under their own rules (spec #4752, #4846).
+fn failed_admitted_sources(connection: &Connection) -> rusqlite::Result<u64> {
+    let mut total = 0_u64;
+    let has_sitemap_failures = connection
+        .prepare_cached(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'sitemap_failures'",
+        )?
+        .query_row([], |_| Ok(()))
+        .optional()?
+        .is_some();
+    if has_sitemap_failures {
+        // Policy exclusions and bounds/caps are recorded under their own rules;
+        // only admitted sitemaps that failed fetch/parse (or were blocked) count here.
+        let count: i64 = connection
+            .prepare_cached(
+                "SELECT COUNT(DISTINCT url) FROM sitemap_failures
+                 WHERE code NOT IN (
+                     'domain_policy', 'out_of_scope', 'max_sitemap_nesting',
+                     'max_depth', 'max_requests', 'max_url_length',
+                     'max_path_segments', 'max_segment_repeats', 'path_budget',
+                     'trap_path', 'cursor_pagination', 'no_rule', 'duplicate',
+                     'invalid_url', 'robots_txt'
+                 )",
+            )?
+            .query_row([], |row| row.get(0))?;
+        total = total.saturating_add(u64::try_from(count).unwrap_or(0));
+    }
+    let has_syndication_failures = connection
+        .prepare_cached(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'syndication_failures'",
+        )?
+        .query_row([], |_| Ok(()))
+        .optional()?
+        .is_some();
+    if has_syndication_failures {
+        let count: i64 = connection
+            .prepare_cached(
+                "SELECT COUNT(DISTINCT work_item) FROM syndication_failures
+                 WHERE code NOT IN (
+                     'domain_policy', 'out_of_scope', 'robots_txt'
+                 )",
+            )?
+            .query_row([], |row| row.get(0))?;
+        total = total.saturating_add(u64::try_from(count).unwrap_or(0));
+    }
+    Ok(total)
 }
 
 /// The reason the requests that ended `failed` give, counted by their

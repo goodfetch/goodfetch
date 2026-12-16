@@ -313,6 +313,9 @@ pub(super) fn leases_of(run: &CrawlRun, arrivals: &Opened, admission: &Admission
         run.identity().settings().map(RunSettings::resolved),
         &TIMEOUT_HANDLER,
     );
+    let yield_policy = crate::yield_check::YieldPolicy::from_resolved(
+        run.identity().settings().map(RunSettings::resolved),
+    );
     Leases::new(
         run.identity().clock(),
         run.identity().id().as_str(),
@@ -323,6 +326,7 @@ pub(super) fn leases_of(run: &CrawlRun, arrivals: &Opened, admission: &Admission
     .checking_against(arrivals.datasets.clone())
     .counting_on(run.identity().metrics().counted_work().clone())
     .keyed_by(admission.keys())
+    .with_yield_policy(yield_policy)
 }
 
 async fn warn_all_switched_off(run: &CrawlRun, resolved: &Resolved, labels: &labels::Declared) {

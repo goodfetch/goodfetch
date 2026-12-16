@@ -1,0 +1,738 @@
+//! Minimum useful-document yield, source completeness, and retry parity tests
+//! through the public crawl interface over the in-memory network
+//! (spec #4752, issue #4846).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use goodfetch_engine::run_state::RunStateOptions;
+use goodfetch_memory_site::{MemorySite, Page};
+use goodfetch_protocol::foxhound::yield_check::{
+    SOURCE_FAILED, YIELD_EVIDENCE_UNAVAILABLE, YIELD_SHORTFALL, YieldStatus,
+    build_comparison_input, evaluate_missing_keys_decision,
+};
+use goodfetch_protocol::run::{Completeness, Lifecycle, Verdict};
+use goodfetch_test_support::TestEnv;
+use serde_json::{Value, json};
+
+use super::{Reply, crawl, crawl_on, default_dependencies, engine_with, seeds};
+
+fn verdict_codes(report: &Value) -> Vec<&str> {
+    report["verdict_reasons"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item["code"].as_str())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn completeness_codes(report: &Value) -> Vec<&str> {
+    report["completeness_reasons"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item["code"].as_str())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn find_run_sqlite(root: &std::path::Path) -> std::path::PathBuf {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.file_name().and_then(|n| n.to_str()) == Some("run.sqlite") {
+                return path;
+            }
+        }
+    }
+    panic!("run.sqlite not found under {}", root.display());
+}
+
+/// Refuses unavailable required output before sending any request:
+/// `crawl.yield.min_documents` with default `records` output while
+/// `dataset.records` is `false` fails with `setting_not_applicable`.
+#[test]
+fn refuses_unavailable_required_output_before_sending() {
+    let env = TestEnv::new();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_ref = Arc::clone(&hits);
+    let site = MemorySite::new(move |_| {
+        hits_ref.fetch_add(1, Ordering::SeqCst);
+        Page::html("<html><body>ok</body></html>")
+    });
+    let engine = engine_with(site.tiers());
+
+    let (reply, _) = crawl_on(
+        &engine,
+        || default_dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "refuse-records-off",
+                        "seeds": seeds(1),
+                        "labels": { "page": {} },
+                        "settings": {
+                            "dataset": { "records": false },
+                            "crawl": { "yield": { "min_documents": 1 } },
+                        },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await
+        },
+    );
+
+    assert_eq!(
+        reply["error"]["data"]["code"],
+        json!("setting_not_applicable"),
+        "{reply}"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "no request may be sent");
+}
+
+/// A blocked seed yields zero without a minimum (not rejected), while a
+/// minimum of 1 rejects that proven zero with `yield_shortfall`.
+#[test]
+fn blocked_seed_zero_passes_without_minimum_and_rejects_with_minimum_one() {
+    let env_no_min = TestEnv::new();
+    let no_min = crawl(
+        || default_dependencies(&env_no_min, RunStateOptions::default()),
+        async |client| {
+            client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "blocked-no-min",
+                        "seeds": seeds(1),
+                        "labels": { "page": {} },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            client
+                .call(
+                    "run.finish",
+                    json!({ "run_id": "blocked-no-min" }),
+                    &mut |_| Reply::Blocked("captcha"),
+                )
+                .await
+        },
+    );
+    assert_ne!(no_min["result"]["verdict"], json!("rejected"), "{no_min}");
+    assert!(
+        no_min["result"].get("yield_report").is_none(),
+        "disabled yield check must emit no yield_report: {no_min}"
+    );
+
+    let env_min = TestEnv::new();
+    let with_min = crawl(
+        || default_dependencies(&env_min, RunStateOptions::default()),
+        async |client| {
+            client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "blocked-min-1",
+                        "seeds": seeds(1),
+                        "labels": { "page": {} },
+                        "settings": {
+                            "crawl": { "yield": { "min_documents": 1 } },
+                        },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            client
+                .call(
+                    "run.finish",
+                    json!({ "run_id": "blocked-min-1" }),
+                    &mut |_| Reply::Blocked("captcha"),
+                )
+                .await
+        },
+    );
+    let report = &with_min["result"];
+    assert_eq!(report["verdict"], json!("rejected"), "{report}");
+    assert!(verdict_codes(report).contains(&YIELD_SHORTFALL), "{report}");
+    assert_eq!(report["yield_report"]["qualified"], json!(0), "{report}");
+    assert_eq!(
+        report["yield_report"]["status"],
+        json!("shortfall"),
+        "{report}"
+    );
+}
+
+/// A redirect, five pushed Records, a retry, and a second request hitting the
+/// same normalized final URL earn 1 credit total; a distinct mirror earns a
+/// second credit (2 total); a failed attempt earns 0.
+#[test]
+fn redirect_five_records_retry_and_duplicate_final_url_earn_one_distinct_mirror_earns_two() {
+    let env = TestEnv::new();
+    let site = MemorySite::new(|url| match url.as_str() {
+        "https://shop.test/old" => Page::new(302, "text/plain", "")
+            .with_header("location", "https://shop.test/article?account=1"),
+        "https://shop.test/article?account=1"
+        | "https://shop.test/article?account=2"
+        | "https://mirror.test/article"
+        | "https://shop.test/fails" => Page::html("<html><body>ok</body></html>"),
+        _ => Page::not_found(),
+    });
+    let engine = engine_with(site.tiers());
+
+    let (report, _) = crawl_on(
+        &engine,
+        || default_dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "dedup-credits",
+                        "seeds": [
+                            { "url": "https://shop.test/old", "label": "page" },
+                            { "url": "https://shop.test/article?account=2", "label": "page" },
+                            { "url": "https://mirror.test/article", "label": "page" },
+                            { "url": "https://shop.test/fails", "label": "page" },
+                        ],
+                        "labels": { "page": {} },
+                        "datasets": [{ "name": "pages" }],
+                        "settings": {
+                            "politeness": { "domain": { "delay": 0 } },
+                            "crawl": {
+                                "yield": {
+                                    "min_documents": 2,
+                                    "output": "records",
+                                    "normalize_url": "strip_query",
+                                }
+                            },
+                        },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            assert!(started["error"].is_null(), "{started}");
+            let mut old_attempts = 0_u32;
+            client
+                .call(
+                    "run.finish",
+                    json!({ "run_id": "dedup-credits" }),
+                    &mut |req| {
+                        let url = req["crawl_request"]["url"].as_str().unwrap_or("");
+                        if url == "https://shop.test/old" {
+                            old_attempts += 1;
+                            if old_attempts == 1 {
+                                return Reply::Fails("handler_failed", true);
+                            }
+                            // Push 5 Records on the redirected retry: still 1 credit.
+                            return Reply::Records(vec![
+                                json!({"n": 1}),
+                                json!({"n": 2}),
+                                json!({"n": 3}),
+                                json!({"n": 4}),
+                                json!({"n": 5}),
+                            ]);
+                        }
+                        if url == "https://shop.test/fails" {
+                            return Reply::Fails("handler_failed", false);
+                        }
+                        Reply::Records(vec![json!({"url": url})])
+                    },
+                )
+                .await
+        },
+    );
+
+    let result = &report["result"];
+    assert_eq!(result["verdict"], json!("verified"), "{result}");
+    assert_eq!(result["yield_report"]["qualified"], json!(2), "{result}");
+    assert_eq!(
+        result["yield_report"]["status"],
+        json!("passed"),
+        "{result}"
+    );
+}
+
+/// Stop below minimum -> stopped, rejected, incomplete, baseline_eligible=false;
+/// resume in a fresh engine instance and earn remaining credits -> finished,
+/// verified, complete, preserving the earlier stopped ending in `prior_endings`.
+#[test]
+fn stop_below_minimum_then_resume_in_fresh_engine_preserves_prior_ending() {
+    let env = TestEnv::new();
+    let run_id = "stop-resume-yield";
+    let all_seeds: Vec<Value> = (1..=5)
+        .map(|i| json!({ "url": format!("https://shop.test/page/{i}"), "label": "page" }))
+        .collect();
+    let start_params = json!({
+        "run_id": run_id,
+        "seeds": all_seeds,
+        "labels": { "page": {} },
+        "datasets": [{ "name": "pages" }],
+        "settings": {
+            "politeness": { "domain": { "delay": 0, "concurrency": 1 } },
+            "crawl": {
+                "yield": { "min_documents": 5 },
+            },
+        },
+    });
+
+    // First process: stop early before all 5 pages finish -> stopped + rejected + incomplete.
+    let stopped = crawl(
+        || default_dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            let started = client
+                .call("crawl.start", start_params.clone(), &mut |_| Reply::Silent)
+                .await;
+            assert!(started["error"].is_null(), "{started}");
+            client
+                .call("run.abort", json!({ "run_id": run_id }), &mut |_| {
+                    Reply::Silent
+                })
+                .await
+        },
+    );
+    assert!(stopped["error"].is_null(), "{stopped}");
+    let stopped_report = &stopped["result"];
+    assert_eq!(
+        stopped_report["lifecycle"],
+        json!("stopped"),
+        "{stopped_report}"
+    );
+    assert_eq!(
+        stopped_report["verdict"],
+        json!("rejected"),
+        "{stopped_report}"
+    );
+    assert_eq!(
+        stopped_report["completeness"],
+        json!("incomplete"),
+        "{stopped_report}"
+    );
+    assert!(
+        verdict_codes(stopped_report).contains(&YIELD_SHORTFALL),
+        "{stopped_report}"
+    );
+    assert_eq!(
+        stopped_report["yield_report"]["comparison"]["baseline_eligible"],
+        json!(false),
+        "{stopped_report}"
+    );
+
+    // Fresh engine instance (same TestEnv): resume and finish all 5 pages.
+    let finished = crawl(
+        || default_dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            client
+                .call("crawl.start", start_params, &mut |_| Reply::Silent)
+                .await;
+            client
+                .call("run.finish", json!({ "run_id": run_id }), &mut |req| {
+                    Reply::Records(vec![json!({"url": req["url"]})])
+                })
+                .await
+        },
+    );
+    let final_report = &finished["result"];
+    assert_eq!(
+        final_report["lifecycle"],
+        json!("finished"),
+        "{final_report}"
+    );
+    assert_eq!(final_report["verdict"], json!("verified"), "{final_report}");
+    assert_eq!(
+        final_report["completeness"],
+        json!("complete"),
+        "{final_report}"
+    );
+    assert_eq!(
+        final_report["yield_report"]["qualified"],
+        json!(5),
+        "{final_report}"
+    );
+    assert_eq!(
+        final_report["yield_report"]["status"],
+        json!("passed"),
+        "{final_report}"
+    );
+    let prior = final_report["yield_report"]["prior_endings"]
+        .as_array()
+        .expect("prior_endings must preserve the earlier stopped ending");
+    assert_eq!(prior.len(), 1, "{final_report}");
+    assert_eq!(prior[0]["lifecycle"], json!("stopped"), "{final_report}");
+    assert_eq!(prior[0]["verdict"], json!("rejected"), "{final_report}");
+}
+
+/// Admitted sitemap failure, nested sitemap parse failure, and syndication feed
+/// failure each mark batch coverage `incomplete` with `source_failed` (counted
+/// once per affected source) even when all pages arrived and the minimum passed,
+/// creating no synthetic failed page, no retry, and no rejection. Contrasts a
+/// valid empty sitemap (`complete`).
+#[test]
+fn failed_admitted_sources_mark_batch_incomplete_without_synthetic_pages_or_retries() {
+    let env = TestEnv::new();
+    let bad_sitemap_hits = Arc::new(AtomicUsize::new(0));
+    let bad_sitemap_hits_ref = Arc::clone(&bad_sitemap_hits);
+    let good_sitemap = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">"#,
+        "<url><loc>https://shop.test/p/1</loc></url>",
+        "<url><loc>https://shop.test/p/2</loc></url>",
+        "</urlset>",
+    );
+    let index_sitemap = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">"#,
+        "<sitemap><loc>https://shop.test/nested-bad.xml</loc></sitemap>",
+        "</sitemapindex>",
+    );
+    let empty_sitemap = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"></urlset>"#,
+    );
+
+    let site = MemorySite::new(move |url| match url.as_str() {
+        "https://shop.test/good.xml" => Page::new(200, "application/xml", good_sitemap),
+        "https://shop.test/index.xml" => Page::new(200, "application/xml", index_sitemap),
+        "https://shop.test/nested-bad.xml" => {
+            bad_sitemap_hits_ref.fetch_add(1, Ordering::SeqCst);
+            Page::new(200, "application/xml", "<not-valid-xml")
+        }
+        "https://shop.test/bad-feed.xml" => Page::new(500, "text/plain", "error"),
+        "https://shop.test/empty.xml" => Page::new(200, "application/xml", empty_sitemap),
+        "https://shop.test/p/1" | "https://shop.test/p/2" => {
+            Page::html("<html><body>ok</body></html>")
+        }
+        _ => Page::not_found(),
+    });
+    let engine = engine_with(site.tiers());
+
+    // Case 1: 2 of 2 pages delivered + nested parse failure + failed feed ->
+    // verdict verified (min 2 passed), completeness incomplete with source_failed=2,
+    // 0 failed pages, retry_failed returns 0 and makes 0 new origin requests.
+    let ((report, failed_list, retried), _) = crawl_on(
+        &engine,
+        || default_dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "source-failures",
+                        "seeds": [
+                            { "sitemap": "https://shop.test/good.xml", "rules": [{ "pattern": "**", "label": "page" }] },
+                            { "sitemap": "https://shop.test/index.xml", "rules": [{ "pattern": "**", "label": "page" }] },
+                            { "syndication": "https://shop.test/bad-feed.xml", "rules": [{ "pattern": "**", "label": "page" }] },
+                        ],
+                        "labels": { "page": {} },
+                        "datasets": [{ "name": "pages" }],
+                        "settings": {
+                            "politeness": { "domain": { "delay": 0 } },
+                            "crawl": { "retry": { "max": 0 }, "yield": { "min_documents": 2 } },
+                        },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            assert!(started["error"].is_null(), "{started}");
+            let report = client
+                .call(
+                    "run.finish",
+                    json!({ "run_id": "source-failures" }),
+                    &mut |req| Reply::Records(vec![json!({"url": req["request"]["url"]})]),
+                )
+                .await;
+            let failed_list = client
+                .call(
+                    "run.failed_requests",
+                    json!({ "run_id": "source-failures" }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            let hits_before_retry = bad_sitemap_hits.load(Ordering::SeqCst);
+            let retried = client
+                .call(
+                    "run.retry_failed",
+                    json!({ "run_id": "source-failures" }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            assert_eq!(
+                bad_sitemap_hits.load(Ordering::SeqCst),
+                hits_before_retry,
+                "source-only failure must yield no new origin visit on retry_failed"
+            );
+            (report, failed_list, retried)
+        },
+    );
+
+    let r = &report["result"];
+    assert_eq!(r["verdict"], json!("verified"), "{r}");
+    assert_eq!(r["completeness"], json!("incomplete"), "{r}");
+    assert!(completeness_codes(r).contains(&SOURCE_FAILED), "{r}");
+    let source_reason = r["completeness_reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|reason| reason["code"] == json!(SOURCE_FAILED))
+        .expect("source_failed reason present");
+    assert_eq!(source_reason["count"], json!(2), "{r}");
+    assert_eq!(
+        r["requests"]["failed"],
+        json!(0),
+        "no synthetic failed page: {r}"
+    );
+    assert_eq!(
+        failed_list["result"]["requests"].as_array().map(Vec::len),
+        Some(0),
+        "{failed_list}"
+    );
+    assert_eq!(retried["result"]["readmitted"], json!(0), "{retried}");
+
+    // Case 2: contrast valid empty sitemap -> complete (no source_failed).
+    let (empty_report, _) = crawl_on(
+        &engine,
+        || default_dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "empty-sitemap-ok",
+                        "seeds": [
+                            { "sitemap": "https://shop.test/empty.xml", "rules": [{ "pattern": "**", "label": "page" }] },
+                        ],
+                        "labels": { "page": {} },
+                        "settings": { "politeness": { "domain": { "delay": 0 } } },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            client
+                .call(
+                    "run.finish",
+                    json!({ "run_id": "empty-sitemap-ok" }),
+                    &mut |_| Reply::Silent,
+                )
+                .await
+        },
+    );
+    assert_eq!(
+        empty_report["result"]["completeness"],
+        json!("complete"),
+        "{empty_report}"
+    );
+    assert!(
+        !completeness_codes(&empty_report["result"]).contains(&SOURCE_FAILED),
+        "{empty_report}"
+    );
+}
+
+/// `run.retry_failed` checks for an interrupted Run (`lifecycle = 'running'`
+/// with no live writer) BEFORE returning a zero readmitted count.
+#[test]
+fn retry_failed_reports_interrupted_before_returning_zero() {
+    let env = TestEnv::new();
+    let home = env.home().to_owned();
+
+    // Run a clean crawl with 0 failed requests, then flip its persisted
+    // lifecycle to `running` to simulate an interrupted Run with no owner.
+    crawl(
+        || default_dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "interrupted-zero",
+                        "seeds": seeds(1),
+                        "labels": { "page": {} },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            client
+                .call(
+                    "run.finish",
+                    json!({ "run_id": "interrupted-zero" }),
+                    &mut |req| Reply::Records(vec![json!({"url": req["url"]})]),
+                )
+                .await
+        },
+    );
+
+    let db = find_run_sqlite(&home);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute("UPDATE run SET lifecycle = 'running'", [])
+        .unwrap();
+    drop(conn);
+
+    // Fresh engine with no live owner: retry_failed must return `run_interrupted`,
+    // NOT `{ readmitted: 0 }`.
+    let reply = crawl(
+        || default_dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            client
+                .call(
+                    "run.retry_failed",
+                    json!({ "run_id": "interrupted-zero" }),
+                    &mut |_| Reply::Silent,
+                )
+                .await
+        },
+    );
+    assert_eq!(
+        reply["error"]["data"]["code"],
+        json!("run_interrupted"),
+        "{reply}"
+    );
+}
+
+/// Unavailable evidence (`fill_without_state`) marks `needs_review` with
+/// `yield_evidence_unavailable` unless already `rejected`, and controlled
+/// missing-keys comparison preserves the unchanged missing set while
+/// withholding deletion for shortfall, unavailable evidence, or incomplete/unverified coverage.
+#[test]
+fn unavailable_evidence_and_controlled_comparison_decisions() {
+    // 1. Real durable-write failure (`Ended::Unwritten` via epoch fence) with
+    // `crawl.yield.min_documents` -> unavailable + needs_review, never verified.
+    let env = TestEnv::new();
+    let home = env.home().to_owned();
+    let reply = crawl(
+        || default_dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "unwritten-yield",
+                        "seeds": seeds(1),
+                        "labels": { "page": {} },
+                        "settings": {
+                            "timeout": { "handler": 1000 },
+                            "run_state": { "durability": "full" },
+                            "crawl": { "yield": { "min_documents": 10 } },
+                        },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            let db = find_run_sqlite(&home);
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute("UPDATE run SET epoch = epoch + 1", [])
+                .unwrap();
+            drop(conn);
+            client
+                .call(
+                    "run.stop",
+                    json!({ "run_id": "unwritten-yield" }),
+                    &mut |_| Reply::Silent,
+                )
+                .await
+        },
+    );
+    let report = &reply["result"];
+    assert_eq!(report["verdict"], json!("needs_review"), "{report}");
+    assert!(
+        verdict_codes(report).contains(&YIELD_EVIDENCE_UNAVAILABLE),
+        "{report}"
+    );
+    assert_eq!(
+        report["yield_report"]["status"],
+        json!("unavailable"),
+        "{report}"
+    );
+    assert!(
+        report["yield_report"].get("qualified").is_none(),
+        "{report}"
+    );
+
+    // 2. Controlled missing-keys comparison across no-min, pass, shortfall, unavailable,
+    // and Complete/Unverified/Incomplete coverage with an unchanged missing set.
+    let missing = vec!["k-1".to_owned(), "k-2".to_owned()];
+
+    let no_min_complete = build_comparison_input(
+        Lifecycle::Finished,
+        &Verdict::Verified,
+        Completeness::Complete,
+        None,
+        None,
+        YieldStatus::NotDeclared,
+    );
+    let d1 = evaluate_missing_keys_decision(&no_min_complete, &missing);
+    assert_eq!(d1.missing_keys, missing);
+    assert!(d1.deletion_permitted);
+
+    let pass_complete = build_comparison_input(
+        Lifecycle::Finished,
+        &Verdict::Verified,
+        Completeness::Complete,
+        Some(90),
+        Some(90),
+        YieldStatus::Passed,
+    );
+    let d2 = evaluate_missing_keys_decision(&pass_complete, &missing);
+    assert_eq!(d2.missing_keys, missing);
+    assert!(d2.deletion_permitted);
+
+    let pass_incomplete = build_comparison_input(
+        Lifecycle::Finished,
+        &Verdict::Verified,
+        Completeness::Incomplete,
+        Some(90),
+        Some(90),
+        YieldStatus::Passed,
+    );
+    let d3 = evaluate_missing_keys_decision(&pass_incomplete, &missing);
+    assert_eq!(d3.missing_keys, missing);
+    assert!(!d3.deletion_permitted);
+
+    let pass_unverified = build_comparison_input(
+        Lifecycle::Finished,
+        &Verdict::Verified,
+        Completeness::Unverified,
+        Some(90),
+        Some(90),
+        YieldStatus::Passed,
+    );
+    let d4 = evaluate_missing_keys_decision(&pass_unverified, &missing);
+    assert_eq!(d4.missing_keys, missing);
+    assert!(!d4.deletion_permitted);
+
+    let shortfall = build_comparison_input(
+        Lifecycle::Finished,
+        &Verdict::Rejected,
+        Completeness::Complete,
+        Some(90),
+        Some(80),
+        YieldStatus::Shortfall,
+    );
+    let d5 = evaluate_missing_keys_decision(&shortfall, &missing);
+    assert_eq!(d5.missing_keys, missing);
+    assert!(!d5.deletion_permitted);
+    assert!(d5.withheld_reasons.contains(&YIELD_SHORTFALL.to_owned()));
+
+    let unavailable = build_comparison_input(
+        Lifecycle::Finished,
+        &Verdict::NeedsReview,
+        Completeness::Complete,
+        Some(90),
+        None,
+        YieldStatus::Unavailable,
+    );
+    let d6 = evaluate_missing_keys_decision(&unavailable, &missing);
+    assert_eq!(d6.missing_keys, missing);
+    assert!(!d6.deletion_permitted);
+    assert!(
+        d6.withheld_reasons
+            .contains(&YIELD_EVIDENCE_UNAVAILABLE.to_owned())
+    );
+}

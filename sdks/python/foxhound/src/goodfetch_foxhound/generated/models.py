@@ -818,6 +818,16 @@ class CrawlRequestPushed(BaseModel):
     )
 
 
+class CursorInvalidDetails(BaseModel):
+    """Details carried by `cursor_invalid`."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    reason: str
+    """Why the cursor was rejected."""
+
+
 class DatasetDeclaration(BaseModel):
     """
     One Dataset a crawl declares (ADR 0103): its name, the JSON Schema its
@@ -4503,18 +4513,18 @@ class BatchDeliverParams(BaseModel):
     )
     after: DeliveryCursor | None = None
     """
-    Opaque delivery cursor to resume after; omitted starts from delivery 1.
+    Delivery cursor to resume after.
 
     Experimental: outside semver until it is promoted (ADR 0030).
     """
     limit: Annotated[int | None, Field(ge=0)] = None
-    """Maximum delivery items to return in this page."""
+    """Maximum items on this page."""
     max_bytes: Annotated[int | None, Field(ge=0)] = None
-    """Maximum serialized bytes for this page's items."""
+    """Maximum serialized bytes on this page."""
     run_id: RunId
     """Batch Run ID."""
     wait: bool | None = None
-    """Wait for the next committed delivery while the batch is live."""
+    """Wait for the next delivery while live."""
 
 
 class BatchInput(BaseModel):
@@ -4604,15 +4614,12 @@ class BatchRetryParams(BaseModel):
         arbitrary_types_allowed=True,
     )
     blocked: bool | None = None
-    """Also retry requests whose latest outcome is `blocked`."""
+    """Also retry blocked requests."""
     positions: list[InputPosition] | None = None
-    """
-    Optional specific input positions to retry; when empty, retries all
-    failed (and with `blocked: true`, blocked) requests in the batch.
-    """
+    """Input positions to retry; omitted retries all failed requests."""
     project: ProjectSettings | None = None
     """
-    Project configuration layer when reopening an ended batch.
+    Project settings when reopening an ended batch.
 
     Experimental: outside semver until it is promoted (ADR 0030).
     """
@@ -4635,22 +4642,22 @@ class BatchSnapshotParams(BaseModel):
     )
     after_position: InputPosition | None = None
     """
-    Return entries with `position > after_position`.
+    Return entries after this position.
 
     Experimental: outside semver until it is promoted (ADR 0030).
     """
     limit: Annotated[int | None, Field(ge=0)] = None
-    """Maximum entries to return in this page."""
+    """Maximum entries on this page."""
     max_bytes: Annotated[int | None, Field(ge=0)] = None
-    """Maximum serialized bytes for this page's entries."""
+    """Maximum serialized bytes on this page."""
     run_id: RunId
     """Batch Run ID."""
     through_delivery: Annotated[int | None, Field(ge=0)] = None
-    """Pinned delivery upper bound returned by page 1; omitted opens a fresh view."""
+    """Pinned delivery upper bound from page 1."""
     through_digest: str | None = None
-    """Hex continuity digest at `through_delivery` returned by page 1."""
+    """Continuity digest at `through_delivery`."""
     through_positions: Annotated[int | None, Field(ge=0)] = None
-    """Pinned position count returned by page 1 so concurrent appends stay invisible."""
+    """Pinned position count from page 1."""
 
 
 class BatchStarted(BaseModel):
@@ -6606,22 +6613,21 @@ class BatchStartParams(BaseModel):
         arbitrary_types_allowed=True,
     )
     checkpoint: str | None = None
-    """Optional Checkpoint path to resume from (requires `run_id`)."""
+    """Checkpoint path to resume from (requires `run_id`)."""
     datasets: list[DatasetDeclaration] | None = None
     """Declared Datasets for handler-served batches (SDK only; omitted on MCP)."""
     detached: bool | None = None
-    """Detach on an eligible Daemon for an autonomous code-free batch."""
+    """Detach autonomous batch on an eligible Daemon."""
     extraction: CrawlExtraction | None = None
     """
-    Code-free extraction settings; defaults to Markdown with `follow: "none"`
-    when omitted and no `labels` or `datasets` are declared.
+    Code-free extraction settings (defaults to Markdown, no link following).
 
     Experimental: outside semver until it is promoted (ADR 0030).
     """
     hooks: list[CrawlHookDeclaration] | None = None
     """Hooks in code for SDK batches (SDK only; omitted on MCP)."""
     inputs: list[BatchInput]
-    """Non-empty list of inputs to start the batch with."""
+    """Inputs to start the batch with."""
     labels: dict[str, LabelDeclaration] | None = None
     """Declared Labels for handler-served batches (SDK only; omitted on MCP)."""
     limits: list[RunLimit] | None = None
@@ -6639,7 +6645,7 @@ class BatchStartParams(BaseModel):
     Experimental: outside semver until it is promoted (ADR 0030).
     """
     recording_bytes: str | None = None
-    """Base64 replay recording bytes from the client machine."""
+    """Base64 replay recording bytes."""
     run_id: Annotated[
         str | None, Field(pattern="^[a-z0-9]([a-z0-9._-]{0,126}[a-z0-9])?$")
     ] = None

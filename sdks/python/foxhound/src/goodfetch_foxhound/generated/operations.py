@@ -34,7 +34,7 @@ class AsyncFoxhoundOperations:
         return result_of(BatchAppended, await self._caller.call("batch.append", params))
 
     async def batch_deliver(self, params: BatchDeliverParams) -> BatchDeliveriesPage:
-        """Reads committed batch deliveries in ascending delivery order after an optional continuity cursor, bounded by count and byte limits, with optional waiting while the batch is live.
+        """Reads committed batch deliveries in delivery order after an optional cursor, bounded by count and byte limits.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
@@ -43,7 +43,7 @@ class AsyncFoxhoundOperations:
         return result_of(BatchDeliveriesPage, await self._caller.call("batch.deliver", params))
 
     async def batch_retry(self, params: BatchRetryParams) -> BatchRetried:
-        """Explicitly retries failed or blocked crawl requests in a batch Run, updating each affected input position's latest outcome when the retry commits without creating new input positions.
+        """Retries failed or blocked requests in a batch Run, updating existing input positions without adding new ones.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
@@ -53,7 +53,7 @@ class AsyncFoxhoundOperations:
         return result_of(BatchRetried, await self._caller.call("batch.retry", params))
 
     async def batch_snapshot(self, params: BatchSnapshotParams) -> BatchSnapshotPage:
-        """Reads a bounded position-ordered snapshot of a batch Run pinned to page 1's committed delivery upper bound so concurrent appends and retries stay invisible across pages.
+        """Reads a bounded position-ordered snapshot of a batch Run pinned to page 1's delivery upper bound.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
@@ -62,7 +62,7 @@ class AsyncFoxhoundOperations:
         return result_of(BatchSnapshotPage, await self._caller.call("batch.snapshot", params))
 
     async def batch_start(self, params: BatchStartParams) -> BatchStarted:
-        """Starts an indexed batch Run from a list of inputs, assigning an immutable input position to every input including invalid, refused, and duplicate inputs, and returning one final outcome per input in delivery order or pinned position-ordered snapshots.
+        """Starts an indexed batch Run with an immutable input position per input, returning outcomes in delivery order or pinned position-ordered snapshots.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
@@ -401,7 +401,7 @@ class FoxhoundOperations:
         return result_of(BatchAppended, self._caller.call("batch.append", params))
 
     def batch_deliver(self, params: BatchDeliverParams) -> BatchDeliveriesPage:
-        """Reads committed batch deliveries in ascending delivery order after an optional continuity cursor, bounded by count and byte limits, with optional waiting while the batch is live.
+        """Reads committed batch deliveries in delivery order after an optional cursor, bounded by count and byte limits.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
@@ -410,7 +410,7 @@ class FoxhoundOperations:
         return result_of(BatchDeliveriesPage, self._caller.call("batch.deliver", params))
 
     def batch_retry(self, params: BatchRetryParams) -> BatchRetried:
-        """Explicitly retries failed or blocked crawl requests in a batch Run, updating each affected input position's latest outcome when the retry commits without creating new input positions.
+        """Retries failed or blocked requests in a batch Run, updating existing input positions without adding new ones.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
@@ -420,7 +420,7 @@ class FoxhoundOperations:
         return result_of(BatchRetried, self._caller.call("batch.retry", params))
 
     def batch_snapshot(self, params: BatchSnapshotParams) -> BatchSnapshotPage:
-        """Reads a bounded position-ordered snapshot of a batch Run pinned to page 1's committed delivery upper bound so concurrent appends and retries stay invisible across pages.
+        """Reads a bounded position-ordered snapshot of a batch Run pinned to page 1's delivery upper bound.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
@@ -429,7 +429,7 @@ class FoxhoundOperations:
         return result_of(BatchSnapshotPage, self._caller.call("batch.snapshot", params))
 
     def batch_start(self, params: BatchStartParams) -> BatchStarted:
-        """Starts an indexed batch Run from a list of inputs, assigning an immutable input position to every input including invalid, refused, and duplicate inputs, and returning one final outcome per input in delivery order or pinned position-ordered snapshots.
+        """Starts an indexed batch Run with an immutable input position per input, returning outcomes in delivery order or pinned position-ordered snapshots.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """

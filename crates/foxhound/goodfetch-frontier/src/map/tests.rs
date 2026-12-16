@@ -5,7 +5,7 @@ use goodfetch_protocol::foxhound::map::{
     AdmissionDecision, CandidateSourceOccurrence, MapLimits, MapOmissionKind, MapPriority,
     MapPriorityRule, MapSourceKind, MapSourceOutcome, MapStatus,
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use url::Url;
 
 use super::{
@@ -15,7 +15,11 @@ use super::{
 use crate::{BOUNDS_TABLES, Bounds, Invariants, RULES_TABLES, SCOPE_TABLES, Scope, VISITED_TABLES};
 
 fn setup_db() -> Connection {
-    let conn = Connection::open_in_memory().expect("in-memory sqlite");
+    let conn = Connection::open_with_flags(
+        ":memory:",
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+    )
+    .expect("in-memory sqlite");
     for tables in [
         &VISITED_TABLES,
         &SCOPE_TABLES,

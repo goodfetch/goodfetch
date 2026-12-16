@@ -165,7 +165,7 @@
     {
       "id": "command:batch.deliver",
       "kind": "command",
-      "area": null,
+      "area": 6,
       "milestone": null,
       "status": "active",
       "products": [
@@ -175,7 +175,7 @@
     {
       "id": "command:batch.retry",
       "kind": "command",
-      "area": null,
+      "area": 6,
       "milestone": null,
       "status": "active",
       "products": [
@@ -185,7 +185,7 @@
     {
       "id": "command:batch.snapshot",
       "kind": "command",
-      "area": null,
+      "area": 6,
       "milestone": null,
       "status": "active",
       "products": [
@@ -195,7 +195,7 @@
     {
       "id": "command:batch.start",
       "kind": "command",
-      "area": null,
+      "area": 6,
       "milestone": null,
       "status": "active",
       "products": [
@@ -2492,7 +2492,7 @@
     {
       "id": "error:cursor_invalid",
       "kind": "error",
-      "area": null,
+      "area": 6,
       "milestone": null,
       "status": "active",
       "products": [
@@ -5853,7 +5853,7 @@
     {
       "id": "operation:batch.append",
       "kind": "operation",
-      "area": null,
+      "area": 6,
       "milestone": null,
       "status": "active",
       "products": [
@@ -5863,7 +5863,7 @@
     {
       "id": "operation:batch.deliver",
       "kind": "operation",
-      "area": null,
+      "area": 6,
       "milestone": null,
       "status": "active",
       "products": [
@@ -5873,7 +5873,7 @@
     {
       "id": "operation:batch.retry",
       "kind": "operation",
-      "area": null,
+      "area": 6,
       "milestone": null,
       "status": "active",
       "products": [
@@ -5883,7 +5883,7 @@
     {
       "id": "operation:batch.snapshot",
       "kind": "operation",
-      "area": null,
+      "area": 6,
       "milestone": null,
       "status": "active",
       "products": [
@@ -5893,7 +5893,7 @@
     {
       "id": "operation:batch.start",
       "kind": "operation",
-      "area": null,
+      "area": 6,
       "milestone": null,
       "status": "active",
       "products": [

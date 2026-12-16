@@ -120,6 +120,16 @@ kind = "command"
 prefix = "map"
 
 [[area]]
+number = 6
+kind = "command"
+prefix = "batch."
+
+[[area]]
+number = 6
+kind = "operation"
+prefix = "batch."
+
+[[area]]
 number = 9
 kind = "operation"
 prefix = "page.aria_snapshot"
@@ -261,6 +271,11 @@ prefix = "attempt_ended"
 number = 6
 kind = "error"
 prefix = "browser_required"
+
+[[area]]
+number = 6
+kind = "error"
+prefix = "cursor_invalid"
 
 [[area]]
 number = 6

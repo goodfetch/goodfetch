@@ -7,23 +7,22 @@
 use std::process::ExitCode;
 
 use clap::builder::{PossibleValue, PossibleValuesParser};
-use clap::{Arg, ArgAction, ArgMatches, Args as _, Command, FromArgMatches as _};
+use clap::{Arg, ArgAction, ArgMatches, Command};
 use goodfetch_collie::executable::Machine;
 use goodfetch_collie::executable::catalog_commands::{
     Call, OwnCall, OwnCommand, StandaloneCall, StandaloneCommand,
 };
-use goodfetch_collie::executable::engine_choice::{EngineChoice, EngineFlags};
+use goodfetch_collie::executable::engine_choice::EngineChoice;
 use goodfetch_collie::executable::exit_codes;
 use goodfetch_collie::executable::operation::run_operation;
-use goodfetch_collie::executable::output::{self, ColourFlag, Human};
+use goodfetch_collie::executable::output::{self, Human};
 use goodfetch_engine::{Dependencies, Engine};
 use goodfetch_protocol::catalog::Operation;
 use goodfetch_protocol::foxhound::read::CRAWL_READ;
 use serde_json::{Map, Value};
 
-use super::crawl_start::{
-    field, fields, format_names, json_object, recording, resolve_recording_path,
-};
+use super::crawl_start::{field, fields, format_names, recording, resolve_recording_path};
+use super::standalone::{add_standalone_flags, fill_settings, make_standalone_call};
 
 /// `crawl read <url>`, written by hand in place of `crawl.read`'s generated
 /// command so human mode writes raw Markdown bytes directly to stdout.
@@ -53,9 +52,6 @@ const FIELDS: &str = "fields";
 const RECORDING: &str = "recording";
 const RUN_ID: &str = "run-id";
 const TAG: &str = "tag";
-const SET: &str = "set";
-const SETTINGS: &str = "settings";
-const JSON: &str = "json";
 
 fn common_args(command: Command) -> Command {
     command
@@ -117,45 +113,11 @@ fn standalone_command() -> Command {
                 .value_name("TAG")
                 .action(ArgAction::Append)
                 .help("Tags the Run; repeatable"),
-        )
-        .arg(
-            Arg::new(SET)
-                .long(SET)
-                .value_name("KEY=VALUE")
-                .action(ArgAction::Append)
-                .value_parser(parse_setting)
-                .help("Sets a Run setting (`key=value`, parsed as JSON or string); repeatable"),
-        )
-        .arg(
-            Arg::new(SETTINGS)
-                .long(SETTINGS)
-                .value_name("FILE|-")
-                .value_parser(parse_settings_file)
-                .help("Reads Run settings as one JSON object from FILE or `-`"),
-        )
-        .arg(
-            Arg::new(JSON)
-                .long(JSON)
-                .action(ArgAction::SetTrue)
-                .help("Prints the structured `CrawlReadResult` as one line of JSON on stdout"),
         );
-    let command = EngineFlags::augment_args(command);
-    ColourFlag::augment_args(command)
-}
-
-fn parse_setting(text: &str) -> Result<(String, Value), String> {
-    let (key, raw) = text
-        .split_once('=')
-        .ok_or_else(|| "expected `key=value`, such as `dataset.records=false`".to_owned())?;
-    if key.is_empty() {
-        return Err("a setting needs a key before `=`".to_owned());
-    }
-    let value = serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_owned()));
-    Ok((key.to_owned(), value))
-}
-
-fn parse_settings_file(source: &str) -> Result<Map<String, Value>, String> {
-    json_object(source, "expected a JSON object of Run settings")
+    add_standalone_flags(
+        command,
+        "Prints the structured `CrawlReadResult` as one line of JSON on stdout",
+    )
 }
 
 fn fill_common_params(matches: &ArgMatches, params: &mut Map<String, Value>) {
@@ -229,47 +191,9 @@ fn read_standalone(matches: &ArgMatches) -> Box<dyn StandaloneCall> {
     if !tags.is_empty() {
         params.insert("tags".to_owned(), Value::Array(tags));
     }
-    let mut settings = matches
-        .get_one::<Map<String, Value>>(SETTINGS)
-        .cloned()
-        .unwrap_or_default();
-    for (key, value) in matches
-        .get_many::<(String, Value)>(SET)
-        .into_iter()
-        .flatten()
-    {
-        settings.insert(key.clone(), value.clone());
-    }
-    if !settings.is_empty() {
-        params.insert("settings".to_owned(), Value::Object(settings));
-    }
+    fill_settings(matches, &mut params);
     resolve_recording_path(&mut params);
-    let engine_flags = EngineFlags::from_arg_matches(matches).unwrap_or_default();
-    Box::new(StandaloneReadCall {
-        params: Value::Object(params),
-        json: matches.get_flag(JSON),
-        choice: engine_flags.choice(),
-    })
-}
-
-struct StandaloneReadCall {
-    params: Value,
-    json: bool,
-    choice: goodfetch_collie::executable::engine_choice::Choice,
-}
-
-impl StandaloneCall for StandaloneReadCall {
-    fn run(
-        self: Box<Self>,
-        engine: &Engine,
-        dependencies: Dependencies,
-        machine: &Machine<'_>,
-        human: &Human,
-    ) -> ExitCode {
-        let warn = |text: &str| human.warning(text);
-        let reach = EngineChoice::passing(self.choice, machine, &warn);
-        execute(engine, dependencies, &reach, self.params, self.json, human)
-    }
+    make_standalone_call(matches, params, execute)
 }
 
 fn execute(

@@ -1808,11 +1808,11 @@
             }
           ],
           "arrived_in": "0.1",
-          "description": "Opaque delivery cursor to resume after; omitted starts from delivery 1."
+          "description": "Delivery cursor to resume after."
         },
         "limit": {
           "arrived_in": "0.1",
-          "description": "Maximum delivery items to return in this page.",
+          "description": "Maximum items on this page.",
           "format": "uint32",
           "minimum": 0,
           "type": [
@@ -1822,7 +1822,7 @@
         },
         "max_bytes": {
           "arrived_in": "0.1",
-          "description": "Maximum serialized bytes for this page's items.",
+          "description": "Maximum serialized bytes on this page.",
           "format": "uint64",
           "minimum": 0,
           "type": [
@@ -1837,7 +1837,7 @@
         },
         "wait": {
           "arrived_in": "0.1",
-          "description": "Wait for the next committed delivery while the batch is live.",
+          "description": "Wait for the next delivery while live.",
           "type": "boolean"
         }
       },
@@ -2116,12 +2116,12 @@
         },
         "blocked": {
           "arrived_in": "0.1",
-          "description": "Also retry requests whose latest outcome is `blocked`.",
+          "description": "Also retry blocked requests.",
           "type": "boolean"
         },
         "positions": {
           "arrived_in": "0.1",
-          "description": "Optional specific input positions to retry; when empty, retries all\nfailed (and with `blocked: true`, blocked) requests in the batch.",
+          "description": "Input positions to retry; omitted retries all failed requests.",
           "items": {
             "$ref": "#/$defs/InputPosition"
           },
@@ -2137,7 +2137,7 @@
             }
           ],
           "arrived_in": "0.1",
-          "description": "Project configuration layer when reopening an ended batch."
+          "description": "Project settings when reopening an ended batch."
         },
         "run_id": {
           "$ref": "#/$defs/RunId",
@@ -2312,11 +2312,11 @@
             }
           ],
           "arrived_in": "0.1",
-          "description": "Return entries with `position > after_position`."
+          "description": "Return entries after this position."
         },
         "limit": {
           "arrived_in": "0.1",
-          "description": "Maximum entries to return in this page.",
+          "description": "Maximum entries on this page.",
           "format": "uint32",
           "minimum": 0,
           "type": [
@@ -2326,7 +2326,7 @@
         },
         "max_bytes": {
           "arrived_in": "0.1",
-          "description": "Maximum serialized bytes for this page's entries.",
+          "description": "Maximum serialized bytes on this page.",
           "format": "uint64",
           "minimum": 0,
           "type": [
@@ -2341,7 +2341,7 @@
         },
         "through_delivery": {
           "arrived_in": "0.1",
-          "description": "Pinned delivery upper bound returned by page 1; omitted opens a fresh view.",
+          "description": "Pinned delivery upper bound from page 1.",
           "format": "uint64",
           "minimum": 0,
           "type": [
@@ -2351,7 +2351,7 @@
         },
         "through_digest": {
           "arrived_in": "0.1",
-          "description": "Hex continuity digest at `through_delivery` returned by page 1.",
+          "description": "Continuity digest at `through_delivery`.",
           "type": [
             "string",
             "null"
@@ -2359,7 +2359,7 @@
         },
         "through_positions": {
           "arrived_in": "0.1",
-          "description": "Pinned position count returned by page 1 so concurrent appends stay invisible.",
+          "description": "Pinned position count from page 1.",
           "format": "uint64",
           "minimum": 0,
           "type": [
@@ -2383,7 +2383,7 @@
         },
         "checkpoint": {
           "arrived_in": "0.1",
-          "description": "Optional Checkpoint path to resume from (requires `run_id`).",
+          "description": "Checkpoint path to resume from (requires `run_id`).",
           "type": [
             "string",
             "null"
@@ -2399,7 +2399,7 @@
         },
         "detached": {
           "arrived_in": "0.1",
-          "description": "Detach on an eligible Daemon for an autonomous code-free batch.",
+          "description": "Detach autonomous batch on an eligible Daemon.",
           "type": "boolean"
         },
         "extraction": {
@@ -2412,7 +2412,7 @@
             }
           ],
           "arrived_in": "0.1",
-          "description": "Code-free extraction settings; defaults to Markdown with `follow: \"none\"`\nwhen omitted and no `labels` or `datasets` are declared."
+          "description": "Code-free extraction settings (defaults to Markdown, no link following)."
         },
         "hooks": {
           "arrived_in": "0.1",
@@ -2424,7 +2424,7 @@
         },
         "inputs": {
           "arrived_in": "0.1",
-          "description": "Non-empty list of inputs to start the batch with.",
+          "description": "Inputs to start the batch with.",
           "items": {
             "$ref": "#/$defs/BatchInput"
           },
@@ -2472,7 +2472,7 @@
         },
         "recording_bytes": {
           "arrived_in": "0.1",
-          "description": "Base64 replay recording bytes from the client machine.",
+          "description": "Base64 replay recording bytes.",
           "type": [
             "string",
             "null"
@@ -9363,6 +9363,26 @@
       },
       "required": [
         "cron"
+      ],
+      "type": "object"
+    },
+    "CursorInvalidDetails": {
+      "description": "Details carried by `cursor_invalid`.",
+      "properties": {
+        "reason": {
+          "arrived_in": "0.1",
+          "description": "Why the cursor was rejected.",
+          "type": "string"
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The Run whose delivery history rejected the cursor."
+        }
+      },
+      "required": [
+        "run_id",
+        "reason"
       ],
       "type": "object"
     },

@@ -15,25 +15,25 @@ export interface FoxhoundOperationTypes {
    */
   "batch.append": { params: BatchAppendParams; result: BatchAppended };
   /**
-   * Reads committed batch deliveries in ascending delivery order after an optional continuity cursor, bounded by count and byte limits, with optional waiting while the batch is live.
+   * Reads committed batch deliveries in delivery order after an optional cursor, bounded by count and byte limits.
    *
    * @experimental
    */
   "batch.deliver": { params: BatchDeliverParams; result: BatchDeliveriesPage };
   /**
-   * Explicitly retries failed or blocked crawl requests in a batch Run, updating each affected input position's latest outcome when the retry commits without creating new input positions.
+   * Retries failed or blocked requests in a batch Run, updating existing input positions without adding new ones.
    *
    * @experimental
    */
   "batch.retry": { params: BatchRetryParams; result: BatchRetried };
   /**
-   * Reads a bounded position-ordered snapshot of a batch Run pinned to page 1's committed delivery upper bound so concurrent appends and retries stay invisible across pages.
+   * Reads a bounded position-ordered snapshot of a batch Run pinned to page 1's delivery upper bound.
    *
    * @experimental
    */
   "batch.snapshot": { params: BatchSnapshotParams; result: BatchSnapshotPage };
   /**
-   * Starts an indexed batch Run from a list of inputs, assigning an immutable input position to every input including invalid, refused, and duplicate inputs, and returning one final outcome per input in delivery order or pinned position-ordered snapshots.
+   * Starts an indexed batch Run with an immutable input position per input, returning outcomes in delivery order or pinned position-ordered snapshots.
    *
    * @experimental
    */
@@ -393,7 +393,7 @@ export class FoxhoundOperations {
   }
 
   /**
-   * Reads committed batch deliveries in ascending delivery order after an optional continuity cursor, bounded by count and byte limits, with optional waiting while the batch is live.
+   * Reads committed batch deliveries in delivery order after an optional cursor, bounded by count and byte limits.
    *
    * @experimental
    */
@@ -403,7 +403,7 @@ export class FoxhoundOperations {
   }
 
   /**
-   * Explicitly retries failed or blocked crawl requests in a batch Run, updating each affected input position's latest outcome when the retry commits without creating new input positions.
+   * Retries failed or blocked requests in a batch Run, updating existing input positions without adding new ones.
    *
    * @experimental
    */
@@ -414,7 +414,7 @@ export class FoxhoundOperations {
   }
 
   /**
-   * Reads a bounded position-ordered snapshot of a batch Run pinned to page 1's committed delivery upper bound so concurrent appends and retries stay invisible across pages.
+   * Reads a bounded position-ordered snapshot of a batch Run pinned to page 1's delivery upper bound.
    *
    * @experimental
    */
@@ -424,7 +424,7 @@ export class FoxhoundOperations {
   }
 
   /**
-   * Starts an indexed batch Run from a list of inputs, assigning an immutable input position to every input including invalid, refused, and duplicate inputs, and returning one final outcome per input in delivery order or pinned position-ordered snapshots.
+   * Starts an indexed batch Run with an immutable input position per input, returning outcomes in delivery order or pinned position-ordered snapshots.
    *
    * @experimental
    */

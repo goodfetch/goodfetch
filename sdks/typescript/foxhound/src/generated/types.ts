@@ -1613,15 +1613,15 @@ export interface BatchInputReceipt {
  */
 export interface BatchDeliverParams {
   /**
-   * Opaque delivery cursor to resume after; omitted starts from delivery 1.
+   * Delivery cursor to resume after.
    */
   after?: DeliveryCursor | null;
   /**
-   * Maximum delivery items to return in this page.
+   * Maximum items on this page.
    */
   limit?: number | null;
   /**
-   * Maximum serialized bytes for this page's items.
+   * Maximum serialized bytes on this page.
    */
   maxBytes?: number | null;
   /**
@@ -1629,7 +1629,7 @@ export interface BatchDeliverParams {
    */
   runId: RunId;
   /**
-   * Wait for the next committed delivery while the batch is live.
+   * Wait for the next delivery while live.
    */
   wait?: boolean;
 }
@@ -1850,16 +1850,15 @@ export interface BatchRetried {
  */
 export interface BatchRetryParams {
   /**
-   * Also retry requests whose latest outcome is `blocked`.
+   * Also retry blocked requests.
    */
   blocked?: boolean;
   /**
-   * Optional specific input positions to retry; when empty, retries all
-   * failed (and with `blocked: true`, blocked) requests in the batch.
+   * Input positions to retry; omitted retries all failed requests.
    */
   positions?: InputPosition[];
   /**
-   * Project configuration layer when reopening an ended batch.
+   * Project settings when reopening an ended batch.
    */
   project?: ProjectSettings | null;
   /**
@@ -1964,15 +1963,15 @@ export interface BatchSnapshotPage {
  */
 export interface BatchSnapshotParams {
   /**
-   * Return entries with `position > after_position`.
+   * Return entries after this position.
    */
   afterPosition?: InputPosition | null;
   /**
-   * Maximum entries to return in this page.
+   * Maximum entries on this page.
    */
   limit?: number | null;
   /**
-   * Maximum serialized bytes for this page's entries.
+   * Maximum serialized bytes on this page.
    */
   maxBytes?: number | null;
   /**
@@ -1980,15 +1979,15 @@ export interface BatchSnapshotParams {
    */
   runId: RunId;
   /**
-   * Pinned delivery upper bound returned by page 1; omitted opens a fresh view.
+   * Pinned delivery upper bound from page 1.
    */
   throughDelivery?: number | null;
   /**
-   * Hex continuity digest at `through_delivery` returned by page 1.
+   * Continuity digest at `through_delivery`.
    */
   throughDigest?: string | null;
   /**
-   * Pinned position count returned by page 1 so concurrent appends stay invisible.
+   * Pinned position count from page 1.
    */
   throughPositions?: number | null;
 }
@@ -2002,7 +2001,7 @@ export interface BatchSnapshotParams {
  */
 export interface BatchStartParams {
   /**
-   * Optional Checkpoint path to resume from (requires `run_id`).
+   * Checkpoint path to resume from (requires `run_id`).
    */
   checkpoint?: string | null;
   /**
@@ -2010,12 +2009,11 @@ export interface BatchStartParams {
    */
   datasets?: DatasetDeclaration[];
   /**
-   * Detach on an eligible Daemon for an autonomous code-free batch.
+   * Detach autonomous batch on an eligible Daemon.
    */
   detached?: boolean;
   /**
-   * Code-free extraction settings; defaults to Markdown with `follow: "none"`
-   * when omitted and no `labels` or `datasets` are declared.
+   * Code-free extraction settings (defaults to Markdown, no link following).
    */
   extraction?: CrawlExtraction | null;
   /**
@@ -2023,7 +2021,7 @@ export interface BatchStartParams {
    */
   hooks?: CrawlHookDeclaration[];
   /**
-   * Non-empty list of inputs to start the batch with.
+   * Inputs to start the batch with.
    */
   inputs: BatchInput[];
   /**
@@ -2045,7 +2043,7 @@ export interface BatchStartParams {
    */
   recording?: Recording | null;
   /**
-   * Base64 replay recording bytes from the client machine.
+   * Base64 replay recording bytes.
    */
   recordingBytes?: string | null;
   /**
@@ -5169,6 +5167,18 @@ export interface StartedPartition {
    * The Partition's Run ID.
    */
   runId: RunId;
+}
+/**
+ * Details carried by `cursor_invalid`.
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "CursorInvalidDetails".
+ */
+export interface CursorInvalidDetails {
+  /**
+   * Why the cursor was rejected.
+   */
+  reason: string;
 }
 /**
  * What `dataset_duplicate` details.

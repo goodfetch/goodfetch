@@ -32,7 +32,7 @@ use goodfetch_protocol::foxhound::map::{
 use goodfetch_protocol::foxhound::outcomes::SkipReason;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::{Asked, FormatsRequest};
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 
 use crate::sync::Mutex;
 
@@ -56,7 +56,11 @@ fn open_readonly_frontier_db(
     invariants: &Invariants,
     seed_url: &Url,
 ) -> Result<Connection, CallError> {
-    let conn = Connection::open_in_memory().map_err(|error| {
+    let conn = Connection::open_with_flags(
+        ":memory:",
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+    )
+    .map_err(|error| {
         CallError::protocol(
             ProtocolFailure::InternalError,
             format!("Failed to initialize in-memory Frontier state for `crawl.map`: {error}"),

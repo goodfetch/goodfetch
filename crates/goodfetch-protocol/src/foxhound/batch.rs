@@ -365,14 +365,14 @@ pub enum BatchDeliveryKind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BatchStartParams {
-    /// Non-empty list of inputs to start the batch with.
+    /// Inputs to start the batch with.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub inputs: Vec<BatchInput>,
     /// Optional Run ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1", "pattern" = RUN_ID_PATTERN))]
     pub run_id: Option<String>,
-    /// Optional Checkpoint path to resume from (requires `run_id`).
+    /// Checkpoint path to resume from (requires `run_id`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub checkpoint: Option<String>,
@@ -380,8 +380,7 @@ pub struct BatchStartParams {
     #[serde(default, skip_serializing_if = "Tags::is_empty")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub tags: Tags,
-    /// Code-free extraction settings; defaults to Markdown with `follow: "none"`
-    /// when omitted and no `labels` or `datasets` are declared.
+    /// Code-free extraction settings (defaults to Markdown, no link following).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub extraction: Option<CrawlExtraction>,
@@ -421,11 +420,11 @@ pub struct BatchStartParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub recording: Option<Recording>,
-    /// Base64 replay recording bytes from the client machine.
+    /// Base64 replay recording bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub recording_bytes: Option<String>,
-    /// Detach on an eligible Daemon for an autonomous code-free batch.
+    /// Detach autonomous batch on an eligible Daemon.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub detached: bool,
@@ -487,19 +486,19 @@ pub struct BatchDeliverParams {
     /// Batch Run ID.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub run_id: RunId,
-    /// Opaque delivery cursor to resume after; omitted starts from delivery 1.
+    /// Delivery cursor to resume after.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub after: Option<DeliveryCursor>,
-    /// Maximum delivery items to return in this page.
+    /// Maximum items on this page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub limit: Option<u32>,
-    /// Maximum serialized bytes for this page's items.
+    /// Maximum serialized bytes on this page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub max_bytes: Option<u64>,
-    /// Wait for the next committed delivery while the batch is live.
+    /// Wait for the next delivery while live.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub wait: bool,
@@ -566,27 +565,27 @@ pub struct BatchSnapshotParams {
     /// Batch Run ID.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub run_id: RunId,
-    /// Pinned delivery upper bound returned by page 1; omitted opens a fresh view.
+    /// Pinned delivery upper bound from page 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub through_delivery: Option<u64>,
-    /// Hex continuity digest at `through_delivery` returned by page 1.
+    /// Continuity digest at `through_delivery`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub through_digest: Option<String>,
-    /// Pinned position count returned by page 1 so concurrent appends stay invisible.
+    /// Pinned position count from page 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub through_positions: Option<u64>,
-    /// Return entries with `position > after_position`.
+    /// Return entries after this position.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub after_position: Option<InputPosition>,
-    /// Maximum entries to return in this page.
+    /// Maximum entries on this page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub limit: Option<u32>,
-    /// Maximum serialized bytes for this page's entries.
+    /// Maximum serialized bytes on this page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub max_bytes: Option<u64>,
@@ -662,12 +661,11 @@ pub struct BatchRetryParams {
     /// Batch Run ID.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub run_id: RunId,
-    /// Optional specific input positions to retry; when empty, retries all
-    /// failed (and with `blocked: true`, blocked) requests in the batch.
+    /// Input positions to retry; omitted retries all failed requests.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub positions: Vec<InputPosition>,
-    /// Also retry requests whose latest outcome is `blocked`.
+    /// Also retry blocked requests.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub blocked: bool,
@@ -675,7 +673,7 @@ pub struct BatchRetryParams {
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub settings: Map<String, Value>,
-    /// Project configuration layer when reopening an ended batch.
+    /// Project settings when reopening an ended batch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub project: Option<ProjectSettings>,
@@ -699,7 +697,7 @@ pub struct BatchRetried {
 /// `batch.start`.
 pub const BATCH_START: Operation = Operation {
     name: "batch.start",
-    description: "Starts an indexed batch Run from a list of inputs, assigning an immutable input position to every input including invalid, refused, and duplicate inputs, and returning one final outcome per input in delivery order or pinned position-ordered snapshots.",
+    description: "Starts an indexed batch Run with an immutable input position per input, returning outcomes in delivery order or pinned position-ordered snapshots.",
     class: OperationClass::Effect,
     kind: OperationKind::Opener,
     reach: Reach::AllSurfaces,
@@ -735,7 +733,7 @@ pub const BATCH_APPEND: Operation = Operation {
 /// `batch.deliver`.
 pub const BATCH_DELIVER: Operation = Operation {
     name: "batch.deliver",
-    description: "Reads committed batch deliveries in ascending delivery order after an optional continuity cursor, bounded by count and byte limits, with optional waiting while the batch is live.",
+    description: "Reads committed batch deliveries in delivery order after an optional cursor, bounded by count and byte limits.",
     class: OperationClass::Read,
     kind: OperationKind::RoundTrip,
     reach: Reach::AllSurfaces,
@@ -753,7 +751,7 @@ pub const BATCH_DELIVER: Operation = Operation {
 /// `batch.snapshot`.
 pub const BATCH_SNAPSHOT: Operation = Operation {
     name: "batch.snapshot",
-    description: "Reads a bounded position-ordered snapshot of a batch Run pinned to page 1's committed delivery upper bound so concurrent appends and retries stay invisible across pages.",
+    description: "Reads a bounded position-ordered snapshot of a batch Run pinned to page 1's delivery upper bound.",
     class: OperationClass::Read,
     kind: OperationKind::RoundTrip,
     reach: Reach::AllSurfaces,
@@ -771,7 +769,7 @@ pub const BATCH_SNAPSHOT: Operation = Operation {
 /// `batch.retry`.
 pub const BATCH_RETRY: Operation = Operation {
     name: "batch.retry",
-    description: "Explicitly retries failed or blocked crawl requests in a batch Run, updating each affected input position's latest outcome when the retry commits without creating new input positions.",
+    description: "Retries failed or blocked requests in a batch Run, updating existing input positions without adding new ones.",
     class: OperationClass::Effect,
     kind: OperationKind::RoundTrip,
     reach: Reach::AllSurfaces,

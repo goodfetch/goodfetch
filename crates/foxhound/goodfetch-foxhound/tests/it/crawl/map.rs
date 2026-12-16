@@ -462,7 +462,7 @@ fn map_distinguishes_empty_unavailable_partial_truncated_and_malformed_nested() 
     assert!(engine.finished());
 }
 
-/// Covers: `operation:crawl.map`, `command:crawl.map`
+/// Covers: `operation:crawl.map`, `command:crawl.map`, `command:map`
 #[test]
 fn map_paginates_with_priority_refuses_bad_inputs_and_supports_cli() {
     let mut routes = BTreeMap::new();

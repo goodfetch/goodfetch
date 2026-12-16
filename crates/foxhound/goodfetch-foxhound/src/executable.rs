@@ -30,6 +30,7 @@ mod read;
 mod run_erase;
 mod run_export;
 mod sink_deliver;
+mod standalone;
 
 /// Foxhound's executable's own commands, which its `main` passes to
 /// Collie's executable entry.

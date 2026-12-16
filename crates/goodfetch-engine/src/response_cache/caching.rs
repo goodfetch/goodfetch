@@ -104,6 +104,13 @@ impl Caching {
         self.source.replaying()
     }
 
+    /// Whether the Run replays a Response recording in `strict_replay` mode
+    /// (#4868).
+    #[must_use]
+    pub fn is_strict_replay(&self) -> bool {
+        self.source.is_strict_replay()
+    }
+
     /// Whether a declared Effect's body is currently running in this Run,
     /// read in memory with a single atomic load (ADRs 0046, 0106 and 0140).
     #[must_use]

@@ -133,14 +133,18 @@ pub struct Refusal {
     pub message: String,
 }
 
-/// Why a request is not sent: a preference refused it, or what the site
-/// declares its preferences in could not be read past a limit.
+/// Why a request is not sent: a preference refused it, what the site
+/// declares its preferences in could not be read past a limit, or a required
+/// `robots.txt` was absent from a `strict_replay` recording.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NotAllowed {
     /// A preference refused it.
     Refused(Refusal),
     /// A file of its preferences passed a limit: `response_limit_exceeded`.
     PastALimit(LimitExceeded),
+    /// Under `strict_replay`, `robots.txt` was missing from the Response
+    /// recording: `response_not_recorded` (#4868).
+    NotRecorded(Box<robots_txt::MissingRecorded>),
 }
 
 impl From<Refusal> for NotAllowed {
@@ -553,6 +557,11 @@ impl SitePreferences {
         F: FnOnce(Url) -> Fut + Send,
         Fut: Future<Output = Answer> + Send,
     {
+        if let Some(reading) = reading
+            && let Fetched::NotRecorded(missing) = reading.copy()
+        {
+            return Err(NotAllowed::NotRecorded(missing.clone()));
+        }
         let applying = reading.map_or_else(Applying::nothing, |reading| {
             applying(reading.copy(), self.operator.as_ref(), url)
         });
@@ -911,6 +920,11 @@ fn applying(fetched: &Fetched, operator: Option<&ProductToken>, url: &Url) -> Ap
         Fetched::NotFound(_) | Fetched::Unavailable(_) => Applying::nothing(),
         Fetched::Unreachable(reason) => Applying {
             disallowed: Some(Disallowed::Unreachable(reason.clone())),
+            crawl_delay: None,
+            content_signals: Vec::new(),
+        },
+        Fetched::NotRecorded(missing) => Applying {
+            disallowed: Some(Disallowed::Unreachable(missing.message.clone())),
             crawl_delay: None,
             content_signals: Vec::new(),
         },

@@ -205,8 +205,13 @@ impl Reader {
                 Body::Cut { .. } => "its body was cut".to_owned(),
             },
             Err(error) if error.code() == goodfetch_protocol::run::RESPONSE_NOT_RECORDED.name => {
-                // Under replay, a robots.txt the recording lacks is already
-                // listed as a miss and reads as no rules (ADR 0105).
+                if self.run.identity.is_strict_replay() {
+                    return Ok(Answer::NotRecorded(Box::new(
+                        robots_txt::MissingRecorded::from_call_error(&error),
+                    )));
+                }
+                // Under ordinary replay, a robots.txt the recording lacks is
+                // already listed as a miss and reads as no rules (ADR 0105).
                 return Ok(Answer::Response {
                     status: 404,
                     body: Vec::new(),
@@ -298,6 +303,12 @@ impl Reading<'_> {
             Ok(Fetched::Unreachable(reason)) => {
                 entry["file"] = json!("unreachable");
                 entry["reason"] = json!(reason);
+                entry["allowed"] = json!(false);
+            }
+            Ok(Fetched::NotRecorded(missing)) => {
+                entry["file"] = json!("not_recorded");
+                entry["code"] = json!(goodfetch_protocol::run::RESPONSE_NOT_RECORDED.name);
+                entry["reason"] = json!(missing.message);
                 entry["allowed"] = json!(false);
             }
             Err(NotRead(reason)) => {

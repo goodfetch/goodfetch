@@ -415,6 +415,7 @@ impl EgressRelay {
         tls: RelayTls,
         local: Option<Local>,
     ) -> io::Result<Self> {
+        let strict_replay = run.identity.is_strict_replay();
         let UnpackedChain {
             upstream,
             address,
@@ -422,7 +423,7 @@ impl EgressRelay {
             met,
             judged,
             upstream_in_tls,
-        } = unpack_chain(chain);
+        } = unpack_chain(if strict_replay { None } else { chain });
         let password = new_token().map_err(io::Error::other)?;
         let authorization = format!(
             "Basic {}",
@@ -430,8 +431,16 @@ impl EgressRelay {
         );
         let clock = run.identity.clock();
         let settings = run.identity.settings().map(RunSettings::resolved);
-        let policy = session_policy(settings)?;
-        let mapping = settings.map(HostMapping::of).unwrap_or_default();
+        let policy = if strict_replay {
+            Policy::deny_all()
+        } else {
+            session_policy(settings)?
+        };
+        let mapping = if strict_replay {
+            HostMapping::default()
+        } else {
+            settings.map(HostMapping::of).unwrap_or_default()
+        };
         let RelayTls {
             authority,
             exceptions,

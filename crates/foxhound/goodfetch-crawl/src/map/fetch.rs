@@ -306,21 +306,26 @@ impl HopGate for MapHopGate {
             }
             if self.session.site_preferences.respects_robots_txt()
                 && let Some((_, copy)) = self.session.read_robots_for(&hop.url).await
-                && let Err(refusal) =
+            {
+                if let goodfetch_engine::robots_txt::Fetched::NotRecorded(missing) = copy.as_ref() {
+                    return Err(Stop::failed(missing.into_call_error()));
+                }
+                if let Err(refusal) =
                     self.session
                         .site_preferences
                         .judge_fetched(self.request_kind, &hop.url, &copy)
-            {
-                return match refusal.by {
-                    RefusedBy::UnreachableRobotsTxt => Err(Stop::RobotsTxtUnreachable {
-                        message: refusal.message,
-                        on_own_domain: false,
-                    }),
-                    by => Err(Stop::Skipped(Skip {
-                        reason: by.skip_reason(),
-                        message: refusal.message,
-                    })),
-                };
+                {
+                    return match refusal.by {
+                        RefusedBy::UnreachableRobotsTxt => Err(Stop::RobotsTxtUnreachable {
+                            message: refusal.message,
+                            on_own_domain: false,
+                        }),
+                        by => Err(Stop::Skipped(Skip {
+                            reason: by.skip_reason(),
+                            message: refusal.message,
+                        })),
+                    };
+                }
             }
             Ok(Permit::unlimited())
         })
@@ -438,6 +443,14 @@ async fn seed_sitemap_queue(
                         loc.as_str(),
                         0,
                         reason.clone(),
+                    );
+                }
+                RobotsFetched::NotRecorded(missing) => {
+                    collector.record_source_failed(
+                        MapSourceKind::RobotsTxt,
+                        loc.as_str(),
+                        0,
+                        missing.message.clone(),
                     );
                 }
             }

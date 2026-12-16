@@ -206,6 +206,9 @@ pub struct RunPlugins {
     /// SDK handler `(kind, name)` pairs already recorded via
     /// [`Self::record_sdk_handler`] so each is recorded once per Run.
     recorded_sdk_handlers: crate::sync::AsyncMutex<BTreeSet<(String, String)>>,
+    /// Whether this Run runs in `strict_replay` mode, forcing any pinned
+    /// runtime/shim downloads offline (#4868).
+    strict_replay: bool,
     /// The engine's shared confinement probe, set once when the Run opens.
     sandbox_probe: Option<SandboxProbe>,
 }
@@ -276,6 +279,7 @@ impl RunPlugins {
             governor: None,
             clock,
             sdk_handlers: None,
+            strict_replay: false,
             sandbox_probe: None,
         }
     }
@@ -308,6 +312,14 @@ impl RunPlugins {
     #[must_use]
     pub fn with_sandbox_probe(mut self, probe: SandboxProbe) -> Self {
         self.sandbox_probe = Some(probe);
+        self
+    }
+
+    /// Marks this Run as running in `strict_replay` mode so pinned runtime or
+    /// shim downloads fail offline instead of hitting the network (#4868).
+    #[must_use]
+    pub fn with_strict_replay(mut self, strict_replay: bool) -> Self {
+        self.strict_replay = strict_replay;
         self
     }
 
@@ -1455,7 +1467,12 @@ impl RunPlugins {
             VerifyMode::of(resolved.get(&goodfetch_protocol::browser_cache::VERIFY)),
         );
         let fetching = if self.shim.needs_cache() {
-            Some(Fetching::of(resolved, self.clock, &self.owner, None).await)
+            let fetching = Fetching::of(resolved, self.clock, &self.owner, None).await;
+            Some(if self.strict_replay {
+                fetching.force_offline()
+            } else {
+                fetching
+            })
         } else {
             None
         };

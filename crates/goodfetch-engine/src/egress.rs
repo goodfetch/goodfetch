@@ -168,6 +168,14 @@ impl Policy {
         })
     }
 
+    /// A deny-all policy admitting no domain and no private address, used to
+    /// confine browser egress relays under `strict_replay` (#4868).
+    #[must_use]
+    pub fn deny_all() -> Self {
+        Self::new(&[] as &[&str], &[] as &[&str])
+            .expect("invariant: empty allow and block lists are valid")
+    }
+
     /// The policy a Run's resolved settings give: its domain policy, its
     /// `egress.private_ranges`, its `security.resolved_ip_check`, and
     /// whether it was opened on an Exposed Daemon.

@@ -46,6 +46,7 @@ fn launch(headless: bool, shared_memory: Option<u64>) -> Launch<'static> {
         gpc: GlobalPrivacyControl::Off,
         profile_mode: ProfileMode::Fresh,
         mode: LaunchMode::Standard,
+        strict_replay: false,
     }
 }
 

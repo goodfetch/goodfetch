@@ -898,6 +898,8 @@ fn replayed_cut_emits_typed_truncated_details_for_original_revisits_empty_and_or
 
     let replayed = super::Replayed {
         path: "cut-test.warc".to_owned(),
+        strict: false,
+        archive_sha256: super::strict::sha256_hex(&file),
         replay: Arc::new(replay(file)),
     };
 

@@ -115,7 +115,7 @@ pub(crate) fn kept(copy: Option<Copy>, answer: &Answer, now: i64) -> Option<Copy
             status: *status,
             body: capped(body),
         }),
-        Answer::Response { .. } | Answer::Unreachable(_) => copy,
+        Answer::Response { .. } | Answer::Unreachable(_) | Answer::NotRecorded(_) => copy,
     }
 }
 
@@ -123,6 +123,9 @@ pub(crate) fn kept(copy: Option<Copy>, answer: &Answer, now: i64) -> Option<Copy
 /// good copy before it: the answer when it applies as it is; else that
 /// copy, however old; else nothing is allowed.
 pub(crate) fn applies(copy: Option<&Copy>, answer: &Answer) -> Fetched {
+    if matches!(answer, Answer::NotRecorded(_)) {
+        return answer.fetched();
+    }
     match copy {
         Some(copy) if !answer.usable() => copy.applies(),
         Some(_) | None => answer.fetched(),

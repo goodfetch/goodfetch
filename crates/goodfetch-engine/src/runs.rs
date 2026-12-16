@@ -1728,6 +1728,7 @@ struct NewResumedRun {
     settings: Option<RunSettings>,
     tags: Tags,
     recipe: Option<crate::settings::RunRecipe>,
+    strict_replay: bool,
     keys: Keys,
     extra_limit_scopes: Vec<LimitScope>,
     run_instance: Option<RunInstance>,
@@ -4579,6 +4580,43 @@ impl Runs {
             .ok()??;
         parse_recorded_recipe(&recorded.inputs)
     }
+
+    /// Reads the persisted `StartInput::Recording` JSON value recorded in
+    /// `run.inputs` for `run_id` (from `checkpoint` when a local path is given,
+    /// otherwise from the Run's `run.sqlite`), if any (#4868).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future loses only the answer.
+    pub async fn recorded_recording(
+        &self,
+        run_id: &RunId,
+        checkpoint: Option<&Path>,
+    ) -> Option<Value> {
+        let (file, vfs) = match checkpoint {
+            Some(path) => match path
+                .to_str()
+                .map(crate::checkpoint_storage::Location::parse)
+            {
+                Some(Ok(crate::checkpoint_storage::Location::Object(_)) | Err(_)) => return None,
+                Some(Ok(crate::checkpoint_storage::Location::Local(_))) | None => {
+                    (path.to_path_buf(), None)
+                }
+            },
+            None => (
+                self.folder(run_id.clone()).await.ok()?.join(RUN_FILE),
+                self.vfs.clone(),
+            ),
+        };
+        let recorded = self
+            .engine
+            .owner()
+            .blocking(move || folder::read_recorded(&file, vfs.as_deref()))
+            .await
+            .ok()??;
+        let inputs = serde_json::from_str::<BTreeMap<StartInput, Value>>(&recorded.inputs).ok()?;
+        inputs.get(&StartInput::Recording).cloned()
+    }
 }
 
 /// Whether `raw` names a remote object-storage Checkpoint (`s3://`, `gs://`,
@@ -4595,6 +4633,19 @@ fn parse_recorded_recipe(inputs_json: &str) -> Option<crate::settings::RunRecipe
     let inputs = serde_json::from_str::<BTreeMap<StartInput, Value>>(inputs_json).ok()?;
     let value = inputs.get(&StartInput::Recipe)?;
     serde_json::from_value(value.clone()).ok()
+}
+
+/// Whether canonical `run.inputs` JSON carries a `strict_replay` Response
+/// recording (`recording.mode == "strict_replay"`, #4868).
+fn parse_strict_replay(inputs_json: &str) -> bool {
+    let Ok(inputs) = serde_json::from_str::<BTreeMap<StartInput, Value>>(inputs_json) else {
+        return false;
+    };
+    inputs
+        .get(&StartInput::Recording)
+        .and_then(|value| value.get("mode"))
+        .and_then(Value::as_str)
+        == Some("strict_replay")
 }
 
 impl Runs {
@@ -6619,6 +6670,7 @@ impl Registry {
             args.settings,
             args.tags,
             args.recipe,
+            args.strict_replay,
             &owner,
         );
         let charging = self.build_run_charging(RunChargingArgs {
@@ -6693,6 +6745,10 @@ impl Registry {
     }
 
     /// Builds the live Run's `RunIdentity` and `StopAsker`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "constructs RunIdentity::Parts directly from the Run's immutable start/resume fields"
+    )]
     fn build_run_identity(
         &self,
         run_id: &RunId,
@@ -6700,6 +6756,7 @@ impl Registry {
         settings: Option<RunSettings>,
         tags: &Tags,
         recipe: Option<crate::settings::RunRecipe>,
+        strict_replay: bool,
         owner: &Arc<TaskOwner>,
     ) -> (RunIdentity, StopAsker) {
         let recipe_run =
@@ -6711,6 +6768,7 @@ impl Registry {
             settings,
             recipe_run,
             recipe,
+            strict_replay,
             metrics: self.setup.metrics.clone(),
             span: tracing::info_span!(parent: None, "run", run_id = %run_id),
             owner: Arc::clone(owner),
@@ -6858,6 +6916,7 @@ impl Registry {
             .with_shim(self.setup.engine.plugin_shim().clone())
             .with_governor(self.setup.governor.clone())
             .with_sdk_handlers(sdk_handlers)
+            .with_strict_replay(identity.is_strict_replay())
             .with_sandbox_probe(self.setup.engine.sandbox_probe().clone()),
         );
         secrets.set_plugin_provider(Arc::new(PluginSecretResolver::new(
@@ -7907,6 +7966,7 @@ impl Registry {
             ..
         } = activation;
         let recipe = parse_recorded_recipe(&inputs);
+        let strict_replay = parse_strict_replay(&inputs);
         let (run, let_finish) = self.new_run(NewRunArgs {
             run_id: &run_id,
             kind,
@@ -7916,6 +7976,7 @@ impl Registry {
             settings,
             tags: &tags,
             recipe,
+            strict_replay,
             keys,
             extra_limit_scopes: &extra_limit_scopes,
             run_instance: run_instance.clone(),
@@ -8142,6 +8203,7 @@ impl Registry {
             settings: params.settings,
             tags: &params.tags,
             recipe: params.recipe,
+            strict_replay: params.strict_replay,
             keys: params.keys,
             extra_limit_scopes: &params.extra_limit_scopes,
             run_instance: params.run_instance,
@@ -8159,6 +8221,7 @@ struct NewRunArgs<'a> {
     settings: Option<RunSettings>,
     tags: &'a Tags,
     recipe: Option<crate::settings::RunRecipe>,
+    strict_replay: bool,
     keys: Keys,
     extra_limit_scopes: &'a [LimitScope],
     run_instance: Option<RunInstance>,
@@ -8435,6 +8498,7 @@ impl opening::OpeningHost for Decisions {
             } = activation;
             let (id, kind, tags) = (run_id.clone(), recorded.kind, recorded.tags.clone());
             let recipe = parse_recorded_recipe(&recorded.inputs);
+            let strict_replay = parse_strict_replay(&recorded.inputs);
             let (run, let_finish, disk_owner) = self
                 .ask(|answer| Decision::NewResumedRun {
                     params: Box::new(NewResumedRun {
@@ -8446,6 +8510,7 @@ impl opening::OpeningHost for Decisions {
                         settings,
                         tags,
                         recipe,
+                        strict_replay,
                         keys,
                         extra_limit_scopes,
                         run_instance: recorded.run_instance.clone(),

@@ -1174,16 +1174,23 @@ fn in_program(params: &CrawlStartParams) -> Option<InProgram> {
     })
 }
 
-/// A start's inputs: its `seeds`, and its `recording` when given.
+/// A start's inputs: its `seeds`, and its `recording` when given (carrying
+/// pinned `archive_sha256` and `restrictions_fingerprint` for `strict_replay`).
 fn seed_inputs(
     seeds: &[Seed],
     recording: Option<&goodfetch_protocol::run::Recording>,
+    strict_input: Option<&goodfetch_engine::response_recording::StrictRecordingInput>,
 ) -> BTreeMap<StartInput, serde_json::Value> {
     let mut inputs = BTreeMap::from([(
         StartInput::Seeds,
         serde_json::to_value(seeds).expect("invariant: seeds encode as JSON"),
     )]);
-    if let Some(recording) = recording {
+    if let Some(strict) = strict_input {
+        inputs.insert(
+            StartInput::Recording,
+            serde_json::to_value(strict).expect("invariant: strict recording input encodes"),
+        );
+    } else if let Some(recording) = recording {
         inputs.insert(
             StartInput::Recording,
             serde_json::to_value(recording).expect("invariant: a recording encodes as JSON"),
@@ -1425,8 +1432,13 @@ async fn build_start_setup(
         &datasets,
     )
     .await?;
-    let (recording, egress) =
-        prepare_recording_and_egress(&params, prep.budget.settings.resolved(), context).await?;
+    let (recording, egress) = prepare_recording_and_egress(
+        &params,
+        prep.checkpoint.as_deref().and_then(std::path::Path::to_str),
+        prep.budget.settings.resolved(),
+        context,
+    )
+    .await?;
     let declarations = StartDeclarations {
         opening: datasets.clone(),
         declared: params.labels,
@@ -1472,11 +1484,42 @@ async fn start_with_options(args: StartArgs) -> Result<CrawlStarted, CallError> 
     )
     .await?;
     let seeds = args.override_seeds.unwrap_or(setup.param_seeds);
-    let inputs = seed_inputs(&seeds, rec_param.as_ref());
+    let inputs = seed_inputs(
+        &seeds,
+        rec_param.as_ref(),
+        setup.recording.strict_input.as_ref(),
+    );
     if let Some(checkpoint) = prep.checkpoint {
         let run_id = prep
             .run_id
             .expect("invariant: checkpoint requires run_id, checked above");
+        if let Some(stored_recording) = args
+            .context
+            .runs()
+            .recorded_recording(&run_id, Some(&checkpoint))
+            .await
+            && stored_recording
+                .get("mode")
+                .and_then(serde_json::Value::as_str)
+                == Some("strict_replay")
+        {
+            let expected = setup.recording.strict_input.as_ref().map(|strict| {
+                serde_json::to_value(strict).expect("invariant: strict recording input encodes")
+            });
+            if expected.as_ref() != Some(&stored_recording) {
+                return Err(CallError::new(
+                    &goodfetch_protocol::run::RUN_CONFLICT,
+                    format!(
+                        "The Run ID `{run_id}` names a `strict_replay` Run whose recording archive or effective restrictions changed."
+                    ),
+                    &goodfetch_protocol::run::RunConflictDetails {
+                        run_id,
+                        differences: vec![StartInput::Recording],
+                        reason: None,
+                    },
+                ));
+            }
+        }
         let target = ResumeTarget::new(&args.context, run_id, Some(checkpoint), setup.detached);
         return resume_from_checkpoint(
             target,
@@ -1697,13 +1740,15 @@ async fn open_start_budget(
 
 async fn prepare_recording_and_egress(
     params: &CrawlStartParams,
+    checkpoint: Option<&str>,
     resolved: &Resolved,
     context: &CallContext,
 ) -> Result<(RecordingSetup, Policy), CallError> {
     let record_path = record_output_path(params.recording.as_ref());
-    let replayed = open_replay(
+    let (replayed, strict_input) = open_replay(
         params.recording.as_ref(),
         params.recording_bytes.as_deref(),
+        checkpoint,
         resolved,
         context,
     )
@@ -1713,6 +1758,7 @@ async fn prepare_recording_and_egress(
         RecordingSetup {
             replayed,
             record_path,
+            strict_input,
         },
         egress,
     ))
@@ -1853,25 +1899,66 @@ fn check_label_session_settings(
 /// Opens a replay Response recording from `recording_bytes` (Base64) or
 /// `recording_path` on disk, mapping invalid Base64 to `recording_invalid`
 /// and preserving `recording_path` even for 0-byte recordings (ADR 0105).
+/// For `strict_replay`, validates all incompatible outbound services and
+/// computes pinned `StrictRecordingInput` digests (#4868).
 async fn open_replay(
     recording: Option<&goodfetch_protocol::run::Recording>,
     recording_bytes: Option<&str>,
+    checkpoint: Option<&str>,
     settings: &goodfetch_engine::settings::Resolved,
     context: &CallContext,
-) -> Result<Option<goodfetch_engine::response_recording::Replayed>, CallError> {
-    let Some(recording) =
-        recording.filter(|r| r.mode == goodfetch_protocol::run::RecordingMode::Replay)
-    else {
-        return Ok(None);
+) -> Result<
+    (
+        Option<goodfetch_engine::response_recording::Replayed>,
+        Option<goodfetch_engine::response_recording::StrictRecordingInput>,
+    ),
+    CallError,
+> {
+    let Some(recording) = recording.filter(|r| {
+        matches!(
+            r.mode,
+            goodfetch_protocol::run::RecordingMode::Replay
+                | goodfetch_protocol::run::RecordingMode::StrictReplay
+        )
+    }) else {
+        return Ok((None, None));
     };
-    crate::policy::open_replay_bytes_or_path(&recording.path, recording_bytes, settings, context)
-        .await
-        .map(Some)
+    let strict = recording.mode == goodfetch_protocol::run::RecordingMode::StrictReplay;
+    let fingerprint = if strict {
+        Some(
+            goodfetch_engine::run::validate_strict_replay_for_context(
+                settings,
+                recording.allow_remote_transfer,
+                checkpoint,
+                context,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    let replayed = crate::policy::open_replay_bytes_or_path(
+        &recording.path,
+        recording_bytes,
+        settings,
+        context,
+    )
+    .await?
+    .with_strict(strict);
+    let strict_input = fingerprint.map(|restrictions_fingerprint| {
+        goodfetch_engine::response_recording::StrictRecordingInput::new(
+            recording,
+            replayed.archive_sha256().to_owned(),
+            restrictions_fingerprint,
+        )
+    });
+    Ok((Some(replayed), strict_input))
 }
 
 struct RecordingSetup {
     replayed: Option<goodfetch_engine::response_recording::Replayed>,
     record_path: Option<String>,
+    strict_input: Option<goodfetch_engine::response_recording::StrictRecordingInput>,
 }
 
 struct StartBudget {

@@ -1194,9 +1194,16 @@ impl EngineContext {
     pub fn response_source_for(&self, run_id: &RunId, settings: &Resolved) -> ResponseSource {
         let source = self.response_source(settings);
         if let Some(recording) = self.stores.recordings.get(run_id) {
+            let strict = self.stores.recordings.is_strict_replaying(run_id);
+            let resolve = if strict {
+                Arc::new(crate::dns::HostMapping::default())
+            } else {
+                Arc::new(crate::dns::HostMapping::of(settings))
+            };
             source
                 .recording(recording)
-                .resolve(Arc::new(crate::dns::HostMapping::of(settings)))
+                .strict_replay(strict)
+                .resolve(resolve)
         } else if let Some(recorder) = self.stores.recordings.recorder(run_id) {
             source.capturing(recorder)
         } else {

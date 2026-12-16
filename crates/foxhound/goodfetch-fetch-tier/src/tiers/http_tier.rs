@@ -1242,7 +1242,14 @@ impl HttpTier {
                 Err(failure) => {
                     if failure.error().code() == goodfetch_protocol::run::RESPONSE_NOT_RECORDED.name
                     {
-                        // Under replay, a robots.txt the recording lacks is
+                        if run.is_strict_replay() {
+                            return Answer::NotRecorded(Box::new(
+                                goodfetch_engine::robots_txt::MissingRecorded::from_call_error(
+                                    failure.error(),
+                                ),
+                            ));
+                        }
+                        // Under ordinary replay, a robots.txt the recording lacks is
                         // already listed as a miss and reads as no rules
                         // (ADR 0105).
                         return Answer::Response {

@@ -209,6 +209,9 @@ struct Inner {
     /// Whether this Connection reaches a Daemon (`Endpoint::Daemon` or
     /// `Endpoint::Exposed`) rather than an Attached or in-memory Linked engine.
     is_daemon: bool,
+    /// Whether this Connection reaches an Exposed (remote) Daemon rather than
+    /// a local engine (`Endpoint::Exposed`).
+    is_exposed: bool,
     /// Whether a close has returned, after which closing again does
     /// nothing, even when that close timed out with a task still running.
     closed: AtomicBool,
@@ -331,6 +334,7 @@ impl ClientConnection {
             listener_queue,
         );
         let is_daemon = matches!(endpoint, Endpoint::Daemon(_) | Endpoint::Exposed(_));
+        let is_exposed = matches!(endpoint, Endpoint::Exposed(_));
         let log_level = Arc::new(Mutex::new(hello.log_level.unwrap_or_default()));
         let connection = Self(Core(Arc::new(Inner {
             sender,
@@ -344,6 +348,7 @@ impl ClientConnection {
             log_level: Arc::clone(&log_level),
             project,
             is_daemon,
+            is_exposed,
             closed: AtomicBool::new(false),
             resolve_secret_declared: AtomicBool::new(false),
             default_empty_replay: AtomicBool::new(false),
@@ -870,6 +875,10 @@ impl Core {
 
     pub(crate) fn is_daemon(&self) -> bool {
         self.0.is_daemon
+    }
+
+    pub(crate) fn is_exposed(&self) -> bool {
+        self.0.is_exposed
     }
 
     pub(crate) fn default_empty_replay(&self) -> bool {

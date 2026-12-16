@@ -101,6 +101,7 @@ pub(crate) fn gate_refused(url: &str, refusal: &GateRefusal) -> CallError {
             },
         ),
         GateRefusal::PastALimit(limit) => limit.error(),
+        GateRefusal::NotRecorded(missing) => missing.into_call_error(),
         GateRefusal::Egress(refused) => refused.error(),
         GateRefusal::Aborted { message } => CallError::new(
             &NAVIGATION_FAILED,

@@ -56,6 +56,7 @@ from goodfetch_collie_client.generated.errors import (
     EngineOutputInvalidError,
     ProtocolVersionUnsupportedError,
     RecordingInvalidError,
+    ReplayNotAllowedError,
 )
 from goodfetch_collie_client.generated.operations import (
     DEPRECATED_OPERATIONS,
@@ -330,7 +331,10 @@ class ClientConnection:
         self, recording: Recording | None
     ) -> tuple[Recording | None, str | None]:
         """Reads a replay recording's bytes or applies `TestEngine`'s empty default."""
-        return await _prepare_recording(recording, self._default_empty_replay)
+        is_remote = self._info is not None and self._info.kind == "remote"
+        return await _prepare_recording(
+            recording, self._default_empty_replay, is_remote=is_remote
+        )
 
     @classmethod
     async def open(
@@ -927,7 +931,9 @@ class ClientConnection:
         self.ensure_owner("run.start")
         self.ensure_open("run.start")
         prepared_recording, recording_bytes = await _prepare_recording(
-            recording, self._default_empty_replay
+            recording,
+            self._default_empty_replay,
+            is_remote=self._info is not None and self._info.kind == "remote",
         )
         fields = _start_fields(
             run_id,
@@ -1006,7 +1012,9 @@ class ClientConnection:
         self.ensure_owner("recipe.start")
         self.ensure_open("recipe.start")
         prepared_recording, recording_bytes = await _prepare_recording(
-            recording, self._default_empty_replay
+            recording,
+            self._default_empty_replay,
+            is_remote=self._info is not None and self._info.kind == "remote",
         )
         fields = self._handlerless_fields(
             "recipe.start",
@@ -1080,7 +1088,9 @@ class ClientConnection:
         self.ensure_owner("catalog_run.start")
         self.ensure_open("catalog_run.start")
         prepared_recording, recording_bytes = await _prepare_recording(
-            recording, self._default_empty_replay
+            recording,
+            self._default_empty_replay,
+            is_remote=self._info is not None and self._info.kind == "remote",
         )
         fields = self._handlerless_fields(
             "catalog_run.start",
@@ -1663,11 +1673,14 @@ def _log_start(started: RunStarted) -> None:
 
 
 def prepare_recording_sync(
-    recording: Recording | None, default_empty_replay: bool
+    recording: Recording | None,
+    default_empty_replay: bool,
+    *,
+    is_remote: bool = False,
 ) -> tuple[Recording | None, str | None]:
-    """Reads a replay recording's bytes synchronously on the program's machine.
+    """Prepares a replay recording synchronously on the program's machine.
 
-    See ADR 0105.
+    See ADR 0105 and #4868.
     """
     if recording is None:
         if default_empty_replay:
@@ -1678,8 +1691,36 @@ def prepare_recording_sync(
 
             return Recording(mode=RecordingMode.replay, path=""), ""
         return None, None
+    if recording.mode == "strict_replay":
+        if is_remote:
+            if not recording.allow_remote_transfer:
+                raise ReplayNotAllowedError(
+                    "Strict replay refuses transferring a local Response "
+                    "recording to a remote engine unless "
+                    "`allow_remote_transfer=True` is explicitly set.",
+                    details={
+                        "reason": "remote_transfer_not_allowed",
+                        "service": "remote_engine",
+                        "fix": (
+                            "Run strict replay locally, or set "
+                            "`allow_remote_transfer=True` on `recording` to "
+                            "explicitly transfer the archive."
+                        ),
+                    },
+                )
+            return _read_recording_bytes_sync(recording)
+        if recording.path and not Path(recording.path).is_absolute():
+            resolved = recording.model_copy(
+                update={"path": str(Path(recording.path).resolve())}
+            )
+            return resolved, None
+        return recording, None
     if recording.mode != "replay":
         return recording, None
+    return _read_recording_bytes_sync(recording)
+
+
+def _read_recording_bytes_sync(recording: Recording) -> tuple[Recording, str]:
     try:
         raw = Path(recording.path).read_bytes()
     except OSError as error:
@@ -1693,13 +1734,28 @@ def prepare_recording_sync(
 
 
 async def _prepare_recording(
-    recording: Recording | None, default_empty_replay: bool
+    recording: Recording | None,
+    default_empty_replay: bool,
+    *,
+    is_remote: bool = False,
 ) -> tuple[Recording | None, str | None]:
-    """Reads a replay recording's bytes on the program's machine (ADR 0105)."""
-    if recording is None or recording.mode != "replay":
-        return prepare_recording_sync(recording, default_empty_replay)
+    """Prepares a replay recording on the program's machine (ADR 0105, #4868)."""
+    needs_read = recording is not None and (
+        recording.mode == "replay"
+        or (
+            recording.mode == "strict_replay"
+            and is_remote
+            and bool(recording.allow_remote_transfer)
+        )
+    )
+    if not needs_read:
+        return prepare_recording_sync(
+            recording, default_empty_replay, is_remote=is_remote
+        )
     return await anyio.to_thread.run_sync(
-        prepare_recording_sync, recording, default_empty_replay
+        lambda: prepare_recording_sync(
+            recording, default_empty_replay, is_remote=is_remote
+        )
     )
 
 

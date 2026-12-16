@@ -953,6 +953,9 @@ pub enum Refusal {
     /// A file of the site's preferences passed a limit on what the engine
     /// reads: it raises `response_limit_exceeded`.
     PastALimit(LimitExceeded),
+    /// Under `strict_replay`, a required `robots.txt` was absent from the
+    /// Response recording: raises `response_not_recorded` (#4868).
+    NotRecorded(Box<goodfetch_engine::robots_txt::MissingRecorded>),
     /// The Run's egress policy refused the request's URL or an address its
     /// host resolved to: it raises `egress_refused` with the URL and rule.
     Egress(EgressRefused),

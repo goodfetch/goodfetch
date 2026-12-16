@@ -1458,21 +1458,27 @@ async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarte
         .transpose()?;
     let recording_mode = params.recording.clone();
     let recording_bytes = params.recording_bytes;
-    let inputs = start_inputs(params.plan, params.recording, params.recipe.as_ref());
     let limits = StartLimits::checked(params.limits, run_id.as_ref(), &context).await?;
     let run_product = params
         .recipe
         .as_ref()
         .map_or(Product::Collie, |manifest| manifest.product);
+    let recipe_ref = params.recipe.clone();
     let settings =
         open_collie_run_settings(params.project, params.recipe, &params.settings, &context).await?;
     let prepared = prepare_recording(
         recording_mode,
         recording_bytes,
         settings.resolved(),
+        None,
         &context,
     )
     .await?;
+    let inputs = start_inputs(
+        params.plan,
+        prepared.recording_input.clone(),
+        recipe_ref.as_ref(),
+    );
     let timeout = given_timeout.unwrap_or_else(|| settings.resolved().get(&TIMEOUT_RUN));
     let started = context
         .runs()
@@ -1538,7 +1544,103 @@ async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarte
 struct PreparedRecording {
     replayed: Option<crate::response_recording::Replayed>,
     record_path: Option<String>,
+    recording_input: Option<Value>,
     software: String,
+}
+
+/// Validates a `strict_replay` Run's effective settings, Plugins, callbacks,
+/// and endpoint exposure using `context` and returns its canonical
+/// `restrictions_fingerprint` SHA-256 hex digest (#4868).
+///
+/// # Errors
+///
+/// Returns `replay_not_allowed` with structured details naming the first
+/// incompatible setting, service, layer, and fix.
+pub async fn validate_strict_replay_for_context(
+    settings: &crate::settings::Resolved,
+    allow_remote_transfer: bool,
+    checkpoint: Option<&str>,
+    context: &CallContext,
+) -> Result<String, CallError> {
+    let sdk_handlers = context.runs().sdk_handlers().await;
+    let plugin_store = crate::plugin_store::PluginStore::new(context.engine().home().plugins());
+    crate::response_recording::validate_strict_replay(
+        &crate::response_recording::StrictReplayContext {
+            resolved: settings,
+            exposed: context.exposed(),
+            allow_remote_transfer,
+            checkpoint,
+            plugin_store: &plugin_store,
+            sandbox_probe: context.engine().sandbox_probe(),
+            sdk_handlers: sdk_handlers.as_ref(),
+            owner: context.engine().owner(),
+        },
+    )
+    .await
+}
+
+/// Verifies a persisted `strict_replay` `StartInput::Recording` JSON value on
+/// resume: validates effective settings against every outbound service, checks
+/// unchanged `restrictions_fingerprint`, re-opens the local archive, and checks
+/// unchanged `archive_sha256` before starting any work (#4868).
+pub async fn verify_strict_replay_resume(
+    run_id: &RunId,
+    recording_val: &Value,
+    settings: &crate::settings::Resolved,
+    checkpoint: Option<&str>,
+    context: &CallContext,
+) -> Result<Option<crate::response_recording::Replayed>, CallError> {
+    if recording_val.get("mode").and_then(Value::as_str) != Some("strict_replay") {
+        return Ok(None);
+    }
+    let stored: crate::response_recording::StrictRecordingInput =
+        serde_json::from_value(recording_val.clone()).map_err(|error| {
+            let path = recording_val
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            crate::response_recording::recording_invalid_error(
+                path,
+                format!("stored strict_replay input is corrupt or missing pinned digests: {error}"),
+            )
+        })?;
+    let fingerprint = validate_strict_replay_for_context(
+        settings,
+        stored.allow_remote_transfer,
+        checkpoint,
+        context,
+    )
+    .await?;
+    if fingerprint != stored.restrictions_fingerprint {
+        return Err(strict_recording_conflict(
+            run_id,
+            "Effective restrictions changed since this `strict_replay` Run started.",
+        ));
+    }
+    let replayed = context
+        .engine()
+        .open_replay(&stored.path, settings)
+        .await?
+        .with_strict(true);
+    if replayed.archive_sha256() != stored.archive_sha256 {
+        return Err(strict_recording_conflict(
+            run_id,
+            "The Response recording archive bytes changed since this `strict_replay` Run started.",
+        ));
+    }
+    Ok(Some(replayed))
+}
+
+fn strict_recording_conflict(run_id: &RunId, message: &str) -> CallError {
+    CallError::new(
+        &RUN_CONFLICT,
+        format!("The `strict_replay` Run `{run_id}` cannot resume: {message}"),
+        &RunConflictDetails {
+            run_id: run_id.clone(),
+            differences: vec![StartInput::Recording],
+            reason: None,
+        },
+    )
 }
 
 async fn restore_recording(
@@ -1567,10 +1669,20 @@ async fn restore_recording(
     let Some(recording_val) = inputs.get(&StartInput::Recording) else {
         return Ok(());
     };
+    if let Some(replayed) =
+        verify_strict_replay_resume(run.identity.id(), recording_val, settings, None, context)
+            .await?
+    {
+        context
+            .engine()
+            .recordings()
+            .attach(run.identity.id().clone(), replayed);
+        return Ok(());
+    }
     let Ok(recording) = serde_json::from_value::<Recording>(recording_val.clone()) else {
         return Ok(());
     };
-    let prepared = prepare_recording(Some(recording), None, settings, context).await?;
+    let prepared = prepare_recording(Some(recording), None, settings, None, context).await?;
     prepared.attach(context, run.identity.id(), Some(run.state.clone()));
     Ok(())
 }
@@ -1579,11 +1691,31 @@ async fn prepare_recording(
     recording: Option<Recording>,
     recording_bytes: Option<String>,
     settings: &crate::settings::Resolved,
+    checkpoint: Option<&str>,
     context: &CallContext,
 ) -> Result<PreparedRecording, CallError> {
-    let replayed = match recording.as_ref() {
-        Some(recording) if recording.mode == RecordingMode::Replay => {
-            if let Some(encoded) = recording_bytes {
+    let (replayed, recording_input) = match recording.as_ref() {
+        Some(recording)
+            if matches!(
+                recording.mode,
+                RecordingMode::Replay | RecordingMode::StrictReplay
+            ) =>
+        {
+            let strict = recording.mode == RecordingMode::StrictReplay;
+            let fingerprint = if strict {
+                Some(
+                    validate_strict_replay_for_context(
+                        settings,
+                        recording.allow_remote_transfer,
+                        checkpoint,
+                        context,
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
+            let replayed = if let Some(encoded) = recording_bytes {
                 let bytes = data_encoding::BASE64
                     .decode(encoded.as_bytes())
                     .map_err(|error| {
@@ -1592,22 +1724,35 @@ async fn prepare_recording(
                             format!("invalid base64 recording bytes: {error}"),
                         )
                     })?;
-                Some(
-                    context
-                        .engine()
-                        .open_replay_bytes(&recording.path, bytes::Bytes::from(bytes), settings)
-                        .await?,
-                )
+                context
+                    .engine()
+                    .open_replay_bytes(&recording.path, bytes::Bytes::from(bytes), settings)
+                    .await?
+                    .with_strict(strict)
             } else {
-                Some(
-                    context
-                        .engine()
-                        .open_replay(&recording.path, settings)
-                        .await?,
-                )
-            }
+                context
+                    .engine()
+                    .open_replay(&recording.path, settings)
+                    .await?
+                    .with_strict(strict)
+            };
+            let input_value = if let Some(restrictions_fingerprint) = fingerprint {
+                serde_json::to_value(crate::response_recording::StrictRecordingInput::new(
+                    recording,
+                    replayed.archive_sha256().to_owned(),
+                    restrictions_fingerprint,
+                ))
+                .expect("invariant: strict recording input encodes as JSON")
+            } else {
+                serde_json::to_value(recording).expect("invariant: a recording encodes as JSON")
+            };
+            (Some(replayed), Some(input_value))
         }
-        _ => None,
+        Some(recording) => (
+            None,
+            Some(serde_json::to_value(recording).expect("invariant: a recording encodes as JSON")),
+        ),
+        None => (None, None),
     };
     let record_path = recording
         .filter(|recording| recording.mode == RecordingMode::Record)
@@ -1620,6 +1765,7 @@ async fn prepare_recording(
     Ok(PreparedRecording {
         replayed,
         record_path,
+        recording_input,
         software,
     })
 }
@@ -1660,7 +1806,7 @@ impl PreparedRecording {
 /// identity (`name`, `product`, ADR 0096), each when given.
 fn start_inputs(
     plan: Option<String>,
-    recording: Option<Recording>,
+    recording: Option<Value>,
     recipe: Option<&goodfetch_protocol::recipe::RecipeManifest>,
 ) -> BTreeMap<StartInput, Value> {
     let mut inputs = BTreeMap::new();
@@ -1668,10 +1814,7 @@ fn start_inputs(
         inputs.insert(StartInput::Plan, Value::String(plan));
     }
     if let Some(recording) = recording {
-        inputs.insert(
-            StartInput::Recording,
-            serde_json::to_value(recording).expect("invariant: a recording encodes as JSON"),
-        );
+        inputs.insert(StartInput::Recording, recording);
     }
     if let Some(recipe) = recipe {
         inputs.insert(
@@ -1926,6 +2069,35 @@ async fn migrate(params: RunMigrateParams, context: CallContext) -> Result<RunRe
 }
 
 async fn resume(params: RunResumeParams, context: CallContext) -> Result<RunStarted, CallError> {
+    let raw_checkpoint = params.checkpoint.clone();
+    if let Some(raw) = raw_checkpoint.as_deref()
+        && crate::runs::is_remote_checkpoint(raw)
+        && context
+            .runs()
+            .recorded_recording(&params.run_id, None)
+            .await
+            .as_ref()
+            .and_then(|value| value.get("mode"))
+            .and_then(Value::as_str)
+            == Some("strict_replay")
+    {
+        return Err(CallError::new(
+            &goodfetch_protocol::response_cache::REPLAY_NOT_ALLOWED,
+            format!(
+                "Strict replay cannot load remote Checkpoint `{raw}`; only local Checkpoint files are allowed."
+            ),
+            &goodfetch_protocol::response_cache::ReplayNotAllowedDetails {
+                reason: Some("remote_checkpoint_not_allowed".to_owned()),
+                setting: None,
+                service: Some("checkpoint_storage".to_owned()),
+                layer: None,
+                fix: Some(
+                    "Copy the Checkpoint to a local file before resuming a `strict_replay` Run."
+                        .to_owned(),
+                ),
+            },
+        ));
+    }
     let staged_checkpoint = match params.checkpoint.as_deref() {
         Some(raw) if crate::runs::is_remote_checkpoint(raw) => {
             let staging_layer =
@@ -1962,11 +2134,17 @@ async fn resume(params: RunResumeParams, context: CallContext) -> Result<RunStar
         .runs()
         .recorded_recipe(&params.run_id, effective_checkpoint.as_deref())
         .await;
+    let recorded_recording = context
+        .runs()
+        .recorded_recording(&params.run_id, effective_checkpoint.as_deref())
+        .await;
     let result = Box::pin(resume_with_recipe(
         params,
         context.clone(),
         effective_checkpoint,
+        raw_checkpoint,
         recorded_recipe,
+        recorded_recording,
     ))
     .await;
     if let Some(staged) = staged_checkpoint {
@@ -1981,7 +2159,9 @@ async fn resume_with_recipe(
     params: RunResumeParams,
     context: CallContext,
     checkpoint_path: Option<PathBuf>,
+    raw_checkpoint: Option<String>,
     recorded_recipe: Option<RunRecipe>,
+    recorded_recording: Option<Value>,
 ) -> Result<RunStarted, CallError> {
     let engine = context.identity().product;
     let refused = |error: SettingsError| {
@@ -2021,6 +2201,19 @@ async fn resume_with_recipe(
     let settings = settings.with_unapplied(inherited_unapplied);
     check_run_plugins_in_product(settings.resolved(), recorded_recipe.as_ref(), &context).await?;
     crate::response_limits::check_analysis_budget(settings.resolved())?;
+    let preverified_recording = match recorded_recording.as_ref() {
+        Some(recording_val) => {
+            verify_strict_replay_resume(
+                &params.run_id,
+                recording_val,
+                settings.resolved(),
+                raw_checkpoint.as_deref(),
+                &context,
+            )
+            .await?
+        }
+        None => None,
+    };
     // A roll-back is recorded as the caller's (ADR 0002's note of #2322).
     let rollback = params.rollback.then(|| RollbackBy {
         actor: Actor::Person {
@@ -2030,7 +2223,7 @@ async fn resume_with_recipe(
     });
     let checkpoint = checkpoint_path.map(|path| FromCheckpoint { path, rollback });
     let timeout = settings.resolved().get(&TIMEOUT_RUN);
-    resume_run(
+    resume_run_with_recording(
         &context,
         params.run_id,
         checkpoint,
@@ -2038,6 +2231,7 @@ async fn resume_with_recipe(
         timeout,
         ResumeSource::Resume,
         Vec::new(),
+        preverified_recording,
     )
     .await
 }
@@ -2084,6 +2278,33 @@ pub async fn resume_run(
     source: ResumeSource,
     accept_plugin_change: Vec<String>,
 ) -> Result<RunStarted, CallError> {
+    resume_run_with_recording(
+        context,
+        run_id,
+        checkpoint,
+        settings,
+        timeout,
+        source,
+        accept_plugin_change,
+        None,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper extending resume_run with an already-verified strict replay recording"
+)]
+async fn resume_run_with_recording(
+    context: &CallContext,
+    run_id: RunId,
+    checkpoint: Option<FromCheckpoint>,
+    settings: RunSettings,
+    timeout: Option<std::time::Duration>,
+    source: ResumeSource,
+    accept_plugin_change: Vec<String>,
+    preverified_recording: Option<crate::response_recording::Replayed>,
+) -> Result<RunStarted, CallError> {
     let (redeclared, detached) = match source {
         ResumeSource::Resume => (false, false),
         ResumeSource::Start {
@@ -2123,7 +2344,12 @@ pub async fn resume_run(
         Resumed::New {
             run, kind, needs, ..
         } => {
-            if matches!(source, ResumeSource::Resume) {
+            if let Some(replayed) = preverified_recording {
+                context
+                    .engine()
+                    .recordings()
+                    .attach(run.identity.id().clone(), replayed);
+            } else if matches!(source, ResumeSource::Resume) {
                 restore_recording(&run, settings.resolved(), context).await?;
             }
             let identity = &run.identity;

@@ -71,7 +71,7 @@ pub struct ExtractionIdentity {
     /// Passage and Markdown extraction rules version.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub rules_version: String,
-    /// Clean-up rules version digest when cosmetic removal ran; `null` when none ran.
+    /// Clean-up rules version digest when cosmetic removal ran; omitted when none ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String", extend("arrived_in" = "0.1"))]
     pub clean_up_version: Option<String>,

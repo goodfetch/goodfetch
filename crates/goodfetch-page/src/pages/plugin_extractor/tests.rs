@@ -61,3 +61,130 @@ fn the_main_html_is_refused(#[values(json!(true), json!({ "kind": "main" }))] ht
         ("invalid_params", true)
     );
 }
+
+/// Regression (#4864/#4866): `chosen` activates a configured Extractor Plugin
+/// on empty `formats: {}` when `selection` or a non-`full` `resolve` citation is
+/// supplied, and skips the plugin when `resolve` cites a `content: "full"` extraction.
+#[test]
+fn chosen_activates_plugin_for_empty_formats_with_selection_or_non_full_resolve() {
+    use goodfetch_engine::settings::Values;
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::page::{PassageRef, PassageSelection, RangeUnit};
+    use goodfetch_protocol::settings::SettingsLayer;
+
+    use super::chosen;
+
+    let Value::Object(map) = json!({ "content": { "extractor": "kettle" } }) else {
+        unreachable!("JSON object");
+    };
+    let page = Values::read(SettingsLayer::Run, &map, Product::Collie).unwrap();
+    let session = Values::default();
+
+    let selection = PassageSelection {
+        query: Some("kites".to_owned()),
+        ..PassageSelection::default()
+    };
+    let (plugin, read, _) = chosen(
+        FormatsRequest::default(),
+        None,
+        Some(&selection),
+        None,
+        (&session, None),
+        &page,
+    )
+    .expect("chosen succeeds");
+    assert_eq!(plugin.as_deref(), Some("kettle"));
+    assert_eq!(read, request(json!({ "html": { "kind": "cleaned" } })));
+
+    let main_cite = PassageRef {
+        source_sha256: "a".repeat(64),
+        extraction: "kettle@plugin|main|none|rules:1|clean:none".to_owned(),
+        start: 0,
+        end: 5,
+        unit: RangeUnit::Utf8Bytes,
+        page: None,
+        excerpt: None,
+    };
+    let (plugin, _, _) = chosen(
+        FormatsRequest::default(),
+        Some(&main_cite),
+        None,
+        None,
+        (&session, None),
+        &page,
+    )
+    .expect("chosen succeeds for main citation");
+    assert_eq!(plugin.as_deref(), Some("kettle"));
+
+    let full_cite = PassageRef {
+        extraction: "dom_smoothie@0.18|full|none|rules:1|clean:none".to_owned(),
+        ..main_cite
+    };
+    let (plugin, _, _) = chosen(
+        FormatsRequest::default(),
+        Some(&full_cite),
+        None,
+        None,
+        (&session, None),
+        &page,
+    )
+    .expect("chosen succeeds for full citation");
+    assert_eq!(plugin, None);
+}
+
+/// Regression (#4864): `plugin_passages_and_resolve` forwards the active Clean-up
+/// rules version and resolves citations using the citation's own slice (`fit` vs
+/// `main`), independent of `asked.passages_content()`.
+#[test]
+fn plugin_passages_and_resolve_forwards_clean_up_version_and_resolve_slice() {
+    use goodfetch_protocol::page::MarkdownContent;
+
+    use super::{PluginPassagesInput, plugin_passages_and_resolve};
+
+    let md = "# Notes\n\nPlugin extracted paragraph.\n".to_owned();
+    let digest = goodfetch_extractor::source_sha256(b"<html><body><template shadowrootmode=\"open\">shadow</template><p>Plugin extracted paragraph.</p></body></html>");
+
+    let (passages, _) = plugin_passages_and_resolve(PluginPassagesInput {
+        name: "kettle",
+        asked: request(json!({ "markdown": { "content": "fit" }, "passages": true })),
+        resolve: None,
+        selection: None,
+        found: true,
+        digest: &digest,
+        clean_up_version: Some("clean-v42"),
+        canonical_plugin_md: md.clone(),
+        existing_passages: None,
+        existing_resolved: None,
+    })
+    .expect("plugin passages succeed");
+    let passages = passages.expect("passages present");
+    assert_eq!(
+        passages.extraction.clean_up_version.as_deref(),
+        Some("clean-v42")
+    );
+    assert_eq!(passages.extraction.content, MarkdownContent::Fit);
+    let fit_cite = &passages.passages[0].citation;
+
+    // Resolving the `fit` citation when `asked` is empty (so `asked.passages_content()` is `Main`)
+    // must use `fit` from `citation.extraction` and match `clean_up_version`.
+    let (_, resolved) = plugin_passages_and_resolve(PluginPassagesInput {
+        name: "kettle",
+        asked: FormatsRequest::default(),
+        resolve: Some(fit_cite),
+        selection: None,
+        found: true,
+        digest: &digest,
+        clean_up_version: Some("clean-v42"),
+        canonical_plugin_md: md,
+        existing_passages: None,
+        existing_resolved: None,
+    })
+    .expect("fit plugin citation resolves");
+    let resolved = resolved.expect("resolved present");
+    assert_eq!(resolved.extraction.content, MarkdownContent::Fit);
+    assert_eq!(
+        resolved.extraction.clean_up_version.as_deref(),
+        Some("clean-v42")
+    );
+    assert_eq!(resolved.excerpt, "Plugin extracted paragraph.");
+}

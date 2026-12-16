@@ -188,4 +188,72 @@ describe("Foxhound.read", () => {
     ).rejects.toBeInstanceOf(SettingNotApplicableError);
     await foxhound.close();
   });
+
+  test("frames crawl.read with passages: true and numberedLinks and decodes Passages", async () => {
+    const digest = "b".repeat(64);
+    const extractionId = "dom_smoothie@0.18|main|retry|rules:1|clean:none";
+    const fake = makeReadTransport(() => ({
+      result: {
+        run_id: "read-passages",
+        source_url: "https://news.test/start",
+        final_url: "https://news.test/article",
+        base_url: "https://news.test/article",
+        status: 200,
+        fetched_at: "2026-12-16T00:00:00Z",
+        title: "Article Title",
+        main_content: "found",
+        markdown: "Body [Link][1]\n\n[1]: https://news.test/other\n",
+        passages: {
+          source_sha256: digest,
+          extraction: {
+            id: extractionId,
+            extractor: "dom_smoothie",
+            extractor_version: "0.18",
+            content: "main",
+            readability: "retry",
+            rules_version: "1",
+            main_content_source: "extractor",
+          },
+          passages: [
+            {
+              citation: {
+                source_sha256: digest,
+                extraction: extractionId,
+                start: 0,
+                end: 10,
+                unit: "utf8_bytes",
+                excerpt: "Body text.",
+              },
+              kind: "paragraph",
+              heading_path: ["Article Title"],
+              excerpt: "Body text.",
+            },
+          ],
+          unavailable_ranges: [],
+          chunks: [],
+        },
+        seed: { kind: "added", id: "req-1", url: "https://news.test/start" },
+      },
+    }));
+
+    const foxhound = await connectOver(fake.transport);
+    const result = await foxhound.read("https://news.test/start", {
+      formats: {
+        markdown: { content: "main", numberedLinks: true },
+        passages: true,
+      },
+    });
+    await foxhound.close();
+
+    expect(fake.calls).toHaveLength(1);
+    expect(fake.calls[0]?.params).toMatchObject({
+      url: "https://news.test/start",
+      formats: {
+        markdown: { content: "main", numbered_links: true },
+        passages: true,
+      },
+    });
+    expect(result.passages?.sourceSha256).toBe(digest);
+    expect(result.passages?.passages[0]?.headingPath).toEqual(["Article Title"]);
+  });
 });

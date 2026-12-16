@@ -139,7 +139,7 @@ pub fn canonical_from_pages(pages: &[DocumentPage<'_>]) -> CanonicalExtraction {
     for entry in pages {
         match *entry {
             DocumentPage::Available { page, markdown } => {
-                let trimmed = markdown.trim_matches('\n');
+                let trimmed = markdown.trim_matches(['\r', '\n']);
                 if trimmed.is_empty() {
                     continue;
                 }
@@ -178,8 +178,15 @@ pub fn canonical_from_pages(pages: &[DocumentPage<'_>]) -> CanonicalExtraction {
 /// step consumes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RawPageMarker {
-    Available { page: u32, markdown: String },
-    Unavailable { page: u32, reason: String },
+    Available {
+        page: u32,
+        markdown: String,
+    },
+    Unavailable {
+        page: u32,
+        reason: String,
+        markdown: String,
+    },
 }
 
 /// Collects page-annotated sections (`data-goodfetch-page` / `data-page`) and
@@ -198,11 +205,16 @@ pub(crate) fn collect_page_markers(tree: &ParsedHtml) -> Vec<RawPageMarker> {
             continue;
         }
         if let Some((page, unavailable)) = page_marker_attrs(node) {
+            let rendered = markdown(node.children_it(false));
             match unavailable {
-                Some(reason) => markers.push(RawPageMarker::Unavailable { page, reason }),
+                Some(reason) => markers.push(RawPageMarker::Unavailable {
+                    page,
+                    reason,
+                    markdown: rendered,
+                }),
                 None => markers.push(RawPageMarker::Available {
                     page,
-                    markdown: markdown(node.children_it(false)),
+                    markdown: rendered,
                 }),
             }
             // Do not descend inside a page section for nested page markers.
@@ -235,53 +247,43 @@ pub(crate) fn align_page_markers(
 
     for marker in markers {
         match marker {
-            RawPageMarker::Unavailable { page, reason } => {
-                let pos = cursor as u64;
-                unavailable_ranges.push(UnavailableRange {
-                    start: pos,
-                    end: pos,
-                    unit: RangeUnit::Utf8Bytes,
-                    page: Some(*page),
-                    reason: reason.clone(),
-                });
+            RawPageMarker::Unavailable {
+                page,
+                reason,
+                markdown,
+            } => {
+                if let Some((start, end)) =
+                    align_markdown_span(&canonical_markdown, cursor, markdown)
+                {
+                    unavailable_ranges.push(UnavailableRange {
+                        start: start as u64,
+                        end: end as u64,
+                        unit: RangeUnit::Utf8Bytes,
+                        page: Some(*page),
+                        reason: reason.clone(),
+                    });
+                    cursor = end;
+                } else {
+                    let pos = cursor as u64;
+                    unavailable_ranges.push(UnavailableRange {
+                        start: pos,
+                        end: pos,
+                        unit: RangeUnit::Utf8Bytes,
+                        page: Some(*page),
+                        reason: reason.clone(),
+                    });
+                }
             }
             RawPageMarker::Available { page, markdown } => {
-                let trimmed = markdown.trim_matches('\n');
-                if trimmed.is_empty() || cursor >= canonical_markdown.len() {
-                    continue;
-                }
-                if let Some(rel) = canonical_markdown[cursor..].find(trimmed) {
-                    let start = cursor + rel;
-                    let end = start + trimmed.len();
+                if let Some((start, end)) =
+                    align_markdown_span(&canonical_markdown, cursor, markdown)
+                {
                     page_spans.push(PageByteSpan {
                         page: *page,
                         start,
                         end,
                     });
                     cursor = end;
-                    continue;
-                }
-                // Fallback line-by-line alignment when an extractor altered spacing
-                // or dropped boilerplate inside a page section.
-                let mut page_start: Option<usize> = None;
-                let mut page_end = cursor;
-                let mut scan = cursor;
-                for line in trimmed.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                    if let Some(rel) = canonical_markdown[scan..].find(line) {
-                        let start = scan + rel;
-                        let end = start + line.len();
-                        page_start.get_or_insert(start);
-                        page_end = end;
-                        scan = end;
-                    }
-                }
-                if let Some(start) = page_start {
-                    page_spans.push(PageByteSpan {
-                        page: *page,
-                        start,
-                        end: page_end,
-                    });
-                    cursor = page_end;
                 }
             }
         }
@@ -292,6 +294,36 @@ pub(crate) fn align_page_markers(
         page_spans,
         unavailable_ranges,
     }
+}
+
+fn align_markdown_span(
+    canonical_markdown: &str,
+    cursor: usize,
+    section_markdown: &str,
+) -> Option<(usize, usize)> {
+    let trimmed = section_markdown.trim_matches(['\r', '\n']);
+    if trimmed.is_empty() || cursor >= canonical_markdown.len() {
+        return None;
+    }
+    if let Some(rel) = canonical_markdown[cursor..].find(trimmed) {
+        let start = cursor + rel;
+        return Some((start, start + trimmed.len()));
+    }
+    // Fallback line-by-line alignment when an extractor altered spacing
+    // or dropped boilerplate inside a page section.
+    let mut page_start: Option<usize> = None;
+    let mut page_end = cursor;
+    let mut scan = cursor;
+    for line in trimmed.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if let Some(rel) = canonical_markdown[scan..].find(line) {
+            let start = scan + rel;
+            let end = start + line.len();
+            page_start.get_or_insert(start);
+            page_end = end;
+            scan = end;
+        }
+    }
+    page_start.map(|start| (start, page_end))
 }
 
 fn page_marker_attrs(node: NodeRef<'_>) -> Option<(u32, Option<String>)> {
@@ -358,6 +390,10 @@ pub fn extract_passages_with_selection(
     let blocks = segment_markdown(&canonical.markdown, &canonical.page_spans);
     let entries: Vec<selection::PassageEntry> = blocks
         .into_iter()
+        .filter(|block| {
+            find_overlapping_unavailable(block.start, block.end, &canonical.unavailable_ranges)
+                .is_none()
+        })
         .map(|block| {
             let excerpt = canonical.markdown[block.start..block.end].to_owned();
             let citation = PassageRef {
@@ -384,7 +420,7 @@ pub fn extract_passages_with_selection(
         .collect();
 
     let (passages, chunks, budget) = match selection {
-        Some(selection) => selection::apply_selection(entries, selection),
+        Some(selection) => selection::apply_selection(&canonical.markdown, entries, selection),
         None => (
             entries.into_iter().map(|entry| entry.passage).collect(),
             Vec::new(),
@@ -469,21 +505,14 @@ pub fn resolve_in_canonical(
         });
     }
 
-    for unavail in &canonical.unavailable_ranges {
-        let u_start = usize::try_from(unavail.start).unwrap_or(usize::MAX);
-        let u_end = usize::try_from(unavail.end).unwrap_or(usize::MAX);
-        // Reject both direct overlap and crossing a zero-width unavailable page marker.
-        let crosses_zero_width = u_start == u_end && start < u_start && end > u_start;
-        let overlaps = u_start < u_end && start < u_end && end > u_start;
-        if crosses_zero_width || overlaps {
-            return Err(PassageInvalidDetails {
-                reason: PassageRejectionReason::UnavailableContent,
-                message: format!(
-                    "byte range [{start}, {end}) crosses unavailable content ({})",
-                    unavail.reason
-                ),
-            });
-        }
+    if let Some(unavail) = find_overlapping_unavailable(start, end, &canonical.unavailable_ranges) {
+        return Err(PassageInvalidDetails {
+            reason: PassageRejectionReason::UnavailableContent,
+            message: format!(
+                "byte range [{start}, {end}) crosses unavailable content ({})",
+                unavail.reason
+            ),
+        });
     }
 
     let resolved_page = page_for_range(&canonical.page_spans, start, end);
@@ -531,6 +560,21 @@ fn page_for_range(spans: &[PageByteSpan], start: usize, end: usize) -> Option<u3
         .map(|span| span.page)
 }
 
+fn find_overlapping_unavailable(
+    start: usize,
+    end: usize,
+    ranges: &[UnavailableRange],
+) -> Option<&UnavailableRange> {
+    ranges.iter().find(|unavail| {
+        let u_start = usize::try_from(unavail.start).unwrap_or(usize::MAX);
+        let u_end = usize::try_from(unavail.end).unwrap_or(usize::MAX);
+        // Reject both direct overlap and crossing a zero-width unavailable page marker.
+        let crosses_zero_width = u_start == u_end && start < u_start && end > u_start;
+        let overlaps = u_start < u_end && start < u_end && end > u_start;
+        crosses_zero_width || overlaps
+    })
+}
+
 /// Computes the active heading hierarchy at `offset` in canonical `markdown`.
 fn heading_path_at(markdown: &str, offset: usize) -> Vec<String> {
     let mut stack: Vec<(u8, String)> = Vec::new();
@@ -538,11 +582,8 @@ fn heading_path_at(markdown: &str, offset: usize) -> Vec<String> {
     let mut pos = 0usize;
 
     while pos < markdown.len() && pos < offset {
-        let line_end = match markdown[pos..].find('\n') {
-            Some(rel) => pos + rel + 1,
-            None => markdown.len(),
-        };
-        let line = markdown[pos..line_end].trim_end_matches('\n');
+        let line_end = next_line_end(markdown, pos);
+        let line = strip_line_ending(&markdown[pos..line_end]);
 
         if let Some((fc, fl)) = active_fence {
             if is_closing_fence(line, fc, fl) {
@@ -565,6 +606,19 @@ fn heading_path_at(markdown: &str, offset: usize) -> Vec<String> {
         pos = line_end;
     }
 
+    // When `offset` sits at the start of an ATX heading line (a `PassageKind::Heading`
+    // passage), include that heading so resolved `heading_path` matches `segment_markdown`.
+    if active_fence.is_none() && pos == offset && pos < markdown.len() {
+        let line_end = next_line_end(markdown, pos);
+        let line = strip_line_ending(&markdown[pos..line_end]);
+        if let Some((level, title)) = parse_atx_heading(line) {
+            while stack.last().is_some_and(|(l, _)| *l >= level) {
+                stack.pop();
+            }
+            stack.push((level, title.to_owned()));
+        }
+    }
+
     stack.into_iter().map(|(_, title)| title).collect()
 }
 
@@ -580,7 +634,7 @@ pub(crate) fn segment_markdown(markdown: &str, page_spans: &[PageByteSpan]) -> V
     while pos < len {
         // Skip blank lines between blocks.
         let line_end = next_line_end(markdown, pos);
-        let line = markdown[pos..line_end].trim_end_matches('\n');
+        let line = strip_line_ending(&markdown[pos..line_end]);
         if line.trim().is_empty() {
             pos = line_end;
             continue;
@@ -691,7 +745,7 @@ fn consume_code_block(
     let mut block_end = pos + first_len;
     while cursor < len {
         let next_end = next_line_end(markdown, cursor);
-        let cur_line = markdown[cursor..next_end].trim_end_matches('\n');
+        let cur_line = strip_line_ending(&markdown[cursor..next_end]);
         block_end = cursor + cur_line.len();
         cursor = next_end;
         if is_closing_fence(cur_line, fence_char, fence_len) {
@@ -707,7 +761,7 @@ fn consume_table(markdown: &str, pos: usize, line_end: usize, first_len: usize) 
     let mut block_end = pos + first_len;
     while cursor < len {
         let next_end = next_line_end(markdown, cursor);
-        let cur_line = markdown[cursor..next_end].trim_end_matches('\n');
+        let cur_line = strip_line_ending(&markdown[cursor..next_end]);
         if cur_line.trim().is_empty() || !cur_line.trim_start().starts_with('|') {
             break;
         }
@@ -728,7 +782,7 @@ fn consume_text_block(
     let mut block_end = pos + first_len;
     while cursor < len {
         let next_end = next_line_end(markdown, cursor);
-        let cur_line = markdown[cursor..next_end].trim_end_matches('\n');
+        let cur_line = strip_line_ending(&markdown[cursor..next_end]);
         if cur_line.trim().is_empty()
             || parse_atx_heading(cur_line).is_some()
             || opening_fence(cur_line).is_some()
@@ -742,6 +796,11 @@ fn consume_text_block(
     (block_end, cursor)
 }
 
+pub(crate) fn strip_line_ending(line: &str) -> &str {
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    line.strip_suffix('\r').unwrap_or(line)
+}
+
 fn next_line_end(text: &str, pos: usize) -> usize {
     match text[pos..].find('\n') {
         Some(rel) => pos + rel + 1,
@@ -749,8 +808,15 @@ fn next_line_end(text: &str, pos: usize) -> usize {
     }
 }
 
+/// Parses a CommonMark §4.2 ATX heading (0..=3 leading spaces, 1..=6 `#`,
+/// space/tab/EOL, optional closing `#` sequence preceded by space/tab).
 fn parse_atx_heading(line: &str) -> Option<(u8, &str)> {
-    let trimmed = line.trim_start_matches(' ');
+    let line = strip_line_ending(line);
+    let spaces = line.bytes().take_while(|&b| b == b' ').count();
+    if spaces > 3 {
+        return None;
+    }
+    let trimmed = &line[spaces..];
     let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
     if !(1..=6).contains(&hashes) {
         return None;
@@ -759,11 +825,24 @@ fn parse_atx_heading(line: &str) -> Option<(u8, &str)> {
     if !rest.is_empty() && !rest.starts_with(' ') && !rest.starts_with('\t') {
         return None;
     }
-    let title = rest.trim().trim_end_matches('#').trim();
+    let content = rest.trim_matches([' ', '\t']);
+    let without_hashes = content.trim_end_matches('#');
+    let title = if without_hashes.len() < content.len()
+        && (without_hashes.is_empty()
+            || without_hashes.ends_with(' ')
+            || without_hashes.ends_with('\t'))
+    {
+        without_hashes.trim_end_matches([' ', '\t'])
+    } else {
+        content
+    };
     u8::try_from(hashes).ok().map(|level| (level, title))
 }
 
-fn opening_fence(line: &str) -> Option<(char, usize)> {
+/// Parses an opening fenced code block line (0..=3 leading spaces, 3+ `` ` `` or
+/// `~`, no backticks in info string for backtick fences).
+pub(crate) fn opening_fence(line: &str) -> Option<(char, usize)> {
+    let line = strip_line_ending(line);
     let spaces = line.bytes().take(3).take_while(|&b| b == b' ').count();
     let trimmed = &line[spaces..];
     let first = trimmed.chars().next()?;
@@ -780,7 +859,9 @@ fn opening_fence(line: &str) -> Option<(char, usize)> {
     Some((first, count))
 }
 
-fn is_closing_fence(line: &str, fence_char: char, fence_len: usize) -> bool {
+/// Whether `line` closes an active fenced code block of `(fence_char, fence_len)`.
+pub(crate) fn is_closing_fence(line: &str, fence_char: char, fence_len: usize) -> bool {
+    let line = strip_line_ending(line);
     let spaces = line.bytes().take(3).take_while(|&b| b == b' ').count();
     let trimmed = &line[spaces..];
     let count = trimmed.chars().take_while(|&c| c == fence_char).count();
@@ -788,12 +869,12 @@ fn is_closing_fence(line: &str, fence_char: char, fence_len: usize) -> bool {
 }
 
 fn is_table_header_at(markdown: &str, pos: usize, line_end: usize) -> bool {
-    let header = markdown[pos..line_end].trim_end_matches('\n').trim();
+    let header = strip_line_ending(&markdown[pos..line_end]).trim();
     if !header.starts_with('|') || !header.ends_with('|') || line_end >= markdown.len() {
         return false;
     }
     let sep_end = next_line_end(markdown, line_end);
-    let sep = markdown[line_end..sep_end].trim_end_matches('\n').trim();
+    let sep = strip_line_ending(&markdown[line_end..sep_end]).trim();
     sep.starts_with('|')
         && sep.ends_with('|')
         && sep.bytes().all(|b| matches!(b, b'|' | b'-' | b':' | b' '))

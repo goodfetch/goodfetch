@@ -272,15 +272,18 @@ pub(super) fn read_with_options(
     let took_any = removal
         .as_ref()
         .is_some_and(|removal| !removal.removed.is_empty());
+    let mut effective = request;
+    if selection.is_some() && effective.passages.is_none() {
+        effective.passages = Some(goodfetch_protocol::page::Asked);
+    }
     let cleaned_up = Plan::of(&Demand {
-        formats: &request,
+        formats: &effective,
         learning: false,
     })
     .runs(Reader::CleanUp)
-        || resolve.is_some()
-        || selection.is_some();
+        || resolve.is_some();
     let removed_fields = if took_any {
-        RemovedFields::of_request(&request)
+        RemovedFields::of_request(&effective)
     } else {
         RemovedFields::EMPTY
     };

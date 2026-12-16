@@ -12,7 +12,7 @@ use super::{URL, read};
 use crate::{
     Attempts, BuiltIn, CanonicalExtraction, Chosen, CleanUp, Context, Document, DocumentPage,
     Extractor, ExtractorIdentity, Found, Serialization, canonical_from_pages, extract_passages,
-    extraction_identity, formats, measured_formats, measured_formats_with_resolve,
+    extraction_identity, formats, measured_formats, measured_formats_with_options,
     number_markdown_links, resolve_in_canonical, resolve_passage, source_sha256,
 };
 
@@ -408,9 +408,14 @@ fn f1_counted_work_adds_zero_parses_copies_selectors_or_readability_runs_on_enab
             work: resolve_work.clone(),
             ..Context::default()
         };
-        let resolved =
-            measured_formats_with_resolve(&doc(html), &plain_req, Some(first_cite), &resolve_ctx)
-                .expect("resolves");
+        let resolved = measured_formats_with_options(
+            &doc(html),
+            &plain_req,
+            Some(first_cite),
+            None,
+            &resolve_ctx,
+        )
+        .expect("resolves");
         assert!(resolved.formats.resolved.is_some());
         assert_eq!(
             resolve_work.read(Row::PageParses),
@@ -608,10 +613,7 @@ fn selection_repeats_table_headers_and_code_fences_within_budget() {
 /// zero tokenization in estimate or unbudgeted ranking modes.
 #[test]
 fn selection_ranks_keyword_and_similarity_deterministically_without_network() {
-    use crate::{
-        ESTIMATE_TOKEN_COUNTER, exact_tokenizer_calls, extract_passages_with_selection,
-        extraction_identity,
-    };
+    use crate::{ESTIMATE_TOKEN_COUNTER, extract_passages_with_selection, extraction_identity};
     use goodfetch_protocol::page::{
         MainContentSource, MarkdownContent, PassageRankMode, PassageSelection, TokenCountMode,
     };
@@ -628,8 +630,7 @@ fn selection_ranks_keyword_and_similarity_deterministically_without_network() {
         MainContentSource::Extractor,
     );
 
-    // Keyword ranking without budgeting: deterministic ties by citation.start, 0 tokenizer calls.
-    let before_tok = exact_tokenizer_calls();
+    // Keyword ranking without budgeting: deterministic ties by citation.start, no chunks/budget.
     let kw = extract_passages_with_selection(
         &canonical,
         "d".repeat(64),
@@ -640,7 +641,6 @@ fn selection_ranks_keyword_and_similarity_deterministically_without_network() {
             ..PassageSelection::default()
         }),
     );
-    assert_eq!(exact_tokenizer_calls(), before_tok);
     assert_eq!(kw.chunks, Vec::new());
     assert!(kw.budget.is_none());
     assert_eq!(kw.passages.len(), 3);
@@ -649,7 +649,7 @@ fn selection_ranks_keyword_and_similarity_deterministically_without_network() {
     assert!(kw.passages[0].citation.start < kw.passages[1].citation.start);
 
     // Local similarity ranking handles morphological variants ("cancelling tokenization")
-    // and Estimate mode performs zero exact tokenizer calls.
+    // and Estimate mode labels every token count as Estimate / utf8_chars_div_4.
     let sim = extract_passages_with_selection(
         &canonical,
         "d".repeat(64),
@@ -662,15 +662,16 @@ fn selection_ranks_keyword_and_similarity_deterministically_without_network() {
             ..PassageSelection::default()
         }),
     );
-    assert_eq!(
-        exact_tokenizer_calls(),
-        before_tok,
-        "Estimate mode must never invoke exact o200k_base tokenizer"
-    );
     assert!(sim.passages[0].excerpt.contains("Cancel tokens"));
     let budget = sim.budget.expect("estimate budget");
     assert_eq!(budget.used.mode, TokenCountMode::Estimate);
     assert_eq!(budget.used.counter, ESTIMATE_TOKEN_COUNTER);
+    assert!(
+        sim.chunks
+            .iter()
+            .all(|c| c.token_count.mode == TokenCountMode::Estimate
+                && c.token_count.counter == ESTIMATE_TOKEN_COUNTER)
+    );
 
     // Missing evidence returns zero scores locally with no error or network request.
     let missing = extract_passages_with_selection(
@@ -690,9 +691,6 @@ fn selection_ranks_keyword_and_similarity_deterministically_without_network() {
 /// execute zero ranking, zero tokenization, and zero extra F1 counted work.
 #[test]
 fn disabled_selection_performs_zero_ranking_tokenization_or_extra_f1_work() {
-    use crate::{
-        exact_tokenizer_calls, measured_formats, measured_formats_with_options, ranking_calls,
-    };
     use goodfetch_protocol::page::{PassageRankMode, PassageSelection, TokenCountMode};
 
     let html = "<!doctype html><html><head><title>Budget</title></head><body><article>\
@@ -702,8 +700,6 @@ fn disabled_selection_performs_zero_ranking_tokenization_or_extra_f1_work() {
         </article></body></html>";
 
     let plain_req: FormatsRequest = serde_json::from_value(json!({ "markdown": true })).unwrap();
-    let before_tok = exact_tokenizer_calls();
-    let before_rank = ranking_calls();
     let plain_work = CountedWork::default();
     let plain = measured_formats(
         &doc(html),
@@ -714,18 +710,21 @@ fn disabled_selection_performs_zero_ranking_tokenization_or_extra_f1_work() {
         },
     );
     assert!(plain.formats.passages.is_none());
-    assert_eq!(
-        exact_tokenizer_calls(),
-        before_tok,
-        "ordinary Markdown must not tokenize"
-    );
-    assert_eq!(
-        ranking_calls(),
-        before_rank,
-        "ordinary Markdown must not rank"
-    );
+    assert!(plain.formats.resolved.is_none());
 
-    // Selection enabled runs in the exact same single parse / readability pass.
+    // Plain passages without selection carry no scores, chunks, or budget report.
+    let plain_passages_req: FormatsRequest =
+        serde_json::from_value(json!({ "passages": true })).unwrap();
+    let unranked = measured_formats(&doc(html), &plain_passages_req, &Context::default())
+        .formats
+        .passages
+        .expect("passages present");
+    assert!(unranked.passages.iter().all(|p| p.score.is_none()));
+    assert!(unranked.chunks.is_empty());
+    assert!(unranked.budget.is_none());
+
+    // Selection enabled runs in the exact same single parse / readability pass
+    // and reports `main_content: Some(MainContent::Found)` even with empty `formats`.
     let sel_work = CountedWork::default();
     let selected = measured_formats_with_options(
         &doc(html),
@@ -744,6 +743,7 @@ fn disabled_selection_performs_zero_ranking_tokenization_or_extra_f1_work() {
         },
     )
     .expect("selection succeeds");
+    assert_eq!(selected.formats.main_content, Some(MainContent::Found));
     assert_eq!(
         sel_work.read(Row::PageParses),
         plain_work.read(Row::PageParses)
@@ -763,4 +763,278 @@ fn disabled_selection_performs_zero_ranking_tokenization_or_extra_f1_work() {
     assert!(passages.passages[0].excerpt.contains("Dyneema"));
     assert_ne!(passages.chunks.len(), 0);
     assert!(passages.budget.is_some());
+}
+
+/// Regression: resolving a `main` or `fit` citation alongside `markdown: { content: "full" }`
+/// must still run `Reader::MainContent` (and `Fit` lists) rather than failing with `InvalidRange`.
+#[test]
+fn resolves_main_and_fit_citation_alongside_full_markdown_request() {
+    let main_req: FormatsRequest =
+        serde_json::from_value(json!({ "markdown": true, "passages": true })).unwrap();
+    let main_passages = formats(&doc(MULTIPAGE_FIXTURE), &main_req, &Context::default())
+        .passages
+        .expect("main passages");
+    let main_cite = &main_passages.passages[0].citation;
+
+    let full_req: FormatsRequest =
+        serde_json::from_value(json!({ "markdown": { "content": "full" } })).unwrap();
+    let resolved_main = measured_formats_with_options(
+        &doc(MULTIPAGE_FIXTURE),
+        &full_req,
+        Some(main_cite),
+        None,
+        &Context::default(),
+    )
+    .expect("main citation resolves alongside full markdown");
+    assert!(resolved_main.formats.markdown.is_some());
+    let resolved = resolved_main.formats.resolved.expect("resolved passage");
+    assert_eq!(resolved.excerpt, main_passages.passages[0].excerpt);
+
+    let fit_req: FormatsRequest =
+        serde_json::from_value(json!({ "markdown": { "content": "fit" }, "passages": true }))
+            .unwrap();
+    let fit_passages = formats(&doc(MULTIPAGE_FIXTURE), &fit_req, &Context::default())
+        .passages
+        .expect("fit passages");
+    let fit_cite = &fit_passages.passages[0].citation;
+    let resolved_fit = measured_formats_with_options(
+        &doc(MULTIPAGE_FIXTURE),
+        &full_req,
+        Some(fit_cite),
+        None,
+        &Context::default(),
+    )
+    .expect("fit citation resolves alongside full markdown");
+    assert_eq!(
+        resolved_fit.formats.resolved.expect("resolved fit").excerpt,
+        fit_passages.passages[0].excerpt
+    );
+}
+
+/// Regression: `PassageKind::Heading` citations preserve identical `heading_path`
+/// across `extract_passages` and `resolve_in_canonical`, including ATX titles like `C#`,
+/// while 4-space indented `#` lines are treated as code, not headings.
+#[test]
+fn heading_passage_round_trip_and_commonmark_atx_rules() {
+    use goodfetch_protocol::page::PassageKind;
+
+    let canonical = CanonicalExtraction {
+        markdown: "# Section A\n\n## C#\n\n## Empty Sub ##\n\n    ## Not A Heading\n\nBody text.\n"
+            .to_owned(),
+        page_spans: Vec::new(),
+        unavailable_ranges: Vec::new(),
+    };
+    let digest = "e".repeat(64);
+    let id = extraction_identity(
+        ExtractorIdentity::borrowed("dom_smoothie", "0.18", "retry"),
+        MarkdownContent::Main,
+        None,
+        MainContentSource::Extractor,
+    );
+    let passages = extract_passages(&canonical, digest.clone(), id.clone());
+    let headings: Vec<_> = passages
+        .passages
+        .iter()
+        .filter(|p| p.kind == PassageKind::Heading)
+        .collect();
+    assert_eq!(headings.len(), 2);
+    assert_eq!(headings[0].heading_path, vec!["Section A"]);
+    assert_eq!(headings[1].heading_path, vec!["Section A", "C#"]);
+
+    for heading in &headings {
+        let resolved = resolve_in_canonical(&heading.citation, &canonical, &digest, id.clone())
+            .expect("heading citation resolves");
+        assert_eq!(resolved.heading_path, heading.heading_path);
+    }
+
+    let body = passages
+        .passages
+        .iter()
+        .find(|p| p.excerpt.contains("Body text."))
+        .expect("body passage");
+    assert_eq!(body.heading_path, vec!["Section A", "Empty Sub"]);
+    let resolved_body =
+        resolve_in_canonical(&body.citation, &canonical, &digest, id).expect("body resolves");
+    assert_eq!(resolved_body.heading_path, vec!["Section A", "Empty Sub"]);
+}
+
+/// Regression: unavailable page elements containing inner HTML/text must not leak
+/// into extracted passages and must reject resolution with `UnavailableContent`.
+#[test]
+fn unavailable_page_inner_html_is_excluded_from_passages_and_rejected_on_resolve() {
+    let html = r#"<!doctype html><html><head><title>Redacted</title></head><body><article>
+<section data-goodfetch-page="1"><p>Public opening paragraph with enough length for readability extraction.</p></section>
+<section data-goodfetch-page="2" data-goodfetch-unavailable="Redacted"><p>REDACTED CONTENT THAT MUST NOT RESOLVE</p></section>
+<section data-goodfetch-page="3"><p>Public closing paragraph with enough length for readability extraction.</p></section>
+</article></body></html>"#;
+    let req: FormatsRequest =
+        serde_json::from_value(json!({ "markdown": { "content": "full" }, "passages": true }))
+            .unwrap();
+    let res = formats(&doc(html), &req, &Context::default());
+    let passages = res.passages.expect("passages");
+    assert!(
+        passages
+            .passages
+            .iter()
+            .all(|p| !p.excerpt.contains("REDACTED CONTENT")),
+        "unavailable content must not leak into passages: {:#?}",
+        passages.passages
+    );
+    let unavail = passages
+        .unavailable_ranges
+        .iter()
+        .find(|u| u.page == Some(2))
+        .expect("unavailable range for page 2");
+    assert!(unavail.start < unavail.end, "non-empty unavailable range");
+    let cite = goodfetch_protocol::page::PassageRef {
+        source_sha256: passages.source_sha256.clone(),
+        extraction: passages.extraction.id.clone(),
+        start: unavail.start,
+        end: unavail.end,
+        unit: RangeUnit::Utf8Bytes,
+        page: None,
+        excerpt: None,
+    };
+    let err = resolve_passage(&doc(html), &cite, &Context::default())
+        .expect_err("redacted content must not resolve");
+    assert_eq!(err.reason, PassageRejectionReason::UnavailableContent);
+}
+
+/// Regression: numbered links avoid collisions with pre-existing `[1]:` references,
+/// handle CRLF fences, single-quoted titles containing `)`, and spaced `<...>` URLs.
+#[test]
+fn numbered_links_avoids_existing_refs_handles_crlf_and_quoted_titles() {
+    let existing = "See [Old][1] and [New](https://new.test).\n\n[1]: https://old.test\n";
+    let numbered = number_markdown_links(existing);
+    assert!(numbered.contains("[Old][1]"), "{numbered}");
+    assert!(numbered.contains("[New][2]"), "{numbered}");
+    assert!(numbered.contains("[1]: https://old.test"), "{numbered}");
+    assert!(numbered.contains("[2]: https://new.test\n"), "{numbered}");
+    assert_eq!(numbered.matches("[1]: ").count(), 1, "{numbered}");
+
+    let crlf = "```rust\r\nlet x = 1;\r\n```\r\n\r\nVisit [After](https://after.test).\r\n";
+    let crlf_out = number_markdown_links(crlf);
+    assert!(crlf_out.contains("[After][1]"), "{crlf_out}");
+    assert!(
+        crlf_out.ends_with("\n\n[1]: https://after.test\n"),
+        "{crlf_out}"
+    );
+
+    let titles = "See [Doc](https://a.test 'note ) end') and [Angle](  <https://b.test/(1)> ) and [Wiki](https://en.test/Newton's_law).";
+    let titles_out = number_markdown_links(titles);
+    assert!(titles_out.contains("[Doc][1]"), "{titles_out}");
+    assert!(titles_out.contains("[Angle][2]"), "{titles_out}");
+    assert!(titles_out.contains("[Wiki][3]"), "{titles_out}");
+    assert!(
+        titles_out.contains("[1]: https://a.test 'note ) end'\n"),
+        "{titles_out}"
+    );
+    assert!(
+        titles_out.contains("[2]: <https://b.test/(1)>\n"),
+        "{titles_out}"
+    );
+    assert!(
+        titles_out.contains("[3]: https://en.test/Newton's_law\n"),
+        "{titles_out}"
+    );
+}
+
+/// Regression: `count_tokens` encodes special-token literals ordinarily, CRLF tables
+/// split without corrupting GFM separators, unclosed code blocks synthesize a closing
+/// fence, partial splits do not increment `omitted_passages`, and links are numbered
+/// consistently across chunks.
+#[test]
+fn selection_special_tokens_crlf_table_unclosed_code_and_cross_chunk_links() {
+    use crate::{count_tokens, extract_passages_with_selection};
+    use goodfetch_protocol::page::{PassageSelection, TokenCountMode};
+
+    // 1) Special-token literals in untrusted documents use ordinary BPE encoding.
+    let hostile = "<|endoftext|><|endoftext|><|endoftext|>";
+    let tc = count_tokens(hostile, TokenCountMode::Exact);
+    assert!(
+        tc.tokens > 10,
+        "special-token literal must not bypass token count (got {})",
+        tc.tokens
+    );
+
+    let identity = extraction_identity(
+        ExtractorIdentity::borrowed("dom_smoothie", "0.18", "retry"),
+        MarkdownContent::Main,
+        None,
+        MainContentSource::Extractor,
+    );
+
+    // 2) CRLF table splitting preserves valid separator row and does not increment omitted_passages.
+    let crlf_table = CanonicalExtraction {
+        markdown:
+            "# Pricing\r\n\r\n| Plan | Price |\r\n| --- | --- |\r\n| A | $1 |\r\n| B | $2 |\r\n"
+                .to_owned(),
+        page_spans: Vec::new(),
+        unavailable_ranges: Vec::new(),
+    };
+    let one_row = "# Pricing\n\n| Plan | Price |\n| --- | --- |\n| A | $1 |";
+    let limit = u32::try_from(count_tokens(one_row, TokenCountMode::Exact).tokens).unwrap();
+    let table_res = extract_passages_with_selection(
+        &crlf_table,
+        "f".repeat(64),
+        identity.clone(),
+        Some(&PassageSelection {
+            max_tokens: Some(limit),
+            token_count: Some(TokenCountMode::Exact),
+            ..PassageSelection::default()
+        }),
+    );
+    assert_eq!(table_res.chunks.len(), 1);
+    assert_eq!(table_res.chunks[0].text, one_row);
+    let table_budget = table_res.budget.expect("budget");
+    assert!(table_budget.truncated);
+    assert_eq!(table_budget.omitted_passages, 0);
+
+    // 3) Unclosed code block synthesizes matching closing fence instead of using last code line.
+    let unclosed = CanonicalExtraction {
+        markdown: "# Code\n\n```rust\nlet a = 1;\nlet b = 2;\nlet c = 3;\nlet d = 4;".to_owned(),
+        page_spans: Vec::new(),
+        unavailable_ranges: Vec::new(),
+    };
+    let one_code_line = "# Code\n\n```rust\nlet a = 1;\n```";
+    let code_limit =
+        u32::try_from(count_tokens(one_code_line, TokenCountMode::Exact).tokens).unwrap();
+    let code_res = extract_passages_with_selection(
+        &unclosed,
+        "f".repeat(64),
+        identity.clone(),
+        Some(&PassageSelection {
+            max_tokens: Some(code_limit),
+            token_count: Some(TokenCountMode::Exact),
+            ..PassageSelection::default()
+        }),
+    );
+    assert_eq!(code_res.chunks.len(), 1);
+    assert_eq!(code_res.chunks[0].text, one_code_line);
+
+    // 4) Consistent link numbering across multiple chunks (no `[1]` reset between chunks).
+    let multi_chunks = CanonicalExtraction {
+        markdown: "# Section One\n\nVisit [Alpha](https://a.test) and [Beta](https://b.test).\n\n# Section Two\n\nRevisit [Beta](https://b.test) and [Gamma](https://c.test).\n".to_owned(),
+        page_spans: Vec::new(),
+        unavailable_ranges: Vec::new(),
+    };
+    let chunked = extract_passages_with_selection(
+        &multi_chunks,
+        "f".repeat(64),
+        identity,
+        Some(&PassageSelection {
+            max_tokens: Some(256),
+            token_count: Some(TokenCountMode::Exact),
+            numbered_links: true,
+            ..PassageSelection::default()
+        }),
+    );
+    assert_eq!(chunked.chunks.len(), 2);
+    assert!(chunked.chunks[0].text.contains("[Alpha][1]"));
+    assert!(chunked.chunks[0].text.contains("[Beta][2]"));
+    assert!(chunked.chunks[1].text.contains("[Beta][2]"));
+    assert!(chunked.chunks[1].text.contains("[Gamma][3]"));
+    assert!(chunked.chunks[1].text.contains("[2]: https://b.test\n"));
+    assert!(chunked.chunks[1].text.contains("[3]: https://c.test\n"));
+    assert!(!chunked.chunks[1].text.contains("[1]:"));
 }

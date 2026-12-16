@@ -3795,8 +3795,14 @@ impl Pages {
         let (_, session) = self.sessions.own_settings(&page.session)?;
         let resolved = page.run.identity.settings().map(RunSettings::resolved);
         let label = page.driver.value().extractor();
-        let (plugin, read_request, raw) =
-            plugin_extractor::chosen(request, resolved, (&session, label), &page.settings)?;
+        let (plugin, read_request, raw) = plugin_extractor::chosen(
+            request,
+            resolve.as_ref(),
+            selection.as_ref(),
+            resolved,
+            (&session, label),
+            &page.settings,
+        )?;
         let extractor = extractor::chosen(resolved, (&session, label), &page.settings);
         let measure = page
             .run
@@ -3804,22 +3810,28 @@ impl Pages {
             .logs_provenance()
             .then(|| clean_up::ShareMeasure::of(resolved));
         let cosmetic = page.owner.interception().cosmetic();
+        let clean_up_version = cosmetic.as_ref().map(|c| c.version.clone());
         let hidden = page.owner.hiding().runner_hidden();
         let work = page.run.identity.metrics().counted_work().clone();
-        let resolve_for_built_in = plugin.is_none().then(|| resolve.clone()).flatten();
+        let resolve_needs_plugin =
+            plugin.is_some() && plugin_extractor::resolve_needs_main(resolve.as_ref());
+        let resolve_for_built_in = (!resolve_needs_plugin).then(|| resolve.clone()).flatten();
         let selection_for_built_in = (plugin.is_none()
             || request.passages_content() == goodfetch_protocol::page::MarkdownContent::Full)
             .then(|| selection.clone())
             .flatten();
-        let keep_raw = raw
-            || (plugin.is_some()
-                && (request.passages.is_some() || resolve.is_some() || selection.is_some()));
-        let (read_result, raw) = page
+        let needs_plugin_digest = plugin.is_some()
+            && (((request.passages.is_some() || selection.is_some())
+                && request.passages_content() != goodfetch_protocol::page::MarkdownContent::Full)
+                || resolve_needs_plugin);
+        let (read_result, raw, source_digest) = page
             .run
             .identity
             .owner()
             .analysis(page.run.identity.metrics().counted_work(), move || {
-                let raw = keep_raw.then(|| Serialization::Dom.as_content(&document.html));
+                let raw = raw.then(|| Serialization::Dom.as_content(&document.html));
+                let source_digest = needs_plugin_digest
+                    .then(|| goodfetch_extractor::source_sha256(document.html.as_bytes()));
                 let read = clean_up::read_with_options(
                     clean_up::ReadRequest {
                         document: &document,
@@ -3835,7 +3847,7 @@ impl Pages {
                     resolve_for_built_in.as_ref(),
                     selection_for_built_in.as_ref(),
                 );
-                (read, raw)
+                (read, raw, source_digest)
             })
             .await;
         let (formats, read) = read_result.map_err(|d| {
@@ -3853,15 +3865,17 @@ impl Pages {
                 record_formats_provenance(&page, entry).await;
             }
         }
-        plugin_extractor::answered(
-            &page.run,
-            plugin.as_deref(),
-            request,
-            resolve.as_ref(),
-            selection.as_ref(),
-            formats,
+        plugin_extractor::answered(plugin_extractor::AnsweredInput {
+            run: &page.run,
+            plugin: plugin.as_deref(),
+            asked: request,
+            resolve,
+            selection,
+            read: formats,
             raw,
-        )
+            source_digest,
+            clean_up_version,
+        })
         .await
     }
 

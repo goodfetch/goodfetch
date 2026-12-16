@@ -1184,4 +1184,29 @@ fn read_with_options_ranks_and_budgets_passages_in_one_pass() {
     assert_eq!(budget.used.mode, TokenCountMode::Exact);
     assert!(budget.used.tokens <= 64);
     assert_ne!(passages.chunks.len(), 0);
+
+    // Selection-only cleaned read reports both `main_content` and `passages` in `RemovedFields`.
+    let hidden = [".ad-slot".to_owned()];
+    let (_, cleaned_read) = read_with_options(
+        ReadRequest {
+            document: &document,
+            kept: None,
+            serialization: Serialization::Served,
+            request: FormatsRequest::default(),
+            extractor: Chosen::default().extractor(),
+            measure: None,
+            cosmetic: None,
+            hidden: &hidden,
+            work: &work,
+        },
+        None,
+        Some(&selection),
+    )
+    .expect("cleaned selection read succeeds");
+    let fields: Vec<&str> = cleaned_read
+        .expect("cleaned read present")
+        .removed_fields()
+        .names()
+        .collect();
+    assert_eq!(fields, vec!["main_content", "passages"]);
 }

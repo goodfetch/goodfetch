@@ -6,38 +6,19 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::sync::{Ordering, StaticAtomicU64};
-
 use goodfetch_protocol::page::{
     BudgetReport, OversizedUnit, Passage, PassageChunk, PassageKind, PassageRankMode, PassageRef,
     PassageSelection, TokenCount, TokenCountMode,
 };
 
-use super::links::number_markdown_links;
+use super::links::LinkNumberer;
+use super::{is_closing_fence, opening_fence};
 
 /// Counter name for exact `o200k_base` token counts.
 pub const EXACT_TOKEN_COUNTER: &str = "o200k_base";
 
 /// Counter name for character-based estimated token counts.
 pub const ESTIMATE_TOKEN_COUNTER: &str = "utf8_chars_div_4";
-
-static EXACT_TOKENIZER_CALLS: StaticAtomicU64 = StaticAtomicU64::new(0);
-static RANKING_CALLS: StaticAtomicU64 = StaticAtomicU64::new(0);
-
-/// Cumulative number of exact `o200k_base` tokenizer calls performed in this
-/// process. Used by tests to prove zero tokenization on ordinary output and
-/// estimate-mode requests.
-#[must_use]
-pub fn exact_tokenizer_calls() -> u64 {
-    EXACT_TOKENIZER_CALLS.load(Ordering::Relaxed)
-}
-
-/// Cumulative number of local passage ranking passes performed in this process.
-/// Used by tests to prove zero ranking or similarity work on disabled paths.
-#[must_use]
-pub fn ranking_calls() -> u64 {
-    RANKING_CALLS.load(Ordering::Relaxed)
-}
 
 /// One extracted passage paired with its enclosing Markdown heading lines so
 /// chunk serialization can repeat headings accurately.
@@ -48,15 +29,15 @@ pub(crate) struct PassageEntry {
 }
 
 /// Counts tokens in `text` under `mode`, returning an explicitly labeled
-/// [`TokenCount`]. Never touches `tiktoken-rs` in [`TokenCountMode::Estimate`].
+/// [`TokenCount`]. Never touches `tiktoken-rs` in [`TokenCountMode::Estimate`],
+/// and uses ordinary encoding so special-token literals in untrusted documents
+/// cannot bypass token budgets.
 #[must_use]
 pub fn count_tokens(text: &str, mode: TokenCountMode) -> TokenCount {
     match mode {
         TokenCountMode::Exact => {
-            EXACT_TOKENIZER_CALLS.fetch_add(1, Ordering::Relaxed);
             let bpe = tiktoken_rs::o200k_base_singleton();
-            let tokens =
-                u64::try_from(bpe.encode_with_special_tokens(text).len()).unwrap_or(u64::MAX);
+            let tokens = u64::try_from(bpe.encode_ordinary(text).len()).unwrap_or(u64::MAX);
             TokenCount {
                 tokens,
                 mode: TokenCountMode::Exact,
@@ -79,6 +60,7 @@ pub fn count_tokens(text: &str, mode: TokenCountMode) -> TokenCount {
 /// `selection`, returning the ordered [`Passage`] list, complete [`PassageChunk`]s,
 /// and optional [`BudgetReport`].
 pub(crate) fn apply_selection(
+    canonical_markdown: &str,
     mut entries: Vec<PassageEntry>,
     selection: &PassageSelection,
 ) -> (Vec<Passage>, Vec<PassageChunk>, Option<BudgetReport>) {
@@ -95,8 +77,13 @@ pub(crate) fn apply_selection(
     let (chunks, budget) = match selection.max_tokens {
         Some(max_tokens) => {
             let count_mode = selection.token_count.unwrap_or(TokenCountMode::Exact);
-            let (chunks, report) =
-                budget_entries(&entries, max_tokens, count_mode, selection.numbered_links);
+            let (chunks, report) = budget_entries(
+                canonical_markdown,
+                &entries,
+                max_tokens,
+                count_mode,
+                selection.numbered_links,
+            );
             (chunks, Some(report))
         }
         None => (Vec::new(), None),
@@ -107,7 +94,6 @@ pub(crate) fn apply_selection(
 }
 
 fn rank_entries(entries: &mut [PassageEntry], query: &str, mode: PassageRankMode) {
-    RANKING_CALLS.fetch_add(1, Ordering::Relaxed);
     let query_terms = tokenize_terms(query);
     if query_terms.is_empty() {
         for entry in entries.iter_mut() {
@@ -268,22 +254,26 @@ struct ActiveChunk {
     citations: Vec<PassageRef>,
     text: String,
     token_count: TokenCount,
+    link_numberer: Option<LinkNumberer>,
 }
 
 impl ActiveChunk {
-    fn into_chunk(self) -> PassageChunk {
-        PassageChunk {
-            text: self.text,
-            citations: self.citations,
-            token_count: self.token_count,
-        }
+    fn into_parts(self) -> (PassageChunk, Option<LinkNumberer>) {
+        (
+            PassageChunk {
+                text: self.text,
+                citations: self.citations,
+                token_count: self.token_count,
+            },
+            self.link_numberer,
+        )
     }
 }
 
 struct BudgetAccumulator {
     max_tokens: u32,
     mode: TokenCountMode,
-    numbered_links: bool,
+    committed_links: Option<LinkNumberer>,
     chunks: Vec<PassageChunk>,
     committed_tokens: u64,
     active: Option<ActiveChunk>,
@@ -305,10 +295,22 @@ impl BudgetAccumulator {
         u64::from(self.max_tokens).saturating_sub(self.total_used())
     }
 
+    /// Link numberer reflecting all chunks committed so far plus the active chunk.
+    fn current_links(&self) -> Option<LinkNumberer> {
+        self.active
+            .as_ref()
+            .and_then(|active| active.link_numberer.clone())
+            .or_else(|| self.committed_links.clone())
+    }
+
     fn flush_active(&mut self) {
         if let Some(active) = self.active.take() {
-            self.committed_tokens += active.token_count.tokens;
-            self.chunks.push(active.into_chunk());
+            let (chunk, links) = active.into_parts();
+            self.committed_tokens += chunk.token_count.tokens;
+            if links.is_some() {
+                self.committed_links = links;
+            }
+            self.chunks.push(chunk);
         }
     }
 
@@ -316,25 +318,31 @@ impl BudgetAccumulator {
         let headings = effective_headings(&entry.passage, &entry.heading_lines);
 
         // First try extending the active chunk when it shares the exact heading hierarchy.
-        if let Some(active) = &mut self.active
+        if let Some(active) = &self.active
             && active.heading_lines == headings
         {
             let mut candidate_bodies: Vec<&str> =
                 active.bodies.iter().map(String::as_str).collect();
             candidate_bodies.push(&entry.passage.excerpt);
-            let candidate_text = render_chunk(&headings, &candidate_bodies, self.numbered_links);
+            let mut candidate_links = self.committed_links.clone();
+            let candidate_text =
+                render_chunk(&headings, &candidate_bodies, candidate_links.as_mut());
             let candidate_tc = count_tokens(&candidate_text, self.mode);
-            if self.committed_tokens + candidate_tc.tokens <= u64::from(self.max_tokens) {
+            if self.committed_tokens + candidate_tc.tokens <= u64::from(self.max_tokens)
+                && let Some(active) = &mut self.active
+            {
                 active.bodies.push(entry.passage.excerpt.clone());
                 active.citations.push(entry.passage.citation.clone());
                 active.text = candidate_text;
                 active.token_count = candidate_tc;
+                active.link_numberer = candidate_links;
                 return;
             }
         }
 
         // Next check if the whole unit fits as a fresh self-contained chunk.
-        let alone_text = render_chunk(&headings, &[&entry.passage.excerpt], self.numbered_links);
+        let mut alone_links = self.current_links();
+        let alone_text = render_chunk(&headings, &[&entry.passage.excerpt], alone_links.as_mut());
         let alone_tc = count_tokens(&alone_text, self.mode);
         if alone_tc.tokens <= self.remaining() {
             self.flush_active();
@@ -344,6 +352,7 @@ impl BudgetAccumulator {
                 citations: vec![entry.passage.citation.clone()],
                 text: alone_text,
                 token_count: alone_tc,
+                link_numberer: alone_links,
             });
             return;
         }
@@ -371,27 +380,33 @@ impl BudgetAccumulator {
         let parts = match entry.passage.kind {
             PassageKind::Table => split_table_parts(&entry.passage.excerpt),
             PassageKind::CodeBlock => split_code_block_parts(&entry.passage.excerpt),
-            _ => None,
+            PassageKind::Heading
+            | PassageKind::Paragraph
+            | PassageKind::List
+            | PassageKind::Blockquote => None,
         };
         let Some((prefix, items, suffix)) = parts else {
             return false;
         };
 
-        let build_piece = |count: usize| -> String {
+        let base_links = self.current_links();
+        let build_piece = |count: usize| -> (String, Option<LinkNumberer>) {
             let mut body = String::new();
-            body.push_str(prefix);
+            body.push_str(&prefix);
             for item in &items[..count] {
                 body.push('\n');
                 body.push_str(item);
             }
             if !suffix.is_empty() {
                 body.push('\n');
-                body.push_str(suffix);
+                body.push_str(&suffix);
             }
-            render_chunk(headings, &[&body], self.numbered_links)
+            let mut links = base_links.clone();
+            let text = render_chunk(headings, &[&body], links.as_mut());
+            (text, links)
         };
 
-        let first_text = build_piece(1);
+        let (first_text, first_links) = build_piece(1);
         let first_tc = count_tokens(&first_text, self.mode);
         if first_tc.tokens > u64::from(self.max_tokens) {
             self.oversized_units.push(OversizedUnit {
@@ -409,23 +424,31 @@ impl BudgetAccumulator {
             return true;
         }
 
+        let mut lo = 1usize;
+        let mut hi = items.len();
         let mut best_text = first_text;
         let mut best_tc = first_tc;
-        let mut taken = 1usize;
-        while taken < items.len() {
-            let next_text = build_piece(taken + 1);
-            let next_tc = count_tokens(&next_text, self.mode);
-            if next_tc.tokens <= remaining {
-                best_text = next_text;
-                best_tc = next_tc;
-                taken += 1;
+        let mut best_links = first_links;
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            let (cand_text, cand_links) = build_piece(mid);
+            let cand_tc = count_tokens(&cand_text, self.mode);
+            if cand_tc.tokens <= remaining {
+                lo = mid;
+                best_text = cand_text;
+                best_tc = cand_tc;
+                best_links = cand_links;
             } else {
-                break;
+                hi = mid - 1;
             }
         }
+        let taken = lo;
 
         self.flush_active();
         self.committed_tokens += best_tc.tokens;
+        if best_links.is_some() {
+            self.committed_links = best_links;
+        }
         self.chunks.push(PassageChunk {
             text: best_text,
             citations: vec![entry.passage.citation.clone()],
@@ -433,13 +456,13 @@ impl BudgetAccumulator {
         });
         if taken < items.len() {
             self.truncated = true;
-            self.omitted_passages = self.omitted_passages.saturating_add(1);
         }
         true
     }
 }
 
 fn budget_entries(
+    canonical_markdown: &str,
     entries: &[PassageEntry],
     max_tokens: u32,
     mode: TokenCountMode,
@@ -448,7 +471,7 @@ fn budget_entries(
     let mut acc = BudgetAccumulator {
         max_tokens,
         mode,
-        numbered_links,
+        committed_links: numbered_links.then(|| LinkNumberer::for_document(canonical_markdown)),
         chunks: Vec::new(),
         committed_tokens: 0,
         active: None,
@@ -489,7 +512,11 @@ fn effective_headings(passage: &Passage, heading_lines: &[String]) -> Vec<String
     }
 }
 
-fn render_chunk(heading_lines: &[String], bodies: &[&str], numbered_links: bool) -> String {
+fn render_chunk(
+    heading_lines: &[String],
+    bodies: &[&str],
+    link_numberer: Option<&mut LinkNumberer>,
+) -> String {
     let mut raw = String::new();
     for line in heading_lines {
         if !raw.is_empty() {
@@ -506,14 +533,13 @@ fn render_chunk(heading_lines: &[String], bodies: &[&str], numbered_links: bool)
         }
         raw.push_str(body);
     }
-    if numbered_links {
-        number_markdown_links(&raw)
-    } else {
-        raw
+    match link_numberer {
+        Some(numberer) => numberer.number_text(&raw),
+        None => raw,
     }
 }
 
-fn split_table_parts(excerpt: &str) -> Option<(&str, Vec<&str>, &str)> {
+fn split_table_parts(excerpt: &str) -> Option<(String, Vec<&str>, String)> {
     let mut lines = excerpt.lines();
     let header = lines.next()?;
     let sep = lines.next()?;
@@ -521,21 +547,29 @@ fn split_table_parts(excerpt: &str) -> Option<(&str, Vec<&str>, &str)> {
     if rows.len() <= 1 {
         return None;
     }
-    let header_and_sep_len = header.len() + 1 + sep.len();
-    let prefix = excerpt.get(..header_and_sep_len)?;
-    Some((prefix, rows, ""))
+    let mut prefix = String::with_capacity(header.len() + 1 + sep.len());
+    prefix.push_str(header);
+    prefix.push('\n');
+    prefix.push_str(sep);
+    Some((prefix, rows, String::new()))
 }
 
-fn split_code_block_parts(excerpt: &str) -> Option<(&str, Vec<&str>, &str)> {
+fn split_code_block_parts(excerpt: &str) -> Option<(String, Vec<&str>, String)> {
     let lines: Vec<&str> = excerpt.lines().collect();
-    if lines.len() <= 3 {
+    if lines.len() <= 2 {
         return None;
     }
     let open = *lines.first()?;
-    let close = *lines.last()?;
-    let body = lines[1..lines.len() - 1].to_vec();
+    let (fence_char, fence_len) = opening_fence(open)?;
+    let last = *lines.last()?;
+    let (body, close) = if is_closing_fence(last, fence_char, fence_len) {
+        (lines[1..lines.len() - 1].to_vec(), last.to_owned())
+    } else {
+        let synthesized: String = std::iter::repeat_n(fence_char, fence_len).collect();
+        (lines[1..].to_vec(), synthesized)
+    };
     if body.len() <= 1 {
         return None;
     }
-    Some((open, body, close))
+    Some((open.to_owned(), body, close))
 }

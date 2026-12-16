@@ -210,3 +210,70 @@ async def test_async_read_maps_setting_not_applicable_error() -> None:
             await foxhound.read(
                 "https://news.test/start", settings={"dataset": {"records": False}}
             )
+
+
+@pytest.mark.anyio
+async def test_async_read_with_passages_frames_and_decodes_passages() -> None:
+    """`crawl.read` with `passages=True` frames request and decodes `Passages`."""
+    digest = "c" * 64
+    extraction_id = "dom_smoothie@0.18|main|retry|rules:1|clean:none"
+    fake = _ReadFakeEngine(
+        lambda _params: {
+            "result": {
+                "run_id": "read-passages",
+                "source_url": "https://news.test/start",
+                "final_url": "https://news.test/article",
+                "base_url": "https://news.test/article",
+                "status": 200,
+                "fetched_at": "2026-12-16T00:00:00Z",
+                "title": "Article Title",
+                "main_content": "found",
+                "markdown": "Body text.\n",
+                "passages": {
+                    "source_sha256": digest,
+                    "extraction": {
+                        "id": extraction_id,
+                        "extractor": "dom_smoothie",
+                        "extractor_version": "0.18",
+                        "content": "main",
+                        "readability": "retry",
+                        "rules_version": "1",
+                        "main_content_source": "extractor",
+                    },
+                    "passages": [
+                        {
+                            "citation": {
+                                "source_sha256": digest,
+                                "extraction": extraction_id,
+                                "start": 0,
+                                "end": 10,
+                                "unit": "utf8_bytes",
+                                "excerpt": "Body text.",
+                            },
+                            "kind": "paragraph",
+                            "heading_path": ["Article Title"],
+                            "excerpt": "Body text.",
+                        }
+                    ],
+                    "unavailable_ranges": [],
+                    "chunks": [],
+                },
+                "seed": {
+                    "kind": "added",
+                    "id": "req-1",
+                    "url": "https://news.test/start",
+                },
+            }
+        }
+    )
+    async with async_connect_over(fake) as foxhound:
+        result = await foxhound.read(
+            "https://news.test/start",
+            formats=FormatsRequest(passages=Asked(True)),
+        )
+
+    assert len(fake.calls) == 1
+    assert fake.calls[0]["formats"] == {"passages": True}
+    assert result.passages is not None
+    assert result.passages.source_sha256 == digest
+    assert result.passages.passages[0].excerpt == "Body text."

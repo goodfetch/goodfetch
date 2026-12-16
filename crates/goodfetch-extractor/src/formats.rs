@@ -160,28 +160,6 @@ pub fn measured_formats(
     .expect("invariant: no resolve request cannot return a passage resolution error")
 }
 
-/// [`measured_formats`] with an optional [`PassageRef`] to verify against the
-/// same single-pass extraction (`#4864`).
-///
-/// # Errors
-///
-/// Returns [`PassageInvalidDetails`] when `resolve` is `Some` and fails
-/// verification against the observed source or effective extraction.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "ADR 0138: the formats read's one tree, for a caller that kept none of the page's"
-)]
-pub fn measured_formats_with_resolve(
-    document: &Document<'_>,
-    request: &FormatsRequest,
-    resolve: Option<&PassageRef>,
-    context: &Context<'_>,
-) -> Result<Measured, PassageInvalidDetails> {
-    measured(document, request, resolve, None, context, || {
-        context.work.parse_html(Row::PageParses, document.html)
-    })
-}
-
 /// [`measured_formats`] with optional passage citation resolution (`#4864`) and
 /// local passage selection/budgeting (`#4866`).
 ///
@@ -221,25 +199,6 @@ pub fn measured_formats_of(
     .expect("invariant: no resolve request cannot return a passage resolution error")
 }
 
-/// [`measured_formats_of`] with an optional [`PassageRef`] to verify against
-/// the same single-pass extraction (`#4864`).
-///
-/// # Errors
-///
-/// Returns [`PassageInvalidDetails`] when `resolve` is `Some` and fails
-/// verification against the observed source or effective extraction.
-pub fn measured_formats_of_with_resolve(
-    document: &Document<'_>,
-    kept: &ParsedHtml,
-    request: &FormatsRequest,
-    resolve: Option<&PassageRef>,
-    context: &Context<'_>,
-) -> Result<Measured, PassageInvalidDetails> {
-    measured(document, request, resolve, None, context, || {
-        context.work.copy_tree(Row::PageTreeCopies, kept)
-    })
-}
-
 /// [`measured_formats_of`] with optional passage citation resolution (`#4864`)
 /// and local passage selection/budgeting (`#4866`).
 ///
@@ -273,10 +232,11 @@ pub fn resolve_passage(
     citation: &PassageRef,
     context: &Context<'_>,
 ) -> Result<ResolvedPassage, PassageInvalidDetails> {
-    let measured = measured_formats_with_resolve(
+    let measured = measured_formats_with_options(
         document,
         &FormatsRequest::default(),
         Some(citation),
+        None,
         context,
     )?;
     Ok(measured
@@ -344,6 +304,7 @@ fn measured(
                 request,
                 full_markdown,
                 resolve_content,
+                wants_passages,
                 document.base_url,
                 work,
             )
@@ -379,6 +340,8 @@ fn measured(
             extractor_identity: context.extractor.identity(),
             work,
         })?;
+    let reports_main_content = request.reads_main_content()
+        || (wants_passages && request.passages_content() != MarkdownContent::Full);
     let formats = assemble_formats(
         document,
         request,
@@ -390,6 +353,7 @@ fn measured(
             contacts: whole.contacts,
         },
         main,
+        reports_main_content,
         read_main.as_ref().is_some_and(Option::is_some),
         (markdown_out, passages_out, resolved_out),
     );
@@ -416,6 +380,7 @@ fn assemble_formats(
     references: References,
     whole: WholeOutputs,
     main: Option<&Article>,
+    reports_main_content: bool,
     has_main: bool,
     (markdown_out, passages_out, resolved_out): MarkdownPassagesOutput,
 ) -> PageFormats {
@@ -436,7 +401,7 @@ fn assemble_formats(
     PageFormats {
         url: document.url.to_owned(),
         base_url: document.base_url.to_owned(),
-        main_content: request.reads_main_content().then_some(if has_main {
+        main_content: reports_main_content.then_some(if has_main {
             MainContent::Found
         } else {
             MainContent::None
@@ -491,12 +456,21 @@ fn effective_demand(
         demand.passages = Some(Asked);
     }
     if let Some(slice) = resolve_content {
-        demand.markdown = demand
-            .markdown
-            .or(Some(MarkdownFormat::Options(MarkdownOptions {
-                content: slice,
-                numbered_links: false,
-            })));
+        match slice {
+            MarkdownContent::Main | MarkdownContent::Fit => {
+                if !demand.reads_main_content() {
+                    demand.text = Some(Asked);
+                }
+            }
+            MarkdownContent::Full => {
+                if demand.markdown.is_none() {
+                    demand.markdown = Some(MarkdownFormat::Options(MarkdownOptions {
+                        content: MarkdownContent::Full,
+                        numbered_links: false,
+                    }));
+                }
+            }
+        }
     }
     demand
 }
@@ -510,6 +484,25 @@ fn wants_slice(
     request.markdown.is_some_and(|f| f.content() == slice)
         || (wants_passages && request.passages_content() == slice)
         || resolve_content == Some(slice)
+}
+
+fn take_or_clone_slice(
+    canonical_main: &mut Option<String>,
+    canonical_fit: &mut Option<String>,
+    canonical_full: &mut Option<String>,
+    slice: MarkdownContent,
+    take: bool,
+) -> String {
+    let slot = match slice {
+        MarkdownContent::Main => canonical_main,
+        MarkdownContent::Full => canonical_full,
+        MarkdownContent::Fit => canonical_fit,
+    };
+    if take {
+        slot.take().unwrap_or_default()
+    } else {
+        slot.as_deref().unwrap_or_default().to_owned()
+    }
 }
 
 fn build_markdown_and_passages(
@@ -532,7 +525,7 @@ fn build_markdown_and_passages(
     } = input;
 
     let wants_passages = request.passages.is_some() || selection.is_some();
-    let canonical_main = wants_slice(
+    let mut canonical_main = wants_slice(
         request,
         resolve_content,
         wants_passages,
@@ -542,7 +535,7 @@ fn build_markdown_and_passages(
         main.map(|article| markdown(article.nodes()))
             .unwrap_or_default()
     });
-    let canonical_fit = wants_slice(
+    let mut canonical_fit = wants_slice(
         request,
         resolve_content,
         wants_passages,
@@ -552,28 +545,51 @@ fn build_markdown_and_passages(
         (Some(article), Some(lists)) if fit(article, lists, work) => markdown(article.nodes()),
         _ => String::new(),
     });
-    let canonical_full = full;
+    let mut canonical_full = full;
 
-    let slice_ref = |slice: MarkdownContent| -> &str {
-        match slice {
-            MarkdownContent::Main => canonical_main.as_deref().unwrap_or_default(),
-            MarkdownContent::Full => canonical_full.as_deref().unwrap_or_default(),
-            MarkdownContent::Fit => canonical_fit.as_deref().unwrap_or_default(),
-        }
-    };
-
-    let markdown_out = request.markdown.map(|format| {
-        let raw_md = slice_ref(format.content());
-        if format.numbered_links() {
-            number_markdown_links(raw_md)
-        } else {
-            raw_md.to_owned()
-        }
-    });
-
+    // Fast path for ordinary F1 reads: move the owned Markdown String directly
+    // with zero extra allocation or clone.
     if !wants_passages && resolve.is_none() {
+        let markdown_out = request.markdown.map(|format| {
+            let owned = take_or_clone_slice(
+                &mut canonical_main,
+                &mut canonical_fit,
+                &mut canonical_full,
+                format.content(),
+                true,
+            );
+            if format.numbered_links() {
+                number_markdown_links(&owned)
+            } else {
+                owned
+            }
+        });
         return Ok((markdown_out, None, None));
     }
+
+    let passages_slice = wants_passages.then(|| request.passages_content());
+    let resolve_slice = resolve.map(|_| resolve_content.unwrap_or(MarkdownContent::Main));
+
+    let markdown_out = request.markdown.map(|format| {
+        let slice = format.content();
+        let still_needed = passages_slice == Some(slice) || resolve_slice == Some(slice);
+        if format.numbered_links() {
+            let raw = match slice {
+                MarkdownContent::Main => canonical_main.as_deref().unwrap_or_default(),
+                MarkdownContent::Full => canonical_full.as_deref().unwrap_or_default(),
+                MarkdownContent::Fit => canonical_fit.as_deref().unwrap_or_default(),
+            };
+            number_markdown_links(raw)
+        } else {
+            take_or_clone_slice(
+                &mut canonical_main,
+                &mut canonical_fit,
+                &mut canonical_full,
+                slice,
+                !still_needed,
+            )
+        }
+    });
 
     let source_digest = source_sha256(document_html.as_bytes());
     let identity_for = |slice: MarkdownContent| {
@@ -586,9 +602,15 @@ fn build_markdown_and_passages(
         extraction_identity(extractor_identity.clone(), slice, clean_up_version, src)
     };
 
-    let passages_out = wants_passages.then(|| {
-        let slice = request.passages_content();
-        let canonical = align_page_markers(slice_ref(slice).to_owned(), page_markers);
+    let passages_out = passages_slice.map(|slice| {
+        let md = take_or_clone_slice(
+            &mut canonical_main,
+            &mut canonical_fit,
+            &mut canonical_full,
+            slice,
+            resolve_slice != Some(slice),
+        );
+        let canonical = align_page_markers(md, page_markers);
         passages::extract_passages_with_selection(
             &canonical,
             source_digest.clone(),
@@ -597,10 +619,16 @@ fn build_markdown_and_passages(
         )
     });
 
-    let resolved_out = match resolve {
-        Some(citation) => {
-            let slice = resolve_content.unwrap_or(MarkdownContent::Main);
-            let canonical = align_page_markers(slice_ref(slice).to_owned(), page_markers);
+    let resolved_out = match (resolve, resolve_slice) {
+        (Some(citation), Some(slice)) => {
+            let md = take_or_clone_slice(
+                &mut canonical_main,
+                &mut canonical_fit,
+                &mut canonical_full,
+                slice,
+                true,
+            );
+            let canonical = align_page_markers(md, page_markers);
             Some(resolve_in_canonical(
                 citation,
                 &canonical,
@@ -608,7 +636,7 @@ fn build_markdown_and_passages(
                 identity_for(slice),
             )?)
         }
-        None => None,
+        _ => None,
     };
 
     Ok((markdown_out, passages_out, resolved_out))
@@ -669,14 +697,16 @@ impl Whole {
         request: &FormatsRequest,
         full_markdown: bool,
         resolve_content: Option<MarkdownContent>,
+        wants_passages: bool,
         base_url: &str,
         work: &CountedWork,
     ) -> Self {
-        let asks_fit = request
-            .markdown
-            .is_some_and(|format| format.content() == MarkdownContent::Fit)
-            || (request.passages.is_some() && request.passages_content() == MarkdownContent::Fit)
-            || resolve_content == Some(MarkdownContent::Fit);
+        let asks_fit = wants_slice(
+            request,
+            resolve_content,
+            wants_passages,
+            MarkdownContent::Fit,
+        );
         Self {
             full: full_markdown.then(|| {
                 tree.body()

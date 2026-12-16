@@ -625,3 +625,402 @@ fn a_commit_with_no_indexable_scalars_still_inserts_its_search_row() {
         .unwrap();
     assert_eq!(rows, 1);
 }
+
+#[test]
+fn dropping_an_earlier_staged_record_preserves_every_remaining_records_schema_hash() {
+    use goodfetch_counted_work::{CountedWork, Row};
+    use goodfetch_engine::mask::Masks;
+    use goodfetch_protocol::foxhound::dataset::{DatasetDeclaration, RecordData};
+    use serde_json::json;
+
+    let env = TestEnv::new();
+    let connection = run_file(&env.home().join("run"));
+    let datasets = crate::Datasets::declare(&[
+        DatasetDeclaration {
+            name: "books".to_owned(),
+            schema: Some(json!({ "type": "object", "required": ["title"] })),
+            key: Vec::new(),
+        },
+        DatasetDeclaration {
+            name: "notes".to_owned(),
+            schema: None,
+            key: Vec::new(),
+        },
+        DatasetDeclaration {
+            name: "items".to_owned(),
+            schema: Some(json!({ "type": "object", "required": ["sku"] })),
+            key: Vec::new(),
+        },
+    ])
+    .unwrap();
+    datasets.record(&connection).unwrap();
+
+    let work = CountedWork::default();
+    let mut checked = datasets
+        .check_pushed(
+            "books",
+            vec![RecordData::of(&json!({ "title": "Dune" })).unwrap()],
+            &work,
+        )
+        .unwrap();
+    checked.append(
+        datasets
+            .check_pushed(
+                "notes",
+                vec![RecordData::of(&json!({ "body": "memo" })).unwrap()],
+                &work,
+            )
+            .unwrap(),
+    );
+    checked.append(
+        datasets
+            .check_pushed(
+                "items",
+                vec![RecordData::of(&json!({ "sku": "A-1" })).unwrap()],
+                &work,
+            )
+            .unwrap(),
+    );
+
+    let staged = checked.take_staged();
+    let mut kept = super::StagedRecords::with_capacity(staged.len());
+    for staged_record in staged {
+        if staged_record.dataset() == "books" {
+            checked.record_drop("books", "filtered".to_owned());
+            continue;
+        }
+        kept.push(staged_record);
+    }
+    checked.restore_staged(kept);
+
+    let at = point_in_time::from_rfc3339("2026-01-05T09:00:00Z").unwrap();
+    let provenance = provenance();
+    let masks = Masks::new();
+    super::commit(
+        &connection,
+        super::Committing {
+            request_id: "9",
+            url: "https://shop.test/",
+            at: &at,
+            provenance: &provenance,
+            masks: &masks,
+            work: &work,
+            index: false,
+        },
+        &checked,
+    )
+    .unwrap();
+
+    let committed: Vec<(String, String, Option<String>)> = connection
+        .prepare(
+            "SELECT dataset, data, schema_hash FROM records
+             WHERE work_item = '9' ORDER BY rowid",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let items_hash: Option<String> = connection
+        .query_row(
+            "SELECT schema_hash FROM datasets WHERE name = 'items'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(items_hash.is_some());
+    assert_eq!(
+        committed,
+        vec![
+            ("notes".to_owned(), r#"{"body":"memo"}"#.to_owned(), None),
+            (
+                "items".to_owned(),
+                r#"{"sku":"A-1"}"#.to_owned(),
+                items_hash
+            ),
+        ]
+    );
+    assert_eq!(work.read(Row::RecordDeepCopies), 0);
+    assert_eq!(work.read(Row::RecordConstantLookups), 0);
+}
+
+#[test]
+fn modifying_a_staged_record_preserves_its_schema_hash() {
+    use goodfetch_counted_work::{CountedWork, Row};
+    use goodfetch_engine::mask::Masks;
+    use goodfetch_protocol::foxhound::dataset::{DatasetDeclaration, RecordData};
+    use serde_json::json;
+
+    let env = TestEnv::new();
+    let connection = run_file(&env.home().join("run"));
+    let datasets = crate::Datasets::declare(&[
+        DatasetDeclaration {
+            name: "books".to_owned(),
+            schema: Some(json!({ "type": "object", "required": ["title"] })),
+            key: Vec::new(),
+        },
+        DatasetDeclaration {
+            name: "items".to_owned(),
+            schema: Some(json!({ "type": "object", "required": ["sku"] })),
+            key: Vec::new(),
+        },
+        DatasetDeclaration {
+            name: "notes".to_owned(),
+            schema: None,
+            key: Vec::new(),
+        },
+    ])
+    .unwrap();
+    datasets.record(&connection).unwrap();
+
+    let work = CountedWork::default();
+    let mut checked = datasets
+        .check_pushed(
+            "books",
+            vec![RecordData::of(&json!({ "title": "Dune" })).unwrap()],
+            &work,
+        )
+        .unwrap();
+    checked.append(
+        datasets
+            .check_pushed(
+                "items",
+                vec![
+                    RecordData::of(&json!({ "sku": "BAD" })).unwrap(),
+                    RecordData::of(&json!({ "sku": "HOOK-REJECT" })).unwrap(),
+                    RecordData::of(&json!({ "sku": "KEEP" })).unwrap(),
+                ],
+                &work,
+            )
+            .unwrap(),
+    );
+    checked.append(
+        datasets
+            .check_pushed(
+                "notes",
+                vec![RecordData::of(&json!({ "body": "before" })).unwrap()],
+                &work,
+            )
+            .unwrap(),
+    );
+
+    let staged = checked.take_staged();
+    let mut kept = super::StagedRecords::with_capacity(staged.len());
+    for mut staged_record in staged {
+        match staged_record.dataset() {
+            "books" => {
+                assert_eq!(
+                    staged_record.record().data.raw().get(),
+                    r#"{"title":"Dune"}"#
+                );
+                staged_record.record_mut().data =
+                    RecordData::of(&json!({ "title": "Dune Messiah" })).unwrap();
+                let valid = staged_record
+                    .try_map_data(|dataset, data| {
+                        datasets.check_hook_record(dataset, data, "normalize", &work)
+                    })
+                    .unwrap();
+                kept.push(valid);
+            }
+            "items" if staged_record.record().data.raw().get() == r#"{"sku":"BAD"}"# => {
+                staged_record.record_mut().data =
+                    RecordData::of(&json!({ "missing": true })).unwrap();
+                let rejection = staged_record
+                    .try_map_data(|dataset, data| {
+                        datasets.check_hook_record(dataset, data, "normalize", &work)
+                    })
+                    .unwrap_err();
+                checked.record_rejection(rejection);
+            }
+            "items" if staged_record.record().data.raw().get() == r#"{"sku":"HOOK-REJECT"}"# => {
+                let record = staged_record.into_record();
+                checked.record_rejection(crate::Rejection::from_hook(
+                    record.dataset,
+                    record.data,
+                    "blocked".to_owned(),
+                    "filter".to_owned(),
+                ));
+            }
+            "notes" => {
+                staged_record.record_mut().data =
+                    RecordData::of(&json!({ "body": "after" })).unwrap();
+                kept.push(staged_record);
+            }
+            _ => kept.push(staged_record),
+        }
+    }
+    checked.restore_staged(kept);
+
+    let at = point_in_time::from_rfc3339("2026-01-05T09:00:00Z").unwrap();
+    let provenance = provenance();
+    let masks = Masks::new();
+    super::commit(
+        &connection,
+        super::Committing {
+            request_id: "9",
+            url: "https://shop.test/",
+            at: &at,
+            provenance: &provenance,
+            masks: &masks,
+            work: &work,
+            index: false,
+        },
+        &checked,
+    )
+    .unwrap();
+
+    let committed: Vec<(String, String, Option<String>)> = connection
+        .prepare(
+            "SELECT dataset, data, schema_hash FROM records
+             WHERE work_item = '9' ORDER BY rowid",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let schema_hash = |name: &str| -> Option<String> {
+        connection
+            .query_row(
+                "SELECT schema_hash FROM datasets WHERE name = ?1",
+                [name],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    let books_hash = schema_hash("books");
+    let items_hash = schema_hash("items");
+    assert_ne!(books_hash, items_hash);
+    assert_eq!(
+        committed,
+        vec![
+            (
+                "books".to_owned(),
+                r#"{"title":"Dune Messiah"}"#.to_owned(),
+                books_hash,
+            ),
+            (
+                "items".to_owned(),
+                r#"{"sku":"KEEP"}"#.to_owned(),
+                items_hash,
+            ),
+            ("notes".to_owned(), r#"{"body":"after"}"#.to_owned(), None),
+        ]
+    );
+    assert_eq!(work.read(Row::RecordDeepCopies), 0);
+}
+
+#[test]
+fn empty_and_round_trip_staging_work_identically() {
+    use goodfetch_counted_work::{CountedWork, Row};
+    use goodfetch_engine::mask::Masks;
+    use goodfetch_protocol::foxhound::dataset::{DatasetDeclaration, RecordData};
+    use serde_json::json;
+
+    let env = TestEnv::new();
+    let connection = run_file(&env.home().join("run"));
+    let datasets = crate::Datasets::declare(&[
+        DatasetDeclaration {
+            name: "books".to_owned(),
+            schema: Some(json!({ "type": "object", "required": ["title"] })),
+            key: Vec::new(),
+        },
+        DatasetDeclaration {
+            name: "notes".to_owned(),
+            schema: None,
+            key: Vec::new(),
+        },
+    ])
+    .unwrap();
+    datasets.record(&connection).unwrap();
+
+    // Empty round-trip.
+    let mut empty = crate::Checked::default();
+    let taken_empty = empty.take_staged();
+    assert!(taken_empty.is_empty());
+    assert_eq!(taken_empty.len(), 0);
+    assert_eq!(taken_empty.into_iter().count(), 0);
+    empty.restore_staged(super::StagedRecords::default());
+    assert_eq!(empty, crate::Checked::default());
+    assert_eq!(empty.records(), []);
+
+    // Non-empty round-trip across distinct schema/no-schema Datasets.
+    let work = CountedWork::default();
+    let mut checked = datasets
+        .check_pushed(
+            "books",
+            vec![RecordData::of(&json!({ "title": "Dune" })).unwrap()],
+            &work,
+        )
+        .unwrap();
+    checked.append(
+        datasets
+            .check_pushed(
+                "notes",
+                vec![RecordData::of(&json!({ "body": "memo" })).unwrap()],
+                &work,
+            )
+            .unwrap(),
+    );
+    let original = checked.clone();
+
+    let staged = checked.take_staged();
+    assert!(!staged.is_empty());
+    assert_eq!(staged.len(), 2);
+    assert_eq!(checked.records(), []);
+
+    let mut kept = super::StagedRecords::with_capacity(staged.len());
+    for staged_record in staged {
+        kept.push(staged_record);
+    }
+    checked.restore_staged(kept);
+    assert_eq!(checked, original);
+
+    let at = point_in_time::from_rfc3339("2026-01-05T09:00:00Z").unwrap();
+    let provenance = provenance();
+    let masks = Masks::new();
+    super::commit(
+        &connection,
+        super::Committing {
+            request_id: "9",
+            url: "https://shop.test/",
+            at: &at,
+            provenance: &provenance,
+            masks: &masks,
+            work: &work,
+            index: false,
+        },
+        &checked,
+    )
+    .unwrap();
+
+    let committed: Vec<(String, String, Option<String>)> = connection
+        .prepare(
+            "SELECT dataset, data, schema_hash FROM records
+             WHERE work_item = '9' ORDER BY rowid",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let books_hash: Option<String> = connection
+        .query_row(
+            "SELECT schema_hash FROM datasets WHERE name = 'books'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        committed,
+        vec![
+            (
+                "books".to_owned(),
+                r#"{"title":"Dune"}"#.to_owned(),
+                books_hash,
+            ),
+            ("notes".to_owned(), r#"{"body":"memo"}"#.to_owned(), None),
+        ]
+    );
+    assert_eq!(work.read(Row::RecordDeepCopies), 0);
+}

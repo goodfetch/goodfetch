@@ -460,6 +460,11 @@ fn veto_tracker_defers_concurrent_and_admits_once_alone_or_cleared() {
             .0,
         VetoOutcome::Admit
     );
+    // Soft RAM veto proceeds with warning when alone (running_count == 0).
+    assert!(matches!(
+        tracker.evaluate(perf, low_mem, 0, Duration::from_secs(700)).0,
+        VetoOutcome::AdmitAloneWithWarning(m) if m.contains("MemAvailable")
+    ));
     let low_disk = ResourceSample {
         free_root_disk_gb: Some(70), // 65 floor + 6 growth = 71
         ..healthy
@@ -468,13 +473,235 @@ fn veto_tracker_defers_concurrent_and_admits_once_alone_or_cleared() {
         tracker.evaluate(perf, low_disk, 1, Duration::from_secs(700)).0,
         VetoOutcome::Defer(m) if m.contains("free disk on /")
     ));
-    // When already alone (running_count == 0), proceeds immediately with warning.
+    // Hard disk-floor violation fails closed even when alone (`running_count == 0`, #4492).
     assert!(matches!(
         tracker
             .evaluate(perf, low_disk, 0, Duration::from_secs(700))
             .0,
-        VetoOutcome::AdmitAloneWithWarning(_)
+        VetoOutcome::FailClosed(m) if m.contains("free disk on /")
     ));
+}
+
+#[test]
+fn hard_disk_floor_veto_fails_closed_alone_after_timeout_and_under_ram_pressure() {
+    let plan = build_t3_plan(&base_input(32, ScheduleMode::Lanes)).unwrap();
+    let perf = plan.nodes.iter().find(|n| n.name == "perf").unwrap();
+    let policy = VetoPolicy {
+        mem_headroom_gib: 8,
+        psi_memory_max_hundredths: 2000,
+        min_free_disk_gb: 65,
+        max_wait: Duration::from_secs(600),
+    };
+    let mut tracker = VetoTracker::new(policy);
+    let healthy = ResourceSample {
+        mem_available_gib: Some(64),
+        lane_psi_some_avg10_hundredths: Some(0),
+        free_root_disk_gb: Some(200),
+        free_target_disk_gb: Some(200),
+    };
+
+    // Target filesystem below floor + growth also fails closed when alone.
+    let low_target_disk = ResourceSample {
+        free_target_disk_gb: Some(70),
+        ..healthy
+    };
+    assert!(matches!(
+        tracker
+            .evaluate(perf, low_target_disk, 0, Duration::from_secs(1))
+            .0,
+        VetoOutcome::FailClosed(m) if m.contains("free disk on target fs")
+    ));
+
+    // Simultaneous soft RAM pressure must NEVER mask a hard disk-floor violation.
+    let low_mem_and_disk = ResourceSample {
+        mem_available_gib: Some(10),
+        free_root_disk_gb: Some(50),
+        ..healthy
+    };
+    assert!(matches!(
+        tracker
+            .evaluate(perf, low_mem_and_disk, 0, Duration::from_secs(2))
+            .0,
+        VetoOutcome::FailClosed(m) if m.contains("free disk on /")
+    ));
+
+    // Waiting out `max_wait` while a sibling ran still fails closed once alone if disk stays low.
+    assert!(matches!(
+        tracker
+            .evaluate(perf, low_target_disk, 1, Duration::from_secs(10))
+            .0,
+        VetoOutcome::Defer(_)
+    ));
+    assert!(matches!(
+        tracker
+            .evaluate(perf, low_target_disk, 1, Duration::from_secs(610))
+            .0,
+        VetoOutcome::Defer(m) if m.contains("alone")
+    ));
+    assert!(matches!(
+        tracker
+            .evaluate(perf, low_target_disk, 0, Duration::from_secs(620))
+            .0,
+        VetoOutcome::FailClosed(m) if m.contains("free disk on target fs")
+    ));
+
+    // Explicit `min_free_disk_gb == 0` opt-out disables the hard disk-floor veto.
+    let mut disabled = VetoTracker::new(VetoPolicy {
+        min_free_disk_gb: 0,
+        ..policy
+    });
+    assert_eq!(
+        disabled
+            .evaluate(
+                perf,
+                ResourceSample {
+                    free_root_disk_gb: Some(1),
+                    free_target_disk_gb: Some(1),
+                    ..healthy
+                },
+                0,
+                Duration::from_secs(1),
+            )
+            .0,
+        VetoOutcome::Admit
+    );
+}
+
+#[rstest]
+#[case::lanes(ScheduleMode::Lanes)]
+#[case::serial(ScheduleMode::Serial)]
+fn execute_t3_plan_fails_closed_on_hard_disk_veto_without_spawning_phases(
+    #[case] mode: ScheduleMode,
+) {
+    struct LowDiskProbe;
+    impl ResourceProbe for LowDiskProbe {
+        fn sample(&self, _lane: Lane) -> ResourceSample {
+            ResourceSample {
+                mem_available_gib: Some(120),
+                lane_psi_some_avg10_hundredths: Some(0),
+                free_root_disk_gb: Some(50),
+                free_target_disk_gb: Some(200),
+            }
+        }
+
+        fn elapsed(&self) -> Duration {
+            Duration::ZERO
+        }
+    }
+
+    let plan = build_t3_plan(&base_input(32, mode)).unwrap();
+    let executor = Arc::new(T3ScheduledExecutor::new(
+        plan.clone(),
+        FakePhaseRunner::new(),
+        LowDiskProbe,
+        VetoPolicy::default(),
+        None,
+        false,
+    ));
+    let err = execute_t3_plan(&plan, Arc::clone(&executor))
+        .expect_err("hard disk-floor violation must abort T3 plan fail-closed");
+    assert_eq!(err.exit_code, 1);
+    assert!(
+        err.message.contains("hard disk-floor veto") && err.message.contains("free disk on /"),
+        "unexpected fatal message: {}",
+        err.message
+    );
+    assert!(
+        executor.realized_order().is_empty(),
+        "no phase should be recorded as started when blocked by hard disk-floor veto"
+    );
+    assert!(
+        executor.runner.recorded.lock().unwrap().is_empty(),
+        "no phase should execute when blocked by hard disk-floor veto"
+    );
+}
+
+#[test]
+fn hard_disk_veto_latch_stays_sticky_after_worker_execute_blocks_sibling_admission() {
+    use super::super::dag::{AdmissionDecision, StepExecutor};
+
+    // 80 GiB free on `/` with a 65 GiB floor:
+    // - `heavy-stress` requires 65 + 22 = 87 GiB -> FailClosed when alone (`running_count == 0`).
+    // - `counts-deep` requires 65 + 3 = 68 GiB -> would otherwise Admit in the same
+    //   `SchedulerState::admit_ready_in_stage` tick if the worker's `execute(heavy-stress)`
+    //   cleared the `hard_veto_failures` abort latch.
+    struct BorderlineDiskProbe;
+    impl ResourceProbe for BorderlineDiskProbe {
+        fn sample(&self, _lane: Lane) -> ResourceSample {
+            ResourceSample {
+                mem_available_gib: Some(120),
+                lane_psi_some_avg10_hundredths: Some(0),
+                free_root_disk_gb: Some(80),
+                free_target_disk_gb: Some(200),
+            }
+        }
+
+        fn elapsed(&self) -> Duration {
+            Duration::ZERO
+        }
+    }
+
+    let plan = build_t3_plan(&base_input(32, ScheduleMode::Lanes)).unwrap();
+    let heavy_stress = plan
+        .dag_nodes
+        .iter()
+        .find(|n| n.name == "heavy-stress")
+        .expect("heavy-stress node")
+        .clone();
+    let counts_deep = plan
+        .dag_nodes
+        .iter()
+        .find(|n| n.name == "counts-deep")
+        .expect("counts-deep node")
+        .clone();
+    let policy = VetoPolicy {
+        min_free_disk_gb: 65,
+        ..VetoPolicy::default()
+    };
+    let executor = T3ScheduledExecutor::new(
+        plan,
+        NoopPhaseRunner,
+        BorderlineDiskProbe,
+        policy,
+        None,
+        false,
+    );
+
+    // 1. Main thread checks candidate 0 (`heavy-stress`) at `running_count == 0`:
+    //    records hard veto failure and returns Admit so the DAG spawns it to fail closed.
+    assert_eq!(
+        executor.check_admission(&heavy_stress, 0),
+        AdmissionDecision::Admit
+    );
+
+    // 2. Main thread calls `prepare_request` for `heavy-stress`, which must skip
+    //    recording a realized start.
+    let mut heavy_req = empty_step_request(heavy_stress);
+    executor.prepare_request(&mut heavy_req, &["heavy-stress", "counts-deep"], false);
+    assert!(
+        executor.realized_order().is_empty(),
+        "hard-vetoed phase must not be recorded in realized_order"
+    );
+
+    // 3. Spawned worker runs `execute(heavy-stress)` before the main thread finishes
+    //    iterating remaining candidates in `admit_ready_in_stage`.
+    let err = executor
+        .execute(&heavy_req)
+        .expect_err("hard-vetoed phase must return FatalGateError from execute()");
+    assert_eq!(err.exit_code, 1);
+    assert!(
+        err.message.contains("hard disk-floor veto") && err.message.contains("heavy-stress"),
+        "unexpected fatal message: {}",
+        err.message
+    );
+
+    // 4. Main thread checks sibling candidate 1 (`counts-deep`) at `running_count == 1`:
+    //    the abort latch must remain sticky and defer instead of admitting a sibling.
+    assert_eq!(
+        executor.check_admission(&counts_deep, 1),
+        AdmissionDecision::Defer,
+        "sibling admission must stay deferred after worker execute() returns FatalGateError"
+    );
 }
 
 #[test]

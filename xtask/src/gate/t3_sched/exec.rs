@@ -150,7 +150,7 @@ impl ActiveNodeRegistry {
         if let Some(override_grace) = self.grace_override {
             return override_grace;
         }
-        if matches!(spec.name.as_str(), "fuzz-build" | "fuzz-run" | "fuzz-32") {
+        if is_fuzz_phase(&spec.name) {
             Duration::from_secs(spec.kill_after_s)
         } else {
             Duration::from_millis(DEFAULT_SHUTDOWN_GRACE_MS)
@@ -158,7 +158,7 @@ impl ActiveNodeRegistry {
     }
 
     fn register(&self, phase: &str, pgid: i32, unit_name: Option<String>, grace: Duration) {
-        let is_fuzz = matches!(phase, "fuzz-build" | "fuzz-run" | "fuzz-32");
+        let is_fuzz = is_fuzz_phase(phase);
         let entry = ActiveNode {
             phase: phase.to_owned(),
             pgid,
@@ -277,17 +277,55 @@ impl ActiveNodeRegistry {
         if !term {
             if let Some(ref unit) = entry.unit_name {
                 kill_scope_unit(unit);
-            } else if entry.is_fuzz && !self.fuzz_user.is_empty() && entry.pgid > 0 {
-                let target = format!("-{}", entry.pgid);
-                let _ = Command::new("sudo")
-                    .args(["-n", "-u", &self.fuzz_user, "kill", "-KILL", "--", &target])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+            }
+            if entry.is_fuzz && !self.fuzz_user.is_empty() {
+                if entry.pgid > 0 {
+                    kill_fuzz_process_group(&self.fuzz_user, entry.pgid);
+                }
+                if let Some(ref unit) = entry.unit_name
+                    && is_scope_active(unit)
+                {
+                    let remaining = scope_lingering_pids(unit);
+                    if !remaining.is_empty() {
+                        kill_fuzz_pids(&self.fuzz_user, &remaining);
+                    }
+                }
             }
         }
     }
+}
+
+fn is_fuzz_phase(phase: &str) -> bool {
+    matches!(phase, "fuzz-build" | "fuzz-run" | "fuzz-32")
+}
+
+fn kill_fuzz_process_group(fuzz_user: &str, pgid: i32) {
+    if fuzz_user.is_empty() || pgid <= 0 {
+        return;
+    }
+    let target = format!("-{pgid}");
+    let _ = Command::new("sudo")
+        .args(["-n", "-u", fuzz_user, "kill", "-KILL", "--", &target])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn kill_fuzz_pids(fuzz_user: &str, pids: &[u32]) {
+    if fuzz_user.is_empty() || pids.is_empty() {
+        return;
+    }
+    let mut cmd = Command::new("sudo");
+    cmd.args(["-n", "-u", fuzz_user, "kill", "-KILL", "--"]);
+    for pid in pids {
+        cmd.arg(pid.to_string());
+    }
+    let _ = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 fn kill_scope_unit(unit: &str) {
@@ -380,7 +418,7 @@ fn scope_lingering_pids(unit: &str) -> Vec<u32> {
         .unwrap_or_default()
 }
 
-fn reap_lingering_scope_after_exit(phase: &str, unit: &str) {
+fn reap_lingering_scope_after_exit(phase: &str, unit: &str, fuzz_user: &str) {
     if !is_scope_active(unit) {
         return;
     }
@@ -396,6 +434,12 @@ fn reap_lingering_scope_after_exit(phase: &str, unit: &str) {
         ));
     }
     kill_scope_unit(unit);
+    if is_fuzz_phase(phase) && !fuzz_user.is_empty() && is_scope_active(unit) {
+        let remaining = scope_lingering_pids(unit);
+        if !remaining.is_empty() {
+            kill_fuzz_pids(fuzz_user, &remaining);
+        }
+    }
 }
 
 type CachedHostMetrics = (Instant, Option<u64>, Option<u64>, Option<u64>);
@@ -1387,7 +1431,7 @@ fn spawn_logged(
     let waited = wait_child(&mut child, phase);
     active.unregister(phase);
     if let Some(unit) = unit_name {
-        reap_lingering_scope_after_exit(phase, unit);
+        reap_lingering_scope_after_exit(phase, unit, &active.fuzz_user);
     }
     waited
 }
@@ -1510,7 +1554,7 @@ fn spawn_and_tee_perf<F: Fn() + Send + Sync>(
         let waited = wait_child(&mut child, phase);
         active.unregister(phase);
         if let Some(unit) = unit_name {
-            reap_lingering_scope_after_exit(phase, unit);
+            reap_lingering_scope_after_exit(phase, unit, &active.fuzz_user);
         }
         drain_tee_threads(handles, &done, spawned, active.is_terminating());
         let _ = tx.send(TeeSignal::ChildExited);

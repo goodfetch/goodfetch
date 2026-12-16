@@ -1579,3 +1579,179 @@ fn malformed_quarantine_entry_fails_even_with_trailer(#[case] bad: &str) {
         vec![finding("quarantine-invalid", QUARANTINE)]
     );
 }
+
+const DEBT_RATCHETS: &str = "ci/debt-ratchets.toml";
+
+const DEBT_RATCHETS_BASE_TOML: &str = r"
+version = 1
+
+[blanket_disallowed_expects]
+goodfetch-crawl = 2
+goodfetch-engine = 10
+
+[size_header_files]
+goodfetch-crawl = 1
+goodfetch-page = 4
+
+[non_module_cfg_test_items]
+goodfetch-page = 3
+";
+
+/// Pure shrinks in `ci/debt-ratchets.toml` (`[DOC-03]`: lowering a crate's
+/// ceiling or removing a crate whose debt reached 0) pass silently without a
+/// `Quality-change` trailer even while `ci/protected-files.toml` lists the
+/// manifest.
+#[test]
+fn debt_ratchets_shrink_is_silent() {
+    let shrunk_toml = r"
+version = 1
+
+[blanket_disallowed_expects]
+goodfetch-crawl = 2
+goodfetch-engine = 8
+
+[size_header_files]
+goodfetch-page = 4
+
+[non_module_cfg_test_items]
+goodfetch-page = 2
+";
+
+    let (workspace, base) =
+        workspace_with_real_floor_bullet(&[(DEBT_RATCHETS, DEBT_RATCHETS_BASE_TOML)]);
+    workspace.write(DEBT_RATCHETS, shrunk_toml.as_bytes());
+    assert_clean(&guard(
+        &workspace,
+        &base,
+        "refactor: shrink debt ratchets after removing waivers",
+    ));
+}
+
+/// Adding a crate or raising a ceiling in any section of `ci/debt-ratchets.toml`
+/// fails without a trailer and passes with
+/// `Quality-change: ci/debt-ratchets.toml: <reason>`.
+#[rstest]
+#[case::raised_blanket(
+    r"
+version = 1
+
+[blanket_disallowed_expects]
+goodfetch-crawl = 2
+goodfetch-engine = 11
+
+[size_header_files]
+goodfetch-crawl = 1
+goodfetch-page = 4
+
+[non_module_cfg_test_items]
+goodfetch-page = 3
+"
+)]
+#[case::added_size_crate(
+    r"
+version = 1
+
+[blanket_disallowed_expects]
+goodfetch-crawl = 2
+goodfetch-engine = 10
+
+[size_header_files]
+goodfetch-crawl = 1
+goodfetch-new = 1
+goodfetch-page = 4
+
+[non_module_cfg_test_items]
+goodfetch-page = 3
+"
+)]
+#[case::raised_cfg_test(
+    r"
+version = 1
+
+[blanket_disallowed_expects]
+goodfetch-crawl = 2
+goodfetch-engine = 10
+
+[size_header_files]
+goodfetch-crawl = 1
+goodfetch-page = 4
+
+[non_module_cfg_test_items]
+goodfetch-page = 4
+"
+)]
+fn debt_ratchets_growth_requires_quality_change_trailer(#[case] grown: &str) {
+    let (workspace, base) =
+        workspace_with_real_floor_bullet(&[(DEBT_RATCHETS, DEBT_RATCHETS_BASE_TOML)]);
+    workspace.write(DEBT_RATCHETS, grown.as_bytes());
+    let rejected = guard(&workspace, &base, "chore: raise debt ceiling");
+    assert_eq!(rejected.code, 1, "{}", rejected.stdout);
+    assert_eq!(
+        rejected.findings(),
+        vec![finding("debt-ratchets-grown", DEBT_RATCHETS)],
+        "{}",
+        rejected.stdout
+    );
+
+    let (workspace, base) =
+        workspace_with_real_floor_bullet(&[(DEBT_RATCHETS, DEBT_RATCHETS_BASE_TOML)]);
+    workspace.write(DEBT_RATCHETS, grown.as_bytes());
+    let accepted = guard(
+        &workspace,
+        &base,
+        "chore: raise debt ceiling\n\nQuality-change: ci/debt-ratchets.toml: owner-approved temporary ceiling bump",
+    );
+    assert_clean(&accepted);
+    assert_eq!(
+        accepted.notes(),
+        vec![finding("quality-change", DEBT_RATCHETS)]
+    );
+}
+
+/// Deleting `ci/debt-ratchets.toml` fails unconditionally even with a trailer.
+#[test]
+fn debt_ratchets_deletion_fails_even_with_trailer() {
+    let (workspace, base) =
+        workspace_with_real_floor_bullet(&[(DEBT_RATCHETS, DEBT_RATCHETS_BASE_TOML)]);
+    workspace.remove(DEBT_RATCHETS);
+    let removed = guard(
+        &workspace,
+        &base,
+        "chore: delete debt ratchets\n\nQuality-change: ci/debt-ratchets.toml: attempt bypass",
+    );
+    assert_eq!(removed.code, 1, "{}", removed.stdout);
+    assert_eq!(
+        removed.findings(),
+        vec![finding("debt-ratchets-invalid", DEBT_RATCHETS)],
+        "{}",
+        removed.stdout
+    );
+}
+
+/// Malformed TOML, bad version, unknown field, zero ceiling, or unsorted keys
+/// in `ci/debt-ratchets.toml` fail unconditionally even with a trailer.
+#[rstest]
+#[case::malformed_toml("version = [broken")]
+#[case::bad_version("version = 2\n")]
+#[case::unknown_section("version = 1\n[unknown_section]\na = 1\n")]
+#[case::zero_ceiling("version = 1\n[size_header_files]\ngoodfetch-crawl = 0\n")]
+#[case::unsorted_keys(
+    "version = 1\n[size_header_files]\ngoodfetch-page = 1\ngoodfetch-crawl = 1\n"
+)]
+fn debt_ratchets_invalid_manifest_fails_even_with_trailer(#[case] bad: &str) {
+    let (workspace, base) =
+        workspace_with_real_floor_bullet(&[(DEBT_RATCHETS, DEBT_RATCHETS_BASE_TOML)]);
+    workspace.write(DEBT_RATCHETS, bad.as_bytes());
+    let invalid = guard(
+        &workspace,
+        &base,
+        "chore: invalid debt ratchets\n\nQuality-change: ci/debt-ratchets.toml: attempt bypass",
+    );
+    assert_eq!(invalid.code, 1, "case `{bad}`: {}", invalid.stdout);
+    assert_eq!(
+        invalid.findings(),
+        vec![finding("debt-ratchets-invalid", DEBT_RATCHETS)],
+        "case `{bad}`: {}",
+        invalid.stdout
+    );
+}

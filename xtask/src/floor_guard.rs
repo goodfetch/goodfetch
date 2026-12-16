@@ -20,6 +20,7 @@ pub(crate) mod register;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::ExitCode;
+use std::str::FromStr as _;
 
 use anyhow::{Context as _, Result, anyhow, ensure};
 use serde::Deserialize;
@@ -35,6 +36,13 @@ use register::{PROTECTED_FILES_MANIFEST, ProtectedFiles};
 /// trailer).
 const COPIES_BASELINE: &str = "ci/copies.json";
 
+/// The structural debt-ratchets manifest governed by a merge-base non-growth
+/// ratchet (`[DOC-03]` / `OD-21`: lowering a crate ceiling or removing a zeroed
+/// crate is silent; adding a crate or raising a ceiling requires a
+/// `Quality-change: ci/debt-ratchets.toml: <reason>` trailer; deleting or
+/// corrupting the manifest fails unconditionally).
+const DEBT_RATCHETS_MANIFEST: &str = "ci/debt-ratchets.toml";
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CopiesBaseline {
@@ -42,13 +50,38 @@ struct CopiesBaseline {
     fingerprints: BTreeMap<String, u64>,
 }
 
-struct CopiesRatchet {
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DebtRatchetsBaseline {
+    version: u32,
+    #[serde(default)]
+    blanket_disallowed_expects: BTreeMap<String, usize>,
+    #[serde(default)]
+    size_header_files: BTreeMap<String, usize>,
+    #[serde(default)]
+    non_module_cfg_test_items: BTreeMap<String, usize>,
+}
+
+impl DebtRatchetsBaseline {
+    fn sections(&self) -> [(&'static str, &BTreeMap<String, usize>); 3] {
+        [
+            (
+                "blanket_disallowed_expects",
+                &self.blanket_disallowed_expects,
+            ),
+            ("size_header_files", &self.size_header_files),
+            ("non_module_cfg_test_items", &self.non_module_cfg_test_items),
+        ]
+    }
+}
+
+struct RatchetDiff {
     added: Vec<Finding>,
     invalid: Vec<Finding>,
 }
 
-fn check_copies_diff(base: Option<&str>, head: Option<&str>) -> CopiesRatchet {
-    let mut ratchet = CopiesRatchet {
+fn check_copies_diff(base: Option<&str>, head: Option<&str>) -> RatchetDiff {
+    let mut ratchet = RatchetDiff {
         added: Vec::new(),
         invalid: Vec::new(),
     };
@@ -105,6 +138,103 @@ fn check_copies_diff(base: Option<&str>, head: Option<&str>) -> CopiesRatchet {
             COPIES_BASELINE,
             format!(
                 "{} copy baseline entry(s) added or increased ({}); pure shrinks are silent, while growth requires a `Quality-change: {COPIES_BASELINE}: <reason>` trailer",
+                grown.len(),
+                grown.join(", ")
+            ),
+        ));
+    }
+    ratchet
+}
+
+fn parse_and_validate_debt_ratchets(
+    head_text: &str,
+) -> std::result::Result<DebtRatchetsBaseline, Finding> {
+    let invalid =
+        |detail: String| Finding::new("debt-ratchets-invalid", DEBT_RATCHETS_MANIFEST, detail);
+    let parsed: DebtRatchetsBaseline = toml::from_str(head_text)
+        .map_err(|err| invalid(format!("invalid TOML in {DEBT_RATCHETS_MANIFEST}: {err}")))?;
+    if parsed.version != 1 {
+        return Err(invalid(format!(
+            "unsupported {DEBT_RATCHETS_MANIFEST} version {} (expected 1)",
+            parsed.version
+        )));
+    }
+    let doc = toml_edit::DocumentMut::from_str(head_text)
+        .map_err(|err| invalid(format!("invalid TOML in {DEBT_RATCHETS_MANIFEST}: {err}")))?;
+    for (section, table) in parsed.sections() {
+        if let Some(toml_table) = doc.get(section).and_then(toml_edit::Item::as_table_like) {
+            let mut prev_key: Option<&str> = None;
+            for (key, _) in toml_table.iter() {
+                if key.is_empty() || key.trim() != key {
+                    return Err(invalid(format!(
+                        "crate key `{key}` in `[{section}]` must be non-empty and trimmed"
+                    )));
+                }
+                if let Some(prev) = prev_key
+                    && prev >= key
+                {
+                    return Err(invalid(format!(
+                        "crate keys in `[{section}]` must be strictly sorted: `{prev}` appears before `{key}`"
+                    )));
+                }
+                prev_key = Some(key);
+            }
+        }
+        if let Some((crate_name, _)) = table.iter().find(|(_, ceiling)| **ceiling == 0) {
+            return Err(invalid(format!(
+                "zero ceiling `{crate_name} = 0` is forbidden in `[{section}]`: omit crates with 0 debt"
+            )));
+        }
+    }
+    Ok(parsed)
+}
+
+fn check_debt_ratchets_diff(base: Option<&str>, head: Option<&str>) -> RatchetDiff {
+    let mut ratchet = RatchetDiff {
+        added: Vec::new(),
+        invalid: Vec::new(),
+    };
+    let Some(head_text) = head else {
+        if base.is_some() {
+            ratchet.invalid.push(Finding::new(
+                "debt-ratchets-invalid",
+                DEBT_RATCHETS_MANIFEST,
+                format!("{DEBT_RATCHETS_MANIFEST} was removed; shrink it rather than deleting it"),
+            ));
+        }
+        return ratchet;
+    };
+    let head_parsed = match parse_and_validate_debt_ratchets(head_text) {
+        Ok(parsed) => parsed,
+        Err(finding) => {
+            ratchet.invalid.push(finding);
+            return ratchet;
+        }
+    };
+    let base_parsed = base
+        .and_then(|base_text| toml::from_str::<DebtRatchetsBaseline>(base_text).ok())
+        .unwrap_or_default();
+    let mut grown = Vec::new();
+    for ((section, head_table), (_, base_table)) in head_parsed
+        .sections()
+        .into_iter()
+        .zip(base_parsed.sections())
+    {
+        for (crate_name, &head_count) in head_table {
+            let base_count = base_table.get(crate_name).copied().unwrap_or(0);
+            if head_count > base_count {
+                grown.push(format!(
+                    "{section}.{crate_name} ({base_count} -> {head_count})"
+                ));
+            }
+        }
+    }
+    if !grown.is_empty() {
+        ratchet.added.push(Finding::new(
+            "debt-ratchets-grown",
+            DEBT_RATCHETS_MANIFEST,
+            format!(
+                "{} debt ratchet ceiling(s) added or raised ({}); pure shrinks are silent, while additions or loosenings require a `Quality-change: {DEBT_RATCHETS_MANIFEST}: <reason>` trailer",
                 grown.len(),
                 grown.join(", ")
             ),
@@ -422,7 +552,11 @@ pub(crate) fn run(root: &Path, base: &str, head: &str) -> Result<ExitCode> {
         lowered.extend(
             files
                 .iter()
-                .filter(|file| file.existed && base_protected.is_gate_file(&file.path))
+                .filter(|file| {
+                    file.existed
+                        && file.path != DEBT_RATCHETS_MANIFEST
+                        && base_protected.is_gate_file(&file.path)
+                })
                 .map(|file| {
                     Finding::new(
                         "gate-file-edited",
@@ -458,12 +592,18 @@ pub(crate) fn run(root: &Path, base: &str, head: &str) -> Result<ExitCode> {
     let copies_ratchet = check_copies_diff(base_copies.as_deref(), head_copies.as_deref());
     lowered.extend(copies_ratchet.added);
 
+    let base_debt = file_at(root, &merge_base, DEBT_RATCHETS_MANIFEST)?;
+    let head_debt = file_at(root, head, DEBT_RATCHETS_MANIFEST)?;
+    let debt_ratchet = check_debt_ratchets_diff(base_debt.as_deref(), head_debt.as_deref());
+    lowered.extend(debt_ratchet.added);
+
     let trailers = Trailers::read_at(root, &format!("{merge_base}..{head}"), head)?;
     let (accepted, refused) = trailers.judge(lowered);
     let mut findings = trailers.invalid;
     findings.extend(ratchet.invalid);
     findings.extend(quarantine_ratchet.invalid);
     findings.extend(copies_ratchet.invalid);
+    findings.extend(debt_ratchet.invalid);
     findings.extend(refused);
     check::note(&accepted);
     Ok(check::report(&findings))

@@ -2166,3 +2166,279 @@ fn t3_phase_meta_and_metrology_junit_cli_delegate_from_t3_run_sh_with_stub_fallb
         "expected stub fallback output, got:\n{shell_stdout}"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn hard_disk_floor_veto_fails_closed_when_alone_without_spawning_phase() {
+    let fx = setup_scheduler_fixture();
+    let ran_marker = fx.root.join("phase-ran.marker");
+    let phase_runner = fx.stand_in.join("fail-closed-runner.sh");
+    write_executable(
+        &phase_runner,
+        &format!(
+            "#!/usr/bin/env bash\nprintf 'ran\\n' >> \"{}\"\nexit 0\n",
+            ran_marker.display()
+        ),
+    );
+
+    let out = schedule_command(
+        &fx,
+        &[
+            "--mode",
+            "quiet-window",
+            "--schedule",
+            "lanes",
+            "--fuzz-mode",
+            "off",
+            "--cpus",
+            "0-31",
+            "--mem-available-gib",
+            "100",
+            "--min-free-gb",
+            "9999999",
+            "--records",
+            fx.records.to_str().unwrap(),
+            "--commit",
+            &fx.commit,
+            "--timings-file",
+            fx.timings.to_str().unwrap(),
+            "--phase-runner",
+            phase_runner.to_str().unwrap(),
+            "--no-resume",
+        ],
+    )
+    .output()
+    .unwrap();
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "expected fail-closed exit 1 on hard disk-floor violation:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("hard disk-floor veto") && stderr.contains("free disk"),
+        "expected hard disk-floor veto message on stderr:\n{stderr}"
+    );
+    assert!(
+        !ran_marker.exists(),
+        "phase runner must never be spawned when solo hard disk-floor veto triggers"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn scoped_fuzz_sigkill_runs_both_scope_kill_and_sudo_fuzz_user_fallback() {
+    let fx = setup_scheduler_fixture();
+    let pids_dir = fx.root.join("fuzz-pids");
+    let systemctl_log = fx.root.join("systemctl.log");
+    let sudo_log = fx.root.join("sudo.log");
+    let phase_runner = fx.stand_in.join("fuzz-term-ignoring-runner.sh");
+    std::fs::create_dir_all(&pids_dir).unwrap();
+
+    write_executable(
+        &fx.stand_in.join("systemctl"),
+        &format!(
+            "#!/usr/bin/env bash\n\
+             if [[ $2 == is-active ]]; then exit 3; fi\n\
+             printf '%s\\n' \"$*\" >>\"{log}\"\n\
+             exit 0\n",
+            log = systemctl_log.display(),
+        ),
+    );
+    write_executable(
+        &fx.stand_in.join("sudo"),
+        &format!(
+            "#!/usr/bin/env bash\n\
+             printf '%s\\n' \"$*\" >>\"{log}\"\n\
+             exit 0\n",
+            log = sudo_log.display(),
+        ),
+    );
+    write_executable(
+        &phase_runner,
+        &format!(
+            "#!/usr/bin/env bash\n\
+             set -euo pipefail\n\
+             phase=\"\"\n\
+             while [[ $# -gt 0 ]]; do\n\
+               case \"$1\" in\n\
+                 --run-phase) phase=$2; shift 2 ;;\n\
+                 *) shift ;;\n\
+               esac\n\
+             done\n\
+             if [[ $phase == fuzz-build ]]; then\n\
+               trap '' TERM\n\
+               sleep 60 &\n\
+               bg_pid=$!\n\
+               printf '%s\\n' \"$bg_pid\" >\"{pids}/fuzz-build.pid.tmp\"\n\
+               mv \"{pids}/fuzz-build.pid.tmp\" \"{pids}/fuzz-build.pid\"\n\
+               wait \"$bg_pid\"\n\
+             fi\n",
+            pids = pids_dir.display(),
+        ),
+    );
+
+    let child = schedule_command(
+        &fx,
+        &[
+            "--mode",
+            "quiet-window",
+            "--schedule",
+            "lanes",
+            "--fuzz-mode",
+            "deep",
+            "--cpus",
+            "0-31",
+            "--mem-available-gib",
+            "100",
+            "--records",
+            fx.records.to_str().unwrap(),
+            "--commit",
+            &fx.commit,
+            "--timings-file",
+            fx.timings.to_str().unwrap(),
+            "--phase-runner",
+            phase_runner.to_str().unwrap(),
+            "--no-resume",
+        ],
+    )
+    .env("GOODFETCH_FUZZ_USER", "goodfetch-fuzz")
+    .env("GOODFETCH_GATE_RUNTIME_T3_SHUTDOWN_GRACE_MS", "150")
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+
+    let fuzz_pid_file = pids_dir.join("fuzz-build.pid");
+    assert!(
+        wait_for_file(&fuzz_pid_file, Duration::from_secs(10)),
+        "fuzz-build did not start within 10s"
+    );
+    let fuzz_grandchild: u32 = std::fs::read_to_string(&fuzz_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(is_pid_alive(fuzz_grandchild));
+
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(143));
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && is_pid_alive(fuzz_grandchild) {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        !is_pid_alive(fuzz_grandchild),
+        "fuzz grandchild survived SIGKILL escalation"
+    );
+
+    let sc_txt = std::fs::read_to_string(&systemctl_log).unwrap_or_default();
+    assert!(
+        sc_txt.lines().any(|l| {
+            l.starts_with("--user kill -s KILL --kill-who=all goodfetch-t3-")
+                && l.ends_with("-fuzz-build.scope")
+        }),
+        "expected systemctl scope kill for fuzz-build, got:\n{sc_txt}"
+    );
+    let sudo_txt = std::fs::read_to_string(&sudo_log).unwrap_or_default();
+    assert!(
+        sudo_txt
+            .lines()
+            .any(|l| l.starts_with("-n -u goodfetch-fuzz kill -KILL -- -")),
+        "expected scoped fuzz SIGKILL fallback via sudo -n -u goodfetch-fuzz kill -KILL, got:\n{sudo_txt}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn reap_lingering_fuzz_scope_after_exit_falls_back_to_sudo_for_remaining_pids() {
+    let fx = setup_scheduler_fixture();
+    let systemctl_log = fx.root.join("systemctl.log");
+    let sudo_log = fx.root.join("sudo.log");
+    let cg_root = fx.root.join("fake-cg");
+    let lingering_cg = cg_root
+        .join("user.slice/user-1000.slice/user@1000.service/goodfetch-gate.slice/lingering-fuzz");
+    std::fs::create_dir_all(&lingering_cg).unwrap();
+    std::fs::write(lingering_cg.join("cgroup.procs"), "515151\n515152\n").unwrap();
+
+    write_executable(
+        &fx.stand_in.join("systemctl"),
+        &format!(
+            "#!/usr/bin/env bash\n\
+             printf '%s\\n' \"$*\" >>\"{log}\"\n\
+             if [[ $2 == is-active ]]; then\n\
+               if [[ $4 == *-fuzz-build.scope ]]; then exit 0; fi\n\
+               exit 3\n\
+             fi\n\
+             if [[ $2 == show ]]; then\n\
+               printf '/user.slice/user-1000.slice/user@1000.service/goodfetch-gate.slice/lingering-fuzz\\n'\n\
+               exit 0\n\
+             fi\n\
+             exit 0\n",
+            log = systemctl_log.display(),
+        ),
+    );
+    write_executable(
+        &fx.stand_in.join("sudo"),
+        &format!(
+            "#!/usr/bin/env bash\n\
+             printf '%s\\n' \"$*\" >>\"{log}\"\n\
+             exit 0\n",
+            log = sudo_log.display(),
+        ),
+    );
+    let phase_runner = fx.stand_in.join("noop-runner.sh");
+    write_executable(&phase_runner, "#!/usr/bin/env bash\nexit 0\n");
+
+    let out = schedule_command(
+        &fx,
+        &[
+            "--mode",
+            "disjoint-cores",
+            "--schedule",
+            "lanes",
+            "--fuzz-mode",
+            "deep",
+            "--cpus",
+            "0-31",
+            "--mem-available-gib",
+            "100",
+            "--records",
+            fx.records.to_str().unwrap(),
+            "--commit",
+            &fx.commit,
+            "--phase-runner",
+            phase_runner.to_str().unwrap(),
+            "--xtask-bin",
+            xtask_bin().to_str().unwrap(),
+            "--no-resume",
+        ],
+    )
+    .env("GOODFETCH_FUZZ_USER", "goodfetch-fuzz")
+    .env("GATE_CGROUP_ROOT", &cg_root)
+    .output()
+    .unwrap();
+    assert!(
+        out.status.success(),
+        "scheduler failed:\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let sudo_txt = std::fs::read_to_string(&sudo_log).unwrap_or_default();
+    assert!(
+        sudo_txt
+            .lines()
+            .any(|l| l == "-n -u goodfetch-fuzz kill -KILL -- 515151 515152"),
+        "expected lingering fuzz scope reap to fall back to sudo kill -KILL on remaining PIDs, got:\n{sudo_txt}"
+    );
+}

@@ -284,3 +284,41 @@ fn scripted_token_after_url_literal_fails_and_block_comment_is_ignored() {
     );
     assert_eq!(outcome.code, 1);
 }
+
+#[test]
+fn pre_push_static_reports_debt_ratchets_and_test_seams_findings() {
+    let workspace = workspace(
+        BASE_MANIFEST,
+        BASE_GUIDE,
+        &[
+            ("ci/debt-ratchets.toml", "version = 1\n"),
+            (
+                "crates/goodfetch-page/src/extra.rs",
+                "#![expect(clippy::disallowed_methods, reason = \"unlisted\")]\npub fn sneak_for_test() {}\n",
+            ),
+        ],
+    );
+
+    let outcome = workspace.xtask(&["pre-push-static"]);
+
+    assert_eq!(outcome.code, 1);
+    let findings = outcome.findings();
+    assert!(
+        findings.contains(&finding(
+            "debt-ratchet-grown",
+            "goodfetch-page/blanket_disallowed_expects"
+        )),
+        "expected debt-ratchets finding from pre-push-static, got: {findings:?}\nstdout:\n{}\nstderr:\n{}",
+        outcome.stdout,
+        outcome.stderr
+    );
+    assert!(
+        findings.contains(&finding(
+            "unlisted-test-seam",
+            "crates/goodfetch-page/src/extra.rs:2"
+        )),
+        "expected test-seams finding from pre-push-static, got: {findings:?}\nstdout:\n{}\nstderr:\n{}",
+        outcome.stdout,
+        outcome.stderr
+    );
+}

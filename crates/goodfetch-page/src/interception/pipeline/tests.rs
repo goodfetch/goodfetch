@@ -3511,7 +3511,7 @@ fn proxy_permit_service_worker_carried_navigation_withholds_without_gate() {
             .expect("SessionProxy opens with OpenFailed"),
         );
 
-        let (page_driver, _page_played, mut page_conn) = played_page();
+        let (page_driver, page_played, mut page_conn) = played_page();
         let page_driver = page_driver.with_proxy(Arc::clone(&proxy));
         assert!(
             page_driver.value().gate().is_none(),
@@ -3641,7 +3641,7 @@ fn proxy_permit_service_worker_carried_navigation_withholds_without_gate() {
             sw_driver,
             page_driver,
             sw_played,
-            _page_played,
+            page_played,
             live,
         ));
         tokio::join!(engine, page_conn, sw_conn);

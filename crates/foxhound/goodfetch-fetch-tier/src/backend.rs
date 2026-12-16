@@ -2292,8 +2292,7 @@ mod tests {
         let open_err = broken_transport
             .send(&proxied_hop, Reuse::Never)
             .await
-            .err()
-            .expect("store-open failure must withhold plain proxy backend hop");
+            .expect_err("store-open failure must withhold plain proxy backend hop");
         let TransportFailure::Proxy(open_failure) = open_err else {
             panic!("expected TransportFailure::Proxy, got {open_err:?}");
         };
@@ -2350,8 +2349,7 @@ mod tests {
         let take_err = take_transport
             .send(&proxied_hop, Reuse::Never)
             .await
-            .err()
-            .expect("permit-take failure must withhold plain proxy backend hop");
+            .expect_err("permit-take failure must withhold plain proxy backend hop");
         let TransportFailure::Proxy(take_failure) = take_err else {
             panic!("expected TransportFailure::Proxy, got {take_err:?}");
         };

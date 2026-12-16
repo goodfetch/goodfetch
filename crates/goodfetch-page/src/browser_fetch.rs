@@ -3013,7 +3013,7 @@ mod tests {
                 environment: std::collections::BTreeMap::new(),
                 keychain: goodfetch_engine::secrets::Keychain::absent(),
                 home: home.clone(),
-                entropy: goodfetch_engine::entropy::Entropy::seeded(env.seed()),
+                entropy: live.run.entropy.fork().await,
             },
             Arc::new(goodfetch_engine::audit::AuditLog::of(
                 &home,

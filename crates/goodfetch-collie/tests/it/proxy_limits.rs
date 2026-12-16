@@ -284,6 +284,12 @@ mod controlled_sends {
         Some(String::from_utf8_lossy(&buf).into_owned())
     }
 
+    type OnRequest = Arc<dyn Fn(&str) + Send + Sync>;
+
+    pub(super) fn create_dir_all(path: &std::path::Path) {
+        std::fs::create_dir_all(path).unwrap();
+    }
+
     pub(super) struct CountingOrigin {
         pub(super) addr: SocketAddr,
         paths: Arc<Mutex<Vec<String>>>,
@@ -292,7 +298,7 @@ mod controlled_sends {
     }
 
     impl CountingOrigin {
-        pub(super) fn start(on_request: Option<Arc<dyn Fn(&str) + Send + Sync>>) -> Self {
+        pub(super) fn start(on_request: Option<OnRequest>) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
             let addr = listener.local_addr().unwrap();
@@ -520,7 +526,7 @@ mod controlled_sends {
 fn a_store_open_failure_withholds_proxied_initial_and_redirect_hops_with_zero_sends() {
     let env = TestEnv::new();
     // Make `politeness.sqlite` a directory so SQLite open fails deterministically.
-    std::fs::create_dir_all(env.home().join("politeness.sqlite")).unwrap();
+    controlled_sends::create_dir_all(&env.home().join("politeness.sqlite"));
     let cache = browser_cache(&env).unwrap();
     let origin = controlled_sends::CountingOrigin::start(None);
     let proxy = controlled_sends::CountingProxy::start(origin.addr);

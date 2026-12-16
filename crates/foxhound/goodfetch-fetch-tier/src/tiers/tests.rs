@@ -345,7 +345,7 @@ struct LiveRun {
     engine: goodfetch_engine::EngineContext,
     context: goodfetch_engine::CallContext,
     second_copies: goodfetch_engine::admission::SecondCopies,
-    _env: goodfetch_test_support::TestEnv,
+    env: goodfetch_test_support::TestEnv,
     writer: goodfetch_engine::transport::ConnectionWriter,
     lines: tokio::io::Lines<tokio::io::BufReader<goodfetch_engine::transport::ConnectionReader>>,
     server: tokio::task::JoinHandle<()>,
@@ -513,7 +513,7 @@ impl LiveRun {
             engine,
             context,
             second_copies,
-            _env: env,
+            env,
             writer,
             lines,
             server,
@@ -3360,7 +3360,7 @@ async fn http_tier_robots_txt_withheld_proxy_permit_preserves_local_failure_with
     });
 
     // Broken Politeness store path -> SessionProxy opens in `OpenFailed`.
-    let broken_dir = live._env.home().join("robots-txt-broken-store");
+    let broken_dir = live.env.home().join("robots-txt-broken-store");
     std::fs::create_dir_all(&broken_dir).unwrap();
     let store_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
     let tables = PolitenessTables {
@@ -3375,7 +3375,7 @@ async fn http_tier_robots_txt_withheld_proxy_permit_preserves_local_failure_with
         ) STRICT"],
         prepared: &[],
     };
-    let home = Home::new(live._env.home().to_path_buf());
+    let home = Home::new(live.env.home().to_path_buf());
     let secrets = goodfetch_engine::secrets::Secrets::new(
         goodfetch_engine::secrets::Carried {
             environment: std::collections::BTreeMap::new(),

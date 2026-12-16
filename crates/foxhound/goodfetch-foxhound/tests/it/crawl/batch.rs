@@ -1032,13 +1032,15 @@ fn batch_named_token_rejects_read_only_start_and_mid_wait_revocation() {
 
     use goodfetch_engine::accounts::{AccountsStore, TokenScope};
     use goodfetch_engine::clock::Clock;
-    use goodfetch_engine::daemon::{DaemonOptions, Drain, Holds};
+    use goodfetch_engine::daemon::{DaemonEnd, DaemonOptions, Drain, Holds};
     use goodfetch_engine::entropy::Entropy;
     use goodfetch_engine::home::{Home, RunStateLocation};
     use goodfetch_engine::ops::Ops;
     use goodfetch_engine::run_state::RunStateOptions;
     use goodfetch_engine::tasks::BlockingPolicy;
-    use goodfetch_engine::transport::{self, InMemoryConnection, InMemoryDialer, Network};
+    use goodfetch_engine::transport::{
+        self, ConnectionReader, ConnectionWriter, InMemoryDialer, Network,
+    };
     use goodfetch_engine::{Channel, Dependencies, Engine, Identity};
     use goodfetch_protocol::catalog::Product;
     use goodfetch_protocol::connection::{HELLO, ProductVersion, Surface};
@@ -1046,7 +1048,7 @@ fn batch_named_token_rejects_read_only_start_and_mid_wait_revocation() {
     use goodfetch_test_client::Hello;
     use jiff::Timestamp;
     use secrecy::SecretString;
-    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, ReadHalf, WriteHalf};
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
     const DAEMON_TOKEN: &str = "batch-auth-daemon-token";
     const WRITER_TOKEN: &str = "batch-auth-writer-token";
@@ -1054,8 +1056,8 @@ fn batch_named_token_rejects_read_only_start_and_mid_wait_revocation() {
     const PRODUCT_VERSION: &str = "1.4.0";
 
     struct LineClient {
-        lines: tokio::io::Lines<BufReader<ReadHalf<InMemoryConnection>>>,
-        writer: WriteHalf<InMemoryConnection>,
+        lines: tokio::io::Lines<BufReader<ConnectionReader>>,
+        writer: ConnectionWriter,
     }
 
     impl LineClient {
@@ -1393,6 +1395,9 @@ fn batch_named_token_rejects_read_only_start_and_mid_wait_revocation() {
             engine.run_daemon(listener, dependencies, daemon_options),
             scenario
         );
-        served.unwrap();
+        assert!(
+            matches!(served, DaemonEnd::Stopped),
+            "expected DaemonEnd::Stopped, got {served:?}"
+        );
     });
 }

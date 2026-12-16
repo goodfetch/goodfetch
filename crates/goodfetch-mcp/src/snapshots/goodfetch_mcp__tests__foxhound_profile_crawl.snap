@@ -906,6 +906,7 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
         "readOnlyHint": false
       },
       "input_schema_keys": [
+        "expected_instance",
         "run_id",
         "timeout"
       ],
@@ -952,5 +953,5 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       "operation": "session.pages"
     }
   ],
-  "tools_list_bytes": 169016
+  "tools_list_bytes": 165044
 }

@@ -1415,6 +1415,7 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
         "order",
         "product",
         "recipe",
+        "run_ids",
         "schedule",
         "sort",
         "started",
@@ -1638,6 +1639,7 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
         "readOnlyHint": false
       },
       "input_schema_keys": [
+        "expected_instance",
         "run_id",
         "timeout"
       ],
@@ -1910,5 +1912,5 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       "operation": "usage.set"
     }
   ],
-  "tools_list_bytes": 252349
+  "tools_list_bytes": 248561
 }

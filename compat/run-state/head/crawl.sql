@@ -14,6 +14,35 @@ INSERT INTO "attempt_errors" VALUES('2',1,'deadline_exceeded','no first byte','{
 INSERT INTO "attempt_errors" VALUES('11',1,'deadline_exceeded','no first byte','{"elapsed":30000,"limit":{"key":"timeout.first_byte","layer":"default","value":30000},"waited_for":"first_byte"}');
 INSERT INTO "attempt_errors" VALUES('12',1,'deadline_exceeded','no first byte','{"elapsed":30000,"limit":{"key":"timeout.first_byte","layer":"default","value":30000},"waited_for":"first_byte"}');
 INSERT INTO "attempt_errors" VALUES('13',1,'deadline_exceeded','no first byte','{"elapsed":30000,"limit":{"key":"timeout.first_byte","layer":"default","value":30000},"waited_for":"first_byte"}');
+CREATE TABLE batch_deliveries (
+            delivery_seq INTEGER PRIMARY KEY,
+            position INTEGER NOT NULL,
+            crawl_request_id TEXT,
+            outcome_position INTEGER,
+            kind TEXT NOT NULL,
+            attempt_superseded INTEGER NOT NULL DEFAULT 0,
+            correlation_json TEXT NOT NULL,
+            record_refs_json TEXT NOT NULL,
+            chain_digest BLOB NOT NULL
+        );
+CREATE TABLE batch_meta (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            owner_principal TEXT NOT NULL,
+            owner_account_id TEXT,
+            detached INTEGER NOT NULL DEFAULT 0,
+            default_label TEXT NOT NULL DEFAULT 'page'
+        );
+CREATE TABLE batch_positions (
+            position INTEGER PRIMARY KEY,
+            input_url TEXT NOT NULL,
+            correlation_json TEXT NOT NULL,
+            crawl_request_id TEXT,
+            duplicate_of_request_id TEXT,
+            duplicate_proof_identity TEXT,
+            refusal_reason TEXT,
+            invalid_reason TEXT,
+            latest_delivery_seq INTEGER
+        );
 CREATE TABLE bounds (
             id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
             max_depth INTEGER,
@@ -835,6 +864,14 @@ INSERT INTO "work_items" VALUES('22',22,'https://maps.test/missing.xml','GET',NU
 INSERT INTO "work_items" VALUES('23',23,'https://feeds.test/atom.xml','GET',NULL,NULL,NULL,'',0,'succeeded',1,0,1,NULL,'feeds.test',0,NULL,NULL);
 INSERT INTO "work_items" VALUES('24',24,'https://feeds.test/missing.xml','GET',NULL,NULL,NULL,'',0,'failed',1,0,1,NULL,'feeds.test',0,NULL,NULL);
 INSERT INTO "work_items" VALUES('25',25,'https://outlet.test/sale','GET',NULL,NULL,NULL,'home',1,'succeeded',1,0,1,NULL,'outlet.test',0,25,NULL);
+CREATE INDEX idx_batch_deliveries_position
+            ON batch_deliveries (position, delivery_seq DESC);
+CREATE INDEX idx_batch_positions_crawl_request
+            ON batch_positions (crawl_request_id)
+            WHERE crawl_request_id IS NOT NULL;
+CREATE INDEX idx_batch_positions_duplicate_of
+            ON batch_positions (duplicate_of_request_id)
+            WHERE duplicate_of_request_id IS NOT NULL;
 CREATE INDEX outcomes_by_work_item ON outcomes (work_item, position);
 CREATE INDEX pending_sink_notifications
          ON notification_deliveries (state, attempt, sink_notification_id)

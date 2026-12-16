@@ -8,6 +8,44 @@ CREATE TABLE attempt_errors (
             details TEXT,
             PRIMARY KEY (work_item, attempt)
         ) STRICT;
+CREATE TABLE batch_deliveries (
+            delivery_seq INTEGER PRIMARY KEY,
+            position INTEGER NOT NULL,
+            crawl_request_id TEXT,
+            outcome_position INTEGER,
+            kind TEXT NOT NULL,
+            attempt_superseded INTEGER NOT NULL DEFAULT 0,
+            correlation_json TEXT NOT NULL,
+            record_refs_json TEXT NOT NULL,
+            chain_digest BLOB NOT NULL
+        );
+INSERT INTO "batch_deliveries" VALUES(1,0,'1',1,'outcome',0,'{"kind":"admitted","crawl_request_id":"1"}','[{"dataset":"pages","sequence":1}]',X'0102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F20');
+INSERT INTO "batch_deliveries" VALUES(2,1,'1',1,'outcome',0,'{"kind":"duplicate_of","original_crawl_request_id":"1","original_position":0,"proof":{"matched_identity":"https://shop.test/"}}','[{"dataset":"pages","sequence":1}]',X'2122232425262728292A2B2C2D2E2F303132333435363738393A3B3C3D3E3F40');
+INSERT INTO "batch_deliveries" VALUES(3,2,NULL,NULL,'refused',0,'{"kind":"refused","reason":"max_segment_repeats"}','[]',X'4142434445464748494A4B4C4D4E4F505152535455565758595A5B5C5D5E5F60');
+INSERT INTO "batch_deliveries" VALUES(4,3,NULL,NULL,'invalid_input',0,'{"kind":"invalid_input","reason":"invalid URL"}','[]',X'6162636465666768696A6B6C6D6E6F707172737475767778797A7B7C7D7E7F80');
+CREATE TABLE batch_meta (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            owner_principal TEXT NOT NULL,
+            owner_account_id TEXT,
+            detached INTEGER NOT NULL DEFAULT 0,
+            default_label TEXT NOT NULL DEFAULT 'page'
+        );
+INSERT INTO "batch_meta" VALUES(1,'os_user','acct_compat',0,'page');
+CREATE TABLE batch_positions (
+            position INTEGER PRIMARY KEY,
+            input_url TEXT NOT NULL,
+            correlation_json TEXT NOT NULL,
+            crawl_request_id TEXT,
+            duplicate_of_request_id TEXT,
+            duplicate_proof_identity TEXT,
+            refusal_reason TEXT,
+            invalid_reason TEXT,
+            latest_delivery_seq INTEGER
+        );
+INSERT INTO "batch_positions" VALUES(0,'https://shop.test/','{"kind":"admitted","crawl_request_id":"1"}','1',NULL,NULL,NULL,NULL,1);
+INSERT INTO "batch_positions" VALUES(1,'https://SHOP.test:443/','{"kind":"duplicate_of","original_crawl_request_id":"1","original_position":0,"proof":{"matched_identity":"https://shop.test/"}}',NULL,'1','https://shop.test/',NULL,NULL,2);
+INSERT INTO "batch_positions" VALUES(2,'https://shop.test/more/more/more/','{"kind":"refused","reason":"max_segment_repeats"}',NULL,NULL,NULL,'max_segment_repeats',NULL,3);
+INSERT INTO "batch_positions" VALUES(3,'not-a-url','{"kind":"invalid_input","reason":"invalid URL"}',NULL,NULL,NULL,NULL,'invalid URL',4);
 CREATE TABLE bounds (
             id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
             max_depth INTEGER,
@@ -587,6 +625,14 @@ CREATE TABLE work_items (
             forefront INTEGER,
             initial_interval_ms INTEGER
         ) STRICT;
+CREATE INDEX idx_batch_deliveries_position
+            ON batch_deliveries (position, delivery_seq DESC);
+CREATE INDEX idx_batch_positions_crawl_request
+            ON batch_positions (crawl_request_id)
+            WHERE crawl_request_id IS NOT NULL;
+CREATE INDEX idx_batch_positions_duplicate_of
+            ON batch_positions (duplicate_of_request_id)
+            WHERE duplicate_of_request_id IS NOT NULL;
 CREATE INDEX outcomes_by_work_item ON outcomes (work_item, position);
 CREATE INDEX pending_sink_notifications
          ON notification_deliveries (state, attempt, sink_notification_id)

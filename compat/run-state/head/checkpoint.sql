@@ -8,6 +8,35 @@ CREATE TABLE attempt_errors (
             details TEXT,
             PRIMARY KEY (work_item, attempt)
         ) STRICT;
+CREATE TABLE batch_deliveries (
+            delivery_seq INTEGER PRIMARY KEY,
+            position INTEGER NOT NULL,
+            crawl_request_id TEXT,
+            outcome_position INTEGER,
+            kind TEXT NOT NULL,
+            attempt_superseded INTEGER NOT NULL DEFAULT 0,
+            correlation_json TEXT NOT NULL,
+            record_refs_json TEXT NOT NULL,
+            chain_digest BLOB NOT NULL
+        );
+CREATE TABLE batch_meta (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            owner_principal TEXT NOT NULL,
+            owner_account_id TEXT,
+            detached INTEGER NOT NULL DEFAULT 0,
+            default_label TEXT NOT NULL DEFAULT 'page'
+        );
+CREATE TABLE batch_positions (
+            position INTEGER PRIMARY KEY,
+            input_url TEXT NOT NULL,
+            correlation_json TEXT NOT NULL,
+            crawl_request_id TEXT,
+            duplicate_of_request_id TEXT,
+            duplicate_proof_identity TEXT,
+            refusal_reason TEXT,
+            invalid_reason TEXT,
+            latest_delivery_seq INTEGER
+        );
 CREATE TABLE bounds (
             id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
             max_depth INTEGER,
@@ -595,6 +624,14 @@ CREATE TABLE work_items (
             forefront INTEGER,
             initial_interval_ms INTEGER
         ) STRICT;
+CREATE INDEX idx_batch_deliveries_position
+            ON batch_deliveries (position, delivery_seq DESC);
+CREATE INDEX idx_batch_positions_crawl_request
+            ON batch_positions (crawl_request_id)
+            WHERE crawl_request_id IS NOT NULL;
+CREATE INDEX idx_batch_positions_duplicate_of
+            ON batch_positions (duplicate_of_request_id)
+            WHERE duplicate_of_request_id IS NOT NULL;
 CREATE INDEX outcomes_by_work_item ON outcomes (work_item, position);
 CREATE INDEX pending_sink_notifications
          ON notification_deliveries (state, attempt, sink_notification_id)

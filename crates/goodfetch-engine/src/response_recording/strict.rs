@@ -30,6 +30,7 @@ use goodfetch_protocol::plugin::index::PLUGIN_INDEX_URL;
 use goodfetch_protocol::plugin::kinds::{BROWSER_BACKEND, CHALLENGE_SOLVER, SEARCH_PROVIDER};
 use goodfetch_protocol::plugin::settings::PLUGINS;
 use goodfetch_protocol::plugin::{Grant, NetworkLevel, PluginKindName};
+use goodfetch_protocol::politeness::store::POLITENESS_STORE;
 use goodfetch_protocol::response_cache::{REPLAY_NOT_ALLOWED, ReplayNotAllowedDetails};
 use goodfetch_protocol::run::{Recording, RecordingMode};
 use goodfetch_protocol::secrets::code_sources::CODE_SOURCES;
@@ -52,7 +53,9 @@ use crate::tasks::TaskOwner;
 
 mod endpoints;
 
-use endpoints::{check_configured_endpoints, check_confinement_and_mapping};
+use endpoints::{
+    check_configured_endpoints, check_confinement_and_mapping, is_external_secret_reference,
+};
 
 /// Foxhound setting names checked by name so `goodfetch-engine` does not import
 /// `goodfetch_protocol::foxhound` (ADRs 0087 and 0099).
@@ -185,6 +188,11 @@ const LOCAL_SINK_TYPES: &[&str] = &["sqlite", "duckdb"];
 ///
 /// Returns `replay_not_allowed` with structured [`ReplayNotAllowedDetails`]
 /// naming the first incompatible setting, service, layer, and fix.
+///
+/// # Cancel safety
+///
+/// Pure validation plus read-only Plugin-manifest checks on `TaskOwner::blocking`;
+/// dropping the future before completion mutates nothing.
 pub async fn validate_strict_replay(
     context: &StrictReplayContext<'_>,
 ) -> Result<String, CallError> {
@@ -229,8 +237,9 @@ pub async fn validate_strict_replay(
     Ok(restrictions_fingerprint(resolved, context.sdk_handlers))
 }
 
-/// Checks configured Sinks (refusing network Sinks, callbacks, and embedding
-/// model calls) and Connection-registered outbound SDK callbacks.
+/// Checks configured Sinks (refusing network Sinks, SDK handlers, external
+/// secret destinations, and embedding model calls) and Connection-registered
+/// outbound SDK handlers.
 fn check_sinks_and_callbacks(
     resolved: &Resolved,
     sdk_handlers: Option<&BTreeMap<String, BTreeSet<String>>>,
@@ -241,11 +250,30 @@ fn check_sinks_and_callbacks(
             let sink_type = config.get("type").and_then(Value::as_str);
             let has_embedding = config.get("embedding").is_some_and(|v| !v.is_null());
             let has_webhook = config.get("webhook").is_some_and(|v| !v.is_null());
+            let external_destination = config
+                .get("destination")
+                .and_then(Value::as_str)
+                .is_some_and(is_external_secret_reference);
+            if external_destination {
+                let setting_key = format!("sinks.{name}.destination");
+                return Err(refuse(
+                    "strict_replay_incompatible",
+                    Some(setting_key.as_str()),
+                    Some("secret_provider"),
+                    layer.as_deref(),
+                    &format!(
+                        "Replace external Secret reference in `sinks.{name}.destination` with a local `env:`/`file:` reference before starting or resuming a `strict_replay` Run."
+                    ),
+                    format!(
+                        "Strict replay refuses Sink `{name}` because its `destination` uses an external Secret provider reference."
+                    ),
+                ));
+            }
             let local_only = sink_type.is_some_and(|kind| LOCAL_SINK_TYPES.contains(&kind))
                 && !has_embedding
                 && !has_webhook;
             if !local_only {
-                let kind_label = sink_type.unwrap_or("sdk_callback");
+                let kind_label = sink_type.unwrap_or("sdk_handler");
                 let setting_key = format!("sinks.{name}");
                 return Err(refuse(
                     "incompatible_sink",
@@ -256,7 +284,7 @@ fn check_sinks_and_callbacks(
                         "Remove Sink `{name}` (`{kind_label}`) before starting or resuming a `strict_replay` Run."
                     ),
                     format!(
-                        "Strict replay refuses Sink `{name}` (type `{kind_label}`) because it sends records to a network destination, external callback, or model."
+                        "Strict replay refuses Sink `{name}` (type `{kind_label}`) because it sends records to a network destination, SDK handler, or model."
                     ),
                 ));
             }
@@ -270,7 +298,7 @@ fn check_sinks_and_callbacks(
     Ok(())
 }
 
-/// Refuses any Connection-registered outbound SDK callback kind.
+/// Refuses any Connection-registered outbound SDK handler kind.
 fn check_declared_callbacks(
     declared: &std::collections::BTreeMap<String, BTreeSet<String>>,
 ) -> Result<(), CallError> {
@@ -293,25 +321,29 @@ fn check_declared_callbacks(
                 Some(service),
                 None,
                 &format!(
-                    "Disconnect or omit the `{kind}` SDK callback (`{first}`) before starting or resuming a `strict_replay` Run."
+                    "Disconnect or omit the `{kind}` SDK handler (`{first}`) before starting or resuming a `strict_replay` Run."
                 ),
-                format!("Strict replay refuses Connection-registered `{kind}` callback `{first}`."),
+                format!(
+                    "Strict replay refuses Connection-registered `{kind}` SDK handler `{first}`."
+                ),
             ));
         }
     }
     Ok(())
 }
 
-/// Inspects every configured or referenced Plugin in the Run and refuses any
-/// Plugin that requests network access (`network_level != none`, non-empty
-/// `permissions.domains`, `TargetConnections`, outbound Plugin kind) or would
-/// run unconfined on this host.
+/// Inspects every configured or referenced Plugin or Hook in the Run and
+/// refuses any Script Hook or any Plugin that requests network access
+/// (`network_level != none`, non-empty `permissions.domains`,
+/// `TargetConnections`, outbound Plugin kind) or would run unconfined on this
+/// host.
 async fn check_plugins(
     resolved: &Resolved,
     plugin_store: &PluginStore,
     sandbox_probe: &SandboxProbe,
     owner: &TaskOwner,
 ) -> Result<(), CallError> {
+    check_script_hooks(resolved)?;
     let names = referenced_plugin_names(resolved);
     if names.is_empty() {
         return Ok(());
@@ -319,7 +351,7 @@ async fn check_plugins(
 
     let store = plugin_store.clone();
     let probe = sandbox_probe.clone();
-    let layer = layer_name(resolved, &PLUGINS);
+    let layer = layer_name(resolved, &PLUGINS).or_else(|| layer_name(resolved, &HOOKS));
     let check_names: Vec<String> = names.into_iter().collect();
     let check_result = owner
         .blocking(move || verify_plugin_manifests(&store, &probe, &check_names))
@@ -341,29 +373,68 @@ async fn check_plugins(
     Ok(())
 }
 
+fn check_script_hooks(resolved: &Resolved) -> Result<(), CallError> {
+    let Some(entries) = resolved.value(&HOOKS).as_array() else {
+        return Ok(());
+    };
+    let layer = layer_name(resolved, &HOOKS);
+    for entry in entries {
+        let Some(script) = entry
+            .get("script")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        else {
+            continue;
+        };
+        let hook_name = entry.get("name").and_then(Value::as_str).unwrap_or(script);
+        let declares_domains = entry
+            .get("permissions")
+            .and_then(|perms| perms.get("domains"))
+            .and_then(Value::as_array)
+            .is_some_and(|domains| !domains.is_empty());
+        let message = if declares_domains {
+            format!(
+                "Strict replay refuses Script Hook `{hook_name}` (`{script}`) because it declares outbound `permissions.domains`."
+            )
+        } else {
+            format!(
+                "Strict replay refuses Script Hook `{hook_name}` (`{script}`) because Script Hooks cannot be verified as confined and network-free."
+            )
+        };
+        return Err(refuse(
+            "unconfined_or_network_plugin",
+            Some(HOOKS.name),
+            Some("plugin"),
+            layer.as_deref(),
+            &format!(
+                "Remove Script Hook `{hook_name}` from `hooks` before starting or resuming a `strict_replay` Run."
+            ),
+            message,
+        ));
+    }
+    Ok(())
+}
+
 fn referenced_plugin_names(resolved: &Resolved) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     if let Some(map) = resolved.value(&PLUGINS).as_object() {
         for (name, entry) in map {
-            let unapproved = entry
-                .get("approved")
-                .and_then(Value::as_bool)
-                .is_some_and(|approved| !approved);
-            if !unapproved {
+            let disallowed = entry.get("allow").and_then(Value::as_bool) == Some(false);
+            if !disallowed {
                 names.insert(name.clone());
             }
         }
     }
-    if let Some(hooks) = resolved.value(&HOOKS).as_object() {
-        for value in hooks.values() {
-            if let Some(list) = value.as_array() {
-                for item in list {
-                    if let Some(name) = item.as_str() {
-                        names.insert(name.to_owned());
-                    } else if let Some(name) = item.get("plugin").and_then(Value::as_str) {
-                        names.insert(name.to_owned());
-                    }
-                }
+    if let Some(entries) = resolved.value(&HOOKS).as_array() {
+        for item in entries {
+            if let Some(name) = item
+                .get("plugin")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+            {
+                names.insert(name.to_owned());
             }
         }
     }
@@ -513,6 +584,7 @@ pub fn restrictions_fingerprint(
         "fetch.backend": effective_value_named(resolved, FETCH_BACKEND_NAME),
         "crawl.syndication.websub.mode": effective_value_named(resolved, CRAWL_SYNDICATION_WEBSUB_MODE_NAME),
         "http_listener.public_url": resolved.value(&HTTP_LISTENER_PUBLIC_URL),
+        "politeness.store": resolved.value(&POLITENESS_STORE),
         "sdk_handlers": declared_handlers,
     });
     sha256_hex(snapshot.to_string().as_bytes())

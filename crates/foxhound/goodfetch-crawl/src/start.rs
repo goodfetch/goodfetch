@@ -1314,9 +1314,18 @@ fn record_output_path(recording: Option<&goodfetch_protocol::run::Recording>) ->
         .map(|r| r.path.clone())
 }
 
+struct ValidatedCrawlConfig {
+    fragments: labels::Fragments,
+    avoid_trap_links: labels::TrapLinksAvoidance,
+    labels: labels::Declared,
+    datasets: Datasets,
+    label_names: Vec<String>,
+    label_resolved: Vec<Resolved>,
+}
+
 /// Validates settings, Labels, Datasets, Fetch tiers and Sinks before opening
 /// a crawl Run, returning the resolved Label fragments, trap-link policy,
-/// declared Labels and Dataset declarations.
+/// declared Labels, Dataset declarations, and per-label resolved settings.
 async fn validate_crawl_config(
     params: &CrawlStartParams,
     settings: &RunSettings,
@@ -1324,19 +1333,12 @@ async fn validate_crawl_config(
     sinks: Sinks,
     own_sinks: &BTreeSet<String>,
     context: &CallContext,
-) -> Result<
-    (
-        labels::Fragments,
-        labels::TrapLinksAvoidance,
-        labels::Declared,
-        Datasets,
-    ),
-    CallError,
-> {
+) -> Result<ValidatedCrawlConfig, CallError> {
     check_websub_listener(settings.resolved())?;
     check_analysis_budget(settings.resolved())?;
     let label_settings = goodfetch_fetch_tier::LabelSettings::of(&params.labels)?;
-    let label_resolved = check_label_session_settings(settings, &label_settings, context)?;
+    let (label_names, label_resolved) =
+        check_label_session_settings(settings, &label_settings, context)?;
     if params.detached {
         check_detached_resolved(settings.resolved(), &label_resolved, context)?;
     }
@@ -1371,7 +1373,14 @@ async fn validate_crawl_config(
         own_sinks,
         &registered_sinks,
     )?;
-    Ok((fragments, avoid_trap_links, labels, datasets))
+    Ok(ValidatedCrawlConfig {
+        fragments,
+        avoid_trap_links,
+        labels,
+        datasets,
+        label_names,
+        label_resolved,
+    })
 }
 
 struct StartArgs {
@@ -1410,7 +1419,14 @@ async fn build_start_setup(
     partition_options: Option<PartitionStartOptions>,
     context: &CallContext,
 ) -> Result<StartSetup, CallError> {
-    let (fragments, avoid_trap_links, labels, datasets) = validate_crawl_config(
+    let ValidatedCrawlConfig {
+        fragments,
+        avoid_trap_links,
+        labels,
+        datasets,
+        label_names,
+        label_resolved,
+    } = validate_crawl_config(
         &params,
         &prep.budget.settings,
         prep.pages.take(),
@@ -1439,6 +1455,7 @@ async fn build_start_setup(
         &params,
         prep.checkpoint.as_deref().and_then(std::path::Path::to_str),
         prep.budget.settings.resolved(),
+        (&label_names, &label_resolved),
         context,
     )
     .await?;
@@ -1764,14 +1781,17 @@ async fn prepare_recording_and_egress(
     params: &CrawlStartParams,
     checkpoint: Option<&str>,
     resolved: &Resolved,
+    labels: (&[String], &[Resolved]),
     context: &CallContext,
 ) -> Result<(RecordingSetup, Policy), CallError> {
     let record_path = record_output_path(params.recording.as_ref());
     let (replayed, strict_input) = open_replay(
         params.recording.as_ref(),
         params.recording_bytes.as_deref(),
+        &params.hooks,
         checkpoint,
         resolved,
+        labels,
         context,
     )
     .await?;
@@ -1901,9 +1921,10 @@ fn check_label_session_settings(
     settings: &RunSettings,
     label_settings: &goodfetch_fetch_tier::LabelSettings,
     context: &CallContext,
-) -> Result<Vec<Resolved>, CallError> {
+) -> Result<(Vec<String>, Vec<Resolved>), CallError> {
+    let mut names = Vec::new();
     let mut resolved = Vec::new();
-    for (_, own) in label_settings.labels_with_session_values() {
+    for (name, own) in label_settings.labels_with_session_values() {
         let own = if context.surface().acts_for_model() {
             own.from_model()
         } else {
@@ -1913,21 +1934,25 @@ fn check_label_session_settings(
             .resolved()
             .beneath(&own)
             .map_err(|error| goodfetch_engine::run::settings_error(&error, context))?;
+        names.push(name.to_owned());
         resolved.push(label_view);
     }
-    Ok(resolved)
+    Ok((names, resolved))
 }
 
 /// Opens a replay Response recording from `recording_bytes` (Base64) or
 /// `recording_path` on disk, mapping invalid Base64 to `recording_invalid`
 /// and preserving `recording_path` even for 0-byte recordings (ADR 0105).
-/// For `strict_replay`, validates all incompatible outbound services and
+/// For `strict_replay`, validates all incompatible outbound services (both
+/// Run-level and per-Label resolved settings plus crawl Hooks in code) and
 /// computes pinned `StrictRecordingInput` digests (#4868).
 async fn open_replay(
     recording: Option<&goodfetch_protocol::run::Recording>,
     recording_bytes: Option<&str>,
+    crawl_hooks: &[goodfetch_protocol::foxhound::hook::CrawlHookDeclaration],
     checkpoint: Option<&str>,
     settings: &goodfetch_engine::settings::Resolved,
+    (label_names, label_resolved): (&[String], &[Resolved]),
     context: &CallContext,
 ) -> Result<
     (
@@ -1947,15 +1972,52 @@ async fn open_replay(
     };
     let strict = recording.mode == goodfetch_protocol::run::RecordingMode::StrictReplay;
     let fingerprint = if strict {
-        Some(
-            goodfetch_engine::run::validate_strict_replay_for_context(
-                settings,
+        if let Some(first_hook) = crawl_hooks.first() {
+            return Err(CallError::new(
+                &goodfetch_protocol::response_cache::REPLAY_NOT_ALLOWED,
+                format!(
+                    "Strict replay refuses crawl Hook in code `{}` (stage `{}`) because SDK handlers run outside strict-replay confinement.",
+                    first_hook.name,
+                    first_hook.stage.as_str()
+                ),
+                &goodfetch_protocol::response_cache::ReplayNotAllowedDetails {
+                    reason: Some("incompatible_callback".to_owned()),
+                    setting: None,
+                    service: Some("callback".to_owned()),
+                    layer: None,
+                    fix: Some(
+                        "Remove crawl Hooks in code (`hooks`) before starting or resuming a `strict_replay` Run."
+                            .to_owned(),
+                    ),
+                },
+            ));
+        }
+        let base_fp = goodfetch_engine::run::validate_strict_replay_for_context(
+            settings,
+            recording.allow_remote_transfer,
+            checkpoint,
+            context,
+        )
+        .await?;
+        let mut label_fps: Vec<(&str, String)> = Vec::with_capacity(label_resolved.len());
+        for (label_name, resolved) in label_names.iter().zip(label_resolved) {
+            let fp = goodfetch_engine::run::validate_strict_replay_for_context(
+                resolved,
                 recording.allow_remote_transfer,
                 checkpoint,
                 context,
             )
-            .await?,
-        )
+            .await?;
+            label_fps.push((label_name.as_str(), fp));
+        }
+        let combined = if label_fps.is_empty() {
+            base_fp
+        } else {
+            use sha2::Digest as _;
+            let payload = serde_json::json!({ "base": base_fp, "labels": label_fps }).to_string();
+            data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(payload.as_bytes()))
+        };
+        Some(combined)
     } else {
         None
     };

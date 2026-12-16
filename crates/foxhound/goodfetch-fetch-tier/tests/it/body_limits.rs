@@ -141,7 +141,7 @@ fn judged(
     match judged {
         Ok(_) => "allowed".to_owned(),
         Err(NotAllowed::PastALimit(limit)) => refusal(&Err(limit.error())),
-        Err(NotAllowed::NotRecorded(missing)) => refusal(&Err(missing.into_call_error())),
+        Err(NotAllowed::NotRecorded(missing)) => refusal(&Err(missing.to_call_error())),
         Err(NotAllowed::Refused(refused)) => format!("refused: {refused}"),
     }
 }

@@ -308,7 +308,7 @@ impl HopGate for MapHopGate {
                 && let Some((_, copy)) = self.session.read_robots_for(&hop.url).await
             {
                 if let goodfetch_engine::robots_txt::Fetched::NotRecorded(missing) = copy.as_ref() {
-                    return Err(Stop::failed(missing.into_call_error()));
+                    return Err(Stop::failed(missing.to_call_error()));
                 }
                 if let Err(refusal) =
                     self.session

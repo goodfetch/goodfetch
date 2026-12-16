@@ -73,6 +73,14 @@ fn upstream() -> BridgeUpstream {
 /// What the bridge answers `request`, sent as Lightpanda sends it, and
 /// whether the site, listening on `site`, received a connection.
 async fn relayed(site: &TcpListener, request: String) -> (String, bool) {
+    relayed_with_mode(site, request, false).await
+}
+
+async fn relayed_with_mode(
+    site: &TcpListener,
+    request: String,
+    strict_replay: bool,
+) -> (String, bool) {
     let bridge = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let mut lightpanda = TcpStream::connect(bridge.local_addr().unwrap())
         .await
@@ -89,6 +97,7 @@ async fn relayed(site: &TcpListener, request: String) -> (String, bool) {
             &upstream,
             &acceptor,
             AUTHORIZATION,
+            strict_replay,
             &clock,
             &tls_failure
         ),
@@ -201,6 +210,7 @@ async fn a_request_with_the_token_to_an_allowed_host_reaches_the_site() {
             &upstream,
             &acceptor,
             AUTHORIZATION,
+            false,
             &clock,
             &tls_failure
         ),
@@ -255,6 +265,7 @@ async fn a_client_that_sends_no_request_head_is_given_up_at_the_head_deadline() 
             &upstream,
             &acceptor,
             AUTHORIZATION,
+            false,
             &clock,
             &tls_failure,
         ),
@@ -268,4 +279,25 @@ async fn a_client_that_sends_no_request_head_is_given_up_at_the_head_deadline() 
     // The paused clock moved exactly to the deadline, give or take the timer's
     // millisecond.
     assert_eq!((clock.now() - started).as_secs(), 10);
+}
+
+#[rstest::rstest]
+#[case::get_to_allowed_host("GET", "http://allowed.test:{port}/")]
+#[case::connect_to_allowed_host("CONNECT", "allowed.test:{port}")]
+#[tokio::test]
+async fn strict_replay_denies_all_bridge_connections_even_for_allowed_hosts(
+    #[case] method: &str,
+    #[case] target: &str,
+) {
+    let site = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = site.local_addr().unwrap().port();
+    let target = target.replace("{port}", &port.to_string());
+
+    let (answer, reached) =
+        relayed_with_mode(&site, request(method, &target, Some(AUTHORIZATION)), true).await;
+
+    assert_eq!(
+        (status(&answer), reached),
+        ("HTTP/1.1 403 Forbidden", false)
+    );
 }

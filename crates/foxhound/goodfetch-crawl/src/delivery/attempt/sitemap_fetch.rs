@@ -74,7 +74,7 @@ impl On<'_> {
                             "The site's robots.txt could not be read ({reason}), so its sitemaps were not read."
                         )),
                         Some(Fetched::NotRecorded(missing)) => {
-                            super::failed(&missing.into_call_error())
+                            super::failed(&missing.to_call_error())
                         }
                         Some(Fetched::NotFound(_) | Fetched::Unavailable(_)) | None => {
                             Answer::SourceRead(Box::new(

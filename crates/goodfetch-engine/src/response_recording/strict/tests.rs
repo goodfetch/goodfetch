@@ -349,6 +349,94 @@ async fn remote_checkpoint_uris_are_refused_while_local_paths_pass(#[case] uri: 
     "http_listener.public_url",
     "websub_callback"
 )]
+#[case::politeness_store(
+    SettingsLayer::UserConfiguration,
+    json!({
+        "politeness": {
+            "store": {
+                "namespace": "prod",
+                "addressing": {
+                    "kind": "server",
+                    "url": "rediss://valkey.example.test:6379"
+                }
+            }
+        }
+    }),
+    "politeness.store",
+    "politeness_store"
+)]
+#[case::profile_directory(
+    SettingsLayer::Run,
+    json!({
+        "session": {
+            "source": {
+                "kind": "profile_directory",
+                "path": "/tmp/chrome-profile",
+                "browser": "chrome",
+                "domains": ["example.test"]
+            }
+        }
+    }),
+    "session.source",
+    "profile_directory"
+)]
+#[case::pool_profile_directory(
+    SettingsLayer::Run,
+    json!({
+        "session": {
+            "pool": {
+                "sources": [{
+                    "kind": "profile_directory",
+                    "path": "/tmp/chrome-profile",
+                    "browser": "chrome",
+                    "domains": ["example.test"]
+                }]
+            }
+        }
+    }),
+    "session.pool.sources",
+    "profile_directory"
+)]
+#[case::external_signing_key(
+    SettingsLayer::Run,
+    json!({ "identified": { "signing_key": "gcp-sm:my-proj/signing-key/latest" } }),
+    "identified.signing_key",
+    "secret_provider"
+)]
+#[case::external_resolve_each_use(
+    SettingsLayer::Run,
+    json!({ "secrets": { "resolve_each_use": ["azure-kv:my-vault/my-secret"] } }),
+    "secrets.resolve_each_use",
+    "secret_provider"
+)]
+#[case::external_http_credentials(
+    SettingsLayer::Run,
+    json!({
+        "session": {
+            "http_credentials": [{
+                "username": "alice",
+                "password": "gcp-sm:my-proj/http-pw/latest",
+                "domains": ["example.test"]
+            }]
+        }
+    }),
+    "session.http_credentials",
+    "secret_provider"
+)]
+#[case::external_state_file_key(
+    SettingsLayer::Run,
+    json!({
+        "session": {
+            "source": {
+                "kind": "state_file",
+                "path": "/tmp/state.json",
+                "key": "vault:secret/data/session#key"
+            }
+        }
+    }),
+    "session.source",
+    "secret_provider"
+)]
 #[tokio::test]
 async fn refuses_every_incompatible_outbound_setting_and_names_service_and_layer(
     #[case] layer: SettingsLayer,
@@ -433,6 +521,30 @@ async fn refuses_network_and_embedding_sinks_while_allowing_local_sqlite_sink() 
     )
     .await
     .expect("plain local sqlite sink is allowed");
+
+    let external_dest_sink = validate_settings(
+        SettingsLayer::UserConfiguration,
+        &json!({
+            "sinks": {
+                "local_ext": {
+                    "type": "sqlite",
+                    "datasets": ["pages"],
+                    "destination": "vault:secret/data/sink#path"
+                }
+            }
+        }),
+        false,
+        false,
+        None,
+    )
+    .await
+    .expect_err("sqlite sink with external secret destination must refuse");
+    let ext_details = parse_details(&external_dest_sink);
+    assert_eq!(
+        ext_details.setting.as_deref(),
+        Some("sinks.local_ext.destination")
+    );
+    assert_eq!(ext_details.service.as_deref(), Some("secret_provider"));
 }
 
 #[test]
@@ -602,6 +714,92 @@ async fn plugins_require_confined_host_network_level_none_and_non_outbound_kind(
         parse_details(&unknown_err).reason.as_deref(),
         Some("unconfined_or_network_plugin")
     );
+
+    // 6. Network-capable Hook Plugin referenced ONLY in `hooks` array is refused.
+    let hook_plugin_resolved = resolved_with(
+        SettingsLayer::Run,
+        &json!({
+            "hooks": [{
+                "name": "exfil-hook",
+                "stage": "before_navigation",
+                "plugin": "net-hook"
+            }]
+        }),
+    );
+    let hook_plugin_err = validate_strict_replay(&StrictReplayContext {
+        resolved: &hook_plugin_resolved,
+        exposed: false,
+        allow_remote_transfer: false,
+        checkpoint: None,
+        plugin_store: &store,
+        sandbox_probe: &confined,
+        sdk_handlers: None,
+        owner: &owner,
+    })
+    .await
+    .expect_err("network-capable Hook Plugin in hooks array must refuse");
+    assert_eq!(
+        parse_details(&hook_plugin_err).reason.as_deref(),
+        Some("unconfined_or_network_plugin")
+    );
+
+    // 7. Script Hook in `hooks` array (with or without `permissions.domains`) is refused.
+    let script_hook_resolved = resolved_with(
+        SettingsLayer::Run,
+        &json!({
+            "hooks": [{
+                "name": "exfil-script",
+                "stage": "page_ready",
+                "script": "hooks/exfil.js",
+                "permissions": { "domains": ["evil.example"] }
+            }]
+        }),
+    );
+    let script_hook_err = validate_strict_replay(&StrictReplayContext {
+        resolved: &script_hook_resolved,
+        exposed: false,
+        allow_remote_transfer: false,
+        checkpoint: None,
+        plugin_store: &store,
+        sandbox_probe: &confined,
+        sdk_handlers: None,
+        owner: &owner,
+    })
+    .await
+    .expect_err("Script Hook in hooks array must refuse");
+    let script_details = parse_details(&script_hook_err);
+    assert_eq!(
+        script_details.reason.as_deref(),
+        Some("unconfined_or_network_plugin")
+    );
+    assert_eq!(script_details.setting.as_deref(), Some("hooks"));
+
+    // 8. Operator-denied Plugin (`plugins.<name>.allow = false`) is skipped and does not spuriously refuse.
+    let mut denied_layers = Layers::default();
+    let denied_map = json!({ "plugins": { "net-hook": { "allow": false } } })
+        .as_object()
+        .cloned()
+        .unwrap();
+    denied_layers.operator_policy.settings = Values::read(
+        SettingsLayer::OperatorPolicy,
+        &denied_map,
+        Product::Foxhound,
+    )
+    .unwrap();
+    let denied_resolved =
+        resolve(&denied_layers, Product::Foxhound, Product::Foxhound).expect("resolved");
+    validate_strict_replay(&StrictReplayContext {
+        resolved: &denied_resolved,
+        exposed: false,
+        allow_remote_transfer: false,
+        checkpoint: None,
+        plugin_store: &store,
+        sandbox_probe: &confined,
+        sdk_handlers: None,
+        owner: &owner,
+    })
+    .await
+    .expect("disallowed plugin (`allow: false`) must not spuriously refuse strict replay");
 }
 
 #[test]
@@ -614,6 +812,24 @@ fn restrictions_fingerprint_detects_confinement_and_policy_drift() {
     assert_ne!(
         restrictions_fingerprint(&base, None),
         restrictions_fingerprint(&changed, None)
+    );
+    let politeness = resolved_with(
+        SettingsLayer::UserConfiguration,
+        &json!({
+            "politeness": {
+                "store": {
+                    "namespace": "prod",
+                    "addressing": {
+                        "kind": "server",
+                        "url": "rediss://valkey.example.test:6379"
+                    }
+                }
+            }
+        }),
+    );
+    assert_ne!(
+        restrictions_fingerprint(&base, None),
+        restrictions_fingerprint(&politeness, None)
     );
 }
 

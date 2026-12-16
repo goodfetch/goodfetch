@@ -1421,7 +1421,7 @@ impl Gate {
             site_preferences::NotAllowed::NotRecorded(missing) => {
                 self.0
                     .browser_stop
-                    .record(Stop::failed(missing.into_call_error()));
+                    .record(Stop::failed(missing.to_call_error()));
             }
         }
     }
@@ -1774,7 +1774,7 @@ impl HopGate for ChainGate {
                     Err(Stop::failed(limit.error()))
                 }
                 Err(site_preferences::NotAllowed::NotRecorded(missing)) => {
-                    Err(Stop::failed(missing.into_call_error()))
+                    Err(Stop::failed(missing.to_call_error()))
                 }
                 // A crawl request retries a hop's unreachable robots.txt as
                 // it retries its own (ADR 0086).

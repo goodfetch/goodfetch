@@ -1556,6 +1556,11 @@ struct PreparedRecording {
 ///
 /// Returns `replay_not_allowed` with structured details naming the first
 /// incompatible setting, service, layer, and fix.
+///
+/// # Cancel safety
+///
+/// Read-only inspection of Connection SDK handlers and installed Plugin
+/// manifests; dropping the future before completion mutates nothing.
 pub async fn validate_strict_replay_for_context(
     settings: &crate::settings::Resolved,
     allow_remote_transfer: bool,
@@ -1585,6 +1590,18 @@ pub async fn validate_strict_replay_for_context(
 /// resume: validates effective settings against every outbound service, checks
 /// unchanged `restrictions_fingerprint`, re-opens the local archive, and checks
 /// unchanged `archive_sha256` before starting any work (#4868).
+///
+/// # Errors
+///
+/// Returns `recording_invalid` if the persisted record is malformed or the
+/// archive cannot be read, `replay_not_allowed` if effective settings include
+/// an incompatible service, or `run_conflict` if the restrictions fingerprint
+/// or archive digest changed since the Run started.
+///
+/// # Cancel safety
+///
+/// Read-only validation and local archive opening; dropping the future before
+/// completion leaves the Run and recording table unmodified.
 pub async fn verify_strict_replay_resume(
     run_id: &RunId,
     recording_val: &Value,

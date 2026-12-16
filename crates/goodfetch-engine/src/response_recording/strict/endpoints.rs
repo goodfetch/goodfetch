@@ -15,22 +15,24 @@ use goodfetch_protocol::http_listener::PUBLIC_URL as HTTP_LISTENER_PUBLIC_URL;
 use goodfetch_protocol::log::{OTLP_LOGS_ENDPOINT, OTLP_TRACES_ENDPOINT};
 use goodfetch_protocol::notifications::NOTIFICATIONS_CHANNELS;
 use goodfetch_protocol::ops::OTLP_METRICS_ENDPOINT;
+use goodfetch_protocol::page::access_mode::IDENTIFIED_SIGNING_KEY;
 use goodfetch_protocol::page::browser_host::BROWSER_HOST;
 use goodfetch_protocol::page::proxy::{PROXY_PROVIDER, PROXY_PROVIDERS, PROXY_SERVER};
 use goodfetch_protocol::plugin::index::PLUGIN_INDEX_URL;
 use goodfetch_protocol::plugin::kinds::{BROWSER_BACKEND, CHALLENGE_SOLVER, SEARCH_PROVIDER};
+use goodfetch_protocol::politeness::store::POLITENESS_STORE;
 use goodfetch_protocol::secrets::code_sources::CODE_SOURCES;
 use goodfetch_protocol::secrets::placeholders::SECRETS_PLACEHOLDERS;
 use goodfetch_protocol::secrets::{
     RUN_STATE_KEY_REFERENCE, SECRET_PROVIDERS_AWS_SM_ENDPOINT, SECRET_PROVIDERS_AWS_SM_REGION,
     SECRET_PROVIDERS_AZURE_KV_AUTHORITY, SECRET_PROVIDERS_AZURE_KV_ENDPOINT,
     SECRET_PROVIDERS_BW_COMMAND, SECRET_PROVIDERS_GCP_SM_ENDPOINT, SECRET_PROVIDERS_OP_COMMAND,
-    SECRET_PROVIDERS_VAULT_ADDRESS,
+    SECRET_PROVIDERS_VAULT_ADDRESS, SECRETS_RESOLVE_EACH_USE,
 };
 use goodfetch_protocol::security::SECURITY_RAW_CDP_EGRESS_PROXY;
 use goodfetch_protocol::settings::{
     CLEAN_UP_FOLLOW_LATEST, CLEAN_UP_UPDATE, CLEAN_UP_VERSION, FILTER_LISTS_EXTRA, NETWORK_RESOLVE,
-    SESSION_SOURCE,
+    SESSION_HTTP_CREDENTIALS, SESSION_SOURCE,
 };
 use serde_json::Value;
 
@@ -102,7 +104,7 @@ fn check_proxy_and_browser_endpoints(resolved: &Resolved) -> Result<(), CallErro
         "Clear `proxy.providers` before starting or resuming a `strict_replay` Run.",
     )?;
 
-    // 2. Remote browser / cdp_url / browser.host / browser.backend (ConfiguredKind::CdpUrl)
+    // 2. Remote browser / cdp_url / profile_directory / browser.host / browser.backend
     if session_source_has_cdp_url(resolved.value(&SESSION_SOURCE)) {
         return Err(refuse_setting(
             resolved,
@@ -112,17 +114,34 @@ fn check_proxy_and_browser_endpoints(resolved: &Resolved) -> Result<(), CallErro
             "Strict replay refuses `session.source.cdp_url` because an external browser cannot be confined to zero egress.",
         ));
     }
-    if effective_value_named(resolved, SESSION_POOL_SOURCES_NAME)
-        .as_array()
-        .is_some_and(|sources| sources.iter().any(session_source_has_cdp_url))
-    {
-        return Err(refuse_setting_named(
+    if session_source_is_profile_directory(resolved.value(&SESSION_SOURCE)) {
+        return Err(refuse_setting(
             resolved,
-            SESSION_POOL_SOURCES_NAME,
-            "cdp_url",
-            "Remove `cdp_url` entries from `session.pool.sources` before starting or resuming a `strict_replay` Run.",
-            "Strict replay refuses `cdp_url` entries in `session.pool.sources` because an external browser cannot be confined to zero egress.",
+            &SESSION_SOURCE,
+            "profile_directory",
+            "Remove `profile_directory` from `session.source` so strict replay launches a fresh browser context behind the deny-all egress relay.",
+            "Strict replay refuses `session.source` with `kind: \"profile_directory\"` because it runs on the default browser context without per-context egress relay confinement.",
         ));
+    }
+    if let Some(sources) = effective_value_named(resolved, SESSION_POOL_SOURCES_NAME).as_array() {
+        if sources.iter().any(session_source_has_cdp_url) {
+            return Err(refuse_setting_named(
+                resolved,
+                SESSION_POOL_SOURCES_NAME,
+                "cdp_url",
+                "Remove `cdp_url` entries from `session.pool.sources` before starting or resuming a `strict_replay` Run.",
+                "Strict replay refuses `cdp_url` entries in `session.pool.sources` because an external browser cannot be confined to zero egress.",
+            ));
+        }
+        if sources.iter().any(session_source_is_profile_directory) {
+            return Err(refuse_setting_named(
+                resolved,
+                SESSION_POOL_SOURCES_NAME,
+                "profile_directory",
+                "Remove `profile_directory` entries from `session.pool.sources` before starting or resuming a `strict_replay` Run.",
+                "Strict replay refuses `profile_directory` entries in `session.pool.sources` because they run on the default browser context without per-context egress relay confinement.",
+            ));
+        }
     }
     if !resolved.value(&BROWSER_HOST).is_null() {
         return Err(refuse_setting(
@@ -348,13 +367,22 @@ fn check_external_service_endpoints(resolved: &Resolved) -> Result<(), CallError
         "websub_callback",
         "Clear `http_listener.public_url` before starting or resuming a `strict_replay` Run.",
     )?;
+    if !resolved.value(&POLITENESS_STORE).is_null() {
+        return Err(refuse_setting(
+            resolved,
+            &POLITENESS_STORE,
+            "politeness_store",
+            "Unset `politeness.store` before starting or resuming a `strict_replay` Run.",
+            "Strict replay refuses configured `politeness.store` because it opens network connections to a Valkey or Redis server.",
+        ));
+    }
 
     Ok(())
 }
 
-/// Checks `run_state.key_reference` and `secrets.placeholders` for external
-/// Secret provider references (anything other than local `env:`, `file:`,
-/// `keychain:`, or `secretfile:`).
+/// Checks Secret-reference-bearing settings for external Secret provider
+/// references (anything other than local `env:`, `file:`, `keychain:`, or
+/// `secretfile:`).
 fn check_external_secret_references(resolved: &Resolved) -> Result<(), CallError> {
     if let Some(reference) = resolved.value(&RUN_STATE_KEY_REFERENCE).as_str()
         && is_external_secret_reference(reference)
@@ -368,6 +396,83 @@ fn check_external_secret_references(resolved: &Resolved) -> Result<(), CallError
                 "Strict replay refuses external Secret provider reference `{reference}` in `run_state.key_reference`."
             ),
         ));
+    }
+    if let Some(reference) = resolved.value(&IDENTIFIED_SIGNING_KEY).as_str()
+        && is_external_secret_reference(reference)
+    {
+        return Err(refuse_setting(
+            resolved,
+            &IDENTIFIED_SIGNING_KEY,
+            "secret_provider",
+            "Use a local `env:` or `file:` key reference (or unset `identified.signing_key`) for `strict_replay`.",
+            format!(
+                "Strict replay refuses external Secret provider reference `{reference}` in `identified.signing_key`."
+            ),
+        ));
+    }
+    if let Some(entries) = resolved.value(&SECRETS_RESOLVE_EACH_USE).as_array() {
+        for entry in entries {
+            if let Some(reference) = entry.as_str()
+                && is_external_secret_reference(reference)
+            {
+                return Err(refuse_setting(
+                    resolved,
+                    &SECRETS_RESOLVE_EACH_USE,
+                    "secret_provider",
+                    "Remove external Secret provider references from `secrets.resolve_each_use` before starting or resuming a `strict_replay` Run.",
+                    format!(
+                        "Strict replay refuses external Secret provider reference `{reference}` in `secrets.resolve_each_use`."
+                    ),
+                ));
+            }
+        }
+    }
+    if let Some(credentials) = resolved.value(&SESSION_HTTP_CREDENTIALS).as_array() {
+        for entry in credentials {
+            if let Some(reference) = entry.get("password").and_then(Value::as_str)
+                && is_external_secret_reference(reference)
+            {
+                return Err(refuse_setting(
+                    resolved,
+                    &SESSION_HTTP_CREDENTIALS,
+                    "secret_provider",
+                    "Use a local `env:`/`file:` Secret reference in `session.http_credentials` or remove it before starting or resuming a `strict_replay` Run.",
+                    format!(
+                        "Strict replay refuses external Secret provider reference `{reference}` in `session.http_credentials`."
+                    ),
+                ));
+            }
+        }
+    }
+    if let Some(reference) = session_source_key_reference(resolved.value(&SESSION_SOURCE))
+        && is_external_secret_reference(reference)
+    {
+        return Err(refuse_setting(
+            resolved,
+            &SESSION_SOURCE,
+            "secret_provider",
+            "Use a local `env:`/`file:` Secret reference for `session.source.key` before starting or resuming a `strict_replay` Run.",
+            format!(
+                "Strict replay refuses external Secret provider reference `{reference}` in `session.source.key`."
+            ),
+        ));
+    }
+    if let Some(sources) = effective_value_named(resolved, SESSION_POOL_SOURCES_NAME).as_array() {
+        for source in sources {
+            if let Some(reference) = session_source_key_reference(source)
+                && is_external_secret_reference(reference)
+            {
+                return Err(refuse_setting_named(
+                    resolved,
+                    SESSION_POOL_SOURCES_NAME,
+                    "secret_provider",
+                    "Use local `env:`/`file:` Secret references for `session.pool.sources` keys before starting or resuming a `strict_replay` Run.",
+                    format!(
+                        "Strict replay refuses external Secret provider reference `{reference}` in `session.pool.sources`."
+                    ),
+                ));
+            }
+        }
     }
     if let Some(placeholders) = resolved.value(&SECRETS_PLACEHOLDERS).as_object() {
         for (name, value) in placeholders {
@@ -394,7 +499,7 @@ fn check_external_secret_references(resolved: &Resolved) -> Result<(), CallError
     Ok(())
 }
 
-fn is_external_secret_reference(reference: &str) -> bool {
+pub(super) fn is_external_secret_reference(reference: &str) -> bool {
     let trimmed = reference.trim();
     if trimmed.is_empty() {
         return false;
@@ -419,6 +524,21 @@ fn session_source_has_cdp_url(value: &Value) -> bool {
                 .and_then(Value::as_str)
                 .is_some_and(|url| !url.trim().is_empty())
     })
+}
+
+fn session_source_is_profile_directory(value: &Value) -> bool {
+    value
+        .as_object()
+        .and_then(|object| object.get("kind"))
+        .and_then(Value::as_str)
+        == Some("profile_directory")
+}
+
+fn session_source_key_reference(value: &Value) -> Option<&str> {
+    value
+        .as_object()
+        .and_then(|object| object.get("key"))
+        .and_then(Value::as_str)
 }
 
 fn has_remote_filter_list(value: &Value) -> bool {

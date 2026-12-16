@@ -376,7 +376,7 @@ impl MissingRecorded {
     /// Reconstructs the non-retryable `response_not_recorded`
     /// [`crate::call_error::CallError`].
     #[must_use]
-    pub fn into_call_error(&self) -> crate::call_error::CallError {
+    pub fn to_call_error(&self) -> crate::call_error::CallError {
         crate::call_error::CallError::new(
             &goodfetch_protocol::run::RESPONSE_NOT_RECORDED,
             self.message.clone(),

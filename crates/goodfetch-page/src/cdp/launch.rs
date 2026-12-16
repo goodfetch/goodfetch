@@ -890,7 +890,7 @@ async fn command_line(
     // Behind the egress relay, which every Session's context takes as its
     // proxy, the relay holds what the script would.
     let relayed: bool = get_or_default(settings, &SECURITY_RAW_CDP_EGRESS_PROXY);
-    let proxy_script = if strict_replay && !relayed {
+    let proxy_script = if strict_replay && (!relayed || profile.is_some()) {
         Some("function FindProxyForURL() { return \"PROXY egress-refused.invalid:9\"; }".to_owned())
     } else {
         settings

@@ -1269,7 +1269,7 @@ mod tests {
         );
         assert_eq!(agg_live.lifecycle, Lifecycle::Running);
         assert_eq!(agg_live.verdict, Verdict::Verified);
-        assert!(agg_live.verdict_reasons.is_empty());
+        assert_eq!(agg_live.verdict_reasons, Vec::new());
         let yr_live: YieldReport =
             serde_json::from_value(agg_live.kind_parts["yield_report"].clone()).unwrap();
         assert_eq!(yr_live.status, YieldStatus::Running);

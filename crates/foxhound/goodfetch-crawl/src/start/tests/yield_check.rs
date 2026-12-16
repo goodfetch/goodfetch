@@ -585,12 +585,13 @@ fn failed_admitted_sources_mark_batch_incomplete_without_synthetic_pages_or_retr
         "</sitemapindex>",
     );
     let contrast_site = MemorySite::new(move |url| match url.as_str() {
-        "https://shop.test/empty.xml" => Page::new(200, "application/xml", empty_sitemap),
         "https://shop.test/index-contrast.xml" => {
             Page::new(200, "application/xml", nested_scope_and_cap_sitemap)
         }
         "https://shop.test/deep-1.xml" => Page::new(200, "application/xml", deep_1_sitemap),
-        "https://shop.test/deep-2.xml" => Page::new(200, "application/xml", empty_sitemap),
+        "https://shop.test/empty.xml" | "https://shop.test/deep-2.xml" => {
+            Page::new(200, "application/xml", empty_sitemap)
+        }
         _ => Page::not_found(),
     });
     let contrast_engine = engine_with(contrast_site.tiers());

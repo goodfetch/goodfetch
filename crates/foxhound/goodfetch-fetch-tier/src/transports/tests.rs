@@ -8,8 +8,12 @@ use goodfetch_engine::egress::Policy;
 use goodfetch_engine::tls::{CertificateExceptions, Trust};
 use url::Url;
 
-use super::{HTTP1_ORIGINS, Http1Origins, LocalSource, Resolver, TransportConfig, classify};
+use super::{
+    HTTP1_ORIGINS, Http1Origins, LocalSource, OriginPoolState, Resolver, TransportConfig, classify,
+    is_keep_alive_http1,
+};
 use crate::driver::TransportFailure;
+use crate::headers::Headers;
 
 /// A failure no library named.
 #[derive(Debug, thiserror::Error)]
@@ -132,4 +136,94 @@ fn a_sessions_lookups_take_the_engines_resolver_when_it_holds_a_local_address(
     let resolver = Resolver::new(&holding(local)).unwrap();
 
     assert_eq!(resolver.route, route);
+}
+
+#[test]
+fn origin_pool_state_proves_idle_reuse_and_fails_closed_when_uncertain() {
+    let pool = OriginPoolState::default();
+    let origin = "http://site.test:80";
+
+    // Fresh origin with no completed idle HTTP/1.1 connection fails closed.
+    assert!(!pool.checkout(origin).finish_head());
+
+    // After positive idle mark, an uncontested checkout with zero connects succeeds
+    // and consumes that idle connection token.
+    pool.mark_idle(origin);
+    assert!(pool.checkout(origin).finish_head());
+    assert!(!pool.checkout(origin).finish_head());
+
+    // A connect observed during checkout fails closed even if idle_http1 > 0.
+    pool.mark_idle(origin);
+    let checkout = pool.checkout(origin);
+    pool.note_connect();
+    assert!(!checkout.finish_head());
+
+    // Concurrent checkouts on the same origin taint both sides (fail closed).
+    pool.mark_idle(origin);
+    pool.mark_idle(origin);
+    let first = pool.checkout(origin);
+    let second = pool.checkout(origin);
+    assert!(!first.finish_head());
+    assert!(!second.finish_head());
+
+    // Dropped (cancelled) checkout frees `in_flight` cleanly.
+    pool.mark_idle(origin);
+    let cancelled = pool.checkout(origin);
+    drop(cancelled);
+    pool.mark_idle(origin);
+    assert!(pool.checkout(origin).finish_head());
+}
+
+#[test]
+fn keep_alive_http1_requires_http11_framed_or_bodiless_without_close() {
+    let framed: Headers = [("content-length", "5")].into_iter().collect();
+    let chunked: Headers = [("transfer-encoding", "chunked")].into_iter().collect();
+    let closing: Headers = [("content-length", "5"), ("connection", "close")]
+        .into_iter()
+        .collect();
+    let empty = Headers::new();
+
+    assert!(is_keep_alive_http1(
+        &http::Method::GET,
+        200,
+        http::Version::HTTP_11,
+        &framed
+    ));
+    assert!(is_keep_alive_http1(
+        &http::Method::GET,
+        200,
+        http::Version::HTTP_11,
+        &chunked
+    ));
+    assert!(is_keep_alive_http1(
+        &http::Method::HEAD,
+        200,
+        http::Version::HTTP_11,
+        &empty
+    ));
+    assert!(is_keep_alive_http1(
+        &http::Method::GET,
+        204,
+        http::Version::HTTP_11,
+        &empty
+    ));
+    assert!(!is_keep_alive_http1(
+        &http::Method::GET,
+        200,
+        http::Version::HTTP_2,
+        &framed
+    ));
+    assert!(!is_keep_alive_http1(
+        &http::Method::GET,
+        200,
+        http::Version::HTTP_11,
+        &closing
+    ));
+    // Close-delimited HTTP/1.1 response never returns to the pool.
+    assert!(!is_keep_alive_http1(
+        &http::Method::GET,
+        200,
+        http::Version::HTTP_11,
+        &empty
+    ));
 }

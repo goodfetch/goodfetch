@@ -38,6 +38,7 @@ fn failures() -> Vec<(TransportFailure, bool)> {
         (TransportFailure::ConnectionReset, false),
         (TransportFailure::ConnectionClosed, false),
         (TransportFailure::ClosedAtReuse, false),
+        (TransportFailure::GoAwayUnprocessed, false),
         (TransportFailure::RefusedStream, false),
         (TransportFailure::Http11Required, false),
         (TransportFailure::EnhanceYourCalm, false),
@@ -141,6 +142,342 @@ proptest! {
                 _ if backs_off => Class::BackOff,
                 _ => Class::Done,
             }
+        );
+    }
+}
+
+mod resend_matrix {
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+    use std::time::SystemTime;
+
+    use bytes::Bytes;
+    use goodfetch_counted_work::{CountedWork, Row};
+    use goodfetch_engine::clock::Clock;
+    use goodfetch_engine::deadline::Deadline;
+    use goodfetch_engine::mask::{Masks, Redaction};
+    use goodfetch_engine::response_limits::Limits;
+    use goodfetch_engine::run_trace::{RequestLog, RunTrace, TRANSPORT_RESEND};
+    use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+    use goodfetch_protocol::home::RUN_TRACE_REQUESTS;
+    use goodfetch_protocol::settings::{SettingsLayer, TIMEOUT_FIRST_BYTE, TIMEOUT_NAVIGATION};
+    use goodfetch_test_support::TestEnv;
+    use rstest::rstest;
+    use url::Url;
+
+    use crate::driver::{
+        Body, FetchBounds, Finishing, Hop, Reuse, Sending, Sent, Transport, TransportFailure, fetch,
+    };
+    use crate::headers::Headers;
+    use crate::sync::Mutex;
+
+    enum Outcome {
+        Err(TransportFailure),
+        Ok {
+            status: u16,
+            reused: bool,
+            protocol: &'static str,
+            cut: bool,
+        },
+    }
+
+    struct FakeBody {
+        protocol: &'static str,
+        cut: bool,
+        aborted: Arc<Mutex<usize>>,
+        done: bool,
+    }
+
+    impl Body for FakeBody {
+        fn chunk(&mut self) -> Sending<'_, Option<Bytes>> {
+            Box::pin(async move {
+                if self.done {
+                    return Ok(None);
+                }
+                self.done = true;
+                if self.cut {
+                    return Err(TransportFailure::ConnectionClosed);
+                }
+                Ok(Some(Bytes::from_static(b"ok")))
+            })
+        }
+
+        fn abort(&mut self) -> Finishing<'_> {
+            *self.aborted.lock() += 1;
+            Box::pin(async {})
+        }
+
+        fn protocol(&self) -> Option<&'static str> {
+            Some(self.protocol)
+        }
+    }
+
+    struct Scripted {
+        outcomes: Mutex<VecDeque<Outcome>>,
+        seen_reuse: Mutex<Vec<Reuse>>,
+        aborted: Arc<Mutex<usize>>,
+        trace: Option<RequestLog>,
+    }
+
+    impl Scripted {
+        fn new(outcomes: Vec<Outcome>, trace: Option<RequestLog>) -> Self {
+            Self {
+                outcomes: Mutex::new(outcomes.into()),
+                seen_reuse: Mutex::new(Vec::new()),
+                aborted: Arc::new(Mutex::new(0)),
+                trace,
+            }
+        }
+    }
+
+    impl Transport for Scripted {
+        fn resend_trace(&self) -> Option<&RequestLog> {
+            self.trace.as_ref()
+        }
+
+        fn send<'a>(&'a self, _hop: &'a Hop, reuse: Reuse) -> Sending<'a, Sent> {
+            Box::pin(async move {
+                self.seen_reuse.lock().push(reuse);
+                let next = self
+                    .outcomes
+                    .lock()
+                    .pop_front()
+                    .expect("scripted transport ran out of outcomes");
+                match next {
+                    Outcome::Err(failure) => Err(failure),
+                    Outcome::Ok {
+                        status,
+                        reused,
+                        protocol,
+                        cut,
+                    } => Ok(Sent {
+                        status,
+                        headers: Headers::new(),
+                        body: Box::new(FakeBody {
+                            protocol,
+                            cut,
+                            aborted: Arc::clone(&self.aborted),
+                            done: false,
+                        }),
+                        reused,
+                        decoded: false,
+                        certificate_exception: None,
+                        custom_tls: false,
+                        origin: None,
+                        forwarded: false,
+                    }),
+                }
+            })
+        }
+    }
+
+    fn bounds() -> FetchBounds {
+        FetchBounds {
+            first_byte: Deadline::given(&TIMEOUT_FIRST_BYTE, 30_000, SettingsLayer::Run),
+            navigation: Deadline::given(&TIMEOUT_NAVIGATION, 30_000, SettingsLayer::Run),
+            limits: Limits::default(),
+        }
+    }
+
+    fn hop(read: bool) -> Hop {
+        let mut hop = Hop::get(Url::parse("https://site.test/item").unwrap());
+        if !read {
+            hop.method = http::Method::POST;
+            hop.body = Some(Bytes::from_static(b"payload"));
+            hop.read = false;
+        }
+        hop
+    }
+
+    fn ok_200() -> Outcome {
+        Outcome::Ok {
+            status: 200,
+            reused: false,
+            protocol: "http/1.1",
+            cut: false,
+        }
+    }
+
+    #[rstest]
+    #[case::goaway_unprocessed_post(
+        Outcome::Err(TransportFailure::GoAwayUnprocessed),
+        false,
+        Reuse::Never,
+        "goaway_unprocessed"
+    )]
+    #[case::refused_stream_post(
+        Outcome::Err(TransportFailure::RefusedStream),
+        false,
+        Reuse::Never,
+        "refused_stream"
+    )]
+    #[case::http11_required_post(
+        Outcome::Err(TransportFailure::Http11Required),
+        false,
+        Reuse::Never,
+        "http_1_1_required"
+    )]
+    #[case::misdirected_421_dedicated_post(
+        Outcome::Ok { status: 421, reused: false, protocol: "h2", cut: false },
+        false,
+        Reuse::DedicatedOrigin,
+        "misdirected_request_421"
+    )]
+    #[case::reused_close_read(
+        Outcome::Err(TransportFailure::ClosedAtReuse),
+        true,
+        Reuse::Never,
+        "reused_connection_closed"
+    )]
+    #[case::reused_http1_408_read(
+        Outcome::Ok { status: 408, reused: true, protocol: "http/1.1", cut: false },
+        true,
+        Reuse::Never,
+        "reused_http1_408"
+    )]
+    fn positive_evidence_resends_once_and_logs_reason(
+        #[case] first: Outcome,
+        #[case] read: bool,
+        #[case] expected_second_reuse: Reuse,
+        #[case] expected_reason: &str,
+    ) {
+        let env = TestEnv::new();
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+        let work = CountedWork::default();
+        let trace = RunTrace::new(
+            Arc::clone(&owner),
+            env.folder(),
+            Masks::new().for_run(Redaction::On),
+            work,
+            false,
+        );
+        let log = RequestLog::new(&trace);
+        let transport = Scripted::new(vec![first, ok_200()], Some(log));
+        let clock = Clock::system();
+
+        let fetched = goodfetch_test_support::runtime().block_on(async {
+            let fetched = fetch(&transport, &hop(read), &bounds(), &clock)
+                .await
+                .unwrap();
+            owner.stop().await;
+            fetched
+        });
+
+        assert_eq!(fetched.status, 200);
+        assert_eq!(
+            *transport.seen_reuse.lock(),
+            vec![Reuse::Allowed, expected_second_reuse]
+        );
+        let raw = std::fs::read_to_string(env.folder().join(RUN_TRACE_REQUESTS)).unwrap();
+        let entries: Vec<serde_json::Value> = raw
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["event"], TRANSPORT_RESEND);
+        assert_eq!(entries[0]["data"]["reason"], expected_reason);
+        assert!(entries[0]["data"]["bytes"].as_u64().unwrap() > 0);
+    }
+
+    #[rstest]
+    #[case::http2_408_reused_read(
+        Outcome::Ok { status: 408, reused: true, protocol: "h2", cut: false },
+        true,
+        Some(408)
+    )]
+    #[case::fresh_http1_408_read(
+        Outcome::Ok { status: 408, reused: false, protocol: "http/1.1", cut: false },
+        true,
+        Some(408)
+    )]
+    #[case::reused_http1_408_write(
+        Outcome::Ok { status: 408, reused: true, protocol: "http/1.1", cut: false },
+        false,
+        Some(408)
+    )]
+    #[case::reused_close_write(Outcome::Err(TransportFailure::ClosedAtReuse), false, None)]
+    #[case::fresh_close_read(Outcome::Err(TransportFailure::ConnectionClosed), true, None)]
+    #[case::cut_body_read(
+        Outcome::Ok { status: 200, reused: true, protocol: "http/1.1", cut: true },
+        true,
+        None
+    )]
+    fn forbidden_cases_never_resend(
+        #[case] first: Outcome,
+        #[case] read: bool,
+        #[case] expected_status: Option<u16>,
+    ) {
+        let env = TestEnv::new();
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+        let work = CountedWork::default();
+        let trace = RunTrace::new(
+            Arc::clone(&owner),
+            env.folder(),
+            Masks::new().for_run(Redaction::On),
+            work.clone(),
+            false,
+        );
+        let transport = Scripted::new(vec![first], Some(RequestLog::new(&trace)));
+        let clock = Clock::system();
+
+        let result = goodfetch_test_support::runtime().block_on(async {
+            let result = fetch(&transport, &hop(read), &bounds(), &clock).await;
+            owner.stop().await;
+            result
+        });
+
+        assert_eq!(transport.seen_reuse.lock().len(), 1);
+        assert_eq!(work.read(Row::InterceptedEntries), 0);
+        match expected_status {
+            Some(status) => assert_eq!(result.unwrap().status, status),
+            None => assert!(result.is_err()),
+        }
+    }
+
+    #[test]
+    fn second_failure_never_resends_and_stopped_trace_does_zero_work() {
+        let env = TestEnv::new();
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+        let work = CountedWork::default();
+        let trace = RunTrace::new(
+            Arc::clone(&owner),
+            env.folder(),
+            Masks::new().for_run(Redaction::On),
+            work.clone(),
+            false,
+        );
+        let transport = Scripted::new(
+            vec![
+                Outcome::Err(TransportFailure::GoAwayUnprocessed),
+                Outcome::Err(TransportFailure::GoAwayUnprocessed),
+            ],
+            Some(RequestLog::new(&trace)),
+        );
+        let clock = Clock::system();
+
+        let err = goodfetch_test_support::runtime().block_on(async {
+            trace
+                .stop_for_storage(env.folder().to_path_buf(), SystemTime::UNIX_EPOCH)
+                .await;
+            let err = fetch(&transport, &hop(true), &bounds(), &clock)
+                .await
+                .unwrap_err();
+            owner.stop().await;
+            err
+        });
+
+        assert_eq!(transport.seen_reuse.lock().len(), 2);
+        assert_eq!(err.transport(), Some(&TransportFailure::GoAwayUnprocessed));
+        assert_eq!(
+            [
+                Row::RunTraceRunFileOpens,
+                Row::RunTraceRunSpawns,
+                Row::RunTraceFileOpens,
+                Row::RunTraceSpawns,
+                Row::InterceptedEntries,
+            ]
+            .map(|row| work.read(row)),
+            [0, 0, 0, 0, 0]
         );
     }
 }

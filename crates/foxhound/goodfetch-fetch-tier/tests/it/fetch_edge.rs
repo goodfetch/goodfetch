@@ -395,3 +395,411 @@ fn a_hop_is_a_read_for_an_idempotent_method_alone() {
 
     assert_eq!(reads, [true, true, true, true, true, true, false, false]);
 }
+
+/// Live loopback tests for ADR 0118 positive-evidence-only resend (#4916):
+/// HTTP/2 `GOAWAY` (`stream_id` above/equal/below `last_stream_id` and error
+/// shutdowns), HTTP/2 `408` refusal, fresh HTTP/1.1 `408` refusal, concurrent
+/// uncertain HTTP/1.1 reuse fail-closed, and dedicated-origin `421` resend
+/// with `fetch.transport_resend` Run trace verification on both `Reqwest` and `Wreq`.
+mod positive_evidence_loopback {
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use goodfetch_counted_work::CountedWork;
+    use goodfetch_engine::clock::Clock;
+    use goodfetch_engine::dns::{HostMapping, ResolverSource};
+    use goodfetch_engine::egress::Policy;
+    use goodfetch_engine::mask::{Masks, Redaction};
+    use goodfetch_engine::run_trace::{RequestLog, RunTrace, TRANSPORT_RESEND};
+    use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+    use goodfetch_engine::tls::{CertificateExceptions, Trust, read_certificates};
+    use goodfetch_fetch_tier::{
+        Hop, HttpProfile, Reqwest, Transport, TransportConfig, Wreq, fetch,
+    };
+    use goodfetch_protocol::home::RUN_TRACE_REQUESTS;
+    use goodfetch_test_support::TestEnv;
+    use rstest::rstest;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+    use url::Url;
+
+    use crate::{Stack, running_clock_runtime};
+
+    use super::deadlines;
+
+    const H2_HOST: &str = "h2-edge.test";
+
+    #[derive(Clone, Copy)]
+    enum H2Behavior {
+        /// Remote graceful `GOAWAY(NO_ERROR)` with `last_stream_id = 0` (< stream 1),
+        /// then 200 OK on the 2nd connection -> resends once.
+        GoAwayAbove,
+        /// Remote graceful `GOAWAY(NO_ERROR)` with `last_stream_id = 1` (== stream 1)
+        /// then close -> forbidden, zero resend.
+        GoAwayEqual,
+        /// Remote graceful `GOAWAY(NO_ERROR)` with `last_stream_id = 3` (> stream 1)
+        /// then close -> forbidden, zero resend.
+        GoAwayBelow,
+        /// Remote error `GOAWAY(INTERNAL_ERROR)` with `last_stream_id = 0` -> zero resend.
+        GoAwayError,
+        /// Remote error `GOAWAY(REFUSED_STREAM)` with `last_stream_id = 0` -> zero resend.
+        GoAwayRefusedStream,
+        /// Stream 1 answers 200 OK; stream 3 on the reused H2 connection answers 408 -> zero resend.
+        ReusedH2Status408,
+        /// First connection answers 421; second (dedicated) connection answers 200 -> resends once.
+        Status421Then200,
+    }
+
+    fn self_signed_tls() -> (TlsAcceptor, Vec<u8>) {
+        let cert = rcgen::generate_simple_self_signed(vec![H2_HOST.to_owned()]).unwrap();
+        let pem = cert.cert.pem().into_bytes();
+        let key =
+            rustls::pki_types::PrivateKeyDer::try_from(cert.signing_key.serialize_der()).unwrap();
+        #[expect(
+            deprecated,
+            reason = "test server mirrors the workspace's ring rustls feature"
+        )]
+        let provider = rustls::crypto::ring::default_provider();
+        let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.cert.der().clone()], key)
+            .unwrap();
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        (TlsAcceptor::from(Arc::new(config)), pem)
+    }
+
+    fn h2_frame(kind: u8, flags: u8, stream_id: u32, payload: &[u8]) -> Vec<u8> {
+        let len = payload.len();
+        let mut out = Vec::with_capacity(9 + len);
+        out.extend_from_slice(&[(len >> 16) as u8, (len >> 8) as u8, len as u8]);
+        out.push(kind);
+        out.push(flags);
+        out.extend_from_slice(&(stream_id & 0x7fff_ffff).to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn goaway_payload(last_stream_id: u32, code: u32) -> [u8; 8] {
+        let mut buf = [0u8; 8];
+        buf[..4].copy_from_slice(&(last_stream_id & 0x7fff_ffff).to_be_bytes());
+        buf[4..8].copy_from_slice(&code.to_be_bytes());
+        buf
+    }
+
+    async fn serve_h2_conn(
+        mut tls: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+        behavior: H2Behavior,
+        conn_index: usize,
+        requests: Arc<AtomicUsize>,
+    ) {
+        let mut preface = [0u8; 24];
+        if tls.read_exact(&mut preface).await.is_err() {
+            return;
+        }
+        // Server SETTINGS (empty).
+        let _ = tls.write_all(&h2_frame(4, 0, 0, &[])).await;
+        let _ = tls.flush().await;
+        let mut hdr = [0u8; 9];
+        while tls.read_exact(&mut hdr).await.is_ok() {
+            let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+            let kind = hdr[3];
+            let flags = hdr[4];
+            let stream_id = u32::from_be_bytes([hdr[5], hdr[6], hdr[7], hdr[8]]) & 0x7fff_ffff;
+            let mut payload = vec![0u8; len];
+            if len > 0 && tls.read_exact(&mut payload).await.is_err() {
+                return;
+            }
+            if kind == 4 && (flags & 1) == 0 {
+                let _ = tls.write_all(&h2_frame(4, 1, 0, &[])).await;
+                let _ = tls.flush().await;
+                continue;
+            }
+            if kind != 1 {
+                continue;
+            }
+            let seen = requests.fetch_add(1, Ordering::SeqCst);
+            match (behavior, conn_index, seen) {
+                (H2Behavior::GoAwayAbove, 0, _) => {
+                    let _ = tls
+                        .write_all(&h2_frame(7, 0, 0, &goaway_payload(0, 0)))
+                        .await;
+                    let _ = tls.flush().await;
+                    let mut drain = [0u8; 64];
+                    let _ = tls.read(&mut drain).await;
+                    return;
+                }
+                (H2Behavior::GoAwayEqual, _, _) => {
+                    let _ = tls
+                        .write_all(&h2_frame(7, 0, 0, &goaway_payload(stream_id, 0)))
+                        .await;
+                    let _ = tls.flush().await;
+                    return;
+                }
+                (H2Behavior::GoAwayBelow, _, _) => {
+                    let _ = tls
+                        .write_all(&h2_frame(7, 0, 0, &goaway_payload(stream_id + 2, 0)))
+                        .await;
+                    let _ = tls.flush().await;
+                    return;
+                }
+                (H2Behavior::GoAwayError, _, _) => {
+                    let _ = tls
+                        .write_all(&h2_frame(7, 0, 0, &goaway_payload(0, 2)))
+                        .await;
+                    let _ = tls.flush().await;
+                    return;
+                }
+                (H2Behavior::GoAwayRefusedStream, _, _) => {
+                    let _ = tls
+                        .write_all(&h2_frame(7, 0, 0, &goaway_payload(0, 7)))
+                        .await;
+                    let _ = tls.flush().await;
+                    return;
+                }
+                (H2Behavior::ReusedH2Status408, _, 1) => {
+                    // Literal `:status: 408` without indexing.
+                    let _ = tls
+                        .write_all(&h2_frame(
+                            1,
+                            0x05,
+                            stream_id,
+                            &[0x08, 0x03, b'4', b'0', b'8'],
+                        ))
+                        .await;
+                    let _ = tls.flush().await;
+                }
+                (H2Behavior::Status421Then200, 0, _) => {
+                    let _ = tls
+                        .write_all(&h2_frame(
+                            1,
+                            0x05,
+                            stream_id,
+                            &[0x08, 0x03, b'4', b'2', b'1'],
+                        ))
+                        .await;
+                    let _ = tls.flush().await;
+                }
+                _ => {
+                    // Indexed `:status: 200` (`0x88`) with END_STREAM | END_HEADERS.
+                    let _ = tls.write_all(&h2_frame(1, 0x05, stream_id, &[0x88])).await;
+                    let _ = tls.flush().await;
+                }
+            }
+        }
+    }
+
+    async fn start_h2_server(
+        behavior: H2Behavior,
+    ) -> (SocketAddr, Vec<u8>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let (acceptor, pem) = self_signed_tls();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let connections = Arc::new(AtomicUsize::new(0));
+        let reqs = Arc::clone(&requests);
+        let conns = Arc::clone(&connections);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let idx = conns.fetch_add(1, Ordering::SeqCst);
+                let acceptor = acceptor.clone();
+                let reqs = Arc::clone(&reqs);
+                tokio::spawn(async move {
+                    if let Ok(tls) = acceptor.accept(stream).await {
+                        serve_h2_conn(tls, behavior, idx, reqs).await;
+                    }
+                });
+            }
+        });
+        (addr, pem, requests, connections)
+    }
+
+    fn loopback_transport(
+        stack: Stack,
+        host: &str,
+        pem: Option<&[u8]>,
+        log: Option<RequestLog>,
+    ) -> Box<dyn Transport> {
+        let trust = match pem {
+            Some(pem) => Trust::default_roots()
+                .with_trusted_cas(host, read_certificates(pem).unwrap())
+                .unwrap(),
+            None => Trust::default_roots(),
+        };
+        let cfg = TransportConfig {
+            trust,
+            exceptions: CertificateExceptions::default(),
+            client_certificates: None,
+            proxy: None,
+            resolve: HostMapping::new([(host.to_owned(), vec!["127.0.0.1".parse().unwrap()])]),
+            egress: Policy::new(&["*"], &[] as &[&str])
+                .unwrap()
+                .with_private_ranges(&[host])
+                .unwrap(),
+            clock: Clock::system(),
+            resolver: ResolverSource::system(),
+            local: None,
+            delays: goodfetch_engine::happy_eyeballs::Delays::default(),
+        };
+        match stack {
+            Stack::Reqwest => {
+                let mut t = Reqwest::new(cfg).unwrap();
+                if let Some(log) = log {
+                    t = t.with_resend_trace(log);
+                }
+                Box::new(t)
+            }
+            Stack::Wreq => {
+                let mut t = Wreq::new(cfg, HttpProfile::default()).unwrap();
+                if let Some(log) = log {
+                    t = t.with_resend_trace(log);
+                }
+                Box::new(t)
+            }
+        }
+    }
+
+    #[rstest]
+    #[case::goaway_above_resends_post(H2Behavior::GoAwayAbove, true, 2, Some("goaway_unprocessed"))]
+    #[case::goaway_equal_never_resends(H2Behavior::GoAwayEqual, false, 1, None)]
+    #[case::goaway_below_never_resends(H2Behavior::GoAwayBelow, false, 1, None)]
+    #[case::goaway_error_never_resends(H2Behavior::GoAwayError, false, 1, None)]
+    #[case::goaway_refused_error_never_resends(H2Behavior::GoAwayRefusedStream, false, 1, None)]
+    #[case::status_421_resends_on_dedicated_conn(
+        H2Behavior::Status421Then200,
+        true,
+        2,
+        Some("misdirected_request_421")
+    )]
+    fn h2_goaway_and_421_positive_evidence_on_both_stacks(
+        #[case] behavior: H2Behavior,
+        #[case] expect_ok: bool,
+        #[case] expected_requests: usize,
+        #[case] expected_reason: Option<&str>,
+        #[values(Stack::Reqwest, Stack::Wreq)] stack: Stack,
+    ) {
+        let env = TestEnv::new();
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+        let trace = RunTrace::new(
+            Arc::clone(&owner),
+            env.folder(),
+            Masks::new().for_run(Redaction::On),
+            CountedWork::default(),
+            false,
+        );
+        let log = RequestLog::new(&trace);
+        let rt = running_clock_runtime();
+        let (result, seen_reqs, seen_conns) = rt.block_on(async {
+            let (addr, pem, reqs, conns) = start_h2_server(behavior).await;
+            let transport = loopback_transport(stack, H2_HOST, Some(&pem), Some(log));
+            let mut hop =
+                Hop::get(Url::parse(&format!("https://{H2_HOST}:{}/x", addr.port())).unwrap());
+            hop.method = http::Method::POST;
+            hop.body = Some(bytes::Bytes::from_static(b"a=1"));
+            hop.read = false;
+            let result = fetch(transport.as_ref(), &hop, &deadlines(), &Clock::system()).await;
+            owner.stop().await;
+            (
+                result,
+                reqs.load(Ordering::SeqCst),
+                conns.load(Ordering::SeqCst),
+            )
+        });
+
+        assert_eq!(result.is_ok(), expect_ok, "{result:?}");
+        assert_eq!(seen_reqs, expected_requests);
+        if expect_ok {
+            assert_eq!(result.unwrap().status, 200);
+            assert_eq!(seen_conns, 2);
+            let lines: Vec<serde_json::Value> =
+                std::fs::read_to_string(env.folder().join(RUN_TRACE_REQUESTS))
+                    .unwrap()
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+            assert_eq!(lines.len(), 1);
+            assert_eq!(lines[0]["event"], TRANSPORT_RESEND);
+            assert_eq!(lines[0]["data"]["reason"], expected_reason.unwrap());
+        } else {
+            assert!(!env.folder().join(RUN_TRACE_REQUESTS).exists());
+        }
+    }
+
+    #[rstest]
+    fn http2_408_on_reused_connection_is_never_resent(
+        #[values(Stack::Reqwest, Stack::Wreq)] stack: Stack,
+    ) {
+        let rt = running_clock_runtime();
+        let (second_status, seen_reqs, seen_conns) = rt.block_on(async {
+            let (addr, pem, reqs, conns) = start_h2_server(H2Behavior::ReusedH2Status408).await;
+            let transport = loopback_transport(stack, H2_HOST, Some(&pem), None);
+            let url = Url::parse(&format!("https://{H2_HOST}:{}/h2", addr.port())).unwrap();
+            let first = fetch(
+                transport.as_ref(),
+                &Hop::get(url.clone()),
+                &deadlines(),
+                &Clock::system(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(first.status, 200);
+            let second = fetch(
+                transport.as_ref(),
+                &Hop::get(url),
+                &deadlines(),
+                &Clock::system(),
+            )
+            .await
+            .unwrap();
+            (
+                second.status,
+                reqs.load(Ordering::SeqCst),
+                conns.load(Ordering::SeqCst),
+            )
+        });
+
+        assert_eq!(second_status, 408);
+        assert_eq!(seen_reqs, 2, "HTTP/2 408 must never be resent");
+        assert_eq!(seen_conns, 1);
+    }
+
+    #[rstest]
+    fn fresh_http1_408_is_never_resent(#[values(Stack::Reqwest, Stack::Wreq)] stack: Stack) {
+        let rt = running_clock_runtime();
+        let (status, seen_reqs) = rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let reqs = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&reqs);
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let count = Arc::clone(&count);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        if sock.read(&mut buf).await.unwrap_or(0) > 0 {
+                            count.fetch_add(1, Ordering::SeqCst);
+                            let _ = sock
+                                .write_all(
+                                    b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\n\r\n",
+                                )
+                                .await;
+                        }
+                    });
+                }
+            });
+            let transport = loopback_transport(stack, "h1-fresh.test", None, None);
+            let hop =
+                Hop::get(Url::parse(&format!("http://h1-fresh.test:{}/x", addr.port())).unwrap());
+            let fetched = fetch(transport.as_ref(), &hop, &deadlines(), &Clock::system())
+                .await
+                .unwrap();
+            (fetched.status, reqs.load(Ordering::SeqCst))
+        });
+
+        assert_eq!(status, 408);
+        assert_eq!(seen_reqs, 1, "fresh HTTP/1.1 408 must never be resent");
+    }
+}

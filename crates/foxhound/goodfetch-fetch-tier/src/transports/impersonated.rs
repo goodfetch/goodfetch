@@ -42,12 +42,13 @@
 //! fails the build when `Cargo.lock` moves one: the table is then read
 //! again against the new sources.
 
-use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use goodfetch_engine::ledger::RunCharging;
+use goodfetch_engine::run_trace::RequestLog;
 use goodfetch_engine::secrets::secret_error;
 use goodfetch_engine::tls::{
     ClientCertificateFailure, ClientCertificates, Decision, Examiner, IdentityFiles, Presented,
@@ -59,10 +60,13 @@ use secrecy::ExposeSecret as _;
 use url::Url;
 
 use super::{
-    AddressCheck, CONNECTED, DECISIONS, Http1Origins, MarkConnects, Resolver, TransportConfig,
-    TransportUnavailable,
+    AddressCheck, DECISIONS, Http1Origins, MarkConnects, OriginPoolState, PoolCheckout,
+    ResendCharging, Resolver, TransportConfig, TransportUnavailable, is_keep_alive_http1,
+    protocol_name,
 };
-use crate::driver::{Body, CallFailure, Hop, Reuse, Sending, Sent, Transport, TransportFailure};
+use crate::driver::{
+    Body, CallFailure, Finishing, Hop, Reuse, Sending, Sent, Transport, TransportFailure,
+};
 use crate::http_profile::HttpProfile;
 
 /// `wreq`, the transport of HTTP-only `stealth` Sessions.
@@ -88,6 +92,10 @@ pub struct Wreq {
     /// trust scope and the listed domain of the hosts they serve, built
     /// when a host of the domain is first reached.
     presenting: Presenting,
+    /// Optional Run trace request log for `fetch.transport_resend` (ADR 0118).
+    resend_trace: Option<RequestLog>,
+    /// Optional Usage charging for resend wire bytes (`PROXY_BYTES`, ADR 0118).
+    resend_charging: Option<ResendCharging>,
 }
 
 /// What builds a [`Wreq`]'s clients: every one presents the same profile,
@@ -110,6 +118,8 @@ struct Builder {
 struct ScopeClients {
     any: Clients,
     http1: Clients,
+    authorities: Vec<rustls::pki_types::CertificateDer<'static>>,
+    identity: Option<wreq::tls::trust::Identity>,
 }
 
 /// The clients presenting a client certificate, by trust scope and listed
@@ -145,11 +155,13 @@ impl std::fmt::Debug for Wreq {
 /// covers.
 type Scopes = BTreeMap<Option<String>, Clients>;
 
-/// A pooled client and one that opens a new connection for each request.
+/// A pooled client, its positive idle-reuse pool state, and one that opens a
+/// new connection for each request.
 #[derive(Clone)]
 struct Clients {
     pooled: wreq::Client,
     new: wreq::Client,
+    pool: OriginPoolState,
 }
 
 impl Wreq {
@@ -208,7 +220,32 @@ impl Wreq {
             client_certificates: config.client_certificates,
             builder,
             presenting: Presenting::default(),
+            resend_trace: None,
+            resend_charging: None,
         })
+    }
+
+    /// Attaches a Run trace [`RequestLog`] to record transport-level resends
+    /// (`fetch.transport_resend`, ADR 0118).
+    #[must_use]
+    pub fn with_resend_trace(mut self, log: RequestLog) -> Self {
+        self.resend_trace = Some(log);
+        self
+    }
+
+    /// Attaches Run Usage [`RunCharging`] to charge transport-level resend wire
+    /// bytes (`PROXY_BYTES`, ADR 0118).
+    #[must_use]
+    pub fn with_resend_charging(
+        mut self,
+        charging: RunCharging,
+        proxy_kind: Option<String>,
+    ) -> Self {
+        self.resend_charging = Some(ResendCharging {
+            charging,
+            proxy_kind,
+        });
+        self
     }
 
     /// The address check of its connections, run ahead of a request.
@@ -270,19 +307,17 @@ impl Wreq {
         )))
     }
 
-    /// The client `hop` goes out on, as its host's trust scope and `reuse`
-    /// allow: one of `presenting`, the clients that present its host's
-    /// client certificate, when it has one.
-    fn client<'c>(
+    /// The client group (`any` or `http1`) for `hop`, as its host's trust scope
+    /// allows: one of `presenting` when it presents a client certificate.
+    fn clients_for<'c>(
         &'c self,
         hop: &Hop,
-        reuse: Reuse,
         presenting: Option<&'c ScopeClients>,
-    ) -> Option<&'c wreq::Client> {
+    ) -> Option<&'c Clients> {
         let http1_only = self.http1_origins.contains(&hop.url);
-        let clients = match presenting {
-            Some(presenting) if http1_only => &presenting.http1,
-            Some(presenting) => &presenting.any,
+        match presenting {
+            Some(presenting) if http1_only => Some(&presenting.http1),
+            Some(presenting) => Some(&presenting.any),
             None => {
                 let scopes = if http1_only { &self.http1 } else { &self.any };
                 let scope = hop
@@ -290,13 +325,47 @@ impl Wreq {
                     .host_str()
                     .and_then(|host| self.trust.scope_of(host))
                     .map(str::to_owned);
-                scopes.get(&scope)?
+                scopes.get(&scope)
             }
-        };
-        Some(match reuse {
-            Reuse::Allowed => &clients.pooled,
-            Reuse::Never => &clients.new,
-        })
+        }
+    }
+
+    /// Builds a dedicated, non-coalesced single-origin client for a `421`
+    /// resend (ADR 0118; RFC 9110 §15.5.20).
+    fn dedicated_client(
+        &self,
+        hop: &Hop,
+        presenting: Option<&ScopeClients>,
+    ) -> Result<wreq::Client, TransportFailure> {
+        let http1_only = self.http1_origins.contains(&hop.url);
+        match presenting {
+            Some(presenting) => self
+                .builder
+                .client(
+                    &presenting.authorities,
+                    presenting.identity.as_ref(),
+                    http1_only,
+                    None,
+                )
+                .map_err(|_| TransportFailure::Other),
+            None => {
+                let scope = hop
+                    .url
+                    .host_str()
+                    .and_then(|host| self.trust.scope_of(host))
+                    .map(str::to_owned);
+                let authorities = self
+                    .trust
+                    .scopes()
+                    .into_iter()
+                    .find(|candidate| candidate.domain == scope)
+                    .map(|candidate| candidate.authorities)
+                    .unwrap_or_default();
+                self.builder
+                    .client(&authorities, None, http1_only, None)
+                    .map_err(|_| TransportFailure::Other)
+            }
+        }
     }
 }
 
@@ -321,25 +390,29 @@ impl Builder {
         identity: Option<&wreq::tls::trust::Identity>,
     ) -> wreq::Result<ScopeClients> {
         let clients = |http1_only: bool| -> wreq::Result<Clients> {
+            let pool = OriginPoolState::default();
             Ok(Clients {
-                pooled: self.client(authorities, identity, http1_only, true)?,
-                new: self.client(authorities, identity, http1_only, false)?,
+                pooled: self.client(authorities, identity, http1_only, Some(pool.clone()))?,
+                new: self.client(authorities, identity, http1_only, None)?,
+                pool,
             })
         };
         Ok(ScopeClients {
             any: clients(false)?,
             http1: clients(true)?,
+            authorities: authorities.to_vec(),
+            identity: identity.cloned(),
         })
     }
 
     /// One client: offering HTTP/1.1 alone when `http1_only`, and keeping
-    /// its connections when `pooled`.
+    /// its connections when `pool` is `Some`.
     fn client(
         &self,
         authorities: &[rustls::pki_types::CertificateDer<'static>],
         identity: Option<&wreq::tls::trust::Identity>,
         http1_only: bool,
-        pooled: bool,
+        pool: Option<OriginPoolState>,
     ) -> wreq::Result<wreq::Client> {
         let store = wreq::tls::trust::CertStore::builder()
             .add_der_certs(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter())
@@ -363,16 +436,14 @@ impl Builder {
             .tls_custom_verify(verify)
             .tcp_connector(self.connect.clone())
             .redirect(wreq::redirect::Policy::none())
-            .retry(wreq::retry::Policy::never())
-            .connector_layer(MarkConnects);
+            .retry(wreq::retry::Policy::never());
         let builder = match identity {
             Some(identity) => builder.tls_identity(identity.clone()),
             None => builder,
         };
-        let builder = if pooled {
-            builder
-        } else {
-            builder.pool_max_idle_per_host(0)
+        let builder = match pool {
+            Some(pool) => builder.connector_layer(MarkConnects(pool)),
+            None => builder.pool_max_idle_per_host(0),
         };
         let builder = if http1_only {
             builder.http1_only()
@@ -398,6 +469,16 @@ fn build(builder: wreq::ClientBuilder) -> wreq::Result<wreq::Client> {
 impl Transport for Wreq {
     fn proxy(&self) -> Option<Url> {
         self.builder.through.clone()
+    }
+
+    fn resend_trace(&self) -> Option<&RequestLog> {
+        self.resend_trace.as_ref()
+    }
+
+    fn resend_charging(&self) -> Option<(&RunCharging, Option<&str>)> {
+        self.resend_charging
+            .as_ref()
+            .map(|entry| (&entry.charging, entry.proxy_kind.as_deref()))
     }
 
     fn send<'a>(&'a self, hop: &'a Hop, reuse: Reuse) -> Sending<'a, Sent> {
@@ -490,9 +571,22 @@ impl Wreq {
         let undecided = |failure| (failure, None);
         {
             // Every scope has its clients, so a host always finds one.
-            let client = self
-                .client(hop, reuse, presenting)
+            let group = self
+                .clients_for(hop, presenting)
                 .ok_or((TransportFailure::Other, None))?;
+            let dedicated = match reuse {
+                Reuse::DedicatedOrigin => {
+                    Some(self.dedicated_client(hop, presenting).map_err(undecided)?)
+                }
+                Reuse::Allowed | Reuse::Never => None,
+            };
+            let client = match reuse {
+                Reuse::Allowed => &group.pooled,
+                Reuse::Never => &group.new,
+                Reuse::DedicatedOrigin => dedicated
+                    .as_ref()
+                    .expect("invariant: DedicatedOrigin builds a dedicated client"),
+            };
             let mut request = client.request(hop.method.clone(), hop.url.as_str());
             for (name, value) in &hop.headers {
                 request = request.header(name, value);
@@ -500,13 +594,10 @@ impl Wreq {
             if let Some(body) = &hop.body {
                 request = request.body(body.clone());
             }
-            let (response, connected) = CONNECTED
-                .scope(Cell::new(false), async {
-                    let response = request.send().await;
-                    (response, CONNECTED.with(Cell::get))
-                })
-                .await;
-            let reused = reuse == Reuse::Allowed && !connected;
+            let origin = hop.url.origin().ascii_serialization();
+            let checkout = (reuse == Reuse::Allowed).then(|| group.pool.checkout(&origin));
+            let response = request.send().await;
+            let reused_idle = checkout.is_some_and(PoolCheckout::finish_head);
             let response = response.map_err(|error| match failure_of(&error, &hop.url) {
                 // Every connection a proxied transport opens goes to its
                 // proxy, so one that could not open is the proxy's, never
@@ -519,7 +610,7 @@ impl Wreq {
                     undecided(TransportFailure::ProxyUnreachable)
                 }
                 TransportFailure::ConnectionClosed | TransportFailure::ConnectionReset
-                    if reused =>
+                    if reused_idle =>
                 {
                     undecided(TransportFailure::ClosedAtReuse)
                 }
@@ -543,13 +634,24 @@ impl Wreq {
                 },
                 failure => undecided(failure),
             })?;
+            let status = response.status().as_u16();
+            let version = response.version();
+            let protocol = protocol_name(version);
             let headers = super::headers_from_map(response.headers());
+            // Only an HTTP/1.1 response on a positively proven idle reused
+            // connection qualifies for 408 resend (ADR 0118).
+            let reused = reused_idle && version == http::Version::HTTP_11;
+            let idle_on_finish = (reuse == Reuse::Allowed
+                && is_keep_alive_http1(&hop.method, status, version, &headers))
+            .then(|| (group.pool.clone(), origin));
             Ok(Sent {
-                status: response.status().as_u16(),
+                status,
                 headers,
                 body: Box::new(WreqBody {
                     response,
                     url: hop.url.clone(),
+                    protocol,
+                    idle_on_finish,
                 }),
                 reused,
                 decoded: false,
@@ -630,6 +732,8 @@ fn custom_verify(
 struct WreqBody {
     response: wreq::Response,
     url: Url,
+    protocol: &'static str,
+    idle_on_finish: Option<(OriginPoolState, String)>,
 }
 
 impl Body for WreqBody {
@@ -637,6 +741,9 @@ impl Body for WreqBody {
         Box::pin(async move {
             loop {
                 let Some(frame) = self.response.frame().await else {
+                    if let Some((pool, origin)) = self.idle_on_finish.take() {
+                        pool.mark_idle(&origin);
+                    }
                     return Ok(None);
                 };
                 let frame = frame.map_err(|error| failure_of(&error, &self.url))?;
@@ -646,6 +753,15 @@ impl Body for WreqBody {
                 }
             }
         })
+    }
+
+    fn abort(&mut self) -> Finishing<'_> {
+        self.idle_on_finish = None;
+        Box::pin(async {})
+    }
+
+    fn protocol(&self) -> Option<&'static str> {
+        Some(self.protocol)
     }
 }
 
@@ -676,13 +792,16 @@ fn named(error: &(dyn Error + 'static)) -> Option<TransportFailure> {
     }
     if let Some(h2) = error.downcast_ref::<http2::Error>() {
         return match h2.reason() {
-            Some(http2::Reason::REFUSED_STREAM) => Some(TransportFailure::RefusedStream),
+            Some(http2::Reason::REFUSED_STREAM) if !h2.is_go_away() => {
+                Some(TransportFailure::RefusedStream)
+            }
             Some(http2::Reason::HTTP_1_1_REQUIRED) => Some(TransportFailure::Http11Required),
             Some(http2::Reason::ENHANCE_YOUR_CALM) => Some(TransportFailure::EnhanceYourCalm),
-            // A graceful `GOAWAY` fails only the streams above its last
-            // one, which the site never processed (RFC 9113, section 6.8).
+            // A remote graceful `GOAWAY(NO_ERROR)` fails only streams with
+            // `stream_id > last_stream_id` in `http2`, proving the site never
+            // processed them (RFC 9113 §6.8).
             Some(http2::Reason::NO_ERROR) if h2.is_go_away() && h2.is_remote() => {
-                Some(TransportFailure::RefusedStream)
+                Some(TransportFailure::GoAwayUnprocessed)
             }
             _ => None,
         };

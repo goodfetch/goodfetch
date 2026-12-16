@@ -78,7 +78,6 @@
 //! scope, its resolver and its failure classification: each is read only
 //! by its `send`, so they stay one concern.
 
-use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error;
 use std::fmt;
@@ -93,8 +92,10 @@ use goodfetch_engine::dns::{
 };
 use goodfetch_engine::egress::{Gate, Policy, Refused, RequestKind};
 use goodfetch_engine::happy_eyeballs::Delays;
+use goodfetch_engine::ledger::RunCharging;
 use goodfetch_engine::local_addresses::SessionAddresses;
 use goodfetch_engine::request_signing::{RequestSigner, SignedHeaders};
+use goodfetch_engine::run_trace::RequestLog;
 use goodfetch_engine::secrets::secret_error;
 use goodfetch_engine::tls::{
     CertificateExceptions, ClientCertificateFailure, ClientCertificates, Decision, SharedTrust,
@@ -107,7 +108,9 @@ use rustls::sign::CertifiedKey;
 use secrecy::ExposeSecret as _;
 use url::Url;
 
-use crate::driver::{Body, CallFailure, Hop, Reuse, Sending, Sent, Transport, TransportFailure};
+use crate::driver::{
+    Body, CallFailure, Finishing, Hop, Reuse, Sending, Sent, Transport, TransportFailure,
+};
 use crate::headers::Headers;
 
 mod connect;
@@ -270,6 +273,22 @@ pub enum TransportIdentity {
     },
 }
 
+/// Usage charging attached to a transport for resend wire bytes (ADR 0118).
+#[derive(Clone)]
+pub(super) struct ResendCharging {
+    pub(super) charging: RunCharging,
+    pub(super) proxy_kind: Option<String>,
+}
+
+impl fmt::Debug for ResendCharging {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ResendCharging")
+            .field("proxy_kind", &self.proxy_kind)
+            .finish_non_exhaustive()
+    }
+}
+
 /// reqwest, the transport of `standard` and `identified` Sessions.
 #[derive(Clone, Debug)]
 pub struct Reqwest {
@@ -292,6 +311,10 @@ pub struct Reqwest {
     /// The identity its Session presents on each hop; none for a transport
     /// that presents none.
     identity: Option<TransportIdentity>,
+    /// Optional Run trace request log for `fetch.transport_resend` (ADR 0118).
+    resend_trace: Option<RequestLog>,
+    /// Optional Usage charging for resend wire bytes (`PROXY_BYTES`, ADR 0118).
+    resend_charging: Option<ResendCharging>,
 }
 
 /// The clients of one client-certificate scope: those offering HTTP/2 and
@@ -300,6 +323,7 @@ pub struct Reqwest {
 struct ScopeClients {
     any: Clients,
     http1: Clients,
+    client_cert: Option<Arc<CertifiedKey>>,
 }
 
 /// A client-certificate scope: a domain `tls.client_certificates` lists,
@@ -323,11 +347,13 @@ impl Scopes {
     }
 }
 
-/// A pooled client and one that opens a new connection for each request.
+/// A pooled client, its positive idle-reuse pool state, and one that opens a
+/// new connection for each request.
 #[derive(Clone, Debug)]
 struct Clients {
     pooled: reqwest::Client,
     new: reqwest::Client,
+    pool: OriginPoolState,
 }
 
 /// How many times a hop's handshake may stop for an exception's decision:
@@ -365,6 +391,8 @@ impl Reqwest {
             trust,
             client_certificates: config.client_certificates.clone(),
             proxy: config.proxy.clone(),
+            resend_trace: None,
+            resend_charging: None,
         };
         let unscoped = transport.scope_clients(None)?;
         transport
@@ -372,6 +400,29 @@ impl Reqwest {
             .scopes()
             .insert(Scope::Unscoped, Arc::new(unscoped));
         Ok(transport)
+    }
+
+    /// Attaches a Run trace [`RequestLog`] to record transport-level resends
+    /// (`fetch.transport_resend`, ADR 0118).
+    #[must_use]
+    pub fn with_resend_trace(mut self, log: RequestLog) -> Self {
+        self.resend_trace = Some(log);
+        self
+    }
+
+    /// Attaches Run Usage [`RunCharging`] to charge transport-level resend wire
+    /// bytes (`PROXY_BYTES`, ADR 0118).
+    #[must_use]
+    pub fn with_resend_charging(
+        mut self,
+        charging: RunCharging,
+        proxy_kind: Option<String>,
+    ) -> Self {
+        self.resend_charging = Some(ResendCharging {
+            charging,
+            proxy_kind,
+        });
+        self
     }
 
     /// The transport presenting `identity` on every hop (ADR 0021): a
@@ -384,51 +435,60 @@ impl Reqwest {
         self
     }
 
+    /// Builds a single reqwest client for `alpn` and `client`, pooled when
+    /// `pool` is `Some` (attaching [`MarkConnects`]) and dedicated/non-pooled
+    /// when `None`.
+    fn build_client(
+        &self,
+        alpn: &[&[u8]],
+        client: Option<&Arc<CertifiedKey>>,
+        pool: Option<OriginPoolState>,
+    ) -> Result<reqwest::Client, TransportUnavailable> {
+        let mut tls = self.trust.client_config(client.cloned());
+        tls.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
+        let builder = reqwest::Client::builder()
+            .tls_backend_preconfigured(tls)
+            .tcp_connector(self.connect.clone())
+            // A folded header line is read as a space, as Chrome reads it.
+            .http1_allow_obsolete_multiline_headers_in_responses(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never());
+        let builder = match pool {
+            Some(pool) => builder.connector_layer(MarkConnects(pool)),
+            None => builder.pool_max_idle_per_host(0),
+        };
+        let builder = if alpn.contains(&&b"h2"[..]) {
+            builder
+        } else {
+            builder.http1_only()
+        };
+        let builder = match &self.proxy {
+            Some(route) => builder.proxy(
+                through(route, reqwest::Proxy::all, reqwest::Proxy::basic_auth)
+                    .map_err(|error| TransportUnavailable::Client(error.to_string()))?,
+            ),
+            None => builder.no_proxy(),
+        };
+        build(builder).map_err(|error| TransportUnavailable::Client(error.to_string()))
+    }
+
     /// The clients of a scope presenting `client`.
     fn scope_clients(
         &self,
         client: Option<&Arc<CertifiedKey>>,
     ) -> Result<ScopeClients, TransportUnavailable> {
         let clients = |alpn: &[&[u8]]| -> Result<Clients, TransportUnavailable> {
-            let mut tls = self.trust.client_config(client.cloned());
-            tls.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
-            let client = |pooled: bool| {
-                let builder = reqwest::Client::builder()
-                    .tls_backend_preconfigured(tls.clone())
-                    .tcp_connector(self.connect.clone())
-                    // A folded header line is read as a space, as Chrome
-                    // reads it.
-                    .http1_allow_obsolete_multiline_headers_in_responses(true)
-                    .redirect(reqwest::redirect::Policy::none())
-                    .retry(reqwest::retry::never())
-                    .connector_layer(MarkConnects);
-                let builder = if pooled {
-                    builder
-                } else {
-                    builder.pool_max_idle_per_host(0)
-                };
-                let builder = if alpn.contains(&&b"h2"[..]) {
-                    builder
-                } else {
-                    builder.http1_only()
-                };
-                let builder = match &self.proxy {
-                    Some(route) => builder.proxy(
-                        through(route, reqwest::Proxy::all, reqwest::Proxy::basic_auth)
-                            .map_err(|error| TransportUnavailable::Client(error.to_string()))?,
-                    ),
-                    None => builder.no_proxy(),
-                };
-                build(builder).map_err(|error| TransportUnavailable::Client(error.to_string()))
-            };
+            let pool = OriginPoolState::default();
             Ok(Clients {
-                pooled: client(true)?,
-                new: client(false)?,
+                pooled: self.build_client(alpn, client, Some(pool.clone()))?,
+                new: self.build_client(alpn, client, None)?,
+                pool,
             })
         };
         Ok(ScopeClients {
             any: clients(&[b"h2", b"http/1.1"])?,
             http1: clients(&[b"http/1.1"])?,
+            client_cert: client.cloned(),
         })
     }
 
@@ -477,22 +537,29 @@ impl Reqwest {
         )
     }
 
-    /// The client `hop` goes out on among `clients`, as `reuse` allows.
-    fn client<'c>(
-        &self,
-        clients: &'c ScopeClients,
-        hop: &Hop,
-        reuse: Reuse,
-    ) -> &'c reqwest::Client {
-        let clients = if self.http1_origins.contains(&hop.url) {
+    /// The client set (`any` or `http1`) for `hop` among `clients`.
+    fn clients_for<'c>(&self, clients: &'c ScopeClients, hop: &Hop) -> &'c Clients {
+        if self.http1_origins.contains(&hop.url) {
             &clients.http1
         } else {
             &clients.any
-        };
-        match reuse {
-            Reuse::Allowed => &clients.pooled,
-            Reuse::Never => &clients.new,
         }
+    }
+
+    /// Builds a dedicated, non-coalesced single-origin client for a `421`
+    /// resend (ADR 0118; RFC 9110 §15.5.20).
+    fn dedicated_client(
+        &self,
+        clients: &ScopeClients,
+        hop: &Hop,
+    ) -> Result<reqwest::Client, TransportFailure> {
+        let alpn: &[&[u8]] = if self.http1_origins.contains(&hop.url) {
+            &[b"http/1.1"]
+        } else {
+            &[b"h2", b"http/1.1"]
+        };
+        self.build_client(alpn, clients.client_cert.as_ref(), None)
+            .map_err(|_| TransportFailure::Other)
     }
 
     /// The `priority` header value this transport's Session presents on an
@@ -506,13 +573,12 @@ impl Reqwest {
     }
 
     /// Dispatches `hop` once on `client`, optionally requiring HTTP/2 and
-    /// appending `priority` at the end of its headers. Returns the reqwest
-    /// result and whether the attempt opened a new connection.
+    /// appending `priority` at the end of its headers.
     async fn send_once(
         client: &reqwest::Client,
         hop: &Hop,
         http2_priority: Option<&str>,
-    ) -> (Result<reqwest::Response, reqwest::Error>, bool) {
+    ) -> Result<reqwest::Response, reqwest::Error> {
         let mut request = client.request(hop.method.clone(), hop.url.clone());
         if http2_priority.is_some() {
             request = request.version(http::Version::HTTP_2);
@@ -526,12 +592,7 @@ impl Reqwest {
         if let Some(body) = &hop.body {
             request = request.body(body.clone());
         }
-        CONNECTED
-            .scope(Cell::new(false), async {
-                let response = request.send().await;
-                (response, CONNECTED.with(Cell::get))
-            })
-            .await
+        request.send().await
     }
 
     /// Sends `hop` once on `clients`: its answer, or its failure with the
@@ -542,7 +603,21 @@ impl Reqwest {
         hop: &Hop,
         reuse: Reuse,
     ) -> Result<Sent, (TransportFailure, Option<Box<rustls::Error>>)> {
-        let client = self.client(clients, hop, reuse);
+        let group = self.clients_for(clients, hop);
+        let dedicated = match reuse {
+            Reuse::DedicatedOrigin => Some(
+                self.dedicated_client(clients, hop)
+                    .map_err(|failure| (failure, None))?,
+            ),
+            Reuse::Allowed | Reuse::Never => None,
+        };
+        let client = match reuse {
+            Reuse::Allowed => &group.pooled,
+            Reuse::Never => &group.new,
+            Reuse::DedicatedOrigin => dedicated
+                .as_ref()
+                .expect("invariant: DedicatedOrigin builds a dedicated client"),
+        };
         // Over HTTPS on an origin not known to be HTTP/1.1-only, require HTTP/2
         // when attaching the browser's `priority` header (issue 2534). If ALPN
         // negotiates `http/1.1`, hyper-util rejects `Version::HTTP_2` before
@@ -557,18 +632,18 @@ impl Reqwest {
         } else {
             None
         };
-        let (mut response, mut connected) = Self::send_once(client, hop, try_http2_priority).await;
+        let origin = hop.url.origin().ascii_serialization();
+        let checkout = (reuse == Reuse::Allowed).then(|| group.pool.checkout(&origin));
+        let mut response = Self::send_once(client, hop, try_http2_priority).await;
         if try_http2_priority.is_some()
             && response
                 .as_ref()
                 .is_err_and(|error| is_http2_unsupported(error))
         {
             self.http1_alpn_origins.insert(&hop.url);
-            let (retry_response, retry_connected) = Self::send_once(client, hop, None).await;
-            response = retry_response;
-            connected |= retry_connected;
+            response = Self::send_once(client, hop, None).await;
         }
-        let reused = reuse == Reuse::Allowed && !connected;
+        let reused_idle = checkout.is_some_and(PoolCheckout::finish_head);
         let response = response.map_err(|error| {
             let failure = match failure_of(&error, &hop.url) {
                 // Every connection a proxied transport opens goes to its
@@ -581,7 +656,7 @@ impl Reqwest {
                     TransportFailure::ProxyUnreachable
                 }
                 TransportFailure::ConnectionClosed | TransportFailure::ConnectionReset
-                    if reused =>
+                    if reused_idle =>
                 {
                     TransportFailure::ClosedAtReuse
                 }
@@ -593,13 +668,24 @@ impl Reqwest {
             };
             (failure, tls_error(&error).map(Box::new))
         })?;
+        let status = response.status().as_u16();
+        let version = response.version();
+        let protocol = protocol_name(version);
         let headers = headers_from_map(response.headers());
+        // Only an HTTP/1.1 response on a positively proven idle reused
+        // connection qualifies for 408 resend (ADR 0118).
+        let reused = reused_idle && version == http::Version::HTTP_11;
+        let idle_on_finish = (reuse == Reuse::Allowed
+            && is_keep_alive_http1(&hop.method, status, version, &headers))
+        .then(|| (group.pool.clone(), origin));
         Ok(Sent {
-            status: response.status().as_u16(),
+            status,
             headers,
             body: Box::new(ReqwestBody {
                 response,
                 url: hop.url.clone(),
+                protocol,
+                idle_on_finish,
             }),
             reused,
             decoded: false,
@@ -715,6 +801,16 @@ impl Transport for Reqwest {
         }
     }
 
+    fn resend_trace(&self) -> Option<&RequestLog> {
+        self.resend_trace.as_ref()
+    }
+
+    fn resend_charging(&self) -> Option<(&RunCharging, Option<&str>)> {
+        self.resend_charging
+            .as_ref()
+            .map(|entry| (&entry.charging, entry.proxy_kind.as_deref()))
+    }
+
     fn send<'a>(&'a self, hop: &'a Hop, reuse: Reuse) -> Sending<'a, Sent> {
         Box::pin(async move {
             self.resolver.before_sending(&hop.url).await?;
@@ -736,30 +832,215 @@ impl Transport for Reqwest {
     }
 }
 
-tokio::task_local! {
-    /// Whether the hop sent on this task opened a connection: set by
-    /// [`MarkConnects`] when reqwest's connector is asked for one, which
-    /// reqwest does on the hop's own task, and only when no idle
-    /// connection is ready for it.
-    static CONNECTED: Cell<bool>;
+/// How many origins [`OriginPoolState`] tracks for positive idle-reuse proof:
+/// evicted origins fail closed to `reused = false` (ADR 0118).
+const POOL_ORIGINS: usize = 256;
+
+/// Positive-evidence idle-connection tracker shared between a pooled HTTP
+/// client's connector layer ([`MarkConnects`]) and its response bodies
+/// (ADR 0118). Fails closed to `reused = false` whenever a fresh connect
+/// happened, no prior HTTP/1.1 keep-alive response finished cleanly, or
+/// concurrent hops raced on the same origin.
+#[derive(Clone, Debug, Default)]
+pub(super) struct OriginPoolState(Arc<crate::sync::Mutex<OriginPoolInner>>);
+
+#[derive(Debug, Default)]
+struct OriginPoolInner {
+    connects: u64,
+    origins: BTreeMap<String, OriginSlot>,
+    order: VecDeque<String>,
 }
 
-/// The connector layer that marks the hop's task when it opens a
-/// connection, so a hop that opened none is known to have reused one.
-#[derive(Clone, Copy, Debug)]
-struct MarkConnects;
+#[derive(Debug, Default)]
+struct OriginSlot {
+    in_flight: usize,
+    idle_http1: usize,
+    raced_epoch: u64,
+}
+
+/// RAII checkout guard for one pooled hop on an origin: decrements `in_flight`
+/// on cancellation or drop, and answers positive idle-reuse proof at head end.
+pub(super) struct PoolCheckout {
+    pool: OriginPoolState,
+    origin: String,
+    connects_before: u64,
+    raced_before: u64,
+    eligible: bool,
+    active: bool,
+}
+
+impl OriginPoolState {
+    fn lock(&self) -> crate::sync::MutexGuard<'_, OriginPoolInner> {
+        self.0.lock()
+    }
+
+    /// Records that the pooled client's connector opened a connection, on any
+    /// task, so no in-flight hop can misclassify a fresh connect as idle reuse.
+    fn note_connect(&self) {
+        let mut inner = self.lock();
+        inner.connects = inner.connects.wrapping_add(1);
+    }
+
+    fn slot_mut<'a>(inner: &'a mut OriginPoolInner, origin: &str) -> &'a mut OriginSlot {
+        if !inner.origins.contains_key(origin) {
+            if inner.order.len() >= POOL_ORIGINS {
+                // Prefer evicting an idle origin with zero in-flight hops;
+                // otherwise evict the oldest entry (failing closed on it).
+                let evict_index = inner
+                    .order
+                    .iter()
+                    .position(|key| {
+                        inner
+                            .origins
+                            .get(key)
+                            .is_none_or(|slot| slot.in_flight == 0)
+                    })
+                    .unwrap_or(0);
+                if let Some(oldest) = inner.order.remove(evict_index) {
+                    inner.origins.remove(&oldest);
+                }
+            }
+            let owned = origin.to_owned();
+            inner.order.push_back(owned.clone());
+            inner.origins.insert(owned, OriginSlot::default());
+        }
+        inner
+            .origins
+            .get_mut(origin)
+            .expect("invariant: origin was just ensured in map")
+    }
+
+    /// Begins tracking one pooled hop to `origin`.
+    pub(super) fn checkout(&self, origin: &str) -> PoolCheckout {
+        let mut inner = self.lock();
+        let connects_before = inner.connects;
+        let slot = Self::slot_mut(&mut inner, origin);
+        let was_alone = slot.in_flight == 0;
+        let had_idle = slot.idle_http1 > 0;
+        if !was_alone {
+            slot.raced_epoch = slot.raced_epoch.wrapping_add(1);
+        }
+        let raced_before = slot.raced_epoch;
+        slot.in_flight += 1;
+        let eligible = was_alone && had_idle;
+        if eligible {
+            slot.idle_http1 -= 1;
+        }
+        PoolCheckout {
+            pool: self.clone(),
+            origin: origin.to_owned(),
+            connects_before,
+            raced_before,
+            eligible,
+            active: true,
+        }
+    }
+
+    /// Records positive proof that an HTTP/1.1 keep-alive response finished
+    /// reading its body cleanly and returned its connection to the idle pool.
+    pub(super) fn mark_idle(&self, origin: &str) {
+        let mut inner = self.lock();
+        let slot = Self::slot_mut(&mut inner, origin);
+        slot.idle_http1 = slot.idle_http1.saturating_add(1);
+    }
+}
+
+impl PoolCheckout {
+    /// Finishes head checkout and returns `true` only on positive proof that
+    /// this hop reused a previously completed idle HTTP/1.1 connection with
+    /// zero connects and zero concurrent races.
+    pub(super) fn finish_head(mut self) -> bool {
+        self.active = false;
+        let mut inner = self.pool.lock();
+        let connects_after = inner.connects;
+        let Some(slot) = inner.origins.get_mut(&self.origin) else {
+            return false;
+        };
+        slot.in_flight = slot.in_flight.saturating_sub(1);
+        self.eligible
+            && connects_after == self.connects_before
+            && slot.raced_epoch == self.raced_before
+    }
+}
+
+impl Drop for PoolCheckout {
+    fn drop(&mut self) {
+        if self.active {
+            let mut inner = self.pool.lock();
+            if let Some(slot) = inner.origins.get_mut(&self.origin) {
+                slot.in_flight = slot.in_flight.saturating_sub(1);
+            }
+        }
+    }
+}
+
+/// Wire protocol label for `version`.
+pub(super) fn protocol_name(version: http::Version) -> &'static str {
+    match version {
+        http::Version::HTTP_09 => "http/0.9",
+        http::Version::HTTP_10 => "http/1.0",
+        http::Version::HTTP_11 => "http/1.1",
+        http::Version::HTTP_2 => "h2",
+        http::Version::HTTP_3 => "h3",
+        _ => "http",
+    }
+}
+
+/// Whether `headers` contains comma-separated token `token` (case-insensitive)
+/// under `name`.
+fn headers_contain_token(headers: &Headers, name: &str, token: &str) -> bool {
+    headers.all(name).any(|value| {
+        value
+            .split(',')
+            .any(|part| part.trim().eq_ignore_ascii_case(token))
+    })
+}
+
+/// Whether a response on `version` with `headers` keeps its HTTP/1.1
+/// connection alive in the pool once its body finishes cleanly (RFC 9112).
+pub(super) fn is_keep_alive_http1(
+    method: &http::Method,
+    status: u16,
+    version: http::Version,
+    headers: &Headers,
+) -> bool {
+    if version != http::Version::HTTP_11 {
+        return false;
+    }
+    if headers_contain_token(headers, "connection", "close") {
+        return false;
+    }
+    let bodiless = *method == http::Method::HEAD
+        || (100..200).contains(&status)
+        || status == 204
+        || status == 304;
+    bodiless
+        || headers.contains("content-length")
+        || headers_contain_token(headers, "transfer-encoding", "chunked")
+}
+
+/// The connector layer that records every connection opened by a pooled client
+/// into its [`OriginPoolState`], regardless of which task executes the connect.
+#[derive(Clone, Debug)]
+pub(super) struct MarkConnects(pub(super) OriginPoolState);
 
 impl<S> tower_layer::Layer<S> for MarkConnects {
     type Service = Marking<S>;
 
     fn layer(&self, inner: S) -> Self::Service {
-        Marking(inner)
+        Marking {
+            inner,
+            pool: self.0.clone(),
+        }
     }
 }
 
-/// reqwest's connector, behind [`MarkConnects`].
+/// A pooled client's connector, behind [`MarkConnects`].
 #[derive(Clone, Debug)]
-struct Marking<S>(S);
+pub(super) struct Marking<S> {
+    inner: S,
+    pool: OriginPoolState,
+}
 
 impl<S, Request> tower_service::Service<Request> for Marking<S>
 where
@@ -770,13 +1051,12 @@ where
     type Future = S::Future;
 
     fn poll_ready(&mut self, context: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.0.poll_ready(context)
+        self.inner.poll_ready(context)
     }
 
     fn call(&mut self, request: Request) -> Self::Future {
-        // A connection opened outside a hop's scope, which no hop reads.
-        let _ = CONNECTED.try_with(|connected| connected.set(true));
-        self.0.call(request)
+        self.pool.note_connect();
+        self.inner.call(request)
     }
 }
 
@@ -828,16 +1108,34 @@ impl Http1Origins {
 struct ReqwestBody {
     response: reqwest::Response,
     url: Url,
+    protocol: &'static str,
+    idle_on_finish: Option<(OriginPoolState, String)>,
 }
 
 impl Body for ReqwestBody {
     fn chunk(&mut self) -> Sending<'_, Option<Bytes>> {
         Box::pin(async move {
-            self.response
+            let chunk = self
+                .response
                 .chunk()
                 .await
-                .map_err(|error| failure_of(&error, &self.url))
+                .map_err(|error| failure_of(&error, &self.url))?;
+            if chunk.is_none()
+                && let Some((pool, origin)) = self.idle_on_finish.take()
+            {
+                pool.mark_idle(&origin);
+            }
+            Ok(chunk)
         })
+    }
+
+    fn abort(&mut self) -> Finishing<'_> {
+        self.idle_on_finish = None;
+        Box::pin(async {})
+    }
+
+    fn protocol(&self) -> Option<&'static str> {
+        Some(self.protocol)
     }
 }
 
@@ -1394,13 +1692,16 @@ fn named(error: &(dyn Error + 'static)) -> Option<TransportFailure> {
     }
     if let Some(h2) = error.downcast_ref::<h2::Error>() {
         return match h2.reason() {
-            Some(h2::Reason::REFUSED_STREAM) => Some(TransportFailure::RefusedStream),
+            Some(h2::Reason::REFUSED_STREAM) if !h2.is_go_away() => {
+                Some(TransportFailure::RefusedStream)
+            }
             Some(h2::Reason::HTTP_1_1_REQUIRED) => Some(TransportFailure::Http11Required),
             Some(h2::Reason::ENHANCE_YOUR_CALM) => Some(TransportFailure::EnhanceYourCalm),
-            // A graceful `GOAWAY` fails only the streams above its last
-            // one, which the site never processed (RFC 9113, section 6.8).
+            // A remote graceful `GOAWAY(NO_ERROR)` fails only streams with
+            // `stream_id > last_stream_id` in `h2`, proving the site never
+            // processed them (RFC 9113 §6.8).
             Some(h2::Reason::NO_ERROR) if h2.is_go_away() && h2.is_remote() => {
-                Some(TransportFailure::RefusedStream)
+                Some(TransportFailure::GoAwayUnprocessed)
             }
             _ => None,
         };

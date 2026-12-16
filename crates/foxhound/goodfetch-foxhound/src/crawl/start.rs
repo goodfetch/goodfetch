@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use goodfetch_collie_client::settings::{RunTimeout, wire_timeout};
-use goodfetch_collie_client::{ClientConnection, Error, Limits};
+use goodfetch_collie_client::{ClientConnection, DispatchFlag, Error, Limits, StartDispatch};
 use goodfetch_protocol::catalog::SettingScope;
 use goodfetch_protocol::foxhound::crawl::{
     CODE_FREE_LABEL, CRAWL_START, CrawlExtraction, CrawlStartParams, CrawlStarted,
@@ -119,6 +119,7 @@ pub struct StartCrawl {
     timeout: RunTimeout,
     /// How many serving loops serve this crawl's handlers (default 1, ADR 0024).
     workers: usize,
+    dispatch: StartDispatch,
 }
 
 impl StartCrawl {
@@ -131,11 +132,24 @@ impl StartCrawl {
         crawl: impl CrawlTarget,
         seeds: impl IntoIterator<Item = Seed>,
     ) -> Self {
+        Self::from_started(
+            connection,
+            requests,
+            target::Parts::parts(crawl, seeds.into_iter().collect()),
+        )
+    }
+
+    /// Builds a [`StartCrawl`] from pre-extracted [`target::Started`] parts.
+    pub(crate) fn from_started(
+        connection: &ClientConnection,
+        requests: &Arc<CrawlRequests>,
+        started: target::Started,
+    ) -> Self {
         let target::Started {
             id,
             declared,
             params,
-        } = target::Parts::parts(crawl, seeds.into_iter().collect());
+        } = started;
         Self {
             connection: connection.clone(),
             requests: Arc::clone(requests),
@@ -145,6 +159,7 @@ impl StartCrawl {
             settings: Settings::new(),
             timeout: RunTimeout::Setting,
             workers: 1,
+            dispatch: StartDispatch::default(),
         }
     }
 
@@ -257,6 +272,27 @@ impl StartCrawl {
         self.workers = count;
         self
     }
+
+    /// Suppresses automatic transport replay on reconnect (ADR 0081).
+    #[doc(hidden)]
+    pub fn no_resend(mut self) -> Self {
+        self.dispatch.resend = false;
+        self
+    }
+
+    /// Bounds the client wait for this start RPC call (#4870).
+    #[doc(hidden)]
+    pub fn dispatch_timeout(mut self, timeout: Duration) -> Self {
+        self.dispatch.timeout = Some(timeout);
+        self
+    }
+
+    /// Sets `flag` once the start request has been written to the connection.
+    #[doc(hidden)]
+    pub fn on_dispatch(mut self, flag: DispatchFlag) -> Self {
+        self.dispatch.on_dispatch = Some(flag);
+        self
+    }
 }
 
 impl IntoFuture for StartCrawl {
@@ -276,6 +312,7 @@ impl IntoFuture for StartCrawl {
             settings,
             timeout,
             workers,
+            dispatch,
         } = self;
         let started = params.and_then(|mut params| {
             if workers == 0 {
@@ -300,6 +337,7 @@ impl IntoFuture for StartCrawl {
                 CRAWL_START.name,
                 recording,
                 detached,
+                dispatch,
                 move |recording, recording_bytes| {
                     params.recording = recording;
                     params.recording_bytes = recording_bytes;

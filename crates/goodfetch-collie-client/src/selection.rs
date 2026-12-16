@@ -1,13 +1,18 @@
-//! Multi-Run inspection, stopping, and Needs you ordering (ADR 0081, #4833).
+//! Multi-Run review, start, inspection, stopping, and Needs you ordering
+//! (ADR 0081, #4832, #4833).
 //!
-//! Composes existing catalog operations (`run.list`, `run.report`, `run.stop`)
-//! without hidden transport retries on selected stops or leaking inaccessible
-//! Run data.
+//! Composes existing catalog operations (`run.start`, `recipe.start`,
+//! `catalog_run.start`, `run.list`, `run.report`, `run.stop`) without hidden
+//! transport retries on selected starts or stops and without leaking
+//! inaccessible Run data.
+
+mod plan;
+mod start;
 
 use std::collections::HashMap;
 use std::future::IntoFuture;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use goodfetch_protocol::error_code::ErrorCode;
@@ -18,11 +23,21 @@ use goodfetch_protocol::run::{
 use serde_json::Value;
 use tokio::sync::Notify;
 
+pub use plan::{
+    PlannedRun, RunSelection, SelectedRunKind, SelectedRunSpec, SelectionReview,
+    new_planned_run_id, verify_review_header,
+};
+pub use start::{
+    DispatchDecision, StartFailureKind, StartRunOutcome, StartSelectionOptions, UnsentReason,
+    classify_start_error,
+};
+
 use crate::answer::Answer;
 use crate::connection::ClientConnection;
 use crate::connection_type::Connection;
 use crate::error::Error;
 use crate::run_view::RunView;
+use crate::sync::AtomicBool;
 
 /// Cooperative cancellation handle for multi-Run operations ([`inspect_runs`],
 /// [`stop_runs`]).
@@ -109,6 +124,10 @@ impl InspectRunsOptions {
 /// Per-Run outcome reported by [`inspect_runs`].
 #[derive(Debug)]
 #[non_exhaustive]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Inspected is the primary variant; keeping Row and Answer inline avoids double indirection for callers"
+)]
 pub enum InspectRunOutcome {
     /// The authorized Run index returned a row (including `missing` or `erased`
     /// rows, keeping `lifecycle`, `verdict`, and `completeness` separate).
@@ -240,6 +259,10 @@ impl StopRunsOptions {
 /// Per-Run outcome reported by [`stop_runs`].
 #[derive(Debug)]
 #[non_exhaustive]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Stopped is the primary variant; keeping Answer inline matches the RunReport API"
+)]
 pub enum StopRunOutcome {
     /// The applying owner acknowledged the stop (or returned the finished report).
     Stopped {
@@ -293,7 +316,7 @@ impl StopRunOutcome {
     }
 }
 
-fn is_cancelled(cancel: Option<&SelectionCancel>) -> bool {
+pub(crate) fn is_cancelled(cancel: Option<&SelectionCancel>) -> bool {
     cancel.is_some_and(SelectionCancel::is_cancelled)
 }
 
@@ -332,6 +355,38 @@ async fn race_cancel<T>(
     }
 }
 
+fn inspect_list_failure(
+    run_ids: &[RunId],
+    cancel: Option<&SelectionCancel>,
+    error: &Error,
+) -> Vec<InspectRunOutcome> {
+    if is_cancelled(cancel) {
+        return run_ids
+            .iter()
+            .cloned()
+            .map(|run_id| InspectRunOutcome::Cancelled { run_id })
+            .collect();
+    }
+    if is_authorization_refusal(error) {
+        return run_ids
+            .iter()
+            .cloned()
+            .map(|run_id| InspectRunOutcome::Denied {
+                run_id,
+                error: error.clone_without_source(),
+            })
+            .collect();
+    }
+    run_ids
+        .iter()
+        .cloned()
+        .map(|run_id| InspectRunOutcome::Failed {
+            run_id,
+            error: error.clone_without_source(),
+        })
+        .collect()
+}
+
 async fn inspect_runs_with<F, Fut, O>(
     run_ids: &[RunId],
     options: InspectRunsOptions,
@@ -361,33 +416,7 @@ where
     };
     let listed = match race_cancel(cancel, list_runs(params)).await {
         Ok(listed) => listed,
-        Err(error) => {
-            if is_cancelled(cancel) {
-                return run_ids
-                    .iter()
-                    .cloned()
-                    .map(|run_id| InspectRunOutcome::Cancelled { run_id })
-                    .collect();
-            }
-            if is_authorization_refusal(&error) {
-                return run_ids
-                    .iter()
-                    .cloned()
-                    .map(|run_id| InspectRunOutcome::Denied {
-                        run_id,
-                        error: error.clone_without_source(),
-                    })
-                    .collect();
-            }
-            return run_ids
-                .iter()
-                .cloned()
-                .map(|run_id| InspectRunOutcome::Failed {
-                    run_id,
-                    error: error.clone_without_source(),
-                })
-                .collect();
-        }
+        Err(error) => return inspect_list_failure(run_ids, cancel, &error),
     };
 
     let mut rows_by_id: HashMap<RunId, RunIndexRow> = listed
@@ -608,6 +637,22 @@ impl ClientConnection {
     ) -> Vec<StopRunOutcome> {
         let targets: Vec<StopRunTarget> = targets.into_iter().map(Into::into).collect();
         stop_runs_with(targets, options, |run_id| self.open_run(run_id)).await
+    }
+
+    /// Starts every selected Run in `review` over this [`ClientConnection`], as
+    /// [`RunSelection::start_on_client`] does.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_params` (with zero wire calls) if `review` is stale or does not
+    /// belong to `selection`.
+    pub async fn start_selection(
+        &self,
+        selection: &RunSelection,
+        review: &SelectionReview,
+        options: StartSelectionOptions,
+    ) -> Result<Vec<StartRunOutcome>, Error> {
+        selection.start_on_client(review, self, options).await
     }
 }
 

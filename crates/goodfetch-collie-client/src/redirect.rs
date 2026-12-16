@@ -59,6 +59,10 @@ impl RedirectSlot {
 
     /// Follows a `run_moved` redirect once when a redirector is attached, or
     /// returns `original`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal redirect forwarding passes call metadata without allocating a wrapper"
+    )]
     pub(crate) async fn follow_once(
         &self,
         advertise_url: &str,
@@ -334,6 +338,10 @@ impl Redirector {
     }
 
     /// Follows a `run_moved` redirect to `advertise_url` once for `(method, params)`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal redirect forwarding passes call metadata without allocating a wrapper"
+    )]
     async fn follow_once(
         &self,
         advertise_url: &str,

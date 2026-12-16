@@ -21,16 +21,17 @@ pub use crawl::{
 };
 pub use export::{Export, ExportDataset};
 pub use goodfetch_collie_client::blocking::{
-    Call, Checkpoint, Connection, CreatedSchedule, DeclareEffect, EventIter, Exchange,
-    HandlerlessStart, Identities, KeyValueStore, KeyValueStoreView, Locator, Page, Query, RawCall,
-    Response, Run, RunTrace, RunView, SaveFile, Schedule, Schedules, Session, Start, events,
-    inspect_runs, stop_runs,
+    BlockingStartRunOutcome, Call, Checkpoint, Connection, CreatedSchedule, DeclareEffect,
+    EventIter, Exchange, HandlerlessStart, Identities, KeyValueStore, KeyValueStoreView, Locator,
+    Page, Query, RawCall, Response, Run, RunTrace, RunView, SaveFile, Schedule, Schedules, Session,
+    Start, events, inspect_runs, start_selection, stop_runs,
 };
 pub use hooks::{
     AfterResponseContext, BeforeRecordCommitContext, BeforeRequestContext, PageHookContext,
 };
 pub use outcomes::{ReadFailedRequests, ReadOutcomes, RetryFailed};
 pub use seeds::{AddSeed, AddSeeds};
+pub use selection::{BlockingStartCrawlOutcome, start_crawl_selection};
 pub use view::CrawlRunView;
 
 use crate::crawl_requests::CrawlRequests;
@@ -41,6 +42,7 @@ mod export;
 mod hooks;
 mod outcomes;
 mod seeds;
+mod selection;
 mod view;
 
 /// A connection to Foxhound whose calls block: `foxhound.start().send()`
@@ -232,6 +234,10 @@ impl Foxhound {
     /// As [`crate::Foxhound::close`].
     pub fn close(&self) -> Result<(), Error> {
         self.linked.close_blocking()
+    }
+
+    pub(crate) fn async_foxhound(&self) -> crate::Foxhound {
+        crate::Foxhound::from_parts(self.linked.clone(), Arc::clone(&self.crawl_requests))
     }
 }
 

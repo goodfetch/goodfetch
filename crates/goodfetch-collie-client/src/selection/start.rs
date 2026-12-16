@@ -1,0 +1,730 @@
+//! Dispatch and outcome classification for a reviewed [`RunSelection`]
+//! (ADR 0081, #4832).
+//!
+//! Rechecks permission and every Effect approval right when each entry becomes
+//! eligible (after any `max_concurrency` wait), suppresses automatic transport
+//! replay (`no_resend`) so lost replies preserve explicit uncertainty without
+//! resubmission, and keeps unsent planned Run IDs strictly distinct from proof
+//! of acceptance.
+
+use std::fmt;
+use std::future::IntoFuture;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::future::join_all;
+use goodfetch_protocol::connection::{DeadlineExceededDetails, WaitedFor};
+use goodfetch_protocol::error_code::ErrorCode;
+use goodfetch_protocol::run::{CatalogTarget, RunId};
+use tokio::sync::Semaphore;
+
+use super::plan::{PlannedRun, RunSelection, SelectedRunKind, SelectionReview};
+use crate::connection::ClientConnection;
+use crate::connection_type::Connection;
+use crate::error::Error;
+use crate::generated::handles::Run;
+use crate::handlerless::HandlerlessStart;
+use crate::run::{DispatchFlag, Start};
+use crate::selection::{SelectionCancel, is_cancelled};
+
+/// Why a planned Run was never sent to the engine; its planned [`RunId`] is
+/// strictly distinct from proof of acceptance (ADR 0081).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum UnsentReason {
+    /// Cooperative cancellation stopped this entry before it was written to the
+    /// connection.
+    Cancelled,
+    /// Pre-dispatch authorization recheck reported missing or revoked
+    /// permission.
+    PermissionRevoked {
+        /// Why permission no longer holds.
+        reason: String,
+    },
+    /// Pre-dispatch authorization recheck reported a missing or revoked Effect
+    /// approval.
+    EffectApprovalRevoked {
+        /// The Effect whose approval was revoked or missing.
+        effect: String,
+        /// Why the approval no longer holds.
+        reason: String,
+    },
+    /// The Connection's own pending-call or queued-byte bound rejected the
+    /// start before sending (`connection_overloaded`).
+    Overloaded,
+    /// The queued start's deadline elapsed before dispatch (`deadline_exceeded`
+    /// with `waited_for = calls_in_flight` or `hello`).
+    QueueExpired {
+        /// What the start waited for (`calls_in_flight` or `hello`).
+        waited_for: String,
+    },
+    /// Client-side input validation failed before sending the start.
+    InvalidInput,
+}
+
+/// Result of a pre-dispatch authorization and Effect-approval recheck.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DispatchDecision {
+    /// Permission and every Effect approval still hold; send the start.
+    Allow,
+    /// Do not send the start; record [`StartRunOutcome::Unsent`] with this
+    /// reason.
+    Deny(UnsentReason),
+}
+
+impl DispatchDecision {
+    /// Allows the start to be dispatched.
+    #[must_use]
+    pub fn allow() -> Self {
+        Self::Allow
+    }
+
+    /// Blocks dispatch due to revoked or missing permission.
+    #[must_use]
+    pub fn permission_revoked(reason: impl Into<String>) -> Self {
+        Self::Deny(UnsentReason::PermissionRevoked {
+            reason: reason.into(),
+        })
+    }
+
+    /// Blocks dispatch due to a revoked or missing Effect approval.
+    #[must_use]
+    pub fn effect_approval_revoked(effect: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self::Deny(UnsentReason::EffectApprovalRevoked {
+            effect: effect.into(),
+            reason: reason.into(),
+        })
+    }
+}
+
+type AuthorizeHook = Arc<dyn Fn(&PlannedRun) -> DispatchDecision + Send + Sync>;
+
+/// Options governing dispatch of a reviewed [`RunSelection`].
+#[derive(Clone)]
+pub struct StartSelectionOptions {
+    /// Maximum number of start calls dispatched concurrently (clamped to at
+    /// least `1`; default `1`).
+    pub max_concurrency: usize,
+    /// Cooperative cancellation handle.
+    pub cancel: Option<SelectionCancel>,
+    /// Optional client-side wait/dispatch timeout for each start RPC call
+    /// (exercises `#4870` `waited_for = calls_in_flight | hello` when queued).
+    pub dispatch_timeout: Option<Duration>,
+    authorize: Option<AuthorizeHook>,
+}
+
+impl Default for StartSelectionOptions {
+    fn default() -> Self {
+        Self {
+            max_concurrency: 1,
+            cancel: None,
+            dispatch_timeout: None,
+            authorize: None,
+        }
+    }
+}
+
+impl fmt::Debug for StartSelectionOptions {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("StartSelectionOptions")
+            .field("max_concurrency", &self.max_concurrency)
+            .field("cancel", &self.cancel)
+            .field("dispatch_timeout", &self.dispatch_timeout)
+            .field("has_authorize", &self.authorize.is_some())
+            .finish()
+    }
+}
+
+impl StartSelectionOptions {
+    /// Creates default start options (`max_concurrency = 1`, uncancelled, no
+    /// custom authorization hook).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets maximum concurrent start calls (`0` is clamped to `1`).
+    #[must_use]
+    pub fn max_concurrency(mut self, max_concurrency: usize) -> Self {
+        self.max_concurrency = max_concurrency.max(1);
+        self
+    }
+
+    /// Attaches a cooperative cancellation handle.
+    #[must_use]
+    pub fn cancel(mut self, cancel: SelectionCancel) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    /// Bounds the client wait for each start RPC call (including queued wait
+    /// behind `max_calls_in_flight` or `hello`, #4870).
+    #[must_use]
+    pub fn dispatch_timeout(mut self, timeout: Duration) -> Self {
+        self.dispatch_timeout = Some(timeout);
+        self
+    }
+
+    /// Registers a pre-dispatch hook invoked right when each queued entry
+    /// becomes eligible (after any `max_concurrency` wait) to recheck
+    /// permission and every Effect approval before sending.
+    #[must_use]
+    pub fn authorize<F>(mut self, authorize: F) -> Self
+    where
+        F: Fn(&PlannedRun) -> DispatchDecision + Send + Sync + 'static,
+    {
+        self.authorize = Some(Arc::new(authorize));
+        self
+    }
+
+    /// Runs the configured authorization hook, returning
+    /// [`DispatchDecision::Allow`] when none is set.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn check_authorize(&self, planned: &PlannedRun) -> DispatchDecision {
+        match &self.authorize {
+            Some(hook) => hook(planned),
+            None => DispatchDecision::Allow,
+        }
+    }
+}
+
+/// Independent per-entry outcome reported by starting a reviewed
+/// [`RunSelection`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum StartRunOutcome {
+    /// The engine accepted the start and opened the Run.
+    Started {
+        /// Zero-based position from the review.
+        position: usize,
+        /// The planned (and accepted) Run ID.
+        run_id: RunId,
+        /// Opened Run handle (`detached` preserved for Recipe/catalog starts).
+        run: Run,
+    },
+    /// The start was never sent to the engine; `run_id` is only the planned ID
+    /// and must not be treated as proof of acceptance.
+    Unsent {
+        /// Zero-based position from the review.
+        position: usize,
+        /// The planned Run ID that was not sent.
+        run_id: RunId,
+        /// Why this entry was not sent.
+        reason: UnsentReason,
+        /// Underlying client error when rejected locally or expired in queue.
+        error: Option<Error>,
+    },
+    /// The engine explicitly refused the start.
+    Refused {
+        /// Zero-based position from the review.
+        position: usize,
+        /// The planned Run ID that was refused.
+        run_id: RunId,
+        /// The refusal returned by the engine.
+        error: Error,
+    },
+    /// The start was sent with automatic transport replay suppressed and its
+    /// reply was lost, timed out, or cancelled in flight; reconcile through
+    /// authorized reads without automatic resubmission.
+    Uncertain {
+        /// Zero-based position from the review.
+        position: usize,
+        /// The planned Run ID whose outcome is uncertain.
+        run_id: RunId,
+        /// The error that left the outcome uncertain.
+        error: Error,
+    },
+}
+
+impl StartRunOutcome {
+    /// Zero-based position of this entry in the reviewed selection.
+    #[must_use]
+    pub fn position(&self) -> usize {
+        match self {
+            Self::Started { position, .. }
+            | Self::Unsent { position, .. }
+            | Self::Refused { position, .. }
+            | Self::Uncertain { position, .. } => *position,
+        }
+    }
+
+    /// Planned Run ID of this entry.
+    #[must_use]
+    pub fn run_id(&self) -> &RunId {
+        match self {
+            Self::Started { run_id, .. }
+            | Self::Unsent { run_id, .. }
+            | Self::Refused { run_id, .. }
+            | Self::Uncertain { run_id, .. } => run_id,
+        }
+    }
+}
+
+/// Classification of a failed start call, shared with Foxhound's
+/// `CrawlSelection`.
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum StartFailureKind {
+    /// Guaranteed unsent before the wire.
+    Unsent(UnsentReason),
+    /// Engine answered with an explicit refusal.
+    Refused,
+    /// Dispatched (or may have been dispatched) with no reply received.
+    Uncertain,
+}
+
+/// Classifies a start error using protocol error codes, `waited_for`, and
+/// whether the request had already been written to the wire.
+#[doc(hidden)]
+#[must_use]
+pub fn classify_start_error(error: &Error, dispatched: bool) -> StartFailureKind {
+    if error.code() == ErrorCode::CONNECTION_OVERLOADED {
+        return StartFailureKind::Unsent(UnsentReason::Overloaded);
+    }
+    if error.code() == ErrorCode::DEADLINE_EXCEEDED
+        && let Some(details) = error.details::<DeadlineExceededDetails>()
+        && matches!(details.waited_for.as_str(), "calls_in_flight" | "hello")
+    {
+        return StartFailureKind::Unsent(UnsentReason::QueueExpired {
+            waited_for: details.waited_for.as_str().to_owned(),
+        });
+    }
+    if error.code() == ErrorCode::DEADLINE_EXCEEDED
+        && let Some(waited_for) = error.detail_text("waited_for")
+        && (waited_for == WaitedFor::CALLS_IN_FLIGHT.as_str()
+            || waited_for == WaitedFor::HELLO.as_str())
+    {
+        return StartFailureKind::Unsent(UnsentReason::QueueExpired {
+            waited_for: waited_for.to_owned(),
+        });
+    }
+    if !error.is_answer()
+        && (matches!(
+            error.code(),
+            ErrorCode::SETTING_INVALID
+                | ErrorCode::SETTING_NOT_APPLICABLE
+                | ErrorCode::RECORDING_INVALID
+        ) || error.code().as_str() == "invalid_params")
+    {
+        return StartFailureKind::Unsent(UnsentReason::InvalidInput);
+    }
+    if !dispatched && error.code() == ErrorCode::CALL_CANCELLED && !error.is_answer() {
+        return StartFailureKind::Unsent(UnsentReason::Cancelled);
+    }
+    if error.is_answer() {
+        return StartFailureKind::Refused;
+    }
+    StartFailureKind::Uncertain
+}
+
+impl RunSelection {
+    /// Starts every selected Run in `review` over `connection` with automatic
+    /// transport replay suppressed (`no_resend`), returning one
+    /// [`StartRunOutcome`] per reviewed entry in position order.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_params` (with zero wire calls) if `review` is stale or does not
+    /// belong to this selection.
+    pub async fn start(
+        &self,
+        review: &SelectionReview,
+        connection: &impl Connection,
+        options: StartSelectionOptions,
+    ) -> Result<Vec<StartRunOutcome>, Error> {
+        self.verify_review(review)?;
+        Ok(start_planned_with(
+            review.planned(),
+            options,
+            || connection.start(),
+            |recipe| connection.start_recipe(recipe),
+            |target| connection.start_catalog_run(target),
+        )
+        .await)
+    }
+
+    /// Starts every selected Run in `review` directly over a
+    /// [`ClientConnection`], as [`Self::start`] does.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_params` (with zero wire calls) if `review` is stale or does not
+    /// belong to this selection.
+    pub async fn start_on_client(
+        &self,
+        review: &SelectionReview,
+        connection: &ClientConnection,
+        options: StartSelectionOptions,
+    ) -> Result<Vec<StartRunOutcome>, Error> {
+        self.verify_review(review)?;
+        Ok(start_planned_with(
+            review.planned(),
+            options,
+            || connection.start(),
+            |recipe| connection.start_recipe(recipe),
+            |target| connection.start_catalog_run(target),
+        )
+        .await)
+    }
+}
+
+fn configure_start(
+    mut builder: Start,
+    planned: &PlannedRun,
+    dispatch_timeout: Option<Duration>,
+    dispatched: DispatchFlag,
+) -> Start {
+    builder = builder
+        .run_id(&planned.run_id)
+        .tags(planned.spec.tags.clone())
+        .limits(planned.spec.limits.clone())
+        .settings(planned.spec.settings.clone())
+        .no_resend()
+        .on_dispatch(dispatched);
+    if let SelectedRunKind::Run {
+        plan,
+        accept_plugin_change,
+    } = &planned.spec.kind
+    {
+        if let Some(plan) = plan {
+            builder = builder.plan(plan.clone());
+        }
+        for plugin in accept_plugin_change {
+            builder = builder.accept_plugin_change(plugin.clone());
+        }
+    }
+    if let Some(recording) = &planned.spec.recording {
+        builder = builder.recording(recording.clone());
+    }
+    match planned.spec.timeout {
+        Some(Some(timeout)) => builder = builder.timeout(timeout),
+        Some(None) => builder = builder.no_timeout(),
+        None => {}
+    }
+    if let Some(member) = &planned.spec.group_member {
+        builder = builder.group_member(member.clone());
+    }
+    if let Some(timeout) = dispatch_timeout {
+        builder = builder.dispatch_timeout(timeout);
+    }
+    builder
+}
+
+fn configure_handlerless(
+    mut builder: HandlerlessStart,
+    planned: &PlannedRun,
+    detached: bool,
+    dispatch_timeout: Option<Duration>,
+    dispatched: DispatchFlag,
+) -> HandlerlessStart {
+    builder = builder
+        .run_id(&planned.run_id)
+        .tags(planned.spec.tags.clone())
+        .limits(planned.spec.limits.clone())
+        .settings(planned.spec.settings.clone())
+        .no_resend()
+        .on_dispatch(dispatched);
+    if detached {
+        builder = builder.detached();
+    }
+    if let Some(recording) = &planned.spec.recording {
+        builder = builder.recording(recording.clone());
+    }
+    match planned.spec.timeout {
+        Some(Some(timeout)) => builder = builder.timeout(timeout),
+        Some(None) => builder = builder.no_timeout(),
+        None => {}
+    }
+    if let Some(member) = &planned.spec.group_member {
+        builder = builder.group_member(member.clone());
+    }
+    if let Some(timeout) = dispatch_timeout {
+        builder = builder.dispatch_timeout(timeout);
+    }
+    builder
+}
+
+async fn start_one<FS, FR, FC>(
+    planned: &PlannedRun,
+    options: &StartSelectionOptions,
+    make_start: &FS,
+    make_recipe: &FR,
+    make_catalog: &FC,
+) -> StartRunOutcome
+where
+    FS: Fn() -> Start,
+    FR: Fn(&str) -> HandlerlessStart,
+    FC: Fn(CatalogTarget) -> HandlerlessStart,
+{
+    let cancel = options.cancel.as_ref();
+    if is_cancelled(cancel) {
+        return StartRunOutcome::Unsent {
+            position: planned.position,
+            run_id: planned.run_id.clone(),
+            reason: UnsentReason::Cancelled,
+            error: None,
+        };
+    }
+    if let DispatchDecision::Deny(reason) = options.check_authorize(planned) {
+        return StartRunOutcome::Unsent {
+            position: planned.position,
+            run_id: planned.run_id.clone(),
+            reason,
+            error: None,
+        };
+    }
+
+    let dispatched = DispatchFlag::new();
+    let fut = match &planned.spec.kind {
+        SelectedRunKind::Run { .. } => configure_start(
+            make_start(),
+            planned,
+            options.dispatch_timeout,
+            dispatched.clone(),
+        )
+        .into_future(),
+        SelectedRunKind::Recipe { recipe, detached } => configure_handlerless(
+            make_recipe(recipe),
+            planned,
+            *detached,
+            options.dispatch_timeout,
+            dispatched.clone(),
+        )
+        .into_future(),
+        SelectedRunKind::Catalog { target, detached } => configure_handlerless(
+            make_catalog(target.clone()),
+            planned,
+            *detached,
+            options.dispatch_timeout,
+            dispatched.clone(),
+        )
+        .into_future(),
+    };
+
+    let result = match cancel {
+        Some(cancel) => tokio::select! {
+            biased;
+            () = cancel.wait() => Err(Error::cancelled_by_program()),
+            outcome = fut => outcome,
+        },
+        None => fut.await,
+    };
+
+    match result {
+        Ok(run) => StartRunOutcome::Started {
+            position: planned.position,
+            run_id: planned.run_id.clone(),
+            run,
+        },
+        Err(error) => {
+            let was_dispatched = dispatched.is_marked();
+            match classify_start_error(&error, was_dispatched) {
+                StartFailureKind::Unsent(reason) => StartRunOutcome::Unsent {
+                    position: planned.position,
+                    run_id: planned.run_id.clone(),
+                    reason,
+                    error: Some(error),
+                },
+                StartFailureKind::Refused => StartRunOutcome::Refused {
+                    position: planned.position,
+                    run_id: planned.run_id.clone(),
+                    error,
+                },
+                StartFailureKind::Uncertain => StartRunOutcome::Uncertain {
+                    position: planned.position,
+                    run_id: planned.run_id.clone(),
+                    error,
+                },
+            }
+        }
+    }
+}
+
+async fn start_planned_with<FS, FR, FC>(
+    planned: &[PlannedRun],
+    options: StartSelectionOptions,
+    make_start: FS,
+    make_recipe: FR,
+    make_catalog: FC,
+) -> Vec<StartRunOutcome>
+where
+    FS: Fn() -> Start,
+    FR: Fn(&str) -> HandlerlessStart,
+    FC: Fn(CatalogTarget) -> HandlerlessStart,
+{
+    if planned.is_empty() {
+        return Vec::new();
+    }
+    let concurrency = options.max_concurrency.max(1);
+    if concurrency == 1 {
+        let mut outcomes = Vec::with_capacity(planned.len());
+        for entry in planned {
+            outcomes
+                .push(start_one(entry, &options, &make_start, &make_recipe, &make_catalog).await);
+        }
+        return outcomes;
+    }
+
+    let semaphore = Arc::new(Semaphore::new(concurrency));
+    let options_ref = &options;
+    let make_start_ref = &make_start;
+    let make_recipe_ref = &make_recipe;
+    let make_catalog_ref = &make_catalog;
+    let futures = planned.iter().map(|entry| {
+        let semaphore = Arc::clone(&semaphore);
+        async move {
+            let cancel = options_ref.cancel.as_ref();
+            let permit = match cancel {
+                Some(cancel) => tokio::select! {
+                    biased;
+                    () = cancel.wait() => None,
+                    permit = semaphore.acquire_owned() => permit.ok(),
+                },
+                None => semaphore.acquire_owned().await.ok(),
+            };
+            let Some(_permit) = permit else {
+                return StartRunOutcome::Unsent {
+                    position: entry.position,
+                    run_id: entry.run_id.clone(),
+                    reason: UnsentReason::Cancelled,
+                    error: None,
+                };
+            };
+            start_one(
+                entry,
+                options_ref,
+                make_start_ref,
+                make_recipe_ref,
+                make_catalog_ref,
+            )
+            .await
+        }
+    });
+    join_all(futures).await
+}
+
+/// C-SEND-SYNC: multi-Run selection types move across threads freely (ADR 0081).
+const _: () = {
+    const fn send_sync_static<T: Send + Sync + 'static>() {}
+    send_sync_static::<SelectedRunKind>();
+    send_sync_static::<super::plan::SelectedRunSpec>();
+    send_sync_static::<PlannedRun>();
+    send_sync_static::<SelectionReview>();
+    send_sync_static::<RunSelection>();
+    send_sync_static::<UnsentReason>();
+    send_sync_static::<DispatchDecision>();
+    send_sync_static::<StartSelectionOptions>();
+    send_sync_static::<StartRunOutcome>();
+};
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, HashSet};
+
+    use super::super::plan::{RunSelection, SelectedRunKind, SelectedRunSpec, new_planned_run_id};
+    use super::{DispatchDecision, UnsentReason};
+
+    #[test]
+    fn planned_run_ids_are_distinct_26_char_lowercase_crockford_ulids() {
+        let mut seen = HashSet::new();
+        for _ in 0..128 {
+            let id = new_planned_run_id();
+            let raw = id.as_str();
+            assert_eq!(raw.len(), 26);
+            assert!(
+                raw.bytes()
+                    .all(|byte| b"0123456789abcdefghjkmnpqrstvwxyz".contains(&byte)),
+                "unexpected character in ULID `{raw}`"
+            );
+            assert!(seen.insert(id));
+        }
+    }
+
+    #[test]
+    fn selection_mutations_bump_revision_and_invalidate_stale_reviews() {
+        let mut selection = RunSelection::new();
+        let p0 = selection.add(
+            SelectedRunSpec::run()
+                .label("account-a")
+                .session_name("sess-a")
+                .credential("account", "a")
+                .approve_effect("submit-order"),
+        );
+        let p1 = selection.add(
+            SelectedRunSpec::recipe("checkout")
+                .detached(true)
+                .label("account-b")
+                .session_name("sess-b")
+                .credential("account", "b")
+                .approve_effect("submit-order"),
+        );
+        let p2 = selection.add(SelectedRunSpec::run().label("account-c"));
+        selection.deselect(p2).unwrap();
+
+        let review = selection.review();
+        assert_eq!(review.len(), 2);
+        assert_eq!(review.planned()[0].position, p0);
+        assert_eq!(review.planned()[1].position, p1);
+        assert_ne!(review.planned()[0].run_id, review.planned()[1].run_id);
+        assert_eq!(
+            review.planned()[0].spec.session_name.as_deref(),
+            Some("sess-a")
+        );
+        assert_eq!(
+            review.planned()[1].spec.session_name.as_deref(),
+            Some("sess-b")
+        );
+        assert_eq!(
+            review.planned()[1].spec.kind,
+            SelectedRunKind::Recipe {
+                recipe: "checkout".to_owned(),
+                detached: true,
+            }
+        );
+        assert!(selection.verify_review(&review).is_ok());
+
+        selection
+            .set_effect_approvals(p0, ["submit-order", "send-receipt"])
+            .unwrap();
+        let err = selection.verify_review(&review).unwrap_err();
+        assert_eq!(err.code().as_str(), "invalid_params");
+
+        let refreshed = selection.review();
+        assert!(selection.verify_review(&refreshed).is_ok());
+        assert_ne!(refreshed.revision(), review.revision());
+
+        selection
+            .set_credentials(
+                p0,
+                BTreeMap::from([("account".to_owned(), "a-rotated".to_owned())]),
+            )
+            .unwrap();
+        let after_creds = selection.review();
+        assert_eq!(
+            after_creds.planned()[0]
+                .spec
+                .credentials
+                .get("account")
+                .map(String::as_str),
+            Some("a-rotated")
+        );
+        assert_eq!(
+            after_creds.planned()[1]
+                .spec
+                .credentials
+                .get("account")
+                .map(String::as_str),
+            Some("b")
+        );
+        assert_eq!(
+            DispatchDecision::effect_approval_revoked("submit-order", "revoked"),
+            DispatchDecision::Deny(UnsentReason::EffectApprovalRevoked {
+                effect: "submit-order".to_owned(),
+                reason: "revoked".to_owned(),
+            })
+        );
+    }
+}

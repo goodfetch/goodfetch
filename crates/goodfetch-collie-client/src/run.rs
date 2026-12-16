@@ -12,6 +12,7 @@ use std::future::{Future, IntoFuture};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use goodfetch_protocol::catalog::{Product, SettingScope};
@@ -38,6 +39,61 @@ use crate::host::{HeldRun, Host, Kept};
 use crate::limits::Limits;
 use crate::logging::{self, engine_log_level};
 use crate::settings::{RunTimeout, Settings, wire_timeout};
+use crate::sync::AtomicBool;
+
+/// Shared flag flipped once a Run-opening RPC request has been written to the
+/// connection (used by multi-Run selection starts to distinguish queued
+/// cancellation from in-flight cancellation, ADR 0081).
+#[doc(hidden)]
+#[derive(Clone, Debug, Default)]
+pub struct DispatchFlag(Arc<AtomicBool>);
+
+impl DispatchFlag {
+    /// Creates an unmarked flag.
+    #[must_use]
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Records that the request has been written to the connection.
+    pub fn mark(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    /// Returns whether the request was written to the connection.
+    #[must_use]
+    pub fn is_marked(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+/// Internal transport-dispatch controls for Run-opening calls (`run.start`,
+/// `recipe.start`, `catalog_run.start`, `crawl.start`).
+///
+/// Ordinary single starts keep [`StartDispatch::default`] (`resend = true`,
+/// `timeout = None`, `on_dispatch = None`) with zero extra allocation;
+/// multi-Run selection starts disable automatic transport replay (`no_resend`)
+/// and may attach a queued-wait deadline or dispatch observer (ADR 0081).
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct StartDispatch {
+    /// Whether the transport may replay the start after a link drop.
+    pub resend: bool,
+    /// Optional client-side wait/dispatch timeout for the start RPC call.
+    pub timeout: Option<Duration>,
+    /// Flag set once the start request has been written to the connection.
+    pub on_dispatch: Option<DispatchFlag>,
+}
+
+impl Default for StartDispatch {
+    fn default() -> Self {
+        Self {
+            resend: true,
+            timeout: None,
+            on_dispatch: None,
+        }
+    }
+}
 
 /// The start of a Run (`run.start`), which awaiting sends. Nothing is sent
 /// until it is awaited.
@@ -50,6 +106,7 @@ pub struct Start {
     settings: Settings,
     /// The Run's own `timeout`, which its params carry once checked.
     timeout: RunTimeout,
+    dispatch: StartDispatch,
 }
 
 impl Start {
@@ -61,6 +118,7 @@ impl Start {
             params: RunStartParams::default(),
             settings: Settings::new(),
             timeout: RunTimeout::Setting,
+            dispatch: StartDispatch::default(),
         }
     }
 
@@ -190,6 +248,28 @@ impl Start {
         self.settings = settings;
         self
     }
+
+    /// Suppresses automatic transport replay on reconnect (ADR 0081).
+    #[doc(hidden)]
+    pub fn no_resend(mut self) -> Self {
+        self.dispatch.resend = false;
+        self
+    }
+
+    /// Bounds the client wait for this start RPC call (including queued wait
+    /// behind `max_calls_in_flight` or `hello`, #4870).
+    #[doc(hidden)]
+    pub fn dispatch_timeout(mut self, timeout: Duration) -> Self {
+        self.dispatch.timeout = Some(timeout);
+        self
+    }
+
+    /// Sets `flag` once the start request has been written to the connection.
+    #[doc(hidden)]
+    pub fn on_dispatch(mut self, flag: DispatchFlag) -> Self {
+        self.dispatch.on_dispatch = Some(flag);
+        self
+    }
 }
 
 impl IntoFuture for Start {
@@ -206,11 +286,13 @@ impl IntoFuture for Start {
             .within(SettingScope::Run)
             .and_then(|settings| Ok((settings, wire_timeout(self.timeout)?)));
         let recording = self.params.recording.take();
+        let dispatch = self.dispatch;
         Box::pin(start_recorded(
             self.core,
             RUN_START.name,
             recording,
             false,
+            dispatch,
             checked,
             move |(settings, timeout), recording, recording_bytes, project| {
                 self.params.settings = settings;
@@ -236,6 +318,7 @@ pub(crate) fn start_recorded<C, P>(
     opener: &'static str,
     recording: Option<Recording>,
     detached: bool,
+    dispatch: StartDispatch,
     checked: Result<C, Error>,
     build_params: impl FnOnce(C, Option<Recording>, Option<String>, Option<ProjectSettings>) -> P
     + Send
@@ -257,6 +340,7 @@ where
             opener,
             params,
             detached,
+            dispatch,
             record_path,
             log_level,
             |started: RunStarted| (started, ()),
@@ -322,13 +406,18 @@ async fn prepare_recording(
     Ok((Some(recording), Some(encoded)))
 }
 
-/// Starts a Run on `core` with `opener`, `params`, `detached`, optional
-/// Daemon `record_path`, and `log_level` captured on the calling thread.
+/// Starts a Run on `core` with `opener`, `params`, `detached`, `dispatch`,
+/// optional Daemon `record_path`, and `log_level` captured on the calling thread.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper bundling the start opener's pre-captured context without allocating"
+)]
 async fn start_on_core<T, U, F>(
     core: Core,
     opener: &'static str,
     params: impl Serialize + Send + 'static,
     detached: bool,
+    dispatch: StartDispatch,
     record_path: Option<PathBuf>,
     log_level: LogLevel,
     split: F,
@@ -339,7 +428,21 @@ where
     F: FnOnce(T) -> (RunStarted, U) + Send + 'static,
 {
     core.follow_log_level(log_level).await?;
-    let answer: T = core.call(opener, &params).no_timeout().await?;
+    let mut call = core.call(opener, &params);
+    call = match dispatch.timeout {
+        Some(timeout) => call.timeout(timeout),
+        None => call.no_timeout(),
+    };
+    if !dispatch.resend {
+        call = call.no_resend();
+    }
+    if let Some(flag) = dispatch.on_dispatch {
+        call = call.while_waiting(move || {
+            flag.mark();
+            std::future::pending::<()>()
+        });
+    }
+    let answer: T = call.await?;
     let (started, extra) = split(answer);
     log_start(&started);
     let held = HeldRun::new(
@@ -429,7 +532,16 @@ impl ClientConnection {
     {
         let core = self.core().clone();
         let log_level = engine_log_level();
-        start_on_core(core, opener, params, detached, None, log_level, split)
+        start_on_core(
+            core,
+            opener,
+            params,
+            detached,
+            StartDispatch::default(),
+            None,
+            log_level,
+            split,
+        )
     }
 
     /// As [`ClientConnection::start_held_with`], preparing `recording` on the
@@ -442,6 +554,7 @@ impl ClientConnection {
         opener: &'static str,
         recording: Option<Recording>,
         detached: bool,
+        dispatch: StartDispatch,
         build_params: B,
         split: F,
     ) -> impl Future<Output = Result<(Run, U), Error>> + Send + 'static
@@ -463,6 +576,7 @@ impl ClientConnection {
                 opener,
                 params,
                 detached,
+                dispatch,
                 record_path,
                 log_level,
                 split,

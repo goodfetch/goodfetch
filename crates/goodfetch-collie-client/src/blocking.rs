@@ -29,7 +29,7 @@ pub use key_value_store::{KeyValueStore, KeyValueStoreView};
 pub use run_copies::{Checkpoint, RunTrace};
 pub use run_view::RunView;
 pub use schedules::{CreatedSchedule, Schedules};
-pub use selection::{inspect_runs, stop_runs};
+pub use selection::{BlockingStartRunOutcome, inspect_runs, start_selection, stop_runs};
 pub use start::{HandlerlessStart, Start};
 pub use twins::{Locator, Page, Run, Schedule, Session, WebSocket, events};
 

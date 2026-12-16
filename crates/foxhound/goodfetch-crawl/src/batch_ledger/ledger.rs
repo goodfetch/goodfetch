@@ -383,24 +383,58 @@ pub(crate) fn record_work_item_outcome(
     connection: &Connection,
     crawl_request_id: &str,
 ) -> rusqlite::Result<()> {
+    record_work_item_outcome_inner(connection, crawl_request_id, false)
+}
+
+fn record_work_item_outcome_inner(
+    connection: &Connection,
+    crawl_request_id: &str,
+    only_lagging: bool,
+) -> rusqlite::Result<()> {
     let Some(outcome_position) = latest_outcome_position(connection, crawl_request_id)? else {
         return Ok(());
     };
-    let correlated: Vec<(u64, String, Option<i64>)> = connection
-        .prepare_cached(
-            "SELECT position, correlation_json, latest_delivery_seq
-             FROM batch_positions
-             WHERE crawl_request_id = ?1 OR duplicate_of_request_id = ?1
-             ORDER BY position ASC",
-        )?
-        .query_map([crawl_request_id], |row| {
-            Ok((
-                parse_u64(row.get::<_, i64>(0)?),
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<i64>>(2)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
+    let correlated: Vec<(u64, String, Option<i64>)> = if only_lagging {
+        connection
+            .prepare_cached(
+                "SELECT p.position, p.correlation_json, p.latest_delivery_seq
+                 FROM batch_positions AS p
+                 WHERE (p.crawl_request_id = ?1 OR p.duplicate_of_request_id = ?1)
+                   AND (
+                       p.latest_delivery_seq IS NULL
+                       OR coalesce(
+                           (SELECT d.outcome_position FROM batch_deliveries AS d
+                            WHERE d.delivery_seq = p.latest_delivery_seq),
+                           -1
+                       ) < ?2
+                   )
+                 ORDER BY p.position ASC",
+            )?
+            .query_map((crawl_request_id, to_i64(outcome_position)), |row| {
+                Ok((
+                    parse_u64(row.get::<_, i64>(0)?),
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?
+    } else {
+        connection
+            .prepare_cached(
+                "SELECT position, correlation_json, latest_delivery_seq
+                 FROM batch_positions
+                 WHERE crawl_request_id = ?1 OR duplicate_of_request_id = ?1
+                 ORDER BY position ASC",
+            )?
+            .query_map([crawl_request_id], |row| {
+                Ok((
+                    parse_u64(row.get::<_, i64>(0)?),
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?
+    };
     if correlated.is_empty() {
         return Ok(());
     }
@@ -482,7 +516,7 @@ pub(crate) fn record_missing_outcomes(connection: &Connection) -> rusqlite::Resu
         .query_map([], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     for id in missing_ids {
-        record_work_item_outcome(connection, &id)?;
+        record_work_item_outcome_inner(connection, &id, true)?;
     }
     Ok(())
 }

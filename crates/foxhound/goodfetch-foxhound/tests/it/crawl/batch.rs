@@ -95,7 +95,7 @@ impl BatchOrigin {
     fn count(&self, path: &str) -> usize {
         self.requests
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .expect("batch test lock not poisoned")
             .iter()
             .filter(|entry| entry.as_str() == path)
             .count()
@@ -104,7 +104,7 @@ impl BatchOrigin {
     fn requests(&self) -> Vec<String> {
         self.requests
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .expect("batch test lock not poisoned")
             .clone()
     }
 }
@@ -148,7 +148,7 @@ fn serve_connection(
     };
     requests
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .expect("batch test lock not poisoned")
         .push(target.clone());
 
     let (status, reason, content_type, body) = match routes.get(&target) {
@@ -179,13 +179,9 @@ fn serve_connection(
         }
         Some(RouteAction::Gated { gate, body }) => {
             let (lock, cvar) = &**gate;
-            let mut open = lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut open = lock.lock().expect("batch test lock not poisoned");
             while !*open {
-                open = cvar
-                    .wait(open)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                open = cvar.wait(open).expect("batch test lock not poisoned");
             }
             (200, "OK", "text/html; charset=utf-8", body.clone())
         }
@@ -221,9 +217,7 @@ fn loopback_settings(extra: &Value) -> Value {
 
 fn release_gate(gate: &Arc<(Mutex<bool>, Condvar)>) {
     let (lock, cvar) = &**gate;
-    let mut open = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut open = lock.lock().expect("batch test lock not poisoned");
     *open = true;
     cvar.notify_all();
 }

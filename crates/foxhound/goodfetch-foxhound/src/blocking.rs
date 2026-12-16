@@ -42,6 +42,43 @@ pub use view::CrawlRunView;
 use crate::crawl_requests::CrawlRequests;
 use crate::foxhound::{ConnectOptions, ENGINE};
 
+/// Forwards Run-scoped builder methods (`limits`, `timeout`, `no_timeout`,
+/// `settings`, `recording`) from a blocking builder wrapper to its async
+/// `self.inner` twin.
+macro_rules! forward_run_builder_methods {
+    () => {
+        /// Sets the Run's own `limits`.
+        pub fn limits(mut self, limits: Limits) -> Self {
+            self.inner = self.inner.limits(limits);
+            self
+        }
+
+        /// Bounds how long the Run may last (`timeout.run`).
+        pub fn timeout(mut self, timeout: Duration) -> Self {
+            self.inner = self.inner.timeout(timeout);
+            self
+        }
+
+        /// Lets the Run last as long as it takes, whatever `timeout.run` says.
+        pub fn no_timeout(mut self) -> Self {
+            self.inner = self.inner.no_timeout();
+            self
+        }
+
+        /// Sets the Run's own settings.
+        pub fn settings(mut self, settings: Settings) -> Self {
+            self.inner = self.inner.settings(settings);
+            self
+        }
+
+        /// Sets the Response recording the Run replays or records (ADR 0105).
+        pub fn recording(mut self, recording: Recording) -> Self {
+            self.inner = self.inner.recording(recording);
+            self
+        }
+    };
+}
+
 mod batch;
 mod crawl;
 mod export;
@@ -172,7 +209,7 @@ impl Foxhound {
     /// following links, committing its Record to the Run's `pages` Dataset
     /// and answering its metadata, requested formats, extracted fields and
     /// outcome in one round trip. Refuses `dataset.records: false`, reserved
-    /// `#`-prefixed top-level fields and invalid XPath locators before
+    /// `#`-prefixed top-level fields and invalid XPath expressions before
     /// visiting the URL.
     ///
     /// As [`crate::Foxhound::read`], which `send()` sends.

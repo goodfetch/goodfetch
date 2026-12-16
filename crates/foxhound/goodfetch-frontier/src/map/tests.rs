@@ -5,7 +5,7 @@ use goodfetch_protocol::foxhound::map::{
     AdmissionDecision, CandidateSourceOccurrence, MapLimits, MapOmissionKind, MapPriority,
     MapPriorityRule, MapSourceKind, MapSourceOutcome, MapStatus,
 };
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use url::Url;
 
 use super::{
@@ -15,11 +15,7 @@ use super::{
 use crate::{BOUNDS_TABLES, Bounds, Invariants, RULES_TABLES, SCOPE_TABLES, Scope, VISITED_TABLES};
 
 fn setup_db() -> Connection {
-    let conn = Connection::open_with_flags(
-        ":memory:",
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
-    )
-    .expect("in-memory sqlite");
+    let conn = Connection::open_in_memory().expect("in-memory sqlite");
     for tables in [
         &VISITED_TABLES,
         &SCOPE_TABLES,
@@ -410,4 +406,154 @@ fn duplicate_origins_optional_priority_and_count_byte_pagination_preserve_metada
 
     // Zero-cost when priority is None.
     assert!(CompiledPriority::compile(None).expect("none").is_none());
+}
+
+#[test]
+fn duplicate_candidate_verdict_merges_with_eligible_over_unknown_over_denied() {
+    let conn = setup_db();
+    let scope = Scope::default();
+    let bounds = Bounds {
+        max_depth: Some(0),
+        ..Bounds::default()
+    };
+    let invariants = Invariants::new(scope, bounds).expect("invariants");
+    invariants.record(&conn).expect("record invariants");
+    let seed = Url::parse("https://example.test/").expect("seed url");
+    Scope::widen(&conn, &seed).expect("widen seed");
+    let policy = Policy::of_optional(None).expect("open policy");
+
+    let mut collector = MapCollector::new(EffectiveMapLimits::resolve(
+        MapLimits::default(),
+        &Bounds::default(),
+    ));
+    collector.record_source_read(MapSourceKind::SeedHtml, seed.as_str(), 0, 1, 64);
+
+    // Seed at depth 0 is Eligible; self-link `<a href="/">` at depth 1 is Denied(MaxDepth).
+    let seed_eval = evaluate_candidate(
+        &conn,
+        &invariants,
+        &policy,
+        MapCandidateInput {
+            raw_url: seed.as_str(),
+            base: None,
+            is_seed: true,
+            depth: 0,
+        },
+    )
+    .expect("seed eval");
+    assert_eq!(seed_eval.decision, AdmissionDecision::Eligible);
+    let self_link_eval = evaluate_candidate(
+        &conn,
+        &invariants,
+        &policy,
+        MapCandidateInput {
+            raw_url: "/",
+            base: Some(&seed),
+            is_seed: false,
+            depth: 1,
+        },
+    )
+    .expect("self-link eval");
+    assert_eq!(self_link_eval.decision, AdmissionDecision::Denied);
+    assert_eq!(self_link_eval.reason, Some(NotAddedReason::MaxDepth));
+
+    collector.record_candidate(
+        seed_eval,
+        CandidateSourceOccurrence {
+            kind: MapSourceKind::Seed,
+            source_url: seed.as_str().to_owned(),
+            document_order: 0,
+        },
+    );
+    collector.record_candidate(
+        self_link_eval,
+        CandidateSourceOccurrence {
+            kind: MapSourceKind::SeedHtml,
+            source_url: seed.as_str().to_owned(),
+            document_order: 0,
+        },
+    );
+
+    // Denied -> Unknown -> Eligible upgrades apply, and a later Unknown never downgrades Eligible.
+    let target = "https://example.test/upgraded";
+    collector.record_candidate(
+        super::EvaluatedCandidate {
+            url: target.to_owned(),
+            canonical_url: Some(target.to_owned()),
+            decision: AdmissionDecision::Denied,
+            reason: Some(NotAddedReason::OutOfScope),
+            detail: None,
+        },
+        CandidateSourceOccurrence {
+            kind: MapSourceKind::Sitemap,
+            source_url: "https://example.test/sitemap.xml".to_owned(),
+            document_order: 0,
+        },
+    );
+    collector.record_candidate(
+        super::EvaluatedCandidate {
+            url: target.to_owned(),
+            canonical_url: Some(target.to_owned()),
+            decision: AdmissionDecision::Unknown,
+            reason: None,
+            detail: Some("robots_txt_unreachable".to_owned()),
+        },
+        CandidateSourceOccurrence {
+            kind: MapSourceKind::SeedHtml,
+            source_url: seed.as_str().to_owned(),
+            document_order: 1,
+        },
+    );
+    collector.record_candidate(
+        super::EvaluatedCandidate {
+            url: target.to_owned(),
+            canonical_url: Some(target.to_owned()),
+            decision: AdmissionDecision::Eligible,
+            reason: None,
+            detail: None,
+        },
+        CandidateSourceOccurrence {
+            kind: MapSourceKind::Seed,
+            source_url: target.to_owned(),
+            document_order: 0,
+        },
+    );
+    collector.record_candidate(
+        super::EvaluatedCandidate {
+            url: target.to_owned(),
+            canonical_url: Some(target.to_owned()),
+            decision: AdmissionDecision::Unknown,
+            reason: None,
+            detail: Some("robots_txt_unreachable".to_owned()),
+        },
+        CandidateSourceOccurrence {
+            kind: MapSourceKind::SeedHtml,
+            source_url: seed.as_str().to_owned(),
+            document_order: 2,
+        },
+    );
+
+    let full = collector.finish(
+        seed.as_str().to_owned(),
+        Some(seed.as_str().to_owned()),
+        None,
+    );
+    let seed_entry = full
+        .candidates
+        .iter()
+        .find(|candidate| candidate.url == seed.as_str())
+        .expect("seed entry present");
+    assert_eq!(seed_entry.decision, AdmissionDecision::Eligible);
+    assert_eq!(seed_entry.reason, None);
+    assert_eq!(seed_entry.sources.len(), 2);
+
+    let upgraded = full
+        .candidates
+        .iter()
+        .find(|candidate| candidate.url == target)
+        .expect("upgraded entry present");
+    assert_eq!(upgraded.decision, AdmissionDecision::Eligible);
+    assert_eq!(upgraded.reason, None);
+    assert_eq!(upgraded.detail, None);
+    assert_eq!(upgraded.sources.len(), 4);
 }

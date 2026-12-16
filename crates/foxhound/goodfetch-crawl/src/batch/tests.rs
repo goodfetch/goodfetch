@@ -25,15 +25,15 @@ use goodfetch_protocol::foxhound::outcomes::{
     AttemptError, CrawlRequestOutcome, Ending, OutcomeKind, OutcomeRequest,
 };
 use goodfetch_protocol::run::RunId;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use serde_json::Map;
 
 use crate::batch_ledger::{
     BatchMeta, CallerAuthority, TABLES as BATCH_TABLES, admit_inputs, authorize_batch,
     count_positions, encode_cursor, init_meta, is_batch_run, positions_for_work_items,
     read_deliveries_after, read_meta, read_snapshot_entries, read_snapshot_head,
-    record_work_item_outcome, snapshot_is_complete, verify_cursor, verify_snapshot_pin,
-    work_item_ids_for_positions,
+    record_missing_outcomes, record_work_item_outcome, snapshot_is_complete, verify_cursor,
+    verify_snapshot_pin, work_item_ids_for_positions,
 };
 use crate::invariants::fixture::{PAGE_DECLARED, within};
 use crate::labels::TABLES as LABEL_TABLES;
@@ -42,11 +42,7 @@ use crate::work_items::{
 };
 
 fn open_batch_db() -> Connection {
-    let conn = Connection::open_with_flags(
-        ":memory:",
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
-    )
-    .expect("in-memory SQLite opens");
+    let conn = Connection::open_in_memory().expect("in-memory SQLite opens");
     for tables in [
         &SCOPE_TABLES,
         &BOUNDS_TABLES,
@@ -746,4 +742,60 @@ fn malformed_envelope_and_invalid_page_caps_are_refused_with_zero_positions() {
 
     let conn = open_batch_db();
     assert_eq!(count_positions(&conn).unwrap(), 0);
+}
+
+#[test]
+fn record_missing_outcomes_skips_already_delivered_correlated_positions() {
+    let conn = open_batch_db();
+    let invariants = within(&conn, open_scope()).unwrap();
+    let policy = empty_policy();
+    let work = CountedWork::default();
+    let mut positions = Positions::of(&conn).unwrap();
+
+    // Position 0 admitted, position 1 duplicate of position 0.
+    let admitted = admit_inputs(
+        &conn,
+        &mut positions,
+        &invariants,
+        &policy,
+        &work,
+        &[
+            input_url("https://example.test/a"),
+            input_url("https://example.test/a#dup"),
+        ],
+        "page",
+    )
+    .unwrap();
+    let wid = match &admitted.receipts[0].correlation {
+        PositionCorrelation::Admitted { crawl_request_id } => crawl_request_id.0.clone(),
+        other => panic!("expected admitted, got {other:?}"),
+    };
+
+    insert_outcome(
+        &conn,
+        &wid,
+        "https://example.test/a",
+        &OutcomeKind::Succeeded,
+    );
+
+    // Emit initial deliveries for both correlated positions, then simulate
+    // partial recovery where position 1's delivery was missing.
+    record_work_item_outcome(&conn, &wid).unwrap();
+    conn.execute(
+        "UPDATE batch_positions SET latest_delivery_seq = NULL WHERE position = 1",
+        [],
+    )
+    .unwrap();
+    conn.execute("DELETE FROM batch_deliveries WHERE position = 1", [])
+        .unwrap();
+
+    // Partial recovery must emit ONLY for lagging position 1 (no spurious
+    // attempt_superseded delivery for already-delivered position 0).
+    record_missing_outcomes(&conn).unwrap();
+    let rows = read_deliveries_after(&conn, 0, 10).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].position, InputPosition(0));
+    assert!(!rows[0].attempt_superseded);
+    assert_eq!(rows[1].position, InputPosition(1));
+    assert!(!rows[1].attempt_superseded);
 }

@@ -318,6 +318,12 @@ impl SharedPoliteness {
     /// operation outside any live Run (such as `crawl.map`), reusing the
     /// engine's shared Politeness file or store without adding extra opens.
     ///
+    /// # Cancel safety
+    ///
+    /// Cancel-safe: dropping the future while opening the shared file or store
+    /// leaves the shared slot untouched so subsequent callers can open or
+    /// reuse it cleanly.
+    ///
     /// # Errors
     ///
     /// When the Politeness file or store cannot be opened.

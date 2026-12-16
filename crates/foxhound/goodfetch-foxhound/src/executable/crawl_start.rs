@@ -686,6 +686,48 @@ fn ended(report: Value, require_verified: bool, json: bool, human: &Human) -> Ex
     ExitCode::from(exit_codes::of_report(&report, require_verified))
 }
 
+/// Appends the shared code-free extraction (`--format`, `--field`, `--fields`)
+/// and `--recording` flags used by `read` and `batch start`.
+pub(super) fn add_extraction_and_recording_args(
+    command: Command,
+    format_help: &'static str,
+    field_help: &'static str,
+) -> Command {
+    command
+        .arg(
+            Arg::new(FORMAT)
+                .long(FORMAT)
+                .value_name("NAME")
+                .action(ArgAction::Append)
+                .value_parser(PossibleValuesParser::new(
+                    format_names().into_iter().map(PossibleValue::new),
+                ))
+                .help(format_help),
+        )
+        .arg(
+            Arg::new(FIELD)
+                .long(FIELD)
+                .value_name("NAME=LOCATOR")
+                .action(ArgAction::Append)
+                .value_parser(field)
+                .help(field_help),
+        )
+        .arg(
+            Arg::new(FIELDS)
+                .long(FIELDS)
+                .value_name("FILE|-")
+                .value_parser(fields)
+                .help("Reads named fields as one JSON object by name from FILE or `-`; `--field` overrides matching keys"),
+        )
+        .arg(
+            Arg::new(RECORDING)
+                .long(RECORDING)
+                .value_name("PATH")
+                .value_parser(recording)
+                .help("Replays a Response recording WARC file at PATH, or takes a Recording JSON object (ADR 0105)"),
+        )
+}
+
 /// The call of `operation`, a Run's read or its stop, with `params`.
 fn next_call(operation: &Operation, params: Value) -> Next {
     Next {

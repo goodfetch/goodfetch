@@ -31,6 +31,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use goodfetch_test_support::{TestEnv, cli};
+use rstest::rstest;
 use serde_json::{Value, json};
 
 use crate::{FOXHOUND, attached};
@@ -524,94 +525,84 @@ fn direct_read_404_429_empty_main_content_embedded_hash_and_sql_query() {
 /// extraction byte-for-byte for absent, repeated, and distinct titles.
 ///
 /// Covers: `command:read`, `command:crawl.read`, `operation:crawl.read`
-#[test]
-fn cli_read_and_crawl_read_emit_exact_unmodified_markdown_bytes() {
+#[rstest]
+#[case::absent_title(
+    "/absent-title",
+    "<html><body><main><article><h1>Untitled Story</h1><p>No head title tag here.</p></article></main></body></html>",
+    None
+)]
+#[case::repeated_title(
+    "/repeated-title",
+    "<html><head><title>Repeated Heading</title></head><body><main><article><h1>Repeated Heading</h1><p>Heading matches title.</p></article></main></body></html>",
+    Some("Repeated Heading")
+)]
+#[case::distinct_title(
+    "/distinct-title",
+    "<html><head><title>Tab Only Title</title></head><body><main><article><h1>Article Headline</h1><p>Distinct heading and title.</p></article></main></body></html>",
+    Some("Tab Only Title")
+)]
+fn cli_read_and_crawl_read_emit_exact_unmodified_markdown_bytes(
+    #[case] path: &str,
+    #[case] html: &str,
+    #[case] expected_title: Option<&str>,
+) {
     let env = TestEnv::new();
     let mut routes = BTreeMap::new();
     routes.insert(
         "/robots.txt".to_owned(),
         ResponseSpec::text(200, "OK", "User-agent: *\nAllow: /\n"),
     );
-    routes.insert(
-        "/absent-title".to_owned(),
-        ResponseSpec::html(
-            200,
-            "OK",
-            "<html><body><main><article><h1>Untitled Story</h1><p>No head title tag here.</p></article></main></body></html>",
-        ),
-    );
-    routes.insert(
-        "/repeated-title".to_owned(),
-        ResponseSpec::html(
-            200,
-            "OK",
-            "<html><head><title>Repeated Heading</title></head><body><main><article><h1>Repeated Heading</h1><p>Heading matches title.</p></article></main></body></html>",
-        ),
-    );
-    routes.insert(
-        "/distinct-title".to_owned(),
-        ResponseSpec::html(
-            200,
-            "OK",
-            "<html><head><title>Tab Only Title</title></head><body><main><article><h1>Article Headline</h1><p>Distinct heading and title.</p></article></main></body></html>",
-        ),
-    );
+    routes.insert(path.to_owned(), ResponseSpec::html(200, "OK", html));
     let origin = OriginOracle::start(routes);
 
     let settings_path = env.folder().join("read-settings.json");
     std::fs::write(&settings_path, loopback_settings(&json!({})).to_string()).unwrap();
     let settings_arg = settings_path.to_str().unwrap();
 
-    for (path, expected_title) in [
-        ("/absent-title", None),
-        ("/repeated-title", Some("Repeated Heading")),
-        ("/distinct-title", Some("Tab Only Title")),
-    ] {
-        let url = origin.url(path);
+    let url = origin.url(path);
 
-        let as_json = cli(&env, FOXHOUND)
-            .args(["read", &url, "--settings", settings_arg, "--json"])
-            .run()
-            .unwrap();
-        assert_eq!(
-            as_json.exit,
-            Some(0),
-            "json read failed for {path}: {as_json:?}"
-        );
-        let parsed: Value = serde_json::from_str(as_json.stdout.trim()).unwrap();
-        assert_eq!(parsed["title"].as_str(), expected_title, "{parsed}");
-        let expected_markdown = parsed["markdown"]
-            .as_str()
-            .expect("markdown present in json result");
+    let as_json = cli(&env, FOXHOUND)
+        .args(["read", &url, "--settings", settings_arg, "--json"])
+        .run()
+        .unwrap();
+    assert_eq!(
+        as_json.exit,
+        Some(0),
+        "json read failed for {path}: {as_json:?}"
+    );
+    let parsed: Value = serde_json::from_str(as_json.stdout.trim()).unwrap();
+    assert_eq!(parsed["title"].as_str(), expected_title, "{parsed}");
+    let expected_markdown = parsed["markdown"]
+        .as_str()
+        .expect("markdown present in json result");
 
-        let standalone = cli(&env, FOXHOUND)
-            .args(["read", &url, "--settings", settings_arg])
-            .run()
-            .unwrap();
-        assert_eq!(
-            standalone.exit,
-            Some(0),
-            "read failed for {path}: {standalone:?}"
-        );
-        assert_eq!(
-            standalone.stdout.as_bytes(),
-            expected_markdown.as_bytes(),
-            "`foxhound read` stdout must match markdown byte-for-byte for {path}"
-        );
+    let standalone = cli(&env, FOXHOUND)
+        .args(["read", &url, "--settings", settings_arg])
+        .run()
+        .unwrap();
+    assert_eq!(
+        standalone.exit,
+        Some(0),
+        "read failed for {path}: {standalone:?}"
+    );
+    assert_eq!(
+        standalone.stdout.as_bytes(),
+        expected_markdown.as_bytes(),
+        "`foxhound read` stdout must match markdown byte-for-byte for {path}"
+    );
 
-        let subcommand = cli(&env, FOXHOUND)
-            .args(["crawl", "read", &url, "--settings", settings_arg])
-            .run()
-            .unwrap();
-        assert_eq!(
-            subcommand.exit,
-            Some(0),
-            "crawl read failed for {path}: {subcommand:?}"
-        );
-        assert_eq!(
-            subcommand.stdout.as_bytes(),
-            expected_markdown.as_bytes(),
-            "`foxhound crawl read` stdout must match markdown byte-for-byte for {path}"
-        );
-    }
+    let subcommand = cli(&env, FOXHOUND)
+        .args(["crawl", "read", &url, "--settings", settings_arg])
+        .run()
+        .unwrap();
+    assert_eq!(
+        subcommand.exit,
+        Some(0),
+        "crawl read failed for {path}: {subcommand:?}"
+    );
+    assert_eq!(
+        subcommand.stdout.as_bytes(),
+        expected_markdown.as_bytes(),
+        "`foxhound crawl read` stdout must match markdown byte-for-byte for {path}"
+    );
 }

@@ -82,7 +82,7 @@ class AsyncFoxhoundOperations:
         return result_of(CrawlMapResult, await self._caller.call("crawl.map", params))
 
     async def crawl_read(self, params: CrawlReadParams) -> CrawlReadResult:
-        """Reads one URL directly as a single-seed code-free crawl without following links, committing its Record to the Run's `pages` Dataset and answering its metadata, requested formats, extracted fields and outcome in one round trip. Refuses `dataset.records: false`, reserved `#`-prefixed top-level fields and invalid XPath locators before visiting the URL.
+        """Reads one URL directly as a single-seed code-free crawl without following links, committing its Record to the Run's `pages` Dataset and answering its metadata, requested formats, extracted fields and outcome in one round trip. Refuses `dataset.records: false`, reserved `#`-prefixed top-level fields and invalid XPath expressions before visiting the URL.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
@@ -449,7 +449,7 @@ class FoxhoundOperations:
         return result_of(CrawlMapResult, self._caller.call("crawl.map", params))
 
     def crawl_read(self, params: CrawlReadParams) -> CrawlReadResult:
-        """Reads one URL directly as a single-seed code-free crawl without following links, committing its Record to the Run's `pages` Dataset and answering its metadata, requested formats, extracted fields and outcome in one round trip. Refuses `dataset.records: false`, reserved `#`-prefixed top-level fields and invalid XPath locators before visiting the URL.
+        """Reads one URL directly as a single-seed code-free crawl without following links, committing its Record to the Run's `pages` Dataset and answering its metadata, requested formats, extracted fields and outcome in one round trip. Refuses `dataset.records: false`, reserved `#`-prefixed top-level fields and invalid XPath expressions before visiting the URL.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """

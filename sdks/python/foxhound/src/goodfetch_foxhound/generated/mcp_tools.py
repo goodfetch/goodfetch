@@ -95,7 +95,7 @@ _FOXHOUND_ONLY_MCP_TOOLS: dict[str, McpToolSpec] = {
     "crawl_read": McpToolSpec(
         name="crawl_read",
         operation="crawl.read",
-        description="Reads one URL directly as a single-seed code-free crawl without following links, committing its Record to the Run's `pages` Dataset and answering its metadata, requested formats, extracted fields and outcome in one round trip. Refuses `dataset.records: false`, reserved `#`-prefixed top-level fields and invalid XPath locators before visiting the URL.",
+        description="Reads one URL directly as a single-seed code-free crawl without following links, committing its Record to the Run's `pages` Dataset and answering its metadata, requested formats, extracted fields and outcome in one round trip. Refuses `dataset.records: false`, reserved `#`-prefixed top-level fields and invalid XPath expressions before visiting the URL.",
         operation_class="effect",
         read_only=False,
         destructive=True,

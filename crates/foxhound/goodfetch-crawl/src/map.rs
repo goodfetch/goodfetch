@@ -193,11 +193,14 @@ fn serve_page(
             "Expired or unknown `crawl.map` pagination cursor; start a new map.",
         )
     })?;
-    if !seed_url.is_empty() && full.seed_url != seed_url {
-        return Err(CallError::protocol(
-            ProtocolFailure::InvalidParams,
-            "`after` pagination cursor does not match the requested seed `url`.",
-        ));
+    if !seed_url.is_empty() {
+        let normalized = parse_seed_url(seed_url)?;
+        if full.seed_url != normalized.as_str() {
+            return Err(CallError::protocol(
+                ProtocolFailure::InvalidParams,
+                "`after` pagination cursor does not match the requested seed `url`.",
+            ));
+        }
     }
     let (mut page, next_index) = paginate_result(&full, offset, limit, max_bytes);
     if let Some(next_offset) = next_index {

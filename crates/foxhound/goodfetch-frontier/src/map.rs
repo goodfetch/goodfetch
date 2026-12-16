@@ -125,18 +125,6 @@ pub struct EvaluatedCandidate {
     pub detail: Option<String>,
 }
 
-/// Evaluates `input` against live `connection`, `invariants` (including any
-/// attached [`UnwrittenVisits`]), and egress `policy` **without writing any
-/// state** to SQLite or unwritten memory.
-///
-/// Every call observes current Scope seeds, current learned rules in
-/// `connection`, current visited identities, and exact live Bounds counts, so
-/// rule mutations occurring while a shared lookup is pending take effect on the
-/// very next evaluation.
-///
-/// # Errors
-///
-/// Returns a SQLite error if the live run state cannot be read.
 fn denied_candidate(
     url: String,
     canonical_url: Option<String>,
@@ -151,6 +139,18 @@ fn denied_candidate(
     }
 }
 
+/// Evaluates `input` against live `connection`, `invariants` (including any
+/// attached [`UnwrittenVisits`]), and egress `policy` **without writing any
+/// state** to SQLite or unwritten memory.
+///
+/// Every call observes current Scope seeds, current learned rules in
+/// `connection`, current visited identities, and exact live Bounds counts, so
+/// rule mutations occurring while a shared lookup is pending take effect on the
+/// very next evaluation.
+///
+/// # Errors
+///
+/// Returns a SQLite error if the live run state cannot be read.
 pub fn evaluate_candidate(
     connection: &Connection,
     invariants: &Invariants,
@@ -386,6 +386,18 @@ impl MapCollector {
     #[must_use]
     pub const fn limits(&self) -> EffectiveMapLimits {
         self.limits
+    }
+
+    /// Returns whether `url` has already been seen as a sitemap source.
+    #[must_use]
+    pub fn has_seen_sitemap(&self, url: &str) -> bool {
+        self.seen_sitemaps.contains(url)
+    }
+
+    /// Marks `url` as a seen sitemap source without charging
+    /// `max_sitemap_requests`, returning `true` when it was not seen before.
+    pub fn mark_sitemap_seen(&mut self, url: &str) -> bool {
+        self.seen_sitemaps.insert(url.to_owned())
     }
 
     /// Checks whether a sitemap at `url` and nesting `depth` can be fetched
@@ -629,6 +641,11 @@ impl MapCollector {
     /// Records one evaluated candidate occurrence, deduplicating by canonical
     /// URL key while preserving every source occurrence (duplicate origins) and
     /// enforcing `max_candidates` independently.
+    ///
+    /// Duplicate verdicts merge by precedence `Eligible > Unknown > Denied`, so
+    /// a later denied occurrence (such as a homepage self-link at `depth: 1`
+    /// under `crawl.max_depth = 0`) never downgrades an already-eligible seed
+    /// or sitemap entry, while upgrades (`Denied -> Unknown/Eligible`) apply.
     pub fn record_candidate(
         &mut self,
         evaluated: EvaluatedCandidate,
@@ -640,9 +657,11 @@ impl MapCollector {
             .unwrap_or_else(|| evaluated.url.clone());
         if let Some(&index) = self.candidate_index.get(&dedup_key) {
             let existing = &mut self.candidates[index];
-            existing.decision = evaluated.decision;
-            existing.reason = evaluated.reason;
-            existing.detail = evaluated.detail;
+            if decision_rank(evaluated.decision) > decision_rank(existing.decision) {
+                existing.decision = evaluated.decision;
+                existing.reason = evaluated.reason;
+                existing.detail = evaluated.detail;
+            }
             existing.sources.push(occurrence);
             return;
         }
@@ -858,6 +877,14 @@ pub fn paginate_result(
         next: None,
     };
     (page, next)
+}
+
+const fn decision_rank(decision: AdmissionDecision) -> u8 {
+    match decision {
+        AdmissionDecision::Denied => 0,
+        AdmissionDecision::Unknown => 1,
+        AdmissionDecision::Eligible => 2,
+    }
 }
 
 #[cfg(test)]

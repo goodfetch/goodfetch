@@ -86,7 +86,7 @@ function createBatchTransport(handler: (method: string, params: unknown) => Repl
   return { transport: { readable, writable }, calls };
 }
 
-describe("Foxhound batch SDK (batch.*, #4819, #4820)", () => {
+describe("Foxhound batch SDK (batch.*)", () => {
   test("startBatch, append, deliveries, pinned snapshot, and retry frame and decode cleanly", async () => {
     const { transport, calls } = createBatchTransport((method, params) => {
       if (method === "batch.start") {

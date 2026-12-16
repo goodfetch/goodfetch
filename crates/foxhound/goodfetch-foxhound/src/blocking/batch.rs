@@ -62,35 +62,7 @@ impl StartBatch {
         self
     }
 
-    /// Sets the Run's own `limits`.
-    pub fn limits(mut self, limits: Limits) -> Self {
-        self.inner = self.inner.limits(limits);
-        self
-    }
-
-    /// Bounds the Run lifetime (`timeout.run`).
-    pub fn timeout(mut self, timeout: Duration) -> Self {
-        self.inner = self.inner.timeout(timeout);
-        self
-    }
-
-    /// Removes the Run lifetime timeout.
-    pub fn no_timeout(mut self) -> Self {
-        self.inner = self.inner.no_timeout();
-        self
-    }
-
-    /// Sets Run-scoped settings.
-    pub fn settings(mut self, settings: Settings) -> Self {
-        self.inner = self.inner.settings(settings);
-        self
-    }
-
-    /// Sets the Response recording to replay or record.
-    pub fn recording(mut self, recording: Recording) -> Self {
-        self.inner = self.inner.recording(recording);
-        self
-    }
+    forward_run_builder_methods!();
 
     /// Sends `batch.start` and blocks until answered.
     ///

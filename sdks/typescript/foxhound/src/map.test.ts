@@ -76,7 +76,7 @@ function makeMapTransport(onMap: (params: unknown) => { result: unknown } | { er
   return { transport: { readable, writable }, calls };
 }
 
-describe("Foxhound.map (crawl.map, #4822)", () => {
+describe("Foxhound.map (crawl.map)", () => {
   test("frames sources, map_limits, priority, pagination, and decodes result", async () => {
     const { transport, calls } = makeMapTransport(() => ({
       result: {

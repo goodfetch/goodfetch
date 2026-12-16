@@ -6,7 +6,6 @@
 
 use std::process::ExitCode;
 
-use clap::builder::{PossibleValue, PossibleValuesParser};
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use goodfetch_collie::executable::Machine;
 use goodfetch_collie::executable::catalog_commands::{
@@ -21,7 +20,7 @@ use goodfetch_protocol::catalog::Operation;
 use goodfetch_protocol::foxhound::read::CRAWL_READ;
 use serde_json::{Map, Value};
 
-use super::crawl_start::{field, fields, format_names, recording, resolve_recording_path};
+use super::crawl_start::{add_extraction_and_recording_args, resolve_recording_path};
 use super::standalone::{add_standalone_flags, fill_settings, make_standalone_call};
 
 /// `crawl read <url>`, written by hand in place of `crawl.read`'s generated
@@ -54,45 +53,17 @@ const RUN_ID: &str = "run-id";
 const TAG: &str = "tag";
 
 fn common_args(command: Command) -> Command {
-    command
-        .arg(
-            Arg::new(URL)
-                .value_name("URL")
-                .required(true)
-                .help("The URL to read"),
-        )
-        .arg(
-            Arg::new(FORMAT)
-                .long(FORMAT)
-                .value_name("NAME")
-                .action(ArgAction::Append)
-                .value_parser(PossibleValuesParser::new(
-                    format_names().into_iter().map(PossibleValue::new),
-                ))
-                .help("A format to read, as `page.formats` gives it; repeatable; defaults to `markdown` when neither `--format` nor `--field`/`--fields` is given"),
-        )
-        .arg(
-            Arg::new(FIELD)
-                .long(FIELD)
-                .value_name("NAME=LOCATOR")
-                .action(ArgAction::Append)
-                .value_parser(field)
-                .help("A named field to read: CSS selector, or XPath expression after `xpath:`; repeatable"),
-        )
-        .arg(
-            Arg::new(FIELDS)
-                .long(FIELDS)
-                .value_name("FILE|-")
-                .value_parser(fields)
-                .help("Reads named fields as one JSON object by name from FILE or `-`; `--field` overrides matching keys"),
-        )
-        .arg(
-            Arg::new(RECORDING)
-                .long(RECORDING)
-                .value_name("PATH")
-                .value_parser(recording)
-                .help("Replays a Response recording WARC file at PATH, or takes a Recording JSON object (ADR 0105)"),
-        )
+    let command = command.arg(
+        Arg::new(URL)
+            .value_name("URL")
+            .required(true)
+            .help("The URL to read"),
+    );
+    add_extraction_and_recording_args(
+        command,
+        "A format to read, as `page.formats` gives it; repeatable; defaults to `markdown` when neither `--format` nor `--field`/`--fields` is given",
+        "A named field to read: CSS selector, or XPath expression after `xpath:`; repeatable",
+    )
 }
 
 fn args(command: Command, _operation: &Operation) -> Command {

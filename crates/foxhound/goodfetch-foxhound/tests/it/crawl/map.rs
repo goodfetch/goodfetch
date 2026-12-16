@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use goodfetch_test_support::{TestEnv, cli};
+use rstest::rstest;
 use serde_json::{Value, json};
 
 use crate::{FOXHOUND, attached};
@@ -462,9 +463,51 @@ fn map_distinguishes_empty_unavailable_partial_truncated_and_malformed_nested() 
     assert!(engine.finished());
 }
 
+/// Pre-visit validation rejects malformed URLs, zero limits, zero timeouts,
+/// and invalid cursors with exact error codes and zero network traffic.
+///
+/// Covers: `operation:crawl.map`
+#[rstest]
+#[case::bad_url("bad-url", Some("not-a-url"), json!({}), "invalid_params")]
+#[case::zero_limit("zero-limit", None, json!({ "limit": 0 }), "invalid_params")]
+#[case::zero_bytes("zero-bytes", None, json!({ "max_bytes": 0 }), "invalid_params")]
+#[case::zero_timeout("zero-timeout", None, json!({ "timeout": 0 }), "setting_invalid")]
+#[case::bad_cursor("bad-cursor", None, json!({ "after": "invalid" }), "invalid_params")]
+fn map_pre_visit_refusals_reject_invalid_inputs_without_network_traffic(
+    #[case] id: &str,
+    #[case] explicit_url: Option<&str>,
+    #[case] extra_params: Value,
+    #[case] expected_code: &str,
+) {
+    let origin = MapOrigin::start(BTreeMap::new());
+    let env = TestEnv::new();
+    let mut engine = attached(&env);
+
+    let mut params = extra_params
+        .as_object()
+        .cloned()
+        .expect("extra params object");
+    params.insert(
+        "url".to_owned(),
+        json!(explicit_url.map_or_else(|| origin.url("/"), str::to_owned)),
+    );
+
+    let reply = engine.call(id, "crawl.map", &Value::Object(params), &mut |_| None);
+    assert_eq!(
+        reply["error"]["data"]["code"],
+        json!(expected_code),
+        "{id} should fail with {expected_code}: {reply}"
+    );
+    assert!(
+        origin.recorded().is_empty(),
+        "pre-visit refusal `{id}` must send zero HTTP requests"
+    );
+    assert!(engine.finished());
+}
+
 /// Covers: `operation:crawl.map`, `command:crawl.map`, `command:map`
 #[test]
-fn map_paginates_with_priority_refuses_bad_inputs_and_supports_cli() {
+fn map_paginates_with_priority_bare_origin_and_supports_cli() {
     let mut routes = BTreeMap::new();
     routes.insert(
         "/robots.txt".to_owned(),
@@ -483,41 +526,18 @@ fn map_paginates_with_priority_refuses_bad_inputs_and_supports_cli() {
         ),
     );
     let origin = MapOrigin::start(routes);
+    // Bare origin without trailing `/` exercises `serve_page` seed URL normalization.
+    let bare_origin = format!("http://{}", origin.addr);
 
     let env = TestEnv::new();
     let mut engine = attached(&env);
-
-    // Pre-visit refusals: zero network traffic.
-    for (id, params) in [
-        ("bad-url", json!({ "url": "not-a-url" })),
-        ("zero-limit", json!({ "url": origin.url("/"), "limit": 0 })),
-        (
-            "zero-bytes",
-            json!({ "url": origin.url("/"), "max_bytes": 0 }),
-        ),
-        (
-            "zero-timeout",
-            json!({ "url": origin.url("/"), "timeout": 0 }),
-        ),
-        (
-            "bad-cursor",
-            json!({ "url": origin.url("/"), "after": "invalid" }),
-        ),
-    ] {
-        let reply = engine.call(id, "crawl.map", &params, &mut |_| None);
-        assert!(reply.get("error").is_some(), "{id} should fail: {reply}");
-    }
-    assert!(
-        origin.recorded().is_empty(),
-        "pre-visit refusals must send zero HTTP requests"
-    );
 
     // Priority + count pagination: `/docs/guide` boosted to index 0; page 2 makes zero origin requests.
     let page1 = engine.call(
         "p1",
         "crawl.map",
         &json!({
-            "url": origin.url("/"),
+            "url": bare_origin,
             "sources": "sitemaps_only",
             "priority": { "rules": [{ "pattern": "**/docs/*", "priority": 10 }] },
             "limit": 2,
@@ -539,7 +559,7 @@ fn map_paginates_with_priority_refuses_bad_inputs_and_supports_cli() {
         "p2",
         "crawl.map",
         &json!({
-            "url": origin.url("/"),
+            "url": bare_origin,
             "after": cursor,
             "limit": 2,
         }),

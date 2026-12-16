@@ -492,7 +492,7 @@ impl Foxhound {
     /// following links, committing its Record to the Run's `pages` Dataset
     /// and answering its metadata, requested formats, extracted fields and
     /// outcome in one round trip. Refuses `dataset.records: false`, reserved
-    /// `#`-prefixed top-level fields and invalid XPath locators before
+    /// `#`-prefixed top-level fields and invalid XPath expressions before
     /// visiting the URL.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).

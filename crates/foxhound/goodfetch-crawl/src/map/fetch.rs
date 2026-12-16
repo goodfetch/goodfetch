@@ -32,7 +32,7 @@ use goodfetch_protocol::foxhound::map::{
 use goodfetch_protocol::foxhound::outcomes::SkipReason;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::{Asked, FormatsRequest};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 
 use crate::sync::Mutex;
 
@@ -56,11 +56,7 @@ fn open_readonly_frontier_db(
     invariants: &Invariants,
     seed_url: &Url,
 ) -> Result<Connection, CallError> {
-    let conn = Connection::open_with_flags(
-        ":memory:",
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
-    )
-    .map_err(|error| {
+    let conn = Connection::open_in_memory().map_err(|error| {
         CallError::protocol(
             ProtocolFailure::InternalError,
             format!("Failed to initialize in-memory Frontier state for `crawl.map`: {error}"),
@@ -405,7 +401,7 @@ async fn seed_sitemap_queue(
     seed_url: &Url,
     session: &Arc<MapSession>,
     collector: &mut MapCollector,
-) -> VecDeque<(String, u32, bool)> {
+) -> VecDeque<(Url, u32, bool)> {
     let mut sitemap_queue = VecDeque::new();
     let mut advertised_sitemaps = Vec::new();
     if let Some(robots_loc) = robots_txt::location(seed_url) {
@@ -449,21 +445,70 @@ async fn seed_sitemap_queue(
             let resolved_sitemap = seed_url
                 .join(&raw_sitemap)
                 .map_or(raw_sitemap, |url| url.to_string());
-            if collector.try_queue_sitemap(&resolved_sitemap, 0) == SitemapQueueDecision::Queue {
-                sitemap_queue.push_back((resolved_sitemap, 0, true));
-            }
+            try_enqueue_sitemap(
+                &resolved_sitemap,
+                0,
+                true,
+                session,
+                collector,
+                &mut sitemap_queue,
+            )
+            .await;
         }
     } else if let Ok(default_sitemap) = seed_url.join("/sitemap.xml")
         && session.egress_allowed(&default_sitemap)
-        && collector.try_queue_sitemap(default_sitemap.as_str(), 0) == SitemapQueueDecision::Queue
     {
-        sitemap_queue.push_back((default_sitemap.to_string(), 0, false));
+        try_enqueue_sitemap(
+            default_sitemap.as_str(),
+            0,
+            false,
+            session,
+            collector,
+            &mut sitemap_queue,
+        )
+        .await;
     }
     sitemap_queue
 }
 
+async fn try_enqueue_sitemap(
+    raw_url: &str,
+    depth: u32,
+    advertised: bool,
+    session: &Arc<MapSession>,
+    collector: &mut MapCollector,
+    sitemap_queue: &mut VecDeque<(Url, u32, bool)>,
+) {
+    let Ok(sitemap_url) = Url::parse(raw_url) else {
+        if collector.mark_sitemap_seen(raw_url) {
+            collector.record_source_malformed(
+                MapSourceKind::Sitemap,
+                raw_url,
+                depth,
+                0,
+                "invalid sitemap URL".to_owned(),
+            );
+        }
+        return;
+    };
+    if collector.has_seen_sitemap(sitemap_url.as_str()) {
+        return;
+    }
+    if depth > collector.limits().max_sitemap_depth {
+        let _ = collector.try_queue_sitemap(sitemap_url.as_str(), depth);
+        return;
+    }
+    if !sitemap_source_allowed(&sitemap_url, depth, session, collector).await {
+        collector.mark_sitemap_seen(sitemap_url.as_str());
+        return;
+    }
+    if collector.try_queue_sitemap(sitemap_url.as_str(), depth) == SitemapQueueDecision::Queue {
+        sitemap_queue.push_back((sitemap_url, depth, advertised));
+    }
+}
+
 async fn drain_sitemap_queue(
-    sitemap_queue: &mut VecDeque<(String, u32, bool)>,
+    sitemap_queue: &mut VecDeque<(Url, u32, bool)>,
     session: &Arc<MapSession>,
     following: &Following,
     response_limits: ResponseLimits,
@@ -472,9 +517,9 @@ async fn drain_sitemap_queue(
 ) -> Result<(), CallError> {
     let mut sitemap_following = following.clone();
     sitemap_following.refresh = false;
-    while let Some((raw_url, depth, advertised)) = sitemap_queue.pop_front() {
+    while let Some((sitemap_url, depth, advertised)) = sitemap_queue.pop_front() {
         process_one_sitemap(
-            &raw_url,
+            &sitemap_url,
             depth,
             advertised,
             session,
@@ -494,7 +539,7 @@ async fn drain_sitemap_queue(
     reason = "internal sitemap step shares caller references without cloning"
 )]
 async fn process_one_sitemap(
-    raw_url: &str,
+    sitemap_url: &Url,
     depth: u32,
     advertised: bool,
     session: &Arc<MapSession>,
@@ -502,21 +547,8 @@ async fn process_one_sitemap(
     response_limits: ResponseLimits,
     context: &CallContext,
     collector: &mut MapCollector,
-    sitemap_queue: &mut VecDeque<(String, u32, bool)>,
+    sitemap_queue: &mut VecDeque<(Url, u32, bool)>,
 ) -> Result<(), CallError> {
-    let Ok(sitemap_url) = Url::parse(raw_url) else {
-        collector.record_source_malformed(
-            MapSourceKind::Sitemap,
-            raw_url,
-            depth,
-            0,
-            "invalid sitemap URL".to_owned(),
-        );
-        return Ok(());
-    };
-    if !sitemap_source_allowed(&sitemap_url, depth, session, collector).await {
-        return Ok(());
-    }
     let clock = session.clock;
     let gate = MapHopGate {
         session: Arc::clone(session),
@@ -626,7 +658,7 @@ async fn consume_sitemap_doc(
     response_limits: ResponseLimits,
     session: &Arc<MapSession>,
     collector: &mut MapCollector,
-    sitemap_queue: &mut VecDeque<(String, u32, bool)>,
+    sitemap_queue: &mut VecDeque<(Url, u32, bool)>,
 ) -> Result<(), CallError> {
     let source_url = doc.url.as_str().to_owned();
     match collector.read_sitemap_body(&source_url, depth, &doc.body, response_limits) {
@@ -657,11 +689,15 @@ async fn consume_sitemap_doc(
                     .url
                     .join(&child_raw)
                     .map_or(child_raw, |url| url.to_string());
-                if collector.try_queue_sitemap(&child_url, next_depth)
-                    == SitemapQueueDecision::Queue
-                {
-                    sitemap_queue.push_back((child_url, next_depth, true));
-                }
+                try_enqueue_sitemap(
+                    &child_url,
+                    next_depth,
+                    true,
+                    session,
+                    collector,
+                    sitemap_queue,
+                )
+                .await;
             }
         }
         SitemapReadOutcome::Malformed(_) | SitemapReadOutcome::BytesExceeded => {}
@@ -729,7 +765,7 @@ async fn read_seed_html(
 
     match fetched {
         Ok(doc) if (200..300).contains(&doc.status) => {
-            consume_seed_doc(seed_url, &doc, session, work, collector)
+            consume_seed_doc(seed_url, &doc, session, context, work, collector)
                 .await
                 .map(Some)
         }
@@ -803,6 +839,7 @@ async fn consume_seed_doc(
     seed_url: &Url,
     doc: &goodfetch_fetch_tier::Fetched,
     session: &Arc<MapSession>,
+    context: &CallContext,
     work: goodfetch_counted_work::CountedWork,
     collector: &mut MapCollector,
 ) -> Result<String, CallError> {
@@ -828,25 +865,35 @@ async fn consume_seed_doc(
         },
     );
 
-    let html = String::from_utf8_lossy(&doc.body);
-    let request = FormatsRequest {
-        links: Some(Asked),
-        ..FormatsRequest::default()
-    };
-    let extracted = formats(
-        &Document {
-            html: &html,
-            url: doc.url.as_str(),
-            base_url: doc.url.as_str(),
-            serialization: Serialization::Served,
-        },
-        &request,
-        &ExtractorContext {
-            work,
-            ..ExtractorContext::default()
-        },
-    );
-    let links = extracted.links.unwrap_or_default();
+    let body = doc.body.clone();
+    let page_url = final_url.clone();
+    let analysis_work = work.clone();
+    let links = context
+        .engine()
+        .owner()
+        .analysis(&work, move || {
+            let html = String::from_utf8_lossy(&body);
+            let request = FormatsRequest {
+                links: Some(Asked),
+                ..FormatsRequest::default()
+            };
+            formats(
+                &Document {
+                    html: &html,
+                    url: &page_url,
+                    base_url: &page_url,
+                    serialization: Serialization::Served,
+                },
+                &request,
+                &ExtractorContext {
+                    work: analysis_work,
+                    ..ExtractorContext::default()
+                },
+            )
+            .links
+            .unwrap_or_default()
+        })
+        .await;
     let links_count = u64::try_from(links.len()).unwrap_or(u64::MAX);
     let bytes_read = u64::try_from(doc.body.len()).unwrap_or(u64::MAX);
     collector.record_source_read(

@@ -279,37 +279,18 @@ fn measured(
         || plan.runs(Reader::CleanedTree)
         || plan.runs(Reader::MainContent))
     .then(tree_of);
-    let removed = match (clean_up, &tree) {
-        (Some(clean_up), Some(tree)) => clean_up.remove(tree, document.url),
-        _ => false,
-    };
-    let (cleaned, references) = as_it_stands(document, request, plan, tree.as_ref(), removed);
-    // The page as a person sees it: its shadow roots composed, in place, and
-    // its text nodes merged as a parse of it would hold them.
-    if let Some(tree) = &tree
-        && (compose_in_place(tree, work) || removed)
-    {
-        merge_texts(tree);
-    }
-    let page_markers = if needs_canonical {
-        tree.as_ref().map(collect_page_markers).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let whole = tree
-        .as_ref()
-        .map(|tree| {
-            Whole::read(
-                tree,
-                request,
-                full_markdown,
-                resolve_content,
-                wants_passages,
-                document.base_url,
-                work,
-            )
-        })
-        .unwrap_or_default();
+    let (cleaned, references, page_markers, whole) = read_cleaned_tree(&TreeReadInput {
+        document,
+        request,
+        plan,
+        clean_up,
+        tree: tree.as_ref(),
+        full_markdown,
+        resolve_content,
+        wants_passages,
+        needs_canonical,
+        work,
+    });
     let read_main = plan
         .runs(Reader::MainContent)
         .then(|| tree.take())
@@ -342,16 +323,17 @@ fn measured(
         })?;
     let reports_main_content = request.reads_main_content()
         || (wants_passages && request.passages_content() != MarkdownContent::Full);
+    let whole_outputs = WholeOutputs {
+        tables: whole.tables,
+        structured: whole.structured,
+        contacts: whole.contacts,
+    };
     let formats = assemble_formats(
         document,
         request,
         cleaned.as_deref(),
         references,
-        WholeOutputs {
-            tables: whole.tables,
-            structured: whole.structured,
-            contacts: whole.contacts,
-        },
+        whole_outputs,
         main,
         reports_main_content,
         read_main.as_ref().is_some_and(Option::is_some),
@@ -367,6 +349,66 @@ struct WholeOutputs {
     tables: Option<Vec<Table>>,
     structured: Option<(Vec<serde_json::Value>, Vec<MicrodataItem>)>,
     contacts: Option<Contacts>,
+}
+
+struct TreeReadInput<'a> {
+    document: &'a Document<'a>,
+    request: &'a FormatsRequest,
+    plan: Plan,
+    clean_up: Option<&'a dyn CleanUp>,
+    tree: Option<&'a ParsedHtml>,
+    full_markdown: bool,
+    resolve_content: Option<MarkdownContent>,
+    wants_passages: bool,
+    needs_canonical: bool,
+    work: &'a CountedWork,
+}
+
+fn read_cleaned_tree(
+    input: &TreeReadInput<'_>,
+) -> (Option<String>, References, Vec<RawPageMarker>, Whole) {
+    let &TreeReadInput {
+        document,
+        request,
+        plan,
+        clean_up,
+        tree,
+        full_markdown,
+        resolve_content,
+        wants_passages,
+        needs_canonical,
+        work,
+    } = input;
+    let removed = match (clean_up, tree) {
+        (Some(clean_up), Some(tree)) => clean_up.remove(tree, document.url),
+        _ => false,
+    };
+    let (cleaned, references) = as_it_stands(document, request, plan, tree, removed);
+    // The page as a person sees it: its shadow roots composed, in place, and
+    // its text nodes merged as a parse of it would hold them.
+    if let Some(tree) = tree
+        && (compose_in_place(tree, work) || removed)
+    {
+        merge_texts(tree);
+    }
+    let page_markers = needs_canonical
+        .then(|| tree.map(collect_page_markers))
+        .flatten()
+        .unwrap_or_default();
+    let whole = tree
+        .map(|tree| {
+            Whole::read(
+                tree,
+                request,
+                full_markdown,
+                resolve_content,
+                wants_passages,
+                document.base_url,
+                work,
+            )
+        })
+        .unwrap_or_default();
+    (cleaned, references, page_markers, whole)
 }
 
 #[expect(
@@ -505,6 +547,68 @@ fn take_or_clone_slice(
     }
 }
 
+fn build_canonical_slices(
+    request: &FormatsRequest,
+    resolve_content: Option<MarkdownContent>,
+    wants_passages: bool,
+    main: Option<&Article>,
+    lists: Option<&PageLists>,
+    full: Option<String>,
+    work: &CountedWork,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let canonical_main = wants_slice(
+        request,
+        resolve_content,
+        wants_passages,
+        MarkdownContent::Main,
+    )
+    .then(|| {
+        main.map(|article| markdown(article.nodes()))
+            .unwrap_or_default()
+    });
+    let canonical_fit = wants_slice(
+        request,
+        resolve_content,
+        wants_passages,
+        MarkdownContent::Fit,
+    )
+    .then(|| match (main, lists) {
+        (Some(article), Some(lists)) if fit(article, lists, work) => markdown(article.nodes()),
+        _ => String::new(),
+    });
+    (canonical_main, canonical_fit, full)
+}
+
+fn render_requested_markdown(
+    request: &FormatsRequest,
+    canonical_main: &mut Option<String>,
+    canonical_fit: &mut Option<String>,
+    canonical_full: &mut Option<String>,
+    passages_slice: Option<MarkdownContent>,
+    resolve_slice: Option<MarkdownContent>,
+) -> Option<String> {
+    request.markdown.map(|format| {
+        let slice = format.content();
+        let still_needed = passages_slice == Some(slice) || resolve_slice == Some(slice);
+        if format.numbered_links() {
+            let raw = match slice {
+                MarkdownContent::Main => canonical_main.as_deref().unwrap_or_default(),
+                MarkdownContent::Full => canonical_full.as_deref().unwrap_or_default(),
+                MarkdownContent::Fit => canonical_fit.as_deref().unwrap_or_default(),
+            };
+            number_markdown_links(raw)
+        } else {
+            take_or_clone_slice(
+                canonical_main,
+                canonical_fit,
+                canonical_full,
+                slice,
+                !still_needed,
+            )
+        }
+    })
+}
+
 fn build_markdown_and_passages(
     input: MarkdownPassagesInput<'_>,
 ) -> Result<MarkdownPassagesOutput, PassageInvalidDetails> {
@@ -525,71 +629,40 @@ fn build_markdown_and_passages(
     } = input;
 
     let wants_passages = request.passages.is_some() || selection.is_some();
-    let mut canonical_main = wants_slice(
+    let (mut canonical_main, mut canonical_fit, mut canonical_full) = build_canonical_slices(
         request,
         resolve_content,
         wants_passages,
-        MarkdownContent::Main,
-    )
-    .then(|| {
-        main.map(|article| markdown(article.nodes()))
-            .unwrap_or_default()
-    });
-    let mut canonical_fit = wants_slice(
-        request,
-        resolve_content,
-        wants_passages,
-        MarkdownContent::Fit,
-    )
-    .then(|| match (main, lists) {
-        (Some(article), Some(lists)) if fit(article, lists, work) => markdown(article.nodes()),
-        _ => String::new(),
-    });
-    let mut canonical_full = full;
+        main,
+        lists,
+        full,
+        work,
+    );
 
     // Fast path for ordinary F1 reads: move the owned Markdown String directly
     // with zero extra allocation or clone.
     if !wants_passages && resolve.is_none() {
-        let markdown_out = request.markdown.map(|format| {
-            let owned = take_or_clone_slice(
-                &mut canonical_main,
-                &mut canonical_fit,
-                &mut canonical_full,
-                format.content(),
-                true,
-            );
-            if format.numbered_links() {
-                number_markdown_links(&owned)
-            } else {
-                owned
-            }
-        });
+        let markdown_out = render_requested_markdown(
+            request,
+            &mut canonical_main,
+            &mut canonical_fit,
+            &mut canonical_full,
+            None,
+            None,
+        );
         return Ok((markdown_out, None, None));
     }
 
     let passages_slice = wants_passages.then(|| request.passages_content());
     let resolve_slice = resolve.map(|_| resolve_content.unwrap_or(MarkdownContent::Main));
-
-    let markdown_out = request.markdown.map(|format| {
-        let slice = format.content();
-        let still_needed = passages_slice == Some(slice) || resolve_slice == Some(slice);
-        if format.numbered_links() {
-            let raw = match slice {
-                MarkdownContent::Main => canonical_main.as_deref().unwrap_or_default(),
-                MarkdownContent::Full => canonical_full.as_deref().unwrap_or_default(),
-                MarkdownContent::Fit => canonical_fit.as_deref().unwrap_or_default(),
-            };
-            number_markdown_links(raw)
-        } else {
-            take_or_clone_slice(
-                &mut canonical_main,
-                &mut canonical_fit,
-                &mut canonical_full,
-                slice,
-                !still_needed,
-            )
-        }
-    });
+    let markdown_out = render_requested_markdown(
+        request,
+        &mut canonical_main,
+        &mut canonical_fit,
+        &mut canonical_full,
+        passages_slice,
+        resolve_slice,
+    );
 
     let source_digest = source_sha256(document_html.as_bytes());
     let identity_for = |slice: MarkdownContent| {

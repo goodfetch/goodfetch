@@ -808,7 +808,7 @@ fn next_line_end(text: &str, pos: usize) -> usize {
     }
 }
 
-/// Parses a CommonMark §4.2 ATX heading (0..=3 leading spaces, 1..=6 `#`,
+/// Parses a `CommonMark` §4.2 ATX heading (0..=3 leading spaces, 1..=6 `#`,
 /// space/tab/EOL, optional closing `#` sequence preceded by space/tab).
 fn parse_atx_heading(line: &str) -> Option<(u8, &str)> {
     let line = strip_line_ending(line);

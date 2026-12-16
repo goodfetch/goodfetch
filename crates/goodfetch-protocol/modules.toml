@@ -86,6 +86,7 @@ engine_panicked = []
 opening = []
 
 [submodules.foxhound]
+batch = ["crawl", "dataset", "frontier", "hook", "outcomes"]
 block = []
 continuous = ["crawl"]
 crawl = ["dataset", "declaration", "fetch", "frontier", "hook", "outcomes", "record", "report", "session_pool"]

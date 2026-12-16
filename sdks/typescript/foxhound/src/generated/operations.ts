@@ -3,11 +3,41 @@
 import type { CallOptions, Caller } from "@goodfetch/collie-client/generated";
 import { type EntryMarkers, warnExperimental } from "@goodfetch/collie-client/runtime";
 import type { PageResponse, RunParams } from "@goodfetch/collie-client/generated/types";
-import type { CrawlMapParams, CrawlMapResult, CrawlReadParams, CrawlReadResult, CrawlRequestEnqueueLinksByClickingElementsParams, CrawlRequestEnqueueLinksParams, CrawlRequestEnqueueParams, CrawlRequestKeptResponseParams, CrawlRequestKeptResponses, CrawlRequestKeptResponsesParams, CrawlRequestLinks, CrawlRequestLinksParams, CrawlRequestOutcomes, CrawlRequestPushParams, CrawlRequestPushed, CrawlRunHandlerParams, CrawlRunHandlerResult, CrawlRunHookParams, CrawlRunHookResult, CrawlRunReport, CrawlStartParams, CrawlStarted, DatasetList, DatasetListParams, DatasetPage, DatasetPageParams, DatasetQueryParams, DatasetQueryResult, DatasetSearchPage, DatasetSearchParams, Enqueued, EnqueuedLinks, EnqueuedLinksByClickingElements, Export, ExportSaveAsParams, ExportSaved, ExportStreamParams, ExportStreamed, FailedRequests, RecordSearchParams, RecordSearchResult, RecordsRead, RejectedRecords, RetriedFailed, RunAddSeedParams, RunAddSeedsParams, RunExportParams, RunFailedRequestsParams, RunOutcomesParams, RunRecordsParams, RunRejectedRecordsParams, RunReportSoFar, RunRetryFailedParams, RunSeeds, RunSeedsAdded, RunSeedsParams, SampleCrawlParams, SampleCrawlResult, SinkDeliver, SinkDeliverParams, SinkList, SinkListParams, SinkProbe, SinkProbeParams } from "./types.ts";
+import type { BatchAppendParams, BatchAppended, BatchDeliverParams, BatchDeliveriesPage, BatchRetried, BatchRetryParams, BatchSnapshotPage, BatchSnapshotParams, BatchStartParams, BatchStarted, CrawlMapParams, CrawlMapResult, CrawlReadParams, CrawlReadResult, CrawlRequestEnqueueLinksByClickingElementsParams, CrawlRequestEnqueueLinksParams, CrawlRequestEnqueueParams, CrawlRequestKeptResponseParams, CrawlRequestKeptResponses, CrawlRequestKeptResponsesParams, CrawlRequestLinks, CrawlRequestLinksParams, CrawlRequestOutcomes, CrawlRequestPushParams, CrawlRequestPushed, CrawlRunHandlerParams, CrawlRunHandlerResult, CrawlRunHookParams, CrawlRunHookResult, CrawlRunReport, CrawlStartParams, CrawlStarted, DatasetList, DatasetListParams, DatasetPage, DatasetPageParams, DatasetQueryParams, DatasetQueryResult, DatasetSearchPage, DatasetSearchParams, Enqueued, EnqueuedLinks, EnqueuedLinksByClickingElements, Export, ExportSaveAsParams, ExportSaved, ExportStreamParams, ExportStreamed, FailedRequests, RecordSearchParams, RecordSearchResult, RecordsRead, RejectedRecords, RetriedFailed, RunAddSeedParams, RunAddSeedsParams, RunExportParams, RunFailedRequestsParams, RunOutcomesParams, RunRecordsParams, RunRejectedRecordsParams, RunReportSoFar, RunRetryFailedParams, RunSeeds, RunSeedsAdded, RunSeedsParams, SampleCrawlParams, SampleCrawlResult, SinkDeliver, SinkDeliverParams, SinkList, SinkListParams, SinkProbe, SinkProbeParams } from "./types.ts";
 import { warnDeprecatedSettings } from "./settings.ts";
 
 /** The params and result of each of Foxhound's operations. */
 export interface FoxhoundOperationTypes {
+  /**
+   * Appends additional inputs to an open live batch Run while intake is open, assigning contiguous immutable input positions without creating orphaned positions on intake closure.
+   *
+   * @experimental
+   */
+  "batch.append": { params: BatchAppendParams; result: BatchAppended };
+  /**
+   * Reads committed batch deliveries in ascending delivery order after an optional continuity cursor, bounded by count and byte limits, with optional waiting while the batch is live.
+   *
+   * @experimental
+   */
+  "batch.deliver": { params: BatchDeliverParams; result: BatchDeliveriesPage };
+  /**
+   * Explicitly retries failed or blocked crawl requests in a batch Run, updating each affected input position's latest outcome when the retry commits without creating new input positions.
+   *
+   * @experimental
+   */
+  "batch.retry": { params: BatchRetryParams; result: BatchRetried };
+  /**
+   * Reads a bounded position-ordered snapshot of a batch Run pinned to page 1's committed delivery upper bound so concurrent appends and retries stay invisible across pages.
+   *
+   * @experimental
+   */
+  "batch.snapshot": { params: BatchSnapshotParams; result: BatchSnapshotPage };
+  /**
+   * Starts an indexed batch Run from a list of inputs, assigning an immutable input position to every input including invalid, refused, and duplicate inputs, and returning one final outcome per input in delivery order or pinned position-ordered snapshots.
+   *
+   * @experimental
+   */
+  "batch.start": { params: BatchStartParams; result: BatchStarted };
   /**
    * Maps allowed sitemaps and seed HTML without visiting candidates, returning classified candidates, source statuses, and bounded omissions.
    *
@@ -217,6 +247,11 @@ const EXPERIMENTAL: EntryMarkers = Object.freeze({ experimental: true, deprecate
 
 /** The registry of Foxhound's operations, with their markers, which a hand-written member serving one warns of through `warnEntry` (ADR 0099). */
 export const foxhoundOperations: Readonly<Record<keyof FoxhoundOperationTypes, EntryMarkers>> = {
+  "batch.append": EXPERIMENTAL,
+  "batch.deliver": EXPERIMENTAL,
+  "batch.retry": EXPERIMENTAL,
+  "batch.snapshot": EXPERIMENTAL,
+  "batch.start": EXPERIMENTAL,
   "crawl.map": EXPERIMENTAL,
   "crawl.read": EXPERIMENTAL,
   "crawl.run_handler": EXPERIMENTAL,
@@ -255,6 +290,11 @@ export const foxhoundOperations: Readonly<Record<keyof FoxhoundOperationTypes, E
 
 /** The name of each of Foxhound's operations in TypeScript form, which the runtime's own errors head a call with (ADR 0079's note of 2026-11-19). */
 export const foxhoundOperationNames: Readonly<Record<keyof FoxhoundOperationTypes, string>> = {
+  "batch.append": "batch.append",
+  "batch.deliver": "batch.deliver",
+  "batch.retry": "batch.retry",
+  "batch.snapshot": "batch.snapshot",
+  "batch.start": "batch.start",
   "crawl.map": "crawl.map",
   "crawl.read": "crawl.read",
   "crawl.run_handler": "crawl.runHandler",
@@ -293,6 +333,11 @@ export const foxhoundOperationNames: Readonly<Record<keyof FoxhoundOperationType
 
 /** The class of each of Foxhound's operations (ADR 0011): after a reconnect, a call in flight is sent again only when it is a read or an idempotent write (ADR 0079). */
 export const foxhoundOperationClasses: Readonly<Record<keyof FoxhoundOperationTypes, "read" | "idempotent_write" | "effect">> = {
+  "batch.append": "effect",
+  "batch.deliver": "read",
+  "batch.retry": "effect",
+  "batch.snapshot": "read",
+  "batch.start": "effect",
   "crawl.map": "read",
   "crawl.read": "effect",
   "crawl.run_handler": "idempotent_write",
@@ -335,6 +380,58 @@ export class FoxhoundOperations {
 
   constructor(caller: Caller<FoxhoundOperationTypes>) {
     this.#caller = caller;
+  }
+
+  /**
+   * Appends additional inputs to an open live batch Run while intake is open, assigning contiguous immutable input positions without creating orphaned positions on intake closure.
+   *
+   * @experimental
+   */
+  batchAppend(params: BatchAppendParams, options: CallOptions = {}): Promise<BatchAppended> {
+    warnExperimental("batch.append");
+    return this.#caller.call("batch.append", params, options);
+  }
+
+  /**
+   * Reads committed batch deliveries in ascending delivery order after an optional continuity cursor, bounded by count and byte limits, with optional waiting while the batch is live.
+   *
+   * @experimental
+   */
+  batchDeliver(params: BatchDeliverParams, options: CallOptions = {}): Promise<BatchDeliveriesPage> {
+    warnExperimental("batch.deliver");
+    return this.#caller.call("batch.deliver", params, options);
+  }
+
+  /**
+   * Explicitly retries failed or blocked crawl requests in a batch Run, updating each affected input position's latest outcome when the retry commits without creating new input positions.
+   *
+   * @experimental
+   */
+  batchRetry(params: BatchRetryParams): Promise<BatchRetried> {
+    warnExperimental("batch.retry");
+    warnDeprecatedSettings(params.settings);
+    return this.#caller.call("batch.retry", params, {});
+  }
+
+  /**
+   * Reads a bounded position-ordered snapshot of a batch Run pinned to page 1's committed delivery upper bound so concurrent appends and retries stay invisible across pages.
+   *
+   * @experimental
+   */
+  batchSnapshot(params: BatchSnapshotParams, options: CallOptions = {}): Promise<BatchSnapshotPage> {
+    warnExperimental("batch.snapshot");
+    return this.#caller.call("batch.snapshot", params, options);
+  }
+
+  /**
+   * Starts an indexed batch Run from a list of inputs, assigning an immutable input position to every input including invalid, refused, and duplicate inputs, and returning one final outcome per input in delivery order or pinned position-ordered snapshots.
+   *
+   * @experimental
+   */
+  batchStart(params: BatchStartParams, options: CallOptions = {}): Promise<BatchStarted> {
+    warnExperimental("batch.start");
+    warnDeprecatedSettings(params.settings);
+    return this.#caller.call("batch.start", params, options);
   }
 
   /**

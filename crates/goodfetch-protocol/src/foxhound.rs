@@ -86,6 +86,7 @@ macro_rules! request_counts_struct {
 
 pub(crate) use request_counts_struct;
 
+pub mod batch;
 pub mod block;
 pub mod continuous;
 pub mod crawl;

@@ -68,6 +68,15 @@ export class CrawlNotImportableError extends ProgramError<"crawl_not_importable"
 }
 
 /**
+ * The delivery cursor is malformed, belongs to a different Run, or no longer matches the Run's committed delivery history (for example after a Checkpoint rollback replaced a committed delivery).
+ */
+export class CursorInvalidError extends ProgramError<"cursor_invalid"> {
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "CursorInvalidError", code: "cursor_invalid", group: "program", retryable: false });
+  }
+}
+
+/**
  * The crawl declares a second Dataset of a name it already declares, so it was not started. The details name the Dataset. Give each Dataset its own name.
  */
 export class DatasetDuplicateError extends ProgramError<"dataset_duplicate"> {
@@ -596,6 +605,7 @@ export const foxhoundErrorClasses: Readonly<Record<string, ErrorClass>> = {
   browser_required: BrowserRequiredError,
   client_gone: ClientGoneError,
   crawl_not_importable: CrawlNotImportableError,
+  cursor_invalid: CursorInvalidError,
   dataset_duplicate: DatasetDuplicateError,
   dataset_key_invalid: DatasetKeyInvalidError,
   dataset_unknown: DatasetUnknownError,
@@ -641,6 +651,7 @@ export type FoxhoundErrorCode =
   | "browser_required"
   | "client_gone"
   | "crawl_not_importable"
+  | "cursor_invalid"
   | "dataset_duplicate"
   | "dataset_key_invalid"
   | "dataset_unknown"
@@ -688,6 +699,7 @@ export type FoxhoundError =
   | BrowserRequiredError
   | ClientGoneError
   | CrawlNotImportableError
+  | CursorInvalidError
   | DatasetDuplicateError
   | DatasetKeyInvalidError
   | DatasetUnknownError

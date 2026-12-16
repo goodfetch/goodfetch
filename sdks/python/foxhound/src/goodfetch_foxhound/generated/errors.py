@@ -68,6 +68,14 @@ class CrawlNotImportableError(ProgramError):
         self.typed_details = details_of(CrawlNotImportableDetails, self.details)
 
 
+class CursorInvalidError(ProgramError):
+    """The delivery cursor is malformed, belongs to a different Run, or no longer matches the Run's committed delivery history (for example after a Checkpoint rollback replaced a committed delivery)."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="cursor_invalid", group="program", retryable=False, **fields)
+
+
 class DatasetDuplicateError(ProgramError):
     """The crawl declares a second Dataset of a name it already declares, so it was not started. The details name the Dataset. Give each Dataset its own name."""
 
@@ -483,6 +491,7 @@ ERROR_CLASSES: Final[Mapping[str, ErrorClass]] = {
     "browser_required": BrowserRequiredError,
     "client_gone": ClientGoneError,
     "crawl_not_importable": CrawlNotImportableError,
+    "cursor_invalid": CursorInvalidError,
     "dataset_duplicate": DatasetDuplicateError,
     "dataset_key_invalid": DatasetKeyInvalidError,
     "dataset_unknown": DatasetUnknownError,

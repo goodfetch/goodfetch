@@ -524,6 +524,16 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "The delivery cursor is malformed, belongs to a different Run, or no longer matches the Run's committed delivery history (for example after a Checkpoint rollback replaced a committed delivery).",
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "cursor_invalid",
+      "product": "foxhound",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
       "description": "The foreground Daemon is draining on `SIGTERM`: it takes no run and checkpoints every live run as resumable, then exits. Start or resume the run on the Daemon that replaces it.",
       "details": {
         "$ref": "#/$defs/DaemonDrainingDetails"
@@ -4366,6 +4376,101 @@
       "reach": "all_surfaces",
       "result": {
         "$ref": "#/$defs/AuditVerified"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "effect",
+      "deprecated": null,
+      "description": "Appends additional inputs to an open live batch Run while intake is open, assigning contiguous immutable input positions without creating orphaned positions on intake closure.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "batch.append",
+      "params": {
+        "$ref": "#/$defs/BatchAppendParams"
+      },
+      "product": "foxhound",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/BatchAppended"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Reads committed batch deliveries in ascending delivery order after an optional continuity cursor, bounded by count and byte limits, with optional waiting while the batch is live.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "batch.deliver",
+      "params": {
+        "$ref": "#/$defs/BatchDeliverParams"
+      },
+      "product": "foxhound",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/BatchDeliveriesPage"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": false,
+      "class": "effect",
+      "deprecated": null,
+      "description": "Explicitly retries failed or blocked crawl requests in a batch Run, updating each affected input position's latest outcome when the retry commits without creating new input positions.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "batch.retry",
+      "params": {
+        "$ref": "#/$defs/BatchRetryParams"
+      },
+      "product": "foxhound",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/BatchRetried"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Reads a bounded position-ordered snapshot of a batch Run pinned to page 1's committed delivery upper bound so concurrent appends and retries stay invisible across pages.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "batch.snapshot",
+      "params": {
+        "$ref": "#/$defs/BatchSnapshotParams"
+      },
+      "product": "foxhound",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/BatchSnapshotPage"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "effect",
+      "deprecated": null,
+      "description": "Starts an indexed batch Run from a list of inputs, assigning an immutable input position to every input including invalid, refused, and duplicate inputs, and returning one final outcome per input in delivery order or pinned position-ordered snapshots.",
+      "events": [],
+      "kind": "opener",
+      "name": "batch.start",
+      "params": {
+        "$ref": "#/$defs/BatchStartParams"
+      },
+      "product": "foxhound",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/BatchStarted"
       },
       "stability": "experimental"
     },

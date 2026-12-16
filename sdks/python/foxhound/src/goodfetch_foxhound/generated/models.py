@@ -130,6 +130,21 @@ class AdmissionDecision(StrEnum):
     """Candidate eligibility could not be verified (e.g. robots.txt unreachable)."""
 
 
+class AdmissionIdentityProof(BaseModel):
+    """
+    Frontier admission-identity evidence proving why one input position
+    correlates with an earlier crawl request (never URL-only joins).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    matched_identity: str
+    """Canonical Frontier identity key matched during admission."""
+
+
 class AttemptEffect(BaseModel):
     """
     One declared Effect observed during a `crawl.run_handler` attempt
@@ -325,6 +340,21 @@ class AutoPartitions(StrEnum):
 
     auto = "auto"
     """One Partition per eligible Group member."""
+
+
+class BatchDeliveryKind(StrEnum):
+    """
+    Classification of one committed delivery event.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    outcome = "outcome"
+    """The position's crawl request (or proven original) reached a terminal outcome."""
+    refused = "refused"
+    """The input was refused at admission without an authorized original crawl request."""
+    invalid_input = "invalid_input"
+    """The input was rejected locally as invalid."""
 
 
 class BrowserRequiredDetails(BaseModel):
@@ -643,6 +673,18 @@ class CrawlReadParams(BaseModel):
     """The URL to read."""
 
 
+class CrawlRequestId(RootModel[str]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
+    root: str
+    """
+    Frontier work-item identifier, distinct from [`InputPosition`]: multiple
+    duplicate input positions may correlate to one proven crawl request ID.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+
 class CrawlRequestKeptResponseParams(BaseModel):
     """
     What `crawl_request.kept_response` takes: the attempt and the URL matcher
@@ -951,6 +993,17 @@ class DatasetSearchParams(BaseModel):
     """
 
 
+class DatasetSequence(RootModel[int]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
+    root: Annotated[int, Field(ge=0)]
+    """
+    Per-Dataset committed Record sequence number (0, 1, or many per position).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+
 class DatasetSummary(BaseModel):
     """
     One Dataset a crawl declares, with what its crawl kept of it.
@@ -1008,6 +1061,19 @@ class DeclaredExtract(BaseModel):
     """The Dataset it pushes into, one the declaration declares."""
     fields: dict[str, PageField]
     """Its named fields, by name, each a value field, a list or rows."""
+
+
+class DeliveryCursor(RootModel[str]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
+    root: str
+    """
+    Opaque delivery-order continuity cursor bound to a Run's committed delivery
+    sequence and history chain digest (invariant across clean writer-epoch moves,
+    invalidated by Checkpoint rollback replacing committed history).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class DiscoveryClickRefusal(BaseModel):
@@ -1906,6 +1972,19 @@ class InFlightWait(BaseModel):
     """
 
 
+class InputPosition(RootModel[int]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
+    root: Annotated[int, Field(ge=0)]
+    """
+    Zero-based immutable slot assigned to each accepted input in a batch.
+    Explicit retries update a position's latest outcome without creating a new
+    position.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+
 class LabelDeclaration(BaseModel):
     """
     One Label a crawl declares (ADRs 0082 and 0093): its Payload's schema
@@ -2395,6 +2474,101 @@ class PaymentMark(BaseModel):
     """The domain paid."""
     scheme: str
     """The payment scheme the site asked through."""
+
+
+class PositionCorrelation1(BaseModel):
+    """
+    Admitted as its own Frontier crawl request.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    crawl_request_id: CrawlRequestId
+    """The admitted Frontier work-item ID."""
+    kind: Literal["admitted"]
+
+
+class PositionCorrelation2(BaseModel):
+    """
+    Proven duplicate of an already admitted Frontier work item within the
+    caller's authority.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    kind: Literal["duplicate_of"]
+    original_crawl_request_id: CrawlRequestId
+    """The original Frontier work-item ID."""
+    original_position: InputPosition | None = None
+    """
+    The original input's position when it belongs to this batch.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+    proof: AdmissionIdentityProof
+    """Frontier admission-identity proof for the duplicate correlation."""
+
+
+class PositionCorrelation3(BaseModel):
+    """
+    Refused by Frontier scope, policy, bounds, or duplicate without an
+    authorized/available original.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    kind: Literal["refused"]
+    reason: NotAddedReason
+    """Why the Frontier did not admit the input."""
+
+
+class PositionCorrelation4(BaseModel):
+    """
+    Rejected locally as an invalid input (for example malformed URL or
+    invalid per-input label/payload).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    kind: Literal["invalid_input"]
+    reason: str
+    """Why the input was invalid."""
+
+
+class PositionCorrelation(
+    RootModel[
+        PositionCorrelation1
+        | PositionCorrelation2
+        | PositionCorrelation3
+        | PositionCorrelation4
+    ]
+):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
+    root: (
+        PositionCorrelation1
+        | PositionCorrelation2
+        | PositionCorrelation3
+        | PositionCorrelation4
+    )
+    """
+    How an accepted [`InputPosition`] correlated with Frontier admission.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class PriorEffectAnswer1(BaseModel):
@@ -4316,6 +4490,192 @@ class AttemptEnd(
     """
 
 
+class BatchDeliverParams(BaseModel):
+    """
+    What `batch.deliver` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+        arbitrary_types_allowed=True,
+    )
+    after: DeliveryCursor | None = None
+    """
+    Opaque delivery cursor to resume after; omitted starts from delivery 1.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+    limit: Annotated[int | None, Field(ge=0)] = None
+    """Maximum delivery items to return in this page."""
+    max_bytes: Annotated[int | None, Field(ge=0)] = None
+    """Maximum serialized bytes for this page's items."""
+    run_id: RunId
+    """Batch Run ID."""
+    wait: bool | None = None
+    """Wait for the next committed delivery while the batch is live."""
+
+
+class BatchInput(BaseModel):
+    """
+    One input in a batch envelope or append call. Even invalid URLs, refused
+    inputs, and duplicates receive an immutable [`InputPosition`].
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    body: HttpBody | None = None
+    """
+    Optional request body.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+    forefront: bool | None = None
+    """Place this request ahead of pending requests for its domain."""
+    headers: dict[str, str] | None = None
+    """Extra request headers."""
+    key: str | None = None
+    """Optional Frontier identity key overriding URL-derived deduplication."""
+    label: str | None = None
+    """Optional Label; defaults to `page` in code-free batches."""
+    method: HttpMethod | None = None
+    """HTTP method; defaults to `GET`."""
+    payload: Any | None = None
+    """Optional Payload checked against the Label's schema."""
+    priority: int | None = None
+    """Request priority within its domain."""
+    url: str
+    """Input URL as submitted."""
+
+
+class BatchInputReceipt(BaseModel):
+    """
+    Per-input admission receipt returned by `batch.start` and `batch.append`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    correlation: PositionCorrelation
+    """Frontier admission correlation for this position."""
+    input_url: str
+    """Input URL as submitted."""
+    position: InputPosition
+    """Immutable zero-based input position."""
+
+
+class BatchRetried(BaseModel):
+    """
+    What `batch.retry` answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    retried_positions: list[InputPosition]
+    """
+    Input positions whose underlying crawl request was re-admitted (no new
+    input positions are created).
+    """
+    retried_requests: Annotated[int, Field(ge=0)]
+    """Number of crawl requests re-admitted."""
+    run_id: RunId
+    """Batch Run ID."""
+
+
+class BatchRetryParams(BaseModel):
+    """
+    What `batch.retry` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+        arbitrary_types_allowed=True,
+    )
+    blocked: bool | None = None
+    """Also retry requests whose latest outcome is `blocked`."""
+    positions: list[InputPosition] | None = None
+    """
+    Optional specific input positions to retry; when empty, retries all
+    failed (and with `blocked: true`, blocked) requests in the batch.
+    """
+    project: ProjectSettings | None = None
+    """
+    Project configuration layer when reopening an ended batch.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+    run_id: RunId
+    """Batch Run ID."""
+    settings: dict[str, Any] | None = None
+    """Run-layer settings when reopening an ended batch."""
+
+
+class BatchSnapshotParams(BaseModel):
+    """
+    What `batch.snapshot` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+        arbitrary_types_allowed=True,
+    )
+    after_position: InputPosition | None = None
+    """
+    Return entries with `position > after_position`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+    limit: Annotated[int | None, Field(ge=0)] = None
+    """Maximum entries to return in this page."""
+    max_bytes: Annotated[int | None, Field(ge=0)] = None
+    """Maximum serialized bytes for this page's entries."""
+    run_id: RunId
+    """Batch Run ID."""
+    through_delivery: Annotated[int | None, Field(ge=0)] = None
+    """Pinned delivery upper bound returned by page 1; omitted opens a fresh view."""
+    through_digest: str | None = None
+    """Hex continuity digest at `through_delivery` returned by page 1."""
+    through_positions: Annotated[int | None, Field(ge=0)] = None
+    """Pinned position count returned by page 1 so concurrent appends stay invisible."""
+
+
+class BatchStarted(BaseModel):
+    """
+    What `batch.start` answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    accepted_positions: Annotated[int, Field(ge=0)]
+    """Number of inputs assigned immutable positions."""
+    initial_upper_bound: Annotated[int, Field(ge=0)]
+    """Highest committed delivery sequence staged at start."""
+    positions: list[BatchInputReceipt]
+    """Per-input admission receipts in ascending [`InputPosition`] order."""
+    run_epoch: Annotated[int, Field(ge=0)]
+    """Writer epoch of the started Run."""
+    run_id: RunId
+    """Run ID of the started batch."""
+
+
 class CandidateSourceOccurrence(BaseModel):
     """
     One occurrence of a candidate in a discovery source, preserving duplicate origins.
@@ -5270,6 +5630,23 @@ class DatasetQueryResult(BaseModel):
     """How many rows the query produced, those not returned counted."""
 
 
+class DatasetRecordRef(BaseModel):
+    """
+    Reference to one committed Record kept in a Dataset (never embeds deleted
+    payloads in continuity evidence).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    dataset: str
+    """Dataset name holding the committed Record."""
+    sequence: DatasetSequence
+    """Sequence number of the committed Record within `dataset`."""
+
+
 class EncodingProvenance(BaseModel):
     """
     The encoding a Record's document was read in, and where it came from
@@ -6074,6 +6451,207 @@ class TransformProvenance(BaseModel):
     """The transform."""
 
 
+class BatchAppendParams(BaseModel):
+    """
+    What `batch.append` takes (SDK only).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+        arbitrary_types_allowed=True,
+    )
+    inputs: list[BatchInput]
+    """Non-empty list of inputs to append while intake is open."""
+    run_id: RunId
+    """Live batch Run ID."""
+
+
+class BatchAppended(BaseModel):
+    """
+    What `batch.append` answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    accepted_positions: Annotated[int, Field(ge=0)]
+    """Number of newly assigned positions."""
+    first_position: InputPosition
+    """First [`InputPosition`] assigned to the appended inputs."""
+    positions: list[BatchInputReceipt]
+    """Per-input receipts for the appended inputs."""
+    run_id: RunId
+    """Batch Run ID."""
+
+
+class BatchDeliveryItem(BaseModel):
+    """
+    One committed delivery event returned by `batch.deliver`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    attempt_superseded: bool | None = None
+    """
+    True when this delivery supersedes an earlier delivery for the same
+    position (for example after an explicit `batch.retry`).
+    """
+    correlation: PositionCorrelation
+    """Frontier admission correlation for this position."""
+    cursor: DeliveryCursor
+    """Opaque continuity cursor at this delivery."""
+    delivery_seq: Annotated[int, Field(ge=0)]
+    """Monotonic 1-based delivery sequence number."""
+    input_url: str
+    """Input URL as submitted."""
+    kind: BatchDeliveryKind
+    """Delivery event classification."""
+    outcome: CrawlRequestOutcome | None = None
+    """
+    Committed crawl request outcome when `kind` is `outcome`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+    position: InputPosition
+    """Immutable input position this delivery answers."""
+    record_refs: list[DatasetRecordRef] | None = None
+    """Committed Dataset Record references produced by this attempt (0, 1, or N)."""
+
+
+class BatchSnapshotEntry(BaseModel):
+    """
+    Latest outcome of one [`InputPosition`] as of a pinned snapshot's upper bound.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    attempt_superseded: bool | None = None
+    """True when the latest delivery as of `through_delivery` superseded an earlier one."""
+    correlation: PositionCorrelation
+    """Frontier admission correlation for this position."""
+    delivery_seq: Annotated[int | None, Field(ge=0)] = None
+    """Latest delivery sequence `<= through_delivery`; absent while pending."""
+    input_url: str
+    """Input URL as submitted."""
+    kind: BatchDeliveryKind | None = None
+    """
+    Delivery classification; absent while pending.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+    outcome: CrawlRequestOutcome | None = None
+    """
+    Latest committed crawl request outcome as of `through_delivery`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+    position: InputPosition
+    """Immutable zero-based input position."""
+    record_refs: list[DatasetRecordRef] | None = None
+    """Committed Dataset Record references for the latest delivery."""
+
+
+class BatchSnapshotPage(BaseModel):
+    """
+    One page of a pinned, position-ordered batch snapshot.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    complete: bool
+    """True when every position in this pinned view has a committed delivery."""
+    entries: list[BatchSnapshotEntry]
+    """Snapshot entries in strict ascending [`InputPosition`] order."""
+    next_after_position: InputPosition | None = None
+    """
+    Pass as `after_position` alongside `through_delivery`/`through_digest`/`total_positions`
+    to fetch the next page; absent on the final page.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+    run_id: RunId
+    """Batch Run ID."""
+    through_delivery: Annotated[int, Field(ge=0)]
+    """Pinned delivery upper bound for this view."""
+    through_digest: str | None = None
+    """Hex continuity digest at `through_delivery` (`None` when `through_delivery == 0`)."""
+    total_positions: Annotated[int, Field(ge=0)]
+    """Total positions visible in this pinned view."""
+
+
+class BatchStartParams(BaseModel):
+    """
+    What `batch.start` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+        arbitrary_types_allowed=True,
+    )
+    checkpoint: str | None = None
+    """Optional Checkpoint path to resume from (requires `run_id`)."""
+    datasets: list[DatasetDeclaration] | None = None
+    """Declared Datasets for handler-served batches (SDK only; omitted on MCP)."""
+    detached: bool | None = None
+    """Detach on an eligible Daemon for an autonomous code-free batch."""
+    extraction: CrawlExtraction | None = None
+    """
+    Code-free extraction settings; defaults to Markdown with `follow: "none"`
+    when omitted and no `labels` or `datasets` are declared.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+    hooks: list[CrawlHookDeclaration] | None = None
+    """Hooks in code for SDK batches (SDK only; omitted on MCP)."""
+    inputs: list[BatchInput]
+    """Non-empty list of inputs to start the batch with."""
+    labels: dict[str, LabelDeclaration] | None = None
+    """Declared Labels for handler-served batches (SDK only; omitted on MCP)."""
+    limits: list[RunLimit] | None = None
+    """Run Limits."""
+    project: ProjectSettings | None = None
+    """
+    Project configuration layer.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+    recording: Recording | None = None
+    """
+    Response recording configuration.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+    recording_bytes: str | None = None
+    """Base64 replay recording bytes from the client machine."""
+    run_id: Annotated[
+        str | None, Field(pattern="^[a-z0-9]([a-z0-9._-]{0,126}[a-z0-9])?$")
+    ] = None
+    """Optional Run ID."""
+    settings: dict[str, Any] | None = None
+    """Run-layer settings."""
+    tags: Tags | None = None
+    """Opaque Run tags."""
+    timeout: Annotated[int | None, Field(ge=0)] = None
+    """Run lifetime timeout in milliseconds (`null` for unbounded)."""
+
+
 class CrawlHookHandleParams(BaseModel):
     """
     What `crawl_hook.handle` gives the program: one call of one Hook, for
@@ -6845,6 +7423,31 @@ class SinkList(BaseModel):
     )
     sinks: list[SinkListEntry]
     """Each Sink, in name order."""
+
+
+class BatchDeliveriesPage(BaseModel):
+    """
+    One page of committed deliveries answered by `batch.deliver`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    ended: bool
+    """True when the batch has ended and no further committed deliveries remain."""
+    items: list[BatchDeliveryItem]
+    """Committed delivery items in strict ascending `delivery_seq` order."""
+    next: DeliveryCursor | None = None
+    """
+    Cursor to pass as `after` on the next call.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+    run_id: RunId
+    """Batch Run ID."""
 
 
 class CrawlDeclaration(BaseModel):

@@ -159,57 +159,6 @@ export type BlockCause =
  */
 export type AutoPartitions = "auto";
 /**
- * A tier that fetches a crawl request's document (ADR 0020), from the
- * cheapest up.
- *
- * A value this package does not know, which a newer engine may send, is kept as received (ADR 0079).
- *
- * - `http`: An HTTP request, over reqwest in `standard` and `identified` Sessions.
- * - `discovered_api`: The site's own API, found from its pages.
- * - `browser_fetch`: A request sent from a browser page's context.
- * - `light_browser`: A browser that runs scripts without layout.
- * - `browser`: Collie's browser page.
- *
- * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
- * via the `definition` "FetchTier".
- */
-export type FetchTier = "http" | "discovered_api" | "browser_fetch" | "light_browser" | "browser" | (string & {});
-/**
- * Kind of discovery source that produced a candidate or was read.
- *
- * @experimental
- *
- * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
- * via the `definition` "MapSourceKind".
- */
-export type MapSourceKind = "seed" | "seed_html" | "sitemap" | "robots_txt";
-/**
- * The kind of an invalid-certificate exception (ADR 0042).
- *
- * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
- * via the `definition` "CertificateExceptionKind".
- */
-export type CertificateExceptionKind = "trust_on_first_use" | "any";
-/**
- * A crawl's URL pattern (ADRs 0081, 0117 and 0120): a glob string (such as
- * `** /products/**`), kept as a plain string for readability in project and
- * configuration files, or an explicit [`UrlMatcher`]
- * (`{ "kind": "glob" | "regex", "pattern": "..." }`) reusing Collie's tagged
- * matcher shape for regular expressions in the `regex` crate's syntax.
- *
- * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
- * via the `definition` "LinkPattern".
- */
-export type LinkPattern = string | UrlMatcher;
-/**
- * What a crawl starts from (ADR 0093): a request, a sitemap seed, or a
- * syndication seed, which seeds the entries of an RSS or Atom feed.
- *
- * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
- * via the `definition` "Seed".
- */
-export type Seed = RequestSeed | SitemapSeed | SyndicationSeed;
-/**
  * The body a crawl request is sent with (ADR 0093): its bytes in Base64 (RFC 4648, with padding).
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
@@ -224,97 +173,71 @@ export type HttpBody = string;
  */
 export type HttpMethod = string;
 /**
- * Which pages a code-free crawl fetches beyond its seeds.
+ * Zero-based immutable slot assigned to each accepted input in a batch.
+ * Explicit retries update a position's latest outcome without creating a new
+ * position.
  *
  * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
- * via the `definition` "ExtractionFollow".
+ * via the `definition` "InputPosition".
  */
-export type ExtractionFollow = "scope" | "sitemap" | "none";
+export type InputPosition = number;
 /**
- * A stage whose answer changes the work, where a crawl's Hooks in code
- * run (ADR 0104), by the catalog's name. The observe-only stages reach
- * Plugins and Script Hooks only.
- *
- * A value this package does not know, which a newer engine may send, is kept as received (ADR 0079).
- *
- * - `before_request`: Before each fetch of a request, its retries included.
- * - `after_response`: After the request's final response, redirects followed.
- * - `before_navigation`: Before a navigation to the request's URL, on the tiers that navigate.
- * - `after_navigation`: After that navigation.
- * - `page_ready`: Just before the handler, with its page, on every tier.
- * - `before_record_commit`: Before each Record the attempt staged commits.
- *
- * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
- * via the `definition` "CrawlHookStage".
- */
-export type CrawlHookStage =
-  | "before_request"
-  | "after_response"
-  | "before_navigation"
-  | "after_navigation"
-  | "page_ready"
-  | "before_record_commit"
-  | (string & {});
-/**
- * How a Hook ended the work with a non-returning call in place of returning
- * a change (ADRs 0103, 0104 and 0109).
+ * How an accepted [`InputPosition`] correlated with Frontier admission.
  *
  * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
- * via the `definition` "CrawlHookEnding".
+ * via the `definition` "PositionCorrelation".
  */
-export type CrawlHookEnding =
+export type PositionCorrelation =
   | {
-      kind: "skip";
       /**
-       * Why the Hook skipped the request.
+       * The admitted Frontier work-item ID.
        */
-      message: string;
+      crawlRequestId: CrawlRequestId;
+      kind: "admitted";
     }
   | {
+      kind: "duplicate_of";
       /**
-       * The Block cause the Hook diagnosed.
+       * The original Frontier work-item ID.
        */
-      cause: BlockCause;
-      kind: "block";
+      originalCrawlRequestId: CrawlRequestId;
       /**
-       * Optional diagnostic message.
+       * The original input's position when it belongs to this batch.
        */
-      message?: string | null;
+      originalPosition?: InputPosition | null;
+      /**
+       * Frontier admission-identity proof for the duplicate correlation.
+       */
+      proof: AdmissionIdentityProof;
     }
   | {
-      kind: "retry";
+      kind: "refused";
       /**
-       * Why the Hook asked to retry the attempt.
+       * Why the Frontier did not admit the input.
        */
-      message: string;
+      reason: NotAddedReason;
     }
   | {
-      kind: "drop";
+      kind: "invalid_input";
       /**
-       * Why the Hook dropped the Record.
-       */
-      reason: string;
-    }
-  | {
-      kind: "reject";
-      /**
-       * Why the Hook rejected the Record.
+       * Why the input was invalid.
        */
       reason: string;
     };
 /**
- * Which discovery sources `crawl.map` reads.
+ * Frontier work-item identifier, distinct from [`InputPosition`]: multiple
+ * duplicate input positions may correlate to one proven crawl request ID.
  *
  * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
- * via the `definition` "MapSources".
+ * via the `definition` "CrawlRequestId".
  */
-export type MapSources = "sitemaps_and_seed" | "sitemaps_only";
+export type CrawlRequestId = string;
 /**
  * Why the Frontier did not add a request (ADRs 0079, 0093 and 0120): an
  * open enumeration, so a reason a newer engine gives reads as received.
@@ -362,39 +285,25 @@ export type NotAddedReason =
   | "link_limit"
   | (string & {});
 /**
- * Why sources or candidates were omitted from the map.
+ * Opaque delivery-order continuity cursor bound to a Run's committed delivery
+ * sequence and history chain digest (invariant across clean writer-epoch moves,
+ * invalidated by Checkpoint rollback replacing committed history).
  *
  * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
- * via the `definition` "MapOmissionKind".
+ * via the `definition` "DeliveryCursor".
  */
-export type MapOmissionKind =
-  | "max_sitemap_depth"
-  | "max_sitemap_requests"
-  | "max_sitemap_bytes"
-  | "max_candidates"
-  | "policy_excluded"
-  | "source_failed"
-  | "source_malformed";
+export type DeliveryCursor = string;
 /**
- * Outcome of reading one discovery source.
+ * Classification of one committed delivery event.
  *
  * @experimental
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
- * via the `definition` "MapSourceOutcome".
+ * via the `definition` "BatchDeliveryKind".
  */
-export type MapSourceOutcome = "read" | "valid_empty" | "failed" | "malformed" | "policy_excluded" | "limit_omitted";
-/**
- * Overall discovery outcome of `crawl.map`.
- *
- * @experimental
- *
- * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
- * via the `definition` "MapStatus".
- */
-export type MapStatus = "complete" | "empty" | "unavailable" | "partial" | "truncated";
+export type BatchDeliveryKind = "outcome" | "refused" | "invalid_input";
 /**
  * How one crawl request ended (ADRs 0079 and 0102). A request that
  * `run.retry_failed` re-admits ends again, and its later outcome
@@ -497,6 +406,192 @@ export type CrawlRequestOutcome1 =
  * via the `definition` "NothingCommitted".
  */
 export type NothingCommitted = "none_pushed" | "none_kept" | "records_off";
+/**
+ * Per-Dataset committed Record sequence number (0, 1, or many per position).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "DatasetSequence".
+ */
+export type DatasetSequence = number;
+/**
+ * Which pages a code-free crawl fetches beyond its seeds.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "ExtractionFollow".
+ */
+export type ExtractionFollow = "scope" | "sitemap" | "none";
+/**
+ * A stage whose answer changes the work, where a crawl's Hooks in code
+ * run (ADR 0104), by the catalog's name. The observe-only stages reach
+ * Plugins and Script Hooks only.
+ *
+ * A value this package does not know, which a newer engine may send, is kept as received (ADR 0079).
+ *
+ * - `before_request`: Before each fetch of a request, its retries included.
+ * - `after_response`: After the request's final response, redirects followed.
+ * - `before_navigation`: Before a navigation to the request's URL, on the tiers that navigate.
+ * - `after_navigation`: After that navigation.
+ * - `page_ready`: Just before the handler, with its page, on every tier.
+ * - `before_record_commit`: Before each Record the attempt staged commits.
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "CrawlHookStage".
+ */
+export type CrawlHookStage =
+  | "before_request"
+  | "after_response"
+  | "before_navigation"
+  | "after_navigation"
+  | "page_ready"
+  | "before_record_commit"
+  | (string & {});
+/**
+ * A tier that fetches a crawl request's document (ADR 0020), from the
+ * cheapest up.
+ *
+ * A value this package does not know, which a newer engine may send, is kept as received (ADR 0079).
+ *
+ * - `http`: An HTTP request, over reqwest in `standard` and `identified` Sessions.
+ * - `discovered_api`: The site's own API, found from its pages.
+ * - `browser_fetch`: A request sent from a browser page's context.
+ * - `light_browser`: A browser that runs scripts without layout.
+ * - `browser`: Collie's browser page.
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "FetchTier".
+ */
+export type FetchTier = "http" | "discovered_api" | "browser_fetch" | "light_browser" | "browser" | (string & {});
+/**
+ * Kind of discovery source that produced a candidate or was read.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "MapSourceKind".
+ */
+export type MapSourceKind = "seed" | "seed_html" | "sitemap" | "robots_txt";
+/**
+ * The kind of an invalid-certificate exception (ADR 0042).
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "CertificateExceptionKind".
+ */
+export type CertificateExceptionKind = "trust_on_first_use" | "any";
+/**
+ * A crawl's URL pattern (ADRs 0081, 0117 and 0120): a glob string (such as
+ * `** /products/**`), kept as a plain string for readability in project and
+ * configuration files, or an explicit [`UrlMatcher`]
+ * (`{ "kind": "glob" | "regex", "pattern": "..." }`) reusing Collie's tagged
+ * matcher shape for regular expressions in the `regex` crate's syntax.
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "LinkPattern".
+ */
+export type LinkPattern = string | UrlMatcher;
+/**
+ * What a crawl starts from (ADR 0093): a request, a sitemap seed, or a
+ * syndication seed, which seeds the entries of an RSS or Atom feed.
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "Seed".
+ */
+export type Seed = RequestSeed | SitemapSeed | SyndicationSeed;
+/**
+ * How a Hook ended the work with a non-returning call in place of returning
+ * a change (ADRs 0103, 0104 and 0109).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "CrawlHookEnding".
+ */
+export type CrawlHookEnding =
+  | {
+      kind: "skip";
+      /**
+       * Why the Hook skipped the request.
+       */
+      message: string;
+    }
+  | {
+      /**
+       * The Block cause the Hook diagnosed.
+       */
+      cause: BlockCause;
+      kind: "block";
+      /**
+       * Optional diagnostic message.
+       */
+      message?: string | null;
+    }
+  | {
+      kind: "retry";
+      /**
+       * Why the Hook asked to retry the attempt.
+       */
+      message: string;
+    }
+  | {
+      kind: "drop";
+      /**
+       * Why the Hook dropped the Record.
+       */
+      reason: string;
+    }
+  | {
+      kind: "reject";
+      /**
+       * Why the Hook rejected the Record.
+       */
+      reason: string;
+    };
+/**
+ * Which discovery sources `crawl.map` reads.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "MapSources".
+ */
+export type MapSources = "sitemaps_and_seed" | "sitemaps_only";
+/**
+ * Why sources or candidates were omitted from the map.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "MapOmissionKind".
+ */
+export type MapOmissionKind =
+  | "max_sitemap_depth"
+  | "max_sitemap_requests"
+  | "max_sitemap_bytes"
+  | "max_candidates"
+  | "policy_excluded"
+  | "source_failed"
+  | "source_malformed";
+/**
+ * Outcome of reading one discovery source.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "MapSourceOutcome".
+ */
+export type MapSourceOutcome = "read" | "valid_empty" | "failed" | "malformed" | "policy_excluded" | "limit_omitted";
+/**
+ * Overall discovery outcome of `crawl.map`.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "MapStatus".
+ */
+export type MapStatus = "complete" | "empty" | "unavailable" | "partial" | "truncated";
 /**
  * The Frontier's answer to a seed or an enqueue (ADRs 0079 and 0093): a
  * value, never an error, since a request is one among many.
@@ -1258,6 +1353,21 @@ export interface FoxhoundTypes {
   [k: string]: unknown;
 }
 /**
+ * Frontier admission-identity evidence proving why one input position
+ * correlates with an earlier crawl request (never URL-only joins).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "AdmissionIdentityProof".
+ */
+export interface AdmissionIdentityProof {
+  /**
+   * Canonical Frontier identity key matched during admission.
+   */
+  matchedIdentity: string;
+}
+/**
  * One declared Effect observed during a `crawl.run_handler` attempt
  * (ADRs 0105 and 0106).
  *
@@ -1375,6 +1485,737 @@ export interface AttemptError {
    * What it said.
    */
   message: string;
+}
+/**
+ * What `batch.append` takes (SDK only).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "BatchAppendParams".
+ */
+export interface BatchAppendParams {
+  /**
+   * Non-empty list of inputs to append while intake is open.
+   */
+  inputs: BatchInput[];
+  /**
+   * Live batch Run ID.
+   */
+  runId: RunId;
+}
+/**
+ * One input in a batch envelope or append call. Even invalid URLs, refused
+ * inputs, and duplicates receive an immutable [`InputPosition`].
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "BatchInput".
+ */
+export interface BatchInput {
+  /**
+   * Optional request body.
+   */
+  body?: HttpBody | null;
+  /**
+   * Place this request ahead of pending requests for its domain.
+   */
+  forefront?: boolean;
+  /**
+   * Extra request headers.
+   */
+  headers?: {
+    [k: string]: string;
+  };
+  /**
+   * Optional Frontier identity key overriding URL-derived deduplication.
+   */
+  key?: string | null;
+  /**
+   * Optional Label; defaults to `page` in code-free batches.
+   */
+  label?: string | null;
+  /**
+   * HTTP method; defaults to `GET`.
+   */
+  method?: HttpMethod;
+  /**
+   * Optional Payload checked against the Label's schema.
+   */
+  payload?: {
+    [k: string]: unknown;
+  };
+  /**
+   * Request priority within its domain.
+   */
+  priority?: number;
+  /**
+   * Input URL as submitted.
+   */
+  url: string;
+}
+/**
+ * What `batch.append` answers.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "BatchAppended".
+ */
+export interface BatchAppended {
+  /**
+   * Number of newly assigned positions.
+   */
+  acceptedPositions: number;
+  /**
+   * First [`InputPosition`] assigned to the appended inputs.
+   */
+  firstPosition: InputPosition;
+  /**
+   * Per-input receipts for the appended inputs.
+   */
+  positions: BatchInputReceipt[];
+  /**
+   * Batch Run ID.
+   */
+  runId: RunId;
+}
+/**
+ * Per-input admission receipt returned by `batch.start` and `batch.append`.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "BatchInputReceipt".
+ */
+export interface BatchInputReceipt {
+  /**
+   * Frontier admission correlation for this position.
+   */
+  correlation: PositionCorrelation;
+  /**
+   * Input URL as submitted.
+   */
+  inputURL: string;
+  /**
+   * Immutable zero-based input position.
+   */
+  position: InputPosition;
+}
+/**
+ * What `batch.deliver` takes.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "BatchDeliverParams".
+ */
+export interface BatchDeliverParams {
+  /**
+   * Opaque delivery cursor to resume after; omitted starts from delivery 1.
+   */
+  after?: DeliveryCursor | null;
+  /**
+   * Maximum delivery items to return in this page.
+   */
+  limit?: number | null;
+  /**
+   * Maximum serialized bytes for this page's items.
+   */
+  maxBytes?: number | null;
+  /**
+   * Batch Run ID.
+   */
+  runId: RunId;
+  /**
+   * Wait for the next committed delivery while the batch is live.
+   */
+  wait?: boolean;
+}
+/**
+ * One page of committed deliveries answered by `batch.deliver`.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "BatchDeliveriesPage".
+ */
+export interface BatchDeliveriesPage {
+  /**
+   * True when the batch has ended and no further committed deliveries remain.
+   */
+  ended: boolean;
+  /**
+   * Committed delivery items in strict ascending `delivery_seq` order.
+   */
+  items: BatchDeliveryItem[];
+  /**
+   * Cursor to pass as `after` on the next call.
+   */
+  next?: DeliveryCursor | null;
+  /**
+   * Batch Run ID.
+   */
+  runId: RunId;
+}
+/**
+ * One committed delivery event returned by `batch.deliver`.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "BatchDeliveryItem".
+ */
+export interface BatchDeliveryItem {
+  /**
+   * True when this delivery supersedes an earlier delivery for the same
+   * position (for example after an explicit `batch.retry`).
+   */
+  attemptSuperseded?: boolean;
+  /**
+   * Frontier admission correlation for this position.
+   */
+  correlation: PositionCorrelation;
+  /**
+   * Opaque continuity cursor at this delivery.
+   */
+  cursor: DeliveryCursor;
+  /**
+   * Monotonic 1-based delivery sequence number.
+   */
+  deliverySeq: number;
+  /**
+   * Input URL as submitted.
+   */
+  inputURL: string;
+  /**
+   * Delivery event classification.
+   */
+  kind: BatchDeliveryKind;
+  /**
+   * Committed crawl request outcome when `kind` is `outcome`.
+   */
+  outcome?: CrawlRequestOutcome | null;
+  /**
+   * Immutable input position this delivery answers.
+   */
+  position: InputPosition;
+  /**
+   * Committed Dataset Record references produced by this attempt (0, 1, or N).
+   */
+  recordRefs?: DatasetRecordRef[];
+}
+/**
+ * The crawl request an outcome ends.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "OutcomeRequest".
+ */
+export interface OutcomeRequest {
+  /**
+   * How many links away from a seed it is: 0 for a seed.
+   */
+  depth: number;
+  /**
+   * Its ID within the Run.
+   */
+  id: string;
+  /**
+   * Its Label.
+   */
+  label: string;
+  /**
+   * Its URL.
+   */
+  url: string;
+}
+/**
+ * A request an attempt's enqueue, `enqueueLinks` call or seed answered
+ * `added`, with its ID, that the attempt's commit did not add (ADR 0093):
+ * the commit admits each staged request again on the run file as it then
+ * stands, and another attempt's commit may have added the request
+ * meanwhile, or a rule learned since refuses it. Its ID names no crawl
+ * request.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "NotAddedAtCommit".
+ */
+export interface NotAddedAtCommit {
+  /**
+   * The crawl request it is a duplicate of, when another request was
+   * admitted under its identity first.
+   */
+  duplicateOf?: string | null;
+  /**
+   * The ID its staging answered.
+   */
+  id: string;
+  /**
+   * Why the commit did not add it.
+   */
+  reason: NotAddedReason;
+  /**
+   * Its URL, as parsed.
+   */
+  url: string;
+}
+/**
+ * What a succeeded request's commit did with its Records in one Dataset
+ * (ADR 0103).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "DatasetRecords".
+ */
+export interface DatasetRecords {
+  /**
+   * How many Records it committed.
+   */
+  committed: number;
+  /**
+   * The Dataset's name.
+   */
+  dataset: string;
+  /**
+   * How many a Hook dropped.
+   */
+  dropped: number;
+  /**
+   * How many a Hook dropped, counted by reason (ADRs 0103 and 0104);
+   * absent when none were dropped.
+   */
+  droppedByReason?: {
+    [k: string]: number;
+  };
+  /**
+   * How many the Dataset's schema or a Hook rejected.
+   */
+  rejected: number;
+}
+/**
+ * Reference to one committed Record kept in a Dataset (never embeds deleted
+ * payloads in continuity evidence).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "DatasetRecordRef".
+ */
+export interface DatasetRecordRef {
+  /**
+   * Dataset name holding the committed Record.
+   */
+  dataset: string;
+  /**
+   * Sequence number of the committed Record within `dataset`.
+   */
+  sequence: DatasetSequence;
+}
+/**
+ * What `batch.retry` answers.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "BatchRetried".
+ */
+export interface BatchRetried {
+  /**
+   * Input positions whose underlying crawl request was re-admitted (no new
+   * input positions are created).
+   */
+  retriedPositions: InputPosition[];
+  /**
+   * Number of crawl requests re-admitted.
+   */
+  retriedRequests: number;
+  /**
+   * Batch Run ID.
+   */
+  runId: RunId;
+}
+/**
+ * What `batch.retry` takes.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "BatchRetryParams".
+ */
+export interface BatchRetryParams {
+  /**
+   * Also retry requests whose latest outcome is `blocked`.
+   */
+  blocked?: boolean;
+  /**
+   * Optional specific input positions to retry; when empty, retries all
+   * failed (and with `blocked: true`, blocked) requests in the batch.
+   */
+  positions?: InputPosition[];
+  /**
+   * Project configuration layer when reopening an ended batch.
+   */
+  project?: ProjectSettings | null;
+  /**
+   * Batch Run ID.
+   */
+  runId: RunId;
+  /**
+   * Run-layer settings when reopening an ended batch.
+   */
+  settings?: {
+    [k: string]: unknown;
+  };
+}
+/**
+ * Latest outcome of one [`InputPosition`] as of a pinned snapshot's upper bound.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "BatchSnapshotEntry".
+ */
+export interface BatchSnapshotEntry {
+  /**
+   * True when the latest delivery as of `through_delivery` superseded an earlier one.
+   */
+  attemptSuperseded?: boolean;
+  /**
+   * Frontier admission correlation for this position.
+   */
+  correlation: PositionCorrelation;
+  /**
+   * Latest delivery sequence `<= through_delivery`; absent while pending.
+   */
+  deliverySeq?: number | null;
+  /**
+   * Input URL as submitted.
+   */
+  inputURL: string;
+  /**
+   * Delivery classification; absent while pending.
+   */
+  kind?: BatchDeliveryKind | null;
+  /**
+   * Latest committed crawl request outcome as of `through_delivery`.
+   */
+  outcome?: CrawlRequestOutcome | null;
+  /**
+   * Immutable zero-based input position.
+   */
+  position: InputPosition;
+  /**
+   * Committed Dataset Record references for the latest delivery.
+   */
+  recordRefs?: DatasetRecordRef[];
+}
+/**
+ * One page of a pinned, position-ordered batch snapshot.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "BatchSnapshotPage".
+ */
+export interface BatchSnapshotPage {
+  /**
+   * True when every position in this pinned view has a committed delivery.
+   */
+  complete: boolean;
+  /**
+   * Snapshot entries in strict ascending [`InputPosition`] order.
+   */
+  entries: BatchSnapshotEntry[];
+  /**
+   * Pass as `after_position` alongside `through_delivery`/`through_digest`/`total_positions`
+   * to fetch the next page; absent on the final page.
+   */
+  nextAfterPosition?: InputPosition | null;
+  /**
+   * Batch Run ID.
+   */
+  runId: RunId;
+  /**
+   * Pinned delivery upper bound for this view.
+   */
+  throughDelivery: number;
+  /**
+   * Hex continuity digest at `through_delivery` (`None` when `through_delivery == 0`).
+   */
+  throughDigest?: string | null;
+  /**
+   * Total positions visible in this pinned view.
+   */
+  totalPositions: number;
+}
+/**
+ * What `batch.snapshot` takes.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "BatchSnapshotParams".
+ */
+export interface BatchSnapshotParams {
+  /**
+   * Return entries with `position > after_position`.
+   */
+  afterPosition?: InputPosition | null;
+  /**
+   * Maximum entries to return in this page.
+   */
+  limit?: number | null;
+  /**
+   * Maximum serialized bytes for this page's entries.
+   */
+  maxBytes?: number | null;
+  /**
+   * Batch Run ID.
+   */
+  runId: RunId;
+  /**
+   * Pinned delivery upper bound returned by page 1; omitted opens a fresh view.
+   */
+  throughDelivery?: number | null;
+  /**
+   * Hex continuity digest at `through_delivery` returned by page 1.
+   */
+  throughDigest?: string | null;
+  /**
+   * Pinned position count returned by page 1 so concurrent appends stay invisible.
+   */
+  throughPositions?: number | null;
+}
+/**
+ * What `batch.start` takes.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "BatchStartParams".
+ */
+export interface BatchStartParams {
+  /**
+   * Optional Checkpoint path to resume from (requires `run_id`).
+   */
+  checkpoint?: string | null;
+  /**
+   * Declared Datasets for handler-served batches (SDK only; omitted on MCP).
+   */
+  datasets?: DatasetDeclaration[];
+  /**
+   * Detach on an eligible Daemon for an autonomous code-free batch.
+   */
+  detached?: boolean;
+  /**
+   * Code-free extraction settings; defaults to Markdown with `follow: "none"`
+   * when omitted and no `labels` or `datasets` are declared.
+   */
+  extraction?: CrawlExtraction | null;
+  /**
+   * Hooks in code for SDK batches (SDK only; omitted on MCP).
+   */
+  hooks?: CrawlHookDeclaration[];
+  /**
+   * Non-empty list of inputs to start the batch with.
+   */
+  inputs: BatchInput[];
+  /**
+   * Declared Labels for handler-served batches (SDK only; omitted on MCP).
+   */
+  labels?: {
+    [k: string]: LabelDeclaration;
+  };
+  /**
+   * Run Limits.
+   */
+  limits?: RunLimit[];
+  /**
+   * Project configuration layer.
+   */
+  project?: ProjectSettings | null;
+  /**
+   * Response recording configuration.
+   */
+  recording?: Recording | null;
+  /**
+   * Base64 replay recording bytes from the client machine.
+   */
+  recordingBytes?: string | null;
+  /**
+   * Optional Run ID.
+   */
+  runId?: string | null;
+  /**
+   * Run-layer settings.
+   */
+  settings?: {
+    [k: string]: unknown;
+  };
+  /**
+   * Opaque Run tags.
+   */
+  tags?: Tags;
+  /**
+   * Run lifetime timeout in milliseconds (`null` for unbounded).
+   */
+  timeout?: number | null;
+}
+/**
+ * One Dataset a crawl declares (ADR 0103): its name, the JSON Schema its
+ * Records are checked against, and the top-level fields that identify one
+ * Record.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "DatasetDeclaration".
+ */
+export interface DatasetDeclaration {
+  /**
+   * The top-level fields that identify one Record, each one the schema
+   * requires; none when no field does.
+   */
+  key?: string[];
+  /**
+   * Its name, unique in the crawl.
+   */
+  name: string;
+  /**
+   * The JSON Schema its Records are checked against, the side the
+   * program's schema parses from; none takes any JSON object (ADR 0082).
+   */
+  schema?: {
+    [k: string]: unknown;
+  };
+}
+/**
+ * What a crawl with no handler reads from each page it fetches (spec
+ * #582's code-free crawls; ADR 0103): the engine declares the Label
+ * [`CODE_FREE_LABEL`] and the Dataset [`CODE_FREE_DATASET`], keyed by
+ * `url`, whose JSON Schema is generated from `formats`, and commits one
+ * Record per page fetched: the page's formats, as `page.formats` answers
+ * them (its `url` the document's, after redirects), its response's
+ * `status` and `fetched_at`, when the engine read it, and its named
+ * `fields`, each read by a locator and given by a Value transform (ADR
+ * 0123).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "CrawlExtraction".
+ */
+export interface CrawlExtraction {
+  /**
+   * The named fields each page's Record holds beside its formats, by
+   * name, which no format's property and neither `status` nor
+   * `fetched_at` may take, each a value field, a list or rows read as
+   * `page.read` reads them (ADR 0147); a field the page does not give
+   * is null, and the Record's Provenance names why (`unread_fields`);
+   * none by default.
+   */
+  fields?: {
+    [k: string]: PageField;
+  };
+  /**
+   * Which pages the crawl fetches beyond its seeds: `scope` by default.
+   */
+  follow?: ExtractionFollow & string;
+  /**
+   * The formats each page's Record holds, as `page.formats` takes them.
+   */
+  formats: FormatsRequest;
+}
+/**
+ * One Hook in code a crawl declares, in `crawl.start`'s `hooks`, which
+ * list them in the order declared: per stage, they run in that order,
+ * after the Hooks named in settings (ADR 0104).
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "CrawlHookDeclaration".
+ */
+export interface CrawlHookDeclaration {
+  /**
+   * At `before_record_commit`, the Datasets whose Records it runs for;
+   * absent for every Dataset.
+   */
+  datasets?: string[] | null;
+  /**
+   * The Labels whose requests it runs for; absent for every Label.
+   */
+  labels?: string[] | null;
+  /**
+   * Its name, which `crawl_hook.handle` and `hook_failed` carry.
+   */
+  name: string;
+  /**
+   * The stage it runs at.
+   */
+  stage: CrawlHookStage;
+}
+/**
+ * One Label a crawl declares (ADRs 0082 and 0093): its Payload's schema
+ * and the settings its requests take over the Run's.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "LabelDeclaration".
+ */
+export interface LabelDeclaration {
+  /**
+   * The JSON Schema its requests' Payloads are checked against, the
+   * side the program's schema parses from; none takes any Payload.
+   */
+  payload?: {
+    [k: string]: unknown;
+  };
+  /**
+   * Its settings, nested by key: those whose scopes include `label`
+   * (ADR 0093), such as `fetch.tier`, `session.page_check`, which judges
+   * its pages in place of the Run's, and `session.source`, which gives
+   * the Label a Session pool of its own; any other key is refused with
+   * `setting_not_applicable`.
+   */
+  settings?: {
+    [k: string]: unknown;
+  };
+}
+/**
+ * What `batch.start` answers.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "BatchStarted".
+ */
+export interface BatchStarted {
+  /**
+   * Number of inputs assigned immutable positions.
+   */
+  acceptedPositions: number;
+  /**
+   * Highest committed delivery sequence staged at start.
+   */
+  initialUpperBound: number;
+  /**
+   * Per-input admission receipts in ascending [`InputPosition`] order.
+   */
+  positions: BatchInputReceipt[];
+  /**
+   * Writer epoch of the started Run.
+   */
+  runEpoch: number;
+  /**
+   * Run ID of the started batch.
+   */
+  runId: RunId;
 }
 /**
  * What `browser_required` details (ADR 0093).
@@ -1535,34 +2376,6 @@ export interface CrawlDeclaration {
    * key's value whole.
    */
   settings?: {
-    [k: string]: unknown;
-  };
-}
-/**
- * One Dataset a crawl declares (ADR 0103): its name, the JSON Schema its
- * Records are checked against, and the top-level fields that identify one
- * Record.
- *
- * @experimental
- *
- * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
- * via the `definition` "DatasetDeclaration".
- */
-export interface DatasetDeclaration {
-  /**
-   * The top-level fields that identify one Record, each one the schema
-   * requires; none when no field does.
-   */
-  key?: string[];
-  /**
-   * Its name, unique in the crawl.
-   */
-  name: string;
-  /**
-   * The JSON Schema its Records are checked against, the side the
-   * program's schema parses from; none takes any JSON object (ADR 0082).
-   */
-  schema?: {
     [k: string]: unknown;
   };
 }
@@ -1799,70 +2612,6 @@ export interface SyndicationSeed {
    * The URL of the RSS 2.0, RSS 1.0 or Atom 1.0 feed.
    */
   syndication: string;
-}
-/**
- * What a crawl with no handler reads from each page it fetches (spec
- * #582's code-free crawls; ADR 0103): the engine declares the Label
- * [`CODE_FREE_LABEL`] and the Dataset [`CODE_FREE_DATASET`], keyed by
- * `url`, whose JSON Schema is generated from `formats`, and commits one
- * Record per page fetched: the page's formats, as `page.formats` answers
- * them (its `url` the document's, after redirects), its response's
- * `status` and `fetched_at`, when the engine read it, and its named
- * `fields`, each read by a locator and given by a Value transform (ADR
- * 0123).
- *
- * @experimental
- *
- * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
- * via the `definition` "CrawlExtraction".
- */
-export interface CrawlExtraction {
-  /**
-   * The named fields each page's Record holds beside its formats, by
-   * name, which no format's property and neither `status` nor
-   * `fetched_at` may take, each a value field, a list or rows read as
-   * `page.read` reads them (ADR 0147); a field the page does not give
-   * is null, and the Record's Provenance names why (`unread_fields`);
-   * none by default.
-   */
-  fields?: {
-    [k: string]: PageField;
-  };
-  /**
-   * Which pages the crawl fetches beyond its seeds: `scope` by default.
-   */
-  follow?: ExtractionFollow & string;
-  /**
-   * The formats each page's Record holds, as `page.formats` takes them.
-   */
-  formats: FormatsRequest;
-}
-/**
- * One Hook in code a crawl declares, in `crawl.start`'s `hooks`, which
- * list them in the order declared: per stage, they run in that order,
- * after the Hooks named in settings (ADR 0104).
- *
- * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
- * via the `definition` "CrawlHookDeclaration".
- */
-export interface CrawlHookDeclaration {
-  /**
-   * At `before_record_commit`, the Datasets whose Records it runs for;
-   * absent for every Dataset.
-   */
-  datasets?: string[] | null;
-  /**
-   * The Labels whose requests it runs for; absent for every Label.
-   */
-  labels?: string[] | null;
-  /**
-   * Its name, which `crawl_hook.handle` and `hook_failed` carry.
-   */
-  name: string;
-  /**
-   * The stage it runs at.
-   */
-  stage: CrawlHookStage;
 }
 /**
  * What `crawl_hook.handle` gives the program: one call of one Hook, for
@@ -2525,98 +3274,6 @@ export interface CrawlReadResult {
   title?: string | null;
 }
 /**
- * The crawl request an outcome ends.
- *
- * @experimental
- *
- * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
- * via the `definition` "OutcomeRequest".
- */
-export interface OutcomeRequest {
-  /**
-   * How many links away from a seed it is: 0 for a seed.
-   */
-  depth: number;
-  /**
-   * Its ID within the Run.
-   */
-  id: string;
-  /**
-   * Its Label.
-   */
-  label: string;
-  /**
-   * Its URL.
-   */
-  url: string;
-}
-/**
- * A request an attempt's enqueue, `enqueueLinks` call or seed answered
- * `added`, with its ID, that the attempt's commit did not add (ADR 0093):
- * the commit admits each staged request again on the run file as it then
- * stands, and another attempt's commit may have added the request
- * meanwhile, or a rule learned since refuses it. Its ID names no crawl
- * request.
- *
- * @experimental
- *
- * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
- * via the `definition` "NotAddedAtCommit".
- */
-export interface NotAddedAtCommit {
-  /**
-   * The crawl request it is a duplicate of, when another request was
-   * admitted under its identity first.
-   */
-  duplicateOf?: string | null;
-  /**
-   * The ID its staging answered.
-   */
-  id: string;
-  /**
-   * Why the commit did not add it.
-   */
-  reason: NotAddedReason;
-  /**
-   * Its URL, as parsed.
-   */
-  url: string;
-}
-/**
- * What a succeeded request's commit did with its Records in one Dataset
- * (ADR 0103).
- *
- * @experimental
- *
- * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
- * via the `definition` "DatasetRecords".
- */
-export interface DatasetRecords {
-  /**
-   * How many Records it committed.
-   */
-  committed: number;
-  /**
-   * The Dataset's name.
-   */
-  dataset: string;
-  /**
-   * How many a Hook dropped.
-   */
-  dropped: number;
-  /**
-   * How many a Hook dropped, counted by reason (ADRs 0103 and 0104);
-   * absent when none were dropped.
-   */
-  droppedByReason?: {
-    [k: string]: number;
-  };
-  /**
-   * How many the Dataset's schema or a Hook rejected.
-   */
-  rejected: number;
-}
-/**
  * What `crawl_request.enqueue_links_by_clicking_elements` takes: a locator on
  * the attempt's browser page whose matched elements are clicked in document
  * order through the guard to discover script-only links (ADR 0093; issue 1087).
@@ -3243,34 +3900,6 @@ export interface CrawlRunHandlerParams {
    * The request URL.
    */
   url: string;
-}
-/**
- * One Label a crawl declares (ADRs 0082 and 0093): its Payload's schema
- * and the settings its requests take over the Run's.
- *
- * @experimental
- *
- * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
- * via the `definition` "LabelDeclaration".
- */
-export interface LabelDeclaration {
-  /**
-   * The JSON Schema its requests' Payloads are checked against, the
-   * side the program's schema parses from; none takes any Payload.
-   */
-  payload?: {
-    [k: string]: unknown;
-  };
-  /**
-   * Its settings, nested by key: those whose scopes include `label`
-   * (ADR 0093), such as `fetch.tier`, `session.page_check`, which judges
-   * its pages in place of the Run's, and `session.source`, which gives
-   * the Label a Session pool of its own; any other key is refused with
-   * `setting_not_applicable`.
-   */
-  settings?: {
-    [k: string]: unknown;
-  };
 }
 /**
  * A saved HTTP response handed directly to `crawl.run_handler` (ADR 0105),

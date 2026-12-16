@@ -14,7 +14,7 @@ from .settings import DEPRECATED_SETTINGS
 
 if TYPE_CHECKING:
     from goodfetch_collie_client.generated.models import PageResponse, RunParams
-    from .models import CrawlMapParams, CrawlMapResult, CrawlReadParams, CrawlReadResult, CrawlRequestEnqueueLinksByClickingElementsParams, CrawlRequestEnqueueLinksParams, CrawlRequestEnqueueParams, CrawlRequestKeptResponseParams, CrawlRequestKeptResponses, CrawlRequestKeptResponsesParams, CrawlRequestLinks, CrawlRequestLinksParams, CrawlRequestOutcomes, CrawlRequestPushParams, CrawlRequestPushed, CrawlRunHandlerParams, CrawlRunHandlerResult, CrawlRunHookParams, CrawlRunHookResult, CrawlRunReport, CrawlStartParams, CrawlStarted, DatasetList, DatasetListParams, DatasetPage, DatasetPageParams, DatasetQueryParams, DatasetQueryResult, DatasetSearchPage, DatasetSearchParams, Enqueued, EnqueuedLinks, EnqueuedLinksByClickingElements, Export, ExportSaveAsParams, ExportSaved, ExportStreamParams, ExportStreamed, FailedRequests, RecordSearchParams, RecordSearchResult, RecordsRead, RejectedRecords, RetriedFailed, RunAddSeedParams, RunAddSeedsParams, RunExportParams, RunFailedRequestsParams, RunOutcomesParams, RunRecordsParams, RunRejectedRecordsParams, RunReportSoFar, RunRetryFailedParams, RunSeeds, RunSeedsAdded, RunSeedsParams, SampleCrawlParams, SampleCrawlResult, SinkDeliver, SinkDeliverParams, SinkList, SinkListParams, SinkProbe, SinkProbeParams
+    from .models import BatchAppendParams, BatchAppended, BatchDeliverParams, BatchDeliveriesPage, BatchRetried, BatchRetryParams, BatchSnapshotPage, BatchSnapshotParams, BatchStartParams, BatchStarted, CrawlMapParams, CrawlMapResult, CrawlReadParams, CrawlReadResult, CrawlRequestEnqueueLinksByClickingElementsParams, CrawlRequestEnqueueLinksParams, CrawlRequestEnqueueParams, CrawlRequestKeptResponseParams, CrawlRequestKeptResponses, CrawlRequestKeptResponsesParams, CrawlRequestLinks, CrawlRequestLinksParams, CrawlRequestOutcomes, CrawlRequestPushParams, CrawlRequestPushed, CrawlRunHandlerParams, CrawlRunHandlerResult, CrawlRunHookParams, CrawlRunHookResult, CrawlRunReport, CrawlStartParams, CrawlStarted, DatasetList, DatasetListParams, DatasetPage, DatasetPageParams, DatasetQueryParams, DatasetQueryResult, DatasetSearchPage, DatasetSearchParams, Enqueued, EnqueuedLinks, EnqueuedLinksByClickingElements, Export, ExportSaveAsParams, ExportSaved, ExportStreamParams, ExportStreamed, FailedRequests, RecordSearchParams, RecordSearchResult, RecordsRead, RejectedRecords, RetriedFailed, RunAddSeedParams, RunAddSeedsParams, RunExportParams, RunFailedRequestsParams, RunOutcomesParams, RunRecordsParams, RunRejectedRecordsParams, RunReportSoFar, RunRetryFailedParams, RunSeeds, RunSeedsAdded, RunSeedsParams, SampleCrawlParams, SampleCrawlResult, SinkDeliver, SinkDeliverParams, SinkList, SinkListParams, SinkProbe, SinkProbeParams
 
 
 class AsyncFoxhoundOperations:
@@ -23,6 +23,53 @@ class AsyncFoxhoundOperations:
     def __init__(self, caller: AsyncCaller) -> None:
         """Takes the runtime that sends each call."""
         self._caller = caller
+
+    async def batch_append(self, params: BatchAppendParams) -> BatchAppended:
+        """Appends additional inputs to an open live batch Run while intake is open, assigning contiguous immutable input positions without creating orphaned positions on intake closure.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("batch.append")
+        from .models import BatchAppended
+        return result_of(BatchAppended, await self._caller.call("batch.append", params))
+
+    async def batch_deliver(self, params: BatchDeliverParams) -> BatchDeliveriesPage:
+        """Reads committed batch deliveries in ascending delivery order after an optional continuity cursor, bounded by count and byte limits, with optional waiting while the batch is live.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("batch.deliver")
+        from .models import BatchDeliveriesPage
+        return result_of(BatchDeliveriesPage, await self._caller.call("batch.deliver", params))
+
+    async def batch_retry(self, params: BatchRetryParams) -> BatchRetried:
+        """Explicitly retries failed or blocked crawl requests in a batch Run, updating each affected input position's latest outcome when the retry commits without creating new input positions.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("batch.retry")
+        warn_deprecated_settings(params.settings, DEPRECATED_SETTINGS)
+        from .models import BatchRetried
+        return result_of(BatchRetried, await self._caller.call("batch.retry", params))
+
+    async def batch_snapshot(self, params: BatchSnapshotParams) -> BatchSnapshotPage:
+        """Reads a bounded position-ordered snapshot of a batch Run pinned to page 1's committed delivery upper bound so concurrent appends and retries stay invisible across pages.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("batch.snapshot")
+        from .models import BatchSnapshotPage
+        return result_of(BatchSnapshotPage, await self._caller.call("batch.snapshot", params))
+
+    async def batch_start(self, params: BatchStartParams) -> BatchStarted:
+        """Starts an indexed batch Run from a list of inputs, assigning an immutable input position to every input including invalid, refused, and duplicate inputs, and returning one final outcome per input in delivery order or pinned position-ordered snapshots.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("batch.start")
+        warn_deprecated_settings(params.settings, DEPRECATED_SETTINGS)
+        from .models import BatchStarted
+        return result_of(BatchStarted, await self._caller.call("batch.start", params))
 
     async def crawl_map(self, params: CrawlMapParams) -> CrawlMapResult:
         """Maps allowed sitemaps and seed HTML without visiting candidates, returning classified candidates, source statuses, and bounded omissions.
@@ -344,6 +391,53 @@ class FoxhoundOperations:
         """Takes the runtime that sends each call."""
         self._caller = caller
 
+    def batch_append(self, params: BatchAppendParams) -> BatchAppended:
+        """Appends additional inputs to an open live batch Run while intake is open, assigning contiguous immutable input positions without creating orphaned positions on intake closure.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("batch.append")
+        from .models import BatchAppended
+        return result_of(BatchAppended, self._caller.call("batch.append", params))
+
+    def batch_deliver(self, params: BatchDeliverParams) -> BatchDeliveriesPage:
+        """Reads committed batch deliveries in ascending delivery order after an optional continuity cursor, bounded by count and byte limits, with optional waiting while the batch is live.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("batch.deliver")
+        from .models import BatchDeliveriesPage
+        return result_of(BatchDeliveriesPage, self._caller.call("batch.deliver", params))
+
+    def batch_retry(self, params: BatchRetryParams) -> BatchRetried:
+        """Explicitly retries failed or blocked crawl requests in a batch Run, updating each affected input position's latest outcome when the retry commits without creating new input positions.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("batch.retry")
+        warn_deprecated_settings(params.settings, DEPRECATED_SETTINGS)
+        from .models import BatchRetried
+        return result_of(BatchRetried, self._caller.call("batch.retry", params))
+
+    def batch_snapshot(self, params: BatchSnapshotParams) -> BatchSnapshotPage:
+        """Reads a bounded position-ordered snapshot of a batch Run pinned to page 1's committed delivery upper bound so concurrent appends and retries stay invisible across pages.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("batch.snapshot")
+        from .models import BatchSnapshotPage
+        return result_of(BatchSnapshotPage, self._caller.call("batch.snapshot", params))
+
+    def batch_start(self, params: BatchStartParams) -> BatchStarted:
+        """Starts an indexed batch Run from a list of inputs, assigning an immutable input position to every input including invalid, refused, and duplicate inputs, and returning one final outcome per input in delivery order or pinned position-ordered snapshots.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("batch.start")
+        warn_deprecated_settings(params.settings, DEPRECATED_SETTINGS)
+        from .models import BatchStarted
+        return result_of(BatchStarted, self._caller.call("batch.start", params))
+
     def crawl_map(self, params: CrawlMapParams) -> CrawlMapResult:
         """Maps allowed sitemaps and seed HTML without visiting candidates, returning classified candidates, source statuses, and bounded omissions.
 
@@ -657,6 +751,11 @@ class FoxhoundOperations:
         return result_of(SinkProbe, self._caller.call("sink.probe", params))
 
 EXPERIMENTAL_OPERATIONS: Final[frozenset[str]] = frozenset({
+    "batch.append",
+    "batch.deliver",
+    "batch.retry",
+    "batch.snapshot",
+    "batch.start",
     "crawl.map",
     "crawl.read",
     "crawl.run_handler",
@@ -698,6 +797,11 @@ DEPRECATED_OPERATIONS: Final[Mapping[str, str]] = {
 """Each deprecated operation, with its deprecation's one text."""
 
 OPERATION_CLASSES: Final[Mapping[str, Literal["read", "idempotent_write", "effect"]]] = {
+    "batch.append": "effect",
+    "batch.deliver": "read",
+    "batch.retry": "effect",
+    "batch.snapshot": "read",
+    "batch.start": "effect",
     "crawl.map": "read",
     "crawl.read": "effect",
     "crawl.run_handler": "idempotent_write",

@@ -281,6 +281,20 @@
         }
       ]
     },
+    "AdmissionIdentityProof": {
+      "description": "Frontier admission-identity evidence proving why one input position\ncorrelates with an earlier crawl request (never URL-only joins).",
+      "properties": {
+        "matched_identity": {
+          "arrived_in": "0.1",
+          "description": "Canonical Frontier identity key matched during admission.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "matched_identity"
+      ],
+      "type": "object"
+    },
     "AllowanceSource": {
       "description": "What set the Memory allowance: the tightest of them (ADR 0040).",
       "oneOf": [
@@ -1544,6 +1558,843 @@
       "required": [
         "code",
         "message"
+      ],
+      "type": "object"
+    },
+    "BatchAppendParams": {
+      "additionalProperties": false,
+      "description": "What `batch.append` takes (SDK only).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "inputs": {
+          "arrived_in": "0.1",
+          "description": "Non-empty list of inputs to append while intake is open.",
+          "items": {
+            "$ref": "#/$defs/BatchInput"
+          },
+          "type": "array"
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "Live batch Run ID."
+        }
+      },
+      "required": [
+        "run_id",
+        "inputs"
+      ],
+      "type": "object"
+    },
+    "BatchAppended": {
+      "description": "What `batch.append` answers.",
+      "properties": {
+        "accepted_positions": {
+          "arrived_in": "0.1",
+          "description": "Number of newly assigned positions.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "first_position": {
+          "$ref": "#/$defs/InputPosition",
+          "arrived_in": "0.1",
+          "description": "First [`InputPosition`] assigned to the appended inputs."
+        },
+        "positions": {
+          "arrived_in": "0.1",
+          "description": "Per-input receipts for the appended inputs.",
+          "items": {
+            "$ref": "#/$defs/BatchInputReceipt"
+          },
+          "type": "array"
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "Batch Run ID."
+        }
+      },
+      "required": [
+        "run_id",
+        "first_position",
+        "accepted_positions",
+        "positions"
+      ],
+      "type": "object"
+    },
+    "BatchDeliverParams": {
+      "additionalProperties": false,
+      "description": "What `batch.deliver` takes.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "after": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DeliveryCursor"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Opaque delivery cursor to resume after; omitted starts from delivery 1."
+        },
+        "limit": {
+          "arrived_in": "0.1",
+          "description": "Maximum delivery items to return in this page.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_bytes": {
+          "arrived_in": "0.1",
+          "description": "Maximum serialized bytes for this page's items.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "Batch Run ID."
+        },
+        "wait": {
+          "arrived_in": "0.1",
+          "description": "Wait for the next committed delivery while the batch is live.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "run_id"
+      ],
+      "type": "object"
+    },
+    "BatchDeliveriesPage": {
+      "description": "One page of committed deliveries answered by `batch.deliver`.",
+      "properties": {
+        "ended": {
+          "arrived_in": "0.1",
+          "description": "True when the batch has ended and no further committed deliveries remain.",
+          "type": "boolean"
+        },
+        "items": {
+          "arrived_in": "0.1",
+          "description": "Committed delivery items in strict ascending `delivery_seq` order.",
+          "items": {
+            "$ref": "#/$defs/BatchDeliveryItem"
+          },
+          "type": "array"
+        },
+        "next": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DeliveryCursor"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Cursor to pass as `after` on the next call."
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "Batch Run ID."
+        }
+      },
+      "required": [
+        "run_id",
+        "items",
+        "ended"
+      ],
+      "type": "object"
+    },
+    "BatchDeliveryItem": {
+      "description": "One committed delivery event returned by `batch.deliver`.",
+      "properties": {
+        "attempt_superseded": {
+          "arrived_in": "0.1",
+          "description": "True when this delivery supersedes an earlier delivery for the same\nposition (for example after an explicit `batch.retry`).",
+          "type": "boolean"
+        },
+        "correlation": {
+          "$ref": "#/$defs/PositionCorrelation",
+          "arrived_in": "0.1",
+          "description": "Frontier admission correlation for this position."
+        },
+        "cursor": {
+          "$ref": "#/$defs/DeliveryCursor",
+          "arrived_in": "0.1",
+          "description": "Opaque continuity cursor at this delivery."
+        },
+        "delivery_seq": {
+          "arrived_in": "0.1",
+          "description": "Monotonic 1-based delivery sequence number.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "input_url": {
+          "arrived_in": "0.1",
+          "description": "Input URL as submitted.",
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/BatchDeliveryKind",
+          "arrived_in": "0.1",
+          "description": "Delivery event classification."
+        },
+        "outcome": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CrawlRequestOutcome"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Committed crawl request outcome when `kind` is `outcome`."
+        },
+        "position": {
+          "$ref": "#/$defs/InputPosition",
+          "arrived_in": "0.1",
+          "description": "Immutable input position this delivery answers."
+        },
+        "record_refs": {
+          "arrived_in": "0.1",
+          "description": "Committed Dataset Record references produced by this attempt (0, 1, or N).",
+          "items": {
+            "$ref": "#/$defs/DatasetRecordRef"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "delivery_seq",
+        "cursor",
+        "position",
+        "input_url",
+        "kind",
+        "correlation"
+      ],
+      "type": "object"
+    },
+    "BatchDeliveryKind": {
+      "description": "Classification of one committed delivery event.",
+      "oneOf": [
+        {
+          "const": "outcome",
+          "description": "The position's crawl request (or proven original) reached a terminal outcome.",
+          "type": "string"
+        },
+        {
+          "const": "refused",
+          "description": "The input was refused at admission without an authorized original crawl request.",
+          "type": "string"
+        },
+        {
+          "const": "invalid_input",
+          "description": "The input was rejected locally as invalid.",
+          "type": "string"
+        }
+      ]
+    },
+    "BatchInput": {
+      "additionalProperties": false,
+      "description": "One input in a batch envelope or append call. Even invalid URLs, refused\ninputs, and duplicates receive an immutable [`InputPosition`].",
+      "properties": {
+        "body": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HttpBody"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Optional request body."
+        },
+        "forefront": {
+          "arrived_in": "0.1",
+          "description": "Place this request ahead of pending requests for its domain.",
+          "type": "boolean"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "arrived_in": "0.1",
+          "description": "Extra request headers.",
+          "type": "object"
+        },
+        "key": {
+          "arrived_in": "0.1",
+          "description": "Optional Frontier identity key overriding URL-derived deduplication.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "label": {
+          "arrived_in": "0.1",
+          "description": "Optional Label; defaults to `page` in code-free batches.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "method": {
+          "$ref": "#/$defs/HttpMethod",
+          "arrived_in": "0.1",
+          "description": "HTTP method; defaults to `GET`."
+        },
+        "payload": {
+          "arrived_in": "0.1",
+          "description": "Optional Payload checked against the Label's schema."
+        },
+        "priority": {
+          "arrived_in": "0.1",
+          "description": "Request priority within its domain.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "Input URL as submitted.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "type": "object"
+    },
+    "BatchInputReceipt": {
+      "description": "Per-input admission receipt returned by `batch.start` and `batch.append`.",
+      "properties": {
+        "correlation": {
+          "$ref": "#/$defs/PositionCorrelation",
+          "arrived_in": "0.1",
+          "description": "Frontier admission correlation for this position."
+        },
+        "input_url": {
+          "arrived_in": "0.1",
+          "description": "Input URL as submitted.",
+          "type": "string"
+        },
+        "position": {
+          "$ref": "#/$defs/InputPosition",
+          "arrived_in": "0.1",
+          "description": "Immutable zero-based input position."
+        }
+      },
+      "required": [
+        "position",
+        "input_url",
+        "correlation"
+      ],
+      "type": "object"
+    },
+    "BatchRetried": {
+      "description": "What `batch.retry` answers.",
+      "properties": {
+        "retried_positions": {
+          "arrived_in": "0.1",
+          "description": "Input positions whose underlying crawl request was re-admitted (no new\ninput positions are created).",
+          "items": {
+            "$ref": "#/$defs/InputPosition"
+          },
+          "type": "array"
+        },
+        "retried_requests": {
+          "arrived_in": "0.1",
+          "description": "Number of crawl requests re-admitted.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "Batch Run ID."
+        }
+      },
+      "required": [
+        "run_id",
+        "retried_requests",
+        "retried_positions"
+      ],
+      "type": "object"
+    },
+    "BatchRetryParams": {
+      "additionalProperties": false,
+      "description": "What `batch.retry` takes.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "blocked": {
+          "arrived_in": "0.1",
+          "description": "Also retry requests whose latest outcome is `blocked`.",
+          "type": "boolean"
+        },
+        "positions": {
+          "arrived_in": "0.1",
+          "description": "Optional specific input positions to retry; when empty, retries all\nfailed (and with `blocked: true`, blocked) requests in the batch.",
+          "items": {
+            "$ref": "#/$defs/InputPosition"
+          },
+          "type": "array"
+        },
+        "project": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Project configuration layer when reopening an ended batch."
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "Batch Run ID."
+        },
+        "settings": {
+          "additionalProperties": true,
+          "arrived_in": "0.1",
+          "description": "Run-layer settings when reopening an ended batch.",
+          "type": "object"
+        }
+      },
+      "required": [
+        "run_id"
+      ],
+      "type": "object"
+    },
+    "BatchSnapshotEntry": {
+      "description": "Latest outcome of one [`InputPosition`] as of a pinned snapshot's upper bound.",
+      "properties": {
+        "attempt_superseded": {
+          "arrived_in": "0.1",
+          "description": "True when the latest delivery as of `through_delivery` superseded an earlier one.",
+          "type": "boolean"
+        },
+        "correlation": {
+          "$ref": "#/$defs/PositionCorrelation",
+          "arrived_in": "0.1",
+          "description": "Frontier admission correlation for this position."
+        },
+        "delivery_seq": {
+          "arrived_in": "0.1",
+          "description": "Latest delivery sequence `<= through_delivery`; absent while pending.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "input_url": {
+          "arrived_in": "0.1",
+          "description": "Input URL as submitted.",
+          "type": "string"
+        },
+        "kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BatchDeliveryKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Delivery classification; absent while pending."
+        },
+        "outcome": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CrawlRequestOutcome"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Latest committed crawl request outcome as of `through_delivery`."
+        },
+        "position": {
+          "$ref": "#/$defs/InputPosition",
+          "arrived_in": "0.1",
+          "description": "Immutable zero-based input position."
+        },
+        "record_refs": {
+          "arrived_in": "0.1",
+          "description": "Committed Dataset Record references for the latest delivery.",
+          "items": {
+            "$ref": "#/$defs/DatasetRecordRef"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "position",
+        "input_url",
+        "correlation"
+      ],
+      "type": "object"
+    },
+    "BatchSnapshotPage": {
+      "description": "One page of a pinned, position-ordered batch snapshot.",
+      "properties": {
+        "complete": {
+          "arrived_in": "0.1",
+          "description": "True when every position in this pinned view has a committed delivery.",
+          "type": "boolean"
+        },
+        "entries": {
+          "arrived_in": "0.1",
+          "description": "Snapshot entries in strict ascending [`InputPosition`] order.",
+          "items": {
+            "$ref": "#/$defs/BatchSnapshotEntry"
+          },
+          "type": "array"
+        },
+        "next_after_position": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/InputPosition"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Pass as `after_position` alongside `through_delivery`/`through_digest`/`total_positions`\nto fetch the next page; absent on the final page."
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "Batch Run ID."
+        },
+        "through_delivery": {
+          "arrived_in": "0.1",
+          "description": "Pinned delivery upper bound for this view.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "through_digest": {
+          "arrived_in": "0.1",
+          "description": "Hex continuity digest at `through_delivery` (`None` when `through_delivery == 0`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "total_positions": {
+          "arrived_in": "0.1",
+          "description": "Total positions visible in this pinned view.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "run_id",
+        "through_delivery",
+        "total_positions",
+        "entries",
+        "complete"
+      ],
+      "type": "object"
+    },
+    "BatchSnapshotParams": {
+      "additionalProperties": false,
+      "description": "What `batch.snapshot` takes.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "after_position": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/InputPosition"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Return entries with `position > after_position`."
+        },
+        "limit": {
+          "arrived_in": "0.1",
+          "description": "Maximum entries to return in this page.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_bytes": {
+          "arrived_in": "0.1",
+          "description": "Maximum serialized bytes for this page's entries.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "Batch Run ID."
+        },
+        "through_delivery": {
+          "arrived_in": "0.1",
+          "description": "Pinned delivery upper bound returned by page 1; omitted opens a fresh view.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "through_digest": {
+          "arrived_in": "0.1",
+          "description": "Hex continuity digest at `through_delivery` returned by page 1.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "through_positions": {
+          "arrived_in": "0.1",
+          "description": "Pinned position count returned by page 1 so concurrent appends stay invisible.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "run_id"
+      ],
+      "type": "object"
+    },
+    "BatchStartParams": {
+      "additionalProperties": false,
+      "description": "What `batch.start` takes.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "checkpoint": {
+          "arrived_in": "0.1",
+          "description": "Optional Checkpoint path to resume from (requires `run_id`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "datasets": {
+          "arrived_in": "0.1",
+          "description": "Declared Datasets for handler-served batches (SDK only; omitted on MCP).",
+          "items": {
+            "$ref": "#/$defs/DatasetDeclaration"
+          },
+          "type": "array"
+        },
+        "detached": {
+          "arrived_in": "0.1",
+          "description": "Detach on an eligible Daemon for an autonomous code-free batch.",
+          "type": "boolean"
+        },
+        "extraction": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CrawlExtraction"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Code-free extraction settings; defaults to Markdown with `follow: \"none\"`\nwhen omitted and no `labels` or `datasets` are declared."
+        },
+        "hooks": {
+          "arrived_in": "0.1",
+          "description": "Hooks in code for SDK batches (SDK only; omitted on MCP).",
+          "items": {
+            "$ref": "#/$defs/CrawlHookDeclaration"
+          },
+          "type": "array"
+        },
+        "inputs": {
+          "arrived_in": "0.1",
+          "description": "Non-empty list of inputs to start the batch with.",
+          "items": {
+            "$ref": "#/$defs/BatchInput"
+          },
+          "type": "array"
+        },
+        "labels": {
+          "additionalProperties": {
+            "$ref": "#/$defs/LabelDeclaration"
+          },
+          "arrived_in": "0.1",
+          "description": "Declared Labels for handler-served batches (SDK only; omitted on MCP).",
+          "type": "object"
+        },
+        "limits": {
+          "arrived_in": "0.1",
+          "description": "Run Limits.",
+          "items": {
+            "$ref": "#/$defs/RunLimit"
+          },
+          "type": "array"
+        },
+        "project": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Project configuration layer."
+        },
+        "recording": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Recording"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Response recording configuration."
+        },
+        "recording_bytes": {
+          "arrived_in": "0.1",
+          "description": "Base64 replay recording bytes from the client machine.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_id": {
+          "arrived_in": "0.1",
+          "description": "Optional Run ID.",
+          "pattern": "^[a-z0-9]([a-z0-9._-]{0,126}[a-z0-9])?$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "settings": {
+          "additionalProperties": true,
+          "arrived_in": "0.1",
+          "description": "Run-layer settings.",
+          "type": "object"
+        },
+        "tags": {
+          "$ref": "#/$defs/Tags",
+          "arrived_in": "0.1",
+          "description": "Opaque Run tags."
+        },
+        "timeout": {
+          "arrived_in": "0.1",
+          "description": "Run lifetime timeout in milliseconds (`null` for unbounded).",
+          "format": "uint64",
+          "minimum": 0,
+          "setting": "timeout.run",
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "inputs"
+      ],
+      "type": "object"
+    },
+    "BatchStarted": {
+      "description": "What `batch.start` answers.",
+      "properties": {
+        "accepted_positions": {
+          "arrived_in": "0.1",
+          "description": "Number of inputs assigned immutable positions.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "initial_upper_bound": {
+          "arrived_in": "0.1",
+          "description": "Highest committed delivery sequence staged at start.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "positions": {
+          "arrived_in": "0.1",
+          "description": "Per-input admission receipts in ascending [`InputPosition`] order.",
+          "items": {
+            "$ref": "#/$defs/BatchInputReceipt"
+          },
+          "type": "array"
+        },
+        "run_epoch": {
+          "arrived_in": "0.1",
+          "description": "Writer epoch of the started Run.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "Run ID of the started batch."
+        }
+      },
+      "required": [
+        "run_id",
+        "run_epoch",
+        "accepted_positions",
+        "initial_upper_bound",
+        "positions"
       ],
       "type": "object"
     },
@@ -6001,6 +6852,10 @@
       },
       "type": "object"
     },
+    "CrawlRequestId": {
+      "description": "Frontier work-item identifier, distinct from [`InputPosition`]: multiple\nduplicate input positions may correlate to one proven crawl request ID.",
+      "type": "string"
+    },
     "CrawlRequestKeptResponseParams": {
       "additionalProperties": false,
       "description": "What `crawl_request.kept_response` takes: the attempt and the URL matcher\nto wait for among the responses kept for the request's navigation\n(ADR 0110).",
@@ -8361,6 +9216,26 @@
       ],
       "type": "object"
     },
+    "DatasetRecordRef": {
+      "description": "Reference to one committed Record kept in a Dataset (never embeds deleted\npayloads in continuity evidence).",
+      "properties": {
+        "dataset": {
+          "arrived_in": "0.1",
+          "description": "Dataset name holding the committed Record.",
+          "type": "string"
+        },
+        "sequence": {
+          "$ref": "#/$defs/DatasetSequence",
+          "arrived_in": "0.1",
+          "description": "Sequence number of the committed Record within `dataset`."
+        }
+      },
+      "required": [
+        "dataset",
+        "sequence"
+      ],
+      "type": "object"
+    },
     "DatasetRecords": {
       "description": "What a succeeded request's commit did with its Records in one Dataset\n(ADR 0103).",
       "properties": {
@@ -8488,6 +9363,12 @@
         "text"
       ],
       "type": "object"
+    },
+    "DatasetSequence": {
+      "description": "Per-Dataset committed Record sequence number (0, 1, or many per position).",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
     },
     "DatasetSummary": {
       "description": "One Dataset a crawl declares, with what its crawl kept of it.",
@@ -8810,6 +9691,10 @@
         "name"
       ],
       "type": "object"
+    },
+    "DeliveryCursor": {
+      "description": "Opaque delivery-order continuity cursor bound to a Run's committed delivery\nsequence and history chain digest (invariant across clean writer-epoch moves,\ninvalidated by Checkpoint rollback replacing committed history).",
+      "type": "string"
     },
     "DetachUnsupportedDetails": {
       "description": "What `detach_unsupported`'s details hold.",
@@ -13663,6 +14548,12 @@
         "content_base64"
       ],
       "type": "object"
+    },
+    "InputPosition": {
+      "description": "Zero-based immutable slot assigned to each accepted input in a batch.\nExplicit retries update a position's latest outcome without creating a new\nposition.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
     },
     "InstalledPluginApprovals": {
       "description": "The Operator policy approval state recorded for an installed Plugin.",
@@ -23379,6 +24270,105 @@
       "description": "An event's position among every event of one engine, which only goes up; for a `page.on` call's own events, among that call's, from 1.",
       "minimum": 0,
       "type": "integer"
+    },
+    "PositionCorrelation": {
+      "description": "How an accepted [`InputPosition`] correlated with Frontier admission.",
+      "oneOf": [
+        {
+          "description": "Admitted as its own Frontier crawl request.",
+          "properties": {
+            "crawl_request_id": {
+              "$ref": "#/$defs/CrawlRequestId",
+              "arrived_in": "0.1",
+              "description": "The admitted Frontier work-item ID."
+            },
+            "kind": {
+              "const": "admitted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "crawl_request_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Proven duplicate of an already admitted Frontier work item within the\ncaller's authority.",
+          "properties": {
+            "kind": {
+              "const": "duplicate_of",
+              "type": "string"
+            },
+            "original_crawl_request_id": {
+              "$ref": "#/$defs/CrawlRequestId",
+              "arrived_in": "0.1",
+              "description": "The original Frontier work-item ID."
+            },
+            "original_position": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/InputPosition"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "arrived_in": "0.1",
+              "description": "The original input's position when it belongs to this batch."
+            },
+            "proof": {
+              "$ref": "#/$defs/AdmissionIdentityProof",
+              "arrived_in": "0.1",
+              "description": "Frontier admission-identity proof for the duplicate correlation."
+            }
+          },
+          "required": [
+            "kind",
+            "original_crawl_request_id",
+            "proof"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Refused by Frontier scope, policy, bounds, or duplicate without an\nauthorized/available original.",
+          "properties": {
+            "kind": {
+              "const": "refused",
+              "type": "string"
+            },
+            "reason": {
+              "$ref": "#/$defs/NotAddedReason",
+              "arrived_in": "0.1",
+              "description": "Why the Frontier did not admit the input."
+            }
+          },
+          "required": [
+            "kind",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Rejected locally as an invalid input (for example malformed URL or\ninvalid per-input label/payload).",
+          "properties": {
+            "kind": {
+              "const": "invalid_input",
+              "type": "string"
+            },
+            "reason": {
+              "arrived_in": "0.1",
+              "description": "Why the input was invalid.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "reason"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "Presence": {
       "description": "Whether the state a Run index row points at is there (ADRs 0031 and\n0036).",
@@ -37416,6 +38406,16 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "The delivery cursor is malformed, belongs to a different Run, or no longer matches the Run's committed delivery history (for example after a Checkpoint rollback replaced a committed delivery).",
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "cursor_invalid",
+      "product": "foxhound",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
       "description": "The foreground Daemon is draining on `SIGTERM`: it takes no run and checkpoints every live run as resumable, then exits. Start or resume the run on the Daemon that replaces it.",
       "details": {
         "$ref": "#/$defs/DaemonDrainingDetails"
@@ -41258,6 +42258,101 @@
       "reach": "all_surfaces",
       "result": {
         "$ref": "#/$defs/AuditVerified"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "effect",
+      "deprecated": null,
+      "description": "Appends additional inputs to an open live batch Run while intake is open, assigning contiguous immutable input positions without creating orphaned positions on intake closure.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "batch.append",
+      "params": {
+        "$ref": "#/$defs/BatchAppendParams"
+      },
+      "product": "foxhound",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/BatchAppended"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Reads committed batch deliveries in ascending delivery order after an optional continuity cursor, bounded by count and byte limits, with optional waiting while the batch is live.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "batch.deliver",
+      "params": {
+        "$ref": "#/$defs/BatchDeliverParams"
+      },
+      "product": "foxhound",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/BatchDeliveriesPage"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": false,
+      "class": "effect",
+      "deprecated": null,
+      "description": "Explicitly retries failed or blocked crawl requests in a batch Run, updating each affected input position's latest outcome when the retry commits without creating new input positions.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "batch.retry",
+      "params": {
+        "$ref": "#/$defs/BatchRetryParams"
+      },
+      "product": "foxhound",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/BatchRetried"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Reads a bounded position-ordered snapshot of a batch Run pinned to page 1's committed delivery upper bound so concurrent appends and retries stay invisible across pages.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "batch.snapshot",
+      "params": {
+        "$ref": "#/$defs/BatchSnapshotParams"
+      },
+      "product": "foxhound",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/BatchSnapshotPage"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "effect",
+      "deprecated": null,
+      "description": "Starts an indexed batch Run from a list of inputs, assigning an immutable input position to every input including invalid, refused, and duplicate inputs, and returning one final outcome per input in delivery order or pinned position-ordered snapshots.",
+      "events": [],
+      "kind": "opener",
+      "name": "batch.start",
+      "params": {
+        "$ref": "#/$defs/BatchStartParams"
+      },
+      "product": "foxhound",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/BatchStarted"
       },
       "stability": "experimental"
     },

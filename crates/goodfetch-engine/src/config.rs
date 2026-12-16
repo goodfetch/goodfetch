@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use goodfetch_protocol::checkpoint::{FILE_WRITE_FAILED, FileWriteFailedDetails, WriteSide};
-use goodfetch_protocol::connection::{CALL_CANCELLED, CLOSED};
+use goodfetch_protocol::connection::{CALL_CANCELLED, CLOSED, CallCancelledDetails, CancelledBy};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::plugin::settings::{PLUGINS, PluginEntry};
 use goodfetch_protocol::settings::edit::{
@@ -34,6 +34,7 @@ use goodfetch_protocol::settings::{
     CONFIG_EXPLAIN, ConfigExplainParams, PluginSettingsSchema, SESSION_SOURCE, SettingsExplanation,
     SettingsLayer,
 };
+use goodfetch_saved_file::{os_code, reason_of};
 use serde_json::{Value, json};
 
 use crate::audit::AuditError;
@@ -54,8 +55,8 @@ pub(crate) fn handlers() -> [Handler; 4] {
     [
         Handler::new(&CONFIG_EXPLAIN, explain),
         Handler::new(&CONFIG_POLICY_READ, policy_read),
-        Handler::new(&CONFIG_POLICY_WRITE, policy_write),
-        Handler::new(&CONFIG_USER_WRITE, user_write),
+        Handler::new(&CONFIG_POLICY_WRITE, policy_write).settling_cancellation(),
+        Handler::new(&CONFIG_USER_WRITE, user_write).settling_cancellation(),
     ]
 }
 
@@ -317,7 +318,11 @@ fn call_error(refused: Refused, context: &CallContext) -> CallError {
         Refused::Cancelled => CallError::new(
             &CALL_CANCELLED,
             "the settings edit was cancelled before replacement, so nothing was written",
-            &json!({ "reason": "cancelled", "applied": false }),
+            &CallCancelledDetails {
+                by: CancelledBy::Client,
+                closed: None,
+                person: None,
+            },
         ),
         Refused::PublishFailed { path, error } => CallError::new(
             &FILE_WRITE_FAILED,
@@ -325,8 +330,8 @@ fn call_error(refused: Refused, context: &CallContext) -> CallError {
                 "the settings edit could not be published before replacement, so nothing was written: {error}"
             ),
             &FileWriteFailedDetails::before_replacement(
-                io_error_reason(error.kind()),
-                error.raw_os_error().map(|code| code.to_string()),
+                reason_of(error.kind()),
+                error.raw_os_error().and_then(os_code).map(str::to_owned),
                 Some(path.display().to_string()),
                 WriteSide::Engine,
             ),
@@ -358,22 +363,6 @@ fn call_error(refused: Refused, context: &CallContext) -> CallError {
             ProtocolFailure::InternalError,
             format!("the settings file was written, but the Audit log cannot record it: {error}"),
         ),
-    }
-}
-
-fn io_error_reason(kind: io::ErrorKind) -> &'static str {
-    match kind {
-        io::ErrorKind::NotFound => "not_found",
-        io::ErrorKind::PermissionDenied => "permission_denied",
-        io::ErrorKind::AlreadyExists => "already_exists",
-        io::ErrorKind::InvalidInput => "invalid_input",
-        io::ErrorKind::InvalidData => "invalid_data",
-        io::ErrorKind::StorageFull => "storage_full",
-        io::ErrorKind::ReadOnlyFilesystem => "read_only_filesystem",
-        io::ErrorKind::IsADirectory => "is_a_directory",
-        io::ErrorKind::NotADirectory => "not_a_directory",
-        io::ErrorKind::Interrupted => "interrupted",
-        _ => "other",
     }
 }
 

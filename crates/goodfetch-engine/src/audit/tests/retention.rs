@@ -876,6 +876,105 @@ async fn weakened_control_batch_is_atomic_single_transaction_and_survives_otlp_o
     );
 }
 
+/// Under `BlockingPolicy::Threads`, `AuditLog::start_pruning` runs settings
+/// recovery on `owner`'s own `BlockingThreads` (not an unawaited `owner.child()`),
+/// so `owner.stop().await` waits for any in-flight blocking recovery thread
+/// before returning (#4941).
+#[test]
+fn start_pruning_recovery_under_threads_blocking_policy_is_awaited_by_owner_stop() {
+    use std::sync::{Arc, mpsc};
+
+    use crate::audit::settings_journal::{SETTINGS_JOURNAL_FILE, SETTINGS_LOCK_FILE};
+    use crate::sync::{AtomicBool, Ordering};
+
+    let env = TestEnv::new();
+    let files = retaining(&env, None);
+    let per_major = files.operator_policy().parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(&per_major).unwrap();
+    std::fs::write(
+        per_major.join(SETTINGS_JOURNAL_FILE),
+        json!({
+            "journal_id": "test-threads-stop",
+            "next_id": 1,
+            "pending": [{
+                "id": 1,
+                "idempotency_key": "settings-edit:test-threads-stop:1",
+                "layer": "user_configuration",
+                "existed_before": false,
+                "digest_before": "sha256:0000",
+                "digest_after": "sha256:1111",
+                "state": "published",
+                "person": "operator",
+                "surface": "kennel",
+                "time": "2026-01-05T09:00:00Z",
+                "kind": "user_configuration_written",
+                "details": { "diff": [] },
+                "diff": []
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Hold `operator-policy.lock` on another thread so the startup recovery
+    // blocking task blocks until we release the lock after calling `stop()`.
+    let lock_path = per_major.join(SETTINGS_LOCK_FILE);
+    let (locked_tx, locked_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let released = Arc::new(AtomicBool::new(false));
+    let released_for_thread = Arc::clone(&released);
+    let holder = std::thread::spawn(move || {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        file.lock().unwrap();
+        locked_tx.send(()).unwrap();
+        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        released_for_thread.store(true, Ordering::SeqCst);
+        drop(file);
+    });
+    locked_rx.recv().unwrap();
+
+    let stopped_early = goodfetch_test_support::real_time_runtime().block_on(async {
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+        let clock = Clock::paused(now().into());
+        let log = AuditLog::of(
+            &Home::new(env.home().to_path_buf()),
+            None,
+            Arc::clone(&owner),
+        )
+        .retained_under(Settings::new(files, Product::Collie, owner.child()));
+        log.start_pruning(clock, &owner);
+
+        // Give the blocking recovery thread a moment to enter `lock_files`.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let stop = owner.stop();
+        tokio::pin!(stop);
+        let stopped_early = tokio::select! {
+            () = &mut stop => true,
+            () = tokio::time::sleep(Duration::from_millis(60)) => false,
+        };
+        release_tx.send(()).unwrap();
+        if !stopped_early {
+            tokio::time::timeout(Duration::from_secs(5), stop)
+                .await
+                .expect("owner.stop() finishes once blocking recovery thread unblocks");
+        }
+        stopped_early
+    });
+
+    holder.join().unwrap();
+    assert!(
+        !stopped_early,
+        "owner.stop() must wait for in-flight blocking recovery threads"
+    );
+    assert!(released.load(Ordering::SeqCst));
+}
+
 /// The kinds of `log`'s entries, in order.
 fn kinds(log: &AuditLog) -> Vec<String> {
     log.export()

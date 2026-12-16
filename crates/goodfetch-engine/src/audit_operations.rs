@@ -26,20 +26,22 @@ pub(crate) fn handlers() -> [Handler; 2] {
 }
 
 async fn export(_: AuditExportParams, context: CallContext) -> Result<AuditExported, CallError> {
+    let blocking = context.engine().owner().blocking_threads();
     context
         .engine()
         .audit()
-        .recover_pending_settings_edits(context.engine().owner())
+        .recover_pending_settings_edits(&blocking)
         .await;
     let entries = on_the_log(&context, AuditLog::export).await?;
     Ok(AuditExported { entries })
 }
 
 async fn verify(_: AuditVerifyParams, context: CallContext) -> Result<AuditVerified, CallError> {
+    let blocking = context.engine().owner().blocking_threads();
     context
         .engine()
         .audit()
-        .recover_pending_settings_edits(context.engine().owner())
+        .recover_pending_settings_edits(&blocking)
         .await;
     on_the_log(&context, AuditLog::verify).await
 }

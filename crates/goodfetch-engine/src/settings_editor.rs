@@ -8,8 +8,13 @@
 //! kept, reads the changed file back and, when the editor resolves, checks
 //! the machine's layers so changed under the host's defaults; it then
 //! replaces the file through one renamed over it ([`durable::replace`]) and
-//! records the change in the Audit log: a change it cannot record stays
-//! made, and the edit answers that it is unrecorded.
+//! records the change in the Audit log: before replacing, it persists
+//! recoverable attribution evidence beside
+//! [`settings_journal::SETTINGS_LOCK_FILE`], and if the Audit log cannot
+//! confirm the append, `edit` answers `Refused::Unrecorded` while
+//! [`SettingsEditor::edit_tracked`] answers typed
+//! [`TrackedRefused::AuditUnconfirmed`] (`settings_audit_unconfirmed`) while
+//! leaving the change effective for later idempotent recovery.
 
 use std::fs::File;
 use std::io;
@@ -25,12 +30,9 @@ use goodfetch_protocol::settings::edit::SettingDiff;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::audit::{
-    AuditError, AuditLog, IntentState, Origin, PendingIntent, SETTINGS_LOCK_FILE,
-    clear_confirmed_settings_intent, ensure_settings_journal_id, lock_settings_files,
-    read_settings_journal, reconcile_prepared_intents, recover_pending_settings_journal,
-    settings_journal_path, settings_target_path, write_settings_journal,
-};
+pub(crate) use crate::audit::settings_journal::PolicyPublicationStatus;
+use crate::audit::settings_journal::{self, DraftIntent, PendingIntent};
+use crate::audit::{AuditError, AuditLog, Origin};
 use crate::composition::CallContext;
 use crate::durable;
 use crate::settings::{
@@ -38,22 +40,6 @@ use crate::settings::{
     operator_policy, policy_version, resolve, set,
 };
 use crate::tasks::TaskOwner;
-
-/// Outcome of inspecting the durable settings recovery journal for a prior
-/// Operator policy transition `digest_before -> digest_after` (#4942).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum PolicyPublicationStatus {
-    /// This actor and surface published `digest_before -> digest_after` and
-    /// its Audit log entry is confirmed.
-    Confirmed,
-    /// This actor and surface published `digest_before -> digest_after`, but
-    /// its Audit log entry is still pending confirmation.
-    PendingUnconfirmed { diff: Vec<SettingDiff> },
-    /// No confirmed or pending publication by this actor and surface proves
-    /// `digest_before -> digest_after` (e.g. an external hand edit or another
-    /// actor's write).
-    Unverified,
-}
 
 /// Why an edit failed on [`SettingsEditor::edit_tracked`]: separates
 /// cancellation, pre-replacement publication failures, and post-replacement
@@ -146,6 +132,7 @@ pub(crate) struct SettingsEditor {
     person: String,
     surface: Surface,
     now: jiff::Timestamp,
+    entropy_nonce: u64,
     cancellation: CancellationToken,
 }
 
@@ -165,6 +152,7 @@ impl SettingsEditor {
             person: context.person(),
             surface: context.surface(),
             now: engine.now(),
+            entropy_nonce: engine.draw_u64(),
             cancellation: context.child_cancellation(),
         }
     }
@@ -207,7 +195,8 @@ impl SettingsEditor {
         T: Send + 'static,
         E: From<Refused> + Send + 'static,
     {
-        recover_pending_settings_journal(&self.settings, &self.audit, &self.owner).await;
+        let blocking = self.owner.blocking_threads();
+        settings_journal::recover_pending(&self.settings, &self.audit, &blocking).await;
         let owner = Arc::clone(&self.owner);
         let (editor, written) = owner
             .blocking(move || {
@@ -255,7 +244,8 @@ impl SettingsEditor {
         if self.cancellation.is_cancelled() {
             return Err(TrackedRefused::Cancelled.into());
         }
-        recover_pending_settings_journal(&self.settings, &self.audit, &self.owner).await;
+        let blocking = self.owner.blocking_threads();
+        settings_journal::recover_pending(&self.settings, &self.audit, &blocking).await;
         if self.cancellation.is_cancelled() {
             return Err(TrackedRefused::Cancelled.into());
         }
@@ -315,16 +305,13 @@ impl SettingsEditor {
             } => {
                 let intent = self
                     .publish_draft(&mut draft, layer, kind, details, Vec::new(), false)
-                    .map_err(|tracked| match tracked {
-                        TrackedRefused::Settings(err) => Refused::Settings(err),
-                        TrackedRefused::PublishFailed { error, .. } => Refused::File(error),
-                        TrackedRefused::Cancelled => Refused::File(io::Error::new(
+                    .map_err(|failed| match failed {
+                        PublishError::Settings(err) => Refused::Settings(err),
+                        PublishError::Failed { error, .. } => Refused::File(error),
+                        PublishError::Cancelled => Refused::File(io::Error::new(
                             io::ErrorKind::Interrupted,
                             "settings edit cancelled before replacement",
                         )),
-                        TrackedRefused::AuditUnconfirmed { error, .. } => {
-                            Refused::File(io::Error::other(error))
-                        }
                     })?;
                 Ok((answer, Some(intent)))
             }
@@ -336,7 +323,7 @@ impl SettingsEditor {
         &self,
         change: impl FnOnce(&mut Draft<'_>) -> Result<TrackedChange<T>, E>,
     ) -> Result<(T, Option<PendingIntent>), E> {
-        let lock_path = folder_of(self.settings.files().operator_policy()).join(SETTINGS_LOCK_FILE);
+        let lock_path = settings_journal::lock_path(&self.settings);
         let _lock = self.lock().map_err(|error| TrackedRefused::PublishFailed {
             path: lock_path,
             error,
@@ -359,7 +346,9 @@ impl SettingsEditor {
                 details,
                 diff,
             } => {
-                let intent = self.publish_draft(&mut draft, layer, kind, details, diff, true)?;
+                let intent = self
+                    .publish_draft(&mut draft, layer, kind, details, diff, true)
+                    .map_err(TrackedRefused::from)?;
                 Ok((answer, Some(intent)))
             }
         }
@@ -368,7 +357,7 @@ impl SettingsEditor {
     /// Validates the drafted changes, checks cancellation, persists a
     /// `Prepared` intent before replacement, replaces the settings file, marks
     /// the intent `Published`, and refreshes the engine's settings snapshot.
-    /// Caller must hold [`LOCK_FILE`]. Blocking.
+    /// Caller must hold [`settings_journal::SETTINGS_LOCK_FILE`]. Blocking.
     fn publish_draft(
         &self,
         draft: &mut Draft<'_>,
@@ -377,20 +366,12 @@ impl SettingsEditor {
         details: Value,
         diff: Vec<SettingDiff>,
         check_cancel: bool,
-    ) -> Result<PendingIntent, TrackedRefused> {
-        let target_path = settings_target_path(&self.settings, layer).to_path_buf();
+    ) -> Result<PendingIntent, PublishError> {
+        let target_path = settings_journal::target_path(&self.settings, layer).to_path_buf();
         let (existed_before, digest_before, digest_after) = {
-            let drafted = draft.drafted(layer).map_err(|refused| match refused {
-                Refused::Settings(err) => TrackedRefused::Settings(err),
-                Refused::File(error) => TrackedRefused::PublishFailed {
-                    path: target_path.clone(),
-                    error,
-                },
-                Refused::Unrecorded(err) => TrackedRefused::PublishFailed {
-                    path: target_path.clone(),
-                    error: io::Error::other(err.to_string()),
-                },
-            })?;
+            let drafted = draft
+                .drafted(layer)
+                .map_err(|refused| publish_refused(&target_path, refused))?;
             drafted.changed = true;
             (
                 drafted.found.is_some(),
@@ -398,63 +379,42 @@ impl SettingsEditor {
                 policy_version(&drafted.text),
             )
         };
-        draft.validate().map_err(|refused| match refused {
-            Refused::Settings(err) => TrackedRefused::Settings(err),
-            Refused::File(error) => TrackedRefused::PublishFailed {
-                path: target_path.clone(),
-                error,
-            },
-            Refused::Unrecorded(err) => TrackedRefused::PublishFailed {
-                path: target_path.clone(),
-                error: io::Error::other(err.to_string()),
-            },
-        })?;
+        draft
+            .validate()
+            .map_err(|refused| publish_refused(&target_path, refused))?;
         if check_cancel && self.cancellation.is_cancelled() {
-            return Err(TrackedRefused::Cancelled);
+            return Err(PublishError::Cancelled);
         }
-        let journal_path = settings_journal_path(&self.settings);
-        let mut journal = read_settings_journal(&journal_path).map_err(|error| {
-            TrackedRefused::PublishFailed {
-                path: journal_path.clone(),
-                error,
-            }
-        })?;
-        reconcile_prepared_intents(&mut journal, &self.settings);
-        ensure_settings_journal_id(&mut journal, &journal_path, self.now);
-        journal.next_id += 1;
-        let id = journal.next_id;
-        let intent = PendingIntent {
-            id,
-            idempotency_key: format!("settings-edit:{}:{id}", journal.journal_id),
-            layer,
-            existed_before,
-            digest_before,
-            digest_after,
-            state: IntentState::Prepared,
-            person: self.person.clone(),
-            surface: self.surface,
-            time: self.now.to_string(),
-            kind: kind.name.to_owned(),
-            details,
-            diff,
-        };
-        journal.pending.push(intent.clone());
+        let journal_path = settings_journal::journal_path(&self.settings);
         // Persist recoverable attribution proof BEFORE replacing the settings
         // file: if proof cannot be stored, refuse before replacement (#4941).
-        write_settings_journal(&journal_path, &journal).map_err(|error| {
-            TrackedRefused::PublishFailed {
-                path: journal_path.clone(),
-                error,
-            }
+        let mut intent = settings_journal::prepare_intent(
+            &self.settings,
+            DraftIntent {
+                layer,
+                existed_before,
+                digest_before,
+                digest_after,
+                person: self.person.clone(),
+                surface: self.surface,
+                now: self.now,
+                entropy_nonce: self.entropy_nonce,
+                kind: kind.name.to_owned(),
+                details,
+                diff,
+            },
+        )
+        .map_err(|error| PublishError::Failed {
+            path: journal_path,
+            error,
         })?;
 
         let replaced = draft.replace_files();
         if let Err((failed_path, error)) = replaced {
-            journal.pending.retain(|entry| entry.id != id);
-            let _ = write_settings_journal(&journal_path, &journal);
+            settings_journal::discard_prepared(&self.settings, intent.id);
             self.settings.refresh_blocking();
             self.settings.notify_written();
-            return Err(TrackedRefused::PublishFailed {
+            return Err(PublishError::Failed {
                 path: failed_path,
                 error,
             });
@@ -463,10 +423,7 @@ impl SettingsEditor {
         // The settings file replacement succeeded. Mark the intent `Published`
         // before releasing the lock so even an immediate later edit or external
         // overwrite cannot lose this original attribution (#4941).
-        if let Some(entry) = journal.pending.iter_mut().find(|entry| entry.id == id) {
-            entry.state = IntentState::Published;
-        }
-        let _ = write_settings_journal(&journal_path, &journal);
+        settings_journal::mark_published(&self.settings, intent.id);
 
         // The engine's own write is seen at once by what reads its snapshot of
         // the machine's settings, the Resource governor and the Audit log
@@ -474,14 +431,13 @@ impl SettingsEditor {
         self.settings.refresh_blocking();
         self.settings.notify_written();
 
-        let mut published = intent;
-        published.state = IntentState::Published;
-        Ok(published)
+        intent.state = settings_journal::IntentState::Published;
+        Ok(intent)
     }
 
     /// The lock beside the Operator policy, held until it drops. Blocking.
     fn lock(&self) -> io::Result<File> {
-        lock_settings_files(&self.settings)
+        settings_journal::lock_files(&self.settings)
     }
 
     /// Records `intent` idempotently into the Audit log and clears it from the
@@ -520,8 +476,41 @@ impl SettingsEditor {
             record_fut.await.map_err(RecordIntentError::Audit)
         };
         outcome?;
-        clear_confirmed_settings_intent(&self.settings, &self.owner, intent).await;
+        let blocking = self.owner.blocking_threads();
+        settings_journal::clear_confirmed(&self.settings, &blocking, intent).await;
         Ok(())
+    }
+}
+
+/// Pre-replacement failure of [`SettingsEditor::publish_draft`]: never
+/// includes post-replacement `AuditUnconfirmed`.
+enum PublishError {
+    Settings(SettingsError),
+    Cancelled,
+    Failed { path: PathBuf, error: io::Error },
+}
+
+impl From<PublishError> for TrackedRefused {
+    fn from(failed: PublishError) -> Self {
+        match failed {
+            PublishError::Settings(err) => Self::Settings(err),
+            PublishError::Cancelled => Self::Cancelled,
+            PublishError::Failed { path, error } => Self::PublishFailed { path, error },
+        }
+    }
+}
+
+fn publish_refused(target_path: &Path, refused: Refused) -> PublishError {
+    match refused {
+        Refused::Settings(err) => PublishError::Settings(err),
+        Refused::File(error) => PublishError::Failed {
+            path: target_path.to_path_buf(),
+            error,
+        },
+        Refused::Unrecorded(err) => PublishError::Failed {
+            path: target_path.to_path_buf(),
+            error: io::Error::other(err.to_string()),
+        },
     }
 }
 
@@ -592,46 +581,18 @@ impl Draft<'_> {
         digest_before: &str,
         digest_after: &str,
     ) -> Result<PolicyPublicationStatus, TrackedRefused> {
-        let journal_path = settings_journal_path(&self.editor.settings);
-        let mut journal = read_settings_journal(&journal_path).map_err(|error| {
-            TrackedRefused::PublishFailed {
-                path: journal_path.clone(),
-                error,
-            }
-        })?;
-        if reconcile_prepared_intents(&mut journal, &self.editor.settings) {
-            let _ = write_settings_journal(&journal_path, &journal);
-        }
-        let same_actor = |person: &str, surface: Surface| {
-            person == self.editor.person && surface == self.editor.surface
-        };
-        if let Some(pending) = journal.pending.iter().find(|entry| {
-            entry.layer == SettingsLayer::OperatorPolicy
-                && entry.state == IntentState::Published
-                && entry.digest_before == digest_before
-                && entry.digest_after == digest_after
-                && same_actor(&entry.person, entry.surface)
-        }) {
-            return Ok(PolicyPublicationStatus::PendingUnconfirmed {
-                diff: pending.diff.clone(),
-            });
-        }
-        let has_other_pending = journal.pending.iter().any(|entry| {
-            entry.layer == SettingsLayer::OperatorPolicy
-                && entry.state == IntentState::Published
-                && entry.digest_before == digest_before
-                && entry.digest_after == digest_after
-        });
-        if !has_other_pending
-            && journal.confirmed_policies.iter().any(|entry| {
-                entry.digest_before == digest_before
-                    && entry.digest_after == digest_after
-                    && same_actor(&entry.person, entry.surface)
-            })
-        {
-            return Ok(PolicyPublicationStatus::Confirmed);
-        }
-        Ok(PolicyPublicationStatus::Unverified)
+        let journal_path = settings_journal::journal_path(&self.editor.settings);
+        settings_journal::policy_publication_status(
+            &self.editor.settings,
+            &self.editor.person,
+            self.editor.surface,
+            digest_before,
+            digest_after,
+        )
+        .map_err(|error| TrackedRefused::PublishFailed {
+            path: journal_path,
+            error,
+        })
     }
 
     /// The Operator policy as drafted so far: as read, or new, before any
@@ -775,7 +736,7 @@ impl Draft<'_> {
             (&self.user_configuration, files.user_configuration()),
         ] {
             if let Some(drafted) = drafted.as_ref().filter(|drafted| drafted.changed) {
-                durable::create_folder(folder_of(path))
+                durable::create_folder(durable::parent_folder(path))
                     .map_err(|error| (path.to_path_buf(), error))?;
                 durable::replace(path, drafted.text.as_bytes())
                     .map_err(|error| (path.to_path_buf(), error))?;
@@ -793,13 +754,6 @@ fn format_of(layer: SettingsLayer) -> &'static Format {
     }
 }
 
-/// The folder of the file at `path`.
-fn folder_of(path: &Path) -> &Path {
-    path.parent()
-        .filter(|folder| !folder.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-}
-
 /// A new settings file of `format`: its version alone.
 fn new_file(format: &Format) -> String {
     format!("version = \"{}\"\n", format.version)
@@ -812,13 +766,5 @@ fn new_file(format: &Format) -> String {
 ///
 /// When the file exists but cannot be read.
 pub(crate) fn read(path: &Path) -> io::Result<Option<String>> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "an edit's file work runs under the engine's blocking policy"
-    )]
-    match std::fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
+    settings_journal::read_optional_text(path)
 }

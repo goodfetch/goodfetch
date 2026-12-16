@@ -12498,6 +12498,18 @@
     "FileWriteFailedDetails": {
       "description": "What `file_write_failed` details.",
       "properties": {
+        "durability": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WriteDurability"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Whether the installed replacement's survival of a power cut is\nuncertain (ADR 0116)."
+        },
         "os_code": {
           "arrived_in": "0.1",
           "description": "The OS's own name for the error, such as `ENOSPC`, or none.",
@@ -12518,6 +12530,11 @@
           "arrived_in": "0.1",
           "description": "Why, as Rust's `io::ErrorKind` name in `snake_case`, such as\n`storage_full` or `read_only_filesystem`, or `other`.",
           "type": "string"
+        },
+        "replaced": {
+          "arrived_in": "0.1",
+          "description": "Whether the new file had already replaced the destination path before\nsynchronization failed (ADR 0116).",
+          "type": "boolean"
         },
         "side": {
           "$ref": "#/$defs/WriteSide",
@@ -42685,6 +42702,16 @@
         {
           "const": "isolated",
           "description": "A world of the engine's own in the page's document, which shares\nits DOM but neither sees nor is seen by the page's scripts.",
+          "type": "string"
+        }
+      ]
+    },
+    "WriteDurability": {
+      "description": "Whether an installed replacement's power-cut survival was confirmed\n(ADR 0116).",
+      "oneOf": [
+        {
+          "const": "uncertain",
+          "description": "The file replaced the destination, but synchronizing its parent folder\nfailed, so survival of a power cut is not confirmed.",
           "type": "string"
         }
       ]

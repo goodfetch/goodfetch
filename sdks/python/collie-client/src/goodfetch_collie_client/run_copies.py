@@ -143,9 +143,11 @@ class AsyncCheckpoint:
         file there; any other engine writes nothing on its own machine and
         sends the file in `$/chunk` notifications of at most 64 KiB, one per
         credit granted with `$/credit`, for the SDK to write. Answers the
-        file's size, its SHA-256 digest and its run epoch. A path that cannot
-        be written raises `path_not_writable`, and full or failing storage
-        `file_write_failed`, leaving the path as it was.
+        file's size, its SHA-256 digest and its run epoch. Before replacement,
+        a path that cannot be written raises `path_not_writable` and full or
+        failing storage `file_write_failed`, leaving the path as it was; if
+        folder synchronization fails after replacement, raises
+        `file_write_failed` with `replaced: true` and `durability: "uncertain"`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
@@ -240,9 +242,11 @@ class Checkpoint:
         file there; any other engine writes nothing on its own machine and
         sends the file in `$/chunk` notifications of at most 64 KiB, one per
         credit granted with `$/credit`, for the SDK to write. Answers the
-        file's size, its SHA-256 digest and its run epoch. A path that cannot
-        be written raises `path_not_writable`, and full or failing storage
-        `file_write_failed`, leaving the path as it was.
+        file's size, its SHA-256 digest and its run epoch. Before replacement,
+        a path that cannot be written raises `path_not_writable` and full or
+        failing storage `file_write_failed`, leaving the path as it was; if
+        folder synchronization fails after replacement, raises
+        `file_write_failed` with `replaced: true` and `durability: "uncertain"`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
@@ -322,9 +326,11 @@ class AsyncRunTrace:
         file there; any other engine writes nothing on its own machine and
         sends the file in `$/chunk` notifications of at most 64 KiB, one per
         credit granted with `$/credit`, for the SDK to write. Answers the
-        file's size and its SHA-256 digest. A path that cannot be written
-        raises `path_not_writable`, and full or failing storage
-        `file_write_failed`, leaving the path as it was.
+        file's size and its SHA-256 digest. Before replacement, a path that
+        cannot be written raises `path_not_writable` and full or failing
+        storage `file_write_failed`, leaving the path as it was; if folder
+        synchronization fails after replacement, raises `file_write_failed`
+        with `replaced: true` and `durability: "uncertain"`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
@@ -404,9 +410,11 @@ class RunTrace:
         file there; any other engine writes nothing on its own machine and
         sends the file in `$/chunk` notifications of at most 64 KiB, one per
         credit granted with `$/credit`, for the SDK to write. Answers the
-        file's size and its SHA-256 digest. A path that cannot be written
-        raises `path_not_writable`, and full or failing storage
-        `file_write_failed`, leaving the path as it was.
+        file's size and its SHA-256 digest. Before replacement, a path that
+        cannot be written raises `path_not_writable` and full or failing
+        storage `file_write_failed`, leaving the path as it was; if folder
+        synchronization fails after replacement, raises `file_write_failed`
+        with `replaced: true` and `durability: "uncertain"`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """

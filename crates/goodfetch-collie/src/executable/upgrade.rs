@@ -44,12 +44,12 @@ pub(super) fn upgrade(
                     "`{}` could not be copied: {message}. What was copied before it stays, and the older major's files are unchanged.",
                     path.display()
                 ),
-                &FileWriteFailedDetails {
-                    reason: "other".to_owned(),
-                    os_code: None,
-                    path: Some(path.display().to_string()),
-                    side: WriteSide::Engine,
-                },
+                &FileWriteFailedDetails::before_replacement(
+                    "other",
+                    None,
+                    Some(path.display().to_string()),
+                    WriteSide::Engine,
+                ),
             );
             return output::fail(failure.to_error_object(), None, json, human);
         }

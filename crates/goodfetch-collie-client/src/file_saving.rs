@@ -220,12 +220,12 @@ fn failure(
         )
     } else {
         Error::file_write_failed(
-            &FileWriteFailedDetails {
-                reason: reason.to_owned(),
-                os_code: os_code.map(str::to_owned),
-                path: Some(shown.to_string()),
-                side: WriteSide::Program,
-            },
+            &FileWriteFailedDetails::before_replacement(
+                reason,
+                os_code.map(str::to_owned),
+                Some(shown.to_string()),
+                WriteSide::Program,
+            ),
             format!(
                 "The file could not be written at `{shown}` ({detail}); the path holds what it held before."
             ),

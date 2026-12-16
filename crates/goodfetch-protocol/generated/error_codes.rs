@@ -316,7 +316,7 @@ impl ErrorCode {
 
     /// `file_write_failed`, in the `unavailable` group, not retryable.
     ///
-    /// The bytes of a file could not be written: no space or quota left, or an I/O error, or any failure where the engine keeps its files. No partial file is left. Free space where the files go, or ask the Daemon's operator, then make the same call again.
+    /// The bytes of a file could not be written, or its folder could not be synced after the file was installed: no space or quota left, an I/O error, any failure where the engine keeps its files, or a post-installation folder-sync failure. Before replacement, no partial file is left and the path holds what it held before. When details carry `replaced: true` and `durability: "uncertain"`, the new file was already installed over the path, survival of a power cut is unconfirmed, and a later writer may have replaced the path since: inspect the destination or issue an explicit new call.
     pub const FILE_WRITE_FAILED: Self = ErrorCode::from_static("file_write_failed");
 
     /// `format_version_unsupported`, in the `unavailable` group, not retryable.

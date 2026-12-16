@@ -10499,6 +10499,19 @@ class World(StrEnum):
     """
 
 
+class WriteDurability(StrEnum):
+    """
+    Whether an installed replacement's power-cut survival was confirmed
+    (ADR 0116).
+    """
+
+    uncertain = "uncertain"
+    """
+    The file replaced the destination, but synchronizing its parent folder
+    failed, so survival of a power cut is not confirmed.
+    """
+
+
 class WriteSide(StrEnum):
     """Whose storage a write failed on (ADR 0116)."""
 
@@ -11820,6 +11833,11 @@ class FileWriteFailedDetails(BaseModel):
     model_config = ConfigDict(
         extra="allow",
     )
+    durability: WriteDurability | None = None
+    """
+    Whether the installed replacement's survival of a power cut is
+    uncertain (ADR 0116).
+    """
     os_code: str | None = None
     """The OS's own name for the error, such as `ENOSPC`, or none."""
     path: str | None = None
@@ -11831,6 +11849,11 @@ class FileWriteFailedDetails(BaseModel):
     """
     Why, as Rust's `io::ErrorKind` name in `snake_case`, such as
     `storage_full` or `read_only_filesystem`, or `other`.
+    """
+    replaced: bool | None = None
+    """
+    Whether the new file had already replaced the destination path before
+    synchronization failed (ADR 0116).
     """
     side: WriteSide
     """Whose storage failed."""

@@ -617,9 +617,11 @@ impl Run {
     /// any other engine writes nothing on its own machine and sends the file
     /// in `$/chunk` notifications of at most 64 KiB, one per credit granted
     /// with `$/credit`, for the SDK to write. A Run that recorded no responses
-    /// raises `recording_invalid`. A path that cannot be written raises
-    /// `path_not_writable`, and full or failing storage `file_write_failed`,
-    /// leaving the path as it was.
+    /// raises `recording_invalid`. Before replacement, a path that cannot be
+    /// written raises `path_not_writable` and full or failing storage
+    /// `file_write_failed`, leaving the path as it was; if folder
+    /// synchronization fails after replacement, raises `file_write_failed`
+    /// with `replaced: true` and `durability: "uncertain"`.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn save_recording(

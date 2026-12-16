@@ -43,6 +43,8 @@ use crate::engine::Engine;
 use crate::run_files::{self, FileKind};
 use crate::run_files_operations::keep_error;
 
+mod publication;
+
 /// Keeps a Download's file in a live Run, as the page's downloads will.
 const KEEP_DOWNLOAD: Operation = Operation {
     name: "test.keep_download",

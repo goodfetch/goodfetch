@@ -303,6 +303,11 @@ fn stdout_failed(error: SaveError) -> ErrorObject {
             reason,
             os_code,
             message,
+        }
+        | SaveError::ReplacedDurabilityUncertain {
+            reason,
+            os_code,
+            message,
         } => (reason, os_code, message),
         SaveError::Cancelled => ("other", None, "the write stopped".to_owned()),
     };
@@ -311,12 +316,12 @@ fn stdout_failed(error: SaveError) -> ErrorObject {
         format!(
             "The Export's bytes could not be written to standard output ({message}); what it holds is incomplete. Free space where it goes, then run the command again."
         ),
-        &FileWriteFailedDetails {
-            reason: reason.to_owned(),
-            os_code: os_code.map(str::to_owned),
-            path: None,
-            side: WriteSide::Program,
-        },
+        &FileWriteFailedDetails::before_replacement(
+            reason,
+            os_code.map(str::to_owned),
+            None,
+            WriteSide::Program,
+        ),
     )
 }
 
@@ -354,22 +359,38 @@ fn save_failed(error: SaveError, path: &Path) -> ErrorObject {
             format!(
                 "The Export could not be written at `{shown}` ({message}); the path holds what it held before. Free space there, then run the command again."
             ),
-            &FileWriteFailedDetails {
-                reason: reason.to_owned(),
-                os_code: os_code.map(str::to_owned),
-                path: Some(shown),
-                side: WriteSide::Program,
-            },
+            &FileWriteFailedDetails::before_replacement(
+                reason,
+                os_code.map(str::to_owned),
+                Some(shown),
+                WriteSide::Program,
+            ),
+        ),
+        SaveError::ReplacedDurabilityUncertain {
+            reason,
+            os_code,
+            message,
+        } => failure(
+            &FILE_WRITE_FAILED,
+            format!(
+                "The Export replaced `{shown}`, but synchronizing its folder failed ({message}); survival of a power cut is not confirmed, and a later writer may have changed that path since. Inspect `{shown}` or run the command again."
+            ),
+            &FileWriteFailedDetails::after_replacement(
+                reason,
+                os_code.map(str::to_owned),
+                Some(shown),
+                WriteSide::Program,
+            ),
         ),
         SaveError::Cancelled => failure(
             &FILE_WRITE_FAILED,
             format!("The Export's write at `{shown}` stopped; the path holds what it held before."),
-            &FileWriteFailedDetails {
-                reason: "other".to_owned(),
-                os_code: None,
-                path: Some(shown),
-                side: WriteSide::Program,
-            },
+            &FileWriteFailedDetails::before_replacement(
+                "other",
+                None,
+                Some(shown),
+                WriteSide::Program,
+            ),
         ),
     }
 }

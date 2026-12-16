@@ -213,12 +213,12 @@ async fn remove_operation(
                         "The Plugin lockfile {} could not be updated after removing `{name_for_lock}` ({error}).",
                         lockfile_for_io.display()
                     ),
-                    &FileWriteFailedDetails {
-                        reason: reason_of(error.kind()).to_owned(),
-                        os_code: error.raw_os_error().and_then(os_code).map(str::to_owned),
-                        path: Some(lockfile_for_io.display().to_string()),
-                        side: WriteSide::Program,
-                    },
+                    &FileWriteFailedDetails::before_replacement(
+                        reason_of(error.kind()),
+                        error.raw_os_error().and_then(os_code).map(str::to_owned),
+                        Some(lockfile_for_io.display().to_string()),
+                        WriteSide::Program,
+                    ),
                 )
             })?;
             Ok(true)

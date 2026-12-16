@@ -979,12 +979,12 @@ fn file_write_failed(
     CallError::new(
         &FILE_WRITE_FAILED,
         message,
-        &FileWriteFailedDetails {
-            reason: reason.to_owned(),
-            os_code: os_code.map(str::to_owned),
-            path: Some(folder.display().to_string()),
-            side: WriteSide::Engine,
-        },
+        &FileWriteFailedDetails::before_replacement(
+            reason,
+            os_code.map(str::to_owned),
+            Some(folder.display().to_string()),
+            WriteSide::Engine,
+        ),
     )
 }
 

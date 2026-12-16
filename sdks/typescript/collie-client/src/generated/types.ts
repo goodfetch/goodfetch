@@ -1444,6 +1444,14 @@ export type FieldTransform =
       timeZone?: string | null;
     };
 /**
+ * Whether an installed replacement's power-cut survival was confirmed
+ * (ADR 0116).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "WriteDurability".
+ */
+export type WriteDurability = "uncertain";
+/**
  * Whose storage a write failed on (ADR 0116).
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -7197,6 +7205,11 @@ export interface FieldMatch {
  */
 export interface FileWriteFailedDetails {
   /**
+   * Whether the installed replacement's survival of a power cut is
+   * uncertain (ADR 0116).
+   */
+  durability?: WriteDurability | null;
+  /**
    * The OS's own name for the error, such as `ENOSPC`, or none.
    */
   osCode?: string | null;
@@ -7210,6 +7223,11 @@ export interface FileWriteFailedDetails {
    * `storage_full` or `read_only_filesystem`, or `other`.
    */
   reason: string;
+  /**
+   * Whether the new file had already replaced the destination path before
+   * synchronization failed (ADR 0116).
+   */
+  replaced?: boolean;
   /**
    * Whose storage failed.
    */

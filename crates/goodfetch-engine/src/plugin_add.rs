@@ -838,12 +838,12 @@ fn store_unwritten(error: &io::Error, store: &PluginStore, name: &str) -> CallEr
             "The Plugin store {} could not take the Plugin `{name}` ({error}): free space there, or make it writable.",
             folder.display()
         ),
-        &FileWriteFailedDetails {
-            reason: reason_of(error.kind()).to_owned(),
-            os_code: error.raw_os_error().and_then(os_code).map(str::to_owned),
-            path: Some(folder.display().to_string()),
-            side: WriteSide::Engine,
-        },
+        &FileWriteFailedDetails::before_replacement(
+            reason_of(error.kind()),
+            error.raw_os_error().and_then(os_code).map(str::to_owned),
+            Some(folder.display().to_string()),
+            WriteSide::Engine,
+        ),
     )
 }
 
@@ -856,12 +856,12 @@ pub(crate) fn unwritten(error: &io::Error, lockfile: &Path, name: &str) -> CallE
             "The Plugin `{name}` is installed, but the Plugin lockfile {} could not pin it ({error}).",
             lockfile.display()
         ),
-        &FileWriteFailedDetails {
-            reason: reason_of(error.kind()).to_owned(),
-            os_code: error.raw_os_error().and_then(os_code).map(str::to_owned),
-            path: Some(lockfile.display().to_string()),
-            side: WriteSide::Program,
-        },
+        &FileWriteFailedDetails::before_replacement(
+            reason_of(error.kind()),
+            error.raw_os_error().and_then(os_code).map(str::to_owned),
+            Some(lockfile.display().to_string()),
+            WriteSide::Program,
+        ),
     )
 }
 

@@ -1,12 +1,16 @@
 //! A kept file written to the program's path under ADR 0116's rule: into a
 //! hidden temporary file beside the path, `.<name>.<random>.partial`, which
-//! is synced, then renamed over the path, missing folders made first and a
-//! file there replaced. Any failure, and a cancellation, removes the
-//! temporary file, so the path holds the whole file or what it held
-//! before. A failure the path causes is told from one of the storage by
-//! `io::ErrorKind`. [`Saving`] writes a path the same way from bytes that
-//! arrive in parts. Its calls block: run them under the owner's blocking
-//! policy.
+//! is synced (and unhidden on Windows), then renamed over the path, missing
+//! folders made first and a file there replaced. Any handled failure or
+//! cancellation before replacement removes the temporary file, so the path
+//! holds what it held before; only an abrupt process kill mid-save may leave
+//! a hidden `.partial` sibling (never at the destination path). If opening or
+//! syncing the parent folder fails after replacement, the new file is already
+//! installed and [`SaveError::ReplacedDurabilityUncertain`] is returned
+//! without rolling back or retrying. A failure the path causes is told from
+//! one of the storage by `io::ErrorKind`. [`Saving`] writes a path the same
+//! way from bytes that arrive in parts. Its calls block: run them under the
+//! owner's blocking policy.
 #![expect(
     clippy::disallowed_methods,
     reason = "its calls block: their callers run them under their owner's blocking policy"
@@ -50,6 +54,19 @@ pub enum SaveError {
     #[error("{message}")]
     Source {
         /// ADR 0116's reason.
+        reason: &'static str,
+        /// The OS's name of the error, where it gives one.
+        os_code: Option<&'static str>,
+        /// What failed, for people.
+        message: String,
+    },
+    /// The new file already replaced the destination path, but opening or
+    /// syncing its parent folder failed, so survival of a power cut is
+    /// unconfirmed: `file_write_failed`, side `program`, `replaced: true`,
+    /// `durability: "uncertain"` (ADR 0116).
+    #[error("{message}")]
+    ReplacedDurabilityUncertain {
+        /// ADR 0116's reason from the underlying folder-open or sync error.
         reason: &'static str,
         /// The OS's name of the error, where it gives one.
         os_code: Option<&'static str>,
@@ -213,7 +230,11 @@ impl Saving {
     pub fn finish(self) -> Result<(), SaveError> {
         self.partial
             .install(|error, doing| classify(&error, doing))?;
-        sync_folder(&self.folder).map_err(|error| classify(&error, "sync the folder"))
+        sync_folder(&self.folder).map_err(|error| SaveError::ReplacedDurabilityUncertain {
+            reason: reason_of(error.kind()),
+            os_code: error.raw_os_error().and_then(os_code),
+            message: format!("could not sync the folder: {error}"),
+        })
     }
 }
 

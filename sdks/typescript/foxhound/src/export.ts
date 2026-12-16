@@ -115,9 +115,11 @@ export class Export {
    * writes nothing on its own machine and sends the file in `$/chunk`
    * notifications of at most 64 KiB, one per credit granted with `$/credit`,
    * for the SDK to write. Answers the file's size, its SHA-256 and the run
-   * epoch the Export was written under. A path that cannot be written raises
-   * `path_not_writable`, and full or failing storage `file_write_failed`,
-   * leaving the path as it was.
+   * epoch the Export was written under. Before replacement, a path that cannot
+   * be written raises `path_not_writable` and full or failing storage
+   * `file_write_failed`, leaving the path as it was; if folder synchronization
+   * fails after replacement, raises `file_write_failed` with `replaced: true`
+   * and `durability: "uncertain"`.
    *
    * @experimental
    */

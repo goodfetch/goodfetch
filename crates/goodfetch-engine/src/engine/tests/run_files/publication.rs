@@ -1,0 +1,476 @@
+//! Saved-file publication boundary tests for Attached `checkpoint.save_as`
+//! and `trace.save_as` (#4917, ADR 0116, ADR 0140).
+
+use std::path::{Path, PathBuf};
+
+use goodfetch_counted_work::Row;
+use goodfetch_protocol::catalog::{
+    Operation, OperationClass, OperationKind, Product, Reach, Stability, schema_of,
+};
+use goodfetch_protocol::run::RunId;
+use goodfetch_test_support::TestEnv;
+use rstest::rstest;
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+
+use super::super::run::call;
+use super::super::{attached_on, engine_with, hello};
+use super::hidden_in;
+use crate::call_error::CallError;
+use crate::composition::{CallContext, Contribution, Handler};
+use crate::engine::Engine;
+use crate::metrics::Metrics;
+use crate::run_files::{SaveError, Saving};
+
+const RECORD_TRACE: Operation = Operation {
+    name: "test.record_trace",
+    description: "Appends one provenance entry to a live Run's trace.",
+    class: OperationClass::Effect,
+    kind: OperationKind::RoundTrip,
+    reach: Reach::AllSurfaces,
+    params: schema_of::<Value>,
+    result: schema_of::<Value>,
+    events: &[],
+    cancellable: false,
+    input: None,
+    bound: None,
+    stability: Stability::Experimental,
+    deprecated: None,
+    arrived_in: goodfetch_protocol::catalog::PROTOCOL_VERSION,
+};
+
+fn collie_engine() -> Engine {
+    let contribution = Contribution::new("test-publication-trace").with_handler(Handler::new(
+        &RECORD_TRACE,
+        |params: Value, context: CallContext| async move {
+            let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+            let run = context.runs().live(run_id).await.unwrap();
+            run.trace
+                .provenance(json!({ "action": "publication_test" }))
+                .await
+                .unwrap();
+            Ok::<Value, CallError>(json!({ "recorded": true }))
+        },
+    ));
+    engine_with(Product::Collie, Some(contribution))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+#[cfg(unix)]
+struct RestoreMode {
+    dir: PathBuf,
+}
+
+#[cfg(unix)]
+impl Drop for RestoreMode {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700));
+    }
+}
+
+#[cfg(unix)]
+fn is_root(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::metadata(dir).unwrap().uid() == 0
+}
+
+/// Starts a Collie Run, takes a Checkpoint and a Run trace copy, finishes the
+/// Run, and returns `(checkpoint_location, trace_location)`.
+async fn checkpoint_and_trace(client: &mut super::super::Client, run_id: &str) -> (String, String) {
+    client.send(&[hello("collie", "0.1")]).await;
+    client.next().await;
+    call(client, 1, "run.start", json!({ "run_id": run_id })).await;
+    call(client, 2, "test.record_trace", json!({ "run_id": run_id })).await;
+    let checkpoint = call(client, 3, "run.checkpoint", json!({ "run_id": run_id })).await;
+    assert!(checkpoint.get("result").is_some(), "{checkpoint}");
+    call(client, 4, "run.finish", json!({ "run_id": run_id })).await;
+    let trace = call(client, 5, "run.trace", json!({ "run_id": run_id })).await;
+    assert!(trace.get("result").is_some(), "{trace}");
+    (
+        checkpoint["result"]["location"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+        trace["result"]["trace"]["location"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+    )
+}
+
+/// Public Attached `checkpoint.save_as` and `trace.save_as` write whole files
+/// into missing parent directories, replace existing destinations, and verify
+/// bytes through an independent destination reader.
+#[test]
+fn attached_checkpoint_and_trace_save_as_handle_absent_existing_and_missing_parents() {
+    let env = TestEnv::new();
+    let cp_path = env.folder().join("nested/checkpoints/run.ckpt");
+    let trace_path = env.folder().join("nested/traces/run.trace");
+    std::fs::create_dir_all(trace_path.parent().unwrap()).unwrap();
+    std::fs::write(&trace_path, b"earlier trace contents that are longer").unwrap();
+
+    let cp_asked = cp_path.display().to_string();
+    let trace_asked = trace_path.display().to_string();
+
+    let (cp_saved, trace_saved) = attached_on(&collie_engine(), &env, |mut client| async move {
+        let (cp_loc, trace_loc) = checkpoint_and_trace(&mut client, "pub-basic").await;
+        let cp_saved = call(
+            &mut client,
+            6,
+            "checkpoint.save_as",
+            json!({ "run_id": "pub-basic", "location": cp_loc, "path": cp_asked }),
+        )
+        .await;
+        let trace_saved = call(
+            &mut client,
+            7,
+            "trace.save_as",
+            json!({ "run_id": "pub-basic", "location": trace_loc, "path": trace_asked }),
+        )
+        .await;
+        (cp_saved, trace_saved)
+    });
+
+    let cp_bytes = std::fs::read(&cp_path).unwrap();
+    let trace_bytes = std::fs::read(&trace_path).unwrap();
+    assert_eq!(
+        (
+            &cp_saved["result"]["written"],
+            cp_saved["result"]["size"].as_u64(),
+            cp_saved["result"]["digest"].as_str(),
+            hidden_in(cp_path.parent().unwrap()),
+        ),
+        (
+            &json!(true),
+            Some(u64::try_from(cp_bytes.len()).unwrap()),
+            Some(sha256_hex(&cp_bytes).as_str()),
+            Vec::<String>::new(),
+        ),
+        "{cp_saved}"
+    );
+    assert_eq!(
+        (
+            &trace_saved["result"]["written"],
+            trace_saved["result"]["size"].as_u64(),
+            trace_saved["result"]["digest"].as_str(),
+            hidden_in(trace_path.parent().unwrap()),
+        ),
+        (
+            &json!(true),
+            Some(u64::try_from(trace_bytes.len()).unwrap()),
+            Some(sha256_hex(&trace_bytes).as_str()),
+            Vec::<String>::new(),
+        ),
+        "{trace_saved}"
+    );
+}
+
+/// Public Attached `checkpoint.save_as` preserves `path_not_writable` with
+/// reason, OS code, and fix remedy for directory target and non-directory parent.
+#[cfg(unix)]
+#[rstest]
+#[case::directory_target("is_a_directory", "EISDIR", true)]
+#[case::non_directory_parent("not_a_directory", "ENOTDIR", false)]
+fn attached_checkpoint_save_as_refuses_bad_paths_with_remedy(
+    #[case] expected_reason: &str,
+    #[case] expected_os_code: &str,
+    #[case] is_dir_target: bool,
+) {
+    let env = TestEnv::new();
+    let target = if is_dir_target {
+        let dir = env.folder().join("as-dir.ckpt");
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    } else {
+        let parent_file = env.folder().join("not-a-dir");
+        std::fs::write(&parent_file, b"occupied").unwrap();
+        parent_file.join("out.ckpt")
+    };
+    let asked = target.display().to_string();
+    let given = asked.clone();
+
+    let failed = attached_on(&collie_engine(), &env, |mut client| async move {
+        let (cp_loc, _) = checkpoint_and_trace(&mut client, "pub-bad-path").await;
+        call(
+            &mut client,
+            6,
+            "checkpoint.save_as",
+            json!({ "run_id": "pub-bad-path", "location": cp_loc, "path": given }),
+        )
+        .await
+    });
+
+    let data = &failed["error"]["data"];
+    assert_eq!(
+        (
+            &data["code"],
+            &data["retryable"],
+            &data["reason"],
+            &data["os_code"],
+            &data["path"],
+        ),
+        (
+            &json!("path_not_writable"),
+            &json!(false),
+            &json!(expected_reason),
+            &json!(expected_os_code),
+            &json!(asked),
+        ),
+        "{failed}"
+    );
+    assert!(
+        data["fix"].as_str().is_some_and(|fix| !fix.is_empty()),
+        "path_not_writable must carry a remedy fix: {failed}"
+    );
+}
+
+/// On Unix, when the destination directory allows creating and renaming files
+/// (`0o300`) but refuses `open(dir, O_RDONLY)` (`EACCES`), Attached
+/// `checkpoint.save_as` and `trace.save_as` have already installed the new
+/// file and MUST report nonretryable `file_write_failed` with `side: "program"`,
+/// `reason: "permission_denied"`, `os_code: "EACCES"`, `replaced: true`,
+/// `durability: "uncertain"`, and NEVER `path_not_writable` or rollback.
+#[cfg(unix)]
+#[rstest]
+#[case::checkpoint_save_as("checkpoint.save_as")]
+#[case::trace_save_as("trace.save_as")]
+fn attached_post_install_dir_open_eacces_reports_replaced_uncertain_durability(
+    #[case] method: &str,
+) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let env = TestEnv::new();
+    if is_root(env.folder()) {
+        return;
+    }
+    let dir = env.folder().join("write-only-dir");
+    std::fs::create_dir(&dir).unwrap();
+    let dest = dir.join("saved.bin");
+    std::fs::write(&dest, b"prior contents before replacement").unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let guard = RestoreMode { dir: dir.clone() };
+
+    let asked = dest.display().to_string();
+    let given = asked.clone();
+    let method_owned = method.to_owned();
+
+    let (failed, source_bytes) = attached_on(&collie_engine(), &env, |mut client| async move {
+        let (cp_loc, trace_loc) = checkpoint_and_trace(&mut client, "pub-eacces").await;
+        let loc = if method_owned == "checkpoint.save_as" {
+            cp_loc
+        } else {
+            trace_loc
+        };
+        let source_bytes = std::fs::read(&loc).unwrap();
+        let failed = call(
+            &mut client,
+            6,
+            &method_owned,
+            json!({ "run_id": "pub-eacces", "location": loc, "path": given }),
+        )
+        .await;
+        (failed, source_bytes)
+    });
+
+    drop(guard);
+
+    let data = &failed["error"]["data"];
+    let message = failed["error"]["message"].as_str().unwrap_or("");
+    assert_eq!(
+        (
+            &data["code"],
+            &data["retryable"],
+            &data["side"],
+            &data["reason"],
+            &data["os_code"],
+            &data["path"],
+            &data["replaced"],
+            &data["durability"],
+        ),
+        (
+            &json!("file_write_failed"),
+            &json!(false),
+            &json!("program"),
+            &json!("permission_denied"),
+            &json!("EACCES"),
+            &json!(asked),
+            &json!(true),
+            &json!("uncertain"),
+        ),
+        "{failed}"
+    );
+    assert!(
+        !message.contains("holds what it held before"),
+        "post-install failure must not claim prior bytes survived: {message}"
+    );
+    assert_eq!(
+        std::fs::read(&dest).unwrap(),
+        source_bytes,
+        "independent reader must observe installed bytes"
+    );
+    assert_eq!(hidden_in(&dir), Vec::<String>::new());
+}
+
+/// Pre-install rename failure leaves prior bytes intact and cleans up its
+/// partial sibling; post-install dir-open failure leaves an intervening writer's
+/// replacement untouched without rollback or retry.
+#[cfg(unix)]
+#[test]
+fn saving_preserves_prior_on_rename_failure_and_intervening_writer_after_install() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let env = TestEnv::new();
+    // 1. Pre-install rename failure (directory created at target before finish)
+    let rename_dir = env.folder().join("rename-fail");
+    std::fs::create_dir(&rename_dir).unwrap();
+    let target = rename_dir.join("out.bin");
+    let mut saving = Saving::create(&target).unwrap();
+    saving.write(b"new-bytes").unwrap();
+    std::fs::create_dir(&target).unwrap();
+    let err = saving.finish().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SaveError::Path {
+                reason: "is_a_directory",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert_eq!(hidden_in(&rename_dir), Vec::<String>::new());
+
+    // 2. Intervening writer after install with post-install dir-open failure
+    if is_root(env.folder()) {
+        return;
+    }
+    let dir = env.folder().join("race-dir");
+    std::fs::create_dir(&dir).unwrap();
+    let dest = dir.join("shared.bin");
+    std::fs::write(&dest, b"initial").unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let guard = RestoreMode { dir: dir.clone() };
+
+    let mut writer_a = Saving::create(&dest).unwrap();
+    writer_a.write(b"writer-A").unwrap();
+    let err_a = writer_a.finish().unwrap_err();
+    assert!(
+        matches!(
+            err_a,
+            SaveError::ReplacedDurabilityUncertain {
+                reason: "permission_denied",
+                os_code: Some("EACCES"),
+                ..
+            }
+        ),
+        "{err_a:?}"
+    );
+    assert_eq!(std::fs::read(&dest).unwrap(), b"writer-A");
+
+    // Another writer replaces the file before caller inspects it; Writer A never
+    // rolled back and Writer B's bytes stand untouched.
+    let mut writer_b = Saving::create(&dest).unwrap();
+    writer_b.write(b"writer-B").unwrap();
+    let _ = writer_b.finish();
+    drop(guard);
+    assert_eq!(std::fs::read(&dest).unwrap(), b"writer-B");
+    assert_eq!(hidden_in(&dir), Vec::<String>::new());
+}
+
+/// Quality register check on `E1` across three public Attached saves and three
+/// disabled control calls (`engine.info`): `E1.encodes <= 1`, `E1.decodes <= 1`,
+/// `E1.deep_copies == 0`, `E1.store_reads == 0` per dispatched message.
+#[test]
+fn attached_saves_preserve_e1_counted_work_limits() {
+    let env = TestEnv::new();
+    let metrics = Metrics::none();
+    let work = metrics.counted_work().clone();
+    let engine = collie_engine().with_metrics(metrics);
+    let paths: Vec<String> = (0..3)
+        .map(|i| {
+            env.folder()
+                .join(format!("e1-{i}.ckpt"))
+                .display()
+                .to_string()
+        })
+        .collect();
+
+    let (save_deltas, control_deltas) = attached_on(&engine, &env, |mut client| {
+        let work = work.clone();
+        async move {
+            let (cp_loc, _) = checkpoint_and_trace(&mut client, "pub-e1").await;
+
+            let mut save_deltas = Vec::new();
+            for (idx, path) in paths.into_iter().enumerate() {
+                let before = (
+                    work.read(Row::MessageEncodes),
+                    work.read(Row::MessageDecodes),
+                    work.read(Row::MessageDeepCopies),
+                    work.read(Row::MessageStoreReads),
+                );
+                let reply = call(
+                    &mut client,
+                    10 + i64::try_from(idx).unwrap(),
+                    "checkpoint.save_as",
+                    json!({ "run_id": "pub-e1", "location": cp_loc, "path": path }),
+                )
+                .await;
+                assert!(reply.get("result").is_some(), "{reply}");
+                save_deltas.push((
+                    work.read(Row::MessageEncodes) - before.0,
+                    work.read(Row::MessageDecodes) - before.1,
+                    work.read(Row::MessageDeepCopies) - before.2,
+                    work.read(Row::MessageStoreReads) - before.3,
+                ));
+            }
+
+            let mut control_deltas = Vec::new();
+            for idx in 0..3 {
+                let before = (
+                    work.read(Row::MessageEncodes),
+                    work.read(Row::MessageDecodes),
+                    work.read(Row::MessageDeepCopies),
+                    work.read(Row::MessageStoreReads),
+                );
+                let reply = call(
+                    &mut client,
+                    20 + i64::from(idx),
+                    "engine.info",
+                    Value::Object(serde_json::Map::default()),
+                )
+                .await;
+                assert!(reply.get("result").is_some(), "{reply}");
+                control_deltas.push((
+                    work.read(Row::MessageEncodes) - before.0,
+                    work.read(Row::MessageDecodes) - before.1,
+                    work.read(Row::MessageDeepCopies) - before.2,
+                    work.read(Row::MessageStoreReads) - before.3,
+                ));
+            }
+            (save_deltas, control_deltas)
+        }
+    });
+
+    for (encodes, decodes, deep_copies, store_reads) in save_deltas.iter().chain(&control_deltas) {
+        assert!(
+            *encodes <= 1,
+            "E1.encodes exceeded 1: {save_deltas:?} / {control_deltas:?}"
+        );
+        assert!(
+            *decodes <= 1,
+            "E1.decodes exceeded 1: {save_deltas:?} / {control_deltas:?}"
+        );
+        assert_eq!(
+            *deep_copies, 0,
+            "E1.deep_copies exceeded 0: {save_deltas:?} / {control_deltas:?}"
+        );
+        assert_eq!(
+            *store_reads, 0,
+            "E1.store_reads exceeded 0: {save_deltas:?} / {control_deltas:?}"
+        );
+    }
+}

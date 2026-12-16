@@ -145,7 +145,7 @@ async def _handle_page(
         )
 
 
-@journey("J-164", "sdk-python")
+@journey("J-164", "sdk-python", browser=True)
 async def test_j164(run: JourneyRun) -> None:
     """J-164 on `sdk-python`."""
     proving_ground = run.proving_ground

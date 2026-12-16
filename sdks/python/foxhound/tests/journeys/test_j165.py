@@ -62,7 +62,8 @@ def _live_settings_for(proving_ground: ProvingGround) -> CrawlSettings:
 
 
 def _replay_settings() -> CrawlSettings:
-    # Omit `network.resolve` on replay per ADR 0105 (`replays_url`).
+    # Clear `network.resolve` written by `@journey(..., browser=True)`'s
+    # user configuration on replay per ADR 0105 (`replays_url`), matching J-046.
     return {
         "consent": {"handling": "off"},
         "politeness": {
@@ -74,6 +75,7 @@ def _replay_settings() -> CrawlSettings:
             "retry": {"max": 0},
         },
         "warc": {"enabled": False},
+        "network": {"resolve": {}},
     }
 
 
@@ -136,7 +138,7 @@ async def _handle_page(
         )
 
 
-@journey("J-165", "sdk-python")
+@journey("J-165", "sdk-python", browser=True)
 async def test_j165(run: JourneyRun) -> None:
     """J-165 on `sdk-python`."""
     proving_ground = run.proving_ground

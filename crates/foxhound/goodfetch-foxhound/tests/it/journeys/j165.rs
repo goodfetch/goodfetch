@@ -19,7 +19,7 @@ use goodfetch_protocol::result_document::ResultDocument;
 use goodfetch_protocol::run::Lifecycle;
 use goodfetch_test_client::HomeLayout;
 use goodfetch_test_support::{
-    DAEMON_DEADLINE, Daemon, JourneyRun, ProvingGround, real_time_runtime,
+    DAEMON_DEADLINE, Daemon, JourneyRun, ProvingGround, browser_cache_in_home, real_time_runtime,
 };
 use serde::{Deserialize, Serialize};
 
@@ -364,6 +364,7 @@ fn sdk_rust() {
     )
     .expect("J-165's sdk-rust variant starts");
     run.surface_package("goodfetch-foxhound", env!("CARGO_PKG_VERSION"));
+    browser_cache_in_home(run.env()).expect("Playwright's Chrome for Testing is installed");
     let runtime = real_time_runtime();
     let built = build_crawl();
     let mut state = JourneyState::default();

@@ -441,7 +441,15 @@ fn test_live_dependencies(env: &goodfetch_test_support::TestEnv) -> goodfetch_en
 
 impl LiveRun {
     async fn start() -> Self {
-        Self::start_with(None).await
+        Self::start_with_run_start(None, None).await
+    }
+
+    async fn start_with(crawl_settings: Option<serde_json::Value>) -> Self {
+        Self::start_with_run_start(crawl_settings, None).await
+    }
+
+    async fn start_with_recording(recording: serde_json::Value) -> Self {
+        Self::start_with_run_start(None, Some(recording)).await
     }
 
     #[expect(
@@ -452,7 +460,10 @@ impl LiveRun {
         clippy::disallowed_types,
         reason = "test fixture captures RunParts once across a oneshot channel"
     )]
-    async fn start_with(crawl_settings: Option<serde_json::Value>) -> Self {
+    async fn start_with_run_start(
+        crawl_settings: Option<serde_json::Value>,
+        recording: Option<serde_json::Value>,
+    ) -> Self {
         use goodfetch_engine::transport::{self, Network};
         use serde_json::json;
         use tokio::io::AsyncBufReadExt as _;
@@ -492,10 +503,14 @@ impl LiveRun {
             )
             .await;
         } else {
+            let mut run_params = json!({ "run_id": "test-run" });
+            if let Some(recording) = recording {
+                run_params["recording"] = recording;
+            }
             send_rpc(
                 &mut writer,
                 &mut lines,
-                &json!({ "jsonrpc": "2.0", "id": 2, "method": "run.start", "params": { "run_id": "test-run" } }),
+                &json!({ "jsonrpc": "2.0", "id": 2, "method": "run.start", "params": run_params }),
             )
             .await;
             send_rpc(
@@ -705,6 +720,92 @@ async fn robots_txt_distinguishes_redirect_limit_from_3xx_without_valid_location
     );
 
     live.finish().await;
+}
+
+/// Under `strict_replay`, a missing `robots.txt` propagates
+/// `Answer::NotRecorded` (`response_not_recorded`) rather than synthesizing
+/// HTTP 404 "no rules", while ordinary `replay` keeps ADR 0105's 404 fallback
+/// intact (#4868).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test drives LiveRun's in-memory engine and writes a temporary WARC fixture"
+)]
+#[tokio::test]
+async fn robots_txt_strict_replay_returns_not_recorded_while_ordinary_replay_returns_404() {
+    use goodfetch_engine::robots_txt::{Answer, Fetched};
+    use goodfetch_engine::settings::{Layers, resolve};
+    use goodfetch_protocol::catalog::Product;
+    use serde_json::json;
+    use url::Url;
+
+    use super::HttpTier;
+
+    let warc_env = goodfetch_test_support::TestEnv::new();
+    let warc_path = warc_env.folder().join("empty.warc");
+    let body = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok";
+    let warc = format!(
+        "WARC/1.1\r\nWARC-Type: response\r\nWARC-Record-ID: <urn:uuid:1>\r\nWARC-Target-URI: https://example.test/page\r\nWARC-Date: 2026-12-01T00:00:00Z\r\nContent-Type: application/http; msgtype=response\r\nContent-Length: {}\r\n\r\n{body}\r\n\r\n",
+        body.len()
+    );
+    std::fs::write(&warc_path, warc).unwrap();
+    let location = Url::parse("https://example.test/robots.txt").unwrap();
+    let resolved = resolve(&Layers::default(), Product::Foxhound, Product::Foxhound).unwrap();
+
+    // 1. Strict replay propagates Answer::NotRecorded -> Fetched::NotRecorded.
+    let strict_live = LiveRun::start_with_recording(json!({
+        "mode": "strict_replay",
+        "path": warc_path.display().to_string(),
+    }))
+    .await;
+    assert!(strict_live.parts.identity.is_strict_replay());
+    let strict_tier = HttpTier::build(
+        None,
+        None,
+        &strict_live.browser,
+        &strict_live.context,
+        &resolved,
+        None,
+    )
+    .await
+    .unwrap();
+    let strict_answer = strict_tier
+        .robots_txt(&strict_live.parts.identity, &location)
+        .await;
+    assert!(
+        matches!(strict_answer, Answer::NotRecorded(_)),
+        "expected Answer::NotRecorded under strict_replay, got {strict_answer:?}"
+    );
+    assert!(matches!(strict_answer.fetched(), Fetched::NotRecorded(_)));
+    strict_live.finish().await;
+
+    // 2. Ordinary replay keeps ADR 0105's 404 ("no rules") fallback intact.
+    let ordinary_live = LiveRun::start_with_recording(json!({
+        "mode": "replay",
+        "path": warc_path.display().to_string(),
+    }))
+    .await;
+    assert!(!ordinary_live.parts.identity.is_strict_replay());
+    let ordinary_tier = HttpTier::build(
+        None,
+        None,
+        &ordinary_live.browser,
+        &ordinary_live.context,
+        &resolved,
+        None,
+    )
+    .await
+    .unwrap();
+    let ordinary_answer = ordinary_tier
+        .robots_txt(&ordinary_live.parts.identity, &location)
+        .await;
+    assert_eq!(
+        ordinary_answer,
+        Answer::Response {
+            status: 404,
+            body: Vec::new(),
+        }
+    );
+    ordinary_live.finish().await;
 }
 
 /// [`super::release_options`] reads `crawl.browser.page_reuse`,

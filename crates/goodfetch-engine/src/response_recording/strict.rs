@@ -310,12 +310,15 @@ fn check_configured_endpoints(resolved: &Resolved) -> Result<(), CallError> {
             "Strict replay refuses `cdp_url` entries in `session.pool.sources` because an external browser cannot be confined to zero egress.",
         ));
     }
-    reject_non_empty_text(
-        resolved,
-        &BROWSER_HOST,
-        "browser_host",
-        "Clear `browser.host` before starting or resuming a `strict_replay` Run.",
-    )?;
+    if !resolved.value(&BROWSER_HOST).is_null() {
+        return Err(refuse_setting(
+            resolved,
+            &BROWSER_HOST,
+            "browser_host",
+            "Clear `browser.host` before starting or resuming a `strict_replay` Run.",
+            "Strict replay refuses configured `browser.host` because a remote Browser host cannot be confined to zero egress.",
+        ));
+    }
     reject_non_empty_text(
         resolved,
         &BROWSER_BACKEND,
@@ -376,7 +379,7 @@ fn check_configured_endpoints(resolved: &Resolved) -> Result<(), CallError> {
         "clean_up_rules_source",
         "Clear `clean_up.version` before starting or resuming a `strict_replay` Run.",
     )?;
-    if resolved.get::<Option<bool>>(&CLEAN_UP_FOLLOW_LATEST) == Some(true) {
+    if resolved.value(&CLEAN_UP_FOLLOW_LATEST).as_bool() == Some(true) {
         return Err(refuse_setting(
             resolved,
             &CLEAN_UP_FOLLOW_LATEST,
@@ -562,35 +565,41 @@ fn check_sinks_and_callbacks(
     }
 
     if let Some(handlers) = sdk_handlers {
-        for kind in FORBIDDEN_SDK_CALLBACK_KINDS {
-            if let Some(names) = handlers.declared().get(*kind)
-                && !names.is_empty()
-            {
-                let first = names.iter().next().map_or("", String::as_str);
-                let service = match *kind {
-                    "model" | "decision" => "model_provider",
-                    "secret" => "secret_provider",
-                    "notification" => "notification_channel",
-                    "proxy" => "proxy",
-                    "sink" => "sink",
-                    _ => "callback",
-                };
-                return Err(refuse(
-                    "incompatible_callback",
-                    None,
-                    Some(service),
-                    None,
-                    &format!(
-                        "Disconnect or omit the `{kind}` SDK callback (`{first}`) before starting or resuming a `strict_replay` Run."
-                    ),
-                    format!(
-                        "Strict replay refuses Connection-registered `{kind}` callback `{first}`."
-                    ),
-                ));
-            }
-        }
+        check_declared_callbacks(handlers.declared())?;
     }
 
+    Ok(())
+}
+
+/// Refuses any Connection-registered outbound SDK callback kind.
+fn check_declared_callbacks(
+    declared: &std::collections::BTreeMap<String, BTreeSet<String>>,
+) -> Result<(), CallError> {
+    for kind in FORBIDDEN_SDK_CALLBACK_KINDS {
+        if let Some(names) = declared.get(*kind)
+            && !names.is_empty()
+        {
+            let first = names.iter().next().map_or("", String::as_str);
+            let service = match *kind {
+                "model" | "decision" => "model_provider",
+                "secret" => "secret_provider",
+                "notification" => "notification_channel",
+                "proxy" => "proxy",
+                "sink" => "sink",
+                _ => "callback",
+            };
+            return Err(refuse(
+                "incompatible_callback",
+                None,
+                Some(service),
+                None,
+                &format!(
+                    "Disconnect or omit the `{kind}` SDK callback (`{first}`) before starting or resuming a `strict_replay` Run."
+                ),
+                format!("Strict replay refuses Connection-registered `{kind}` callback `{first}`."),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -607,11 +616,11 @@ async fn check_plugins(
     let mut names = BTreeSet::new();
     if let Some(map) = resolved.value(&PLUGINS).as_object() {
         for (name, entry) in map {
-            let disabled = entry
-                .get("enabled")
+            let unapproved = entry
+                .get("approved")
                 .and_then(Value::as_bool)
-                .is_some_and(|enabled| !enabled);
-            if !disabled {
+                .is_some_and(|approved| !approved);
+            if !unapproved {
                 names.insert(name.clone());
             }
         }
@@ -629,16 +638,15 @@ async fn check_plugins(
             }
         }
     }
-    if let Some(extractor) = resolved.get::<Option<&str>>(&CONTENT_EXTRACTOR)
+    if let Some(extractor) = resolved.value(&CONTENT_EXTRACTOR).as_str()
         && !extractor.is_empty()
-        && extractor != "default"
+        && !matches!(extractor, "default" | "dom_smoothie" | "trafilatura")
     {
         names.insert(extractor.to_owned());
     }
-    if let Some(backend) = resolved.get::<Option<&str>>(&FETCH_BACKEND)
+    if let Some(backend) = resolved.value(&FETCH_BACKEND).as_str()
         && !backend.is_empty()
-        && backend != "default"
-        && backend != "built_in"
+        && !matches!(backend, "default" | "built_in")
     {
         names.insert(backend.to_owned());
     }
@@ -653,7 +661,7 @@ async fn check_plugins(
     let check_names: Vec<String> = names.into_iter().collect();
     let check_result: Result<(), (String, String)> = owner
         .blocking(move || {
-            let confinement_unavailable = probe.probed().refusal().is_some();
+            let confinement_unavailable = probe.plugin_confinement(NetworkLevel::None).is_err();
             for name in check_names {
                 let installed = match store.installed(&name) {
                     Ok(installed) => installed,
@@ -739,9 +747,10 @@ async fn check_plugins(
 }
 
 /// Checks `run_state.key_reference` and `secrets.placeholders` for external
-/// Secret provider references (anything other than local `env:` or `file:`).
+/// Secret provider references (anything other than local `env:`, `file:`,
+/// `keychain:`, or `secretfile:`).
 fn check_external_secret_references(resolved: &Resolved) -> Result<(), CallError> {
-    if let Some(reference) = resolved.get::<Option<&str>>(&RUN_STATE_KEY_REFERENCE)
+    if let Some(reference) = resolved.value(&RUN_STATE_KEY_REFERENCE).as_str()
         && is_external_secret_reference(reference)
     {
         return Err(refuse_setting(
@@ -867,15 +876,23 @@ fn is_external_secret_reference(reference: &str) -> bool {
     let Some((scheme, _)) = trimmed.split_once(':') else {
         return false;
     };
-    !matches!(scheme.to_ascii_lowercase().as_str(), "env" | "file")
+    !matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "env" | "file" | "keychain" | "secretfile"
+    )
 }
 
 fn session_source_has_cdp_url(value: &Value) -> bool {
-    value
-        .as_object()
-        .and_then(|object| object.get("cdp_url"))
-        .and_then(Value::as_str)
-        .is_some_and(|url| !url.trim().is_empty())
+    value.as_object().is_some_and(|object| {
+        object
+            .get("kind")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| matches!(kind, "cdp_url" | "running_browser"))
+            || object
+                .get("cdp_url")
+                .and_then(Value::as_str)
+                .is_some_and(|url| !url.trim().is_empty())
+    })
 }
 
 fn has_remote_filter_list(value: &Value) -> bool {
@@ -1043,3 +1060,6 @@ fn refuse(
         },
     )
 }
+
+#[cfg(test)]
+mod tests;

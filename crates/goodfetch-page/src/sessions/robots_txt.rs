@@ -455,4 +455,43 @@ mod tests {
 
         assert!(entry.get("content_usage").is_none(), "{entry}");
     }
+
+    /// Under `strict_replay`, a missing `robots.txt` propagates
+    /// `Fetched::NotRecorded`, which Provenance records as `not_recorded` /
+    /// `response_not_recorded` with `allowed: false`, distinct from ordinary
+    /// replay's synthesized `404` (`not_found`, `allowed: true`) (#4868).
+    #[test]
+    fn provenance_entry_distinguishes_strict_not_recorded_from_ordinary_not_found() {
+        let page_id = PageId("page-1".to_owned());
+        let session = SessionId("session-1".to_owned());
+        let location = Url::parse("https://example.test/robots.txt").unwrap();
+        let url = Url::parse("https://example.test/page").unwrap();
+        let reading = Reading {
+            page_id: &page_id,
+            session: &session,
+            url: &url,
+            location: &location,
+            purpose: "search",
+        };
+
+        let missing = Ok(Arc::new(Fetched::NotRecorded(Box::new(
+            robots_txt::MissingRecorded {
+                message: "robots.txt not in recording".to_owned(),
+                details: serde_json::Map::new(),
+            },
+        ))));
+        let strict_entry = reading.entry(&missing);
+        assert_eq!(strict_entry["file"], json!("not_recorded"));
+        assert_eq!(
+            strict_entry["code"],
+            json!(goodfetch_protocol::run::RESPONSE_NOT_RECORDED.name)
+        );
+        assert_eq!(strict_entry["allowed"], json!(false));
+
+        let ordinary = Ok(Arc::new(Fetched::NotFound(404)));
+        let ordinary_entry = reading.entry(&ordinary);
+        assert_eq!(ordinary_entry["file"], json!("not_found"));
+        assert_eq!(ordinary_entry["status"], json!(404));
+        assert_eq!(ordinary_entry["allowed"], json!(true));
+    }
 }

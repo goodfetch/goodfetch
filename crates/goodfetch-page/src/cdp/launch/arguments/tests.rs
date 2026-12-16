@@ -282,6 +282,40 @@ fn with_no_resolve_mapping_only_invalid_names_are_refused_without_a_query() {
     ));
 }
 
+/// Under `strict_replay`, Chromium receives `--host-resolver-rules=MAP * ~NOTFOUND`
+/// (even if `resolve` holds entries) and `--disable-quic` so the browser child
+/// cannot resolve hostnames or open QUIC/UDP sockets outside the recording (#4868).
+#[test]
+fn strict_replay_launch_forces_notfound_host_resolver_and_disables_quic() {
+    let resolve = HostMapping::new([("catalog.test", vec!["127.0.0.1".parse().unwrap()])]);
+    let ordinary = arguments(&Launch {
+        resolve: &resolve,
+        strict_replay: false,
+        ..launch(true, None)
+    });
+    let strict = arguments(&Launch {
+        resolve: &resolve,
+        strict_replay: true,
+        ..launch(true, None)
+    });
+
+    assert!(has(&strict, "--host-resolver-rules=MAP * ~NOTFOUND"));
+    assert!(has(&strict, "--disable-quic"));
+    assert!(
+        !strict
+            .command_line
+            .iter()
+            .any(|arg| arg.contains("catalog.test")),
+        "strict replay must not pass host-resolver mappings: {:?}",
+        strict.command_line
+    );
+    assert!(has(
+        &ordinary,
+        "--host-resolver-rules=MAP catalog.test 127.0.0.1, MAP *.invalid ~NOTFOUND"
+    ));
+    assert!(!has(&ordinary, "--disable-quic"));
+}
+
 #[test]
 fn every_launch_turns_the_back_forward_cache_off() {
     assert_eq!(

@@ -297,6 +297,7 @@ mod soak;
 mod sql_tab;
 mod staging;
 mod starts;
+mod strict_replay;
 mod tier_race;
 mod trap_links;
 mod unbuilt_settings;

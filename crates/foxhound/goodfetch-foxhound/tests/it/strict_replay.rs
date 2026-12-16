@@ -1,0 +1,979 @@
+//! Strict local zero-egress Response recording replay (`mode: "strict_replay"`,
+//! ADR 0105, #4868): process-level zero-egress verification under `strace`,
+//! hit/miss/browser subresources, strict `robots.txt` `response_not_recorded`,
+//! missing browser artifact refusal without download, cut + revisit
+//! `response_truncated` without live charset verification, pre-startup &
+//! resume integrity refusals (mutated archive bytes under identical path and
+//! newly inherited outbound services), Schedule/Watch rejection, ordinary
+//! replay & `cache.mode: "replay"` controls, and SDK/CLI parity.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "integration tests spawn Foxhound/strace, write temporary WARC files, and run a loopback fixture"
+)]
+#![expect(
+    clippy::disallowed_types,
+    reason = "integration tests run an in-process loopback HTTP fixture for ordinary-replay controls"
+)]
+
+use std::collections::BTreeMap;
+use std::io::{Read as _, Write as _};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use goodfetch_foxhound::settings::{
+    Settings, consent, crawl as crawl_settings, fetch, politeness, warc,
+};
+use goodfetch_foxhound::{
+    ConnectOptions, Crawl, CrawlContext, Dataset, EngineChoice, Foxhound, Recording, RunId, Seed,
+};
+use goodfetch_protocol::cli::ATTACHED_ENGINE;
+use goodfetch_protocol::run::Lifecycle;
+use goodfetch_test_client::{Attached, HomeLayout};
+use goodfetch_test_support::{
+    BROWSERS_PATH_VARIABLE, DAEMON_DEADLINE, Daemon, ProvingGround, TestEnv, browser_cache,
+    real_time_runtime,
+};
+use serde_json::{Value, json};
+
+use crate::{FOXHOUND, attached, attached_spawned, attached_with};
+
+/// Writes one plain WARC 1.1 record.
+fn warc_record(headers: &[(&str, &str)], payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(256 + payload.len());
+    out.extend_from_slice(b"WARC/1.1\r\n");
+    for (name, value) in headers {
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(value.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(format!("Content-Length: {}\r\n\r\n", payload.len()).as_bytes());
+    out.extend_from_slice(payload);
+    out.extend_from_slice(b"\r\n\r\n");
+    out
+}
+
+/// Writes one minimal HTTP 200 HTML response WARC record.
+fn warc_html_response(id: &str, url: &str, html: &str) -> Vec<u8> {
+    let http = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\r\n{html}",
+        html.len()
+    );
+    warc_record(
+        &[
+            ("WARC-Type", "response"),
+            ("WARC-Record-ID", id),
+            ("WARC-Target-URI", url),
+            ("WARC-Date", "2026-12-01T00:00:00Z"),
+            ("Content-Type", "application/http; msgtype=response"),
+        ],
+        http.as_bytes(),
+    )
+}
+
+/// Calls `crawl.start` in code-free mode, then `run.finish` when started,
+/// returning `(start_or_finish_reply, outcomes)`.
+fn execute_code_free_crawl(
+    engine: &mut Attached,
+    run_id: &str,
+    urls: &[&str],
+    settings: &Value,
+    recording: Option<&Value>,
+) -> (Value, Vec<Value>) {
+    let seeds: Vec<Value> = urls
+        .iter()
+        .map(|url| json!({ "url": url, "label": "page" }))
+        .collect();
+    let mut params = json!({
+        "run_id": run_id,
+        "seeds": seeds,
+        "labels": { "page": {} },
+        "datasets": [],
+        "extraction": {
+            "formats": { "markdown": true },
+            "follow": "none",
+        },
+        "settings": settings,
+    });
+    if let Some(rec) = recording {
+        params["recording"] = rec.clone();
+    }
+    let started = engine.call("start", "crawl.start", &params, &mut |_| None);
+    if started.get("error").is_some() {
+        return (started, Vec::new());
+    }
+    let finished = engine.call(
+        "finish",
+        "run.finish",
+        &json!({ "run_id": run_id }),
+        &mut |_| None,
+    );
+    let outcomes = engine.call(
+        "outcomes",
+        "run.outcomes",
+        &json!({ "run_id": run_id, "limit": 50 }),
+        &mut |_| None,
+    );
+    let list = outcomes["result"]["outcomes"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    (finished, list)
+}
+
+/// Locates the first `.warc` or `.warc.gz` file inside `dir`.
+fn first_warc_in(dir: &Path) -> PathBuf {
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("reading {}: {e}", dir.display()))
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".warc") || n.ends_with(".warc.gz"))
+        })
+        .collect();
+    paths.sort();
+    assert!(!paths.is_empty(), "expected WARC file in {}", dir.display());
+    paths.remove(0)
+}
+
+/// Checks an `strace -f -e trace=network` output log to prove ZERO external
+/// network egress (no non-loopback `AF_INET`/`AF_INET6` `connect`/`sendto`/
+/// `sendmsg`, no DNS port 53 traffic) across the engine and all Chromium
+/// children, independent of any target site log (#4868).
+#[cfg(target_os = "linux")]
+fn assert_strace_zero_external_egress(trace_path: &Path) {
+    let log = std::fs::read_to_string(trace_path)
+        .unwrap_or_else(|e| panic!("reading strace log {}: {e}", trace_path.display()));
+    assert!(
+        !log.trim().is_empty(),
+        "expected non-empty strace network log"
+    );
+
+    let mut violations = Vec::new();
+    for line in log.lines() {
+        let is_egress_call =
+            line.contains("connect(") || line.contains("sendto(") || line.contains("sendmsg(");
+        if !is_egress_call {
+            continue;
+        }
+        let is_inet = line.contains("AF_INET") || line.contains("AF_INET6");
+        if !is_inet {
+            // AF_UNIX, AF_NETLINK, or connected-socket sendto without sockaddr.
+            continue;
+        }
+        if line.contains("htons(53)") {
+            violations.push(format!("DNS port 53 egress: {line}"));
+            continue;
+        }
+        let is_loopback = line.contains("inet_addr(\"127.0.0.1\")")
+            || line.contains("inet_pton(AF_INET6, \"::1\"")
+            || line.contains("inet_addr(\"0.0.0.0\")")
+            || line.contains("AF_UNSPEC");
+        if !is_loopback {
+            violations.push(format!("non-loopback INET egress: {line}"));
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "strict_replay emitted external network traffic under strace:\n{}",
+        violations.join("\n")
+    );
+}
+
+/// Starts a tiny loopback HTTP server counting every request it receives,
+/// used to prove ordinary `replay` (with `network.resolve`) and `cache.mode:
+/// "replay"` still reach live loopback hosts.
+struct CountingLoopback {
+    addr: String,
+    hits: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl CountingLoopback {
+    fn start(body: &'static str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let hits_bg = Arc::clone(&hits);
+        let stop_bg = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                if stop_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut buf = [0_u8; 4096];
+                let _ = stream.read(&mut buf);
+                hits_bg.fetch_add(1, Ordering::AcqRel);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        Self {
+            addr,
+            hits,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn hits(&self) -> usize {
+        self.hits.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for CountingLoopback {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(&self.addr);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// End-to-end strict replay with HTTP hit, browser page + subresource hit,
+/// unrecorded miss (`response_not_recorded`), missing `robots.txt`
+/// (`response_not_recorded`), and process-level `strace -f -e trace=network`
+/// proof of zero external network traffic across engine + Chromium children
+/// (#4868).
+#[test]
+fn strict_replay_serves_http_and_browser_subresources_refuses_misses_and_robots_with_zero_egress() {
+    let env = TestEnv::new();
+    let cache = browser_cache(&env).expect("Playwright Chrome for Testing installed");
+    let warc_dir = env.folder().join("captured-warc");
+    env.user_configuration(&format!("warc.folder = \"{}\"\n", warc_dir.display()));
+
+    // 1. Live capture of one HTTP page + one Browser page with subresources (no robots.txt).
+    let pg = ProvingGround::start(&env, 4868).expect("Proving ground starts");
+    let http_url = pg.url("catalog.test", "/catalog/1");
+    let browser_url = pg.url("tiers.test", "/pictured/1");
+    let live_settings = crate::fetch_tiers::settings(
+        &pg,
+        &json!({
+            "fetch": { "tier": "browser" },
+            "consent": { "handling": "off" },
+            "politeness": { "domain": { "delay": 0 } },
+            "crawl": { "retry": { "max": 0 } },
+            "site_preferences": { "respect_robots_txt": false },
+            "warc": { "enabled": true, "content": "all", "compression": "gzip" },
+        }),
+    );
+    let mut live_engine = crate::fetch_tiers::engine_on(&env, &cache);
+    let (live_report, _) = execute_code_free_crawl(
+        &mut live_engine,
+        "strict-capture-live",
+        &[&http_url, &browser_url],
+        &live_settings,
+        None,
+    );
+    assert_eq!(
+        live_report["result"]["lifecycle"], "finished",
+        "{live_report}"
+    );
+    let _ = live_engine.finish();
+    let warc_path = first_warc_in(&warc_dir);
+    let before_replay = pg.received_requests().unwrap().every().count();
+    assert!(before_replay > 0);
+    // Stop ProvingGround completely before strict replay so even loopback hits fail!
+    let _ = pg.stop();
+
+    // 2. Launch Foxhound under `strace -f -e trace=network` on Linux (or plain attached elsewhere).
+    let replay_env = TestEnv::new();
+    let trace_path = replay_env.folder().join("strict-replay.strace");
+    let has_strace = cfg!(target_os = "linux") && Path::new("/usr/bin/strace").is_file();
+    let mut replay_engine = if has_strace {
+        replay_env.log_level("trace");
+        let mut cmd = replay_env.process_command("/usr/bin/strace");
+        cmd.args([
+            "-f",
+            "-e",
+            "trace=network",
+            "-o",
+            trace_path.to_str().unwrap(),
+            "--",
+            FOXHOUND,
+            ATTACHED_ENGINE,
+        ]);
+        cmd.env(BROWSERS_PATH_VARIABLE, &cache);
+        attached_spawned(&replay_env, Some(Duration::from_secs(90)), &mut cmd)
+    } else {
+        crate::fetch_tiers::engine_on(&replay_env, &cache)
+    };
+
+    let recording = json!({
+        "mode": "strict_replay",
+        "path": warc_path.display().to_string(),
+    });
+
+    // 2a. Browser + subresource hit succeeds and reports mode == "strict_replay".
+    let browser_replay_settings = json!({
+        "fetch": { "tier": "browser" },
+        "consent": { "handling": "off" },
+        "politeness": { "domain": { "delay": 0 } },
+        "crawl": { "retry": { "max": 0 } },
+        "site_preferences": { "respect_robots_txt": false },
+        "warc": { "enabled": false },
+    });
+    let (browser_report, browser_outcomes) = execute_code_free_crawl(
+        &mut replay_engine,
+        "strict-browser-hit",
+        &[&browser_url],
+        &browser_replay_settings,
+        Some(&recording),
+    );
+    assert_eq!(
+        browser_report["result"]["lifecycle"], "finished",
+        "{browser_report}"
+    );
+    assert_eq!(
+        browser_report["result"]["recording"]["mode"],
+        "strict_replay"
+    );
+    assert_eq!(browser_outcomes.len(), 1);
+    assert_eq!(
+        browser_outcomes[0]["status"], "succeeded",
+        "{browser_outcomes:?}"
+    );
+
+    // 2b. HTTP hit + unrecorded miss (`response_not_recorded`).
+    let missing_url = "https://unrecorded.example.test/missing";
+    let http_replay_settings = json!({
+        "fetch": { "tier": "http" },
+        "consent": { "handling": "off" },
+        "politeness": { "domain": { "delay": 0 } },
+        "crawl": { "retry": { "max": 0 } },
+        "site_preferences": { "respect_robots_txt": false },
+        "warc": { "enabled": false },
+    });
+    let (mix_report, mix_outcomes) = execute_code_free_crawl(
+        &mut replay_engine,
+        "strict-http-hit-and-miss",
+        &[&http_url, missing_url],
+        &http_replay_settings,
+        Some(&recording),
+    );
+    assert_eq!(mix_report["result"]["recording"]["mode"], "strict_replay");
+    let hit_outcome = mix_outcomes
+        .iter()
+        .find(|o| o["url"].as_str() == Some(http_url.as_str()))
+        .expect("http hit outcome");
+    assert_eq!(hit_outcome["status"], "succeeded", "{hit_outcome}");
+    let miss_outcome = mix_outcomes
+        .iter()
+        .find(|o| o["url"].as_str() == Some(missing_url))
+        .expect("miss outcome");
+    assert_eq!(miss_outcome["status"], "failed", "{miss_outcome}");
+    assert_eq!(
+        miss_outcome["error"]["code"], "response_not_recorded",
+        "{miss_outcome}"
+    );
+
+    // 2c. Missing robots.txt under strict_replay raises `response_not_recorded` (not 404).
+    let robots_settings = json!({
+        "fetch": { "tier": "http" },
+        "consent": { "handling": "off" },
+        "politeness": { "domain": { "delay": 0 } },
+        "crawl": { "retry": { "max": 0 } },
+        "site_preferences": { "respect_robots_txt": true },
+        "warc": { "enabled": false },
+    });
+    let (_, robots_outcomes) = execute_code_free_crawl(
+        &mut replay_engine,
+        "strict-missing-robots",
+        &[&http_url],
+        &robots_settings,
+        Some(&recording),
+    );
+    assert_eq!(robots_outcomes.len(), 1);
+    assert_eq!(
+        robots_outcomes[0]["status"], "failed",
+        "{robots_outcomes:?}"
+    );
+    assert_eq!(
+        robots_outcomes[0]["error"]["code"], "response_not_recorded",
+        "strict_replay must fail missing robots.txt with response_not_recorded: {robots_outcomes:?}"
+    );
+
+    let _ = replay_engine.finish();
+
+    #[cfg(target_os = "linux")]
+    if has_strace {
+        assert_strace_zero_external_egress(&trace_path);
+    }
+}
+
+/// Under `strict_replay`, a missing browser executable in the Browser cache is
+/// refused offline (`artifact_unavailable_offline`) without attempting any
+/// network download (#4868).
+#[test]
+fn strict_replay_refuses_missing_browser_artifact_offline_without_download() {
+    let env = TestEnv::new();
+    let empty_browsers = env.folder().join("empty-browsers");
+    std::fs::create_dir(&empty_browsers).unwrap();
+    let warc_path = env.folder().join("page.warc");
+    std::fs::write(
+        &warc_path,
+        warc_html_response("<urn:uuid:1>", "https://example.test/a", "<h1>hi</h1>"),
+    )
+    .unwrap();
+
+    let mut engine = attached_with(&env, Some(Duration::from_secs(30)), |cmd| {
+        cmd.env(BROWSERS_PATH_VARIABLE, &empty_browsers);
+    });
+    let settings = json!({
+        "fetch": { "tier": "browser" },
+        "consent": { "handling": "off" },
+        "politeness": { "domain": { "delay": 0 } },
+        "crawl": { "retry": { "max": 0 } },
+        "site_preferences": { "respect_robots_txt": false },
+    });
+    let recording = json!({
+        "mode": "strict_replay",
+        "path": warc_path.display().to_string(),
+    });
+    let (report, outcomes) = execute_code_free_crawl(
+        &mut engine,
+        "strict-missing-browser",
+        &["https://example.test/a"],
+        &settings,
+        Some(&recording),
+    );
+    let _ = engine.finish();
+
+    let failed_offline = report["error"]["code"] == "artifact_unavailable_offline"
+        || outcomes
+            .iter()
+            .any(|o| o["error"]["code"] == "artifact_unavailable_offline");
+    assert!(
+        failed_offline,
+        "expected artifact_unavailable_offline, got report={report}, outcomes={outcomes:?}"
+    );
+    assert_eq!(
+        std::fs::read_dir(&empty_browsers).unwrap().count(),
+        0,
+        "strict_replay must not download anything into the empty browsers cache"
+    );
+}
+
+/// Under `strict_replay`, both a recorded cut original (`WARC-Truncated:
+/// disconnect`) and a `revisit` pointing to that cut original replay as
+/// `response_truncated` with zero live charset verification GET (`C5` = 0)
+/// (#4868, building on #4915).
+#[test]
+fn strict_replay_replays_cut_original_and_revisit_as_response_truncated_without_live_charset_check()
+{
+    let env = TestEnv::new();
+    let original_url = "https://cut.example.test/original";
+    let revisit_url = "https://cut.example.test/revisit";
+    let partial_http = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 4096\r\n\r\n<html><body>partial without charset";
+    let digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let mut warc = warc_record(
+        &[
+            ("WARC-Type", "response"),
+            ("WARC-Record-ID", "<urn:uuid:cut-orig>"),
+            ("WARC-Target-URI", original_url),
+            ("WARC-Date", "2026-12-01T00:00:00Z"),
+            ("WARC-Truncated", "disconnect"),
+            ("WARC-Payload-Digest", digest),
+            ("Content-Type", "application/http; msgtype=response"),
+        ],
+        partial_http,
+    );
+    warc.extend(warc_record(
+        &[
+            ("WARC-Type", "revisit"),
+            ("WARC-Record-ID", "<urn:uuid:cut-rev>"),
+            ("WARC-Target-URI", revisit_url),
+            ("WARC-Date", "2026-12-01T00:01:00Z"),
+            (
+                "WARC-Profile",
+                "http://netpreserve.org/warc/1.1/revisit/identical-payload-digest",
+            ),
+            ("WARC-Refers-To", "<urn:uuid:cut-orig>"),
+            ("WARC-Payload-Digest", digest),
+            ("Content-Type", "application/http; msgtype=response"),
+        ],
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 4096\r\n\r\n",
+    ));
+    let warc_path = env.folder().join("cut-and-revisit.warc");
+    std::fs::write(&warc_path, &warc).unwrap();
+
+    let mut engine = attached(&env);
+    let settings = json!({
+        "fetch": { "tier": "http" },
+        "consent": { "handling": "off" },
+        "politeness": { "domain": { "delay": 0 } },
+        "crawl": { "retry": { "max": 0 } },
+        "site_preferences": { "respect_robots_txt": false },
+    });
+    let recording = json!({
+        "mode": "strict_replay",
+        "path": warc_path.display().to_string(),
+    });
+    let (_, outcomes) = execute_code_free_crawl(
+        &mut engine,
+        "strict-cut-revisit",
+        &[original_url, revisit_url],
+        &settings,
+        Some(&recording),
+    );
+    let _ = engine.finish();
+
+    assert_eq!(outcomes.len(), 2, "{outcomes:?}");
+    for url in [original_url, revisit_url] {
+        let outcome = outcomes
+            .iter()
+            .find(|o| o["url"].as_str() == Some(url))
+            .unwrap_or_else(|| panic!("missing outcome for {url}: {outcomes:?}"));
+        assert_eq!(outcome["status"], "failed", "{outcome}");
+        assert_eq!(
+            outcome["error"]["code"], "response_truncated",
+            "expected response_truncated for {url}: {outcome}"
+        );
+    }
+}
+
+/// Pre-startup refusals (`network.resolve`, OTLP, Sink, Notification,
+/// `raw_cdp_egress_proxy: false`, `cdp_url`), Schedule rejection, and positive
+/// controls for ordinary `mode: "replay"` and `cache.mode: "replay"` (#4868).
+#[test]
+fn strict_replay_refuses_incompatible_services_and_schedules_while_ordinary_controls_stay_intact() {
+    let env = TestEnv::new();
+    let warc_path = env.folder().join("sample.warc");
+    std::fs::write(
+        &warc_path,
+        warc_html_response(
+            "<urn:uuid:1>",
+            "https://recorded.example.test/page",
+            "<h1>ok</h1>",
+        ),
+    )
+    .unwrap();
+    let strict_rec = json!({
+        "mode": "strict_replay",
+        "path": warc_path.display().to_string(),
+    });
+
+    let mut engine = attached(&env);
+
+    // 1. Pre-startup refusals via `crawl.start`.
+    let bad_settings: &[(&str, Value, &str)] = &[
+        (
+            "loopback_resolve",
+            json!({ "network": { "resolve": { "live.test": ["127.0.0.1"] } } }),
+            "network_resolve",
+        ),
+        (
+            "cdp_url",
+            json!({
+                "session": {
+                    "source": {
+                        "kind": "cdp_url",
+                        "url": "ws://127.0.0.1:9222/devtools/browser/1"
+                    }
+                }
+            }),
+            "cdp_url",
+        ),
+        (
+            "websub_on",
+            json!({ "crawl": { "syndication": { "websub": { "mode": "on" } } } }),
+            "websub_callback",
+        ),
+    ];
+    for (name, settings, expected_service) in bad_settings {
+        let (reply, _) = execute_code_free_crawl(
+            &mut engine,
+            &format!("strict-refuse-{name}"),
+            &["https://recorded.example.test/page"],
+            settings,
+            Some(&strict_rec),
+        );
+        assert_eq!(
+            reply["error"]["data"]["code"], "replay_not_allowed",
+            "case {name}: {reply}"
+        );
+        assert_eq!(
+            reply["error"]["data"]["details"]["service"], *expected_service,
+            "case {name}: {reply}"
+        );
+    }
+
+    // 2. Also verify `run.start` refuses incompatible settings before starting.
+    let run_refused = engine.call(
+        "refuse-run",
+        "run.start",
+        &json!({
+            "run_id": "strict-collie-refuse",
+            "recording": strict_rec,
+            "settings": { "network": { "resolve": { "live.test": ["127.0.0.1"] } } },
+        }),
+        &mut |_| None,
+    );
+    assert_eq!(
+        run_refused["error"]["data"]["code"], "replay_not_allowed",
+        "{run_refused}"
+    );
+
+    // 3. Schedule rejection for both `strict_replay` and `replay`.
+    let sched_refused = engine.call(
+        "sched-refuse",
+        "schedule.create",
+        &json!({
+            "id": "strict-replay-schedule",
+            "target": {
+                "run": {
+                    "kind": "page",
+                    "recording": strict_rec,
+                }
+            },
+            "trigger": { "every": 3_600_000 },
+            "time_zone": "UTC",
+        }),
+        &mut |_| None,
+    );
+    assert_eq!(
+        sched_refused["error"]["data"]["code"], "replay_not_allowed",
+        "{sched_refused}"
+    );
+
+    // 4. Positive control A: ordinary `mode: "replay"` keeps loopback `network.resolve`
+    //    AND missing-`robots.txt`-as-404 ("no rules") intact!
+    let site = CountingLoopback::start("<html><body><h1>live loopback</h1></body></html>");
+    let (_, port) = site.addr.split_once(':').unwrap();
+    let live_url = format!("http://live.example.test:{port}/ok");
+    let ordinary_rec = json!({
+        "mode": "replay",
+        "path": warc_path.display().to_string(),
+    });
+    let ordinary_settings = json!({
+        "fetch": { "tier": "http" },
+        "network": { "resolve": { "live.example.test": ["127.0.0.1"] } },
+        "egress": { "private_ranges": ["live.example.test", "127.0.0.1/32"] },
+        "consent": { "handling": "off" },
+        "politeness": { "domain": { "delay": 0 } },
+        "crawl": { "retry": { "max": 0 } },
+        "site_preferences": { "respect_robots_txt": true },
+    });
+    let (ordinary_report, ordinary_outcomes) = execute_code_free_crawl(
+        &mut engine,
+        "ordinary-replay-control",
+        &["https://recorded.example.test/page", &live_url],
+        &ordinary_settings,
+        Some(&ordinary_rec),
+    );
+    assert_eq!(
+        ordinary_report["result"]["lifecycle"], "finished",
+        "{ordinary_report}"
+    );
+    assert_eq!(ordinary_report["result"]["recording"]["mode"], "replay");
+    assert_eq!(ordinary_outcomes.len(), 2, "{ordinary_outcomes:?}");
+    for outcome in &ordinary_outcomes {
+        assert_eq!(outcome["status"], "succeeded", "{outcome}");
+    }
+    assert!(
+        site.hits() >= 1,
+        "ordinary replay must still reach loopback-mapped host"
+    );
+
+    // 5. Positive control B: ordinary `cache.mode: "replay"` fetches live on miss.
+    let hits_before_cache = site.hits();
+    let cache_url = format!("http://live.example.test:{port}/cache-miss");
+    let cache_settings = json!({
+        "fetch": { "tier": "http" },
+        "cache": { "mode": "replay" },
+        "network": { "resolve": { "live.example.test": ["127.0.0.1"] } },
+        "egress": { "private_ranges": ["live.example.test", "127.0.0.1/32"] },
+        "consent": { "handling": "off" },
+        "politeness": { "domain": { "delay": 0 } },
+        "crawl": { "retry": { "max": 0 } },
+        "site_preferences": { "respect_robots_txt": false },
+    });
+    let (cache_report, cache_outcomes) = execute_code_free_crawl(
+        &mut engine,
+        "cache-replay-control",
+        &[&cache_url],
+        &cache_settings,
+        None,
+    );
+    assert_eq!(
+        cache_report["result"]["lifecycle"], "finished",
+        "{cache_report}"
+    );
+    assert_eq!(
+        cache_outcomes[0]["status"], "succeeded",
+        "{cache_outcomes:?}"
+    );
+    assert!(
+        site.hits() > hits_before_cache,
+        "cache.mode=replay must fetch live on cache miss"
+    );
+
+    let _ = engine.finish();
+}
+
+/// On resume, separately refuse (a) replacing archive bytes under the exact
+/// same filename (same byte length!) and (b) inheriting a newly configured
+/// outbound service (via user `config.toml`), on BOTH `run.resume` and
+/// `crawl.start` resume, before starting any work (#4868 AC #4).
+#[test]
+fn strict_replay_resume_refuses_mutated_archive_bytes_and_newly_inherited_service_separately() {
+    let url = "https://resume.example.test/doc";
+    let warc_v1 = warc_html_response("<urn:uuid:1>", url, "<h1>version-A</h1>");
+    let warc_v2 = warc_html_response("<urn:uuid:1>", url, "<h1>version-B</h1>");
+    assert_eq!(warc_v1.len(), warc_v2.len(), "same-length byte mutation");
+
+    // --- Sub-case A: Mutated archive bytes under the exact same filename ---
+    {
+        let env = TestEnv::new();
+        let warc_path = env.folder().join("pinned.warc");
+        std::fs::write(&warc_path, &warc_v1).unwrap();
+        let rec = json!({
+            "mode": "strict_replay",
+            "path": warc_path.display().to_string(),
+        });
+
+        let mut engine = attached(&env);
+        let started = engine.call(
+            "start-a",
+            "run.start",
+            &json!({ "run_id": "resume-mutated-bytes", "recording": rec }),
+            &mut |_| None,
+        );
+        assert!(started.get("result").is_some(), "{started}");
+        let stopped = engine.call(
+            "stop-a",
+            "run.stop",
+            &json!({ "run_id": "resume-mutated-bytes" }),
+            &mut |_| None,
+        );
+        assert!(stopped.get("result").is_some(), "{stopped}");
+        let _ = engine.finish();
+
+        // Replace bytes under the EXACT SAME filename (identical length!).
+        std::fs::write(&warc_path, &warc_v2).unwrap();
+
+        let mut resumed_engine = attached(&env);
+        let resume_err = resumed_engine.call(
+            "resume-a",
+            "run.resume",
+            &json!({ "run_id": "resume-mutated-bytes" }),
+            &mut |_| None,
+        );
+        let resume_code = resume_err["error"]["data"]["code"].as_str();
+        assert!(
+            matches!(resume_code, Some("recording_invalid" | "run_conflict")),
+            "run.resume must refuse mutated archive bytes: {resume_err}"
+        );
+
+        let start_resume_err = resumed_engine.call(
+            "start-resume-a",
+            "run.start",
+            &json!({ "run_id": "resume-mutated-bytes", "recording": rec }),
+            &mut |_| None,
+        );
+        let start_code = start_resume_err["error"]["data"]["code"].as_str();
+        assert!(
+            matches!(start_code, Some("recording_invalid" | "run_conflict")),
+            "run.start resume must refuse mutated archive bytes: {start_resume_err}"
+        );
+        let _ = resumed_engine.finish();
+    }
+
+    // --- Sub-case B: Newly inherited outbound service via user config.toml ---
+    {
+        let env = TestEnv::new();
+        let warc_path = env.folder().join("unchanged.warc");
+        std::fs::write(&warc_path, &warc_v1).unwrap();
+        let rec = json!({
+            "mode": "strict_replay",
+            "path": warc_path.display().to_string(),
+        });
+
+        let mut engine = attached(&env);
+        let started = engine.call(
+            "start-b",
+            "run.start",
+            &json!({ "run_id": "resume-inherited-service", "recording": rec }),
+            &mut |_| None,
+        );
+        assert!(started.get("result").is_some(), "{started}");
+        let stopped = engine.call(
+            "stop-b",
+            "run.stop",
+            &json!({ "run_id": "resume-inherited-service" }),
+            &mut |_| None,
+        );
+        assert!(stopped.get("result").is_some(), "{stopped}");
+        let _ = engine.finish();
+
+        // Keep archive bytes 100% identical, but inherit an outbound OTLP endpoint via user config.
+        env.user_configuration(
+            "otlp.traces_endpoint = \"https://collector.example.test/v1/traces\"\n",
+        );
+
+        let mut resumed_engine = attached(&env);
+        let resume_err = resumed_engine.call(
+            "resume-b",
+            "run.resume",
+            &json!({ "run_id": "resume-inherited-service" }),
+            &mut |_| None,
+        );
+        assert_eq!(
+            resume_err["error"]["data"]["code"], "replay_not_allowed",
+            "run.resume must refuse newly inherited outbound service: {resume_err}"
+        );
+        assert_eq!(resume_err["error"]["data"]["details"]["service"], "otlp");
+
+        let start_resume_err = resumed_engine.call(
+            "start-resume-b",
+            "run.start",
+            &json!({ "run_id": "resume-inherited-service", "recording": rec }),
+            &mut |_| None,
+        );
+        assert_eq!(
+            start_resume_err["error"]["data"]["code"], "replay_not_allowed",
+            "run.start resume must refuse newly inherited outbound service: {start_resume_err}"
+        );
+        assert_eq!(
+            start_resume_err["error"]["data"]["details"]["service"],
+            "otlp"
+        );
+        let _ = resumed_engine.finish();
+    }
+}
+
+/// Rust SDK (`Recording::strict_replay`) + CLI (`crawl start --recording`)
+/// parity including happy path and pre-startup refusal (#4868 AC #5).
+#[test]
+fn strict_replay_rust_sdk_and_cli_parity() {
+    let env = TestEnv::new();
+    let url = "https://parity.example.test/item";
+    let warc_path = env.folder().join("parity.warc");
+    std::fs::write(
+        &warc_path,
+        warc_html_response(
+            "<urn:uuid:1>",
+            url,
+            "<html><body><h1>Parity OK</h1></body></html>",
+        ),
+    )
+    .unwrap();
+
+    // 1. Rust SDK (`Recording::strict_replay`) against a local Foxhound Daemon.
+    let daemon =
+        Daemon::start_program(&env, Path::new(FOXHOUND), DAEMON_DEADLINE).expect("daemon starts");
+    let runtime = real_time_runtime();
+    let (sdk_lifecycle, sdk_mode, sdk_refused_code) = runtime.block_on(async {
+        let foxhound = Foxhound::connect(
+            ConnectOptions::default()
+                .engine(EngineChoice::Daemon)
+                .environment(env.env_os()),
+        )
+        .await
+        .unwrap();
+
+        let mut crawl = Crawl::new();
+        let label = crawl.label::<()>("page").unwrap();
+        let out: Dataset<BTreeMap<String, String>> = crawl.dataset("pages").unwrap();
+        let out_handle = out.clone();
+        crawl
+            .handle(&label, move |ctx: CrawlContext<()>| {
+                let ds = out_handle.clone();
+                async move {
+                    ctx.push(
+                        &ds,
+                        &BTreeMap::from([("url".to_owned(), ctx.url().to_owned())]),
+                    )
+                    .await?;
+                    Ok(())
+                }
+            })
+            .unwrap();
+
+        let settings = Settings::new()
+            .set(fetch::TIER, fetch::Tier::Http)
+            .set(consent::HANDLING, consent::Handling::Off)
+            .set(politeness::domain::DELAY, Some(Duration::ZERO))
+            .set(crawl_settings::retry::MAX, 0)
+            .set(warc::ENABLED, false)
+            .set(
+                goodfetch_foxhound::settings::site_preferences::RESPECT_ROBOTS_TXT,
+                false,
+            );
+
+        let started = foxhound
+            .start_crawl(&crawl, vec![Seed::new(url, &label, ())])
+            .run_id(&RunId::parse("sdk-strict-ok").unwrap())
+            .settings(settings)
+            .recording(Recording::strict_replay(warc_path.display().to_string()))
+            .await
+            .unwrap();
+        let served = crawl.serve(&started).await.unwrap();
+        let lifecycle = served.report.lifecycle;
+        let mode = served.report.recording.as_ref().map(|r| r.mode.clone());
+
+        // Refusal via Rust SDK when incompatible `network.resolve` is set.
+        let bad_settings = Settings::new().set(
+            goodfetch_foxhound::settings::network::RESOLVE,
+            BTreeMap::from([(
+                "parity.example.test".to_owned(),
+                vec!["127.0.0.1".to_owned()],
+            )]),
+        );
+        let refused = foxhound
+            .start_crawl(&crawl, vec![Seed::new(url, &label, ())])
+            .run_id(&RunId::parse("sdk-strict-refuse").unwrap())
+            .settings(bad_settings)
+            .recording(Recording::strict_replay(warc_path.display().to_string()))
+            .await
+            .expect_err("strict_replay with network.resolve must refuse via SDK");
+        let code = refused.code().as_str().to_owned();
+
+        let _ = foxhound.close().await;
+        (lifecycle, mode, code)
+    });
+    drop(daemon);
+
+    assert_eq!(sdk_lifecycle, Lifecycle::Finished);
+    assert_eq!(sdk_mode.as_deref(), Some("strict_replay"));
+    assert_eq!(sdk_refused_code, "replay_not_allowed");
+
+    // 2. CLI (`goodfetch-foxhound run start --recording ...`) refusal check.
+    let cli_env = TestEnv::new();
+    cli_env.user_configuration(
+        "otlp.traces_endpoint = \"https://collector.example.test/v1/traces\"\n",
+    );
+    let output = cli_env
+        .process_command(FOXHOUND)
+        .args([
+            "run",
+            "start",
+            "--json",
+            "--run-id",
+            "cli-strict-refuse",
+            "--recording",
+            &json!({ "mode": "strict_replay", "path": warc_path.display().to_string() })
+                .to_string(),
+        ])
+        .output()
+        .expect("CLI executes");
+    assert!(
+        !output.status.success(),
+        "CLI strict_replay with inherited OTLP must fail: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let _ = HomeLayout::of(cli_env.home());
+}

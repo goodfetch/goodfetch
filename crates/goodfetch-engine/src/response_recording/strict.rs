@@ -8,10 +8,6 @@
 //! Checkpoint, unapproved remote transfer, or unconfined/network-capable Plugin
 //! before starting any work, and produces a deterministic restrictions
 //! fingerprint pinned alongside `archive_sha256` in `StartInput::Recording`.
-//!
-//! Size: one concern, pre-start and pre-resume zero-egress validation plus the
-//! matching restrictions fingerprint, so every refused outbound setting and
-//! service stays in lockstep with the fingerprinted snapshot.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -19,14 +15,6 @@ use std::fmt::Write as _;
 use goodfetch_protocol::audit::AUDIT_OTLP;
 use goodfetch_protocol::browser_cache::BROWSER_MIRROR;
 use goodfetch_protocol::catalog::Setting;
-use goodfetch_protocol::checkpoint::{
-    CHECKPOINT_OBJECT_STORAGE_AZ_ACCOUNT, CHECKPOINT_OBJECT_STORAGE_AZ_ACCOUNT_KEY,
-    CHECKPOINT_OBJECT_STORAGE_AZ_ENDPOINT, CHECKPOINT_OBJECT_STORAGE_AZ_SAS_TOKEN,
-    CHECKPOINT_OBJECT_STORAGE_GS_ACCESS_TOKEN, CHECKPOINT_OBJECT_STORAGE_GS_ENDPOINT,
-    CHECKPOINT_OBJECT_STORAGE_S3_ACCESS_KEY_ID, CHECKPOINT_OBJECT_STORAGE_S3_ENDPOINT,
-    CHECKPOINT_OBJECT_STORAGE_S3_REGION, CHECKPOINT_OBJECT_STORAGE_S3_SECRET_ACCESS_KEY,
-    CHECKPOINT_OBJECT_STORAGE_S3_SESSION_TOKEN,
-};
 use goodfetch_protocol::egress::{
     EGRESS_ALLOWED_DOMAINS, EGRESS_BLOCKED_DOMAINS, EGRESS_PRIVATE_RANGES,
 };
@@ -45,13 +33,6 @@ use goodfetch_protocol::plugin::{Grant, NetworkLevel, PluginKindName};
 use goodfetch_protocol::response_cache::{REPLAY_NOT_ALLOWED, ReplayNotAllowedDetails};
 use goodfetch_protocol::run::{Recording, RecordingMode};
 use goodfetch_protocol::secrets::code_sources::CODE_SOURCES;
-use goodfetch_protocol::secrets::placeholders::SECRETS_PLACEHOLDERS;
-use goodfetch_protocol::secrets::{
-    RUN_STATE_KEY_REFERENCE, SECRET_PROVIDERS_AWS_SM_ENDPOINT, SECRET_PROVIDERS_AWS_SM_REGION,
-    SECRET_PROVIDERS_AZURE_KV_AUTHORITY, SECRET_PROVIDERS_AZURE_KV_ENDPOINT,
-    SECRET_PROVIDERS_BW_COMMAND, SECRET_PROVIDERS_GCP_SM_ENDPOINT, SECRET_PROVIDERS_OP_COMMAND,
-    SECRET_PROVIDERS_VAULT_ADDRESS,
-};
 use goodfetch_protocol::security::{
     SECURITY_BROWSER_SANDBOX, SECURITY_RAW_CDP_EGRESS_PROXY, SECURITY_RESOLVED_IP_CHECK,
 };
@@ -64,11 +45,14 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use crate::call_error::CallError;
-use crate::dns::HostMapping;
 use crate::plugin_store::PluginStore;
 use crate::sandbox_probe::SandboxProbe;
 use crate::settings::Resolved;
 use crate::tasks::TaskOwner;
+
+mod endpoints;
+
+use endpoints::{check_configured_endpoints, check_confinement_and_mapping};
 
 /// Foxhound setting names checked by name so `goodfetch-engine` does not import
 /// `goodfetch_protocol::foxhound` (ADRs 0087 and 0099).
@@ -243,313 +227,6 @@ pub async fn validate_strict_replay(
     .await?;
 
     Ok(restrictions_fingerprint(resolved, context.sdk_handlers))
-}
-
-/// Checks browser egress relay confinement and `network.resolve`.
-fn check_confinement_and_mapping(resolved: &Resolved) -> Result<(), CallError> {
-    if !resolved.get::<bool>(&SECURITY_RAW_CDP_EGRESS_PROXY) {
-        return Err(refuse_setting(
-            resolved,
-            &SECURITY_RAW_CDP_EGRESS_PROXY,
-            "browser_egress_relay",
-            "Keep `security.raw_cdp_egress_proxy: true` for `strict_replay`.",
-            "Strict replay requires `security.raw_cdp_egress_proxy: true` so browser children are confined behind the deny-all loopback egress relay.",
-        ));
-    }
-
-    if !HostMapping::of(resolved).is_empty() {
-        return Err(refuse_setting(
-            resolved,
-            &NETWORK_RESOLVE,
-            "network_resolve",
-            "Clear `network.resolve` before starting or resuming a `strict_replay` Run (or use ordinary `mode: \"replay\"` when mixing live loopback hosts).",
-            "Strict replay refuses live `network.resolve` host mappings (including loopback overrides) so no request bypasses the recording.",
-        ));
-    }
-
-    Ok(())
-}
-
-/// Checks all outbound `ConfiguredKind` settings (proxies, remote browsers,
-/// OTLP, Clean-up updates, browser mirrors, Plugin index, object-storage
-/// Checkpoints, external Secret providers, Notification channels, Model/Search/
-/// Challenge/Code-source/Paid-fetch endpoints).
-fn check_configured_endpoints(resolved: &Resolved) -> Result<(), CallError> {
-    check_proxy_and_browser_endpoints(resolved)?;
-    check_telemetry_and_rule_endpoints(resolved)?;
-    check_storage_and_secret_endpoints(resolved)?;
-    check_external_service_endpoints(resolved)
-}
-
-fn check_proxy_and_browser_endpoints(resolved: &Resolved) -> Result<(), CallError> {
-    // 1. Proxies (ConfiguredKind::Proxy)
-    reject_non_empty_text(
-        resolved,
-        &PROXY_SERVER,
-        "proxy",
-        "Remove `proxy.server` before starting or resuming a `strict_replay` Run.",
-    )?;
-    reject_non_empty_text(
-        resolved,
-        &PROXY_PROVIDER,
-        "proxy",
-        "Remove `proxy.provider` before starting or resuming a `strict_replay` Run.",
-    )?;
-    reject_non_empty_map(
-        resolved,
-        &PROXY_PROVIDERS,
-        "proxy",
-        "Clear `proxy.providers` before starting or resuming a `strict_replay` Run.",
-    )?;
-
-    // 2. Remote browser / cdp_url / browser.host / browser.backend (ConfiguredKind::CdpUrl)
-    if session_source_has_cdp_url(resolved.value(&SESSION_SOURCE)) {
-        return Err(refuse_setting(
-            resolved,
-            &SESSION_SOURCE,
-            "cdp_url",
-            "Remove `cdp_url` from `session.source` so strict replay launches a confined local browser.",
-            "Strict replay refuses `session.source.cdp_url` because an external browser cannot be confined to zero egress.",
-        ));
-    }
-    if effective_value_named(resolved, SESSION_POOL_SOURCES_NAME)
-        .as_array()
-        .is_some_and(|sources| sources.iter().any(session_source_has_cdp_url))
-    {
-        return Err(refuse_setting_named(
-            resolved,
-            SESSION_POOL_SOURCES_NAME,
-            "cdp_url",
-            "Remove `cdp_url` entries from `session.pool.sources` before starting or resuming a `strict_replay` Run.",
-            "Strict replay refuses `cdp_url` entries in `session.pool.sources` because an external browser cannot be confined to zero egress.",
-        ));
-    }
-    if !resolved.value(&BROWSER_HOST).is_null() {
-        return Err(refuse_setting(
-            resolved,
-            &BROWSER_HOST,
-            "browser_host",
-            "Clear `browser.host` before starting or resuming a `strict_replay` Run.",
-            "Strict replay refuses configured `browser.host` because a remote Browser host cannot be confined to zero egress.",
-        ));
-    }
-    reject_non_empty_text(
-        resolved,
-        &BROWSER_BACKEND,
-        "browser_backend",
-        "Clear `browser.backend` before starting or resuming a `strict_replay` Run.",
-    )?;
-    Ok(())
-}
-
-fn check_telemetry_and_rule_endpoints(resolved: &Resolved) -> Result<(), CallError> {
-    // 3. Notification channels / webhooks (ConfiguredKind::NotificationChannel)
-    reject_non_empty_map(
-        resolved,
-        &NOTIFICATIONS_CHANNELS,
-        "notification_channel",
-        "Clear `notifications.channels` before starting or resuming a `strict_replay` Run.",
-    )?;
-
-    // 4. OTLP telemetry & audit export (ConfiguredKind::Otlp)
-    for setting in [
-        &OTLP_TRACES_ENDPOINT,
-        &OTLP_METRICS_ENDPOINT,
-        &OTLP_LOGS_ENDPOINT,
-    ] {
-        reject_non_empty_text(
-            resolved,
-            setting,
-            "otlp",
-            &format!(
-                "Clear `{}` before starting or resuming a `strict_replay` Run.",
-                setting.name
-            ),
-        )?;
-    }
-    if resolved.get::<bool>(&AUDIT_OTLP) {
-        return Err(refuse_setting(
-            resolved,
-            &AUDIT_OTLP,
-            "otlp",
-            "Set `audit.otlp: false` before starting or resuming a `strict_replay` Run.",
-            "Strict replay refuses `audit.otlp: true` because it exports Audit events over the network.",
-        ));
-    }
-
-    // 5. Clean-up rule updates & remote filter lists (ConfiguredKind::CleanUpRulesSource)
-    let clean_up_update: &str = resolved.get(&CLEAN_UP_UPDATE);
-    if clean_up_update != "release" {
-        return Err(refuse_setting(
-            resolved,
-            &CLEAN_UP_UPDATE,
-            "clean_up_rules_source",
-            "Set `clean_up.update: \"release\"` before starting or resuming a `strict_replay` Run.",
-            format!(
-                "Strict replay refuses `clean_up.update: \"{clean_up_update}\"`, which fetches Clean-up rules from remote sources."
-            ),
-        ));
-    }
-    reject_non_empty_text(
-        resolved,
-        &CLEAN_UP_VERSION,
-        "clean_up_rules_source",
-        "Clear `clean_up.version` before starting or resuming a `strict_replay` Run.",
-    )?;
-    if resolved.value(&CLEAN_UP_FOLLOW_LATEST).as_bool() == Some(true) {
-        return Err(refuse_setting(
-            resolved,
-            &CLEAN_UP_FOLLOW_LATEST,
-            "clean_up_rules_source",
-            "Set `clean_up.follow_latest: false` (or unset it) before starting or resuming a `strict_replay` Run.",
-            "Strict replay refuses `clean_up.follow_latest: true`, which adopts remotely fetched Clean-up rules.",
-        ));
-    }
-    if has_remote_filter_list(resolved.value(&FILTER_LISTS_EXTRA)) {
-        return Err(refuse_setting(
-            resolved,
-            &FILTER_LISTS_EXTRA,
-            "clean_up_rules_source",
-            "Remove remote URLs from `filter_lists.extra` before starting or resuming a `strict_replay` Run.",
-            "Strict replay refuses remote `filter_lists.extra` URLs.",
-        ));
-    }
-
-    // 6. Browser mirror (ConfiguredKind::BrowserMirror)
-    reject_non_default_configured(
-        resolved,
-        &BROWSER_MIRROR,
-        "browser_mirror",
-        "Unset `browser.mirror` before starting or resuming a `strict_replay` Run.",
-        "Strict replay refuses configured `browser.mirror` endpoints.",
-    )?;
-
-    // 7. Plugin index (ConfiguredKind::PluginIndex)
-    reject_non_default_configured(
-        resolved,
-        &PLUGIN_INDEX_URL,
-        "plugin_index",
-        "Unset `plugin.index.url` before starting or resuming a `strict_replay` Run.",
-        "Strict replay refuses configured `plugin.index.url` endpoints.",
-    )?;
-    Ok(())
-}
-
-fn check_storage_and_secret_endpoints(resolved: &Resolved) -> Result<(), CallError> {
-    // 8. Object-storage Checkpoints (ConfiguredKind::CheckpointStorage)
-    for setting in [
-        &CHECKPOINT_OBJECT_STORAGE_S3_ENDPOINT,
-        &CHECKPOINT_OBJECT_STORAGE_S3_REGION,
-        &CHECKPOINT_OBJECT_STORAGE_S3_ACCESS_KEY_ID,
-        &CHECKPOINT_OBJECT_STORAGE_S3_SECRET_ACCESS_KEY,
-        &CHECKPOINT_OBJECT_STORAGE_S3_SESSION_TOKEN,
-        &CHECKPOINT_OBJECT_STORAGE_GS_ENDPOINT,
-        &CHECKPOINT_OBJECT_STORAGE_GS_ACCESS_TOKEN,
-        &CHECKPOINT_OBJECT_STORAGE_AZ_ENDPOINT,
-        &CHECKPOINT_OBJECT_STORAGE_AZ_ACCOUNT,
-        &CHECKPOINT_OBJECT_STORAGE_AZ_ACCOUNT_KEY,
-        &CHECKPOINT_OBJECT_STORAGE_AZ_SAS_TOKEN,
-    ] {
-        reject_non_empty_text(
-            resolved,
-            setting,
-            "checkpoint_storage",
-            &format!(
-                "Clear `{}` before starting or resuming a `strict_replay` Run.",
-                setting.name
-            ),
-        )?;
-    }
-
-    // 9. External Secret providers (ConfiguredKind::SecretProvider)
-    for setting in [
-        &SECRET_PROVIDERS_OP_COMMAND,
-        &SECRET_PROVIDERS_BW_COMMAND,
-        &SECRET_PROVIDERS_VAULT_ADDRESS,
-        &SECRET_PROVIDERS_AWS_SM_REGION,
-        &SECRET_PROVIDERS_AWS_SM_ENDPOINT,
-    ] {
-        reject_non_empty_text(
-            resolved,
-            setting,
-            "secret_provider",
-            &format!(
-                "Clear `{}` before starting or resuming a `strict_replay` Run.",
-                setting.name
-            ),
-        )?;
-    }
-    for setting in [
-        &SECRET_PROVIDERS_GCP_SM_ENDPOINT,
-        &SECRET_PROVIDERS_AZURE_KV_ENDPOINT,
-        &SECRET_PROVIDERS_AZURE_KV_AUTHORITY,
-    ] {
-        reject_non_default_configured(
-            resolved,
-            setting,
-            "secret_provider",
-            &format!(
-                "Unset `{}` before starting or resuming a `strict_replay` Run.",
-                setting.name
-            ),
-            format!(
-                "Strict replay refuses configured external Secret provider setting `{}`.",
-                setting.name
-            ),
-        )?;
-    }
-    check_external_secret_references(resolved)
-}
-
-fn check_external_service_endpoints(resolved: &Resolved) -> Result<(), CallError> {
-    // 10. External Model / Search / Challenge / Code-source / Paid-fetch / WebSub services
-    reject_non_empty_text(
-        resolved,
-        &SEARCH_PROVIDER,
-        "search_provider",
-        "Clear `search.provider` before starting or resuming a `strict_replay` Run.",
-    )?;
-    reject_non_empty_text(
-        resolved,
-        &CHALLENGE_SOLVER,
-        "challenge_solver",
-        "Clear `challenge.solver` before starting or resuming a `strict_replay` Run.",
-    )?;
-    reject_non_empty_map(
-        resolved,
-        &CODE_SOURCES,
-        "code_source",
-        "Clear `code_sources` before starting or resuming a `strict_replay` Run.",
-    )?;
-    reject_non_empty_map_named(
-        resolved,
-        PAID_FETCH_CHAIN_RPC_ENDPOINTS_NAME,
-        "paid_fetch",
-        "Clear `paid_fetch.chain_rpc_endpoints` before starting or resuming a `strict_replay` Run.",
-    )?;
-    reject_non_empty_array_named(
-        resolved,
-        PAID_FETCH_DOMAINS_NAME,
-        "paid_fetch",
-        "Clear `paid_fetch.domains` before starting or resuming a `strict_replay` Run.",
-    )?;
-    if effective_value_named(resolved, CRAWL_SYNDICATION_WEBSUB_MODE_NAME).as_str() == Some("on") {
-        return Err(refuse_setting_named(
-            resolved,
-            CRAWL_SYNDICATION_WEBSUB_MODE_NAME,
-            "websub_callback",
-            "Set `crawl.syndication.websub.mode: \"off\"` before starting or resuming a `strict_replay` Run.",
-            "Strict replay refuses `crawl.syndication.websub.mode: \"on\"` because WebSub subscribes to external hubs.",
-        ));
-    }
-    reject_non_empty_text(
-        resolved,
-        &HTTP_LISTENER_PUBLIC_URL,
-        "websub_callback",
-        "Clear `http_listener.public_url` before starting or resuming a `strict_replay` Run.",
-    )?;
-
-    Ok(())
 }
 
 /// Checks configured Sinks (refusing network Sinks, callbacks, and embedding
@@ -775,48 +452,6 @@ fn verify_plugin_manifests(
     Ok(())
 }
 
-/// Checks `run_state.key_reference` and `secrets.placeholders` for external
-/// Secret provider references (anything other than local `env:`, `file:`,
-/// `keychain:`, or `secretfile:`).
-fn check_external_secret_references(resolved: &Resolved) -> Result<(), CallError> {
-    if let Some(reference) = resolved.value(&RUN_STATE_KEY_REFERENCE).as_str()
-        && is_external_secret_reference(reference)
-    {
-        return Err(refuse_setting(
-            resolved,
-            &RUN_STATE_KEY_REFERENCE,
-            "secret_provider",
-            "Use a local `env:` or `file:` key reference (or unset `run_state.key_reference`) for `strict_replay`.",
-            format!(
-                "Strict replay refuses external Secret provider reference `{reference}` in `run_state.key_reference`."
-            ),
-        ));
-    }
-    if let Some(placeholders) = resolved.value(&SECRETS_PLACEHOLDERS).as_object() {
-        for (name, value) in placeholders {
-            let reference = value
-                .as_str()
-                .or_else(|| value.get("reference").and_then(Value::as_str));
-            if let Some(reference) = reference
-                && is_external_secret_reference(reference)
-            {
-                return Err(refuse_setting(
-                    resolved,
-                    &SECRETS_PLACEHOLDERS,
-                    "secret_provider",
-                    &format!(
-                        "Replace external Secret placeholder `{name}` with a local `env:`/`file:` reference or remove it before starting or resuming a `strict_replay` Run."
-                    ),
-                    format!(
-                        "Strict replay refuses external Secret provider reference in `secrets.placeholders.{name}`."
-                    ),
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Computes a deterministic SHA-256 fingerprint of the effective confinement
 /// and outbound-service settings for pinning in `StartInput::Recording`
 /// (#4868).
@@ -897,57 +532,6 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
 fn is_remote_checkpoint_uri(raw: &str) -> bool {
     let lower = raw.trim().to_ascii_lowercase();
     lower.starts_with("s3://") || lower.starts_with("gs://") || lower.starts_with("az://")
-}
-
-fn is_external_secret_reference(reference: &str) -> bool {
-    let trimmed = reference.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let Some((scheme, _)) = trimmed.split_once(':') else {
-        return false;
-    };
-    !matches!(
-        scheme.to_ascii_lowercase().as_str(),
-        "env" | "file" | "keychain" | "secretfile"
-    )
-}
-
-fn session_source_has_cdp_url(value: &Value) -> bool {
-    value.as_object().is_some_and(|object| {
-        object
-            .get("kind")
-            .and_then(Value::as_str)
-            .is_some_and(|kind| matches!(kind, "cdp_url" | "running_browser"))
-            || object
-                .get("cdp_url")
-                .and_then(Value::as_str)
-                .is_some_and(|url| !url.trim().is_empty())
-    })
-}
-
-fn has_remote_filter_list(value: &Value) -> bool {
-    let is_remote = |text: &str| {
-        let lower = text.trim().to_ascii_lowercase();
-        lower.starts_with("http://") || lower.starts_with("https://")
-    };
-    match value {
-        Value::Array(items) => items.iter().any(|item| {
-            item.as_str().is_some_and(is_remote)
-                || item
-                    .get("url")
-                    .and_then(Value::as_str)
-                    .is_some_and(is_remote)
-        }),
-        Value::Object(map) => map.values().any(|item| {
-            item.as_str().is_some_and(is_remote)
-                || item
-                    .get("url")
-                    .and_then(Value::as_str)
-                    .is_some_and(is_remote)
-        }),
-        _ => false,
-    }
 }
 
 fn is_outbound_plugin_kind(kind: &PluginKindName) -> bool {

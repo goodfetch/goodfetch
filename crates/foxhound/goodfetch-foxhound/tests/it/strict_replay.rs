@@ -115,8 +115,12 @@ fn execute_code_free_crawl(
     let outcomes = engine.call(
         "outcomes",
         "run.outcomes",
-        &json!({ "run_id": run_id, "limit": 50 }),
+        &json!({ "run_id": run_id }),
         &mut |_| None,
+    );
+    assert!(
+        outcomes.get("error").is_none(),
+        "run.outcomes failed: {outcomes}"
     );
     let list = outcomes["result"]["outcomes"]
         .as_array()
@@ -141,12 +145,22 @@ fn first_warc_in(dir: &Path) -> PathBuf {
     paths.remove(0)
 }
 
-/// Checks an `strace -f -e trace=network` output log to prove ZERO external
-/// network egress (no non-loopback `AF_INET`/`AF_INET6` `connect`/`sendto`/
-/// `sendmsg`, no DNS port 53 traffic) across the engine and all Chromium
-/// children, independent of any target site log (#4868).
+/// Checks an `strace -f -e trace=network,close` output log to prove ZERO
+/// external network egress (no non-loopback `AF_INET`/`AF_INET6` TCP `connect`,
+/// no `sendto`/`sendmsg`/`sendmmsg` to non-loopback addresses, no DNS port 53
+/// traffic) across the engine and all Chromium children, independent of any
+/// target site log (#4868).
+///
+/// Chromium's `net/dns/host_resolver_manager.cc` `IsGloballyReachable` performs
+/// a packetless kernel routing-table check using `socket(AF_INET6, SOCK_DGRAM)`
+/// + `connect(2001:4860:4860::8888, 443)` (a UDP `connect(2)` emits zero wire
+/// packets on Linux). We track every `(pid, fd)` lifetime and permit ONLY that
+/// exact `SOCK_DGRAM` route-table probe while verifying zero `sendto`/`sendmsg`/
+/// `sendmmsg` calls ever occur on that socket descriptor.
 #[cfg(target_os = "linux")]
 fn assert_strace_zero_external_egress(trace_path: &Path) {
+    use std::collections::{BTreeMap, BTreeSet};
+
     let log = std::fs::read_to_string(trace_path)
         .unwrap_or_else(|e| panic!("reading strace log {}: {e}", trace_path.display()));
     assert!(
@@ -154,27 +168,103 @@ fn assert_strace_zero_external_egress(trace_path: &Path) {
         "expected non-empty strace network log"
     );
 
+    let extract_fd = |rest: &str, call: &str| -> Option<String> {
+        let after = rest.strip_prefix(call)?;
+        let end = after.find([',', ')', ' '])?;
+        let fd = after[..end].trim();
+        (!fd.is_empty() && fd.bytes().all(|b| b.is_ascii_digit())).then(|| fd.to_owned())
+    };
+    let extract_return_fd = |line: &str| -> Option<String> {
+        let (_, rhs) = line.rsplit_once(" = ")?;
+        let fd = rhs.split_whitespace().next()?;
+        (!fd.is_empty() && fd.bytes().all(|b| b.is_ascii_digit())).then(|| fd.to_owned())
+    };
+
+    let mut pending_udp6_socket: BTreeMap<String, bool> = BTreeMap::new();
+    let mut udp6_fds: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut udp6_probe_fds: BTreeSet<(String, String)> = BTreeSet::new();
     let mut violations = Vec::new();
+
     for line in log.lines() {
-        let is_egress_call =
-            line.contains("connect(") || line.contains("sendto(") || line.contains("sendmsg(");
+        let mut parts = line.splitn(2, char::is_whitespace);
+        let Some(pid) = parts.next().map(str::to_owned) else {
+            continue;
+        };
+        let rest = parts.next().unwrap_or("").trim_start();
+
+        if rest.starts_with("close(") {
+            if let Some(fd) = extract_fd(rest, "close(") {
+                udp6_fds.remove(&(pid.clone(), fd.clone()));
+                udp6_probe_fds.remove(&(pid, fd));
+            }
+            continue;
+        }
+        if rest.starts_with("socket(") {
+            let is_udp6 = rest.contains("AF_INET6") && rest.contains("SOCK_DGRAM");
+            if rest.contains("<unfinished ...>") {
+                pending_udp6_socket.insert(pid, is_udp6);
+            } else if let Some(fd) = extract_return_fd(rest) {
+                udp6_probe_fds.remove(&(pid.clone(), fd.clone()));
+                if is_udp6 {
+                    udp6_fds.insert((pid, fd));
+                } else {
+                    udp6_fds.remove(&(pid, fd));
+                }
+            }
+            continue;
+        }
+        if rest.starts_with("<... socket resumed>") {
+            let is_udp6 = pending_udp6_socket.remove(&pid).unwrap_or(false);
+            if let Some(fd) = extract_return_fd(rest) {
+                udp6_probe_fds.remove(&(pid.clone(), fd.clone()));
+                if is_udp6 {
+                    udp6_fds.insert((pid, fd));
+                } else {
+                    udp6_fds.remove(&(pid, fd));
+                }
+            }
+            continue;
+        }
+
+        // Fail if anything ever sends bytes on a UDP6 route-probe fd.
+        for send_call in ["sendto(", "sendmsg(", "sendmmsg("] {
+            if let Some(fd) = extract_fd(rest, send_call)
+                && udp6_probe_fds.contains(&(pid.clone(), fd))
+            {
+                violations.push(format!("packet sent on IPv6 probe UDP fd: {line}"));
+            }
+        }
+
+        let is_egress_call = rest.starts_with("connect(")
+            || rest.starts_with("sendto(")
+            || rest.starts_with("sendmsg(")
+            || rest.starts_with("sendmmsg(");
         if !is_egress_call {
             continue;
         }
-        let is_inet = line.contains("AF_INET") || line.contains("AF_INET6");
+        let is_inet = rest.contains("AF_INET") || rest.contains("AF_INET6");
         if !is_inet {
             // AF_UNIX, AF_NETLINK, or connected-socket sendto without sockaddr.
             continue;
         }
-        if line.contains("htons(53)") {
+        if rest.contains("htons(53)") {
             violations.push(format!("DNS port 53 egress: {line}"));
             continue;
         }
-        let is_loopback = line.contains("inet_addr(\"127.0.0.1\")")
-            || line.contains("inet_pton(AF_INET6, \"::1\"")
-            || line.contains("inet_addr(\"0.0.0.0\")")
-            || line.contains("AF_UNSPEC");
+        let is_loopback = rest.contains("inet_addr(\"127.0.0.1\")")
+            || rest.contains("inet_pton(AF_INET6, \"::1\"")
+            || rest.contains("inet_addr(\"0.0.0.0\")")
+            || rest.contains("AF_UNSPEC");
         if !is_loopback {
+            // Permit ONLY Chromium's packetless SOCK_DGRAM kernel route-table check.
+            if let Some(fd) = extract_fd(rest, "connect(")
+                && udp6_fds.contains(&(pid.clone(), fd.clone()))
+                && rest.contains("inet_pton(AF_INET6, \"2001:4860:4860::8888\"")
+                && rest.contains("htons(443)")
+            {
+                udp6_probe_fds.insert((pid, fd));
+                continue;
+            }
             violations.push(format!("non-loopback INET egress: {line}"));
         }
     }
@@ -298,7 +388,7 @@ fn strict_replay_serves_http_and_browser_subresources_refuses_misses_and_robots_
         cmd.args([
             "-f",
             "-e",
-            "trace=network",
+            "trace=network,close",
             "-o",
             trace_path.to_str().unwrap(),
             "--",
@@ -342,7 +432,7 @@ fn strict_replay_serves_http_and_browser_subresources_refuses_misses_and_robots_
     );
     assert_eq!(browser_outcomes.len(), 1);
     assert_eq!(
-        browser_outcomes[0]["status"], "succeeded",
+        browser_outcomes[0]["kind"], "succeeded",
         "{browser_outcomes:?}"
     );
 
@@ -366,14 +456,14 @@ fn strict_replay_serves_http_and_browser_subresources_refuses_misses_and_robots_
     assert_eq!(mix_report["result"]["recording"]["mode"], "strict_replay");
     let hit_outcome = mix_outcomes
         .iter()
-        .find(|o| o["url"].as_str() == Some(http_url.as_str()))
+        .find(|o| o["request"]["url"].as_str() == Some(http_url.as_str()))
         .expect("http hit outcome");
-    assert_eq!(hit_outcome["status"], "succeeded", "{hit_outcome}");
+    assert_eq!(hit_outcome["kind"], "succeeded", "{hit_outcome}");
     let miss_outcome = mix_outcomes
         .iter()
-        .find(|o| o["url"].as_str() == Some(missing_url))
+        .find(|o| o["request"]["url"].as_str() == Some(missing_url))
         .expect("miss outcome");
-    assert_eq!(miss_outcome["status"], "failed", "{miss_outcome}");
+    assert_eq!(miss_outcome["kind"], "failed", "{miss_outcome}");
     assert_eq!(
         miss_outcome["error"]["code"], "response_not_recorded",
         "{miss_outcome}"
@@ -396,10 +486,7 @@ fn strict_replay_serves_http_and_browser_subresources_refuses_misses_and_robots_
         Some(&recording),
     );
     assert_eq!(robots_outcomes.len(), 1);
-    assert_eq!(
-        robots_outcomes[0]["status"], "failed",
-        "{robots_outcomes:?}"
-    );
+    assert_eq!(robots_outcomes[0]["kind"], "failed", "{robots_outcomes:?}");
     assert_eq!(
         robots_outcomes[0]["error"]["code"], "response_not_recorded",
         "strict_replay must fail missing robots.txt with response_not_recorded: {robots_outcomes:?}"
@@ -451,7 +538,7 @@ fn strict_replay_refuses_missing_browser_artifact_offline_without_download() {
     );
     let _ = engine.finish();
 
-    let failed_offline = report["error"]["code"] == "artifact_unavailable_offline"
+    let failed_offline = report["error"]["data"]["code"] == "artifact_unavailable_offline"
         || outcomes
             .iter()
             .any(|o| o["error"]["code"] == "artifact_unavailable_offline");
@@ -534,9 +621,9 @@ fn strict_replay_replays_cut_original_and_revisit_as_response_truncated_without_
     for url in [original_url, revisit_url] {
         let outcome = outcomes
             .iter()
-            .find(|o| o["url"].as_str() == Some(url))
+            .find(|o| o["request"]["url"].as_str() == Some(url))
             .unwrap_or_else(|| panic!("missing outcome for {url}: {outcomes:?}"));
-        assert_eq!(outcome["status"], "failed", "{outcome}");
+        assert_eq!(outcome["kind"], "failed", "{outcome}");
         assert_eq!(
             outcome["error"]["code"], "response_truncated",
             "expected response_truncated for {url}: {outcome}"
@@ -605,7 +692,7 @@ fn strict_replay_refuses_incompatible_services_and_schedules_while_ordinary_cont
             "case {name}: {reply}"
         );
         assert_eq!(
-            reply["error"]["data"]["details"]["service"], *expected_service,
+            reply["error"]["data"]["service"], *expected_service,
             "case {name}: {reply}"
         );
     }
@@ -631,15 +718,17 @@ fn strict_replay_refuses_incompatible_services_and_schedules_while_ordinary_cont
         "sched-refuse",
         "schedule.create",
         &json!({
-            "id": "strict-replay-schedule",
-            "target": {
-                "run": {
-                    "kind": "page",
-                    "recording": strict_rec,
-                }
-            },
-            "trigger": { "every": 3_600_000 },
-            "time_zone": "UTC",
+            "definition": {
+                "id": "strict-replay-schedule",
+                "target": {
+                    "run": {
+                        "kind": "page",
+                        "recording": strict_rec,
+                    }
+                },
+                "trigger": { "every": 3_600_000 },
+                "time_zone": "UTC",
+            }
         }),
         &mut |_| None,
     );
@@ -680,7 +769,7 @@ fn strict_replay_refuses_incompatible_services_and_schedules_while_ordinary_cont
     assert_eq!(ordinary_report["result"]["recording"]["mode"], "replay");
     assert_eq!(ordinary_outcomes.len(), 2, "{ordinary_outcomes:?}");
     for outcome in &ordinary_outcomes {
-        assert_eq!(outcome["status"], "succeeded", "{outcome}");
+        assert_eq!(outcome["kind"], "succeeded", "{outcome}");
     }
     assert!(
         site.hits() >= 1,
@@ -711,10 +800,7 @@ fn strict_replay_refuses_incompatible_services_and_schedules_while_ordinary_cont
         cache_report["result"]["lifecycle"], "finished",
         "{cache_report}"
     );
-    assert_eq!(
-        cache_outcomes[0]["status"], "succeeded",
-        "{cache_outcomes:?}"
-    );
+    assert_eq!(cache_outcomes[0]["kind"], "succeeded", "{cache_outcomes:?}");
     assert!(
         site.hits() > hits_before_cache,
         "cache.mode=replay must fetch live on cache miss"
@@ -834,7 +920,7 @@ fn strict_replay_resume_refuses_mutated_archive_bytes_and_newly_inherited_servic
             resume_err["error"]["data"]["code"], "replay_not_allowed",
             "run.resume must refuse newly inherited outbound service: {resume_err}"
         );
-        assert_eq!(resume_err["error"]["data"]["details"]["service"], "otlp");
+        assert_eq!(resume_err["error"]["data"]["service"], "otlp");
 
         let start_resume_err = resumed_engine.call(
             "start-resume-b",
@@ -846,10 +932,7 @@ fn strict_replay_resume_refuses_mutated_archive_bytes_and_newly_inherited_servic
             start_resume_err["error"]["data"]["code"], "replay_not_allowed",
             "run.start resume must refuse newly inherited outbound service: {start_resume_err}"
         );
-        assert_eq!(
-            start_resume_err["error"]["data"]["details"]["service"],
-            "otlp"
-        );
+        assert_eq!(start_resume_err["error"]["data"]["service"], "otlp");
         let _ = resumed_engine.finish();
     }
 }

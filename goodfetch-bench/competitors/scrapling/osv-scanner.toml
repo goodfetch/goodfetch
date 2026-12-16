@@ -4,25 +4,25 @@
 #
 # `scrapling 0.5.3` requires `orjson`; `orjson 3.13.0` is the latest release
 # on PyPI with no upstream fix (`FIXED VERSION: --`). The side crawls only the
-# local Proving ground and never ships. Time-boxed to 30 days. Agent decision,
-# pending owner review.
+# local Proving ground and never ships. Time-boxed to 30 days (#5072). Agent
+# decision, pending owner review.
 
 [[IgnoredVulns]]
 id = "PYSEC-2026-4403"
 ignoreUntil = 2027-01-15
-reason = "non-shipped benchmark competitor side (local Proving ground only); orjson 3.13.0 has no upstream fix on PyPI (CVE-2026-111182)"
+reason = "non-shipped benchmark competitor side (local Proving ground only); orjson 3.13.0 has no upstream fix on PyPI (CVE-2026-111182; #5072)"
 
 [[IgnoredVulns]]
 id = "PYSEC-2026-4404"
 ignoreUntil = 2027-01-15
-reason = "non-shipped benchmark competitor side (local Proving ground only); orjson 3.13.0 has no upstream fix on PyPI (CVE-2026-111186)"
+reason = "non-shipped benchmark competitor side (local Proving ground only); orjson 3.13.0 has no upstream fix on PyPI (CVE-2026-111186; #5072)"
 
 [[IgnoredVulns]]
 id = "PYSEC-2026-4405"
 ignoreUntil = 2027-01-15
-reason = "non-shipped benchmark competitor side (local Proving ground only); orjson 3.13.0 has no upstream fix on PyPI (CVE-2026-111189)"
+reason = "non-shipped benchmark competitor side (local Proving ground only); orjson 3.13.0 has no upstream fix on PyPI (CVE-2026-111189; #5072)"
 
 [[IgnoredVulns]]
 id = "PYSEC-2026-4406"
 ignoreUntil = 2027-01-15
-reason = "non-shipped benchmark competitor side (local Proving ground only); orjson 3.13.0 has no upstream fix on PyPI (CVE-2026-120506)"
+reason = "non-shipped benchmark competitor side (local Proving ground only); orjson 3.13.0 has no upstream fix on PyPI (CVE-2026-120506; #5072)"

@@ -34,23 +34,23 @@ reason = "isolated test-only MCP framework env (never shipped); json-repair 0.25
 
 # `orjson 3.13.0` is the latest release on PyPI with no upstream fix
 # (`FIXED VERSION: --`), pulled transitively by `chromadb==1.1.1`. Time-boxed
-# to 30 days. Agent decision, pending owner review.
+# to 30 days (#5072). Agent decision, pending owner review.
 [[IgnoredVulns]]
 id = "PYSEC-2026-4403"
 ignoreUntil = 2027-01-15
-reason = "isolated test-only MCP framework env (never shipped); orjson 3.13.0 has no upstream fix on PyPI (CVE-2026-111182)"
+reason = "isolated test-only MCP framework env (never shipped); orjson 3.13.0 has no upstream fix on PyPI (CVE-2026-111182; #5072)"
 
 [[IgnoredVulns]]
 id = "PYSEC-2026-4404"
 ignoreUntil = 2027-01-15
-reason = "isolated test-only MCP framework env (never shipped); orjson 3.13.0 has no upstream fix on PyPI (CVE-2026-111186)"
+reason = "isolated test-only MCP framework env (never shipped); orjson 3.13.0 has no upstream fix on PyPI (CVE-2026-111186; #5072)"
 
 [[IgnoredVulns]]
 id = "PYSEC-2026-4405"
 ignoreUntil = 2027-01-15
-reason = "isolated test-only MCP framework env (never shipped); orjson 3.13.0 has no upstream fix on PyPI (CVE-2026-111189)"
+reason = "isolated test-only MCP framework env (never shipped); orjson 3.13.0 has no upstream fix on PyPI (CVE-2026-111189; #5072)"
 
 [[IgnoredVulns]]
 id = "PYSEC-2026-4406"
 ignoreUntil = 2027-01-15
-reason = "isolated test-only MCP framework env (never shipped); orjson 3.13.0 has no upstream fix on PyPI (CVE-2026-120506)"
+reason = "isolated test-only MCP framework env (never shipped); orjson 3.13.0 has no upstream fix on PyPI (CVE-2026-120506; #5072)"

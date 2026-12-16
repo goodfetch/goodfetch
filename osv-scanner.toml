@@ -8,25 +8,25 @@
 # optional LangChain adapter/test dependency group; neither Collie nor
 # Foxhound core SDKs depend on `orjson`). Time-boxed to 30 days (matching
 # `ci/advisories.toml`'s `max_age_days = 30`) so this fails closed once an
-# upstream fix ships or the window expires. Agent decision, pending owner
-# review.
+# upstream fix ships or the window expires (#5072). Agent decision, pending
+# owner review.
 
 [[IgnoredVulns]]
 id = "PYSEC-2026-4403"
 ignoreUntil = 2027-01-15
-reason = "orjson 3.13.0 has no upstream fix on PyPI (CVE-2026-111182); pulled transitively only by langchain-core/langsmith and langgraph-sdk; removed when a patched orjson releases"
+reason = "orjson 3.13.0 has no upstream fix on PyPI (CVE-2026-111182); pulled transitively only by langchain-core/langsmith and langgraph-sdk; removed when a patched orjson releases (#5072)"
 
 [[IgnoredVulns]]
 id = "PYSEC-2026-4404"
 ignoreUntil = 2027-01-15
-reason = "orjson 3.13.0 has no upstream fix on PyPI (CVE-2026-111186); pulled transitively only by langchain-core/langsmith and langgraph-sdk; removed when a patched orjson releases"
+reason = "orjson 3.13.0 has no upstream fix on PyPI (CVE-2026-111186); pulled transitively only by langchain-core/langsmith and langgraph-sdk; removed when a patched orjson releases (#5072)"
 
 [[IgnoredVulns]]
 id = "PYSEC-2026-4405"
 ignoreUntil = 2027-01-15
-reason = "orjson 3.13.0 has no upstream fix on PyPI (CVE-2026-111189); pulled transitively only by langchain-core/langsmith and langgraph-sdk; removed when a patched orjson releases"
+reason = "orjson 3.13.0 has no upstream fix on PyPI (CVE-2026-111189); pulled transitively only by langchain-core/langsmith and langgraph-sdk; removed when a patched orjson releases (#5072)"
 
 [[IgnoredVulns]]
 id = "PYSEC-2026-4406"
 ignoreUntil = 2027-01-15
-reason = "orjson 3.13.0 has no upstream fix on PyPI (CVE-2026-120506); pulled transitively only by langchain-core/langsmith and langgraph-sdk; removed when a patched orjson releases"
+reason = "orjson 3.13.0 has no upstream fix on PyPI (CVE-2026-120506); pulled transitively only by langchain-core/langsmith and langgraph-sdk; removed when a patched orjson releases (#5072)"

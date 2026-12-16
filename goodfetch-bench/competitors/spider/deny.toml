@@ -24,7 +24,7 @@ ignore = [
   # Spider 2.53.9 -> sqlx 0.8.6 (even latest Spider 2.54.10 still takes sqlx
   # 0.8). Spider is a non-shipped benchmark harness crawling only the local
   # Proving ground into its own fresh temp SQLite file. Removed with the
-  # Spider bump that takes sqlx >= 0.9 / libsqlite3-sys >= 0.39. Agent
-  # decision, pending owner review.
-  { id = "RUSTSEC-2026-0459", reason = "through Spider 2.53.9 -> sqlx 0.8.6 (no Spider release takes sqlx 0.9); non-shipped benchmark side crawling only local Proving ground into its own temp SQLite file" },
+  # Spider bump that takes sqlx >= 0.9 / libsqlite3-sys >= 0.39 (#5072).
+  # Agent decision, pending owner review.
+  { id = "RUSTSEC-2026-0459", reason = "through Spider 2.53.9 -> sqlx 0.8.6 (no Spider release takes sqlx 0.9); non-shipped benchmark side crawling only local Proving ground into its own temp SQLite file (#5072)" },
 ]

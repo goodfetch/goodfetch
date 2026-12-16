@@ -1384,37 +1384,11 @@ impl<'a> Load<'a> {
                 NavigationKind::Redirect
             },
         };
-        match self.driver.admit(&navigation).await {
-            Ok(permit) => self.permit = permit,
-            Err(refusal) => {
-                self.fail(paused.id(), AbortReason::Aborted).await;
-                return Some(Err(gate_refused(&navigation.url, &refusal)));
-            }
-        }
-        self.proxy_permit = None;
-        match self.driver.proxy_permit(&navigation.url).await {
-            Ok(permit) => self.proxy_permit = permit,
-            Err(error) => {
-                self.permit = None;
-                self.fail(paused.id(), AbortReason::Failed).await;
-                return Some(Err(error));
-            }
-        }
-        // Step 7: the Secret placeholders' values, at a hop admitted above.
-        if let Some(placeholders) = self.request.placeholders
-            && let Err(refused) = placeholders
-                .fill(
-                    &navigation.url,
-                    carries_body,
-                    paused.headers(),
-                    &mut command,
-                )
-                .await
+        if let Err(error) = self
+            .admit_hop(&paused, &navigation, carries_body, &mut command)
+            .await
         {
-            self.permit = None;
-            self.proxy_permit = None;
-            self.fail(paused.id(), AbortReason::BlockedByClient).await;
-            return Some(Err(refused));
+            return Some(Err(error));
         }
         self.capture_outgoing_request(&paused, &navigation, &command);
         self.sent_at = self
@@ -1432,6 +1406,45 @@ impl<'a> Load<'a> {
         // The gate that admitted it hears it leave (ADR 0086).
         self.driver.sent(&navigation.url).await;
         None
+    }
+
+    /// Admits a live outgoing hop through the page's navigation gate, the
+    /// Session's mandatory proxy permit, and Secret placeholder filling.
+    async fn admit_hop(
+        &mut self,
+        paused: &PausedRequest,
+        navigation: &Navigation,
+        carries_body: bool,
+        command: &mut ContinueRequest,
+    ) -> Result<(), CallError> {
+        match self.driver.admit(navigation).await {
+            Ok(permit) => self.permit = permit,
+            Err(refusal) => {
+                self.fail(paused.id(), AbortReason::Aborted).await;
+                return Err(gate_refused(&navigation.url, &refusal));
+            }
+        }
+        self.proxy_permit = None;
+        match self.driver.proxy_permit(&navigation.url).await {
+            Ok(permit) => self.proxy_permit = permit,
+            Err(error) => {
+                self.permit = None;
+                self.fail(paused.id(), AbortReason::Failed).await;
+                return Err(error);
+            }
+        }
+        // Step 7: the Secret placeholders' values, at a hop admitted above.
+        if let Some(placeholders) = self.request.placeholders
+            && let Err(refused) = placeholders
+                .fill(&navigation.url, carries_body, paused.headers(), command)
+                .await
+        {
+            self.permit = None;
+            self.proxy_permit = None;
+            self.fail(paused.id(), AbortReason::BlockedByClient).await;
+            return Err(refused);
+        }
+        Ok(())
     }
 
     /// If the Run replays a Response recording, fills Secret placeholders

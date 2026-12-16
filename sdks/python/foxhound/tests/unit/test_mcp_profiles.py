@@ -174,7 +174,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "session_new_page",
                     "session_pages",
                 ],
-                "wire_bytes": 171790,
+                "wire_bytes": 169788,
             },
             "data": {
                 "count": 10,
@@ -190,7 +190,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "run_rejected_records",
                     "run_report",
                 ],
-                "wire_bytes": 19638,
+                "wire_bytes": 19191,
             },
             "browser": {
                 "count": 54,
@@ -250,7 +250,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "session_new_page",
                     "session_pages",
                 ],
-                "wire_bytes": 136458,
+                "wire_bytes": 135655,
             },
             "agent": {
                 "count": 54,
@@ -310,7 +310,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "session_new_page",
                     "session_pages",
                 ],
-                "wire_bytes": 136458,
+                "wire_bytes": 135655,
             },
             "run": {
                 "count": 22,
@@ -338,14 +338,18 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "usage_list",
                     "usage_set",
                 ],
-                "wire_bytes": 35162,
+                "wire_bytes": 34085,
             },
             "code": {"count": 0, "tools": [], "wire_bytes": 12},
             "full": {
-                "count": 129,
+                "count": 133,
                 "tools": [
                     "audit_export",
                     "audit_verify",
+                    "batch_deliver",
+                    "batch_retry",
+                    "batch_snapshot",
+                    "batch_start",
                     "cache_clear",
                     "cache_stats",
                     "cache_verify",
@@ -474,7 +478,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "usage_list",
                     "usage_set",
                 ],
-                "wire_bytes": 250340,
+                "wire_bytes": 254769,
             },
         }
     )

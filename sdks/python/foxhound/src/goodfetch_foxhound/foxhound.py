@@ -71,6 +71,15 @@ from goodfetch_foxhound._handler_server import (
     serve_sync_foxhound_handlers as _serve_sync_foxhound_handlers,
 )
 from goodfetch_foxhound._internal import FoxhoundInternals, register_foxhound
+from goodfetch_foxhound.batch import (
+    AsyncBatchRun,
+    AsyncBatchView,
+    BatchRun,
+    BatchView,
+)
+from goodfetch_foxhound.batch import (
+    async_start_batch as _async_start_batch,
+)
 from goodfetch_foxhound.crawl_run import CrawlRuns
 from goodfetch_foxhound.crawl_run_view import AsyncCrawlRunView, CrawlRunView
 from goodfetch_foxhound.generated.connection import (
@@ -124,6 +133,8 @@ if TYPE_CHECKING:
     from goodfetch_foxhound.crawl import AsyncCrawl, Crawl
     from goodfetch_foxhound.crawl_run import AsyncCrawlRun, CodeFreeCrawl, CrawlRun
     from goodfetch_foxhound.generated.models import (
+        BatchInput,
+        CrawlExtraction,
         CrawlMapResult,
         CrawlReadResult,
         MapLimits,
@@ -627,6 +638,55 @@ class AsyncFoxhound(AsyncConnection):
         self._connection.ensure_owner("open_crawl_run")
         self._connection.ensure_open("open_crawl_run")
         return AsyncCrawlRunView(self._connection, run_id)
+
+    async def start_batch(
+        self,
+        inputs: Iterable[BatchInput | str],
+        *,
+        run_id: str | None = None,
+        checkpoint: str | os.PathLike[str] | None = None,
+        tags: Iterable[str] | None = None,
+        extraction: CrawlExtraction | None = None,
+        limits: Limits | None = None,
+        timeout: timedelta | NotGiven | None = not_given,
+        settings: CrawlSettings | None = None,
+        recording: Recording | None = None,
+        detached: bool = False,
+    ) -> AsyncBatchRun:
+        """Starts an indexed batch Run (`batch.start`, spec #4753, #4819, #4820).
+
+        Starts an indexed batch Run with an immutable input position per input,
+        returning outcomes in delivery order or pinned position-ordered
+        snapshots.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        return await _async_start_batch(
+            self._connection,
+            inputs,
+            run_id=run_id,
+            checkpoint=checkpoint,
+            tags=tags,
+            extraction=extraction,
+            limits=limits,
+            timeout=timeout,
+            settings=settings,
+            recording=recording,
+            detached=detached,
+        )
+
+    async def open_batch(self, run_id: str) -> AsyncBatchView:
+        """Opens a read-only view of an indexed batch Run by its ID.
+
+        Takes no round trip and no writer lock; reads committed deliveries and
+        pinned snapshots without starting or resuming execution (ADR 0103).
+
+        Raises:
+            ClosedError: The Connection is closed.
+        """
+        self._connection.ensure_owner("open_batch")
+        self._connection.ensure_open("open_batch")
+        return AsyncBatchView(self._connection, run_id)
 
     async def call(
         self,
@@ -1185,6 +1245,65 @@ class Foxhound(Connection):
         except LoopStopped:
             raise closed_error("open_crawl_run") from None
         return CrawlRunView(self._loop, view)
+
+    def start_batch(
+        self,
+        inputs: Iterable[BatchInput | str],
+        *,
+        run_id: str | None = None,
+        checkpoint: str | os.PathLike[str] | None = None,
+        tags: Iterable[str] | None = None,
+        extraction: CrawlExtraction | None = None,
+        limits: Limits | None = None,
+        timeout: timedelta | NotGiven | None = not_given,
+        settings: CrawlSettings | None = None,
+        recording: Recording | None = None,
+        detached: bool = False,
+    ) -> BatchRun:
+        """Starts an indexed batch Run (`batch.start`, spec #4753, #4819, #4820).
+
+        Starts an indexed batch Run with an immutable input position per input,
+        returning outcomes in delivery order or pinned position-ordered
+        snapshots.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        starting = functools.partial(
+            _async_start_batch,
+            self._connection,
+            list(inputs),
+            run_id=run_id,
+            checkpoint=checkpoint,
+            tags=None if tags is None else list(tags),
+            extraction=extraction,
+            limits=limits,
+            timeout=timeout,
+            settings=settings,
+            recording=recording,
+            detached=detached,
+        )
+        try:
+            run = self._loop.call(starting)
+        except LoopStopped:
+            raise closed_error("batch.start") from None
+        return BatchRun(self._loop, run)
+
+    def open_batch(self, run_id: str) -> BatchView:
+        """Opens a read-only view of an indexed batch Run by its ID.
+
+        Takes no round trip and no writer lock; reads committed deliveries and
+        pinned snapshots without starting or resuming execution (ADR 0103).
+        """
+
+        async def opening() -> AsyncBatchView:
+            self._connection.ensure_open("open_batch")
+            return AsyncBatchView(self._connection, run_id)
+
+        try:
+            view = self._loop.call(opening)
+        except LoopStopped:
+            raise closed_error("open_batch") from None
+        return BatchView(self._loop, view)
 
     def call(
         self,

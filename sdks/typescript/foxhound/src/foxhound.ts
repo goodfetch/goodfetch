@@ -31,17 +31,18 @@ import {
   type Transport,
   warnEntry,
 } from "@goodfetch/collie-client/runtime";
+import { BatchView, startBatchRun, type BatchRun, type StartBatchOptions } from "./batch.ts";
 import { checkCrawlStartable, checkSeedPayloads, Crawl, crawlDeclaration } from "./crawl.ts";
 import { attachWorkers, CrawlRun, handleHook, handleRequest, type CrawlHost } from "./crawl-run.ts";
 import { CrawlRunView } from "./crawl-run-view.ts";
 import { CrawlNotImportableError } from "./generated/errors.ts";
 import {
   foxhoundOperations,
+  type BatchInput,
   type CrawlDeclaration,
   type CrawlExtraction,
   type CrawlHookHandleParams,
   type CrawlHookHandled,
-  type CrawlMapParams,
   type CrawlMapResult,
   type CrawlReadResult,
   type CrawlRequestHandleParams,
@@ -296,6 +297,29 @@ export class Foxhound extends BaseConnection<
    */
   map(url: string, options: MapOptions = {}): Promise<CrawlMapResult> {
     return mapSite(this.#connection, this.#crawlHost.calls, url, options);
+  }
+
+  /**
+   * Starts an indexed batch Run with an immutable input position per input,
+   * returning outcomes in delivery order or pinned position-ordered snapshots.
+   *
+   * @experimental
+   */
+  startBatch(inputs: readonly BatchInput[], options: StartBatchOptions = {}): Promise<BatchRun> {
+    return startBatchRun(this.#connection, this.#crawlHost, inputs, options);
+  }
+
+  /**
+   * Opens a read-only view of the indexed batch Run `runId` names, with no
+   * round trip and no writer lock (ADR 0103). Reads committed deliveries and
+   * pinned snapshots without starting or resuming execution. Fails with
+   * `closed` once the Connection is closed.
+   */
+  openBatch(runId: string): Promise<BatchView> {
+    return this.#connection.openRunWith(
+      "openBatch",
+      (host) => new BatchView(host, runId, this.#crawlHost),
+    );
   }
 
   /**

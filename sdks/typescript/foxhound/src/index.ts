@@ -86,6 +86,14 @@ export {
   type RetryFailedOptions,
 } from "./crawl-run.ts";
 export { CrawlRunView } from "./crawl-run-view.ts";
+export {
+  BatchRun,
+  BatchView,
+  type BatchDeliverOptions,
+  type BatchRetryOptions,
+  type BatchSnapshotOptions,
+  type StartBatchOptions,
+} from "./batch.ts";
 export type { MapOptions } from "./map.ts";
 export type { ReadOptions } from "./read.ts";
 export {
@@ -103,7 +111,23 @@ export type {
 } from "./handlers.ts";
 export type {
   AdmissionDecision,
+  AdmissionIdentityProof,
   AttemptError,
+  BatchAppendParams,
+  BatchAppended,
+  BatchDeliverParams,
+  BatchDeliveriesPage,
+  BatchDeliveryItem,
+  BatchDeliveryKind,
+  BatchInput,
+  BatchInputReceipt,
+  BatchRetried,
+  BatchRetryParams,
+  BatchSnapshotEntry,
+  BatchSnapshotPage,
+  BatchSnapshotParams,
+  BatchStartParams,
+  BatchStarted,
   CandidateSourceOccurrence,
   CrawlDeclaration,
   CrawlExtraction,
@@ -112,12 +136,17 @@ export type {
   CrawlMapResult,
   CrawlReadParams,
   CrawlReadResult,
+  CrawlRequestId,
   CrawlRequestOutcome,
   CrawlRunProgress,
   CrawlRunReport,
   CrawlSettings,
+  CursorInvalidDetails,
+  DatasetRecordRef,
   DatasetRecords,
+  DatasetSequence,
   DatasetSettings,
+  DeliveryCursor,
   Enqueued,
   EnqueuedLink,
   EnqueuedLinks,
@@ -127,6 +156,7 @@ export type {
   ExportSaved,
   FetchTier,
   FoxhoundSettings,
+  InputPosition,
   LabelSettings,
   MapCandidate,
   MapLimits,
@@ -144,6 +174,7 @@ export type {
   OutcomeKind,
   OutcomeRequest,
   OutcomesAfter,
+  PositionCorrelation,
   RecordIssue,
   RejectedRecord,
   RequestCounts,

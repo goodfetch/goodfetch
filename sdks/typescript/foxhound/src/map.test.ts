@@ -135,61 +135,68 @@ describe("Foxhound.map (crawl.map, #4822)", () => {
       },
     }));
 
-    await using foxhound = await connectOver(transport);
-    const result = await foxhound.map("https://example.test/", {
-      sources: "sitemaps_only",
-      mapLimits: {
-        maxSitemapDepth: 2,
-        maxSitemapRequests: 10,
-        maxSitemapBytes: 1048576,
-        maxCandidates: 50,
-      },
-      priority: { rules: [{ pattern: "*/docs/*", priority: 10 }] },
-      after: "m1:0",
-      limit: 2,
-      maxBytes: 4096,
-      timeout: 5000,
-    });
+    const foxhound = await connectOver(transport);
+    try {
+      const result = await foxhound.map("https://example.test/", {
+        sources: "sitemaps_only",
+        mapLimits: {
+          maxSitemapDepth: 2,
+          maxSitemapRequests: 10,
+          maxSitemapBytes: 1048576,
+          maxCandidates: 50,
+        },
+        priority: { rules: [{ pattern: "*/docs/*", priority: 10 }] },
+        after: "m1:0",
+        limit: 2,
+        maxBytes: 4096,
+        timeout: 5000,
+      });
 
-    expect(calls).toHaveLength(1);
-    expect(calls[0]?.params).toMatchObject({
-      url: "https://example.test/",
-      sources: "sitemaps_only",
-      map_limits: {
-        max_sitemap_depth: 2,
-        max_sitemap_requests: 10,
-        max_sitemap_bytes: 1048576,
-        max_candidates: 50,
-      },
-      priority: { rules: [{ pattern: "*/docs/*", priority: 10 }] },
-      after: "m1:0",
-      limit: 2,
-      max_bytes: 4096,
-      timeout: 5000,
-    });
-    expect(result.status).toBe("complete");
-    expect(result.candidates).toHaveLength(2);
-    expect(result.candidates[0]?.priorityScore).toBe(10);
-    expect(result.candidates[1]?.decision).toBe("denied");
-    expect(result.candidates[1]?.reason).toBe("out_of_scope");
-    expect(result.next).toBe("m1:2");
+      expect(calls).toHaveLength(1);
+      expect(calls[0]?.params).toMatchObject({
+        url: "https://example.test/",
+        sources: "sitemaps_only",
+        map_limits: {
+          max_sitemap_depth: 2,
+          max_sitemap_requests: 10,
+          max_sitemap_bytes: 1048576,
+          max_candidates: 50,
+        },
+        priority: { rules: [{ pattern: "*/docs/*", priority: 10 }] },
+        after: "m1:0",
+        limit: 2,
+        max_bytes: 4096,
+        timeout: 5000,
+      });
+      expect(result.status).toBe("complete");
+      expect(result.candidates).toHaveLength(2);
+      expect(result.candidates[0]?.priorityScore).toBe(10);
+      expect(result.candidates[1]?.decision).toBe("denied");
+      expect(result.candidates[1]?.reason).toBe("out_of_scope");
+      expect(result.next).toBe("m1:2");
+    } finally {
+      await foxhound.close();
+    }
   });
 
   test("refuses zero timeout and pre-aborted signal before sending", async () => {
     const { transport, calls } = makeMapTransport(() => ({
       result: {},
     }));
-    await using foxhound = await connectOver(transport);
+    const foxhound = await connectOver(transport);
+    try {
+      await expect(foxhound.map("https://example.test/", { timeout: 0 })).rejects.toBeInstanceOf(
+        SettingInvalidError,
+      );
 
-    await expect(foxhound.map("https://example.test/", { timeout: 0 })).rejects.toBeInstanceOf(
-      SettingInvalidError,
-    );
-
-    const controller = new AbortController();
-    controller.abort(new Error("caller cancelled"));
-    await expect(
-      foxhound.map("https://example.test/", { signal: controller.signal }),
-    ).rejects.toThrow("caller cancelled");
-    expect(calls).toHaveLength(0);
+      const controller = new AbortController();
+      controller.abort(new Error("caller cancelled"));
+      await expect(
+        foxhound.map("https://example.test/", { signal: controller.signal }),
+      ).rejects.toThrow("caller cancelled");
+      expect(calls).toHaveLength(0);
+    } finally {
+      await foxhound.close();
+    }
   });
 });

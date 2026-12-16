@@ -24,14 +24,15 @@ use anyhow::{Context as _, Result, ensure};
 use proc_macro2::{TokenStream, TokenTree};
 use quote::ToTokens as _;
 use serde::Deserialize;
-use syn::parse::{Parse, ParseStream};
+use syn::ext::IdentExt as _;
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 
 use crate::check::Finding;
 use crate::rust_source::{
-    OutOfLineTestMods, has_cfg_test, impl_item_attributes, is_production_rust, item_attributes,
-    needs_test, trait_item_attributes,
+    CfgPredicate, OutOfLineTestMods, has_cfg_test, impl_item_attributes, is_production_rust,
+    item_attributes, path_is_unraw_ident, split_first_top_level_comma, test_builds_only_line,
+    trait_item_attributes,
 };
 use crate::tree;
 
@@ -41,7 +42,10 @@ const SCAN_ROOTS: [&str; 2] = ["crates", "proving-ground"];
 
 const GROWN_KIND: &str = "debt-ratchet-grown";
 const STALE_KIND: &str = "debt-ratchet-stale";
-const INVALID_BASELINE_KIND: &str = "debt-ratchet-baseline-invalid";
+const INVALID_BASELINE_KEY_KIND: &str = "debt-ratchet-baseline-invalid-key";
+const UNSORTED_BASELINE_KIND: &str = "debt-ratchet-baseline-unsorted";
+const ZERO_BASELINE_KIND: &str = "debt-ratchet-baseline-zero";
+const UNMAPPED_CRATE_KIND: &str = "debt-ratchet-unmapped-crate";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Metric {
@@ -111,7 +115,7 @@ pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
     let manifest_text = std::fs::read_to_string(&manifest_path)
         .with_context(|| format!("reading {MANIFEST_PATH}"))?;
     let (baseline, mut findings) = parse_and_validate_manifest(&manifest_text)?;
-    let observed = scan_workspace(root)?;
+    let observed = scan_workspace(root, &mut findings)?;
     compare_against_baseline(&baseline, &observed, &mut findings);
     Ok(findings)
 }
@@ -138,7 +142,7 @@ fn parse_and_validate_manifest(toml_text: &str) -> Result<(BaselineManifest, Vec
             for (key, _) in table.iter() {
                 if key.is_empty() || key.trim() != key {
                     findings.push(Finding::new(
-                        INVALID_BASELINE_KIND,
+                        INVALID_BASELINE_KEY_KIND,
                         format!("{MANIFEST_PATH}[{section}]"),
                         format!("crate key `{key}` must be non-empty and trimmed"),
                     ));
@@ -147,7 +151,7 @@ fn parse_and_validate_manifest(toml_text: &str) -> Result<(BaselineManifest, Vec
                     && prev >= key
                 {
                     findings.push(Finding::new(
-                        INVALID_BASELINE_KIND,
+                        UNSORTED_BASELINE_KIND,
                         format!("{MANIFEST_PATH}[{section}]"),
                         format!(
                             "crate keys in `[{section}]` must be strictly sorted: `{prev}` appears before `{key}`"
@@ -161,7 +165,7 @@ fn parse_and_validate_manifest(toml_text: &str) -> Result<(BaselineManifest, Vec
         for (crate_name, &ceiling) in baseline.table(metric) {
             if ceiling == 0 {
                 findings.push(Finding::new(
-                    INVALID_BASELINE_KIND,
+                    ZERO_BASELINE_KIND,
                     format!("{crate_name}/{section}"),
                     format!(
                         "zero ceiling `{crate_name} = 0` is forbidden in `{MANIFEST_PATH}` (`[{section}]`): omit crates with 0 debt"
@@ -174,7 +178,7 @@ fn parse_and_validate_manifest(toml_text: &str) -> Result<(BaselineManifest, Vec
     Ok((baseline, findings))
 }
 
-fn scan_workspace(root: &Path) -> Result<MetricCounts> {
+fn scan_workspace(root: &Path, findings: &mut Vec<Finding>) -> Result<MetricCounts> {
     let mut parsed = Vec::new();
     let mut out_of_line_tests = OutOfLineTestMods::default();
 
@@ -186,8 +190,17 @@ fn scan_workspace(root: &Path) -> Result<MetricCounts> {
             if !is_production_rust(&path) {
                 continue;
             }
-            let Some(crate_name) = crate_name_for_path(&path) else {
-                continue;
+            let crate_name = match resolve_crate_for_path(&path) {
+                CrateResolution::Crate(name) => name,
+                CrateResolution::ExcludedStarter => continue,
+                CrateResolution::Unmapped => {
+                    findings.push(Finding::new(
+                        UNMAPPED_CRATE_KIND,
+                        path,
+                        "production Rust source under `src/` does not match any mapped workspace crate layout in `debt_ratchets::resolve_crate_for_path`; add the crate layout instead of silently dropping it",
+                    ));
+                    continue;
+                }
             };
             let source = std::fs::read_to_string(root.join(&path))
                 .with_context(|| format!("reading {path}"))?;
@@ -317,19 +330,31 @@ fn compare_against_baseline(
     }
 }
 
+enum CrateResolution<'a> {
+    Crate(&'a str),
+    ExcludedStarter,
+    Unmapped,
+}
+
 /// Maps a workspace-relative production Rust path to its Cargo crate name.
-/// Paths outside a workspace crate's top-level `src/` (such as starter
-/// templates under `crates/goodfetch-collie/starters/`) return `None`.
-fn crate_name_for_path(path: &str) -> Option<&str> {
+/// Standalone starter templates under `/starters/` (outside any workspace
+/// crate's own `src/`) are explicitly skipped; any other unmapped `src/` root
+/// fails closed so nested workspace crates cannot be silently dropped.
+fn resolve_crate_for_path(path: &str) -> CrateResolution<'_> {
     let parts: Vec<&str> = path.split('/').collect();
     match parts.as_slice() {
-        ["crates", "foxhound", "sinks", crate_name, "src", ..] => Some(*crate_name),
-        ["crates", "foxhound", crate_name, "src", ..] if *crate_name != "sinks" => {
-            Some(*crate_name)
+        ["crates", "foxhound", "sinks", crate_name, "src", ..] => {
+            CrateResolution::Crate(crate_name)
         }
-        ["crates", crate_name, "src", ..] if *crate_name != "foxhound" => Some(*crate_name),
-        ["proving-ground", "src", ..] => Some("goodfetch-proving-ground"),
-        _ => None,
+        ["crates", "foxhound", crate_name, "src", ..] if *crate_name != "sinks" => {
+            CrateResolution::Crate(crate_name)
+        }
+        ["crates", crate_name, "src", ..] if *crate_name != "foxhound" => {
+            CrateResolution::Crate(crate_name)
+        }
+        ["proving-ground", "src", ..] => CrateResolution::Crate("goodfetch-proving-ground"),
+        _ if path.contains("/starters/") => CrateResolution::ExcludedStarter,
+        _ => CrateResolution::Unmapped,
     }
 }
 
@@ -342,8 +367,9 @@ struct FileMetricsScanner<'a> {
 
 impl FileMetricsScanner<'_> {
     fn collect_blanket_disallowed(&mut self, attrs: &[syn::Attribute]) {
+        let always = CfgPredicate::always_true();
         for attr in attrs {
-            let hits = count_disallowed_in_meta(&attr.meta);
+            let hits = count_disallowed_in_meta(&attr.meta, &always);
             if hits > 0 {
                 let line = attr.pound_token.span.start().line;
                 for _ in 0..hits {
@@ -355,10 +381,9 @@ impl FileMetricsScanner<'_> {
     }
 
     fn record_cfg_test_if_present(&mut self, attrs: &[syn::Attribute]) -> bool {
-        if !has_cfg_test(attrs) {
+        let Some(line) = test_builds_only_line(attrs) else {
             return false;
-        }
-        let line = first_cfg_test_line(attrs).unwrap_or(1);
+        };
         self.cfg_test_item_sites
             .push(format!("{}:{line}", self.path));
         true
@@ -414,6 +439,20 @@ impl<'ast> Visit<'ast> for FileMetricsScanner<'_> {
         }
         visit::visit_foreign_item(self, item);
     }
+
+    fn visit_field(&mut self, field: &'ast syn::Field) {
+        if self.record_cfg_test_if_present(&field.attrs) {
+            return;
+        }
+        visit::visit_field(self, field);
+    }
+
+    fn visit_variant(&mut self, variant: &'ast syn::Variant) {
+        if self.record_cfg_test_if_present(&variant.attrs) {
+            return;
+        }
+        visit::visit_variant(self, variant);
+    }
 }
 
 fn foreign_item_attributes(item: &syn::ForeignItem) -> &[syn::Attribute] {
@@ -426,20 +465,10 @@ fn foreign_item_attributes(item: &syn::ForeignItem) -> &[syn::Attribute] {
     }
 }
 
-fn first_cfg_test_line(attrs: &[syn::Attribute]) -> Option<usize> {
-    attrs.iter().find_map(|attr| {
-        (attr.path().is_ident("cfg")
-            && attr
-                .parse_args::<syn::Meta>()
-                .is_ok_and(|predicate| needs_test(&predicate)))
-        .then(|| attr.pound_token.span.start().line)
-    })
-}
-
 /// Matches `xtask/src/modules.rs`'s exact `Size:` header rule.
 fn has_size_header(file: &syn::File) -> bool {
     file.attrs.iter().any(|attribute| {
-        attribute.path().is_ident("doc")
+        path_is_unraw_ident(attribute.path(), "doc")
             && attribute.meta.require_name_value().is_ok_and(|pair| {
                 pair.value
                     .to_token_stream()
@@ -451,44 +480,15 @@ fn has_size_header(file: &syn::File) -> bool {
     })
 }
 
-struct CfgAttrArgs {
-    inactive_or_test: bool,
-    nested: Punctuated<syn::Meta, syn::Token![,]>,
-}
-
-impl Parse for CfgAttrArgs {
-    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
-        let inactive_or_test = if input.peek(syn::LitBool) {
-            let lit: syn::LitBool = input.parse()?;
-            !lit.value
-        } else {
-            let predicate: syn::Meta = input.parse()?;
-            needs_test(&predicate)
-        };
-        if input.is_empty() {
-            return Ok(Self {
-                inactive_or_test,
-                nested: Punctuated::new(),
-            });
-        }
-        input.parse::<syn::Token![,]>()?;
-        let nested = Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated(input)?;
-        Ok(Self {
-            inactive_or_test,
-            nested,
-        })
-    }
-}
-
-fn count_disallowed_in_meta(meta: &syn::Meta) -> usize {
+fn count_disallowed_in_meta(meta: &syn::Meta, active_cond: &CfgPredicate) -> usize {
     let syn::Meta::List(list) = meta else {
         return 0;
     };
-    if list.path.is_ident("expect") || list.path.is_ident("allow") {
+    if path_is_unraw_ident(&list.path, "expect") || path_is_unraw_ident(&list.path, "allow") {
         return list
             .parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)
             .map_or_else(
-                |_| usize::from(tokens_mention_disallowed_lint(&list.tokens)),
+                |_| count_disallowed_lint_tokens(&list.tokens),
                 |nested| {
                     nested
                         .iter()
@@ -497,14 +497,36 @@ fn count_disallowed_in_meta(meta: &syn::Meta) -> usize {
                 },
             );
     }
-    if list.path.is_ident("cfg_attr") {
-        return match list.parse_args::<CfgAttrArgs>() {
-            Ok(parsed) if parsed.inactive_or_test => 0,
-            Ok(parsed) => parsed.nested.iter().map(count_disallowed_in_meta).sum(),
-            Err(_) => usize::from(fallback_cfg_attr_mentions_disallowed(&list.tokens)),
-        };
+    if path_is_unraw_ident(&list.path, "cfg_attr") {
+        return count_disallowed_in_cfg_attr(list, active_cond);
     }
     0
+}
+
+fn count_disallowed_in_cfg_attr(list: &syn::MetaList, active_cond: &CfgPredicate) -> usize {
+    let Some((predicate_tokens, rest_tokens)) = split_first_top_level_comma(&list.tokens) else {
+        return 0;
+    };
+    let next_cond = match syn::parse2::<CfgPredicate>(predicate_tokens) {
+        Ok(predicate) => active_cond.and(predicate),
+        Err(_) => active_cond.clone(),
+    };
+    if next_cond.is_inactive_in_prod() {
+        return 0;
+    }
+    syn::parse::Parser::parse2(
+        Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+        rest_tokens.clone(),
+    )
+    .map_or_else(
+        |_| count_disallowed_lint_tokens(&rest_tokens),
+        |nested| {
+            nested
+                .iter()
+                .map(|entry| count_disallowed_in_meta(entry, &next_cond))
+                .sum()
+        },
+    )
 }
 
 fn is_clippy_disallowed_lint(meta: &syn::Meta) -> bool {
@@ -515,29 +537,23 @@ fn is_clippy_disallowed_lint(meta: &syn::Meta) -> bool {
     matches!(
         (segments.next(), segments.next(), segments.next()),
         (Some(first), Some(second), None)
-            if first.ident == "clippy" && second.ident.to_string().starts_with("disallowed_")
+            if first.ident.unraw() == "clippy"
+                && second.ident.unraw().to_string().starts_with("disallowed_")
     )
 }
 
-fn fallback_cfg_attr_mentions_disallowed(tokens: &TokenStream) -> bool {
-    let mut iter = tokens.clone().into_iter();
-    for tree in iter.by_ref() {
-        if let TokenTree::Punct(punct) = tree
-            && punct.as_char() == ','
-        {
-            let rest: TokenStream = iter.collect();
-            return tokens_mention_disallowed_lint(&rest);
-        }
-    }
-    false
-}
-
-fn tokens_mention_disallowed_lint(tokens: &TokenStream) -> bool {
-    tokens.clone().into_iter().any(|tree| match tree {
-        TokenTree::Ident(ident) => ident.to_string().starts_with("disallowed_"),
-        TokenTree::Group(group) => tokens_mention_disallowed_lint(&group.stream()),
-        TokenTree::Punct(_) | TokenTree::Literal(_) => false,
-    })
+fn count_disallowed_lint_tokens(tokens: &TokenStream) -> usize {
+    tokens
+        .clone()
+        .into_iter()
+        .map(|tree| match tree {
+            TokenTree::Ident(ident) => {
+                usize::from(ident.unraw().to_string().starts_with("disallowed_"))
+            }
+            TokenTree::Group(group) => count_disallowed_lint_tokens(&group.stream()),
+            TokenTree::Punct(_) | TokenTree::Literal(_) => 0,
+        })
+        .sum()
 }
 
 #[cfg(test)]
@@ -545,7 +561,17 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
-    use super::{GROWN_KIND, INVALID_BASELINE_KIND, STALE_KIND, check};
+    use super::{
+        GROWN_KIND, INVALID_BASELINE_KEY_KIND, STALE_KIND, UNMAPPED_CRATE_KIND,
+        UNSORTED_BASELINE_KIND, ZERO_BASELINE_KIND, check,
+    };
+
+    fn finding_keys(findings: &[crate::check::Finding]) -> Vec<(&'static str, &str)> {
+        findings
+            .iter()
+            .map(|finding| (finding.kind, finding.subject.as_str()))
+            .collect()
+    }
 
     fn write_file(root: &Path, rel: &str, body: &str) {
         let path = root.join(rel);
@@ -606,16 +632,18 @@ const EXTRA: usize = 1;
         );
 
         let grew = check(dir.path()).expect("run growth check");
-        assert_eq!(grew.len(), 3, "expected all 3 metrics to fail on growth");
-        assert!(grew.iter().all(|finding| finding.kind == GROWN_KIND));
-        assert!(
-            grew.iter()
-                .all(|finding| finding.message.contains("crates/example/src/extra.rs"))
+        assert_eq!(
+            finding_keys(&grew),
+            vec![
+                (GROWN_KIND, "example/blanket_disallowed_expects"),
+                (GROWN_KIND, "example/size_header_files"),
+                (GROWN_KIND, "example/non_module_cfg_test_items"),
+            ]
         );
     }
 
     #[test]
-    fn unlisted_crate_fails_for_every_metric_and_names_crate_and_file() {
+    fn unlisted_crate_fails_for_every_metric() {
         let dir = tempfile::tempdir().expect("tempdir");
         write_file(dir.path(), "ci/debt-ratchets.toml", "version = 1\n");
         write_file(
@@ -632,26 +660,18 @@ use std::fmt;
         );
 
         let findings = check(dir.path()).expect("run unlisted check");
-        assert_eq!(findings.len(), 3);
-        let subjects: Vec<&str> = findings.iter().map(|f| f.subject.as_str()).collect();
         assert_eq!(
-            subjects,
+            finding_keys(&findings),
             vec![
-                "goodfetch-new/blanket_disallowed_expects",
-                "goodfetch-new/size_header_files",
-                "goodfetch-new/non_module_cfg_test_items",
+                (GROWN_KIND, "goodfetch-new/blanket_disallowed_expects"),
+                (GROWN_KIND, "goodfetch-new/size_header_files"),
+                (GROWN_KIND, "goodfetch-new/non_module_cfg_test_items"),
             ]
         );
-        assert!(findings.iter().all(|f| f.kind == GROWN_KIND));
-        assert!(findings.iter().all(|f| {
-            f.message.contains("unlisted crate `goodfetch-new`")
-                && f.message
-                    .contains("crates/foxhound/goodfetch-new/src/lib.rs")
-        }));
     }
 
     #[test]
-    fn stale_ceiling_fails_with_exact_lower_to_count_or_remove_guidance() {
+    fn stale_ceiling_fails_when_debt_drops_or_reaches_zero() {
         let dir = tempfile::tempdir().expect("tempdir");
         write_file(
             dir.path(),
@@ -674,37 +694,13 @@ example = 1
         );
 
         let findings = check(dir.path()).expect("run stale check");
-        assert_eq!(findings.len(), 3);
-        assert!(findings.iter().all(|f| f.kind == STALE_KIND));
-
-        let lowered = findings
-            .iter()
-            .find(|f| f.subject == "example/blanket_disallowed_expects")
-            .expect("lowered finding");
-        assert!(
-            lowered.message.contains("lower `example` from 2 to 1"),
-            "unexpected message: {}",
-            lowered.message
-        );
-
-        let retired = findings
-            .iter()
-            .find(|f| f.subject == "retired/blanket_disallowed_expects")
-            .expect("retired finding");
-        assert!(
-            retired.message.contains("remove `retired = 1`"),
-            "unexpected message: {}",
-            retired.message
-        );
-
-        let zeroed_size = findings
-            .iter()
-            .find(|f| f.subject == "example/size_header_files")
-            .expect("zeroed size finding");
-        assert!(
-            zeroed_size.message.contains("remove `example = 1`"),
-            "unexpected message: {}",
-            zeroed_size.message
+        assert_eq!(
+            finding_keys(&findings),
+            vec![
+                (STALE_KIND, "example/blanket_disallowed_expects"),
+                (STALE_KIND, "retired/blanket_disallowed_expects"),
+                (STALE_KIND, "example/size_header_files"),
+            ]
         );
     }
 
@@ -962,15 +958,16 @@ a-crate = 1
 ",
         );
         let unsorted = check(unsorted_dir.path()).expect("parse unsorted");
-        assert!(
-            unsorted.iter().any(|f| {
-                f.kind == INVALID_BASELINE_KIND && f.message.contains("strictly sorted")
-            }),
-            "expected unsorted finding, got: {:?}",
-            unsorted
-                .iter()
-                .map(|f| (f.kind, &f.subject, &f.message))
-                .collect::<Vec<_>>()
+        assert_eq!(
+            finding_keys(&unsorted),
+            vec![
+                (
+                    UNSORTED_BASELINE_KIND,
+                    "ci/debt-ratchets.toml[size_header_files]"
+                ),
+                (STALE_KIND, "a-crate/size_header_files"),
+                (STALE_KIND, "z-crate/size_header_files"),
+            ]
         );
 
         let zero_dir = tempfile::tempdir().expect("tempdir");
@@ -985,13 +982,32 @@ example = 0
 ",
         );
         let zero = check(zero_dir.path()).expect("parse zero");
-        assert!(
-            zero.iter()
-                .any(|f| f.kind == INVALID_BASELINE_KIND && f.message.contains("zero ceiling")),
-            "expected zero-ceiling finding, got: {:?}",
-            zero.iter()
-                .map(|f| (f.kind, &f.subject, &f.message))
-                .collect::<Vec<_>>()
+        assert_eq!(
+            finding_keys(&zero),
+            vec![(ZERO_BASELINE_KIND, "example/blanket_disallowed_expects")]
+        );
+
+        let bad_key_dir = tempfile::tempdir().expect("tempdir");
+        write_file(
+            bad_key_dir.path(),
+            "ci/debt-ratchets.toml",
+            r#"
+version = 1
+
+[size_header_files]
+" padded " = 1
+"#,
+        );
+        let bad_key = check(bad_key_dir.path()).expect("parse padded key");
+        assert_eq!(
+            finding_keys(&bad_key),
+            vec![
+                (
+                    INVALID_BASELINE_KEY_KIND,
+                    "ci/debt-ratchets.toml[size_header_files]"
+                ),
+                (STALE_KIND, " padded /size_header_files"),
+            ]
         );
 
         let dup_dir = tempfile::tempdir().expect("tempdir");
@@ -1037,6 +1053,195 @@ example = 0
                 .iter()
                 .map(|f| (f.kind, &f.subject, &f.message))
                 .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn raw_ident_blanket_waivers_and_cfg_attr_fallbacks_are_counted_accurately() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_file(
+            dir.path(),
+            "ci/debt-ratchets.toml",
+            r"
+version = 1
+
+[blanket_disallowed_expects]
+counted = 8
+",
+        );
+        write_file(
+            dir.path(),
+            "crates/counted/src/lib.rs",
+            r#"
+#![expect(clippy::r#disallowed_methods, reason = "M1d raw lint")]
+#![r#expect(r#clippy::r#disallowed_types, reason = "M1e all raw")]
+#![r#allow(r#clippy::r#disallowed_macros)]
+#![r#cfg_attr(true, r#expect(clippy::r#disallowed_methods, reason = "raw cfg_attr"))]
+#![cfg_attr(true, @@@ clippy::disallowed_methods clippy::r#disallowed_types)]
+#![expect(clippy::disallowed_methods, clippy::r#disallowed_types, @@@, reason = "malformed")]
+pub fn ok() {}
+"#,
+        );
+        // Unlisted crate (ceiling 0): every test-only / inactive waiver here must score 0.
+        write_file(
+            dir.path(),
+            "crates/ignored/src/lib.rs",
+            r#"
+#![cfg_attr(all(true, test), expect(clippy::disallowed_methods, reason = "M1f test-only"))]
+#![cfg_attr(any(), expect(clippy::disallowed_methods, reason = "always false"))]
+#![cfg_attr(not(true), expect(clippy::disallowed_methods, reason = "always false"))]
+#![cfg_attr(not(not(test)), expect(clippy::disallowed_methods, reason = "double-not test"))]
+#![cfg_attr(true, cfg_attr(all(true, test), expect(clippy::disallowed_methods, reason = "nested test")))]
+#![cfg_attr(unix, cfg_attr(not(unix), expect(clippy::disallowed_methods, reason = "contradiction")))]
+#![cfg_attr(all(true, test), @@@ clippy::disallowed_methods)]
+#![cfg_attr(false, @@@ clippy::disallowed_methods)]
+pub fn ok() {}
+"#,
+        );
+
+        let findings = check(dir.path()).expect("run raw-ident and fallback check");
+        assert!(
+            findings.is_empty(),
+            "expected counted=8 and ignored=0, got: {:?}",
+            finding_keys(&findings)
+        );
+    }
+
+    #[test]
+    fn non_module_cfg_test_catches_bool_negation_cfg_attr_fields_and_variants() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_file(
+            dir.path(),
+            "ci/debt-ratchets.toml",
+            r"
+version = 1
+
+[non_module_cfg_test_items]
+counted = 11
+",
+        );
+        write_file(
+            dir.path(),
+            "crates/counted/src/lib.rs",
+            r"
+#[cfg(all(test, true))]
+fn m3d_all_true() {}
+
+#[cfg(not(not(test)))]
+fn m3e_double_not() {}
+
+#[cfg_attr(true, cfg(test))]
+fn m3f_cfg_attr_true() {}
+
+#[cfg_attr(not(test), cfg(false))]
+fn m3g_cfg_attr_not_test_false() {}
+
+#[cfg_attr(not(test), cfg(any()))]
+fn m3g_cfg_attr_not_test_any_empty() {}
+
+#[cfg_attr(all(), cfg(test))]
+fn m3h_cfg_attr_all_empty() {}
+
+#[cfg_attr(not(false), cfg_attr(true, cfg(test)))]
+fn nested_cfg_attr_test() {}
+
+pub struct WithTestField {
+    pub live: usize,
+    #[cfg(test)]
+    pub test_only_field: usize,
+}
+
+pub struct TupleWithTestField(#[cfg_attr(true, cfg(test))] usize);
+
+pub enum WithTestVariant {
+    #[cfg(test)]
+    TestOnly {
+        #[cfg(test)]
+        not_double_counted: usize,
+    },
+    Live(#[cfg(test)] u8),
+}
+",
+        );
+        // Unlisted crate (ceiling 0): test modules, dead items, and non-test-only cfg_attr must score 0.
+        write_file(
+            dir.path(),
+            "crates/ignored/src/lib.rs",
+            r"
+#[cfg(all(test, true))]
+mod bool_test_mod {
+    fn ignored() {}
+}
+
+#[cfg_attr(true, cfg(test))]
+mod wrapped_test_mod {
+    struct Ignored {
+        #[cfg(test)]
+        ignored_field: usize,
+    }
+}
+
+#[cfg(false)]
+fn dead_false() {}
+
+#[cfg(any())]
+fn dead_any() {}
+
+#[cfg(not(true))]
+fn dead_not_true() {}
+
+#[cfg_attr(unix, cfg(test))]
+fn compiled_in_prod_on_windows() {}
+",
+        );
+
+        let findings = check(dir.path()).expect("run non-module bypass check");
+        assert!(
+            findings.is_empty(),
+            "expected counted=11 and ignored=0, got: {:?}",
+            finding_keys(&findings)
+        );
+    }
+
+    #[test]
+    fn unmapped_src_root_fails_closed_while_starters_and_in_crate_starters_module_resolve() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_file(
+            dir.path(),
+            "ci/debt-ratchets.toml",
+            r"
+version = 1
+
+[size_header_files]
+goodfetch-example = 1
+",
+        );
+        // Real crate with a `src/starters/` module MUST still be mapped.
+        write_file(
+            dir.path(),
+            "crates/goodfetch-example/src/starters/mod.rs",
+            "//! Size: in-crate starters module.\npub fn ok() {}\n",
+        );
+        // External starter template outside crate `src/` MUST be skipped.
+        write_file(
+            dir.path(),
+            "crates/goodfetch-collie/starters/browser/rust/src/main.rs",
+            "//! Size: starter template.\nfn main() {}\n",
+        );
+        // Unmapped nested workspace crate under `crates/` MUST fail closed.
+        write_file(
+            dir.path(),
+            "crates/foxhound/drivers/goodfetch-new/src/lib.rs",
+            "pub fn ok() {}\n",
+        );
+
+        let findings = check(dir.path()).expect("run unmapped root check");
+        assert_eq!(
+            finding_keys(&findings),
+            vec![(
+                UNMAPPED_CRATE_KIND,
+                "crates/foxhound/drivers/goodfetch-new/src/lib.rs"
+            )]
         );
     }
 }

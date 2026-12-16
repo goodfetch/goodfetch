@@ -176,10 +176,95 @@ fn strip_python_dep_version(spec: &str) -> String {
     spec[..cut].trim().to_owned()
 }
 
+const PYTHON_SHARED_RUNTIME_KEY: &str = "scaffolds/python/runtime.py";
+const PYTHON_SHARED_RUNTIME_REPO_REL: &str = "goodfetch-bench/scaffolds/python/runtime.py";
+const NODE_SHARED_RUNTIME_KEY: &str = "scaffolds/node/runtime.mjs";
+const NODE_SHARED_RUNTIME_REPO_REL: &str = "goodfetch-bench/scaffolds/node/runtime.mjs";
+
+#[derive(Default, Deserialize)]
+struct DigestRuntimeHints {
+    #[serde(default)]
+    ecosystem: Option<String>,
+    #[serde(default)]
+    run_cmd: DigestRunCmd,
+}
+
+#[derive(Default, Deserialize)]
+struct DigestRunCmd {
+    #[serde(default)]
+    default: Vec<String>,
+    #[serde(default)]
+    linux: Option<Vec<String>>,
+    #[serde(default)]
+    macos: Option<Vec<String>>,
+    #[serde(default)]
+    windows: Option<Vec<String>>,
+}
+
+impl DigestRunCmd {
+    fn references_file(&self, file_name: &str) -> bool {
+        self.default
+            .iter()
+            .chain(self.linux.iter().flatten())
+            .chain(self.macos.iter().flatten())
+            .chain(self.windows.iter().flatten())
+            .any(|token| token.rsplit(['/', '\\']).next() == Some(file_name))
+    }
+}
+
+fn shared_runtime_specs(
+    manifest_toml: &str,
+    files: &BTreeMap<String, Vec<u8>>,
+) -> Vec<(&'static str, &'static str)> {
+    let hints: DigestRuntimeHints = toml::from_str(manifest_toml).unwrap_or_default();
+    let ecosystem = hints
+        .ecosystem
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase());
+
+    let uses_python = files.contains_key("adapter.py")
+        || ecosystem.as_deref() == Some("python")
+        || hints.run_cmd.references_file("adapter.py");
+    let uses_node = files.contains_key("adapter.mjs")
+        || ecosystem.as_deref() == Some("node")
+        || hints.run_cmd.references_file("adapter.mjs");
+
+    let mut specs = Vec::new();
+    if uses_python {
+        specs.push((PYTHON_SHARED_RUNTIME_KEY, PYTHON_SHARED_RUNTIME_REPO_REL));
+    }
+    if uses_node {
+        specs.push((NODE_SHARED_RUNTIME_KEY, NODE_SHARED_RUNTIME_REPO_REL));
+    }
+    specs
+}
+
+fn bench_root_for_competitor_dir(competitor_dir: &Path) -> Option<PathBuf> {
+    let resolved = if competitor_dir
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|n| n.to_str())
+        == Some("competitors")
+    {
+        competitor_dir.to_path_buf()
+    } else {
+        std::fs::canonicalize(competitor_dir).ok()?
+    };
+    let parent = resolved.parent()?;
+    if parent.file_name().and_then(|n| n.to_str()) != Some("competitors") {
+        return None;
+    }
+    parent.parent().map(Path::to_path_buf)
+}
+
 /// Computes the canonical configuration digest for a competitor directory on disk.
 ///
-/// Includes `competitor.toml` (excluding `version` and `lockfile`) and all crawl
-/// program source files (excluding lockfiles, `node_modules`, `.venv`, `target`).
+/// Includes `competitor.toml` (excluding `version` and `lockfile`), all crawl
+/// program source files (excluding lockfiles, `node_modules`, `.venv`, `target`),
+/// and the relevant shared `scaffolds/{python,node}/runtime.{py,mjs}` file when
+/// `adapter.py` or `adapter.mjs` is present locally or referenced by
+/// `competitor.toml` (including delegated `run_cmd` / `ecosystem` arms) under
+/// `<bench_root>/competitors/<name>`.
 ///
 /// # Errors
 ///
@@ -193,6 +278,18 @@ pub fn compute_competitor_config_digest(competitor_dir: &Path) -> Result<String,
         })?;
     let mut files = BTreeMap::new();
     collect_program_files(competitor_dir, competitor_dir, &mut files)?;
+    if let Some(bench_root) = bench_root_for_competitor_dir(competitor_dir) {
+        for (virtual_key, _) in shared_runtime_specs(&manifest_toml, &files) {
+            let runtime_path = bench_root.join(virtual_key);
+            if runtime_path.is_file() {
+                let bytes = std::fs::read(&runtime_path).map_err(|source| PublishError::Io {
+                    path: runtime_path,
+                    source,
+                })?;
+                files.insert(virtual_key.to_owned(), bytes);
+            }
+        }
+    }
     compute_config_digest_from_parts(&manifest_toml, &files)
 }
 
@@ -596,6 +693,11 @@ fn compute_commit_config_digest(
             files.insert(rel.to_owned(), contents.into_bytes());
         }
     }
+    for (virtual_key, repo_rel) in shared_runtime_specs(manifest_text, &files) {
+        if let Some(contents) = git.file_at_commit(repo_root, commit, repo_rel)? {
+            files.insert(virtual_key.to_owned(), contents.into_bytes());
+        }
+    }
     compute_config_digest_from_parts(manifest_text, &files)
 }
 
@@ -721,4 +823,444 @@ fn pnpm_lock_pins_package(packages: &[&str], lockfile_contents: &str, version: &
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::publish::PublishVersion;
+
+    struct StubGit {
+        files: BTreeMap<String, String>,
+    }
+
+    impl GitInspector for StubGit {
+        fn version_commit(
+            &self,
+            _repo_root: &Path,
+            _version: &PublishVersion,
+        ) -> Result<String, PublishError> {
+            Ok("1111111111111111111111111111111111111111".to_owned())
+        }
+
+        fn diff_files(
+            &self,
+            _repo_root: &Path,
+            _from_commit: &str,
+            _to_commit: &str,
+        ) -> Result<Vec<String>, PublishError> {
+            Ok(Vec::new())
+        }
+
+        fn is_on_main(&self, _repo_root: &Path, _commit: &str) -> Result<bool, PublishError> {
+            Ok(true)
+        }
+
+        fn file_at_commit(
+            &self,
+            _repo_root: &Path,
+            _commit: &str,
+            rel_path: &str,
+        ) -> Result<Option<String>, PublishError> {
+            Ok(self.files.get(rel_path).cloned())
+        }
+
+        fn list_dir_at_commit(
+            &self,
+            _repo_root: &Path,
+            _commit: &str,
+            rel_dir: &str,
+        ) -> Result<Vec<String>, PublishError> {
+            let prefix = format!("{rel_dir}/");
+            Ok(self
+                .files
+                .keys()
+                .filter(|path| path.starts_with(&prefix))
+                .cloned()
+                .collect())
+        }
+
+        fn dirty_files(&self, _repo_root: &Path) -> Result<Vec<String>, PublishError> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn minimal_manifest(name: &str, ecosystem: &str) -> String {
+        format!(
+            "name = \"{name}\"\n\
+             display_name = \"{name}\"\n\
+             ecosystem = \"{ecosystem}\"\n\
+             tier = \"full\"\n\
+             version = \"1.0.0\"\n\
+             lockfile = \"stdlib\"\n\
+             license = \"MIT\"\n\
+             lifecycles = [\"cold\", \"warm\"]\n"
+        )
+    }
+
+    #[test]
+    fn competitor_digest_changes_when_python_shared_runtime_changes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let comp_dir = tmp.path().join("competitors/demo-py");
+        let scaffold_dir = tmp.path().join("scaffolds/python");
+        std::fs::create_dir_all(&comp_dir).expect("mkdir comp");
+        std::fs::create_dir_all(&scaffold_dir).expect("mkdir scaffold");
+
+        let manifest = minimal_manifest("demo-py", "python");
+        let adapter_src = b"import runtime\n";
+        let runtime_v1 = b"def run(): return 1\n";
+        let runtime_v2 = b"def run(): return 2\n";
+
+        std::fs::write(comp_dir.join("competitor.toml"), &manifest).expect("write manifest");
+        std::fs::write(comp_dir.join("adapter.py"), adapter_src).expect("write adapter");
+        std::fs::write(scaffold_dir.join("runtime.py"), runtime_v1).expect("write runtime v1");
+
+        let d1 = compute_competitor_config_digest(&comp_dir).expect("digest v1");
+        let expected_v1 = compute_config_digest_from_parts(
+            &manifest,
+            &BTreeMap::from([
+                ("adapter.py".to_owned(), adapter_src.to_vec()),
+                (
+                    "scaffolds/python/runtime.py".to_owned(),
+                    runtime_v1.to_vec(),
+                ),
+            ]),
+        )
+        .expect("expected v1");
+        assert_eq!(d1, expected_v1);
+
+        std::fs::write(scaffold_dir.join("runtime.py"), runtime_v2).expect("write runtime v2");
+        let d2 = compute_competitor_config_digest(&comp_dir).expect("digest v2");
+        assert_ne!(
+            d1, d2,
+            "modifying scaffolds/python/runtime.py must change Python competitor config digest"
+        );
+    }
+
+    #[test]
+    fn competitor_digest_changes_when_node_shared_runtime_changes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let comp_dir = tmp.path().join("competitors/demo-node");
+        let scaffold_dir = tmp.path().join("scaffolds/node");
+        std::fs::create_dir_all(&comp_dir).expect("mkdir comp");
+        std::fs::create_dir_all(&scaffold_dir).expect("mkdir scaffold");
+
+        let manifest = minimal_manifest("demo-node", "node");
+        let adapter_src = b"import { runAdapterCli } from '../../scaffolds/node/runtime.mjs';\n";
+        let runtime_v1 = b"export const VERSION = 1;\n";
+        let runtime_v2 = b"export const VERSION = 2;\n";
+
+        std::fs::write(comp_dir.join("competitor.toml"), &manifest).expect("write manifest");
+        std::fs::write(comp_dir.join("adapter.mjs"), adapter_src).expect("write adapter");
+        std::fs::write(scaffold_dir.join("runtime.mjs"), runtime_v1).expect("write runtime v1");
+
+        let d1 = compute_competitor_config_digest(&comp_dir).expect("digest v1");
+        let expected_v1 = compute_config_digest_from_parts(
+            &manifest,
+            &BTreeMap::from([
+                ("adapter.mjs".to_owned(), adapter_src.to_vec()),
+                ("scaffolds/node/runtime.mjs".to_owned(), runtime_v1.to_vec()),
+            ]),
+        )
+        .expect("expected v1");
+        assert_eq!(d1, expected_v1);
+
+        std::fs::write(scaffold_dir.join("runtime.mjs"), runtime_v2).expect("write runtime v2");
+        let d2 = compute_competitor_config_digest(&comp_dir).expect("digest v2");
+        assert_ne!(
+            d1, d2,
+            "modifying scaffolds/node/runtime.mjs must change Node competitor config digest"
+        );
+    }
+
+    #[test]
+    fn competitor_digest_ignores_unrelated_runtime_and_missing_scaffolds() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let comp_dir = tmp.path().join("competitors/demo-rs");
+        let py_dir = tmp.path().join("scaffolds/python");
+        let node_dir = tmp.path().join("scaffolds/node");
+        std::fs::create_dir_all(&comp_dir).expect("mkdir comp");
+        std::fs::create_dir_all(&py_dir).expect("mkdir py");
+        std::fs::create_dir_all(&node_dir).expect("mkdir node");
+
+        let manifest = minimal_manifest("demo-rs", "rust");
+        std::fs::write(comp_dir.join("competitor.toml"), &manifest).expect("write manifest");
+        std::fs::write(comp_dir.join("main.rs"), b"fn main() {}\n").expect("write main.rs");
+        std::fs::write(py_dir.join("runtime.py"), b"v = 1\n").expect("write py runtime");
+        std::fs::write(node_dir.join("runtime.mjs"), b"export const v = 1;\n")
+            .expect("write node runtime");
+
+        let d1 = compute_competitor_config_digest(&comp_dir).expect("rust digest 1");
+        std::fs::write(py_dir.join("runtime.py"), b"v = 2\n").expect("update py runtime");
+        std::fs::write(node_dir.join("runtime.mjs"), b"export const v = 2;\n")
+            .expect("update node runtime");
+        let d2 = compute_competitor_config_digest(&comp_dir).expect("rust digest 2");
+        assert_eq!(
+            d1, d2,
+            "non-Python/Node competitor digest must not depend on scaffolds runtimes"
+        );
+
+        // Standalone temp dir without sibling `scaffolds/` must succeed cleanly.
+        let isolated = tempfile::tempdir().expect("isolated tempdir");
+        std::fs::write(
+            isolated.path().join("competitor.toml"),
+            minimal_manifest("iso-py", "python"),
+        )
+        .expect("write isolated manifest");
+        std::fs::write(isolated.path().join("adapter.py"), b"pass\n")
+            .expect("write isolated adapter");
+        let iso_digest =
+            compute_competitor_config_digest(isolated.path()).expect("isolated digest");
+        assert!(iso_digest.starts_with("sha256:"));
+    }
+
+    #[test]
+    fn commit_config_digest_matches_disk_digest_with_shared_runtime() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let comp_dir = tmp.path().join("competitors/demo-py");
+        let py_dir = tmp.path().join("scaffolds/python");
+        std::fs::create_dir_all(&comp_dir).expect("mkdir comp");
+        std::fs::create_dir_all(&py_dir).expect("mkdir py");
+
+        let manifest = minimal_manifest("demo-py", "python");
+        let adapter_src = "import runtime\n";
+        let runtime_v1 = "def run(): return 1\n";
+        let runtime_v2 = "def run(): return 2\n";
+
+        std::fs::write(comp_dir.join("competitor.toml"), &manifest).expect("write manifest");
+        std::fs::write(comp_dir.join("adapter.py"), adapter_src).expect("write adapter");
+        std::fs::write(py_dir.join("runtime.py"), runtime_v1).expect("write runtime");
+
+        let disk_digest = compute_competitor_config_digest(&comp_dir).expect("disk digest");
+        let git_v1 = StubGit {
+            files: BTreeMap::from([
+                (
+                    "goodfetch-bench/competitors/demo-py/competitor.toml".to_owned(),
+                    manifest.clone(),
+                ),
+                (
+                    "goodfetch-bench/competitors/demo-py/adapter.py".to_owned(),
+                    adapter_src.to_owned(),
+                ),
+                (
+                    "goodfetch-bench/scaffolds/python/runtime.py".to_owned(),
+                    runtime_v1.to_owned(),
+                ),
+            ]),
+        };
+        let commit_v1 =
+            compute_commit_config_digest(tmp.path(), "deadbeef", "demo-py", &manifest, &git_v1)
+                .expect("commit digest v1");
+        assert_eq!(disk_digest, commit_v1);
+
+        let mut files_v2 = git_v1.files;
+        files_v2.insert(
+            "goodfetch-bench/scaffolds/python/runtime.py".to_owned(),
+            runtime_v2.to_owned(),
+        );
+        let git_v2 = StubGit { files: files_v2 };
+        let commit_v2 =
+            compute_commit_config_digest(tmp.path(), "deadbeef", "demo-py", &manifest, &git_v2)
+                .expect("commit digest v2");
+        assert_ne!(commit_v1, commit_v2);
+    }
+
+    #[test]
+    fn delegated_node_competitor_digest_tracks_shared_runtime_on_disk_and_commit() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let comp_dir = tmp.path().join("competitors/puppeteer");
+        let node_dir = tmp.path().join("scaffolds/node");
+        std::fs::create_dir_all(&comp_dir).expect("mkdir comp");
+        std::fs::create_dir_all(&node_dir).expect("mkdir node");
+
+        let manifest = format!(
+            "{}\n[run_cmd]\ndefault = [\"node\", \"{{dir}}/../puppeteer-stagehand/adapter.mjs\", \"--arm\", \"puppeteer\"]\n",
+            minimal_manifest("puppeteer", "node")
+        );
+        let licenses = "package = []\n";
+        let runtime_v1 = "export const RUNTIME_VERSION = 1;\n";
+        let runtime_v2 = "export const RUNTIME_VERSION = 2;\n";
+
+        std::fs::write(comp_dir.join("competitor.toml"), &manifest).expect("write manifest");
+        std::fs::write(comp_dir.join("licenses.toml"), licenses).expect("write licenses");
+        std::fs::write(node_dir.join("runtime.mjs"), runtime_v1).expect("write runtime v1");
+
+        let disk_v1 = compute_competitor_config_digest(&comp_dir).expect("disk digest v1");
+        let expected_v1 = compute_config_digest_from_parts(
+            &manifest,
+            &BTreeMap::from([
+                ("licenses.toml".to_owned(), licenses.as_bytes().to_vec()),
+                (
+                    "scaffolds/node/runtime.mjs".to_owned(),
+                    runtime_v1.as_bytes().to_vec(),
+                ),
+            ]),
+        )
+        .expect("expected v1");
+        assert_eq!(disk_v1, expected_v1);
+
+        let git_v1 = StubGit {
+            files: BTreeMap::from([
+                (
+                    "goodfetch-bench/competitors/puppeteer/competitor.toml".to_owned(),
+                    manifest.clone(),
+                ),
+                (
+                    "goodfetch-bench/competitors/puppeteer/licenses.toml".to_owned(),
+                    licenses.to_owned(),
+                ),
+                (
+                    "goodfetch-bench/scaffolds/node/runtime.mjs".to_owned(),
+                    runtime_v1.to_owned(),
+                ),
+            ]),
+        };
+        let commit_v1 =
+            compute_commit_config_digest(tmp.path(), "deadbeef", "puppeteer", &manifest, &git_v1)
+                .expect("commit digest v1");
+        assert_eq!(disk_v1, commit_v1);
+
+        std::fs::write(node_dir.join("runtime.mjs"), runtime_v2).expect("write runtime v2");
+        let disk_v2 = compute_competitor_config_digest(&comp_dir).expect("disk digest v2");
+        assert_ne!(
+            disk_v1, disk_v2,
+            "modifying scaffolds/node/runtime.mjs must change delegated Node competitor digest"
+        );
+
+        let mut files_v2 = git_v1.files;
+        files_v2.insert(
+            "goodfetch-bench/scaffolds/node/runtime.mjs".to_owned(),
+            runtime_v2.to_owned(),
+        );
+        let git_v2 = StubGit { files: files_v2 };
+        let commit_v2 =
+            compute_commit_config_digest(tmp.path(), "deadbeef", "puppeteer", &manifest, &git_v2)
+                .expect("commit digest v2");
+        assert_eq!(disk_v2, commit_v2);
+        assert_ne!(commit_v1, commit_v2);
+    }
+
+    #[test]
+    fn delegated_python_run_cmd_competitor_digest_tracks_shared_runtime() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let comp_dir = tmp.path().join("competitors/demo-http-delegate");
+        let py_dir = tmp.path().join("scaffolds/python");
+        let node_dir = tmp.path().join("scaffolds/node");
+        std::fs::create_dir_all(&comp_dir).expect("mkdir comp");
+        std::fs::create_dir_all(&py_dir).expect("mkdir py");
+        std::fs::create_dir_all(&node_dir).expect("mkdir node");
+
+        let manifest = format!(
+            "{}\n[run_cmd]\ndefault = [\"python3\", \"{{dir}}/../webclaw/adapter.py\"]\n",
+            minimal_manifest("demo-http-delegate", "http")
+        );
+        let runtime_v1 = "RUNTIME_VERSION = 1\n";
+        let runtime_v2 = "RUNTIME_VERSION = 2\n";
+
+        std::fs::write(comp_dir.join("competitor.toml"), &manifest).expect("write manifest");
+        std::fs::write(py_dir.join("runtime.py"), runtime_v1).expect("write py runtime v1");
+        std::fs::write(node_dir.join("runtime.mjs"), "export const v = 1;\n")
+            .expect("write node runtime");
+
+        let disk_v1 = compute_competitor_config_digest(&comp_dir).expect("disk digest v1");
+        let expected_v1 = compute_config_digest_from_parts(
+            &manifest,
+            &BTreeMap::from([(
+                "scaffolds/python/runtime.py".to_owned(),
+                runtime_v1.as_bytes().to_vec(),
+            )]),
+        )
+        .expect("expected v1");
+        assert_eq!(disk_v1, expected_v1);
+
+        // Mutating unrelated Node runtime must not change a Python-delegated HTTP arm.
+        std::fs::write(node_dir.join("runtime.mjs"), "export const v = 2;\n")
+            .expect("update node runtime");
+        let disk_after_node_edit =
+            compute_competitor_config_digest(&comp_dir).expect("disk digest after node edit");
+        assert_eq!(disk_v1, disk_after_node_edit);
+
+        let git_v1 = StubGit {
+            files: BTreeMap::from([
+                (
+                    "goodfetch-bench/competitors/demo-http-delegate/competitor.toml".to_owned(),
+                    manifest.clone(),
+                ),
+                (
+                    "goodfetch-bench/scaffolds/python/runtime.py".to_owned(),
+                    runtime_v1.to_owned(),
+                ),
+            ]),
+        };
+        let commit_v1 = compute_commit_config_digest(
+            tmp.path(),
+            "deadbeef",
+            "demo-http-delegate",
+            &manifest,
+            &git_v1,
+        )
+        .expect("commit digest v1");
+        assert_eq!(disk_v1, commit_v1);
+
+        std::fs::write(py_dir.join("runtime.py"), runtime_v2).expect("write py runtime v2");
+        let disk_v2 = compute_competitor_config_digest(&comp_dir).expect("disk digest v2");
+        assert_ne!(disk_v1, disk_v2);
+
+        let mut files_v2 = git_v1.files;
+        files_v2.insert(
+            "goodfetch-bench/scaffolds/python/runtime.py".to_owned(),
+            runtime_v2.to_owned(),
+        );
+        let git_v2 = StubGit { files: files_v2 };
+        let commit_v2 = compute_commit_config_digest(
+            tmp.path(),
+            "deadbeef",
+            "demo-http-delegate",
+            &manifest,
+            &git_v2,
+        )
+        .expect("commit digest v2");
+        assert_eq!(disk_v2, commit_v2);
+        assert_ne!(commit_v1, commit_v2);
+    }
+
+    #[rstest::rstest]
+    #[case::puppeteer("puppeteer")]
+    #[case::stagehand("stagehand")]
+    #[case::playwright_cli("playwright-cli")]
+    fn live_delegated_node_competitors_hash_node_shared_runtime(#[case] slug: &str) {
+        let bench_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let runtime_bytes =
+            std::fs::read(bench_root.join("scaffolds/node/runtime.mjs")).expect("read runtime.mjs");
+
+        let live_dir = bench_root.join("competitors").join(slug);
+        let manifest_toml =
+            std::fs::read_to_string(live_dir.join("competitor.toml")).expect("read manifest");
+
+        let mut local_files = BTreeMap::new();
+        collect_program_files(&live_dir, &live_dir, &mut local_files)
+            .expect("collect live local files");
+        assert!(
+            !local_files.contains_key("adapter.mjs"),
+            "{slug} is expected to be a dedicated-manifest delegating competitor without local adapter.mjs"
+        );
+
+        let without_runtime =
+            compute_config_digest_from_parts(&manifest_toml, &local_files).expect("no runtime");
+        let mut with_runtime_files = local_files;
+        with_runtime_files.insert(NODE_SHARED_RUNTIME_KEY.to_owned(), runtime_bytes);
+        let expected_with_runtime =
+            compute_config_digest_from_parts(&manifest_toml, &with_runtime_files)
+                .expect("with runtime");
+
+        let actual = compute_competitor_config_digest(&live_dir).expect("live digest");
+        assert_eq!(
+            actual, expected_with_runtime,
+            "live {slug} digest must include scaffolds/node/runtime.mjs"
+        );
+        assert_ne!(
+            actual, without_runtime,
+            "live {slug} digest must differ from digest without scaffolds/node/runtime.mjs"
+        );
+    }
 }

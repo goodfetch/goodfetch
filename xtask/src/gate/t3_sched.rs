@@ -16,8 +16,10 @@
 //!   `goodfetch-perf-tail-active <=2` marker.
 //! - Enforces start-only resource veto guards (`MemAvailable`, lane's own
 //!   cgroup `memory.pressure`, free disk above floor + expected incremental
-//!   growth), delaying start up to 10 minutes then running once the lane is
-//!   alone (never killing a running node).
+//!   growth), delaying start up to 10 minutes while another phase runs; once
+//!   alone (`running_count == 0`), soft RAM/PSI vetoes proceed with a warning
+//!   while hard disk-floor violations fail closed without spawning (unless
+//!   opted out via `min_free_disk_gb == 0`; never killing a running node).
 //!
 //! Size: split cleanly into pure model/planning (`t3_sched.rs`), OS execution
 //! and cgroup/signal teardown (`t3_sched/exec.rs`), and unit/property tests
@@ -579,6 +581,7 @@ pub(crate) enum VetoOutcome {
     AdmitAloneWithWarning(String),
     AdmitAfterTimeoutAlone(String),
     Defer(String),
+    FailClosed(String),
 }
 
 /// Stateful per-node tracker for start-only veto delays.
@@ -601,12 +604,18 @@ impl VetoTracker {
     /// Evaluates start-only veto guards for `spec` at monotonic `now`.
     ///
     /// - Never kills any running node.
-    /// - When `running_count == 0` (the node's lane is alone), always admits so
-    ///   the scheduler can never deadlock or stall solo work.
+    /// - When `running_count == 0` (the node's lane is alone):
+    ///   - Hard disk-floor violations (`free_root` or `free_target` below
+    ///     `min_free_disk_gb + expected_disk_growth_gb` when `min_free_disk_gb > 0`)
+    ///     ALWAYS fail closed (`VetoOutcome::FailClosed`), never admitting solo
+    ///     work past the floor into ENOSPC (`#4492`).
+    ///   - Soft RAM/PSI concurrency vetoes admit alone (`AdmitAloneWithWarning`
+    ///     or `AdmitAfterTimeoutAlone`) so solo work is never deadlocked.
     /// - When `running_count > 0`, defers up to `policy.max_wait` (default 10
-    ///   min); if the condition clears before `max_wait`, admits concurrently;
-    ///   once `max_wait` elapses, keeps holding until `running_count == 0` and
-    ///   then admits once the lane is alone.
+    ///   min) so running sibling lanes can finish and free RAM or transient
+    ///   disk (such as `target/stress-base`); if the condition clears before
+    ///   `max_wait`, admits concurrently; once `max_wait` elapses, keeps
+    ///   holding until `running_count == 0` and then re-evaluates alone.
     pub(crate) fn evaluate(
         &mut self,
         spec: &T3NodeSpec,
@@ -614,12 +623,16 @@ impl VetoTracker {
         running_count: usize,
         now: Duration,
     ) -> (VetoOutcome, bool) {
-        let reason = veto_reason(spec, sample, self.policy);
+        let hard_disk = hard_disk_veto_reason(spec, sample, self.policy);
+        let soft = soft_resource_veto_reason(spec, sample, self.policy);
         if running_count == 0 {
             let timed_out = self.timed_out_waiting_alone.remove(&spec.name);
             self.first_veto_at.remove(&spec.name);
             self.last_reason.remove(&spec.name);
-            return match (timed_out, reason) {
+            if let Some(disk_reason) = hard_disk {
+                return (VetoOutcome::FailClosed(disk_reason), true);
+            }
+            return match (timed_out, soft) {
                 (true, Some(r)) => (VetoOutcome::AdmitAfterTimeoutAlone(r), true),
                 (true, None) => (
                     VetoOutcome::AdmitAfterTimeoutAlone(
@@ -641,7 +654,7 @@ impl VetoTracker {
             return (VetoOutcome::Defer(msg), changed);
         }
 
-        let Some(reason) = reason else {
+        let Some(reason) = hard_disk.or(soft) else {
             self.first_veto_at.remove(&spec.name);
             self.last_reason.remove(&spec.name);
             return (VetoOutcome::Admit, false);
@@ -672,7 +685,45 @@ impl VetoTracker {
     }
 }
 
-fn veto_reason(spec: &T3NodeSpec, sample: ResourceSample, policy: VetoPolicy) -> Option<String> {
+/// Hard disk-floor check (`#4492`): fails closed when free disk on `/` or the
+/// target filesystem drops below `min_free_disk_gb + expected_disk_growth_gb`.
+/// A `min_free_disk_gb` of `0` disables the floor (matching `GOODFETCH_GATE_MIN_FREE_GB=0`).
+fn hard_disk_veto_reason(
+    spec: &T3NodeSpec,
+    sample: ResourceSample,
+    policy: VetoPolicy,
+) -> Option<String> {
+    if policy.min_free_disk_gb == 0 {
+        return None;
+    }
+    let required_disk = policy
+        .min_free_disk_gb
+        .saturating_add(spec.expected_disk_growth_gb);
+    if let Some(free_root) = sample.free_root_disk_gb
+        && free_root < required_disk
+    {
+        return Some(format!(
+            "free disk on / is {free_root} GiB < required {required_disk} GiB (floor {} + growth {})",
+            policy.min_free_disk_gb, spec.expected_disk_growth_gb
+        ));
+    }
+    if let Some(free_target) = sample.free_target_disk_gb
+        && free_target < required_disk
+    {
+        return Some(format!(
+            "free disk on target fs is {free_target} GiB < required {required_disk} GiB (floor {} + growth {})",
+            policy.min_free_disk_gb, spec.expected_disk_growth_gb
+        ));
+    }
+    None
+}
+
+/// Soft RAM headroom and lane-local cgroup memory PSI concurrency check.
+fn soft_resource_veto_reason(
+    spec: &T3NodeSpec,
+    sample: ResourceSample,
+    policy: VetoPolicy,
+) -> Option<String> {
     let required_mem = spec
         .anon_reservation_gib
         .saturating_add(policy.mem_headroom_gib);
@@ -692,25 +743,6 @@ fn veto_reason(spec: &T3NodeSpec, sample: ResourceSample, policy: VetoPolicy) ->
             spec.lane.as_str(),
             f64::from(psi) / 100.0,
             f64::from(policy.psi_memory_max_hundredths) / 100.0,
-        ));
-    }
-    let required_disk = policy
-        .min_free_disk_gb
-        .saturating_add(spec.expected_disk_growth_gb);
-    if let Some(free_root) = sample.free_root_disk_gb
-        && free_root < required_disk
-    {
-        return Some(format!(
-            "free disk on / is {free_root} GiB < required {required_disk} GiB (floor {} + growth {})",
-            policy.min_free_disk_gb, spec.expected_disk_growth_gb
-        ));
-    }
-    if let Some(free_target) = sample.free_target_disk_gb
-        && free_target < required_disk
-    {
-        return Some(format!(
-            "free disk on target fs is {free_target} GiB < required {required_disk} GiB (floor {} + growth {})",
-            policy.min_free_disk_gb, spec.expected_disk_growth_gb
         ));
     }
     None
@@ -2072,6 +2104,7 @@ pub(crate) struct T3ScheduledExecutor<R: PhaseRunner, P: ResourceProbe> {
     runner: R,
     probe: P,
     veto: Mutex<VetoTracker>,
+    hard_veto_failures: Mutex<BTreeMap<String, String>>,
     grants: Mutex<BTreeMap<String, ResolvedNodeGrant>>,
     realized: Mutex<Vec<RealizedStart>>,
     perf_downgrade: PerfDowngradeState,
@@ -2100,6 +2133,7 @@ impl<R: PhaseRunner, P: ResourceProbe> T3ScheduledExecutor<R, P> {
             runner,
             probe,
             veto: Mutex::new(VetoTracker::new(veto_policy)),
+            hard_veto_failures: Mutex::new(BTreeMap::new()),
             grants: Mutex::new(BTreeMap::new()),
             realized: Mutex::new(Vec::new()),
             perf_downgrade: PerfDowngradeState::new(on_demand_downgrade),
@@ -2125,6 +2159,18 @@ impl<R: PhaseRunner, P: ResourceProbe> T3ScheduledExecutor<R, P> {
         self.specs_by_name
             .get(name)
             .expect("invariant: DAG node name comes from T3SchedulePlan")
+    }
+
+    fn record_hard_veto_failure(&self, phase: &str, reason: &str, should_log: bool) {
+        self.hard_veto_failures
+            .lock()
+            .expect("invariant: hard_veto_failures lock not poisoned")
+            .insert(phase.to_owned(), reason.to_owned());
+        if self.emit_logs && should_log {
+            output::error(&format!(
+                "error: T3 hard disk-floor veto blocked {phase}: {reason}"
+            ));
+        }
     }
 
     fn clear_fold_wait_for_node(&self, name: &str) {
@@ -2153,11 +2199,28 @@ impl<R: PhaseRunner, P: ResourceProbe> StepExecutor for T3ScheduledExecutor<R, P
     }
 
     fn check_admission(&self, node: &DagNode, running_count: usize) -> AdmissionDecision {
-        if self.plan.effective_schedule == ScheduleMode::Serial {
-            return AdmissionDecision::Admit;
+        if !self
+            .hard_veto_failures
+            .lock()
+            .expect("invariant: hard_veto_failures lock not poisoned")
+            .is_empty()
+        {
+            return AdmissionDecision::Defer;
         }
         let spec = self.spec_for(&node.name);
         let now = self.probe.elapsed();
+        if self.plan.effective_schedule == ScheduleMode::Serial {
+            let sample = self.probe.sample(spec.lane);
+            let (outcome, should_log) = self
+                .veto
+                .lock()
+                .expect("invariant: veto lock not poisoned")
+                .evaluate(spec, sample, 0, now);
+            if let VetoOutcome::FailClosed(reason) = outcome {
+                self.record_hard_veto_failure(&spec.name, &reason, should_log);
+            }
+            return AdmissionDecision::Admit;
+        }
         if spec.name == "fuzz-run" && running_count > 0 {
             let mut state = self
                 .fold_wait
@@ -2225,6 +2288,10 @@ impl<R: PhaseRunner, P: ResourceProbe> StepExecutor for T3ScheduledExecutor<R, P
                 }
                 AdmissionDecision::Defer
             }
+            VetoOutcome::FailClosed(reason) => {
+                self.record_hard_veto_failure(&spec.name, &reason, should_log);
+                AdmissionDecision::Admit
+            }
         }
     }
 
@@ -2235,6 +2302,14 @@ impl<R: PhaseRunner, P: ResourceProbe> StepExecutor for T3ScheduledExecutor<R, P
         has_red: bool,
     ) {
         let spec = self.spec_for(&request.node.name);
+        if self
+            .hard_veto_failures
+            .lock()
+            .expect("invariant: hard_veto_failures lock not poisoned")
+            .contains_key(&spec.name)
+        {
+            return;
+        }
         let narrowed = self.perf_downgrade.narrowed_cpus();
         let grant = resolve_runtime_grant(&self.plan, spec, remaining_nodes, narrowed.as_ref());
         populate_phase_env(
@@ -2287,6 +2362,21 @@ impl<R: PhaseRunner, P: ResourceProbe> StepExecutor for T3ScheduledExecutor<R, P
         request: &StepExecutionRequest,
     ) -> Result<RawExecutionResult, FatalGateError> {
         let spec = self.spec_for(&request.node.name);
+        if let Some(reason) = self
+            .hard_veto_failures
+            .lock()
+            .expect("invariant: hard_veto_failures lock not poisoned")
+            .get(&spec.name)
+            .cloned()
+        {
+            return Err(FatalGateError {
+                exit_code: 1,
+                message: format!(
+                    "hard disk-floor veto blocked T3 phase {}: {reason}",
+                    spec.name
+                ),
+            });
+        }
         let grant = self
             .grants
             .lock()

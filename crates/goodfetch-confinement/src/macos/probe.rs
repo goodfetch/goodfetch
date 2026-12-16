@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use super::limits::Resource;
 use super::{ConfineError, Mechanism, SeatbeltOperation};
 use crate::policy::Policy;
-use crate::probes::{Access, Errno, Outcome};
+use crate::probes::{Access, Outcome, UnixErrno, classify_unix_errno, unix_errno_number};
 
 /// The macOS probe request passed as JSON to `goodfetch-confinement-probe`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,18 +79,11 @@ impl Report {
     /// Maps a macOS `errno` value into a [`Report`].
     #[must_use]
     pub fn errno(number: i32) -> Self {
-        let Ok(number) = u8::try_from(number) else {
-            return Self::Fault(Fault::ErrnoOutOfRange);
-        };
-        if number >= MECHANISM_SEATBELT - ERRNO_BASE {
-            return Self::Fault(Fault::ErrnoOutOfRange);
+        match classify_unix_errno(number, MECHANISM_SEATBELT - ERRNO_BASE) {
+            UnixErrno::Known(errno) => Self::Outcome(Outcome::Errno(errno)),
+            UnixErrno::Other(number) => Self::OtherErrno(number),
+            UnixErrno::OutOfRange => Self::Fault(Fault::ErrnoOutOfRange),
         }
-        ERRNOS
-            .iter()
-            .find(|(_, known)| i32::from(number) == *known)
-            .map_or(Self::OtherErrno(number), |(errno, _)| {
-                Self::Outcome(Outcome::Errno(*errno))
-            })
     }
 
     /// Encodes this report into an exit status byte below `LaunchError`'s
@@ -100,13 +93,9 @@ impl Report {
         match self {
             Self::Outcome(Outcome::Ok) => 0,
             Self::Outcome(Outcome::Exit(status)) => status,
-            Self::Outcome(Outcome::Errno(errno)) => ERRNO_BASE.saturating_add(
-                ERRNOS
-                    .iter()
-                    .find(|(known, _)| *known == errno)
-                    .and_then(|(_, number)| u8::try_from(*number).ok())
-                    .expect("invariant: `ERRNOS` numbers every `Errno`, each below 100"),
-            ),
+            Self::Outcome(Outcome::Errno(errno)) => {
+                ERRNO_BASE.saturating_add(unix_errno_number(errno))
+            }
             Self::OtherErrno(number) => ERRNO_BASE.saturating_add(number),
             Self::Mechanism(Mechanism::Seatbelt) => MECHANISM_SEATBELT,
             Self::Fault(fault) => FAULTS
@@ -143,17 +132,34 @@ impl From<&ConfineError> for Fault {
     }
 }
 
-const ERRNOS: &[(Errno, i32)] = &[
-    (Errno::Eperm, libc::EPERM),
-    (Errno::Enoent, libc::ENOENT),
-    (Errno::Esrch, libc::ESRCH),
-    (Errno::Ebadf, libc::EBADF),
-    (Errno::Echild, libc::ECHILD),
-    (Errno::Eacces, libc::EACCES),
-    (Errno::Efault, libc::EFAULT),
-    (Errno::Einval, libc::EINVAL),
-    (Errno::Erofs, libc::EROFS),
-    (Errno::Erange, libc::ERANGE),
-    (Errno::Enosys, libc::ENOSYS),
-    (Errno::Eopnotsupp, libc::EOPNOTSUPP),
-];
+#[cfg(test)]
+mod tests {
+    use super::{ERRNO_BASE, Fault, MECHANISM_SEATBELT, Mechanism, Report};
+    use crate::probes::{Outcome, UNIX_ERRNOS};
+
+    #[test]
+    fn seatbelt_report_encodes_and_decodes_errnos_and_mechanism() {
+        let limit = i32::from(MECHANISM_SEATBELT - ERRNO_BASE);
+        for &(errno, raw) in UNIX_ERRNOS {
+            let report = Report::errno(raw);
+            if raw < limit {
+                assert_eq!(report, Report::Outcome(Outcome::Errno(errno)));
+                assert_eq!(Report::of_status(report.status()), Some(report));
+            } else {
+                assert_eq!(report, Report::Fault(Fault::ErrnoOutOfRange));
+            }
+        }
+        let other = Report::errno(libc::EAGAIN);
+        assert_eq!(
+            other,
+            Report::OtherErrno(u8::try_from(libc::EAGAIN).unwrap())
+        );
+        assert_eq!(Report::of_status(other.status()), Some(other));
+        assert_eq!(
+            Report::of_status(Report::Mechanism(Mechanism::Seatbelt).status()),
+            Some(Report::Mechanism(Mechanism::Seatbelt))
+        );
+        assert_eq!(Report::errno(-1), Report::Fault(Fault::ErrnoOutOfRange));
+        assert_eq!(Report::errno(limit), Report::Fault(Fault::ErrnoOutOfRange));
+    }
+}

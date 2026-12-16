@@ -11,72 +11,24 @@ telemetry, and tears down the pod cleanly leaving zero surviving containers.
 
 from __future__ import annotations
 
-import argparse
 import http.client
-import importlib.util
 import json
 import os
-import re
 import subprocess
 import sys
 import time
 import urllib.parse
 from collections import deque
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-if TYPE_CHECKING:
-    import types
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scaffolds" / "python"))
 
-_PROTO_OUT = sys.stdout
+import runtime as rt
+
 IMAGE_DIGEST = "sha256:2bd590231c86ad8b2e804e4c3f1259e2aa670799ece6c8f059d390f616ebfb0c"
 IMAGE_REF = f"ghcr.io/0xmassi/webclaw@{IMAGE_DIGEST}"
-HREF_RE = re.compile(r'<a\s[^>]*href=["\']([^"\']+)["\']', re.IGNORECASE)
-
-
-def _load_container_pod() -> types.ModuleType:
-    helper_path = (
-        Path(__file__).resolve().parents[2] / "scaffolds" / "http" / "container_pod.py"
-    )
-    spec = importlib.util.spec_from_file_location(
-        "goodfetch_container_pod", helper_path
-    )
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"unable to load container_pod helper from {helper_path}")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-container_pod = _load_container_pod()
-
-
-def _parse_disallow(robots_txt: str) -> list[str]:
-    rules: list[str] = []
-    applies = False
-    for raw in robots_txt.splitlines():
-        line = raw.split("#", 1)[0].strip()
-        if not line:
-            continue
-        low = line.lower()
-        if low.startswith("user-agent:"):
-            agent = line.split(":", 1)[1].strip().lower()
-            applies = agent in ("*", "webclaw")
-        elif applies and low.startswith("disallow:"):
-            pattern = line.split(":", 1)[1].strip()
-            if pattern:
-                rules.append(pattern)
-    return rules
-
-
-def _disallowed(path: str, rules: list[str]) -> bool:
-    for rule in rules:
-        if "*" in rule:
-            if re.match("^" + re.escape(rule).replace(r"\*", ".*"), path):
-                return True
-        elif path.startswith(rule):
-            return True
-    return False
+container_pod = rt.load_container_pod(__file__)
 
 
 def _scrape_via_webclaw(
@@ -300,9 +252,8 @@ def _execute_trial(
     seed_url = str(spec["seed_url"])
     seed_parsed = urllib.parse.urlparse(seed_url)
     seed_origin = f"{seed_parsed.scheme}://{seed_parsed.netloc}"
-    pg_addr = str(spec.get("proving_ground_addr") or "127.0.0.1:80")
-    pg_host, pg_port_raw = pg_addr.rsplit(":", 1)
-    pod.proxy.set_target(pg_host, int(pg_port_raw), default_host=seed_parsed.netloc)
+    pg_host, pg_port = rt.parse_host_port(str(spec.get("proving_ground_addr") or ""))
+    pod.proxy.set_target(pg_host, pg_port, default_host=seed_parsed.netloc)
 
     respect_robots = bool(spec.get("respect_robots", False))
     extract_main = bool(spec.get("extract_main_content", False))
@@ -329,7 +280,7 @@ def _execute_trial(
     queue: deque[str] = deque([seed_url])
     visited: set[str] = set()
     robots_cache: dict[str, list[str]] = {}
-    items: list[dict[str, Any]] = []
+    items = []
 
     while queue and len(items) < target_pages:
         url = queue.popleft()
@@ -348,10 +299,13 @@ def _execute_trial(
                     timeout_ms,
                 )
                 rob_body = str(rob.get("text") or "")
-                robots_cache[parsed.netloc] = _parse_disallow(rob_body)
+                robots_cache[parsed.netloc] = rt.parse_disallow_rules(
+                    rob_body,
+                    user_agents=("*", "webclaw"),
+                )
             except (OSError, RuntimeError, ValueError):
                 robots_cache[parsed.netloc] = []
-        if respect_robots and _disallowed(
+        if respect_robots and rt.is_disallowed(
             parsed.path or "/", robots_cache[parsed.netloc]
         ):
             continue
@@ -394,7 +348,7 @@ def _execute_trial(
             html_resp = _scrape_via_webclaw(
                 pod.api_port, proxied_url, "html", timeout_ms
             )
-            candidate_links.extend(HREF_RE.findall(str(html_resp.get("html") or "")))
+            candidate_links.extend(rt.HREF_RE.findall(str(html_resp.get("html") or "")))
 
         for raw_href in candidate_links:
             unwrapped = pod.proxy.unwrap_url(
@@ -402,16 +356,14 @@ def _execute_trial(
                 fallback_scheme=parsed.scheme or "http",
                 fallback_netloc=parsed.netloc,
             )
-            resolved = urllib.parse.urljoin(url, unwrapped)
-            rp = urllib.parse.urlparse(resolved)
-            clean = rp._replace(fragment="").geturl()
-            origin = f"{rp.scheme}://{rp.netloc}"
-            same_pg_host = origin == seed_origin or (
-                respect_robots
-                and rp.port == seed_parsed.port
-                and (rp.hostname or "").endswith(".localhost")
+            clean = rt.normalize_in_scope_url(
+                url,
+                unwrapped,
+                seed_origin=seed_origin,
+                seed_port=seed_parsed.port,
+                allow_localhost_subdomains=respect_robots,
             )
-            if rp.scheme in ("http", "https") and same_pg_host and clean not in visited:
+            if clean is not None and clean not in visited:
                 queue.append(clean)
 
     pod_evidence = pod.tracker.snapshot_evidence(surviving_containers=0)
@@ -431,59 +383,14 @@ def _execute_trial(
     }
 
 
-def _emit_ndjson(payload: dict[str, Any]) -> None:
-    _PROTO_OUT.write(json.dumps(payload) + "\n")
-    _PROTO_OUT.flush()
-
-
 def main() -> int:
     """Run the container-only Webclaw adapter (`--warm` or `--spec`/`--out`)."""
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--spec", type=Path)
-    parser.add_argument("--out", type=Path)
-    parser.add_argument("--warm", action="store_true")
-    args = parser.parse_args()
-
-    if args.warm:
-        pod = _WebclawPodSession("127.0.0.1", 80)
-        try:
-            _emit_ndjson({"type": "ready", "protocol": 1, "pid": os.getpid()})
-            for raw in sys.stdin:
-                line = raw.strip()
-                if not line:
-                    continue
-                msg = json.loads(line)
-                if msg.get("type") == "quit":
-                    return 0
-                if msg.get("type") == "run":
-                    try:
-                        pod.tracker.reset_window()
-                        res = _execute_trial(pod, msg["spec"], teardown_on_finish=False)
-                        _emit_ndjson({"type": "done", "id": msg["id"], "result": res})
-                    except Exception as exc:
-                        _emit_ndjson(
-                            {"type": "error", "id": msg.get("id"), "message": str(exc)}
-                        )
-            return 0
-        finally:
-            pod.close()
-
-    if args.spec is None or args.out is None:
-        sys.stderr.write(
-            "usage: adapter.py --spec <spec.json> --out <out.json> | --warm\n"
-        )
-        return 2
-
-    spec = json.loads(args.spec.read_text(encoding="utf-8"))
-    pg_addr = str(spec.get("proving_ground_addr") or "127.0.0.1:80")
-    pg_host, pg_port_raw = pg_addr.rsplit(":", 1)
-    pod = _WebclawPodSession(pg_host, int(pg_port_raw))
-    try:
-        result = _execute_trial(pod, spec, teardown_on_finish=True)
-    finally:
-        pod.close()
-    args.out.write_text(json.dumps(result, indent=2), encoding="utf-8")
-    return 0
+    return rt.run_pod_adapter_cli(
+        _WebclawPodSession,
+        lambda pod, spec, _warm_id, teardown: _execute_trial(
+            pod, spec, teardown_on_finish=teardown
+        ),
+    )
 
 
 if __name__ == "__main__":

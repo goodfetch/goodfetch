@@ -1,40 +1,15 @@
 // Layer 3 Crawlee JS (`@crawlee/cheerio 3.18.2`) competitor adapter speaking
 // symmetric `cold` (`--spec <in> --out <out>`) and `warm` (`--warm` NDJSON)
 // protocols (spec #4144, ticket #4175).
-import fs from "node:fs";
-import readline from "node:readline";
 import { CheerioCrawler, Configuration, log } from "@crawlee/cheerio";
+import {
+  buildDeliveryTiming,
+  isDisallowed,
+  parseDisallowRules,
+  runAdapterCli,
+} from "../../scaffolds/node/runtime.mjs";
 
 log.setLevel(log.LEVELS.OFF);
-
-function parseDisallow(robotsTxt) {
-  const rules = [];
-  let applies = false;
-  for (const raw of robotsTxt.split(/\r?\n/)) {
-    const line = raw.split("#")[0].trim();
-    if (!line) continue;
-    const low = line.toLowerCase();
-    if (low.startsWith("user-agent:")) {
-      applies = line.slice("user-agent:".length).trim() === "*";
-    } else if (applies && low.startsWith("disallow:")) {
-      const pat = line.slice("disallow:".length).trim();
-      if (pat) rules.push(pat);
-    }
-  }
-  return rules;
-}
-
-function isDisallowed(pathname, rules) {
-  for (const rule of rules) {
-    if (rule.includes("*")) {
-      const escaped = rule.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*");
-      if (new RegExp(`^${escaped}`).test(pathname)) return true;
-    } else if (pathname.startsWith(rule)) {
-      return true;
-    }
-  }
-  return false;
-}
 
 const HANDLED_ITEM = "article.item";
 const HANDLED_FIELDS = {
@@ -96,7 +71,7 @@ async function runTrial(spec) {
     if (!robotsCache.has(parsed.host)) {
       const resp = await fetch(`${parsed.protocol}//${parsed.host}/robots.txt`);
       const text = resp.ok ? await resp.text() : "";
-      robotsCache.set(parsed.host, resp.ok ? parseDisallow(text) : []);
+      robotsCache.set(parsed.host, resp.ok ? parseDisallowRules(text) : []);
     }
     return !isDisallowed(parsed.pathname, robotsCache.get(parsed.host));
   }
@@ -188,13 +163,6 @@ async function runTrial(spec) {
   await crawler.teardown();
 
   const closeCompletedMs = performance.now() - started;
-  const steadyRatePerSec =
-    items.length >= 2 &&
-    firstResultMs !== null &&
-    lastConsumedMs !== null &&
-    lastConsumedMs > firstResultMs
-      ? (items.length - 1) / ((lastConsumedMs - firstResultMs) / 1000)
-      : null;
   const ok = items.length >= targetPages;
   return {
     ok,
@@ -203,53 +171,16 @@ async function runTrial(spec) {
     items,
     browser_launched: false,
     elapsed_ms: closeCompletedMs,
-    delivery_timing: {
-      first_result_ms: firstResultMs,
-      last_consumed_ms: lastConsumedMs,
-      close_completed_ms: closeCompletedMs,
-      steady_rate_per_sec: steadyRatePerSec,
-    },
+    delivery_timing: buildDeliveryTiming({
+      deliveredCount: items.length,
+      firstResultMs,
+      lastConsumedMs,
+      closeCompletedMs,
+    }),
   };
 }
 
-async function main() {
-  const args = process.argv.slice(2);
-  if (args.includes("--warm")) {
-    process.stdout.write(`${JSON.stringify({ type: "ready", protocol: 1, pid: process.pid })}\n`);
-    const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-    for await (const line of rl) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      const msg = JSON.parse(trimmed);
-      if (msg.type === "quit") {
-        rl.close();
-        process.exit(0);
-      }
-      if (msg.type === "run") {
-        try {
-          const result = await runTrial(msg.spec);
-          process.stdout.write(`${JSON.stringify({ type: "done", id: msg.id, result })}\n`);
-        } catch (err) {
-          process.stdout.write(
-            `${JSON.stringify({ type: "error", id: msg.id, message: String(err) })}\n`,
-          );
-        }
-      }
-    }
-    return;
-  }
-  const specIdx = args.indexOf("--spec");
-  const outIdx = args.indexOf("--out");
-  if (specIdx === -1 || outIdx === -1) {
-    process.stderr.write("usage: adapter.mjs --spec <spec.json> --out <out.json> | --warm\n");
-    process.exit(2);
-  }
-  const spec = JSON.parse(fs.readFileSync(args[specIdx + 1], "utf8"));
-  const result = await runTrial(spec);
-  fs.writeFileSync(args[outIdx + 1], JSON.stringify(result, null, 2));
-}
-
-main().catch((err) => {
+runAdapterCli({ runTrial }).catch((err) => {
   process.stderr.write(`${String(err)}\n`);
   process.exit(1);
 });

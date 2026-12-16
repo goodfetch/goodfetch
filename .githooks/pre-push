@@ -43,10 +43,11 @@
 # floor guard (`just floor-guard`) and the scan for secrets (`just
 # commit-leaks`), plus the consolidated `xtask pre-push-static` check
 # (`modules`, `dependency-direction`, `received-requests`, `mask-writers`,
-# `interrupted-locks`, `wording`, `register check`, `no-retry`, and
-# `test-tiers --rust-only`), which reads the checkout and runs when the
-# checkout's head is among those pushed. A red one refuses the push. Direct
-# pushes to `main` keep the `_quick-held` / `just quick` guard.
+# `interrupted-locks`, `wording`, `register check`, `no-retry`,
+# `test-tiers --rust-only`, `debt-ratchets`, and `test-seams`), which reads
+# the checkout and runs when the checkout's head is among those pushed. A red
+# one refuses the push. Direct pushes to `main` keep the `_quick-held` /
+# `just quick` guard.
 #
 # When that head's change against `origin/main` also reaches a file the fast
 # drift checks read (`drift_paths` below), the push runs the fast `xtask`
@@ -54,9 +55,9 @@
 # `xtask-api-check`, `xtask-sdk-api`, and `xtask-containment`); heavy
 # `xtask-compat`, `xtask-clients`, and `just test quick xtask` remain in
 # `just merge`. When that head's change reaches production Rust under
-# `crates/` or `goodfetch-bench/` (excluding tests, benches, and fixtures), or
-# the copy check's script or list (`copies_paths` below), the push also runs
-# `ci/copies.sh`.
+# `crates/`, `goodfetch-bench/`, or `xtask/` (excluding tests, benches, and
+# fixtures), or the copy check's script or list (`copies_paths` below), the
+# push also runs `ci/copies.sh`.
 set -euo pipefail
 # git gives this hook the push's GIT_DIR (a linked worktree's), and a build
 # script's `git init` under `just quick` (btls-sys's) would then reinitialize
@@ -146,17 +147,24 @@ drift_paths=(sdks/ tsconfig.base.json crates/goodfetch-protocol/ compat/ conform
   xtask/src/codegen.rs xtask/src/codegen/ xtask/src/clients.rs xtask/src/sdk_manifests.rs
   xtask/src/sdk_manifests/ xtask/src/compat.rs xtask/src/compat/ xtask/src/api_check.rs
   xtask/src/api_check/ xtask/src/sdk_api.rs xtask/src/containment.rs)
-# What the copy check (ci/copies.sh) reads: the Rust under crates/ and
-# goodfetch-bench/ but their tests, which the script leaves out, and the script
-# and its list. It reads the whole tree, but a change that reaches none of
-# these cannot turn it red.
+# What the copy check (ci/copies.sh) reads: the Rust under crates/,
+# goodfetch-bench/, and xtask/ but their tests, which the script leaves out,
+# and the script and its list. It reads the whole tree, but a change that
+# reaches none of these cannot turn it red.
 copies_paths=(':(glob)crates/**/*.rs' ':(glob)goodfetch-bench/**/*.rs'
+  ':(glob)xtask/**/*.rs'
+  ':(exclude,glob)crates/**/generated/**'
   ':(exclude,glob)crates/**/tests/**' ':(exclude,glob)crates/**/tests.rs'
   ':(exclude,glob)crates/**/*_tests.rs'
   ':(exclude,glob)crates/**/benches/**' ':(exclude,glob)crates/**/fixtures/**'
+  ':(exclude,glob)goodfetch-bench/**/generated/**'
   ':(exclude,glob)goodfetch-bench/**/tests/**' ':(exclude,glob)goodfetch-bench/**/tests.rs'
   ':(exclude,glob)goodfetch-bench/**/*_tests.rs'
   ':(exclude,glob)goodfetch-bench/**/benches/**' ':(exclude,glob)goodfetch-bench/**/fixtures/**'
+  ':(exclude,glob)xtask/**/generated/**'
+  ':(exclude,glob)xtask/**/tests/**' ':(exclude,glob)xtask/**/tests.rs'
+  ':(exclude,glob)xtask/**/*_tests.rs'
+  ':(exclude,glob)xtask/**/benches/**' ':(exclude,glob)xtask/**/fixtures/**'
   ci/copies.sh ci/copies.json)
 cdp_protocol_paths=(crates/goodfetch-cdp/ crates/goodfetch-page/)
 vitest_tiers_paths=(vitest.config.ts ':(glob)**/vitest.config.*' ':(glob)**/*.test.ts'

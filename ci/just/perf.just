@@ -131,7 +131,7 @@ counted-rows:
 #   just bench validate <competitor-or-dir>
 #   just bench compare [--tier core|full] [--competitor <name>...] [--scenario <name>...] [--blocks <n>] [--network-profile none|rtt-0|rtt-20|rtt-100|rtt-300] [--netem] [--json <path>]
 #   just bench calibrate-aa [--blocks <n>] [--alpha <f>] [--probe-brick <family/case>] [--compare-binary <path>...] [--dry-run] [--write-config <path>] [--json <path>]
-#   just bench baseline-0 [--calibration-config <path>] [--dry-run] [--allow-userspace-shaper] [--archive-dir <dir>] [--checkpoint-out <path>] [--brief-out <path>] [--json <path>]
+#   just bench baseline-0 [--calibration-config <path>] [--foxhound-base-bin <path>] [--foxhound-peak-bin <path>] [--collie-base-bin <path>] [--collie-peak-bin <path>] [--lifecycle cold|warm] [--dry-run] [--allow-dev-slot] [--allow-userspace-shaper] [--archive-dir <dir>] [--checkpoint-out <path>] [--brief-out <path>] [--json <path>]
 #   just bench release-gate <input.json> [--mode release|patch-correctness-only]
 bench *args:
     cargo run --release -p goodfetch-bench --bin goodfetch-bench -- {{ args }}

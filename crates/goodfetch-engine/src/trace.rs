@@ -202,6 +202,9 @@ pub(crate) fn server_span(
         "error.type" = Empty,
         rpc.response.status_code = Empty,
     );
+    if span.is_disabled() {
+        return span;
+    }
     record_id(&span, id);
     for (field, value) in ID_FIELDS.into_iter().zip(ids) {
         if let Some(value) = value
@@ -250,7 +253,7 @@ pub fn client_span(method: &'static str) -> Span {
 /// layer takes `span` and `meta` holds a valid W3C `traceparent` (ADR 0132).
 /// Used by the Rust SDK so an SDK handler's spans nest under the engine's.
 pub fn attach_parent(span: &Span, meta: &TraceContext) {
-    if span.set_parent(Context::new()).is_err() {
+    if span.is_disabled() || span.set_parent(Context::new()).is_err() {
         return;
     }
     let received = receive(meta);
@@ -263,6 +266,9 @@ pub fn attach_parent(span: &Span, meta: &TraceContext) {
 /// none while the process exports no spans. The Rust SDK reads a program's
 /// current span through it too (ADR 0132).
 pub fn sent(span: &Span) -> Option<TraceContext> {
+    if span.is_disabled() {
+        return None;
+    }
     let context = span.context();
     let sent = context.span().span_context().clone();
     sent.is_valid().then(|| {
@@ -283,6 +289,9 @@ pub fn sent(span: &Span) -> Option<TraceContext> {
 /// number: a text id is its sender's choice of any length and content,
 /// which a span never holds.
 pub fn record_id(span: &Span, id: &RequestId) {
+    if span.is_disabled() {
+        return;
+    }
     if let RequestId::Number(number) = id {
         span.record("jsonrpc.request.id", tracing::field::display(number));
     }
@@ -292,6 +301,9 @@ pub fn record_id(span: &Span, id: &RequestId) {
 /// and its JSON-RPC numeric code. A peer's code that is no Error code's
 /// shape, lowercase words joined by `_`, is not recorded.
 pub fn record_failure(span: &Span, error_code: &str, numeric_code: i32) {
+    if span.is_disabled() {
+        return;
+    }
     let shaped = !error_code.is_empty()
         && error_code.len() <= MAX_ERROR_CODE
         && error_code

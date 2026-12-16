@@ -86,13 +86,37 @@ struct Outgoing<'a, P> {
     params: &'a P,
 }
 
-/// A handler request the engine sends, its params encoded where they are.
-#[derive(Serialize)]
-struct Request<'a, P> {
-    jsonrpc: Version,
-    id: &'a RequestId,
-    method: &'a str,
-    params: &'a P,
+/// Writes `value` in base 10 directly into `out` without `fmt::Display`
+/// overhead.
+#[inline]
+fn write_i64(out: &mut Vec<u8>, value: i64) {
+    let mut digits = [0_u8; 20];
+    let mut cursor = digits.len();
+    let mut magnitude = value.unsigned_abs();
+    loop {
+        cursor -= 1;
+        digits[cursor] = b'0' + (magnitude % 10).to_le_bytes()[0];
+        magnitude /= 10;
+        if magnitude == 0 {
+            break;
+        }
+    }
+    if value < 0 {
+        out.push(b'-');
+    }
+    out.extend_from_slice(&digits[cursor..]);
+}
+
+/// Writes a JSON-RPC [`RequestId`] directly into `out`, matching `serde_json`.
+#[inline]
+fn write_request_id(out: &mut Vec<u8>, id: &RequestId) -> Result<(), serde_json::Error> {
+    match id {
+        RequestId::Number(number) => {
+            write_i64(out, *number);
+            Ok(())
+        }
+        RequestId::Text(text) => serde_json::to_writer(out, text),
+    }
 }
 
 /// The line of the handler request `method` with `params`, sent under `id`: a
@@ -105,22 +129,15 @@ pub fn request_line(
     method: &str,
     params: &impl Serialize,
 ) -> Result<Vec<u8>, serde_json::Error> {
-    let mut line = serde_json::to_vec(&Request {
-        jsonrpc: Version,
-        id,
-        method,
-        params,
-    })?;
-    line.push(b'\n');
+    let mut line = Vec::with_capacity(128);
+    line.extend_from_slice(br#"{"jsonrpc":"2.0","id":"#);
+    write_request_id(&mut line, id)?;
+    line.extend_from_slice(br#","method":"#);
+    serde_json::to_writer(&mut line, method)?;
+    line.extend_from_slice(br#","params":"#);
+    serde_json::to_writer(&mut line, params)?;
+    line.extend_from_slice(b"}\n");
     Ok(line)
-}
-
-/// A success the engine sends, its result encoded where it is.
-#[derive(Serialize)]
-struct Success<'a, R> {
-    jsonrpc: Version,
-    id: &'a RequestId,
-    result: &'a R,
 }
 
 /// The line of the success of the request `id`, its `result` encoded straight
@@ -129,12 +146,12 @@ struct Success<'a, R> {
 /// can name it in `E1.handled_page_wire_share` (ADR 0140).
 #[cfg_attr(goodfetch_callgrind_names, inline(never))]
 pub fn success_line(id: &RequestId, result: &impl Serialize) -> Result<Vec<u8>, serde_json::Error> {
-    let mut line = serde_json::to_vec(&Success {
-        jsonrpc: Version,
-        id,
-        result,
-    })?;
-    line.push(b'\n');
+    let mut line = Vec::with_capacity(128);
+    line.extend_from_slice(br#"{"jsonrpc":"2.0","id":"#);
+    write_request_id(&mut line, id)?;
+    line.extend_from_slice(br#","result":"#);
+    serde_json::to_writer(&mut line, result)?;
+    line.extend_from_slice(b"}\n");
     Ok(line)
 }
 
@@ -197,6 +214,26 @@ impl Received {
     }
 }
 
+/// Exact 8-byte SWAR stop mask setting bit 7 only on JSON string stop bytes:
+/// unescaped control bytes (`< 0x20`), `"` (`0x22`), or `\` (`0x5C`). Shared
+/// between framing and `_meta` fast-path string scanning so strings containing
+/// spaces or `!` still advance 8 bytes at a time.
+#[inline(always)]
+pub(crate) const fn string_stop_mask_exact(word: u64) -> u64 {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGHS: u64 = 0x8080_8080_8080_8080;
+    const CTRL: u64 = 0x2020_2020_2020_2020;
+    const QUOTE: u64 = 0x2222_2222_2222_2222;
+    const SLASH: u64 = 0x5C5C_5C5C_5C5C_5C5C;
+
+    let ctrl = word.wrapping_sub(CTRL) & !word;
+    let quote_xor = word ^ QUOTE;
+    let quote = quote_xor.wrapping_sub(ONES) & !quote_xor;
+    let slash_xor = word ^ SLASH;
+    let slash = slash_xor.wrapping_sub(ONES) & !slash_xor;
+    (ctrl | quote | slash) & HIGHS
+}
+
 /// The string a JSON value holds: where it is, when it holds no escape.
 pub(crate) fn text(value: &RawValue) -> Option<Cow<'_, str>> {
     let json = value.get();
@@ -249,3 +286,6 @@ impl<'de> Visitor<'de> for KeySeed {
         Ok(Key(Cow::Owned(key)))
     }
 }
+
+#[cfg(test)]
+mod tests;

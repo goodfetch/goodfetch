@@ -23,7 +23,7 @@ use goodfetch_engine::StoredTime;
 use goodfetch_engine::mask::{Masks, Scope};
 use goodfetch_engine::runs::{RunError, RunReader};
 use goodfetch_protocol::foxhound::crawl::PushedRecord;
-use goodfetch_protocol::foxhound::dataset::DatasetRecord;
+use goodfetch_protocol::foxhound::dataset::{DatasetRecord, RecordData};
 use goodfetch_protocol::foxhound::outcomes::DatasetRecords;
 use goodfetch_protocol::foxhound::provenance::RecordProvenance;
 use rusqlite::{Connection, ToSql as _};
@@ -31,15 +31,181 @@ use rusqlite::{Connection, ToSql as _};
 use crate::rejections::{self, Rejection};
 use search_text::{SearchTextScratch, extract_search_text};
 
+/// One staged Record paired with the hash of the schema it was checked
+/// against, taken out of [`Checked`] for `before_record_commit` Hook
+/// processing so dropping or modifying a Record cannot detach its schema hash.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedRecord {
+    record: PushedRecord,
+    schema_hash: Option<Arc<str>>,
+}
+
+impl StagedRecord {
+    /// The staged Record, borrowed where it is.
+    #[must_use]
+    pub fn record(&self) -> &PushedRecord {
+        &self.record
+    }
+
+    /// The staged Record, mutably borrowed so a Hook can replace its data in
+    /// place while keeping its schema hash attached.
+    pub fn record_mut(&mut self) -> &mut PushedRecord {
+        &mut self.record
+    }
+
+    /// The Dataset name this staged Record belongs to.
+    #[must_use]
+    pub fn dataset(&self) -> &str {
+        &self.record.dataset
+    }
+
+    /// Transforms this staged Record's data in place without copying, keeping
+    /// its Dataset name and schema hash on `Ok` and discarding both on `Err`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error returned by `check`.
+    pub fn try_map_data<E>(
+        self,
+        check: impl FnOnce(&str, RecordData) -> Result<RecordData, E>,
+    ) -> Result<Self, E> {
+        let Self {
+            record: PushedRecord { dataset, data },
+            schema_hash,
+        } = self;
+        let data = check(&dataset, data)?;
+        Ok(Self {
+            record: PushedRecord { dataset, data },
+            schema_hash,
+        })
+    }
+
+    /// Consumes this staged Record and returns its [`PushedRecord`] without
+    /// copying (for example, to stage a Hook rejection), discarding its
+    /// schema hash.
+    #[must_use]
+    pub fn into_record(self) -> PushedRecord {
+        self.record
+    }
+}
+
+/// Staged Records taken out of [`Checked`] for in-place `before_record_commit`
+/// Hook processing without copying their data (ADR 0140, F4).
+///
+/// The parallel `records` and `schema_hashes` vectors stay private inside
+/// this type so their lengths match by construction while [`Checked::records`]
+/// continues to borrow `&[PushedRecord]` in place.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StagedRecords {
+    records: Vec<PushedRecord>,
+    /// The hash of the schema each Record was checked against, at the
+    /// Record's position: none for a Dataset with no schema.
+    schema_hashes: Vec<Option<Arc<str>>>,
+}
+
+impl StagedRecords {
+    /// Creates an empty collection with capacity for `capacity` staged Records.
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            records: Vec::with_capacity(capacity),
+            schema_hashes: Vec::with_capacity(capacity),
+        }
+    }
+
+    fn from_checked(checked: Vec<(PushedRecord, Option<Arc<str>>)>) -> Self {
+        let (records, schema_hashes) = checked.into_iter().unzip();
+        Self {
+            records,
+            schema_hashes,
+        }
+    }
+
+    /// How many staged Records are held.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    /// Whether no staged Records are held.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    /// Appends one staged Record together with its schema hash.
+    pub fn push(&mut self, staged: StagedRecord) {
+        self.records.push(staged.record);
+        self.schema_hashes.push(staged.schema_hash);
+    }
+
+    fn append(&mut self, mut later: Self) {
+        self.records.append(&mut later.records);
+        self.schema_hashes.append(&mut later.schema_hashes);
+    }
+
+    fn records(&self) -> &[PushedRecord] {
+        &self.records
+    }
+
+    fn iter_with_hashes(&self) -> impl Iterator<Item = (&PushedRecord, Option<&str>)> {
+        self.records
+            .iter()
+            .zip(&self.schema_hashes)
+            .map(|(record, hash)| (record, hash.as_deref()))
+    }
+}
+
+/// Owning iterator over the [`StagedRecord`] values in a [`StagedRecords`].
+#[derive(Debug)]
+pub struct StagedRecordsIter {
+    records: std::vec::IntoIter<PushedRecord>,
+    schema_hashes: std::vec::IntoIter<Option<Arc<str>>>,
+}
+
+impl Iterator for StagedRecordsIter {
+    type Item = StagedRecord;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let record = self.records.next()?;
+        let schema_hash = self.schema_hashes.next()?;
+        Some(StagedRecord {
+            record,
+            schema_hash,
+        })
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.records.size_hint()
+    }
+}
+
+impl ExactSizeIterator for StagedRecordsIter {
+    fn len(&self) -> usize {
+        self.records.len()
+    }
+}
+
+impl std::iter::FusedIterator for StagedRecordsIter {}
+
+impl IntoIterator for StagedRecords {
+    type Item = StagedRecord;
+    type IntoIter = StagedRecordsIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        StagedRecordsIter {
+            records: self.records.into_iter(),
+            schema_hashes: self.schema_hashes.into_iter(),
+        }
+    }
+}
+
 /// Records, in the order they were pushed, each of which holds for the
 /// Dataset it names, and the rejections of those that did not: the only
 /// value [`commit`] takes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Checked {
-    records: Vec<PushedRecord>,
-    /// The hash of the schema each Record was checked against, at the
-    /// Record's position: none for a Dataset with no schema.
-    schema_hashes: Vec<Option<Arc<str>>>,
+    staged: StagedRecords,
     rejected: Vec<Rejection>,
     /// Records dropped by `before_record_commit` Hooks, grouped per Dataset
     /// and reason (ADRs 0103 and 0104): counted in outcomes and the Run
@@ -51,10 +217,8 @@ impl Checked {
     /// Records the check found holding, each with the hash of the schema
     /// its Dataset declares.
     pub(crate) fn new(checked: Vec<(PushedRecord, Option<Arc<str>>)>) -> Self {
-        let (records, schema_hashes) = checked.into_iter().unzip();
         Self {
-            records,
-            schema_hashes,
+            staged: StagedRecords::from_checked(checked),
             rejected: Vec::new(),
             dropped: BTreeMap::new(),
         }
@@ -74,8 +238,7 @@ impl Checked {
 
     /// Puts `later`'s Records, rejections and drops after these.
     pub fn append(&mut self, mut later: Self) {
-        self.records.append(&mut later.records);
-        self.schema_hashes.append(&mut later.schema_hashes);
+        self.staged.append(later.staged);
         self.rejected.append(&mut later.rejected);
         for (dataset, reasons) in later.dropped {
             let entry = self.dropped.entry(dataset).or_default();
@@ -88,29 +251,20 @@ impl Checked {
     /// The Records, in order.
     #[must_use]
     pub fn records(&self) -> &[PushedRecord] {
-        &self.records
+        self.staged.records()
     }
 
     /// Takes the staged Records and their schema hashes out for in-place
     /// `before_record_commit` Hook processing without copying their data
     /// (ADR 0140, F4).
-    pub fn take_staged(&mut self) -> (Vec<PushedRecord>, Vec<Option<Arc<str>>>) {
-        (
-            std::mem::take(&mut self.records),
-            std::mem::take(&mut self.schema_hashes),
-        )
+    pub fn take_staged(&mut self) -> StagedRecords {
+        std::mem::take(&mut self.staged)
     }
 
-    /// Puts the kept Records and their schema hashes back after
-    /// `before_record_commit` Hook processing.
-    pub fn restore_staged(
-        &mut self,
-        records: Vec<PushedRecord>,
-        schema_hashes: Vec<Option<Arc<str>>>,
-    ) {
-        debug_assert_eq!(records.len(), schema_hashes.len());
-        self.records = records;
-        self.schema_hashes = schema_hashes;
+    /// Puts the kept staged Records back after `before_record_commit` Hook
+    /// processing.
+    pub fn restore_staged(&mut self, staged: StagedRecords) {
+        self.staged = staged;
     }
 
     /// Records a staged Record dropped by a `before_record_commit` Hook
@@ -193,7 +347,7 @@ impl Committing<'_> {
         let mut bytes: u64 = 0;
         let mut search_text = SearchTextScratch::default();
         let work = self.work;
-        for (record, schema_hash) in records.records.iter().zip(&records.schema_hashes) {
+        for (record, schema_hash) in records.staged.iter_with_hashes() {
             // What the row below does per Record: its JSON text, masked as it
             // is written, its fields in the order pushed.
             work.count(Row::RecordSerializations);
@@ -206,7 +360,7 @@ impl Committing<'_> {
                     self.url,
                     &committed_at,
                     &data,
-                    schema_hash.as_deref(),
+                    schema_hash,
                     &provenance,
                 ),
                 |row| row.get(0),

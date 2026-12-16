@@ -4,6 +4,8 @@
 [advisories]
 ignore = [
   "RUSTSEC-2024-0436",
+  # libsqlite3-sys 0.30.1 (CVE-2026-119375): same ID as `../deny.toml`.
+  "RUSTSEC-2026-0459",
   # rsa, the Marvin timing side channel, which has no fixed release. The lock
   # file lists it for sqlx-mysql, which Spider's sqlx (its `disk` feature,
   # SQLite alone) never builds, so cargo-deny, which reads the resolved

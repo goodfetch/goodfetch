@@ -1,8 +1,7 @@
 // Cross-platform Node.js competitor adapter scaffold (spec #4144, ticket #4172).
 // Speaks both `--spec <in> --out <out>` (cold) and `--warm` NDJSON (ready -> run -> done -> quit).
-import fs from "node:fs";
 import http from "node:http";
-import readline from "node:readline";
+import { isDisallowed, parseDisallowRules, runAdapterCli } from "./runtime.mjs";
 
 function parseHostPort(addr) {
   const idx = addr.lastIndexOf(":");
@@ -35,36 +34,6 @@ function httpGet(pgAddr, rawUrl, timeoutMs) {
     req.on("error", reject);
     req.end();
   });
-}
-
-function parseDisallowRules(robotsTxt) {
-  const rules = [];
-  let applies = false;
-  for (const rawLine of robotsTxt.split(/\r?\n/)) {
-    const line = rawLine.split("#")[0].trim();
-    if (!line) continue;
-    const lower = line.toLowerCase();
-    if (lower.startsWith("user-agent:")) {
-      const agent = line.slice("user-agent:".length).trim();
-      applies = agent === "*";
-    } else if (applies && lower.startsWith("disallow:")) {
-      const pattern = line.slice("disallow:".length).trim();
-      if (pattern) rules.push(pattern);
-    }
-  }
-  return rules;
-}
-
-function isDisallowed(pathname, rules) {
-  for (const rule of rules) {
-    if (rule.includes("*")) {
-      const escaped = rule.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*");
-      if (new RegExp(`^${escaped}`).test(pathname)) return true;
-    } else if (pathname.startsWith(rule)) {
-      return true;
-    }
-  }
-  return false;
 }
 
 function extractLinks(html, baseUrl) {
@@ -129,45 +98,7 @@ async function runTrial(spec) {
   };
 }
 
-async function main() {
-  const args = process.argv.slice(2);
-  if (args.includes("--warm")) {
-    process.stdout.write(`${JSON.stringify({ type: "ready", protocol: 1, pid: process.pid })}\n`);
-    const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-    for await (const line of rl) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      const msg = JSON.parse(trimmed);
-      if (msg.type === "quit") {
-        rl.close();
-        process.exit(0);
-      }
-      if (msg.type === "run") {
-        try {
-          const result = await runTrial(msg.spec);
-          process.stdout.write(`${JSON.stringify({ type: "done", id: msg.id, result })}\n`);
-        } catch (err) {
-          process.stdout.write(
-            `${JSON.stringify({ type: "error", id: msg.id, message: String(err) })}\n`,
-          );
-        }
-      }
-    }
-    return;
-  }
-
-  const specIdx = args.indexOf("--spec");
-  const outIdx = args.indexOf("--out");
-  if (specIdx === -1 || outIdx === -1) {
-    process.stderr.write("usage: adapter.mjs --spec <spec.json> --out <out.json> | --warm\n");
-    process.exit(2);
-  }
-  const spec = JSON.parse(fs.readFileSync(args[specIdx + 1], "utf8"));
-  const result = await runTrial(spec);
-  fs.writeFileSync(args[outIdx + 1], JSON.stringify(result, null, 2));
-}
-
-main().catch((err) => {
+runAdapterCli({ runTrial }).catch((err) => {
   process.stderr.write(`${String(err)}\n`);
   process.exit(1);
 });

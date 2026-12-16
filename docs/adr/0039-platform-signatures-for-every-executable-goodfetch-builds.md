@@ -88,4 +88,6 @@ Changes:
 - The signing credentials exist in two repositories, the public one and the private one, each behind its own environment. If counsel objects to signing the Private component, removing its signing job is the whole technical change, but it brings back the Smart App Control cost above, so it reopens this decision.
 - A browser or Plugin built by others may fail to start on Windows hosts with Smart App Control enforcing. Whether Microsoft's reputation already admits Chrome for Testing is unknown, so the conformance suite on Windows reports it rather than assuming it.
 
-Evidence: [platform code signing research](https://github.com/goodfetch/goodfetch/blob/0d895a36fecc4eeb79766800e6a18d3eb0bd6d53/rnd/research/2026-10-11-platform-code-signing.md) (2026-10-11), from Apple, Microsoft, Homebrew, kernel documentation and peer release workflows, with the main sources cited inline above.
+Evidence: platform code signing research (`goodfetch/research`: `rnd/research/2026-10-11-platform-code-signing.md`) (2026-10-11), from Apple, Microsoft, Homebrew, kernel documentation and peer release workflows, with the main sources cited inline above.
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

@@ -158,3 +158,100 @@ fn a_tracestate_without_a_traceparent_is_dropped() {
         (None, vec![Dropped::TracestateWithoutParent])
     );
 }
+
+#[test]
+fn disabled_span_fast_paths_return_disabled_and_ignore_recording() {
+    use std::borrow::Cow;
+
+    use goodfetch_protocol::jsonrpc::RequestId;
+    use tracing::subscriber::NoSubscriber;
+
+    tracing::subscriber::with_default(NoSubscriber::default(), || {
+        let ids = [
+            Some(Cow::Borrowed("run-1")),
+            Some(Cow::Borrowed("session-1")),
+        ];
+        let meta = context(Some(TRACEPARENT), Some("congo=t61rcWkgMzE"));
+        let span = super::server_span("engine.info", &RequestId::Number(7), &ids, Some(&meta));
+
+        assert!(span.is_disabled());
+        super::record_id(&span, &RequestId::Number(9));
+        super::record_failure(&span, "invalid_params", -32602);
+        super::attach_parent(&span, &meta);
+        assert_eq!(super::sent(&span), None);
+    });
+}
+
+#[test]
+fn enabled_server_span_records_numeric_id_valid_run_ids_and_failures() {
+    use std::borrow::Cow;
+    use std::collections::BTreeMap;
+
+    use goodfetch_protocol::jsonrpc::RequestId;
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing_subscriber::layer::{Context as LayerContext, Layer, SubscriberExt as _};
+
+    use crate::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct FieldCollector(BTreeMap<String, String>);
+
+    impl Visit for FieldCollector {
+        fn record_i64(&mut self, field: &Field, value: i64) {
+            self.0.insert(field.name().to_owned(), value.to_string());
+        }
+
+        fn record_str(&mut self, field: &Field, value: &str) {
+            self.0.insert(field.name().to_owned(), value.to_owned());
+        }
+
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            self.0.insert(field.name().to_owned(), format!("{value:?}"));
+        }
+    }
+
+    struct CaptureLayer(Arc<Mutex<BTreeMap<String, String>>>);
+
+    impl<S: tracing::Subscriber> Layer<S> for CaptureLayer {
+        fn on_new_span(&self, attrs: &Attributes<'_>, _id: &Id, _ctx: LayerContext<'_, S>) {
+            let mut collector = FieldCollector::default();
+            attrs.record(&mut collector);
+            self.0.lock().extend(collector.0);
+        }
+
+        fn on_record(&self, _id: &Id, values: &Record<'_>, _ctx: LayerContext<'_, S>) {
+            let mut collector = FieldCollector::default();
+            values.record(&mut collector);
+            self.0.lock().extend(collector.0);
+        }
+    }
+
+    let recorded = Arc::new(Mutex::new(BTreeMap::new()));
+    let subscriber = tracing_subscriber::registry().with(CaptureLayer(Arc::clone(&recorded)));
+    tracing::subscriber::with_default(subscriber, || {
+        let ids = [
+            Some(Cow::Borrowed("run-1")),
+            Some(Cow::Borrowed("NOT A RUN ID!")),
+        ];
+        let span = super::server_span("engine.info", &RequestId::Number(42), &ids, None);
+        assert!(!span.is_disabled());
+        super::record_failure(&span, "invalid_params", -32602);
+    });
+
+    let fields = recorded.lock();
+    assert_eq!(
+        fields.get("jsonrpc.request.id").map(String::as_str),
+        Some("42")
+    );
+    assert_eq!(fields.get("run_id").map(String::as_str), Some("run-1"));
+    assert_eq!(fields.get("session_id"), None);
+    assert_eq!(
+        fields.get("error.type").map(String::as_str),
+        Some("invalid_params")
+    );
+    assert_eq!(
+        fields.get("rpc.response.status_code").map(String::as_str),
+        Some("-32602")
+    );
+}

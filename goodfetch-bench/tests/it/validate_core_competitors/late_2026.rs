@@ -227,12 +227,20 @@ fn chrome_devtools_mcp_always_passes_telemetry_opt_out_flags() {
 
     // Verify telemetry opt-out flags at the real child-process launch boundary by
     // placing a recording `node_modules/.bin/chrome-devtools-mcp` shim next to a
-    // copy of `adapter.mjs` in a temporary directory.
+    // copy of `adapter.mjs` and its shared `scaffolds/node/runtime.mjs` module in
+    // a temporary directory mirroring the workspace layout.
     let tmp = tempfile::tempdir().expect("tempdir for chrome-devtools-mcp launch test");
-    let adapter_copy = tmp.path().join("adapter.mjs");
+    let adapter_dir = tmp.path().join("competitors/chrome-devtools-mcp");
+    std::fs::create_dir_all(&adapter_dir).expect("create fake adapter dir");
+    let adapter_copy = adapter_dir.join("adapter.mjs");
     std::fs::copy(&adapter_src, &adapter_copy).expect("copy adapter.mjs");
 
-    let bin_dir = tmp.path().join("node_modules/.bin");
+    let runtime_src = root.join("goodfetch-bench/scaffolds/node/runtime.mjs");
+    let runtime_dir = tmp.path().join("scaffolds/node");
+    std::fs::create_dir_all(&runtime_dir).expect("create fake runtime dir");
+    std::fs::copy(&runtime_src, runtime_dir.join("runtime.mjs")).expect("copy runtime.mjs");
+
+    let bin_dir = adapter_dir.join("node_modules/.bin");
     std::fs::create_dir_all(&bin_dir).expect("create fake node_modules/.bin");
     let capture_path = tmp.path().join("captured-launch.json");
     let fake_mcp = bin_dir.join("chrome-devtools-mcp");

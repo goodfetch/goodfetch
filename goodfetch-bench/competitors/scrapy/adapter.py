@@ -11,12 +11,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import re
-import subprocess
 import sys
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
 from urllib.parse import urlparse
@@ -26,77 +23,13 @@ import scrapy
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scaffolds" / "python"))
 
-_CHROME_VERSION_RE = re.compile(r"\b(\d+\.\d+\.\d+\.\d+)\b")
+import runtime as rt
+
+ChromeBinaryInfo = rt.ChromeBinaryInfo
 _T = TypeVar("_T")
-
-
-@dataclass(frozen=True)
-class ChromeBinaryInfo:
-    """Verified canonical Chromium executable and probed `--version` metadata."""
-
-    executable_path: str
-    version_string: str
-    numeric_version: str | None
-
-
-_CHROME_VERSION_CACHE: dict[str, ChromeBinaryInfo] = {}
 _REACTOR_LOOP: asyncio.AbstractEventLoop | None = None
-
-
-def _extract_chrome_numeric_version(version_text: str) -> str | None:
-    match = _CHROME_VERSION_RE.search(version_text or "")
-    return match.group(1) if match else None
-
-
-def _probe_chrome_version(executable_path: str) -> ChromeBinaryInfo:
-    cached = _CHROME_VERSION_CACHE.get(executable_path)
-    if cached is not None:
-        return cached
-    try:
-        proc = subprocess.run(
-            [executable_path, "--version"],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        msg = f"failed to probe Chrome version via `{executable_path} --version`: {exc}"
-        raise RuntimeError(msg) from exc
-
-    version_string = proc.stdout.strip()
-    if not version_string:
-        msg = f"`{executable_path} --version` returned an empty version string"
-        raise RuntimeError(msg)
-
-    info = ChromeBinaryInfo(
-        executable_path=executable_path,
-        version_string=version_string,
-        numeric_version=_extract_chrome_numeric_version(version_string),
-    )
-    _CHROME_VERSION_CACHE[executable_path] = info
-    return info
-
-
-def _assert_chrome_version_matches(actual: ChromeBinaryInfo, expected_raw: str) -> None:
-    expected = expected_raw.strip()
-    if not expected:
-        return
-    expected_numeric = _extract_chrome_numeric_version(expected)
-    matches_full = actual.version_string == expected
-    matches_numeric = (
-        expected_numeric is not None
-        and actual.numeric_version is not None
-        and expected == expected_numeric
-        and actual.numeric_version == expected_numeric
-    )
-    if not matches_full and not matches_numeric:
-        msg = (
-            f"CHROME_BIN version mismatch for `{actual.executable_path}`: "
-            f"expected `{expected}`, got `{actual.version_string}`"
-        )
-        raise RuntimeError(msg)
 
 
 def resolve_canonical_chrome(
@@ -106,37 +39,16 @@ def resolve_canonical_chrome(
     fallback_executable_path: str | None = None,
 ) -> ChromeBinaryInfo:
     """Resolve and verify the canonical Chromium executable and its `--version`."""
-    source_env = os.environ if env is None else env
-    env_bin = source_env.get("CHROME_BIN", "").strip()
-    if env_bin:
-        if not Path(env_bin).is_file():
-            msg = f"injected CHROME_BIN does not exist: {env_bin}"
-            raise RuntimeError(msg)
-        executable_path = env_bin
-    elif fallback_executable_path and Path(fallback_executable_path).is_file():
-        executable_path = fallback_executable_path
-    else:
-        msg = (
+    return rt.resolve_canonical_chrome(
+        spec,
+        env=env,
+        fallback_executable_path=fallback_executable_path,
+        missing_bin_message=(
             "no canonical Chromium binary available for Scrapy browser mode "
             f"(set CHROME_BIN or install Playwright Chromium; "
             f"fallback={fallback_executable_path or '<unset>'})"
-        )
-        raise RuntimeError(msg)
-
-    info = _probe_chrome_version(executable_path)
-    extra = spec.get("extra") if isinstance(spec, dict) else None
-    spec_expected = (
-        str(extra.get("expected_chrome_version", ""))
-        if isinstance(extra, dict) and extra.get("expected_chrome_version")
-        else ""
+        ),
     )
-    expected_version = (
-        spec_expected
-        or source_env.get("GOODFETCH_EXPECTED_CHROME_VERSION", "")
-        or source_env.get("EXPECTED_CHROME_VERSION", "")
-    )
-    _assert_chrome_version_matches(info, expected_version)
-    return info
 
 
 async def _resolve_playwright_chromium_path() -> str | None:
@@ -144,11 +56,6 @@ async def _resolve_playwright_chromium_path() -> str | None:
 
     async with async_playwright() as pw:
         return pw.chromium.executable_path
-
-
-def _sandbox_from_launch_args(args: list[str] | None) -> dict[str, str]:
-    has_no_sandbox = bool(args) and "--no-sandbox" in args
-    return {"state": "disabled" if has_no_sandbox else "full"}
 
 
 def _parse_rendered_viewport(raw: str | None) -> dict[str, int] | None:
@@ -163,49 +70,6 @@ def _parse_rendered_viewport(raw: str | None) -> dict[str, int] | None:
     if width <= 0 or height <= 0:
         return None
     return {"width": width, "height": height}
-
-
-def _parse_page_cache_mode(raw: object) -> str:
-    if raw in {"cold", "warm", "unchanged"}:
-        return str(raw)
-    return "unchanged"
-
-
-def _read_process_identity(pid: int) -> dict[str, Any]:
-    identity: dict[str, Any] = {"pid": pid}
-    if sys.platform.startswith("linux"):
-        stat_text: str | None = None
-        try:
-            stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-        except OSError:
-            stat_text = None
-        if stat_text is not None:
-            rparen = stat_text.rfind(")")
-            if rparen >= 0:
-                fields = stat_text[rparen + 1 :].lstrip().split()
-                if len(fields) > 19 and fields[19].isdigit():
-                    identity["start_time_ticks"] = int(fields[19])
-        boot_id: str | None = None
-        try:
-            boot_id = (
-                Path("/proc/sys/kernel/random/boot_id")
-                .read_text(encoding="utf-8")
-                .strip()
-            )
-        except OSError:
-            boot_id = None
-        if boot_id:
-            identity["boot_id"] = boot_id
-    return identity
-
-
-_INSTANCE_SEQ = 0
-
-
-def _next_instance_id(prefix: str) -> str:
-    global _INSTANCE_SEQ
-    _INSTANCE_SEQ += 1
-    return f"{prefix}-{os.getpid()}-{_INSTANCE_SEQ}"
 
 
 def build_scrapy_settings(
@@ -248,14 +112,7 @@ def build_scrapy_settings(
             "executable_path": chrome_info.executable_path,
             "args": launch_args,
         }
-        raw_vp = extra.get("viewport")
-        req_vp = raw_vp if isinstance(raw_vp, Mapping) else None
-        viewport = {"width": 1280, "height": 720}
-        if req_vp is not None:
-            w = req_vp.get("width")
-            h = req_vp.get("height")
-            if isinstance(w, int) and w > 0 and isinstance(h, int) and h > 0:
-                viewport = {"width": w, "height": h}
+        viewport = rt.requested_viewport(spec)
         settings["DOWNLOAD_HANDLERS"] = {
             "http": "scrapy_playwright.handler.ScrapyPlaywrightDownloadHandler",
             "https": "scrapy_playwright.handler.ScrapyPlaywrightDownloadHandler",
@@ -279,10 +136,6 @@ def _ensure_asyncio_reactor() -> asyncio.AbstractEventLoop:
     asyncioreactor.install(eventloop=loop)
     _REACTOR_LOOP = loop
     return loop
-
-
-def _collapse_ws(text: str) -> str:
-    return " ".join(text.split())
 
 
 _HANDLED_FIELD_SELECTORS: tuple[tuple[str, str, str | None], ...] = (
@@ -322,9 +175,9 @@ def extract_handled_fields_scrapy(
         first = matched[0]
         if attr is not None:
             raw = first.attrib.get(attr)
-            fields[name] = _collapse_ws(raw) if raw is not None else None
+            fields[name] = rt.collapse_ws(raw) if raw is not None else None
         else:
-            fields[name] = _collapse_ws("".join(first.css("::text").getall()))
+            fields[name] = rt.collapse_ws("".join(first.css("::text").getall()))
     return fields
 
 
@@ -360,7 +213,7 @@ async def run_scrapy_trial(
     launch_args = (
         list(launch_opts.get("args", [])) if isinstance(launch_opts, Mapping) else []
     )
-    sandbox = _sandbox_from_launch_args(launch_args)
+    sandbox = rt.sandbox_from_launch_args(launch_args)
 
     parsed = urlparse(seed_url)
     allowed_domain = parsed.hostname or "127.0.0.1"
@@ -468,16 +321,6 @@ async def run_scrapy_trial(
 
     close_completed_ms = (time.perf_counter() - started) * 1000.0
     fetched = len(items)
-    steady_rate_per_sec: float | None = None
-    if (
-        fetched >= 2
-        and first_result_ms is not None
-        and last_consumed_ms is not None
-        and last_consumed_ms > first_result_ms
-    ):
-        steady_rate_per_sec = (fetched - 1) / (
-            (last_consumed_ms - first_result_ms) / 1000.0
-        )
     ok = fetched >= target
     result: dict[str, Any] = {
         "ok": ok,
@@ -486,96 +329,39 @@ async def run_scrapy_trial(
         "items": items,
         "browser_launched": render_js,
         "elapsed_ms": close_completed_ms,
-        "delivery_timing": {
-            "first_result_ms": first_result_ms,
-            "last_consumed_ms": last_consumed_ms,
-            "close_completed_ms": close_completed_ms,
-            "steady_rate_per_sec": steady_rate_per_sec,
-        },
+        "delivery_timing": rt.build_delivery_timing(
+            fetched,
+            first_result_ms,
+            last_consumed_ms,
+            close_completed_ms,
+        ),
     }
     if render_js:
-        driver_proc = _read_process_identity(os.getpid())
-        missing_metric = {
-            "status": "missing",
-            "data": {"reason": "no_samples_collected"},
-        }
-        engine_instance_id = warm_engine_instance_id or _next_instance_id("scrapy-cold")
-        lifetime: dict[str, Any] = {
-            "driver_process": driver_proc,
-            "engine_process": driver_proc,
-            "engine_instance_id": engine_instance_id,
-            "browser_processes": [],
-            "browser_instance_ids": [_next_instance_id("scrapy-browser")],
-            "browser_lifetime": "fresh_per_job",
-            "session_reuse": "fresh_per_job",
-            "requested_page_cache": _parse_page_cache_mode(extra.get("page_cache")),
-            "applied_page_cache": _parse_page_cache_mode(
-                extra.get("applied_page_cache"),
+        engine_instance_id = warm_engine_instance_id or rt.next_instance_id(
+            "scrapy-cold"
+        )
+        result["rendered_lifetime"] = rt.build_rendered_lifetime(
+            spec=spec,
+            engine_instance_id=engine_instance_id,
+            browser_instance_id=rt.next_instance_id("scrapy-browser"),
+            sandbox=sandbox,
+            chrome_version=(
+                chrome_info.version_string if chrome_info is not None else None
             ),
-            "requested_browser_cache_verify": "changed",
-            "applied_browser_cache_verify": "changed",
-            "opening_metrics": {
-                "cpu_seconds": missing_metric,
-                "bytes_read": missing_metric,
-                "elapsed_opening_ms": missing_metric,
-                "cache_verify_mode": "changed",
-            },
-            "lending_isolation": {
-                "distinct_context_per_session": True,
-                "lending_quarantine_respected": True,
-                "borrowed_browser_preserved": True,
-            },
-            "sandbox": sandbox,
-        }
-        if chrome_info is not None:
-            lifetime["chrome_version"] = chrome_info.version_string
-        result["rendered_lifetime"] = lifetime
+        )
     return result
 
 
-def _arg_value(args: list[str], flag: str) -> str | None:
-    try:
-        idx = args.index(flag)
-    except ValueError:
-        return None
-    if idx + 1 >= len(args):
-        return None
-    return args[idx + 1]
-
-
-def _emit(payload: dict[str, Any]) -> None:
-    sys.stdout.write(json.dumps(payload) + "\n")
-    sys.stdout.flush()
-
-
 async def _run_warm_loop() -> int:
-    loop = asyncio.get_running_loop()
-    warm_engine_instance_id = _next_instance_id("scrapy-warm")
-    _emit({"type": "ready", "protocol": 1, "pid": os.getpid()})
-    while True:
-        raw = await loop.run_in_executor(None, sys.stdin.readline)
-        if not raw:
-            break
-        trimmed = raw.strip()
-        if not trimmed:
-            continue
-        try:
-            msg = json.loads(trimmed)
-        except json.JSONDecodeError:
-            continue
-        kind = msg.get("type")
-        if kind == "quit":
-            break
-        if kind == "run":
-            try:
-                result = await run_scrapy_trial(
-                    msg["spec"],
-                    warm_engine_instance_id=warm_engine_instance_id,
-                )
-                _emit({"type": "done", "id": msg["id"], "result": result})
-            except Exception as exc:
-                _emit({"type": "error", "id": msg["id"], "message": str(exc)})
-    return 0
+    warm_engine_instance_id = rt.next_instance_id("scrapy-warm")
+    return await rt.run_async_warm_loop(
+        lambda spec: run_scrapy_trial(
+            spec,
+            warm_engine_instance_id=warm_engine_instance_id,
+        ),
+        read_stdin_in_executor=True,
+        ignore_invalid_json=True,
+    )
 
 
 def _run_on_reactor(coro: Coroutine[Any, Any, _T]) -> _T:
@@ -604,20 +390,18 @@ def _run_on_reactor(coro: Coroutine[Any, Any, _T]) -> _T:
 
 def main() -> int:
     """CLI entry point for the Scrapy Layer 3 adapter."""
-    args = sys.argv[1:]
-    if "--warm" in args:
+    warm, spec_path, out_path = rt.parse_adapter_cli_args()
+    if warm:
         return int(_run_on_reactor(_run_warm_loop()))
 
-    spec_path = _arg_value(args, "--spec")
-    out_path = _arg_value(args, "--out")
-    if not spec_path or not out_path:
+    if spec_path is None or out_path is None:
         sys.stderr.write(
             "usage: adapter.py --spec <in.json> --out <out.json> | --warm\n",
         )
         return 2
-    spec = json.loads(Path(spec_path).read_text(encoding="utf-8"))
+    spec = json.loads(spec_path.read_text(encoding="utf-8"))
     result = _run_on_reactor(run_scrapy_trial(spec))
-    Path(out_path).write_text(json.dumps(result, indent=2), encoding="utf-8")
+    out_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
     return 0
 
 

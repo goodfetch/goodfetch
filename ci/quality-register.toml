@@ -47,10 +47,17 @@ checked_by_display = "`pnpm exec oxlint` and `uv run ruff check .` (`just lint`)
 runs_at = "merge gate"
 
 [[enforced_check]]
-dimension = "Copied Rust code under `crates/`"
+dimension = "Copied Rust code under `crates/`, `goodfetch-bench/`, and `xtask/`"
 rule = "0 copies of 15 lines and 100 tokens or more beyond those `ci/copies.json` lists, a list that only shrinks; a deliberate copy is marked in the code ([`STYLE.md`](STYLE.md#lints-formatting-and-toolchain))"
 checked_by = ["ci/copies.sh", "just lint"]
 checked_by_display = "`ci/copies.sh` (`just lint`)"
+runs_at = "merge gate"
+
+[[enforced_check]]
+dimension = "Structural debt ratchets"
+rule = "0 growth or stale unlowered baselines in `ci/debt-ratchets.toml` (`blanket_disallowed_expects`, `size_header_files`, `non_module_cfg_test_items`) across production `src/` under `crates/` and `proving-ground/`"
+checked_by = ["xtask debt-ratchets", "just lint"]
+checked_by_display = "`xtask debt-ratchets` (`just lint`)"
 runs_at = "merge gate"
 
 [[enforced_check]]

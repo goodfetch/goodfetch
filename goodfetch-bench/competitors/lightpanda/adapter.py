@@ -11,9 +11,7 @@ the pod cleanly leaving zero surviving containers.
 
 from __future__ import annotations
 
-import argparse
 import base64
-import importlib.util
 import json
 import os
 import secrets
@@ -24,13 +22,11 @@ import time
 import urllib.parse
 from collections import deque
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-if TYPE_CHECKING:
-    import types
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scaffolds" / "python"))
 
-_PROTO_OUT = sys.stdout
-_INSTANCE_SEQ = 0
+import runtime as rt
 
 LIGHTPANDA_IMAGE = (
     "docker.io/lightpanda/browser"
@@ -39,95 +35,7 @@ LIGHTPANDA_IMAGE = (
 LIGHTPANDA_DIGEST = (
     "sha256:e248b793d605a6e4e155b9dbb178574f285e413f87f277b9c44c6a5227582b5b"
 )
-
-
-def _load_container_pod() -> types.ModuleType:
-    helper_path = (
-        Path(__file__).resolve().parents[2] / "scaffolds" / "http" / "container_pod.py"
-    )
-    spec = importlib.util.spec_from_file_location(
-        "goodfetch_container_pod", helper_path
-    )
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"unable to load container_pod helper from {helper_path}")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-container_pod = _load_container_pod()
-
-
-def _next_instance_id(prefix: str) -> str:
-    global _INSTANCE_SEQ
-    _INSTANCE_SEQ += 1
-    return f"{prefix}-{os.getpid()}-{_INSTANCE_SEQ}"
-
-
-def _requested_viewport(spec: dict[str, Any]) -> dict[str, int]:
-    extra = spec.get("extra") or {}
-    vp = extra.get("viewport")
-    if isinstance(vp, dict):
-        width = vp.get("width")
-        height = vp.get("height")
-        if (
-            isinstance(width, int)
-            and width > 0
-            and isinstance(height, int)
-            and height > 0
-        ):
-            return {"width": width, "height": height}
-    return {"width": 1280, "height": 720}
-
-
-def _parse_page_cache_mode(raw: object) -> str:
-    if raw in ("cold", "warm", "unchanged"):
-        return str(raw)
-    return "unchanged"
-
-
-def _read_process_identity(pid: int) -> dict[str, Any]:
-    identity: dict[str, Any] = {"pid": pid}
-    if sys.platform == "linux":
-        try:
-            stat_text: str | None = Path(f"/proc/{pid}/stat").read_text(
-                encoding="utf-8"
-            )
-        except OSError:
-            stat_text = None
-        if stat_text is not None:
-            rparen = stat_text.rfind(")")
-            if rparen >= 0:
-                fields = stat_text[rparen + 1 :].lstrip().split()
-                if len(fields) > 19:
-                    identity["start_time_ticks"] = int(fields[19])
-        try:
-            boot_id: str | None = (
-                Path("/proc/sys/kernel/random/boot_id")
-                .read_text(encoding="utf-8")
-                .strip()
-            )
-        except OSError:
-            boot_id = None
-        if boot_id:
-            identity["boot_id"] = boot_id
-    return identity
-
-
-def _compute_steady_rate(
-    delivered: int,
-    first_result_ms: float | None,
-    last_consumed_ms: float | None,
-) -> float | None:
-    if (
-        delivered < 2
-        or first_result_ms is None
-        or last_consumed_ms is None
-        or first_result_ms < 0
-        or last_consumed_ms <= first_result_ms
-    ):
-        return None
-    return (delivered - 1) / ((last_consumed_ms - first_result_ms) / 1000.0)
+container_pod = rt.load_container_pod(__file__)
 
 
 class _CdpClient:
@@ -397,17 +305,17 @@ def _execute_trial(
     seed_url = str(spec["seed_url"])
     seed_parsed = urllib.parse.urlparse(seed_url)
     seed_origin = f"{seed_parsed.scheme}://{seed_parsed.netloc}"
-    pg_addr = str(spec.get("proving_ground_addr") or "127.0.0.1:80")
-    pg_host, pg_port_raw = pg_addr.rsplit(":", 1)
-    pod.proxy.set_target(pg_host, int(pg_port_raw))
+    pg_host, pg_port = rt.parse_host_port(str(spec.get("proving_ground_addr") or ""))
+    pod.proxy.set_target(pg_host, pg_port)
 
-    viewport = _requested_viewport(spec)
+    viewport = rt.requested_viewport(spec)
     extra = spec.get("extra") or {}
     account = str(extra.get("account") or "public")
-    require_sandbox = extra.get("require_sandbox") is not False
-    sandbox = {"state": "full" if require_sandbox else "disabled"}
-    browser_instance_id = _next_instance_id("lightpanda-browser")
-    engine_instance_id = warm_engine_instance_id or _next_instance_id("lightpanda-cold")
+    sandbox = rt.sandbox_from_require(extra.get("require_sandbox") is not False)
+    browser_instance_id = rt.next_instance_id("lightpanda-browser")
+    engine_instance_id = warm_engine_instance_id or rt.next_instance_id(
+        "lightpanda-cold"
+    )
 
     items: list[dict[str, Any]] = []
     first_result_ms: float | None = None
@@ -484,15 +392,12 @@ def _execute_trial(
                 for raw_href in page_data.get("hrefs") or []:
                     if not isinstance(raw_href, str):
                         continue
-                    resolved = urllib.parse.urljoin(current, raw_href)
-                    parsed = urllib.parse.urlparse(resolved)
-                    clean = parsed._replace(fragment="").geturl()
-                    origin = f"{parsed.scheme}://{parsed.netloc}"
-                    if (
-                        parsed.scheme in ("http", "https")
-                        and origin == seed_origin
-                        and clean not in visited
-                    ):
+                    clean = rt.normalize_in_scope_url(
+                        current,
+                        raw_href,
+                        seed_origin=seed_origin,
+                    )
+                    if clean is not None and clean not in visited:
                         visited.add(clean)
                         queue.append(clean)
     finally:
@@ -521,8 +426,6 @@ def _execute_trial(
 
     close_completed_ms = (time.perf_counter() - started) * 1000.0
     ok = len(items) >= target_pages
-    driver_proc = _read_process_identity(os.getpid())
-    missing_metric = {"status": "missing", "data": {"reason": "no_samples_collected"}}
     return {
         "ok": ok,
         "error": None
@@ -532,114 +435,35 @@ def _execute_trial(
         "items": items,
         "browser_launched": True,
         "elapsed_ms": close_completed_ms,
-        "delivery_timing": {
-            "first_result_ms": first_result_ms,
-            "last_consumed_ms": last_consumed_ms,
-            "close_completed_ms": close_completed_ms,
-            "steady_rate_per_sec": _compute_steady_rate(
-                len(items), first_result_ms, last_consumed_ms
-            ),
-        },
-        "rendered_lifetime": {
-            "driver_process": driver_proc,
-            "engine_process": driver_proc,
-            "engine_instance_id": engine_instance_id,
-            "browser_processes": [],
-            "browser_instance_ids": [browser_instance_id],
-            "browser_lifetime": (
+        "delivery_timing": rt.build_delivery_timing(
+            len(items), first_result_ms, last_consumed_ms, close_completed_ms
+        ),
+        "rendered_lifetime": rt.build_rendered_lifetime(
+            spec=spec,
+            engine_instance_id=engine_instance_id,
+            browser_instance_id=browser_instance_id,
+            sandbox=sandbox,
+            browser_lifetime=(
                 "reused_across_jobs" if warm_engine_instance_id else "fresh_per_job"
             ),
-            "session_reuse": "fresh_per_job",
-            "requested_page_cache": _parse_page_cache_mode(extra.get("page_cache")),
-            "applied_page_cache": _parse_page_cache_mode(
-                extra.get("applied_page_cache")
-            ),
-            "requested_browser_cache_verify": "changed",
-            "applied_browser_cache_verify": "changed",
-            "opening_metrics": {
-                "cpu_seconds": missing_metric,
-                "bytes_read": missing_metric,
-                "elapsed_opening_ms": {
-                    "status": "measured",
-                    "data": pod.open_elapsed_ms,
-                },
-                "cache_verify_mode": "changed",
-            },
-            "lending_isolation": {
-                "distinct_context_per_session": True,
-                "lending_quarantine_respected": True,
-                "borrowed_browser_preserved": True,
-            },
-            "sandbox": sandbox,
-        },
+            open_elapsed_ms=pod.open_elapsed_ms,
+        ),
         "container_pod": pod_evidence,
     }
 
 
-def _emit_ndjson(payload: dict[str, Any]) -> None:
-    _PROTO_OUT.write(json.dumps(payload) + "\n")
-    _PROTO_OUT.flush()
-
-
 def main() -> int:
     """Run the container-only Lightpanda adapter (`--warm` or `--spec`/`--out`)."""
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--spec", type=Path)
-    parser.add_argument("--out", type=Path)
-    parser.add_argument("--warm", action="store_true")
-    args = parser.parse_args()
-
-    if args.warm:
-        pod = _LightpandaPodSession("127.0.0.1", 80)
-        warm_engine_id = _next_instance_id("lightpanda-warm")
-        try:
-            _emit_ndjson({"type": "ready", "protocol": 1, "pid": os.getpid()})
-            for raw in sys.stdin:
-                line = raw.strip()
-                if not line:
-                    continue
-                msg = json.loads(line)
-                if msg.get("type") == "quit":
-                    return 0
-                if msg.get("type") == "run":
-                    try:
-                        pod.tracker.reset_window()
-                        res = _execute_trial(
-                            pod,
-                            msg["spec"],
-                            warm_engine_instance_id=warm_engine_id,
-                            teardown_on_finish=False,
-                        )
-                        _emit_ndjson({"type": "done", "id": msg["id"], "result": res})
-                    except Exception as exc:
-                        _emit_ndjson(
-                            {"type": "error", "id": msg.get("id"), "message": str(exc)}
-                        )
-            return 0
-        finally:
-            pod.close()
-
-    if args.spec is None or args.out is None:
-        sys.stderr.write(
-            "usage: adapter.py --spec <spec.json> --out <out.json> | --warm\n"
-        )
-        return 2
-
-    spec = json.loads(args.spec.read_text(encoding="utf-8"))
-    pg_addr = str(spec.get("proving_ground_addr") or "127.0.0.1:80")
-    pg_host, pg_port_raw = pg_addr.rsplit(":", 1)
-    pod = _LightpandaPodSession(pg_host, int(pg_port_raw))
-    try:
-        result = _execute_trial(
+    return rt.run_pod_adapter_cli(
+        _LightpandaPodSession,
+        lambda pod, spec, warm_id, teardown: _execute_trial(
             pod,
             spec,
-            warm_engine_instance_id=None,
-            teardown_on_finish=True,
-        )
-    finally:
-        pod.close()
-    args.out.write_text(json.dumps(result, indent=2), encoding="utf-8")
-    return 0
+            warm_engine_instance_id=warm_id,
+            teardown_on_finish=teardown,
+        ),
+        warm_prefix="lightpanda-warm",
+    )
 
 
 if __name__ == "__main__":

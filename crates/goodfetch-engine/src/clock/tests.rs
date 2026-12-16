@@ -122,3 +122,17 @@ fn jump_wall_perturbs_wall_time_forward_and_backward_without_moving_monotonic_ti
         );
     });
 }
+
+#[test]
+fn is_paused_distinguishes_the_system_clock_from_paused_test_clocks() {
+    let flags = goodfetch_test_support::runtime().block_on(async {
+        let control = WallClockControl::new();
+        (
+            Clock::system().is_paused(),
+            Clock::paused(start()).is_paused(),
+            Clock::paused_with_jump(start(), &control).is_paused(),
+        )
+    });
+
+    assert_eq!(flags, (false, true, true));
+}

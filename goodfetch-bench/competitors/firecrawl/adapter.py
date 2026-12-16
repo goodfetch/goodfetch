@@ -13,12 +13,9 @@ container, and tears down the entire pod cleanly leaving zero surviving containe
 
 from __future__ import annotations
 
-import argparse
 import http.client
-import importlib.util
 import json
 import os
-import re
 import socket
 import subprocess
 import sys
@@ -26,12 +23,11 @@ import time
 import urllib.parse
 from collections import deque
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-if TYPE_CHECKING:
-    import types
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scaffolds" / "python"))
 
-_PROTO_OUT = sys.stdout
+import runtime as rt
 
 FIRECRAWL_DIGEST = (
     "sha256:16fe513de78a4a42158ac2163ce8530db6015d0b60dcdb1852e9ff39a7a2cb68"
@@ -47,105 +43,7 @@ PG_IMAGE = f"ghcr.io/firecrawl/nuq-postgres@{PG_DIGEST}"
 PW_IMAGE = f"ghcr.io/firecrawl/playwright-service@{PW_DIGEST}"
 RMQ_IMAGE = f"docker.io/library/rabbitmq@{RMQ_DIGEST}"
 
-HREF_RE = re.compile(r'<a\s[^>]*href=["\']([^"\']+)["\']', re.IGNORECASE)
-TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
-RENDERED_MARKER_RE = re.compile(
-    r'data-rendered-marker=["\']([^"\']+)["\']', re.IGNORECASE
-)
-_INSTANCE_SEQ = 0
-
-
-def _next_instance_id(prefix: str) -> str:
-    global _INSTANCE_SEQ
-    _INSTANCE_SEQ += 1
-    return f"{prefix}-{os.getpid()}-{_INSTANCE_SEQ}"
-
-
-def _read_process_identity(pid: int) -> dict[str, Any]:
-    start_time_ticks = 0
-    try:
-        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-        rparen = raw.rfind(")")
-        if rparen >= 0:
-            fields = raw[rparen + 1 :].split()
-            if len(fields) > 19:
-                start_time_ticks = int(fields[19])
-    except (OSError, ValueError):
-        start_time_ticks = 0
-    return {"pid": int(pid), "start_time_ticks": start_time_ticks}
-
-
-def _requested_viewport(spec: dict[str, Any]) -> dict[str, int]:
-    extra = spec.get("extra") or {}
-    vp = extra.get("viewport")
-    if isinstance(vp, dict):
-        w = int(vp.get("width") or 1280)
-        h = int(vp.get("height") or 720)
-        if w > 0 and h > 0:
-            return {"width": w, "height": h}
-    return {"width": 1280, "height": 720}
-
-
-def _parse_page_cache_mode(raw: object) -> str:
-    if isinstance(raw, str) and raw in ("cold", "warm", "unchanged"):
-        return raw
-    return "unchanged"
-
-
-def _compute_steady_rate(
-    count: int, first_ms: float | None, last_ms: float | None
-) -> float | None:
-    if count <= 1 or first_ms is None or last_ms is None:
-        return None
-    span_s = (last_ms - first_ms) / 1000.0
-    if span_s <= 0.0:
-        return None
-    return float(count - 1) / span_s
-
-
-def _load_container_pod() -> types.ModuleType:
-    helper_path = (
-        Path(__file__).resolve().parents[2] / "scaffolds" / "http" / "container_pod.py"
-    )
-    spec = importlib.util.spec_from_file_location(
-        "goodfetch_container_pod", helper_path
-    )
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"unable to load container_pod helper from {helper_path}")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-container_pod = _load_container_pod()
-
-
-def _parse_disallow(robots_txt: str) -> list[str]:
-    rules: list[str] = []
-    applies = False
-    for raw in robots_txt.splitlines():
-        line = raw.split("#", 1)[0].strip()
-        if not line:
-            continue
-        low = line.lower()
-        if low.startswith("user-agent:"):
-            agent = line.split(":", 1)[1].strip().lower()
-            applies = agent in ("*", "firecrawl", "firecrawlagent")
-        elif applies and low.startswith("disallow:"):
-            pattern = line.split(":", 1)[1].strip()
-            if pattern:
-                rules.append(pattern)
-    return rules
-
-
-def _disallowed(path: str, rules: list[str]) -> bool:
-    for rule in rules:
-        if "*" in rule:
-            if re.match("^" + re.escape(rule).replace(r"\*", ".*"), path):
-                return True
-        elif path.startswith(rule):
-            return True
-    return False
+container_pod = rt.load_container_pod(__file__)
 
 
 def _scrape_via_firecrawl(
@@ -662,21 +560,21 @@ def _execute_trial(
     seed_url = str(spec["seed_url"])
     seed_parsed = urllib.parse.urlparse(seed_url)
     seed_origin = f"{seed_parsed.scheme}://{seed_parsed.netloc}"
-    pg_addr = str(spec.get("proving_ground_addr") or "127.0.0.1:80")
-    pg_host, pg_port_raw = pg_addr.rsplit(":", 1)
-    pod.proxy.set_target(pg_host, int(pg_port_raw))
+    pg_host, pg_port = rt.parse_host_port(str(spec.get("proving_ground_addr") or ""))
+    pod.proxy.set_target(pg_host, pg_port)
 
     scenario = str(spec.get("scenario") or "")
     respect_robots = bool(spec.get("respect_robots", False))
     extract_main = bool(spec.get("extract_main_content", False))
     render_js = scenario == "rendered" or bool(spec.get("execute_js", False))
-    viewport = _requested_viewport(spec)
+    viewport = rt.requested_viewport(spec)
     extra = spec.get("extra") or {}
     account = str(extra.get("account") or "public")
-    require_sandbox = extra.get("require_sandbox") is not False
-    sandbox = {"state": "full" if require_sandbox else "disabled"}
-    browser_instance_id = _next_instance_id("firecrawl-playwright")
-    engine_instance_id = warm_engine_instance_id or _next_instance_id("firecrawl-cold")
+    sandbox = rt.sandbox_from_require(extra.get("require_sandbox") is not False)
+    browser_instance_id = rt.next_instance_id("firecrawl-playwright")
+    engine_instance_id = warm_engine_instance_id or rt.next_instance_id(
+        "firecrawl-cold"
+    )
 
     formats = (
         ["markdown", "rawHtml", "html", "links"]
@@ -712,10 +610,13 @@ def _execute_trial(
                 rob_body = str(
                     rob_data.get("rawHtml") or rob_data.get("markdown") or ""
                 )
-                robots_cache[parsed.netloc] = _parse_disallow(rob_body)
+                robots_cache[parsed.netloc] = rt.parse_disallow_rules(
+                    rob_body,
+                    user_agents=("*", "firecrawl", "firecrawlagent"),
+                )
             except (OSError, RuntimeError, ValueError):
                 robots_cache[parsed.netloc] = []
-        if respect_robots and _disallowed(
+        if respect_robots and rt.is_disallowed(
             parsed.path or "/", robots_cache[parsed.netloc]
         ):
             continue
@@ -736,7 +637,7 @@ def _execute_trial(
         markdown = str(data.get("markdown") or "")
         title = str(meta.get("title") or "").strip()
         if not title and raw_html:
-            m = TITLE_RE.search(raw_html)
+            m = rt.TITLE_RE.search(raw_html)
             if m:
                 title = m.group(1).strip()
 
@@ -759,9 +660,9 @@ def _execute_trial(
                 item["main_text"] = markdown.strip()
                 item["format"] = "text"
             if render_js:
-                marker_match = RENDERED_MARKER_RE.search(
+                marker_match = rt.RENDERED_MARKER_RE.search(
                     raw_html
-                ) or RENDERED_MARKER_RE.search(rendered_html)
+                ) or rt.RENDERED_MARKER_RE.search(rendered_html)
                 item["script_marker"] = marker_match.group(1) if marker_match else None
                 item["rendered_page"] = {
                     "account": account,
@@ -776,23 +677,17 @@ def _execute_trial(
             candidate_links = [
                 lnk for lnk in (data.get("links") or []) if isinstance(lnk, str)
             ]
-            candidate_links.extend(HREF_RE.findall(raw_html))
-            candidate_links.extend(HREF_RE.findall(rendered_html))
+            candidate_links.extend(rt.HREF_RE.findall(raw_html))
+            candidate_links.extend(rt.HREF_RE.findall(rendered_html))
             for raw_href in candidate_links:
-                resolved = urllib.parse.urljoin(url, raw_href)
-                rp = urllib.parse.urlparse(resolved)
-                clean = rp._replace(fragment="").geturl()
-                origin = f"{rp.scheme}://{rp.netloc}"
-                same_pg_host = origin == seed_origin or (
-                    respect_robots
-                    and rp.port == seed_parsed.port
-                    and (rp.hostname or "").endswith(".localhost")
+                clean = rt.normalize_in_scope_url(
+                    url,
+                    raw_href,
+                    seed_origin=seed_origin,
+                    seed_port=seed_parsed.port,
+                    allow_localhost_subdomains=respect_robots,
                 )
-                if (
-                    rp.scheme in ("http", "https")
-                    and same_pg_host
-                    and clean not in visited
-                ):
+                if clean is not None and clean not in visited:
                     queue.append(clean)
 
     pod_evidence = pod.tracker.snapshot_evidence(surviving_containers=0)
@@ -812,119 +707,34 @@ def _execute_trial(
         "container_pod": pod_evidence,
     }
     if render_js:
-        driver_proc = _read_process_identity(os.getpid())
-        missing_metric = {
-            "status": "missing",
-            "data": {"reason": "no_samples_collected"},
-        }
-        result["delivery_timing"] = {
-            "first_result_ms": first_result_ms,
-            "last_consumed_ms": last_consumed_ms,
-            "close_completed_ms": close_completed_ms,
-            "steady_rate_per_sec": _compute_steady_rate(
-                len(items), first_result_ms, last_consumed_ms
-            ),
-        }
-        result["rendered_lifetime"] = {
-            "driver_process": driver_proc,
-            "engine_process": driver_proc,
-            "engine_instance_id": engine_instance_id,
-            "browser_processes": [],
-            "browser_instance_ids": [browser_instance_id],
-            "browser_lifetime": (
+        result["delivery_timing"] = rt.build_delivery_timing(
+            len(items), first_result_ms, last_consumed_ms, close_completed_ms
+        )
+        result["rendered_lifetime"] = rt.build_rendered_lifetime(
+            spec=spec,
+            engine_instance_id=engine_instance_id,
+            browser_instance_id=browser_instance_id,
+            sandbox=sandbox,
+            browser_lifetime=(
                 "reused_across_jobs" if warm_engine_instance_id else "fresh_per_job"
             ),
-            "session_reuse": "fresh_per_job",
-            "requested_page_cache": _parse_page_cache_mode(extra.get("page_cache")),
-            "applied_page_cache": _parse_page_cache_mode(
-                extra.get("applied_page_cache")
-            ),
-            "requested_browser_cache_verify": "changed",
-            "applied_browser_cache_verify": "changed",
-            "opening_metrics": {
-                "cpu_seconds": missing_metric,
-                "bytes_read": missing_metric,
-                "elapsed_opening_ms": {
-                    "status": "measured",
-                    "data": pod.open_elapsed_ms,
-                },
-                "cache_verify_mode": "changed",
-            },
-            "lending_isolation": {
-                "distinct_context_per_session": True,
-                "lending_quarantine_respected": True,
-                "borrowed_browser_preserved": True,
-            },
-            "sandbox": sandbox,
-        }
+            open_elapsed_ms=pod.open_elapsed_ms,
+        )
     return result
-
-
-def _emit_ndjson(payload: dict[str, Any]) -> None:
-    _PROTO_OUT.write(json.dumps(payload) + "\n")
-    _PROTO_OUT.flush()
 
 
 def main() -> int:
     """Run full self-hosted Firecrawl adapter (`--warm` or `--spec`/`--out`)."""
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--spec", type=Path)
-    parser.add_argument("--out", type=Path)
-    parser.add_argument("--warm", action="store_true")
-    args = parser.parse_args()
-
-    if args.warm:
-        pod = _FirecrawlFullPodSession("127.0.0.1", 80)
-        warm_engine_id = _next_instance_id("firecrawl-warm")
-        try:
-            _emit_ndjson({"type": "ready", "protocol": 1, "pid": os.getpid()})
-            for raw in sys.stdin:
-                line = raw.strip()
-                if not line:
-                    continue
-                msg = json.loads(line)
-                if msg.get("type") == "quit":
-                    pod.close()
-                    return 0
-                if msg.get("type") == "run":
-                    try:
-                        pod.tracker.reset_window()
-                        res = _execute_trial(
-                            pod,
-                            msg["spec"],
-                            warm_engine_instance_id=warm_engine_id,
-                            teardown_on_finish=False,
-                        )
-                        _emit_ndjson({"type": "done", "id": msg["id"], "result": res})
-                    except Exception as exc:
-                        _emit_ndjson(
-                            {"type": "error", "id": msg.get("id"), "message": str(exc)}
-                        )
-            return 0
-        finally:
-            pod.close()
-
-    if args.spec is None or args.out is None:
-        sys.stderr.write(
-            "usage: adapter.py --spec <spec.json> --out <out.json> | --warm\n"
-        )
-        return 2
-
-    spec = json.loads(args.spec.read_text(encoding="utf-8"))
-    pg_addr = str(spec.get("proving_ground_addr") or "127.0.0.1:80")
-    pg_host, pg_port_raw = pg_addr.rsplit(":", 1)
-    pod = _FirecrawlFullPodSession(pg_host, int(pg_port_raw))
-    try:
-        result = _execute_trial(
+    return rt.run_pod_adapter_cli(
+        _FirecrawlFullPodSession,
+        lambda pod, spec, warm_id, teardown: _execute_trial(
             pod,
             spec,
-            warm_engine_instance_id=None,
-            teardown_on_finish=True,
-        )
-    finally:
-        pod.close()
-    args.out.write_text(json.dumps(result, indent=2), encoding="utf-8")
-    return 0
+            warm_engine_instance_id=warm_id,
+            teardown_on_finish=teardown,
+        ),
+        warm_prefix="firecrawl-warm",
+    )
 
 
 if __name__ == "__main__":

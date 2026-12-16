@@ -1,0 +1,28 @@
+# OSV-Scanner advisory exceptions scoped solely to the isolated Airbyte CDK
+# validation/test runtime (`integrations/foxhound/airbyte/runtime`), which is
+# never built or published (`package = false`). `ci/audit.sh` runs this
+# lockfile in its own OSV-Scanner invocation.
+#
+# `airbyte-cdk==7.51.2` requires `orjson`; `orjson 3.13.0` is the latest
+# release on PyPI with no upstream fix (`FIXED VERSION: --`). Time-boxed to
+# 30 days (#5072). Agent decision, pending owner review.
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-4403"
+ignoreUntil = 2027-01-15
+reason = "isolated test/validation Airbyte CDK runtime (never shipped); orjson 3.13.0 has no upstream fix on PyPI (CVE-2026-111182; #5072)"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-4404"
+ignoreUntil = 2027-01-15
+reason = "isolated test/validation Airbyte CDK runtime (never shipped); orjson 3.13.0 has no upstream fix on PyPI (CVE-2026-111186; #5072)"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-4405"
+ignoreUntil = 2027-01-15
+reason = "isolated test/validation Airbyte CDK runtime (never shipped); orjson 3.13.0 has no upstream fix on PyPI (CVE-2026-111189; #5072)"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-4406"
+ignoreUntil = 2027-01-15
+reason = "isolated test/validation Airbyte CDK runtime (never shipped); orjson 3.13.0 has no upstream fix on PyPI (CVE-2026-120506; #5072)"

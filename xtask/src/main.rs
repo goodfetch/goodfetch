@@ -451,7 +451,8 @@ enum Command {
     /// Runs the consolidated fast static checks for `.githooks/pre-push` in one
     /// invocation (`modules`, `dependency-direction`, `received-requests`,
     /// `mask-writers`, `interrupted-locks`, `wording`, `register check`,
-    /// `no-retry`, and `test-tiers --rust-only`), reporting every failure.
+    /// `no-retry`, `test-tiers --rust-only`, `debt-ratchets`, and
+    /// `test-seams`), reporting every failure.
     PrePushStatic,
     /// Confinement and browser-sandbox probe generation and checking (ADR 0067).
     Probes {
@@ -1057,7 +1058,7 @@ fn run_pre_push_static(environment: &Environment) -> ExitCode {
     let cargo = environment.cargo.as_os_str();
     let mut failed = false;
 
-    let checks: [(&str, anyhow::Result<Vec<check::Finding>>); 8] = [
+    let checks: [(&str, anyhow::Result<Vec<check::Finding>>); 10] = [
         ("modules", modules::check(cargo, root)),
         (
             "dependency-direction",
@@ -1078,6 +1079,11 @@ fn run_pre_push_static(environment: &Environment) -> ExitCode {
             "test-tiers --rust-only",
             test_tiers::check(root, cargo, true),
         ),
+        (
+            "debt-ratchets",
+            expect_invariant::debt_ratchets::check(root),
+        ),
+        ("test-seams", test_seams::check(root)),
     ];
     for (name, result) in checks {
         match result {

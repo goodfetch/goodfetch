@@ -1773,21 +1773,6 @@ impl EnginePage {
         }
     }
 
-    /// Closes it off the caller's path on its Session's owner.
-    pub(crate) fn close_detached(mut self) {
-        if let Some(in_browser) = self.in_browser.take() {
-            let driver = self.driver.clone();
-            let stop = self.document_continued;
-            self.owner.spawn(async move {
-                if stop {
-                    crate::cdp::CdpPage::of(&driver).stop_subresources().await;
-                }
-                driver.close().await;
-                drop(in_browser);
-            });
-        }
-    }
-
     /// Fails `paused` with `AbortReason::Aborted` and closes this page in the
     /// background, used when a pending browser-fetch body is dropped unread
     /// (issue 1632).
@@ -4613,7 +4598,7 @@ impl Sessions {
         options: ReleaseOptions,
     ) {
         let Some(open) = self.index.session(session) else {
-            engine_page.close_detached();
+            drop(engine_page);
             return;
         };
         hop::release_hop_page(&open, engine_page, options);

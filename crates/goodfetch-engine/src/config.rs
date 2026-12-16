@@ -46,7 +46,9 @@ use crate::run::{run_error, run_id, settings_error};
 use crate::settings::{
     Opening, Policy, SettingsError, Values, beneath_connection, operator_policy, policy_version,
 };
-use crate::settings_editor::{self, SettingsEditor, TrackedChange, TrackedRefused};
+use crate::settings_editor::{
+    self, PolicyPublicationStatus, SettingsEditor, TrackedChange, TrackedRefused,
+};
 
 /// The `config.*` handlers.
 pub(crate) fn handlers() -> [Handler; 4] {
@@ -446,15 +448,29 @@ async fn policy_write(
                 |table, key| table.and_then(|table| entry(&after, table, key)),
             );
             if stale {
-                // A write the file already holds, as when a Client resent it
-                // after its Connection dropped before the reply, was made:
-                // answered as written, the file left as it is (#874).
+                // A stale write whose entries already hold is an idempotent
+                // retry only when the durable journal proves this actor and
+                // surface published `params.digest -> current` (#4942). Equal
+                // contents alone cannot establish authorship or confirmation.
                 if entries(&after) == entries(&before) {
-                    return Ok(TrackedChange::Kept(PolicyWritten {
-                        digest: current,
-                        diff,
-                        confirmation: SettingsEditConfirmation::Confirmed,
-                    }));
+                    match draft.policy_publication_status(&params.digest, &current)? {
+                        PolicyPublicationStatus::Confirmed => {
+                            return Ok(TrackedChange::Kept(PolicyWritten {
+                                digest: current,
+                                diff,
+                                confirmation: SettingsEditConfirmation::Confirmed,
+                            }));
+                        }
+                        PolicyPublicationStatus::PendingUnconfirmed { diff: pending_diff } => {
+                            return Err(Refused::AuditUnconfirmed {
+                                layer,
+                                digest: Some(current),
+                                diff: pending_diff,
+                                error: "a prior Operator policy publication for these changes is still awaiting Audit log confirmation".to_owned(),
+                            });
+                        }
+                        PolicyPublicationStatus::Unverified => {}
+                    }
                 }
                 return Err(Refused::Conflict {
                     read: params.digest,

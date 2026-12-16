@@ -208,12 +208,276 @@ fn a_policy_write_sent_again_after_it_was_made_answers_as_written() {
     assert_eq!(
         (
             &again["result"]["digest"],
+            &again["result"]["diff"],
+            &again["result"]["confirmation"],
             recorded(&env, "operator_policy_written").len(),
             written.contains("run = 600000"),
         ),
-        (&first["result"]["digest"], 1, true),
+        (
+            &first["result"]["digest"],
+            &json!([]),
+            &json!("confirmed"),
+            1,
+            true
+        ),
         "{again}"
     );
+}
+
+/// Equal contents alone cannot prove authorship or establish confirmation:
+/// an external hand edit with identical entries refuses a stale
+/// `config.policy_write` with `policy_conflict` and records no Audit event
+/// (#4942).
+///
+/// Covers: `operation:config.policy_write`, `error:policy_conflict`
+#[test]
+fn stale_policy_retry_refuses_equal_external_hand_edit() {
+    let hand_env = TestEnv::new();
+    write(&hand_env, OPERATOR_POLICY_FILE, POLICY);
+    let hand_policy_path = file(&hand_env, OPERATOR_POLICY_FILE);
+    let equal_hand_edit = POLICY.replace("run = 900000", "run = 600000");
+
+    let (hand_read, hand_retry) = attached_on(
+        &engine_with(Product::Collie, None),
+        &hand_env,
+        |mut client| async move {
+            opened(&mut client, "kennel", "collie").await;
+            let read = call(&mut client, 1, "config.policy_read", json!({})).await;
+            std::fs::write(&hand_policy_path, &equal_hand_edit).unwrap();
+            let retry = call(
+                &mut client,
+                2,
+                "config.policy_write",
+                json!({
+                    "digest": read["result"]["digest"],
+                    "changes": [{ "table": "cap", "key": "timeout.run", "value": 600_000 }],
+                }),
+            )
+            .await;
+            (read, retry)
+        },
+    );
+
+    assert_eq!(
+        (
+            &hand_retry["error"]["data"]["code"],
+            &hand_retry["error"]["data"]["digest"],
+            recorded(&hand_env, "operator_policy_written").len(),
+        ),
+        (&json!("policy_conflict"), &hand_read["result"]["digest"], 0),
+        "{hand_retry}"
+    );
+}
+
+/// An unconfirmed prior `config.policy_write` refuses confirmation while Audit
+/// storage is down, refuses another surface's stale retry with
+/// `policy_conflict`, and once storage recovers recovers the original
+/// publication once with accurate attribution so the original surface's stale
+/// retry succeeds with an unchanged diff (#4942).
+///
+/// Covers: `operation:config.policy_write`, `error:policy_conflict`, `error:settings_audit_unconfirmed`
+#[test]
+fn stale_policy_retry_refuses_unresolved_evidence_until_recovered() {
+    let env = TestEnv::new();
+    let home = env.home().to_path_buf();
+    write(&env, OPERATOR_POLICY_FILE, POLICY);
+
+    let (orig_digest, first_unconfirmed, same_actor_still_down, params) = attached_on(
+        &engine_with(Product::Collie, None),
+        &env,
+        |mut client| async move {
+            opened(&mut client, "kennel", "collie").await;
+            let read = call(&mut client, 1, "config.policy_read", json!({})).await;
+            let orig_digest = read["result"]["digest"].clone();
+            unrecordable(&home);
+            let params = json!({
+                "digest": orig_digest,
+                "changes": [{ "table": "cap", "key": "timeout.run", "value": 600_000 }],
+            });
+            let first = call(&mut client, 2, "config.policy_write", params.clone()).await;
+            let retry = call(&mut client, 3, "config.policy_write", params.clone()).await;
+            (orig_digest, first, retry, params)
+        },
+    );
+
+    let applied_digest = first_unconfirmed["error"]["data"]["digest"].clone();
+    assert_eq!(
+        (
+            &first_unconfirmed["error"]["data"]["code"],
+            &first_unconfirmed["error"]["data"]["applied"],
+            &same_actor_still_down["error"]["data"]["code"],
+            &same_actor_still_down["error"]["data"]["applied"],
+            &same_actor_still_down["error"]["data"]["digest"],
+        ),
+        (
+            &json!("settings_audit_unconfirmed"),
+            &json!(true),
+            &json!("settings_audit_unconfirmed"),
+            &json!(true),
+            &applied_digest,
+        ),
+        "first={first_unconfirmed} retry={same_actor_still_down}"
+    );
+
+    let retry_as = |surface: &'static str, body: Value| {
+        attached_on(
+            &engine_with(Product::Collie, None),
+            &env,
+            move |mut client| async move {
+                opened(&mut client, surface, "collie").await;
+                call(&mut client, 1, "config.policy_write", body).await
+            },
+        )
+    };
+
+    // Another surface retrying while Audit is down gets `policy_conflict`.
+    let other_while_down = retry_as("cli", params.clone());
+    assert_eq!(
+        other_while_down["error"]["data"]["code"],
+        json!("policy_conflict"),
+        "{other_while_down}"
+    );
+
+    // Restore Audit storage: another surface recovers the original `kennel`
+    // entry once but still receives `policy_conflict`.
+    std::fs::remove_dir_all(Home::new(env.home().to_path_buf()).audit_log()).unwrap();
+    let other_after_restore = retry_as("cli", params.clone());
+    assert_eq!(
+        other_after_restore["error"]["data"]["code"],
+        json!("policy_conflict"),
+        "{other_after_restore}"
+    );
+
+    // Original surface retrying on a fresh engine start gets Confirmed with
+    // current digest and unchanged diff, without another write or Audit event.
+    let same_after_restore = retry_as(
+        "kennel",
+        json!({
+            "digest": orig_digest,
+            "changes": [{ "table": "cap", "key": "timeout.run", "value": 600_000 }],
+        }),
+    );
+    assert_eq!(
+        (
+            &same_after_restore["error"],
+            &same_after_restore["result"]["digest"],
+            &same_after_restore["result"]["diff"],
+            &same_after_restore["result"]["confirmation"],
+        ),
+        (
+            &Value::Null,
+            &applied_digest,
+            &json!([]),
+            &json!("confirmed")
+        ),
+        "{same_after_restore}"
+    );
+
+    let entries = audit_entries(&env);
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0]["kind"], json!("operator_policy_written"));
+    assert_eq!(entries[0]["surface"], json!("kennel"));
+}
+
+/// A differing stale `config.policy_write` returns `policy_conflict` and leaves
+/// the winning file, Audit event count, and redacted protected diff intact
+/// across a fresh start, while `config.user_write` keeps its own rules (#4942).
+///
+/// Covers: `operation:config.policy_write`, `operation:config.user_write`, `error:policy_conflict`
+#[test]
+fn differing_stale_policy_write_returns_policy_conflict_and_preserves_winning_protected_diff() {
+    let env = TestEnv::new();
+    write(&env, OPERATOR_POLICY_FILE, POLICY);
+    let secret_cookie = "session=top-secret-policy-cookie-4942";
+
+    let (read, winner, stale_conflict) = attached_on(
+        &engine_with(Product::Collie, None),
+        &env,
+        |mut client| async move {
+            opened(&mut client, "kennel", "collie").await;
+            let read = call(&mut client, 1, "config.policy_read", json!({})).await;
+            let winner = call(
+                &mut client,
+                2,
+                "config.policy_write",
+                json!({
+                    "digest": read["result"]["digest"],
+                    "changes": [
+                        { "table": "cap", "key": "timeout.run", "value": 600_000 },
+                        {
+                            "table": "settings",
+                            "key": "session.source",
+                            "value": {
+                                "kind": "cookie_header",
+                                "header": secret_cookie,
+                                "domain": "example.com",
+                            },
+                        },
+                    ],
+                }),
+            )
+            .await;
+            let stale_conflict = call(
+                &mut client,
+                3,
+                "config.policy_write",
+                json!({
+                    "digest": read["result"]["digest"],
+                    "changes": [{ "table": "cap", "key": "timeout.run", "value": 300_000 }],
+                }),
+            )
+            .await;
+            (read, winner, stale_conflict)
+        },
+    );
+
+    assert_eq!(winner["error"], Value::Null, "{winner}");
+    assert_eq!(
+        (
+            &stale_conflict["error"]["data"]["code"],
+            &stale_conflict["error"]["data"]["digest"],
+            &stale_conflict["error"]["data"]["current"],
+        ),
+        (
+            &json!("policy_conflict"),
+            &read["result"]["digest"],
+            &winner["result"]["digest"],
+        ),
+        "{stale_conflict}"
+    );
+
+    // Fresh engine start: winning file, single protected Audit event, and
+    // unaffected `config.user_write` rules.
+    let (re_read, exported, user_written) = attached_on(
+        &engine_with(Product::Collie, None),
+        &env,
+        |mut client| async move {
+            opened(&mut client, "kennel", "collie").await;
+            let re_read = call(&mut client, 1, "config.policy_read", json!({})).await;
+            let exported = call(&mut client, 2, "audit.export", json!({})).await;
+            let user_written = call(
+                &mut client,
+                3,
+                "config.user_write",
+                json!({ "changes": [{ "key": "timeout.navigation", "value": 45_000 }] }),
+            )
+            .await;
+            (re_read, exported, user_written)
+        },
+    );
+
+    assert_eq!(re_read["result"]["digest"], winner["result"]["digest"]);
+    assert_eq!(user_written["error"], Value::Null, "{user_written}");
+    assert!(
+        !exported.to_string().contains(secret_cookie),
+        "Audit export must redact policy cookie_header: {exported}"
+    );
+    let entries = exported["result"]["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{exported}");
+    assert_eq!(entries[0]["details"]["diff"], winner["result"]["diff"]);
+    let file_text = std::fs::read_to_string(file(&env, OPERATOR_POLICY_FILE)).unwrap();
+    assert!(file_text.contains("run = 600000"), "{file_text}");
+    assert!(!file_text.contains("run = 300000"), "{file_text}");
 }
 
 /// A user-level value written from the Kennel takes effect: `config.explain`

@@ -109,6 +109,22 @@ pub(crate) struct ConfirmedPolicyPublication {
     pub(crate) surface: Surface,
 }
 
+/// Outcome of inspecting the durable settings recovery journal for a prior
+/// Operator policy transition `digest_before -> digest_after` (#4942).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PolicyPublicationStatus {
+    /// This actor and surface published `digest_before -> digest_after` and
+    /// its Audit log entry is confirmed.
+    Confirmed,
+    /// This actor and surface published `digest_before -> digest_after`, but
+    /// its Audit log entry is still pending confirmation.
+    PendingUnconfirmed { diff: Vec<SettingDiff> },
+    /// No confirmed or pending publication by this actor and surface proves
+    /// `digest_before -> digest_after` (e.g. an external hand edit or another
+    /// actor's write).
+    Unverified,
+}
+
 /// Why an edit failed on [`SettingsEditor::edit_tracked`]: separates
 /// cancellation, pre-replacement publication failures, and post-replacement
 /// unconfirmed Audit states (#4941).
@@ -841,6 +857,60 @@ impl Draft<'_> {
     /// When the file cannot be read.
     pub(crate) fn text(&mut self, layer: SettingsLayer) -> Result<&str, Refused> {
         Ok(&self.drafted(layer)?.text)
+    }
+
+    /// Inspects the durable recovery journal under the active settings lock to
+    /// determine whether this actor and surface published the Operator policy
+    /// transition `digest_before -> digest_after` (#4942).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TrackedRefused::PublishFailed`] if the journal file exists
+    /// but cannot be read or parsed.
+    pub(crate) fn policy_publication_status(
+        &self,
+        digest_before: &str,
+        digest_after: &str,
+    ) -> Result<PolicyPublicationStatus, TrackedRefused> {
+        let journal_path = journal_path_for(&self.editor.settings);
+        let mut journal =
+            read_journal(&journal_path).map_err(|error| TrackedRefused::PublishFailed {
+                path: journal_path.clone(),
+                error,
+            })?;
+        if reconcile_prepared(&mut journal, &self.editor.settings) {
+            let _ = write_journal(&journal_path, &journal);
+        }
+        let same_actor = |person: &str, surface: Surface| {
+            person == self.editor.person && surface == self.editor.surface
+        };
+        if let Some(pending) = journal.pending.iter().find(|entry| {
+            entry.layer == SettingsLayer::OperatorPolicy
+                && entry.state == IntentState::Published
+                && entry.digest_before == digest_before
+                && entry.digest_after == digest_after
+                && same_actor(&entry.person, entry.surface)
+        }) {
+            return Ok(PolicyPublicationStatus::PendingUnconfirmed {
+                diff: pending.diff.clone(),
+            });
+        }
+        let has_other_pending = journal.pending.iter().any(|entry| {
+            entry.layer == SettingsLayer::OperatorPolicy
+                && entry.state == IntentState::Published
+                && entry.digest_before == digest_before
+                && entry.digest_after == digest_after
+        });
+        if !has_other_pending
+            && journal.confirmed_policies.iter().any(|entry| {
+                entry.digest_before == digest_before
+                    && entry.digest_after == digest_after
+                    && same_actor(&entry.person, entry.surface)
+            })
+        {
+            return Ok(PolicyPublicationStatus::Confirmed);
+        }
+        Ok(PolicyPublicationStatus::Unverified)
     }
 
     /// The Operator policy as drafted so far: as read, or new, before any

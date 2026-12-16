@@ -263,3 +263,156 @@ fn refuses_a_malformed_head_and_keeps_a_folded_one(
         expected
     );
 }
+
+/// Both HTTP transports distinguish zstd window > 8 MiB, 10 vs 11 valid gzip
+/// layers, valid mixed-coding passthrough, and a cut gzip stream with zero
+/// transport resend on coding failures (ADR 0119, #4913).
+#[rstest]
+#[case::reqwest(Stack::Reqwest)]
+#[case::wreq(Stack::Wreq)]
+fn distinguishes_coding_failure_ten_layer_bound_mixed_codings_and_cut_over_http(
+    #[case] stack: Stack,
+) {
+    use std::io::Write as _;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use goodfetch_engine::dns::{HostMapping, ResolverSource};
+    use goodfetch_engine::egress::Policy;
+    use goodfetch_engine::tls::{CertificateExceptions, Trust};
+    use goodfetch_fetch_tier::TransportConfig;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    fn gzip_layers(bytes: &[u8], layers: usize) -> Vec<u8> {
+        let mut current = bytes.to_vec();
+        for _ in 0..layers {
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+            encoder.write_all(&current).unwrap();
+            current = encoder.finish().unwrap();
+        }
+        current
+    }
+
+    fn zstd_window_16_mib() -> Vec<u8> {
+        let text: Vec<u8> = (0_u32..64 * 1024)
+            .map(|i| u8::try_from(i.wrapping_mul(2_654_435_761) >> 24).unwrap())
+            .collect();
+        let mut encoder = zstd::stream::Encoder::new(Vec::new(), 1).unwrap();
+        encoder.window_log(24).unwrap();
+        encoder.include_contentsize(false).unwrap();
+        encoder.write_all(&text).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    let runtime = running_clock_runtime();
+    let (addr, hits, server) = runtime.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server_hits = Arc::clone(&hits);
+        let zstd_16 = zstd_window_16_mib();
+        let gzip_10 = gzip_layers(b"ok-10-layers", 10);
+        let gzip_11 = gzip_layers(b"no-11-layers", 11);
+        let mut gzip_cut = gzip_layers(&[b'x'; 4096], 1);
+        gzip_cut.truncate(gzip_cut.len() / 2);
+
+        let server = tokio::spawn(async move {
+            for _ in 0..5 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                server_hits.fetch_add(1, Ordering::SeqCst);
+                let mut req = [0_u8; 2048];
+                let n = stream.read(&mut req).await.unwrap();
+                let first_line = std::str::from_utf8(&req[..n])
+                    .unwrap()
+                    .lines()
+                    .next()
+                    .unwrap_or("");
+                let (encoding, body): (&str, &[u8]) = if first_line.contains("/zstd16") {
+                    ("zstd", &zstd_16)
+                } else if first_line.contains("/gzip10") {
+                    (
+                        "gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip",
+                        &gzip_10,
+                    )
+                } else if first_line.contains("/gzip11") {
+                    (
+                        "gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip",
+                        &gzip_11,
+                    )
+                } else if first_line.contains("/mixed") {
+                    ("gzip, utf-8", b"raw-mixed-body")
+                } else {
+                    ("gzip", &gzip_cut)
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: {encoding}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(body).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (addr, hits, server)
+    });
+
+    let config = TransportConfig {
+        trust: Trust::default_roots(),
+        exceptions: CertificateExceptions::default(),
+        client_certificates: None,
+        proxy: None,
+        egress: Policy::new(&["*"], &[] as &[&str])
+            .unwrap()
+            .with_private_ranges(&["coding.test"])
+            .unwrap(),
+        resolve: HostMapping::new(vec![("coding.test".to_owned(), vec![addr.ip()])]),
+        clock: Clock::system(),
+        resolver: ResolverSource::system(),
+        local: None,
+        delays: goodfetch_engine::happy_eyeballs::Delays::default(),
+    };
+    let transport = crate::built(stack, config);
+    let bounds = FetchBounds {
+        first_byte: Deadline::given(&TIMEOUT_FIRST_BYTE, 30_000, SettingsLayer::Run),
+        navigation: Deadline::given(&TIMEOUT_NAVIGATION, 30_000, SettingsLayer::Run),
+        limits: Limits {
+            max_body_size: 16 * 1024 * 1024,
+            max_decompression_ratio: 1_000_000,
+            ..Limits::default()
+        },
+    };
+    let call = |path: &str| {
+        let hop =
+            Hop::get(Url::parse(&format!("http://coding.test:{}{path}", addr.port())).unwrap());
+        runtime
+            .block_on(fetch(transport.as_ref(), &hop, &bounds, &Clock::system()))
+            .map_err(FetchFailure::into_error)
+    };
+
+    assert_eq!(
+        call("/zstd16").map_err(|e| code_and_network_error(&e)),
+        Err((
+            "navigation_failed".to_owned(),
+            Some("net::ERR_ZSTD_WINDOW_SIZE_TOO_BIG".to_owned())
+        ))
+    );
+    assert_eq!(call("/gzip10").unwrap().body.as_ref(), b"ok-10-layers");
+    assert_eq!(
+        call("/gzip11").map_err(|e| code_and_network_error(&e)),
+        Err((
+            "navigation_failed".to_owned(),
+            Some("net::ERR_CONTENT_DECODING_FAILED".to_owned())
+        ))
+    );
+    assert_eq!(call("/mixed").unwrap().body.as_ref(), b"raw-mixed-body");
+    assert_eq!(call("/cut").unwrap_err().code(), "response_truncated");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        5,
+        "each case must send exactly once with zero transport resends"
+    );
+    runtime.block_on(server).unwrap();
+}

@@ -336,6 +336,9 @@ pub enum TransportFailure {
     /// A content coding the body is labelled with did not decode
     /// (`net::ERR_CONTENT_DECODING_FAILED`, ADR 0119).
     ContentDecodingFailed,
+    /// A zstd body asked for a window past RFC 9659's 8 MiB
+    /// (`net::ERR_ZSTD_WINDOW_SIZE_TOO_BIG`, ADRs 0067 and 0119).
+    ZstdWindowSizeTooBig,
     /// The browser of the browser-fetch tier ended the hop with this
     /// error of its own, its network error named as the browser names it
     /// (ADR 0020): the browser resends and decodes itself, so it is never
@@ -421,6 +424,7 @@ impl TransportFailure {
             Self::ProxyAuthenticationRequired => "net::ERR_PROXY_AUTH_REQUESTED",
             Self::ProxyUnreachable | Self::Proxy(_) => "net::ERR_PROXY_CONNECTION_FAILED",
             Self::ContentDecodingFailed => "net::ERR_CONTENT_DECODING_FAILED",
+            Self::ZstdWindowSizeTooBig => "net::ERR_ZSTD_WINDOW_SIZE_TOO_BIG",
             Self::Browser(_) | Self::Backend(_) | Self::Other => "net::ERR_FAILED",
         }
     }
@@ -904,6 +908,7 @@ async fn read_body(
     let failed = |failure, received| match failure {
         BodyFailure::Cut => truncated(url, received, expected),
         BodyFailure::Corrupt => TransportFailure::ContentDecodingFailed.error(url),
+        BodyFailure::ZstdWindowTooBig => TransportFailure::ZstdWindowSizeTooBig.error(url),
         BodyFailure::Limit(exceeded) => exceeded.error(),
     };
     // Any transport failure once the head arrived cuts the body (ADR 0118),
@@ -911,7 +916,9 @@ async fn read_body(
     // reported while reading a paused browser-fetch body (issue 1632).
     while let Some(chunk) = body.chunk().await.map_err(|failure| match failure {
         TransportFailure::Browser(browser) => browser.0,
-        TransportFailure::ContentDecodingFailed => failure.error(url),
+        TransportFailure::ContentDecodingFailed | TransportFailure::ZstdWindowSizeTooBig => {
+            failure.error(url)
+        }
         _ => truncated(url, received, expected),
     })? {
         received += chunk.len();

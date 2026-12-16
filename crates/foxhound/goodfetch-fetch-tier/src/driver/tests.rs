@@ -44,6 +44,7 @@ fn failures() -> Vec<(TransportFailure, bool)> {
         (TransportFailure::Tls, false),
         (TransportFailure::InvalidResponse, false),
         (TransportFailure::ContentDecodingFailed, false),
+        (TransportFailure::ZstdWindowSizeTooBig, false),
         (TransportFailure::Other, false),
         (TransportFailure::TunnelRefused, true),
         (TransportFailure::ProxyAuthenticationRequired, true),

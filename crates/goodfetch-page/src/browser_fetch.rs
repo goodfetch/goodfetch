@@ -1608,6 +1608,10 @@ impl<'a> Load<'a> {
                 &response.url,
                 "net::ERR_CONTENT_DECODING_FAILED",
             )),
+            Err(BodyFailure::ZstdWindowTooBig) => Err(network_error(
+                &response.url,
+                "net::ERR_ZSTD_WINDOW_SIZE_TOO_BIG",
+            )),
             Err(BodyFailure::Cut) => Ok(cut(response, raw)),
         }
     }
@@ -2448,6 +2452,7 @@ mod tests {
         hops: Vec<ScriptedHop>,
         response_received_encoded: f64,
         loading_finished_encoded: f64,
+        loading_failed: Option<&'static str>,
     }
 
     fn request_paused_event(pause_id: &str, network_id: &str, url: &str) -> Value {
@@ -2551,6 +2556,18 @@ mod tests {
         )
     }
 
+    fn loading_failed_event(network_id: &str, error_text: &str) -> Value {
+        replay::event(
+            "Network.loadingFailed",
+            json!({
+                "requestId": network_id,
+                "timestamp": 2.0,
+                "type": "Document",
+                "errorText": error_text
+            }),
+        )
+    }
+
     fn not_found_error(command: &Value) -> Value {
         json!({
             "id": command["id"],
@@ -2623,6 +2640,10 @@ mod tests {
                 }
                 "Fetch.continueResponse" => {
                     let final_hop = &script.hops[hop_index];
+                    let end = match script.loading_failed {
+                        Some(error_text) => loading_failed_event(network_id, error_text),
+                        None => loading_finished_event(network_id, script.loading_finished_encoded),
+                    };
                     played
                         .send(&[
                             replay::answer(&command, json!({})),
@@ -2631,9 +2652,14 @@ mod tests {
                                 final_hop,
                                 script.response_received_encoded,
                             ),
-                            loading_finished_event(network_id, script.loading_finished_encoded),
+                            end,
                         ])
                         .await;
+                    if script.loading_failed.is_some_and(|error| {
+                        goodfetch_engine::net_error::NetError::of(error).fails_to_decode()
+                    }) {
+                        return;
+                    }
                 }
                 "Network.getResponseBody" => {
                     played.send(&[not_found_error(&command)]).await;
@@ -2754,6 +2780,7 @@ mod tests {
                 reason = "small test header byte count is exact in f64"
             )]
             loading_finished_encoded: (wire_len + 5) as f64,
+            loading_failed: None,
         };
 
         for entry in [ScriptedEntry::Send, ScriptedEntry::OpenAndRead] {
@@ -2790,6 +2817,7 @@ mod tests {
             response_received_encoded: 120.0,
             // 71 B wire headers + 46 B chunked gzip bomb + 5 B terminator = 122 B.
             loading_finished_encoded: 122.0,
+            loading_failed: None,
         };
 
         for entry in [ScriptedEntry::Send, ScriptedEntry::OpenAndRead] {
@@ -2827,6 +2855,7 @@ mod tests {
                     }],
                     response_received_encoded: 200.0,
                     loading_finished_encoded: 205.0,
+                    loading_failed: None,
                 },
             )
             .expect("missing/empty extraInfo headersText must fall back to ResponseReceived");
@@ -2877,6 +2906,7 @@ mod tests {
                 ],
                 response_received_encoded: 90.0,
                 loading_finished_encoded: 150.0,
+                loading_failed: None,
             },
         )
         .err()
@@ -2917,10 +2947,75 @@ mod tests {
                 ],
                 response_received_encoded: 120.0,
                 loading_finished_encoded: 122.0,
+                loading_failed: None,
             },
         )
         .err()
         .expect("hop 2 headersText must override both hop 1 and rewritten ResponseReceived");
         assert_eq!(err.code(), RESPONSE_LIMIT_EXCEEDED.name);
+    }
+
+    /// Both early refusal (`Send`) and already-returned status followed by a
+    /// failed body read (`OpenAndRead`) distinguish coding diagnostics
+    /// (`ERR_ZSTD_WINDOW_SIZE_TOO_BIG`, `ERR_CONTENT_DECODING_FAILED`) from
+    /// an interrupted stream (`Body::Cut` -> `response_truncated`) (#4913).
+    #[test]
+    fn browser_fetch_distinguishes_coding_diagnostics_from_cut_on_early_and_late_reads() {
+        for entry in [ScriptedEntry::Send, ScriptedEntry::OpenAndRead] {
+            for net_error in [
+                "net::ERR_ZSTD_WINDOW_SIZE_TOO_BIG",
+                "net::ERR_CONTENT_DECODING_FAILED",
+            ] {
+                let err = run_scripted(
+                    entry,
+                    Limits::default(),
+                    5,
+                    &ScriptedFetch {
+                        hops: vec![ScriptedHop {
+                            url: "http://coding.test/page".to_owned(),
+                            status: 200,
+                            status_text: "OK",
+                            response_headers: vec![("Content-Encoding", "zstd".to_owned())],
+                            extra_info: ExtraInfo::Absent,
+                        }],
+                        response_received_encoded: 120.0,
+                        loading_finished_encoded: 0.0,
+                        loading_failed: Some(net_error),
+                    },
+                )
+                .err()
+                .expect("coding failure must fail with navigation_failed, never Body::Cut");
+                assert_eq!(err.code(), goodfetch_protocol::page::NAVIGATION_FAILED.name);
+                assert_eq!(
+                    err.details()
+                        .and_then(|details| details.get("error"))
+                        .and_then(Value::as_str),
+                    Some(net_error)
+                );
+            }
+
+            let cut = run_scripted(
+                entry,
+                Limits::default(),
+                5,
+                &ScriptedFetch {
+                    hops: vec![ScriptedHop {
+                        url: "http://coding.test/cut".to_owned(),
+                        status: 200,
+                        status_text: "OK",
+                        response_headers: vec![("Transfer-Encoding", "chunked".to_owned())],
+                        extra_info: ExtraInfo::Absent,
+                    }],
+                    response_received_encoded: 120.0,
+                    loading_finished_encoded: 0.0,
+                    loading_failed: Some("net::ERR_INCOMPLETE_CHUNKED_ENCODING"),
+                },
+            )
+            .expect("interrupted stream must surface Body::Cut");
+            assert!(
+                matches!(cut, Body::Cut { .. }),
+                "expected Body::Cut for interrupted stream"
+            );
+        }
     }
 }

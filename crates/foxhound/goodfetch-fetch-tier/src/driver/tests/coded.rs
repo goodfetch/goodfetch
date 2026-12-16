@@ -141,7 +141,7 @@ fn zstd_windowed(window_log: u32, size: u32) -> Vec<u8> {
 #[case::a_window_of_8_mib(23, Ok(9 * 1024 * 1024))]
 #[case::a_window_of_16_mib(
     24,
-    Err(("navigation_failed", Some("net::ERR_CONTENT_DECODING_FAILED".to_owned())))
+    Err(("navigation_failed", Some("net::ERR_ZSTD_WINDOW_SIZE_TOO_BIG".to_owned())))
 )]
 #[tokio::test(start_paused = true)]
 async fn a_zstd_frame_may_ask_for_a_window_of_eight_mebibytes_at_most(
@@ -193,6 +193,181 @@ async fn a_body_that_cannot_decode_fails_before_it_ends() {
             "navigation_failed",
             Some("net::ERR_CONTENT_DECODING_FAILED".to_owned())
         ))
+    );
+}
+
+/// Ten valid gzip layers decode; eleven valid layers fail with
+/// `net::ERR_CONTENT_DECODING_FAILED` without triggering any transport resend
+/// (ADR 0119, #4913).
+#[rstest]
+#[case::ten_layers(10, Ok(5))]
+#[case::eleven_layers(
+    11,
+    Err(("navigation_failed", Some("net::ERR_CONTENT_DECODING_FAILED".to_owned())))
+)]
+#[tokio::test(start_paused = true)]
+async fn content_encoding_enforces_ten_layer_bound(
+    #[case] layers: usize,
+    #[case] expected: Result<usize, (&'static str, Option<String>)>,
+) {
+    let mut payload = b"hello".to_vec();
+    for _ in 0..layers {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&payload).unwrap();
+        payload = encoder.finish().unwrap();
+    }
+    let encoding = if layers == 10 {
+        "gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip"
+    } else {
+        "gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip"
+    };
+    let sends = std::sync::atomic::AtomicUsize::new(0);
+    let finished = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let truncated = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    struct TrackedChunks {
+        chunks: VecDeque<Bytes>,
+        finished: Arc<std::sync::atomic::AtomicUsize>,
+        truncated: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl Body for TrackedChunks {
+        fn chunk(&mut self) -> Sending<'_, Option<Bytes>> {
+            Box::pin(async move { Ok(self.chunks.pop_front()) })
+        }
+
+        fn finish(&mut self) -> crate::driver::Finishing<'_> {
+            self.finished
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async {})
+        }
+
+        fn truncated(&mut self) -> crate::driver::Finishing<'_> {
+            self.truncated
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async {})
+        }
+    }
+    struct CountingCoded {
+        encoding: &'static str,
+        payload: Bytes,
+        sends: std::sync::atomic::AtomicUsize,
+        finished: Arc<std::sync::atomic::AtomicUsize>,
+        truncated: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl Transport for CountingCoded {
+        fn send<'a>(&'a self, _hop: &'a Hop, _reuse: Reuse) -> Sending<'a, Sent> {
+            self.sends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let payload = self.payload.clone();
+            let finished = Arc::clone(&self.finished);
+            let truncated = Arc::clone(&self.truncated);
+            Box::pin(async move {
+                Ok(Sent {
+                    status: 200,
+                    headers: [
+                        ("content-type", "text/html"),
+                        ("content-encoding", self.encoding),
+                    ]
+                    .into_iter()
+                    .collect(),
+                    body: Box::new(TrackedChunks {
+                        chunks: VecDeque::from([payload]),
+                        finished,
+                        truncated,
+                    }),
+                    reused: false,
+                    decoded: false,
+                    certificate_exception: None,
+                    custom_tls: false,
+                    origin: None,
+                    forwarded: false,
+                })
+            })
+        }
+    }
+    let transport = CountingCoded {
+        encoding,
+        payload: Bytes::from(payload),
+        sends,
+        finished: Arc::clone(&finished),
+        truncated: Arc::clone(&truncated),
+    };
+    let clock = Clock::paused(UNIX_EPOCH + Duration::from_hours(491_001));
+    let hop = Hop::get(Url::parse("http://site.test/page").unwrap());
+    let answer = fetch(&transport, &hop, &bounds(1 << 30), &clock)
+        .await
+        .map(|fetched| fetched.body.len())
+        .map_err(|failure| {
+            let error = failure.error();
+            let network = error
+                .details()
+                .and_then(|details| details.get("error"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            (error.code(), network)
+        });
+
+    assert_eq!(answer, expected);
+    assert_eq!(
+        transport.sends.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "coding failure must never trigger a transport resend"
+    );
+    assert_eq!(
+        finished.load(std::sync::atomic::Ordering::SeqCst),
+        usize::from(layers == 10),
+        "only the valid decoded control commits finish() for caching"
+    );
+    assert_eq!(
+        truncated.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "coding failure must never be marked truncated"
+    );
+}
+
+/// Valid mixed codings (`gzip, utf-8`) pass through undecoded while character
+/// decoding still runs independently on the body bytes (#4913).
+#[tokio::test(start_paused = true)]
+async fn mixed_coding_passthrough_preserves_independent_character_decoding() {
+    let document = windows_1251_page();
+    let transport = Coded {
+        encoding: "gzip, utf-8",
+        chunks: vec![Bytes::from(document.clone())],
+        endless: false,
+    };
+    let clock = Clock::paused(UNIX_EPOCH + Duration::from_hours(491_001));
+    let hop = Hop::get(Url::parse("http://site.test/page").unwrap());
+    let own = OwnDocument {
+        accepts: &Accepts::default(),
+        encoding: None,
+        readers: None,
+    };
+
+    let fetched = fetch_with(
+        &transport,
+        &hop,
+        &bounds(1 << 30),
+        &clock,
+        FetchOptions {
+            own: Some(own),
+            ..FetchOptions::default()
+        },
+    )
+    .await
+    .expect("mixed coding passes through and decodes characters independently");
+
+    assert_eq!(fetched.body.as_ref(), document.as_slice());
+    let read = fetched
+        .text
+        .expect("document text read")
+        .text(&fetched.body)
+        .0
+        .read
+        .expect("meta charset detected");
+    assert_eq!(
+        read,
+        Read {
+            encoding: encoding_rs::WINDOWS_1251,
+            source: Source::Meta,
+        }
     );
 }
 

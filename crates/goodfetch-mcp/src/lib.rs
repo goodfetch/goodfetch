@@ -7,6 +7,7 @@
 //! No module in this crate names a Foxhound type (ADR 0087); Foxhound's
 //! executable composes this crate with its own Product and profiles.
 
+pub mod continuation;
 pub mod engine;
 pub mod oauth;
 pub mod profiles;
@@ -19,5 +20,7 @@ pub mod transports;
 
 #[cfg(test)]
 mod admission_tests;
+#[cfg(test)]
+mod continuation_tests;
 #[cfg(test)]
 mod tests;

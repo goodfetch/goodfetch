@@ -133,6 +133,7 @@ fn main() {
             version: "0.1.0".to_owned(),
             profile,
             resources: ResourceStore::default(),
+            continuation: None,
         };
         let connector = SharedEngineConnector::new(ScriptedBenchConnector {
             tasks: engine_tasks.clone(),

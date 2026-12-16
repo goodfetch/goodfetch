@@ -13,7 +13,7 @@ from goodfetch_collie_client.caller import details_of
 from goodfetch_collie_client.goodfetch_error import ErrorClass, ErrorFields, GoodfetchError, retry_after_duration_of, retry_after_of
 
 if TYPE_CHECKING:
-    from .models import AddressFamilyUnavailableDetails, ArtifactDownloadFailedDetails, ArtifactUnavailableOfflineDetails, BlockedDetails, BodyNotFoundDetails, BodyUnavailableDetails, BorrowRequiresCdpDetails, BrowserBackendUnavailableDetails, BrowserLaunchFailedDetails, BrowserNeedsGuiSessionDetails, BrowserNotInstalledDetails, BrowserSandboxUnavailableDetails, CallCancelledDetails, CapabilityUnavailableDetails, CdpCommandRefusedDetails, CdpUrlNotAllowedDetails, CdpUrlNotBrowserDetails, CdpUrlUnauthorizedDetails, CdpUrlUnreachableDetails, CertificateChangedDetails, CertificateExceptionUnsupportedDetails, CertificateInvalidDetails, ChallengeSolverUnavailableDetails, ChallengeUnsolvedDetails, CheckpointBehindDetails, CodeSourceUnavailableDetails, ConfinementUnavailableDetails, ConnectionOverloadedDetails, DaemonDrainingDetails, DaemonStopUnconfirmedDetails, DaemonUnreachableDetails, DecisionProviderUnavailableDetails, DetachUnsupportedDetails, DialogAlreadyHandledDetails, DomainNotAllowedDetails, EdgeHandlersUnsupportedDetails, EgressRefusedDetails, EngineExitedDetails, EnginePanickedDetails, ExecutableBlockedBySmartAppControlDetails, ExtractHandlerFailedDetails, ExtractorUnavailableDetails, FileWriteFailedDetails, FormatVersionUnsupportedDetails, HeaderForbiddenDetails, HeaderValueInvalidDetails, HookDuplicateDetails, HookFailedDetails, HumanPauseDeclinedDetails, LeadEpochStaleDetails, LimitNotUnderstoodDetails, LimitRaiseRefusedDetails, ListenerEventsLostDetails, LiveViewViewerLimitDetails, LocalAddressUnavailableDetails, LoggedOutDetails, ModelUnavailableDetails, NameLookupFailedDetails, NameNotResolvedDetails, NavigationFailedDetails, NavigationInterruptedDetails, NotADaemonDetails, NotInProductDetails, NotVerifiedDetails, NotificationChannelUnavailableDetails, NotificationHandlerFailedDetails, PageCheckFailedDetails, PageCrashedDetails, PageFunctionFailedDetails, PageHandlerFailedDetails, PageMemoryExceededDetails, PageNavigatedDuringCallDetails, PageValueInvalidDetails, PathNotWritableDetails, PathUnsafeDetails, PatternUnsupportedDetails, PersonRequiredDetails, PluginAttestationInvalidDetails, PluginChangedDetails, PluginDigestMismatchDetails, PluginHandlerFailedDetails, PluginIndexStaleDetails, PluginLimitExceededDetails, PluginNameAmbiguousDetails, PluginNotAllowedDetails, PluginPermissionDeniedDetails, PluginPriceUnknownDetails, PluginRevokedDetails, PluginSignerChangedDetails, PolicyConflictDetails, ProtocolVersionUnsupportedDetails, ProxyAuthFailedDetails, ProxyProviderUnavailableDetails, ProxyRelayUnavailableDetails, ProxyUnavailableDetails, ReachedLimit, RecipeInvalidDetails, RecordingInvalidDetails, ResourcesExhaustedDetails, ResponseLimitExceededDetails, ResponseNotRecordedDetails, ResponseTruncatedDetails, RouteAlreadyHandledDetails, RunConflictDetails, RunDetails, RunIdInvalidDetails, RunInterruptedDetails, RunKeyMismatchDetails, RunStateFilesystemUnsupportedDetails, RunTargetUnbuiltDetails, SavedIdentityMismatchDetails, SavedIdentityNotFoundDetails, ScheduleCapExceededDetails, ScheduleExistsDetails, ScheduleNotFoundDetails, ScheduleTriggerInvalidDetails, SchemaValidatorFailedDetails, SearchProviderUnavailableDetails, SecretDomainNotAllowedDetails, SecretInputRefusedDetails, SecretProviderNotSharedDetails, SecretUnavailableDetails, SecretUnboundDetails, SelectorInvalidDetails, SessionBoundToMachineDetails, SessionExportOpenFailedDetails, SessionNotSavableDetails, SessionPersistenceFailedDetails, SessionReservedDetails, SettingInvalidDetails, SettingLockedDetails, SettingNotApplicableDetails, SettingUnknownDetails, SetupRequiredDetails, SitePreferencesRefusedDetails, TargetNotUniqueDetails, TargetUnsupportedDetails, TooManyCallsDetails, TooManyRedirectsDetails, UncertainEffect, ValueInvalidDetails, WebhookInvalidDetails
+    from .models import AddressFamilyUnavailableDetails, ArtifactDownloadFailedDetails, ArtifactUnavailableOfflineDetails, BlockedDetails, BodyNotFoundDetails, BodyUnavailableDetails, BorrowRequiresCdpDetails, BrowserBackendUnavailableDetails, BrowserLaunchFailedDetails, BrowserNeedsGuiSessionDetails, BrowserNotInstalledDetails, BrowserSandboxUnavailableDetails, CallCancelledDetails, CapabilityUnavailableDetails, CdpCommandRefusedDetails, CdpUrlNotAllowedDetails, CdpUrlNotBrowserDetails, CdpUrlUnauthorizedDetails, CdpUrlUnreachableDetails, CertificateChangedDetails, CertificateExceptionUnsupportedDetails, CertificateInvalidDetails, ChallengeSolverUnavailableDetails, ChallengeUnsolvedDetails, CheckpointBehindDetails, CodeSourceUnavailableDetails, ConfinementUnavailableDetails, ConnectionOverloadedDetails, ContinuationCapacityExceededDetails, ContinuationExpiredDetails, ContinuationNotFoundDetails, ContinuationOwnerLostDetails, ContinuationReadCancelledDetails, ContinuationUnsupportedDetails, DaemonDrainingDetails, DaemonStopUnconfirmedDetails, DaemonUnreachableDetails, DecisionProviderUnavailableDetails, DetachUnsupportedDetails, DialogAlreadyHandledDetails, DomainNotAllowedDetails, EdgeHandlersUnsupportedDetails, EgressRefusedDetails, EngineExitedDetails, EnginePanickedDetails, ExecutableBlockedBySmartAppControlDetails, ExtractHandlerFailedDetails, ExtractorUnavailableDetails, FileWriteFailedDetails, FormatVersionUnsupportedDetails, HeaderForbiddenDetails, HeaderValueInvalidDetails, HookDuplicateDetails, HookFailedDetails, HumanPauseDeclinedDetails, LeadEpochStaleDetails, LimitNotUnderstoodDetails, LimitRaiseRefusedDetails, ListenerEventsLostDetails, LiveViewViewerLimitDetails, LocalAddressUnavailableDetails, LoggedOutDetails, ModelUnavailableDetails, NameLookupFailedDetails, NameNotResolvedDetails, NavigationFailedDetails, NavigationInterruptedDetails, NotADaemonDetails, NotInProductDetails, NotVerifiedDetails, NotificationChannelUnavailableDetails, NotificationHandlerFailedDetails, PageCheckFailedDetails, PageCrashedDetails, PageFunctionFailedDetails, PageHandlerFailedDetails, PageMemoryExceededDetails, PageNavigatedDuringCallDetails, PageValueInvalidDetails, PathNotWritableDetails, PathUnsafeDetails, PatternUnsupportedDetails, PersonRequiredDetails, PluginAttestationInvalidDetails, PluginChangedDetails, PluginDigestMismatchDetails, PluginHandlerFailedDetails, PluginIndexStaleDetails, PluginLimitExceededDetails, PluginNameAmbiguousDetails, PluginNotAllowedDetails, PluginPermissionDeniedDetails, PluginPriceUnknownDetails, PluginRevokedDetails, PluginSignerChangedDetails, PolicyConflictDetails, ProtocolVersionUnsupportedDetails, ProxyAuthFailedDetails, ProxyProviderUnavailableDetails, ProxyRelayUnavailableDetails, ProxyUnavailableDetails, ReachedLimit, RecipeInvalidDetails, RecordingInvalidDetails, ResourcesExhaustedDetails, ResponseLimitExceededDetails, ResponseNotRecordedDetails, ResponseTruncatedDetails, RouteAlreadyHandledDetails, RunConflictDetails, RunDetails, RunIdInvalidDetails, RunInterruptedDetails, RunKeyMismatchDetails, RunStateFilesystemUnsupportedDetails, RunTargetUnbuiltDetails, SavedIdentityMismatchDetails, SavedIdentityNotFoundDetails, ScheduleCapExceededDetails, ScheduleExistsDetails, ScheduleNotFoundDetails, ScheduleTriggerInvalidDetails, SchemaValidatorFailedDetails, SearchProviderUnavailableDetails, SecretDomainNotAllowedDetails, SecretInputRefusedDetails, SecretProviderNotSharedDetails, SecretUnavailableDetails, SecretUnboundDetails, SelectorInvalidDetails, SessionBoundToMachineDetails, SessionExportOpenFailedDetails, SessionNotSavableDetails, SessionPersistenceFailedDetails, SessionReservedDetails, SettingInvalidDetails, SettingLockedDetails, SettingNotApplicableDetails, SettingUnknownDetails, SetupRequiredDetails, SitePreferencesRefusedDetails, TargetNotUniqueDetails, TargetUnsupportedDetails, TooManyCallsDetails, TooManyRedirectsDetails, UncertainEffect, ValueInvalidDetails, WebhookInvalidDetails
 
 ErrorGroup = Literal["program", "refused", "page", "model", "deadline_exceeded", "unavailable", "internal"]
 """The seven groups of Error codes, named for their remedy."""
@@ -508,6 +508,84 @@ class ConnectionOverloadedError(RefusedError):
         super().__init__(message, code="connection_overloaded", group="refused", retryable=True, **fields)
         from .models import ConnectionOverloadedDetails
         self.typed_details = details_of(ConnectionOverloadedDetails, self.details)
+
+
+class ContinuationCapacityExceededError(UnavailableError):
+    """Call continuation was refused before execution because the active concurrent continuation Limit or retained byte Limit has been reached."""
+
+    typed_details: ContinuationCapacityExceededDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="continuation_capacity_exceeded", group="unavailable", retryable=True, **fields)
+        from .models import ContinuationCapacityExceededDetails
+        self.typed_details = details_of(ContinuationCapacityExceededDetails, self.details)
+
+
+class ContinuationExpiredError(UnavailableError):
+    """The continued call passed its fixed retention expiry and its retained state was evicted; it is never restarted automatically."""
+
+    typed_details: ContinuationExpiredDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="continuation_expired", group="unavailable", retryable=False, **fields)
+        from .models import ContinuationExpiredDetails
+        self.typed_details = details_of(ContinuationExpiredDetails, self.details)
+
+
+class ContinuationNotFoundError(ProgramError):
+    """No continued call matching the handle is visible to this caller and profile. Do not replay an Effect automatically; inspect an authorized outcome reference if one is available."""
+
+    typed_details: ContinuationNotFoundDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="continuation_not_found", group="program", retryable=False, **fields)
+        from .models import ContinuationNotFoundDetails
+        self.typed_details = details_of(ContinuationNotFoundDetails, self.details)
+
+
+class ContinuationOwnerLostError(UnavailableError):
+    """The owning engine Connection or supervisor ended before confirming the call's outcome. The server never replays or silently restarts the call."""
+
+    typed_details: ContinuationOwnerLostDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="continuation_owner_lost", group="unavailable", retryable=False, **fields)
+        from .models import ContinuationOwnerLostDetails
+        self.typed_details = details_of(ContinuationOwnerLostDetails, self.details)
+
+
+class ContinuationReadCancelledError(UnavailableError):
+    """The waiting `continuation_read` request was cancelled without cancelling the underlying call or extending its fixed expiry."""
+
+    typed_details: ContinuationReadCancelledDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="continuation_read_cancelled", group="unavailable", retryable=True, **fields)
+        from .models import ContinuationReadCancelledDetails
+        self.typed_details = details_of(ContinuationReadCancelledDetails, self.details)
+
+
+class ContinuationUnsupportedError(ProgramError):
+    """Call continuation was refused before execution because continuation is disabled, unconfigured, ineligible for the operation, unbounded, lacks retrieval margin after completion, or cannot isolate callers on this transport."""
+
+    typed_details: ContinuationUnsupportedDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="continuation_unsupported", group="program", retryable=False, **fields)
+        from .models import ContinuationUnsupportedDetails
+        self.typed_details = details_of(ContinuationUnsupportedDetails, self.details)
 
 
 class DaemonDrainingError(UnavailableError):
@@ -2517,6 +2595,12 @@ ERROR_CLASSES: Final[Mapping[str, ErrorClass]] = {
     "connection_forked": ConnectionForkedError,
     "connection_lost": ConnectionLostError,
     "connection_overloaded": ConnectionOverloadedError,
+    "continuation_capacity_exceeded": ContinuationCapacityExceededError,
+    "continuation_expired": ContinuationExpiredError,
+    "continuation_not_found": ContinuationNotFoundError,
+    "continuation_owner_lost": ContinuationOwnerLostError,
+    "continuation_read_cancelled": ContinuationReadCancelledError,
+    "continuation_unsupported": ContinuationUnsupportedError,
     "daemon_draining": DaemonDrainingError,
     "daemon_stop_unconfirmed": DaemonStopUnconfirmedError,
     "daemon_unreachable": DaemonUnreachableError,

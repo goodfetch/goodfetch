@@ -259,6 +259,7 @@ impl Harness {
                 version: "0.1.0".to_owned(),
                 profile: ResolvedProfile::for_product(product, profile),
                 resources: ResourceStore::default(),
+                continuation: None,
             },
             link,
         );
@@ -1655,6 +1656,7 @@ async fn open_scripted_session(
             version: "0.1.0".to_owned(),
             profile: ResolvedProfile::for_product(Product::Collie, ProfileName::Browser),
             resources: ResourceStore::default(),
+            continuation: None,
         },
         shared,
     );

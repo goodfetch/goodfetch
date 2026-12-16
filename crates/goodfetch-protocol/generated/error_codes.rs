@@ -197,6 +197,38 @@ impl ErrorCode {
     /// The Connection already holds as many calls waiting for their answer, or as many bytes waiting to be written to the engine, as its bounds allow, so the call was refused at once and never sent; the calls made before it go on. The details name the bound, `pending_calls` or `queued_write_bytes`, and its value. Wait for earlier calls to end, or raise `connection.max_pending_calls` or `connection.max_queued_write_bytes` in `connect()`'s `settings`.
     pub const CONNECTION_OVERLOADED: Self = ErrorCode::from_static("connection_overloaded");
 
+    /// `continuation_capacity_exceeded`, in the `unavailable` group, retryable.
+    ///
+    /// Call continuation was refused before execution because the active concurrent continuation Limit or retained byte Limit has been reached.
+    pub const CONTINUATION_CAPACITY_EXCEEDED: Self =
+        ErrorCode::from_static("continuation_capacity_exceeded");
+
+    /// `continuation_expired`, in the `unavailable` group, not retryable.
+    ///
+    /// The continued call passed its fixed retention expiry and its retained state was evicted; it is never restarted automatically.
+    pub const CONTINUATION_EXPIRED: Self = ErrorCode::from_static("continuation_expired");
+
+    /// `continuation_not_found`, in the `program` group, not retryable.
+    ///
+    /// No continued call matching the handle is visible to this caller and profile. Do not replay an Effect automatically; inspect an authorized outcome reference if one is available.
+    pub const CONTINUATION_NOT_FOUND: Self = ErrorCode::from_static("continuation_not_found");
+
+    /// `continuation_owner_lost`, in the `unavailable` group, not retryable.
+    ///
+    /// The owning engine Connection or supervisor ended before confirming the call's outcome. The server never replays or silently restarts the call.
+    pub const CONTINUATION_OWNER_LOST: Self = ErrorCode::from_static("continuation_owner_lost");
+
+    /// `continuation_read_cancelled`, in the `unavailable` group, retryable.
+    ///
+    /// The waiting `continuation_read` request was cancelled without cancelling the underlying call or extending its fixed expiry.
+    pub const CONTINUATION_READ_CANCELLED: Self =
+        ErrorCode::from_static("continuation_read_cancelled");
+
+    /// `continuation_unsupported`, in the `program` group, not retryable.
+    ///
+    /// Call continuation was refused before execution because continuation is disabled, unconfigured, ineligible for the operation, unbounded, lacks retrieval margin after completion, or cannot isolate callers on this transport.
+    pub const CONTINUATION_UNSUPPORTED: Self = ErrorCode::from_static("continuation_unsupported");
+
     /// `daemon_draining`, in the `unavailable` group, retryable.
     ///
     /// The foreground Daemon is draining on `SIGTERM`: it takes no run and checkpoints every live run as resumable, then exits. Start or resume the run on the Daemon that replaces it.
@@ -1087,6 +1119,12 @@ impl ErrorCode {
         Self::CONNECTION_FORKED,
         Self::CONNECTION_LOST,
         Self::CONNECTION_OVERLOADED,
+        Self::CONTINUATION_CAPACITY_EXCEEDED,
+        Self::CONTINUATION_EXPIRED,
+        Self::CONTINUATION_NOT_FOUND,
+        Self::CONTINUATION_OWNER_LOST,
+        Self::CONTINUATION_READ_CANCELLED,
+        Self::CONTINUATION_UNSUPPORTED,
         Self::DAEMON_DRAINING,
         Self::DAEMON_STOP_UNCONFIRMED,
         Self::DAEMON_UNREACHABLE,

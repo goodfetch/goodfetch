@@ -8,6 +8,7 @@ mod actor;
 mod admission;
 mod write_queue;
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -22,6 +23,7 @@ use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::{CancelledBy, HelloResult, ProductVersion};
 use goodfetch_protocol::jsonrpc::{ErrorData, ErrorObject, META, RequestMeta, TraceContext};
 use goodfetch_protocol::run::HumanPause;
+use goodfetch_protocol::settings::SettingLimit;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
@@ -129,6 +131,11 @@ impl SharedEngineConnector {
     }
 }
 
+#[derive(Debug)]
+struct HelloMetadata {
+    timeouts: BTreeMap<String, SettingLimit>,
+}
+
 /// An active handle to a Goodfetch engine JSON-RPC Connection.
 ///
 /// Cheap to clone; callers submit calls synchronously through [`Admission`]
@@ -138,6 +145,65 @@ impl SharedEngineConnector {
 pub struct EngineLink {
     admission: Arc<Admission>,
     tasks: TaskTracker,
+    hello: Arc<HelloMetadata>,
+}
+
+/// Cloneable cancellation trigger for a [`SupervisedEngineCall`].
+#[derive(Clone, Debug)]
+pub struct SupervisedCancelHandle {
+    req_id: i64,
+    admission: Arc<Admission>,
+}
+
+impl SupervisedCancelHandle {
+    /// Requests cancellation of the bound invocation without discarding its
+    /// engine reply channel (preserving `#4870` place-holding and resolving
+    /// cancel-vs-delivery races accurately).
+    pub fn request_cancel(&self) {
+        self.admission.request_cancel(self.req_id);
+    }
+}
+
+/// An admitted engine call owned by a supervised continuation task rather than
+/// a single MCP request future.
+pub struct SupervisedEngineCall {
+    req_id: i64,
+    admission: Arc<Admission>,
+    reply_rx: oneshot::Receiver<Result<CallOutcome, ErrorObject>>,
+}
+
+impl SupervisedEngineCall {
+    /// Returns a cloneable cancellation handle bound strictly to this
+    /// invocation's JSON-RPC request ID.
+    #[must_use]
+    pub fn cancel_handle(&self) -> SupervisedCancelHandle {
+        SupervisedCancelHandle {
+            req_id: self.req_id,
+            admission: Arc::clone(&self.admission),
+        }
+    }
+
+    /// Awaits the engine's terminal response or error for this invocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns the engine's [`ErrorObject`], `deadline_exceeded`,
+    /// `call_cancelled`, `engine_panicked`, or `connection_lost`.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping this future withdraws/cancels the call on the engine link.
+    pub async fn wait(self) -> Result<Value, ErrorObject> {
+        let mut drop_guard = CancelOnDrop::new(Arc::clone(&self.admission), self.req_id);
+        let reply = self.reply_rx.await;
+        drop_guard.disarm();
+        let outcome = reply.unwrap_or_else(|_| {
+            Err(connection_closed_error(
+                "The engine connection closed before answering.",
+            ))
+        })?;
+        Ok(outcome.result)
+    }
 }
 
 pub(crate) struct SequenceSpec {
@@ -298,7 +364,79 @@ impl EngineLink {
             EngineLinkError::Transport("engine link stopped before hello".to_owned())
         })??;
 
-        Ok((Self { admission, tasks }, hello_result))
+        let timeouts = hello_result
+            .timeouts
+            .iter()
+            .map(|limit| (limit.key.clone(), limit.clone()))
+            .collect();
+        let hello = Arc::new(HelloMetadata { timeouts });
+
+        Ok((
+            Self {
+                admission,
+                tasks,
+                hello,
+            },
+            hello_result,
+        ))
+    }
+
+    /// Returns the positive millisecond timeout resolved by the engine for
+    /// `setting_key` during `hello`, if finite and `>= 1`.
+    #[must_use]
+    pub fn resolved_timeout_ms(&self, setting_key: &str) -> Option<u64> {
+        self.hello
+            .timeouts
+            .get(setting_key)
+            .and_then(|limit| limit.value.as_u64())
+            .filter(|&ms| ms >= 1)
+    }
+
+    /// Marks this link as shared across independent callers so untargeted
+    /// engine warnings are never broadcast across callers.
+    pub fn mark_shared_across_callers(&self) {
+        self.admission.mark_shared_across_callers();
+    }
+
+    /// Submits a catalog operation synchronously to the engine actor and
+    /// returns a [`SupervisedEngineCall`] whose lifetime is detached from the
+    /// initiating MCP request future (spec #4770, issue 4834).
+    ///
+    /// Preserves `#4870`'s local admission bounds, FIFO queueing, queued
+    /// deadline subtraction, and `max_calls_in_flight` place-holding verbatim.
+    ///
+    /// # Errors
+    ///
+    /// Returns `connection_overloaded` past local bounds or `connection_lost`
+    /// once closed.
+    pub fn start_supervised_call(
+        &self,
+        method: &str,
+        arguments: Map<String, Value>,
+        trace: TraceContext,
+        progress: Option<mpsc::Sender<ProgressUpdate>>,
+        meta: CallMeta,
+    ) -> Result<SupervisedEngineCall, ErrorObject> {
+        let explicit_timeout = ExplicitTimeout::parse(&arguments);
+        let run_id = arguments
+            .get("run_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let params = attach_trace_meta(arguments, trace);
+        let (req_id, reply_rx) = self.admission.submit(
+            method,
+            params,
+            explicit_timeout,
+            meta,
+            run_id,
+            progress,
+            None,
+        )?;
+        Ok(SupervisedEngineCall {
+            req_id,
+            admission: Arc::clone(&self.admission),
+            reply_rx,
+        })
     }
 
     /// Invokes a catalog operation on the engine.

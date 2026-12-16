@@ -38,9 +38,10 @@ use tokio_util::task::TaskTracker;
 use url::Url;
 
 use super::TransportError;
+use crate::continuation::{ContinuationStore, HttpCallerAuth};
 use crate::engine::SharedEngineConnector;
 use crate::oauth::{OAuthMetadataFetcher, OAuthResourceServer};
-use crate::server::{McpServer, ServerOptions};
+use crate::server::{McpServer, ServerOptions, StatelessContinuationState};
 
 /// The Streamable HTTP endpoint path for MCP requests.
 pub const MCP_HTTP_PATH: &str = "/mcp";
@@ -390,6 +391,7 @@ struct HttpServingState<H: rmcp::ServerHandler + Send + Sync + 'static = McpServ
     cancellation: CancellationToken,
     mcp_service: StreamableHttpService<H, LocalSessionManager>,
     stateless_link: Option<Arc<tokio::sync::OnceCell<crate::engine::EngineLink>>>,
+    stateless_continuations: Option<Arc<StatelessContinuationState>>,
 }
 
 impl BoundHttpServer<McpServer> {
@@ -405,17 +407,26 @@ impl BoundHttpServer<McpServer> {
         connector: SharedEngineConnector,
     ) -> Result<Self, TransportError> {
         let stateless_link = Arc::new(tokio::sync::OnceCell::new());
+        let stateless_continuations = options.continuation.as_ref().map(|cfg| {
+            Arc::new(StatelessContinuationState {
+                store: Arc::new(ContinuationStore::new(cfg.clone())),
+                tasks: TaskTracker::new(),
+            })
+        });
         let factory_link = Arc::clone(&stateless_link);
+        let factory_continuations = stateless_continuations.clone();
         Self::bind_service_inner(
             config,
             move || {
-                Ok(McpServer::with_connector_and_stateless_link(
+                Ok(McpServer::with_connector_and_stateless_state(
                     options.clone(),
                     connector.clone(),
                     Some(Arc::clone(&factory_link)),
+                    factory_continuations.clone(),
                 ))
             },
             Some(stateless_link),
+            stateless_continuations,
         )
         .await
     }
@@ -434,13 +445,14 @@ impl<H: rmcp::ServerHandler + Send + Sync + 'static> BoundHttpServer<H> {
         config: HttpServerConfig,
         factory: impl Fn() -> Result<H, std::io::Error> + Send + Sync + 'static,
     ) -> Result<Self, TransportError> {
-        Self::bind_service_inner(config, factory, None).await
+        Self::bind_service_inner(config, factory, None, None).await
     }
 
     async fn bind_service_inner(
         config: HttpServerConfig,
         factory: impl Fn() -> Result<H, std::io::Error> + Send + Sync + 'static,
         stateless_link: Option<Arc<tokio::sync::OnceCell<crate::engine::EngineLink>>>,
+        stateless_continuations: Option<Arc<StatelessContinuationState>>,
     ) -> Result<Self, TransportError> {
         #[expect(
             clippy::disallowed_types,
@@ -478,6 +490,7 @@ impl<H: rmcp::ServerHandler + Send + Sync + 'static> BoundHttpServer<H> {
             cancellation: config.cancellation,
             mcp_service,
             stateless_link,
+            stateless_continuations,
         });
         Ok(Self {
             listener,
@@ -556,6 +569,13 @@ impl<H: rmcp::ServerHandler + Send + Sync + 'static> BoundHttpServer<H> {
             .and_then(tokio::sync::OnceCell::get)
         {
             link.close().await;
+        }
+        if let Some(cont) = self.state.stateless_continuations.as_deref() {
+            cont.store.mark_all_running_lost(
+                "The MCP HTTP server stopped before confirming the continued call's outcome.",
+            );
+            cont.tasks.close();
+            cont.tasks.wait().await;
         }
         Ok(())
     }
@@ -705,15 +725,18 @@ impl<H: rmcp::ServerHandler + Send + Sync + 'static> HttpServingState<H> {
             return plain_error(StatusCode::NOT_FOUND, "Not Found");
         }
 
-        if let Some(unauthorized) = self
+        let caller_auth = match self
             .check_auth(request.uri().query(), request.headers())
             .await
         {
-            return unauthorized;
-        }
+            Ok(auth) => auth,
+            Err(unauthorized) => return *unauthorized,
+        };
 
-        // Enforce no token passthrough (ADRs 0017, 0067; ticket #1367): strip
-        // `Authorization` at the HTTP boundary before dispatching to `McpServer`.
+        // Attach verified caller metadata (never the raw bearer token) so
+        // `McpServer` can enforce per-caller isolation on continuation handles,
+        // then strip `Authorization` at the HTTP boundary (ADRs 0017, 0067).
+        request.extensions_mut().insert(caller_auth);
         request.headers_mut().remove(header::AUTHORIZATION);
 
         self.mcp_service.handle(request).await
@@ -723,56 +746,51 @@ impl<H: rmcp::ServerHandler + Send + Sync + 'static> HttpServingState<H> {
         &self,
         query: Option<&str>,
         headers: &HeaderMap,
-    ) -> Option<Response<BoxBody<Bytes, Infallible>>> {
+    ) -> Result<HttpCallerAuth, Box<Response<BoxBody<Bytes, Infallible>>>> {
         let query_token = query_carries_token(query);
+        let deny = |challenge: &str, msg: &str| Box::new(unauthorized_bearer(challenge, msg));
         match &self.auth {
             HttpAuth::LaunchToken(expected) => match bearer_token(headers) {
                 None => {
                     self.record_refusal(RefusalReason::TokenMissing).await;
-                    Some(unauthorized_bearer(
+                    Err(deny(
                         "Bearer",
                         "a bearer token is required in `Authorization: Bearer`",
                     ))
                 }
                 Some(_) if query_token => {
                     self.record_refusal(RefusalReason::TokenWrong).await;
-                    Some(unauthorized_bearer(
-                        "Bearer",
-                        "tokens in the query string are refused",
-                    ))
+                    Err(deny("Bearer", "tokens in the query string are refused"))
                 }
                 Some(given) if !same_token(given, expected.expose_secret()) => {
                     self.record_refusal(RefusalReason::TokenWrong).await;
-                    Some(unauthorized_bearer(
-                        "Bearer",
-                        "the bearer token was refused",
-                    ))
+                    Err(deny("Bearer", "the bearer token was refused"))
                 }
-                Some(_) => None,
+                Some(_) => Ok(HttpCallerAuth::LaunchToken),
             },
             HttpAuth::OAuth(oauth) => {
                 if query_token {
                     self.record_refusal(RefusalReason::TokenWrong).await;
-                    let challenge = oauth.www_authenticate(None);
-                    return Some(unauthorized_bearer(
-                        &challenge,
+                    return Err(deny(
+                        &oauth.www_authenticate(None),
                         "tokens in the query string are refused",
                     ));
                 }
                 let Some(token) = bearer_token(headers) else {
                     self.record_refusal(RefusalReason::TokenMissing).await;
-                    let challenge = oauth.www_authenticate(None);
-                    return Some(unauthorized_bearer(
-                        &challenge,
+                    return Err(deny(
+                        &oauth.www_authenticate(None),
                         "an OAuth 2.1 bearer token is required in `Authorization: Bearer`",
                     ));
                 };
                 match oauth.verify_bearer(token).await {
-                    Ok(_verified) => None,
+                    Ok(verified) => Ok(HttpCallerAuth::OAuth(verified)),
                     Err(rejection) => {
                         self.record_refusal(RefusalReason::TokenWrong).await;
-                        let challenge = oauth.www_authenticate(Some(&rejection));
-                        Some(unauthorized_bearer(&challenge, rejection.description()))
+                        Err(deny(
+                            &oauth.www_authenticate(Some(&rejection)),
+                            rejection.description(),
+                        ))
                     }
                 }
             }

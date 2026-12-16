@@ -263,8 +263,36 @@ pub struct VerifiedToken {
     pub issuer: String,
     /// Optional subject (`sub`).
     pub subject: Option<String>,
+    /// Optional JWT ID (`jti`) for local token revocation checks.
+    pub jti: Option<String>,
     /// Verified expiration timestamp (`exp`, Unix epoch seconds).
     pub expires_at: u64,
+}
+
+/// Local, zero-egress revocation hook checked on every OAuth bearer token
+/// verification after signature and `exp`/`nbf` validation (ADR 0043;
+/// spec #4770 D3, issue 4834).
+pub trait TokenRevocationChecker: Send + Sync + 'static {
+    /// Returns `true` when `token` has been revoked before its `exp`.
+    fn is_revoked(&self, token: &VerifiedToken) -> bool;
+}
+
+/// Newtype hiding dynamic dispatch for a [`TokenRevocationChecker`] (STYLE.md).
+#[derive(Clone)]
+pub struct SharedRevocationChecker(Arc<dyn TokenRevocationChecker>);
+
+impl SharedRevocationChecker {
+    /// Wraps `checker` in a cheaply cloneable [`SharedRevocationChecker`].
+    #[must_use]
+    pub fn new(checker: impl TokenRevocationChecker) -> Self {
+        Self(Arc::new(checker))
+    }
+
+    /// Returns `true` when `token` has been revoked.
+    #[must_use]
+    pub fn is_revoked(&self, token: &VerifiedToken) -> bool {
+        self.0.is_revoked(token)
+    }
 }
 
 /// Why an incoming OAuth 2.1 bearer token was rejected. Never quotes the token.
@@ -291,6 +319,9 @@ pub enum TokenRejection {
     /// No signing key in the issuer's JWKS verified the token signature.
     #[error("token signature verification failed")]
     InvalidSignature,
+    /// The token was revoked before its `exp` timestamp.
+    #[error("token has been revoked")]
+    Revoked,
     /// The issuer's discovery metadata or JWKS could not be fetched or validated.
     #[error("authorization server keys unavailable")]
     JwksUnavailable,
@@ -308,6 +339,7 @@ impl TokenRejection {
             Self::Expired => "token is expired",
             Self::NotYetValid => "token is not yet valid",
             Self::InvalidSignature => "token signature verification failed",
+            Self::Revoked => "token has been revoked",
             Self::JwksUnavailable => "authorization server keys unavailable",
         }
     }
@@ -320,6 +352,7 @@ pub struct OAuthResourceServer {
     metadata_json: Bytes,
     fetcher: SharedOAuthMetadataFetcher,
     now: EpochSecondsClock,
+    revocation: Option<SharedRevocationChecker>,
     cache: RwLock<Option<CachedJwks>>,
     refresh_lock: Mutex<()>,
 }
@@ -358,9 +391,18 @@ impl OAuthResourceServer {
             metadata_json,
             fetcher,
             now,
+            revocation: None,
             cache: RwLock::new(None),
             refresh_lock: Mutex::new(()),
         }
+    }
+
+    /// Attaches a local zero-egress [`SharedRevocationChecker`] evaluated on
+    /// every incoming bearer token after signature and expiry checks (ADR 0043).
+    #[must_use]
+    pub fn with_revocation_checker(mut self, checker: SharedRevocationChecker) -> Self {
+        self.revocation = Some(checker);
+        self
     }
 
     /// Public `Host` authority derived from the configured OAuth audience, if any.
@@ -430,22 +472,28 @@ impl OAuthResourceServer {
 
         // Verify signature against cached JWKS; refresh once on cache miss or unknown kid.
         let keys = self.current_keys(now, false).await?;
-        if verify_against_keys(&parsed, &keys) {
-            return Ok(VerifiedToken {
+        let signature_ok = if verify_against_keys(&parsed, &keys) {
+            true
+        } else {
+            // Refresh once if the token's key may have been rotated.
+            let refreshed = self.current_keys(now, true).await?;
+            verify_against_keys(&parsed, &refreshed)
+        };
+        if signature_ok {
+            let verified = VerifiedToken {
                 issuer: self.config.issuer.clone(),
                 subject: parsed.claims.sub,
+                jti: parsed.claims.jti,
                 expires_at: exp,
-            });
-        }
-
-        // Refresh once if the token's key may have been rotated.
-        let refreshed = self.current_keys(now, true).await?;
-        if verify_against_keys(&parsed, &refreshed) {
-            return Ok(VerifiedToken {
-                issuer: self.config.issuer.clone(),
-                subject: parsed.claims.sub,
-                expires_at: exp,
-            });
+            };
+            if self
+                .revocation
+                .as_ref()
+                .is_some_and(|checker| checker.is_revoked(&verified))
+            {
+                return Err(TokenRejection::Revoked);
+            }
+            return Ok(verified);
         }
 
         Err(TokenRejection::InvalidSignature)
@@ -655,6 +703,8 @@ struct JwtClaims {
     nbf: Option<u64>,
     #[serde(default)]
     sub: Option<String>,
+    #[serde(default)]
+    jti: Option<String>,
 }
 
 struct ParsedJwt {

@@ -946,6 +946,28 @@ export type OverloadedBound = "pending_calls" | "queued_write_bytes";
  */
 export type SocialNetwork = "x" | "linkedin" | "facebook" | "instagram" | "youtube" | "tiktok" | "github" | "mastodon";
 /**
+ * Which continuation capacity Limit refused admission.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ContinuationCapacityLimit".
+ */
+export type ContinuationCapacityLimit = "max_concurrent_calls" | "max_retained_bytes";
+/**
+ * Why a continuation request was refused before execution.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ContinuationUnsupportedReason".
+ */
+export type ContinuationUnsupportedReason =
+  | "disabled"
+  | "operation_not_eligible"
+  | "use_run_id"
+  | "transport_not_isolated"
+  | "unbounded_execution"
+  | "insufficient_retention_window"
+  | "invalid_bound"
+  | "unconfigured_limits";
+/**
  * Where a Daemon or an Attached engine's private endpoint listens (ADR
  * 0024): a `0600` Unix socket on macOS and Linux, loopback TCP on
  * Windows.
@@ -5480,6 +5502,86 @@ export interface SocialProfile {
    * The profile's URL, resolved against the document's base URL.
    */
   value: string;
+}
+/**
+ * Typed details for [`CONTINUATION_CAPACITY_EXCEEDED`].
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ContinuationCapacityExceededDetails".
+ */
+export interface ContinuationCapacityExceededDetails {
+  /**
+   * Which configured continuation Limit was reached.
+   */
+  limit: ContinuationCapacityLimit;
+  /**
+   * The configured maximum value of that Limit.
+   */
+  max: number;
+}
+/**
+ * Typed details for [`CONTINUATION_EXPIRED`].
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ContinuationExpiredDetails".
+ */
+export interface ContinuationExpiredDetails {
+  /**
+   * Fixed RFC 3339 UTC timestamp at which retention expired.
+   */
+  expiresAt: string;
+}
+/**
+ * Typed details for [`CONTINUATION_NOT_FOUND`].
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ContinuationNotFoundDetails".
+ */
+export interface ContinuationNotFoundDetails {
+  /**
+   * Whether an underlying Effect's completion state may be uncertain.
+   */
+  uncertainEffect: boolean;
+}
+/**
+ * Typed details for [`CONTINUATION_OWNER_LOST`].
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ContinuationOwnerLostDetails".
+ */
+export interface ContinuationOwnerLostDetails {
+  /**
+   * Whether an underlying Effect's completion state is uncertain.
+   */
+  uncertainEffect: boolean;
+}
+/**
+ * Typed details for [`CONTINUATION_READ_CANCELLED`].
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ContinuationReadCancelledDetails".
+ */
+export interface ContinuationReadCancelledDetails {
+  /**
+   * The opaque continuation handle whose read wait stopped.
+   */
+  continuationId: string;
+  /**
+   * Fixed RFC 3339 UTC retention expiry (unchanged by the cancelled read).
+   */
+  expiresAt: string;
+}
+/**
+ * Typed details for [`CONTINUATION_UNSUPPORTED`].
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ContinuationUnsupportedDetails".
+ */
+export interface ContinuationUnsupportedDetails {
+  /**
+   * Structured reason why continuation was refused before execution.
+   */
+  reason: ContinuationUnsupportedReason;
 }
 /**
  * One cookie of a Session, carrying Playwright's fields with an RFC 3339

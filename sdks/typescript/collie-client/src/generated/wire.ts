@@ -56,6 +56,10 @@ export type CollieWireType =
   | "ConformanceResult"
   | "ConsoleLocation"
   | "ConsoleMessage"
+  | "ContinuationExpiredDetails"
+  | "ContinuationNotFoundDetails"
+  | "ContinuationOwnerLostDetails"
+  | "ContinuationReadCancelledDetails"
   | "Cookie"
   | "CpuReading"
   | "DaemonSetupResult"
@@ -422,6 +426,10 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "ConformanceResult": f("engine_version"),
     "ConsoleLocation": f("column_number", "line_number"),
     "ConsoleMessage": f(["location", t("ConsoleLocation")], "page_id"),
+    "ContinuationExpiredDetails": f("expires_at"),
+    "ContinuationNotFoundDetails": f("uncertain_effect"),
+    "ContinuationOwnerLostDetails": f("uncertain_effect"),
+    "ContinuationReadCancelledDetails": f("continuation_id", "expires_at"),
     "Cookie": f(["expires", "time"], "http_only", "same_site"),
     "CpuReading": f("tokio_busy"),
     "DaemonSetupResult": f(["completed_at", "time"]),

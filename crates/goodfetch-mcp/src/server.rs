@@ -7,6 +7,8 @@
 //! sentences of `instructions` naming the active profile and pointing to the
 //! docs resources and skills.
 
+mod continuation;
+
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -17,18 +19,22 @@ use rmcp::ErrorData as McpError;
 use rmcp::ServerHandler;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, GetSkillRequestParams,
-    GetSkillResult, Implementation, ListResourcesResult, ListSkillsResult, ListToolsResult,
-    PaginatedRequestParams, ProgressNotificationParam, ProtocolVersion, ReadResourceRequestParams,
-    ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ServerCapabilities,
-    ServerConfig, Tool,
+    GetSkillResult, Implementation, JsonObject, ListResourcesResult, ListSkillsResult,
+    ListToolsResult, PaginatedRequestParams, ProgressNotificationParam, ProtocolVersion,
+    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
+    ResourceContents, ServerCapabilities, ServerConfig, Tool,
 };
 use rmcp::service::{RequestContext, RoleServer};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use tokio::sync::{OnceCell, mpsc};
 use tokio_util::task::TaskTracker;
 
+use crate::continuation::{ContinuationConfig, ContinuationStore};
 use crate::engine::{CallMeta, EngineLink, ProgressUpdate, SharedEngineConnector};
-use crate::profiles::{CODE_MODE_OPERATION, ResolvedProfile};
+use crate::profiles::{
+    CODE_MODE_OPERATION, CONTINUATION_CANCEL_TOOL_NAME, CONTINUATION_READ_TOOL_NAME,
+    ResolvedProfile,
+};
 use crate::projection::{error_tool_result, success_tool_result};
 use crate::resources::{EXPORTS_URI_PREFIX, ResourceStore};
 use crate::revisions;
@@ -107,6 +113,10 @@ pub struct ServerOptions {
     pub profile: ResolvedProfile,
     /// Embedded docs resources and rendered skills served over MCP (#1371).
     pub resources: ResourceStore,
+    /// Optional MCP call continuation configuration (`None` when
+    /// `mcp.continuation.enabled` is false -> zero allocation and zero added
+    /// tools; spec #4770, issue 4834).
+    pub continuation: Option<ContinuationConfig>,
 }
 
 impl ServerOptions {
@@ -119,8 +129,16 @@ impl ServerOptions {
             version,
             profile: ResolvedProfile::from_operations("fixture".to_owned(), Vec::new()),
             resources,
+            continuation: None,
         }
     }
+}
+
+/// Server-scoped continuation store and supervisor task tracker shared across
+/// stateless `2026-07-28` OAuth HTTP POSTs (spec #4770 D2, issue 4834).
+pub(crate) struct StatelessContinuationState {
+    pub(crate) store: Arc<ContinuationStore>,
+    pub(crate) tasks: TaskTracker,
 }
 
 enum SessionEngine {
@@ -139,10 +157,17 @@ struct SessionState {
     engine: SessionEngine,
     tasks: TaskTracker,
     exports: Mutex<ExportRegistry>,
+    continuations: Option<Arc<ContinuationStore>>,
+    stateless_continuations: Option<Arc<StatelessContinuationState>>,
 }
 
 impl Drop for SessionState {
     fn drop(&mut self) {
+        if let Some(store) = &self.continuations {
+            store.mark_all_running_lost(
+                "The MCP session disconnected before confirming the continued call's outcome.",
+            );
+        }
         match &self.engine {
             SessionEngine::Connected(link) => link.close_now(),
             SessionEngine::Lazy { link, .. } => {
@@ -166,12 +191,18 @@ impl McpServer {
     /// Creates an MCP server bound to an open [`EngineLink`].
     #[must_use]
     pub fn new(options: ServerOptions, engine: EngineLink) -> Self {
+        let continuations = options
+            .continuation
+            .as_ref()
+            .map(|cfg| Arc::new(ContinuationStore::new(cfg.clone())));
         Self {
             options: Arc::new(options),
             session: Arc::new(SessionState {
                 engine: SessionEngine::Connected(engine),
                 tasks: TaskTracker::new(),
                 exports: Mutex::new(ExportRegistry::default()),
+                continuations,
+                stateless_continuations: None,
             }),
         }
     }
@@ -182,18 +213,24 @@ impl McpServer {
     /// Streamable HTTP sessions (ADRs 0041, 0070).
     #[must_use]
     pub fn with_connector(options: ServerOptions, connector: SharedEngineConnector) -> Self {
-        Self::with_connector_and_stateless_link(options, connector, None)
+        Self::with_connector_and_stateless_state(options, connector, None, None)
     }
 
-    /// Like [`Self::with_connector`], also supplying a server-scoped shared
-    /// [`EngineLink`] cell for stateless `2026-07-28` HTTP requests so Runs
-    /// outlive a single HTTP POST while stateful sessions remain isolated.
+    /// Like [`Self::with_connector`], also supplying server-scoped shared
+    /// [`EngineLink`] and continuation state for stateless `2026-07-28` HTTP
+    /// requests so Runs and OAuth-isolated continuations outlive a single HTTP
+    /// POST while stateful sessions remain isolated.
     #[must_use]
-    pub(crate) fn with_connector_and_stateless_link(
+    pub(crate) fn with_connector_and_stateless_state(
         options: ServerOptions,
         connector: SharedEngineConnector,
         stateless_link: Option<Arc<OnceCell<EngineLink>>>,
+        stateless_continuations: Option<Arc<StatelessContinuationState>>,
     ) -> Self {
+        let continuations = options
+            .continuation
+            .as_ref()
+            .map(|cfg| Arc::new(ContinuationStore::new(cfg.clone())));
         Self {
             options: Arc::new(options),
             session: Arc::new(SessionState {
@@ -204,6 +241,8 @@ impl McpServer {
                 },
                 tasks: TaskTracker::new(),
                 exports: Mutex::new(ExportRegistry::default()),
+                continuations,
+                stateless_continuations,
             }),
         }
     }
@@ -234,6 +273,11 @@ impl McpServer {
         }
         self.session.tasks.close();
         self.session.tasks.wait().await;
+        if let Some(store) = &self.session.continuations {
+            store.mark_all_running_lost(
+                "The MCP server shut down before confirming the continued call's outcome.",
+            );
+        }
     }
 
     async fn engine_link(&self, is_stateless: bool) -> Result<&EngineLink, McpError> {
@@ -244,27 +288,92 @@ impl McpServer {
                 link,
                 stateless_link,
             } => {
-                let target = if is_stateless && let Some(shared) = stateless_link.as_deref() {
-                    shared
-                } else {
-                    link
-                };
+                let (target, shared) =
+                    if is_stateless && let Some(shared_cell) = stateless_link.as_deref() {
+                        (shared_cell, true)
+                    } else {
+                        (link, false)
+                    };
                 target
-                    .get_or_try_init(|| connector.connect())
+                    .get_or_try_init(|| async move {
+                        let connected = connector.connect().await?;
+                        if shared {
+                            connected.mark_shared_across_callers();
+                        }
+                        Ok(connected)
+                    })
                     .await
-                    .map_err(|err| McpError::internal_error(err.to_string(), None))
+                    .map_err(|err: crate::engine::EngineLinkError| {
+                        McpError::internal_error(err.to_string(), None)
+                    })
             }
         }
+    }
+
+    fn continuation_owner(
+        &self,
+        is_stateless: bool,
+    ) -> Option<(&Arc<ContinuationStore>, &TaskTracker)> {
+        if is_stateless && let Some(stateless) = self.session.stateless_continuations.as_deref() {
+            return Some((&stateless.store, &stateless.tasks));
+        }
+        self.session
+            .continuations
+            .as_ref()
+            .map(|store| (store, &self.session.tasks))
+    }
+
+    pub(super) fn spawn_progress_forwarder(
+        &self,
+        context: &RequestContext<RoleServer>,
+    ) -> (
+        Option<mpsc::Sender<ProgressUpdate>>,
+        Option<tokio::task::JoinHandle<()>>,
+    ) {
+        let Some(token) = context.meta.get_progress_token() else {
+            return (None, None);
+        };
+        let (tx, mut rx) = mpsc::channel::<ProgressUpdate>(PROGRESS_BUFFER);
+        let peer = context.peer.clone();
+        let handle = self.session.tasks.spawn(async move {
+            while let Some(update) = rx.recv().await {
+                let mut param = ProgressNotificationParam::new(token.clone(), update.progress)
+                    .with_message(update.message);
+                if let Some(total) = update.total {
+                    param = param.with_total(total);
+                }
+                if let Err(error) = peer.notify_progress(param).await {
+                    tracing::debug!(%error, "MCP progress notification failed");
+                    break;
+                }
+            }
+        });
+        (Some(tx), Some(handle))
     }
 }
 
 impl ServerHandler for McpServer {
     fn get_info(&self) -> ServerConfig {
-        let capabilities = ServerCapabilities::builder()
+        let mut capabilities = ServerCapabilities::builder()
             .enable_tools()
             .enable_resources()
             .enable_skills()
             .build();
+        if let Some(cont_cfg) = &self.options.continuation
+            && cont_cfg.limits.is_configured()
+            && let Some(eligible_tools) = self.options.profile.continuation_eligible_tools()
+        {
+            let mut experimental = capabilities.experimental.unwrap_or_default();
+            let discovery: JsonObject = serde_json::from_value(json!({
+                "read_tool": CONTINUATION_READ_TOOL_NAME,
+                "cancel_tool": CONTINUATION_CANCEL_TOOL_NAME,
+                "eligible_tools": eligible_tools,
+                "limits": cont_cfg.limits.discovery_json(),
+            }))
+            .expect("invariant: continuation discovery object serializes");
+            experimental.insert("goodfetch/continuation".to_owned(), discovery);
+            capabilities.experimental = Some(experimental);
+        }
         let mut info = ServerConfig::new(capabilities)
             .with_protocol_version(revisions::DEFAULT_HANDSHAKE_VERSION)
             .with_server_info(Implementation::new(
@@ -357,6 +466,26 @@ impl ServerHandler for McpServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
+        let is_stateless = context
+            .meta
+            .protocol_version()
+            .is_some_and(|v| v.as_str() >= ProtocolVersion::V_2026_07_28.as_str());
+
+        if request.name == CONTINUATION_READ_TOOL_NAME {
+            let arguments = request.arguments.unwrap_or_default();
+            return Ok(CallToolResponse::from(
+                self.handle_continuation_read(&arguments, &context, is_stateless)
+                    .await,
+            ));
+        }
+        if request.name == CONTINUATION_CANCEL_TOOL_NAME {
+            let arguments = request.arguments.unwrap_or_default();
+            return Ok(CallToolResponse::from(
+                self.handle_continuation_cancel(&arguments, &context, is_stateless)
+                    .await,
+            ));
+        }
+
         let Some(projected) = self.options.profile.get(&request.name) else {
             return Err(McpError::invalid_params(
                 format!("unknown tool `{}`", request.name),
@@ -370,31 +499,25 @@ impl ServerHandler for McpServer {
             tracestate: context.meta.get_tracestate().map(str::to_owned),
         };
 
-        let (progress_tx, forwarder) = match context.meta.get_progress_token() {
-            Some(token) => {
-                let (tx, rx) = mpsc::channel::<ProgressUpdate>(PROGRESS_BUFFER);
-                let peer = context.peer.clone();
-                let handle = self.session.tasks.spawn(async move {
-                    let mut rx = rx;
-                    while let Some(update) = rx.recv().await {
-                        let mut param =
-                            ProgressNotificationParam::new(token.clone(), update.progress)
-                                .with_message(update.message);
-                        if let Some(total) = update.total {
-                            param = param.with_total(total);
-                        }
-                        if let Err(error) = peer.notify_progress(param).await {
-                            tracing::debug!(%error, "MCP progress notification failed");
-                            break;
-                        }
-                    }
-                });
-                (Some(tx), Some(handle))
-            }
-            None => (None, None),
-        };
-
         let mut arguments = request.arguments.unwrap_or_default();
+
+        // Always strip MCP-only `continuation` before anything reaches the
+        // engine's `#[serde(deny_unknown_fields)]` param structs.
+        if let Some(continuation_arg) = arguments.remove("continuation") {
+            let tool_result = self
+                .call_tool_with_continuation(
+                    projected,
+                    arguments,
+                    &continuation_arg,
+                    trace,
+                    context,
+                    is_stateless,
+                )
+                .await?;
+            return Ok(CallToolResponse::from(tool_result));
+        }
+
+        let (progress_tx, forwarder) = self.spawn_progress_forwarder(&context);
 
         // No SDK handler or Hook in code crosses MCP (ADR 0104, issue 1516).
         if projected.operation == "crawl.start"
@@ -420,10 +543,6 @@ impl ServerHandler for McpServer {
             );
         }
 
-        let is_stateless = context
-            .meta
-            .protocol_version()
-            .is_some_and(|v| v.as_str() >= ProtocolVersion::V_2026_07_28.as_str());
         let engine = self.engine_link(is_stateless).await?;
         let meta = CallMeta {
             cancellable: projected.cancellable,

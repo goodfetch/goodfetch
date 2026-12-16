@@ -109,6 +109,10 @@ pub(super) struct WriterRx {
 /// `max_queued_write_bytes`, and [`WriteItem::Control`] items are bounded by
 /// active calls and at most one `events.subscribe` stream.
 pub(super) fn channel() -> (WriteQueue, WriterRx) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "externally bounded by Admission (max_pending_calls, max_queued_write_bytes) and active control messages (STYLE.md)"
+    )]
     let (sender, receiver) = mpsc::unbounded_channel();
     (WriteQueue { sender }, WriterRx { receiver })
 }

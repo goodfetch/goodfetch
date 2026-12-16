@@ -1139,6 +1139,10 @@ mod tests {
     /// Covers: story:7-56, story:7-25
     #[test]
     fn recorded_direct_plugin_appears_in_run_report_plugins() {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test opens SQLite directly to seed or inspect fixture database"
+        )]
         let connection = rusqlite::Connection::open_in_memory().unwrap();
         connection
             .execute_batch(
@@ -1181,6 +1185,10 @@ mod tests {
     /// Covers: story:7-214
     #[test]
     fn recorded_bridge_sink_and_container_time_appear_in_run_report() {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test opens SQLite directly to seed or inspect fixture database"
+        )]
         let connection = rusqlite::Connection::open_in_memory().unwrap();
         connection
             .execute_batch(

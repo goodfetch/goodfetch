@@ -88,6 +88,10 @@ fn crawl_row(run_id: &str) -> RunIndexRow {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test opens SQLite directly to seed or inspect fixture database"
+)]
 fn marker(path: &PathBuf) -> Option<Marker> {
     lowest_minor::read_sqlite(&Connection::open(path).unwrap(), RUN_INDEX.name).unwrap()
 }
@@ -126,6 +130,10 @@ fn a_newer_minor_that_adds_a_row_an_older_engine_reads_leaves_the_marker_unchang
 fn an_engine_that_finds_the_lowest_minor_raised_stops_using_the_index() {
     let (_folder, path) = index();
     write_as(&path, &older(), &row("older")).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     lowest_minor::write_sqlite(
         &Connection::open(&path).unwrap(),
         RUN_INDEX.name,
@@ -173,6 +181,10 @@ fn each_generated_refusal_of_the_run_index_gets_its_verdict(
     let opener = Opener::new(&RUN_INDEX, engine);
     let (_folder, path) = index();
     write_as(&path, &opener, &row("before")).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     lowest_minor::write_sqlite(
         &Connection::open(&path).unwrap(),
         RUN_INDEX.name,
@@ -255,6 +267,10 @@ fn engines_that_open_a_new_index_at_once_each_open_it() {
 fn a_read_answers_while_another_engine_holds_the_write_lock() {
     let (_folder, path) = index();
     write_as(&path, &older(), &row("written")).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let other_engine = Connection::open(&path).unwrap();
     other_engine.execute_batch("BEGIN IMMEDIATE").unwrap();
 

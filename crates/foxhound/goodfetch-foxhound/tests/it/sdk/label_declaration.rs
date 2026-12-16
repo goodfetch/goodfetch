@@ -47,6 +47,10 @@ fn an_enqueue_its_labels_schema_refuses_fails_with_payload_invalid() {
         let page = crawl
             .label(LabelDeclaration::new("page").payload(&visits))
             .unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test harness channel collecting finite observations"
+        )]
         let (refused_tx, mut refused_rx) = tokio::sync::mpsc::unbounded_channel();
         let enqueued_label = page.clone();
         crawl

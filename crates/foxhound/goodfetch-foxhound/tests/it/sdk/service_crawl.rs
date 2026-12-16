@@ -288,6 +288,10 @@ async fn run_service_call(
     cookie_url: &str,
     barrier: Option<Arc<CookieBarrier>>,
 ) -> (CrawlRunReport, Vec<Value>, Vec<String>) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test harness channel collecting finite observations"
+    )]
     let (tx, mut rx) = mpsc::unbounded_channel();
     let (crawl, label, cookie) = if kind == "listing" {
         listing_crawl(Some(tx), barrier)

@@ -12,6 +12,10 @@ use super::{TABLES, read, record};
 /// resumed crawl forces the same Label's tier again.
 #[test]
 fn the_declared_labels_read_back_as_the_start_recorded_them() {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let connection = Connection::open_in_memory().unwrap();
     for statement in TABLES.statements {
         connection.execute_batch(statement).unwrap();

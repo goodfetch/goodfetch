@@ -1327,6 +1327,10 @@ fn read_ledger_row(
     event_id: &str,
     channel: &str,
 ) -> (String, u32, Option<String>) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let conn = rusqlite::Connection::open(run_folder(env, run_id).join(RUN_FILE)).unwrap();
     let mut stmt = conn
         .prepare_cached(

@@ -254,6 +254,10 @@ fn the_store_records_its_formats_major_and_minor() {
             .unwrap();
     });
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let recorded: String = Connection::open(path(&env))
         .unwrap()
         .prepare_cached("SELECT version FROM format WHERE name = 'schedule-store'")
@@ -273,6 +277,10 @@ fn a_row_or_table_of_a_later_minor_is_left_as_it_is() {
             .await
             .unwrap();
     });
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     Connection::open(path(&env))
         .unwrap()
         .execute_batch(
@@ -293,6 +301,10 @@ fn a_row_or_table_of_a_later_minor_is_left_as_it_is() {
         assert_eq!(list(&store).await.unwrap(), vec![schedule("prices", 1)]);
     });
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let kept: (String, String) = Connection::open(path(&env))
         .unwrap()
         .prepare_cached(

@@ -167,7 +167,15 @@ fn a_record_is_refused_before_it_is_sent_and_fails_its_request_when_it_escapes()
     let notes = crawl
         .dataset(DatasetDeclaration::<Note>::new("notes").key(&["id"]))
         .unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test harness channel collecting finite observations"
+    )]
     let (failed, mut failures) = mpsc::unbounded_channel();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test harness channel collecting finite observations"
+    )]
     let (started, mut escaped_attempts) = mpsc::unbounded_channel();
     let (shelf, memos) = (products.clone(), notes.clone());
     crawl

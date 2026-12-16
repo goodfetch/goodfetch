@@ -315,6 +315,10 @@ impl<'a> File<'a> {
             };
         match self.vfs {
             Some(vfs) => Connection::open_with_flags_and_vfs(self.path, flags, vfs),
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "sqlite_store::File::connect is the canonical SQLite opener for engine stores"
+            )]
             None => Connection::open_with_flags(self.path, flags),
         }
     }

@@ -19,6 +19,10 @@ const FOXHOUND: &str = env!("CARGO_BIN_EXE_goodfetch-foxhound");
 const PUSHED_INTO: [&str; 4] = ["pages", "books", "items", "links"];
 
 /// The Run file of `run_id` in `env`'s home, opened.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test opens SQLite directly to seed or inspect fixture database"
+)]
 pub(crate) fn run_file(env: &TestEnv, run_id: &str) -> rusqlite::Connection {
     rusqlite::Connection::open(goodfetch_test_client::HomeLayout::of(env.home()).run_file(run_id))
         .unwrap()

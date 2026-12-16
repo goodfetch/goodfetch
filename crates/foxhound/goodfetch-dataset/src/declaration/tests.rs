@@ -88,6 +88,10 @@ fn a_refused_push_validates_each_of_its_records_once() {
 /// read.
 #[test]
 fn a_run_file_no_crawl_wrote_declares_no_dataset() {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let unwritten = Connection::open_in_memory().unwrap();
 
     let declared = Declarations::read(&unwritten).unwrap();

@@ -63,6 +63,10 @@ fn leased(n: u64, domains: u64) -> Leased {
 /// What a crawl keeps as it opens on an empty run file, within `budget`
 /// bytes, every pending work item in memory.
 fn kept(budget: u64) -> Kept {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let connection = Connection::open_in_memory().unwrap();
     for statement in work_items::TABLES.statements {
         connection.execute_batch(statement).unwrap();

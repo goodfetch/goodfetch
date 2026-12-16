@@ -361,6 +361,10 @@ fn open_read_only(run_file: &Path, vfs: Option<&str>) -> rusqlite::Result<Connec
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = match vfs {
         Some(vfs) => Connection::open_with_flags_and_vfs(run_file, flags, vfs)?,
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "canonical read-only opener for offline partition handoff stores; applies BUSY_TIMEOUT"
+        )]
         None => Connection::open_with_flags(run_file, flags)?,
     };
     conn.busy_timeout(BUSY_TIMEOUT)?;
@@ -374,6 +378,10 @@ pub(super) fn open_read_write_no_create(
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = match vfs {
         Some(vfs) => Connection::open_with_flags_and_vfs(run_file, flags, vfs)?,
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "canonical read-write opener for offline partition handoff stores; applies NO_CKPT_ON_CLOSE and BUSY_TIMEOUT"
+        )]
         None => Connection::open_with_flags(run_file, flags)?,
     };
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;

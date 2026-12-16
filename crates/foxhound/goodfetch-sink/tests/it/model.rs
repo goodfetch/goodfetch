@@ -69,6 +69,10 @@ impl Destination {
     /// logging each write to `log`.
     fn sink(&self, log: &Log) -> Logged {
         let handle = match self {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test opens SQLite directly to seed or inspect fixture database"
+            )]
             Self::Sqlite(path) => Handle::Sqlite(Box::new(SqliteSink::new(
                 Connection::open(path).unwrap(),
                 TARGET,

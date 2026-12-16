@@ -126,6 +126,10 @@ fn a_hundred_thousand_seed_sites_keep_the_run_states_heap_within_its_budget() {
     // the file does not hold. The run file's connection, and its page
     // cache, are SQLite's: what stays is the Run state memory holds.
     drop(connection);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let connection = Connection::open(env.folder().join("run.sqlite")).unwrap();
     let first = Url::parse(&site(0)).unwrap();
     let answers = (

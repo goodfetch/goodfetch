@@ -30,6 +30,8 @@ disallowed-methods = [
   { path = "tokio::runtime::Builder::new_current_thread", reason = "build a runtime through goodfetch-runtime (ADRs 0060 and 0081)", allow-invalid = true },
   { path = "tokio::runtime::Builder::new_multi_thread", reason = "build a runtime through goodfetch-runtime (ADRs 0060 and 0081)", allow-invalid = true },
   { path = "tokio::task::block_in_place", reason = "never block an async worker (ADR 0060)", allow-invalid = true },
+  # Channels carry explicit backpressure unless externally bounded (STYLE.md).
+  { path = "tokio::sync::mpsc::unbounded_channel", reason = "use a bounded tokio::sync::mpsc::channel with explicit backpressure unless externally bounded (STYLE.md)", allow-invalid = true },
   # Only the three writers touch stdout and stderr; stdin only through the transport.
   { path = "std::io::stdout", reason = "only the protocol transport, the CLI's output writer and the tracing writer touch stdout (STYLE.md)" },
   { path = "std::io::stderr", reason = "only the protocol transport, the CLI's output writer and the tracing writer touch stderr (STYLE.md)" },
@@ -64,6 +66,7 @@ disallowed-methods = [
   { path = "rustls_pki_types::UnixTime::now", reason = "read time through the Clock handle; build a UnixTime from Clock::wall (ADR 0059)", allow-invalid = true },
   { path = "web_bot_auth::message_signatures::MessageSigner::generate_signature_headers_content", reason = "it dates the signature by the wall clock itself: only an `identified` Session's signer calls it (ADRs 0045 and 0059)", allow-invalid = true },
   { path = "ulid::Ulid::new", reason = "make IDs through the Clock and Entropy handles (ADR 0059)", allow-invalid = true },
+  { path = "ulid::Ulid::from_parts", reason = "make IDs through the Clock and Entropy handles (ADR 0059)", allow-invalid = true },
   { path = "goodfetch_engine::clock::Clock::paused", reason = "the Clock's test version is for tests and bench targets (ADR 0059)", allow-invalid = true },
   { path = "goodfetch_engine::clock::Clock::paused_with_jump", reason = "the Clock's test version is for tests and bench targets (ADRs 0059 and 0060)", allow-invalid = true },
   { path = "goodfetch_engine::clock::WallClockControl::new", reason = "wall-clock jump control is for tests and simulations (ADR 0060)", allow-invalid = true },
@@ -72,8 +75,17 @@ disallowed-methods = [
   { path = "std::env::var_os", reason = "only main reads the environment (ADR 0059)" },
   { path = "std::env::vars", reason = "only main reads the environment (ADR 0059)" },
   { path = "std::env::vars_os", reason = "only main reads the environment (ADR 0059)" },
-  # A SQLite file switches journal mode only through goodfetch-engine's `sqlite_wal` module (#1773).
+  # A SQLite file switches journal mode only through goodfetch-engine's `sqlite_wal` module (#1773),
+  # and opens through the central SQLite store helpers so busy timeouts, WAL entry, and pragmas stay consistent.
   { path = "rusqlite::Connection::pragma_update_and_check", reason = "switch a file to WAL through goodfetch-engine's sqlite_wal::enter: SQLite answers a switch beside another connection busy at once, never waiting its busy timeout (STYLE.md)", allow-invalid = true },
+  { path = "rusqlite::Connection::open", reason = "open SQLite files through the central sqlite_store / sqlite_wal helpers so WAL mode, busy timeout, and durability pragmas apply consistently", allow-invalid = true },
+  { path = "rusqlite::Connection::open_with_flags", reason = "open SQLite files through the central sqlite_store / sqlite_wal helpers so WAL mode, busy timeout, and durability pragmas apply consistently", allow-invalid = true },
+  { path = "rusqlite::Connection::open_in_memory", reason = "open SQLite connections through the central store helpers rather than ad-hoc rusqlite::Connection::open_in_memory calls", allow-invalid = true },
+  { path = "rusqlite::Connection::open_in_memory_with_flags", reason = "open SQLite connections through the central store helpers rather than ad-hoc rusqlite::Connection::open_in_memory_with_flags calls", allow-invalid = true },
+  # Atomic file replacement goes through `goodfetch-saved-file::PartialSave` / `goodfetch_saved_file::persist`
+  # so Windows rename semantics (`FILE_RENAME_FLAG_POSIX_SEMANTICS`, #3515) and fsync durability apply.
+  { path = "tempfile::NamedTempFile::persist", reason = "write atomic files through goodfetch-saved-file::PartialSave / goodfetch_saved_file::persist so Windows rename semantics (#3515) and durability apply", allow-invalid = true },
+  { path = "tempfile::NamedTempFile::persist_noclobber", reason = "write atomic files through goodfetch-saved-file::PartialSave / goodfetch_saved_file::persist so Windows rename semantics (#3515) and durability apply", allow-invalid = true },
   # An HTML parse goes through one counted function (ADR 0140); `dom_query`'s
   # are under `disallowed-types`.
   # A page is parsed once, in the Page analysis (ADR 0138): each call of the
@@ -160,6 +172,8 @@ disallowed-methods = [
 ]
 
 disallowed-types = [
+  # Authenticated encryption goes through `goodfetch-engine::run_key::sealing` (ADRs 0015 and 0035).
+  { path = "chacha20poly1305::XChaCha20Poly1305", reason = "route authenticated encryption through goodfetch-engine::run_key::sealing (ADRs 0015 and 0035)", allow-invalid = true },
   # An HTML parse goes through `CountedWork::parse_html` (ADR 0140). This type,
   # and not `dom_query::Document::from`: that call resolves to the trait's
   # `From::from`, which Clippy cannot single out, and naming the type catches

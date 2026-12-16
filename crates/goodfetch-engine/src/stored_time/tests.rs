@@ -6,6 +6,10 @@ use super::StoredTime;
 
 #[test]
 fn a_point_in_time_is_kept_as_rfc3339_text_in_utc_and_read_back() {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let connection = Connection::open_in_memory().unwrap();
     let at = SystemTime::UNIX_EPOCH + Duration::from_millis(1_795_091_400_250);
 
@@ -23,6 +27,10 @@ fn a_point_in_time_is_kept_as_rfc3339_text_in_utc_and_read_back() {
 
 #[test]
 fn text_that_is_no_point_in_time_fails_to_read() {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let connection = Connection::open_in_memory().unwrap();
 
     let read = connection

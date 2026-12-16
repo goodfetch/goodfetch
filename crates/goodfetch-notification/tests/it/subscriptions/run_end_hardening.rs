@@ -319,6 +319,10 @@ secret = "env:HOOK_SECRET"
             0,
             "egress.no_private_endpoints must prevent every outbound connection"
         );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test opens SQLite directly to seed or inspect fixture database"
+        )]
         let db = Connection::open(run_sqlite_path(&env, "priv-refused-run")).unwrap();
         let ledger_rows: i64 = db
             .prepare_cached("SELECT COUNT(*) FROM notification_deliveries")
@@ -797,6 +801,10 @@ secret = "env:HOOK_SECRET"
                 assert_eq!(finished["result"]["lifecycle"], "finished");
             })
             .await;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test opens SQLite directly to seed or inspect fixture database"
+            )]
             let db = Connection::open(run_sqlite_path(env, "green-f2-run")).unwrap();
             let pos: i64 = db
                 .prepare_cached("SELECT journal_position FROM run")

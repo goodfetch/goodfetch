@@ -32,6 +32,10 @@ pub(crate) fn records(count: usize) -> Vec<Value> {
 /// A run file in memory holding the Datasets' tables and `books`
 /// declared, with its declarations.
 fn declared() -> (Connection, Datasets) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "benchmark opens throwaway SQLite fixture directly"
+    )]
     let connection = Connection::open_in_memory().expect("invariant: SQLite opens in memory");
     for statement in TABLES.statements {
         connection

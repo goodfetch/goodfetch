@@ -318,6 +318,10 @@ impl Program {
     /// and the first command sent for it, if any.
     pub(crate) fn effects(&self) -> Vec<(String, String, Option<String>)> {
         let file = HomeLayout::of(&self.home).run_file(RUN);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test opens SQLite directly to seed or inspect fixture database"
+        )]
         let connection = rusqlite::Connection::open(&file)
             .unwrap_or_else(|error| panic!("the run file {} opens: {error}", file.display()));
         #[expect(

@@ -1036,6 +1036,10 @@ async fn start_mcp_stdio(
 
     let (client_read, mut proxy_write) = tokio::io::duplex(256 * 1024);
     let (mut proxy_read, client_write) = tokio::io::duplex(256 * 1024);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test harness channel collecting finite observations"
+    )]
     let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let (stdin_tx, stdin_rx) = std::sync::mpsc::channel::<Vec<u8>>();
     let strict_error: Arc<goodfetch_engine::sync::Mutex<Option<String>>> =

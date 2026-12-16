@@ -73,6 +73,10 @@ fn learned() -> Learned {
 
 /// A run file with the tier choices' table.
 fn run_file() -> Connection {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let connection = Connection::open_in_memory().unwrap();
     for statement in tier_choice::TABLES.statements {
         connection.execute_batch(statement).unwrap();

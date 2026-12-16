@@ -238,7 +238,15 @@ fn the_unicode_record_round_trips_into_sqlite_byte_for_byte() {
 #[test]
 fn a_destination_the_engine_may_not_write_fails_the_sink() {
     let (_folder, file) = destination();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     drop(rusqlite::Connection::open(&file).unwrap());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let read_only =
         rusqlite::Connection::open_with_flags(&file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .unwrap();

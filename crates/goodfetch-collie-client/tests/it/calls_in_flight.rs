@@ -1304,6 +1304,10 @@ fn split_stream(stream: DuplexStream) -> (PeerLines, PeerWriter) {
 #[test]
 fn reconnect_resend_preserves_reduced_timeout_resets_cap_and_drops_effects() {
     goodfetch_test_support::runtime().block_on(async {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test harness channel collecting finite observations"
+        )]
         let (links_tx, mut links_rx) = mpsc::unbounded_channel();
         let network = Network::in_memory(RelinkDial(links_tx));
         let endpoint = exposed_endpoint();
@@ -1460,6 +1464,10 @@ fn reconnect_resend_preserves_reduced_timeout_resets_cap_and_drops_effects() {
 #[test]
 fn reconnect_rearms_resolved_default_timeout_freshly_on_drop() {
     goodfetch_test_support::runtime().block_on(async {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test harness channel collecting finite observations"
+        )]
         let (links_tx, mut links_rx) = mpsc::unbounded_channel();
         let network = Network::in_memory(RelinkDial(links_tx));
         let endpoint = exposed_endpoint();

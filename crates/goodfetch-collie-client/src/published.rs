@@ -230,6 +230,10 @@ impl Published {
     pub(crate) fn join(&self, interest: Interest) -> (Membership, Received) {
         // Unbounded, yet it holds at most `bound` events, which
         // [`Reader::take`] counts, and the end of the Subscription.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "externally bounded by ListenerQueue credits counted in Reader::take (STYLE.md)"
+        )]
         let (taken, receiver) = mpsc::unbounded_channel();
         let queue = Arc::new(Mutex::new(Queue::default()));
         let mut current = lock(&self.0.current);

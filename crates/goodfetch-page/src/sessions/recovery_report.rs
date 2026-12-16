@@ -376,6 +376,10 @@ mod tests {
 
     #[test]
     fn fill_reads_sqlite_persisted_reports_and_merges_with_in_memory_ledger() {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test opens SQLite directly to seed or inspect fixture database"
+        )]
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         assert!(load_persisted_reports(&conn).unwrap().is_empty());
 

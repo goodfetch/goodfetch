@@ -99,7 +99,7 @@ fn distribution_chromium_allows_empty_cache_noop_when_cft_has_no_build() {
     .expect("distribution Chromium fallback returns empty cache dir");
     assert_eq!(laid_out, cache_root);
     assert!(cache_root.is_dir());
-    assert!(names(&cache_root).is_empty());
+    assert_eq!(names(&cache_root), Vec::<String>::new());
 
     // Without distribution Chromium, a platform with no CfT build still fails with NoBuild.
     let err = chrome_for_testing_at_with(
@@ -133,7 +133,7 @@ fn distribution_chromium_allows_musl_noop_when_playwright_build_is_absent() {
     .expect("musl fallback returns empty cache dir when Playwright CfT is absent");
     assert_eq!(laid_out, cache_root);
     assert!(cache_root.is_dir());
-    assert!(names(&cache_root).is_empty());
+    assert_eq!(names(&cache_root), Vec::<String>::new());
 
     let err = chrome_for_testing_at_with(
         env.folder().join("strict-cache"),

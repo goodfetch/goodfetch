@@ -573,7 +573,7 @@ impl ReadBatchSnapshot {
     /// Carries the pinned bounds and `next_after_position` forward from `page`.
     pub fn continue_from(mut self, page: &BatchSnapshotPage) -> Self {
         self.params.through_delivery = Some(page.through_delivery);
-        self.params.through_digest = page.through_digest.clone();
+        self.params.through_digest.clone_from(&page.through_digest);
         self.params.through_positions = Some(page.total_positions);
         self.params.after_position = page.next_after_position;
         self

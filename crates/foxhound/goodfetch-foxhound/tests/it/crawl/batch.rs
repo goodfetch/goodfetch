@@ -232,7 +232,7 @@ fn release_gate(gate: &Arc<(Mutex<bool>, Condvar)>) {
 /// - retains immutable positions 0..=4 (including invalid and refused inputs);
 /// - proves duplicate correlation from Frontier admission identity with 1 fetch for B;
 /// - delivers fast B and B#frag while slow A is still held at the origin barrier;
-/// - resumes cleanly with a DeliveryCursor after disconnecting while A waits;
+/// - resumes cleanly with a `DeliveryCursor` after disconnecting while A waits;
 /// - reconciles all 5 positions in strict ascending order via count- and byte-bounded
 ///   `batch.snapshot`.
 ///

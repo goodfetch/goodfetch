@@ -67,6 +67,7 @@ use goodfetch_fetch_tier::{
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::session_pool::ServingSession;
 use goodfetch_protocol::governor::WorkKind;
+use goodfetch_protocol::page::SessionId;
 use goodfetch_session_pool::{
     Changes, Effect, PoolKey, PoolNotices, PoolSettings, SendsFrom, SessionPool, SettleOutcome,
     Wanted,
@@ -97,7 +98,8 @@ mod tally;
 pub(crate) mod teacher;
 
 pub(crate) use asks::{
-    Ask, Asked, Asking, Escalated, Message, PartitionCommand, PermitAsk, Question, mailbox,
+    Ask, Asked, Asking, Escalated, LendPhase, Message, PartitionCommand, PermitAsk, Question,
+    mailbox,
 };
 use budget::AnalysisBudget;
 pub(crate) use stored::{Opening, QueuedEnd, Ran, Stored, Unkeyed, Within};
@@ -159,6 +161,15 @@ pub(crate) enum Chosen {
     Racing(AttemptPlan),
 }
 
+/// A pinned browser cannot rotate, even when lending bars automatic reuse.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum PoolStatus {
+    #[default]
+    Ordinary,
+    Exempt,
+    Reserved,
+}
+
 /// A Session drawn from the pool for an attempt, as it runs in the
 /// browser, with its local addresses.
 pub(crate) struct DrawnSession {
@@ -167,9 +178,7 @@ pub(crate) struct DrawnSession {
     pub(crate) local: Local,
     /// The client it sends from.
     pub(crate) sends_from: SendsFrom,
-    /// Whether this Session's pool is exempt from rotation and retirement
-    /// (ADR 0056: a Profile directory used in place or a Borrowed browser).
-    pub(crate) exempt: bool,
+    pub(crate) status: PoolStatus,
     /// Whether this Session's pool holds a login (from `session.source`,
     /// `session.pool.sources`, or a Label's `login` step).
     pub(crate) holds_login: bool,
@@ -408,6 +417,9 @@ fn in_queue_order(mut waiting: Vec<Waiting>, bound: usize, in_order: bool) -> Ve
 /// The crawl's Run state, which its delivery loop owns.
 pub(crate) struct RunState {
     pool: SessionPool,
+    /// Browser holds, indexed by the exact attempt including its retry epoch.
+    browser_holds: HashMap<AttemptKey<String>, SessionId>,
+    pending_lends: BTreeMap<SessionId, PendingLend>,
     learned: Learned,
     latencies: Latencies,
     /// Its requests by state. Each value of the Run's progress shares the
@@ -438,6 +450,12 @@ pub(crate) struct RunState {
     transport_refusals: BTreeSet<String>,
     /// Per-Run pending-analysis byte budget gating Lease issuance (spec #2194).
     analysis_budget: AnalysisBudget,
+}
+
+struct PendingLend {
+    request: std::sync::Weak<asks::LendRequest>,
+    /// Taken once the Session is exclusive, before binding begins.
+    ready: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 /// The Sessions an ended attempt held, passed to [`RunState::settle_sessions`].
@@ -515,6 +533,8 @@ impl RunState {
     ) -> Self {
         Self {
             pool,
+            browser_holds: HashMap::new(),
+            pending_lends: BTreeMap::new(),
             learned: Learned::from(choices),
             latencies: Latencies::default(),
             tally: Arc::new(tally),
@@ -538,6 +558,8 @@ impl RunState {
     ) -> Self {
         Self {
             pool,
+            browser_holds: HashMap::new(),
+            pending_lends: BTreeMap::new(),
             learned: Learned::from(choices),
             latencies: Latencies::default(),
             tally: Arc::new(tally),
@@ -1205,11 +1227,16 @@ impl RunState {
     /// queues, when the loop waited for the write itself.
     pub(crate) async fn answer(&mut self, question: Question) -> Option<Vec<Waiting>> {
         let ask = match question {
+            Question::Lend { request, phase } => {
+                self.lend(request, phase).await;
+                return None;
+            }
             Question::Stored(ask) => *ask,
             Question::Escalated { escalated, answer } => {
                 let drawn = self.escalated(&escalated);
                 // The attempt no longer waits for it: it served nothing.
                 if let Err(drawn) = answer.send(drawn) {
+                    self.browser_holds.remove(&escalated.attempt);
                     self.pool.settle(
                         &drawn.session,
                         &escalated.domain_key,
@@ -1217,6 +1244,7 @@ impl RunState {
                         &escalated.settings,
                         escalated.now,
                     );
+                    self.resolve_lends();
                 }
                 return None;
             }
@@ -1230,6 +1258,73 @@ impl RunState {
         Some(self.added(added, committed))
     }
 
+    async fn lend(&mut self, request: std::sync::Weak<asks::LendRequest>, phase: LendPhase) {
+        self.resolve_lends();
+        let Some(caller) = request.upgrade() else {
+            return;
+        };
+        let session = &caller.session;
+        if self.browser_holds.get(&caller.attempt) != Some(session) || caller.lease.check().is_err()
+        {
+            return;
+        }
+        match phase {
+            LendPhase::Reserve(ready) => {
+                if self.pool.reserve_for_lend(session) {
+                    self.pending_lends.insert(
+                        session.clone(),
+                        PendingLend {
+                            request,
+                            ready: Some(ready),
+                        },
+                    );
+                    self.resolve_lends();
+                }
+            }
+            LendPhase::Bound(answer) => {
+                if !self.pending_lends.get(session).is_some_and(|pending| {
+                    pending.ready.is_none() && pending.request.ptr_eq(&request)
+                }) {
+                    return;
+                }
+                let session = session.clone();
+                drop(caller);
+                self.pending_lends.remove(&session);
+                let Some(changes) = self.pool.lend_changes(&session) else {
+                    self.pool.finish_reservation(&session, false);
+                    return;
+                };
+                let result = self.stored.commit_lend(changes, request).await;
+                // A committed loan stays withdrawn even if its caller went
+                // away while the writer was acknowledging the transaction.
+                self.pool.finish_reservation(&session, result.is_ok());
+                let _ = answer.send(result);
+            }
+        }
+    }
+
+    /// The requester must still hold this Session even when its lease
+    /// outlives settlement. A cancelled bind frees the next draw too.
+    fn resolve_lends(&mut self) {
+        self.pending_lends.retain(|session, pending| {
+            let live = pending.request.upgrade().is_some_and(|caller| {
+                self.browser_holds.get(&caller.attempt) == Some(session)
+                    && caller.lease.check().is_ok()
+            });
+            if !live
+                || (self.pool.ready_to_lend(session)
+                    && pending
+                        .ready
+                        .take()
+                        .is_some_and(|ready| ready.send(()).is_err()))
+            {
+                self.pool.finish_reservation(session, false);
+                return false;
+            }
+            true
+        });
+    }
+
     /// Draws the Session whose client is its browser that an attempt which
     /// escalated from a Session's own transport runs again in (#2416), as
     /// `escalated` says: as a lease's draw does, so one already open serves
@@ -1237,6 +1332,7 @@ impl RunState {
     /// file as it keeps any draw. The attempt holds the browser-page place
     /// its page takes, so the draw may open a Session for it (#2178).
     fn escalated(&mut self, escalated: &Escalated) -> DrawnSession {
+        self.resolve_lends();
         let wanted = Wanted {
             domain_key: &escalated.domain_key,
             host: &escalated.host,
@@ -1251,12 +1347,18 @@ impl RunState {
                 escalated.now,
                 || true,
             )
-            .expect("invariant: a draw that holds a place always draws a Session");
-        self.drawn_session(
+            .or_else(|| self.pool.hold_refusal(&escalated.pool))
+            .expect("invariant: a draw holding a place gets a Session or a pinned refusal");
+        let drawn = self.drawn_session(
             (&escalated.labels, &escalated.pool),
             session,
             (SendsFrom::Browser, escalated.place.clone()),
-        )
+        );
+        if drawn.status != PoolStatus::Reserved {
+            self.browser_holds
+                .insert(escalated.attempt.clone(), drawn.session.id.clone());
+        }
+        drawn
     }
 
     /// Leases each pending work item of `asked`, by ID with the domain key
@@ -1535,11 +1637,15 @@ impl RunState {
     pub(crate) fn settle_sessions(
         &mut self,
         sessions: AttemptSessions<'_>,
-        waiting: &Waiting,
+        leased: &Leased,
         effect: Effect,
         pool_settings: &PoolSettings,
         now: SystemTime,
     ) -> (Changes, bool) {
+        let waiting = &leased.waiting;
+        if !self.browser_holds.is_empty() {
+            self.browser_holds.remove(&leased.attempt_key().owned());
+        }
         let (escalated_outcome, on_session, on_transport) = match sessions.escalated {
             Some(escalated) => (
                 Some(
@@ -1572,6 +1678,7 @@ impl RunState {
                 .pool
                 .settle(reader, &waiting.key, Effect::Neutral, pool_settings, now);
         }
+        self.resolve_lends();
         let changes = self.pool.changes();
         let settle_outcome = match escalated_outcome {
             Some(outcome) => outcome,
@@ -1703,6 +1810,7 @@ impl RunState {
         planned: Planned,
         attempt_bytes: AttemptBytes,
     ) -> Result<Drawn, Box<Planned>> {
+        self.resolve_lends();
         let (bodies, keep_reservation) = chosen_bodies(&planned.chosen);
         attempt_bytes.fit_plan(bodies, keep_reservation);
         let labels = drawing.labels;
@@ -1720,7 +1828,8 @@ impl RunState {
             .draw(key, &wanted, &drawing.settings, drawing.wall.0, || {
                 place = drawing.places.try_admit(WorkKind::BrowserPage);
                 place.is_some()
-            });
+            })
+            .or_else(|| self.pool.hold_refusal(key));
         let Some(session) = session else {
             attempt_bytes.release_all();
             return Err(Box::new(planned));
@@ -1762,6 +1871,10 @@ impl RunState {
                     self.drawn_session((labels, &reading), reader, untaken(SendsFrom::Transport))
                 });
         let Planned { leased, chosen, .. } = planned;
+        if sends_from == SendsFrom::Browser && session.status != PoolStatus::Reserved {
+            self.browser_holds
+                .insert(leased.attempt_key().owned(), session.session.id.clone());
+        }
         Ok(Drawn {
             leased,
             session,
@@ -1808,14 +1921,20 @@ impl RunState {
             local_cdp: None,
         };
         let local = self.pool.local_addresses(&session.id);
-        let exempt = sends_from == SendsFrom::Browser && self.pool.is_exempt(key);
+        let status = if sends_from != SendsFrom::Browser || !self.pool.is_exempt(key) {
+            PoolStatus::Ordinary
+        } else if self.pool.reserved_session(key).is_some() {
+            PoolStatus::Reserved
+        } else {
+            PoolStatus::Exempt
+        };
         let holds_login = labels.pool_holds_login(key);
         DrawnSession {
             session,
             in_browser,
             local,
             sends_from,
-            exempt,
+            status,
             holds_login,
         }
     }

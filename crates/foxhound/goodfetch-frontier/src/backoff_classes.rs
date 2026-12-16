@@ -7,7 +7,7 @@
 //!   proxy's, such as `net::ERR_TUNNEL_CONNECTION_FAILED`), or when it
 //!   forwarded the request itself and its response's `Proxy-Status` names
 //!   an error of its own; any other answer is the site's. It is the rule
-//!   Collie's page applies to the browser ([`goodfetch_page::party`]),
+//!   Collie's page applies to the browser ([`party`]),
 //!   applied to every tier's answer alike.
 //! - **The site's:** a 429 halves its domain's concurrency and backs it
 //!   off; a 502, 503 or 504, a refused or timed-out connection and an
@@ -21,7 +21,7 @@
 //!   answers, a 407 or a proxy nothing answers on, do neither.
 
 use goodfetch_engine::net_error::NetError;
-use goodfetch_page::{Party, ProxyAnswer, party};
+use goodfetch_engine::proxy_party::{Answer as ProxyAnswer, Party, party};
 
 /// What a request met: a response, or a network error and no response.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -16,7 +16,7 @@ use goodfetch_protocol::secret_reference::SecretReference;
 use goodfetch_protocol::secrets::SECRET_PROVIDERS_BW_COMMAND;
 use secrecy::SecretString;
 
-use crate::cli::{self, Answer, Cli};
+use crate::cli::{self, Answer, Cli, Meaning};
 
 /// What Bitwarden calls its CLI.
 const BW: &str = "bw";
@@ -119,17 +119,39 @@ const KNOWN: &[(&[&str], Meaning)] = &[
         ],
         Meaning::Missing,
     ),
-    (&["more than one result was found"], Meaning::Ambiguous),
-    (&["you are not logged in"], Meaning::LoggedOut),
-    (&["vault is locked"], Meaning::Locked),
+    (
+        &["more than one result was found"],
+        Meaning::Refused(
+            "Several Bitwarden items match this name; name the item by its ID in the reference.",
+        ),
+    ),
+    (
+        &["you are not logged in"],
+        Meaning::Refused(
+            "The `bw` CLI is not logged in: run `bw login`, then `bw unlock`, and set `BW_SESSION` in the engine's environment.",
+        ),
+    ),
+    (
+        &["vault is locked"],
+        Meaning::Refused(
+            "The Bitwarden vault is locked: run `bw unlock` and set the `BW_SESSION` it prints in the engine's environment.",
+        ),
+    ),
     (
         &[
             "premium status is required",
             "restricted by organizational policy",
         ],
-        Meaning::NotAllowed,
+        Meaning::Refused(
+            "The Bitwarden account or its organization's policy does not allow reading this field; ask its administrator.",
+        ),
     ),
-    (&["couldn't generate totp code"], Meaning::NoCode),
+    (
+        &["couldn't generate totp code"],
+        Meaning::NoCode(
+            "Bitwarden could not make a TOTP code from this item's seed; check the seed in the vault.",
+        ),
+    ),
     (
         &[
             "fetcherror",
@@ -138,54 +160,15 @@ const KNOWN: &[(&[&str], Meaning)] = &[
             "etimedout",
             "eai_again",
         ],
-        Meaning::Unreachable,
+        Meaning::Refused(
+            "The `bw` CLI cannot reach its Bitwarden or Vaultwarden server from this host; check `bw config server`, the network and the proxy.",
+        ),
     ),
 ];
 
-/// A known failure's meaning.
-#[derive(Clone, Copy)]
-enum Meaning {
-    Missing,
-    Ambiguous,
-    LoggedOut,
-    Locked,
-    NotAllowed,
-    NoCode,
-    Unreachable,
-}
-
 /// What `bw` meant by failing with `stderr` and exit `code`.
 pub(crate) fn translate(stderr: String, code: Option<i32>) -> ProviderFailure {
-    let lower = stderr.to_lowercase();
-    let known = KNOWN
-        .iter()
-        .find(|(texts, _)| texts.iter().any(|text| lower.contains(text)))
-        .map(|(_, meaning)| *meaning);
-    let refused = |fix: &str| ProviderFailure::Refused {
-        fix: fix.to_owned(),
-    };
-    match known {
-        Some(Meaning::Missing) => ProviderFailure::Missing,
-        Some(Meaning::Ambiguous) => refused(
-            "Several Bitwarden items match this name; name the item by its ID in the reference.",
-        ),
-        Some(Meaning::LoggedOut) => refused(
-            "The `bw` CLI is not logged in: run `bw login`, then `bw unlock`, and set `BW_SESSION` in the engine's environment.",
-        ),
-        Some(Meaning::Locked) => refused(
-            "The Bitwarden vault is locked: run `bw unlock` and set the `BW_SESSION` it prints in the engine's environment.",
-        ),
-        Some(Meaning::NotAllowed) => refused(
-            "The Bitwarden account or its organization's policy does not allow reading this field; ask its administrator.",
-        ),
-        Some(Meaning::NoCode) => ProviderFailure::NoCode {
-            fix: "Bitwarden could not make a TOTP code from this item's seed; check the seed in the vault.".to_owned(),
-        },
-        Some(Meaning::Unreachable) => refused(
-            "The `bw` CLI cannot reach its Bitwarden or Vaultwarden server from this host; check `bw config server`, the network and the proxy.",
-        ),
-        None => cli::unrecognized(BW, stderr, code),
-    }
+    cli::translate(BW, KNOWN, stderr, code)
 }
 
 #[cfg(test)]

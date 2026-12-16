@@ -31,7 +31,7 @@ fn meaning(failure: &ProviderFailure) -> Meaning {
     }
 }
 
-/// Covers: story:4-50
+/// Covers: `story:4-50`
 #[rstest]
 #[case::not_found("Not found.", Meaning::Missing)]
 #[case::not_a_login("Not a login.", Meaning::Missing)]
@@ -65,11 +65,13 @@ fn meaning(failure: &ProviderFailure) -> Meaning {
     Meaning::Refused
 )]
 #[case::an_unknown_failure("The moon is in the wrong phase.", Meaning::Unrecognized)]
+#[case::table_order_beats_message_order("Vault is locked. NOT FOUND.", Meaning::Missing)]
+#[case::another_vendors_error("isn't a vault", Meaning::Unrecognized)]
 fn bws_failures_translate_each_to_its_meaning(#[case] stderr: &str, #[case] expected: Meaning) {
     assert_eq!(meaning(&translate(stderr.to_owned(), Some(1))), expected);
 }
 
-/// Covers: story:4-50
+/// Covers: `story:4-50`
 #[test]
 fn bws_own_text_is_in_no_log_line_and_no_formatted_failure() {
     let env = TestEnv::new();

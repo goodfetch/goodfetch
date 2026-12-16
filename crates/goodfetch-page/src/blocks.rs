@@ -5,6 +5,7 @@
 //! the Filter lists touched, and a page whose Page check failed for a Block
 //! cause, from a page that blocking may have broken (ADR 0047).
 
+pub use goodfetch_engine::proxy_party::Party;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::settings::{RunSettings, get_or_default};
 use goodfetch_protocol::block::BlockCause;
@@ -17,17 +18,6 @@ pub(crate) fn enabled(run: &RunIdentity) -> bool {
         run.settings().map(RunSettings::resolved),
         &BROWSER_BLOCK_CLASSIFICATION,
     )
-}
-
-/// Who answered a request through the Session's proxy, as the
-/// proxy-or-site rule (`crate::proxy`) tells it: a classifier reads only the
-/// site's answers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Party {
-    /// The proxy itself.
-    Proxy,
-    /// The site, through the proxy.
-    Site,
 }
 
 /// A Block cause, and the name of the rule that gave it.

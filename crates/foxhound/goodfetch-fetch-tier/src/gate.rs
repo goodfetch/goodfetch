@@ -100,8 +100,9 @@ use goodfetch_engine::run_trace::RequestLog;
 use goodfetch_frontier::DomainKeys;
 use goodfetch_page::BrowserRun;
 use goodfetch_page::page_value::{
-    Admission, Answered, DocumentJudgment, DocumentResponse, Navigation, NavigationGate,
-    NavigationKind, Permit, RedirectAction, RedirectJudgment, RedirectResponse, Refusal, Sending,
+    Admission, Answered, DocumentJudgment, DocumentResponse, LendCommit, Navigation,
+    NavigationGate, NavigationKind, Permit, RedirectAction, RedirectJudgment, RedirectResponse,
+    Refusal, Sending,
 };
 use goodfetch_protocol::effect::EffectAttempt;
 use goodfetch_protocol::foxhound::crawl::{
@@ -117,7 +118,7 @@ use goodfetch_protocol::foxhound::settings::{
     SITE_PREFERENCES_RESPECT_ROBOTS_TXT,
 };
 use goodfetch_protocol::governor::WorkKind;
-use goodfetch_protocol::page::PageAttempt;
+use goodfetch_protocol::page::{PageAttempt, SessionId};
 use goodfetch_protocol::settings::page_check::PageCheck;
 use serde_json::json;
 use url::Url;
@@ -308,6 +309,16 @@ pub type HopAnswer<'a> = Gating<'a, Result<goodfetch_frontier::Hop, RunStateErro
 /// its answer, which the chain waits for. The crawl hands one down, once a
 /// Run, in its [`RunHandOver`].
 pub trait HopChecks: Send + Sync {
+    /// Ask the crawl's owner for an exclusive attach under this lease.
+    /// A redirect-only checker has no pool and refuses the request.
+    fn reserve_for_lend(
+        &self,
+        _session: SessionId,
+        _lease: Arc<dyn LeaseCheck>,
+    ) -> Gating<'_, Option<LendCommit>> {
+        Box::pin(std::future::ready(None))
+    }
+
     /// Where `hop` leads its request, as the Frontier judges a redirect
     /// hop (`goodfetch_frontier::VisitedStore::redirect_hop`): out of the scope, to a
     /// host the domain policy refuses, to a key another request holds, or
@@ -1090,6 +1101,13 @@ impl LeaseCheck for EndedLease {
 }
 
 impl NavigationGate for Gate {
+    fn reserve_for_lend(&self, session: SessionId) -> Gating<'_, Option<LendCommit>> {
+        self.0
+            .of_run
+            .hops
+            .reserve_for_lend(session, Arc::clone(&self.0.lease))
+    }
+
     fn admit<'a>(&'a self, navigation: &'a Navigation) -> Admission<'a> {
         Box::pin(async move {
             let pending = (navigation.kind == NavigationKind::OwnRedirect)

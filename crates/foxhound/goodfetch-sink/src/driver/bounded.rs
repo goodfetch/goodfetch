@@ -377,83 +377,45 @@ impl<S: Primitives> Driver<S> {
         run_file: &Connection,
         entries: &[DeadLetter],
     ) -> rusqlite::Result<RetryOutcome> {
+        self.retry_dead_letters_while(run_file, entries, || true)
+    }
+
+    /// Like [`Self::retry_dead_letters`], but checks `should_continue` before
+    /// probing the destination and before sending each entry so an aborted
+    /// caller stops outbound retries immediately.
+    pub(crate) fn retry_dead_letters_while(
+        &mut self,
+        run_file: &Connection,
+        entries: &[DeadLetter],
+        mut should_continue: impl FnMut() -> bool,
+    ) -> rusqlite::Result<RetryOutcome> {
         if let Some((reason, failure)) = &self.paused {
             return Ok(RetryOutcome::empty(Status::Paused {
                 reason: *reason,
                 failure: failure.clone(),
             }));
         }
-        if entries.is_empty() {
+        if entries.is_empty() || !should_continue() {
             return Ok(RetryOutcome::empty(Status::Complete));
         }
-        if self.delivered.is_none() {
-            match self.sink.probe(&self.run) {
-                Ok(probe) => {
-                    self.class = Some(probe.class);
-                    self.delivered = Some(probe.delivered);
-                }
-                Err(error) => return Ok(RetryOutcome::empty(self.failed(error))),
-            }
+        if let Err(early) = self.ensure_probed_for_retry() {
+            return Ok(RetryOutcome::empty(early));
         }
         let mut delivered = Vec::new();
         let mut still_rejected = Vec::new();
         for entry in entries {
-            let key = match self.retry_key(run_file, entry)? {
-                Ok(key) => key,
-                Err(rejected) => {
-                    still_rejected.push(rejected);
-                    continue;
-                }
-            };
-            let run = if entry.run.run_id == self.run.run_id {
-                self.run.clone()
-            } else {
-                entry.run.clone()
-            };
-            let declared_schema = self.declared_schema(run_file, &entry.dataset)?;
-            let batch = Batch {
-                run: run.clone(),
-                dataset: entry.dataset.clone(),
-                declared_schema,
-                records: Arc::from([Delivered {
-                    delivery_id: entry.delivery_id.clone(),
-                    number: entry.number,
-                    committed_at: entry.committed_at.clone(),
-                    value: entry.value.clone(),
-                    key,
-                }]),
-            };
-            match self.sink.write_with_timeout(&batch, self.write_timeout) {
-                Ok(Written::Delivered) => {
-                    self.concurrency.record_success();
-                    self.delivered_count = self.delivered_count.saturating_add(1);
-                    self.count_late_deliveries(&batch.records);
-                    delivered.push(entry.delivery_id.clone());
-                }
-                Ok(Written::Superseded { run_epoch }) => {
+            if !should_continue() {
+                break;
+            }
+            match self.retry_one_dead_letter(run_file, entry)? {
+                RetryEntryOutcome::Delivered => delivered.push(entry.delivery_id.clone()),
+                RetryEntryOutcome::StillRejected(rejected) => still_rejected.push(rejected),
+                RetryEntryOutcome::Early(status) => {
                     return Ok(RetryOutcome {
                         delivered,
                         still_rejected,
-                        status: Status::Superseded { run_epoch },
+                        status,
                     });
-                }
-                Err(error) => {
-                    let failure = self.sink.map_failure(error);
-                    if failure.kind() == FailureKind::RejectedRecords {
-                        still_rejected.push(DeadLetter {
-                            run,
-                            reason: failure.masked_reason(&self.masks),
-                            attempts: entry.attempts.saturating_add(1),
-                            ..entry.clone()
-                        });
-                    } else {
-                        self.delivered = None;
-                        return Ok(RetryOutcome {
-                            delivered,
-                            still_rejected,
-                            status: self.handle_failure(failure),
-                        });
-                    }
                 }
             }
         }
@@ -467,6 +429,73 @@ impl<S: Primitives> Driver<S> {
             still_rejected,
             status,
         })
+    }
+
+    fn ensure_probed_for_retry(&mut self) -> Result<(), Status> {
+        if self.delivered.is_none() {
+            match self.sink.probe(&self.run) {
+                Ok(probe) => {
+                    self.class = Some(probe.class);
+                    self.delivered = Some(probe.delivered);
+                }
+                Err(error) => return Err(self.failed(error)),
+            }
+        }
+        Ok(())
+    }
+
+    fn retry_one_dead_letter(
+        &mut self,
+        run_file: &Connection,
+        entry: &DeadLetter,
+    ) -> rusqlite::Result<RetryEntryOutcome> {
+        let key = match self.retry_key(run_file, entry)? {
+            Ok(key) => key,
+            Err(rejected) => return Ok(RetryEntryOutcome::StillRejected(rejected)),
+        };
+        let run = if entry.run.run_id == self.run.run_id {
+            self.run.clone()
+        } else {
+            entry.run.clone()
+        };
+        let declared_schema = self.declared_schema(run_file, &entry.dataset)?;
+        let batch = Batch {
+            run: run.clone(),
+            dataset: entry.dataset.clone(),
+            declared_schema,
+            records: Arc::from([Delivered {
+                delivery_id: entry.delivery_id.clone(),
+                number: entry.number,
+                committed_at: entry.committed_at.clone(),
+                value: entry.value.clone(),
+                key,
+            }]),
+        };
+        match self.sink.write_with_timeout(&batch, self.write_timeout) {
+            Ok(Written::Delivered) => {
+                self.concurrency.record_success();
+                self.delivered_count = self.delivered_count.saturating_add(1);
+                self.count_late_deliveries(&batch.records);
+                Ok(RetryEntryOutcome::Delivered)
+            }
+            Ok(Written::Superseded { run_epoch }) => {
+                Ok(RetryEntryOutcome::Early(Status::Superseded { run_epoch }))
+            }
+            Err(error) => {
+                let failure = self.sink.map_failure(error);
+                if failure.kind() == FailureKind::RejectedRecords {
+                    Ok(RetryEntryOutcome::StillRejected(DeadLetter {
+                        run,
+                        reason: failure.masked_reason(&self.masks),
+                        attempts: entry.attempts.saturating_add(1),
+                        ..entry.clone()
+                    }))
+                } else {
+                    self.delivered = None;
+                    Ok(RetryEntryOutcome::Early(self.handle_failure(failure)))
+                }
+            }
+        }
     }
 
     /// Backfills every committed Record of `run_file` from Record 1 into this
@@ -566,4 +595,11 @@ impl<S: Primitives> Driver<S> {
             status: outcome.status,
         })
     }
+}
+
+/// Outcome of retrying one dead-letter entry inside [`Driver::retry_dead_letters_while`].
+enum RetryEntryOutcome {
+    Delivered,
+    StillRejected(DeadLetter),
+    Early(Status),
 }

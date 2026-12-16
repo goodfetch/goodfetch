@@ -9,6 +9,7 @@
 //! in run state.
 
 pub mod accounts;
+mod active_effects;
 pub mod admission;
 pub mod age_notice;
 mod attached;
@@ -94,6 +95,7 @@ pub mod plugin_store;
 pub mod plugin_update;
 pub mod politeness;
 mod product;
+pub mod proxy_party;
 pub mod recipe;
 pub mod request_signing;
 pub mod response_cache;
@@ -135,6 +137,7 @@ pub mod trace;
 pub mod transition;
 pub mod transport;
 pub mod upgrade;
+pub mod url_pattern;
 mod usage;
 pub mod user_store;
 pub mod waits;
@@ -152,7 +155,9 @@ pub use composition::{
     SessionSettingsAnswer, SessionSettingsInfo, StorageHolds,
 };
 pub use engine::{AttachedFailure, Dependencies, Engine};
-pub use engine_context::{CALLER, CodeSourceWebhookHandler, EngineContext, GroupPeer};
+pub use engine_context::{
+    BrowserRoots, CALLER, CodeSourceWebhookHandler, EngineContext, GroupPeer,
+};
 pub use forward::DaemonReach;
 pub use info::{browser_host_contribution, contribution};
 pub use kept_by_the_daemon::kept_by_the_daemon;

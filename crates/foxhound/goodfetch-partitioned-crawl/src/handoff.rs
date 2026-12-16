@@ -1330,7 +1330,23 @@ mod tests {
         map_without_member, read_domain_state,
     };
     use crate::rendezvous::{PartitionMap, PartitionSlot};
-    use crate::store::RUN_STATE_TABLES;
+
+    /// Partial offline fixtures need both owners' tables without the live work-item schema.
+    pub(super) fn create_handoff_tables(connection: &rusqlite::Connection) {
+        for statement in crate::store::RUN_STATE_TABLES.statements {
+            connection.execute_batch(statement).unwrap();
+        }
+        connection
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS partition_domain_state (
+                    domain_key TEXT NOT NULL,
+                    area TEXT NOT NULL,
+                    state_json TEXT NOT NULL,
+                    PRIMARY KEY (domain_key, area)
+                ) STRICT",
+            )
+            .unwrap();
+    }
 
     #[rstest::rstest]
     #[case::departed_member(json!({
@@ -1422,9 +1438,7 @@ mod tests {
     #[test]
     fn per_domain_state_attaches_and_reads_round_trip() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
-        for stmt in RUN_STATE_TABLES.statements {
-            conn.execute_batch(stmt).unwrap();
-        }
+        create_handoff_tables(&conn);
         attach_domain_state(
             &conn,
             "walled.test",

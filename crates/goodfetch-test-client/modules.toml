@@ -1,8 +1,8 @@
 # Which of goodfetch-test-client's top-level modules may import which (ADR 0126).
 [modules]
-attached = ["handler_request", "hello"]
-daemon_client = ["handler_request", "hello"]
-handler_request = []
+attached = ["exchange", "hello"]
+daemon_client = ["exchange", "hello"]
+exchange = []
 hello = ["home"]
 home = []
 journey_steps = ["daemon_client", "hello", "home"]

@@ -7,14 +7,13 @@
 //! State lives in `cdp_provider_limits` inside the per-user Politeness file;
 //! the engine's own tables hold active Permits and waiters.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::politeness::{
-    Ending, Holder, KeyState, MemoryTables, Permit, PermitRule, Politeness, PolitenessTables,
-    SharedRule, Step, Verdict, milliseconds,
+    Ending, Holder, Permit, PermitRule, Politeness, PolitenessTables, SharedRule, Step, Verdict,
 };
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::settings::Resolved;
@@ -25,6 +24,7 @@ use url::{Host, Url};
 
 use crate::browser_run::BrowserRun;
 pub(crate) use crate::proxy::take_politeness_permit as taken;
+use crate::proxy::{AdaptiveCeiling, whole_key_state};
 
 /// The table the rule keeps each cloud-browser provider key's shared state in.
 pub(crate) const TABLES: PolitenessTables = PolitenessTables {
@@ -79,107 +79,7 @@ impl ProviderState {
     }
 }
 
-/// The provider keys' states a Run's own Politeness keeps in memory, by key.
-#[derive(Default)]
-struct Providers(HashMap<String, ProviderState>);
-
-impl KeyState for ProviderState {
-    type Key = str;
-    type Reads = ();
-    type Writes = ();
-
-    fn load(connection: &Connection, key: &str, (): ()) -> rusqlite::Result<Self> {
-        Self::read(connection, key)
-    }
-
-    fn save(&self, connection: &Connection, key: &str, (): &()) -> rusqlite::Result<()> {
-        self.write(connection, key)
-    }
-
-    fn load_from(tables: &MemoryTables, key: &str, (): ()) -> Self {
-        tables
-            .get::<Providers>()
-            .and_then(|providers| providers.0.get(key).copied())
-            .unwrap_or_default()
-    }
-
-    fn save_to(&self, tables: &mut MemoryTables, key: &str, (): &()) {
-        tables
-            .get_mut::<Providers>()
-            .0
-            .insert(key.to_owned(), *self);
-    }
-
-    const DELEGATES: bool = true;
-
-    fn delegated_under(key: &str) -> Option<&str> {
-        Some(key)
-    }
-
-    fn delegate(
-        connection: &Connection,
-        key: &str,
-        tables: &mut MemoryTables,
-    ) -> rusqlite::Result<()> {
-        let state = Self::load(connection, key, ())?;
-        tables
-            .get_mut::<Providers>()
-            .0
-            .insert(key.to_owned(), state);
-        Ok(())
-    }
-
-    fn write_back(
-        tables: &MemoryTables,
-        key: &str,
-        connection: &Connection,
-    ) -> rusqlite::Result<()> {
-        let Some(kept) = tables
-            .get::<Providers>()
-            .and_then(|providers| providers.0.get(key))
-        else {
-            return Ok(());
-        };
-        kept.save(connection, key, &())
-    }
-
-    fn forget(tables: &mut MemoryTables, key: &str) {
-        tables.get_mut::<Providers>().0.remove(key);
-    }
-
-    const STORE_PART: Option<&'static str> = Some("cdp_provider_limits");
-
-    fn store_key(key: &str) -> Option<&str> {
-        Some(key)
-    }
-
-    fn encode_store(&self) -> Option<Vec<u8>> {
-        serde_json::to_vec(self).ok()
-    }
-
-    fn load_store(bytes: Option<&[u8]>, (): ()) -> Option<Self> {
-        let decoded = bytes.and_then(|raw| serde_json::from_slice(raw).ok());
-        Some(decoded.unwrap_or_default())
-    }
-
-    fn encode_store_from(tables: &MemoryTables, key: &str) -> Option<Vec<u8>> {
-        let entry = tables.get::<Providers>()?.0.get(key)?;
-        entry.encode_store()
-    }
-
-    fn decode_store_into(tables: &mut MemoryTables, key: &str, bytes: &[u8]) {
-        if let Ok(entry) = serde_json::from_slice::<Self>(bytes) {
-            tables
-                .get_mut::<Providers>()
-                .0
-                .insert(key.to_owned(), entry);
-        }
-    }
-}
-
-fn duration_milliseconds(duration: Duration) -> i64 {
-    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
-}
+whole_key_state!(ProviderState, "cdp_provider_limits");
 
 /// The rule governing concurrent Sessions on one cloud-browser provider key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -220,12 +120,8 @@ impl PermitRule for ProviderRule {
 
     fn reads(&self, _: Step) {}
 
-    fn admit(&self, state: &ProviderState, in_flight: u64, _now: SystemTime) -> Verdict {
-        if state.ceiling.is_some_and(|cap| in_flight >= cap) {
-            Verdict::Busy
-        } else {
-            Verdict::Go
-        }
+    fn admit(&self, state: &ProviderState, in_flight: u64, now: SystemTime) -> Verdict {
+        self.store_admit(state, in_flight, now)
     }
 
     fn started(&self, _state: &mut ProviderState, _now: SystemTime) {}
@@ -237,25 +133,10 @@ impl PermitRule for ProviderRule {
         ending: Ending,
         now: SystemTime,
     ) -> (Option<SystemTime>, ()) {
-        let now = milliseconds(now);
+        let ceiling = AdaptiveCeiling::new(&mut state.ceiling, &mut state.ceiling_changed_at);
         match ending {
-            Ending::TooManyRequests(_) => {
-                // The provider refused this many concurrent Sessions, the
-                // ending one included.
-                let tried = in_flight.saturating_add(1);
-                let base = state.ceiling.map_or(tried, |ceiling| ceiling.min(tried));
-                state.ceiling = Some((base / 2).max(1));
-                state.ceiling_changed_at = Some(now);
-            }
-            Ending::Done => {
-                if let (Some(ceiling), Some(changed_at)) = (state.ceiling, state.ceiling_changed_at)
-                    && in_flight.saturating_add(1) >= ceiling
-                    && now >= changed_at.saturating_add(duration_milliseconds(self.recovery))
-                {
-                    state.ceiling = Some(ceiling.saturating_add(1));
-                    state.ceiling_changed_at = Some(now);
-                }
-            }
+            Ending::TooManyRequests(_) => ceiling.refused(in_flight, now),
+            Ending::Done => ceiling.completed(in_flight, now, self.recovery),
             // Abandoned opens (non-429 failures) release the Permit without
             // changing the learned ceiling.
             Ending::BackOff(_) | Ending::Until(_) => {}

@@ -1,9 +1,9 @@
-//! The sealing a Run's key does (spec #564): XChaCha20-Poly1305 under a
-//! random 192-bit nonce, the place's names, each length-prefixed, as the
-//! associated data; a field's place names its Run, table, column and row,
-//! a wrapped data key's its Run. A data key is wrapped under the key
-//! HKDF-SHA256 derives from the key-encryption key's text. The key's bytes
-//! leave a [`RunKey`](super::RunKey) only through these functions.
+//! Sealing for Runs and Saved identities (ADRs 0015 and 0035, spec #564).
+//! Both use XChaCha20-Poly1305 with a random 192-bit nonce and length-prefixed
+//! names as associated data. A field names its Run, table, column and row.
+//! A Saved identity names itself and `payload`. Each wrapped key names its
+//! owner. HKDF-SHA256 derives the wrapping key from the key-encryption key's
+//! text. A [`RunKey`](super::RunKey) releases its bytes only here.
 
 use chacha20poly1305::aead::{Aead as _, KeyInit as _, Payload};
 use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
@@ -27,11 +27,42 @@ pub(crate) const LAYOUT: u8 = 1;
 /// What a field's associated data starts with.
 const FIELD: &[u8] = b"goodfetch run_key field";
 
-/// What a wrapped data key's associated data starts with.
-const WRAP: &[u8] = b"goodfetch run_key wrap";
+/// A persisted format always pairs the same wrapping domain and HKDF info.
+pub(crate) struct Wrapping {
+    domain: &'static [u8],
+    info: &'static [u8],
+}
 
-/// HKDF-SHA256's `info` for the key that wraps a data key.
-const WRAPPING_KEY: &[u8] = b"goodfetch run_state key-encryption key";
+const RUN: Wrapping = Wrapping {
+    domain: b"goodfetch run_key wrap",
+    info: b"goodfetch run_state key-encryption key",
+};
+
+/// Only a Saved identity uses this wrapping domain.
+pub(crate) const SAVED_IDENTITY: Wrapping = Wrapping {
+    domain: b"goodfetch saved_identity wrap",
+    info: b"goodfetch saved_identity key-encryption key",
+};
+
+fn payload_place(name: &str) -> Vec<u8> {
+    associated(b"goodfetch saved_identity field", &[name, "payload"])
+}
+
+pub(crate) fn seal_identity_payload(
+    key: &[u8; KEY_LENGTH],
+    name: &str,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, KeyError> {
+    seal(key, &payload_place(name), plaintext)
+}
+
+pub(crate) fn open_identity_payload(
+    key: &[u8; KEY_LENGTH],
+    name: &str,
+    sealed: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, KeyError> {
+    open(key, &payload_place(name), sealed)
+}
 
 /// `plaintext` sealed under `key` for the field of `table` and `column` in
 /// the row `row` of the Run `run_id`.
@@ -69,7 +100,7 @@ pub(super) fn wrap(
     run_id: &str,
     kek: &SecretString,
 ) -> Result<Vec<u8>, KeyError> {
-    seal(&wrapping_key(kek), &associated(WRAP, &[run_id]), key)
+    RUN.wrap(key, run_id, kek)
 }
 
 /// The data key of the Run `run_id` that `wrapped` holds, unwrapped by
@@ -84,13 +115,51 @@ pub(crate) fn unwrap(
     wrapped: &[u8],
     kek: &SecretString,
 ) -> Result<Zeroizing<[u8; KEY_LENGTH]>, KeyError> {
-    let opened = open(&wrapping_key(kek), &associated(WRAP, &[run_id]), wrapped)?;
-    let mut key = Zeroizing::new([0; KEY_LENGTH]);
-    if opened.len() != KEY_LENGTH {
-        return Err(KeyError::DoesNotOpen);
+    RUN.unwrap(run_id, wrapped, kek)
+}
+
+impl Wrapping {
+    pub(crate) fn wrap(
+        &self,
+        key: &[u8; KEY_LENGTH],
+        owner: &str,
+        kek: &SecretString,
+    ) -> Result<Vec<u8>, KeyError> {
+        seal(
+            &self.wrapping_key(kek),
+            &associated(self.domain, &[owner]),
+            key,
+        )
     }
-    key.copy_from_slice(&opened);
-    Ok(key)
+
+    pub(crate) fn unwrap(
+        &self,
+        owner: &str,
+        wrapped: &[u8],
+        kek: &SecretString,
+    ) -> Result<Zeroizing<[u8; KEY_LENGTH]>, KeyError> {
+        let opened = open(
+            &self.wrapping_key(kek),
+            &associated(self.domain, &[owner]),
+            wrapped,
+        )?;
+        let mut key = Zeroizing::new([0; KEY_LENGTH]);
+        if opened.len() != KEY_LENGTH {
+            return Err(KeyError::DoesNotOpen);
+        }
+        key.copy_from_slice(&opened);
+        Ok(key)
+    }
+
+    /// The key that wraps a data key: HKDF-SHA256 of the key-encryption key's
+    /// text.
+    fn wrapping_key(&self, kek: &SecretString) -> Zeroizing<[u8; KEY_LENGTH]> {
+        let mut key = Zeroizing::new([0; KEY_LENGTH]);
+        Hkdf::<Sha256>::new(None, kek.expose_secret().as_bytes())
+            .expand(self.info, key.as_mut_slice())
+            .expect("invariant: 32 bytes is a valid HKDF-SHA256 output length");
+        key
+    }
 }
 
 /// The associated data of `fields` under `domain`: each field's length, as
@@ -108,16 +177,6 @@ fn associated(domain: &[u8], fields: &[&str]) -> Vec<u8> {
         data.extend_from_slice(field.as_bytes());
     }
     data
-}
-
-/// The key that wraps a data key: HKDF-SHA256 of the key-encryption key's
-/// text.
-fn wrapping_key(kek: &SecretString) -> Zeroizing<[u8; KEY_LENGTH]> {
-    let mut key = Zeroizing::new([0; KEY_LENGTH]);
-    Hkdf::<Sha256>::new(None, kek.expose_secret().as_bytes())
-        .expand(WRAPPING_KEY, key.as_mut_slice())
-        .expect("invariant: 32 bytes is a valid HKDF-SHA256 output length");
-    key
 }
 
 /// `plaintext` sealed under `key` with `associated` as its associated data,

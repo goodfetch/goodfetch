@@ -50,3 +50,64 @@ fn a_schema_freeze_refusal_maps_to_rejected_records() {
         FailureKind::RejectedRecords
     );
 }
+
+#[test]
+fn a_failed_write_leaves_the_declared_schema_and_discard_counts_for_the_retry() {
+    use crate::{Batch, Delivered, RunCopy, Written};
+    use goodfetch_protocol::foxhound::sink::{SchemaContract, SinkSchema};
+    use serde_json::json;
+
+    let mut sink = SqliteSink::new(
+        rusqlite::Connection::open_in_memory().unwrap(),
+        "sale\"items",
+    )
+    .with_schema(SinkSchema {
+        contract: Some(SchemaContract::DiscardValue),
+        flatten: None,
+    });
+    let batch = Batch {
+        run: RunCopy {
+            run_id: "r1".to_owned(),
+            run_epoch: 1,
+        },
+        dataset: "products".to_owned(),
+        declared_schema: Some(json!({
+            "type": "object",
+            "properties": {"sku": {"type": "string"}}
+        })),
+        records: [Delivered::new(
+            "r1",
+            "out",
+            "products",
+            1,
+            std::time::SystemTime::UNIX_EPOCH,
+            json!({"sku": "a", "extra": 7}),
+        )]
+        .into(),
+    };
+    sink.probe(&batch.run).unwrap();
+    sink.connection()
+        .execute_batch(
+            r#"CREATE TRIGGER reject_batch BEFORE INSERT ON "sale""items"
+               BEGIN SELECT RAISE(ABORT, 'reject'); END;"#,
+        )
+        .unwrap();
+
+    let error = sink.write(&batch).unwrap_err();
+    assert_eq!(sink.map_failure(error).kind(), FailureKind::RejectedRecords);
+    assert_eq!(sink.schema_changes(), []);
+    assert_eq!(sink.schema_counters().discarded_values, 0);
+
+    sink.connection()
+        .execute_batch("DROP TRIGGER reject_batch")
+        .unwrap();
+    assert_eq!(sink.write(&batch).unwrap(), Written::Delivered);
+    assert_eq!(sink.schema_counters().discarded_values, 1);
+    let sku: String = sink
+        .connection()
+        .prepare_cached(r#"SELECT sku FROM "sale""items""#)
+        .unwrap()
+        .query_row([], |row| row.get(0))
+        .unwrap();
+    assert_eq!(sku, "a");
+}

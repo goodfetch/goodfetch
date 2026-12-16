@@ -34,7 +34,6 @@ use super::Driving;
 use crate::browser_run::BrowserRun;
 use goodfetch_cdp::{CommandLog, Connection};
 use goodfetch_counted_work::CountedWork;
-use goodfetch_engine::CallError;
 use goodfetch_engine::browser_cache::{
     BrowserCache, BrowserChoice, BrowserSource, BuildPlatform, CHROME_HEADLESS_SHELL,
     CacheLocation, CacheMode, HeldArtifact, Pins, Platform, PlatformNotice, VerifyMode,
@@ -54,6 +53,7 @@ use goodfetch_engine::sandbox_probe::{self, Probed};
 use goodfetch_engine::secrets::DriverSlot;
 use goodfetch_engine::settings::{Resolved, RunSettings, get_or_default};
 use goodfetch_engine::transport;
+use goodfetch_engine::{BrowserRoots, CallError};
 use goodfetch_protocol::browser_cache::{
     ArtifactKind, BROWSER_EXECUTABLE_PATH, BROWSER_NOT_INSTALLED, BrowserNotInstalledDetails,
     MissingBrowser, READ_ONLY, VERIFY,
@@ -331,17 +331,12 @@ async fn executable(
         )
     {
         let browser = profile.browser;
+        let roots = run.engine.browser_roots();
         let path = on
             .owner()
-            .blocking(move || resolve_installed_executable(browser))
+            .blocking(move || resolve_installed_executable(browser, &roots))
             .await?;
-        let kind = match browser {
-            BrowserName::Chrome => "chrome",
-            BrowserName::Edge => "edge",
-            BrowserName::Brave => "brave",
-            _ => "chromium",
-        };
-        return Ok((path, None, kind, None));
+        return Ok((path, None, browser.as_str(), None));
     }
     let choice = get_or_default::<Option<&str>>(
         on.settings().map(RunSettings::resolved),
@@ -1079,10 +1074,11 @@ pub(crate) struct Process {
 
 /// Resolves the first existing installed browser executable for `browser`, or
 /// returns `browser_not_installed` (ADR 0056). Runs on a blocking thread.
-pub(crate) fn resolve_installed_executable(
+pub(super) fn resolve_installed_executable(
     browser: goodfetch_protocol::settings::session_source::BrowserName,
+    roots: &BrowserRoots,
 ) -> Result<PathBuf, CallError> {
-    let candidates = candidate_executables(browser);
+    let candidates = candidate_executables(browser, roots);
     candidates
         .iter()
         .find(|p| p.is_file())
@@ -1090,12 +1086,9 @@ pub(crate) fn resolve_installed_executable(
         .ok_or_else(|| missing_browser_error(browser, &candidates))
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "Windows installed-browser discovery reads LOCALAPPDATA/PROGRAMFILES on a blocking thread (ADR 0056)"
-)]
-pub(super) fn candidate_executables(
+fn candidate_executables(
     browser: goodfetch_protocol::settings::session_source::BrowserName,
+    roots: &BrowserRoots,
 ) -> Vec<PathBuf> {
     use goodfetch_protocol::settings::session_source::BrowserName;
     if cfg!(target_os = "macos") {
@@ -1113,12 +1106,6 @@ pub(super) fn candidate_executables(
         };
         paths.iter().map(PathBuf::from).collect()
     } else if cfg!(windows) {
-        let mut bases = Vec::new();
-        for var in ["LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)"] {
-            if let Ok(val) = std::env::var(var) {
-                bases.push(PathBuf::from(val));
-            }
-        }
         let rel = match browser {
             BrowserName::Chrome => "Google/Chrome/Application/chrome.exe",
             BrowserName::Edge => "Microsoft/Edge/Application/msedge.exe",
@@ -1126,7 +1113,10 @@ pub(super) fn candidate_executables(
             BrowserName::Chromium => "Chromium/Application/chrome.exe",
             BrowserName::Firefox | BrowserName::Safari => return Vec::new(),
         };
-        bases.into_iter().map(|b| b.join(rel)).collect()
+        roots
+            .windows_executable_bases()
+            .map(|base| base.join(rel))
+            .collect()
     } else {
         let paths: &[&str] = match browser {
             BrowserName::Chrome => &[
@@ -1159,15 +1149,7 @@ pub(super) fn missing_browser_error(
     browser: goodfetch_protocol::settings::session_source::BrowserName,
     candidates: &[PathBuf],
 ) -> CallError {
-    use goodfetch_protocol::settings::session_source::BrowserName;
-    let label = match browser {
-        BrowserName::Chrome => "chrome",
-        BrowserName::Edge => "edge",
-        BrowserName::Brave => "brave",
-        BrowserName::Chromium => "chromium",
-        BrowserName::Firefox => "firefox",
-        BrowserName::Safari => "safari",
-    };
+    let label = browser.as_str();
     let looked = candidates
         .iter()
         .map(|p| p.display().to_string())

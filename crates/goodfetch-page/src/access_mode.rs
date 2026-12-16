@@ -310,12 +310,13 @@ pub struct SigningPlan {
 }
 
 /// Resolves a Run's Access mode and Web Bot Auth signing plan from its
-/// Run-level `settings` using the canonical Session resolution rules (ADRs
-/// 0021, 0045 and 0083; issue 2497).
+/// Run-level `settings` and its `session.pool.sources` entries
+/// (`pool_sources`, empty when it has none), using the canonical Session
+/// resolution rules (ADRs 0021, 0045 and 0083; issue 2497).
 ///
 /// Returns `Ok(Some(plan))` when the Run's Sessions open `identified`,
-/// `Ok(None)` otherwise (including on a Borrowed browser, which stays
-/// `standard`).
+/// `Ok(None)` otherwise (including when any source is a Borrowed browser,
+/// which stays `standard`).
 ///
 /// # Errors
 ///
@@ -324,18 +325,7 @@ pub struct SigningPlan {
 /// `stealth.fingerprint_method` in one layer or an `identified` Run missing
 /// `identified.signing_key` / `identified.signature_agent`, and
 /// `setting_not_applicable` for `identified` on an identity-carrying
-/// `session.source`.
-pub fn run_signing_plan(
-    settings: &Resolved,
-    context: &CallContext,
-) -> Result<Option<SigningPlan>, CallError> {
-    run_signing_plan_for_sources(settings, &[], context)
-}
-
-/// Like [`run_signing_plan`], also validating Run-level `session.pool.sources`
-/// entries (`pool_sources`): refuses `setting_not_applicable` when any source
-/// carries an identity under `browser.access_mode: identified`, and returns
-/// `Ok(None)` when any source is a Borrowed browser (which stays `standard`).
+/// `session.source` or `pool_sources` entry.
 pub fn run_signing_plan_for_sources(
     settings: &Resolved,
     pool_sources: &[SessionSource],

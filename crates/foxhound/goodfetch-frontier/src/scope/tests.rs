@@ -6,6 +6,7 @@
     reason = "a test's own statements, on no Shared path (ADR 0140)"
 )]
 
+use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_protocol::foxhound::frontier::LinkPattern;
 use proptest::prelude::*;
 use proptest::strategy::Strategy as _;
@@ -203,6 +204,33 @@ fn the_scope_is_measured_against_every_seed() {
         ),
         (false, true, true, false)
     );
+}
+
+#[rstest]
+#[case::glob_matches_the_serialized_host("https://Bücher.Test:443/shop/item", true)]
+#[case::one_star_stays_in_a_segment("https://bücher.test/shop/a/b", false)]
+#[case::regex_matches_the_path("https://site.test/items/123", true)]
+#[case::regex_sees_the_query("https://site.test/items/123?more", false)]
+fn cached_scope_patterns_match_the_serialized_url_and_compile_once(
+    #[case] link: &str,
+    #[case] expected: bool,
+) {
+    let connection = run_file();
+    let link = url(link);
+    let work = CountedWork::default();
+    let patterns = [
+        LinkPattern::glob("https://xn--bcher-kva.test/shop/*"),
+        LinkPattern::regex(r"/items/\d+$"),
+    ];
+    for _ in 0..2 {
+        let include = Patterns::cached(&work, Row::BatchCompilations, &patterns).unwrap();
+        let scope = Scope::new(Strategy::All, include, Patterns::default());
+        assert_eq!(
+            scope.admits(&connection, &link, Narrowing::none()).unwrap(),
+            expected
+        );
+        assert_eq!(work.read(Row::BatchCompilations), 2);
+    }
 }
 
 /// The scope a Run recorded as it began is the one its run file gives

@@ -330,10 +330,69 @@ proptest! {
 #[case::is_visible("locator.is_visible", Some(PluginAction::PageRead))]
 #[case::is_hidden("locator.is_hidden", Some(PluginAction::PageRead))]
 #[case::count("locator.count", Some(PluginAction::PageRead))]
+#[case::load_state("page.wait_for_load_state", Some(PluginAction::PageRead))]
+#[case::url("page.wait_for_url", Some(PluginAction::PageRead))]
+#[case::wait_for("locator.wait_for", Some(PluginAction::PageRead))]
+#[case::wait_for_count("locator.wait_for_count", Some(PluginAction::PageRead))]
+#[case::unknown_page("page.unclassified", None)]
+#[case::unknown_locator("locator.unclassified", None)]
 #[case::unknown("config.policy_read", None)]
 fn page_methods_classify_to_their_action_category(
     #[case] method: &str,
     #[case] expected: Option<PluginAction>,
 ) {
     assert_eq!(classify_page_method(method), expected);
+}
+
+#[test]
+fn only_admitted_catalog_operations_are_plugin_page_callbacks() {
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::entries::operations_of;
+
+    let mut refused = BTreeSet::new();
+    for operation in operations_of(Product::Foxhound) {
+        let name = operation.name;
+        let action = classify_page_method(name);
+        if name.starts_with("page.") || name.starts_with("locator.") {
+            if action.is_none() {
+                refused.insert(name);
+            }
+        } else {
+            assert_eq!(action, None, "{name}");
+        }
+    }
+
+    assert_eq!(
+        refused,
+        BTreeSet::from([
+            "locator.scroll_collect",
+            "page.close",
+            "page.content",
+            "page.keyboard.down",
+            "page.keyboard.insert_text",
+            "page.keyboard.press",
+            "page.keyboard.type",
+            "page.keyboard.up",
+            "page.lend",
+            "page.local_storage",
+            "page.mouse.click",
+            "page.mouse.dblclick",
+            "page.mouse.down",
+            "page.mouse.move",
+            "page.mouse.up",
+            "page.mouse.wheel",
+            "page.new_cdp_session",
+            "page.on",
+            "page.on_dialog",
+            "page.pause",
+            "page.pause_answer",
+            "page.request",
+            "page.route",
+            "page.session_storage",
+            "page.touchscreen.tap",
+            "page.wait_for_request",
+            "page.wait_for_request_finished",
+            "page.wait_for_response",
+        ])
+    );
 }

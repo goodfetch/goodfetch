@@ -15,7 +15,7 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock, Weak};
@@ -71,6 +71,10 @@ use crate::sync::{AtomicBool, AtomicU64, Mutex};
 use crate::tasks::TaskOwner;
 use crate::user_store::{UserStore, UserStoreKind};
 use crate::websub::WebSubRegistry;
+
+mod notification_rate_limit;
+
+pub use notification_rate_limit::NotificationTurns;
 
 /// Who a Connection acts for: the OS user on a single-user install (ADR
 /// 0102), the only caller until accounts arrive (area 12), and the
@@ -331,6 +335,67 @@ pub(crate) fn host_lang(environment: &BTreeMap<OsString, OsString>) -> Option<St
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
+}
+
+/// The user and installation directories for browser discovery and Profile
+/// directory checks in every Run of this engine (ADRs 0056 and 0059).
+pub struct BrowserRoots {
+    home: Option<PathBuf>,
+    config_home: Option<PathBuf>,
+    local_app_data: Option<PathBuf>,
+    program_files: Option<PathBuf>,
+    program_files_x86: Option<PathBuf>,
+}
+
+impl BrowserRoots {
+    /// Captures only the Unicode paths the browser lookups use. Windows
+    /// preserves the case of names such as `ProgramFiles(x86)` in its map.
+    #[must_use]
+    pub fn from_environment(environment: &BTreeMap<OsString, OsString>) -> Self {
+        let path = |name: &str| {
+            let value = environment.get(OsStr::new(name));
+            #[cfg(windows)]
+            let value = value.or_else(|| {
+                environment
+                    .iter()
+                    .find_map(|(key, value)| key.eq_ignore_ascii_case(name).then_some(value))
+            });
+            value?.to_str().map(PathBuf::from)
+        };
+        Self {
+            home: path("HOME"),
+            config_home: path("XDG_CONFIG_HOME").filter(|dir| !dir.as_os_str().is_empty()),
+            local_app_data: path("LOCALAPPDATA"),
+            program_files: path("PROGRAMFILES"),
+            program_files_x86: path("PROGRAMFILES(X86)"),
+        }
+    }
+
+    /// The user's `HOME`, distinct from the Goodfetch home.
+    pub fn home(&self) -> Option<&Path> {
+        self.home.as_deref()
+    }
+
+    /// The nonempty `XDG_CONFIG_HOME` override.
+    pub fn config_home(&self) -> Option<&Path> {
+        self.config_home.as_deref()
+    }
+
+    /// The Windows user's `LOCALAPPDATA` directory.
+    pub fn local_app_data(&self) -> Option<&Path> {
+        self.local_app_data.as_deref()
+    }
+
+    /// Windows browser installation roots, user first.
+    pub fn windows_executable_bases(&self) -> impl Iterator<Item = &Path> {
+        [
+            self.local_app_data(),
+            self.program_files.as_deref(),
+            self.program_files_x86.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+    }
 }
 
 /// The user's folders a Plugin's confinement denies paths under (ADR
@@ -623,6 +688,8 @@ pub(crate) struct Host {
     pub(crate) zone: HostZone,
     /// The host's `LANG` environment variable ([`host_lang`]).
     pub(crate) lang: Option<String>,
+    /// Browser data and installation roots from the engine's environment.
+    pub(crate) browser_roots: BrowserRoots,
     /// Whether the host names a display server ([`has_display`]).
     pub(crate) display: bool,
     /// The handlers' own stream of the engine's entropy.
@@ -795,6 +862,7 @@ struct Held {
     person: String,
     zone: HostZone,
     lang: Option<String>,
+    browser_roots: Arc<BrowserRoots>,
     display: bool,
     entropy: Mutex<Entropy>,
     places: Option<Arc<Places>>,
@@ -813,6 +881,7 @@ struct Held {
     peer_extensions: Arc<BTreeMap<&'static str, Arc<dyn PeerExtensionHandler>>>,
     group_membership_hooks: Arc<[Arc<dyn GroupMembershipHook>]>,
     notifier: Option<Arc<dyn NotificationDispatcher>>,
+    notification_turns: OnceLock<Arc<NotificationTurns>>,
     secrets: DriverSlot,
     local_dispatcher: Mutex<Option<Arc<dyn LocalDispatcher>>>,
     daemon_dispatch: Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>,
@@ -864,6 +933,7 @@ impl EngineContext {
             person,
             zone,
             lang,
+            browser_roots,
             display,
             entropy,
             places,
@@ -897,6 +967,7 @@ impl EngineContext {
                 person,
                 zone,
                 lang,
+                browser_roots: Arc::new(browser_roots),
                 display,
                 entropy: Mutex::owned(entropy, engine_owner.clone()),
                 places: places.map(Arc::new),
@@ -915,6 +986,7 @@ impl EngineContext {
                 peer_extensions,
                 group_membership_hooks,
                 notifier,
+                notification_turns: OnceLock::new(),
                 secrets,
                 local_dispatcher: Mutex::owned(None, engine_owner.clone()),
                 daemon_dispatch: Mutex::owned(None, engine_owner.clone()),
@@ -940,6 +1012,11 @@ impl EngineContext {
     #[must_use]
     pub fn host_lang(&self) -> Option<&str> {
         self.held.lang.as_deref()
+    }
+
+    /// The browser roots shared by this engine's blocking browser lookups.
+    pub fn browser_roots(&self) -> Arc<BrowserRoots> {
+        Arc::clone(&self.held.browser_roots)
     }
 
     /// The engine's `WebSub` callback registry shared with the HTTP listener
@@ -1033,6 +1110,20 @@ impl EngineContext {
     /// settings such as Notification channels.
     pub fn blocking_threads(&self) -> crate::tasks::BlockingThreads {
         self.stores.owner.blocking_threads()
+    }
+
+    /// The turns for each Notification destination, shared by this engine's
+    /// dispatcher, Run-end observers and Sink alerts. Record delivery has its
+    /// own limits.
+    #[must_use]
+    pub fn notification_turns(&self) -> Arc<NotificationTurns> {
+        Arc::clone(self.held.notification_turns.get_or_init(|| {
+            Arc::new(NotificationTurns::owned(
+                self.clock(),
+                self.owner().state_owner(),
+                self.governor(),
+            ))
+        }))
     }
 
     /// Dispatches `notification` through the composition's

@@ -202,6 +202,27 @@ fn save_reuse_mismatches_and_expiry_work_with_encrypted_store() {
                 )
                 .await;
             assert_eq!(ls["value"], json!("restored-ok"), "{ls}");
+
+            // An attach does not update the Saved identity automatically.
+            // Only an explicit save after restoration records the loan.
+            let lent = client.call("page.lend", &json!({ "page_id": p2_id })).await;
+            client
+                .call(
+                    "cdp_endpoint.close",
+                    &json!({ "cdp_endpoint_id": lent["cdp_endpoint_id"] }),
+                )
+                .await;
+            let listed = client.call("identity.list", &json!({})).await;
+            assert_eq!(listed["identities"][0]["was_lent"], false, "{listed}");
+            client
+                .call(
+                    "session.save_identity",
+                    &json!({ "session_id": s2_id, "name": "portal" }),
+                )
+                .await;
+            let listed = client.call("identity.list", &json!({})).await;
+            assert_eq!(listed["identities"][0]["was_lent"], true, "{listed}");
+
             client
                 .call("run.finish", &json!({ "run_id": "reuse-run-2" }))
                 .await;

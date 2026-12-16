@@ -398,3 +398,50 @@ fn secret_canaries_are_masked_in_dead_letters() {
     ];
     assert_eq!(canaries.leaks(&outputs).unwrap(), Vec::new());
 }
+
+/// `dead_letters::update_retried` updates only `run_epoch`, `reason`, and
+/// `attempts` when `attempts` matches `expected_attempts`, never mutating the
+/// stored `record` JSON and never inserting a missing or deleted row.
+#[test]
+fn update_retried_preserves_record_json_and_never_resurrects_removed_rows() {
+    let conn = Connection::open_in_memory().unwrap();
+    dead_letters::ensure_table(&conn).unwrap();
+    let masks = Masks::new();
+    let original = DeadLetter {
+        sink: SINK.to_owned(),
+        delivery_id: DeliveryId::new("run-1", SINK, "products", 1),
+        run: copy_of("run-1", 1),
+        dataset: "products".to_owned(),
+        number: 1,
+        committed_at: FIRST.to_owned(),
+        value: json!({"owner": "current", "sku": "a"}),
+        reason: "initial reject".to_owned(),
+        attempts: 1,
+    };
+    dead_letters::record(&conn, &original, &masks).unwrap();
+
+    // Matching expected_attempts updates epoch/reason/attempts without overwriting `record`.
+    let retried = DeadLetter {
+        run: copy_of("run-1", 2),
+        value: json!({"owner": "stale-must-not-overwrite", "sku": "x"}),
+        reason: "second reject".to_owned(),
+        attempts: 2,
+        ..original.clone()
+    };
+    assert!(dead_letters::update_retried(&conn, &retried, 1, &masks).unwrap());
+    let stored = dead_letters::list(&conn, SINK).unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].value, original.value);
+    assert_eq!(stored[0].run.run_epoch, 2);
+    assert_eq!(stored[0].reason, "second reject");
+    assert_eq!(stored[0].attempts, 2);
+
+    // Stale expected_attempts is a no-op.
+    assert!(!dead_letters::update_retried(&conn, &retried, 1, &masks).unwrap());
+    assert_eq!(dead_letters::list(&conn, SINK).unwrap()[0].attempts, 2);
+
+    // Removed row is never resurrected.
+    dead_letters::remove(&conn, SINK, &original.delivery_id).unwrap();
+    assert!(!dead_letters::update_retried(&conn, &retried, 2, &masks).unwrap());
+    assert_eq!(dead_letters::list(&conn, SINK).unwrap(), Vec::new());
+}

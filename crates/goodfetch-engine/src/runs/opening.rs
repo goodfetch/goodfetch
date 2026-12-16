@@ -667,13 +667,16 @@ impl Disk {
             .await
             .map_err(|error| RunError::of_state(run_id, folder, error))?;
         state
-            .write(|connection| {
+            .write(move |connection| {
                 connection
                     .prepare_cached(
-                        "UPDATE run SET lifecycle = ?1, stop_reason = NULL, verdict = NULL,
-                         completeness = NULL, ended_at = NULL",
+                        "UPDATE run SET lifecycle = ?1, live_epoch = ?2, stop_reason = NULL,
+                         verdict = NULL, completeness = NULL, ended_at = NULL",
                     )?
-                    .execute([Lifecycle::Running.as_str()])
+                    .execute((
+                        Lifecycle::Running.as_str(),
+                        i64::try_from(epoch).unwrap_or(i64::MAX),
+                    ))
                     .map(drop)
             })
             .await
@@ -783,7 +786,8 @@ pub(super) struct Opening {
     run_id: RunId,
     folder: PathBuf,
     disk: Disk,
-    /// Drawn from only by a retry of its lock or its discard's.
+    /// Drawn from by a retry of its lock or its discard's, and once per new
+    /// Run for its immutable 128-bit instance ID.
     entropy: Entropy,
     host: Arc<dyn OpeningHost>,
     connection: Option<ConnectionId>,
@@ -934,6 +938,10 @@ impl Opening {
             )
             .await?;
         let lock = self.disk.lock(&mut self.entropy).await?;
+        let mut instance_id = [0_u8; 16];
+        instance_id[..8].copy_from_slice(&self.entropy.next_u64().to_le_bytes());
+        instance_id[8..].copy_from_slice(&self.entropy.next_u64().to_le_bytes());
+        row.instance_id = instance_id;
         let state = self
             .disk
             .open_new(&self.options, self.tables.clone(), &self.writer)

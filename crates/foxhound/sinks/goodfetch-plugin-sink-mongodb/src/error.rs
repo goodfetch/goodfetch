@@ -7,7 +7,9 @@
 
 use std::fmt;
 
-use goodfetch_protocol::foxhound::sink::SINK_HANDLER_FAILED;
+use goodfetch_protocol::foxhound::sink::{
+    SINK_HANDLER_FAILED, is_credential_property, is_credential_query_key,
+};
 use goodfetch_protocol::jsonrpc::{ErrorData, ErrorObject};
 use mongodb::error::{
     CommandError, Error as MongoError, ErrorKind, TRANSIENT_TRANSACTION_ERROR,
@@ -340,57 +342,22 @@ fn collect_query_secret(out: &mut Vec<String>, raw_key: &str, raw_value: &str) {
     if raw_value.is_empty() {
         return;
     }
-    let key_lower = percent_decode(raw_key).to_ascii_lowercase();
-    if key_lower == "authmechanismproperties" {
+    let key = percent_decode(raw_key);
+    if key.eq_ignore_ascii_case("authMechanismProperties") {
         for candidate in [raw_value.to_owned(), percent_decode(raw_value)] {
             for prop in candidate.split(',') {
-                if let Some((prop_key, prop_val)) = prop.split_once(':') {
-                    let prop_lower = prop_key.trim().to_ascii_lowercase();
-                    if prop_lower == "aws_session_token"
-                        || prop_lower.contains("token")
-                        || prop_lower.contains("secret")
-                        || prop_lower.contains("password")
-                        || prop_lower.contains("credential")
-                        || prop_lower.contains("key")
-                    {
-                        push_secret_variants(out, prop_val.trim());
-                    }
+                if let Some((prop_key, prop_val)) = prop.split_once(':')
+                    && is_credential_property(prop_key)
+                {
+                    push_secret_variants(out, prop_val.trim());
                 }
             }
         }
         return;
     }
-    if is_sensitive_query_key(&key_lower) {
+    if is_credential_query_key(&key) {
         push_secret_variants(out, raw_value);
     }
-}
-
-fn is_sensitive_query_key(lower: &str) -> bool {
-    matches!(
-        lower,
-        "token"
-            | "secret"
-            | "key"
-            | "api_key"
-            | "apikey"
-            | "password"
-            | "passwd"
-            | "pass"
-            | "pwd"
-            | "access_token"
-            | "auth"
-            | "sig"
-            | "signature"
-            | "sas"
-            | "secret_access_key"
-            | "aws_secret_access_key"
-            | "aws_session_token"
-            | "client_secret"
-            | "credentials"
-            | "service_account_key"
-            | "tlscertificatekeyfilepassword"
-            | "proxypassword"
-    )
 }
 
 /// Scrubs userinfo from any reformatted `mongodb://` or `mongodb+srv://` URI

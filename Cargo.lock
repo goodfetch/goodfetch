@@ -3498,6 +3498,8 @@ dependencies = [
  "psl",
  "rcgen",
  "redis",
+ "regex",
+ "regex-syntax 0.8.11",
  "rstest",
  "rusqlite",
  "rustls",
@@ -3743,7 +3745,6 @@ dependencies = [
  "goodfetch-counted-work",
  "goodfetch-dev-workspace-hack",
  "goodfetch-engine",
- "goodfetch-page",
  "goodfetch-protocol",
  "goodfetch-runtime",
  "goodfetch-sync",
@@ -4150,6 +4151,8 @@ dependencies = [
  "gungraun",
  "icu_normalizer",
  "mimalloc",
+ "rstest",
+ "tempfile",
  "windows-sys 0.61.2",
 ]
 

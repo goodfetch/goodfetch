@@ -300,7 +300,8 @@ async fn validate_endpoint(
                 "its host has no address",
             )
         })?;
-    let policy = session_policy(settings)?;
+    // Its private ranges are the ones a `cdp_url` a page can reach may use.
+    let policy = Policy::of_optional(settings).map_err(|invalid| invalid.into_call_error(None))?;
     let endpoints = settings.map(EndpointPolicy::of).unwrap_or_default();
     judge_cdp_url(raw_url, &addresses, origin, &policy, endpoints)
         .map_err(|refused| refused.error())?;
@@ -315,6 +316,7 @@ async fn validate_endpoint(
 pub(crate) async fn connect(
     (run, on): (&BrowserRun, &RunIdentity),
     cdp_url: &CdpUrl,
+    stopping: CancellationToken,
 ) -> Result<ConnectedBorrowed, ConnectError> {
     let original_address = cdp_url.address();
     let settings = run.identity.settings().map(RunSettings::resolved);
@@ -394,7 +396,7 @@ pub(crate) async fn connect(
     )
     .await?;
 
-    let connection = connect_ws((run, on), &original_address, socket)
+    let connection = connect_ws((run, on), &original_address, socket, stopping)
         .await
         .map_err(ConnectError::Other)?;
     Ok(ConnectedBorrowed {
@@ -1417,9 +1419,10 @@ pub(crate) fn bridge_local_ws(
 pub(crate) async fn connect_local(
     (run, on): (&BrowserRun, &RunIdentity),
     ws_url: &str,
+    stopping: CancellationToken,
 ) -> Result<Connection, CallError> {
     let socket = open_local_ws(ws_url).await?;
-    connect_ws((run, on), ws_url, socket).await
+    connect_ws((run, on), ws_url, socket, stopping).await
 }
 
 fn local_unreachable(address: &str, why: &str) -> CallError {
@@ -1439,6 +1442,7 @@ async fn connect_ws<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     (run, on): (&BrowserRun, &RunIdentity),
     address: &str,
     socket: WebSocketStream<S>,
+    stopping: CancellationToken,
 ) -> Result<Connection, CallError> {
     let log = super::command_log::command_log(run)
         .await
@@ -1467,7 +1471,7 @@ async fn connect_ws<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         let ended = driver.run().await;
         tracing::debug!(?ended, "a WebSocket CDP browser connection ended");
     });
-    on.spawn(bridge(socket, bridge_end, on.owner().child_token()));
+    on.spawn(bridge(socket, bridge_end, stopping));
     Ok(connection)
 }
 
@@ -1479,31 +1483,6 @@ fn websocket_config() -> WebSocketConfig {
     WebSocketConfig::default()
         .max_message_size(Some(MAX_FRAME))
         .max_frame_size(Some(MAX_FRAME))
-}
-
-/// The Session policy a Run's settings give, whose private ranges a
-/// `cdp_url` that is an address a page can reach may use.
-fn session_policy(settings: Option<&Resolved>) -> Result<Policy, CallError> {
-    match settings {
-        Some(settings) => Policy::of(settings),
-        None => Policy::new(&["*"], &[] as &[&str]),
-    }
-    .map_err(|invalid| {
-        CallError::new(
-            &SETTING_INVALID,
-            format!(
-                "`{}` holds `{}`, which is no host",
-                invalid.setting, invalid.entry
-            ),
-            &SettingInvalidDetails {
-                key: invalid.setting.to_owned(),
-                layer: None,
-                reason: format!("`{}` is no host", invalid.entry),
-                limit: None,
-                fix: None,
-            },
-        )
-    })
 }
 
 fn invalid_cdp_url(cdp_url: &CdpUrl) -> CallError {

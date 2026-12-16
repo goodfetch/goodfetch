@@ -12,16 +12,10 @@ use std::sync::Arc;
 use goodfetch_plugin_sink_mongodb::error::StartupError;
 use goodfetch_plugin_sink_mongodb::mongo::{DEFAULT_TARGET, MongoBackend, MongoConfig};
 use goodfetch_plugin_sink_mongodb::protocol;
+use goodfetch_protocol::foxhound::sink::{ENV_DATABASE, ENV_DESTINATION, ENV_TARGET};
 use goodfetch_protocol::plugin::{COOKIE, COOKIE_VARIABLE};
 use secrecy::SecretString;
 use tracing_subscriber::EnvFilter;
-
-/// Environment variable supplying the resolved MongoDB connection URI.
-const ENV_DESTINATION: &str = "GOODFETCH_SINK_DESTINATION";
-/// Environment variable supplying the target collection name.
-const ENV_TARGET: &str = "GOODFETCH_SINK_TARGET";
-/// Environment variable supplying an optional explicit database name.
-const ENV_DATABASE: &str = "GOODFETCH_SINK_DATABASE";
 
 fn main() -> ExitCode {
     match run() {

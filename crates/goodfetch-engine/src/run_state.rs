@@ -132,7 +132,9 @@ const SCHEMA: &[&str] = &[
         nothing_done TEXT,
         redone TEXT,
         report TEXT,
-        charges TEXT NOT NULL DEFAULT 'synced' CHECK (charges IN ('synced', 'deferred', 'unsynced'))
+        charges TEXT NOT NULL DEFAULT 'synced' CHECK (charges IN ('synced', 'deferred', 'unsynced')),
+        instance_id BLOB,
+        live_epoch INTEGER NOT NULL DEFAULT 1
     ) STRICT",
     "CREATE TABLE IF NOT EXISTS tags (position INTEGER NOT NULL PRIMARY KEY, tag TEXT NOT NULL) STRICT",
     // The "unclean" mark of a run file at `off` (ADR 0138): set in a synced

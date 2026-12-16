@@ -33,6 +33,7 @@ use goodfetch_engine::plugin_kinds::run_plugins::RunKindPlugin;
 use goodfetch_engine::settings::{Layers, Resolved, resolve};
 use goodfetch_engine::tasks::{TaskOwner, TaskStarter};
 use goodfetch_protocol::catalog::Product;
+pub use goodfetch_protocol::foxhound::sink::{ENV_DATABASE, ENV_DESTINATION, ENV_TARGET};
 use goodfetch_protocol::foxhound::sink::{SinkType, WriteMode};
 use goodfetch_protocol::plugin::approvals::{
     NotAllowedReason, PLUGIN_NOT_ALLOWED, PluginNotAllowedDetails,
@@ -56,12 +57,6 @@ use crate::throughput::DEFAULT_WRITE_TIMEOUT;
 
 /// Engine release version matched by every first-party Sink process (ADR 0026).
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
-/// Environment variable supplying the destination connection string / URI.
-pub const ENV_DESTINATION: &str = "GOODFETCH_SINK_DESTINATION";
-/// Environment variable supplying the target collection / table / index name.
-pub const ENV_TARGET: &str = "GOODFETCH_SINK_TARGET";
-/// Environment variable supplying an optional explicit database / namespace name.
-pub const ENV_DATABASE: &str = "GOODFETCH_SINK_DATABASE";
 /// Optional environment variable pointing to a directory containing built
 /// first-party Sink process binaries (used in development and tests).
 pub const ENV_PROCESS_DIR: &str = "GOODFETCH_SINK_PROCESS_DIR";
@@ -663,13 +658,20 @@ impl SinkProcessCache {
     reason = "reads process executable location and optional override env var during Sink startup"
 )]
 pub fn default_search_dirs() -> Vec<PathBuf> {
+    default_search_dirs_with(
+        std::env::var(ENV_PROCESS_DIR).ok().as_deref(),
+        std::env::current_exe().ok().as_deref(),
+    )
+}
+
+fn default_search_dirs_with(override_dir: Option<&str>, executable: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Ok(override_dir) = std::env::var(ENV_PROCESS_DIR)
+    if let Some(override_dir) = override_dir
         && !override_dir.trim().is_empty()
     {
         dirs.push(PathBuf::from(override_dir));
     }
-    if let Ok(exe) = std::env::current_exe()
+    if let Some(exe) = executable
         && let Some(parent) = exe.parent()
     {
         dirs.push(parent.to_path_buf());
@@ -2018,6 +2020,24 @@ mod tests {
             accounts: None,
             lease: None,
         }
+    }
+
+    #[rstest]
+    #[case::deps(Some("custom"), Some("build/deps/engine"), &["custom", "build/deps", "build"])]
+    #[case::blank_override(Some("   "), Some("bin/engine"), &["bin"])]
+    #[case::missing_executable(Some("custom"), None, &["custom"])]
+    #[case::no_override(None, Some("bin/engine"), &["bin"])]
+    fn sink_binary_search_prefers_an_explicit_directory(
+        #[case] directory: Option<&str>,
+        #[case] executable: Option<&str>,
+        #[case] expected: &[&str],
+    ) {
+        let paths =
+            super::default_search_dirs_with(directory, executable.map(std::path::Path::new));
+        assert_eq!(
+            paths,
+            expected.iter().map(PathBuf::from).collect::<Vec<_>>()
+        );
     }
 
     #[test]

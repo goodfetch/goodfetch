@@ -159,6 +159,55 @@ pub fn epoch(connection: &Connection) -> rusqlite::Result<u64> {
     })
 }
 
+/// Immutable identity of one Run instance and its current live writer epoch
+/// (`run.instance_id`, `run.live_epoch`).
+///
+/// `instance_id` is drawn once when the Run starts and never changes across
+/// resumes or post-Run bookkeeping, so a discarded Run's replacement under the
+/// same `RunId` always carries a distinct `instance_id`. `live_epoch` starts
+/// at `1` and advances only on live reopens (`run.resume`, `run.retry_failed`),
+/// never on post-Run bookkeeping (`Runs::update_ended` / `update_ended_if`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunInstance {
+    /// 128-bit per-Run-instance identifier drawn on start.
+    pub instance_id: [u8; 16],
+    /// Epoch of the latest live writer.
+    pub live_epoch: u64,
+}
+
+/// The Run's instance identity and live epoch, or `None` when the file holds
+/// no Run or no 16-byte `instance_id`.
+///
+/// # Errors
+///
+/// SQLite's, or a conversion failure for a negative `live_epoch`.
+pub fn instance(connection: &Connection) -> rusqlite::Result<Option<RunInstance>> {
+    let row: Option<(Option<Vec<u8>>, i64)> = connection
+        .prepare_cached("SELECT instance_id, live_epoch FROM run")
+        .and_then(|mut cached| {
+            cached
+                .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()
+        })?;
+    let Some((Some(bytes), live_epoch)) = row else {
+        return Ok(None);
+    };
+    let Ok(instance_id) = <[u8; 16]>::try_from(bytes.as_slice()) else {
+        return Ok(None);
+    };
+    let live_epoch = u64::try_from(live_epoch).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            1,
+            rusqlite::types::Type::Integer,
+            Box::new(error),
+        )
+    })?;
+    Ok(Some(RunInstance {
+        instance_id,
+        live_epoch,
+    }))
+}
+
 /// The Run's tags from the `tags` table, in declaration order.
 ///
 /// # Errors

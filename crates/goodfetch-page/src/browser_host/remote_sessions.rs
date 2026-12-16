@@ -43,7 +43,7 @@ use crate::sync::{Mutex as StdMutex, MutexGuard};
 use super::calls::Outbound;
 use super::offline::HostKind;
 use super::personal::PersonalHostRegistry;
-use super::translation::{RouteKey, default_session_closed_error};
+use super::translation::{CDP_ENDPOINT_FIELD, RouteKey, default_session_closed_error};
 use super::{
     BrowserHostLink, MAX_BLOCKING_OFF_DOMAINS_PER_RUN, cancelled_by_client, forwardable_settings,
     resolve_token, unreachable_error,
@@ -62,6 +62,9 @@ pub(super) enum DefaultSession {
     Open(Arc<BrowserHostLink>),
     Closed(SessionId),
 }
+
+pub(super) type LocalHandles = BTreeMap<String, (Arc<BrowserHostLink>, String)>;
+pub(super) type RemoteHandles = BTreeMap<(u64, String), String>;
 
 #[derive(Default)]
 pub(super) struct RemoteState {
@@ -88,30 +91,30 @@ pub(super) struct RemoteState {
     /// so repeated `page.close` is idempotent while later calls raise `closed`.
     pub(super) closed_pages: BTreeMap<PageId, RunId>,
     /// Active local Route ID -> `(link, remote Route ID)`.
-    pub(super) routes: BTreeMap<String, (Arc<BrowserHostLink>, String)>,
+    pub(super) routes: LocalHandles,
     /// Recently completed local Route IDs (bounded FIFO) so repeated answers
     /// return `route_already_handled` even after `routes` is pruned.
     pub(super) handled_routes: BTreeSet<String>,
     pub(super) handled_routes_order: VecDeque<String>,
     /// Active local Dialog ID -> `(link, remote Dialog ID)`.
-    pub(super) dialogs: BTreeMap<String, (Arc<BrowserHostLink>, String)>,
+    pub(super) dialogs: LocalHandles,
     /// Recently completed local Dialog IDs (bounded FIFO) so repeated answers
     /// return `dialog_already_handled` even after `dialogs` is pruned.
     pub(super) handled_dialogs: BTreeSet<String>,
     pub(super) handled_dialogs_order: VecDeque<String>,
     /// Active local CDP Session ID -> `(link, remote CDP Session ID)`.
-    pub(super) cdp_sessions: BTreeMap<String, (Arc<BrowserHostLink>, String)>,
+    pub(super) cdp_sessions: LocalHandles,
     /// Active local Lent endpoint ID -> `(link, remote Lent endpoint ID)`.
-    pub(super) lends: BTreeMap<String, (Arc<BrowserHostLink>, String)>,
+    pub(super) lends: LocalHandles,
     /// Reverse maps `(link_id, remote_id) -> local_id` kept until Run close so
     /// late events, errors, trace lines, warnings, pauses, and cache forgets
     /// translate consistently even after page or Session close.
     pub(super) remote_sessions: BTreeMap<(u64, String), SessionId>,
     pub(super) remote_pages: BTreeMap<(u64, String), PageId>,
-    pub(super) remote_routes: BTreeMap<(u64, String), String>,
-    pub(super) remote_dialogs: BTreeMap<(u64, String), String>,
-    pub(super) remote_cdp_sessions: BTreeMap<(u64, String), String>,
-    pub(super) remote_lends: BTreeMap<(u64, String), String>,
+    pub(super) remote_routes: RemoteHandles,
+    pub(super) remote_dialogs: RemoteHandles,
+    pub(super) remote_cdp_sessions: RemoteHandles,
+    pub(super) remote_lends: RemoteHandles,
     /// Learned blocking-off domains per Run synced across sibling Browser hosts.
     pub(super) blocking_off_domains: BTreeMap<RunId, BTreeSet<String>>,
 }
@@ -805,38 +808,18 @@ impl RemoteSessions {
         } else if operation.name == CDP_ENDPOINT_CLOSE.name
             && let RouteKey::Lend(eid) = key
         {
-            state.lends.remove(eid);
+            state.lends.remove(&eid.0);
         } else if operation.name == CDP_SESSION_CLOSE.name
             && let RouteKey::CdpSession(cid) = key
         {
             state.cdp_sessions.remove(cid);
         } else if operation.name == PAGE_NEW_CDP_SESSION.name {
-            if let Some(obj) = result.as_object_mut()
-                && let Some(remote_cid) = obj
-                    .get("cdp_session_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            {
-                let local_cid = state.intern_cdp_session(link, &remote_cid);
-                obj.insert("cdp_session_id".to_owned(), Value::String(local_cid));
+            if let Some(Value::String(id)) = result.get_mut("cdp_session_id") {
+                *id = state.intern_cdp_session(link, id);
             }
         } else if operation.name == PAGE_LEND.name {
-            if let Some(obj) = result.as_object_mut() {
-                if let Some(remote_eid) = obj
-                    .get("cdp_endpoint_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                {
-                    let local_eid = state.intern_lend(link, &remote_eid);
-                    obj.insert("cdp_endpoint_id".to_owned(), Value::String(local_eid));
-                } else if let Some(remote_eid) = obj
-                    .get("endpoint_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                {
-                    let local_eid = state.intern_lend(link, &remote_eid);
-                    obj.insert("endpoint_id".to_owned(), Value::String(local_eid));
-                }
+            if let Some(Value::String(id)) = result.get_mut(CDP_ENDPOINT_FIELD) {
+                *id = state.intern_lend(link, id);
             }
         } else if let Some(obj) = result.as_object_mut() {
             state.translate_known_object_ids(link.link_id, obj, false);

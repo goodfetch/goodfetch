@@ -17,7 +17,7 @@ use crate::contract::{
     Batch, Delivered, Failure, FailureKind, GuaranteeClass, Primitives, Probe, RunCopy,
     SwappedRecords, Written,
 };
-use crate::schema::{ColumnType, ColumnValue, PreparedRow, SchemaChange, TableSchema};
+use crate::schema::{self, ColumnType, ColumnValue, PreparedRow, SchemaChange, TableSchema};
 
 /// Default MySQL/MariaDB target table when `target` is omitted.
 pub const DEFAULT_MYSQL_TARGET: &str = "records";
@@ -169,18 +169,6 @@ impl MySqlSink {
         Ok(row.and_then(|v| u64::try_from(v).ok()))
     }
 
-    fn staging_table(&self) -> String {
-        format!("{}__goodfetch_staging", self.target)
-    }
-
-    fn write_table(&self) -> String {
-        if self.mode == WriteMode::Replace {
-            self.staging_table()
-        } else {
-            self.target.clone()
-        }
-    }
-
     fn pool(&mut self) -> Result<Pool, MySqlError> {
         if let Some(pool) = &self.pool {
             return Ok(pool.clone());
@@ -228,7 +216,12 @@ impl MySqlSink {
         .await?;
         create_mysql_table(&mut conn, &self.target, self.mode).await?;
         if self.mode == WriteMode::Replace {
-            create_mysql_table(&mut conn, &self.staging_table(), WriteMode::Upsert).await?;
+            create_mysql_table(
+                &mut conn,
+                &schema::staging_table(&self.target),
+                WriteMode::Upsert,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -237,7 +230,7 @@ impl MySqlSink {
         if self.schema.is_some() {
             return Ok(());
         }
-        let table = self.write_table();
+        let table = schema::write_table(&self.target, self.mode);
         let pool = self.pool()?;
         let mut conn = pool.get_conn().await?;
         let rows: Vec<(String, String)> = conn
@@ -262,7 +255,7 @@ impl MySqlSink {
         self.ensure_tables().await?;
         self.load_schema().await?;
         let target = self.target.clone();
-        let write_table = self.write_table();
+        let write_table = schema::write_table(&self.target, self.mode);
         let mode = self.mode;
         let pool = self.pool()?;
         let mut conn = pool.get_conn().await?;
@@ -320,7 +313,7 @@ impl MySqlSink {
             )
             .map_err(MySqlError::RejectedRecord)?;
 
-        let write_table = self.write_table();
+        let write_table = schema::write_table(&self.target, self.mode);
         let target_table = self.target.clone();
         let mode = self.mode;
         let pool = self.pool()?;
@@ -407,7 +400,7 @@ impl MySqlSink {
         }
         self.ensure_tables().await?;
         let target = self.target.clone();
-        let staging = self.staging_table();
+        let staging = schema::staging_table(&self.target);
         let target_q = quote_ident(&target);
         let staging_q = quote_ident(&staging);
         let pool = self.pool()?;
@@ -496,18 +489,15 @@ impl Primitives for MySqlSink {
     }
 
     fn probe(&mut self, run: &RunCopy) -> Result<Probe, Self::Error> {
-        let handle = tokio::runtime::Handle::try_current().map_err(|_| MySqlError::NoRuntime)?;
-        handle.block_on(self.probe_async(run))
+        crate::contract::block_on_current(MySqlError::NoRuntime, self.probe_async(run))
     }
 
     fn write(&mut self, batch: &Batch) -> Result<Written, Self::Error> {
-        let handle = tokio::runtime::Handle::try_current().map_err(|_| MySqlError::NoRuntime)?;
-        handle.block_on(self.write_async(batch))
+        crate::contract::block_on_current(MySqlError::NoRuntime, self.write_async(batch))
     }
 
     fn finish(&mut self, run: &RunCopy) -> Result<Written, Self::Error> {
-        let handle = tokio::runtime::Handle::try_current().map_err(|_| MySqlError::NoRuntime)?;
-        handle.block_on(self.finish_async(run))
+        crate::contract::block_on_current(MySqlError::NoRuntime, self.finish_async(run))
     }
 
     fn map_failure(&self, error: Self::Error) -> Failure {
@@ -812,6 +802,24 @@ mod tests {
         #[case] expected: FailureKind,
     ) {
         assert_eq!(map_mysql_error(err).kind(), expected);
+    }
+
+    #[test]
+    fn probe_without_a_runtime_returns_the_mysql_error_before_connecting() {
+        let mut sink = MySqlSink::new(
+            "mysql://localhost:3306/db",
+            "records",
+            WriteMode::Append,
+            SchemaContract::Evolve,
+            false,
+        )
+        .unwrap();
+        let run = RunCopy {
+            run_id: "r1".to_owned(),
+            run_epoch: 1,
+        };
+
+        assert!(matches!(sink.probe(&run), Err(MySqlError::NoRuntime)));
     }
 
     #[test]

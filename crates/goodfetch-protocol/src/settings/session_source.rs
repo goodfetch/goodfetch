@@ -35,6 +35,21 @@ pub enum BrowserName {
     Safari,
 }
 
+impl BrowserName {
+    /// The browser's spelling in `session.source` and Group placement keys.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Chrome => "chrome",
+            Self::Edge => "edge",
+            Self::Brave => "brave",
+            Self::Chromium => "chromium",
+            Self::Firefox => "firefox",
+            Self::Safari => "safari",
+        }
+    }
+}
+
 /// The format of a `state_file`, detected when left out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -422,9 +437,21 @@ pub const SESSION_SOURCE_SHAPE: ValueShape = ValueShape {
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
     use serde_json::json;
 
     use super::{BrowserName, SessionSource};
+
+    #[rstest]
+    #[case::chrome(BrowserName::Chrome)]
+    #[case::edge(BrowserName::Edge)]
+    #[case::brave(BrowserName::Brave)]
+    #[case::chromium(BrowserName::Chromium)]
+    #[case::firefox(BrowserName::Firefox)]
+    #[case::safari(BrowserName::Safari)]
+    fn browser_names_use_the_wire_spelling(#[case] browser: BrowserName) {
+        assert_eq!(json!(browser), browser.as_str());
+    }
 
     const COOKIE_CANARY: &str = "goodfetch-test-cookie-canary-value";
 

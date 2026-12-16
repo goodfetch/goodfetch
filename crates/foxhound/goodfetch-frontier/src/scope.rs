@@ -27,7 +27,7 @@
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::run_state::RunStateTables;
 use goodfetch_engine::settings::Resolved;
-use goodfetch_page::url_pattern::{UnsupportedPattern, UrlPattern};
+use goodfetch_engine::url_pattern::{UnsupportedPattern, UrlPattern};
 use goodfetch_protocol::catalog::Setting;
 use goodfetch_protocol::foxhound::frontier::{
     CRAWL_SCOPE_EXCLUDE, CRAWL_SCOPE_INCLUDE, CRAWL_SCOPE_STRATEGY, LinkPattern,

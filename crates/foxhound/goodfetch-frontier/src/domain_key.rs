@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 
+use goodfetch_engine::host_name;
 use goodfetch_engine::settings::Resolved;
 use goodfetch_protocol::foxhound::crawl::CRAWL_DOMAIN_KEYS;
 
@@ -65,10 +66,7 @@ impl DomainKeys {
         if host.parse::<std::net::IpAddr>().is_ok() {
             return host;
         }
-        match psl::domain(host.as_bytes()) {
-            Some(domain) => String::from_utf8_lossy(domain.as_bytes()).into_owned(),
-            None => host,
-        }
+        host_name::domain_key(host)
     }
 }
 

@@ -16,8 +16,8 @@ use goodfetch_protocol::page::SessionId;
 use goodfetch_protocol::response_cache::CacheMode;
 use goodfetch_protocol::run::RunId;
 
+use crate::active_effects::ActiveEffects;
 use crate::dns::HostMapping;
-use crate::sync::ActiveEffects;
 
 use super::{
     CacheRequest, EntryScope, Hit, Lookup, Partition, ResponseCache, ResponseCacheError,

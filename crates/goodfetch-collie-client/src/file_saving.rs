@@ -7,20 +7,21 @@
 //! held before. A failure the path causes (`path_not_writable`) is
 //! told from one of the storage (`file_write_failed`) by its
 //! `io::ErrorKind`, and the OS's error is kept as the source. The engine
-//! writes a kept file under the same rule; this one writes the bytes a
-//! Daemon streams. Its calls block: [`crate::ClientConnection::save_file`] runs
-//! them on the Connection's tracker.
+//! writes a kept file through the same [`PartialSave`]; this one writes the
+//! bytes a Daemon streams. Its calls block:
+//! [`crate::ClientConnection::save_file`] runs them on the Connection's
+//! tracker.
 #![expect(
     clippy::disallowed_methods,
     reason = "its calls block: the Connection runs them as blocking tasks on its tracker"
 )]
 
-use std::io::{self, Write as _};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use goodfetch_protocol::checkpoint::{FileWriteFailedDetails, PathNotWritableDetails, WriteSide};
 use goodfetch_saved_file::{
-    PathShape, blames_path, check_path, create_hidden, os_code, reason_of, unhide, unix_code,
+    PartialSave, PathShape, blames_path, check_path, os_code, reason_of, sync_folder, unix_code,
 };
 
 use crate::error::Error;
@@ -31,9 +32,8 @@ use crate::error::Error;
 /// the path holds what it held before.
 #[derive(Debug)]
 pub struct FileSaving {
-    partial: tempfile::NamedTempFile,
+    partial: PartialSave,
     given: PathBuf,
-    path: PathBuf,
     folder: PathBuf,
     call: String,
 }
@@ -93,7 +93,9 @@ impl FileSaving {
                 None,
             ));
         }
-        let folder = path.parent().unwrap_or(Path::new("/")).to_owned();
+        // It names a file, so what is left is the file's folder.
+        let mut folder = path;
+        folder.pop();
         std::fs::create_dir_all(&folder).map_err(|error| {
             if error.kind() == io::ErrorKind::AlreadyExists {
                 failure(
@@ -111,18 +113,11 @@ impl FileSaving {
                 classify(error, given, call, "make its folder")
             }
         })?;
-        let mut prefix = std::ffi::OsString::from(".");
-        prefix.push(&name);
-        prefix.push(".");
-        let partial = tempfile::Builder::new()
-            .prefix(&prefix)
-            .suffix(".partial")
-            .make_in(&folder, create_hidden)
+        let partial = PartialSave::create(&folder, &name)
             .map_err(|error| classify(error, given, call, "create the temporary file"))?;
         Ok(Self {
             partial,
             given: given.to_owned(),
-            path,
             folder,
             call: call.to_owned(),
         })
@@ -136,8 +131,7 @@ impl FileSaving {
     /// is full, or `path_not_writable` for a file too large for it.
     pub fn write(&mut self, bytes: &[u8]) -> Result<(), Error> {
         self.partial
-            .as_file_mut()
-            .write_all(bytes)
+            .write(bytes)
             .map_err(|error| classify(error, &self.given, &self.call, "write the file"))
     }
 
@@ -147,43 +141,14 @@ impl FileSaving {
     ///
     /// As [`FileSaving::write`]'s; the path then holds what it held before.
     pub fn finish(self) -> Result<(), Error> {
-        let Self {
-            partial,
-            given,
-            path,
-            folder,
-            call,
-        } = self;
-        partial
-            .as_file()
-            .sync_all()
-            .map_err(|error| classify(error, &given, &call, "sync the file"))?;
-        unhide(partial.path()).map_err(|error| classify(error, &given, &call, "show the file"))?;
-        persist_replacing(partial, &path)
-            .map_err(|error| classify(error, &given, &call, "rename it over the path"))?;
-        sync_folder(&folder);
+        self.partial
+            .install(|error, doing| classify(error, &self.given, &self.call, doing))?;
+        // The complete file is in place by now. That a power cut may still
+        // undo it when its folder cannot be synced is not reported yet
+        // (#4881).
+        let _ = sync_folder(&self.folder);
         Ok(())
     }
-}
-
-/// Replaces `target` with `partial` by keeping the temporary path and
-/// renaming it with [`std::fs::rename`], removing the temporary file if the
-/// rename fails.
-///
-/// Keeping the temporary path clears its Windows temporary attribute at its
-/// own path, and [`std::fs::rename`] replaces with POSIX semantics on Windows
-/// (`FILE_RENAME_FLAG_POSIX_SEMANTICS`), so another process holding `target`
-/// open does not block the rename (#3515).
-fn persist_replacing(partial: tempfile::NamedTempFile, target: &Path) -> io::Result<()> {
-    let kept = partial
-        .into_temp_path()
-        .keep()
-        .map_err(|error| error.error)?;
-    if let Err(error) = std::fs::rename(&kept, target) {
-        let _ = std::fs::remove_file(&kept);
-        return Err(error);
-    }
-    Ok(())
 }
 
 /// `path`, resolved against the working directory when it is relative.
@@ -210,18 +175,6 @@ pub(crate) fn absolute(path: &Path, call: &str) -> Result<PathBuf, Error> {
             "resolve it against the working directory",
         )
     })
-}
-
-/// Syncs `folder`, where the OS allows it, so the renamed file survives a
-/// power cut; one that cannot be synced is left as it is, the file itself
-/// written already.
-fn sync_folder(folder: &Path) {
-    #[cfg(unix)]
-    if let Ok(folder) = std::fs::File::open(folder) {
-        let _ = folder.sync_all();
-    }
-    #[cfg(not(unix))]
-    let _ = folder;
 }
 
 /// The failure `error` of `doing` while `call` wrote `path`, the path's or

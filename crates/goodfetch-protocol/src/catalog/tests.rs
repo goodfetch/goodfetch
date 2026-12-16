@@ -255,3 +255,46 @@ fn every_deprecation_names_an_entry_of_its_section_and_a_later_major() {
 
     assert_eq!(wrong, Vec::<&str>::new());
 }
+
+#[test]
+fn every_catalog_operation_has_a_daemon_group_route() {
+    use super::{GroupRouting, OperationKind};
+
+    for operation in crate::entries::operations_of(Product::Foxhound) {
+        let expected = match operation.name {
+            "run.start" | "run.resume" | "crawl.start" | "recipe.start" | "catalog_run.start" => {
+                GroupRouting::Placement
+            }
+            name => match name.split_once('.').unwrap().0 {
+                "audit" | "cache" | "certs" | "config" | "connection" | "daemon" | "group"
+                | "needs_you" | "usage" => GroupRouting::Local,
+                "catalog_run" | "cdp_endpoint" | "cdp_session" | "checkpoint" | "crawl"
+                | "crawl_request" | "dataset" | "dialog" | "download" | "effect" | "engine"
+                | "events" | "export" | "identity" | "key_value_store" | "locator"
+                | "notification" | "page" | "plugin" | "recipe" | "record" | "recording"
+                | "response" | "route" | "run" | "sample" | "schedule" | "session"
+                | "signing_key" | "sink" | "trace" => GroupRouting::RunOwner,
+                _ => panic!("choose a Group route for {name}"),
+            },
+        };
+        assert_eq!(operation.group_routing(), expected, "{}", operation.name);
+        if operation.kind == OperationKind::Opener {
+            assert_eq!(
+                operation.group_routing(),
+                GroupRouting::Placement,
+                "opener {} must route via Placement",
+                operation.name,
+            );
+        }
+    }
+}
+
+#[test]
+fn a_contributed_round_trip_for_crawl_start_still_needs_placement() {
+    let handler = super::Operation {
+        kind: super::OperationKind::RoundTrip,
+        ..crate::foxhound::crawl::CRAWL_START
+    };
+
+    assert_eq!(handler.group_routing(), super::GroupRouting::Placement);
+}

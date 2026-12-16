@@ -32,6 +32,7 @@ pub const TABLES: RunStateTables = RunStateTables {
             error_score REAL NOT NULL,
             retired_because TEXT,
             address_ordinal INTEGER,
+            was_lent INTEGER NOT NULL,
             PRIMARY KEY (pool, position)
         ) STRICT",
         "CREATE INDEX IF NOT EXISTS pool_sessions_open ON pool_sessions (pool, position)
@@ -96,6 +97,8 @@ pub(crate) struct StoredSession {
     pub(crate) error_score: f64,
     /// Why it was retired; `None` while it is open.
     pub(crate) retired_because: Option<&'static str>,
+    /// Lending excludes a pinned Session from new draws without retiring it.
+    pub(crate) was_lent: bool,
     /// The position of the Run's local-address rotation it took its
     /// addresses from; `None` without `egress.local_addresses`.
     pub(crate) address_ordinal: Option<u64>,
@@ -169,7 +172,7 @@ pub(crate) fn read(connection: &Connection) -> rusqlite::Result<Stored> {
     let open = connection
         .prepare_cached(
             "SELECT pool, position, proxy_tier, sends_from, opened_at, uses, error_score,
-                address_ordinal
+                address_ordinal, was_lent
              FROM pool_sessions
              WHERE retired_because IS NULL ORDER BY pool, position",
         )?
@@ -183,6 +186,7 @@ pub(crate) fn read(connection: &Connection) -> rusqlite::Result<Stored> {
                     uses: unsigned(row.get(5)?),
                     error_score: row.get(6)?,
                     retired_because: None,
+                    was_lent: row.get(8)?,
                     address_ordinal: row.get::<_, Option<i64>>(7)?.map(unsigned),
                 },
             ))
@@ -277,12 +281,14 @@ impl Changes {
         let mut session = connection.prepare_cached(
             "INSERT INTO pool_sessions
                 (pool, position, proxy_tier, sends_from, opened_at, uses, error_score,
-                 retired_because, address_ordinal)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 retired_because, address_ordinal, was_lent)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT (pool, position) DO UPDATE SET
                 uses = excluded.uses,
                 error_score = excluded.error_score,
-                retired_because = excluded.retired_because",
+                retired_because = excluded.retired_because,
+                was_lent = excluded.was_lent
+             WHERE NOT pool_sessions.was_lent OR excluded.was_lent",
         )?;
         for ((pool, position), stored) in &self.sessions {
             let opened_at = stored
@@ -300,6 +306,7 @@ impl Changes {
                 stored.error_score,
                 stored.retired_because,
                 stored.address_ordinal.map(integer),
+                stored.was_lent,
             ))?;
         }
         let mut tier = connection.prepare_cached(

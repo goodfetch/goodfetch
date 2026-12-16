@@ -66,18 +66,18 @@ pub fn ensure_table(connection: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Whether `connection` holds the `sink_dead_letters` table; an older run
-/// file written before Sinks may lack it.
+/// Whether `connection` holds `table`; an older run file written before Sinks
+/// may lack theirs.
 ///
 /// # Errors
 ///
 /// SQLite's, when the catalog cannot be queried.
-pub(crate) fn has_table(connection: &Connection) -> rusqlite::Result<bool> {
+pub(crate) fn has_table(connection: &Connection, table: &str) -> rusqlite::Result<bool> {
     connection
         .prepare_cached(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sink_dead_letters')",
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
         )?
-        .query_row([], |row| row.get(0))
+        .query_row([table], |row| row.get(0))
 }
 
 /// Records `entry` in `sink_dead_letters`, masking both its Record JSON
@@ -118,6 +118,43 @@ pub fn record(connection: &Connection, entry: &DeadLetter, masks: &Masks) -> rus
     Ok(())
 }
 
+/// Updates an existing dead letter after a retry was rejected again, without
+/// modifying its stored `record` JSON and without inserting a row if it was
+/// removed or modified concurrently.
+///
+/// # Errors
+///
+/// SQLite's, when the update fails.
+pub fn update_retried(
+    connection: &Connection,
+    entry: &DeadLetter,
+    expected_attempts: u64,
+    masks: &Masks,
+) -> rusqlite::Result<bool> {
+    if !has_table(connection, "sink_dead_letters")? {
+        return Ok(false);
+    }
+    let reason = masks.apply(&entry.reason, Scope::Kept);
+    let changed = connection
+        .prepare_cached(
+            "UPDATE sink_dead_letters
+             SET run_epoch = ?3,
+                 reason = ?4,
+                 attempts = attempts + 1
+             WHERE sink = ?1
+               AND delivery_id = ?2
+               AND attempts = ?5",
+        )?
+        .execute((
+            entry.sink.as_str(),
+            entry.delivery_id.as_str(),
+            integer(entry.run.run_epoch),
+            reason.as_ref(),
+            integer(expected_attempts),
+        ))?;
+    Ok(changed > 0)
+}
+
 /// Every dead letter stored for `sink` in `connection`, in Dataset and
 /// Record number order. Answers empty when the table does not exist.
 ///
@@ -125,7 +162,7 @@ pub fn record(connection: &Connection, entry: &DeadLetter, masks: &Masks) -> rus
 ///
 /// SQLite's, when the query or JSON decoding fails.
 pub fn list(connection: &Connection, sink: &str) -> rusqlite::Result<Vec<DeadLetter>> {
-    if !has_table(connection)? {
+    if !has_table(connection, "sink_dead_letters")? {
         return Ok(Vec::new());
     }
     let mut statement = connection.prepare_cached(
@@ -172,7 +209,7 @@ pub fn remove(
     sink: &str,
     delivery_id: &DeliveryId,
 ) -> rusqlite::Result<()> {
-    if !has_table(connection)? {
+    if !has_table(connection, "sink_dead_letters")? {
         return Ok(());
     }
     connection
@@ -187,7 +224,7 @@ pub fn remove(
 ///
 /// SQLite's, when the query fails.
 pub fn count(connection: &Connection, sink: &str) -> rusqlite::Result<u64> {
-    if !has_table(connection)? {
+    if !has_table(connection, "sink_dead_letters")? {
         return Ok(0);
     }
     let count: i64 = connection

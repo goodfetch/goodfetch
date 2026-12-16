@@ -44,6 +44,7 @@ use goodfetch_protocol::egress::{
 };
 use goodfetch_protocol::jsonrpc::ErrorData;
 use goodfetch_protocol::security::SECURITY_RESOLVED_IP_CHECK;
+use goodfetch_protocol::settings::{SETTING_INVALID, SettingInvalidDetails, SettingsLayer};
 use serde_json::{Map, Value};
 use url::{Host, Url};
 
@@ -123,6 +124,28 @@ pub struct InvalidEntry {
     pub entry: String,
 }
 
+impl InvalidEntry {
+    /// The `setting_invalid` error of the call that read the entry, naming
+    /// `layer` when the caller knows which one gave the setting.
+    #[must_use]
+    pub fn into_call_error(self, layer: Option<SettingsLayer>) -> CallError {
+        CallError::new(
+            &SETTING_INVALID,
+            format!(
+                "`{}` holds `{}`, which is no host",
+                self.setting, self.entry
+            ),
+            &SettingInvalidDetails {
+                key: self.setting.to_owned(),
+                layer,
+                reason: format!("`{}` is no host", self.entry),
+                limit: None,
+                fix: None,
+            },
+        )
+    }
+}
+
 impl Policy {
     /// The policy allowing `allowed` and blocking `blocked`, the values of
     /// `egress.allowed_domains` and `egress.blocked_domains`.
@@ -171,6 +194,19 @@ impl Policy {
         policy.resolved_ip_check = settings.get(&SECURITY_RESOLVED_IP_CHECK);
         policy.on_an_exposed_daemon = settings.on_an_exposed_daemon();
         Ok(policy)
+    }
+
+    /// The policy of a Run that may have no settings: [`Policy::of`] its
+    /// `settings`, else every host's, which reaches no private address.
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidEntry`] as [`Policy::of`].
+    pub fn of_optional(settings: Option<&Resolved>) -> Result<Self, InvalidEntry> {
+        match settings {
+            Some(settings) => Self::of(settings),
+            None => Self::new(&[EVERY_HOST], &[] as &[&str]),
+        }
     }
 
     /// The policy a Plugin's request checked as a page's meets (ADR 0033):

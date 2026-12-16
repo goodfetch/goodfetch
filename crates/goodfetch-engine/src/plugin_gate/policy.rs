@@ -7,6 +7,8 @@
 
 use std::collections::BTreeSet;
 
+use goodfetch_protocol::catalog::{Operation, OperationClass};
+use goodfetch_protocol::page::{self, actions, aria_snapshot, functions, waits};
 use goodfetch_protocol::plugin::approvals::{Approvals, Permission};
 use goodfetch_protocol::plugin::{Grant, HookStageName};
 
@@ -58,50 +60,81 @@ impl PluginAction {
 /// request.
 #[must_use]
 pub fn classify_page_method(method: &str) -> Option<PluginAction> {
+    // Running script requires page_script even for an idempotent write.
+    const SCRIPT: &[&str] = &[
+        functions::PAGE_EVALUATE.name,
+        functions::LOCATOR_EVALUATE_ALL.name,
+        functions::PAGE_ADD_INIT_SCRIPT.name,
+        waits::PAGE_WAIT_FOR_FUNCTION.name,
+        waits::LOCATOR_WAIT_FOR_FUNCTION.name,
+    ];
+    // Admission is explicit. Other operations of the same class can expose
+    // storage, lend the page or change input outside a Locator.
+    const CALLBACKS: &[&Operation] = &[
+        &page::LOCATOR_CLICK,
+        &page::LOCATOR_FILL,
+        &page::LOCATOR_PRESS,
+        &actions::LOCATOR_DBLCLICK,
+        &actions::LOCATOR_TAP,
+        &actions::LOCATOR_HOVER,
+        &actions::LOCATOR_CHECK,
+        &actions::LOCATOR_UNCHECK,
+        &actions::LOCATOR_SET_CHECKED,
+        &actions::LOCATOR_DRAG_TO,
+        &actions::LOCATOR_CLEAR,
+        &actions::LOCATOR_PRESS_SEQUENTIALLY,
+        &actions::LOCATOR_SELECT_OPTION,
+        &actions::LOCATOR_SELECT_TEXT,
+        &actions::LOCATOR_SET_INPUT_FILES,
+        &actions::LOCATOR_FOCUS,
+        &actions::LOCATOR_BLUR,
+        &actions::LOCATOR_SCROLL_INTO_VIEW_IF_NEEDED,
+        &page::PAGE_GOTO,
+        &page::PAGE_RELOAD,
+        &page::PAGE_GO_BACK,
+        &page::PAGE_GO_FORWARD,
+        &page::read::PAGE_READ,
+        &page::PAGE_FORMATS,
+        &page::PAGE_BODY,
+        &aria_snapshot::PAGE_ARIA_SNAPSHOT,
+        &waits::PAGE_WAIT_FOR_LOAD_STATE,
+        &waits::PAGE_WAIT_FOR_URL,
+        &aria_snapshot::LOCATOR_ARIA_SNAPSHOT,
+        &waits::LOCATOR_WAIT_FOR,
+        &waits::LOCATOR_WAIT_FOR_COUNT,
+        &page::LOCATOR_IS_VISIBLE,
+        &page::LOCATOR_IS_HIDDEN,
+        &page::LOCATOR_COUNT,
+    ];
+
+    // These callbacks have a Plugin policy before they have catalog entries.
     match method {
-        "page.evaluate"
-        | "locator.evaluate_all"
-        | "page.add_init_script"
-        | "page.wait_for_function"
-        | "locator.wait_for_function"
-        | "page.cookies"
-        | "page.storage"
-        | "locator.input_value" => Some(PluginAction::PageScript),
-        "locator.click"
-        | "locator.fill"
-        | "locator.press"
-        | "locator.submit"
-        | "locator.dblclick"
-        | "locator.tap"
-        | "locator.hover"
-        | "locator.check"
-        | "locator.uncheck"
-        | "locator.set_checked"
-        | "locator.drag_to"
-        | "locator.clear"
-        | "locator.press_sequentially"
-        | "locator.select_option"
-        | "locator.select_text"
-        | "locator.set_input_files"
-        | "locator.focus"
-        | "locator.blur"
-        | "locator.scroll_into_view_if_needed" => Some(PluginAction::PageMutate),
-        "page.goto" | "page.reload" | "page.go_back" | "page.go_forward" => {
-            Some(PluginAction::PageNavigate)
+        "page.cookies" | "page.storage" | "locator.input_value" => {
+            return Some(PluginAction::PageScript);
         }
-        "page.read"
-        | "page.formats"
-        | "page.body"
-        | "page.aria_snapshot"
-        | "page.wait_for_load_state"
-        | "page.wait_for_url"
-        | "locator.aria_snapshot"
-        | "locator.wait_for"
-        | "locator.wait_for_count"
-        | "locator.is_visible"
-        | "locator.is_hidden"
-        | "locator.count" => Some(PluginAction::PageRead),
-        _ => None,
+        "locator.submit" => return Some(PluginAction::PageMutate),
+        _ => {}
+    }
+
+    if SCRIPT.contains(&method) {
+        return Some(PluginAction::PageScript);
+    }
+
+    let operation = CALLBACKS
+        .iter()
+        .find(|operation| operation.name == method)?;
+    let namespace = method.split_once('.')?.0;
+    match operation.class {
+        OperationClass::Read => match namespace {
+            "locator" | "page" => Some(PluginAction::PageRead),
+            _ => None,
+        },
+        OperationClass::Effect => match namespace {
+            "locator" => Some(PluginAction::PageMutate),
+            "page" => Some(PluginAction::PageNavigate),
+            _ => None,
+        },
+        OperationClass::IdempotentWrite => None,
     }
 }
 

@@ -34,7 +34,6 @@ use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_trace::RequestLog;
 use goodfetch_engine::runs::outcome::record_outcome;
 use goodfetch_engine::tasks;
-use goodfetch_protocol::connection::CLOSED;
 use goodfetch_protocol::hook::is_allowed_crawl_secret_header;
 use goodfetch_protocol::jsonrpc::ErrorData;
 use goodfetch_protocol::page::events::RequestFailure;
@@ -69,7 +68,7 @@ use crate::cdp::{
     AuthChallenge, CdpPage, ContinueRequest, Fulfill, Header, InterceptionEvent,
     InterceptionEvents, LoadingFailed, NetworkId, PausedId, PausedRequest, RedirectHop,
 };
-use crate::errors::{gate_failure, gate_refused};
+use crate::errors::{Closed, closed, gate_failure, gate_refused};
 use crate::page_events::{Refusals, StagedBody};
 use crate::page_value::{
     DocumentResponse, Navigation, NavigationKind, Permit, ReadDocument, Reader, Reading,
@@ -3148,10 +3147,9 @@ impl PageContext {
 /// `closed` for a fetched request whose response never came: its page,
 /// its request or its Run went first.
 fn gone(url: &str) -> CallError {
-    CallError::new(
-        &CLOSED,
+    closed(
+        Closed::Response(url),
         format!("the response to {url} never came: its page, its request or its Run went first"),
-        &serde_json::json!({ "url": url }),
     )
 }
 

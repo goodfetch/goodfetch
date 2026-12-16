@@ -188,17 +188,43 @@ pub(crate) fn value(
     }
 }
 
-/// Logs a failure a translation point does not know, without its text,
-/// and keeps the text private.
-pub(crate) fn unrecognized(
+/// What a known CLI failure means. Each provider owns its ordered table
+/// of messages and remedies (ADR 0127).
+#[derive(Clone, Copy)]
+pub(crate) enum Meaning {
+    Missing,
+    Refused(&'static str),
+    NoCode(&'static str),
+}
+
+/// The first matching entry wins, regardless of where the text occurs.
+/// An unknown answer keeps the vendor's text private.
+pub(crate) fn translate(
     vendor_command: &'static str,
+    known: &[(&[&str], Meaning)],
     stderr: String,
     code: Option<i32>,
 ) -> ProviderFailure {
-    tracing::warn!(
-        provider = vendor_command,
-        code,
-        "an unrecognized failure of the Secret provider's CLI"
-    );
-    ProviderFailure::Unrecognized(PartyText::new(stderr))
+    let lower = stderr.to_lowercase();
+    let meaning = known
+        .iter()
+        .find(|(texts, _)| texts.iter().any(|text| lower.contains(text)))
+        .map(|(_, meaning)| *meaning);
+    match meaning {
+        Some(Meaning::Missing) => ProviderFailure::Missing,
+        Some(Meaning::Refused(fix)) => ProviderFailure::Refused {
+            fix: fix.to_owned(),
+        },
+        Some(Meaning::NoCode(fix)) => ProviderFailure::NoCode {
+            fix: fix.to_owned(),
+        },
+        None => {
+            tracing::warn!(
+                provider = vendor_command,
+                code,
+                "an unrecognized failure of the Secret provider's CLI"
+            );
+            ProviderFailure::Unrecognized(PartyText::new(stderr))
+        }
+    }
 }

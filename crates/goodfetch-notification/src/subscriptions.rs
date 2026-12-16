@@ -12,7 +12,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use data_encoding::BASE64;
 use goodfetch_engine::notification_endpoint::NotificationEndpoint;
@@ -47,10 +47,7 @@ use crate::rate_limit::RateLimit;
 use crate::sync::AsyncMutex as Mutex;
 use crate::webhook::{Payload, Webhook};
 
-/// Maximum number of active `notification.subscribe` channels held in one
-/// [`SubscriptionStore`] (STYLE.md: every collection that grows with load has
-/// a bound).
-pub const MAX_SUBSCRIPTIONS: usize = 256;
+pub use crate::rate_limit::MAX_SUBSCRIPTIONS;
 
 /// A single subscribed Integration webhook channel.
 #[derive(Clone, Debug)]
@@ -173,7 +170,6 @@ impl SubscriptionStore {
 struct SubscriptionRunEndObserver {
     store: SubscriptionStore,
     endpoints: ProviderEndpoints,
-    rate_limit: OnceLock<Arc<RateLimit>>,
 }
 
 fn possible_run_end_events(lifecycle: Lifecycle) -> &'static [NotificationEvent] {
@@ -379,12 +375,10 @@ impl RunEndHandler for SubscriptionRunEndObserver {
             let clock = context.engine.clock();
             let endpoint =
                 NotificationEndpoint::of(&resolved, clock, context.engine.blocking_threads());
-            let rate_limit = self
-                .rate_limit
-                .get_or_init(|| Arc::new(RateLimit::new(clock)));
+            let rate_limit = RateLimit::shared(context.engine.notification_turns(), &resolved);
             let driver = Driver::new(
                 Ledger::new(context.state.clone()),
-                Arc::clone(rate_limit),
+                Arc::clone(&rate_limit),
                 clock,
             )
             .with_trace(context.trace.clone());
@@ -415,7 +409,7 @@ impl RunEndHandler for SubscriptionRunEndObserver {
                             context.state,
                             Some(context.trace),
                             &endpoint,
-                            rate_limit,
+                            &rate_limit,
                             &clock,
                         )
                         .await
@@ -473,31 +467,21 @@ fn event_id_for_run_end(run_id: &RunId, event: &NotificationEvent) -> EventId {
         .expect("invariant: hashed run-end event ID fits EVENT_ID_MAX")
 }
 
-/// What the notification crate adds to an engine: the delivery ledger's run
-/// file table, the `notification.subscribe` / `notification.unsubscribe`
-/// handlers, and the run-end delivery observer (ADRs 0027 and 0129; issue 1403).
-#[must_use]
-pub fn contribution() -> Contribution {
-    contribution_with_store(SubscriptionStore::new())
-}
-
-/// Same as [`contribution`], sharing an externally-held [`SubscriptionStore`].
+/// Same as [`contribution_with`], on the hosted providers' own endpoints.
 #[must_use]
 pub fn contribution_with_store(store: SubscriptionStore) -> Contribution {
     contribution_with(store, ProviderEndpoints::default())
 }
 
-/// Same as [`contribution`], configuring both [`SubscriptionStore`] and
-/// optional [`ProviderEndpoints`] overrides for fixed-endpoint hosted providers.
+/// What subscriptions add to an engine: the delivery ledger's run file table,
+/// the `notification.subscribe` / `notification.unsubscribe` handlers, and the
+/// run-end delivery observer (ADRs 0027 and 0129; issue 1403), keeping
+/// subscriptions in `store` and reaching hosted providers at `endpoints`.
 #[must_use]
 pub fn contribution_with(store: SubscriptionStore, endpoints: ProviderEndpoints) -> Contribution {
     let sub_store = store.clone();
     let unsub_store = store.clone();
-    let observer = RunEndObserver::new(SubscriptionRunEndObserver {
-        store,
-        endpoints,
-        rate_limit: OnceLock::new(),
-    });
+    let observer = RunEndObserver::new(SubscriptionRunEndObserver { store, endpoints });
     Contribution::new("notification")
         .with_run_state_tables(crate::ledger::TABLES)
         .with_run_end_observer(observer)

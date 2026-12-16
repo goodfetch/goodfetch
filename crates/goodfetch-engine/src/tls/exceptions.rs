@@ -25,7 +25,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use crate::sync::AsyncMutex as Mutex;
+use crate::sync::Mutex;
 use goodfetch_protocol::audit::{Actor, CERTIFICATE_ANY_USED, CERTIFICATE_PINNED};
 use goodfetch_protocol::catalog::SharedTypeValue;
 use goodfetch_protocol::run::RunId;
@@ -237,9 +237,11 @@ impl CertificateExceptions {
     /// # Cancel safety
     ///
     /// Dropping the future loses only the answer.
-    pub async fn stopped(&self, host: &str) -> Option<CertificateChanged> {
-        let host = host_name::lookup_key(host);
-        self.run.lock().await.stopped.get(&host).cloned()
+    pub fn stopped(&self, host: &str) -> impl Future<Output = Option<CertificateChanged>> + Send {
+        futures_util::future::lazy(move |_| {
+            let host = host_name::lookup_key(host);
+            self.run.lock().stopped.get(&host).cloned()
+        })
     }
 
     /// Whether `host`, which [`Self::covers`], has a pin, or a row or a
@@ -348,7 +350,6 @@ impl CertificateExceptions {
     async fn stop(&self, book: &PinBook, changed: CertificateChanged) -> CertificateChanged {
         self.run
             .lock()
-            .await
             .stopped
             .entry(changed.host.clone())
             .or_insert_with(|| changed.clone());
@@ -365,7 +366,7 @@ impl CertificateExceptions {
         key: &KeyHash,
         failure: &CertificateFailure,
     ) {
-        if !self.run.lock().await.any_recorded.insert(host.to_owned()) {
+        if !self.run.lock().any_recorded.insert(host.to_owned()) {
             return;
         }
         let details = json!({

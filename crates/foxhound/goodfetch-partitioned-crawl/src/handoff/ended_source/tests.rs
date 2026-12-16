@@ -35,7 +35,7 @@ use crate::handoff::{
     read_domain_state,
 };
 use crate::rendezvous::{PartitionMap, PartitionSlot};
-use crate::store::{ArchivedPartition, RUN_STATE_TABLES, write_partition_membership};
+use crate::store::{ArchivedPartition, write_partition_membership};
 
 fn temp_run_file(label: &str) -> (goodfetch_test_support::TestEnv, PathBuf) {
     let env = goodfetch_test_support::TestEnv::new();
@@ -70,9 +70,7 @@ fn create_fixture_db(path: &Path, lifecycle: &str, epoch: i64, wal_no_ckpt: bool
         ) STRICT, WITHOUT ROWID;",
     )
     .unwrap();
-    for stmt in RUN_STATE_TABLES.statements {
-        conn.execute_batch(stmt).unwrap();
-    }
+    crate::handoff::tests::create_handoff_tables(&conn);
     conn.execute(
         "INSERT INTO run (run_id, lifecycle, epoch) VALUES ('crawl-p1', ?1, ?2)",
         (lifecycle, epoch),
@@ -601,9 +599,7 @@ fn create_kept_partition_folder(
         ) STRICT, WITHOUT ROWID;",
     )
     .unwrap();
-    for stmt in RUN_STATE_TABLES.statements {
-        conn.execute_batch(stmt).unwrap();
-    }
+    crate::handoff::tests::create_handoff_tables(&conn);
     write_partition_membership(&conn, &crawl_id, 1, &saved_map).unwrap();
     conn.execute(
         "INSERT INTO work_items
@@ -778,9 +774,7 @@ fn create_wal_visited_only_kept_partition(
             ) STRICT, WITHOUT ROWID;",
         )
         .unwrap();
-        for stmt in RUN_STATE_TABLES.statements {
-            conn.execute_batch(stmt).unwrap();
-        }
+        crate::handoff::tests::create_handoff_tables(&conn);
         write_partition_membership(&conn, &crawl_id, 1, &saved_map).unwrap();
         conn.execute(
             "INSERT INTO work_items
@@ -1004,9 +998,7 @@ fn populate_archive_run_db(folder: &Path, crawl_id: &RunId, saved_map: &Partitio
     for stmt in goodfetch_dataset::TABLES.statements {
         conn.execute_batch(stmt).unwrap();
     }
-    for stmt in RUN_STATE_TABLES.statements {
-        conn.execute_batch(stmt).unwrap();
-    }
+    crate::handoff::tests::create_handoff_tables(&conn);
     write_partition_membership(&conn, crawl_id, 1, saved_map).unwrap();
     conn.execute_batch(
         "INSERT INTO run (run_id, lifecycle, epoch, ended_at, uncapped, report)
@@ -1154,6 +1146,28 @@ async fn adopt_archives_departed_outputs_cleans_kept_run_index_and_is_idempotent
             if adopted.is_empty() && skipped == &vec!["adopt-arch-crawl-p1".to_owned()]
     ));
     assert_eq!(full_peer.archived_partitions().len(), 1);
+}
+
+#[test]
+fn an_ended_receiver_without_work_items_or_domain_state_keeps_transferred_visits() {
+    let (_env, run_file) = temp_run_file("offline-minimal-receiver");
+    {
+        let conn = create_fixture_db(&run_file, "finished", 2, false);
+        conn.execute_batch("DROP TABLE work_items; DROP TABLE partition_domain_state;")
+            .unwrap();
+    }
+    let snapshot = goodfetch_crawl::partition::DomainHandoffSnapshot {
+        domain_key: "alpha.test".to_owned(),
+        pending: Vec::new(),
+        seen_fingerprints: vec!["key:opaque".to_owned()],
+        domain_state: BTreeMap::from([("wall".to_owned(), json!({ "stopped": true }))]),
+    };
+
+    install_ended_domain_snapshot(&run_file, None, &snapshot).unwrap();
+
+    let conn = Connection::open_with_flags(&run_file, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let domains = goodfetch_crawl::partition::distinct_handoff_visited_domains(&conn).unwrap();
+    assert_eq!(domains, ["alpha.test"]);
 }
 
 #[test]
@@ -1488,9 +1502,7 @@ async fn adopt_archives_empty_kept_partition_once_when_not_yet_archived() {
             ) STRICT, WITHOUT ROWID;",
         )
         .unwrap();
-        for stmt in RUN_STATE_TABLES.statements {
-            conn.execute_batch(stmt).unwrap();
-        }
+        crate::handoff::tests::create_handoff_tables(&conn);
         write_partition_membership(&conn, &crawl_id, 1, &saved_map).unwrap();
         conn.execute(
             "INSERT INTO run (run_id, lifecycle, epoch, ended_at, uncapped, report)
@@ -1607,9 +1619,7 @@ fn populate_partition_tables_on_conn(
     for stmt in goodfetch_dataset::TABLES.statements {
         conn.execute_batch(stmt).unwrap();
     }
-    for stmt in RUN_STATE_TABLES.statements {
-        conn.execute_batch(stmt).unwrap();
-    }
+    crate::handoff::tests::create_handoff_tables(conn);
     write_partition_membership(conn, crawl_id, 1, saved_map).unwrap();
     conn.execute(
         "INSERT INTO run (run_id, lifecycle, epoch, ended_at, uncapped, report)

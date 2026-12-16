@@ -108,6 +108,7 @@ use goodfetch_engine::CallError;
 use goodfetch_engine::client::Client;
 use goodfetch_engine::egress::{self, Navigator, Policy, RequestKind};
 use goodfetch_engine::governor::RunGovernor;
+use goodfetch_engine::host_name;
 use goodfetch_engine::net_error::NetError;
 use goodfetch_engine::request_signing::RequestSigner;
 use goodfetch_engine::response_cache::Caching;
@@ -126,7 +127,6 @@ use goodfetch_protocol::page::{
 use goodfetch_protocol::run::warning::{BLOCK_RESOURCES_VISIBLE, FINGERPRINT_JS_INJECTION};
 use goodfetch_protocol::run::{RunId, RunWarning};
 use goodfetch_protocol::settings::{FILTER_LISTS_PAGE_SCRIPTLETS, SettingsLayer};
-use goodfetch_protocol::settings::{SETTING_INVALID, SettingInvalidDetails};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -486,11 +486,7 @@ pub(crate) fn domain_key(url: &str) -> Option<String> {
     let url = url::Url::parse(url).ok()?;
     Some(match url.host()? {
         url::Host::Domain(host) => {
-            let host = host.trim_end_matches('.').to_ascii_lowercase();
-            match psl::domain(host.as_bytes()) {
-                Some(domain) => String::from_utf8_lossy(domain.as_bytes()).into_owned(),
-                None => host,
-            }
+            host_name::domain_key(host.trim_end_matches('.').to_ascii_lowercase())
         }
         url::Host::Ipv4(address) => address.to_string(),
         url::Host::Ipv6(address) => address.to_string(),
@@ -1830,8 +1826,9 @@ impl Interception {
         own: &Values,
         hooks: PageHooks,
     ) -> Result<HeldPage, CallError> {
-        let policy = policy_of(run.identity())?;
         let resolved = run.identity().settings().map(RunSettings::resolved);
+        let policy =
+            Policy::of_optional(resolved).map_err(|invalid| invalid.into_call_error(None))?;
         let choices = clean_up::choices(resolved, own);
         let page_scriptlets = clean_up::page_scriptlets(resolved, own);
         let blocked = (!choices.block_resources.is_empty())
@@ -2348,8 +2345,10 @@ impl Interception {
         run: &RunPowers,
         own: &Values,
     ) -> Result<EngineRequests, CallError> {
-        let policy = policy_of(run.identity())?;
-        let choices = clean_up::choices(run.identity().settings().map(RunSettings::resolved), own);
+        let resolved = run.identity().settings().map(RunSettings::resolved);
+        let policy =
+            Policy::of_optional(resolved).map_err(|invalid| invalid.into_call_error(None))?;
+        let choices = clean_up::choices(resolved, own);
         let (blocking, _, _) = self.shared.blocking(choices, &run.lists).await;
         Ok(EngineRequests {
             policy,
@@ -2793,49 +2792,10 @@ impl Drop for DiscoveryArmed {
     }
 }
 
-/// The domain policy of `run`'s pages, every host's when it has no
-/// settings.
-///
-/// # Errors
-///
-/// `setting_invalid` for a domain list of the Run's that holds no host.
-fn policy_of(run: &RunIdentity) -> Result<Policy, CallError> {
-    match run.settings() {
-        Some(settings) => Policy::of(settings.resolved()),
-        None => Policy::new(&["*"], &[] as &[&str]),
-    }
-    .map_err(|invalid| {
-        CallError::new(
-            &SETTING_INVALID,
-            format!(
-                "`{}` holds `{}`, which is no host",
-                invalid.setting, invalid.entry
-            ),
-            &SettingInvalidDetails {
-                key: invalid.setting.to_owned(),
-                layer: None,
-                reason: format!("`{}` is no host", invalid.entry),
-                limit: None,
-                fix: None,
-            },
-        )
-    })
-}
-
 /// `closed` for a page or Session the interception does not hold.
 fn closed(scope: Scope<'_>) -> CallError {
-    let (message, details) = match scope {
-        Scope::Page(page) => {
-            let page_id = page.page_id.borrow().clone();
-            (
-                format!("the page `{}` is closed, or its Run ended", page_id.0),
-                serde_json::json!({ "page_id": page_id }),
-            )
-        }
-        Scope::Session(session) => (
-            format!("the Session `{}` is closed, or its Run ended", session.id.0),
-            serde_json::json!({ "session_id": session.id }),
-        ),
-    };
-    CallError::new(&goodfetch_protocol::connection::CLOSED, message, &details)
+    match scope {
+        Scope::Page(page) => crate::errors::page_closed(&page.page_id.borrow()),
+        Scope::Session(session) => crate::errors::session_closed(&session.id),
+    }
 }

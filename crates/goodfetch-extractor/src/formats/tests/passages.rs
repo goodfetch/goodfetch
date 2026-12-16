@@ -858,8 +858,10 @@ fn heading_passage_round_trip_and_commonmark_atx_rules() {
     assert_eq!(resolved_body.heading_path, vec!["Section A", "Empty Sub"]);
 }
 
-/// Regression: unavailable page elements containing inner HTML/text must not leak
-/// into extracted passages and must reject resolution with `UnavailableContent`.
+/// Regression: unavailable page elements containing inner HTML/text are
+/// redacted at the DOM level so redacted text is absent from `markdown` and
+/// `passages`, emit a zero-width boundary, and reject spans crossing it with
+/// `UnavailableContent`.
 #[test]
 fn unavailable_page_inner_html_is_excluded_from_passages_and_rejected_on_resolve() {
     let html = r#"<!doctype html><html><head><title>Redacted</title></head><body><article>
@@ -871,6 +873,17 @@ fn unavailable_page_inner_html_is_excluded_from_passages_and_rejected_on_resolve
         serde_json::from_value(json!({ "markdown": { "content": "full" }, "passages": true }))
             .unwrap();
     let res = formats(&doc(html), &req, &Context::default());
+    let md = res.markdown.as_deref().expect("markdown");
+    assert!(!md.contains("REDACTED CONTENT"), "markdown leaked: {md}");
+    let md_only_req: FormatsRequest =
+        serde_json::from_value(json!({ "markdown": { "content": "full" } })).unwrap();
+    let md_only = formats(&doc(html), &md_only_req, &Context::default());
+    assert_eq!(
+        md_only.markdown.as_deref(),
+        Some(md),
+        "markdown-only must stay byte-identical to markdown+passages"
+    );
+
     let passages = res.passages.expect("passages");
     assert!(
         passages
@@ -885,18 +898,31 @@ fn unavailable_page_inner_html_is_excluded_from_passages_and_rejected_on_resolve
         .iter()
         .find(|u| u.page == Some(2))
         .expect("unavailable range for page 2");
-    assert!(unavail.start < unavail.end, "non-empty unavailable range");
-    let cite = goodfetch_protocol::page::PassageRef {
+    assert_eq!(
+        unavail.start, unavail.end,
+        "DOM-redacted unavailable page emits zero-width boundary"
+    );
+    let p1 = passages
+        .passages
+        .iter()
+        .find(|p| p.page == Some(1))
+        .expect("page 1 passage");
+    let p3 = passages
+        .passages
+        .iter()
+        .find(|p| p.page == Some(3))
+        .expect("page 3 passage");
+    let crossing = goodfetch_protocol::page::PassageRef {
         source_sha256: passages.source_sha256.clone(),
         extraction: passages.extraction.id.clone(),
-        start: unavail.start,
-        end: unavail.end,
+        start: p1.citation.start,
+        end: p3.citation.end,
         unit: RangeUnit::Utf8Bytes,
         page: None,
         excerpt: None,
     };
-    let err = resolve_passage(&doc(html), &cite, &Context::default())
-        .expect_err("redacted content must not resolve");
+    let err = resolve_passage(&doc(html), &crossing, &Context::default())
+        .expect_err("range crossing redacted boundary must not resolve");
     assert_eq!(err.reason, PassageRejectionReason::UnavailableContent);
 }
 
@@ -1037,4 +1063,241 @@ fn selection_special_tokens_crlf_table_unclosed_code_and_cross_chunk_links() {
     assert!(chunked.chunks[1].text.contains("[2]: https://b.test\n"));
     assert!(chunked.chunks[1].text.contains("[3]: https://c.test\n"));
     assert!(!chunked.chunks[1].text.contains("[1]:"));
+}
+
+/// Regression (B1): `{ passages: true } + resolve(full)` and `{} + selection +
+/// resolve(full)` keep `Main` extraction active for passages while resolving
+/// the `Full` citation in the same single parse.
+#[test]
+fn passages_or_selection_with_full_resolve_keeps_main_passages() {
+    use goodfetch_protocol::page::{PassageRankMode, PassageSelection, TokenCountMode};
+
+    let full_req: FormatsRequest =
+        serde_json::from_value(json!({ "markdown": { "content": "full" }, "passages": true }))
+            .unwrap();
+    let full_passages = formats(&doc(MULTIPAGE_FIXTURE), &full_req, &Context::default())
+        .passages
+        .expect("full passages");
+    let full_cite = full_passages.passages[0].citation.clone();
+
+    let passages_only: FormatsRequest =
+        serde_json::from_value(json!({ "passages": true })).unwrap();
+    let res1 = measured_formats_with_options(
+        &doc(MULTIPAGE_FIXTURE),
+        &passages_only,
+        Some(&full_cite),
+        None,
+        &Context::default(),
+    )
+    .expect("passages + full resolve succeeds");
+    assert_eq!(res1.formats.main_content, Some(MainContent::Found));
+    let p1 = res1.formats.passages.expect("main passages present");
+    assert_ne!(p1.passages, Vec::new());
+    assert_eq!(
+        p1.extraction.main_content_source,
+        MainContentSource::Extractor
+    );
+    let r1 = res1.formats.resolved.expect("full citation resolved");
+    assert_eq!(r1.extraction.id, full_cite.extraction);
+
+    let sel = PassageSelection {
+        query: Some("resonance".to_owned()),
+        rank: Some(PassageRankMode::Keyword),
+        max_tokens: Some(128),
+        token_count: Some(TokenCountMode::Exact),
+        numbered_links: false,
+    };
+    let res2 = measured_formats_with_options(
+        &doc(MULTIPAGE_FIXTURE),
+        &FormatsRequest::default(),
+        Some(&full_cite),
+        Some(&sel),
+        &Context::default(),
+    )
+    .expect("selection + full resolve succeeds");
+    assert_eq!(res2.formats.main_content, Some(MainContent::Found));
+    let p2 = res2.formats.passages.expect("selected main passages");
+    assert_ne!(p2.passages, Vec::new());
+    assert_ne!(p2.chunks, Vec::new());
+    assert_eq!(
+        p2.extraction.main_content_source,
+        MainContentSource::Extractor
+    );
+    let r2 = res2.formats.resolved.expect("full citation resolved");
+    assert_eq!(r2.extraction.id, full_cite.extraction);
+}
+
+/// Regression (B2): DOM-redacted headings, block-level unavailable elements,
+/// readability-dropped unavailable `<aside>`, and direct `CanonicalExtraction`
+/// non-empty `UnavailableRange` never leak headings, prefixes, or wipe later pages.
+#[test]
+fn unavailable_dom_redaction_and_direct_canonical_heading_guard() {
+    use goodfetch_protocol::page::{PassageSelection, TokenCountMode};
+
+    // (a) Redacted section with <h2>SECRET HEADING</h2> never leaks into markdown,
+    // heading_path, resolve_passage, or selection chunks.
+    let redacted_heading_html = r#"<!doctype html><html><head><title>Report</title></head><body><article>
+<h1>Report</h1>
+<section data-goodfetch-page="1"><p>Opening public summary paragraph with enough words to keep readability happy.</p></section>
+<section data-goodfetch-page="2" data-goodfetch-unavailable="Redacted"><h2>SECRET HEADING</h2><p>REDACTED SECRET BODY THAT MUST NOT LEAK.</p></section>
+<section data-goodfetch-page="3"><p>Closing public summary paragraph with enough words to keep readability happy.</p></section>
+</article></body></html>"#;
+    let req: FormatsRequest =
+        serde_json::from_value(json!({ "markdown": true, "passages": true })).unwrap();
+    let sel = PassageSelection {
+        max_tokens: Some(256),
+        token_count: Some(TokenCountMode::Exact),
+        ..PassageSelection::default()
+    };
+    let measured = measured_formats_with_options(
+        &doc(redacted_heading_html),
+        &req,
+        None,
+        Some(&sel),
+        &Context::default(),
+    )
+    .expect("extraction succeeds");
+    let md = measured.formats.markdown.as_deref().expect("markdown");
+    assert!(!md.contains("SECRET HEADING"), "{md}");
+    let passages = measured.formats.passages.expect("passages");
+    let p3 = passages
+        .passages
+        .iter()
+        .find(|p| p.excerpt.contains("Closing public"))
+        .expect("page 3 passage");
+    assert!(!p3.heading_path.iter().any(|h| h.contains("SECRET")));
+    assert!(
+        passages
+            .chunks
+            .iter()
+            .all(|c| !c.text.contains("SECRET HEADING"))
+    );
+    let resolved = resolve_passage(
+        &doc(redacted_heading_html),
+        &p3.citation,
+        &Context::default(),
+    )
+    .expect("page 3 resolves");
+    assert!(!resolved.heading_path.iter().any(|h| h.contains("SECRET")));
+
+    // (b) Block-level unavailable elements leave zero `## ` / `> ` / fence prefix leaks.
+    let block_unavail_html = r#"<!doctype html><html><head><title>Blocks</title></head><body><article>
+<h1>Public Title</h1>
+<p>Public opening paragraph with enough length for readability extraction.</p>
+<h2 data-goodfetch-page="2" data-goodfetch-unavailable="Redacted">Secret Heading</h2>
+<blockquote data-goodfetch-unavailable="Redacted"><p>Secret Quote</p></blockquote>
+<pre data-goodfetch-unavailable="Redacted"><code>secret_code()</code></pre>
+<p>Public closing paragraph with enough length for readability extraction.</p>
+</article></body></html>"#;
+    let block_res = formats(&doc(block_unavail_html), &req, &Context::default());
+    let block_md = block_res.markdown.as_deref().expect("markdown");
+    assert_eq!(
+        block_md
+            .lines()
+            .filter(|l| l.starts_with('#'))
+            .collect::<Vec<_>>(),
+        vec!["## Public Title"],
+        "unexpected heading prefix leaked: {block_md}"
+    );
+    assert!(
+        !block_md.contains("Secret") && !block_md.contains("secret_code"),
+        "secret text leaked: {block_md}"
+    );
+    assert!(!block_md.contains("> "), "quote prefix leaked: {block_md}");
+    assert!(!block_md.contains("```"), "fence prefix leaked: {block_md}");
+
+    // (c) Readability-dropped unavailable <aside> with shared word "Notice"
+    // does not false-match or wipe out public page 3.
+    let dropped_aside_html = r#"<!doctype html><html><head><title>Dropped</title></head><body><article>
+<section data-goodfetch-page="1"><p>First public page discusses long-form architecture and design invariants in detail.</p></section>
+<aside data-goodfetch-page="2" data-goodfetch-unavailable="Redacted" class="sidebar"><p>Notice</p></aside>
+<section data-goodfetch-page="3"><p>Notice that the third public page remains completely readable and citable.</p></section>
+</article></body></html>"#;
+    let aside_res = formats(&doc(dropped_aside_html), &req, &Context::default());
+    let aside_passages = aside_res.passages.expect("passages");
+    let notice_p3 = aside_passages
+        .passages
+        .iter()
+        .find(|p| p.excerpt.contains("Notice that the third public page"))
+        .expect("page 3 must survive dropped unavailable aside");
+    assert_eq!(notice_p3.page, Some(3));
+    resolve_passage(
+        &doc(dropped_aside_html),
+        &notice_p3.citation,
+        &Context::default(),
+    )
+    .expect("page 3 resolves cleanly");
+}
+
+/// Regression (B2 defense-in-depth): direct `CanonicalExtraction` with a
+/// non-empty `UnavailableRange` over headings or code fences skips those lines
+/// in both `extract_passages` and `resolve_in_canonical`.
+#[test]
+fn direct_canonical_unavailable_range_skips_headings_and_fences() {
+    use goodfetch_protocol::page::UnavailableRange;
+
+    let raw_md = "# Report\n\n## SECRET\n\n```rust\nSecret body.\n\nPublic tail.\n".to_owned();
+    let secret_start = raw_md.find("## SECRET").unwrap() as u64;
+    let secret_end = raw_md.find("Public tail.").unwrap() as u64;
+    let canonical = CanonicalExtraction {
+        markdown: raw_md,
+        page_spans: Vec::new(),
+        unavailable_ranges: vec![UnavailableRange {
+            start: secret_start,
+            end: secret_end,
+            unit: RangeUnit::Utf8Bytes,
+            page: Some(2),
+            reason: "Redacted".to_owned(),
+        }],
+    };
+    let id = extraction_identity(
+        ExtractorIdentity::borrowed("custom", "1", "none"),
+        MarkdownContent::Main,
+        None,
+        MainContentSource::Extractor,
+    );
+    let digest = "a".repeat(64);
+    let extracted = extract_passages(&canonical, digest.clone(), id.clone());
+    let tail = extracted
+        .passages
+        .iter()
+        .find(|p| p.excerpt == "Public tail.")
+        .expect("public tail passage");
+    assert_eq!(tail.heading_path, vec!["Report"]);
+    let resolved_tail =
+        resolve_in_canonical(&tail.citation, &canonical, &digest, id).expect("tail resolves");
+    assert_eq!(resolved_tail.heading_path, vec!["Report"]);
+}
+
+/// Regression (N1): `CommonMark` numeric bracket labels (`[1]`, `[2][]`,
+/// `[ 1 ]:`, `> [1]:`, `[x][ 1 ]`, `![1]`) are reserved while inline `[1](url)`
+/// stays unreserved and multibyte backslash escapes (`\é`) remain UTF-8-safe.
+#[test]
+fn numbered_links_reserves_commonmark_numeric_brackets_safely() {
+    let prose = "Footnote [1] and [2][] appear in prose. Visit [New](https://new.test).";
+    let prose_out = number_markdown_links(prose);
+    assert!(prose_out.contains("[New][3]"), "{prose_out}");
+    assert!(prose_out.contains("[3]: https://new.test\n"), "{prose_out}");
+
+    let spaced = "See [Old][1] and [New](https://new.test).\n\n[ 1 ]: https://old.test\n";
+    let spaced_out = number_markdown_links(spaced);
+    assert!(spaced_out.contains("[New][2]"), "{spaced_out}");
+    assert!(
+        spaced_out.contains("[2]: https://new.test\n"),
+        "{spaced_out}"
+    );
+
+    let quote_and_img =
+        "> [1]: https://old.test\n\nSee [x][ 2 ], ![3], and [New](https://new.test).";
+    let quote_out = number_markdown_links(quote_and_img);
+    assert!(quote_out.contains("[New][4]"), "{quote_out}");
+
+    let inline_num = "Click [1](https://a.test).";
+    let inline_out = number_markdown_links(inline_num);
+    assert!(inline_out.contains("[1][1]"), "{inline_out}");
+    assert!(inline_out.contains("[1]: https://a.test\n"), "{inline_out}");
+
+    let utf8_escape = "\\é [1] and [New](https://new.test).";
+    let utf8_out = number_markdown_links(utf8_escape);
+    assert!(utf8_out.contains("[New][2]"), "{utf8_out}");
 }

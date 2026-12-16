@@ -178,57 +178,96 @@ pub fn canonical_from_pages(pages: &[DocumentPage<'_>]) -> CanonicalExtraction {
 /// step consumes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RawPageMarker {
-    Available {
-        page: u32,
-        markdown: String,
-    },
-    Unavailable {
-        page: u32,
-        reason: String,
-        markdown: String,
-    },
+    Available { page: u32, markdown: String },
+    Unavailable { page: Option<u32>, reason: String },
 }
 
 /// Collects page-annotated sections (`data-goodfetch-page` / `data-page`) and
-/// unavailable page markers (`data-goodfetch-unavailable` / `data-page-unavailable`)
+/// unavailable markers (`data-goodfetch-unavailable` / `data-page-unavailable`)
 /// directly from an already-parsed DOM tree without compiling CSS selectors or
-/// re-parsing HTML. Returns an empty vector when the tree carries no page markers.
-pub(crate) fn collect_page_markers(tree: &ParsedHtml) -> Vec<RawPageMarker> {
+/// re-parsing HTML, removing every unavailable element (including nested
+/// unavailable descendants inside available sections) before Markdown
+/// conversion or readability runs. Returns `(markers, removed_any)`.
+pub(crate) fn collect_and_redact_page_markers(tree: &ParsedHtml) -> (Vec<RawPageMarker>, bool) {
     let Some(body) = tree.body() else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let mut markers = Vec::new();
+    let mut removed_any = false;
     let mut stack: Vec<NodeRef<'_>> = body.children_it(true).collect();
 
     while let Some(node) = stack.pop() {
         if !node.is_element() {
             continue;
         }
-        if let Some((page, unavailable)) = page_marker_attrs(node) {
-            let rendered = markdown(node.children_it(false));
-            match unavailable {
-                Some(reason) => markers.push(RawPageMarker::Unavailable {
-                    page,
-                    reason,
-                    markdown: rendered,
-                }),
-                None => markers.push(RawPageMarker::Available {
-                    page,
-                    markdown: rendered,
-                }),
+        match page_marker_attrs(node) {
+            Some((page, Some(reason))) => {
+                node.remove_from_parent();
+                removed_any = true;
+                markers.push(RawPageMarker::Unavailable { page, reason });
             }
-            // Do not descend inside a page section for nested page markers.
+            Some((Some(page), None)) => {
+                let nested = redact_unavailable_descendants(node, &mut removed_any);
+                let rendered = markdown(std::iter::once(node));
+                markers.push(RawPageMarker::Available {
+                    page,
+                    markdown: rendered,
+                });
+                markers.extend(nested);
+            }
+            Some((None, None)) | None => {
+                stack.extend(node.children_it(true));
+            }
+        }
+    }
+
+    (markers, removed_any)
+}
+
+fn redact_unavailable_descendants(root: NodeRef<'_>, removed_any: &mut bool) -> Vec<RawPageMarker> {
+    let mut nested = Vec::new();
+    let mut stack: Vec<NodeRef<'_>> = root.children_it(true).collect();
+    while let Some(child) = stack.pop() {
+        if !child.is_element() {
+            continue;
+        }
+        if let Some((page, Some(reason))) = page_marker_attrs(child) {
+            child.remove_from_parent();
+            *removed_any = true;
+            nested.push(RawPageMarker::Unavailable { page, reason });
+            continue;
+        }
+        stack.extend(child.children_it(true));
+    }
+    nested
+}
+
+/// Removes elements annotated with `data-goodfetch-unavailable` or
+/// `data-page-unavailable` from `tree` without rendering any page markdown.
+/// Returns `true` when at least one element was removed.
+pub(crate) fn redact_unavailable_nodes(tree: &ParsedHtml) -> bool {
+    let Some(body) = tree.body() else {
+        return false;
+    };
+    let mut removed_any = false;
+    let mut stack: Vec<NodeRef<'_>> = body.children_it(true).collect();
+    while let Some(node) = stack.pop() {
+        if !node.is_element() {
+            continue;
+        }
+        if let Some((_, Some(_))) = page_marker_attrs(node) {
+            node.remove_from_parent();
+            removed_any = true;
             continue;
         }
         stack.extend(node.children_it(true));
     }
-
-    markers
+    removed_any
 }
 
 /// Aligns collected DOM [`RawPageMarker`]s onto `canonical_markdown` in
 /// ascending document order so both `full` and `main`/`fit` extractions retain
-/// exact per-page byte spans and unavailable-page boundaries.
+/// exact per-page byte spans and zero-width unavailable-page boundaries.
 pub(crate) fn align_page_markers(
     canonical_markdown: String,
     markers: &[RawPageMarker],
@@ -247,32 +286,15 @@ pub(crate) fn align_page_markers(
 
     for marker in markers {
         match marker {
-            RawPageMarker::Unavailable {
-                page,
-                reason,
-                markdown,
-            } => {
-                if let Some((start, end)) =
-                    align_markdown_span(&canonical_markdown, cursor, markdown)
-                {
-                    unavailable_ranges.push(UnavailableRange {
-                        start: start as u64,
-                        end: end as u64,
-                        unit: RangeUnit::Utf8Bytes,
-                        page: Some(*page),
-                        reason: reason.clone(),
-                    });
-                    cursor = end;
-                } else {
-                    let pos = cursor as u64;
-                    unavailable_ranges.push(UnavailableRange {
-                        start: pos,
-                        end: pos,
-                        unit: RangeUnit::Utf8Bytes,
-                        page: Some(*page),
-                        reason: reason.clone(),
-                    });
-                }
+            RawPageMarker::Unavailable { page, reason } => {
+                let pos = cursor as u64;
+                unavailable_ranges.push(UnavailableRange {
+                    start: pos,
+                    end: pos,
+                    unit: RangeUnit::Utf8Bytes,
+                    page: *page,
+                    reason: reason.clone(),
+                });
             }
             RawPageMarker::Available { page, markdown } => {
                 if let Some((start, end)) =
@@ -296,6 +318,24 @@ pub(crate) fn align_page_markers(
     }
 }
 
+fn find_line_bounded(haystack: &str, from: usize, needle: &str) -> Option<usize> {
+    let bytes = haystack.as_bytes();
+    let mut search_from = from;
+    while search_from <= haystack.len() {
+        let rel = haystack[search_from..].find(needle)?;
+        let start = search_from + rel;
+        let end = start + needle.len();
+        let starts_at_line = start == 0 || bytes[start - 1] == b'\n';
+        let ends_at_line = end == bytes.len() || matches!(bytes[end], b'\n' | b'\r');
+        if starts_at_line && ends_at_line {
+            return Some(start);
+        }
+        let step = haystack[start..].chars().next().map_or(1, char::len_utf8);
+        search_from = start + step;
+    }
+    None
+}
+
 fn align_markdown_span(
     canonical_markdown: &str,
     cursor: usize,
@@ -305,8 +345,7 @@ fn align_markdown_span(
     if trimmed.is_empty() || cursor >= canonical_markdown.len() {
         return None;
     }
-    if let Some(rel) = canonical_markdown[cursor..].find(trimmed) {
-        let start = cursor + rel;
+    if let Some(start) = find_line_bounded(canonical_markdown, cursor, trimmed) {
         return Some((start, start + trimmed.len()));
     }
     // Fallback line-by-line alignment when an extractor altered spacing
@@ -314,9 +353,12 @@ fn align_markdown_span(
     let mut page_start: Option<usize> = None;
     let mut page_end = cursor;
     let mut scan = cursor;
-    for line in trimmed.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        if let Some(rel) = canonical_markdown[scan..].find(line) {
-            let start = scan + rel;
+    for line in trimmed
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+    {
+        if let Some(start) = find_line_bounded(canonical_markdown, scan, line) {
             let end = start + line.len();
             page_start.get_or_insert(start);
             page_end = end;
@@ -326,7 +368,7 @@ fn align_markdown_span(
     page_start.map(|start| (start, page_end))
 }
 
-fn page_marker_attrs(node: NodeRef<'_>) -> Option<(u32, Option<String>)> {
+fn page_marker_attrs(node: NodeRef<'_>) -> Option<(Option<u32>, Option<String>)> {
     node.query(|n| {
         let NodeData::Element(el) = &n.data else {
             return None;
@@ -350,7 +392,7 @@ fn page_marker_attrs(node: NodeRef<'_>) -> Option<(u32, Option<String>)> {
                 _ => {}
             }
         }
-        page.map(|p| (p, unavailable))
+        (page.is_some() || unavailable.is_some()).then_some((page, unavailable))
     })
     .flatten()
 }
@@ -387,7 +429,11 @@ pub fn extract_passages_with_selection(
     extraction: ExtractionIdentity,
     selection: Option<&PassageSelection>,
 ) -> Passages {
-    let blocks = segment_markdown(&canonical.markdown, &canonical.page_spans);
+    let blocks = segment_markdown(
+        &canonical.markdown,
+        &canonical.page_spans,
+        &canonical.unavailable_ranges,
+    );
     let entries: Vec<selection::PassageEntry> = blocks
         .into_iter()
         .filter(|block| {
@@ -537,7 +583,7 @@ pub fn resolve_in_canonical(
         });
     }
 
-    let heading_path = heading_path_at(&canonical.markdown, start);
+    let heading_path = heading_path_at(&canonical.markdown, start, &canonical.unavailable_ranges);
 
     Ok(ResolvedPassage {
         source_sha256: actual_source_sha256.to_owned(),
@@ -575,8 +621,21 @@ fn find_overlapping_unavailable(
     })
 }
 
-/// Computes the active heading hierarchy at `offset` in canonical `markdown`.
-fn heading_path_at(markdown: &str, offset: usize) -> Vec<String> {
+fn overlaps_non_empty_unavailable(start: usize, end: usize, ranges: &[UnavailableRange]) -> bool {
+    ranges.iter().any(|unavail| {
+        let u_start = usize::try_from(unavail.start).unwrap_or(usize::MAX);
+        let u_end = usize::try_from(unavail.end).unwrap_or(usize::MAX);
+        u_start < u_end && start < u_end && end > u_start
+    })
+}
+
+/// Computes the active heading hierarchy at `offset` in canonical `markdown`,
+/// ignoring lines covered by non-empty unavailable ranges.
+fn heading_path_at(
+    markdown: &str,
+    offset: usize,
+    unavailable_ranges: &[UnavailableRange],
+) -> Vec<String> {
     let mut stack: Vec<(u8, String)> = Vec::new();
     let mut active_fence: Option<(char, usize)> = None;
     let mut pos = 0usize;
@@ -584,6 +643,10 @@ fn heading_path_at(markdown: &str, offset: usize) -> Vec<String> {
     while pos < markdown.len() && pos < offset {
         let line_end = next_line_end(markdown, pos);
         let line = strip_line_ending(&markdown[pos..line_end]);
+        if overlaps_non_empty_unavailable(pos, pos + line.len(), unavailable_ranges) {
+            pos = line_end;
+            continue;
+        }
 
         if let Some((fc, fl)) = active_fence {
             if is_closing_fence(line, fc, fl) {
@@ -611,7 +674,9 @@ fn heading_path_at(markdown: &str, offset: usize) -> Vec<String> {
     if active_fence.is_none() && pos == offset && pos < markdown.len() {
         let line_end = next_line_end(markdown, pos);
         let line = strip_line_ending(&markdown[pos..line_end]);
-        if let Some((level, title)) = parse_atx_heading(line) {
+        if !overlaps_non_empty_unavailable(pos, pos + line.len(), unavailable_ranges)
+            && let Some((level, title)) = parse_atx_heading(line)
+        {
             while stack.last().is_some_and(|(l, _)| *l >= level) {
                 stack.pop();
             }
@@ -622,9 +687,31 @@ fn heading_path_at(markdown: &str, offset: usize) -> Vec<String> {
     stack.into_iter().map(|(_, title)| title).collect()
 }
 
+fn push_heading_block(
+    blocks: &mut Vec<SegmentedBlock>,
+    heading_stack: &[(u8, String, String)],
+    page_spans: &[PageByteSpan],
+    h_start: usize,
+    h_end: usize,
+) {
+    blocks.push(SegmentedBlock {
+        kind: PassageKind::Heading,
+        start: h_start,
+        end: h_end,
+        heading_path: heading_stack.iter().map(|(_, t, _)| t.clone()).collect(),
+        heading_lines: heading_stack.iter().map(|(_, _, l)| l.clone()).collect(),
+        page: page_for_range(page_spans, h_start, h_end),
+    });
+}
+
 /// Segments canonical Markdown into logical passage blocks with exact UTF-8
-/// byte offsets, enclosing heading hierarchy, and page identity.
-pub(crate) fn segment_markdown(markdown: &str, page_spans: &[PageByteSpan]) -> Vec<SegmentedBlock> {
+/// byte offsets, enclosing heading hierarchy, and page identity, skipping any
+/// lines covered by non-empty unavailable ranges.
+pub(crate) fn segment_markdown(
+    markdown: &str,
+    page_spans: &[PageByteSpan],
+    unavailable_ranges: &[UnavailableRange],
+) -> Vec<SegmentedBlock> {
     let mut blocks = Vec::new();
     let mut heading_stack: Vec<(u8, String, String)> = Vec::new();
     let mut pending_heading: Option<(usize, usize)> = None;
@@ -635,7 +722,9 @@ pub(crate) fn segment_markdown(markdown: &str, page_spans: &[PageByteSpan]) -> V
         // Skip blank lines between blocks.
         let line_end = next_line_end(markdown, pos);
         let line = strip_line_ending(&markdown[pos..line_end]);
-        if line.trim().is_empty() {
+        if line.trim().is_empty()
+            || overlaps_non_empty_unavailable(pos, pos + line.len(), unavailable_ranges)
+        {
             pos = line_end;
             continue;
         }
@@ -645,14 +734,7 @@ pub(crate) fn segment_markdown(markdown: &str, page_spans: &[PageByteSpan]) -> V
             // If a previous heading had no body blocks before the next heading,
             // emit it as a heading passage so no text is lost.
             if let Some((h_start, h_end)) = pending_heading.take() {
-                blocks.push(SegmentedBlock {
-                    kind: PassageKind::Heading,
-                    start: h_start,
-                    end: h_end,
-                    heading_path: heading_stack.iter().map(|(_, t, _)| t.clone()).collect(),
-                    heading_lines: heading_stack.iter().map(|(_, _, l)| l.clone()).collect(),
-                    page: page_for_range(page_spans, h_start, h_end),
-                });
+                push_heading_block(&mut blocks, &heading_stack, page_spans, h_start, h_end);
             }
             while heading_stack.last().is_some_and(|(l, _, _)| *l >= level) {
                 heading_stack.pop();
@@ -719,14 +801,7 @@ pub(crate) fn segment_markdown(markdown: &str, page_spans: &[PageByteSpan]) -> V
     }
 
     if let Some((h_start, h_end)) = pending_heading {
-        blocks.push(SegmentedBlock {
-            kind: PassageKind::Heading,
-            start: h_start,
-            end: h_end,
-            heading_path: heading_stack.iter().map(|(_, t, _)| t.clone()).collect(),
-            heading_lines: heading_stack.iter().map(|(_, _, l)| l.clone()).collect(),
-            page: page_for_range(page_spans, h_start, h_end),
-        });
+        push_heading_block(&mut blocks, &heading_stack, page_spans, h_start, h_end);
     }
 
     blocks

@@ -12,8 +12,9 @@ use crate::light::light;
 use crate::main_content::{main_content, main_text_length};
 use crate::markdown::markdown;
 use crate::passages::{
-    self, RawPageMarker, align_page_markers, collect_page_markers, content_from_extraction_id,
-    extraction_identity, links::number_markdown_links, resolve_in_canonical, source_sha256,
+    self, RawPageMarker, align_page_markers, collect_and_redact_page_markers,
+    content_from_extraction_id, extraction_identity, links::number_markdown_links,
+    redact_unavailable_nodes, resolve_in_canonical, source_sha256,
 };
 use crate::plan::{Demand, Plan, Reader};
 use crate::references::{Head, References, assets, references};
@@ -260,11 +261,16 @@ fn measured(
         content_from_extraction_id(&citation.extraction).unwrap_or(MarkdownContent::Main)
     });
     let wants_passages = request.passages.is_some() || selection.is_some();
-    let demand_formats = effective_demand(request, resolve_content, wants_passages);
-    let plan = Plan::of(&Demand {
-        formats: &demand_formats,
+    let mut plan = Plan::of(&Demand {
+        formats: request,
         learning: false,
     });
+    if wants_passages {
+        plan.require_markdown(request.passages_content());
+    }
+    if let Some(slice) = resolve_content {
+        plan.require_markdown(slice);
+    }
     let clean_up = context.clean_up.filter(|_| plan.runs(Reader::CleanUp));
     let needs_canonical = wants_passages || resolve.is_some();
     let full_markdown = wants_slice(
@@ -391,10 +397,21 @@ fn read_cleaned_tree(
     {
         merge_texts(tree);
     }
-    let page_markers = needs_canonical
-        .then(|| tree.map(collect_page_markers))
-        .flatten()
-        .unwrap_or_default();
+    let page_markers = if let Some(tree) = tree {
+        let (markers, redacted) = if needs_canonical {
+            collect_and_redact_page_markers(tree)
+        } else if has_unavailable_attr_hint(document.html) {
+            (Vec::new(), redact_unavailable_nodes(tree))
+        } else {
+            (Vec::new(), false)
+        };
+        if redacted {
+            merge_texts(tree);
+        }
+        markers
+    } else {
+        Vec::new()
+    };
     let whole = tree
         .map(|tree| {
             Whole::read(
@@ -488,33 +505,19 @@ struct MarkdownPassagesInput<'a> {
 
 type MarkdownPassagesOutput = (Option<String>, Option<Passages>, Option<ResolvedPassage>);
 
-fn effective_demand(
-    request: &FormatsRequest,
-    resolve_content: Option<MarkdownContent>,
-    wants_passages: bool,
-) -> FormatsRequest {
-    let mut demand = *request;
-    if wants_passages && demand.passages.is_none() {
-        demand.passages = Some(Asked);
-    }
-    if let Some(slice) = resolve_content {
-        match slice {
-            MarkdownContent::Main | MarkdownContent::Fit => {
-                if !demand.reads_main_content() {
-                    demand.text = Some(Asked);
-                }
-            }
-            MarkdownContent::Full => {
-                if demand.markdown.is_none() {
-                    demand.markdown = Some(MarkdownFormat::Options(MarkdownOptions {
-                        content: MarkdownContent::Full,
-                        numbered_links: false,
-                    }));
-                }
-            }
-        }
-    }
-    demand
+fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
+    let Some((&first, rest)) = needle.split_first() else {
+        return true;
+    };
+    haystack.windows(needle.len()).any(|window| {
+        window[0].eq_ignore_ascii_case(&first) && window[1..].eq_ignore_ascii_case(rest)
+    })
+}
+
+fn has_unavailable_attr_hint(html: &str) -> bool {
+    let bytes = html.as_bytes();
+    contains_ascii_ignore_case(bytes, b"goodfetch-unavailable")
+        || contains_ascii_ignore_case(bytes, b"page-unavailable")
 }
 
 fn wants_slice(

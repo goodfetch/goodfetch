@@ -187,9 +187,11 @@ pub fn number_markdown_links(markdown: &str) -> String {
     LinkNumberer::for_document(markdown).number_text(markdown)
 }
 
-/// Scans `markdown` (outside fenced code blocks and inline code spans) for
-/// existing numeric reference definitions (`[n]: ...`) and numeric reference
-/// labels (`][n]`) so newly allocated link numbers never collide with them.
+/// Scans `markdown` (outside fenced code blocks, backslash escapes, and inline
+/// code spans) for any `CommonMark` numeric bracket label `[ <sp|tab>* digits
+/// <sp|tab>* ]` not immediately followed by `(` — covering `[1]`, `[2][]`,
+/// `[ 1 ]:`, `> [1]:`, `[x][ 1 ]`, and `![1]` while leaving inline links
+/// `[1](url)` unreserved.
 fn collect_reserved_numbers(markdown: &str) -> BTreeSet<usize> {
     let mut reserved = BTreeSet::new();
     let mut active_fence: Option<(char, usize)> = None;
@@ -216,30 +218,12 @@ fn collect_reserved_numbers(markdown: &str) -> BTreeSet<usize> {
             continue;
         }
 
-        // Reference definition at start of line: up to 3 leading spaces + `[digits]:`
-        let spaces = line_no_nl
-            .bytes()
-            .take(3)
-            .take_while(|&b| b == b' ')
-            .count();
-        let trimmed = &line_no_nl[spaces..];
-        if let Some(after_open) = trimmed.strip_prefix('[') {
-            let digits = after_open.bytes().take_while(u8::is_ascii_digit).count();
-            if digits > 0
-                && after_open[digits..].starts_with("]:")
-                && let Ok(num) = after_open[..digits].parse::<usize>()
-                && num >= 1
-            {
-                reserved.insert(num);
-            }
-        }
-
-        // Inline reference labels `][digits]` outside escapes and code spans.
         let lb = line_no_nl.as_bytes();
         let mut i = 0usize;
         while i < lb.len() {
             if lb[i] == b'\\' && i + 1 < lb.len() {
-                i += 2;
+                let next_len = line_no_nl[i + 1..].chars().next().map_or(1, char::len_utf8);
+                i += 1 + next_len;
                 continue;
             }
             if lb[i] == b'`' {
@@ -252,19 +236,14 @@ fn collect_reserved_numbers(markdown: &str) -> BTreeSet<usize> {
                 }
                 continue;
             }
-            if lb[i] == b']' && lb.get(i + 1) == Some(&b'[') {
-                let d_start = i + 2;
-                let digits = lb[d_start..]
-                    .iter()
-                    .take_while(|&&b| b.is_ascii_digit())
-                    .count();
-                if digits > 0
-                    && lb.get(d_start + digits) == Some(&b']')
-                    && let Ok(num) = line_no_nl[d_start..d_start + digits].parse::<usize>()
-                    && num >= 1
-                {
+            if lb[i] == b'['
+                && let Some((num, close)) = parse_numeric_bracket(line_no_nl, i)
+            {
+                if lb.get(close + 1) != Some(&b'(') {
                     reserved.insert(num);
                 }
+                i = close + 1;
+                continue;
             }
             i += 1;
         }
@@ -273,6 +252,32 @@ fn collect_reserved_numbers(markdown: &str) -> BTreeSet<usize> {
     }
 
     reserved
+}
+
+/// Parses `[ <sp|tab>* <digits> <sp|tab>* ]` starting at `open` (`'['`),
+/// returning `(parsed_number, close_bracket_index)` for numbers `>= 1`.
+fn parse_numeric_bracket(line: &str, open: usize) -> Option<(usize, usize)> {
+    let lb = line.as_bytes();
+    let mut j = open + 1;
+    while j < lb.len() && matches!(lb[j], b' ' | b'\t') {
+        j += 1;
+    }
+    let d_start = j;
+    while j < lb.len() && lb[j].is_ascii_digit() {
+        j += 1;
+    }
+    let d_end = j;
+    if d_end == d_start {
+        return None;
+    }
+    while j < lb.len() && matches!(lb[j], b' ' | b'\t') {
+        j += 1;
+    }
+    if lb.get(j) != Some(&b']') {
+        return None;
+    }
+    let num = line[d_start..d_end].parse::<usize>().ok()?;
+    (num >= 1).then_some((num, j))
 }
 
 fn find_closing_backticks(line: &str, start: usize, tick_len: usize) -> Option<usize> {

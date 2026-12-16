@@ -152,6 +152,16 @@ impl Plan {
         plan
     }
 
+    /// Ensures the readers needed to produce the requested Markdown `slice`
+    /// (`Full` -> [`Reader::CleanUp`], `Main` / `Fit` -> [`Reader::MainContent`])
+    /// are scheduled in this plan.
+    pub(crate) fn require_markdown(&mut self, slice: MarkdownContent) {
+        match slice {
+            MarkdownContent::Full => self.add(Reader::CleanUp),
+            MarkdownContent::Main | MarkdownContent::Fit => self.add(Reader::MainContent),
+        }
+    }
+
     fn add(&mut self, reader: Reader) {
         self.readers |= Self::bit(reader);
         for needed in reader.needs() {

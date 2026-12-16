@@ -31,6 +31,8 @@ use serde_json::{Map, Value, json};
 use crate::daemon::{StopsTheDaemon, runtime_file};
 
 const COLLIE: &str = env!("CARGO_BIN_EXE_goodfetch-collie");
+const GROUP_KEY_ENV: &str = "GF_J023_RUN_STATE_KEY";
+const GROUP_KEY_VALUE: &str = "j023-shared-group-run-state-key-0123456789abcdef";
 
 /// Monthly person Limit on requests: below the catalog's 12 product pages and
 /// large enough for all four engines to take Slices concurrently.
@@ -55,6 +57,7 @@ fn resolving(proving_ground: &ProvingGround) -> Value {
 fn cli_json(env: &TestEnv, browsers: &str, args: &[&str], definition: &str) -> Value {
     let checked = run_cli(env, COLLIE)
         .env(BROWSERS_PATH_VARIABLE, browsers)
+        .env(GROUP_KEY_ENV, GROUP_KEY_VALUE)
         .args(args)
         .arg("--json")
         .json(definition)
@@ -66,7 +69,9 @@ fn cli_json(env: &TestEnv, browsers: &str, args: &[&str], definition: &str) -> V
 fn configure_member_home(env: &TestEnv, is_lead: bool) {
     let layout = HomeLayout::of(env.home());
     std::fs::create_dir_all(layout.per_major()).unwrap();
-    env.user_configuration("daemon.idle_timeout = 60000\naccounts.enabled = true\n");
+    env.user_configuration(&format!(
+        "daemon.idle_timeout = 60000\naccounts.enabled = true\nrun_state.key_reference = \"env:{GROUP_KEY_ENV}\"\n"
+    ));
     if is_lead {
         std::fs::write(
             layout.operator_policy(),
@@ -303,6 +308,7 @@ fn cli() {
         |_run| {
             let set = run_cli(&lead, COLLIE)
                 .env(BROWSERS_PATH_VARIABLE, &cache)
+                .env(GROUP_KEY_ENV, GROUP_KEY_VALUE)
                 .args([
                     "usage",
                     "set",
@@ -348,7 +354,8 @@ fn cli() {
                 COLLIE,
                 Duration::from_secs(30),
                 |cmd| {
-                    cmd.env(BROWSERS_PATH_VARIABLE, &cache);
+                    cmd.env(BROWSERS_PATH_VARIABLE, &cache)
+                        .env(GROUP_KEY_ENV, GROUP_KEY_VALUE);
                 },
             );
 
@@ -423,7 +430,8 @@ fn cli() {
             }
             let mut attached =
                 Attached::start_with(&worker_a, COLLIE, Duration::from_secs(30), |cmd| {
-                    cmd.env(BROWSERS_PATH_VARIABLE, &cache);
+                    cmd.env(BROWSERS_PATH_VARIABLE, &cache)
+                        .env(GROUP_KEY_ENV, GROUP_KEY_VALUE);
                 });
             let hello = attached.open(&Hello::needing(Product::Collie).surface(Surface::Cli));
             assert!(hello.get("result").is_some(), "{hello}");

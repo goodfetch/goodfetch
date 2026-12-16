@@ -868,3 +868,314 @@ async fn an_http_request_carrying_a_resolved_secret_is_never_stored() {
     assert_eq!(site.received().len(), 2);
     drop(mask);
 }
+
+/// Incomplete gzip, missing final chunk, and short `Content-Length` all fail
+/// with `response_truncated`, record `truncated = true`, and leave zero
+/// Response cache entries, while valid empty bodies and close-delimited
+/// responses succeed and cache normally (#4912).
+#[tokio::test]
+async fn cut_variants_never_cache_while_empty_and_close_delimited_complete() {
+    use goodfetch_engine::response_cache::Capture;
+
+    /// Gzip header + truncated deflate block (5 bytes declared, 2 present).
+    const CUT_GZIP: &[u8] = &[
+        0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x00, 0x05, 0x00, 0xfa, 0xff,
+        b'h', b'e',
+    ];
+
+    let env = TestEnv::new();
+    let cache = ResponseCache::of(
+        env.home().join("0.1").join("response-cache"),
+        None,
+        Arc::new(TaskOwner::root(BlockingPolicy::Inline)),
+        CountedWork::default(),
+    );
+    let clock = Clock::paused(
+        goodfetch_protocol::point_in_time::from_rfc3339("2026-01-05T09:00:00Z").unwrap(),
+    );
+    let captured = Arc::new(CapturedList::default());
+    let source = ResponseSource::of(&cache, CacheMode::Replay)
+        .capturing(Arc::clone(&captured) as Arc<dyn Capture>);
+    let caching = Caching::of(source, "ada", RunId::parse("cut-variants").unwrap(), clock).unwrap();
+
+    let site = Site::answering(vec![
+        // 1. Incomplete gzip (reaches chunk EOF, fails during decoding::finish)
+        Answer {
+            status: 200,
+            headers: vec![
+                ("content-type", "text/html"),
+                ("content-encoding", "gzip"),
+                ("cache-control", "max-age=60"),
+            ],
+            body: CUT_GZIP,
+            cut: false,
+        },
+        // 2. Missing final chunk (chunked framing broken mid-stream)
+        Answer {
+            status: 200,
+            headers: vec![
+                ("content-type", "text/html"),
+                ("transfer-encoding", "chunked"),
+                ("cache-control", "max-age=60"),
+            ],
+            body: b"<p>chunk",
+            cut: true,
+        },
+        // 3. Short Content-Length (cut after partial bytes)
+        Answer {
+            status: 200,
+            headers: vec![
+                ("content-type", "text/html"),
+                ("content-length", "200"),
+                ("cache-control", "max-age=60"),
+            ],
+            body: b"<p>short",
+            cut: true,
+        },
+        // 4. Valid empty body with Content-Length: 0
+        Answer {
+            status: 200,
+            headers: vec![
+                ("content-type", "text/plain"),
+                ("content-length", "0"),
+                ("cache-control", "max-age=60"),
+            ],
+            body: b"",
+            cut: false,
+        },
+        // 5. Close-delimited response (no Content-Length, no Transfer-Encoding)
+        Answer {
+            status: 200,
+            headers: vec![
+                ("content-type", "text/plain"),
+                ("cache-control", "max-age=60"),
+            ],
+            body: b"close-delimited-ok",
+            cut: false,
+        },
+    ]);
+    let transport = over(&caching, Arc::clone(&site) as Arc<dyn Transport>);
+    let bounds = FetchBounds {
+        first_byte: Deadline::given(&TIMEOUT_FIRST_BYTE, 30_000, SettingsLayer::Run),
+        navigation: Deadline::given(&TIMEOUT_NAVIGATION, 30_000, SettingsLayer::Run),
+        limits: Limits::default(),
+    };
+
+    let gzip_url: Url = "https://cache.test/cut-gzip".parse().unwrap();
+    let chunk_url: Url = "https://cache.test/cut-chunk".parse().unwrap();
+    let short_url: Url = "https://cache.test/cut-short".parse().unwrap();
+    let empty_url: Url = "https://cache.test/empty".parse().unwrap();
+    let close_url: Url = "https://cache.test/close".parse().unwrap();
+
+    let assert_cut = |url: &Url, expected_len: Option<u64>| {
+        let transport = Arc::clone(&transport);
+        let url = url.clone();
+        let bounds_ref = &bounds;
+        async move {
+            let err = fetch(transport.as_ref(), &Hop::get(url), bounds_ref, &clock)
+                .await
+                .unwrap_err();
+            assert_eq!(err.error().code(), "response_truncated");
+            assert_eq!(
+                err.error()
+                    .details()
+                    .and_then(|details| details.get("expected"))
+                    .and_then(serde_json::Value::as_u64),
+                expected_len
+            );
+        }
+    };
+    assert_cut(&gzip_url, None).await;
+    assert_cut(&chunk_url, None).await;
+    assert_cut(&short_url, Some(200)).await;
+
+    let empty = fetch(
+        transport.as_ref(),
+        &Hop::get(empty_url.clone()),
+        &bounds,
+        &clock,
+    )
+    .await
+    .unwrap();
+    assert!(empty.body.is_empty());
+
+    let close = fetch(
+        transport.as_ref(),
+        &Hop::get(close_url.clone()),
+        &bounds,
+        &clock,
+    )
+    .await
+    .unwrap();
+    assert_eq!(close.body.as_ref(), b"close-delimited-ok");
+
+    assert_eq!(
+        captured.0.lock().unwrap().clone(),
+        vec![
+            (gzip_url.to_string(), true, Bytes::from_static(CUT_GZIP)),
+            (chunk_url.to_string(), true, Bytes::from_static(b"<p>chunk")),
+            (short_url.to_string(), true, Bytes::from_static(b"<p>short")),
+            (empty_url.to_string(), false, Bytes::new()),
+            (
+                close_url.to_string(),
+                false,
+                Bytes::from_static(b"close-delimited-ok"),
+            ),
+        ]
+    );
+
+    // Verify a cache-replay Run hits empty & close-delimited from cache,
+    // while none of the three cut URLs entered the Response cache.
+    let cache_only = Caching::of(
+        ResponseSource::of(&cache, CacheMode::Replay),
+        "ada",
+        RunId::parse("after-cuts").unwrap(),
+        clock,
+    )
+    .unwrap();
+    let replay_site = Site::answering(vec![
+        minute(b"fresh-gzip"),
+        minute(b"fresh-chunk"),
+        minute(b"fresh-short"),
+    ]);
+    let replay_transport = over(&cache_only, Arc::clone(&replay_site) as Arc<dyn Transport>);
+    assert!(
+        fetch(
+            replay_transport.as_ref(),
+            &Hop::get(empty_url),
+            &bounds,
+            &clock
+        )
+        .await
+        .unwrap()
+        .body
+        .is_empty()
+    );
+    assert_eq!(
+        fetch(
+            replay_transport.as_ref(),
+            &Hop::get(close_url),
+            &bounds,
+            &clock
+        )
+        .await
+        .unwrap()
+        .body
+        .as_ref(),
+        b"close-delimited-ok"
+    );
+    assert_eq!(
+        replay_site.received().len(),
+        0,
+        "valid empty and close-delimited bodies must serve from cache"
+    );
+
+    fetch(
+        replay_transport.as_ref(),
+        &Hop::get(gzip_url),
+        &bounds,
+        &clock,
+    )
+    .await
+    .unwrap();
+    fetch(
+        replay_transport.as_ref(),
+        &Hop::get(chunk_url),
+        &bounds,
+        &clock,
+    )
+    .await
+    .unwrap();
+    fetch(
+        replay_transport.as_ref(),
+        &Hop::get(short_url),
+        &bounds,
+        &clock,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        replay_site.received().len(),
+        3,
+        "none of the cut responses may enter the Response cache"
+    );
+}
+
+/// `Teed` forwards `Body::abort()` to its inner body so unaccepted or
+/// abandoned bodies stop cleanly (#4912).
+#[tokio::test]
+async fn teed_forwards_abort_to_inner_body() {
+    use std::sync::atomic::Ordering;
+
+    use crate::sync::AtomicBool;
+
+    struct AbortBody(Arc<AtomicBool>);
+
+    impl Body for AbortBody {
+        fn chunk(&mut self) -> Sending<'_, Option<Bytes>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn abort(&mut self) -> crate::driver::Finishing<'_> {
+            let aborted = Arc::clone(&self.0);
+            Box::pin(async move {
+                aborted.store(true, Ordering::SeqCst);
+            })
+        }
+    }
+
+    struct AbortTransport(Arc<AtomicBool>);
+
+    impl Transport for AbortTransport {
+        fn send<'a>(&'a self, _hop: &'a Hop, _reuse: Reuse) -> Sending<'a, Sent> {
+            let aborted = Arc::clone(&self.0);
+            Box::pin(async move {
+                Ok(Sent {
+                    status: 200,
+                    headers: vec![
+                        ("content-type".to_owned(), "application/pdf".to_owned()),
+                        ("cache-control".to_owned(), "max-age=60".to_owned()),
+                    ]
+                    .into_iter()
+                    .collect(),
+                    body: Box::new(AbortBody(aborted)),
+                    reused: false,
+                    decoded: false,
+                    certificate_exception: None,
+                    custom_tls: false,
+                    origin: None,
+                    forwarded: false,
+                })
+            })
+        }
+    }
+
+    let env = TestEnv::new();
+    let cache = ResponseCache::of(
+        env.home().join("0.1").join("response-cache"),
+        None,
+        Arc::new(TaskOwner::root(BlockingPolicy::Inline)),
+        CountedWork::default(),
+    );
+    let clock = Clock::paused(
+        goodfetch_protocol::point_in_time::from_rfc3339("2026-01-05T09:00:00Z").unwrap(),
+    );
+    let caching = Caching::of(
+        ResponseSource::of(&cache, CacheMode::Revalidate),
+        "ada",
+        RunId::parse("teed-abort").unwrap(),
+        clock,
+    )
+    .unwrap();
+    let aborted = Arc::new(AtomicBool::new(false));
+    let transport = over(
+        &caching,
+        Arc::new(AbortTransport(Arc::clone(&aborted))) as Arc<dyn Transport>,
+    );
+    let mut sent = transport.send(&page(), Reuse::Allowed).await.unwrap();
+    sent.body.abort().await;
+    assert!(
+        aborted.load(Ordering::SeqCst),
+        "Teed must forward Body::abort() to its inner body"
+    );
+}

@@ -1,6 +1,14 @@
 // Cold-start Trace context loading (ADR 0132) must not delay `hello` or its
 // `timeout.connect` deadline arming before the first `await` of `open()`.
-import { describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, onTestFinished, test, vi } from "vitest";
+import { playedEngine, type PlayedEngine } from "../tests/helpers/played-engine.ts";
+import { ClientConnection } from "./client-connection.ts";
+import { isRecord } from "./framing.ts";
+import {
+  collieErrorClasses,
+  collieOperationClasses,
+  collieOperationNames,
+} from "./generated/index.ts";
 import type { Transport } from "./rpc.ts";
 
 /** An in-memory transport whose engine side accepts writes and never answers. */
@@ -31,11 +39,11 @@ async function failure(promise: Promise<unknown>): Promise<unknown> {
 describe("ClientConnection.open", () => {
   test("arms timeout.connect for hello before cold trace-context loading settles", async () => {
     vi.resetModules();
-    const { ClientConnection } = await import("./client-connection.ts");
+    const { ClientConnection: FreshClientConnection } = await import("./client-connection.ts");
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     try {
       const opening = failure(
-        ClientConnection.open({
+        FreshClientConnection.open({
           transport: silentTransport(),
           needs: "collie",
           errorClasses: {},
@@ -57,5 +65,333 @@ describe("ClientConnection.open", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+/** Lets every queued write and read settle. */
+async function settled(): Promise<void> {
+  await new Promise((resolve) => setImmediate(resolve));
+}
+
+/** Extracts `params` as a record from a parsed JSON-RPC message. */
+function paramsOf(message: Record<string, unknown>): Record<string, unknown> {
+  return isRecord(message["params"]) ? message["params"] : {};
+}
+
+/** Answers `hello` on `engine` with optional `max_calls_in_flight` and `timeouts`. */
+async function answerGreeting(
+  engine: PlayedEngine,
+  options: {
+    readonly maxCallsInFlight?: number | undefined;
+    readonly timeouts?: readonly Readonly<Record<string, unknown>>[] | undefined;
+  } = {},
+): Promise<void> {
+  const hello = await engine.next();
+  expect(hello["method"]).toBe("hello");
+  engine.send({
+    id: hello["id"],
+    result: {
+      protocol_version: "0.1",
+      product: "collie",
+      product_version: "0.0.0",
+      engine_instance: "0123456789abcdef",
+      ...(options.maxCallsInFlight === undefined
+        ? {}
+        : { max_calls_in_flight: options.maxCallsInFlight }),
+      ...(options.timeouts === undefined ? {} : { timeouts: options.timeouts }),
+    },
+  });
+}
+
+describe("ClientConnection reconnect caps and rawCall deadlines", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  test.for([
+    {
+      name: "raises the cap from 1 to 4",
+      firstCap: 1,
+      secondCap: 4,
+      expectedSentAfterGreet: 4,
+    },
+    {
+      name: "lowers the cap from 4 to 1",
+      firstCap: 4,
+      secondCap: 1,
+      expectedSentAfterGreet: 1,
+    },
+    {
+      name: "clears a stale cap when the new greeting omits max_calls_in_flight",
+      firstCap: 1,
+      secondCap: undefined,
+      expectedSentAfterGreet: 5,
+    },
+  ])(
+    "applies the new greeting's cap on reconnect when it $name",
+    async ({ firstCap, secondCap, expectedSentAfterGreet }) => {
+      const [first, second] = [playedEngine(), playedEngine()];
+      const links = [second];
+      const opening = ClientConnection.open({
+        transport: first.transport,
+        needs: "collie",
+        errorClasses: collieErrorClasses,
+        operationNames: collieOperationNames,
+        reached: { kind: "remote", home: null, url: "ws://127.0.0.1:7900" },
+        reconnect: {
+          operationClasses: collieOperationClasses,
+          reopen: () => {
+            const next = links.shift();
+            return next === undefined
+              ? Promise.reject(new Error("no link"))
+              : Promise.resolve(next.transport);
+          },
+        },
+      });
+      await answerGreeting(first, { maxCallsInFlight: firstCap });
+      const connection = await opening;
+      onTestFinished(async () => {
+        first.end();
+        second.end();
+        await connection.close().catch(() => undefined);
+      });
+
+      const calls = Array.from({ length: 5 }, (_, index) =>
+        connection.call("run.list", { page: index }),
+      );
+      await settled();
+      // Drop link 1 before answering; all 5 replayable `run.list` calls are held.
+      first.end();
+      await vi.advanceTimersByTimeAsync(250);
+      await answerGreeting(second, { maxCallsInFlight: secondCap });
+      await settled();
+
+      const requestsAfterHello = second.written.filter(
+        (message) => message["method"] === "run.list",
+      );
+      expect(requestsAfterHello).toHaveLength(expectedSentAfterGreet);
+
+      // Answer every request on link 2 so all 5 calls finish cleanly.
+      let answered = 0;
+      while (answered < 5) {
+        await settled();
+        const pending = second.written
+          .filter((message) => message["method"] === "run.list")
+          .slice(answered);
+        for (const message of pending) {
+          second.send({ id: message["id"], result: { runs: [] } });
+          answered += 1;
+        }
+      }
+      expect(await Promise.all(calls)).toHaveLength(5);
+    },
+  );
+
+  test("rawCall honors explicit params.timeout for queue deadline and wire subtraction, and passes invalid/null untouched", async () => {
+    const engine = playedEngine();
+    const opening = ClientConnection.open({
+      transport: engine.transport,
+      needs: "collie",
+      errorClasses: collieErrorClasses,
+      operationNames: collieOperationNames,
+    });
+    await answerGreeting(engine, { maxCallsInFlight: 1 });
+    const connection = await opening;
+    onTestFinished(async () => {
+      engine.end();
+      await connection.close().catch(() => undefined);
+    });
+
+    const blocker = connection.call("run.list", {});
+    await engine.next();
+    const subtracted = connection.call("run.finish", { run_id: "r1", timeout: 1_000 });
+    const expired = failure(connection.call("run.finish", { run_id: "r2", timeout: 300 }));
+    const zeroTimeout = connection.call("run.finish", { run_id: "r3", timeout: 0 });
+    const nullTimeout = connection.call("run.finish", { run_id: "r4", timeout: null });
+    const badTimeout = connection.call("run.finish", { run_id: "r5" }, { timeout: -5 });
+
+    await vi.advanceTimersByTimeAsync(400);
+    expect(await expired).toMatchObject({
+      code: "deadline_exceeded",
+      limit: { key: "timeout", value: 300, layer: "run", origin: "argument" },
+      details: { waited_for: "calls_in_flight" },
+    });
+
+    // Release blocker at 400 ms -> r1 dispatches with timeout: 600.
+    engine.send({ id: 1, result: { runs: [] } });
+    await blocker;
+    const sentR1 = await engine.next();
+    engine.send({ id: sentR1["id"], result: { run_id: "r1" } });
+    await subtracted;
+
+    // r3 (0), r4 (null), r5 (-5) all dispatch untouched for engine validation.
+    const sentR3 = await engine.next();
+    engine.send({ id: sentR3["id"], result: { run_id: "r3" } });
+    await zeroTimeout;
+    const sentR4 = await engine.next();
+    engine.send({ id: sentR4["id"], result: { run_id: "r4" } });
+    await nullTimeout;
+    const sentR5 = await engine.next();
+    engine.send({ id: sentR5["id"], result: { run_id: "r5" } });
+    await badTimeout;
+
+    expect(paramsOf(sentR1)).toMatchObject({ run_id: "r1", timeout: 600 });
+    expect(paramsOf(sentR3)).toMatchObject({ run_id: "r3", timeout: 0 });
+    expect(paramsOf(sentR4)).toMatchObject({ run_id: "r4", timeout: null });
+    expect(paramsOf(sentR5)).toMatchObject({ run_id: "r5", timeout: -5 });
+    expect(
+      engine.written.some(
+        (message) => isRecord(message["params"]) && message["params"]["run_id"] === "r2",
+      ),
+    ).toBe(false);
+  });
+
+  test.for(["run.start", "recipe.start", "catalog_run.start", "crawl.start"] as const)(
+    "rawCall never attaches a queue deadline or mutates timeout for Run-lifetime opener %s",
+    async (opener) => {
+      const engine = playedEngine();
+      const opening = ClientConnection.open({
+        transport: engine.transport,
+        needs: "collie",
+        errorClasses: collieErrorClasses,
+        operationNames: collieOperationNames,
+      });
+      await answerGreeting(engine, {
+        maxCallsInFlight: 1,
+        timeouts: [{ key: "timeout.run", value: 500, layer: "user_configuration" }],
+      });
+      const connection = await opening;
+      onTestFinished(async () => {
+        engine.end();
+        await connection.close().catch(() => undefined);
+      });
+
+      const blocker = connection.call("run.list", {});
+      await engine.next();
+      const viaParams = connection.call(opener, { timeout: 5_000 });
+      const viaOption = connection.call(opener, {}, { timeout: 5_000 });
+
+      // Wait 600 ms — past `timeout.run` (500 ms) — neither opener may expire or lose Run lifetime.
+      await vi.advanceTimersByTimeAsync(600);
+      engine.send({ id: 1, result: { runs: [] } });
+      await blocker;
+
+      const sentParams = await engine.next();
+      engine.send({ id: sentParams["id"], result: { run_id: "r-params" } });
+      await viaParams;
+
+      const sentOption = await engine.next();
+      engine.send({ id: sentOption["id"], result: { run_id: "r-option" } });
+      await viaOption;
+
+      expect(paramsOf(sentParams)["timeout"]).toBe(5_000);
+      expect(paramsOf(sentOption)["timeout"]).toBe(5_000);
+    },
+  );
+
+  test("reopens after one write and preserves 600 ms on replayable resend while failing non-replayable Effects", async () => {
+    const firstWrites: Record<string, unknown>[] = [];
+    const decoder = new TextDecoder();
+    let firstController: ReadableStreamDefaultController<Uint8Array> | undefined;
+    const firstTransport: Transport = {
+      readable: new ReadableStream<Uint8Array>({
+        start(controller) {
+          firstController = controller;
+        },
+      }),
+      writable: new WritableStream<Uint8Array>({
+        write(chunk) {
+          const message: unknown = JSON.parse(decoder.decode(chunk));
+          if (!isRecord(message)) {
+            return undefined;
+          }
+          firstWrites.push(message);
+          if (message["method"] === "hello") {
+            firstController?.enqueue(
+              new TextEncoder().encode(
+                `${JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: message["id"],
+                  result: {
+                    protocol_version: "0.1",
+                    product: "collie",
+                    product_version: "0.0.0",
+                    engine_instance: "0123456789abcdef",
+                    max_calls_in_flight: 1,
+                  },
+                })}\n`,
+              ),
+            );
+          } else if (message["method"] === "run.list" && firstWrites.length === 3) {
+            // Reopen after this single queued-then-dispatched write by rejecting the write.
+            return Promise.reject(new Error("socket closed after one write"));
+          }
+          return undefined;
+        },
+      }),
+    };
+    const second = playedEngine();
+    const links = [second];
+    const connection = await ClientConnection.open({
+      transport: firstTransport,
+      needs: "collie",
+      errorClasses: collieErrorClasses,
+      operationNames: collieOperationNames,
+      reached: { kind: "remote", home: null, url: "ws://127.0.0.1:7900" },
+      reconnect: {
+        operationClasses: collieOperationClasses,
+        reopen: () => {
+          const next = links.shift();
+          return next === undefined
+            ? Promise.reject(new Error("no link"))
+            : Promise.resolve(next.transport);
+        },
+      },
+    });
+    onTestFinished(async () => {
+      second.end();
+      await connection.close().catch(() => undefined);
+    });
+
+    const blocker = connection.call("run.report", { run_id: "blocker" });
+    await settled();
+    const replayable = connection.call("run.list", { timeout: 1_000 });
+    const nonReplayable = failure(connection.call("run.new_page", { run_id: "nightly" }));
+
+    // Queue for 400 ms, then answer blocker so `run.list` dispatches with 600 ms and triggers socket reopen.
+    await vi.advanceTimersByTimeAsync(400);
+    firstController?.enqueue(
+      new TextEncoder().encode(`${JSON.stringify({ jsonrpc: "2.0", id: 1, result: {} })}\n`),
+    );
+    await blocker;
+    await vi.advanceTimersByTimeAsync(250);
+    await answerGreeting(second, { maxCallsInFlight: 2 });
+    await settled();
+
+    // `run.new_page` was still queued (never dispatched on link 1), so dispatch it on link 2 and test a second drop while it's in flight.
+    const resentList = second.written.find((message) => message["method"] === "run.list");
+    expect(resentList).toBeDefined();
+    expect(isRecord(resentList?.["params"]) ? resentList["params"]["timeout"] : undefined).toBe(
+      600,
+    );
+    second.send({ id: resentList?.["id"], result: { runs: [] } });
+    expect(await replayable).toEqual({ runs: [] });
+
+    // `run.new_page` is now in flight on link 2 -> drop link 2 and verify non-replayable fails with connection_lost without resubmission.
+    const third = playedEngine();
+    links.push(third);
+    second.end();
+    const lost = await nonReplayable;
+    await vi.advanceTimersByTimeAsync(250);
+    await answerGreeting(third, { maxCallsInFlight: 2 });
+    await settled();
+
+    expect(lost).toMatchObject({ code: "connection_lost", operation: "run.new_page" });
+    expect(third.written.some((message) => message["method"] === "run.new_page")).toBe(false);
+    third.end();
   });
 });

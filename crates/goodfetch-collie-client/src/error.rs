@@ -7,9 +7,8 @@
 use std::fmt;
 use std::io;
 use std::path::Path;
-use std::time::Duration;
 
-use goodfetch_protocol::catalog::{ErrorCodeDefinition, ErrorGroup, wire_millis};
+use goodfetch_protocol::catalog::{ErrorCodeDefinition, ErrorGroup};
 use goodfetch_protocol::checkpoint::{
     FILE_WRITE_FAILED, FileWriteFailedDetails, PATH_NOT_WRITABLE, PathNotWritableDetails,
 };
@@ -29,8 +28,7 @@ use goodfetch_protocol::page::ai_work::{NOT_VERIFIED, NotVerifiedDetails};
 use goodfetch_protocol::page::events::BODY_UNAVAILABLE;
 use goodfetch_protocol::run::UncertainEffect;
 use goodfetch_protocol::settings::{
-    RunOrigin, SETTING_INVALID, SETTING_UNKNOWN, SettingInvalidDetails, SettingLimit,
-    SettingUnknownDetails, SettingsLayer,
+    SETTING_INVALID, SETTING_UNKNOWN, SettingInvalidDetails, SettingLimit, SettingUnknownDetails,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -49,6 +47,20 @@ const BOX_ERROR: &str = "BoxError";
 /// whether a retry may succeed, the message, the fields every error
 /// carries and the code's details (ADR 0079). Match on [`Error::code`]
 /// against [`ErrorCode`]'s constants; its `Display` is its message.
+///
+/// Backpressure and queue-deadline failures carry structured details:
+/// - `deadline_exceeded` (with `DeadlineExceededDetails`): `waited_for`
+///   names `calls_in_flight` when a call timed out queued behind
+///   `max_calls_in_flight`, or `hello` when it timed out during initial
+///   connect or while reconnecting to an Exposed Daemon; [`Error::limit`]
+///   reports the explicit argument or resolved `hello.timeouts` setting.
+/// - `connection_overloaded` (with `ConnectionOverloadedDetails`): raised
+///   by the Client unsent when `connection.max_pending_calls` or
+///   `connection.max_queued_write_bytes` is reached.
+/// - `too_many_calls` (with `TooManyCallsDetails`): answered by the engine
+///   when its own in-flight cap (`max`) is exceeded on a Connection.
+/// - `listener_events_lost` (with `ListenerEventsLostDetails`): raised when
+///   an unread event stream overflows `max_listener_queue`.
 pub struct Error(Box<Inner>);
 
 struct Inner {
@@ -178,7 +190,10 @@ impl Error {
     }
 
     /// The setting that decided the outcome, with its value, the layer
-    /// that set it and where the value came from (ADRs 0079, 0083).
+    /// that set it and where the value came from (ADRs 0079, 0083). For a
+    /// queued call that fails with `deadline_exceeded`, this preserves the
+    /// caller's explicit argument (`layer: Run`, `origin: Argument`) or the
+    /// resolved `hello.timeouts` entry's layer and origin.
     #[must_use]
     pub fn limit(&self) -> Option<SettingLimit> {
         self.0
@@ -499,58 +514,52 @@ impl Error {
         Self::of(&DEADLINE_EXCEEDED, "the call timed out".to_owned())
     }
 
-    /// The call's own timeout, `after`, the setting `key` given as an
-    /// argument, ran out while it waited in the Client's queue for a place
-    /// among the engine's calls in flight, so it was never sent:
-    /// `deadline_exceeded`, its `waited_for` `calls_in_flight` (ADR 0038's
-    /// note of 2026-11-21).
-    pub(crate) fn queue_timed_out(key: &str, after: Duration) -> Self {
+    /// The call's deadline `limit` ran out after `elapsed_ms` while it waited
+    /// in the Client's queue for a place among the engine's calls in flight, so
+    /// it was never sent: `deadline_exceeded`, its `waited_for`
+    /// `calls_in_flight` (ADR 0038's note of 2026-11-21).
+    pub(crate) fn queue_timed_out(limit: SettingLimit, elapsed_ms: u64) -> Self {
         Self::waited_unsent(
-            key,
-            after,
+            limit,
+            elapsed_ms,
             "for a place among the engine's calls in flight",
             "Make fewer calls at once on this Connection, or give the call a longer `timeout`.",
             WaitedFor::CALLS_IN_FLIGHT,
         )
     }
 
-    /// The call's own timeout, `after`, the setting `key` given as an
-    /// argument, ran out while the Client reached the engine again after
-    /// the link dropped, so it was not sent on the new link:
-    /// `deadline_exceeded`, its `waited_for` `hello` (spec 606).
-    pub(crate) fn relink_timed_out(key: &str, after: Duration) -> Self {
+    /// The call's deadline `limit` ran out after `elapsed_ms` while the Client
+    /// reached the engine again after the link dropped, so it was not sent on
+    /// the new link: `deadline_exceeded`, its `waited_for` `hello` (spec 606).
+    pub(crate) fn relink_timed_out(limit: SettingLimit, elapsed_ms: u64) -> Self {
         Self::waited_unsent(
-            key,
-            after,
+            limit,
+            elapsed_ms,
             "while the Client reached the engine again after the link dropped",
             "Give the call a longer `timeout`, or make it again once the engine is reached.",
             WaitedFor::HELLO,
         )
     }
 
-    /// A call whose own timeout, `after`, the setting `key` given as an
-    /// argument, ran out while it waited `while`, unsent, for `waited_for`.
+    /// A call whose deadline `limit` ran out after `elapsed_ms` while it waited
+    /// `while_`, unsent, for `waited_for`.
     fn waited_unsent(
-        key: &str,
-        after: Duration,
+        limit: SettingLimit,
+        elapsed_ms: u64,
         while_: &str,
         fix: &str,
         waited_for: WaitedFor,
     ) -> Self {
-        let value = wire_millis(after);
+        let value = limit.value.as_u64().unwrap_or(elapsed_ms);
+        let key = &limit.key;
         Self::of_runtime(
             &DEADLINE_EXCEEDED,
             &format!("the call waited {value} ms, its `{key}`, {while_}, so it was not sent"),
             fix,
         )
         .with_details(&DeadlineExceededDetails {
-            limit: SettingLimit {
-                key: key.to_owned(),
-                value: Value::from(value),
-                layer: SettingsLayer::Run,
-                origin: Some(RunOrigin::Argument),
-            },
-            elapsed: value,
+            limit,
+            elapsed: elapsed_ms,
             waited_for,
             ended_by: None,
             observed: None,

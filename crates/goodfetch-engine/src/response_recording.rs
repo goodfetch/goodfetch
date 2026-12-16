@@ -262,8 +262,13 @@ impl Replay {
                 let Some(original) = index.original(record) else {
                     continue;
                 };
-                let (served, cut) = revisited(record, &response, &parse_response(original)?);
-                (served, cut || truncated(original))
+                let (served, cut) = revisited(
+                    record,
+                    &response,
+                    &parse_response(original)?,
+                    truncated(original),
+                );
+                (served, cut)
             } else {
                 let cut = response.cut;
                 (served(response), cut)
@@ -542,14 +547,22 @@ impl Replayed {
                 served,
                 recorded_at,
             } => Ok((served, recorded_at)),
-            Answer::Cut(_) => Err(CallError::new(
-                &goodfetch_protocol::page::RESPONSE_TRUNCATED,
-                format!(
-                    "The recorded response for {method} {url} in `{}` was truncated.",
-                    self.path
-                ),
-                &serde_json::json!({ "url": url.as_str() }),
-            )),
+            Answer::Cut(served) => {
+                let received = u64::try_from(served.body.len()).unwrap_or(u64::MAX);
+                let expected = declared_length(&served.head.headers);
+                Err(CallError::new(
+                    &goodfetch_protocol::page::RESPONSE_TRUNCATED,
+                    format!(
+                        "The recorded response for {method} {url} in `{}` was truncated.",
+                        self.path
+                    ),
+                    &goodfetch_protocol::page::ResponseTruncatedDetails {
+                        url: url.to_string(),
+                        received,
+                        expected,
+                    },
+                ))
+            }
             Answer::Missed(miss) => Err(not_recorded_error(&NotRecorded {
                 method: miss.method,
                 url: miss.url,
@@ -1030,28 +1043,66 @@ fn served(response: HttpResponse) -> Served {
 /// answered `304 Not Modified`, the original's status and body under the
 /// original's headers updated by the revisit's, as a cache updates them
 /// (RFC 9111 §4.3.4); else the revisit's status and headers with the
-/// original's body.
-fn revisited(revisit: &Record, response: &HttpResponse, original: &HttpResponse) -> (Served, bool) {
+/// original's body. When the original broke off, its `Content-Length` is
+/// retained so `response_truncated.expected` survives replay (#4915).
+fn revisited(
+    revisit: &Record,
+    response: &HttpResponse,
+    original: &HttpResponse,
+    original_truncated: bool,
+) -> (Served, bool) {
+    let cut = original.cut || original_truncated;
     let not_modified = revisit
         .header("WARC-Profile")
         .is_some_and(|profile| profile.ends_with(SERVER_NOT_MODIFIED));
+    let original_length = original
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"));
     let (status, headers) = if not_modified {
         let mut headers: Vec<(String, String)> = original
             .headers
             .iter()
-            .filter(|(name, _)| !response.headers.iter().any(|(other, _)| other == name))
+            .filter(|(name, _)| {
+                (cut && name.eq_ignore_ascii_case("content-length"))
+                    || !response.headers.iter().any(|(other, _)| other == name)
+            })
             .cloned()
             .collect();
-        headers.extend(response.headers.iter().cloned());
+        headers.extend(
+            response
+                .headers
+                .iter()
+                .filter(|(name, _)| {
+                    !(cut
+                        && original_length.is_some()
+                        && name.eq_ignore_ascii_case("content-length"))
+                })
+                .cloned(),
+        );
         (original.status, headers)
     } else {
-        (response.status, response.headers.clone())
+        let mut headers = response.headers.clone();
+        if cut
+            && !headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+            && let Some(content_length) = original_length
+        {
+            headers.push(content_length.clone());
+        }
+        (response.status, headers)
     };
     let served = Served {
         head: ResponseHead { status, headers },
         body: original.body.clone(),
     };
-    (served, original.cut)
+    (served, cut)
+}
+
+/// The integer `Content-Length` declared by `headers`, if present and valid.
+fn declared_length(headers: &[(String, String)]) -> Option<u64> {
+    first(headers, "content-length").and_then(|value| value.trim().parse().ok())
 }
 
 /// Whether `record` says its payload broke off, for any `WARC-Truncated`

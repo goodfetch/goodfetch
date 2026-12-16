@@ -137,13 +137,14 @@ impl Calls {
     /// timed by the Client again, from when it was taken. The dropped
     /// link's output closes, so an answer to one of its engine's requests
     /// fails as closed.
-    fn hold(&mut self) {
+    pub(super) fn hold(&mut self) {
         // An unanswered call holds no place on the next link.
         self.in_flight = InFlight::Holding;
         let (closed, _unwritten) = write_queue::write_queue();
         let mut retries = Vec::new();
         let mut lost = Vec::new();
         let instance = self.instance.take();
+        let held_at = super::now();
         for (id, call) in std::mem::take(&mut self.pending) {
             let Pending {
                 mut waiting,
@@ -151,15 +152,17 @@ impl Calls {
                 again,
             } = call;
             let ticket = waiting.permit.ticket;
-            waiting.deadline = waiting.deadline.or_else(|| {
-                engine_keeps.map(|(at, kept)| (self.deadlines.insert_at(ticket, at), kept))
-            });
             let resent = again.and_then(|again| again.resent(id, instance.as_ref()));
             let Some(retry) = resent else {
-                self.stop_timer(waiting.deadline.map(|(key, _)| key));
+                self.deadlines.stop(waiting.timer_key());
                 lost.push(waiting);
                 continue;
             };
+            if waiting.deadline.is_none()
+                && let Some(kept) = engine_keeps
+            {
+                waiting.deadline = Some(self.deadlines.rearm_for_hold(ticket, kept, held_at));
+            }
             retries.push(retry);
             self.queued.insert(
                 ticket,
@@ -187,9 +190,11 @@ impl Calls {
 
     /// Sends the calls held over `writes`, a new link's output, whose
     /// engine's `hello` answered `said`.
-    fn relinked(&mut self, writes: WriteQueue, said: HelloResult) {
+    pub(super) fn relinked(&mut self, writes: WriteQueue, said: HelloResult) {
         self.writes = writes;
         self.instance = Some(said.engine_instance);
+        self.deadlines.set_timeouts(said.timeouts);
+        self.expire_late_held();
         self.cap(said.max_calls_in_flight);
     }
 }
@@ -208,7 +213,7 @@ async fn meanwhile<T>(
             command = commands.recv() => if !calls.command(command) {
                 return None;
             },
-            Some(id) = calls.next_expired() => {
+            Some(id) = calls.deadlines.next_expired() => {
                 calls.expire(id);
             }
         }

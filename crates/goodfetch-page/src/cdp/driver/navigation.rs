@@ -185,6 +185,8 @@ pub(crate) struct Navigation {
     started: Vec<(LoaderId, bool)>,
     within_document: bool,
     requests: BTreeMap<RequestId, LoaderId>,
+    /// The HTTP method of each document's latest request hop (exempts `HEAD`).
+    methods: BTreeMap<LoaderId, String>,
     /// The URLs each document's request went to, through its redirects.
     chains: BTreeMap<LoaderId, Vec<String>>,
     /// The HTTP redirect hops each document's request followed.
@@ -242,6 +244,7 @@ impl Navigation {
             started: Vec::new(),
             within_document: false,
             requests: BTreeMap::new(),
+            methods: BTreeMap::new(),
             chains: BTreeMap::new(),
             redirect_hops: BTreeMap::new(),
             responses: BTreeMap::new(),
@@ -408,6 +411,8 @@ impl Navigation {
                     hops.clear();
                 }
                 chain.push(sent.request.url);
+                self.methods
+                    .insert(sent.loader_id.clone(), sent.request.method);
                 self.requests.insert(sent.request_id, sent.loader_id);
             }
         } else if let Some(received) = event.read::<network::ResponseReceivedEvent>() {
@@ -435,7 +440,7 @@ impl Navigation {
             if let Some(loader) = self.requests.get(&finished.request_id)
                 && let Some(response) = self.responses.get(loader)
                 && cut_though_finished(
-                    None,
+                    self.methods.get(loader).map(String::as_str),
                     response.status,
                     self.from_the_network.contains(loader),
                     finished.encoded_data_length,

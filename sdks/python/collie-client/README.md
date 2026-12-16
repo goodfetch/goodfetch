@@ -33,3 +33,12 @@ Supported range, tested at its floor, which `uv.lock` pins:
 | Library | Versions |
 |---|---|
 | Pydantic | 2.14.1 and later 2.x |
+
+## Calls in flight, queued deadlines and admission
+
+`hello`'s result sets how many calls may be in flight at once (`max_calls_in_flight`, uncapped when omitted, including after reconnect) and the resolved `timeout.*` settings (`timeouts`) (ADR 0038). Calls past the cap wait in a FIFO queue and are sent in order as answers free places.
+
+- **Explicit `timeout`:** counts from when the call was made. If it passes while queued or held during reconnect, the call fails unsent with `DeadlineExceededError` (`deadline_exceeded`, `details["waited_for"]` set to `"calls_in_flight"` or `"hello"`). When sent in time, its wire `timeout` is reduced by the time spent queued (floored at `1 ms`), and a permitted reconnect resend keeps that first wire timeout.
+- **Resolved `hello.timeouts`:** an omitted `timeout` on a typed operation uses the resolved setting from `hello.timeouts` (preserving its `layer` and `origin`) to bound queued wait only, leaving `timeout` omitted on the wire when sent in time and starting a fresh hold wait on reconnect. Passing `timeout=None` disables the wait timeout; `0` or invalid values pass through for the engine's `setting_invalid`. Run-lifetime openers (`run.start`, `recipe.start`, `catalog_run.start`, `crawl.start`) keep `timeout` as the Run's lifetime rather than a queued call wait (ADR 0080).
+- **Cancellation:** cancelling a call while queued or waiting to acquire the write lock (including a sync `KeyboardInterrupt`) drops it unsent with no `$/cancel`; cancelling a sent call sends `$/cancel` and keeps its in-flight place until answered.
+- **Local admission bounds and listener queues:** `connection.max_pending_calls` (`10_000` by default) and `connection.max_queued_write_bytes` (`64 MiB` by default, always permitting a single message when zero bytes are unwritten) fail fast unsent with `ConnectionOverloadedError` (`connection_overloaded`), distinct from the engine's `TooManyCallsError` (`too_many_calls`); neither is automatically retried. Published-event listeners are bounded by `max_listener_queue` (`1_024` by default): a slow listener that overflows its queue is removed with `ListenerEventsLostError` (`listener_events_lost`), logged at error on `goodfetch.client`, while other calls and listeners continue (ADR 0081).

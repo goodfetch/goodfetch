@@ -24,7 +24,7 @@ use tokio::sync::oneshot;
 
 use crate::error::Error;
 use crate::redirect::RedirectSlot;
-use crate::rpc::{CallId, Deadline, KeptBy, Outgoing, OutgoingParams, Sender};
+use crate::rpc::{CallId, Deadline, Outgoing, OutgoingParams, Sender};
 use crate::trace_context::{self, TraceContext};
 
 /// A call's reply, as `.await` gives it.
@@ -44,16 +44,27 @@ type Settled = Box<dyn FnOnce() -> Option<Value> + Send + 'static>;
 
 /// The name of the params member an operation's own `timeout` travels in
 /// (ADR 0080).
-pub(crate) const WIRE_TIMEOUT: &str = "timeout";
+pub(crate) use crate::rpc::WIRE_TIMEOUT;
 
 /// The deadline of a call's `timeout` that the Client keeps, until the
 /// reply, for an operation that takes no `timeout` of its own.
 pub(crate) fn kept_by_client(after: Duration) -> Deadline {
-    Deadline {
-        setting: WIRE_TIMEOUT,
-        after,
-        kept_by: KeptBy::Client,
-    }
+    Deadline::Client(after)
+}
+
+/// How a [`Call`]'s wire `timeout` parameter and queue deadline are derived.
+#[derive(Clone, Copy, Debug)]
+enum WireTimeout {
+    /// Operation takes no wire `timeout` of its own.
+    None,
+    /// Typed operation whose wire `timeout` maps to this catalog setting,
+    /// written to `params["timeout"]` when set and resolved from
+    /// `hello.timeouts` when left at [`Timeout::Default`].
+    Setting(&'static str),
+    /// Raw call whose `params["timeout"]` already carries a positive integer
+    /// wait in milliseconds; bounds queued wait without mutating `params`
+    /// upfront.
+    RawParam(Duration),
 }
 
 /// How long a call waits for its reply.
@@ -86,14 +97,26 @@ type WhileWaiting =
 /// A call that waits for its reply, `T`, with its params, `P`. Nothing is
 /// sent until it is awaited, and dropping the future once a cancellable
 /// call is sent cancels it with `$/cancel`, without waiting (ADR 0080).
+///
+/// The Connection sends at most the engine's `max_calls_in_flight` calls at
+/// once and queues the rest in admission order; calls past the Connection's
+/// own `connection.max_pending_calls` or `connection.max_queued_write_bytes`
+/// fail at once with `connection_overloaded` before reaching the engine.
+/// While a call waits behind `max_calls_in_flight`, its timeout bounds that
+/// queued wait: either the caller's explicit `.timeout(d)` (whose queued
+/// time is subtracted from the wire `timeout` on first dispatch, floored at
+/// 1 ms) or, when left at default on an operation with a wire timeout
+/// setting, the resolved setting from `hello.timeouts`. Run-opening
+/// operations (`run.start`, `recipe.start`, `catalog_run.start`,
+/// `crawl.start`) treat `timeout` as `timeout.run`, the Run's lifetime,
+/// rather than a queued-call wait deadline.
 #[must_use = "a call is sent only when it is awaited"]
 pub struct Call<T, P = Value> {
     request: Request<P>,
     timeout: Timeout,
-    /// The setting of the operation's own `timeout`, such as
-    /// `timeout.navigation`, when it takes one, which the call's then sets
-    /// instead of a timer of the client's (ADR 0080).
-    wire: Option<&'static str>,
+    /// How the operation's own wire `timeout`, if any, is carried and bounded
+    /// (ADR 0080).
+    wire: WireTimeout,
     /// The crawl attempt `(crawl_request_id, lease_epoch)` bound to a
     /// handler's page-opening call (`session.new_page`, `run.new_page`).
     attempt: Option<PageAttempt>,
@@ -114,7 +137,7 @@ impl<T: DeserializeOwned, P> Call<T, P> {
         Self {
             request: Request::new(sender, redirect, method, params),
             timeout: Timeout::Default,
-            wire: None,
+            wire: WireTimeout::None,
             attempt: None,
             read: read(),
             after: None,
@@ -128,16 +151,26 @@ impl<T, P> Call<T, P> {
     /// `deadline_exceeded`, or with the engine's `deadline_exceeded` for an
     /// operation that takes its own `timeout`. A cancellable call the
     /// client's own timer ends is cancelled with `$/cancel`, as a dropped
-    /// one is (ADR 0080). A reply that comes later changes nothing. A call
-    /// still queued behind the engine's cap on calls in flight when its
-    /// timeout passes is never sent, and fails with `deadline_exceeded`
-    /// whose `waited_for` is `calls_in_flight`.
+    /// one is (ADR 0080). A reply that comes later changes nothing.
+    ///
+    /// A call still queued behind the engine's `max_calls_in_flight` cap
+    /// when its deadline passes is never sent, and fails with
+    /// `deadline_exceeded` whose `waited_for` is `calls_in_flight` (or
+    /// `hello` while a remote Daemon's Connection is reconnecting); when a
+    /// queued call with an explicit wire `timeout` is first dispatched, the
+    /// queued wait is subtracted from the wire `timeout` (floored at 1 ms).
+    /// Leaving `.timeout(...)` unset on a typed operation with a wire
+    /// timeout setting bounds queued wait by the setting resolved in
+    /// `hello.timeouts`.
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Timeout::After(timeout);
         self
     }
 
-    /// Waits for the reply as long as the Connection lasts.
+    /// Waits for the reply as long as the Connection lasts, disarming both
+    /// any queued-wait deadline (including one resolved from
+    /// `hello.timeouts`) and, for wire-timeout operations, sending
+    /// `timeout: null`.
     pub fn no_timeout(mut self) -> Self {
         self.timeout = Timeout::Off;
         self
@@ -149,7 +182,14 @@ impl<T, P> Call<T, P> {
     /// the engine's calls in flight.
     #[doc(hidden)]
     pub fn wire_timeout(mut self, setting: &'static str) -> Self {
-        self.wire = Some(setting);
+        self.wire = WireTimeout::Setting(setting);
+        self
+    }
+
+    /// Bounds queued wait for a raw call whose `params["timeout"]` already
+    /// carries a positive integer timeout without mutating `params` upfront.
+    pub(crate) fn raw_wire_deadline(mut self, after: Duration) -> Self {
+        self.wire = WireTimeout::RawParam(after);
         self
     }
 
@@ -265,20 +305,25 @@ impl<T: Send + 'static, P: Serialize + Send + 'static> IntoFuture for Call<T, P>
             while_waiting,
         } = self;
         let deadline = match (timeout, wire) {
-            (Timeout::After(after), None) => Some(kept_by_client(after)),
+            (Timeout::After(after), WireTimeout::None) => Some(kept_by_client(after)),
             // A zero timeout the engine refuses, so the call waits in the
             // queue unbounded and is sent in its turn to hear the refusal.
-            (Timeout::After(after), Some(setting)) if !after.is_zero() => Some(Deadline {
-                setting,
+            (Timeout::After(after), WireTimeout::Setting(setting)) if !after.is_zero() => {
+                Some(Deadline::ExplicitEngine { setting, after })
+            }
+            (Timeout::Default, WireTimeout::Setting(setting)) => {
+                Some(Deadline::ResolvedSetting(setting))
+            }
+            (Timeout::Default, WireTimeout::RawParam(after)) => Some(Deadline::ExplicitEngine {
+                setting: WIRE_TIMEOUT,
                 after,
-                kept_by: KeptBy::Engine,
             }),
             _ => None,
         };
         let sent = request.send_into_future(
             deadline,
             move |params| {
-                if wire.is_some() {
+                if matches!(wire, WireTimeout::Setting(_)) {
                     set_wire_timeout(params, timeout);
                 }
                 if let Some(attempt) = &attempt {

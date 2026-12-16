@@ -74,6 +74,39 @@ ended fails with `engine_exited`, whose details hold the engine's
 `exit_code`, the `signal` that ended it and `stderr_tail`, the last 64 KiB
 of its stderr.
 
+### Calls in flight, timeouts, and backpressure
+
+After `hello`, a Connection paces calls to the engine's
+`max_calls_in_flight` cap, queuing excess calls in admission order until
+earlier answers free a place:
+
+- **Queued wait deadlines (`waited_for`):** An explicit `.timeout(d)` (or
+  a positive integer `timeout` in `RawCall::params`) bounds queued wait
+  and subtracts queued time from the wire `timeout` on first dispatch
+  (floored at 1 ms). Left at default on a typed operation with a wire
+  timeout setting, queued wait is bounded by the setting resolved in
+  `hello.timeouts` (preserving its layer and origin in `Error::limit`);
+  `.no_timeout()` disables both queued and wire timeouts. A call whose
+  deadline passes before dispatch is never sent and fails with
+  `deadline_exceeded` whose `waited_for` is `calls_in_flight` (or `hello`
+  while reconnecting to an Exposed Daemon).
+- **Run-lifetime opener separation (`timeout.run`):** Run-opening
+  operations (`run.start`, `recipe.start`, `catalog_run.start`,
+  `crawl.start`) pass `timeout` through as `timeout.run` (the Run's
+  lifetime) rather than treating it as a queued-call wait deadline.
+- **`connection_overloaded` vs `too_many_calls`:** `connection_overloaded`
+  is raised locally by the Client unsent when the Connection's own
+  `connection.max_pending_calls` or `connection.max_queued_write_bytes`
+  bound is reached. `too_many_calls` is answered by the engine itself if
+  a Connection sends past the engine's `max_calls_in_flight` cap (`max`);
+  in-flight calls go on in both cases.
+- **Event stream queue (`max_listener_queue`):** Each event stream on a
+  Connection's Subscription holds at most `max_listener_queue` unread
+  events (1,024 by default via `ConnectOptions::max_listener_queue`; 0 is
+  refused with `setting_invalid`). A stream left unread past its bound
+  delivers the events it held and ends with `listener_events_lost` while
+  the Subscription and other streams continue.
+
 ### Schemas
 
 A program types data with a schema in its own types (ADR 0082): a type

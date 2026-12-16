@@ -94,6 +94,10 @@ class _HoldingEngine(ByteStream):
                 answer = {"jsonrpc": "2.0", "id": message["id"], "result": "answered"}
                 await self._replies.send(json.dumps(answer).encode() + b"\n")
 
+    async def reply(self, call_id: object, result: object) -> None:
+        answer = {"jsonrpc": "2.0", "id": call_id, "result": result}
+        await self._replies.send((json.dumps(answer) + "\n").encode())
+
     async def send_eof(self) -> None:
         self._replies.close()
 
@@ -299,6 +303,66 @@ def test_a_sync_call_interrupted_before_sending_never_sends_its_request() -> Non
 
         assert answer == "answered"
         assert engine.read == ["next.call"]
+    finally:
+        if engine is not None:
+            loop.call(engine.aclose)
+        loop.stop()
+
+
+@pytest.mark.usefixtures("interruptible")
+def test_a_sync_call_interrupted_while_queued_leaves_queue_unsent_with_no_cancel() -> (
+    None
+):
+    """Interrupted while queued behind cap 1, it is never sent and owes no cancel."""
+    loop = PrivateLoop()
+    engine: _HoldingEngine | None = None
+    try:
+
+        async def opening() -> tuple[_HoldingEngine, Channel]:
+            opened = _HoldingEngine()
+            channel = Channel(opened, _Owner(), {})
+            channel.cap_calls_in_flight(1)
+            return opened, channel
+
+        engine, channel = loop.call(opening)
+        loop.call(lambda: _set(engine.release))
+
+        holder_done = threading.Event()
+
+        def hold_slot() -> None:
+            with contextlib.suppress(Exception):
+                loop.call(lambda: channel.call("slow.call", {}))
+            holder_done.set()
+
+        holder = threading.Thread(target=hold_slot)
+        holder.start()
+        assert engine.saw_slow.wait(WAIT_SECONDS)
+
+        def interrupt_queued(caller: threading.Thread) -> None:
+            deadline = time.monotonic() + WAIT_SECONDS
+            while not _blocked_in_the_call(caller):
+                assert time.monotonic() < deadline
+                time.sleep(0.001)
+            signal.pthread_kill(cast("int", caller.ident), signal.SIGUSR1)
+
+        interrupter = threading.Thread(
+            target=interrupt_queued, args=(threading.main_thread(),)
+        )
+        interrupter.start()
+        with pytest.raises(_Interrupted):
+            loop.call(lambda: channel.call("queued.call", {}))
+        interrupter.join()
+
+        # Answering the first call frees the slot; queued.call must NOT be sent.
+        loop.call(lambda: engine.reply(0, "done"))
+        assert holder_done.wait(WAIT_SECONDS)
+        answer = loop.call(lambda: channel.call("next.call", {}))
+        loop.call(anyio.wait_all_tasks_blocked)
+
+        assert answer == "answered"
+        assert "queued.call" not in engine.read
+        assert "$/cancel" not in engine.read
+        assert "next.call" in engine.read
     finally:
         if engine is not None:
             loop.call(engine.aclose)

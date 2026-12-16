@@ -11,21 +11,31 @@
 
 use std::collections::VecDeque;
 use std::future::{Future, IntoFuture as _};
-use std::pin::pin;
-use std::task::Poll;
+use std::io;
+use std::pin::{Pin, pin};
+use std::sync::Arc;
+use std::task::{Context, Poll, Wake, Waker};
+use std::thread::{self, Thread};
 use std::time::Duration;
 
-use goodfetch_collie_client::transport::{Endpoint, Network};
-use goodfetch_collie_client::{ClientConnection, ConnectionRuntime, Error, ErrorCode, Reply};
+use goodfetch_collie_client::transport::{Dial, Endpoint, ExposedDaemon, Link, Network};
+use goodfetch_collie_client::{
+    ClientConnection, ConnectTimeout, ConnectionRuntime, Error, ErrorCode, ListenerQueue, Reply,
+    events,
+};
 use goodfetch_protocol::connection::{
-    CANCEL, ConnectionOverloadedDetails, DeadlineExceededDetails, HelloParams, OverloadedBound,
-    TOO_MANY_CALLS, WaitedFor,
+    CANCEL, ConnectionOverloadedDetails, DeadlineExceededDetails, ENGINE_PANICKED, HelloParams,
+    OverloadedBound, TOO_MANY_CALLS, WaitedFor,
 };
 use goodfetch_protocol::engine::ENGINE_INFO;
+use goodfetch_protocol::events::ListenerEventsLostDetails;
 use goodfetch_protocol::page::PAGE_GOTO;
 use goodfetch_protocol::settings::{RunOrigin, SettingInvalidDetails, SettingsLayer};
 use serde_json::{Value, json};
-use tokio::io::{AsyncWriteExt as _, BufReader, DuplexStream, Lines, ReadHalf, WriteHalf};
+use tokio::io::{
+    AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream, Lines, ReadHalf, WriteHalf,
+};
+use tokio::sync::mpsc;
 
 use crate::connection::{hello, reply, said, scripted};
 
@@ -837,6 +847,1202 @@ fn a_bound_that_is_no_whole_number_from_one_refuses_the_opening(
             ErrorCode::SETTING_INVALID,
             format!("connection.{bound}"),
             Some(SettingsLayer::Run),
+        )
+    );
+}
+
+/// What `hello` answers when it keeps `cap` calls in flight and resolves
+/// `timeouts`.
+fn capped_with_timeouts(cap: usize, timeouts: Value) -> Value {
+    let mut said = capped(cap);
+    said["timeouts"] = timeouts;
+    said
+}
+
+/// A typed call with no explicit `.timeout(...)` takes its resolved
+/// `hello.timeouts` limit while queued, preserving `layer` and `origin`,
+/// while an explicit `.no_timeout()` (or a setting absent from `hello.timeouts`)
+/// waits unbounded in the queue.
+///
+/// Covers: `error:deadline_exceeded`
+#[test]
+fn a_queued_call_uses_hello_timeouts_and_preserves_layer_and_origin() {
+    let (network, incoming) = scripted();
+    let timeouts = json!([
+        {
+            "key": "timeout.navigation",
+            "value": 50,
+            "layer": "user_configuration",
+        },
+        {
+            "key": "timeout.action",
+            "value": null,
+            "layer": "project_configuration",
+        }
+    ]);
+    let ((timed_out_err, unbounded_ok, no_timeout_ok), read) = goodfetch_test_support::runtime()
+        .block_on(async {
+            let client = on_connection(&network, hello(), async |connection| {
+                let first = numbered(connection, 0);
+                // Uses resolved `timeout.navigation` (50 ms, layer = UserConfiguration, origin = None).
+                let resolved_nav = connection
+                    .call::<Value>(PAGE_GOTO.name, &json!({ "index": 1 }))
+                    .wire_timeout("timeout.navigation")
+                    .into_future();
+                // `timeout.action` is `null` in `hello.timeouts` -> unbounded locally.
+                let null_setting = connection
+                    .call::<Value>("page.click", &json!({ "index": 2 }))
+                    .wire_timeout("timeout.action")
+                    .into_future();
+                // Explicit `.no_timeout()` -> unbounded even though `timeout.navigation` is 50 ms.
+                let explicit_off = connection
+                    .call::<Value>(PAGE_GOTO.name, &json!({ "index": 3 }))
+                    .wire_timeout("timeout.navigation")
+                    .no_timeout()
+                    .into_future();
+                let outcomes = all(vec![first, resolved_nav, null_setting, explicit_off]).await;
+                let mut iter = outcomes.into_iter();
+                assert!(iter.next().unwrap().is_ok());
+                (
+                    iter.next().unwrap().unwrap_err(),
+                    iter.next().unwrap().is_ok(),
+                    iter.next().unwrap().is_ok(),
+                )
+            });
+            let peer = async {
+                let (mut lines, mut writer) = incoming.accept().await;
+                let hello = lines.next_line().await.unwrap().unwrap();
+                writer
+                    .write_all(&reply(&hello, &capped_with_timeouts(1, timeouts)))
+                    .await
+                    .unwrap();
+                let first = lines.next_line().await.unwrap().unwrap();
+                // Hold the single slot past 50 ms so `resolved_nav` expires unsent.
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                writer.write_all(&reply(&first, &json!({}))).await.unwrap();
+                let request: Value = serde_json::from_str(&first).unwrap();
+                let mut read = vec![request["params"]["index"].as_u64()];
+                read.extend(serve_answered(lines, writer).await);
+                read
+            };
+            tokio::join!(client, peer)
+        });
+
+    let details: DeadlineExceededDetails = timed_out_err.details().unwrap();
+    assert_eq!(
+        (
+            timed_out_err.code(),
+            details.waited_for,
+            details.limit.key.as_str(),
+            details.limit.value,
+            details.limit.layer,
+            details.limit.origin,
+            unbounded_ok,
+            no_timeout_ok,
+            read,
+        ),
+        (
+            ErrorCode::DEADLINE_EXCEEDED,
+            WaitedFor::CALLS_IN_FLIGHT,
+            "timeout.navigation",
+            json!(50),
+            SettingsLayer::UserConfiguration,
+            None,
+            true,
+            true,
+            vec![Some(0), Some(2), Some(3)],
+        )
+    );
+    assert!(details.elapsed >= 50, "elapsed={}", details.elapsed);
+}
+
+/// Explicit `.timeout(...)` subtracts elapsed queue wait on first dispatch
+/// (e.g. `1000 ms` queued `400 ms` -> `600 ms`, floored at `1 ms`), keeps
+/// `max_queued_write_bytes` accounting exact when rewriting shrinks the frame,
+/// and leaves resolved `hello.timeouts` defaults untouched on the wire.
+#[test]
+fn a_queued_call_with_explicit_timeout_subtracts_queue_wait_and_floors_at_one_ms() {
+    let (network, incoming) = scripted();
+    let timeouts = json!([{
+        "key": "timeout.navigation",
+        "value": 1000,
+        "layer": "default",
+    }]);
+    let (outcomes, sent_params) = goodfetch_test_support::runtime().block_on(async {
+        let client = on_connection(&network, hello(), async |connection| {
+            let blocker = numbered(connection, 0);
+            // Queued 400 ms -> dispatches with `"timeout": 600`.
+            let subtracted = connection
+                .call::<Value>(PAGE_GOTO.name, &json!({ "index": 1 }))
+                .wire_timeout("timeout.navigation")
+                .timeout(Duration::from_millis(1000))
+                .into_future();
+            // Queued 999.5 ms (400 + 599.5) of 1000 ms -> floored at `"timeout": 1`.
+            let floored = connection
+                .call::<Value>(PAGE_GOTO.name, &json!({ "index": 2 }))
+                .wire_timeout("timeout.navigation")
+                .timeout(Duration::from_millis(1000))
+                .into_future();
+            // Resolved default (`timeout.navigation = 1000 ms`) queued 400 ms ->
+            // must NOT inject `"timeout"` into wire params.
+            let resolved_default = connection
+                .call::<Value>(PAGE_GOTO.name, &json!({ "index": 3 }))
+                .wire_timeout("timeout.navigation")
+                .into_future();
+            all(vec![blocker, subtracted, resolved_default, floored]).await
+        });
+        let peer = async {
+            let (mut lines, mut writer) = incoming.accept().await;
+            let hello = lines.next_line().await.unwrap().unwrap();
+            writer
+                .write_all(&reply(&hello, &capped_with_timeouts(1, timeouts)))
+                .await
+                .unwrap();
+
+            let first = lines.next_line().await.unwrap().unwrap();
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            writer.write_all(&reply(&first, &json!({}))).await.unwrap();
+
+            let second = lines.next_line().await.unwrap().unwrap();
+            let second_req: Value = serde_json::from_str(&second).unwrap();
+            writer.write_all(&reply(&second, &json!({}))).await.unwrap();
+
+            let third = lines.next_line().await.unwrap().unwrap();
+            let third_req: Value = serde_json::from_str(&third).unwrap();
+            // Hold third until 999 ms total wait (400 + 599) -> 1 ms remaining -> `"timeout": 1`.
+            tokio::time::sleep(Duration::from_millis(599)).await;
+            writer.write_all(&reply(&third, &json!({}))).await.unwrap();
+
+            let fourth = lines.next_line().await.unwrap().unwrap();
+            let fourth_req: Value = serde_json::from_str(&fourth).unwrap();
+            writer.write_all(&reply(&fourth, &json!({}))).await.unwrap();
+
+            writer.shutdown().await.unwrap();
+            (
+                second_req["params"].clone(),
+                third_req["params"].clone(),
+                fourth_req["params"].clone(),
+            )
+        };
+        tokio::join!(client, peer)
+    });
+
+    assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+    let (subtracted_params, resolved_params, floored_params) = sent_params;
+    assert_eq!(subtracted_params["index"], json!(1));
+    assert_eq!(subtracted_params["timeout"], json!(600));
+    assert_eq!(resolved_params["index"], json!(3));
+    assert!(
+        resolved_params.get("timeout").is_none(),
+        "resolved default must not inject wire timeout: {resolved_params}"
+    );
+    assert_eq!(floored_params["index"], json!(2));
+    assert_eq!(floored_params["timeout"], json!(1));
+}
+
+/// `RawCall` honors explicit positive integer `params["timeout"]` while queued
+/// (subtracting wait on dispatch and failing unsent past it) while passing `0`,
+/// negative, float, string, `null`, and `.timeout(Duration::ZERO)` untouched
+/// to the engine.
+#[test]
+fn raw_call_honors_explicit_params_timeout_and_passes_zero_or_invalid_to_engine() {
+    let (network, incoming) = scripted();
+    let (outcomes, sent_requests) = goodfetch_test_support::runtime().block_on(async {
+        let client = on_connection(&network, hello(), async |connection| {
+            let blocker = numbered(connection, 0);
+            let subtracted = connection
+                .raw_call(PAGE_GOTO.name)
+                .params(json!({ "index": 1, "timeout": 1000 }))
+                .into_future();
+            let expired = connection
+                .raw_call(PAGE_GOTO.name)
+                .params(json!({ "index": 2, "timeout": 50 }))
+                .into_future();
+            let zero_param = connection
+                .raw_call(PAGE_GOTO.name)
+                .params(json!({ "index": 3, "timeout": 0 }))
+                .into_future();
+            let neg_param = connection
+                .raw_call(PAGE_GOTO.name)
+                .params(json!({ "index": 4, "timeout": -5 }))
+                .into_future();
+            let float_param = connection
+                .raw_call(PAGE_GOTO.name)
+                .params(json!({ "index": 5, "timeout": 1.5 }))
+                .into_future();
+            let str_param = connection
+                .raw_call(PAGE_GOTO.name)
+                .params(json!({ "index": 6, "timeout": "100" }))
+                .into_future();
+            let null_param = connection
+                .raw_call(PAGE_GOTO.name)
+                .params(json!({ "index": 7, "timeout": null }))
+                .into_future();
+            let zero_opt = connection
+                .raw_call(PAGE_GOTO.name)
+                .params(json!({ "index": 8 }))
+                .timeout(Duration::ZERO)
+                .into_future();
+            all(vec![
+                blocker,
+                subtracted,
+                expired,
+                zero_param,
+                neg_param,
+                float_param,
+                str_param,
+                null_param,
+                zero_opt,
+            ])
+            .await
+        });
+        let peer = async {
+            let (mut lines, mut writer) = incoming.accept().await;
+            let hello = lines.next_line().await.unwrap().unwrap();
+            writer.write_all(&reply(&hello, &capped(1))).await.unwrap();
+
+            let first = lines.next_line().await.unwrap().unwrap();
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            writer.write_all(&reply(&first, &json!({}))).await.unwrap();
+
+            let mut received = Vec::new();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let req: Value = serde_json::from_str(&line).unwrap();
+                received.push((
+                    req["params"]["index"].as_u64(),
+                    req["params"]["timeout"].clone(),
+                ));
+                writer.write_all(&reply(&line, &json!({}))).await.unwrap();
+            }
+            writer.shutdown().await.unwrap();
+            received
+        };
+        tokio::join!(client, peer)
+    });
+
+    assert!(outcomes[0].is_ok());
+    assert!(outcomes[1].is_ok());
+    let expired_err = outcomes[2].as_ref().unwrap_err();
+    let details: DeadlineExceededDetails = expired_err.details().unwrap();
+    assert_eq!(
+        (
+            expired_err.code(),
+            details.waited_for,
+            details.limit.key.as_str(),
+            details.limit.value,
+            details.limit.layer,
+            details.limit.origin,
+        ),
+        (
+            ErrorCode::DEADLINE_EXCEEDED,
+            WaitedFor::CALLS_IN_FLIGHT,
+            "timeout",
+            json!(50),
+            SettingsLayer::Run,
+            Some(RunOrigin::Argument),
+        )
+    );
+    for outcome in &outcomes[3..] {
+        assert!(outcome.is_ok(), "{outcome:?}");
+    }
+    assert_eq!(
+        sent_requests,
+        vec![
+            (Some(1), json!(600)),
+            (Some(3), json!(0)),
+            (Some(4), json!(-5)),
+            (Some(5), json!(1.5)),
+            (Some(6), json!("100")),
+            (Some(7), json!(null)),
+            (Some(8), json!(0)),
+        ]
+    );
+}
+
+/// All 4 Run-lifetime openers (`run.start`, `recipe.start`,
+/// `catalog_run.start`, `crawl.start`) keep their `timeout` as a Run lifetime
+/// (never expiring behind `timeout.run` and never subtracting queue wait),
+/// whereas `run.finish` honors `timeout.run` as a call-wait deadline.
+#[test]
+fn run_lifetime_openers_are_never_bounded_by_timeout_run_while_run_finish_is() {
+    let (network, incoming) = scripted();
+    let timeouts = json!([{
+        "key": "timeout.run",
+        "value": 50,
+        "layer": "project_configuration",
+    }]);
+    let ((openers_ok, finish_err), sent_openers) =
+        goodfetch_test_support::runtime().block_on(async {
+            let client = on_connection(&network, hello(), async |connection| {
+                let blocker = numbered(connection, 0);
+                let run_start_param = connection
+                    .raw_call("run.start")
+                    .params(json!({ "timeout": 5000 }))
+                    .into_future();
+                let recipe_start_opt = connection
+                    .raw_call("recipe.start")
+                    .timeout(Duration::from_secs(5))
+                    .into_future();
+                let catalog_run_start = connection
+                    .raw_call("catalog_run.start")
+                    .params(json!({ "timeout": 5000 }))
+                    .into_future();
+                let crawl_start_off = connection
+                    .raw_call("crawl.start")
+                    .no_timeout()
+                    .into_future();
+                let run_finish = connection
+                    .call::<Value>("run.finish", &json!({ "run_id": "run-1" }))
+                    .wire_timeout("timeout.run")
+                    .into_future();
+                let mut outcomes = all(vec![
+                    blocker,
+                    run_start_param,
+                    recipe_start_opt,
+                    catalog_run_start,
+                    crawl_start_off,
+                    run_finish,
+                ])
+                .await;
+                let finish_err = outcomes.pop().unwrap().unwrap_err();
+                (outcomes.iter().all(Result::is_ok), finish_err)
+            });
+            let peer = async {
+                let (mut lines, mut writer) = incoming.accept().await;
+                let hello = lines.next_line().await.unwrap().unwrap();
+                writer
+                    .write_all(&reply(&hello, &capped_with_timeouts(1, timeouts)))
+                    .await
+                    .unwrap();
+
+                let first = lines.next_line().await.unwrap().unwrap();
+                // Hold slot past `timeout.run` (50 ms).
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                writer.write_all(&reply(&first, &json!({}))).await.unwrap();
+
+                let mut seen = Vec::new();
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    let req: Value = serde_json::from_str(&line).unwrap();
+                    seen.push((
+                        req["method"].as_str().unwrap().to_owned(),
+                        req["params"]["timeout"].clone(),
+                    ));
+                    writer.write_all(&reply(&line, &json!({}))).await.unwrap();
+                }
+                writer.shutdown().await.unwrap();
+                seen
+            };
+            tokio::join!(client, peer)
+        });
+
+    assert!(openers_ok);
+    let details: DeadlineExceededDetails = finish_err.details().unwrap();
+    assert_eq!(
+        (
+            finish_err.code(),
+            details.waited_for,
+            details.limit.key.as_str(),
+            details.limit.value,
+            details.limit.layer,
+            details.limit.origin,
+        ),
+        (
+            ErrorCode::DEADLINE_EXCEEDED,
+            WaitedFor::CALLS_IN_FLIGHT,
+            "timeout.run",
+            json!(50),
+            SettingsLayer::ProjectConfiguration,
+            None,
+        )
+    );
+    assert_eq!(
+        sent_openers,
+        vec![
+            ("run.start".to_owned(), json!(5000)),
+            ("recipe.start".to_owned(), json!(5000)),
+            ("catalog_run.start".to_owned(), json!(5000)),
+            ("crawl.start".to_owned(), json!(null)),
+        ]
+    );
+}
+
+/// An in-memory dialer whose every dial hands the engine end of a new link to
+/// the test, enabling deterministic reconnect scenarios.
+struct RelinkDial(mpsc::UnboundedSender<DuplexStream>);
+
+impl Dial for RelinkDial {
+    fn dial(&self) -> Pin<Box<dyn Future<Output = io::Result<Link>> + Send + '_>> {
+        let (client, engine) = tokio::io::duplex(64 * 1024);
+        let dialed = self.0.send(engine).map_err(io::Error::other);
+        Box::pin(async move {
+            dialed?;
+            let (reader, writer) = tokio::io::split(client);
+            Ok(Link::new(reader, writer))
+        })
+    }
+}
+
+fn exposed_endpoint() -> Endpoint {
+    Endpoint::Exposed(ExposedDaemon {
+        host: "127.0.0.1".to_owned(),
+        port: 7878,
+        authority: "127.0.0.1:7878".to_owned(),
+        tls: false,
+        ca_file: None,
+    })
+}
+
+fn split_stream(stream: DuplexStream) -> (PeerLines, PeerWriter) {
+    let (read, write) = tokio::io::split(stream);
+    (BufReader::new(read).lines(), write)
+}
+
+/// Reconnect resends preserve the exact first-dispatched reduced wire timeout
+/// (`600 ms`, even across repeated link drops), reset cap to uncapped when the
+/// new `hello` omits `max_calls_in_flight`, enforce a lowered cap when `hello`
+/// changes it, and fail non-replayable Effects with `connection_lost`.
+#[test]
+fn reconnect_resend_preserves_reduced_timeout_resets_cap_and_drops_effects() {
+    goodfetch_test_support::runtime().block_on(async {
+        let (links_tx, mut links_rx) = mpsc::unbounded_channel();
+        let network = Network::in_memory(RelinkDial(links_tx));
+        let endpoint = exposed_endpoint();
+
+        let (connection, (mut lines1, mut writer1)) = tokio::join!(
+            async {
+                ClientConnection::open_within(
+                    ConnectionRuntime::driven(tokio::runtime::Handle::current()),
+                    &network,
+                    &endpoint,
+                    hello(),
+                    ConnectTimeout::Off,
+                    ListenerQueue::default(),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap()
+                .0
+            },
+            async {
+                let (mut lines, mut writer) = split_stream(links_rx.recv().await.unwrap());
+                let greeting = lines.next_line().await.unwrap().unwrap();
+                writer
+                    .write_all(&reply(&greeting, &capped(1)))
+                    .await
+                    .unwrap();
+                (lines, writer)
+            }
+        );
+
+        let blocker = numbered(&connection, 0);
+        let mut replayable = connection
+            .raw_call("run.list")
+            .params(json!({ "index": 1 }))
+            .timeout(Duration::from_millis(1000))
+            .into_future();
+
+        let (first_timeout, second_timeout, third_timeout, effect_err, third_res) = tokio::join!(
+            async {
+                let (blocker_res, replay_res) = tokio::join!(blocker, &mut replayable);
+                assert!(blocker_res.is_ok());
+                replay_res.unwrap()
+            },
+            async {
+                let first = lines1.next_line().await.unwrap().unwrap();
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                writer1.write_all(&reply(&first, &json!({}))).await.unwrap();
+
+                // First dispatch on link 1: `1000 - 400 = 600`.
+                let sent1 = lines1.next_line().await.unwrap().unwrap();
+                let req1: Value = serde_json::from_str(&sent1).unwrap();
+                let t1 = req1["params"]["timeout"].clone();
+
+                // Drop link 1 before answering `replayable`.
+                drop((lines1, writer1));
+
+                // Link 2: omit `max_calls_in_flight` -> resets stale cap 1 to uncapped.
+                let (mut lines2, mut writer2) = split_stream(links_rx.recv().await.unwrap());
+                let greeting2 = lines2.next_line().await.unwrap().unwrap();
+                writer2
+                    .write_all(&reply(&greeting2, &said()))
+                    .await
+                    .unwrap();
+
+                let resent2 = lines2.next_line().await.unwrap().unwrap();
+                let req2: Value = serde_json::from_str(&resent2).unwrap();
+                let t2 = req2["params"]["timeout"].clone();
+
+                // While `replayable` is still in flight on uncapped link 2, submit two
+                // more calls (a non-replayable Effect + another read) and verify both
+                // dispatch immediately without waiting!
+                let mut effect = connection
+                    .call::<Value>("run.new_page", &json!({ "run_id": "run-1" }))
+                    .into_future();
+                let mut second_read = connection
+                    .raw_call("run.list")
+                    .params(json!({ "index": 2 }))
+                    .into_future();
+                assert!(poll_once(&mut effect).await.is_pending());
+                assert!(poll_once(&mut second_read).await.is_pending());
+
+                let l2_a = lines2.next_line().await.unwrap().unwrap();
+                let l2_b = lines2.next_line().await.unwrap().unwrap();
+                let m2: Vec<String> = [&l2_a, &l2_b]
+                    .into_iter()
+                    .map(|l| {
+                        serde_json::from_str::<Value>(l).unwrap()["method"]
+                            .as_str()
+                            .unwrap()
+                            .to_owned()
+                    })
+                    .collect();
+                assert_eq!(m2, vec!["run.new_page", "run.list"]);
+
+                // Drop link 2 -> Effect must fail with `connection_lost` and never resend;
+                // Link 3 lowers cap back to 1 and `replayable` STILL resends `"timeout": 600`.
+                drop((lines2, writer2));
+                let effect_err = effect.await.unwrap_err();
+
+                let (mut lines3, mut writer3) = split_stream(links_rx.recv().await.unwrap());
+                let greeting3 = lines3.next_line().await.unwrap().unwrap();
+                writer3
+                    .write_all(&reply(&greeting3, &capped(1)))
+                    .await
+                    .unwrap();
+
+                let resent3 = lines3.next_line().await.unwrap().unwrap();
+                let req3: Value = serde_json::from_str(&resent3).unwrap();
+                let t3 = req3["params"]["timeout"].clone();
+                assert_eq!(req3["params"]["index"], json!(1));
+                // Cap 1 is enforced on link 3: `second_read` does not dispatch until
+                // `replayable` is answered.
+                assert!(
+                    tokio::time::timeout(IDLE, lines3.next_line())
+                        .await
+                        .is_err()
+                );
+                writer3
+                    .write_all(&reply(&resent3, &json!({ "runs": [] })))
+                    .await
+                    .unwrap();
+
+                let second_resent = lines3.next_line().await.unwrap().unwrap();
+                let second_req: Value = serde_json::from_str(&second_resent).unwrap();
+                assert_eq!(second_req["method"], "run.list");
+                assert_eq!(second_req["params"]["index"], json!(2));
+                writer3
+                    .write_all(&reply(&second_resent, &json!({ "runs": [] })))
+                    .await
+                    .unwrap();
+                let second_reply = second_read.await.unwrap();
+                writer3.shutdown().await.unwrap();
+
+                (t1, t2, t3, effect_err, second_reply)
+            }
+        )
+        .1;
+
+        assert_eq!(
+            (first_timeout, second_timeout, third_timeout),
+            (json!(600), json!(600), json!(600))
+        );
+        assert_eq!(effect_err.code(), ErrorCode::CONNECTION_LOST);
+        assert_eq!(third_res, json!({ "runs": [] }));
+        connection.close().await.unwrap();
+    });
+}
+
+/// On reconnect, a sent call whose deadline came from `hello.timeouts`
+/// (`own == false`) starts a fresh hold timer from the link drop rather than
+/// reusing its pre-drop timestamp, and preserves its `SettingLimit` layer and
+/// origin if `hello` still takes past that fresh wait.
+#[test]
+fn reconnect_rearms_resolved_default_timeout_freshly_on_drop() {
+    goodfetch_test_support::runtime().block_on(async {
+        let (links_tx, mut links_rx) = mpsc::unbounded_channel();
+        let network = Network::in_memory(RelinkDial(links_tx));
+        let endpoint = exposed_endpoint();
+        let timeouts = json!([{
+            "key": "timeout.run",
+            "value": 500,
+            "layer": "user_configuration",
+        }]);
+
+        let (connection, (mut lines1, writer1)) = tokio::join!(
+            async {
+                ClientConnection::open_within(
+                    ConnectionRuntime::driven(tokio::runtime::Handle::current()),
+                    &network,
+                    &endpoint,
+                    hello(),
+                    ConnectTimeout::Off,
+                    ListenerQueue::default(),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap()
+                .0
+            },
+            async {
+                let (mut lines, mut writer) = split_stream(links_rx.recv().await.unwrap());
+                let greeting = lines.next_line().await.unwrap().unwrap();
+                writer
+                    .write_all(&reply(
+                        &greeting,
+                        &capped_with_timeouts(1, timeouts.clone()),
+                    ))
+                    .await
+                    .unwrap();
+                (lines, writer)
+            }
+        );
+
+        // Call 1 uses resolved `timeout.run` (500 ms), stays in flight 400 ms, then
+        // link drops and link 2 greets after 250 ms backoff + 100 ms = 350 ms
+        // (750 ms total > 500 ms, but fresh hold wait is 350 ms < 500 ms) -> survives!
+        let call1 = connection
+            .call::<Value>("run.list", &json!({ "index": 1 }))
+            .wire_timeout("timeout.run");
+        let (res1, (mut lines2, writer2)) = tokio::join!(call1, async {
+            let first_frame = lines1.next_line().await.unwrap().unwrap();
+            assert!(
+                serde_json::from_str::<Value>(&first_frame).unwrap()["params"]
+                    .get("timeout")
+                    .is_none()
+            );
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            drop((lines1, writer1));
+
+            let (mut lines2, mut writer2) = split_stream(links_rx.recv().await.unwrap());
+            let greeting2 = lines2.next_line().await.unwrap().unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            writer2
+                .write_all(&reply(
+                    &greeting2,
+                    &capped_with_timeouts(1, timeouts.clone()),
+                ))
+                .await
+                .unwrap();
+            let resent = lines2.next_line().await.unwrap().unwrap();
+            writer2
+                .write_all(&reply(&resent, &json!({ "runs": [] })))
+                .await
+                .unwrap();
+            (lines2, writer2)
+        });
+        assert_eq!(res1.unwrap(), json!({ "runs": [] }));
+
+        // Call 2 uses resolved `timeout.run` (500 ms), drops, and link 3 delays
+        // `hello` past the fresh 500 ms hold wait -> expires with `waited_for: hello`
+        // preserving `UserConfiguration` layer.
+        let call2 = connection
+            .call::<Value>("run.list", &json!({ "index": 2 }))
+            .wire_timeout("timeout.run");
+        let (err2, _hold3) = tokio::join!(call2, async {
+            let _line = lines2.next_line().await.unwrap().unwrap();
+            drop((lines2, writer2));
+            let (mut lines3, writer3) = split_stream(links_rx.recv().await.unwrap());
+            let _greeting3 = lines3.next_line().await.unwrap().unwrap();
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            (lines3, writer3)
+        });
+        let failure = err2.unwrap_err();
+        let details: DeadlineExceededDetails = failure.details().unwrap();
+        assert_eq!(
+            (
+                failure.code(),
+                details.waited_for,
+                details.limit.key.as_str(),
+                details.limit.value,
+                details.limit.layer,
+                details.limit.origin,
+            ),
+            (
+                ErrorCode::DEADLINE_EXCEEDED,
+                WaitedFor::HELLO,
+                "timeout.run",
+                json!(500),
+                SettingsLayer::UserConfiguration,
+                None,
+            )
+        );
+        connection.close().await.unwrap();
+    });
+}
+
+/// An engine `too_many_calls` refusal is surfaced directly without automatic
+/// retry and remains distinct from local `connection_overloaded`.
+#[test]
+fn too_many_calls_is_returned_without_retry_and_distinct_from_connection_overloaded() {
+    let (network, incoming) = scripted();
+    let (outcome, seen) = goodfetch_test_support::runtime().block_on(async {
+        let client = on_connection(&network, hello(), async |connection| {
+            numbered(connection, 7).await
+        });
+        let peer = async {
+            let (mut lines, mut writer) = incoming.accept().await;
+            let greeting = lines.next_line().await.unwrap().unwrap();
+            writer.write_all(&reply(&greeting, &said())).await.unwrap();
+            let mut count = 0_usize;
+            while let Some(line) = lines.next_line().await.unwrap() {
+                count += 1;
+                writer.write_all(&too_many(&line)).await.unwrap();
+            }
+            writer.shutdown().await.unwrap();
+            count
+        };
+        tokio::join!(client, peer)
+    });
+
+    let err = outcome.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::TOO_MANY_CALLS);
+    assert_ne!(err.code(), ErrorCode::CONNECTION_OVERLOADED);
+    assert!(err.retryable());
+    assert_eq!(
+        seen, 1,
+        "too_many_calls must never be retried automatically"
+    );
+}
+
+/// An `engine_panicked` error fails its call non-retryably and frees its
+/// in-flight slot (including after the caller already dropped/cancelled the
+/// future), allowing the next queued call to dispatch cleanly.
+#[test]
+fn cancel_and_engine_panicked_race_frees_cap_slot_without_retry() {
+    let panicked = |line: &str| -> Vec<u8> {
+        let request: Value = serde_json::from_str(line).unwrap();
+        let mut answer = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": request["id"],
+            "error": {
+                "code": ENGINE_PANICKED.group.json_rpc_class(),
+                "message": "engine task panicked",
+                "data": { "code": ENGINE_PANICKED.name, "retryable": ENGINE_PANICKED.retryable },
+            },
+        }))
+        .unwrap();
+        answer.push(b'\n');
+        answer
+    };
+
+    let (network, incoming) = scripted();
+    let ((err1, res2, res4), read_methods) = goodfetch_test_support::runtime().block_on(async {
+        let client = on_connection(&network, hello(), async |connection| {
+            // Part 1: in-flight call receives `engine_panicked`, freeing cap for call 2.
+            let c1 = numbered(connection, 1);
+            let c2 = numbered(connection, 2);
+            let mut first_pair = all(vec![c1, c2]).await;
+            let res2 = first_pair.pop().unwrap();
+            let err1 = first_pair.pop().unwrap().unwrap_err();
+
+            // Part 2: cancelled in-flight call holds cap until engine replies `engine_panicked`.
+            let mut c3 = connection
+                .call::<Value>(PAGE_GOTO.name, &json!({ "index": 3 }))
+                .into_future();
+            let mut c4 = numbered(connection, 4);
+            assert!(poll_once(&mut c3).await.is_pending());
+            assert!(poll_once(&mut c4).await.is_pending());
+            // Let c3 reach the peer, then cancel c3 before peer replies.
+            tokio::time::sleep(IDLE).await;
+            drop(c3);
+            let res4 = c4.await;
+            (err1, res2, res4)
+        });
+        let peer = async {
+            let (mut lines, mut writer) = incoming.accept().await;
+            let greeting = lines.next_line().await.unwrap().unwrap();
+            writer
+                .write_all(&reply(&greeting, &capped(1)))
+                .await
+                .unwrap();
+
+            let mut methods = Vec::new();
+            let l1 = lines.next_line().await.unwrap().unwrap();
+            methods.push(
+                serde_json::from_str::<Value>(&l1).unwrap()["method"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            );
+            writer.write_all(&panicked(&l1)).await.unwrap();
+
+            let l2 = lines.next_line().await.unwrap().unwrap();
+            methods.push(
+                serde_json::from_str::<Value>(&l2).unwrap()["method"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            );
+            writer.write_all(&reply(&l2, &json!({}))).await.unwrap();
+
+            let l3 = lines.next_line().await.unwrap().unwrap();
+            methods.push(
+                serde_json::from_str::<Value>(&l3).unwrap()["method"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            );
+            let cancel = lines.next_line().await.unwrap().unwrap();
+            methods.push(
+                serde_json::from_str::<Value>(&cancel).unwrap()["method"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            );
+            // Slot stays held until engine answers the cancelled call.
+            assert!(tokio::time::timeout(IDLE, lines.next_line()).await.is_err());
+            writer.write_all(&panicked(&l3)).await.unwrap();
+
+            let l4 = lines.next_line().await.unwrap().unwrap();
+            methods.push(
+                serde_json::from_str::<Value>(&l4).unwrap()["method"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            );
+            writer.write_all(&reply(&l4, &json!({}))).await.unwrap();
+
+            writer.shutdown().await.unwrap();
+            methods
+        };
+        tokio::join!(client, peer)
+    });
+
+    assert_eq!(err1.code(), ErrorCode::ENGINE_PANICKED);
+    assert!(!err1.retryable());
+    assert!(res2.is_ok(), "{res2:?}");
+    assert!(res4.is_ok(), "{res4:?}");
+    assert_eq!(
+        read_methods,
+        vec![
+            ENGINE_INFO.name,
+            ENGINE_INFO.name,
+            PAGE_GOTO.name,
+            CANCEL,
+            ENGINE_INFO.name,
+        ]
+    );
+}
+
+/// Pure-std `Wake` + `thread::park` executor with zero Tokio context on the
+/// calling thread (ADR 0081).
+struct ThreadWaker(Thread);
+
+impl Wake for ThreadWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+fn block_on_non_tokio<F: Future>(future: F) -> F::Output {
+    let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+    let mut context = Context::from_waker(&waker);
+    let mut future = pin!(future);
+    loop {
+        match future.as_mut().poll(&mut context) {
+            Poll::Ready(output) => return output,
+            Poll::Pending => thread::park(),
+        }
+    }
+}
+
+/// Calls with queued deadlines and resolved `hello.timeouts` must run cleanly
+/// from a pure-std non-Tokio executor without panicking (ADR 0081).
+#[test]
+fn queued_deadlines_work_from_a_pure_std_non_tokio_executor() {
+    assert!(
+        tokio::runtime::Handle::try_current().is_err(),
+        "test thread must not have an entered Tokio runtime"
+    );
+
+    let (network, incoming) = scripted();
+    let one = std::num::NonZeroUsize::MIN;
+    let peer_rt = goodfetch_runtime::named(goodfetch_runtime::Threads {
+        workers: Some(one),
+        blocking: one,
+    })
+    .unwrap();
+    let client_rt = goodfetch_runtime::named(goodfetch_runtime::Threads {
+        workers: Some(one),
+        blocking: one,
+    })
+    .unwrap();
+
+    let timeouts = json!([{
+        "key": "timeout.navigation",
+        "value": 30,
+        "layer": "default",
+    }]);
+    let (first_seen_tx, first_seen_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_first_tx, release_first_rx) = tokio::sync::oneshot::channel::<()>();
+    let peer_tasks = tokio_util::task::TaskTracker::new();
+    let peer_handle = peer_tasks.spawn_on(
+        async move {
+            let (mut lines, mut writer) = incoming.accept().await;
+            let greeting = lines.next_line().await.unwrap().unwrap();
+            writer
+                .write_all(&reply(&greeting, &capped_with_timeouts(1, timeouts)))
+                .await
+                .unwrap();
+            let first = lines.next_line().await.unwrap().unwrap();
+            first_seen_tx.send(()).unwrap();
+            // Hold the sole place until the queued call expires unsent.
+            release_first_rx.await.unwrap();
+            writer.write_all(&reply(&first, &json!({}))).await.unwrap();
+            serve_answered(lines, writer).await
+        },
+        peer_rt.handle(),
+    );
+    peer_tasks.close();
+
+    let err = block_on_non_tokio(async {
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        let (connection, _) = ClientConnection::open(
+            ConnectionRuntime::owned(client_rt),
+            &network,
+            &Endpoint::InMemory,
+            hello(),
+        )
+        .await
+        .unwrap();
+        let mut blocker = numbered(&connection, 0);
+        // Poll `blocker` once so it is submitted and holds the sole place.
+        std::future::poll_fn(|context| {
+            assert!(blocker.as_mut().poll(context).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        first_seen_rx.await.unwrap();
+        let timed = connection
+            .call::<Value>(PAGE_GOTO.name, &json!({ "index": 1 }))
+            .wire_timeout("timeout.navigation")
+            .into_future();
+        let err = timed.await.unwrap_err().clone_for_assert();
+        release_first_tx.send(()).unwrap();
+        assert!(blocker.await.is_ok());
+        connection.close().await.unwrap();
+        err
+    });
+
+    let remaining = peer_rt.block_on(peer_handle).unwrap();
+    assert_eq!(remaining, Vec::<Option<u64>>::new());
+    let (code, details) = err;
+    assert_eq!(code, ErrorCode::DEADLINE_EXCEEDED);
+    assert_eq!(details.waited_for, WaitedFor::CALLS_IN_FLIGHT);
+    assert_eq!(details.limit.key, "timeout.navigation");
+    assert_eq!(details.limit.value, json!(30));
+    assert_eq!(details.limit.layer, SettingsLayer::Default);
+}
+
+trait ExtractDeadline {
+    fn clone_for_assert(&self) -> (ErrorCode, DeadlineExceededDetails);
+}
+
+impl ExtractDeadline for Error {
+    fn clone_for_assert(&self) -> (ErrorCode, DeadlineExceededDetails) {
+        (self.code(), self.details().unwrap())
+    }
+}
+
+/// Default `max_listener_queue` is `1_024`, and a slow Session event stream
+/// past its configured listener queue loses only its own excess events with
+/// `listener_events_lost` while other streams and capped calls keep moving.
+///
+/// Covers: `setting:connection.max_listener_queue`, `error:listener_events_lost`
+#[test]
+fn listener_queue_default_and_overflow_under_capped_connection() {
+    assert_eq!(ListenerQueue::default().get(), 1_024);
+
+    let (network, incoming) = scripted();
+    let (other_page, held_pages, lost_err, ended, info_ok) =
+        goodfetch_test_support::runtime().block_on(async {
+            let client = async {
+                let (connection, _) = ClientConnection::open_within(
+                    ConnectionRuntime::driven(tokio::runtime::Handle::current()),
+                    &network,
+                    &Endpoint::InMemory,
+                    hello(),
+                    ConnectTimeout::Off,
+                    ListenerQueue::new(2).unwrap(),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+                let run = connection.start().await.unwrap();
+                let first = run.new_session().await.unwrap();
+                let second = run.new_session().await.unwrap();
+                let mut firsts = first.events(events::Page);
+                let mut seconds = second.events(events::Page);
+                // First poll of `firsts` registers `events.subscribe` and `session.on`
+                // without draining the events the peer publishes once both listen.
+                {
+                    let mut prime = pin!(firsts.next());
+                    std::future::poll_fn(|cx| {
+                        assert!(prime.as_mut().poll(cx).is_pending());
+                        Poll::Ready(())
+                    })
+                    .await;
+                }
+
+                // Reading Session 2 succeeds even while Session 1's queue overflows.
+                let other_page = seconds.next().await.unwrap().unwrap().id().0.clone();
+                let info_ok = numbered(&connection, 99).await.is_ok();
+                let held_pages = [
+                    firsts.next().await.unwrap().unwrap().id().0.clone(),
+                    firsts.next().await.unwrap().unwrap().id().0.clone(),
+                ];
+                let lost_err = firsts.next().await.unwrap().unwrap_err();
+                let ended = firsts.next().await.is_none();
+
+                drop(firsts);
+                drop(seconds);
+                run.close().await.unwrap();
+                connection.close().await.unwrap();
+                (other_page, held_pages, lost_err, ended, info_ok)
+            };
+            let peer = async {
+                let (mut lines, mut writer) = incoming.accept().await;
+                let greeting = lines.next_line().await.unwrap().unwrap();
+                // Cap 2 leaves room for `events.subscribe` plus concurrent calls.
+                writer
+                    .write_all(&reply(&greeting, &capped(2)))
+                    .await
+                    .unwrap();
+
+                let mut sub_id: Option<Value> = None;
+                let mut session_count = 0_u64;
+                let mut on_count = 0_u64;
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    let req: Value = serde_json::from_str(&line).unwrap();
+                    let method = req["method"].as_str().unwrap();
+                    if req.get("id").is_none() {
+                        if method == CANCEL
+                            && sub_id.as_ref() == Some(&req["params"]["id"])
+                            && let Some(id) = sub_id.take()
+                        {
+                            let end = json!({"jsonrpc": "2.0", "id": id, "result": {}});
+                            writer
+                                .write_all(format!("{end}\n").as_bytes())
+                                .await
+                                .unwrap();
+                        }
+                        continue;
+                    }
+                    match method {
+                        "run.start" => {
+                            writer
+                                .write_all(&reply(
+                                    &line,
+                                    &json!({
+                                        "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+                                        "lifecycle": "running",
+                                        "needs": "collie",
+                                        "started_as": "new",
+                                    }),
+                                ))
+                                .await
+                                .unwrap();
+                        }
+                        "run.abort" => {
+                            writer
+                                .write_all(&reply(
+                                    &line,
+                                    &json!({
+                                        "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+                                        "lifecycle": "stopped",
+                                        "verdict": "verified",
+                                        "completeness": "incomplete",
+                                        "stop_reason": {"kind": "abort", "by": "client"},
+                                        "started_at": "2026-01-01T00:00:00Z",
+                                        "ended_at": "2026-01-01T00:00:00Z",
+                                        "usage": {
+                                            "model": {"calls": 0, "tokens": 0, "input_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0, "price": null},
+                                            "browser_time": 0,
+                                            "proxy_bytes": 0,
+                                            "requests": 0,
+                                        },
+                                    }),
+                                ))
+                                .await
+                                .unwrap();
+                        }
+                        "run.new_session" => {
+                            session_count += 1;
+                            writer
+                                .write_all(&reply(
+                                    &line,
+                                    &json!({"session_id": format!("session-{session_count}")}),
+                                ))
+                                .await
+                                .unwrap();
+                        }
+                        "events.subscribe" => {
+                            sub_id = Some(req["id"].clone());
+                        }
+                        "session.on" => {
+                            on_count += 1;
+                            writer.write_all(&reply(&line, &json!({}))).await.unwrap();
+                            if on_count == 2
+                                && let Some(id) = &sub_id
+                            {
+                                // Publish 5 pages for session-1 (queue cap 2 -> 3 lost) + 1 for session-2.
+                                let batch = json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "$/events",
+                                    "params": {
+                                        "id": id,
+                                        "events": [
+                                            {"position": 1, "event": "session.page", "data": {"session_id": "session-1", "page_id": "p-1"}},
+                                            {"position": 2, "event": "session.page", "data": {"session_id": "session-1", "page_id": "p-2"}},
+                                            {"position": 3, "event": "session.page", "data": {"session_id": "session-1", "page_id": "p-3"}},
+                                            {"position": 4, "event": "session.page", "data": {"session_id": "session-1", "page_id": "p-4"}},
+                                            {"position": 5, "event": "session.page", "data": {"session_id": "session-1", "page_id": "p-5"}},
+                                            {"position": 6, "event": "session.page", "data": {"session_id": "session-2", "page_id": "p-other"}},
+                                        ]
+                                    }
+                                });
+                                writer
+                                    .write_all(format!("{batch}\n").as_bytes())
+                                    .await
+                                    .unwrap();
+                            }
+                        }
+                        _ => {
+                            writer.write_all(&reply(&line, &json!({}))).await.unwrap();
+                        }
+                    }
+                }
+                writer.shutdown().await.unwrap();
+            };
+            tokio::join!(client, peer).0
+        });
+
+    assert_eq!(
+        (
+            other_page.as_str(),
+            held_pages,
+            lost_err.code(),
+            lost_err.details::<ListenerEventsLostDetails>(),
+            ended,
+            info_ok,
+        ),
+        (
+            "p-other",
+            ["p-1".to_owned(), "p-2".to_owned()],
+            ErrorCode::LISTENER_EVENTS_LOST,
+            Some(ListenerEventsLostDetails {
+                event: "session.page".to_owned(),
+                lost: 3,
+            }),
+            true,
+            true,
         )
     );
 }

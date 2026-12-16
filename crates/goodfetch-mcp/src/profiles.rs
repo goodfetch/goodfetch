@@ -164,6 +164,9 @@ fn code_mode_projected_tool() -> ProjectedTool {
         operation: CODE_MODE_OPERATION,
         class: OperationClass::Effect,
         cancellable: true,
+        // Synthetic MCP tool without a catalog `timeout.*` key; optional
+        // `timeout` passes through untouched to `code_mode.run`.
+        timeout_setting: None,
         tool,
     }
 }

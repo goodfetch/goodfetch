@@ -6,6 +6,7 @@
 //! agent surface exposes the exact same tool names, descriptions, input
 //! schemas, operation classes, and profile membership.
 
+use schemars::generate::SchemaSettings;
 use serde_json::{Map, Value};
 use thiserror::Error;
 
@@ -13,7 +14,7 @@ mod schema;
 pub use schema::input_schema_for;
 
 use crate::catalog::{Operation, OperationClass, OperationKind, Product, Reach, SDK_ONLY};
-use crate::entries::operations_of;
+use crate::entries::{MODULES, operations_of};
 
 /// Maximum length of an MCP tool name (ADR 0099, spec #608).
 pub const MAX_TOOL_NAME_CHARS: usize = 39;
@@ -261,6 +262,11 @@ pub struct McpToolSpec {
     pub open_world: bool,
     /// Whether the engine cancels an in-flight call on `$/cancel`.
     pub cancellable: bool,
+    /// The Duration setting key governing this call's own wait timeout (for
+    /// example `"timeout.navigation"`), or `None` when the operation takes no
+    /// call-wait timeout or is a Run-lifetime opener (`OperationKind::Opener`,
+    /// ADR 0080).
+    pub timeout_setting: Option<&'static str>,
     /// The tool's JSON Schema object (`"type": "object"`).
     pub input_schema: Map<String, Value>,
 }
@@ -526,6 +532,39 @@ fn in_data_profile(operation: &Operation) -> bool {
     )
 }
 
+/// Returns the Duration setting key governing `operation`'s own call-wait
+/// timeout, or `None` when the operation takes no call-wait timeout or is a
+/// Run-lifetime opener (`OperationKind::Opener`, ADR 0080).
+#[must_use]
+pub fn timeout_setting_for(operation: &Operation) -> Option<&'static str> {
+    if operation.kind == OperationKind::Opener {
+        return None;
+    }
+    let mut generator = SchemaSettings::draft2020_12().into_generator();
+    let root = (operation.params)(&mut generator).to_value();
+    let defs = generator.definitions();
+    let object = root.as_object().and_then(|map| {
+        map.get("$ref")
+            .and_then(Value::as_str)
+            .and_then(|reference| reference.strip_prefix("#/$defs/"))
+            .and_then(|def_name| defs.get(def_name))
+            .and_then(Value::as_object)
+            .or(Some(map))
+    })?;
+    let setting = object
+        .get("properties")
+        .and_then(Value::as_object)?
+        .get("timeout")
+        .and_then(Value::as_object)?
+        .get("setting")
+        .and_then(Value::as_str)?;
+    MODULES
+        .into_iter()
+        .flat_map(|entries| entries.settings)
+        .find(|entry| entry.name == setting)
+        .map(|entry| entry.name)
+}
+
 /// Projects a single catalog [`Operation`] onto its [`McpToolSpec`].
 #[must_use]
 pub fn project_operation(operation: &'static Operation) -> McpToolSpec {
@@ -536,6 +575,7 @@ pub fn project_operation(operation: &'static Operation) -> McpToolSpec {
         class: operation.class,
         open_world: is_open_world(operation),
         cancellable: operation.cancellable,
+        timeout_setting: timeout_setting_for(operation),
         input_schema: input_schema_for(operation),
     }
 }
@@ -639,4 +679,83 @@ pub fn code_mode_declarations(product: Product, profile: ProfileName) -> String 
     }
     let _ = writeln!(out, "}};");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn find_operation(name: &str) -> &'static Operation {
+        operations_of(Product::Foxhound)
+            .find(|op| op.name == name)
+            .unwrap_or_else(|| panic!("missing catalog operation `{name}`"))
+    }
+
+    #[test]
+    fn run_lifetime_openers_omit_timeout_setting_while_call_timeouts_resolve() {
+        for opener in [
+            "run.start",
+            "recipe.start",
+            "catalog_run.start",
+            "crawl.start",
+        ] {
+            let op = find_operation(opener);
+            assert_eq!(op.kind, OperationKind::Opener, "{opener} must be an opener");
+            assert_eq!(
+                project_operation(op).timeout_setting,
+                None,
+                "Run-lifetime opener `{opener}` must not project a call-wait timeout_setting"
+            );
+        }
+
+        assert_eq!(
+            project_operation(find_operation("run.finish")).timeout_setting,
+            Some("timeout.run")
+        );
+        assert_eq!(
+            project_operation(find_operation("page.goto")).timeout_setting,
+            Some("timeout.navigation")
+        );
+        assert_eq!(
+            project_operation(find_operation("engine.info")).timeout_setting,
+            None
+        );
+
+        // Every non-opener operation declaring `properties.timeout.setting` resolves cleanly.
+        for op in operations_of(Product::Foxhound) {
+            let mut generator = SchemaSettings::draft2020_12().into_generator();
+            let root = (op.params)(&mut generator).to_value();
+            let defs = generator.definitions();
+            let object = root.as_object().and_then(|map| {
+                map.get("$ref")
+                    .and_then(Value::as_str)
+                    .and_then(|reference| reference.strip_prefix("#/$defs/"))
+                    .and_then(|def_name| defs.get(def_name))
+                    .and_then(Value::as_object)
+                    .or(Some(map))
+            });
+            let declared = object
+                .and_then(|obj| obj.get("properties"))
+                .and_then(Value::as_object)
+                .and_then(|props| props.get("timeout"))
+                .and_then(Value::as_object)
+                .and_then(|timeout| timeout.get("setting"))
+                .and_then(Value::as_str);
+
+            let projected = project_operation(op).timeout_setting;
+            if op.kind == OperationKind::Opener {
+                assert_eq!(
+                    projected, None,
+                    "opener `{}` must have no timeout_setting",
+                    op.name
+                );
+            } else {
+                assert_eq!(
+                    projected, declared,
+                    "operation `{}` timeout_setting mismatch",
+                    op.name
+                );
+            }
+        }
+    }
 }

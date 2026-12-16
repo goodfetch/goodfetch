@@ -27,7 +27,7 @@ use serde_json::{Map, Value};
 use tokio::sync::{OnceCell, mpsc};
 use tokio_util::task::TaskTracker;
 
-use crate::engine::{EngineLink, ProgressUpdate, SharedEngineConnector};
+use crate::engine::{CallMeta, EngineLink, ProgressUpdate, SharedEngineConnector};
 use crate::profiles::{CODE_MODE_OPERATION, ResolvedProfile};
 use crate::projection::{error_tool_result, success_tool_result};
 use crate::resources::{EXPORTS_URI_PREFIX, ResourceStore};
@@ -425,9 +425,13 @@ impl ServerHandler for McpServer {
             .protocol_version()
             .is_some_and(|v| v.as_str() >= ProtocolVersion::V_2026_07_28.as_str());
         let engine = self.engine_link(is_stateless).await?;
+        let meta = CallMeta {
+            cancellable: projected.cancellable,
+            timeout_setting: projected.timeout_setting,
+        };
         let outcome = if projected.operation == "run.records" {
             engine
-                .call_records(arguments, trace, progress_tx, context.ct.clone())
+                .call_records(arguments, trace, progress_tx, meta, context.ct.clone())
                 .await
         } else {
             engine
@@ -436,6 +440,7 @@ impl ServerHandler for McpServer {
                     arguments,
                     trace,
                     progress_tx,
+                    meta,
                     context.ct.clone(),
                 )
                 .await

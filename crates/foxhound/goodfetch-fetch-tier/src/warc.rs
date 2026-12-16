@@ -25,7 +25,7 @@ use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::warc::WarcContent;
 use url::Url;
 
-use crate::driver::{Body, Hop, Reuse, Sending, Sent, Transport};
+use crate::driver::{Body, Finishing, Hop, Reuse, Sending, Sent, Transport};
 use crate::sync::Mutex;
 
 /// Per-attempt WARC capture configuration and exchange buffer.
@@ -240,6 +240,7 @@ impl Transport for WarcTap {
                 body: Box::new(TappedBody {
                     body: sent.body,
                     read: BytesMut::new(),
+                    ended: false,
                     pending: Some(Pending {
                         capture: self.capture.clone(),
                         request,
@@ -265,6 +266,7 @@ struct Pending {
 struct TappedBody {
     body: Box<dyn Body>,
     read: BytesMut,
+    ended: bool,
     pending: Option<Pending>,
 }
 
@@ -277,17 +279,7 @@ impl Body for TappedBody {
                     Ok(Some(chunk))
                 }
                 Ok(None) => {
-                    if let Some(mut pending) = self.pending.take() {
-                        let preserve_metadata_headers =
-                            pending.is_head || matches!(pending.head.status, 204 | 304);
-                        if pending.decoded && !preserve_metadata_headers {
-                            pending.head.headers = strip_decoded_headers(pending.head.headers);
-                        }
-                        let body = std::mem::take(&mut self.read).freeze();
-                        pending
-                            .capture
-                            .record(pending.request, pending.head, body, false);
-                    }
+                    self.ended = true;
                     Ok(None)
                 }
                 Err(error) => {
@@ -300,6 +292,44 @@ impl Body for TappedBody {
                     Err(error)
                 }
             }
+        })
+    }
+
+    fn finish(&mut self) -> Finishing<'_> {
+        Box::pin(async move {
+            self.body.finish().await;
+            if !self.ended {
+                return;
+            }
+            if let Some(mut pending) = self.pending.take() {
+                let preserve_metadata_headers =
+                    pending.is_head || matches!(pending.head.status, 204 | 304);
+                if pending.decoded && !preserve_metadata_headers {
+                    pending.head.headers = strip_decoded_headers(pending.head.headers);
+                }
+                let body = std::mem::take(&mut self.read).freeze();
+                pending
+                    .capture
+                    .record(pending.request, pending.head, body, false);
+            }
+        })
+    }
+
+    fn truncated(&mut self) -> Finishing<'_> {
+        Box::pin(async move {
+            self.body.truncated().await;
+            if let Some(pending) = self.pending.take() {
+                let body = std::mem::take(&mut self.read).freeze();
+                pending
+                    .capture
+                    .record(pending.request, pending.head, body, true);
+            }
+        })
+    }
+
+    fn abort(&mut self) -> Finishing<'_> {
+        Box::pin(async move {
+            self.body.abort().await;
         })
     }
 }
@@ -361,6 +391,7 @@ mod tests {
         TappedBody {
             body: Box::new(EmptyBody),
             read,
+            ended: false,
             pending: Some(Pending {
                 capture: capture.clone(),
                 request,
@@ -650,6 +681,7 @@ mod tests {
         let hop = Hop::get(Url::parse("https://example.test/decoded").unwrap());
         let mut sent = tapped.send(&hop, Reuse::Allowed).await.unwrap();
         while sent.body.chunk().await.unwrap().is_some() {}
+        sent.body.finish().await;
 
         let recorded = capture.take();
         assert_eq!(recorded.len(), 1);
@@ -740,6 +772,156 @@ mod tests {
         assert!(
             has_encoding(&recorded[3]),
             "304 must retain metadata headers"
+        );
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tokio::test drives a single in-memory Transport poll on the test runtime"
+    )]
+    #[tokio::test]
+    async fn tapped_body_records_incomplete_gzip_as_truncated_and_forwards_body_hooks() {
+        use std::sync::atomic::Ordering;
+
+        use goodfetch_engine::deadline::Deadline;
+        use goodfetch_engine::response_limits::Limits;
+        use goodfetch_protocol::settings::{SettingsLayer, TIMEOUT_FIRST_BYTE, TIMEOUT_NAVIGATION};
+
+        use crate::driver::{FetchBounds, fetch};
+        use crate::sync::AtomicBool;
+
+        /// Gzip header followed by a non-final uncompressed deflate block
+        /// declaring 5 bytes but ending after 2 bytes (no CRC32/ISIZE trailer).
+        const CUT_GZIP: &[u8] = &[
+            0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x00, 0x05, 0x00, 0xfa,
+            0xff, b'h', b'e',
+        ];
+
+        struct HookBody {
+            chunk: Option<Bytes>,
+            finished: Arc<AtomicBool>,
+            truncated: Arc<AtomicBool>,
+            aborted: Arc<AtomicBool>,
+        }
+
+        impl Body for HookBody {
+            fn chunk(&mut self) -> Sending<'_, Option<Bytes>> {
+                let next = self.chunk.take();
+                Box::pin(async move { Ok(next) })
+            }
+
+            fn finish(&mut self) -> crate::driver::Finishing<'_> {
+                let flag = Arc::clone(&self.finished);
+                Box::pin(async move {
+                    flag.store(true, Ordering::SeqCst);
+                })
+            }
+
+            fn truncated(&mut self) -> crate::driver::Finishing<'_> {
+                let flag = Arc::clone(&self.truncated);
+                Box::pin(async move {
+                    flag.store(true, Ordering::SeqCst);
+                })
+            }
+
+            fn abort(&mut self) -> crate::driver::Finishing<'_> {
+                let flag = Arc::clone(&self.aborted);
+                Box::pin(async move {
+                    flag.store(true, Ordering::SeqCst);
+                })
+            }
+        }
+
+        struct CutGzipTransport {
+            finished: Arc<AtomicBool>,
+            truncated: Arc<AtomicBool>,
+            aborted: Arc<AtomicBool>,
+        }
+
+        impl Transport for CutGzipTransport {
+            fn send<'a>(&'a self, _hop: &'a Hop, _reuse: Reuse) -> Sending<'a, Sent> {
+                let finished = Arc::clone(&self.finished);
+                let truncated = Arc::clone(&self.truncated);
+                let aborted = Arc::clone(&self.aborted);
+                Box::pin(async move {
+                    let headers: crate::headers::Headers = vec![
+                        ("content-type".to_owned(), "text/html".to_owned()),
+                        ("content-encoding".to_owned(), "gzip".to_owned()),
+                    ]
+                    .into_iter()
+                    .collect();
+                    Ok(Sent {
+                        status: 200,
+                        headers,
+                        body: Box::new(HookBody {
+                            chunk: Some(Bytes::from_static(CUT_GZIP)),
+                            finished,
+                            truncated,
+                            aborted,
+                        }),
+                        reused: false,
+                        decoded: false,
+                        certificate_exception: None,
+                        custom_tls: false,
+                        origin: None,
+                        forwarded: false,
+                    })
+                })
+            }
+        }
+
+        let owner = TaskOwner::root(BlockingPolicy::Threads);
+        let masks = Masks::new();
+        let clock = Clock::system();
+        let capture = WarcCapture::new(
+            WarcContent::All,
+            masks.for_run(Redaction::On),
+            clock,
+            owner.state_owner(),
+        );
+        let finished = Arc::new(AtomicBool::new(false));
+        let truncated = Arc::new(AtomicBool::new(false));
+        let aborted = Arc::new(AtomicBool::new(false));
+        let tapped = wrap(
+            capture.clone(),
+            Arc::new(CutGzipTransport {
+                finished: Arc::clone(&finished),
+                truncated: Arc::clone(&truncated),
+                aborted: Arc::clone(&aborted),
+            }),
+        );
+        let bounds = FetchBounds {
+            first_byte: Deadline::given(&TIMEOUT_FIRST_BYTE, 30_000, SettingsLayer::Run),
+            navigation: Deadline::given(&TIMEOUT_NAVIGATION, 30_000, SettingsLayer::Run),
+            limits: Limits::default(),
+        };
+        let hop = Hop::get(Url::parse("https://example.test/cut-gzip").unwrap());
+        let failure = fetch(tapped.as_ref(), &hop, &bounds, &clock)
+            .await
+            .unwrap_err();
+        assert_eq!(failure.error().code(), "response_truncated");
+        assert!(
+            truncated.load(Ordering::SeqCst),
+            "TappedBody must forward Body::truncated() to the inner body"
+        );
+        assert!(
+            !finished.load(Ordering::SeqCst),
+            "cut gzip must not invoke finish()"
+        );
+        let recorded = capture.take();
+        assert_eq!(recorded.len(), 1);
+        assert!(
+            recorded[0].truncated,
+            "incomplete gzip cut during decoding must be recorded with truncated=true"
+        );
+        assert_eq!(recorded[0].response_body.as_slice(), CUT_GZIP);
+
+        // Also verify abort() forwarding directly through TappedBody.
+        let mut sent = tapped.send(&hop, Reuse::Allowed).await.unwrap();
+        sent.body.abort().await;
+        assert!(
+            aborted.load(Ordering::SeqCst),
+            "TappedBody must forward Body::abort() to the inner body"
         );
     }
 }

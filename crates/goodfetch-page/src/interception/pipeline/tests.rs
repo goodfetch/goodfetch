@@ -186,6 +186,32 @@ fn page_context_with_favicon(
     suppress_favicon: bool,
     refusals: Refusals,
 ) -> PageContext {
+    page_context_with_options(
+        live,
+        driver,
+        events,
+        page_id,
+        caching,
+        suppress_favicon,
+        refusals,
+        None,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test helper assembling PageContext with optional charset_refetch"
+)]
+fn page_context_with_options(
+    live: &LiveRun,
+    driver: &PageDriver,
+    events: &PageEvents,
+    page_id: watch::Receiver<PageId>,
+    caching: Option<Arc<Caching>>,
+    suppress_favicon: bool,
+    refusals: Refusals,
+    charset_refetch: Option<Arc<dyn crate::interception::CharsetRefetch>>,
+) -> PageContext {
     let session = Arc::new(SessionInterception::new(
         goodfetch_protocol::page::SessionId("session-1".to_owned()),
         None,
@@ -233,7 +259,7 @@ fn page_context_with_favicon(
         hook_blocked: Mutex::new(Vec::new()),
         has_hook_blocks: AtomicBool::new(false),
         on_document: None,
-        charset_refetch: None,
+        charset_refetch,
         bodies: events.bodies(),
         discovery: Mutex::new(None),
         caching,
@@ -629,7 +655,7 @@ fn read_document_respects_stop_missing_and_charset_staging() {
                 .await;
             tokio::join!(
                 h.context
-                    .read_document(&stop_reader, &stop_paused, 200, false),
+                    .read_document(&stop_reader, &stop_paused, 200, false, None),
                 reply_body_and_next(&mut h.played, "Fetch.fulfillRequest", Some(&SHIFT_JIS)),
             );
             finish_network(
@@ -659,7 +685,7 @@ fn read_document_respects_stop_missing_and_charset_staging() {
                 .await;
             tokio::join!(
                 h.context
-                    .read_document(&charset_reader, &missing_paused, 200, false),
+                    .read_document(&charset_reader, &missing_paused, 200, false, None),
                 reply_body_and_next(&mut h.played, "Fetch.fulfillRequest", None),
             );
             finish_network(
@@ -686,7 +712,7 @@ fn read_document_respects_stop_missing_and_charset_staging() {
                 .await;
             tokio::join!(
                 h.context
-                    .read_document(&charset_reader, &charset_paused, 200, false),
+                    .read_document(&charset_reader, &charset_paused, 200, false, None),
                 reply_body_and_next(&mut h.played, "Fetch.fulfillRequest", Some(&SHIFT_JIS)),
             );
             let charset_bytes = h
@@ -2319,14 +2345,17 @@ fn runtime_approved_source_domain_triggers_source_persistence() {
             tokio::join!(intercept_fut, approve_and_ack);
         };
 
-        let timed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            tokio::select! {
-                biased;
-                () = run_case => {}
-                () = &mut engine => panic!("the engine ended before the test"),
-                () = &mut connection => panic!("the page's connection ended before the test"),
-            }
-        })
+        let timed = Box::pin(tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            async {
+                tokio::select! {
+                    biased;
+                    () = run_case => {}
+                    () = &mut engine => panic!("the engine ended before the test"),
+                    () = &mut connection => panic!("the page's connection ended before the test"),
+                }
+            },
+        ))
         .await;
         assert!(timed.is_ok(), "source-domain approval test timed out");
 
@@ -2348,4 +2377,382 @@ fn runtime_approved_source_domain_triggers_source_persistence() {
         drop((ctx, cdp, events, driver, played, live));
         tokio::join!(engine, connection);
     });
+}
+
+/// During Response recording replay, `verify_charset_body` must never issue a
+/// live charset verification GET (`C5.charset_refetches == 0`, #4915).
+#[test]
+fn verify_charset_body_skips_live_refetch_during_replay() {
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use goodfetch_engine::mask::Masks;
+    use goodfetch_engine::response_cache::ResponseSource;
+    use goodfetch_engine::response_recording::Replayed;
+
+    use crate::interception::{CharsetRefetch, CharsetVerification};
+
+    struct CountingRefetch(Arc<AtomicUsize>);
+
+    impl CharsetRefetch for CountingRefetch {
+        fn verify<'a>(
+            &'a self,
+            _url: &'a str,
+            _steps: &'a EngineRequests,
+        ) -> Pin<Box<dyn std::future::Future<Output = CharsetVerification> + Send + 'a>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { CharsetVerification::Whole })
+        }
+    }
+
+    let refetch_calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = Arc::clone(&refetch_calls);
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start_with_settings(&env, Map::new()).await;
+        let (driver, mut played, mut connection) = played_page();
+        let page_id = PageId("page-replay-charset".to_owned());
+        let cell = watch::Sender::new(page_id.clone());
+        let events = crate::page_events::tests::started(cell.subscribe(), &driver, &live);
+        let cdp = CdpPage::of(&driver);
+
+        let replayed = Arc::new(Replayed::empty(Masks::new()));
+        let caching = Caching::of(
+            ResponseSource::default().recording(replayed),
+            "test",
+            live.run.identity.id().clone(),
+            live.run.identity.clock(),
+        );
+        let ctx = page_context_with_options(
+            &live,
+            &driver,
+            &events,
+            cell.subscribe(),
+            caching,
+            false,
+            Refusals::default(),
+            Some(Arc::new(CountingRefetch(calls_ref))),
+        );
+        let run_case = async {
+            let paused = send_paused(
+                &cdp,
+                &mut played,
+                paused_response_params(
+                    "fetch-replay-chunked",
+                    "net-replay-chunked",
+                    replay::FRAME,
+                    "https://site.test/chunked-utf8",
+                    200,
+                    &[
+                        ("Content-Type", "text/html"),
+                        ("Transfer-Encoding", "chunked"),
+                    ],
+                ),
+            )
+            .await;
+            let headers = paused.response_header_list();
+            assert!(
+                matches!(
+                    ctx.verify_charset_body(&paused, 200, &headers, 12).await,
+                    super::CharsetBodyCheck::Whole
+                ),
+                "replay must accept recorded response without issuing a live charset refetch"
+            );
+        };
+        let timed = Box::pin(tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            async {
+                tokio::select! {
+                    biased;
+                    () = run_case => {}
+                    () = &mut engine => panic!("the engine ended before the test"),
+                    () = &mut connection => panic!("the page's connection ended before the test"),
+                }
+            },
+        ))
+        .await;
+        assert!(timed.is_ok(), "replay charset test timed out");
+        drop((ctx, cdp, events, driver, played, live));
+        tokio::join!(engine, connection);
+    });
+    assert_eq!(
+        refetch_calls.load(Ordering::SeqCst),
+        0,
+        "verify_charset_body must never issue a live GET during replay"
+    );
+}
+
+/// In `mode: "record"`, `read_document` records whole responses and records
+/// both `CharsetCompleteness::Cut` and `CharsetVerification::Cut` with
+/// `truncated = true` while storing zero Response cache entries for cuts (#4915).
+#[test]
+fn read_document_records_whole_and_charset_cut_responses_without_caching_cuts() {
+    use std::pin::Pin;
+
+    use goodfetch_engine::response_cache::{CacheRequest, Capture, Capturing, ResponseSource};
+
+    use crate::interception::{CharsetRefetch, CharsetVerification};
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct RecordedEntry {
+        url: String,
+        truncated: bool,
+        body: Vec<u8>,
+        content_length: Option<String>,
+    }
+
+    #[derive(Debug, Default)]
+    struct RecordedList(Mutex<Vec<RecordedEntry>>);
+
+    impl Capture for RecordedList {
+        fn capture(
+            &self,
+            request: CacheRequest,
+            head: ResponseHead,
+            body: Bytes,
+            truncated: bool,
+            _recorded_at: std::time::SystemTime,
+        ) -> Capturing<'_> {
+            let content_length = head
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                .map(|(_, v)| v.clone());
+            lock(&self.0).push(RecordedEntry {
+                url: request.url,
+                truncated,
+                body: body.to_vec(),
+                content_length,
+            });
+            Box::pin(async { 1_u64 })
+        }
+
+        fn mark_truncated(&self, _sequence: u64) {}
+    }
+
+    struct CutRefetch;
+
+    impl CharsetRefetch for CutRefetch {
+        fn verify<'a>(
+            &'a self,
+            _url: &'a str,
+            _steps: &'a EngineRequests,
+        ) -> Pin<Box<dyn std::future::Future<Output = CharsetVerification> + Send + 'a>> {
+            Box::pin(async {
+                CharsetVerification::Cut {
+                    received: 4,
+                    expected: None,
+                }
+            })
+        }
+    }
+
+    let captured = Arc::new(RecordedList::default());
+    let captured_ref = Arc::clone(&captured);
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start_with_settings(&env, Map::new()).await;
+        let (driver, mut played, mut connection) = played_page();
+        let page_id = PageId("page-record-doc".to_owned());
+        let cell = watch::Sender::new(page_id.clone());
+        let events = crate::page_events::tests::started(cell.subscribe(), &driver, &live);
+        let cdp = CdpPage::of(&driver);
+
+        let caching = Caching::of(
+            ResponseSource::default().capturing(Arc::clone(&captured_ref) as Arc<dyn Capture>),
+            "test",
+            live.run.identity.id().clone(),
+            live.run.identity.clock(),
+        );
+        let ctx = page_context_with_options(
+            &live,
+            &driver,
+            &events,
+            cell.subscribe(),
+            caching,
+            false,
+            Refusals::default(),
+            Some(Arc::new(CutRefetch)),
+        );
+        let make_storing = |url: &str, paused: &PausedRequest| Storing {
+            network_id: paused.network_id().cloned(),
+            request: CacheRequest::new("GET", &url.parse().unwrap(), &[], Bytes::new()),
+            kept_out: None,
+            stale: None,
+            navigation: true,
+            scope: EntryScope::default(),
+        };
+
+        let run_case = async {
+            // 1. CharsetCompleteness::Cut (short Content-Length) -> fails & records truncated=true, 0 cache entry.
+            let charset_reader = Reader::new(ScriptedReader {
+                after_body: Reading::Charset("utf-8".to_owned()),
+            });
+            let short_url = "https://site.test/short-charset";
+            let short_paused = send_paused(
+                &cdp,
+                &mut played,
+                paused_response_params(
+                    "f-short",
+                    "n-short",
+                    replay::FRAME,
+                    short_url,
+                    200,
+                    &[("Content-Type", "text/html"), ("Content-Length", "500")],
+                ),
+            )
+            .await;
+            tokio::join!(
+                ctx.read_document(
+                    &charset_reader,
+                    &short_paused,
+                    200,
+                    false,
+                    Some(make_storing(short_url, &short_paused)),
+                ),
+                reply_body_and_next(&mut played, "Fetch.failRequest", Some(b"half")),
+            );
+            assert!(
+                lock(&ctx.state.pending_cache).is_none(),
+                "CharsetCompleteness::Cut must never stage a Response cache entry"
+            );
+
+            // 2. CharsetVerification::Cut (chunked + refetch cut) -> fails & records truncated=true, 0 cache entry.
+            let verify_url = "https://site.test/verify-cut";
+            let verify_paused = send_paused(
+                &cdp,
+                &mut played,
+                paused_response_params(
+                    "f-vcut",
+                    "n-vcut",
+                    replay::FRAME,
+                    verify_url,
+                    200,
+                    &[
+                        ("Content-Type", "text/html"),
+                        ("Transfer-Encoding", "chunked"),
+                    ],
+                ),
+            )
+            .await;
+            tokio::join!(
+                ctx.read_document(
+                    &charset_reader,
+                    &verify_paused,
+                    200,
+                    false,
+                    Some(make_storing(verify_url, &verify_paused)),
+                ),
+                reply_body_and_next(&mut played, "Fetch.failRequest", Some(b"part")),
+            );
+            assert!(
+                lock(&ctx.state.pending_cache).is_none(),
+                "CharsetVerification::Cut must never stage a Response cache entry"
+            );
+
+            // 3. Whole Charset document (Content-Length matches) -> fulfills & records truncated=false.
+            let whole_url = "https://site.test/whole-charset";
+            let whole_paused = send_paused(
+                &cdp,
+                &mut played,
+                paused_response_params(
+                    "f-whole",
+                    "n-whole",
+                    replay::FRAME,
+                    whole_url,
+                    200,
+                    &[("Content-Type", "text/html"), ("Content-Length", "5")],
+                ),
+            )
+            .await;
+            tokio::join!(
+                ctx.read_document(
+                    &charset_reader,
+                    &whole_paused,
+                    200,
+                    false,
+                    Some(make_storing(whole_url, &whole_paused)),
+                ),
+                reply_body_and_next(&mut played, "Fetch.fulfillRequest", Some(b"hello")),
+            );
+
+            // 4. Whole AsItCame document -> continues via stored_or_sent_on with 1 body read & records truncated=false.
+            let as_it_came_reader = Reader::new(ScriptedReader {
+                after_body: Reading::AsItCame,
+            });
+            let as_it_came_url = "https://site.test/as-it-came";
+            let as_it_came_paused = send_paused(
+                &cdp,
+                &mut played,
+                paused_response_params(
+                    "f-as-came",
+                    "n-as-came",
+                    replay::FRAME,
+                    as_it_came_url,
+                    200,
+                    &[("Content-Type", "text/html"), ("Content-Length", "2")],
+                ),
+            )
+            .await;
+            tokio::join!(
+                ctx.read_document(
+                    &as_it_came_reader,
+                    &as_it_came_paused,
+                    200,
+                    false,
+                    Some(make_storing(as_it_came_url, &as_it_came_paused)),
+                ),
+                reply_body_and_next(&mut played, "Fetch.continueResponse", Some(b"ok")),
+            );
+        };
+
+        let timed = Box::pin(tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            async {
+                tokio::select! {
+                    biased;
+                    () = run_case => {}
+                    () = &mut engine => panic!("the engine ended before the test"),
+                    () = &mut connection => panic!("the page's connection ended before the test"),
+                }
+            },
+        ))
+        .await;
+        assert!(timed.is_ok(), "record document test timed out");
+
+        drop((ctx, cdp, events, driver, played, live));
+        tokio::join!(engine, connection);
+    });
+
+    assert_eq!(
+        lock(&captured.0).clone(),
+        vec![
+            RecordedEntry {
+                url: "https://site.test/short-charset".to_owned(),
+                truncated: true,
+                body: b"half".to_vec(),
+                content_length: Some("500".to_owned()),
+            },
+            RecordedEntry {
+                url: "https://site.test/verify-cut".to_owned(),
+                truncated: true,
+                body: b"part".to_vec(),
+                content_length: None,
+            },
+            RecordedEntry {
+                url: "https://site.test/whole-charset".to_owned(),
+                truncated: false,
+                body: b"hello".to_vec(),
+                content_length: None,
+            },
+            RecordedEntry {
+                url: "https://site.test/as-it-came".to_owned(),
+                truncated: false,
+                body: b"ok".to_vec(),
+                content_length: None,
+            },
+        ]
+    );
 }

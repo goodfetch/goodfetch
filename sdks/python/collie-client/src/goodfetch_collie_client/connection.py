@@ -40,6 +40,7 @@ from goodfetch_collie_client._rpc import (
     ReadFailed,
     WriteFailed,
     phase_exceeded,
+    setting_limit_of,
 )
 from goodfetch_collie_client._shared_subscription import SharedSubscription
 from goodfetch_collie_client._trace_context import carry, current, untraced
@@ -502,7 +503,10 @@ class ClientConnection:
         """Sends one call and returns its result as the engine sent it.
 
         `timeout_setting` is the setting the call's own `timeout` sets, such
-        as `timeout.navigation`, which a call queued past that timeout names.
+        as `timeout.navigation`, which bounds its queued wait (either from
+        its explicit `timeout` or from `hello`'s resolved `timeouts`).
+        Run-lifetime openers (`run.start`, `recipe.start`, `catalog_run.start`,
+        `crawl.start`) never treat `timeout` as a queued call-wait deadline.
         The engine's answers are not validated beyond `hello`'s protocol
         version (STYLE.md), nor are the params, which the engine checks. It
         carries its caller's Trace context (ADR 0132).
@@ -510,22 +514,32 @@ class ClientConnection:
         self.ensure_owner(operation)
         wire = carry(_wire(params), current())
         deadline = (
-            None if timeout_setting is None else _deadline_of(timeout_setting, wire)
+            None
+            if timeout_setting is None or operation in _RUN_LIFETIME_OPENERS
+            else _deadline_of(timeout_setting, wire, allow_setting=True)
         )
         return await self._call_with_redirect(operation, wire, deadline=deadline)
 
     async def raw(self, operation: str, params: Mapping[str, object]) -> JsonValue:
         """Sends the raw call `operation` (ADR 0099), unless the Connection is closed.
 
-        Its params and its result are the wire's JSON, unconverted; their
-        `timeout`, when they carry one, bounds its wait in the queue too.
+        Its params and its result are the wire's JSON, unconverted; for
+        operations other than Run-lifetime openers (`run.start`, `recipe.start`,
+        `catalog_run.start`, `crawl.start`), an explicit positive integer
+        `timeout` bounds its wait in the queue and is reduced by the time
+        spent queued before dispatch.
         """
         self.ensure_owner(operation)
         self.ensure_open(operation)
+        deadline = (
+            None
+            if operation in _RUN_LIFETIME_OPENERS
+            else _deadline_of("timeout", params)
+        )
         result = await self._call_with_redirect(
             operation,
             carry(params, current()),
-            deadline=_deadline_of("timeout", params),
+            deadline=deadline,
         )
         # Engine answers are not validated beyond `hello`'s protocol version
         # (STYLE.md): a result is the JSON the channel decoded.
@@ -567,7 +581,11 @@ class ClientConnection:
         if address is None or self._hello_params is None:
             raise original
         bound_ms: int | None = _connect_timeout_ms(self._connect_timeout)
-        if deadline is not None and (bound_ms is None or deadline.value < bound_ms):
+        if (
+            deadline is not None
+            and deadline.value is not None
+            and (bound_ms is None or deadline.value < bound_ms)
+        ):
             bound_ms = deadline.value
         started_at = anyio.current_time()
         handshake_deadline = (
@@ -607,7 +625,11 @@ class ClientConnection:
                 )
 
                 limit = SettingLimit(
-                    key="timeout.connect" if deadline is None else deadline.key,
+                    key=(
+                        "timeout.connect"
+                        if deadline is None or deadline.value is None
+                        else deadline.key
+                    ),
                     value=bound_ms or 0,
                     layer=SettingsLayer.run,
                     origin=RunOrigin.argument,
@@ -1334,8 +1356,14 @@ class ClientConnection:
         self._engine_instance = instance if isinstance(instance, str) else None
         cap = fields.get("max_calls_in_flight")
         # The Scripted engine names no cap: then calls are never queued.
-        if isinstance(cap, int) and not isinstance(cap, bool) and cap >= 1:
-            self._channel.cap_calls_in_flight(cap)
+        self._channel.cap_calls_in_flight(
+            cap
+            if isinstance(cap, int) and not isinstance(cap, bool) and cap >= 1
+            else None
+        )
+        self._channel.bound_by_timeout_settings(
+            _timeout_settings_of(fields.get("timeouts"))
+        )
         private = object_members(fields.get("private_endpoint"))
         if private is not None:
             address = object_members(private.get("address"))
@@ -1753,15 +1781,43 @@ def connect_limit(
     )
 
 
-def _deadline_of(key: str, wire: Mapping[str, object]) -> CallDeadline | None:
-    """The call's own timeout, `key`, as its params `wire` carry it, if they do.
+_RUN_LIFETIME_OPENERS: frozenset[str] = frozenset(
+    {"run.start", "recipe.start", "catalog_run.start", "crawl.start"}
+)
+"""Operations whose `timeout` sets a Run's lifetime, not a call wait (ADR 0080)."""
 
-    A timeout the engine refuses, as 0, bounds nothing here: the call is
-    sent, in its turn, for the engine's `setting_invalid` (ADR 0080).
+
+def _timeout_settings_of(raw: object) -> list[SettingLimit]:
+    """The resolved `timeout.*` settings `hello`'s result advertised."""
+    if not isinstance(raw, list):
+        return []
+    limits: list[SettingLimit] = []
+    for item in cast("list[object]", raw):
+        limit = setting_limit_of(item)
+        if limit is not None:
+            limits.append(limit)
+    return limits
+
+
+def _deadline_of(
+    key: str, wire: Mapping[str, object], *, allow_setting: bool = False
+) -> CallDeadline | None:
+    """The call's timeout, `key`, as its params `wire` carry it or from `hello`.
+
+    An explicit `timeout` of `None`, `0`, or any non-positive/non-integer
+    value bounds nothing here: `None` disables the call wait timeout, and
+    invalid values are sent, in turn, for the engine's `setting_invalid`
+    (ADR 0080). When `timeout` is omitted and `allow_setting` is true,
+    returns `CallDeadline(key, None)` so the channel resolves `key` from
+    `hello.timeouts`.
     """
-    value = wire.get("timeout")
-    if isinstance(value, int) and not isinstance(value, bool) and value >= 1:
-        return CallDeadline(key, value)
+    if "timeout" in wire:
+        value = wire["timeout"]
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 1:
+            return CallDeadline(key, value)
+        return None
+    if allow_setting:
+        return CallDeadline(key, None)
     return None
 
 

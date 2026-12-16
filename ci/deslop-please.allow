@@ -16,14 +16,12 @@ field-leak xtask::codegen::layer::Layer::definitions
 field-leak xtask::codegen::layer::Layer::error_codes
 field-leak xtask::codegen::layer::Layer::error_groups
 field-leak xtask::codegen::layer::Layer::events
-field-leak xtask::codegen::layer::Layer::operations
 field-leak xtask::codegen::layer::Layer::plugin_kinds
 field-leak xtask::codegen::layer::Layer::product
 field-leak xtask::codegen::layer::Layer::protocol_failure_groups
 field-leak xtask::codegen::layer::Layer::protocol_version
 field-leak xtask::codegen::layer::Layer::settings
 field-leak xtask::codegen::layer::Layer::shared_types
-field-leak xtask::codegen::layer::Operation::class
 field-leak xtask::codegen::layer::Operation::deprecated
 field-leak xtask::codegen::layer::Operation::description
 field-leak xtask::codegen::layer::Operation::name
@@ -36,7 +34,6 @@ field-leak xtask::metadata::Package::manifest_path
 field-leak xtask::metadata::Package::targets
 module-cycle goodfetch_cdp::generated::browser,goodfetch_cdp::generated::target
 module-cycle goodfetch_cdp::generated::dom,goodfetch_cdp::generated::emulation,goodfetch_cdp::generated::network,goodfetch_cdp::generated::page,goodfetch_cdp::generated::security
-module-cycle goodfetch_collie_client::generated::events,goodfetch_collie_client::generated::handles
 shallow-module goodfetch_collie_client::generated
 shallow-module goodfetch_collie_client::run
 shallow-module goodfetch_engine::admission

@@ -87,6 +87,9 @@ impl CrawlRunView {
         self.view.trace()
     }
 
+    // Blocking `CrawlRunView` façade intentionally mirrors async `crate::CrawlRunView`
+    // (`crawl/view.rs`, ADRs 0095, 0099, 0102, and 0103).
+    // jscpd:ignore-start
     /// Read-only view of the Run's Key-value store, as
     /// [`crate::CrawlRunView::key_value_store`].
     #[must_use]
@@ -132,6 +135,7 @@ impl CrawlRunView {
     pub fn records<I>(&self, dataset: &Dataset<I>) -> ReadRecords<I> {
         ReadRecords::new(self.inner.records(dataset), self.connection.clone())
     }
+    // jscpd:ignore-end
 
     /// Reads the committed Records of `dataset` numbered past `after`, as
     /// [`crate::CrawlRunView::records_after`].

@@ -642,6 +642,9 @@ impl<P> AfterResponseContext<P> {
         })
     }
 
+    // Each async hook context intentionally exposes inherent request-metadata accessors
+    // mirroring `BeforeRequestContext` without requiring a trait import (ADR 0104).
+    // jscpd:ignore-start
     /// The connection this call came on, for blocking Hook execution.
     pub(crate) fn connection(&self) -> &ClientConnection {
         &self.base.connection
@@ -686,6 +689,7 @@ impl<P> AfterResponseContext<P> {
     pub fn tier(&self) -> Option<&FetchTier> {
         self.base.params.tier.as_ref()
     }
+    // jscpd:ignore-end
 
     /// The final response after redirects.
     pub fn response(&self) -> &Response {
@@ -770,6 +774,9 @@ impl<P> PageHookContext<P> {
         })
     }
 
+    // Each async hook context intentionally exposes inherent request-metadata accessors
+    // mirroring `BeforeRequestContext` without requiring a trait import (ADR 0104).
+    // jscpd:ignore-start
     /// The connection this call came on, for blocking Hook execution.
     pub(crate) fn connection(&self) -> &ClientConnection {
         &self.base.connection
@@ -814,6 +821,7 @@ impl<P> PageHookContext<P> {
     pub fn tier(&self) -> Option<&FetchTier> {
         self.base.params.tier.as_ref()
     }
+    // jscpd:ignore-end
 
     /// Which page stage this Hook is running at.
     pub fn stage(&self) -> &CrawlHookStage {

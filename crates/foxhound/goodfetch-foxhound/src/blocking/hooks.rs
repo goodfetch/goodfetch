@@ -105,6 +105,9 @@ pub struct AfterResponseContext<P> {
 }
 
 impl<P> AfterResponseContext<P> {
+    // Blocking hook contexts intentionally expose the same inherent request-metadata
+    // accessors as `BeforeRequestContext` without requiring a trait import (ADRs 0095, 0099, and 0104).
+    // jscpd:ignore-start
     pub(crate) fn new(inner: crate::AfterResponseContext<P>) -> Self {
         Self { inner }
     }
@@ -151,6 +154,7 @@ impl<P> AfterResponseContext<P> {
     pub fn tier(&self) -> Option<&FetchTier> {
         self.inner.tier()
     }
+    // jscpd:ignore-end
 
     /// The final response after redirects.
     pub fn response(&self) -> blocking::Response {
@@ -180,6 +184,9 @@ pub struct PageHookContext<P> {
 }
 
 impl<P> PageHookContext<P> {
+    // Blocking hook contexts intentionally expose the same inherent request-metadata
+    // accessors as `BeforeRequestContext` without requiring a trait import (ADRs 0095, 0099, and 0104).
+    // jscpd:ignore-start
     pub(crate) fn new(inner: crate::PageHookContext<P>) -> Self {
         Self { inner }
     }
@@ -226,6 +233,7 @@ impl<P> PageHookContext<P> {
     pub fn tier(&self) -> Option<&FetchTier> {
         self.inner.tier()
     }
+    // jscpd:ignore-end
 
     /// Which page stage this Hook is running at.
     pub fn stage(&self) -> &CrawlHookStage {
@@ -246,6 +254,9 @@ pub struct BeforeRecordCommitContext<T> {
 }
 
 impl<T> BeforeRecordCommitContext<T> {
+    // Blocking hook contexts intentionally expose the same inherent request-metadata
+    // accessors as `BeforeRequestContext` without requiring a trait import (ADRs 0095, 0099, and 0104).
+    // jscpd:ignore-start
     pub(crate) fn new(inner: crate::BeforeRecordCommitContext<T>) -> Self {
         Self { inner }
     }
@@ -287,6 +298,7 @@ impl<T> BeforeRecordCommitContext<T> {
             blocking::ClientConnection::from(self.inner.connection().clone()),
         )
     }
+    // jscpd:ignore-end
 
     /// The Dataset the Record is about to commit into.
     pub fn dataset(&self) -> &str {

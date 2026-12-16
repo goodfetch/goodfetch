@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Refuses Rust code under crates/ that copies code the tree already holds
-# (`just lint`; TESTING.md, Quality register, Floor). jscpd finds each pair of
+# Refuses Rust code under crates/, goodfetch-bench/, and xtask/ that copies code
+# the tree already holds (`just lint`; TESTING.md, Quality register, Floor). jscpd finds each pair of
 # blocks of at least 15 lines and 100 tokens that match token for token, and
 # ci/copies.json lists the copies `main` held when the check came, each by a
 # fingerprint of its text, which survives a moved line. The check fails on a
@@ -21,9 +21,10 @@
 # Floor / `ci/protected-files.toml`), and `ci/copies.json` is enforced by
 # `xtask floor-guard`'s merge-base non-growth ratchet.
 #
-# Left out: generated code, tests, benches, fixtures, the test-support and
-# conformance crates, and the two Rust SDK crates, whose façades mirror each
-# other by contract (ADR 0095).
+# Left out: generated code, tests, benches, fixtures, and the test-support and
+# conformance crates. Product SDK façade mirrors under `goodfetch-collie/src/`
+# and `goodfetch-foxhound/src/` are marked locally with `// jscpd:ignore-start`
+# under an ADR comment rather than blanket-excluding the crates (ADR 0095).
 #
 # The check reads the tree alone, never the change's base: the gate reuses a
 # green lint on the same tree, and the Release suite's checkout has no
@@ -38,14 +39,14 @@ if [[ ${1:-} == --shrink ]]; then
   shift
 fi
 if (($# == 0)); then
-  scanned=(crates goodfetch-bench)
+  scanned=(crates goodfetch-bench xtask)
   list=ci/copies.json
 else
   scanned=("$1")
   list=${2:-ci/copies.json}
 fi
 
-left_out='**/generated/**,**/tests/**,**/benches/**,**/fixtures/**,**/test/**,**/dist/**,**/tests.rs,**/goodfetch-test-support/**,**/goodfetch-conformance/**,**/goodfetch-collie/src/**,**/goodfetch-foxhound/src/**'
+left_out='**/generated/**,**/tests/**,**/benches/**,**/fixtures/**,**/test/**,**/dist/**,**/tests.rs,**/goodfetch-test-support/**,**/goodfetch-conformance/**'
 
 if [[ ! -f $list ]]; then
   echo "error[copies] no list of known copies at $list" >&2

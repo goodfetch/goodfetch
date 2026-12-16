@@ -1080,6 +1080,9 @@ impl CrawlRun {
         self.inner.seeds()
     }
 
+    // Blocking `CrawlRun` seed façade intentionally mirrors `AttemptRun::add_seed`
+    // and `add_seeds` as inherent methods (ADRs 0095, 0099, and 0103).
+    // jscpd:ignore-start
     /// Adds one seed to a running crawl, `run.addSeed`, admitted and answered
     /// as soon as the Run state accepts it (written with the next Run-state
     /// batch at the default durability, or committed before answering at
@@ -1122,6 +1125,7 @@ impl CrawlRun {
             self.connection.clone(),
         )
     }
+    // jscpd:ignore-end
 
     /// Answers whether the start that opened the Run's handle began the Run,
     /// `new`, resumed it, `resumed`, or found it ended, `ended` (ADR 0102).
@@ -1187,6 +1191,9 @@ impl CrawlRun {
             .while_waiting(move || run.drain_unserved_on_stop())
     }
 
+    // Blocking `CrawlRun` report façade intentionally mirrors async `crate::CrawlRun`
+    // (`crawl/run.rs`, ADRs 0095 and 0099).
+    // jscpd:ignore-start
     /// Reads a Run's report: at once for a Run that ended, and at its end for a
     /// live one, which the read never ends. A Run another engine works is read
     /// through that engine, and one no engine works from its committed state,
@@ -1228,6 +1235,7 @@ impl CrawlRun {
             },
         )
     }
+    // jscpd:ignore-end
 
     /// Reads a Run's progress: what it does and why it waits. Without `after`,
     /// it answers at once; given `after`, the position of the value the reader

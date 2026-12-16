@@ -279,8 +279,9 @@ impl EngineLink {
         let validated = ValidatedBounds::from_config(bounds).map_err(EngineLinkError::Refused)?;
         let unwritten = Unwritten::new();
         let (wake_tx, wake_rx) = mpsc::channel(1);
-        // Request ID 1 is reserved for `hello`; admitted calls start at 2.
-        let admission = Admission::new(validated, unwritten, wake_tx, 2);
+        // Request ID 1 is reserved for `hello` and 2 for `events.subscribe`;
+        // admitted tool calls start at 3.
+        let admission = Admission::new(validated, unwritten, wake_tx, 3);
         let tasks = TaskTracker::new();
         let (hello_tx, hello_rx) = oneshot::channel();
 

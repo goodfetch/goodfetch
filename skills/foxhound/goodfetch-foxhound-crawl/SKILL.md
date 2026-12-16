@@ -68,7 +68,6 @@ $ {{executable}} mcp --profile data
 Person-only and granting operations are never exposed as MCP tools and are refused with `person_required` outside a terminal. Stop and ask the person to run these at their own terminal:
 
 - To erase a Dataset's Records, ask the person to run `{{executable}} dataset erase --run-id <run-id> --dataset <dataset>`.
-- To erase personal data from a Run, ask the person to run `{{executable}} run erase <run-id>`.
 - To raise a Limit, ask the person to run `{{executable}} usage raise`.
 - To pin a host's changed key, ask the person to run `{{executable}} certs accept <host>`.
 - To remove a host's pin, ask the person to run `{{executable}} certs forget <host>`.

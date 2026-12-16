@@ -78,6 +78,7 @@ pub(super) struct Actor {
     active: BTreeMap<i64, ActiveCall>,
     subscription_id: Option<i64>,
     subscription_attempted: bool,
+    initial_subscription_id: Option<i64>,
 }
 
 impl Actor {
@@ -101,6 +102,7 @@ impl Actor {
             active: BTreeMap::new(),
             subscription_id: None,
             subscription_attempted: false,
+            initial_subscription_id: Some(2),
         }
     }
 
@@ -432,7 +434,10 @@ impl Actor {
     }
 
     fn open_subscription(&mut self, writes: &WriteQueue) -> bool {
-        let sub_id = self.admission.alloc_id();
+        let sub_id = self
+            .initial_subscription_id
+            .take()
+            .unwrap_or_else(|| self.admission.alloc_id());
         let sub_params = serde_json::to_value(EventsSubscribeParams::default())
             .expect("invariant: EventsSubscribeParams serializes");
         let Ok(req_line) = encode_request(sub_id, EVENTS_SUBSCRIBE.name, sub_params) else {

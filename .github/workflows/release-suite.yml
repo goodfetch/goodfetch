@@ -138,7 +138,7 @@ jobs:
     # The hard cap that stops a hang (ADR 0061, amended 2026-10-23): a
     # 2-vCPU hosted runner needs past 90 minutes for this cell's steps,
     # as measured on 2026-10-23's run (TESTING.md, Time budgets).
-    timeout-minutes: ${{ matrix.cell == 'linux-x64-gnu' && 300 || 120 }}
+    timeout-minutes: ${{ matrix.cell == 'linux-x64-gnu' && 300 || 210 }}
     permissions:
       contents: read
       # `xtask perf` reads the "Performance change" section of the pull
@@ -207,6 +207,7 @@ jobs:
         with:
           shared-key: release-suite-${{ matrix.cell }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
       - name: Build the tests and both executables once
         run: ci/release/cell.sh build
       - name: Measure both Products' sizes
@@ -507,6 +508,7 @@ jobs:
         with:
           shared-key: release-suite-${{ matrix.cell }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
       - name: Build the tests and both executables once
         run: ci/release/cell.sh build
       - name: Measure both Products' sizes
@@ -648,7 +650,7 @@ jobs:
     # The hard cap that stops a hang (ADR 0061, amended 2026-10-23): a
     # 2-vCPU hosted runner needs past 90 minutes for this cell's steps,
     # as measured on 2026-10-23's run (TESTING.md, Time budgets).
-    timeout-minutes: 150
+    timeout-minutes: 210
     permissions:
       contents: read
     defaults:
@@ -816,7 +818,7 @@ jobs:
       github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
       && contains(fromJSON(needs.plan.outputs.cells), 'macos-arm64')
     runs-on: macos-15
-    timeout-minutes: 150
+    timeout-minutes: 240
     permissions:
       contents: read
     env:
@@ -844,6 +846,7 @@ jobs:
         with:
           shared-key: release-suite-macos-arm64
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
       - name: Build the tests and both executables once
         run: ci/release/cell.sh build
       - name: Measure both Products' sizes
@@ -905,7 +908,7 @@ jobs:
       github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
       && contains(fromJSON(needs.plan.outputs.cells), 'macos-x64')
     runs-on: macos-15-intel
-    timeout-minutes: 180
+    timeout-minutes: 360
     permissions:
       contents: read
     env:
@@ -920,6 +923,15 @@ jobs:
         with:
           ref: ${{ needs.plan.outputs.commit }}
           persist-credentials: false
+      - name: Cache uv downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/uv
+            ~/Library/Caches/uv
+          key: uv-macos-x64-${{ hashFiles('uv.lock', 'ci/runtimes.toml') }}
+          restore-keys: |
+            uv-macos-x64-
       - name: Install the toolchains, tools and runtimes
         uses: ./.github/actions/host-tools
         with:
@@ -930,6 +942,7 @@ jobs:
         with:
           shared-key: release-suite-macos-x64
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
       - name: Build the tests and both executables once
         run: ci/release/cell.sh build
       - name: Measure both Products' sizes
@@ -1069,9 +1082,9 @@ jobs:
   deploy-smoke:
     name: linux-x64-gnu deploy smoke
     needs: plan
-    if: needs.plan.outputs.linux-x64 != '[]'
+    if: contains(fromJSON(needs.plan.outputs.cells), 'linux-x64-gnu')
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     permissions:
       contents: read
     env:
@@ -1102,10 +1115,16 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build both Products' executables, local Proving ground, OCI images and smoke tools before the deny
         run: |
-          cargo build --locked --profile ci --target x86_64-unknown-linux-gnu \
-            -p goodfetch-collie --bin goodfetch-collie --features executable \
-            -p goodfetch-foxhound --bin goodfetch-foxhound --features executable \
-            -p goodfetch-proving-ground --bin goodfetch-proving-ground
+          CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo run --quiet --locked --bin xtask -- test-tools build \
+            --cargo-profile ci \
+            --target x86_64-unknown-linux-gnu \
+            --tool collie \
+            --tool foxhound \
+            --tool proving_ground \
+            --tool test_env \
+            --tool scripted_engine \
+            --out "$PWD/target/release-suite/test-tools.json"
+          echo "GOODFETCH_TEST_TOOLS=$PWD/target/release-suite/test-tools.json" >>"$GITHUB_ENV"
           oci_ctx="target/deploy-smoke-oci-ctx"
           rm -rf "$oci_ctx"
           mkdir -p "$oci_ctx/bin/amd64" "$oci_ctx/clean-up-rules" \
@@ -1229,7 +1248,7 @@ jobs:
       ]
     if: "!cancelled() && github.ref == 'refs/heads/main'"
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 20
     permissions:
       # Deleting a cache needs `actions: write`.
       actions: write
@@ -1244,7 +1263,7 @@ jobs:
       - name: Evict caches past 9 GB
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: cargo run --quiet --locked --bin xtask -- evict-caches --repository "$GITHUB_REPOSITORY"
+        run: cargo run --quiet --locked -p xtask --bin xtask -- evict-caches --repository "$GITHUB_REPOSITORY"
 
   # The budget check (ADR 0061; TESTING.md, Time budgets) at the end of every
   # manual-dispatch Release run, where spec #325 places it: each job's median
@@ -1319,5 +1338,5 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: >-
-          cargo run --quiet --locked --bin xtask -- budgets --store test-results
+          cargo run --quiet --locked -p xtask --bin xtask -- budgets --store test-results
           --repository "$GITHUB_REPOSITORY"

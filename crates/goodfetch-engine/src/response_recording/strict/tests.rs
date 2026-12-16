@@ -956,3 +956,179 @@ async fn open_replay_computes_single_pass_archive_sha256_for_file_and_directory_
     assert!(strict.is_strict_replay());
     assert!(!ordinary.is_strict_replay());
 }
+
+#[tokio::test]
+async fn refuses_external_secret_reference_in_tls_client_certificates_and_allows_local_ref() {
+    let err = validate_settings(
+        SettingsLayer::Run,
+        &json!({
+            "tls": {
+                "client_certificates": {
+                    "example.test": {
+                        "certificate": "client.pem",
+                        "key": "op://vault/mtls/private-key"
+                    }
+                }
+            }
+        }),
+        false,
+        false,
+        None,
+    )
+    .await
+    .expect_err("must refuse");
+    let details = parse_details(&err);
+    assert_eq!(details.setting.as_deref(), Some("tls.client_certificates"));
+    assert_eq!(details.service.as_deref(), Some("secret_provider"));
+
+    validate_settings(
+        SettingsLayer::Run,
+        &json!({
+            "tls": {
+                "client_certificates": {
+                    "example.test": {
+                        "certificate": "client.pem",
+                        "key": "env:LOCAL_MTLS_KEY"
+                    }
+                }
+            }
+        }),
+        false,
+        false,
+        None,
+    )
+    .await
+    .expect("local env: mTLS key reference is allowed");
+}
+
+#[rstest]
+#[case::run_state_key_reference(
+    SettingsLayer::UserConfiguration,
+    json!({ "run_state": { "key_reference": "env:RUN_STATE_KEY_ALT" } })
+)]
+#[case::identified_signing_key(
+    SettingsLayer::Run,
+    json!({ "identified": { "signing_key": "env:SIGNING_KEY" } })
+)]
+#[case::secrets_resolve_each_use(
+    SettingsLayer::UserConfiguration,
+    json!({ "secrets": { "resolve_each_use": ["env:ROTATING_SECRET"] } })
+)]
+#[case::session_http_credentials(
+    SettingsLayer::Run,
+    json!({
+        "session": {
+            "http_credentials": [
+                { "domains": ["example.test"], "username": "u", "password": "env:HTTP_PW" }
+            ]
+        }
+    })
+)]
+#[case::secrets_placeholders(
+    SettingsLayer::Run,
+    json!({
+        "secrets": {
+            "placeholders": {
+                "tok": { "reference": "env:LOCAL_TOK", "domains": ["example.test"] }
+            }
+        }
+    })
+)]
+#[case::tls_client_certificates(
+    SettingsLayer::Run,
+    json!({
+        "tls": {
+            "client_certificates": {
+                "example.test": { "certificate": "client.pem", "key": "env:MTLS_KEY" }
+            }
+        }
+    })
+)]
+#[case::secret_providers_op_command(
+    SettingsLayer::UserConfiguration,
+    json!({ "secret_providers": { "op": { "command": "/usr/local/bin/op" } } })
+)]
+#[case::secret_providers_bw_command(
+    SettingsLayer::UserConfiguration,
+    json!({ "secret_providers": { "bw": { "command": "/usr/local/bin/bw" } } })
+)]
+#[case::secret_providers_vault_address(
+    SettingsLayer::UserConfiguration,
+    json!({ "secret_providers": { "vault": { "address": "https://vault.example.test" } } })
+)]
+#[case::secret_providers_aws_sm_region(
+    SettingsLayer::UserConfiguration,
+    json!({ "secret_providers": { "aws_sm": { "region": "us-east-1" } } })
+)]
+#[case::secret_providers_aws_sm_endpoint(
+    SettingsLayer::UserConfiguration,
+    json!({ "secret_providers": { "aws_sm": { "endpoint": "https://sm.example.test" } } })
+)]
+#[case::secret_providers_gcp_sm_endpoint(
+    SettingsLayer::UserConfiguration,
+    json!({ "secret_providers": { "gcp_sm": { "endpoint": "https://gcp-sm.example.test" } } })
+)]
+#[case::secret_providers_azure_kv_endpoint(
+    SettingsLayer::UserConfiguration,
+    json!({ "secret_providers": { "azure_kv": { "endpoint": "https://kv.example.test" } } })
+)]
+#[case::secret_providers_azure_kv_authority(
+    SettingsLayer::UserConfiguration,
+    json!({ "secret_providers": { "azure_kv": { "authority": "https://login.example.test" } } })
+)]
+#[case::checkpoint_s3_endpoint(
+    SettingsLayer::UserConfiguration,
+    json!({ "checkpoint": { "object_storage": { "s3": { "endpoint": "https://s3.example.test" } } } })
+)]
+#[case::checkpoint_s3_region(
+    SettingsLayer::UserConfiguration,
+    json!({ "checkpoint": { "object_storage": { "s3": { "region": "eu-west-1" } } } })
+)]
+#[case::checkpoint_s3_access_key_id(
+    SettingsLayer::UserConfiguration,
+    json!({ "checkpoint": { "object_storage": { "s3": { "access_key_id": "env:S3_KEY_ID" } } } })
+)]
+#[case::checkpoint_s3_secret_access_key(
+    SettingsLayer::UserConfiguration,
+    json!({ "checkpoint": { "object_storage": { "s3": { "secret_access_key": "env:S3_SECRET" } } } })
+)]
+#[case::checkpoint_s3_session_token(
+    SettingsLayer::UserConfiguration,
+    json!({ "checkpoint": { "object_storage": { "s3": { "session_token": "env:S3_TOKEN" } } } })
+)]
+#[case::checkpoint_gs_endpoint(
+    SettingsLayer::UserConfiguration,
+    json!({ "checkpoint": { "object_storage": { "gs": { "endpoint": "https://gs.example.test" } } } })
+)]
+#[case::checkpoint_gs_access_token(
+    SettingsLayer::UserConfiguration,
+    json!({ "checkpoint": { "object_storage": { "gs": { "access_token": "env:GS_TOKEN" } } } })
+)]
+#[case::checkpoint_az_endpoint(
+    SettingsLayer::UserConfiguration,
+    json!({ "checkpoint": { "object_storage": { "az": { "endpoint": "https://az.example.test" } } } })
+)]
+#[case::checkpoint_az_account(
+    SettingsLayer::UserConfiguration,
+    json!({ "checkpoint": { "object_storage": { "az": { "account": "acct" } } } })
+)]
+#[case::checkpoint_az_account_key(
+    SettingsLayer::UserConfiguration,
+    json!({ "checkpoint": { "object_storage": { "az": { "account_key": "env:AZ_KEY" } } } })
+)]
+#[case::checkpoint_az_sas_token(
+    SettingsLayer::UserConfiguration,
+    json!({ "checkpoint": { "object_storage": { "az": { "sas_token": "env:AZ_SAS" } } } })
+)]
+fn restrictions_fingerprint_detects_secret_provider_and_checkpoint_storage_drift(
+    #[case] layer: SettingsLayer,
+    #[case] override_json: Value,
+) {
+    let base = default_resolved();
+    let changed = resolved_with(layer, &override_json);
+    assert_ne!(
+        restrictions_fingerprint(&base, None),
+        restrictions_fingerprint(&changed, None),
+        "restrictions_fingerprint must change for {override_json}"
+    );
+}

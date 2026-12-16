@@ -15,6 +15,14 @@ use std::fmt::Write as _;
 use goodfetch_protocol::audit::AUDIT_OTLP;
 use goodfetch_protocol::browser_cache::BROWSER_MIRROR;
 use goodfetch_protocol::catalog::Setting;
+use goodfetch_protocol::checkpoint::{
+    CHECKPOINT_OBJECT_STORAGE_AZ_ACCOUNT, CHECKPOINT_OBJECT_STORAGE_AZ_ACCOUNT_KEY,
+    CHECKPOINT_OBJECT_STORAGE_AZ_ENDPOINT, CHECKPOINT_OBJECT_STORAGE_AZ_SAS_TOKEN,
+    CHECKPOINT_OBJECT_STORAGE_GS_ACCESS_TOKEN, CHECKPOINT_OBJECT_STORAGE_GS_ENDPOINT,
+    CHECKPOINT_OBJECT_STORAGE_S3_ACCESS_KEY_ID, CHECKPOINT_OBJECT_STORAGE_S3_ENDPOINT,
+    CHECKPOINT_OBJECT_STORAGE_S3_REGION, CHECKPOINT_OBJECT_STORAGE_S3_SECRET_ACCESS_KEY,
+    CHECKPOINT_OBJECT_STORAGE_S3_SESSION_TOKEN,
+};
 use goodfetch_protocol::egress::{
     EGRESS_ALLOWED_DOMAINS, EGRESS_BLOCKED_DOMAINS, EGRESS_PRIVATE_RANGES,
 };
@@ -23,6 +31,7 @@ use goodfetch_protocol::log::{OTLP_LOGS_ENDPOINT, OTLP_TRACES_ENDPOINT};
 use goodfetch_protocol::notifications::NOTIFICATIONS_CHANNELS;
 use goodfetch_protocol::ops::OTLP_METRICS_ENDPOINT;
 use goodfetch_protocol::page::CONTENT_EXTRACTOR;
+use goodfetch_protocol::page::access_mode::IDENTIFIED_SIGNING_KEY;
 use goodfetch_protocol::page::browser_host::BROWSER_HOST;
 use goodfetch_protocol::page::proxy::{PROXY_PROVIDER, PROXY_PROVIDERS, PROXY_SERVER};
 use goodfetch_protocol::plugin::hook::HOOKS;
@@ -34,13 +43,21 @@ use goodfetch_protocol::politeness::store::POLITENESS_STORE;
 use goodfetch_protocol::response_cache::{REPLAY_NOT_ALLOWED, ReplayNotAllowedDetails};
 use goodfetch_protocol::run::{Recording, RecordingMode};
 use goodfetch_protocol::secrets::code_sources::CODE_SOURCES;
+use goodfetch_protocol::secrets::placeholders::SECRETS_PLACEHOLDERS;
+use goodfetch_protocol::secrets::{
+    RUN_STATE_KEY_REFERENCE, SECRET_PROVIDERS_AWS_SM_ENDPOINT, SECRET_PROVIDERS_AWS_SM_REGION,
+    SECRET_PROVIDERS_AZURE_KV_AUTHORITY, SECRET_PROVIDERS_AZURE_KV_ENDPOINT,
+    SECRET_PROVIDERS_BW_COMMAND, SECRET_PROVIDERS_GCP_SM_ENDPOINT, SECRET_PROVIDERS_OP_COMMAND,
+    SECRET_PROVIDERS_VAULT_ADDRESS, SECRETS_RESOLVE_EACH_USE,
+};
 use goodfetch_protocol::security::{
     SECURITY_BROWSER_SANDBOX, SECURITY_RAW_CDP_EGRESS_PROXY, SECURITY_RESOLVED_IP_CHECK,
 };
 use goodfetch_protocol::settings::{
     CLEAN_UP_FOLLOW_LATEST, CLEAN_UP_UPDATE, CLEAN_UP_VERSION, FILTER_LISTS_EXTRA, NETWORK_RESOLVE,
-    SESSION_SOURCE, SettingsLayer,
+    SESSION_HTTP_CREDENTIALS, SESSION_SOURCE, SettingsLayer,
 };
+use goodfetch_protocol::tls::TLS_CLIENT_CERTIFICATES;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -86,6 +103,13 @@ pub struct StrictRecordingInput {
     /// Lowercase hex SHA-256 digest of the Run's effective confinement and
     /// service restriction state.
     pub restrictions_fingerprint: String,
+    /// Optional lowercase hex SHA-256 digest of sorted per-Label confinement
+    /// and service restriction digests for crawls with per-Label session
+    /// overrides (pinned separately from `restrictions_fingerprint` so
+    /// `run.resume` verifies Run-level state while `crawl.start` resume also
+    /// detects Label drift).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_restrictions_fingerprint: Option<String>,
 }
 
 impl StrictRecordingInput {
@@ -104,7 +128,18 @@ impl StrictRecordingInput {
             allow_remote_transfer: recording.allow_remote_transfer,
             archive_sha256,
             restrictions_fingerprint,
+            label_restrictions_fingerprint: None,
         }
+    }
+
+    /// Attaches the sorted per-Label restrictions digest for crawl starts.
+    #[must_use]
+    pub fn with_label_restrictions_fingerprint(
+        mut self,
+        label_restrictions_fingerprint: Option<String>,
+    ) -> Self {
+        self.label_restrictions_fingerprint = label_restrictions_fingerprint;
+        self
     }
 
     /// Converts back to the base [`Recording`] value.
@@ -523,6 +558,77 @@ fn verify_plugin_manifests(
     Ok(())
 }
 
+/// Catalog settings hashed into [`restrictions_fingerprint`].
+const FINGERPRINT_SETTINGS: &[&Setting] = &[
+    &EGRESS_ALLOWED_DOMAINS,
+    &EGRESS_BLOCKED_DOMAINS,
+    &EGRESS_PRIVATE_RANGES,
+    &SECURITY_RAW_CDP_EGRESS_PROXY,
+    &SECURITY_RESOLVED_IP_CHECK,
+    &SECURITY_BROWSER_SANDBOX,
+    &NETWORK_RESOLVE,
+    &NOTIFICATIONS_CHANNELS,
+    &PLUGINS,
+    &HOOKS,
+    &SESSION_SOURCE,
+    &SESSION_HTTP_CREDENTIALS,
+    &CLEAN_UP_UPDATE,
+    &CLEAN_UP_VERSION,
+    &CLEAN_UP_FOLLOW_LATEST,
+    &FILTER_LISTS_EXTRA,
+    &OTLP_TRACES_ENDPOINT,
+    &OTLP_METRICS_ENDPOINT,
+    &OTLP_LOGS_ENDPOINT,
+    &AUDIT_OTLP,
+    &BROWSER_MIRROR,
+    &BROWSER_HOST,
+    &BROWSER_BACKEND,
+    &PLUGIN_INDEX_URL,
+    &PROXY_SERVER,
+    &PROXY_PROVIDER,
+    &PROXY_PROVIDERS,
+    &SEARCH_PROVIDER,
+    &CHALLENGE_SOLVER,
+    &CODE_SOURCES,
+    &CONTENT_EXTRACTOR,
+    &HTTP_LISTENER_PUBLIC_URL,
+    &POLITENESS_STORE,
+    &RUN_STATE_KEY_REFERENCE,
+    &IDENTIFIED_SIGNING_KEY,
+    &SECRETS_RESOLVE_EACH_USE,
+    &SECRETS_PLACEHOLDERS,
+    &TLS_CLIENT_CERTIFICATES,
+    &SECRET_PROVIDERS_OP_COMMAND,
+    &SECRET_PROVIDERS_BW_COMMAND,
+    &SECRET_PROVIDERS_VAULT_ADDRESS,
+    &SECRET_PROVIDERS_AWS_SM_REGION,
+    &SECRET_PROVIDERS_AWS_SM_ENDPOINT,
+    &SECRET_PROVIDERS_GCP_SM_ENDPOINT,
+    &SECRET_PROVIDERS_AZURE_KV_ENDPOINT,
+    &SECRET_PROVIDERS_AZURE_KV_AUTHORITY,
+    &CHECKPOINT_OBJECT_STORAGE_S3_ENDPOINT,
+    &CHECKPOINT_OBJECT_STORAGE_S3_REGION,
+    &CHECKPOINT_OBJECT_STORAGE_S3_ACCESS_KEY_ID,
+    &CHECKPOINT_OBJECT_STORAGE_S3_SECRET_ACCESS_KEY,
+    &CHECKPOINT_OBJECT_STORAGE_S3_SESSION_TOKEN,
+    &CHECKPOINT_OBJECT_STORAGE_GS_ENDPOINT,
+    &CHECKPOINT_OBJECT_STORAGE_GS_ACCESS_TOKEN,
+    &CHECKPOINT_OBJECT_STORAGE_AZ_ENDPOINT,
+    &CHECKPOINT_OBJECT_STORAGE_AZ_ACCOUNT,
+    &CHECKPOINT_OBJECT_STORAGE_AZ_ACCOUNT_KEY,
+    &CHECKPOINT_OBJECT_STORAGE_AZ_SAS_TOKEN,
+];
+
+/// Foxhound setting names hashed into [`restrictions_fingerprint`].
+const FINGERPRINT_NAMED_SETTINGS: &[&str] = &[
+    SINKS_NAME,
+    SESSION_POOL_SOURCES_NAME,
+    PAID_FETCH_DOMAINS_NAME,
+    PAID_FETCH_CHAIN_RPC_ENDPOINTS_NAME,
+    FETCH_BACKEND_NAME,
+    CRAWL_SYNDICATION_WEBSUB_MODE_NAME,
+];
+
 /// Computes a deterministic SHA-256 fingerprint of the effective confinement
 /// and outbound-service settings for pinning in `StartInput::Recording`
 /// (#4868).
@@ -545,49 +651,19 @@ pub fn restrictions_fingerprint(
         })
         .unwrap_or_default();
 
-    let snapshot = json!({
-        "version": 1,
-        "egress.allowed_domains": resolved.value(&EGRESS_ALLOWED_DOMAINS),
-        "egress.blocked_domains": resolved.value(&EGRESS_BLOCKED_DOMAINS),
-        "egress.private_ranges": resolved.value(&EGRESS_PRIVATE_RANGES),
-        "security.raw_cdp_egress_proxy": resolved.value(&SECURITY_RAW_CDP_EGRESS_PROXY),
-        "security.resolved_ip_check": resolved.value(&SECURITY_RESOLVED_IP_CHECK),
-        "security.browser_sandbox": resolved.value(&SECURITY_BROWSER_SANDBOX),
-        "network.resolve": resolved.value(&NETWORK_RESOLVE),
-        "sinks": effective_value_named(resolved, SINKS_NAME),
-        "notifications.channels": resolved.value(&NOTIFICATIONS_CHANNELS),
-        "plugins": resolved.value(&PLUGINS),
-        "hooks": resolved.value(&HOOKS),
-        "session.source": resolved.value(&SESSION_SOURCE),
-        "session.pool.sources": effective_value_named(resolved, SESSION_POOL_SOURCES_NAME),
-        "clean_up.update": resolved.value(&CLEAN_UP_UPDATE),
-        "clean_up.version": resolved.value(&CLEAN_UP_VERSION),
-        "clean_up.follow_latest": resolved.value(&CLEAN_UP_FOLLOW_LATEST),
-        "filter_lists.extra": resolved.value(&FILTER_LISTS_EXTRA),
-        "otlp.traces_endpoint": resolved.value(&OTLP_TRACES_ENDPOINT),
-        "otlp.metrics_endpoint": resolved.value(&OTLP_METRICS_ENDPOINT),
-        "otlp.logs_endpoint": resolved.value(&OTLP_LOGS_ENDPOINT),
-        "audit.otlp": resolved.value(&AUDIT_OTLP),
-        "browser.mirror": resolved.value(&BROWSER_MIRROR),
-        "browser.host": resolved.value(&BROWSER_HOST),
-        "browser.backend": resolved.value(&BROWSER_BACKEND),
-        "plugin.index.url": resolved.value(&PLUGIN_INDEX_URL),
-        "proxy.server": resolved.value(&PROXY_SERVER),
-        "proxy.provider": resolved.value(&PROXY_PROVIDER),
-        "proxy.providers": resolved.value(&PROXY_PROVIDERS),
-        "search.provider": resolved.value(&SEARCH_PROVIDER),
-        "challenge.solver": resolved.value(&CHALLENGE_SOLVER),
-        "code_sources": resolved.value(&CODE_SOURCES),
-        "paid_fetch.domains": effective_value_named(resolved, PAID_FETCH_DOMAINS_NAME),
-        "paid_fetch.chain_rpc_endpoints": effective_value_named(resolved, PAID_FETCH_CHAIN_RPC_ENDPOINTS_NAME),
-        "content.extractor": resolved.value(&CONTENT_EXTRACTOR),
-        "fetch.backend": effective_value_named(resolved, FETCH_BACKEND_NAME),
-        "crawl.syndication.websub.mode": effective_value_named(resolved, CRAWL_SYNDICATION_WEBSUB_MODE_NAME),
-        "http_listener.public_url": resolved.value(&HTTP_LISTENER_PUBLIC_URL),
-        "politeness.store": resolved.value(&POLITENESS_STORE),
-        "sdk_handlers": declared_handlers,
-    });
-    sha256_hex(snapshot.to_string().as_bytes())
+    let mut entries: BTreeMap<&str, Value> = BTreeMap::new();
+    entries.insert("version", json!(1));
+    for setting in FINGERPRINT_SETTINGS {
+        entries.insert(setting.name, resolved.value(setting).clone());
+    }
+    for name in FINGERPRINT_NAMED_SETTINGS {
+        entries.insert(name, effective_value_named(resolved, name).clone());
+    }
+    entries.insert("sdk_handlers", json!(declared_handlers));
+
+    let payload = serde_json::to_string(&entries)
+        .expect("invariant: restrictions fingerprint map encodes as JSON");
+    sha256_hex(payload.as_bytes())
 }
 
 /// Computes the lowercase hex SHA-256 digest of `bytes`.

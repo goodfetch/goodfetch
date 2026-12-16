@@ -1337,8 +1337,9 @@ async fn validate_crawl_config(
     check_websub_listener(settings.resolved())?;
     check_analysis_budget(settings.resolved())?;
     let label_settings = goodfetch_fetch_tier::LabelSettings::of(&params.labels)?;
+    let label_pools = goodfetch_session_pool::LabelPools::of(&params.labels)?;
     let (label_names, label_resolved) =
-        check_label_session_settings(settings, &label_settings, context)?;
+        check_label_session_settings(settings, &label_settings, &label_pools, context)?;
     if params.detached {
         check_detached_resolved(settings.resolved(), &label_resolved, context)?;
     }
@@ -1938,11 +1939,60 @@ fn software_label(context: &CallContext) -> String {
 fn check_label_session_settings(
     settings: &RunSettings,
     label_settings: &goodfetch_fetch_tier::LabelSettings,
+    label_pools: &goodfetch_session_pool::LabelPools,
     context: &CallContext,
 ) -> Result<(Vec<String>, Vec<Resolved>), CallError> {
-    let mut names = Vec::new();
-    let mut resolved = Vec::new();
-    for (name, own) in label_settings.labels_with_session_values() {
+    let session_map: BTreeMap<&str, goodfetch_engine::settings::Values> =
+        label_settings.labels_with_session_values().collect();
+    let source_map: BTreeMap<&str, goodfetch_session_pool::OwnSourceEntry<'_>> = label_pools
+        .own_source_entries()
+        .map(|entry| (entry.label, entry))
+        .collect();
+    let label_union: BTreeSet<&str> = session_map
+        .keys()
+        .copied()
+        .chain(source_map.keys().copied())
+        .collect();
+    let mut names = Vec::with_capacity(label_union.len());
+    let mut resolved = Vec::with_capacity(label_union.len());
+    for name in label_union {
+        let mut table = serde_json::Map::new();
+        if let Some(session_values) = session_map.get(name) {
+            for (key, value) in session_values.applied() {
+                table.insert(key.to_owned(), value.clone());
+            }
+        }
+        if let Some(entry) = source_map.get(name) {
+            if entry.source_set {
+                let value = match entry.source {
+                    Some(source) => serde_json::to_value(source)
+                        .expect("invariant: Label SessionSource serializes to JSON"),
+                    None => serde_json::Value::Null,
+                };
+                table.insert(
+                    goodfetch_protocol::settings::SESSION_SOURCE.name.to_owned(),
+                    value,
+                );
+            }
+            if entry.sources_set {
+                let value = if entry.sources.is_empty() {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::to_value(entry.sources)
+                        .expect("invariant: Label session.pool.sources serializes to JSON")
+                };
+                table.insert(
+                    goodfetch_protocol::foxhound::session_pool::SESSION_POOL_SOURCES
+                        .name
+                        .to_owned(),
+                    value,
+                );
+            }
+        }
+        let own =
+            goodfetch_engine::settings::Values::read(SettingsLayer::Run, &table, Product::Foxhound)
+                .map_err(|error| settings_error(&error, context))?
+                .from_origin(RunOrigin::Settings);
         let own = if context.surface().acts_for_model() {
             own.from_model()
         } else {
@@ -1951,7 +2001,7 @@ fn check_label_session_settings(
         let label_view = settings
             .resolved()
             .beneath(&own)
-            .map_err(|error| goodfetch_engine::run::settings_error(&error, context))?;
+            .map_err(|error| settings_error(&error, context))?;
         names.push(name.to_owned());
         resolved.push(label_view);
     }
@@ -2035,14 +2085,12 @@ async fn open_replay(
             .await?;
             label_fps.push((label_name.as_str(), fp));
         }
-        let combined = if label_fps.is_empty() {
-            base_fp
-        } else {
+        let label_fp = (!label_fps.is_empty()).then(|| {
             use sha2::Digest as _;
-            let payload = serde_json::json!({ "base": base_fp, "labels": label_fps }).to_string();
+            let payload = serde_json::json!(label_fps).to_string();
             data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(payload.as_bytes()))
-        };
-        Some(combined)
+        });
+        Some((base_fp, label_fp))
     } else {
         None
     };
@@ -2054,12 +2102,13 @@ async fn open_replay(
     )
     .await?
     .with_strict(strict);
-    let strict_input = fingerprint.map(|restrictions_fingerprint| {
+    let strict_input = fingerprint.map(|(restrictions_fingerprint, label_fingerprint)| {
         goodfetch_engine::response_recording::StrictRecordingInput::new(
             recording,
             replayed.archive_sha256().to_owned(),
             restrictions_fingerprint,
         )
+        .with_label_restrictions_fingerprint(label_fingerprint)
     });
     Ok((Some(replayed), strict_input))
 }

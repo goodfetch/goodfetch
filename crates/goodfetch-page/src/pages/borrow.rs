@@ -23,6 +23,7 @@ use goodfetch_protocol::page::borrow::{
     RunBorrowParams,
 };
 use goodfetch_protocol::page::session::LOGIN_BORROWED;
+use goodfetch_protocol::response_cache::{REPLAY_NOT_ALLOWED, ReplayNotAllowedDetails};
 use serde_json::json;
 
 use super::Pages;
@@ -63,6 +64,22 @@ impl Pages {
         check_borrow_browser(params.browser.as_deref())?;
 
         let run = self.sessions.live_run(&params.run_id, &context).await?;
+        if run.identity.is_strict_replay() {
+            return Err(CallError::new(
+                &REPLAY_NOT_ALLOWED,
+                "Strict replay refuses `run.borrow()` because an external client browser cannot be confined to zero egress.",
+                &ReplayNotAllowedDetails {
+                    reason: Some("strict_replay_incompatible".to_owned()),
+                    setting: None,
+                    service: Some("client_browser".to_owned()),
+                    layer: None,
+                    fix: Some(
+                        "Omit `run.borrow()` on a `strict_replay` Run so strict replay uses its confined local browser."
+                            .to_owned(),
+                    ),
+                },
+            ));
+        }
         crate::sessions::no_certificate_exception_on(
             &run,
             &goodfetch_engine::settings::Values::default(),

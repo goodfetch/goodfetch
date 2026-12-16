@@ -34,6 +34,7 @@ use goodfetch_protocol::settings::{
     CLEAN_UP_FOLLOW_LATEST, CLEAN_UP_UPDATE, CLEAN_UP_VERSION, FILTER_LISTS_EXTRA, NETWORK_RESOLVE,
     SESSION_HTTP_CREDENTIALS, SESSION_SOURCE,
 };
+use goodfetch_protocol::tls::TLS_CLIENT_CERTIFICATES;
 use serde_json::Value;
 
 use crate::call_error::CallError;
@@ -422,6 +423,25 @@ fn check_external_secret_references(resolved: &Resolved) -> Result<(), CallError
                     "Remove external Secret provider references from `secrets.resolve_each_use` before starting or resuming a `strict_replay` Run.",
                     format!(
                         "Strict replay refuses external Secret provider reference `{reference}` in `secrets.resolve_each_use`."
+                    ),
+                ));
+            }
+        }
+    }
+    if let Some(certificates) = resolved.value(&TLS_CLIENT_CERTIFICATES).as_object() {
+        for (domain, entry) in certificates {
+            if let Some(reference) = entry.get("key").and_then(Value::as_str)
+                && is_external_secret_reference(reference)
+            {
+                return Err(refuse_setting(
+                    resolved,
+                    &TLS_CLIENT_CERTIFICATES,
+                    "secret_provider",
+                    &format!(
+                        "Replace external Secret reference in `tls.client_certificates.{domain}.key` with a local `env:`/`file:` reference or remove it before starting or resuming a `strict_replay` Run."
+                    ),
+                    format!(
+                        "Strict replay refuses external Secret provider reference `{reference}` in `tls.client_certificates.{domain}.key`."
                     ),
                 ));
             }

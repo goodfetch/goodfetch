@@ -19,7 +19,7 @@ mod store;
 use goodfetch_engine::Contribution;
 
 pub use escalation::{Ladder, LadderRung};
-pub use labels::{LabelPools, PoolKey};
+pub use labels::{LabelPools, OwnSourceEntry, PoolKey};
 pub use pool::{Effect, LocalAddressing, PoolNotices, Rotated, SessionPool, SettleOutcome, Wanted};
 pub use settings::{Affinity, Growth, PoolSettings};
 pub use store::{Changes, SendsFrom, TABLES};

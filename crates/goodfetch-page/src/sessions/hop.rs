@@ -246,7 +246,7 @@ pub(super) fn release_hop_page(
             .as_ref()
             .is_some_and(|b| !b.is_recycled());
     if !healthy {
-        engine_page.close_detached();
+        drop(engine_page);
         return;
     }
     let Some(in_browser) = engine_page.in_browser.take() else {

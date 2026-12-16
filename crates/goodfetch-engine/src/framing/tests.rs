@@ -537,6 +537,123 @@ fn malformed_strings_and_numbers_are_parse_error(#[case] line: &[u8]) {
     );
 }
 
+#[rstest]
+#[case::space(" ")]
+#[case::bang("!")]
+#[case::hash("#")]
+#[case::utf8_two_byte("é")]
+#[case::utf8_four_byte("🚀")]
+fn scan_string_accepts_space_bang_and_utf8_across_swar_lanes_and_chunk_boundaries(
+    #[case] marker: &str,
+) {
+    for lane in 0..=16_usize {
+        let prefix = "a".repeat(lane);
+        let value = format!("{prefix}{marker}tail{marker}end");
+        let params = format!(r#"{{"s":"{value}"}}"#);
+        let mid_line =
+            format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{value}","params":{params}}}"#);
+        let Ok(Incoming::Request { id, call }) = decode(mid_line.as_bytes()) else {
+            panic!("expected request at lane {lane} for marker {marker:?}");
+        };
+        assert_eq!(id, RequestId::Number(1));
+        assert_eq!(call.method(), value);
+        assert_eq!(call.params(), Some(params.as_str()));
+
+        // Place the string at the end of the line so its closing quote exercises `scan_string_tail`.
+        let tail_value = format!("{prefix}{marker}");
+        let tail_line = format!(r#"{{"jsonrpc":"2.0","method":"{tail_value}"}}"#);
+        let Ok(Incoming::Notification(tail_call)) = decode(tail_line.as_bytes()) else {
+            panic!("expected notification at lane {lane} for marker {marker:?}");
+        };
+        assert_eq!(tail_call.method(), tail_value);
+    }
+}
+
+#[rstest]
+#[case::space_then_quote(" ", r#"\""#, "\"")]
+#[case::space_then_backslash(" ", r"\\", "\\")]
+#[case::space_then_newline(" ", r"\n", "\n")]
+#[case::space_then_unicode(" ", r"\u0041", "A")]
+#[case::space_then_surrogate_pair(" ", r"\uD83D\uDE00", "\u{1F600}")]
+#[case::bang_then_quote("!", r#"\""#, "\"")]
+#[case::bang_then_backslash("!", r"\\", "\\")]
+#[case::bang_then_unicode("!", r"\u0021", "!")]
+fn scan_string_handles_escapes_after_space_and_bang_across_swar_lanes(
+    #[case] trigger: &str,
+    #[case] escaped_wire: &str,
+    #[case] decoded_char: &str,
+) {
+    for lane in 0..=16_usize {
+        let prefix = "x".repeat(lane);
+        let gap = "y".repeat(lane % 9);
+        let wire_method = format!("{prefix}{trigger}{gap}{escaped_wire}z");
+        let expected_method = format!("{prefix}{trigger}{gap}{decoded_char}z");
+        let params = format!(r#"{{"s":"{wire_method}"}}"#);
+        let line =
+            format!(r#"{{"jsonrpc":"2.0","id":7,"method":"{wire_method}","params":{params}}}"#);
+        let Ok(Incoming::Request { id, call }) = decode(line.as_bytes()) else {
+            panic!("expected decoded request at lane {lane}");
+        };
+        assert_eq!(id, RequestId::Number(7));
+        assert_eq!(call.method(), expected_method);
+        assert_eq!(call.params(), Some(params.as_str()));
+    }
+}
+
+#[rstest]
+#[case::nul_after_space(b' ', b"\x00")]
+#[case::lf_after_space(b' ', b"\n")]
+#[case::us_after_space(b' ', b"\x1f")]
+#[case::nul_after_bang(b'!', b"\x00")]
+#[case::tab_after_bang(b'!', b"\t")]
+#[case::us_after_bang(b'!', b"\x1f")]
+#[case::bad_escape_after_space(b' ', br"\q")]
+#[case::bad_unicode_after_bang(b'!', br"\u123g")]
+#[case::eof_backslash_after_space(b' ', br"\")]
+fn scan_string_rejects_control_chars_and_bad_escapes_after_space_or_bang_across_lanes(
+    #[case] trigger: u8,
+    #[case] bad_bytes: &[u8],
+) {
+    for lane in 0..=16_usize {
+        let prefix = "a".repeat(lane);
+        let gap = "é".repeat(lane % 5);
+        let mut line = Vec::new();
+        line.extend_from_slice(br#"{"jsonrpc":"2.0","method":"m","params":{"s":""#);
+        line.extend_from_slice(prefix.as_bytes());
+        line.push(trigger);
+        line.extend_from_slice(gap.as_bytes());
+        line.extend_from_slice(bad_bytes);
+        line.extend_from_slice(br#""}}"#);
+        assert_eq!(
+            decode(&line).unwrap_err().failure,
+            ProtocolFailure::ParseError,
+            "expected ParseError at lane {lane} after 0x{trigger:02x}"
+        );
+    }
+}
+
+#[test]
+fn scan_string_fast_path_closes_at_every_swar_lane_and_escaped_quote_does_not_close() {
+    for len in 0..=24_usize {
+        let plain = "#".repeat(len);
+        let params = format!(r#"{{"k":"{plain}"}}"#);
+        let line = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{plain}","params":{params}}}"#);
+        let Ok(Incoming::Request { call, .. }) = decode(line.as_bytes()) else {
+            panic!("expected plain string of len {len} to decode");
+        };
+        assert_eq!(call.method(), plain);
+        assert_eq!(call.params(), Some(params.as_str()));
+
+        let escaped_quote_wire = format!(r#"{plain}\"after"#);
+        let escaped_quote_expected = format!(r#"{plain}"after"#);
+        let escaped_line = format!(r#"{{"jsonrpc":"2.0","method":"{escaped_quote_wire}"}}"#);
+        let Ok(Incoming::Notification(escaped_call)) = decode(escaped_line.as_bytes()) else {
+            panic!("expected escaped quote at len {len} to decode");
+        };
+        assert_eq!(escaped_call.method(), escaped_quote_expected);
+    }
+}
+
 mod json_rpc_framing {
     goodfetch_test_support::fuzz_replay!(super::super::fuzz_framing, "fuzz/json_rpc_framing");
 }

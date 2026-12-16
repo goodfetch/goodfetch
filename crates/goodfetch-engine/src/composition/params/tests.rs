@@ -697,3 +697,238 @@ fn meta_refusal_message_matches_serde_json_request_meta(#[case] meta_json: &str)
         "expected error ending with {expected_suffix:?}, got {actual:?}"
     );
 }
+
+#[derive(Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct EmptyParams {}
+
+#[derive(Debug, PartialEq)]
+struct PreambleSnapshot {
+    traceparent: Option<String>,
+    tracestate: Option<String>,
+    raw: bool,
+    form: Option<goodfetch_protocol::connection::Form>,
+    ids: [Option<String>; 2],
+}
+
+fn snapshot(preamble: super::Preamble<'_>) -> PreambleSnapshot {
+    let (traceparent, tracestate) = match preamble.meta {
+        Some(meta) => (meta.traceparent, meta.tracestate),
+        None => (None, None),
+    };
+    PreambleSnapshot {
+        traceparent,
+        tracestate,
+        raw: preamble.raw,
+        form: preamble.form,
+        ids: preamble.ids.map(|id| id.map(Cow::into_owned)),
+    }
+}
+
+fn error_snapshot(error: &crate::call_error::CallError) -> (String, String) {
+    (error.code().to_owned(), error.to_string())
+}
+
+/// Runs the `Strict` + `MetaSeed` path directly, bypassing `parse_simple_meta_only`,
+/// for exact parity comparisons against the fast path and fallback paths.
+fn read_via_strict_meta_seed<P: serde::de::DeserializeOwned>(
+    json: &str,
+) -> (
+    Result<P, (String, String)>,
+    Result<PreambleSnapshot, (String, String)>,
+) {
+    let mut noted = super::Noted::default();
+    let mut de = serde_json::Deserializer::from_str(json);
+    let read = P::deserialize(super::Strict::new(
+        &mut de,
+        super::Outer::params(&mut noted),
+    ))
+    .and_then(|value| de.end().map(|()| value))
+    .map_err(|error| {
+        let err = crate::call_error::CallError::protocol(
+            goodfetch_protocol::jsonrpc::ProtocolFailure::InvalidParams,
+            super::without_position(&error),
+        );
+        error_snapshot(&err)
+    });
+    let preamble = if read.is_ok() && noted.found.whole {
+        noted.found.checked()
+    } else {
+        let mut scan = super::Noted::default();
+        let mut scan_de = serde_json::Deserializer::from_str(json);
+        let ok = serde::Deserializer::deserialize_any(
+            super::Strict::new(&mut scan_de, super::Outer::params(&mut scan)),
+            serde::de::IgnoredAny,
+        )
+        .is_ok();
+        if ok {
+            scan.found.checked()
+        } else {
+            super::Found::default().checked()
+        }
+    }
+    .map(snapshot)
+    .map_err(|err| error_snapshot(&err));
+    (read, preamble)
+}
+
+#[rstest]
+#[case::empty_meta(r#"{"_meta":{}}"#, None, None, false)]
+#[case::traceparent_and_tracestate(
+    r#"{"_meta":{"traceparent":"00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01","tracestate":"vendor=value,other=1"}}"#,
+    Some("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"),
+    Some("vendor=value,other=1"),
+    false
+)]
+#[case::all_three_fields_raw_true(
+    r#"{"_meta":{"raw":true,"tracestate":"k=v","traceparent":"00-1"}}"#,
+    Some("00-1"),
+    Some("k=v"),
+    true
+)]
+#[case::raw_false(r#"{"_meta":{"raw":false}}"#, None, None, false)]
+#[case::null_optionals(
+    r#"{"_meta":{"traceparent":null,"tracestate":null,"raw":false}}"#,
+    None,
+    None,
+    false
+)]
+#[case::leading_trailing_and_interior_whitespace(
+    " \t\r\n{ \"_meta\" : { \"traceparent\" : \"00-ws\" , \"tracestate\" : \"a=b\" , \"raw\" : true } }\r\n ",
+    Some("00-ws"),
+    Some("a=b"),
+    true
+)]
+#[case::utf8_and_space_across_swar_chunks(
+    r#"{"_meta":{"traceparent":"00-héllo world! 12345678","tracestate":"k=🚀 café"}}"#,
+    Some("00-héllo world! 12345678"),
+    Some("k=🚀 café"),
+    false
+)]
+fn parse_simple_meta_only_happy_paths_match_strict_meta_seed(
+    #[case] json: &str,
+    #[case] traceparent: Option<&str>,
+    #[case] tracestate: Option<&str>,
+    #[case] raw: bool,
+) {
+    let fast = super::preamble::parse_simple_meta_only(json)
+        .expect("expected parse_simple_meta_only fast path to match");
+    assert_eq!(fast.traceparent.as_deref(), traceparent);
+    assert_eq!(fast.tracestate.as_deref(), tracestate);
+    assert_eq!(fast.raw, raw);
+    assert_eq!(fast.form, None);
+
+    let (strict_read, strict_preamble) = read_via_strict_meta_seed::<EmptyParams>(json);
+    assert_eq!(strict_read, Ok(EmptyParams {}));
+    let expected = PreambleSnapshot {
+        traceparent: traceparent.map(str::to_owned),
+        tracestate: tracestate.map(str::to_owned),
+        raw,
+        form: None,
+        ids: [None, None],
+    };
+    assert_eq!(strict_preamble, Ok(expected));
+
+    let work = CountedWork::default();
+    let arrived = Arrived::new(Some(json), &work);
+    assert_eq!(
+        arrived.params().read::<EmptyParams>().unwrap(),
+        EmptyParams {}
+    );
+    assert_eq!(Ok(snapshot(arrived.preamble().unwrap())), strict_preamble);
+    assert_eq!(work.read(Row::MessageDecodes), 1);
+
+    // Unread path (`scan_noted`) must also take the fast path and match identically.
+    let unread_work = CountedWork::default();
+    let unread = Arrived::new(Some(json), &unread_work);
+    assert_eq!(Ok(snapshot(unread.preamble().unwrap())), strict_preamble);
+    assert_eq!(unread_work.read(Row::MessageDecodes), 1);
+}
+
+#[rstest]
+#[case::empty_object("{}")]
+#[case::empty_object_with_whitespace(" \n\t{ }\r\n ")]
+#[case::escaped_meta_key(r#"{"\u005fmeta":{"traceparent":"00-1"}}"#)]
+#[case::escaped_inner_key(r#"{"_meta":{"\u0074raceparent":"00-1"}}"#)]
+#[case::escaped_value(r#"{"_meta":{"traceparent":"00-\u0031","tracestate":"a=\"b\""}}"#)]
+#[case::form_present(r#"{"_meta":{"traceparent":"00-1","form":"cli"}}"#)]
+#[case::form_null(r#"{"_meta":{"form":null}}"#)]
+#[case::extra_top_level_field(r#"{"_meta":{"traceparent":"00-1"},"run_id":"run-a"}"#)]
+#[case::extra_top_level_before_meta(r#"{"run_id":"run-a","_meta":{"traceparent":"00-1"}}"#)]
+#[case::duplicate_top_level_meta(
+    r#"{"_meta":{"traceparent":"00-1"},"_meta":{"traceparent":"00-2"}}"#
+)]
+#[case::unknown_meta_field(r#"{"_meta":{"baggage":"user=a"}}"#)]
+#[case::duplicate_meta_field(r#"{"_meta":{"traceparent":"a","traceparent":"b"}}"#)]
+#[case::invalid_raw_null(r#"{"_meta":{"raw":null}}"#)]
+#[case::invalid_raw_string(r#"{"_meta":{"raw":"true"}}"#)]
+#[case::invalid_traceparent_number(r#"{"_meta":{"traceparent":123}}"#)]
+#[case::non_object_meta(r#"{"_meta":[]}"#)]
+#[case::trailing_tokens(r#"{"_meta":{}} 1"#)]
+#[case::trailing_comma(r#"{"_meta":{"raw":true,}}"#)]
+#[case::bad_null_prefix(r#"{"_meta":{"traceparent":nullx}}"#)]
+#[case::bad_bool_prefix(r#"{"_meta":{"raw":true1}}"#)]
+#[case::control_char_in_value("{\"_meta\":{\"traceparent\":\"00-\x01\"}}")]
+fn parse_simple_meta_only_fallback_cases_preserve_strict_meta_seed_parity(#[case] json: &str) {
+    assert!(
+        super::preamble::parse_simple_meta_only(json).is_none(),
+        "expected parse_simple_meta_only to fall back for {json:?}"
+    );
+
+    let (strict_read, strict_preamble) =
+        read_via_strict_meta_seed::<BTreeMap<String, serde_json::Value>>(json);
+
+    let work = CountedWork::default();
+    let arrived = Arrived::new(Some(json), &work);
+    let actual_read = arrived
+        .params()
+        .read::<BTreeMap<String, serde_json::Value>>()
+        .map_err(|err| error_snapshot(&err));
+    let actual_preamble = arrived
+        .preamble()
+        .map(snapshot)
+        .map_err(|err| error_snapshot(&err));
+
+    assert_eq!(actual_read, strict_read, "read mismatch for {json:?}");
+    assert_eq!(
+        actual_preamble, strict_preamble,
+        "preamble mismatch for {json:?}"
+    );
+
+    // Unread `scan_noted` path must also preserve exact parity.
+    let unread_work = CountedWork::default();
+    let unread = Arrived::new(Some(json), &unread_work);
+    let unread_preamble = unread
+        .preamble()
+        .map(snapshot)
+        .map_err(|err| error_snapshot(&err));
+    assert_eq!(
+        unread_preamble, strict_preamble,
+        "unread preamble mismatch for {json:?}"
+    );
+}
+
+#[test]
+fn parse_simple_meta_only_falls_back_above_1024_bytes_with_parity() {
+    let long_tp = "a".repeat(1024);
+    let json = format!(r#"{{"_meta":{{"traceparent":"{long_tp}"}}}}"#);
+    assert!(json.len() > 1024);
+    assert!(super::preamble::parse_simple_meta_only(&json).is_none());
+
+    let (strict_read, strict_preamble) = read_via_strict_meta_seed::<EmptyParams>(&json);
+    assert_eq!(strict_read, Ok(EmptyParams {}));
+
+    let work = CountedWork::default();
+    let arrived = Arrived::new(Some(&json), &work);
+    assert_eq!(
+        arrived.params().read::<EmptyParams>().unwrap(),
+        EmptyParams {}
+    );
+    assert_eq!(
+        arrived
+            .preamble()
+            .map(snapshot)
+            .map_err(|err| error_snapshot(&err)),
+        strict_preamble
+    );
+}

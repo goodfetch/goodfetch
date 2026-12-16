@@ -1,0 +1,452 @@
+"""Unit tests for the shared Python adapter runtime (`scaffolds/python/runtime.py`)."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import os
+import stat
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+_SCAFFOLD_PYTHON_DIR = str(Path(__file__).resolve().parent)
+if _SCAFFOLD_PYTHON_DIR not in sys.path:
+    sys.path.insert(0, _SCAFFOLD_PYTHON_DIR)
+
+import runtime as rt  # noqa: E402
+
+
+def test_parse_disallow_rules_and_wildcard_matching() -> None:
+    """Parse RFC 9309 wildcard rules for matching agents and skip comments."""
+    robots = (
+        "# Global rules\n"
+        "User-agent: *\n"
+        "Disallow: /private/\n"
+        "Disallow: /sites/*/secret\n"
+        "\n"
+        "User-agent: OtherBot\n"
+        "Disallow: /other-only\n"
+        "\n"
+        "User-agent: FirecrawlAgent\n"
+        "Disallow: /firecrawl-block # inline comment\n"
+    )
+    default_rules = rt.parse_disallow_rules(robots)
+    assert default_rules == ["/private/", "/sites/*/secret"]
+    assert rt.is_disallowed("/private/page", default_rules)
+    assert rt.is_disallowed("/sites/10/secret", default_rules)
+    assert not rt.is_disallowed("/other-only", default_rules)
+    assert not rt.is_disallowed("/firecrawl-block", default_rules)
+    assert not rt.is_disallowed("/public/page", default_rules)
+
+    fc_rules = rt.parse_disallow_rules(
+        robots,
+        user_agents=("*", "firecrawl", "firecrawlagent"),
+    )
+    assert fc_rules == ["/private/", "/sites/*/secret", "/firecrawl-block"]
+    assert rt.is_disallowed("/firecrawl-block", fc_rules)
+
+
+def test_resolve_canonical_chrome_enforces_existence_and_version_parity() -> None:
+    """Verify full/numeric CHROME_BIN matching, fallback, and fail-closed errors."""
+    with tempfile.TemporaryDirectory(prefix="gf-rt-chrome-") as tmp:
+        fake_bin = Path(tmp) / "chrome"
+        fake_bin.write_text(
+            "#!/bin/sh\necho 'Google Chrome for Testing 159.0.8154.6'\n",
+            encoding="utf-8",
+        )
+        fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
+
+        info_full = rt.resolve_canonical_chrome(
+            {},
+            env={
+                "CHROME_BIN": str(fake_bin),
+                "GOODFETCH_EXPECTED_CHROME_VERSION": (
+                    "Google Chrome for Testing 159.0.8154.6"
+                ),
+            },
+        )
+        assert info_full.executable_path == str(fake_bin)
+        assert info_full.numeric_version == "159.0.8154.6"
+
+        info_num = rt.resolve_canonical_chrome(
+            {"extra": {"expected_chrome_version": "159.0.8154.6"}},
+            env={"CHROME_BIN": str(fake_bin)},
+        )
+        assert info_num.version_string == "Google Chrome for Testing 159.0.8154.6"
+
+        info_fallback = rt.resolve_canonical_chrome(
+            {},
+            env={},
+            fallback_executable_path=str(fake_bin),
+        )
+        assert info_fallback.executable_path == str(fake_bin)
+
+        rt.assert_launched_chrome_parity("159.0.8154.6", info_full, "TestArm")
+        with pytest.raises(RuntimeError, match="does not match CHROME_BIN"):
+            rt.assert_launched_chrome_parity("158.0.0.1", info_full, "TestArm")
+
+        with pytest.raises(RuntimeError, match="CHROME_BIN version mismatch"):
+            rt.resolve_canonical_chrome(
+                {},
+                env={
+                    "CHROME_BIN": str(fake_bin),
+                    "GOODFETCH_EXPECTED_CHROME_VERSION": "155.0.0.1",
+                },
+            )
+
+        with pytest.raises(RuntimeError, match="injected CHROME_BIN does not exist"):
+            rt.resolve_canonical_chrome(
+                {},
+                env={"CHROME_BIN": str(Path(tmp) / "missing-chrome")},
+            )
+
+        with pytest.raises(RuntimeError, match="CHROME_BIN must be set"):
+            rt.resolve_canonical_chrome({}, env={})
+
+
+def test_sync_adapter_cli_cold_and_warm_protocol() -> None:
+    """Run cold `--spec`/`--out`, missing-arg exit 2, and warm NDJSON handshake."""
+    seen_specs: list[dict[str, Any]] = []
+
+    def fake_trial(spec: dict[str, Any]) -> dict[str, Any]:
+        seen_specs.append(spec)
+        if spec.get("boom"):
+            raise ValueError("trial boom")
+        return {
+            "ok": True,
+            "error": None,
+            "pages_fetched": int(spec.get("expected_pages", 1)),
+            "items": [],
+            "browser_launched": False,
+            "elapsed_ms": 1.0,
+        }
+
+    # Missing required flags -> exit 2 with usage on stderr.
+    err_buf = io.StringIO()
+    assert rt.run_sync_adapter_cli(fake_trial, argv=[], stderr=err_buf) == 2
+    assert "usage:" in err_buf.getvalue()
+
+    # Cold mode reads spec and writes formatted JSON output.
+    with tempfile.TemporaryDirectory(prefix="gf-rt-cold-") as tmp:
+        spec_path = Path(tmp) / "spec.json"
+        out_path = Path(tmp) / "out.json"
+        spec_path.write_text(json.dumps({"expected_pages": 3}), encoding="utf-8")
+        rc = rt.run_sync_adapter_cli(
+            fake_trial,
+            argv=["--spec", str(spec_path), "--out", str(out_path)],
+        )
+        assert rc == 0
+        payload = json.loads(out_path.read_text(encoding="utf-8"))
+        assert payload["ok"] is True
+        assert payload["pages_fetched"] == 3
+
+    # Warm mode speaks ready -> run -> done / error -> quit.
+    in_lines = "\n".join(
+        [
+            "",
+            json.dumps({"type": "run", "id": "t1", "spec": {"expected_pages": 2}}),
+            json.dumps({"type": "run", "id": "t2", "spec": {"boom": True}}),
+            json.dumps({"type": "quit"}),
+        ]
+    )
+    out_buf = io.StringIO()
+    rc = rt.run_sync_adapter_cli(
+        fake_trial,
+        argv=["--warm"],
+        stdin=io.StringIO(in_lines + "\n"),
+        stdout=out_buf,
+    )
+    assert rc == 0
+    messages = [json.loads(line) for line in out_buf.getvalue().splitlines() if line]
+    assert messages[0] == {"type": "ready", "protocol": 1, "pid": os.getpid()}
+    assert messages[1]["type"] == "done"
+    assert messages[1]["id"] == "t1"
+    assert messages[1]["result"]["pages_fetched"] == 2
+    assert messages[2] == {"type": "error", "id": "t2", "message": "trial boom"}
+    assert len(messages) == 3
+
+
+def test_async_warm_loop_and_pod_cli_lifecycle() -> None:
+    """Verify async warm NDJSON execution and pod reset/close lifecycle guarantees."""
+
+    async def fake_async_trial(spec: dict[str, Any]) -> dict[str, Any]:
+        return {"ok": True, "pages_fetched": int(spec.get("expected_pages", 1))}
+
+    in_stream = io.StringIO(
+        "\n".join(
+            [
+                "not-json",
+                json.dumps({"type": "run", "id": "a1", "spec": {"expected_pages": 4}}),
+                json.dumps({"type": "quit"}),
+            ]
+        )
+        + "\n"
+    )
+    out_stream = io.StringIO()
+    rc = asyncio.run(
+        rt.run_async_warm_loop(
+            fake_async_trial,
+            stdin=in_stream,
+            stdout=out_stream,
+            read_stdin_in_executor=True,
+            ignore_invalid_json=True,
+        )
+    )
+    assert rc == 0
+    msgs = [json.loads(line) for line in out_stream.getvalue().splitlines() if line]
+    assert msgs[0]["type"] == "ready"
+    assert msgs[1] == {
+        "type": "done",
+        "id": "a1",
+        "result": {"ok": True, "pages_fetched": 4},
+    }
+
+    events: list[str] = []
+
+    class FakeTracker:
+        def reset_window(self) -> None:
+            events.append("reset")
+
+    class FakePod:
+        def __init__(self, host: str, port: int) -> None:
+            events.append(f"create:{host}:{port}")
+            self.tracker = FakeTracker()
+
+        def close(self) -> int:
+            events.append("close")
+            return 0
+
+    def fake_exec(
+        _pod: FakePod,
+        spec: dict[str, Any],
+        warm_id: str | None,
+        teardown: bool,
+    ) -> dict[str, Any]:
+        events.append(f"exec:{warm_id is not None}:{teardown}")
+        return {"ok": True, "pages_fetched": int(spec.get("expected_pages", 1))}
+
+    pod_out = io.StringIO()
+    pod_in = io.StringIO(
+        json.dumps({"type": "run", "id": "p1", "spec": {"expected_pages": 1}})
+        + "\n"
+        + json.dumps({"type": "quit"})
+        + "\n"
+    )
+    pod_rc = rt.run_pod_adapter_cli(
+        FakePod,
+        fake_exec,
+        warm_prefix="demo-warm",
+        argv=["--warm"],
+        stdin=pod_in,
+        stdout=pod_out,
+    )
+    assert pod_rc == 0
+    assert events == ["create:127.0.0.1:80", "reset", "exec:True:False", "close"]
+
+
+def test_timing_lifetime_w8_and_url_helpers() -> None:
+    """Verify steady rate, rendered lifetime schema, W8 grading, and URL scoping."""
+    assert rt.compute_steady_rate(1, 10.0, 20.0) is None
+    assert rt.compute_steady_rate(5, 100.0, 1100.0) == pytest.approx(4.0)
+    timing = rt.build_delivery_timing(5, 100.0, 1100.0, 1200.0)
+    assert timing["close_completed_ms"] == 1200.0
+    assert timing["steady_rate_per_sec"] == pytest.approx(4.0)
+
+    assert rt.requested_viewport({}) == {"width": 1280, "height": 720}
+    assert rt.requested_viewport(
+        {"extra": {"viewport": {"width": 800, "height": 600}}}
+    ) == {
+        "width": 800,
+        "height": 600,
+    }
+    assert rt.parse_page_cache_mode("warm") == "warm"
+    assert rt.parse_page_cache_mode("invalid") == "unchanged"
+    assert rt.sandbox_from_launch_args(["--no-sandbox"]) == {"state": "disabled"}
+    assert rt.sandbox_from_launch_args([]) == {"state": "full"}
+
+    lifetime = rt.build_rendered_lifetime(
+        spec={"extra": {"page_cache": "cold", "applied_page_cache": "cold"}},
+        engine_instance_id="eng-1",
+        browser_instance_id="br-1",
+        sandbox={"state": "full"},
+        open_elapsed_ms=42.5,
+        chrome_version="Chrome 159.0.0.0",
+    )
+    assert lifetime["driver_process"]["pid"] == os.getpid()
+    assert lifetime["engine_instance_id"] == "eng-1"
+    assert lifetime["browser_instance_ids"] == ["br-1"]
+    assert lifetime["requested_page_cache"] == "cold"
+    assert lifetime["opening_metrics"]["elapsed_opening_ms"] == {
+        "status": "measured",
+        "data": 42.5,
+    }
+    assert lifetime["chrome_version"] == "Chrome 159.0.0.0"
+
+    assert rt.is_w8_scenario("w8-antibot")
+    assert not rt.is_w8_scenario("rendered")
+    assert rt.grade_chrome_build_age(159, "2026-12-08")["level"] == "current"
+    assert rt.grade_chrome_build_age(158, "2026-12-08")["level"] == "info"
+    assert rt.grade_firefox_build_age(160, "2026-12-08")["level"] == "notice"
+    assert rt.grade_firefox_build_age(150, "2026-12-08")["level"] == "warning"
+
+    records = rt.parse_w8_html_records(
+        '<article class="item record" data-id="r1">'
+        '<span class="code"> OK </span></article>'
+    )
+    assert records == [{"id": "r1", "code": "OK"}]
+    assert rt.extract_chrome_major("Mozilla/5.0 Chrome/159.0.0.0", 140) == 159
+    assert rt.extract_firefox_major("Mozilla/5.0 Firefox/162.0", 140) == 162
+    assert rt.is_w8_report_page("/probe")
+    assert rt.is_w8_report_page("/detectors/webdriver")
+    assert not rt.is_w8_report_page("/version")
+
+    assert (
+        rt.normalize_in_scope_url(
+            "http://site.localhost:8080/a",
+            "/b#frag",
+            seed_origin="http://site.localhost:8080",
+            seed_port=8080,
+        )
+        == "http://site.localhost:8080/b"
+    )
+    assert (
+        rt.normalize_in_scope_url(
+            "http://site.localhost:8080/a",
+            "http://sub.localhost:8080/c",
+            seed_origin="http://site.localhost:8080",
+            seed_port=8080,
+            allow_localhost_subdomains=False,
+        )
+        is None
+    )
+    assert (
+        rt.normalize_in_scope_url(
+            "http://site.localhost:8080/a",
+            "http://sub.localhost:8080/c",
+            seed_origin="http://site.localhost:8080",
+            seed_port=8080,
+            allow_localhost_subdomains=True,
+        )
+        == "http://sub.localhost:8080/c"
+    )
+
+
+def test_extract_handled_fields_and_rendered_page_pool() -> None:
+    """Verify duck-typed XPath field extraction and concurrent page-pool crawling."""
+
+    class FakeEl:
+        def __init__(self, text: str, attrs: dict[str, str] | None = None) -> None:
+            self._text = text
+            self._attrs = attrs or {}
+
+        def get(self, key: str) -> str | None:
+            return self._attrs.get(key)
+
+        def text_content(self) -> str:
+            return self._text
+
+    class FakeDoc:
+        def __init__(self, mapping: dict[str, list[FakeEl]]) -> None:
+            self._mapping = mapping
+
+        def xpath(self, path: str) -> list[FakeEl]:
+            return self._mapping.get(path, [])
+
+    doc = FakeDoc(
+        {
+            "//title": [FakeEl("  Oak   Bench  ")],
+            "//nav/a": [FakeEl(" Home ", {"href": "/sites/5/1"})],
+        }
+    )
+    fields = rt.extract_handled_fields_from_lxml(doc)
+    assert len(fields) == 20
+    assert fields["title"] == "Oak Bench"
+    assert fields["home"] == "/sites/5/1"
+    assert fields["home_label"] == "Home"
+    assert fields["paragraph_1"] is None
+
+    graph: dict[str, list[str]] = {
+        "http://site.test/1": [
+            "http://site.test/2",
+            "http://site.test/3#frag",
+            "http://other.test/skip",
+        ],
+        "http://site.test/2": ["http://site.test/1"],
+        "http://site.test/3": [],
+    }
+
+    class FakeResp:
+        status = 200
+
+    class FakePage:
+        def __init__(self) -> None:
+            self.url = ""
+            self.closed = False
+
+        async def goto(
+            self,
+            url: str,
+            *,
+            wait_until: str,
+            timeout: int,  # noqa: ASYNC109 - mirrors Playwright Page.goto signature
+        ) -> FakeResp:
+            del wait_until, timeout
+            self.url = url
+            await asyncio.sleep(0)
+            return FakeResp()
+
+        async def content(self) -> str:
+            return f"<html><title>{self.url}</title></html>"
+
+        async def title(self) -> str:
+            return self.url
+
+        async def evaluate(self, expression: str) -> dict[str, Any]:
+            del expression
+            return {
+                "scriptMarker": "m1",
+                "width": 1280,
+                "height": 720,
+                "hrefs": graph.get(self.url, []),
+            }
+
+        async def close(self) -> None:
+            self.closed = True
+
+    class FakeContext:
+        def __init__(self) -> None:
+            self.pages: list[FakePage] = []
+
+        async def new_page(self) -> FakePage:
+            page = FakePage()
+            self.pages.append(page)
+            return page
+
+    ctx = FakeContext()
+    items, first_ms, last_ms = asyncio.run(
+        rt.crawl_rendered_page_pool(
+            context=ctx,
+            seed_url="http://site.test/1",
+            target_pages=3,
+            concurrency=2,
+            timeout_ms=5000,
+            started=0.0,
+            viewport={"width": 1280, "height": 720},
+            account="public",
+            sandbox={"state": "full"},
+        )
+    )
+    assert len(items) == 3
+    assert sorted(item["url"] for item in items) == [
+        "http://site.test/1",
+        "http://site.test/2",
+        "http://site.test/3",
+    ]
+    assert first_ms is not None
+    assert last_ms is not None
+    assert all(page.closed for page in ctx.pages)

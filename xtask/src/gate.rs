@@ -1113,9 +1113,9 @@ fn resolve_host_check_lock_path(
     env_override: Option<&std::ffi::OsStr>,
     git_common_dir: Option<&Path>,
 ) -> std::path::PathBuf {
-    let fallback = root.join("target");
+    let fallback = Path::new("target");
     let resolved =
-        crate::quiet_host::resolve_lock_path(explicit, env_override, git_common_dir, &fallback);
+        crate::quiet_host::resolve_lock_path(explicit, env_override, git_common_dir, fallback);
     if resolved.is_absolute() {
         resolved
     } else {

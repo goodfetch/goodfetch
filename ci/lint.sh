@@ -212,7 +212,7 @@ EOF
       xtask-package-dependencies xtask-mocking-lockfile xtask-telemetry \
       xtask-no-retry xtask-test-seams xtask-test-tiers xtask-received-requests \
       xtask-recordings xtask-mask-writers xtask-interrupted-locks \
-      xtask-expect-invariant xtask-disallowed-methods xtask-quarantine \
+      xtask-expect-invariant xtask-disallowed-methods xtask-debt-ratchets xtask-quarantine \
       xtask-chromium-surfaces xtask-chromium-protocol xtask-probes \
       xtask-seccomp xtask-containment xtask-container-rm xtask-child-cargo; do
       step --after xtask "$xtask_step" 'true'

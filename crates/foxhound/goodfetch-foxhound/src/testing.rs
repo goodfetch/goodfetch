@@ -129,7 +129,7 @@ impl TestEngine {
         Ok(Self { connection, home })
     }
 
-    // Foxhound's testing-kit façade intentionally mirrors Collie's `Testing::connection`
+    // Foxhound's testing-kit façade intentionally mirrors Collie's `TestEngine::connection`
     // and `reconcile` surface for its Product-specific connection type (ADRs 0029, 0105, and 0106).
     // jscpd:ignore-start
     /// The connection to the engine, on which the code under test runs

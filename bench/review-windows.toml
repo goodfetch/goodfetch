@@ -26,10 +26,10 @@
 
 [[competitor]]
 name = "webclaw"
-config_digest = "sha256:70c89d1c5bb753f9796a3ec2507cf55a262c199efaa1e17947cf755eabf62611"
+config_digest = "sha256:7d25c3b97f66541c1d7b6660d4372bb3f4070d229fccac13e116b7f5ef2d47e0"
 maintainer_corrected = false
 
 [[competitor]]
 name = "firecrawl"
-config_digest = "sha256:d2395730b6d598401b735908bc772703ac3a70d4a54fe75c2e1eb7725f42c175"
+config_digest = "sha256:051fed71f5a29d367be92451d4d692ef2a495f68d6ff74b553833192da94e3c7"
 maintainer_corrected = false

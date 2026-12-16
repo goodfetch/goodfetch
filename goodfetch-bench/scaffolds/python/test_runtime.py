@@ -10,15 +10,16 @@ import stat
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
-_SCAFFOLD_PYTHON_DIR = str(Path(__file__).resolve().parent)
-if _SCAFFOLD_PYTHON_DIR not in sys.path:
-    sys.path.insert(0, _SCAFFOLD_PYTHON_DIR)
+if TYPE_CHECKING:
+    from collections.abc import Awaitable
 
-import runtime as rt  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import runtime as rt
 
 
 def test_parse_disallow_rules_and_wildcard_matching() -> None:
@@ -388,17 +389,21 @@ def test_extract_handled_fields_and_rendered_page_pool() -> None:
             self.url = ""
             self.closed = False
 
-        async def goto(
+        def goto(
             self,
             url: str,
             *,
             wait_until: str,
-            timeout: int,  # noqa: ASYNC109 - mirrors Playwright Page.goto signature
-        ) -> FakeResp:
+            timeout: int,
+        ) -> Awaitable[FakeResp]:
             del wait_until, timeout
-            self.url = url
-            await asyncio.sleep(0)
-            return FakeResp()
+
+            async def _visit() -> FakeResp:
+                self.url = url
+                await asyncio.sleep(0)
+                return FakeResp()
+
+            return _visit()
 
         async def content(self) -> str:
             return f"<html><title>{self.url}</title></html>"

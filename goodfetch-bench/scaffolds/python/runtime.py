@@ -48,13 +48,13 @@ class _BrowserResponse(Protocol):
 
 
 class _BrowserPage(Protocol):
-    async def goto(
+    def goto(
         self,
         url: str,
         *,
         wait_until: str,
-        timeout: int,  # noqa: ASYNC109 - mirrors Playwright Page.goto signature
-    ) -> _BrowserResponse | None: ...
+        timeout: int,
+    ) -> Awaitable[_BrowserResponse | None]: ...
 
     async def content(self) -> str: ...
     async def title(self) -> str: ...

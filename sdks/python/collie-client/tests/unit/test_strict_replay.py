@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -65,3 +67,27 @@ def test_remote_strict_replay_requires_explicit_allow_remote_transfer(
     assert prepared is not None
     assert prepared.allow_remote_transfer is True
     assert encoded == base64.b64encode(b"WARC/1.1\r\n").decode("ascii")
+
+
+def test_local_strict_replay_preserves_symlink_path_with_abspath(
+    tmp_path: Path,
+) -> None:
+    """Relative local strict_replay uses os.path.abspath without resolving symlinks."""
+    if sys.platform == "win32":
+        return
+    real_warc = tmp_path / "real.warc"
+    real_warc.write_bytes(b"WARC/1.1\r\n")
+    link_warc = tmp_path / "link.warc"
+    os.symlink(real_warc, link_warc)
+
+    rel_link = os.path.relpath(link_warc, os.getcwd())
+    assert not Path(rel_link).is_absolute()
+    prepared, encoded = prepare_recording_sync(
+        Recording(mode=RecordingMode.strict_replay, path=rel_link),
+        default_empty_replay=False,
+        is_remote=False,
+    )
+    assert prepared is not None
+    assert encoded is None
+    assert prepared.path == os.path.abspath(rel_link)
+    assert prepared.path.endswith("link.warc")

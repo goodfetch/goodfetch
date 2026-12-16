@@ -182,6 +182,24 @@ impl CrawlRunView {
     /// Blocking wrapper around [`crate::CrawlRunView::export_static`].
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// ```no_run
+    /// use std::path::Path;
+    /// use goodfetch_foxhound::blocking::Foxhound;
+    /// use goodfetch_foxhound::{ConnectOptions, RunId};
+    ///
+    /// # fn export_from_view(run_id: &RunId) -> Result<(), goodfetch_foxhound::Error> {
+    /// let foxhound = Foxhound::connect(ConnectOptions::default())?;
+    /// let view = foxhound.open_crawl_run(run_id)?;
+    /// let export = view.export_static().send()?;
+    /// export.save_as(Path::new("out/site")).send()?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Once sent, as [`crate::CrawlRunView::export_static`].
     pub fn export_static(&self) -> ExportStatic {
         ExportStatic::new(self.inner.export_static(), self.connection.clone())
     }

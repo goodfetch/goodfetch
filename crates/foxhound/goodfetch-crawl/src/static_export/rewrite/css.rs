@@ -129,7 +129,7 @@ fn rewrite_css_import(
             let paren_end = find_matching_paren(bytes, fn_end + 1).min(stmt_end);
             let inner_end = trim_closing_paren(bytes, fn_end + 1, paren_end);
             let parsed = parse_url_or_src_inner(&css[fn_end + 1..inner_end]);
-            (parsed, paren_end)
+            (Some(parsed), paren_end)
         } else {
             (None, stmt_end)
         };
@@ -176,10 +176,7 @@ fn rewrite_css_url(
     let bytes = css.as_bytes();
     let close_end = find_matching_paren(bytes, open_end);
     let inner_end = trim_closing_paren(bytes, open_end, close_end);
-    let Some(raw_url) = parse_url_or_src_inner(&css[open_end..inner_end]) else {
-        out.push_str("url(\"data:,\")");
-        return close_end;
-    };
+    let raw_url = parse_url_or_src_inner(&css[open_end..inner_end]);
     let kind = infer_css_asset_kind(&raw_url);
     match resolve_css_target(&raw_url, base_url, local_path, ns, missing, kind) {
         Some(target) if is_safe_unquoted_fragment(&target) => {
@@ -290,71 +287,17 @@ fn rewrite_css_image_set(
         }
         if let Some((ident, ident_end)) = read_css_ident(&css[..inner_end], i) {
             if ident_end < inner_end && bytes[ident_end] == b'(' {
-                let lower = ident.to_ascii_lowercase();
-                let fn_open_end = ident_end + 1;
-                match lower.as_str() {
-                    "url" => {
-                        i = rewrite_css_url(
-                            &css[..inner_end],
-                            fn_open_end,
-                            base_url,
-                            local_path,
-                            ns,
-                            missing,
-                            out,
-                        );
-                    }
-                    "src" => {
-                        i = rewrite_css_src(
-                            &css[..inner_end],
-                            fn_open_end,
-                            base_url,
-                            local_path,
-                            ns,
-                            missing,
-                            out,
-                        );
-                    }
-                    "image-set" | "-webkit-image-set" => {
-                        i = rewrite_css_image_set(
-                            &css[..inner_end],
-                            &lower,
-                            fn_open_end,
-                            base_url,
-                            local_path,
-                            ns,
-                            missing,
-                            out,
-                        );
-                    }
-                    // Preserve `type("image/png")` MIME descriptors verbatim.
-                    "type" => {
-                        let fn_close = find_matching_paren(bytes, fn_open_end).min(inner_end);
-                        out.push_str("type(");
-                        out.push_str(&css[fn_open_end..fn_close]);
-                        i = fn_close;
-                    }
-                    "expression" => {
-                        i = find_matching_paren(bytes, fn_open_end).min(inner_end);
-                        out.push_str("none");
-                    }
-                    _ => {
-                        let fn_close = find_matching_paren(bytes, fn_open_end).min(inner_end);
-                        let fn_inner_end = trim_closing_paren(bytes, fn_open_end, fn_close);
-                        out.push_str(&css[i..fn_open_end]);
-                        out.push_str(&rewrite_css_text(
-                            &css[fn_open_end..fn_inner_end],
-                            base_url,
-                            local_path,
-                            ns,
-                            missing,
-                        ));
-                        if fn_inner_end < fn_close {
-                            out.push(')');
-                        }
-                        i = fn_close;
-                    }
-                }
+                i = rewrite_image_set_function(
+                    &css[..inner_end],
+                    i,
+                    &ident,
+                    ident_end + 1,
+                    base_url,
+                    local_path,
+                    ns,
+                    missing,
+                    out,
+                );
             } else {
                 out.push_str(&css[i..ident_end]);
                 i = ident_end;
@@ -372,21 +315,81 @@ fn rewrite_css_image_set(
     close_end
 }
 
-fn parse_url_or_src_inner(inner: &str) -> Option<String> {
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CSS rewriter passes document context slices explicitly without allocating a wrapper struct"
+)]
+fn rewrite_image_set_function(
+    slice: &str,
+    ident_start: usize,
+    ident: &str,
+    fn_open_end: usize,
+    base_url: &str,
+    local_path: &str,
+    ns: &Namespace,
+    missing: &mut MissingCollector,
+    out: &mut String,
+) -> usize {
+    let bytes = slice.as_bytes();
+    let lower = ident.to_ascii_lowercase();
+    match lower.as_str() {
+        "url" => rewrite_css_url(slice, fn_open_end, base_url, local_path, ns, missing, out),
+        "src" => rewrite_css_src(slice, fn_open_end, base_url, local_path, ns, missing, out),
+        "image-set" | "-webkit-image-set" => rewrite_css_image_set(
+            slice,
+            &lower,
+            fn_open_end,
+            base_url,
+            local_path,
+            ns,
+            missing,
+            out,
+        ),
+        // Preserve `type("image/png")` MIME descriptors verbatim.
+        "type" => {
+            let fn_close = find_matching_paren(bytes, fn_open_end);
+            out.push_str("type(");
+            out.push_str(&slice[fn_open_end..fn_close]);
+            fn_close
+        }
+        "expression" => {
+            out.push_str("none");
+            find_matching_paren(bytes, fn_open_end)
+        }
+        _ => {
+            let fn_close = find_matching_paren(bytes, fn_open_end);
+            let fn_inner_end = trim_closing_paren(bytes, fn_open_end, fn_close);
+            out.push_str(&slice[ident_start..fn_open_end]);
+            out.push_str(&rewrite_css_text(
+                &slice[fn_open_end..fn_inner_end],
+                base_url,
+                local_path,
+                ns,
+                missing,
+            ));
+            if fn_inner_end < fn_close {
+                out.push(')');
+            }
+            fn_close
+        }
+    }
+}
+
+fn parse_url_or_src_inner(inner: &str) -> String {
     let bytes = inner.as_bytes();
     let start = skip_ws_and_comments(bytes, 0);
     if start >= bytes.len() {
-        return Some(String::new());
+        return String::new();
     }
     if bytes[start] == b'"' || bytes[start] == b'\'' {
         let end = find_string_end(bytes, start);
-        Some(unescape_css_string(&inner[start..end]))
+        unescape_css_string(&inner[start..end])
     } else {
         let trimmed = inner[start..].trim_end();
         if trimmed.is_empty() {
-            return Some(String::new());
+            return String::new();
         }
-        Some(unescape_css_unquoted(trimmed))
+        unescape_css_unquoted(trimmed)
     }
 }
 

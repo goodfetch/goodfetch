@@ -13,28 +13,19 @@
 //! [`FolderError::ReplacedDurabilityUncertain`] without rolling back, retrying,
 //! or disturbing a concurrent replacement.
 //!
-//! Also carries the `GFSE` framed-bundle encoder and streaming decoder shared
-//! by the engine and Collie's client crate. Its calls block: their callers run
-//! them under their owner's blocking policy.
+//! Its calls block: their callers run them under their owner's blocking policy.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
 
 use crate::failure::{blames_path, os_code, reason_of, unix_code};
 use crate::partial::sync_folder;
-use crate::path::{PathShape, check_path};
-
-/// Magic prefix of a `GFSE` (Goodfetch Static Export) framed folder bundle:
-/// 4-byte tag + 2-byte big-endian format version (`0x00, 0x01`).
-pub const FOLDER_BUNDLE_MAGIC: &[u8; 6] = b"GFSE\x00\x01";
-
-/// Maximum byte length of a single relative path entry in a `GFSE` bundle.
-const MAX_ENTRY_PATH_BYTES: usize = 4096;
+use crate::path::{PathIssue, PathShape, check_path};
 
 /// Why a whole-folder save did not complete cleanly (ADR 0116).
 #[derive(Debug)]
@@ -144,6 +135,29 @@ pub struct PartialFolder {
 }
 
 impl PartialFolder {
+    /// Validates `target` without creating or modifying anything on disk.
+    ///
+    /// Returns `Ok(true)` when `target` already exists as a real directory,
+    /// `Ok(false)` when `target` does not exist yet, and refuses unsafe paths,
+    /// regular files, and symbolic links at `target`.
+    pub fn check_target(target: &Path) -> Result<bool, FolderError> {
+        check_path(target, PathShape::SavePath).map_err(|issue| FolderError::Path {
+            reason: "invalid_filename",
+            os_code: None,
+            message: format!("`{}` cannot be written: {issue}", target.display()),
+            source: None,
+        })?;
+        if target.file_name().is_none() {
+            return Err(FolderError::Path {
+                reason: "invalid_filename",
+                os_code: None,
+                message: format!("`{}` names no folder", target.display()),
+                source: None,
+            });
+        }
+        reject_non_directory_target(target)
+    }
+
     /// Validates `target` and creates a hidden sibling staging folder beside
     /// it. Refuses unsafe paths, a regular file at `target`, and a symbolic
     /// link at `target` before creating or modifying anything there.
@@ -152,12 +166,7 @@ impl PartialFolder {
         reason = "ADR 0140: whole-folder staging runs under its caller's blocking policy"
     )]
     pub fn create(target: &Path) -> Result<Self, FolderError> {
-        check_path(target, PathShape::SavePath).map_err(|issue| FolderError::Path {
-            reason: "invalid_filename",
-            os_code: None,
-            message: format!("`{}` cannot be written: {issue}", target.display()),
-            source: None,
-        })?;
+        let _ = Self::check_target(target)?;
         let Some(name) = target.file_name() else {
             return Err(FolderError::Path {
                 reason: "invalid_filename",
@@ -166,7 +175,6 @@ impl PartialFolder {
                 source: None,
             });
         };
-        reject_non_directory_target(target)?;
 
         let parent = match target.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent,
@@ -210,8 +218,9 @@ impl PartialFolder {
     }
 
     /// Opens a brand-new staged file at `rel_path` inside the staging folder,
-    /// validating `rel_path` against [`PathShape::RelativePath`] and creating
-    /// any staged subdirectories needed.
+    /// validating `rel_path` against [`PathShape::RelativePath`] (and rejecting
+    /// backslashes on all platforms) and creating any staged subdirectories
+    /// needed.
     #[expect(
         clippy::disallowed_methods,
         reason = "ADR 0140: whole-folder staging runs under its caller's blocking policy"
@@ -226,6 +235,18 @@ impl PartialFolder {
             ),
             source: None,
         })?;
+        if contains_backslash(rel_path) {
+            return Err(FolderError::Path {
+                reason: "invalid_filename",
+                os_code: None,
+                message: format!(
+                    "`{}` is not a safe relative path: {}",
+                    rel_path.display(),
+                    PathIssue::Separator
+                ),
+                source: None,
+            });
+        }
         if let Some(rel_parent) = rel_path.parent()
             && !rel_parent.as_os_str().is_empty()
         {
@@ -396,7 +417,7 @@ fn replace_existing_directory(
             // Publication succeeded: disarm immediately before removing the
             // old directory (now sitting at our private hidden `staging_path`).
             cleanup.disarm();
-            let _ = std::fs::remove_dir_all(staging_path);
+            remove_best_effort(staging_path);
             Ok(())
         }
         ExchangeResult::TargetMissing => {
@@ -444,7 +465,7 @@ fn swap_via_sibling_old(
             // Publication succeeded: disarm immediately, then best-effort remove
             // the previous folder at `old_path`.
             cleanup.disarm();
-            let _ = std::fs::remove_dir_all(&old_path);
+            remove_best_effort(&old_path);
             Ok(())
         }
         Err(error) => {
@@ -565,6 +586,33 @@ fn set_windows_hidden(path: &Path, hidden: bool) -> io::Result<()> {
     Ok(())
 }
 
+/// Best-effort removal of a superseded hidden sibling after publication,
+/// falling back to `remove_file` if a concurrent writer replaced the prior
+/// target with a non-directory entry just before the swap.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "ADR 0140: whole-folder cleanup runs under its caller's blocking policy"
+)]
+fn remove_best_effort(path: &Path) {
+    if std::fs::remove_dir_all(path).is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Returns true if `path` contains a literal backslash (`\`), which is
+/// disallowed in portable POSIX-separated staged relative paths on all OSes.
+fn contains_backslash(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        path.as_os_str().as_bytes().contains(&b'\\')
+    }
+    #[cfg(not(unix))]
+    {
+        path.to_str().is_some_and(|text| text.contains('\\'))
+    }
+}
+
 /// Classifies an `io::Error` into [`FolderError::Path`] or
 /// [`FolderError::Storage`] using the canonical ADR 0116 rule.
 fn classify_io(error: io::Error, doing: &str) -> FolderError {
@@ -586,309 +634,6 @@ fn classify_io(error: io::Error, doing: &str) -> FolderError {
             source: Some(error),
         }
     }
-}
-
-// ---------------------------------------------------------------------------
-// `GFSE` framed folder bundle encoder & streaming decoder
-// ---------------------------------------------------------------------------
-
-/// Writes the `GFSE` bundle header (`b"GFSE\x00\x01"`).
-pub fn write_bundle_header(writer: &mut impl Write) -> io::Result<()> {
-    writer.write_all(FOLDER_BUNDLE_MAGIC)
-}
-
-/// Writes one entry (`[u32_be path_len][utf8 rel_path][u64_be body_len][body]`)
-/// into a `GFSE` bundle.
-pub fn write_bundle_entry(writer: &mut impl Write, rel_path: &str, body: &[u8]) -> io::Result<()> {
-    let path_bytes = rel_path.as_bytes();
-    let path_len = u32::try_from(path_bytes.len()).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "bundle entry path exceeds u32 length",
-        )
-    })?;
-    let body_len = u64::try_from(body.len()).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "bundle entry body exceeds u64 length",
-        )
-    })?;
-    writer.write_all(&path_len.to_be_bytes())?;
-    writer.write_all(path_bytes)?;
-    writer.write_all(&body_len.to_be_bytes())?;
-    writer.write_all(body)
-}
-
-/// Writes the `GFSE` bundle end sentinel (`[u32_be 0]`).
-pub fn write_bundle_trailer(writer: &mut impl Write) -> io::Result<()> {
-    writer.write_all(&0_u32.to_be_bytes())
-}
-
-/// Streaming decoder for a `GFSE` framed folder bundle that writes entries
-/// directly into a [`PartialFolder`] with O(chunk) memory.
-#[derive(Debug)]
-pub struct FolderBundleDecoder {
-    state: DecodeState,
-}
-
-#[derive(Debug)]
-enum DecodeState {
-    Magic {
-        buf: [u8; 6],
-        filled: usize,
-    },
-    PathLen {
-        buf: [u8; 4],
-        filled: usize,
-    },
-    Path {
-        buf: Vec<u8>,
-        remaining: usize,
-    },
-    BodyLen {
-        rel_path: String,
-        buf: [u8; 8],
-        filled: usize,
-    },
-    Body {
-        file: StagedFile,
-        remaining: u64,
-    },
-    Finished,
-}
-
-impl Default for FolderBundleDecoder {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl FolderBundleDecoder {
-    /// Starts decoding a `GFSE` bundle from byte 0.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            state: DecodeState::Magic {
-                buf: [0; 6],
-                filled: 0,
-            },
-        }
-    }
-
-    /// Consumes `chunk` bytes of the framed bundle, writing staged files into
-    /// `folder`.
-    pub fn push(
-        &mut self,
-        mut chunk: &[u8],
-        folder: &mut PartialFolder,
-    ) -> Result<(), FolderError> {
-        while !chunk.is_empty() {
-            chunk = self.step(chunk, folder)?;
-        }
-        Ok(())
-    }
-
-    /// Advances the decoder by one state transition, returning unconsumed bytes.
-    fn step<'a>(
-        &mut self,
-        chunk: &'a [u8],
-        folder: &mut PartialFolder,
-    ) -> Result<&'a [u8], FolderError> {
-        let state = std::mem::replace(&mut self.state, DecodeState::Finished);
-        match state {
-            DecodeState::Magic { mut buf, filled } => {
-                let (filled, rest) = fill_fixed(&mut buf, filled, chunk);
-                if filled == buf.len() {
-                    if &buf != FOLDER_BUNDLE_MAGIC {
-                        return Err(FolderError::InvalidBundle {
-                            message: "static export bundle has invalid magic header".to_owned(),
-                        });
-                    }
-                    self.state = DecodeState::PathLen {
-                        buf: [0; 4],
-                        filled: 0,
-                    };
-                } else {
-                    self.state = DecodeState::Magic { buf, filled };
-                }
-                Ok(rest)
-            }
-            DecodeState::PathLen { mut buf, filled } => self.step_path_len(&mut buf, filled, chunk),
-            DecodeState::Path {
-                mut buf,
-                mut remaining,
-            } => {
-                let take = remaining.min(chunk.len());
-                buf.extend_from_slice(&chunk[..take]);
-                remaining -= take;
-                if remaining == 0 {
-                    let rel_path =
-                        String::from_utf8(buf).map_err(|_| FolderError::InvalidBundle {
-                            message: "static export bundle entry path is not valid UTF-8"
-                                .to_owned(),
-                        })?;
-                    self.state = DecodeState::BodyLen {
-                        rel_path,
-                        buf: [0; 8],
-                        filled: 0,
-                    };
-                } else {
-                    self.state = DecodeState::Path { buf, remaining };
-                }
-                Ok(&chunk[take..])
-            }
-            DecodeState::BodyLen {
-                rel_path,
-                mut buf,
-                filled,
-            } => self.step_body_len(rel_path, &mut buf, filled, chunk, folder),
-            DecodeState::Body {
-                mut file,
-                mut remaining,
-            } => {
-                let take = usize::try_from(remaining)
-                    .unwrap_or(usize::MAX)
-                    .min(chunk.len());
-                file.write_all(&chunk[..take])?;
-                remaining -= u64::try_from(take).unwrap_or(u64::MAX);
-                if remaining == 0 {
-                    file.finish()?;
-                    self.state = DecodeState::PathLen {
-                        buf: [0; 4],
-                        filled: 0,
-                    };
-                } else {
-                    self.state = DecodeState::Body { file, remaining };
-                }
-                Ok(&chunk[take..])
-            }
-            DecodeState::Finished => Err(FolderError::InvalidBundle {
-                message: "static export bundle has unexpected trailing bytes".to_owned(),
-            }),
-        }
-    }
-
-    fn step_path_len<'a>(
-        &mut self,
-        buf: &mut [u8; 4],
-        filled: usize,
-        chunk: &'a [u8],
-    ) -> Result<&'a [u8], FolderError> {
-        let (filled, rest) = fill_fixed(buf, filled, chunk);
-        if filled == buf.len() {
-            let path_len = usize::try_from(u32::from_be_bytes(*buf)).unwrap_or(usize::MAX);
-            if path_len == 0 {
-                self.state = DecodeState::Finished;
-            } else if path_len > MAX_ENTRY_PATH_BYTES {
-                return Err(FolderError::InvalidBundle {
-                    message: format!(
-                        "static export bundle entry path length {path_len} exceeds limit"
-                    ),
-                });
-            } else {
-                self.state = DecodeState::Path {
-                    buf: Vec::with_capacity(path_len),
-                    remaining: path_len,
-                };
-            }
-        } else {
-            self.state = DecodeState::PathLen { buf: *buf, filled };
-        }
-        Ok(rest)
-    }
-
-    fn step_body_len<'a>(
-        &mut self,
-        rel_path: String,
-        buf: &mut [u8; 8],
-        filled: usize,
-        chunk: &'a [u8],
-        folder: &mut PartialFolder,
-    ) -> Result<&'a [u8], FolderError> {
-        let (filled, rest) = fill_fixed(buf, filled, chunk);
-        if filled == buf.len() {
-            let body_len = u64::from_be_bytes(*buf);
-            let file = folder.open_staged_file(Path::new(&rel_path))?;
-            if body_len == 0 {
-                file.finish()?;
-                self.state = DecodeState::PathLen {
-                    buf: [0; 4],
-                    filled: 0,
-                };
-            } else {
-                self.state = DecodeState::Body {
-                    file,
-                    remaining: body_len,
-                };
-            }
-        } else {
-            self.state = DecodeState::BodyLen {
-                rel_path,
-                buf: *buf,
-                filled,
-            };
-        }
-        Ok(rest)
-    }
-
-    /// Confirms the bundle reached its `0`-length end sentinel.
-    pub fn finish(self) -> Result<(), FolderError> {
-        if matches!(self.state, DecodeState::Finished) {
-            Ok(())
-        } else {
-            Err(FolderError::InvalidBundle {
-                message: "static export bundle ended before its terminator".to_owned(),
-            })
-        }
-    }
-}
-
-/// Fills `buf[filled..]` from `chunk`, returning the updated filled count and
-/// the unconsumed remainder of `chunk`.
-fn fill_fixed<'a>(buf: &mut [u8], filled: usize, chunk: &'a [u8]) -> (usize, &'a [u8]) {
-    let take = (buf.len() - filled).min(chunk.len());
-    buf[filled..filled + take].copy_from_slice(&chunk[..take]);
-    (filled + take, &chunk[take..])
-}
-
-/// Unpacks a `GFSE` framed bundle from `reader` into a [`PartialFolder`] for
-/// `target` and switches it atomically, cancelling cleanly before the switch
-/// if `cancelled()` becomes true.
-pub fn unpack_bundle_to_folder(
-    reader: &mut impl Read,
-    target: &Path,
-    cancelled: &dyn Fn() -> bool,
-) -> Result<(), FolderError> {
-    if cancelled() {
-        return Err(FolderError::Cancelled);
-    }
-    let mut folder = PartialFolder::create(target)?;
-    let mut decoder = FolderBundleDecoder::new();
-    let mut buffer = vec![0_u8; 64 * 1024];
-    loop {
-        if cancelled() {
-            return Err(FolderError::Cancelled);
-        }
-        let read = match reader.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => {
-                return Err(FolderError::Storage {
-                    reason: reason_of(error.kind()),
-                    os_code: error.raw_os_error().and_then(os_code),
-                    message: format!("could not read the kept bundle: {error}"),
-                    source: Some(error),
-                });
-            }
-        };
-        decoder.push(&buffer[..read], &mut folder)?;
-    }
-    if cancelled() {
-        return Err(FolderError::Cancelled);
-    }
-    decoder.finish()?;
-    folder.switch()
 }
 
 #[cfg(test)]
@@ -1019,6 +764,17 @@ mod tests {
         let err = folder
             .write_file(Path::new("../escape.html"), b"bad")
             .expect_err("parent traversal entry must fail");
+        assert!(matches!(
+            err,
+            FolderError::Path {
+                reason: "invalid_filename",
+                ..
+            }
+        ));
+        // Backslash in relative entry path is refused on all platforms.
+        let err = folder
+            .write_file(Path::new(r"assets\escape.html"), b"bad")
+            .expect_err("backslash entry must fail");
         assert!(matches!(
             err,
             FolderError::Path {
@@ -1169,47 +925,5 @@ mod tests {
     fn unsupported_platform_sync_control_accepts_dev_null_einval() {
         sync_folder(Path::new("/dev/null"))
             .expect("/dev/null fsync returns EINVAL and is accepted as unsupported");
-    }
-
-    #[test]
-    fn bundle_round_trip_at_one_byte_chunks_and_refuses_truncation() {
-        let mut encoded = Vec::new();
-        write_bundle_header(&mut encoded).unwrap();
-        write_bundle_entry(&mut encoded, "index.html", b"<h1>hi</h1>").unwrap();
-        write_bundle_entry(&mut encoded, "assets/empty.bin", b"").unwrap();
-        write_bundle_entry(&mut encoded, "assets/style.css", b"body{color:red}").unwrap();
-        write_bundle_trailer(&mut encoded).unwrap();
-
-        let root = tempfile::tempdir().unwrap();
-        let target = root.path().join("unpacked");
-        let mut folder = PartialFolder::create(&target).unwrap();
-        let mut decoder = FolderBundleDecoder::new();
-        for byte in &encoded {
-            decoder
-                .push(std::slice::from_ref(byte), &mut folder)
-                .unwrap();
-        }
-        decoder.finish().unwrap();
-        folder.switch().unwrap();
-
-        assert_eq!(
-            std::fs::read(target.join("index.html")).unwrap(),
-            b"<h1>hi</h1>"
-        );
-        assert_eq!(std::fs::read(target.join("assets/empty.bin")).unwrap(), b"");
-        assert_eq!(
-            std::fs::read(target.join("assets/style.css")).unwrap(),
-            b"body{color:red}"
-        );
-
-        // Truncated bundle fails before switch and leaves prior output untouched.
-        let mut truncated = &encoded[..encoded.len() - 2];
-        let err = unpack_bundle_to_folder(&mut truncated, &target, &|| false)
-            .expect_err("truncated bundle must fail");
-        assert!(matches!(err, FolderError::InvalidBundle { .. }));
-        assert_eq!(
-            std::fs::read(target.join("index.html")).unwrap(),
-            b"<h1>hi</h1>"
-        );
     }
 }

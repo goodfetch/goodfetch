@@ -699,6 +699,74 @@ fn strict_replay_refuses_incompatible_services_and_schedules_while_ordinary_cont
         );
     }
 
+    // 1b. Per-Label forbidden setting (`secrets.placeholders` with external provider) is refused.
+    let label_refused = engine.call(
+        "refuse-label-setting",
+        "crawl.start",
+        &json!({
+            "run_id": "strict-refuse-label-secret",
+            "seeds": [{ "url": "https://recorded.example.test/page", "label": "page" }],
+            "labels": {
+                "page": {
+                    "settings": {
+                        "secrets": {
+                            "placeholders": {
+                                "api_token": {
+                                    "reference": "vault:secret/data/goodfetch#token",
+                                    "domains": ["example.test"]
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "datasets": [],
+            "extraction": { "formats": { "markdown": true }, "follow": "none" },
+            "recording": strict_rec,
+        }),
+        &mut |_| None,
+    );
+    assert_eq!(
+        label_refused["error"]["data"]["code"], "replay_not_allowed",
+        "per-label secret_provider: {label_refused}"
+    );
+    assert_eq!(
+        label_refused["error"]["data"]["service"], "secret_provider",
+        "per-label secret_provider: {label_refused}"
+    );
+    assert_eq!(
+        label_refused["error"]["data"]["setting"], "secrets.placeholders",
+        "per-label secret_provider: {label_refused}"
+    );
+
+    // 1c. `CrawlStartParams.hooks` (SDK Hooks in code) is refused before starting.
+    let hooks_refused = engine.call(
+        "refuse-crawl-hooks",
+        "crawl.start",
+        &json!({
+            "run_id": "strict-refuse-hooks",
+            "seeds": [{ "url": "https://recorded.example.test/page", "label": "page" }],
+            "labels": { "page": {} },
+            "datasets": [],
+            "hooks": [{ "name": "audit_hook", "stage": "before_request" }],
+            "extraction": { "formats": { "markdown": true }, "follow": "none" },
+            "recording": strict_rec,
+        }),
+        &mut |_| None,
+    );
+    assert_eq!(
+        hooks_refused["error"]["data"]["code"], "replay_not_allowed",
+        "crawl hooks refusal: {hooks_refused}"
+    );
+    assert_eq!(
+        hooks_refused["error"]["data"]["reason"], "incompatible_callback",
+        "crawl hooks refusal: {hooks_refused}"
+    );
+    assert_eq!(
+        hooks_refused["error"]["data"]["service"], "callback",
+        "crawl hooks refusal: {hooks_refused}"
+    );
+
     // 2. Also verify `run.start` refuses incompatible settings before starting.
     let run_refused = engine.call(
         "refuse-run",

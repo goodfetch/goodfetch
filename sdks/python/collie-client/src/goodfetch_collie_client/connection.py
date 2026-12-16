@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import logging
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypeVar, cast
@@ -1711,7 +1712,7 @@ def prepare_recording_sync(
             return _read_recording_bytes_sync(recording)
         if recording.path and not Path(recording.path).is_absolute():
             resolved = recording.model_copy(
-                update={"path": str(Path(recording.path).resolve())}
+                update={"path": os.path.abspath(recording.path)}
             )
             return resolved, None
         return recording, None

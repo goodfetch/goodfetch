@@ -210,21 +210,24 @@ fn strips_css_escapes_multiline_import_and_image_set_and_src_bare_strings() {
     let ns = sample_namespace();
     let mut missing = MissingCollector::default();
 
-    let css = r#"
-@\69mport "https://evil.test/esc-a.css";
-@\69 mport \75rl("https://evil.test/esc-b.css");
-@import
-  "https://evil.test/multiline.css";
-@import /* comment */ "https://evil.test/comment-import.css" screen and (min-width: 1px);
-.a { background: \75rl("https://evil.test/esc-u1.png"); }
-.b { background: u\72l(https://evil.test/esc-u2.png); }
-.c { background: \75\72\6c("\68ttps://evil.test/esc-u3.png"); }
-.d { background-image: image-set("https://evil.test/iset-1.png" 1x, "logo.png" 2x type("image/png")); }
-.e { background-image: -webkit-image-set("https://evil.test/iset-wk.png" 1x, url("https://evil.test/iset-url.png") 2x); }
-.f { background-image: im\61ge-set("https://evil.test/iset-esc.png" 1x); }
-.g { background-image: src("https://evil.test/css-src.png"); }
-.h { background-image: src("logo.png"); }
-"#;
+    let css = concat!(
+        "\n",
+        "@\\69mport \"https://evil.test/esc-a.css\";\n",
+        "@\\69 ",
+        "m",
+        "port \\75rl(\"https://evil.test/esc-b.css\");\n",
+        "@import\n",
+        "  \"https://evil.test/multiline.css\";\n",
+        "@import /* comment */ \"https://evil.test/comment-import.css\" screen and (min-width: 1px);\n",
+        ".a { background: \\75rl(\"https://evil.test/esc-u1.png\"); }\n",
+        ".b { background: u\\72l(https://evil.test/esc-u2.png); }\n",
+        ".c { background: \\75\\72\\6c(\"\\68ttps://evil.test/esc-u3.png\"); }\n",
+        ".d { background-image: image-set(\"https://evil.test/iset-1.png\" 1x, \"logo.png\" 2x type(\"image/png\")); }\n",
+        ".e { background-image: -webkit-image-set(\"https://evil.test/iset-wk.png\" 1x, url(\"https://evil.test/iset-url.png\") 2x); }\n",
+        ".f { background-image: im\\61ge-set(\"https://evil.test/iset-esc.png\" 1x); }\n",
+        ".g { background-image: src(\"https://evil.test/css-src.png\"); }\n",
+        ".h { background-image: src(\"logo.png\"); }\n",
+    );
 
     let out = rewrite_css_text(
         css,

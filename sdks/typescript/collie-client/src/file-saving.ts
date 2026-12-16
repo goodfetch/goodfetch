@@ -393,6 +393,14 @@ function assertSavePath(path: string, call: string): void {
   }
 }
 
+/** Throws folder-worded `PathNotWritableError` when `path` fails portable save-path validation. */
+function assertFolderSavePath(path: string, call: string): void {
+  const issue = checkSavePath(path);
+  if (issue !== undefined) {
+    throw folderErrorOf(found("invalid_filename", null, issue), path, call);
+  }
+}
+
 /** Checks a relative path entry inside a `GFSE` bundle (`PathShape::RelativePath`). */
 function checkRelativePath(relPath: string): string | undefined {
   if (relPath.length === 0) {
@@ -411,7 +419,10 @@ function checkRelativePath(relPath: string): string | undefined {
   if (relPath.normalize("NFC") !== relPath) {
     return "it is not in Unicode composed form (NFC)";
   }
-  const parts = relPath.split(/[\\/]/u);
+  if (relPath.includes("\\")) {
+    return "it contains a disallowed path separator";
+  }
+  const parts = relPath.split("/");
   for (const part of parts) {
     const issue = segmentIssue(part);
     if (issue !== undefined) {
@@ -517,10 +528,7 @@ export class FolderSaving {
    * or modifying anything there.
    */
   static async create(path: string, options: FileWriteOptions): Promise<FolderSaving> {
-    const issue = checkSavePath(path);
-    if (issue !== undefined) {
-      throw folderErrorOf(found("invalid_filename", null, issue), path, options.call);
-    }
+    assertFolderSavePath(path, options.call);
     const target = resolve(path);
     const name = basename(target);
     const folder = dirname(target);
@@ -1184,8 +1192,14 @@ export async function saveFolder<Result extends Saved>(
   path: string,
   options: FileWriteOptions,
 ): Promise<Result> {
-  return saveStreamOver(connection, method, params, path, options, (target, opts) =>
-    FolderSaving.create(target, opts),
+  return saveStreamOver(
+    connection,
+    method,
+    params,
+    path,
+    options,
+    assertFolderSavePath,
+    (target, opts) => FolderSaving.create(target, opts),
   );
 }
 
@@ -1251,7 +1265,7 @@ export async function saveFileOver<Result extends Saved>(
   path: string,
   options: FileWriteOptions,
 ): Promise<Result> {
-  return saveStreamOver(connection, method, params, path, options, (target, opts) =>
+  return saveStreamOver(connection, method, params, path, options, assertSavePath, (target, opts) =>
     FileSaving.create(target, opts),
   );
 }
@@ -1263,10 +1277,11 @@ async function saveStreamOver<Result extends Saved>(
   params: Readonly<Record<string, unknown>>,
   path: string,
   options: FileWriteOptions,
+  assertTargetPath: (path: string, call: string) => void,
   createSink: (path: string, options: FileWriteOptions) => Promise<StreamingSaveSink>,
 ): Promise<Result> {
   throwIfAborted(options.signal);
-  assertSavePath(path, options.call);
+  assertTargetPath(path, options.call);
   const local = connection.engine().kind === "attached";
   const parts = new ChunkQueue(CHUNKS_AHEAD);
   let failed: unknown;

@@ -20,8 +20,15 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
-import { FolderSaving, syncFolder } from "./file-saving.ts";
-import { FileWriteFailedError, PathNotWritableError } from "./generated/errors.ts";
+import { ClientConnection } from "./client-connection.ts";
+import { FolderSaving, saveFolder, syncFolder } from "./file-saving.ts";
+import {
+  collieErrorClasses,
+  FileWriteFailedError,
+  PathNotWritableError,
+} from "./generated/errors.ts";
+import { collieOperationNames } from "./generated/operations.ts";
+import { playedEngine } from "../tests/helpers/played-engine.ts";
 
 let folder: string;
 const runsAsRoot = process.getuid?.() === 0;
@@ -179,6 +186,15 @@ describe("FolderSaving", () => {
     expect(badEntryErr).toMatchObject({ details: { reason: "invalid_filename" } });
     expect(await readFile(join(existing, "index.html"), "utf8")).toBe("prior-v1");
 
+    // Backslash in GFSE relative entry path is rejected on all platforms.
+    const backslashEntry = await FolderSaving.create(existing, saveAs);
+    const backslashErr = await failure(
+      backslashEntry.write(encodeBundle([["assets\\escape.html", utf8("bad")]])),
+    );
+    expect(backslashErr).toBeInstanceOf(PathNotWritableError);
+    expect(backslashErr).toMatchObject({ details: { reason: "invalid_filename" } });
+    expect(await readFile(join(existing, "index.html"), "utf8")).toBe("prior-v1");
+
     const badMagic = await FolderSaving.create(existing, saveAs);
     const magicErr = await failure(badMagic.write(utf8("NOTGFSE!")));
     expect(magicErr).toBeInstanceOf(FileWriteFailedError);
@@ -248,6 +264,47 @@ describe("FolderSaving", () => {
       expect(await namesIn(writeOnly)).toEqual(["export"]);
     },
   );
+
+  test("saveFolder refuses invalid destination path with folder-worded PathNotWritableError", async () => {
+    const engine = playedEngine();
+    const opening = ClientConnection.open({
+      transport: engine.transport,
+      needs: "collie",
+      errorClasses: collieErrorClasses,
+      operationNames: collieOperationNames,
+    });
+    const hello = await engine.next();
+    engine.send({
+      jsonrpc: "2.0",
+      id: hello.id,
+      result: {
+        protocol_version: "0.1",
+        product: "collie",
+        product_version: "0.1.0",
+        engine_instance: "0123456789abcdef",
+      },
+    });
+    const connection = await opening;
+    try {
+      const err = await failure(
+        saveFolder(
+          connection,
+          "static_export.save_as",
+          { export_id: "exp-1" },
+          `${folder}/../escape`,
+          saveAs,
+        ),
+      );
+      expect(err).toBeInstanceOf(PathNotWritableError);
+      expect(err).toMatchObject({
+        code: "path_not_writable",
+        fix: "Give `saveAs` a folder name this filesystem accepts.",
+        details: { reason: "invalid_filename" },
+      });
+    } finally {
+      await connection.close();
+    }
+  });
 
   test.skipIf(process.platform === "win32")(
     "accepts /dev/null unsupported-sync EINVAL as documented control",

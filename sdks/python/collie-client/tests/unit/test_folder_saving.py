@@ -183,6 +183,14 @@ async def test_refuses_bad_paths_truncation_invalid_bundles_and_abort_before_swi
     assert bad_entry_err.details["reason"] == "invalid_filename"
     assert (existing / "index.html").read_text() == "prior-v1"
 
+    backslash_entry = await FolderSaving.create(existing, call="save_as")
+    backslash_err = await failure(
+        backslash_entry.write(encode_bundle([(r"assets\escape.html", b"bad")]))
+    )
+    assert isinstance(backslash_err, PathNotWritableError)
+    assert backslash_err.details["reason"] == "invalid_filename"
+    assert (existing / "index.html").read_text() == "prior-v1"
+
     bad_magic = await FolderSaving.create(existing, call="save_as")
     magic_err = await failure(bad_magic.write(b"NOTGFSE!"))
     assert isinstance(magic_err, FileWriteFailedError)

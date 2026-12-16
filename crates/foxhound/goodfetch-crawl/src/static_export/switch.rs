@@ -19,8 +19,7 @@ use goodfetch_protocol::checkpoint::{
 };
 use goodfetch_protocol::connection::{CALL_CANCELLED, CallCancelledDetails, CancelledBy};
 use goodfetch_saved_file::{
-    FOLDER_BUNDLE_MAGIC, FolderError, PathShape, check_path, os_code, reason_of, unix_code,
-    unpack_bundle_to_folder,
+    FOLDER_BUNDLE_MAGIC, FolderError, PartialFolder, unpack_bundle_to_folder,
 };
 use sha2::{Digest as _, Sha256};
 
@@ -52,56 +51,7 @@ pub(super) async fn precheck_destination(
 }
 
 fn precheck_destination_sync(target: &Path) -> Result<(), FolderError> {
-    check_path(target, PathShape::SavePath).map_err(|issue| FolderError::Path {
-        reason: "invalid_filename",
-        os_code: None,
-        message: format!("`{}` cannot be written: {issue}", target.display()),
-        source: None,
-    })?;
-    if target.file_name().is_none() {
-        return Err(FolderError::Path {
-            reason: "invalid_filename",
-            os_code: None,
-            message: format!("`{}` names no folder", target.display()),
-            source: None,
-        });
-    }
-    match std::fs::symlink_metadata(target) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(FolderError::Path {
-            reason: "not_a_directory",
-            os_code: unix_code("ENOTDIR"),
-            message: format!("`{}` is a symbolic link, not a folder", target.display()),
-            source: None,
-        }),
-        Ok(meta) if !meta.is_dir() => Err(FolderError::Path {
-            reason: "not_a_directory",
-            os_code: unix_code("ENOTDIR"),
-            message: format!("`{}` is a file, not a folder", target.display()),
-            source: None,
-        }),
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => {
-            let reason = reason_of(error.kind());
-            let code = error.raw_os_error().and_then(os_code);
-            let message = format!("could not inspect the target folder: {error}");
-            if goodfetch_saved_file::blames_path(reason) {
-                Err(FolderError::Path {
-                    reason,
-                    os_code: code,
-                    message,
-                    source: Some(error),
-                })
-            } else {
-                Err(FolderError::Storage {
-                    reason,
-                    os_code: code,
-                    message,
-                    source: Some(error),
-                })
-            }
-        }
-    }
+    PartialFolder::check_target(target).map(|_| ())
 }
 
 /// Unpacks a kept `GFSE` bundle file at `bundle_path` into `target_path` on an

@@ -427,6 +427,12 @@ fn check_external_secret_references(resolved: &Resolved) -> Result<(), CallError
             }
         }
     }
+    check_session_and_placeholder_secret_references(resolved)
+}
+
+/// Checks Session credentials, Session source keys, and Secret placeholders for
+/// external Secret provider references.
+fn check_session_and_placeholder_secret_references(resolved: &Resolved) -> Result<(), CallError> {
     if let Some(credentials) = resolved.value(&SESSION_HTTP_CREDENTIALS).as_array() {
         for entry in credentials {
             if let Some(reference) = entry.get("password").and_then(Value::as_str)

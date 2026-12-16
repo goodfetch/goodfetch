@@ -244,7 +244,9 @@ def _check_relative_path(rel_path: str) -> str | None:
         return "it names a Windows drive path"
     if not unicodedata.is_normalized("NFC", rel_path):
         return "it is not in Unicode composed form (NFC)"
-    for part in _SEGMENT_SPLIT.split(rel_path):
+    if "\\" in rel_path:
+        return "it contains a disallowed path separator"
+    for part in rel_path.split("/"):
         issue = _segment_issue(part)
         if issue is not None:
             return issue

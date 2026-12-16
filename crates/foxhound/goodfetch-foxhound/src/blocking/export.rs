@@ -265,6 +265,26 @@ impl StaticExport {
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
     ///
+    /// ```no_run
+    /// use std::path::Path;
+    /// use goodfetch_foxhound::blocking::{Crawl, CrawlContext, Foxhound};
+    /// use goodfetch_foxhound::{ConnectOptions, Seed};
+    ///
+    /// # fn save_static() -> Result<(), goodfetch_foxhound::Error> {
+    /// let foxhound = Foxhound::connect(ConnectOptions::default())?;
+    /// let mut crawl = Crawl::new();
+    /// let page = crawl.label::<()>("page")?;
+    /// crawl.handle(&page, |_ctx: CrawlContext<()>| Ok(()))?;
+    /// let run = foxhound
+    ///     .start_crawl(&crawl, [Seed::new("https://shop.test/", &page, ())])
+    ///     .send()?;
+    /// crawl.serve(&run)?;
+    /// let export = run.export_static().send()?;
+    /// export.save_as(Path::new("out/site")).send()?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
     /// # Errors
     ///
     /// Once sent, as [`crate::StaticExport::save_as`].

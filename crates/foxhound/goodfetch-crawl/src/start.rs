@@ -1455,7 +1455,10 @@ async fn build_start_setup(
         &params,
         prep.checkpoint.as_deref().and_then(std::path::Path::to_str),
         prep.budget.settings.resolved(),
-        (&label_names, &label_resolved),
+        ResolvedLabelSettings {
+            names: &label_names,
+            resolved: &label_resolved,
+        },
         context,
     )
     .await?;
@@ -1777,23 +1780,38 @@ async fn open_start_budget(
     })
 }
 
+struct ResolvedLabelSettings<'a> {
+    names: &'a [String],
+    resolved: &'a [Resolved],
+}
+
+struct OpenReplayArgs<'a> {
+    recording: Option<&'a goodfetch_protocol::run::Recording>,
+    recording_bytes: Option<&'a str>,
+    crawl_hooks: &'a [goodfetch_protocol::foxhound::hook::CrawlHookDeclaration],
+    checkpoint: Option<&'a str>,
+    settings: &'a goodfetch_engine::settings::Resolved,
+    labels: ResolvedLabelSettings<'a>,
+    context: &'a CallContext,
+}
+
 async fn prepare_recording_and_egress(
     params: &CrawlStartParams,
     checkpoint: Option<&str>,
     resolved: &Resolved,
-    labels: (&[String], &[Resolved]),
+    labels: ResolvedLabelSettings<'_>,
     context: &CallContext,
 ) -> Result<(RecordingSetup, Policy), CallError> {
     let record_path = record_output_path(params.recording.as_ref());
-    let (replayed, strict_input) = open_replay(
-        params.recording.as_ref(),
-        params.recording_bytes.as_deref(),
-        &params.hooks,
+    let (replayed, strict_input) = open_replay(OpenReplayArgs {
+        recording: params.recording.as_ref(),
+        recording_bytes: params.recording_bytes.as_deref(),
+        crawl_hooks: &params.hooks,
         checkpoint,
-        resolved,
+        settings: resolved,
         labels,
         context,
-    )
+    })
     .await?;
     let egress = crawl_domain_policy(resolved, replayed.is_some())?;
     Ok((
@@ -1947,13 +1965,7 @@ fn check_label_session_settings(
 /// Run-level and per-Label resolved settings plus crawl Hooks in code) and
 /// computes pinned `StrictRecordingInput` digests (#4868).
 async fn open_replay(
-    recording: Option<&goodfetch_protocol::run::Recording>,
-    recording_bytes: Option<&str>,
-    crawl_hooks: &[goodfetch_protocol::foxhound::hook::CrawlHookDeclaration],
-    checkpoint: Option<&str>,
-    settings: &goodfetch_engine::settings::Resolved,
-    (label_names, label_resolved): (&[String], &[Resolved]),
-    context: &CallContext,
+    args: OpenReplayArgs<'_>,
 ) -> Result<
     (
         Option<goodfetch_engine::response_recording::Replayed>,
@@ -1961,6 +1973,19 @@ async fn open_replay(
     ),
     CallError,
 > {
+    let OpenReplayArgs {
+        recording,
+        recording_bytes,
+        crawl_hooks,
+        checkpoint,
+        settings,
+        labels:
+            ResolvedLabelSettings {
+                names: label_names,
+                resolved: label_resolved,
+            },
+        context,
+    } = args;
     let Some(recording) = recording.filter(|r| {
         matches!(
             r.mode,

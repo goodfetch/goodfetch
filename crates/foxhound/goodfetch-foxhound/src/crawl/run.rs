@@ -485,6 +485,25 @@ impl CrawlRun {
     /// [`StaticExport`](crate::StaticExport) once the staged folder bundle is
     /// whole.
     ///
+    /// ```no_run
+    /// use std::path::Path;
+    /// use goodfetch_foxhound::{ConnectOptions, Crawl, Foxhound, Seed};
+    ///
+    /// # async fn export_site() -> Result<(), goodfetch_foxhound::Error> {
+    /// let foxhound = Foxhound::connect(ConnectOptions::default()).await?;
+    /// let mut crawl = Crawl::new();
+    /// let page = crawl.label::<()>("page")?;
+    /// crawl.handle(&page, |_ctx| async { Ok(()) })?;
+    /// let run = foxhound
+    ///     .start_crawl(&crawl, [Seed::new("https://shop.test/", &page, ())])
+    ///     .await?;
+    /// crawl.serve(&run).await?;
+    /// let export = run.export_static().await?;
+    /// export.save_as(Path::new("out/site")).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
     /// # Errors
     ///
     /// Once awaited: `recording_invalid` when the Run has no retained

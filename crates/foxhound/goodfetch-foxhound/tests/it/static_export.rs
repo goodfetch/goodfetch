@@ -114,6 +114,18 @@ impl Route {
         }
     }
 
+    fn svg(body: impl Into<Vec<u8>>) -> Self {
+        Self {
+            status: 200,
+            reason: "OK",
+            headers: vec![(
+                "Content-Type".to_owned(),
+                "image/svg+xml; charset=utf-8".to_owned(),
+            )],
+            body: body.into(),
+        }
+    }
+
     fn redirect_301(location: &str) -> Self {
         Self {
             status: 301,
@@ -322,7 +334,7 @@ fn warc_crawl_settings() -> Value {
         "crawl": {
             "retry": { "max": 0 },
             "handle_statuses": [403],
-            "content_types": ["text/html", "text/css", "image/png"],
+            "content_types": ["text/html", "text/css", "image/png", "image/svg+xml"],
         },
         "warc": {
             "enabled": true,
@@ -632,18 +644,24 @@ fn static_export_rewrites_sanitizes_hashes_and_renders_offline_with_zero_egress(
                <title>Static Export Home</title>\
                <base href=\"{base}/assets/\">\
                <meta http-equiv=\"refresh\" content=\"1;url=https://leak-refresh.example.invalid/go\">\
+               <meta http-equiv=\"ref&#x72;esh\" content=\"0;url=https://leak-entity-meta.example.invalid/go\">\
                <link rel=\"preconnect\" href=\"https://leak-preconnect.example.invalid\">\
+               <link rel=\"alternate preload\" as=\"image\" imagesrcset=\"https://leak-imagesrcset.example.invalid/hero.png 1x\">\
                <link rel=\"stylesheet\" href=\"app.css\">\
                <style>\
                  @import url(\"https://leak-style.example.invalid/ext.css\");\
+                 @\\69mport \"https://leak-style-escape.example.invalid/esc.css\";\
                  .ok {{ background-image: url(\"pixel.png\"); }}\
                  .bad {{ background-image: url(\"https://leak-style.example.invalid/bg.png\"); }}\
+                 .imgset {{ background-image: image-set(\"https://leak-imageset.example.invalid/1x.png\" 1x, \"pixel.png\" 2x); }}\
                </style>\
              </head>\
              <body>\
                <h1>Static Export Home</h1>\
                <img id=\"local-px\" src=\"pixel.png\" alt=\"local\">\
+               <img id=\"local-svg\" src=\"graphic.svg\" alt=\"svg\">\
                <img id=\"remote-px\" src=\"https://leak-img.example.invalid/tracker.png\" alt=\"remote\">\
+               <input id=\"img-input\" type=\"image\" src=\"https://leak-input.example.invalid/btn.png\" alt=\"Go\">\
                <a id=\"about-link\" href=\"/old-about#team\" ping=\"https://leak-ping.example.invalid/p\">About</a>\
                <a id=\"search-1\" href=\"/search?v=1\">Search 1</a>\
                <a id=\"search-2\" href=\"/search?v=2\">Search 2</a>\
@@ -653,20 +671,35 @@ fn static_export_rewrites_sanitizes_hashes_and_renders_offline_with_zero_egress(
                <a id=\"js-link\" href=\"javascript:alert(1)\">JS</a>\
                <button onclick=\"fetch('https://leak-click.example.invalid/c')\">Btn</button>\
                <div style=\"background: url(https://leak-inline.example.invalid/i.png)\">Inline</div>\
+               <div style=\"background:&#x75;rl(https://leak-entity-style.example.invalid/e.png)\">EntityStyle</div>\
                <script>document.body.setAttribute('data-xss','ran');fetch('https://leak-script.example.invalid/b');</script>\
                <script src=\"https://leak-src.example.invalid/app.js\"></script>\
                <noscript><img src=\"https://leak-noscript.example.invalid/ns.gif\"></noscript>\
                <object data=\"https://leak-obj.example.invalid/a.bin\"></object>\
                <form action=\"https://leak-form.example.invalid/submit\"></form>\
                <iframe srcdoc=\"<!doctype html><html><body><script>fetch('https://leak-srcdoc.example.invalid/inline')</script><script src='https://leak-srcdoc.example.invalid/s.js'></script><img src='https://leak-srcdoc.example.invalid/p.png'><a href='/about'>Inner</a></body></html>\"></iframe>\
+               <iframe srcdoc=\"&lt;script&gt;fetch('https://leak-entity-srcdoc.example.invalid/x.js')&lt;/script&gt;&lt;img src=&quot;https://leak-entity-srcdoc.example.invalid/p.png&quot;&gt;&lt;p&gt;SafeInner&lt;/p&gt;\"></iframe>\
              </body>\
              </html>"
         );
         let about_html = "<!doctype html><html><head><link rel=\"stylesheet\" href=\"/assets/app.css\"></head>\
                           <body><h1 id=\"team\">About Team</h1><a href=\"/\">Home</a></body></html>";
         let css = "@import url(\"https://leak-css.example.invalid/theme.css\");\n\
+                   @\\69mport \"https://leak-css-escape.example.invalid/esc.css\";\n\
                    .hero { background-image: url(\"pixel.png\"); }\n\
-                   .remote { background-image: url(\"https://leak-css.example.invalid/remote.png\"); }\n";
+                   .remote { background-image: url(\"https://leak-css.example.invalid/remote.png\"); }\n\
+                   .esc { background-image: \\75rl(\"https://leak-css-escape.example.invalid/esc.png\"); }\n\
+                   .imgset { background-image: image-set(\"https://leak-imageset.example.invalid/1x.png\" 1x, \"pixel.png\" 2x); }\n";
+        let svg = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                   <?xml-stylesheet type=\"text/css\" href=\"https://leak-svg-pi.example.invalid/pi.css\"?>\n\
+                   <svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" viewBox=\"0 0 10 10\">\n\
+                     <style><![CDATA[@\\69mport \"https://leak-svg-css.example.invalid/s.css\";]]></style>\n\
+                     <rect width=\"10\" height=\"10\" fill=\"url(https://leak-svg-pres.example.invalid/grad.svg#g)\" filter=\"url(https://leak-svg-pres.example.invalid/f.svg#f)\">\n\
+                       <animate attributeName=\"x\" from=\"0\" to=\"5\" dur=\"1s\"/>\n\
+                     </rect>\n\
+                     <image xlink:href=\"https://leak-svg-xlink.example.invalid/img.png\" width=\"10\" height=\"10\"/>\n\
+                     <a xlink:href=\"https://leak-svg-link.example.invalid/out\"><text x=\"1\" y=\"5\">SVG</text></a>\n\
+                   </svg>\n";
 
         BTreeMap::from([
             ("/".to_owned(), Route::html(index_html)),
@@ -690,6 +723,7 @@ fn static_export_rewrites_sanitizes_hashes_and_renders_offline_with_zero_egress(
             ),
             ("/assets/app.css".to_owned(), Route::css(css)),
             ("/assets/pixel.png".to_owned(), Route::png(PIXEL_PNG)),
+            ("/assets/graphic.svg".to_owned(), Route::svg(svg)),
         ])
     });
 
@@ -700,6 +734,7 @@ fn static_export_rewrites_sanitizes_hashes_and_renders_offline_with_zero_egress(
     let unsafe_url = fixture.url("/CON/a:b?x=1");
     let css_url = fixture.url("/assets/app.css");
     let png_url = fixture.url("/assets/pixel.png");
+    let svg_url = fixture.url("/assets/graphic.svg");
 
     let seeds = vec![
         fixture.url("/"),
@@ -710,6 +745,7 @@ fn static_export_rewrites_sanitizes_hashes_and_renders_offline_with_zero_egress(
         fixture.url("/secret"),
         css_url.clone(),
         png_url.clone(),
+        svg_url.clone(),
     ];
 
     let mut engine = attached(&env);
@@ -793,6 +829,78 @@ fn static_export_rewrites_sanitizes_hashes_and_renders_offline_with_zero_egress(
         missing_list,
         "leak-srcdoc.example.invalid/p.png",
         Some(StaticResourceKind::Image),
+        StaticMissingReason::NotCaptured,
+    );
+    assert_missing_contains(
+        missing_list,
+        "leak-entity-meta.example.invalid/go",
+        Some(StaticResourceKind::Document),
+        StaticMissingReason::ExternalReferenceStripped,
+    );
+    assert_missing_contains(
+        missing_list,
+        "leak-entity-style.example.invalid/e.png",
+        Some(StaticResourceKind::Image),
+        StaticMissingReason::NotCaptured,
+    );
+    assert_missing_contains(
+        missing_list,
+        "leak-entity-srcdoc.example.invalid/p.png",
+        Some(StaticResourceKind::Image),
+        StaticMissingReason::NotCaptured,
+    );
+    assert_missing_contains(
+        missing_list,
+        "leak-input.example.invalid/btn.png",
+        Some(StaticResourceKind::Image),
+        StaticMissingReason::NotCaptured,
+    );
+    assert_missing_contains(
+        missing_list,
+        "leak-imagesrcset.example.invalid/hero.png",
+        Some(StaticResourceKind::Image),
+        StaticMissingReason::ExternalReferenceStripped,
+    );
+    assert_missing_contains(
+        missing_list,
+        "leak-css-escape.example.invalid/esc.css",
+        Some(StaticResourceKind::Stylesheet),
+        StaticMissingReason::NotCaptured,
+    );
+    assert_missing_contains(
+        missing_list,
+        "leak-imageset.example.invalid/1x.png",
+        Some(StaticResourceKind::Image),
+        StaticMissingReason::NotCaptured,
+    );
+    assert_missing_contains(
+        missing_list,
+        "leak-svg-pi.example.invalid/pi.css",
+        Some(StaticResourceKind::Stylesheet),
+        StaticMissingReason::ExternalReferenceStripped,
+    );
+    assert_missing_contains(
+        missing_list,
+        "leak-svg-css.example.invalid/s.css",
+        Some(StaticResourceKind::Stylesheet),
+        StaticMissingReason::NotCaptured,
+    );
+    assert_missing_contains(
+        missing_list,
+        "leak-svg-pres.example.invalid/grad.svg",
+        Some(StaticResourceKind::Image),
+        StaticMissingReason::NotCaptured,
+    );
+    assert_missing_contains(
+        missing_list,
+        "leak-svg-xlink.example.invalid/img.png",
+        Some(StaticResourceKind::Image),
+        StaticMissingReason::NotCaptured,
+    );
+    assert_missing_contains(
+        missing_list,
+        "leak-svg-link.example.invalid/out",
+        Some(StaticResourceKind::Document),
         StaticMissingReason::NotCaptured,
     );
 
@@ -923,11 +1031,67 @@ fn static_export_rewrites_sanitizes_hashes_and_renders_offline_with_zero_egress(
 
     let rewritten_css = std::fs::read_to_string(out_dir.join(css_local)).unwrap();
     assert!(!rewritten_css.contains("@import"), "{rewritten_css}");
+    assert!(!rewritten_css.contains("\\69mport"), "{rewritten_css}");
+    assert!(!rewritten_css.contains("\\75rl"), "{rewritten_css}");
     assert!(
         !rewritten_css.contains("leak-css.example.invalid"),
         "{rewritten_css}"
     );
+    assert!(
+        !rewritten_css.contains("leak-css-escape.example.invalid"),
+        "{rewritten_css}"
+    );
+    assert!(
+        !rewritten_css.contains("leak-imageset.example.invalid"),
+        "{rewritten_css}"
+    );
     assert!(rewritten_css.contains("pixel.png"), "{rewritten_css}");
+
+    assert!(!index_html.contains("imagesrcset="), "{index_html}");
+    assert!(
+        !index_html.contains("leak-entity-meta.example.invalid"),
+        "{index_html}"
+    );
+    assert!(
+        !index_html.contains("leak-entity-style.example.invalid"),
+        "{index_html}"
+    );
+    assert!(
+        !index_html.contains("leak-entity-srcdoc.example.invalid/x.js"),
+        "{index_html}"
+    );
+    assert!(
+        !index_html.contains("src=\"https://leak-input.example.invalid"),
+        "{index_html}"
+    );
+
+    let svg_entry = find_file(&svg_url);
+    assert_ne!(
+        svg_entry["source_sha256"], svg_entry["rewritten_sha256"],
+        "SVG with stripped PI/SMIL/CSS/url() must have distinct hashes"
+    );
+    let rewritten_svg =
+        std::fs::read_to_string(out_dir.join(svg_entry["local_path"].as_str().unwrap())).unwrap();
+    assert!(!rewritten_svg.contains("xml-stylesheet"), "{rewritten_svg}");
+    assert!(!rewritten_svg.contains("<animate"), "{rewritten_svg}");
+    assert!(
+        !rewritten_svg.contains("leak-svg-pi.example.invalid"),
+        "{rewritten_svg}"
+    );
+    assert!(
+        !rewritten_svg.contains("leak-svg-css.example.invalid"),
+        "{rewritten_svg}"
+    );
+    assert!(
+        !rewritten_svg.contains("leak-svg-pres.example.invalid"),
+        "{rewritten_svg}"
+    );
+    assert!(!rewritten_svg.contains("xlink:href="), "{rewritten_svg}");
+    assert!(
+        rewritten_svg
+            .contains("data-goodfetch-missing=\"https://leak-svg-xlink.example.invalid/img.png\""),
+        "{rewritten_svg}"
+    );
 
     // Open `file://<out>/index.html` in real Chromium with background vendor
     // traffic disabled, a counting loopback `--proxy-server`, and `--log-net-log`.

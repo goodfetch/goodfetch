@@ -717,7 +717,7 @@ fn build_export(
     let mut exported_files = Vec::with_capacity(selected.len());
     let mut disk_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
 
-    for item in selected {
+    for mut item in selected {
         if cancelled() {
             return Err(BuildFailure::Cancelled);
         }
@@ -725,33 +725,13 @@ fn build_export(
             continue;
         };
         let source_sha256 = sha256_hex(&item.raw_body);
-        let rewritten_bytes = if item.is_html || item.is_svg {
-            let doc_kind = if item.is_svg {
-                DocumentKind::Svg
-            } else {
-                DocumentKind::Html
-            };
-            sanitizer.rewrite_document(
-                &item.raw_body,
-                &item.url,
-                &local_path,
-                &ns,
-                doc_kind,
-                &mut missing_collector,
-            )?
-        } else if item.is_css {
-            let css_text = String::from_utf8_lossy(&item.raw_body);
-            rewrite_css_text(
-                &css_text,
-                &item.url,
-                &local_path,
-                &ns,
-                &mut missing_collector,
-            )
-            .into_bytes()
-        } else {
-            item.raw_body
-        };
+        let rewritten_bytes = rewrite_snapshot_item(
+            &mut item,
+            &local_path,
+            &ns,
+            &sanitizer,
+            &mut missing_collector,
+        )?;
         let rewritten_sha256 = sha256_hex(&rewritten_bytes);
         let redirect_from = ns.redirect_sources_for(&item.url);
 
@@ -809,6 +789,29 @@ fn build_export(
         missing,
         bundle_bytes,
     })
+}
+
+fn rewrite_snapshot_item(
+    item: &mut CapturedItem,
+    local_path: &str,
+    ns: &Arc<Namespace>,
+    sanitizer: &HtmlSanitizer,
+    missing: &mut MissingCollector,
+) -> Result<Vec<u8>, BuildFailure> {
+    let raw_body = std::mem::take(&mut item.raw_body);
+    if item.is_html || item.is_svg {
+        let kind = if item.is_svg {
+            DocumentKind::Svg
+        } else {
+            DocumentKind::Html
+        };
+        sanitizer.rewrite_document(&raw_body, &item.url, local_path, ns, kind, missing)
+    } else if item.is_css {
+        let css = String::from_utf8_lossy(&raw_body);
+        Ok(rewrite_css_text(&css, &item.url, local_path, ns, missing).into_bytes())
+    } else {
+        Ok(raw_body)
+    }
 }
 
 fn encode_static_bundle(disk_files: &BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>, BuildFailure> {

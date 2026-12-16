@@ -14,16 +14,20 @@ import {
   buildChromeHostResolverArgs,
   buildCollieActionabilityOutput,
   buildDeliveryTiming,
+  buildInspectedVisit,
   buildRenderedLifetime,
   buildRenderedTrialOutput,
   computeSteadyRatePerSec,
   enqueueSameOriginLinks,
+  execToolFile,
   extractChromeMajor,
   extractHostIp,
   extractJsonObjectFromText,
+  extractMcpText,
   fetchProvingGroundTaskUrls,
   gradeChromeBuildAge,
   isDisallowed,
+  isMainModule,
   isW8ReportPage,
   isW8Scenario,
   nextInstanceId,
@@ -36,6 +40,8 @@ import {
   requestedViewportForSpec,
   resolveCanonicalChrome,
   runBoundedCrawl,
+  runColliePlan,
+  runW8Plan,
   sandboxFromLaunchArgs,
   w8UrlPathname,
 } from "./runtime.mjs";
@@ -257,6 +263,24 @@ for await (const line of rl) {
     } finally {
       await client.close();
     }
+    // Verify StdioMcpClient.close() does not leave an un-cleared 3s race timer
+    // keeping the Node event loop alive after the server exits cleanly.
+    const closeDriver = path.join(tmp, "close-fast.mjs");
+    fs.writeFileSync(
+      closeDriver,
+      `
+import { StdioMcpClient } from ${JSON.stringify(RUNTIME_URL)};
+const client = new StdioMcpClient(process.execPath, [${JSON.stringify(serverScript)}], process.env);
+await client.request("ping", {}, 5000);
+await client.close();
+`,
+    );
+    const closeStart = performance.now();
+    await execFileAsync(process.execPath, [closeDriver], { timeout: 5000 });
+    assert.ok(
+      performance.now() - closeStart < 2000,
+      "StdioMcpClient.close() must clear exit timers so Node exits immediately",
+    );
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -461,5 +485,180 @@ await runAdapterCli({
     assert.match(lines[2].message, /boom-warm/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+void test("shared MCP tool calls, execToolFile, inspected visit, Collie plan, and W8 plan helpers", async () => {
+  assert.equal(isMainModule(RUNTIME_URL), false);
+
+  const visit = buildInspectedVisit(
+    { title: "Home", scriptMarker: "v1", width: 800, height: 600, htmlLength: 123, hrefs: ["/a"] },
+    { account: "public", viewport: { width: 1280, height: 720 }, sandbox: { state: "full" } },
+  );
+  assert.deepEqual(visit, {
+    status: 200,
+    title: "Home",
+    scriptMarker: "v1",
+    renderedPage: {
+      account: "public",
+      viewport: { width: 800, height: 600 },
+      sandbox: { state: "full" },
+    },
+    bytes: 123,
+    hrefs: ["/a"],
+  });
+
+  const okExec = await execToolFile(
+    process.execPath,
+    "node-echo",
+    ["-e", "process.stdout.write('  hi\\n')"],
+    process.env,
+    5000,
+    { trimOutput: true },
+  );
+  assert.equal(okExec.stdout, "hi");
+  await assert.rejects(
+    () => execToolFile(process.execPath, "node-fail", ["-e", "process.exit(3)"], process.env, 5000),
+    /node-fail -e process\.exit\(3\) failed/,
+  );
+
+  // MCP initialize + callTool + extractMcpText
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gf-node-rt-mcp-tools-"));
+  try {
+    const serverScript = path.join(tmp, "tool-mcp.mjs");
+    fs.writeFileSync(
+      serverScript,
+      `
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+for await (const line of rl) {
+  const trimmed = line.trim();
+  if (!trimmed) continue;
+  const msg = JSON.parse(trimmed);
+  if (msg.id === undefined) continue;
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { ok: true } }) + "\\n");
+  } else if (msg.method === "tools/call" && msg.params.name === "bad_tool") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { isError: true, content: [{ type: "text", text: "nope" }] } }) + "\\n");
+  } else {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: "alpha" }, { type: "image", data: "x" }, { type: "text", text: "beta" }] } }) + "\\n");
+  }
+}
+`,
+    );
+    const client = new StdioMcpClient(process.execPath, [serverScript], process.env, {
+      serverLabel: "tool-mcp",
+    });
+    try {
+      await client.initialize(5000);
+      const res = await client.callTool("good_tool", { x: 1 }, 5000);
+      assert.equal(extractMcpText(res), "alpha\nbeta");
+      await assert.rejects(() => client.callTool("bad_tool", {}, 5000), /bad_tool failed/);
+    } finally {
+      await client.close();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+
+  // runW8Plan tags access_dimensions and parses version/html records
+  const w8 = await runW8Plan({
+    spec: {
+      proving_ground_addr: "127.0.0.1:18080",
+      expected_pages: 2,
+      extra: {
+        w8_plan: [
+          { task_id: "access/2", host: "2.access.test", path: "/probe" },
+          { task_id: "access/4", host: "4.access.test", path: "/version" },
+        ],
+      },
+    },
+    started: performance.now(),
+    fallbackMajor: 158,
+    control: "stock_headless",
+    visitTask: ({ taskPath, readUserAgent }) => {
+      if (taskPath === "/version") {
+        assert.equal(readUserAgent, true);
+        return {
+          status: 200,
+          html: '<time datetime="2026-12-08">today</time>',
+          title: "Version",
+          userAgent: "Mozilla/5.0 Chrome/159.0.0.0",
+        };
+      }
+      assert.equal(readUserAgent, false);
+      return {
+        status: 200,
+        html: '<article class="record" data-id="r1"><span class="code">OK</span></article>',
+        title: "Probe",
+        userAgent: null,
+      };
+    },
+  });
+  assert.equal(w8.items.length, 2);
+  assert.deepEqual(w8.items[0].fields.records, [{ id: "r1", code: "OK" }]);
+  assert.deepEqual(w8.items[1].fields.records, [
+    { id: "version-check", major: "159", level: "current" },
+  ]);
+  assert.equal(w8.items[0].fields.access_dimensions.browser_major, 159);
+  assert.equal(w8.items[0].fields.user_agent, "Mozilla/5.0 Chrome/159.0.0.0");
+
+  // runColliePlan executes steps, classifies failures, and reports to oracle
+  const oracleCalls = [];
+  const server = http.createServer((req, res) => {
+    if (req.url === "/oracle" && req.method === "POST") {
+      let body = "";
+      req.on("data", (c) => {
+        body += c.toString("utf8");
+      });
+      req.on("end", () => {
+        oracleCalls.push(JSON.parse(body));
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            outcome: "verified",
+            missing_effects: [],
+            extra_effects: [],
+            findings: [],
+          }),
+        );
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  try {
+    const fakePage = {
+      goto: async () => {},
+      evaluate: async () => {},
+    };
+    const out = await runColliePlan({
+      pgAddr: `127.0.0.1:${port}`,
+      taskUrls: new Map([
+        ["actionability/1", "http://127.0.0.1/t1"],
+        ["actionability/2", "http://127.0.0.1/t2"],
+      ]),
+      plan: [
+        { task: "actionability/1", steps: [{ action: "click", selector: "#ok" }] },
+        { task: "actionability/2", steps: [{ action: "click", selector: "#fail" }] },
+      ],
+      page: fakePage,
+      timeoutMs: 5000,
+      executeStep: (_page, step) => {
+        if (step.selector === "#fail") throw new Error("Timeout exceeded");
+      },
+      classifyError: (err) => (String(err.message).includes("Timeout") ? "timeout" : "other"),
+    });
+    assert.equal(out.totalAttempted, 2);
+    assert.equal(out.totalSucceeded, 1);
+    assert.equal(out.results[0].tool_succeeded, true);
+    assert.equal(out.results[1].tool_succeeded, false);
+    assert.equal(out.results[1].tool_error_code, "timeout");
+    assert.equal(oracleCalls.length, 2);
+  } finally {
+    await new Promise((done) => server.close(done));
   }
 });

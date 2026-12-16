@@ -11,9 +11,11 @@
  * Zero third-party dependencies: uses built-in `node:*` modules exclusively.
  */
 
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
+import path from "node:path";
 import readline from "node:readline";
+import { fileURLToPath } from "node:url";
 
 export const WARM_PROTOCOL_VERSION = 1;
 
@@ -30,6 +32,63 @@ export const INSPECT_PAGE_FN = `() => ({
 })`;
 
 export const INSPECT_PAGE_EXPR = `(${INSPECT_PAGE_FN})()`;
+
+export function readRenderedPageEvidence() {
+  return {
+    scriptMarker: document.querySelector("ul.pages")?.dataset?.renderedMarker ?? null,
+    width: window.innerWidth,
+    height: window.innerHeight,
+  };
+}
+
+export function buildInspectedVisit(data, { account, viewport, sandbox }) {
+  return {
+    status: 200,
+    title: typeof data?.title === "string" ? data.title : "",
+    scriptMarker: typeof data?.scriptMarker === "string" ? data.scriptMarker : null,
+    renderedPage: {
+      account,
+      viewport: {
+        width: Number(data?.width) || viewport.width,
+        height: Number(data?.height) || viewport.height,
+      },
+      sandbox,
+    },
+    bytes: Number(data?.htmlLength) || 0,
+    hrefs: Array.isArray(data?.hrefs) ? data.hrefs : [],
+  };
+}
+
+export function execToolFile(bin, label, args, env, timeoutMs, options = {}) {
+  const trimOutput = options.trimOutput === true;
+  return new Promise((resolve, reject) => {
+    execFile(
+      bin,
+      args,
+      {
+        encoding: "utf8",
+        timeout: timeoutMs,
+        maxBuffer: 16 * 1024 * 1024,
+        env,
+      },
+      (err, stdout, stderr) => {
+        if (err) {
+          reject(
+            new Error(
+              `${label} ${args.join(" ")} failed: ${err.message}\nstdout=${stdout}\nstderr=${stderr}`,
+              { cause: err },
+            ),
+          );
+          return;
+        }
+        resolve({
+          stdout: trimOutput ? stdout.trim() : stdout,
+          stderr: trimOutput ? stderr.trim() : stderr,
+        });
+      },
+    );
+  });
+}
 
 export const W8_DEFAULT_AS_OF = "2026-12-08";
 
@@ -569,6 +628,27 @@ export class StdioMcpClient {
     this.proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method, params })}\n`);
   }
 
+  async initialize(timeoutMs) {
+    await this.request(
+      "initialize",
+      {
+        protocolVersion: "2024-11-05",
+        capabilities: {},
+        clientInfo: { name: "goodfetch-bench", version: "1.0.0" },
+      },
+      timeoutMs,
+    );
+    this.notify("notifications/initialized");
+  }
+
+  async callTool(name, toolArgs, timeoutMs) {
+    const res = await this.request("tools/call", { name, arguments: toolArgs }, timeoutMs);
+    if (res?.isError) {
+      throw new Error(`${name} failed: ${JSON.stringify(res.content)}`);
+    }
+    return res;
+  }
+
   async close() {
     if (this.proc.exitCode !== null) {
       return;
@@ -576,27 +656,41 @@ export class StdioMcpClient {
     const exitPromise = new Promise((resolve) => {
       this.proc.once("exit", () => resolve());
     });
+    const waitExited = async (ms) => {
+      let timer;
+      try {
+        return await Promise.race([
+          exitPromise.then(() => true),
+          new Promise((resolve) => {
+            timer = setTimeout(() => resolve(false), ms);
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    };
     try {
       this.proc.stdin.end();
     } catch {
       // ignore closed stdin
     }
-    const graceful = await Promise.race([
-      exitPromise.then(() => true),
-      new Promise((resolve) => setTimeout(() => resolve(false), 3000)),
-    ]);
+    const graceful = await waitExited(3000);
     if (!graceful && this.proc.exitCode === null) {
       this.proc.kill("SIGTERM");
-      const termed = await Promise.race([
-        exitPromise.then(() => true),
-        new Promise((resolve) => setTimeout(() => resolve(false), 3000)),
-      ]);
+      const termed = await waitExited(3000);
       if (!termed && this.proc.exitCode === null) {
         this.proc.kill("SIGKILL");
         await exitPromise;
       }
     }
   }
+}
+
+export function extractMcpText(result) {
+  return (result?.content || [])
+    .filter((c) => c.type === "text")
+    .map((c) => c.text)
+    .join("\n");
 }
 
 export function installEffectsTracker() {
@@ -753,6 +847,71 @@ export async function reportCollieOracleAndBuildResult({
   };
 }
 
+export async function runColliePlan({
+  pgAddr,
+  taskUrls,
+  plan,
+  page,
+  timeoutMs,
+  executeStep,
+  classifyError = (err) => (err?.name ? String(err.name) : "action_error"),
+}) {
+  const items = [];
+  const results = [];
+  let totalAttempted = 0;
+  let totalSucceeded = 0;
+
+  for (const entry of plan) {
+    const url = taskUrls.get(entry.task);
+    if (!url) {
+      throw new Error(`Proving ground /tasks missing ${entry.task}`);
+    }
+    await page.goto(url, { waitUntil: "load", timeout: timeoutMs });
+    await page.evaluate(installEffectsTracker);
+    items.push({ url, status: 200, bytes: 0 });
+
+    let attempted = 0;
+    let succeeded = 0;
+    let toolSucceeded = true;
+    let toolErrorCode = null;
+    for (const step of entry.steps || []) {
+      attempted += 1;
+      totalAttempted += 1;
+      try {
+        await executeStep(page, step);
+        succeeded += 1;
+        totalSucceeded += 1;
+      } catch (err) {
+        toolSucceeded = false;
+        toolErrorCode = classifyError(err);
+        break;
+      }
+    }
+
+    if (toolSucceeded) {
+      const isClicks = entry.task === "actionability/26";
+      await page.evaluate(waitForEffectsAndDone, {
+        timeoutMs: isClicks ? COLLIE_CLICKS_DONE_WAIT_TIMEOUT_MS : COLLIE_DONE_WAIT_TIMEOUT_MS,
+        requireDone: isClicks,
+        expectedEffects: isClicks ? (entry.steps || []).length : 0,
+      });
+    }
+
+    results.push(
+      await reportCollieOracleAndBuildResult({
+        pgAddr,
+        entry,
+        toolSucceeded,
+        toolErrorCode,
+        attempted,
+        succeeded,
+      }),
+    );
+  }
+
+  return { items, results, totalAttempted, totalSucceeded };
+}
+
 export function buildCollieActionabilityOutput({
   guardMode,
   force,
@@ -859,6 +1018,91 @@ export function parseW8TerminalReportBody(body, expectedPathname) {
   }
 }
 
+export async function runW8Plan({ spec, started, fallbackMajor, control, visitTask }) {
+  const timeoutMs = Math.max(5000, Number(spec.timeout_ms || 30000));
+  const pgAddr = String(spec.proving_ground_addr || "127.0.0.1:80");
+  const pgPort = pgAddr.slice(pgAddr.lastIndexOf(":") + 1);
+  const plan =
+    Array.isArray(spec?.extra?.w8_plan) && spec.extra.w8_plan.length > 0
+      ? spec.extra.w8_plan
+      : W8_DEFAULT_PLAN;
+  const urlOverrides =
+    spec?.extra?.w8_task_urls && typeof spec.extra.w8_task_urls === "object"
+      ? spec.extra.w8_task_urls
+      : {};
+
+  let observedMajor = fallbackMajor;
+  let observedUa = null;
+  let observedAsOf = W8_DEFAULT_AS_OF;
+  const items = [];
+  let firstResultMs = null;
+  let lastConsumedMs = null;
+
+  for (const task of plan) {
+    const taskId = String(task.task_id || "");
+    const host = String(task.host || "2.access.test");
+    const taskPath = String(task.path || "/probe");
+    const url = String(urlOverrides[taskId] || `http://${host}:${pgPort}${taskPath}`);
+    const isVersionTask = taskId === "access/4" || taskPath === "/version";
+    const { status, html, title, userAgent } = await visitTask({
+      url,
+      taskPath,
+      timeoutMs,
+      readUserAgent: isVersionTask,
+    });
+    let records;
+    if (isVersionTask) {
+      if (typeof userAgent === "string" && userAgent.length > 0) {
+        observedUa = userAgent;
+        observedMajor = extractChromeMajor(userAgent, fallbackMajor);
+      }
+      const timeMatch = html.match(/<time\b[^>]*datetime="([^"]+)"/);
+      if (timeMatch) {
+        observedAsOf = timeMatch[1];
+      }
+      const age = gradeChromeBuildAge(observedMajor, observedAsOf);
+      records = [{ id: "version-check", major: String(observedMajor), level: age.level }];
+    } else {
+      records = parseW8HtmlRecords(html);
+    }
+    const nowMs = performance.now() - started;
+    if (firstResultMs === null) firstResultMs = nowMs;
+    lastConsumedMs = nowMs;
+    items.push({
+      url,
+      status,
+      title,
+      fields: {
+        task_id: taskId,
+        records,
+      },
+      bytes: Buffer.byteLength(html, "utf8"),
+    });
+  }
+
+  const dimensions = {
+    fingerprint_method: "none",
+    engine: "chromium",
+    access_mode: "standard",
+    browser_major: observedMajor,
+    build_age: gradeChromeBuildAge(observedMajor, observedAsOf),
+    control,
+  };
+  for (const item of items) {
+    item.fields.access_dimensions = dimensions;
+    if (observedUa !== null) {
+      item.fields.user_agent = observedUa;
+    }
+  }
+
+  return {
+    items,
+    targetPages: Math.max(1, Number(spec.expected_pages || plan.length)),
+    firstResultMs,
+    lastConsumedMs,
+  };
+}
+
 export async function runBoundedCrawl({
   seedUrl,
   seedOrigin = null,
@@ -941,6 +1185,17 @@ export function argValue(args, flag) {
   return idx >= 0 && idx + 1 < args.length ? args[idx + 1] : null;
 }
 
+export function isMainModule(metaUrl) {
+  if (!process.argv[1]) {
+    return false;
+  }
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(metaUrl));
+  } catch {
+    return path.resolve(process.argv[1]) === fileURLToPath(metaUrl);
+  }
+}
+
 export function emitNdjson(payload) {
   process.stdout.write(`${JSON.stringify(payload)}\n`);
 }
@@ -959,6 +1214,7 @@ export async function runAdapterCli({
     const warmCtx = onWarmStart ? await onWarmStart(extra) : undefined;
     emitNdjson({ type: "ready", protocol: WARM_PROTOCOL_VERSION, pid: process.pid });
     const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+    let quitRequested = false;
     try {
       for await (const raw of rl) {
         const trimmed = raw.trim();
@@ -971,6 +1227,7 @@ export async function runAdapterCli({
           throw err;
         }
         if (msg.type === "quit") {
+          quitRequested = true;
           rl.close();
           break;
         }
@@ -988,9 +1245,13 @@ export async function runAdapterCli({
         }
       }
     } finally {
+      rl.close();
       if (onWarmClose) {
         await onWarmClose(warmCtx, extra);
       }
+    }
+    if (quitRequested) {
+      process.exit(0);
     }
     return;
   }

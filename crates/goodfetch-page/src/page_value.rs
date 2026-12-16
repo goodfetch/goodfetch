@@ -964,6 +964,10 @@ pub enum Refusal {
         /// What the error's message says of the refusal.
         message: String,
     },
+    /// A local failure (such as a withheld mandatory proxy Permit or Run
+    /// cancellation) stopped a prerequisite fetch (e.g. robots.txt) before it
+    /// left: preserved as its typed `CallError` rather than site refusal.
+    Withheld(goodfetch_engine::robots_txt::Withheld),
 }
 
 /// A document's response, as the navigation gate's second method judges

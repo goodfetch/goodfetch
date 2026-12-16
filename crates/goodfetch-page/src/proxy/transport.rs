@@ -170,13 +170,22 @@ impl TransportProxy {
         self.proxy.forwarded(url)
     }
 
-    /// A Permit for one hop through the proxy, once its limits admit it
-    /// (ADRs 0053 and 0088); none when the proxy has no limits.
+    /// A mandatory Permit for one hop through the proxy, once its limits admit
+    /// it (ADRs 0053 and 0088).
+    ///
+    /// # Errors
+    ///
+    /// `run_state_unavailable` ("withheld unsent") when the proxy Politeness
+    /// store failed to open or cannot grant a Permit, or `call_cancelled` /
+    /// `limit_reached` if the Run stopped while waiting. A withheld hop never
+    /// leaves over the proxy or falls back to a direct route, and never blames
+    /// the site or lowers the proxy's learned ceiling.
     ///
     /// # Cancel safety
     ///
-    /// Dropping the future leaves the limits as they were.
-    pub async fn permit(&self) -> Option<TransportPermit> {
+    /// Dropping the future may leave a Permit taken for no request, which its
+    /// Run's end or another engine's reclaim gives back.
+    pub async fn permit(&self) -> Result<TransportPermit, CallError> {
         self.proxy.permit().await.map(TransportPermit)
     }
 

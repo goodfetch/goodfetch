@@ -71,8 +71,8 @@ use crate::cdp::{
 use crate::errors::{Closed, closed, gate_failure, gate_refused};
 use crate::page_events::{Refusals, StagedBody};
 use crate::page_value::{
-    DocumentResponse, Navigation, NavigationKind, Permit, ReadDocument, Reader, Reading,
-    RedirectAction, RedirectResponse, Refusal, SiteResponse,
+    DocumentResponse, Navigation, NavigationGate, NavigationKind, Permit, ReadDocument, Reader,
+    Reading, RedirectAction, RedirectResponse, Refusal, SiteResponse,
 };
 use crate::paused_body;
 use crate::proxy::{self, PROXY_STATUS, ProxyPermit};
@@ -155,6 +155,11 @@ pub(super) struct PageContext {
     /// with their response paused for the gate to judge, by the
     /// interception's ID: the page each carries a navigation of.
     carried: Mutex<BTreeMap<PausedId, Weak<PageState>>>,
+    /// Service-worker-carried navigations currently following a 3xx redirect,
+    /// keyed by CDP `NetworkId` and prior `PausedId`, so every redirect hop
+    /// re-runs gate and mandatory proxy Permit admission (bounded to
+    /// [`CARRIED_REDIRECT_LIMIT`]).
+    carried_redirects: Mutex<BTreeMap<String, Weak<PageState>>>,
     /// The URL of the main frame's document last sent on: the source the
     /// Filter lists judge a request without a `Referer` by.
     document: Mutex<Arc<str>>,
@@ -214,6 +219,10 @@ struct InFlightRequest {
 
 /// Maximum number of non-`Fetch` in-flight requests tracked per page.
 const IN_FLIGHT_LIMIT: usize = 512;
+
+/// Maximum number of carried Service Worker redirect trackers retained on one
+/// worker pipeline (STYLE.md: every buffer is bounded).
+const CARRIED_REDIRECT_LIMIT: usize = 64;
 
 /// `(header_name, bound_domains)` pairs tracked per `NetworkId` for redirect
 /// stripping (ADR 0092, ticket #733).
@@ -296,6 +305,7 @@ impl PageContext {
             storing: Mutex::owned(BTreeMap::new(), owner.clone()),
             recorded_responses: Mutex::owned(BTreeMap::new(), owner.clone()),
             carried: Mutex::owned(BTreeMap::new(), owner.clone()),
+            carried_redirects: Mutex::owned(BTreeMap::new(), owner.clone()),
             document: Mutex::owned(Arc::from(""), owner.clone()),
             authenticated: Mutex::owned(Authenticated::default(), owner.clone()),
             secret_headers: Mutex::owned(BTreeMap::new(), owner.clone()),
@@ -508,6 +518,12 @@ impl Answering {
     }
 }
 
+/// Why a service worker's request carrying a page's navigation was not admitted.
+enum WorkerAdmitError {
+    Gate(Refusal, Option<Arc<PageState>>),
+    Proxy(CallError, Arc<PageState>),
+}
+
 /// Outcome of Step 6 ([`PageContext::admit_gate`]) needed when sending the
 /// request on.
 enum GateAdmitted {
@@ -612,8 +628,12 @@ enum Stage {
     /// Waiting for its first answer.
     Unanswered,
     /// Sent on by `fetch`, its response paused at this interception ID,
-    /// and what `fetch` took of it.
-    Fetched(Taken),
+    /// what `fetch` took of it, and any page whose Service Worker navigation
+    /// it carried.
+    Fetched {
+        taken: Taken,
+        carried: Option<Arc<PageState>>,
+    },
 }
 
 /// What a single response-stage `Fetch.getResponseBody` call returned.
@@ -756,6 +776,7 @@ impl PageContext {
             return true;
         }
         let gated = self.driver.value().gate().is_some();
+        let proxied = self.driver.proxy().is_some();
         if self.main_document(paused) {
             if let Some((_, bounds)) = &self.source_domains
                 && bounds.requires_human_approval()
@@ -763,19 +784,20 @@ impl PageContext {
             {
                 return true;
             }
-            gated || self.driver.proxy().is_some()
+            gated || proxied
         } else {
-            gated && matches!(self.sender, Sender::ServiceWorker { .. })
+            (gated || proxied) && matches!(self.sender, Sender::ServiceWorker { .. })
         }
     }
 
     /// Whether the verdict on the response paused at `paused`, which no
     /// `fetch` waits for, waits: for the page's navigation gate's judgement
-    /// of a document, or for the proxy's Permit a main-frame document's
-    /// hop gives back.
+    /// of a document, or for the proxy's Permit a main-frame document's or
+    /// service-worker-carried navigation's hop gives back.
     fn response_waits(&self, paused: &PausedRequest) -> bool {
         let document = self.main_document(paused);
-        if document && self.driver.proxy().is_some() {
+        let carried = lock(&self.carried).contains_key(paused.id());
+        if (document || carried) && self.driver.proxy().is_some() {
             return true;
         }
         let responded = paused.responded();
@@ -787,7 +809,7 @@ impl PageContext {
             return true;
         }
         let judged = responded && self.driver.value().gate().is_some();
-        judged && (document || lock(&self.carried).contains_key(paused.id()))
+        judged && (document || carried)
     }
 
     /// Whether the answer to `required` waits: the credentials for the main
@@ -956,20 +978,28 @@ impl PageContext {
                 if held.navigation {
                     *lock(&self.document) = Arc::from(held.url());
                 }
+                self.arm_fulfilled_carried_redirect(held, stage, &fulfillment);
                 self.note_routed_document_date(held, &fulfillment).await;
                 self.fulfill(&id, fulfillment).await;
                 (Ok(Reply::Answered), Some(Routed::Ended))
             }
             (Answer::Abort(reason), _) => {
+                if let Stage::Fetched {
+                    carried: Some(page),
+                    ..
+                } = &*stage
+                {
+                    page.navigation.release_hop();
+                }
                 self.fail(&id, reason).await;
                 (Ok(Reply::Answered), Some(Routed::Ended))
             }
             // After `fetch`, sending on passes the response it got.
-            (Answer::Continue(_) | Answer::Fallback(_), Stage::Fetched(taken)) => {
-                self.send_on_fetched(held, taken).await;
+            (Answer::Continue(_) | Answer::Fallback(_), Stage::Fetched { taken, carried }) => {
+                self.send_on_fetched(held, taken, carried.as_deref()).await;
                 (Ok(Reply::Answered), Some(Routed::Ended))
             }
-            (Answer::Fetch(_), Stage::Fetched(_)) => (Err(already_handled(route_id)), None),
+            (Answer::Fetch(_), Stage::Fetched { .. }) => (Err(already_handled(route_id)), None),
         }
     }
 
@@ -1019,7 +1049,12 @@ impl PageContext {
                 // HTTP response arrived (e.g. page closed mid-fetch).
                 self.continue_response(paused.id()).await;
                 lock(&self.sent_at).remove(&id);
-                lock(&self.carried).remove(&id);
+                if let Some(carried) = lock(&self.carried)
+                    .remove(&id)
+                    .and_then(|page| page.upgrade())
+                {
+                    carried.navigation.release_hop();
+                }
                 return (Err(gone(held.url())), Some(Routed::Ended));
             }
             let carried = lock(&self.carried)
@@ -1030,6 +1065,15 @@ impl PageContext {
             // The gate judges a main-frame document before the
             // route gets it.
             let status = paused.status();
+            if held.navigation {
+                self.proxy_answered(&paused, status).await;
+            } else if let Some(carried_page) = carried.as_ref() {
+                self.proxy_answered_carried(&paused, status, carried_page)
+                    .await;
+                if cdp_response::redirects(status) {
+                    self.arm_carried_redirect(&paused, carried_page);
+                }
+            }
             // A document the gate judges is read whole, as the
             // gate reads it, and goes on as it came; one whose
             // gate reads no body is read as the route reads it.
@@ -1054,11 +1098,16 @@ impl PageContext {
                 return (Err(refused), Some(Routed::Ended));
             }
             let (reply, taken) = self.fetched(&paused, read).await;
-            *stage = Stage::Fetched(taken);
+            *stage = Stage::Fetched { taken, carried };
             (reply, None)
         } else {
             lock(&self.sent_at).remove(&id);
-            lock(&self.carried).remove(&id);
+            if let Some(carried) = lock(&self.carried)
+                .remove(&id)
+                .and_then(|page| page.upgrade())
+            {
+                carried.navigation.release_hop();
+            }
             (Err(gone(held.url())), Some(Routed::Ended))
         }
     }
@@ -1178,7 +1227,7 @@ impl PageContext {
     /// Sends on the response paused for `held` after a route's `fetch` took
     /// `taken` of it: as it came, as the body read, or failed when a limit
     /// left only part of its body.
-    async fn send_on_fetched(&self, held: &Held, taken: &Taken) {
+    async fn send_on_fetched(&self, held: &Held, taken: &Taken, carried: Option<&PageState>) {
         let id = held.paused.id();
         match taken {
             Taken::Nothing(staged) => {
@@ -1212,7 +1261,12 @@ impl PageContext {
                 self.fulfill_encoded(id, *status, headers.clone(), body_base64.clone())
                     .await;
             }
-            Taken::Refused => self.fail(id, AbortReason::Failed).await,
+            Taken::Refused => {
+                if let Some(page) = carried {
+                    page.navigation.release_hop();
+                }
+                self.fail(id, AbortReason::Failed).await;
+            }
         }
     }
 
@@ -1227,6 +1281,13 @@ impl PageContext {
         let id = held.paused.id();
         match (ended, stage) {
             (Err(ClientRequestError::Failed { message, .. }), _) => {
+                if let Stage::Fetched {
+                    carried: Some(page),
+                    ..
+                } = stage
+                {
+                    page.navigation.release_hop();
+                }
                 // Its failure waits before the request fails, so the call
                 // waiting on it raises it; never sent half-changed.
                 self.handler_failed(route, held, &message);
@@ -1240,8 +1301,8 @@ impl PageContext {
             // Ended without an answer: it falls back.
             (_, Stage::Unanswered) => Routed::Fallback(Overrides::default()),
             // Ended after `fetch`: the page gets the response it got.
-            (_, Stage::Fetched(taken)) => {
-                self.send_on_fetched(held, taken).await;
+            (_, Stage::Fetched { taken, carried }) => {
+                self.send_on_fetched(held, taken, carried.as_deref()).await;
                 Routed::Ended
             }
         }
@@ -1402,9 +1463,13 @@ impl PageContext {
                 // Step 7: Secret placeholder headers from before-request Hooks
                 // or the crawl request, added after routes and navigation gate
                 // on every admitted hop (ADRs 0092 and 0104).
-                if let Some((secrets, drop_authorization)) = &own_secrets {
-                    self.fill_own_secrets(held, secrets, *drop_authorization, &mut command)
-                        .await?;
+                if let Some((secrets, drop_authorization)) = &own_secrets
+                    && let Err(error) = self
+                        .fill_own_secrets(held, secrets, *drop_authorization, &mut command)
+                        .await
+                {
+                    self.release_hop_permits(held, &gated);
+                    return Err(error);
                 }
                 self.trace_service_worker(held, None);
                 (command, gated)
@@ -1444,7 +1509,10 @@ impl PageContext {
         };
         // Step 7: route-override Secret placeholders and cross-domain
         // redirect stripping (ADR 0092, ticket #733).
-        self.step_seven_secrets(held, &mut command).await?;
+        if let Err(error) = self.step_seven_secrets(held, &mut command).await {
+            self.release_hop_permits(held, &gated);
+            return Err(error);
+        }
         if self.sender.is_pages()
             && !held.paused.loads_document()
             && self.state.bodies.wants_response_body(held.url())
@@ -1686,25 +1754,44 @@ impl PageContext {
         held: &Held,
         command: &mut ContinueRequest,
     ) -> Result<GateAdmitted, CallError> {
+        enum AdmitError {
+            Gate(Refusal, Option<Arc<PageState>>),
+            Proxy(CallError, Option<Arc<PageState>>),
+        }
+
         let admitted = if held.navigation {
-            self.admit(held)
-                .await
-                .map(|own_document| {
-                    if own_document {
+            match self.admit_by_gate(held).await {
+                Ok(own_document) => match self.admit_through_proxy(held).await {
+                    Ok(()) => Ok(if own_document {
                         GateAdmitted::OwnDocument
                     } else {
                         GateAdmitted::None
+                    }),
+                    Err(error) => {
+                        // Release any site gate Permit just acquired: this hop is withheld unsent.
+                        drop(lock(&self.permit).take());
+                        Err(AdmitError::Proxy(error, None))
                     }
-                })
-                .map_err(|refusal| (refusal, None))
+                },
+                Err(refusal) => Err(AdmitError::Gate(refusal, None)),
+            }
         } else {
-            self.admit_for_worker(held)
-                .await
-                .map(|carried| carried.map_or(GateAdmitted::None, GateAdmitted::Carried))
+            match self.admit_for_worker(held).await {
+                Ok(carried) => Ok(carried.map_or(GateAdmitted::None, GateAdmitted::Carried)),
+                Err(WorkerAdmitError::Gate(refusal, carried)) => {
+                    Err(AdmitError::Gate(refusal, carried))
+                }
+                Err(WorkerAdmitError::Proxy(error, carried)) => {
+                    Err(AdmitError::Proxy(error, Some(carried)))
+                }
+            }
         };
         match admitted {
-            Err((refusal, carried)) => {
+            Err(AdmitError::Gate(refusal, carried)) => {
                 Err(self.gate_refused(held, &refusal, carried.as_deref()).await)
+            }
+            Err(AdmitError::Proxy(error, carried)) => {
+                Err(self.proxy_refused(held, error, carried.as_deref()).await)
             }
             // The document it brings back is judged when it arrives.
             Ok(GateAdmitted::Carried(carried)) => {
@@ -1713,6 +1800,63 @@ impl PageContext {
                 Ok(GateAdmitted::Carried(carried))
             }
             Ok(other) => Ok(other),
+        }
+    }
+
+    /// Aborts `held`, whose mandatory proxy Permit could not be obtained, and
+    /// records the refusal without double-counting Run outcomes.
+    async fn proxy_refused(
+        &self,
+        held: &Held,
+        error: CallError,
+        carried: Option<&PageState>,
+    ) -> CallError {
+        let page = carried.and_then(|state| state.navigating.as_ref().map(|page| (state, page)));
+        let waiting = match page {
+            Some((_, page)) => page.driver.navigation_waits(),
+            None => self.driver.navigation_waits(),
+        };
+        let refusal_data = ErrorData {
+            code: error.code().to_owned(),
+            retryable: error.retryable(),
+            details: error.details().cloned().unwrap_or_default(),
+        };
+        if !matches!(self.sender, Sender::Page(_)) {
+            self.leave_refusal(held, refusal_data);
+        } else if let Some(network_id) = held.paused.network_id() {
+            self.refusals
+                .leave(network_id.as_str(), refusal_data, !waiting);
+        } else if !waiting {
+            self.record_refusal(held.url(), held.method(), refusal_data);
+        }
+        match page {
+            Some((state, _)) if waiting => state.leave(error.clone()),
+            Some((_, page)) => page.refusals.refuse_navigation(held.url(), error.clone()),
+            None if waiting => self.state.leave(error.clone()),
+            None if held.navigation => self.refusals.refuse_navigation(held.url(), error.clone()),
+            None => {}
+        }
+        self.fail(held.paused.id(), AbortReason::Failed).await;
+        error
+    }
+
+    /// Releases any site gate and mandatory proxy Permits acquired for `held`
+    /// when sending the hop is aborted before CDP accepts `Fetch.continueRequest`.
+    fn release_hop_permits(&self, held: &Held, gated: &GateAdmitted) {
+        if held.navigation {
+            let network_id = held.paused.network_id();
+            let mut permit = lock(&self.permit);
+            if permit
+                .as_ref()
+                .is_some_and(|(id, _)| network_id.is_none_or(|net| id.as_ref() == Some(net)))
+            {
+                drop(permit.take());
+            }
+            drop(permit);
+            drop(self.proxy_hop(network_id.map(NetworkId::as_str)));
+        } else if let GateAdmitted::Carried(carried) = gated {
+            lock(&self.carried).remove(held.paused.id());
+            carried.navigation.ended();
         }
     }
 
@@ -1840,6 +1984,7 @@ impl PageContext {
             if track_latency {
                 lock(&self.sent_at).remove(held.paused.id());
             }
+            self.release_hop_permits(held, gated);
             tracing::debug!(?failure, "a paused request went before it was sent on");
             // A `fetch` whose request was never sent on gets no response.
             if fetch {
@@ -1973,29 +2118,23 @@ impl PageContext {
         }
     }
 
-    /// Admits `held`, a hop of the main frame's navigation: by the page's
-    /// navigation gate, then by its Session's proxy's limits.
-    async fn admit(&self, held: &Held) -> Result<bool, Refusal> {
-        let own_document = self.admit_by_gate(held).await?;
-        self.admit_through_proxy(held).await;
-        Ok(own_document)
-    }
-
-    /// Takes a Permit of the Session's proxy's limits for `held`, a hop of
-    /// the main frame's navigation, a program's own included, keeping it
+    /// Takes a mandatory Permit of the Session's proxy's limits for `held`, a
+    /// hop of the main frame's navigation, a program's own included, keeping it
     /// until the hop ends, once the limits admit it (ADRs 0053 and 0088):
     /// the hop before gives its Permit back first. The wait counts against
     /// no deadline of the page. A page without a proxy, and a hop
-    /// `proxy.bypass` sends around it, go at once.
-    async fn admit_through_proxy(&self, held: &Held) {
+    /// `proxy.bypass` sends around it, go at once; a proxied hop whose Permit
+    /// cannot be obtained fails closed unsent instead of going unlimited.
+    async fn admit_through_proxy(&self, held: &Held) -> Result<(), CallError> {
         if self.driver.proxy().is_none() {
-            return;
+            return Ok(());
         }
         let network_id = held.paused.network_id().cloned();
         drop(lock(&self.proxy_permit).take());
-        if let Some(permit) = self.driver.proxy_permit(held.url()).await {
+        if let Some(permit) = self.driver.proxy_permit(held.url()).await? {
             *lock(&self.proxy_permit) = Some((network_id, permit));
         }
+        Ok(())
     }
 
     /// The Permit of the Session's proxy's limits the main frame's
@@ -2027,10 +2166,20 @@ impl PageContext {
         }
     }
 
-    /// Clears pending response, timing, and in-flight tracking once the target
-    /// has closed and no more interception events will arrive.
-    fn clear_on_close(&self) {
+    /// Clears pending response, timing, permit, and in-flight tracking once
+    /// the target has closed and no more interception events will arrive.
+    pub(super) fn clear_on_close(&self) {
         self.state.closed.cancel();
+        drop(lock(&self.permit).take());
+        drop(lock(&self.proxy_permit).take());
+        let carried: Vec<_> = std::mem::take(&mut *lock(&self.carried))
+            .into_values()
+            .filter_map(|page| page.upgrade())
+            .collect();
+        for page in carried {
+            page.navigation.release_hop();
+        }
+        lock(&self.carried_redirects).clear();
         lock(&self.responses).clear();
         lock(&self.storing).clear();
         lock(&self.sent_at).clear();
@@ -2064,6 +2213,7 @@ impl PageContext {
         drop(permit);
         self.proxy_hop_failed(failed);
         self.refused_by_relay(failed);
+        lock(&self.carried_redirects).remove(failed.network_id());
         lock(&self.in_flight_requests).remove(failed.network_id());
     }
 
@@ -2127,6 +2277,32 @@ impl PageContext {
         }
     }
 
+    /// Gives back, as the proxy's refusal, the proxy's Permit held on `carried`
+    /// when a service-worker-carried navigation meets the proxy's own 429 or
+    /// 502 (the proxy-or-site rule).
+    async fn proxy_answered_carried(
+        &self,
+        paused: &PausedRequest,
+        status: u16,
+        carried: &PageState,
+    ) {
+        let driver = carried
+            .navigating
+            .as_ref()
+            .map_or(&self.driver, |navigating| &navigating.driver);
+        let Some(proxy) = driver.proxy() else {
+            return;
+        };
+        let proxy_status = paused.response_header(PROXY_STATUS);
+        let answer = proxy.response(paused.url(), proxy_status);
+        if !proxy.refusal(paused.url(), answer, Some(status)) {
+            return;
+        }
+        if let Some(permit) = carried.navigation.take_proxy() {
+            permit.refused().await;
+        }
+    }
+
     /// Asks the page's navigation gate to admit `held`, a hop of the main
     /// frame's navigation, keeping its permit until the hop ends: the
     /// permit of the hop before is released first, since its 3xx or its
@@ -2166,6 +2342,111 @@ impl PageContext {
         Ok(own_document)
     }
 
+    /// Releases the current hop's permits on `carried` and arms redirect
+    /// tracking for the next hop of a 3xx carried Service Worker response.
+    fn arm_carried_redirect(&self, paused: &PausedRequest, carried: &Arc<PageState>) {
+        self.arm_carried_redirect_to(
+            paused,
+            paused.url(),
+            paused.response_header("location"),
+            carried,
+        );
+    }
+
+    /// Releases the current hop's permits on `carried` and arms redirect
+    /// tracking for a 3xx carried Service Worker response using `location`
+    /// resolved against `base_url`.
+    fn arm_carried_redirect_to(
+        &self,
+        paused: &PausedRequest,
+        base_url: &str,
+        location: Option<&str>,
+        carried: &Arc<PageState>,
+    ) {
+        let next_url = location.and_then(|location| {
+            url::Url::parse(base_url)
+                .ok()
+                .and_then(|base| base.join(location).ok())
+                .map(String::from)
+        });
+        carried.navigation.redirect_to(next_url.as_deref());
+        let weak = Arc::downgrade(carried);
+        let mut redirects = lock(&self.carried_redirects);
+        redirects.retain(|_, page| page.strong_count() > 0);
+        while redirects.len() + 2 > CARRIED_REDIRECT_LIMIT {
+            let Some(oldest) = redirects.keys().next().cloned() else {
+                break;
+            };
+            redirects.remove(&oldest);
+        }
+        if let Some(network_id) = paused.network_id() {
+            redirects.insert(network_id.as_str().to_owned(), Weak::clone(&weak));
+        }
+        redirects.insert(paused.id().as_str().to_owned(), weak);
+    }
+
+    /// Arms carried-redirect tracking when a route fulfills a Service Worker
+    /// navigation request (directly or after `route.fetch()`) with a 3xx status.
+    fn arm_fulfilled_carried_redirect(
+        &self,
+        held: &Held,
+        stage: &Stage,
+        fulfillment: &Fulfillment,
+    ) {
+        if !cdp_response::redirects(fulfillment.status) {
+            return;
+        }
+        let carried = match stage {
+            Stage::Fetched {
+                carried: Some(page),
+                ..
+            } => Some(Arc::clone(page)),
+            Stage::Unanswered | Stage::Fetched { carried: None, .. } => {
+                self.take_carried_worker_page(held)
+            }
+        };
+        let Some(carried) = carried else {
+            return;
+        };
+        let location = fulfillment
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("location"))
+            .map(|(_, value)| value.as_str());
+        self.arm_carried_redirect_to(&held.paused, held.url(), location, &carried);
+    }
+
+    /// Resolves a carried Service Worker navigation redirect hop from its
+    /// `NetworkId` or `redirected_request_id`, consuming any armed keys.
+    fn take_carried_redirect(&self, paused: &PausedRequest) -> Option<Arc<PageState>> {
+        let mut redirects = lock(&self.carried_redirects);
+        let by_network = paused
+            .network_id()
+            .and_then(|id| redirects.remove(id.as_str()));
+        let by_redirect = paused.redirected_from().and_then(|id| redirects.remove(id));
+        drop(redirects);
+        let carried = by_network.or(by_redirect).and_then(|page| page.upgrade())?;
+        carried.navigation.mark_taken();
+        Some(carried)
+    }
+
+    /// Claims the page whose pending navigation `held` carries as a Service
+    /// Worker request, matching armed redirect hops first and then pending
+    /// navigation URLs (falling back to the pre-override URL when a route
+    /// rewrote `held.url()`).
+    fn take_carried_worker_page(&self, held: &Held) -> Option<Arc<PageState>> {
+        let Sender::ServiceWorker { pending, .. } = &self.sender else {
+            return None;
+        };
+        self.take_carried_redirect(&held.paused)
+            .or_else(|| pending.take(held.url()))
+            .or_else(|| {
+                (held.url() != held.paused.url())
+                    .then(|| pending.take(held.paused.url()))
+                    .flatten()
+            })
+    }
+
     /// Asks the navigation gate to admit `held`, a service worker's request,
     /// when it carries a navigation pending on a page of its Session: one to
     /// that navigation's URL, fragment removed, in `navigate` mode or any
@@ -2181,14 +2462,14 @@ impl PageContext {
     async fn admit_for_worker(
         &self,
         held: &Held,
-    ) -> Result<Option<Arc<PageState>>, (Refusal, Option<Arc<PageState>>)> {
-        let Sender::ServiceWorker { pending, .. } = &self.sender else {
-            return Ok(None);
-        };
-        if self.driver.value().gate().is_none() {
+    ) -> Result<Option<Arc<PageState>>, WorkerAdmitError> {
+        if !matches!(self.sender, Sender::ServiceWorker { .. }) {
             return Ok(None);
         }
-        let Some(carried) = pending.take(held.url()) else {
+        if self.driver.value().gate().is_none() && self.driver.proxy().is_none() {
+            return Ok(None);
+        }
+        let Some(carried) = self.take_carried_worker_page(held) else {
             return Ok(None);
         };
         let driver = carried
@@ -2200,10 +2481,22 @@ impl PageContext {
             method: held.method().to_owned(),
             kind: NavigationKind::ServiceWorker,
         };
-        match driver.admit(&navigation).await {
-            Ok(Some(permit)) => carried.navigation.hold(permit),
-            Ok(None) => {}
-            Err(refusal) => return Err((refusal, Some(carried))),
+        let site_permit = match driver.admit(&navigation).await {
+            Ok(permit) => permit,
+            Err(refusal) => return Err(WorkerAdmitError::Gate(refusal, Some(carried))),
+        };
+        let proxy_permit = match driver.proxy_permit(held.url()).await {
+            Ok(permit) => permit,
+            Err(error) => {
+                drop(site_permit);
+                return Err(WorkerAdmitError::Proxy(error, carried));
+            }
+        };
+        if let Some(permit) = site_permit {
+            carried.navigation.hold(permit);
+        }
+        if let Some(permit) = proxy_permit {
+            carried.navigation.hold_proxy(permit);
         }
         Ok(Some(carried))
     }
@@ -2419,6 +2712,15 @@ impl PageContext {
             .await;
         if document {
             self.proxy_answered(paused, status).await;
+        } else if let Some(carried) = carried.as_deref() {
+            if paused.responded() {
+                self.proxy_answered_carried(paused, status, carried).await;
+                if cdp_response::redirects(status) {
+                    carried.navigation.release_hop();
+                }
+            } else {
+                carried.navigation.release_hop();
+            }
         }
         if document
             && paused.responded()
@@ -2426,47 +2728,9 @@ impl PageContext {
             && (300..400).contains(&status)
             && let Some(gate) = self.driver.value().gate()
         {
-            let headers = paused.response_header_list();
-            let redirect = RedirectResponse {
-                url: paused.url(),
-                method: paused.method(),
-                status,
-                headers: &headers,
-            };
-            match gate.judge_redirect(&redirect).await {
-                RedirectAction::Follow => {
-                    self.stored_or_sent_on(paused, storing, None).await;
-                    return;
-                }
-                RedirectAction::Handle => {
-                    if let Some(reader) = self.driver.reader() {
-                        self.read_document(&reader, paused, status, true, storing)
-                            .await;
-                    } else {
-                        let read = self.read_paused_body(paused.id()).await;
-                        if let Some(storing) = storing {
-                            self.record_live_read_body(paused, storing, &read).await;
-                        }
-                        self.stage_read_paused(paused, &read);
-                        let entries = paused.response_headers_without(&[
-                            "location",
-                            "content-encoding",
-                            "content-length",
-                        ]);
-                        self.fulfill_whole(paused.id(), status, entries, read.as_slice())
-                            .await;
-                    }
-                    return;
-                }
-                RedirectAction::Abort(message) => {
-                    self.fail_navigation(
-                        paused,
-                        gate_refused(paused.url(), &Refusal::Aborted { message }),
-                    )
-                    .await;
-                    return;
-                }
-            }
+            self.judge_own_redirect(gate.as_ref(), paused, status, storing)
+                .await;
+            return;
         }
         if let Some(refused) = hops::redirect(
             paused.url(),
@@ -2476,6 +2740,12 @@ impl PageContext {
         ) {
             self.refuse_redirect(paused, &refused).await;
             return;
+        }
+        if let Some(carried_page) = carried.as_ref()
+            && paused.responded()
+            && cdp_response::redirects(status)
+        {
+            self.arm_carried_redirect(paused, carried_page);
         }
         // A handler's page reads its main frame's documents through its
         // document reader (ADR 0119), a redirect's excepted.
@@ -2502,6 +2772,55 @@ impl PageContext {
             None
         };
         self.stored_or_sent_on(paused, storing, already_read).await;
+    }
+
+    /// Asks the page's navigation `gate` how to handle a 3xx redirect
+    /// response on an own-fetch document and applies its verdict.
+    async fn judge_own_redirect(
+        &self,
+        gate: &dyn NavigationGate,
+        paused: &PausedRequest,
+        status: u16,
+        storing: Option<cached::Storing>,
+    ) {
+        let headers = paused.response_header_list();
+        let redirect = RedirectResponse {
+            url: paused.url(),
+            method: paused.method(),
+            status,
+            headers: &headers,
+        };
+        match gate.judge_redirect(&redirect).await {
+            RedirectAction::Follow => {
+                self.stored_or_sent_on(paused, storing, None).await;
+            }
+            RedirectAction::Handle => {
+                if let Some(reader) = self.driver.reader() {
+                    self.read_document(&reader, paused, status, true, storing)
+                        .await;
+                } else {
+                    let read = self.read_paused_body(paused.id()).await;
+                    if let Some(storing) = storing {
+                        self.record_live_read_body(paused, storing, &read).await;
+                    }
+                    self.stage_read_paused(paused, &read);
+                    let entries = paused.response_headers_without(&[
+                        "location",
+                        "content-encoding",
+                        "content-length",
+                    ]);
+                    self.fulfill_whole(paused.id(), status, entries, read.as_slice())
+                        .await;
+                }
+            }
+            RedirectAction::Abort(message) => {
+                self.fail_navigation(
+                    paused,
+                    gate_refused(paused.url(), &Refusal::Aborted { message }),
+                )
+                .await;
+            }
+        }
     }
 
     /// Reads the main frame's document whose response is paused at

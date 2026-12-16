@@ -218,3 +218,30 @@ fn a_failed_fetch_backs_its_domain_off_by_its_network_error(
         expected
     );
 }
+
+/// A local withholding failure (`run_state_unavailable`, `call_cancelled`,
+/// `limit_reached`) preserved through `NotAllowed::Withheld` -> `Answer::Failed`
+/// ends as `Ended::Done` with zero domain backoff, contrasting directly with
+/// `Answer::RobotsTxtUnreachable` which backs the domain off (#4904).
+#[rstest]
+#[case::run_state_unavailable("run_state_unavailable")]
+#[case::call_cancelled("call_cancelled")]
+#[case::limit_reached("limit_reached")]
+fn a_withheld_local_failure_ends_done_unlike_unreachable_robots_txt(#[case] code: &str) {
+    let withheld = Answer::failed(AttemptFailure::entered(
+        code.to_owned(),
+        false,
+        "mandatory proxy Permit unavailable; request withheld unsent".to_owned(),
+        serde_json::Map::new(),
+    ));
+    let unreachable = Answer::RobotsTxtUnreachable("connection refused".to_owned());
+
+    assert_eq!(
+        domain_ending(&withheld, None, Instant::now(), wall()),
+        Ended::Done
+    );
+    assert_eq!(
+        domain_ending(&unreachable, None, Instant::now(), wall()),
+        Ended::BackOff(None)
+    );
+}

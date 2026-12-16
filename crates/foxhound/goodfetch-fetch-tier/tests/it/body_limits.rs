@@ -142,6 +142,7 @@ fn judged(
         Ok(_) => "allowed".to_owned(),
         Err(NotAllowed::PastALimit(limit)) => refusal(&Err(limit.error())),
         Err(NotAllowed::Refused(refused)) => format!("refused: {refused}"),
+        Err(NotAllowed::Withheld(error)) => refusal(&Err(error.0)),
     }
 }
 

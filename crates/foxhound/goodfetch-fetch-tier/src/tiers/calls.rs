@@ -1005,6 +1005,7 @@ fn refused(url: &str, refusal: &goodfetch_page::page_value::Refusal) -> CallErro
                 error: Some("net::ERR_ABORTED".to_owned()),
             },
         ),
+        Refusal::Withheld(error) => error.0.clone(),
     }
 }
 

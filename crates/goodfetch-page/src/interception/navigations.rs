@@ -21,6 +21,7 @@ use super::{PageState, lock};
 use crate::cdp::driver::{AttachedTarget, BrowserId, PageDriver, WeakBrowser};
 use crate::page_events::Refusals;
 use crate::page_value::Permit;
+use crate::proxy::ProxyPermit;
 
 /// A Session's pages, whose pending navigations its service workers'
 /// pipelines take: each page's own pipeline records its own.
@@ -44,6 +45,8 @@ struct Entry {
     taken: bool,
     /// The permit it took, held until the page's `load`.
     permit: Option<Permit>,
+    /// The mandatory proxy Permit it took, held until the page's `load` or refusal.
+    proxy_permit: Option<ProxyPermit>,
 }
 
 /// What a page's navigations are admitted and refused through when a
@@ -125,6 +128,7 @@ impl PendingNavigation {
             url: without_fragment(url).to_owned(),
             taken: false,
             permit: None,
+            proxy_permit: None,
         };
         let before = lock(&self.0).replace(entry);
         drop(before);
@@ -160,6 +164,61 @@ impl PendingNavigation {
             drop(pending);
             drop(permit);
         }
+    }
+
+    /// Holds `permit`, the mandatory proxy Permit of a service-worker-carried
+    /// navigation, until the page's `load` or proxy refusal; released at once
+    /// when it is no longer pending.
+    pub(super) fn hold_proxy(&self, permit: ProxyPermit) {
+        let mut pending = lock(&self.0);
+        if let Some(entry) = pending.as_mut() {
+            entry.proxy_permit = Some(permit);
+        } else {
+            drop(pending);
+            drop(permit);
+        }
+    }
+
+    /// Takes the mandatory proxy Permit held for the pending navigation, if
+    /// any (for example when the proxy itself refuses the carried response).
+    pub(super) fn take_proxy(&self) -> Option<ProxyPermit> {
+        lock(&self.0)
+            .as_mut()
+            .and_then(|entry| entry.proxy_permit.take())
+    }
+
+    /// Releases the current hop's site gate and mandatory proxy Permits while
+    /// keeping the pending navigation active for any redirect hop.
+    pub(super) fn release_hop(&self) {
+        let released = lock(&self.0)
+            .as_mut()
+            .map(|entry| (entry.permit.take(), entry.proxy_permit.take()));
+        drop(released);
+    }
+
+    /// Marks the pending navigation taken for a carried redirect hop and
+    /// releases any prior hop's permits before the redirect hop is admitted.
+    pub(super) fn mark_taken(&self) {
+        let released = lock(&self.0).as_mut().map(|entry| {
+            entry.taken = true;
+            (entry.permit.take(), entry.proxy_permit.take())
+        });
+        drop(released);
+    }
+
+    /// Releases the current hop's permits after a carried 3xx response and,
+    /// when `url` is known, advances the pending URL with `taken = false` so a
+    /// service worker following redirects manually (`redirect: "manual"`) is
+    /// still matched on its next request.
+    pub(super) fn redirect_to(&self, url: Option<&str>) {
+        let released = lock(&self.0).as_mut().map(|entry| {
+            if let Some(next) = url {
+                without_fragment(next).clone_into(&mut entry.url);
+                entry.taken = false;
+            }
+            (entry.permit.take(), entry.proxy_permit.take())
+        });
+        drop(released);
     }
 }
 

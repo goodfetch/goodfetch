@@ -10,10 +10,14 @@
 //! transport, and each hop through the proxy holds a Permit of the proxy's
 //! limits until its body ends, given back as the proxy's refusal when the
 //! proxy refused it, which lowers the proxy's ceiling (ADR 0053), as the
-//! browser tier does. A hop the proxy answered or failed itself ends with
-//! the proxy's error, `proxy_auth_failed` or `proxy_unavailable`, never the
-//! proxy's answer as the site's. A proxy that did not open is opened again
-//! on the Session's next hop.
+//! browser tier does. If the mandatory proxy Permit cannot be obtained
+//! (store-open failure, permit-take failure, or cancellation), the hop is
+//! **withheld unsent** with `run_state_unavailable` (or cancellation) before
+//! touching the transport: it never falls back to `self.direct`, never lowers
+//! the proxy's ceiling, and never backs off the site. A hop that was **sent**
+//! and that the proxy answered or failed itself ends with the proxy's error,
+//! `proxy_auth_failed` or `proxy_unavailable`, never the proxy's answer as the
+//! site's. A proxy that did not open is opened again on the Session's next hop.
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -198,6 +202,24 @@ impl BackendProxy {
     }
 }
 
+/// A Fetch backend hop's proxy classification paired with its mandatory proxy
+/// Permit whenever the hop leaves through an unauthenticated proxy.
+pub(crate) enum BackendProxyPermit {
+    /// The Session has no proxy or `proxy.bypass` excludes this URL.
+    None,
+    /// An unauthenticated proxy server URL paired with its mandatory Permit,
+    /// held across the backend request, and whether `http:` requests are
+    /// forwarded (rather than tunneled) through it.
+    Plain {
+        url: String,
+        permit: TransportPermit,
+        forwarded: bool,
+    },
+    /// A proxy whose route carries credentials; the engine sends the hop itself
+    /// through its fallback transport (which takes its own Permit).
+    Credentialed,
+}
+
 impl Proxied {
     /// Whether this Session's proxy has already finished opening.
     pub(crate) fn is_open(&self) -> bool {
@@ -247,24 +269,61 @@ impl Proxied {
         Ok(Some(Opened { proxy, transport }))
     }
 
-    /// Classifies the Session's proxy for a Fetch backend hop to `url`:
-    /// [`BackendProxy::None`] when unproxied or bypassed,
-    /// [`BackendProxy::Plain`] with the unauthenticated proxy URL, or
-    /// [`BackendProxy::Credentialed`] when the proxy route carries a password
-    /// or username so the engine sends the hop itself (ADRs 0033, 0092 and
-    /// 0104; spec #597 stories 7-205 and 7-207).
+    /// Classifies the Session's proxy for a Fetch backend hop to `url` and,
+    /// when the hop will leave through an unauthenticated proxy, acquires its
+    /// mandatory proxy Permit before returning [`BackendProxyPermit::Plain`]
+    /// so no Fetch backend hop bypasses `politeness.proxy` or fails open
+    /// (ADRs 0033, 0053, 0088, 0092 and 0104).
     pub(crate) async fn proxy_for_backend(
         &self,
         url: &Url,
-    ) -> Result<BackendProxy, TransportFailure> {
+    ) -> Result<BackendProxyPermit, TransportFailure> {
         let opened = self.opened.get_or_try_init(|| self.open()).await?;
         let Some(opened) = opened
             .as_ref()
             .filter(|opened| !opened.proxy.bypasses(url.as_str()))
         else {
-            return Ok(BackendProxy::None);
+            return Ok(BackendProxyPermit::None);
         };
-        Ok(BackendProxy::from_route(&opened.proxy.route()))
+        match BackendProxy::from_route(&opened.proxy.route()) {
+            BackendProxy::None => Ok(BackendProxyPermit::None),
+            BackendProxy::Credentialed => Ok(BackendProxyPermit::Credentialed),
+            BackendProxy::Plain(proxy_url) => {
+                let permit = opened
+                    .proxy
+                    .permit()
+                    .await
+                    .map_err(|error| TransportFailure::Proxy(CallFailure(error)))?;
+                let forwarded = opened.proxy.forwarded(url.as_str());
+                Ok(BackendProxyPermit::Plain {
+                    url: proxy_url,
+                    permit,
+                    forwarded,
+                })
+            }
+        }
+    }
+
+    /// Classifies a Fetch backend's response through a plain proxy and records
+    /// a proxy refusal on `permit` when the proxy answered 429/502.
+    pub(crate) async fn classify_backend_response(
+        &self,
+        url: &str,
+        status: u16,
+        headers: &Headers,
+        permit: TransportPermit,
+    ) -> Result<(), TransportFailure> {
+        let Some(Some(opened)) = self.opened.get() else {
+            return Ok(());
+        };
+        let proxy_status = headers.get("proxy-status");
+        if let Some(error) = opened.proxy.answered(url, status, proxy_status) {
+            if opened.proxy.refused_response(url, status, proxy_status) {
+                permit.refused().await;
+            }
+            return Err(TransportFailure::Proxy(CallFailure(error)));
+        }
+        Ok(())
     }
 
     /// Warns the Run, once, when the Session outlived its provider's sticky
@@ -288,15 +347,18 @@ impl Transport for Proxied {
             let Some(opened) = opened.as_ref().filter(|opened| !opened.proxy.bypasses(url)) else {
                 return self.direct.send(hop, reuse).await;
             };
-            let permit = opened.proxy.permit().await;
+            let permit = opened
+                .proxy
+                .permit()
+                .await
+                .map_err(|error| TransportFailure::Proxy(CallFailure(error)))?;
             match opened.transport.send(hop, reuse).await {
                 Ok(sent) => {
                     let proxy_status = sent.headers.get("proxy-status");
                     if let Some(error) = opened.proxy.answered(url, sent.status, proxy_status) {
-                        if let Some(permit) = permit
-                            && opened
-                                .proxy
-                                .refused_response(url, sent.status, proxy_status)
+                        if opened
+                            .proxy
+                            .refused_response(url, sent.status, proxy_status)
                         {
                             permit.refused().await;
                         }
@@ -304,7 +366,7 @@ impl Transport for Proxied {
                     }
                     let body = Box::new(Holding {
                         body: sent.body,
-                        permit,
+                        permit: Some(permit),
                     });
                     let forwarded = opened.proxy.forwarded(url);
                     Ok(Sent {
@@ -315,9 +377,7 @@ impl Transport for Proxied {
                 }
                 Err(failure) => {
                     let network_error = failure.network_error();
-                    if let Some(permit) = permit
-                        && opened.proxy.refused_failure(url, network_error)
-                    {
+                    if opened.proxy.refused_failure(url, network_error) {
                         permit.refused().await;
                     }
                     Err(opened
@@ -389,3 +449,6 @@ impl Body for Holding {
         self.body.protocol()
     }
 }
+
+#[cfg(test)]
+mod tests;

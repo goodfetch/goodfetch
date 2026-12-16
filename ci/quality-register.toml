@@ -133,7 +133,7 @@ path = "F1"
 reason = "234.45 bytes allocated per body byte against ADR 0134's 2"
 owner = "Jean-Baptiste Manillier"
 expires = "2027-01-30"
-removed_by = "#1932 (owner ceiling/contract decision after #2289 audit; post-T3 allocation follow-ups #5016, #5017)"
+removed_by = "#1932 (owner ceiling/contract decision after #2289 audit; active pre-T3 M1 allocation follow-ups #5016, #5017)"
 
 [[exception]]
 id = "X20"

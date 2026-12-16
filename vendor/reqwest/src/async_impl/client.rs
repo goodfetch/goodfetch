@@ -7,28 +7,32 @@ use std::any::Any;
 use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
-use std::task::{ready, Context, Poll};
+use std::sync::atomic::AtomicU64;
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 use std::{collections::HashMap, convert::TryInto, net::SocketAddr};
 use std::{fmt, str};
 
+use super::Body;
 use super::request::{Request, RequestBuilder};
 use super::response::Response;
-use super::Body;
-#[cfg(feature = "http3")]
-use crate::async_impl::h3_client::connect::{H3ClientConfig, H3Connector};
+#[cfg(feature = "__tls")]
+use crate::Certificate;
+#[cfg(any(feature = "__native-tls", feature = "__rustls"))]
+use crate::Identity;
 #[cfg(feature = "http3")]
 use crate::async_impl::h3_client::H3Client;
+#[cfg(feature = "http3")]
+use crate::async_impl::h3_client::connect::{H3ClientConfig, H3Connector};
 use crate::config::{RequestConfig, TotalTimeout};
 #[cfg(unix)]
 use crate::connect::uds::UnixSocketProvider;
 #[cfg(target_os = "windows")]
 use crate::connect::windows_named_pipe::WindowsNamedPipeProvider;
 use crate::connect::{
-    sealed::{Conn, Unnameable},
     BoxedConnectorLayer, BoxedConnectorService, Connector, ConnectorBuilder,
+    sealed::{Conn, Unnameable},
 };
 #[cfg(feature = "cookies")]
 use crate::cookie;
@@ -36,7 +40,7 @@ use crate::cookie;
 use crate::cookie::service::CookieService;
 #[cfg(feature = "hickory-dns")]
 use crate::dns::hickory::HickoryDnsResolver;
-use crate::dns::{gai::GaiResolver, DnsResolverWithOverrides, DynResolver, Resolve};
+use crate::dns::{DnsResolverWithOverrides, DynResolver, Resolve, gai::GaiResolver};
 use crate::error::{self, BoxError};
 use crate::into_url::try_uri;
 use crate::proxy::Matcher as ProxyMatcher;
@@ -45,16 +49,12 @@ use crate::redirect::{self, TowerRedirectPolicy};
 use crate::tls::CertificateRevocationList;
 #[cfg(feature = "__tls")]
 use crate::tls::{self, TlsBackend};
-#[cfg(feature = "__tls")]
-use crate::Certificate;
-#[cfg(any(feature = "__native-tls", feature = "__rustls"))]
-use crate::Identity;
 use crate::{IntoUrl, Method, Proxy, Url};
 
-use http::header::{Entry, HeaderMap, HeaderValue, ACCEPT, PROXY_AUTHORIZATION, USER_AGENT};
-use http::uri::Scheme;
-use http::Uri;
 use crate::connect::{HttpConnector, ReadObserver, TcpConnector};
+use http::Uri;
+use http::header::{ACCEPT, Entry, HeaderMap, HeaderValue, PROXY_AUTHORIZATION, USER_AGENT};
+use http::uri::Scheme;
 #[cfg(feature = "__native-tls")]
 use native_tls_crate::TlsConnector;
 use pin_project_lite::pin_project;
@@ -749,7 +749,7 @@ impl ClientBuilder {
                         if !config.tls_certs_only {
                             // Should this just warn? Error for now...
                             return Err(crate::error::builder(
-                                    "disabling rustls hostname verification only allowed with tls_certs_only()"
+                                "disabling rustls hostname verification only allowed with tls_certs_only()",
                             ));
                         }
 
@@ -2518,9 +2518,7 @@ impl ClientBuilder {
     {
         use tower::ServiceExt;
 
-        self.config.tcp_connector = Some(BoxCloneSyncService::new(
-            connector.map_err(Into::into),
-        ));
+        self.config.tcp_connector = Some(BoxCloneSyncService::new(connector.map_err(Into::into)));
         self
     }
 

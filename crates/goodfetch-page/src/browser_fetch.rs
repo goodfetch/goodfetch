@@ -2687,14 +2687,19 @@ mod tests {
         OpenAndRead,
     }
 
-    fn run_scripted(
+    fn run_played<Play, Fut>(
         entry: ScriptedEntry,
+        url: &str,
         limits: Limits,
         max_redirects: u32,
-        script: &ScriptedFetch,
-    ) -> Result<Body, goodfetch_engine::CallError> {
+        play: Play,
+    ) -> Result<Body, goodfetch_engine::CallError>
+    where
+        Play: FnOnce(Played) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
         runtime().block_on(async {
-            let ((connection, conn_driver), mut played) = replay::connected();
+            let ((connection, conn_driver), played) = replay::connected();
             let driver = PageDriver::played(connection);
             let reading = driver.reading(None);
             let session = session_side();
@@ -2702,9 +2707,8 @@ mod tests {
             let sender = held
                 .engine_requests()
                 .expect("held page provides engine requests");
-            let url = script.hops[0].url.clone();
             let request = Request {
-                url: &url,
+                url,
                 method: None,
                 headers: None,
                 post_data: None,
@@ -2746,16 +2750,31 @@ mod tests {
                     drop(driver);
                     body
                 },
-                async {
-                    play_scripted_fetch(&mut played, script).await;
-                    played.hold().await;
-                },
+                play(played),
                 async {
                     let _ = tokio::join!(conn_driver.run(), reading);
                 },
             );
             result
         })
+    }
+
+    fn run_scripted(
+        entry: ScriptedEntry,
+        limits: Limits,
+        max_redirects: u32,
+        script: &ScriptedFetch,
+    ) -> Result<Body, goodfetch_engine::CallError> {
+        run_played(
+            entry,
+            &script.hops[0].url,
+            limits,
+            max_redirects,
+            |mut played| async move {
+                play_scripted_fetch(&mut played, script).await;
+                played.hold().await;
+            },
+        )
     }
 
     #[test]
@@ -3041,109 +3060,51 @@ mod tests {
         #[case] entry: ScriptedEntry,
     ) {
         let run_early_fail = |url: &str| {
-            runtime().block_on(async {
-                let ((connection, conn_driver), mut played) = replay::connected();
-                let driver = PageDriver::played(connection);
-                let reading = driver.reading(None);
-                let session = session_side();
-                let held = hold_page(&PageId("page-1".to_owned()), &session);
-                let sender = held
-                    .engine_requests()
-                    .expect("held page provides engine requests");
-                let request = Request {
-                    url,
-                    method: None,
-                    headers: None,
-                    post_data: None,
-                    max_redirects: 5,
-                    option: "fetch.redirect.max",
-                    limits: Limits::default(),
-                    read: BodyRead::Whole,
-                    placeholders: None,
-                    observer: None,
-                };
-                let mut document_continued = false;
-                let (result, (), ()) = tokio::join!(
-                    async {
-                        let outcome = match entry {
-                            ScriptedEntry::Send => {
-                                send(&driver, &mut document_continued, &sender, &request)
-                                    .await
-                                    .map(|f| f.body)
-                            }
-                            ScriptedEntry::OpenAndRead => {
-                                let mut isolated = false;
-                                match open(
-                                    &driver,
-                                    &mut document_continued,
-                                    &mut isolated,
-                                    &sender,
-                                    &request,
-                                )
-                                .await
-                                {
-                                    Ok(Opened::Ready { fetched, .. }) => Ok(fetched.body),
-                                    Ok(Opened::Paused { pending, .. }) => {
-                                        pending.read(&driver, &mut document_continued).await
-                                    }
-                                    Err(err) => Err(err),
-                                }
-                            }
-                        };
-                        drop(driver);
-                        outcome
-                    },
-                    async {
-                        // Drive Navigate -> requestPaused -> continueRequest -> immediate
-                        // loadingFailed(ERR_INVALID_HTTP_RESPONSE) with ZERO responsePaused
-                        // or responseReceived delivery.
-                        let mut saw_navigate = false;
-                        loop {
-                            let command = played.command().await;
-                            match command["method"].as_str().unwrap_or_default() {
-                                "Page.navigate" => {
-                                    saw_navigate = true;
-                                    played
-                                        .send(&[
-                                            replay::answer(
-                                                &command,
-                                                json!({
-                                                    "frameId": replay::FRAME,
-                                                    "loaderId": "loader-1"
-                                                }),
-                                            ),
-                                            request_paused_event("pause-req-0", "req-bare-cr", url),
-                                        ])
-                                        .await;
-                                }
-                                "Fetch.continueRequest" => {
-                                    played
-                                        .send(&[
-                                            replay::answer(&command, json!({})),
-                                            loading_failed_event(
-                                                "req-bare-cr",
-                                                "net::ERR_INVALID_HTTP_RESPONSE",
-                                            ),
-                                        ])
-                                        .await;
-                                    break;
-                                }
-                                "Fetch.continueResponse" | "Network.getResponseBody" => {
-                                    panic!("unexpected response-stage CDP command: {command}");
-                                }
-                                _ => {
-                                    played.send(&[replay::answer(&command, json!({}))]).await;
-                                }
-                            }
+            run_played(entry, url, Limits::default(), 5, |mut played| async move {
+                // Drive Navigate -> requestPaused -> continueRequest -> immediate
+                // loadingFailed(ERR_INVALID_HTTP_RESPONSE) with ZERO responsePaused
+                // or responseReceived delivery.
+                let mut saw_navigate = false;
+                loop {
+                    let command = played.command().await;
+                    match command["method"].as_str().unwrap_or_default() {
+                        "Page.navigate" => {
+                            saw_navigate = true;
+                            played
+                                .send(&[
+                                    replay::answer(
+                                        &command,
+                                        json!({
+                                            "frameId": replay::FRAME,
+                                            "loaderId": "loader-1"
+                                        }),
+                                    ),
+                                    request_paused_event("pause-req-0", "req-bare-cr", url),
+                                ])
+                                .await;
                         }
-                        assert!(saw_navigate, "expected Page.navigate");
-                        played.hold().await;
-                    },
-                    async {
-                        let _ = tokio::join!(conn_driver.run(), reading);
-                    },
-                );
-                result
+                        "Fetch.continueRequest" => {
+                            played
+                                .send(&[
+                                    replay::answer(&command, json!({})),
+                                    loading_failed_event(
+                                        "req-bare-cr",
+                                        "net::ERR_INVALID_HTTP_RESPONSE",
+                                    ),
+                                ])
+                                .await;
+                            break;
+                        }
+                        "Fetch.continueResponse" | "Network.getResponseBody" => {
+                            panic!("unexpected response-stage CDP command: {command}");
+                        }
+                        _ => {
+                            played.send(&[replay::answer(&command, json!({}))]).await;
+                        }
+                    }
+                }
+                assert!(saw_navigate, "expected Page.navigate");
+                played.hold().await;
             })
         };
 

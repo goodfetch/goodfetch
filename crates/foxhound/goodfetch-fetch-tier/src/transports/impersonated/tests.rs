@@ -89,6 +89,14 @@ fn the_forks_the_translation_point_reads_are_those_it_was_written_against() {
     &Worded("tunnel error: unexpected end of file"),
     TransportFailure::Other
 )]
+#[case::a_refused_stream(
+    &remote_http2_error(http2::Reason::REFUSED_STREAM, false),
+    TransportFailure::RefusedStream
+)]
+#[case::http_1_1_required(
+    &remote_http2_error(http2::Reason::HTTP_1_1_REQUIRED, false),
+    TransportFailure::Http11Required
+)]
 #[case::local_refused_stream_fails_closed(
     &http2::Error::from(http2::Reason::REFUSED_STREAM),
     TransportFailure::Other

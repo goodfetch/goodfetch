@@ -279,6 +279,44 @@ pub trait Transport: Send + Sync {
     }
 }
 
+/// Forwards the non-`send` metadata and resend hooks of [`Transport`] to an
+/// inner transport field (`self.<field>`), avoiding duplicate forwarding
+/// boilerplate across wrapper transports (`Cached`, `WarcTap`, `WithJar`).
+macro_rules! delegate_transport_meta {
+    ($field:ident) => {
+        fn tier(&self) -> goodfetch_protocol::foxhound::fetch::FetchTier {
+            self.$field.tier()
+        }
+
+        fn proxy(&self) -> Option<url::Url> {
+            self.$field.proxy()
+        }
+
+        fn sign(&self, url: &url::Url) -> Option<goodfetch_engine::request_signing::SignedHeaders> {
+            self.$field.sign(url)
+        }
+
+        fn resend_trace(&self) -> Option<&goodfetch_engine::run_trace::RequestLog> {
+            self.$field.resend_trace()
+        }
+
+        fn resend_charging(
+            &self,
+            url: &url::Url,
+        ) -> Option<(&goodfetch_engine::ledger::RunCharging, Option<&str>)> {
+            self.$field.resend_charging(url)
+        }
+    };
+    ($field:ident, presents) => {
+        $crate::driver::delegate_transport_meta!($field);
+
+        fn presents(&self, url: &url::Url) -> $crate::headers::Headers {
+            self.$field.presents(url)
+        }
+    };
+}
+pub(crate) use delegate_transport_meta;
+
 /// Why a hop got no whole answer: each transport's library, TLS and HTTP
 /// failures, translated where the transport meets its library (ADR 0127),
 /// each named after the network error Chrome gives the same failure, so the

@@ -21,7 +21,6 @@ use crate::sync::Mutex;
 
 use cookie_store::{Cookie, RawCookie};
 use goodfetch_engine::clock::Clock;
-use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::page::SessionId;
 use url::Url;
 
@@ -251,13 +250,7 @@ pub(crate) struct WithJar {
 }
 
 impl Transport for WithJar {
-    fn tier(&self) -> FetchTier {
-        self.transport.tier()
-    }
-
-    fn proxy(&self) -> Option<Url> {
-        self.transport.proxy()
-    }
+    crate::driver::delegate_transport_meta!(transport);
 
     fn send<'a>(&'a self, hop: &'a Hop, reuse: Reuse) -> Sending<'a, Sent> {
         Box::pin(async move {
@@ -273,21 +266,6 @@ impl Transport for WithJar {
             headers.push("cookie", cookie);
         }
         headers
-    }
-
-    fn sign(&self, url: &Url) -> Option<goodfetch_engine::request_signing::SignedHeaders> {
-        self.transport.sign(url)
-    }
-
-    fn resend_trace(&self) -> Option<&goodfetch_engine::run_trace::RequestLog> {
-        self.transport.resend_trace()
-    }
-
-    fn resend_charging(
-        &self,
-        url: &Url,
-    ) -> Option<(&goodfetch_engine::ledger::RunCharging, Option<&str>)> {
-        self.transport.resend_charging(url)
     }
 }
 

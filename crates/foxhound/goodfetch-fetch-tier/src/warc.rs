@@ -21,7 +21,6 @@ use goodfetch_engine::response_recording::SanitizedExchange;
 use goodfetch_engine::sync::StateOwner;
 use goodfetch_page::page_value::{Kept, ObservedResponse, ResponseObserver};
 use goodfetch_page::url_pattern::UrlPattern;
-use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::warc::WarcContent;
 use url::Url;
 
@@ -209,32 +208,7 @@ struct WarcTap {
 }
 
 impl Transport for WarcTap {
-    fn tier(&self) -> FetchTier {
-        self.transport.tier()
-    }
-
-    fn proxy(&self) -> Option<Url> {
-        self.transport.proxy()
-    }
-
-    fn presents(&self, url: &Url) -> crate::headers::Headers {
-        self.transport.presents(url)
-    }
-
-    fn sign(&self, url: &Url) -> Option<goodfetch_engine::request_signing::SignedHeaders> {
-        self.transport.sign(url)
-    }
-
-    fn resend_trace(&self) -> Option<&goodfetch_engine::run_trace::RequestLog> {
-        self.transport.resend_trace()
-    }
-
-    fn resend_charging(
-        &self,
-        url: &Url,
-    ) -> Option<(&goodfetch_engine::ledger::RunCharging, Option<&str>)> {
-        self.transport.resend_charging(url)
-    }
+    crate::driver::delegate_transport_meta!(transport, presents);
 
     fn send<'a>(&'a self, hop: &'a Hop, reuse: Reuse) -> Sending<'a, Sent> {
         Box::pin(async move {
@@ -649,8 +623,8 @@ mod tests {
         }
 
         impl Transport for FakeTransport {
-            fn tier(&self) -> FetchTier {
-                FetchTier::BrowserFetch
+            fn tier(&self) -> goodfetch_protocol::foxhound::fetch::FetchTier {
+                goodfetch_protocol::foxhound::fetch::FetchTier::BrowserFetch
             }
 
             fn proxy(&self) -> Option<Url> {

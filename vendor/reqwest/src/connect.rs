@@ -3,11 +3,11 @@
 // `ClientBuilder::tcp_connector` gave, when it gave one.
 // Modified by Goodfetch (2026-12-16): `ClientBuilder::read_observer`, counting
 // post-TLS decrypted bytes read on each established `Conn` per destination URI.
+use http::Uri;
 #[cfg(feature = "__tls")]
 use http::header::HeaderValue;
 #[cfg(feature = "__tls")]
 use http::uri::Scheme;
-use http::Uri;
 use hyper::rt::{Read, ReadBufCursor, Write};
 use hyper_util::client::legacy::connect::{Connected, Connection};
 #[cfg(any(feature = "socks", feature = "__tls", unix, target_os = "windows"))]
@@ -16,15 +16,15 @@ use hyper_util::rt::TokioIo;
 use native_tls_crate::{TlsConnector, TlsConnectorBuilder};
 use pin_project_lite::pin_project;
 use tower::util::{BoxCloneSyncServiceLayer, MapRequestLayer};
-use tower::{timeout::TimeoutLayer, util::BoxCloneSyncService, ServiceBuilder};
+use tower::{ServiceBuilder, timeout::TimeoutLayer, util::BoxCloneSyncService};
 use tower_service::Service;
 
 use std::future::Future;
 use std::io::{self, IoSlice};
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -33,7 +33,7 @@ use self::native_tls_conn::NativeTlsConn;
 #[cfg(feature = "__rustls")]
 use self::rustls_tls_conn::RustlsTlsConn;
 use crate::dns::DynResolver;
-use crate::error::{cast_to_internal_error, BoxError};
+use crate::error::{BoxError, cast_to_internal_error};
 use crate::proxy::{Intercepted, Matcher as ProxyMatcher};
 use sealed::{Conn, Unnameable};
 
@@ -897,7 +897,7 @@ impl ConnectorService {
         #[cfg(feature = "socks")]
         match proxy.uri().scheme_str().ok_or("proxy scheme expected")? {
             "socks4" | "socks4a" | "socks5" | "socks5h" => {
-                return self.connect_socks(dst, proxy).await
+                return self.connect_socks(dst, proxy).await;
             }
             _ => (),
         }
@@ -1029,10 +1029,7 @@ where
     }
 }
 
-async fn attach_read_bytes<F>(
-    f: F,
-    read_bytes: Option<Arc<AtomicU64>>,
-) -> Result<Conn, BoxError>
+async fn attach_read_bytes<F>(f: F, read_bytes: Option<Arc<AtomicU64>>) -> Result<Conn, BoxError>
 where
     F: Future<Output = Result<Conn, BoxError>>,
 {
@@ -2024,8 +2021,8 @@ mod rustls_tls_conn {
 mod socks {
     use tower_service::Service;
 
-    use http::uri::Scheme;
     use http::Uri;
+    use http::uri::Scheme;
     use hyper_util::client::legacy::connect::proxy::{SocksV4, SocksV5};
     use tokio::net::TcpStream;
 

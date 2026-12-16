@@ -53,7 +53,7 @@ impl Primitives for Levels {
                     let level = filesystem.level.as_str();
                     let summary = match filesystem.level {
                         StorageLevel::Critical => format!(
-                            "The filesystem holding {folder} is at the critical storage level: the Runs writing there stopped. Free space on it, then start each again with its Run ID."
+                            "The filesystem holding {folder} is at the critical storage level. Free space on it; check each Run's status separately for any recorded stop."
                         ),
                         StorageLevel::Low | StorageLevel::Normal => format!(
                             "The filesystem holding {folder} is at the low storage level: its Runs go on but shed what they can. Free space on it."

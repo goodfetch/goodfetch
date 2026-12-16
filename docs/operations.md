@@ -91,6 +91,20 @@ ledger_read_interval = 100
 
 Check the Usage ledger before retrying work after a crash. A default Collie Run accounts for journaled charges and outstanding Reservations. If the state is unreadable, a whole outstanding Slice can remain charged for review. A stronger setting on resume cannot recover evidence lost before the restart.
 
+## Storage pressure thresholds
+
+The Resource governor samples each filesystem holding run state, the Goodfetch home, temporary storage, Run traces, and configured WARC folders once per device or volume, resolving nonexistent destinations through their nearest existing parent. To override the built-in `low` (min of 5 GiB or 10 %) and `critical` (min of 1 GiB or 2 %) thresholds, set `[settings.storage]` in user configuration or an Operator policy:
+
+```toml
+version = "0.1"
+
+[settings.storage]
+low_free = 5368709120
+critical_free = 1073741824
+```
+
+Setting either threshold to `0` switches that level off and records it under the Run report's `weakened` list. While a filesystem is below `storage.low_free`, live progress reports the current worst affected folder and free space, and each affected device keeps one `storage_low` warning across resumes. In `needs_you`, `storage_level` reports only the current filesystem condition and clears once space recovers; check `run_stopped_by_storage` or the Run's own state separately before resuming any Run.
+
 ## The age notice
 
 An executable more than three months past its own release date prints one line a day on stderr. The line says that newer versions carry security fixes and a current Chrome, and gives the upgrade command. It compares dates only and makes no network call. It never appears in `--json` output or on a protocol stream, and the Daemon process `daemon start` launches in the background, which has no terminal, does not print it. `daemon run` prints it when it starts, at most once a day, so it shows in the platform's logs above. The day it was last shown is kept per user in the Goodfetch home.

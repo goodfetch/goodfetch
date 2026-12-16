@@ -846,8 +846,49 @@ pub struct StorageExhausted {
     pub filesystem: Filesystem,
 }
 
+/// Emits one `storage_low` warning per affected low filesystem in `watched`
+/// order, deduplicated by device within `sample` so folders sharing a device
+/// emit one warning while separate low devices each keep their own across
+/// resumes via `warn_once` (ADR 0122).
+fn warn_low_storage_devices(
+    warned_low: &mut BTreeSet<String>,
+    run: &LiveRun,
+    sample: &StorageSample,
+    watched: &[&PathBuf],
+) {
+    let mut warned_devices = Vec::new();
+    for folder in watched {
+        let Some((index, filesystem)) = sample
+            .filesystems
+            .iter()
+            .enumerate()
+            .find(|(_, filesystem)| filesystem.folders.iter().any(|held| held == *folder))
+        else {
+            continue;
+        };
+        if filesystem.level < StorageLevel::Low || warned_devices.contains(&index) {
+            continue;
+        }
+        warned_devices.push(index);
+        let affected = RunStorage {
+            level: filesystem.level,
+            folder: folder.display().to_string(),
+            free_bytes: filesystem.free,
+        };
+        if warned_low.insert(affected.folder.clone()) {
+            let warning = storage_low(&affected);
+            let (warnings, run_id) = (run.shared.warnings.clone(), run.identity.id().clone());
+            run.identity.spawn(async move {
+                if let Err(error) = warnings.warn_once(warning).await {
+                    tracing::warn!(%error, %run_id, "the Run's `storage_low` warning was not kept");
+                }
+            });
+        }
+    }
+}
+
 /// The worst storage level in `sample` among the filesystems of `folders`,
-/// with the first folder found on it.
+/// breaking equal-level ties by lowest free space, then `folders` order.
 fn worst<'a>(
     sample: &'a StorageSample,
     folders: &[&'a PathBuf],
@@ -859,7 +900,12 @@ fn worst<'a>(
         .fold(
             None,
             |worst: Option<(&PathBuf, &Filesystem)>, found| match worst {
-                Some((_, kept)) if kept.level >= found.1.level => worst,
+                Some((_, kept))
+                    if kept.level > found.1.level
+                        || (kept.level == found.1.level && kept.free <= found.1.free) =>
+                {
+                    worst
+                }
                 _ => Some(found),
             },
         )
@@ -5702,22 +5748,14 @@ impl Registry {
                 .storage
                 .as_ref()
                 .map_or(StorageLevel::Normal, |storage| storage.level);
-            if storage.level != was {
+            let refresh = (storage.level != StorageLevel::Normal
+                && live.storage.as_ref() != Some(&storage))
+                || (storage.level == StorageLevel::Normal && was != StorageLevel::Normal);
+            if refresh {
                 live.storage = Some(storage.clone());
-                live.progress.set_storage(storage.clone());
+                live.progress.set_storage(storage);
             }
-            if storage.level >= StorageLevel::Low && live.warned_low.insert(storage.folder.clone())
-            {
-                // Once per folder, whichever run epoch met it first (ADR
-                // 0122): a resume's starts empty in memory.
-                let warning = storage_low(&storage);
-                let (warnings, run_id) = (run.shared.warnings.clone(), run.identity.id().clone());
-                run.identity.spawn(async move {
-                    if let Err(error) = warnings.warn_once(warning).await {
-                        tracing::warn!(%error, %run_id, "the Run's `storage_low` warning was not kept");
-                    }
-                });
-            }
+            warn_low_storage_devices(&mut live.warned_low, run, sample, &watched);
         }
     }
 

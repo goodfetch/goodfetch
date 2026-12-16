@@ -45,6 +45,7 @@ use crate::run_state::{RunStateOptions, RunStateTables};
 use crate::tasks::BlockingPolicy;
 
 mod critical_destination;
+mod pressure_warnings;
 
 const MB: u64 = 1_000_000;
 

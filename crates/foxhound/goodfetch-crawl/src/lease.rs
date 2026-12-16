@@ -116,7 +116,7 @@ pub(crate) struct Leases {
     /// lease waits under.
     handler_timeout: Arc<Deadline>,
     /// Optional fixed-for-run useful-document yield policy; `None` when disabled.
-    yield_policy: Option<crate::yield_check::YieldPolicy>,
+    yield_policy: Option<Arc<crate::yield_check::YieldPolicy>>,
 }
 
 impl Leases {
@@ -144,7 +144,7 @@ impl Leases {
         mut self,
         policy: Option<crate::yield_check::YieldPolicy>,
     ) -> Self {
-        self.yield_policy = policy;
+        self.yield_policy = policy.map(Arc::new);
         self
     }
 
@@ -302,7 +302,7 @@ pub(crate) struct Commit {
     keys: Option<Keys>,
     masks: Masks,
     clean_up_rules: CleanUpRules,
-    yield_policy: Option<crate::yield_check::YieldPolicy>,
+    yield_policy: Option<Arc<crate::yield_check::YieldPolicy>>,
     folder: std::path::PathBuf,
     ended_at: SystemTime,
 }
@@ -362,7 +362,7 @@ impl Commit {
             keeps_records: declared.keeps_records(),
             indexes_records: declared.indexes_records(),
             clean_up_rules: &clean_up_rules,
-            yield_policy: yield_policy.as_ref(),
+            yield_policy: yield_policy.as_deref(),
         };
         let Some(record_bytes) =
             work_items::commit_counting(connection, &work_item, epoch, committed, changed)?
@@ -697,9 +697,17 @@ impl WorkItemLease {
         self.0.leases.staging.fetched(self.attempt(), fetched);
     }
 
-    /// Notes the final post-redirect/post-navigation URL of this attempt.
-    pub(crate) fn set_final_url(&self, url: String) {
-        self.0.leases.staging.set_final_url(self.attempt(), url);
+    /// Notes the final post-redirect/post-navigation URL of this attempt when
+    /// useful-document yield tracking is enabled (zero allocations and zero
+    /// staging locks when disabled; STYLE.md / ADR 0138).
+    pub(crate) fn set_final_url(&self, url: &str) {
+        if self.0.leases.yield_policy.is_none() {
+            return;
+        }
+        self.0
+            .leases
+            .staging
+            .set_final_url(self.attempt(), url.to_owned());
     }
 
     /// Notes what its attempt read of its page's fields, which the

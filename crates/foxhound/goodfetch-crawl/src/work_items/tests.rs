@@ -1738,25 +1738,34 @@ fn domain_handoff_preserves_useful_identities_without_duplicates() {
     let (dst_conn, dst_inv) = open_handoff_purge_fixture();
     let mut dst_positions = super::Positions::of(&dst_conn).unwrap();
 
-    // Source recorded 3 qualifying document hashes; receiver already has 1 overlapping hash.
-    let shared_hash = "a".repeat(64);
-    let src_only_1 = "b".repeat(64);
-    let src_only_2 = "c".repeat(64);
-    let dst_only = "d".repeat(64);
+    // Source recorded 3 qualifying document hashes for `moving.test` and 1 for `staying.test`;
+    // receiver already has 1 overlapping hash.
+    let shared_hash = "a".repeat(32);
+    let src_only_1 = "b".repeat(32);
+    let src_only_2 = "c".repeat(32);
+    let staying_hash = "e".repeat(32);
+    let dst_only = "d".repeat(32);
 
     crate::yield_check::insert_identities(
         &src_conn,
+        "moving.test",
         &[shared_hash.clone(), src_only_1.clone(), src_only_2.clone()],
     )
     .unwrap();
-    crate::yield_check::insert_identities(&dst_conn, &[shared_hash.clone(), dst_only.clone()])
-        .unwrap();
+    crate::yield_check::insert_identities(&src_conn, "staying.test", &[staying_hash]).unwrap();
+    crate::yield_check::insert_identities(
+        &dst_conn,
+        "moving.test",
+        &[shared_hash.clone(), dst_only.clone()],
+    )
+    .unwrap();
 
     let exported = super::export_domains(&src_conn, &["moving.test".to_owned()]).unwrap();
     assert_eq!(exported.len(), 1);
     assert_eq!(
         exported[0].useful_identities,
-        vec![shared_hash.clone(), src_only_1.clone(), src_only_2.clone()]
+        vec![shared_hash.clone(), src_only_1.clone(), src_only_2.clone()],
+        "domain handoff must export only identities belonging to the moving domain"
     );
 
     super::install_domain_handoff(&dst_conn, &mut dst_positions, &dst_inv, &exported[0]).unwrap();

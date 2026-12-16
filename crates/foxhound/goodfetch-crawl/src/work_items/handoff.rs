@@ -260,7 +260,11 @@ pub(crate) fn install_domain_handoff(
 
     install_handoff_domain_state(connection, snapshot)?;
     if !snapshot.useful_identities.is_empty() {
-        crate::yield_check::insert_identities(connection, &snapshot.useful_identities)?;
+        crate::yield_check::insert_identities(
+            connection,
+            &snapshot.domain_key,
+            &snapshot.useful_identities,
+        )?;
     }
 
     let mut visited_ids = Vec::new();

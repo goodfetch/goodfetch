@@ -672,7 +672,7 @@ impl Disk {
                 connection
                     .prepare_cached(
                         "UPDATE run SET lifecycle = ?1, live_epoch = ?2, stop_reason = NULL,
-                         verdict = NULL, completeness = NULL, ended_at = NULL",
+                         verdict = NULL, completeness = NULL, ended_at = NULL, report = NULL",
                     )?
                     .execute((
                         Lifecycle::Running.as_str(),

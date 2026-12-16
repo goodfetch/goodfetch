@@ -3255,6 +3255,26 @@ async fn wait_for_partitions(
     }
 }
 
+fn append_departed_reports(record: &PartitionedCrawlRecord, reports: &mut Vec<RunReport>) -> bool {
+    let mut member_report_unavailable = false;
+    for archived in &record.departed {
+        if let Some(report) = &archived.report {
+            reports.push(report.clone());
+        } else {
+            member_report_unavailable = true;
+            let mut placeholder = running_placeholder(
+                &archived.run_id,
+                SystemTime::UNIX_EPOCH
+                    + Duration::from_millis(u64::try_from(record.created_at).unwrap_or(0)),
+                archived.usage.clone(),
+            );
+            placeholder.lifecycle = Lifecycle::Finished;
+            reports.push(placeholder);
+        }
+    }
+    member_report_unavailable
+}
+
 async fn handle_report(
     state: &Arc<State>,
     record: &PartitionedCrawlRecord,
@@ -3263,22 +3283,7 @@ async fn handle_report(
     let peer = require_peer(context)?;
     let (current, unavailable) = wait_for_partitions(state, record, context, &peer).await?;
     let mut reports = Vec::with_capacity(current.map.slots.len() + current.departed.len());
-    let mut member_report_unavailable = false;
-    for archived in &current.departed {
-        if let Some(report) = &archived.report {
-            reports.push(report.clone());
-        } else {
-            member_report_unavailable = true;
-            let mut placeholder = running_placeholder(
-                &archived.run_id,
-                SystemTime::UNIX_EPOCH
-                    + Duration::from_millis(u64::try_from(current.created_at).unwrap_or(0)),
-                archived.usage.clone(),
-            );
-            placeholder.lifecycle = Lifecycle::Finished;
-            reports.push(placeholder);
-        }
-    }
+    let mut member_report_unavailable = append_departed_reports(&current, &mut reports);
     for slot in &current.map.slots {
         let res = peer
             .call_member_rpc(
@@ -3420,7 +3425,8 @@ async fn handle_stop(
     context: &CallContext,
 ) -> Result<RunReport, CallError> {
     let peer = require_peer(context)?;
-    let mut reports = Vec::with_capacity(record.map.slots.len());
+    let mut reports = Vec::with_capacity(record.map.slots.len() + record.departed.len());
+    let member_report_unavailable = append_departed_reports(record, &mut reports);
     for slot in &record.map.slots {
         let mut p = params.clone();
         p.run_id = slot.run_id.clone();
@@ -3440,7 +3446,11 @@ async fn handle_stop(
         })?;
         reports.push(report);
     }
-    Ok(aggregate_reports(&record.crawl_id, &reports))
+    Ok(aggregate_reports_with_availability(
+        &record.crawl_id,
+        &reports,
+        member_report_unavailable,
+    ))
 }
 
 async fn handle_fanout_report(
@@ -3449,7 +3459,8 @@ async fn handle_fanout_report(
     context: &CallContext,
 ) -> Result<RunReport, CallError> {
     let peer = require_peer(context)?;
-    let mut reports = Vec::with_capacity(record.map.slots.len());
+    let mut reports = Vec::with_capacity(record.map.slots.len() + record.departed.len());
+    let member_report_unavailable = append_departed_reports(record, &mut reports);
     for slot in &record.map.slots {
         let val = peer
             .call_member_rpc(
@@ -3467,7 +3478,11 @@ async fn handle_fanout_report(
         })?;
         reports.push(report);
     }
-    Ok(aggregate_reports(&record.crawl_id, &reports))
+    Ok(aggregate_reports_with_availability(
+        &record.crawl_id,
+        &reports,
+        member_report_unavailable,
+    ))
 }
 
 async fn handle_abort(
@@ -3476,7 +3491,8 @@ async fn handle_abort(
     context: &CallContext,
 ) -> Result<RunReport, CallError> {
     let peer = require_peer(context)?;
-    let mut reports = Vec::with_capacity(record.map.slots.len());
+    let mut reports = Vec::with_capacity(record.map.slots.len() + record.departed.len());
+    let member_report_unavailable = append_departed_reports(record, &mut reports);
     for slot in &record.map.slots {
         let mut p = params.clone();
         p.run_id = slot.run_id.clone();
@@ -3496,7 +3512,11 @@ async fn handle_abort(
         })?;
         reports.push(report);
     }
-    Ok(aggregate_reports(&record.crawl_id, &reports))
+    Ok(aggregate_reports_with_availability(
+        &record.crawl_id,
+        &reports,
+        member_report_unavailable,
+    ))
 }
 
 async fn handle_checkpoint(

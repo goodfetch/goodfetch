@@ -5047,7 +5047,8 @@ export interface YieldReport {
   eligibility: string;
   /**
    * Minimal hashed identity keys of qualifying documents for Partition union aggregation
-   * without retaining page content or raw URLs.
+   * without retaining page content or raw URLs. Omitted on standalone crawls and bounded
+   * by [`MAX_YIELD_REPORT_IDENTITIES`].
    */
   identities?: string[];
   /**
@@ -5062,6 +5063,12 @@ export interface YieldReport {
    * Required output (`crawl.yield.output`).
    */
   output: string;
+  /**
+   * The member Run's local Verdict before this yield check was applied, used during
+   * Partition aggregation so stripping member-local yield verdicts never guesses from
+   * reason-code strings.
+   */
+  preYieldVerdict?: Verdict | null;
   /**
    * Distinct prior ending snapshots preserved across stop/resume cycles, oldest first.
    */
@@ -5086,8 +5093,8 @@ export interface YieldReport {
  */
 export interface YieldComparisonInput {
   /**
-   * Whether this ending may advance a Baseline or affect a Schedule failure counter
-   * (`false` for `stopped` or `running`).
+   * Whether this ending may advance a Baseline (`Finished`, not `Rejected`,
+   * and not `Incomplete`).
    */
   baselineEligible: boolean;
   /**

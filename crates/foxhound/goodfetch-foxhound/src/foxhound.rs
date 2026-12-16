@@ -604,8 +604,14 @@ impl Foxhound {
     /// # Errors
     ///
     /// `closed` once the connection is closed, `run_not_found` when `run_id`
-    /// names no accessible Run, or an engine error when parameters are
-    /// invalid or cancelled.
+    /// names no accessible Run, `dataset_unknown` when an explicit `dataset` is
+    /// not declared on the Run, `call_cancelled` when cancelled before
+    /// completion, or an engine error when parameters are invalid.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future before it completes cancels the in-flight RPC; the
+    /// operation is read-only and leaves no partial state behind.
     pub async fn compare_quality(
         &self,
         params: RunCompareQualityParams,

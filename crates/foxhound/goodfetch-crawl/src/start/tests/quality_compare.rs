@@ -82,6 +82,14 @@ fn disabled_performs_zero_reads_and_invalid_params_are_refused() {
                     &mut |_| Reply::Silent,
                 )
                 .await;
+            let zero_win = client
+                .call(
+                    "run.compare_quality",
+                    json!({ "run_id": "any", "window": 0 }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            assert_eq!(zero_win["error"]["code"], json!(-32602), "{zero_win}");
             let bad_sample = client
                 .call(
                     "run.compare_quality",
@@ -801,5 +809,371 @@ fn live_crawl_distinguishes_blocked_unavailable_and_page_failure_thresholds() {
         err_breach["result"]["findings"][0]["code"],
         json!("error_rate_exceeded"),
         "{err_breach}"
+    );
+}
+
+/// Regression tests for R1 adversarial findings (#4752, #4846, #4849):
+/// - Mid-resume `run.compare_quality` never leaks a stale terminal `RunReport`
+/// - Mixed accessible + inaccessible history suppresses conclusions (never rejects)
+/// - Incomplete history Run is excluded (`history_incomplete`) and suppresses conclusions
+/// - Duplicate `history_run_ids` are deduplicated
+/// - Zero-denominator `max_field_drop_bps` with empty `fields` suppresses (`zero_denominator`)
+/// - `Stopped` current Run emits `current_run_stopped` (not `current_run_running`)
+/// - Undeclared explicit `dataset` returns `dataset_unknown`
+#[test]
+fn compare_quality_r1_adversarial_regressions() {
+    let env = TestEnv::new();
+    let site = MemorySite::new(|url| match url.path() {
+        "/fail" => Page::new(500, "text/plain", "boom"),
+        _ => Page::html("<html><body>ok</body></html>"),
+    });
+    let engine = engine_with(site.tiers());
+
+    let (
+        mid_resume,
+        mixed_history,
+        incomplete_history,
+        dup_history,
+        zero_drop,
+        stopped_cmp,
+        unknown_ds,
+    ) = crawl_on(
+        &engine,
+        || default_dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            // Complete baseline history Run.
+            run_records_crawl(
+                client,
+                "hist-ok",
+                vec![
+                    json!({ "title": "A", "price": 10 }),
+                    json!({ "title": "B", "price": 20 }),
+                ],
+                None,
+            )
+            .await;
+
+            // Current Run with a 50% price drop.
+            run_records_crawl(
+                client,
+                "cur-drop",
+                vec![
+                    json!({ "title": "A" }),
+                    json!({ "title": "B", "price": 20 }),
+                ],
+                None,
+            )
+            .await;
+
+            // Incomplete history Run (one failed request).
+            let inc_start = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "hist-inc",
+                        "seeds": [
+                            { "url": "https://shop.test/ok", "label": "page" },
+                            { "url": "https://shop.test/fail", "label": "page" },
+                        ],
+                        "labels": { "page": {} },
+                        "datasets": [{ "name": "pages" }],
+                        "settings": {
+                            "politeness": { "domain": { "delay": 0 } },
+                            "crawl": { "retry": { "max": 0 } },
+                        },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            assert!(inc_start["error"].is_null(), "{inc_start}");
+            let inc_fin = client
+                .call("run.finish", json!({ "run_id": "hist-inc" }), &mut |req| {
+                    let url = req["crawl_request"]["url"].as_str().unwrap_or("");
+                    if url.ends_with("/fail") {
+                        Reply::Fails("handler_failed", false)
+                    } else {
+                        Reply::Records(vec![json!({ "title": "A", "price": 10 })])
+                    }
+                })
+                .await;
+            assert_eq!(inc_fin["result"]["completeness"], json!("incomplete"));
+
+            // Empty current + empty history for zero-denominator max_field_drop_bps.
+            run_records_crawl(client, "empty-hist", vec![Value::Null], None).await;
+            run_records_crawl(client, "empty-cur", vec![Value::Null], None).await;
+
+            // Stopped Run, then resumed mid-flight: compare_quality must see `running` (not stale `stopped`).
+            client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "resume-live",
+                        "seeds": [
+                            { "url": "https://shop.test/r/0", "label": "page" },
+                            { "url": "https://shop.test/r/1", "label": "page" },
+                        ],
+                        "labels": { "page": {} },
+                        "datasets": [{ "name": "pages" }],
+                        "settings": {
+                            "politeness": { "domain": { "delay": 0 } },
+                            "crawl": {
+                                "handler": { "concurrency": 1 },
+                                "yield": { "min_documents": 2 },
+                            },
+                        },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            let stopped = client
+                .call("run.stop", json!({ "run_id": "resume-live" }), &mut |_| {
+                    Reply::Silent
+                })
+                .await;
+            assert_eq!(
+                stopped["result"]["lifecycle"],
+                json!("stopped"),
+                "{stopped}"
+            );
+
+            let stopped_cmp = client
+                .call(
+                    "run.compare_quality",
+                    json!({
+                        "run_id": "resume-live",
+                        "dataset": "pages",
+                        "thresholds": { "min_field_coverage_bps": 5000 }
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+
+            // Resume `resume-live` and inspect while live BEFORE finish!
+            let resumed = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "resume-live",
+                        "seeds": [
+                            { "url": "https://shop.test/r/0", "label": "page" },
+                            { "url": "https://shop.test/r/1", "label": "page" },
+                        ],
+                        "labels": { "page": {} },
+                        "datasets": [{ "name": "pages" }],
+                        "settings": {
+                            "politeness": { "domain": { "delay": 0 } },
+                            "crawl": {
+                                "handler": { "concurrency": 1 },
+                                "yield": { "min_documents": 2 },
+                            },
+                        },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            assert_eq!(
+                resumed["result"]["started_as"],
+                json!("resumed"),
+                "{resumed}"
+            );
+            let mid_resume = client
+                .call(
+                    "run.compare_quality",
+                    json!({
+                        "run_id": "resume-live",
+                        "dataset": "pages",
+                        "thresholds": { "min_field_coverage_bps": 5000 }
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            let _ = client
+                .call("run.stop", json!({ "run_id": "resume-live" }), &mut |_| {
+                    Reply::Silent
+                })
+                .await;
+
+            let mixed_history = client
+                .call(
+                    "run.compare_quality",
+                    json!({
+                        "run_id": "cur-drop",
+                        "history_run_ids": ["hist-ok", "missing-run"],
+                        "dataset": "pages",
+                        "fields": ["price"],
+                        "thresholds": { "max_field_drop_bps": 1000 }
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+
+            let incomplete_history = client
+                .call(
+                    "run.compare_quality",
+                    json!({
+                        "run_id": "cur-drop",
+                        "history_run_ids": ["hist-inc"],
+                        "dataset": "pages",
+                        "fields": ["price"],
+                        "thresholds": { "max_field_drop_bps": 1000 }
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+
+            let dup_history = client
+                .call(
+                    "run.compare_quality",
+                    json!({
+                        "run_id": "cur-drop",
+                        "history_run_ids": ["hist-ok", "hist-ok"],
+                        "dataset": "pages",
+                        "fields": ["price"],
+                        "thresholds": { "max_field_drop_bps": 4000 }
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+
+            let zero_drop = client
+                .call(
+                    "run.compare_quality",
+                    json!({
+                        "run_id": "empty-cur",
+                        "history_run_ids": ["empty-hist"],
+                        "dataset": "pages",
+                        "thresholds": { "max_field_drop_bps": 1000 }
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+
+            let unknown_ds = client
+                .call(
+                    "run.compare_quality",
+                    json!({
+                        "run_id": "cur-drop",
+                        "dataset": "does-not-exist",
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+
+            (
+                mid_resume,
+                mixed_history,
+                incomplete_history,
+                dup_history,
+                zero_drop,
+                stopped_cmp,
+                unknown_ds,
+            )
+        },
+    )
+    .0;
+
+    // 1. Mid-resume never leaks stale `stopped` terminal RunReport.
+    assert_eq!(
+        mid_resume["result"]["current"]["lifecycle"],
+        json!("running"),
+        "{mid_resume}"
+    );
+    assert_eq!(
+        mid_resume["result"]["status"],
+        json!("suppressed"),
+        "{mid_resume}"
+    );
+    assert!(
+        mid_resume["result"]["suppressed_reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("current_run_running")),
+        "{mid_resume}"
+    );
+
+    // 2. Stopped Run reports `current_run_stopped` (not `current_run_running`).
+    assert_eq!(
+        stopped_cmp["result"]["status"],
+        json!("suppressed"),
+        "{stopped_cmp}"
+    );
+    assert!(
+        stopped_cmp["result"]["suppressed_reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("current_run_stopped")),
+        "{stopped_cmp}"
+    );
+
+    // 3. Mixed accessible + inaccessible history suppresses instead of rejecting.
+    assert_eq!(
+        mixed_history["result"]["status"],
+        json!("suppressed"),
+        "{mixed_history}"
+    );
+    assert_eq!(
+        mixed_history["result"]["incomplete_coverage"],
+        json!(true),
+        "{mixed_history}"
+    );
+    assert_eq!(
+        mixed_history["result"]["field_coverage"][0]["coverage_bps"],
+        json!(5000),
+        "known counts stay preserved: {mixed_history}"
+    );
+
+    // 4. Incomplete history Run is excluded with `history_incomplete`.
+    assert_eq!(
+        incomplete_history["result"]["status"],
+        json!("suppressed"),
+        "{incomplete_history}"
+    );
+    assert_eq!(
+        incomplete_history["result"]["history"][0]["comparable"],
+        json!(false),
+        "{incomplete_history}"
+    );
+    assert_eq!(
+        incomplete_history["result"]["history"][0]["exclusion_reason"],
+        json!("history_incomplete"),
+        "{incomplete_history}"
+    );
+
+    // 5. Duplicate history_run_ids are deduplicated.
+    assert_eq!(
+        dup_history["result"]["reads_performed"],
+        json!(2),
+        "{dup_history}"
+    );
+    assert_eq!(
+        dup_history["result"]["history"].as_array().map(Vec::len),
+        Some(1),
+        "{dup_history}"
+    );
+    assert_eq!(
+        dup_history["result"]["status"],
+        json!("rejected"),
+        "{dup_history}"
+    );
+
+    // 6. Zero-denominator max_field_drop_bps with empty fields suppresses (never Passed).
+    assert_eq!(
+        zero_drop["result"]["status"],
+        json!("suppressed"),
+        "{zero_drop}"
+    );
+    assert!(
+        zero_drop["result"]["suppressed_reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("zero_denominator")),
+        "{zero_drop}"
+    );
+
+    // 7. Undeclared explicit dataset returns `dataset_unknown`.
+    assert_eq!(
+        unknown_ds["error"]["data"]["code"],
+        json!("dataset_unknown"),
+        "{unknown_ds}"
     );
 }

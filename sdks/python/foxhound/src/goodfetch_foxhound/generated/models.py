@@ -6682,8 +6682,8 @@ class YieldComparisonInput(BaseModel):
     )
     baseline_eligible: bool
     """
-    Whether this ending may advance a Baseline or affect a Schedule failure counter
-    (`false` for `stopped` or `running`).
+    Whether this ending may advance a Baseline (`Finished`, not `Rejected`,
+    and not `Incomplete`).
     """
     completeness: Completeness
     """The Run's Completeness at this ending."""
@@ -6741,6 +6741,7 @@ class YieldReport(BaseModel):
 
     model_config = ConfigDict(
         extra="allow",
+        arbitrary_types_allowed=True,
     )
     comparison: YieldComparisonInput | None = None
     """
@@ -6753,7 +6754,8 @@ class YieldReport(BaseModel):
     identities: list[str] | None = None
     """
     Minimal hashed identity keys of qualifying documents for Partition union aggregation
-    without retaining page content or raw URLs.
+    without retaining page content or raw URLs. Omitted on standalone crawls and bounded
+    by [`MAX_YIELD_REPORT_IDENTITIES`].
     """
     minimum: Annotated[int, Field(ge=0)]
     """Declared minimum useful documents (`crawl.yield.min_documents`)."""
@@ -6761,6 +6763,14 @@ class YieldReport(BaseModel):
     """Final URL normalization rule (`crawl.yield.normalize_url`)."""
     output: str
     """Required output (`crawl.yield.output`)."""
+    pre_yield_verdict: Verdict | None = None
+    """
+    The member Run's local Verdict before this yield check was applied, used during
+    Partition aggregation so stripping member-local yield verdicts never guesses from
+    reason-code strings.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     prior_endings: list[YieldEndingSnapshot] | None = None
     """Distinct prior ending snapshots preserved across stop/resume cycles, oldest first."""
     qualified: Annotated[int | None, Field(ge=0)] = None

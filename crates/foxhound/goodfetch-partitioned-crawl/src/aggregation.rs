@@ -12,16 +12,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime};
 
+use goodfetch_protocol::foxhound::settings::FETCH_BLOCK_CLASSIFICATION;
 use goodfetch_protocol::foxhound::yield_check::{
-    CRAWL_YIELD_MIN_DOCUMENTS, YIELD_EVIDENCE_UNAVAILABLE, YIELD_SHORTFALL, YieldEndingSnapshot,
-    YieldReport, YieldStatus, build_comparison_input,
+    CRAWL_YIELD_MIN_DOCUMENTS, MAX_YIELD_REPORT_IDENTITIES, REPORT_PART_FAILED,
+    YIELD_EVIDENCE_UNAVAILABLE, YIELD_SHORTFALL, YieldEndingSnapshot, YieldReport, YieldStatus,
+    build_comparison_input,
 };
 use goodfetch_protocol::model::ModelTokens;
+use goodfetch_protocol::page::BROWSER_BLOCK_CLASSIFICATION;
 use goodfetch_protocol::run::{
     AppliedLimit, AxisReason, Completeness, KindUsage, Lifecycle, ModelAllowance, ModelCounts,
-    ModelUsage, PluginUsage, ProxyKindBytes, RunId, RunReport, RunUsage, RunWarning, UsageAmount,
-    Verdict,
+    ModelUsage, PluginUsage, ProxyKindBytes, RunId, RunReport, RunUsage, RunWarning,
+    UNCERTAIN_EFFECTS, UsageAmount, Verdict,
 };
+use goodfetch_protocol::settings::SESSION_PAGE_CHECK;
 use serde_json::{Map, Value};
 
 /// Aggregates Partition [`Lifecycle`]s according to ADR 0054.
@@ -448,7 +452,16 @@ fn aggregate_yield_report(
 
     let mut union_identities: BTreeSet<String> = BTreeSet::new();
     let mut prior_endings: Vec<YieldEndingSnapshot> = Vec::new();
+    let mut any_truncated = false;
+    let mut max_member_qualified = 0_u64;
     for yr in member_yields.iter().flatten() {
+        let len_u64 = u64::try_from(yr.identities.len()).unwrap_or(u64::MAX);
+        if let Some(q) = yr.qualified {
+            max_member_qualified = max_member_qualified.max(q);
+            if q > len_u64 {
+                any_truncated = true;
+            }
+        }
         union_identities.extend(yr.identities.iter().cloned());
         for snap in &yr.prior_endings {
             if !prior_endings.iter().any(|existing| {
@@ -463,7 +476,25 @@ fn aggregate_yield_report(
     }
     prior_endings.sort_by_key(|snap| snap.ended_at);
 
-    let (qualified, status, identities) = if any_unavailable {
+    let union_count = u64::try_from(union_identities.len()).unwrap_or(u64::MAX);
+    let bounded_identities = |set: BTreeSet<String>| -> Vec<String> {
+        set.into_iter().take(MAX_YIELD_REPORT_IDENTITIES).collect()
+    };
+
+    // While any Partition is still running, never emit a terminal yield verdict
+    // or mark a running placeholder as `Unavailable` / `NeedsReview` (#4847).
+    let (qualified, status, identities) = if lifecycle == Lifecycle::Running {
+        let q = if any_unavailable {
+            None
+        } else {
+            Some(union_count.max(max_member_qualified))
+        };
+        (
+            q,
+            YieldStatus::Running,
+            bounded_identities(union_identities),
+        )
+    } else if any_unavailable {
         if *verdict == Verdict::Verified {
             *verdict = Verdict::NeedsReview;
         }
@@ -474,36 +505,40 @@ fn aggregate_yield_report(
             call_id: None,
         });
         (None, YieldStatus::Unavailable, Vec::new())
-    } else if lifecycle == Lifecycle::Running {
-        let count = u64::try_from(union_identities.len()).unwrap_or(u64::MAX);
-        (
-            Some(count),
-            YieldStatus::Running,
-            union_identities.into_iter().collect(),
-        )
     } else {
-        let count = u64::try_from(union_identities.len()).unwrap_or(u64::MAX);
-        if count >= template.minimum {
+        let lower_bound = union_count.max(max_member_qualified);
+        if any_truncated && lower_bound < template.minimum {
+            if *verdict == Verdict::Verified {
+                *verdict = Verdict::NeedsReview;
+            }
+            verdict_reasons.push(AxisReason {
+                code: YIELD_EVIDENCE_UNAVAILABLE.to_owned(),
+                message: "Partition yield identity lists reached their transfer bound before reaching the declared minimum, so global deduplicated yield could not be verified.".to_owned(),
+                count: None,
+                call_id: None,
+            });
+            (None, YieldStatus::Unavailable, Vec::new())
+        } else if lower_bound >= template.minimum {
             (
-                Some(count),
+                Some(lower_bound),
                 YieldStatus::Passed,
-                union_identities.into_iter().collect(),
+                bounded_identities(union_identities),
             )
         } else {
             *verdict = Verdict::Rejected;
             verdict_reasons.push(AxisReason {
                 code: YIELD_SHORTFALL.to_owned(),
                 message: format!(
-                    "Committed {count} distinct qualifying document(s) across all Partitions, below the declared minimum of {} (`{}`).",
+                    "Committed {lower_bound} distinct qualifying document(s) across all Partitions, below the declared minimum of {} (`{}`).",
                     template.minimum, CRAWL_YIELD_MIN_DOCUMENTS.name
                 ),
-                count: Some(count),
+                count: Some(lower_bound),
                 call_id: None,
             });
             (
-                Some(count),
+                Some(lower_bound),
                 YieldStatus::Shortfall,
-                union_identities.into_iter().collect(),
+                bounded_identities(union_identities),
             )
         }
     };
@@ -524,6 +559,7 @@ fn aggregate_yield_report(
         qualified,
         status,
         identities,
+        pre_yield_verdict: None,
         prior_endings,
         comparison: Some(comparison),
     }
@@ -558,19 +594,27 @@ fn is_yield_verdict_code(code: &str) -> bool {
 }
 
 fn is_known_needs_review_code(code: &str) -> bool {
-    matches!(
-        code,
-        "fetch.block_classification"
-            | "session.page_check"
-            | "end_not_written"
-            | "uncertain_effects"
-    )
+    code == FETCH_BLOCK_CLASSIFICATION.name
+        || code == BROWSER_BLOCK_CLASSIFICATION.name
+        || code == SESSION_PAGE_CHECK.name
+        || code == UNCERTAIN_EFFECTS
+        || code == REPORT_PART_FAILED
+        || matches!(code, "end_not_written" | "session_recovery_unconfirmed")
 }
 
 /// Computes a member Partition's local verdict excluding member-local yield
 /// reasons (`yield_shortfall` / `yield_evidence_unavailable`), which are
 /// evaluated once globally on the Partition identity union (#4847).
 fn local_non_yield_verdict(report: &RunReport) -> Verdict {
+    if let Some(pre) = report
+        .kind_parts
+        .get("yield_report")
+        .and_then(|raw| serde_json::from_value::<YieldReport>(raw.clone()).ok())
+        .and_then(|yr| yr.pre_yield_verdict)
+    {
+        return pre;
+    }
+
     let had_shortfall = report
         .verdict_reasons
         .iter()
@@ -905,6 +949,7 @@ mod tests {
             qualified,
             status,
             identities,
+            pre_yield_verdict: None,
             prior_endings: Vec::new(),
             comparison: Some(comparison),
         };
@@ -915,7 +960,7 @@ mod tests {
     }
 
     fn doc_ids(range: std::ops::Range<usize>) -> Vec<String> {
-        range.map(|i| format!("{i:064x}")).collect()
+        range.map(|i| format!("{i:032x}")).collect()
     }
 
     #[test]
@@ -1031,7 +1076,6 @@ mod tests {
 
     #[test]
     fn partition_yield_contrasts_unavailable_local_failure_and_incomplete_coverage() {
-        use goodfetch_protocol::foxhound::yield_check::evaluate_missing_keys_decision;
         use goodfetch_protocol::run::AxisReason;
 
         use super::{
@@ -1162,15 +1206,126 @@ mod tests {
             serde_json::from_value(agg_incomplete.kind_parts["yield_report"].clone()).unwrap();
         assert_eq!(yr_inc.status, YieldStatus::Passed);
         assert_eq!(yr_inc.qualified, Some(90));
-        let missing = vec!["prod-1".to_owned(), "prod-2".to_owned()];
-        let decision = evaluate_missing_keys_decision(&yr_inc.comparison.unwrap(), &missing);
-        assert_eq!(decision.missing_keys, missing);
-        assert!(!decision.deletion_permitted);
+        let cmp = yr_inc.comparison.unwrap();
+        assert!(!cmp.eligible_for_deletion_comparison);
+        assert!(!cmp.baseline_eligible);
         assert!(
-            decision
-                .withheld_reasons
+            cmp.withheld_reasons
                 .iter()
                 .any(|r| r == "completeness_incomplete")
         );
+    }
+
+    #[test]
+    fn partition_yield_running_placeholder_and_all_needs_review_codes_preserve_verdict() {
+        use goodfetch_protocol::run::AxisReason;
+
+        use super::{
+            YieldReport, YieldStatus, aggregate_reports_with_availability, running_placeholder,
+        };
+
+        // 1. Live running Partition placeholder (no yield_report + member_unavailable=true)
+        // stays YieldStatus::Running + Verdict::Verified (never Unavailable / NeedsReview).
+        let p0_done = yield_partition_report(
+            "crawl-p0",
+            Lifecycle::Finished,
+            Completeness::Complete,
+            90,
+            doc_ids(0..50),
+            YieldStatus::Shortfall,
+        );
+        let p1_placeholder = running_placeholder(
+            &RunId::parse("crawl-p1").unwrap(),
+            SystemTime::UNIX_EPOCH,
+            RunUsage::default(),
+        );
+        let agg_live = aggregate_reports_with_availability(
+            &RunId::parse("crawl-live-placeholder").unwrap(),
+            &[p0_done, p1_placeholder],
+            true,
+        );
+        assert_eq!(agg_live.lifecycle, Lifecycle::Running);
+        assert_eq!(agg_live.verdict, Verdict::Verified);
+        assert!(agg_live.verdict_reasons.is_empty());
+        let yr_live: YieldReport =
+            serde_json::from_value(agg_live.kind_parts["yield_report"].clone()).unwrap();
+        assert_eq!(yr_live.status, YieldStatus::Running);
+        assert_eq!(yr_live.qualified, None);
+
+        // 2. Live NeedsReview codes (`browser.block_classification`, `session_recovery_unconfirmed`)
+        // stay NeedsReview (never falsely escalated to Rejected) when global union passes.
+        for code in [
+            "browser.block_classification",
+            "session_recovery_unconfirmed",
+            super::REPORT_PART_FAILED,
+        ] {
+            let mut p0_nr = yield_partition_report(
+                "crawl-p0",
+                Lifecycle::Finished,
+                Completeness::Complete,
+                90,
+                doc_ids(0..50),
+                YieldStatus::Shortfall,
+            );
+            p0_nr.verdict_reasons.push(AxisReason {
+                code: code.to_owned(),
+                message: format!("{code} active"),
+                count: None,
+                call_id: None,
+            });
+            let p1_half = yield_partition_report(
+                "crawl-p1",
+                Lifecycle::Finished,
+                Completeness::Complete,
+                90,
+                doc_ids(40..90),
+                YieldStatus::Shortfall,
+            );
+            let agg = aggregate_reports(
+                &RunId::parse("crawl-nr-preserve").unwrap(),
+                &[p0_nr, p1_half],
+            );
+            assert_eq!(
+                agg.verdict,
+                Verdict::NeedsReview,
+                "code `{code}` must stay NeedsReview, not Rejected"
+            );
+        }
+
+        // 3. `pre_yield_verdict` on YieldReport preserves even an unknown future NeedsReview code.
+        let mut p0_future = yield_partition_report(
+            "crawl-p0",
+            Lifecycle::Finished,
+            Completeness::Complete,
+            90,
+            doc_ids(0..50),
+            YieldStatus::Shortfall,
+        );
+        p0_future.verdict_reasons.push(AxisReason {
+            code: "future_review_check".to_owned(),
+            message: "future review check".to_owned(),
+            count: None,
+            call_id: None,
+        });
+        let mut yr_future: YieldReport =
+            serde_json::from_value(p0_future.kind_parts["yield_report"].clone()).unwrap();
+        yr_future.pre_yield_verdict = Some(Verdict::NeedsReview);
+        p0_future.kind_parts.insert(
+            "yield_report".to_owned(),
+            serde_json::to_value(yr_future).unwrap(),
+        );
+        let p1_half = yield_partition_report(
+            "crawl-p1",
+            Lifecycle::Finished,
+            Completeness::Complete,
+            90,
+            doc_ids(40..90),
+            YieldStatus::Shortfall,
+        );
+        let agg_future = aggregate_reports(
+            &RunId::parse("crawl-future-nr").unwrap(),
+            &[p0_future, p1_half],
+        );
+        assert_eq!(agg_future.verdict, Verdict::NeedsReview);
     }
 }

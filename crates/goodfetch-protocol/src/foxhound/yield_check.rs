@@ -49,11 +49,19 @@ pub const YIELD_EVIDENCE_UNAVAILABLE: &str = "yield_evidence_unavailable";
 /// or parse (`incomplete`, counted once per affected source).
 pub const SOURCE_FAILED: &str = "source_failed";
 
+/// Verdict reason code when a report component could not be read (`needs_review`
+/// unless another check already rejected; spec #4752, #4846).
+pub const REPORT_PART_FAILED: &str = "report_part_failed";
+
+/// Upper bound on identity digests carried in [`YieldReport::identities`] for
+/// cross-Partition union aggregation (STYLE.md / ADR 0040 collection bound).
+pub const MAX_YIELD_REPORT_IDENTITIES: usize = 65_536;
+
 /// `crawl.yield.min_documents` (spec #4752, #4846).
 pub const CRAWL_YIELD_MIN_DOCUMENTS: Setting = Setting {
     name: "crawl.yield.min_documents",
     description: "Optional minimum number of distinct qualifying documents a crawl must commit to pass its Success check. Fixed for the Run; absent (`null`) disables yield tracking with zero overhead.",
-    kind: ValueKind::Count,
+    kind: ValueKind::CountFromOne,
     default: null,
     clearable: true,
     authority: Authority::Every,
@@ -178,26 +186,11 @@ pub struct YieldComparisonInput {
     /// missing-Record deletion comparison (never authorizes deletion by itself).
     #[schemars(extend("arrived_in" = "0.1"))]
     pub eligible_for_deletion_comparison: bool,
-    /// Whether this ending may advance a Baseline or affect a Schedule failure counter
-    /// (`false` for `stopped` or `running`).
+    /// Whether this ending may advance a Baseline (`Finished`, not `Rejected`,
+    /// and not `Incomplete`).
     #[schemars(extend("arrived_in" = "0.1"))]
     pub baseline_eligible: bool,
     /// Reasons withholding deletion eligibility or Baseline advancement.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub withheld_reasons: Vec<String>,
-}
-
-/// Downstream missing-keys comparison decision evaluated from a [`YieldComparisonInput`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct MissingKeysDecision {
-    /// The unchanged missing keys observed for investigation regardless of deletion eligibility.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub missing_keys: Vec<String>,
-    /// Whether downstream soft deletion is permitted by the crawl's coverage and yield proof.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub deletion_permitted: bool,
-    /// Reasons deletion was withheld, empty when permitted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub withheld_reasons: Vec<String>,
@@ -227,10 +220,17 @@ pub struct YieldReport {
     #[schemars(extend("arrived_in" = "0.1"))]
     pub status: YieldStatus,
     /// Minimal hashed identity keys of qualifying documents for Partition union aggregation
-    /// without retaining page content or raw URLs.
+    /// without retaining page content or raw URLs. Omitted on standalone crawls and bounded
+    /// by [`MAX_YIELD_REPORT_IDENTITIES`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub identities: Vec<String>,
+    /// The member Run's local Verdict before this yield check was applied, used during
+    /// Partition aggregation so stripping member-local yield verdicts never guesses from
+    /// reason-code strings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub pre_yield_verdict: Option<Verdict>,
     /// Distinct prior ending snapshots preserved across stop/resume cycles, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("arrived_in" = "0.1"))]
@@ -258,7 +258,9 @@ pub fn build_comparison_input(
     if completeness != Completeness::Complete {
         withheld_reasons.push(format!("completeness_{}", completeness.as_str()));
     }
-    if *verdict != Verdict::Verified {
+    // Unrelated `NeedsReview` reasons do not veto deletion comparison (#4752);
+    // unavailable yield evidence is withheld explicitly below via `YieldStatus::Unavailable`.
+    if *verdict == Verdict::Rejected {
         withheld_reasons.push(format!("verdict_{}", verdict.as_str()));
     }
     match yield_status {
@@ -268,7 +270,9 @@ pub fn build_comparison_input(
         YieldStatus::Passed | YieldStatus::NotDeclared => {}
     }
     let eligible_for_deletion_comparison = withheld_reasons.is_empty();
-    let baseline_eligible = !matches!(lifecycle, Lifecycle::Stopped | Lifecycle::Running);
+    let baseline_eligible = lifecycle == Lifecycle::Finished
+        && *verdict != Verdict::Rejected
+        && completeness != Completeness::Incomplete;
     YieldComparisonInput {
         lifecycle,
         verdict: verdict.clone(),
@@ -279,25 +283,6 @@ pub fn build_comparison_input(
         eligible_for_deletion_comparison,
         baseline_eligible,
         withheld_reasons,
-    }
-}
-
-/// Evaluates a downstream missing-keys deletion guard against `input`, always
-/// preserving the unchanged `missing_keys` for investigation while withholding
-/// deletion unless `input.eligible_for_deletion_comparison` is true.
-#[must_use]
-pub fn evaluate_missing_keys_decision(
-    input: &YieldComparisonInput,
-    missing_keys: &[String],
-) -> MissingKeysDecision {
-    MissingKeysDecision {
-        missing_keys: missing_keys.to_vec(),
-        deletion_permitted: input.eligible_for_deletion_comparison,
-        withheld_reasons: if input.eligible_for_deletion_comparison {
-            Vec::new()
-        } else {
-            input.withheld_reasons.clone()
-        },
     }
 }
 
@@ -324,3 +309,98 @@ pub const ENTRIES: Entries = Entries {
         arrived_in: ARRIVED_IN,
     }],
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_comparison_input_respects_baseline_and_deletion_rules() {
+        // Unrelated NeedsReview does NOT veto deletion comparison and permits Baseline (#4752).
+        let unrelated_review = build_comparison_input(
+            Lifecycle::Finished,
+            &Verdict::NeedsReview,
+            Completeness::Complete,
+            Some(10),
+            Some(10),
+            YieldStatus::Passed,
+        );
+        assert!(unrelated_review.eligible_for_deletion_comparison);
+        assert!(unrelated_review.baseline_eligible);
+        assert!(unrelated_review.withheld_reasons.is_empty());
+
+        // Unavailable yield evidence withholds deletion while still permitting Baseline.
+        let unavail = build_comparison_input(
+            Lifecycle::Finished,
+            &Verdict::NeedsReview,
+            Completeness::Complete,
+            Some(10),
+            None,
+            YieldStatus::Unavailable,
+        );
+        assert!(!unavail.eligible_for_deletion_comparison);
+        assert!(unavail.baseline_eligible);
+        assert_eq!(unavail.withheld_reasons, vec![YIELD_EVIDENCE_UNAVAILABLE]);
+
+        // Unverified coverage permits Baseline without authorizing deletion.
+        let unverified = build_comparison_input(
+            Lifecycle::Finished,
+            &Verdict::Verified,
+            Completeness::Unverified,
+            Some(10),
+            Some(10),
+            YieldStatus::Passed,
+        );
+        assert!(!unverified.eligible_for_deletion_comparison);
+        assert!(unverified.baseline_eligible);
+        assert_eq!(unverified.withheld_reasons, vec!["completeness_unverified"]);
+
+        // Failed, Rejected, and Incomplete are neither Baseline-eligible nor deletion-eligible.
+        for case in [
+            build_comparison_input(
+                Lifecycle::Failed,
+                &Verdict::Verified,
+                Completeness::Complete,
+                None,
+                None,
+                YieldStatus::NotDeclared,
+            ),
+            build_comparison_input(
+                Lifecycle::Finished,
+                &Verdict::Rejected,
+                Completeness::Complete,
+                Some(10),
+                Some(5),
+                YieldStatus::Shortfall,
+            ),
+            build_comparison_input(
+                Lifecycle::Finished,
+                &Verdict::Verified,
+                Completeness::Incomplete,
+                Some(10),
+                Some(10),
+                YieldStatus::Passed,
+            ),
+            build_comparison_input(
+                Lifecycle::Stopped,
+                &Verdict::Verified,
+                Completeness::Incomplete,
+                Some(10),
+                Some(5),
+                YieldStatus::Shortfall,
+            ),
+            build_comparison_input(
+                Lifecycle::Running,
+                &Verdict::Verified,
+                Completeness::Complete,
+                Some(10),
+                Some(5),
+                YieldStatus::Running,
+            ),
+        ] {
+            assert!(!case.baseline_eligible, "{case:?}");
+            assert!(!case.eligible_for_deletion_comparison, "{case:?}");
+            assert!(!case.withheld_reasons.is_empty(), "{case:?}");
+        }
+    }
+}

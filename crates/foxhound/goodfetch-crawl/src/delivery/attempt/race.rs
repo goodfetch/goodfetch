@@ -211,7 +211,7 @@ impl On<'_> {
                 })
                 .await;
                 if let Some(ref resp) = response {
-                    self.lease.set_final_url(resp.url.clone());
+                    self.lease.set_final_url(&resp.url);
                 }
                 let forwarded = match &response {
                     Some(response) => tiers.browser_forwarded(&page_id, response).await,
@@ -290,7 +290,7 @@ impl On<'_> {
         })
         .await;
         if let Some(ref resp) = facts.response {
-            self.lease.set_final_url(resp.url.clone());
+            self.lease.set_final_url(&resp.url);
         }
         let answer = first.handle(page_id, FetchTier::Http, facts.response).await;
         let escalated = self.escalated(served.close());

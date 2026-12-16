@@ -283,53 +283,10 @@ impl Module {
         path: &str,
     ) -> Result<String> {
         let name = class_name(scope, path);
-        let summary = if path.is_empty() {
-            format!("{}\n\n{THREE_STATES}", scope.doc)
-        } else {
-            format!("The `{path}` settings of `{}`.", scope.name)
-        };
-        if level.keys().all(|segment| key(segment)) {
-            let mut class = format!(
-                "class {name}(TypedDict):\n{}",
-                docstring("    ", &summary, Stability::Stable, None)
-            );
-            for (segment, node) in level {
-                let at = if path.is_empty() {
-                    segment.clone()
-                } else {
-                    format!("{path}.{segment}")
-                };
-                self.imports.insert(("typing", "NotRequired"));
-                match node {
-                    Node::Setting(setting) => {
-                        let annotation = self
-                            .value_type(setting)
-                            .with_context(|| format!("typing the setting `{}`", setting.name))?;
-                        let described = if setting.description.is_empty() {
-                            format!("`{}`.", setting.name)
-                        } else {
-                            format!("{}\n\n`{}`.", setting.description, setting.name)
-                        };
-                        let _ = write!(
-                            class,
-                            "\n    {segment}: NotRequired[{annotation}]\n{}",
-                            docstring(
-                                "    ",
-                                &described,
-                                Stability::Stable,
-                                setting.deprecated.as_ref()
-                            )
-                        );
-                    }
-                    Node::Area(children) => {
-                        let child = self.area(children, scope, &at)?;
-                        let _ = write!(class, "\n    {segment}: NotRequired[{child}]\n");
-                    }
-                }
-            }
-            self.define(&name, class)?;
-        } else {
-            // Functional TypedDict form for areas with a Python keyword segment (e.g. `yield`).
+        let has_keywords = level.keys().any(|segment| !key(segment));
+        let has_regular = level.keys().any(|segment| key(segment));
+        if has_keywords && !has_regular {
+            // Functional TypedDict form when every segment is a Python keyword (e.g. `yield`).
             let mut fields = String::new();
             for (segment, node) in level {
                 let at = if path.is_empty() {
@@ -352,7 +309,83 @@ impl Module {
             }
             let def = format!("{name} = TypedDict(\n    \"{name}\",\n    {{\n{fields}    }},\n)\n");
             self.define(&name, def)?;
+            return Ok(name);
         }
+
+        let base = if has_keywords {
+            let kw_name = format!("_{name}Keywords");
+            let mut fields = String::new();
+            for (segment, node) in level.iter().filter(|(segment, _)| !key(segment)) {
+                let at = if path.is_empty() {
+                    segment.clone()
+                } else {
+                    format!("{path}.{segment}")
+                };
+                ensure!(
+                    is_identifier(segment),
+                    "`{at}` has a segment a `TypedDict` cannot declare"
+                );
+                self.imports.insert(("typing", "NotRequired"));
+                let annotation = match node {
+                    Node::Setting(setting) => self
+                        .value_type(setting)
+                        .with_context(|| format!("typing the setting `{}`", setting.name))?,
+                    Node::Area(children) => self.area(children, scope, &at)?,
+                };
+                let _ = writeln!(fields, "        \"{segment}\": NotRequired[{annotation}],");
+            }
+            let kw_def =
+                format!("{kw_name} = TypedDict(\n    \"{kw_name}\",\n    {{\n{fields}    }},\n)\n");
+            self.define(&kw_name, kw_def)?;
+            kw_name
+        } else {
+            "TypedDict".to_owned()
+        };
+
+        let summary = if path.is_empty() {
+            format!("{}\n\n{THREE_STATES}", scope.doc)
+        } else {
+            format!("The `{path}` settings of `{}`.", scope.name)
+        };
+        let mut class = format!(
+            "class {name}({base}):\n{}",
+            docstring("    ", &summary, Stability::Stable, None)
+        );
+        for (segment, node) in level.iter().filter(|(segment, _)| key(segment)) {
+            let at = if path.is_empty() {
+                segment.clone()
+            } else {
+                format!("{path}.{segment}")
+            };
+            self.imports.insert(("typing", "NotRequired"));
+            match node {
+                Node::Setting(setting) => {
+                    let annotation = self
+                        .value_type(setting)
+                        .with_context(|| format!("typing the setting `{}`", setting.name))?;
+                    let described = if setting.description.is_empty() {
+                        format!("`{}`.", setting.name)
+                    } else {
+                        format!("{}\n\n`{}`.", setting.description, setting.name)
+                    };
+                    let _ = write!(
+                        class,
+                        "\n    {segment}: NotRequired[{annotation}]\n{}",
+                        docstring(
+                            "    ",
+                            &described,
+                            Stability::Stable,
+                            setting.deprecated.as_ref()
+                        )
+                    );
+                }
+                Node::Area(children) => {
+                    let child = self.area(children, scope, &at)?;
+                    let _ = write!(class, "\n    {segment}: NotRequired[{child}]\n");
+                }
+            }
+        }
+        self.define(&name, class)?;
         Ok(name)
     }
 
@@ -533,32 +566,16 @@ impl Module {
             .and_then(Value::as_array)
             .map(|names| names.iter().filter_map(Value::as_str).collect())
             .unwrap_or_default();
-        let summary = object
-            .get("description")
-            .and_then(Value::as_str)
-            .map_or_else(|| format!("A value of `{owner}`."), str::to_owned);
-        if properties.keys().all(|name| key(name)) {
-            let mut class = format!(
-                "class {owner}(TypedDict):\n{}",
-                docstring("    ", &summary, Stability::Stable, None)
-            );
-            for (name, schema) in properties {
-                let arms = self.arms(schema, &format!("{owner}{}", pascal(name)), setting)?;
-                let mut annotation = self.union(arms);
-                if !required.contains(&name.as_str()) {
-                    self.imports.insert(("typing", "NotRequired"));
-                    annotation = format!("NotRequired[{annotation}]");
-                }
-                let _ = write!(class, "\n    {name}: {annotation}\n");
-                if let Some(description) = schema.get("description").and_then(Value::as_str) {
-                    class.push_str(&docstring("    ", description, Stability::Stable, None));
-                }
-            }
-            self.define(owner, class)?;
-        } else {
-            // Functional TypedDict form for keys that are Python keywords (e.g. `from`).
+        let has_keywords = properties.keys().any(|name| !key(name));
+        let has_regular = properties.keys().any(|name| key(name));
+        if has_keywords && !has_regular {
+            // Functional TypedDict form when every key is a Python keyword (e.g. `from`).
             let mut fields = String::new();
             for (name, schema) in properties {
+                ensure!(
+                    is_identifier(name),
+                    "`{setting}` has an object key `{name}` a `TypedDict` cannot declare"
+                );
                 let arms = self.arms(schema, &format!("{owner}{}", pascal(name)), setting)?;
                 let mut annotation = self.union(arms);
                 if !required.contains(&name.as_str()) {
@@ -567,9 +584,57 @@ impl Module {
                 }
                 let _ = writeln!(fields, "        \"{name}\": {annotation},");
             }
-            let def = format!("{owner} = TypedDict(\n    \"{owner}\",\n    {{\n{fields}    }},\n)");
+            let def =
+                format!("{owner} = TypedDict(\n    \"{owner}\",\n    {{\n{fields}    }},\n)\n");
             self.define(owner, def)?;
+            return Ok(owner.to_owned());
         }
+
+        let base = if has_keywords {
+            let kw_name = format!("_{owner}Keywords");
+            let mut fields = String::new();
+            for (name, schema) in properties.iter().filter(|(name, _)| !key(name)) {
+                ensure!(
+                    is_identifier(name),
+                    "`{setting}` has an object key `{name}` a `TypedDict` cannot declare"
+                );
+                let arms = self.arms(schema, &format!("{owner}{}", pascal(name)), setting)?;
+                let mut annotation = self.union(arms);
+                if !required.contains(&name.as_str()) {
+                    self.imports.insert(("typing", "NotRequired"));
+                    annotation = format!("NotRequired[{annotation}]");
+                }
+                let _ = writeln!(fields, "        \"{name}\": {annotation},");
+            }
+            let kw_def =
+                format!("{kw_name} = TypedDict(\n    \"{kw_name}\",\n    {{\n{fields}    }},\n)\n");
+            self.define(&kw_name, kw_def)?;
+            kw_name
+        } else {
+            "TypedDict".to_owned()
+        };
+
+        let summary = object
+            .get("description")
+            .and_then(Value::as_str)
+            .map_or_else(|| format!("A value of `{owner}`."), str::to_owned);
+        let mut class = format!(
+            "class {owner}({base}):\n{}",
+            docstring("    ", &summary, Stability::Stable, None)
+        );
+        for (name, schema) in properties.iter().filter(|(name, _)| key(name)) {
+            let arms = self.arms(schema, &format!("{owner}{}", pascal(name)), setting)?;
+            let mut annotation = self.union(arms);
+            if !required.contains(&name.as_str()) {
+                self.imports.insert(("typing", "NotRequired"));
+                annotation = format!("NotRequired[{annotation}]");
+            }
+            let _ = write!(class, "\n    {name}: {annotation}\n");
+            if let Some(description) = schema.get("description").and_then(Value::as_str) {
+                class.push_str(&docstring("    ", description, Stability::Stable, None));
+            }
+        }
+        self.define(owner, class)?;
         Ok(owner.to_owned())
     }
 }

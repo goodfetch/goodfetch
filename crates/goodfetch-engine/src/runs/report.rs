@@ -48,6 +48,11 @@ const PAID_FETCH: &str = "paid_fetch";
 /// (ADR 0029, issue 2549).
 pub(super) const END_NOT_WRITTEN: &str = "end_not_written";
 
+/// The Verdict reason code when a [`ReportPart`] failed to read its component
+/// of the Run's report (`needs_review` unless another check already rejected;
+/// spec #4752, #4846).
+pub(super) const REPORT_PART_FAILED: &str = "report_part_failed";
+
 /// What an area adds to a Run's report when the Run ends (ADR 0102), such
 /// as a crawl's `requests` and `records`, the Plan's report or the Plugins
 /// that ran: given through its composition value, it reads the Run's
@@ -185,7 +190,15 @@ pub(super) fn assemble(
     }
     for part in parts {
         if let Err(error) = part.fill(connection, &mut report) {
-            tracing::warn!(%error, run_id = %report.run_id, "a part of the Run's report could not be read; the report goes without it");
+            tracing::warn!(%error, run_id = %report.run_id, "a part of the Run's report could not be read; marking review required");
+            report.needs_review(AxisReason {
+                code: REPORT_PART_FAILED.to_owned(),
+                message: format!(
+                    "A component of the Run's report could not be read, so the Verdict requires review: {error}"
+                ),
+                count: None,
+                call_id: None,
+            });
         }
     }
     let uncertain = report.uncertain_effects.as_ref().map_or(0, Vec::len);
@@ -219,7 +232,7 @@ pub(super) fn snapshot(
 ) -> rusqlite::Result<Option<RunReport>> {
     let row = connection
         .prepare_cached(
-            "SELECT kind, lifecycle, stop_reason, started_at, policy_version, weakened, report FROM run",
+            "SELECT kind, lifecycle, stop_reason, started_at, policy_version, weakened, report, ended_at FROM run",
         )?
         .query_row([], |row| {
             Ok((
@@ -230,6 +243,7 @@ pub(super) fn snapshot(
                 row.get::<_, Option<String>>(4)?,
                 row.get::<_, String>(5)?,
                 row.get::<_, Option<String>>(6)?,
+                row.get::<_, Option<crate::StoredTime>>(7)?,
             ))
         })
         .optional()?;
@@ -241,11 +255,15 @@ pub(super) fn snapshot(
         policy_version,
         weakened_raw,
         stored_report,
+        ended_at,
     )) = row
     else {
         return Ok(None);
     };
-    if let Some(stored) = stored_report {
+    if ended_at.is_some()
+        && lifecycle_raw != Lifecycle::Running.as_str()
+        && let Some(stored) = stored_report
+    {
         let report: RunReport = serde_json::from_str(&stored).map_err(|error| {
             rusqlite::Error::FromSqlConversionFailure(
                 6,

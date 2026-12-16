@@ -2456,7 +2456,7 @@ impl On<'_> {
         } = facts;
         let url = response.as_ref().map(|response| response.url.clone());
         if let Some(ref final_url) = url {
-            self.lease.set_final_url(final_url.clone());
+            self.lease.set_final_url(final_url);
         }
         let params = self.params(choice.tier.clone(), page_id.clone(), response);
         let answer = self.page_ready(&params).await;
@@ -2573,7 +2573,7 @@ impl On<'_> {
         served.close().await;
         let final_url = ended_at.or(url);
         if let Some(ref final_url) = final_url {
-            self.lease.set_final_url(final_url.clone());
+            self.lease.set_final_url(final_url);
         }
         Ok(HttpRun {
             answer,
@@ -3412,8 +3412,8 @@ impl On<'_> {
         }
         let ended_at = tiers.browser_ended_at(&page_id);
         if let Some(final_url) = ended_at
-            .clone()
-            .or_else(|| document.as_ref().map(|doc| doc.response.url.clone()))
+            .as_deref()
+            .or_else(|| document.as_ref().map(|doc| doc.response.url.as_str()))
         {
             lease.set_final_url(final_url);
         }

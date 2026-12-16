@@ -39288,7 +39288,7 @@
       "properties": {
         "baseline_eligible": {
           "arrived_in": "0.1",
-          "description": "Whether this ending may advance a Baseline or affect a Schedule failure counter\n(`false` for `stopped` or `running`).",
+          "description": "Whether this ending may advance a Baseline (`Finished`, not `Rejected`,\nand not `Incomplete`).",
           "type": "boolean"
         },
         "completeness": {
@@ -39425,7 +39425,7 @@
         },
         "identities": {
           "arrived_in": "0.1",
-          "description": "Minimal hashed identity keys of qualifying documents for Partition union aggregation\nwithout retaining page content or raw URLs.",
+          "description": "Minimal hashed identity keys of qualifying documents for Partition union aggregation\nwithout retaining page content or raw URLs. Omitted on standalone crawls and bounded\nby [`MAX_YIELD_REPORT_IDENTITIES`].",
           "items": {
             "type": "string"
           },
@@ -39447,6 +39447,18 @@
           "arrived_in": "0.1",
           "description": "Required output (`crawl.yield.output`).",
           "type": "string"
+        },
+        "pre_yield_verdict": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Verdict"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The member Run's local Verdict before this yield check was applied, used during\nPartition aggregation so stripping member-local yield verdicts never guesses from\nreason-code strings."
         },
         "prior_endings": {
           "arrived_in": "0.1",
@@ -52588,7 +52600,7 @@
           "run"
         ],
         "value": {
-          "minimum": 0,
+          "minimum": 1,
           "type": "integer"
         },
         "weakening": null,

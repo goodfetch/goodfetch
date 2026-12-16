@@ -361,6 +361,14 @@ class ConnectionCleanUpSettings(TypedDict):
     """
 
 
+_CodeSourcesEntryKeywords = TypedDict(
+    "_CodeSourcesEntryKeywords",
+    {
+        "from": NotRequired[str | None],
+    },
+)
+
+
 class CodeSourcesImap(TypedDict):
     """An IMAP mailbox, reading recent messages over TCP or TLS."""
 
@@ -477,15 +485,24 @@ class CodeSourcesTwilio(TypedDict):
     type: Literal["twilio"]
 
 
-CodeSourcesEntry = TypedDict(
-    "CodeSourcesEntry",
-    {
-        "from": NotRequired[str | None],
-        "kind": CodeSourcesImap | CodeSourcesGmail | CodeSourcesMicrosoftGraph | CodeSourcesWebhook | CodeSourcesEndpoint | CodeSourcesTwilio,
-        "pattern": NotRequired[str | None],
-        "window": NotRequired[int],
-    },
-)
+class CodeSourcesEntry(_CodeSourcesEntryKeywords):
+    """One configured email or SMS two-factor code source (`code_sources.<name>`,
+    ADRs 0006 and 0092).
+    """
+
+    kind: CodeSourcesImap | CodeSourcesGmail | CodeSourcesMicrosoftGraph | CodeSourcesWebhook | CodeSourcesEndpoint | CodeSourcesTwilio
+    """How one-time codes are fetched from this source."""
+
+    pattern: NotRequired[str | None]
+    """Optional regular expression extracting the one-time code (capture group
+    1 if present, else the full match). Defaults to a 4-to-8-digit code.
+    """
+
+    window: NotRequired[int]
+    """How long around the login attempt a code is accepted, in whole
+    milliseconds (ADR 0080); defaults to 5 minutes (`300000`).
+    """
+
 
 class ConnectionConnectionSettings(TypedDict):
     """The `connection` settings of `Settings`."""

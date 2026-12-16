@@ -17,8 +17,8 @@ use goodfetch_protocol::foxhound::outcomes::DatasetRecords;
 use goodfetch_protocol::foxhound::settings::DATASET_RECORDS;
 use goodfetch_protocol::foxhound::yield_check::{
     CRAWL_YIELD_ELIGIBILITY, CRAWL_YIELD_MIN_DOCUMENTS, CRAWL_YIELD_NORMALIZE_URL,
-    CRAWL_YIELD_OUTPUT, YIELD_EVIDENCE_UNAVAILABLE, YIELD_SHORTFALL, YieldEndingSnapshot,
-    YieldReport, YieldStatus, build_comparison_input,
+    CRAWL_YIELD_OUTPUT, MAX_YIELD_REPORT_IDENTITIES, YIELD_EVIDENCE_UNAVAILABLE, YIELD_SHORTFALL,
+    YieldEndingSnapshot, YieldReport, YieldStatus, build_comparison_input,
 };
 use goodfetch_protocol::run::{AxisReason, Lifecycle, RunReport, Verdict};
 use goodfetch_protocol::settings::{
@@ -454,7 +454,7 @@ fn validate_declared_yield(
                     enable_records_fix,
                 ));
             }
-            if name != "default" && !datasets.declarations().iter().any(|d| d.name == *name) {
+            if !datasets.declarations().iter().any(|d| d.name == *name) {
                 return Err(setting_not_applicable(
                     CRAWL_YIELD_OUTPUT.name,
                     format!(
@@ -489,9 +489,7 @@ fn validate_declared_yield(
         _ => {}
     }
 
-    if let YieldEligibility::Labels(required) = eligibility
-        && !labels.is_empty()
-    {
+    if let YieldEligibility::Labels(required) = eligibility {
         for label in required {
             if !labels.contains_key(label) {
                 return Err(setting_not_applicable(
@@ -513,10 +511,12 @@ fn validate_declared_yield(
 }
 
 /// Inserts a qualifying document's minimal hashed identity inside the caller's
-/// existing commit transaction (0 extra syncs, 0 extra batches).
+/// existing commit transaction (0 extra syncs, 0 extra batches), scoped to
+/// `domain_key` for bounded per-domain handoff export.
 pub(crate) fn record_useful_document(
     connection: &Connection,
     policy: &YieldPolicy,
+    domain_key: &str,
     final_url: &str,
     ended_at: SystemTime,
 ) -> rusqlite::Result<()> {
@@ -526,46 +526,102 @@ pub(crate) fn record_useful_document(
         .map_or(0_i64, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
     connection
         .prepare_cached(
-            "INSERT OR IGNORE INTO useful_documents (identity, recorded_at) VALUES (?1, ?2)",
+            "INSERT OR IGNORE INTO useful_documents (identity, recorded_at, domain_key)
+             VALUES (?1, ?2, ?3)",
         )?
-        .execute((&identity, recorded_at))?;
+        .execute((&identity, recorded_at, domain_key))?;
     Ok(())
 }
 
-/// Installs transferred minimal hashed identities during Partition domain
-/// handoff inside the existing handoff transaction (0 extra syncs/batches).
-/// Does nothing when `identities` is empty.
+/// Installs transferred minimal hashed identities for `domain_key` during
+/// Partition domain handoff inside the existing handoff transaction (0 extra
+/// syncs/batches). Does nothing when `identities` is empty.
 pub(crate) fn insert_identities(
     connection: &Connection,
+    domain_key: &str,
     identities: &[String],
 ) -> rusqlite::Result<()> {
     if identities.is_empty() {
         return Ok(());
     }
     let mut stmt = connection.prepare_cached(
-        "INSERT OR IGNORE INTO useful_documents (identity, recorded_at) VALUES (?1, 0)",
+        "INSERT OR IGNORE INTO useful_documents (identity, recorded_at, domain_key)
+         VALUES (?1, 0, ?2)",
     )?;
     for identity in identities {
-        stmt.execute([identity.as_str()])?;
+        stmt.execute((identity.as_str(), domain_key))?;
     }
     Ok(())
 }
 
-/// Reads all recorded minimal identity digests in deterministic sorted order.
-pub(crate) fn read_identities(connection: &Connection) -> rusqlite::Result<Vec<String>> {
-    let exists = connection
-        .prepare_cached(
-            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'useful_documents'",
-        )?
+fn has_table(connection: &Connection, name: &str) -> rusqlite::Result<bool> {
+    Ok(connection
+        .prepare_cached("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1")?
+        .query_row([name], |_| Ok(()))
+        .optional()?
+        .is_some())
+}
+
+fn is_partition_member(connection: &Connection) -> rusqlite::Result<bool> {
+    if !has_table(connection, "partitioned_crawl_membership")? {
+        return Ok(false);
+    }
+    Ok(connection
+        .prepare_cached("SELECT 1 FROM partitioned_crawl_membership WHERE id = 1")?
         .query_row([], |_| Ok(()))
         .optional()?
-        .is_some();
-    if !exists {
+        .is_some())
+}
+
+/// Reads recorded minimal identity digests scoped to `domain_key` in
+/// deterministic sorted order (returns empty when `useful_documents` is absent).
+pub(crate) fn read_domain_identities(
+    connection: &Connection,
+    domain_key: &str,
+) -> rusqlite::Result<Vec<String>> {
+    if !has_table(connection, "useful_documents")? {
+        return Ok(Vec::new());
+    }
+    connection
+        .prepare_cached(
+            "SELECT identity FROM useful_documents WHERE domain_key = ?1 ORDER BY identity",
+        )?
+        .query_map([domain_key], |row| row.get::<_, String>(0))?
+        .collect()
+}
+
+/// Reads all recorded minimal identity digests in deterministic sorted order
+/// (returns empty when `useful_documents` is absent; used for tests/offline reads).
+pub(crate) fn read_identities(connection: &Connection) -> rusqlite::Result<Vec<String>> {
+    if !has_table(connection, "useful_documents")? {
         return Ok(Vec::new());
     }
     connection
         .prepare_cached("SELECT identity FROM useful_documents ORDER BY identity")?
         .query_map([], |row| row.get::<_, String>(0))?
+        .collect()
+}
+
+/// Reads the exact count of recorded qualifying documents when `useful_documents`
+/// exists; returns `Ok(None)` when the table is missing so missing evidence is
+/// reported as `Unavailable` rather than invented as proven zero (#4846).
+fn read_qualified_count_required(connection: &Connection) -> rusqlite::Result<Option<u64>> {
+    if !has_table(connection, "useful_documents")? {
+        return Ok(None);
+    }
+    let count: i64 = connection
+        .prepare_cached("SELECT COUNT(*) FROM useful_documents")?
+        .query_row([], |row| row.get(0))?;
+    Ok(Some(u64::try_from(count).unwrap_or(0)))
+}
+
+/// Reads at most `limit` identity digests in deterministic sorted order for
+/// bounded Partition union aggregation (STYLE.md / ADR 0040).
+fn read_identities_bounded(connection: &Connection, limit: usize) -> rusqlite::Result<Vec<String>> {
+    let cap = i64::try_from(limit).unwrap_or(i64::MAX);
+    connection
+        .prepare_cached("SELECT identity FROM useful_documents ORDER BY identity LIMIT ?1")?
+        .query_map([cap], |row| row.get::<_, String>(0))?
         .collect()
 }
 
@@ -597,7 +653,8 @@ pub(crate) fn read_prior_endings(
 }
 
 /// Persists a terminal ending snapshot inside the existing run-end transaction
-/// (when the connection is writable), deduplicating by `(ended_at_ms, lifecycle)`.
+/// (when the connection is writable), deduplicating identical snapshots while
+/// keeping distinct stop/resume endings that occur within the same millisecond.
 fn record_ending(connection: &Connection, snapshot: &YieldEndingSnapshot) -> rusqlite::Result<()> {
     if connection.is_readonly(rusqlite::MAIN_DB).unwrap_or(true) {
         return Ok(());
@@ -606,17 +663,22 @@ fn record_ending(connection: &Connection, snapshot: &YieldEndingSnapshot) -> rus
         .ended_at
         .duration_since(UNIX_EPOCH)
         .map_or(0_i64, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+    let json = serde_json::to_string(snapshot).expect("invariant: YieldEndingSnapshot encodes");
     let exists = connection
         .prepare_cached(
-            "SELECT 1 FROM yield_endings WHERE ended_at = ?1 AND lifecycle = ?2 LIMIT 1",
+            "SELECT 1 FROM yield_endings
+             WHERE ended_at = ?1 AND lifecycle = ?2 AND yield_json = ?3
+             LIMIT 1",
         )?
-        .query_row((ended_at_ms, snapshot.lifecycle.as_str()), |_| Ok(()))
+        .query_row(
+            (ended_at_ms, snapshot.lifecycle.as_str(), &json),
+            |_| Ok(()),
+        )
         .optional()?
         .is_some();
     if exists {
         return Ok(());
     }
-    let json = serde_json::to_string(snapshot).expect("invariant: YieldEndingSnapshot encodes");
     connection
         .prepare_cached(
             "INSERT INTO yield_endings (ended_at, lifecycle, verdict, yield_json)
@@ -645,27 +707,40 @@ fn record_ending(connection: &Connection, snapshot: &YieldEndingSnapshot) -> rus
 /// reading yield evidence fails: records `YieldStatus::Unavailable` and
 /// `needs_review` instead (unless already `Rejected`).
 pub(crate) fn apply_report(connection: &Connection, policy: &YieldPolicy, report: &mut RunReport) {
-    let prior_endings = read_prior_endings(connection).unwrap_or_default();
+    let pre_yield_verdict = report.verdict.clone();
+    let raw_prior_endings = read_prior_endings(connection).unwrap_or_default();
     let ended_at_ms = report
         .ended_at
         .duration_since(UNIX_EPOCH)
         .map_or(0_u128, |d| d.as_millis());
-    // Exclude a duplicate of this exact ending if already stored from an earlier read.
-    let prior_endings: Vec<YieldEndingSnapshot> = prior_endings
-        .into_iter()
-        .filter(|snap| {
-            let snap_ms = snap
-                .ended_at
-                .duration_since(UNIX_EPOCH)
-                .map_or(0_u128, |d| d.as_millis());
-            !(snap_ms == ended_at_ms && snap.lifecycle == report.lifecycle)
-        })
-        .collect();
 
-    let identities = match read_identities(connection) {
-        Ok(ids) => ids,
+    let qualified = match read_qualified_count_required(connection) {
+        Ok(Some(count)) => count,
+        Ok(None) => {
+            let prior_endings = filter_self_ending(
+                raw_prior_endings,
+                ended_at_ms,
+                report.lifecycle,
+                None,
+                YieldStatus::Unavailable,
+            );
+            mark_unavailable(
+                policy,
+                prior_endings,
+                report,
+                "Yield evidence table `useful_documents` is absent from run state.",
+            );
+            return;
+        }
         Err(error) => {
             tracing::warn!(%error, run_id = %report.run_id, "useful_documents could not be read; marking yield evidence unavailable");
+            let prior_endings = filter_self_ending(
+                raw_prior_endings,
+                ended_at_ms,
+                report.lifecycle,
+                None,
+                YieldStatus::Unavailable,
+            );
             mark_unavailable(
                 policy,
                 prior_endings,
@@ -676,7 +751,36 @@ pub(crate) fn apply_report(connection: &Connection, policy: &YieldPolicy, report
         }
     };
 
-    let qualified = u64::try_from(identities.len()).unwrap_or(u64::MAX);
+    // Only Partition member reports carry bounded identities for cross-Partition
+    // union aggregation; standalone crawl reports omit them (STYLE.md / ADR 0040).
+    let identities = match is_partition_member(connection) {
+        Ok(true) => match read_identities_bounded(connection, MAX_YIELD_REPORT_IDENTITIES) {
+            Ok(ids) => ids,
+            Err(error) => {
+                tracing::warn!(%error, run_id = %report.run_id, "useful_documents identities could not be read; marking yield evidence unavailable");
+                let prior_endings = filter_self_ending(
+                    raw_prior_endings,
+                    ended_at_ms,
+                    report.lifecycle,
+                    None,
+                    YieldStatus::Unavailable,
+                );
+                mark_unavailable(
+                    policy,
+                    prior_endings,
+                    report,
+                    "Yield identities could not be read from Partition run state.",
+                );
+                return;
+            }
+        },
+        Ok(false) => Vec::new(),
+        Err(error) => {
+            tracing::warn!(%error, run_id = %report.run_id, "partition membership could not be checked; omitting yield identities");
+            Vec::new()
+        }
+    };
+
     let status = if report.lifecycle == Lifecycle::Running {
         YieldStatus::Running
     } else if qualified >= policy.minimum {
@@ -684,6 +788,14 @@ pub(crate) fn apply_report(connection: &Connection, policy: &YieldPolicy, report
     } else {
         YieldStatus::Shortfall
     };
+
+    let prior_endings = filter_self_ending(
+        raw_prior_endings,
+        ended_at_ms,
+        report.lifecycle,
+        Some(qualified),
+        status,
+    );
 
     if status == YieldStatus::Shortfall {
         report.verdict = Verdict::Rejected;
@@ -716,7 +828,9 @@ pub(crate) fn apply_report(connection: &Connection, policy: &YieldPolicy, report
             qualified: Some(qualified),
             status,
         };
-        let _ = record_ending(connection, &snapshot);
+        if let Err(error) = record_ending(connection, &snapshot) {
+            tracing::warn!(%error, run_id = %report.run_id, "could not persist yield ending snapshot");
+        }
     }
 
     let yield_report = YieldReport {
@@ -727,6 +841,7 @@ pub(crate) fn apply_report(connection: &Connection, policy: &YieldPolicy, report
         qualified: Some(qualified),
         status,
         identities,
+        pre_yield_verdict: Some(pre_yield_verdict),
         prior_endings,
         comparison: Some(comparison),
     };
@@ -734,6 +849,28 @@ pub(crate) fn apply_report(connection: &Connection, policy: &YieldPolicy, report
         "yield_report".to_owned(),
         serde_json::to_value(yield_report).expect("invariant: YieldReport encodes"),
     );
+}
+
+fn filter_self_ending(
+    prior_endings: Vec<YieldEndingSnapshot>,
+    ended_at_ms: u128,
+    lifecycle: Lifecycle,
+    qualified: Option<u64>,
+    status: YieldStatus,
+) -> Vec<YieldEndingSnapshot> {
+    prior_endings
+        .into_iter()
+        .filter(|snap| {
+            let snap_ms = snap
+                .ended_at
+                .duration_since(UNIX_EPOCH)
+                .map_or(0_u128, |d| d.as_millis());
+            !(snap_ms == ended_at_ms
+                && snap.lifecycle == lifecycle
+                && snap.qualified == qualified
+                && snap.status == status)
+        })
+        .collect()
 }
 
 /// Applies yield unavailability when run state could not be written or read
@@ -787,6 +924,7 @@ fn mark_unavailable(
     report: &mut RunReport,
     message: &str,
 ) {
+    let pre_yield_verdict = report.verdict.clone();
     report.needs_review(AxisReason {
         code: YIELD_EVIDENCE_UNAVAILABLE.to_owned(),
         message: message.to_owned(),
@@ -809,6 +947,7 @@ fn mark_unavailable(
         qualified: None,
         status: YieldStatus::Unavailable,
         identities: Vec::new(),
+        pre_yield_verdict: Some(pre_yield_verdict),
         prior_endings,
         comparison: Some(comparison),
     };

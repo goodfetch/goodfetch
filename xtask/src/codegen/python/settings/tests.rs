@@ -512,3 +512,34 @@ fn an_area_with_a_python_keyword_segment_uses_functional_typed_dict() {
         "{module}"
     );
 }
+
+#[test]
+fn an_area_with_mixed_keyword_and_regular_segments_preserves_class_docstrings() {
+    let settings = [
+        setting(
+            "crawl.max_depth",
+            json!({ "type": "integer", "minimum": 0 }),
+            false,
+            &["run"],
+        ),
+        setting(
+            "crawl.yield.min_documents",
+            json!({ "type": "integer", "minimum": 1 }),
+            true,
+            &["run"],
+        ),
+    ];
+    let module = foxhound_settings_module(&settings).unwrap();
+    assert!(
+        module.contains("_RunCrawlSettingsKeywords = TypedDict(\n    \"_RunCrawlSettingsKeywords\",\n    {\n        \"yield\": NotRequired[RunCrawlYieldSettings],\n    },\n)"),
+        "{module}"
+    );
+    assert!(
+        module.contains("class RunCrawlSettings(_RunCrawlSettingsKeywords):\n    \"\"\"The `crawl` settings of `run`.\"\"\""),
+        "{module}"
+    );
+    assert!(
+        module.contains("\n    max_depth: NotRequired[int]\n    \"\"\"`crawl.max_depth`.\"\"\""),
+        "{module}"
+    );
+}

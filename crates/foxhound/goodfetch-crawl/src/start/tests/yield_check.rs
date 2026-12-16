@@ -7,8 +7,8 @@ use goodfetch_sync::{Arc, AtomicBool, AtomicUsize, Ordering};
 use goodfetch_engine::run_state::RunStateOptions;
 use goodfetch_memory_site::{MemorySite, Page};
 use goodfetch_protocol::foxhound::yield_check::{
-    SOURCE_FAILED, YIELD_EVIDENCE_UNAVAILABLE, YIELD_SHORTFALL, YieldStatus,
-    build_comparison_input, evaluate_missing_keys_decision,
+    REPORT_PART_FAILED, SOURCE_FAILED, YIELD_EVIDENCE_UNAVAILABLE, YIELD_SHORTFALL, YieldStatus,
+    build_comparison_input,
 };
 use goodfetch_protocol::run::{Completeness, Lifecycle, Verdict};
 use goodfetch_test_support::TestEnv;
@@ -96,6 +96,76 @@ fn refuses_unavailable_required_output_before_sending() {
         reply["error"]["data"]["code"],
         json!("setting_not_applicable"),
         "{reply}"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "no request may be sent");
+
+    // Also refuse `dataset:default` when explicit Datasets omit `"default"`,
+    // unknown `label:` when `labels` is empty, and `min_documents: 0`.
+    let (bad_default_ds, bad_empty_label, zero_min) = crawl_on(
+        &engine,
+        || default_dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            let bad_default_ds = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "refuse-default-ds",
+                        "seeds": seeds(1),
+                        "labels": { "page": {} },
+                        "datasets": [{ "name": "pages" }],
+                        "settings": {
+                            "crawl": { "yield": { "min_documents": 1, "output": "dataset:default" } },
+                        },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            let bad_empty_label = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "refuse-empty-labels",
+                        "seeds": [{ "url": "https://shop.test/a" }],
+                        "labels": {},
+                        "settings": {
+                            "crawl": { "yield": { "min_documents": 1, "eligibility": "label:nonexistent" } },
+                        },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            let zero_min = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "refuse-zero-min",
+                        "seeds": seeds(1),
+                        "labels": { "page": {} },
+                        "settings": {
+                            "crawl": { "yield": { "min_documents": 0 } },
+                        },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            (bad_default_ds, bad_empty_label, zero_min)
+        },
+    )
+    .0;
+    assert_eq!(
+        bad_default_ds["error"]["data"]["code"],
+        json!("setting_not_applicable"),
+        "{bad_default_ds}"
+    );
+    assert_eq!(
+        bad_empty_label["error"]["data"]["code"],
+        json!("setting_not_applicable"),
+        "{bad_empty_label}"
+    );
+    assert_eq!(
+        zero_min["error"]["data"]["code"],
+        json!("setting_invalid"),
+        "{zero_min}"
     );
     assert_eq!(hits.load(Ordering::SeqCst), 0, "no request may be sent");
 }
@@ -498,17 +568,43 @@ fn failed_admitted_sources_mark_batch_incomplete_without_synthetic_pages_or_retr
     );
     assert_eq!(retried["result"]["readmitted"], json!(0), "{retried}");
 
-    // Case 2: contrast valid empty sitemap -> complete (no source_failed).
-    let (empty_report, _) = crawl_on(
-        &engine,
+    // Case 2: contrast valid empty sitemap, duplicate sitemap, policy-excluded
+    // nested sitemap (`out_of_scope`), and capped nested sitemap (`max_sitemap_nesting`):
+    // none of them triggers `source_failed` (#4846).
+    let nested_scope_and_cap_sitemap = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">"#,
+        "<sitemap><loc>https://other-host.test/outside.xml</loc></sitemap>",
+        "<sitemap><loc>https://shop.test/deep-1.xml</loc></sitemap>",
+        "</sitemapindex>",
+    );
+    let deep_1_sitemap = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">"#,
+        "<sitemap><loc>https://shop.test/deep-2.xml</loc></sitemap>",
+        "</sitemapindex>",
+    );
+    let contrast_site = MemorySite::new(move |url| match url.as_str() {
+        "https://shop.test/empty.xml" => Page::new(200, "application/xml", empty_sitemap),
+        "https://shop.test/index-contrast.xml" => {
+            Page::new(200, "application/xml", nested_scope_and_cap_sitemap)
+        }
+        "https://shop.test/deep-1.xml" => Page::new(200, "application/xml", deep_1_sitemap),
+        "https://shop.test/deep-2.xml" => Page::new(200, "application/xml", empty_sitemap),
+        _ => Page::not_found(),
+    });
+    let contrast_engine = engine_with(contrast_site.tiers());
+    let (empty_report, contrast_report) = crawl_on(
+        &contrast_engine,
         || default_dependencies(&env, RunStateOptions::default()),
         async |client| {
             client
                 .call(
                     "crawl.start",
                     json!({
-                        "run_id": "empty-sitemap-ok",
+                        "run_id": "empty-dup-sitemap-ok",
                         "seeds": [
+                            { "sitemap": "https://shop.test/empty.xml", "rules": [{ "pattern": "**", "label": "page" }] },
                             { "sitemap": "https://shop.test/empty.xml", "rules": [{ "pattern": "**", "label": "page" }] },
                         ],
                         "labels": { "page": {} },
@@ -517,15 +613,42 @@ fn failed_admitted_sources_mark_batch_incomplete_without_synthetic_pages_or_retr
                     &mut |_| Reply::Silent,
                 )
                 .await;
-            client
+            let empty_report = client
                 .call(
                     "run.finish",
-                    json!({ "run_id": "empty-sitemap-ok" }),
+                    json!({ "run_id": "empty-dup-sitemap-ok" }),
                     &mut |_| Reply::Silent,
                 )
-                .await
+                .await;
+
+            client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "excluded-and-capped-sitemaps",
+                        "seeds": [
+                            { "sitemap": "https://shop.test/index-contrast.xml", "rules": [{ "pattern": "**", "label": "page" }] },
+                        ],
+                        "labels": { "page": {} },
+                        "settings": {
+                            "politeness": { "domain": { "delay": 0 } },
+                            "crawl": { "max_sitemap_nesting": 1 },
+                        },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            let contrast_report = client
+                .call(
+                    "run.finish",
+                    json!({ "run_id": "excluded-and-capped-sitemaps" }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            (empty_report, contrast_report)
         },
-    );
+    )
+    .0;
     assert_eq!(
         empty_report["result"]["completeness"],
         json!("complete"),
@@ -534,6 +657,14 @@ fn failed_admitted_sources_mark_batch_incomplete_without_synthetic_pages_or_retr
     assert!(
         !completeness_codes(&empty_report["result"]).contains(&SOURCE_FAILED),
         "{empty_report}"
+    );
+    assert!(
+        !completeness_codes(&contrast_report["result"]).contains(&SOURCE_FAILED),
+        "excluded/capped sources must stay under their own rules, not `source_failed`: {contrast_report}"
+    );
+    assert!(
+        completeness_codes(&contrast_report["result"]).contains(&"max_sitemap_nesting"),
+        "capped nested sitemap must still record `max_sitemap_nesting`: {contrast_report}"
     );
 }
 
@@ -656,10 +787,57 @@ fn unavailable_evidence_and_controlled_comparison_decisions() {
         "{report}"
     );
 
-    // 2. Controlled missing-keys comparison across no-min, pass, shortfall, unavailable,
-    // and Complete/Unverified/Incomplete coverage with an unchanged missing set.
-    let missing = vec!["k-1".to_owned(), "k-2".to_owned()];
+    // 2. Missing `useful_documents` table and failed report sub-component in
+    // `CrawlParts::fill` must both mark `needs_review` (never invent proven zero
+    // or leave `Verified`; #4846).
+    let env_missing = TestEnv::new();
+    let home_missing = env_missing.home().to_owned();
+    let missing_report = crawl(
+        || default_dependencies(&env_missing, RunStateOptions::default()),
+        async |client| {
+            client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "missing-useful-table",
+                        "seeds": seeds(1),
+                        "labels": { "page": {} },
+                        "settings": {
+                            "crawl": { "yield": { "min_documents": 1 } },
+                        },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            let db = find_run_sqlite(&home_missing);
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute("DROP TABLE useful_documents", []).unwrap();
+            conn.execute("DROP TABLE learned_rules", []).unwrap();
+            drop(conn);
+            client
+                .call(
+                    "run.stop",
+                    json!({ "run_id": "missing-useful-table" }),
+                    &mut |_| Reply::Silent,
+                )
+                .await
+        },
+    );
+    let mr = &missing_report["result"];
+    assert_eq!(mr["verdict"], json!("needs_review"), "{mr}");
+    assert!(
+        verdict_codes(mr).contains(&YIELD_EVIDENCE_UNAVAILABLE),
+        "dropped useful_documents must be unavailable, not proven zero: {mr}"
+    );
+    assert!(
+        verdict_codes(mr).contains(&REPORT_PART_FAILED),
+        "failed CrawlParts sub-component must mark report_part_failed: {mr}"
+    );
+    assert_eq!(mr["yield_report"]["status"], json!("unavailable"), "{mr}");
+    assert!(mr["yield_report"].get("qualified").is_none(), "{mr}");
 
+    // 3. Controlled comparison input across no-min, pass, unrelated review,
+    // shortfall, unavailable, and Complete/Unverified/Incomplete coverage.
     let no_min_complete = build_comparison_input(
         Lifecycle::Finished,
         &Verdict::Verified,
@@ -668,9 +846,8 @@ fn unavailable_evidence_and_controlled_comparison_decisions() {
         None,
         YieldStatus::NotDeclared,
     );
-    let d1 = evaluate_missing_keys_decision(&no_min_complete, &missing);
-    assert_eq!(d1.missing_keys, missing);
-    assert!(d1.deletion_permitted);
+    assert!(no_min_complete.eligible_for_deletion_comparison);
+    assert!(no_min_complete.baseline_eligible);
 
     let pass_complete = build_comparison_input(
         Lifecycle::Finished,
@@ -680,9 +857,20 @@ fn unavailable_evidence_and_controlled_comparison_decisions() {
         Some(90),
         YieldStatus::Passed,
     );
-    let d2 = evaluate_missing_keys_decision(&pass_complete, &missing);
-    assert_eq!(d2.missing_keys, missing);
-    assert!(d2.deletion_permitted);
+    assert!(pass_complete.eligible_for_deletion_comparison);
+    assert!(pass_complete.baseline_eligible);
+
+    // Unrelated NeedsReview does NOT veto deletion comparison or Baseline (#4752).
+    let unrelated_review = build_comparison_input(
+        Lifecycle::Finished,
+        &Verdict::NeedsReview,
+        Completeness::Complete,
+        Some(90),
+        Some(90),
+        YieldStatus::Passed,
+    );
+    assert!(unrelated_review.eligible_for_deletion_comparison);
+    assert!(unrelated_review.baseline_eligible);
 
     let pass_incomplete = build_comparison_input(
         Lifecycle::Finished,
@@ -692,9 +880,8 @@ fn unavailable_evidence_and_controlled_comparison_decisions() {
         Some(90),
         YieldStatus::Passed,
     );
-    let d3 = evaluate_missing_keys_decision(&pass_incomplete, &missing);
-    assert_eq!(d3.missing_keys, missing);
-    assert!(!d3.deletion_permitted);
+    assert!(!pass_incomplete.eligible_for_deletion_comparison);
+    assert!(!pass_incomplete.baseline_eligible);
 
     let pass_unverified = build_comparison_input(
         Lifecycle::Finished,
@@ -704,9 +891,8 @@ fn unavailable_evidence_and_controlled_comparison_decisions() {
         Some(90),
         YieldStatus::Passed,
     );
-    let d4 = evaluate_missing_keys_decision(&pass_unverified, &missing);
-    assert_eq!(d4.missing_keys, missing);
-    assert!(!d4.deletion_permitted);
+    assert!(!pass_unverified.eligible_for_deletion_comparison);
+    assert!(pass_unverified.baseline_eligible);
 
     let shortfall = build_comparison_input(
         Lifecycle::Finished,
@@ -716,10 +902,13 @@ fn unavailable_evidence_and_controlled_comparison_decisions() {
         Some(80),
         YieldStatus::Shortfall,
     );
-    let d5 = evaluate_missing_keys_decision(&shortfall, &missing);
-    assert_eq!(d5.missing_keys, missing);
-    assert!(!d5.deletion_permitted);
-    assert!(d5.withheld_reasons.contains(&YIELD_SHORTFALL.to_owned()));
+    assert!(!shortfall.eligible_for_deletion_comparison);
+    assert!(!shortfall.baseline_eligible);
+    assert!(
+        shortfall
+            .withheld_reasons
+            .contains(&YIELD_SHORTFALL.to_owned())
+    );
 
     let unavailable = build_comparison_input(
         Lifecycle::Finished,
@@ -729,11 +918,11 @@ fn unavailable_evidence_and_controlled_comparison_decisions() {
         None,
         YieldStatus::Unavailable,
     );
-    let d6 = evaluate_missing_keys_decision(&unavailable, &missing);
-    assert_eq!(d6.missing_keys, missing);
-    assert!(!d6.deletion_permitted);
+    assert!(!unavailable.eligible_for_deletion_comparison);
+    assert!(unavailable.baseline_eligible);
     assert!(
-        d6.withheld_reasons
+        unavailable
+            .withheld_reasons
             .contains(&YIELD_EVIDENCE_UNAVAILABLE.to_owned())
     );
 }
@@ -968,7 +1157,7 @@ fn continuous_crawl_keeps_coverage_across_failed_revisit_forget_after_and_gone()
         "revisit.gone_after must still end /vanishing as gone: {outcomes}"
     );
 
-    // Inspect SQLite directly: useful_documents stores ONLY 64-char hex digests — zero raw URLs or content!
+    // Inspect SQLite directly: useful_documents stores ONLY 32-char hex digests — zero raw URLs or content!
     let db_path = find_run_sqlite(&home);
     let conn = rusqlite::Connection::open(&db_path).unwrap();
     let stored: Vec<String> = conn

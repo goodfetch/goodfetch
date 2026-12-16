@@ -362,6 +362,14 @@ class ConnectionCleanUpSettings(TypedDict):
     """
 
 
+_CodeSourcesEntryKeywords = TypedDict(
+    "_CodeSourcesEntryKeywords",
+    {
+        "from": NotRequired[str | None],
+    },
+)
+
+
 class CodeSourcesImap(TypedDict):
     """An IMAP mailbox, reading recent messages over TCP or TLS."""
 
@@ -478,15 +486,24 @@ class CodeSourcesTwilio(TypedDict):
     type: Literal["twilio"]
 
 
-CodeSourcesEntry = TypedDict(
-    "CodeSourcesEntry",
-    {
-        "from": NotRequired[str | None],
-        "kind": CodeSourcesImap | CodeSourcesGmail | CodeSourcesMicrosoftGraph | CodeSourcesWebhook | CodeSourcesEndpoint | CodeSourcesTwilio,
-        "pattern": NotRequired[str | None],
-        "window": NotRequired[int],
-    },
-)
+class CodeSourcesEntry(_CodeSourcesEntryKeywords):
+    """One configured email or SMS two-factor code source (`code_sources.<name>`,
+    ADRs 0006 and 0092).
+    """
+
+    kind: CodeSourcesImap | CodeSourcesGmail | CodeSourcesMicrosoftGraph | CodeSourcesWebhook | CodeSourcesEndpoint | CodeSourcesTwilio
+    """How one-time codes are fetched from this source."""
+
+    pattern: NotRequired[str | None]
+    """Optional regular expression extracting the one-time code (capture group
+    1 if present, else the full match). Defaults to a 4-to-8-digit code.
+    """
+
+    window: NotRequired[int]
+    """How long around the login attempt a code is accepted, in whole
+    milliseconds (ADR 0080); defaults to 5 minutes (`300000`).
+    """
+
 
 class ConnectionConnectionSettings(TypedDict):
     """The `connection` settings of `FoxhoundSettings`."""
@@ -546,6 +563,42 @@ class ConnectionContentSettings(TypedDict):
 
     `content.extractor`.
     """
+
+
+class ConnectionCrawlYieldSettings(TypedDict):
+    """The `crawl.yield` settings of `FoxhoundSettings`."""
+
+    eligibility: NotRequired[str]
+    """Deterministic eligibility filter for `crawl.yield.min_documents`: `committed`, `non_empty`, `label:<l1[,l2]>`, or `fields:<f1[,f2]>`. Fixed for the Run.
+
+    `crawl.yield.eligibility`.
+    """
+
+    min_documents: NotRequired[int | None]
+    """Optional minimum number of distinct qualifying documents a crawl must commit to pass its Success check. Fixed for the Run; absent (`null`) disables yield tracking with zero overhead.
+
+    `crawl.yield.min_documents`.
+    """
+
+    normalize_url: NotRequired[Literal["canonical", "strip_query", "exact"]]
+    """How each committed document's final URL is normalized before counting distinct documents for `crawl.yield.min_documents`: `canonical`, `strip_query`, or `exact`. Fixed for the Run.
+
+    `crawl.yield.normalize_url`.
+    """
+
+    output: NotRequired[str]
+    """Which committed output qualifies a document for `crawl.yield.min_documents`: `records` (any Dataset Record), `dataset:<name>` (Records in that declared Dataset), or `documents` (any committed succeeded page). Fixed for the Run.
+
+    `crawl.yield.output`.
+    """
+
+
+_ConnectionCrawlSettingsKeywords = TypedDict(
+    "_ConnectionCrawlSettingsKeywords",
+    {
+        "yield": NotRequired[ConnectionCrawlYieldSettings],
+    },
+)
 
 
 class ConnectionCrawlAnalysisSettings(TypedDict):
@@ -1110,69 +1163,134 @@ class ConnectionCrawlTrapLinksSettings(TypedDict):
     """
 
 
-class ConnectionCrawlYieldSettings(TypedDict):
-    """The `crawl.yield` settings of `FoxhoundSettings`."""
+class ConnectionCrawlSettings(_ConnectionCrawlSettingsKeywords):
+    """The `crawl` settings of `FoxhoundSettings`."""
 
-    eligibility: NotRequired[str]
-    """Deterministic eligibility filter for `crawl.yield.min_documents`: `committed`, `non_empty`, `label:<l1[,l2]>`, or `fields:<f1[,f2]>`. Fixed for the Run.
+    analysis: NotRequired[ConnectionCrawlAnalysisSettings]
 
-    `crawl.yield.eligibility`.
+    browser: NotRequired[ConnectionCrawlBrowserSettings]
+
+    content_types: NotRequired[list[str]]
+    """The media types a Label's handler takes, each `type/subtype`, `type/*` or `*/*`, set for the Run or for one of its Labels, whose own list wins for its requests: `text/html` and `application/xhtml+xml` by default. A response that would reach the handler (a 2xx, or a status `crawl.handle_statuses` lists) of another type ends its request `skipped` with the reason `content_type` before its body is read, never retried. The type is the response's `Content-Type` essence, or, when it names none, the type the pinned Chromium's MIME sniffer gives its first 1,024 bytes; a response with neither a type nor a body is an empty HTML document. An accepted type that is not HTML or XHTML reaches the handler with its body in its response and a page holding no document, whose document calls fail with `response_not_document`. A handler's own navigations are not checked. A value that is no list of media ranges is refused with `setting_invalid` when the crawl starts.
+
+    `crawl.content_types`.
     """
 
-    min_documents: NotRequired[int | None]
-    """Optional minimum number of distinct qualifying documents a crawl must commit to pass its Success check. Fixed for the Run; absent (`null`) disables yield tracking with zero overhead.
+    continuous: NotRequired[ConnectionCrawlContinuousSettings]
 
-    `crawl.yield.min_documents`.
+    domain_keys: NotRequired[Mapping[str, str]]
+    """Host names, each with the domain key its requests and those of the hosts under it share, the longest name winning, in place of the registrable domain under the Public Suffix List: a Recipe's override of the key its per-domain queues use. None by default.
+
+    `crawl.domain_keys`.
     """
 
-    normalize_url: NotRequired[Literal["canonical", "strip_query", "exact"]]
-    """How each committed document's final URL is normalized before counting distinct documents for `crawl.yield.min_documents`: `canonical`, `strip_query`, or `exact`. Fixed for the Run.
+    domain_order: NotRequired[Literal["fewest_in_flight", "round_robin"]]
+    """Which ready site gets the next free request slot. `fewest_in_flight` picks the site with the fewest of this Run's requests in flight, so a slow site never holds every slot. `round_robin` takes each ready site in turn, one request each.
 
-    `crawl.yield.normalize_url`.
+    `crawl.domain_order`.
     """
 
-    output: NotRequired[str]
-    """Which committed output qualifies a document for `crawl.yield.min_documents`: `records` (any Dataset Record), `dataset:<name>` (Records in that declared Dataset), or `documents` (any committed succeeded page). Fixed for the Run.
+    forwarding: NotRequired[ConnectionCrawlForwardingSettings]
 
-    `crawl.yield.output`.
+    handle_statuses: NotRequired[list[int]]
+    """Statuses whose responses go to the handler as they are: a redirect status listed here is not followed, and the handler gets the 3xx as its response. None by default.
+
+    `crawl.handle_statuses`.
     """
 
+    handler: NotRequired[ConnectionCrawlHandlerSettings]
 
-ConnectionCrawlSettings = TypedDict(
-    "ConnectionCrawlSettings",
-    {
-        "analysis": NotRequired[ConnectionCrawlAnalysisSettings],
-        "browser": NotRequired[ConnectionCrawlBrowserSettings],
-        "content_types": NotRequired[list[str]],
-        "continuous": NotRequired[ConnectionCrawlContinuousSettings],
-        "domain_keys": NotRequired[Mapping[str, str]],
-        "domain_order": NotRequired[Literal["fewest_in_flight", "round_robin"]],
-        "forwarding": NotRequired[ConnectionCrawlForwardingSettings],
-        "handle_statuses": NotRequired[list[int]],
-        "handler": NotRequired[ConnectionCrawlHandlerSettings],
-        "keep_alive": NotRequired[bool],
-        "keep_url_fragment": NotRequired[bool],
-        "max_depth": NotRequired[int | None],
-        "max_path_segments": NotRequired[int | None],
-        "max_requests": NotRequired[int | None],
-        "max_segment_repeats": NotRequired[int | None],
-        "max_sitemap_nesting": NotRequired[int | None],
-        "max_staged_enqueues": NotRequired[int],
-        "max_url_length": NotRequired[int | None],
-        "min_sink_guarantee": NotRequired[Literal["fenced", "record_fenced", "keyed", "at_least_once"] | None],
-        "on_sink_failure": NotRequired[Literal["continue", "stop"]],
-        "path_budgets": NotRequired[list[CrawlPathBudgetsItem]],
-        "payload": NotRequired[ConnectionCrawlPayloadSettings],
-        "retry": NotRequired[ConnectionCrawlRetrySettings],
-        "revisit": NotRequired[ConnectionCrawlRevisitSettings],
-        "sample_pages": NotRequired[int],
-        "scope": NotRequired[ConnectionCrawlScopeSettings],
-        "sitemap": NotRequired[ConnectionCrawlSitemapSettings],
-        "syndication": NotRequired[ConnectionCrawlSyndicationSettings],
-        "trap_links": NotRequired[ConnectionCrawlTrapLinksSettings],
-        "yield": NotRequired[ConnectionCrawlYieldSettings],
-    },
-)
+    keep_alive: NotRequired[bool]
+    """Whether a crawl's Run stays `running` with an empty Frontier and nothing in flight, waiting for new work, until `run.finish` lets it end once its work items are done: `false`, so a crawl finishes once its work items are done. Its idle time counts toward `timeout.run`, and an abort stops it as any Run.
+
+    `crawl.keep_alive`.
+    """
+
+    keep_url_fragment: NotRequired[bool]
+    """Whether a crawl request's identity keeps its URL's fragment, so a hash-routed app's views (`#/a`, `#/b`) are separate requests, set for the Run or for one of its Labels, whose own value wins for its requests (Crawlee's `keepUrlFragment`). Off by default: one URL with two fragments is one request. Only the tiers that run the page's scripts serve such a request: under `fetch.tier: auto` it runs on `browser`, and forcing `http`, `browser_fetch` or `discovered_api` where it is on fails the crawl's start with `setting_not_applicable`. Fixed for a Run's life: a start under the Run's ID that changes it is refused with `setting_not_applicable`.
+
+    `crawl.keep_url_fragment`.
+    """
+
+    max_depth: NotRequired[int | None]
+    """How deep a crawl goes, its seeds at depth 0 and each enqueue one level deeper than the request whose attempt added it: a deeper request is not added, with `max_depth`, and a Run that refused one ends `incomplete`. None by default; `null` clears it.
+
+    `crawl.max_depth`.
+    """
+
+    max_path_segments: NotRequired[int | None]
+    """The most segments a URL's path may have, as the WHATWG parser splits it, an empty last segment (a trailing slash) not counted (Heritrix's `maxPathDepth`): a URL with more is not added, with `max_path_segments`, and a finished Run that refused one is `unverified`. 20 by default; `null` turns the cap off.
+
+    `crawl.max_path_segments`.
+    """
+
+    max_requests: NotRequired[int | None]
+    """How many requests a crawl admits, its seeds included: once it admitted this many, a further one is not added, with `max_requests`, and a Run that refused one ends `incomplete`. None by default; `null` clears it.
+
+    `crawl.max_requests`.
+    """
+
+    max_segment_repeats: NotRequired[int | None]
+    """How many times back to back a segment of a URL's path, or a run of segments, may appear (Heritrix's `maxRepetitions`), so `/a/a` passes and `/a/a/a` and `/a/b/a/b/a/b` do not, while numbers that recur apart, as in `/page/1/tag/1/sort/1`, do: a URL past it is not added, with `max_segment_repeats`, and a finished Run that refused one is `unverified`. 2 by default; `null` turns the cap off.
+
+    `crawl.max_segment_repeats`.
+    """
+
+    max_sitemap_nesting: NotRequired[int | None]
+    """How many levels of sitemaps a sitemap seed reads under the sitemap or robots.txt it names, each sitemap an index or a robots.txt names one level deeper than it: a sitemap nested deeper is not fetched, the seed's report keeps its URL with `max_sitemap_nesting`, and a Run that refused one ends `incomplete`. 5 by default; `null` turns the bound off.
+
+    `crawl.max_sitemap_nesting`.
+    """
+
+    max_staged_enqueues: NotRequired[int]
+    """How many admissions one attempt may stage before it commits: its enqueues, `enqueueLinks` calls and seeds added through `ctx.run`, each held in the engine's memory with the attempt until its commit or its discard. One more fails with `staging_full`, and nothing is staged. 10,000 by default.
+
+    `crawl.max_staged_enqueues`.
+    """
+
+    max_url_length: NotRequired[int | None]
+    """The longest URL a crawl admits, in characters as the WHATWG parser serializes it, without its fragment (Scrapy's `URLLENGTH_LIMIT`): a longer one is not added, with `max_url_length`, and a finished Run that refused one is `unverified`. 2,083 by default; `null` turns the cap off.
+
+    `crawl.max_url_length`.
+    """
+
+    min_sink_guarantee: NotRequired[Literal["fenced", "record_fenced", "keyed", "at_least_once"] | None]
+    """The weakest Guarantee class a crawl's Run accepts of each of its Sinks, from the strongest: `fenced`, `record_fenced`, `keyed` or `at_least_once` (ADR 0026). Each Sink is probed at the Run's start, and a Sink whose probe proves a weaker class, or fails, refuses the start with `sink_guarantee_unmet` before the Run does any work. None by default: any class is accepted, and a Sink whose probe fails delivers nothing; `null` clears it.
+
+    `crawl.min_sink_guarantee`.
+    """
+
+    on_sink_failure: NotRequired[Literal["continue", "stop"]]
+    """Whether collection goes on when a Sink fails (`continue`, the default) or stops at the next safe point (`stop`), so a destination's outage never stops a crawl unasked (ADR 0026).
+
+    `crawl.on_sink_failure`.
+    """
+
+    path_budgets: NotRequired[list[CrawlPathBudgetsItem]]
+    """Budgets for sections of a site, each a table of `pattern` (`LinkPattern`: a glob string such as `"/shop?*"` or a regular expression matcher such as `{ "kind": "regex", "pattern": "^/shop\\\\?" }`, or in TOML `{ kind = "regex", pattern = "^/shop\\\\?" }`, matched in the engine against a URL's path and query) and `max_requests`: the first entry whose pattern a request's URL matches counts it, and once that entry counted `max_requests`, a further request it matches first is not added, with `path_budget`, and a Run that refused one ends `incomplete`, its reasons naming the pattern and the count. A later entry the URL also matches does not count it. None by default.
+
+    `crawl.path_budgets`.
+    """
+
+    payload: NotRequired[ConnectionCrawlPayloadSettings]
+
+    retry: NotRequired[ConnectionCrawlRetrySettings]
+
+    revisit: NotRequired[ConnectionCrawlRevisitSettings]
+
+    sample_pages: NotRequired[int]
+    """How many pages the sample crawl visits.
+
+    `crawl.sample_pages`.
+    """
+
+    scope: NotRequired[ConnectionCrawlScopeSettings]
+
+    sitemap: NotRequired[ConnectionCrawlSitemapSettings]
+
+    syndication: NotRequired[ConnectionCrawlSyndicationSettings]
+
+    trap_links: NotRequired[ConnectionCrawlTrapLinksSettings]
 
 
 class ConnectionDatasetQuerySettings(TypedDict):
@@ -3916,6 +4034,42 @@ class RunContentSettings(TypedDict):
     """
 
 
+class RunCrawlYieldSettings(TypedDict):
+    """The `crawl.yield` settings of `CrawlSettings`."""
+
+    eligibility: NotRequired[str]
+    """Deterministic eligibility filter for `crawl.yield.min_documents`: `committed`, `non_empty`, `label:<l1[,l2]>`, or `fields:<f1[,f2]>`. Fixed for the Run.
+
+    `crawl.yield.eligibility`.
+    """
+
+    min_documents: NotRequired[int | None]
+    """Optional minimum number of distinct qualifying documents a crawl must commit to pass its Success check. Fixed for the Run; absent (`null`) disables yield tracking with zero overhead.
+
+    `crawl.yield.min_documents`.
+    """
+
+    normalize_url: NotRequired[Literal["canonical", "strip_query", "exact"]]
+    """How each committed document's final URL is normalized before counting distinct documents for `crawl.yield.min_documents`: `canonical`, `strip_query`, or `exact`. Fixed for the Run.
+
+    `crawl.yield.normalize_url`.
+    """
+
+    output: NotRequired[str]
+    """Which committed output qualifies a document for `crawl.yield.min_documents`: `records` (any Dataset Record), `dataset:<name>` (Records in that declared Dataset), or `documents` (any committed succeeded page). Fixed for the Run.
+
+    `crawl.yield.output`.
+    """
+
+
+_RunCrawlSettingsKeywords = TypedDict(
+    "_RunCrawlSettingsKeywords",
+    {
+        "yield": NotRequired[RunCrawlYieldSettings],
+    },
+)
+
+
 class RunCrawlAnalysisSettings(TypedDict):
     """The `crawl.analysis` settings of `CrawlSettings`."""
 
@@ -4180,69 +4334,134 @@ class RunCrawlTrapLinksSettings(TypedDict):
     """
 
 
-class RunCrawlYieldSettings(TypedDict):
-    """The `crawl.yield` settings of `CrawlSettings`."""
+class RunCrawlSettings(_RunCrawlSettingsKeywords):
+    """The `crawl` settings of `CrawlSettings`."""
 
-    eligibility: NotRequired[str]
-    """Deterministic eligibility filter for `crawl.yield.min_documents`: `committed`, `non_empty`, `label:<l1[,l2]>`, or `fields:<f1[,f2]>`. Fixed for the Run.
+    analysis: NotRequired[RunCrawlAnalysisSettings]
 
-    `crawl.yield.eligibility`.
+    browser: NotRequired[RunCrawlBrowserSettings]
+
+    content_types: NotRequired[list[str]]
+    """The media types a Label's handler takes, each `type/subtype`, `type/*` or `*/*`, set for the Run or for one of its Labels, whose own list wins for its requests: `text/html` and `application/xhtml+xml` by default. A response that would reach the handler (a 2xx, or a status `crawl.handle_statuses` lists) of another type ends its request `skipped` with the reason `content_type` before its body is read, never retried. The type is the response's `Content-Type` essence, or, when it names none, the type the pinned Chromium's MIME sniffer gives its first 1,024 bytes; a response with neither a type nor a body is an empty HTML document. An accepted type that is not HTML or XHTML reaches the handler with its body in its response and a page holding no document, whose document calls fail with `response_not_document`. A handler's own navigations are not checked. A value that is no list of media ranges is refused with `setting_invalid` when the crawl starts.
+
+    `crawl.content_types`.
     """
 
-    min_documents: NotRequired[int | None]
-    """Optional minimum number of distinct qualifying documents a crawl must commit to pass its Success check. Fixed for the Run; absent (`null`) disables yield tracking with zero overhead.
+    continuous: NotRequired[RunCrawlContinuousSettings]
 
-    `crawl.yield.min_documents`.
+    domain_keys: NotRequired[Mapping[str, str]]
+    """Host names, each with the domain key its requests and those of the hosts under it share, the longest name winning, in place of the registrable domain under the Public Suffix List: a Recipe's override of the key its per-domain queues use. None by default.
+
+    `crawl.domain_keys`.
     """
 
-    normalize_url: NotRequired[Literal["canonical", "strip_query", "exact"]]
-    """How each committed document's final URL is normalized before counting distinct documents for `crawl.yield.min_documents`: `canonical`, `strip_query`, or `exact`. Fixed for the Run.
+    domain_order: NotRequired[Literal["fewest_in_flight", "round_robin"]]
+    """Which ready site gets the next free request slot. `fewest_in_flight` picks the site with the fewest of this Run's requests in flight, so a slow site never holds every slot. `round_robin` takes each ready site in turn, one request each.
 
-    `crawl.yield.normalize_url`.
+    `crawl.domain_order`.
     """
 
-    output: NotRequired[str]
-    """Which committed output qualifies a document for `crawl.yield.min_documents`: `records` (any Dataset Record), `dataset:<name>` (Records in that declared Dataset), or `documents` (any committed succeeded page). Fixed for the Run.
+    forwarding: NotRequired[RunCrawlForwardingSettings]
 
-    `crawl.yield.output`.
+    handle_statuses: NotRequired[list[int]]
+    """Statuses whose responses go to the handler as they are: a redirect status listed here is not followed, and the handler gets the 3xx as its response. None by default.
+
+    `crawl.handle_statuses`.
     """
 
+    handler: NotRequired[RunCrawlHandlerSettings]
 
-RunCrawlSettings = TypedDict(
-    "RunCrawlSettings",
-    {
-        "analysis": NotRequired[RunCrawlAnalysisSettings],
-        "browser": NotRequired[RunCrawlBrowserSettings],
-        "content_types": NotRequired[list[str]],
-        "continuous": NotRequired[RunCrawlContinuousSettings],
-        "domain_keys": NotRequired[Mapping[str, str]],
-        "domain_order": NotRequired[Literal["fewest_in_flight", "round_robin"]],
-        "forwarding": NotRequired[RunCrawlForwardingSettings],
-        "handle_statuses": NotRequired[list[int]],
-        "handler": NotRequired[RunCrawlHandlerSettings],
-        "keep_alive": NotRequired[bool],
-        "keep_url_fragment": NotRequired[bool],
-        "max_depth": NotRequired[int | None],
-        "max_path_segments": NotRequired[int | None],
-        "max_requests": NotRequired[int | None],
-        "max_segment_repeats": NotRequired[int | None],
-        "max_sitemap_nesting": NotRequired[int | None],
-        "max_staged_enqueues": NotRequired[int],
-        "max_url_length": NotRequired[int | None],
-        "min_sink_guarantee": NotRequired[Literal["fenced", "record_fenced", "keyed", "at_least_once"] | None],
-        "on_sink_failure": NotRequired[Literal["continue", "stop"]],
-        "path_budgets": NotRequired[list[CrawlPathBudgetsItem]],
-        "payload": NotRequired[RunCrawlPayloadSettings],
-        "retry": NotRequired[RunCrawlRetrySettings],
-        "revisit": NotRequired[RunCrawlRevisitSettings],
-        "sample_pages": NotRequired[int],
-        "scope": NotRequired[RunCrawlScopeSettings],
-        "sitemap": NotRequired[RunCrawlSitemapSettings],
-        "syndication": NotRequired[RunCrawlSyndicationSettings],
-        "trap_links": NotRequired[RunCrawlTrapLinksSettings],
-        "yield": NotRequired[RunCrawlYieldSettings],
-    },
-)
+    keep_alive: NotRequired[bool]
+    """Whether a crawl's Run stays `running` with an empty Frontier and nothing in flight, waiting for new work, until `run.finish` lets it end once its work items are done: `false`, so a crawl finishes once its work items are done. Its idle time counts toward `timeout.run`, and an abort stops it as any Run.
+
+    `crawl.keep_alive`.
+    """
+
+    keep_url_fragment: NotRequired[bool]
+    """Whether a crawl request's identity keeps its URL's fragment, so a hash-routed app's views (`#/a`, `#/b`) are separate requests, set for the Run or for one of its Labels, whose own value wins for its requests (Crawlee's `keepUrlFragment`). Off by default: one URL with two fragments is one request. Only the tiers that run the page's scripts serve such a request: under `fetch.tier: auto` it runs on `browser`, and forcing `http`, `browser_fetch` or `discovered_api` where it is on fails the crawl's start with `setting_not_applicable`. Fixed for a Run's life: a start under the Run's ID that changes it is refused with `setting_not_applicable`.
+
+    `crawl.keep_url_fragment`.
+    """
+
+    max_depth: NotRequired[int | None]
+    """How deep a crawl goes, its seeds at depth 0 and each enqueue one level deeper than the request whose attempt added it: a deeper request is not added, with `max_depth`, and a Run that refused one ends `incomplete`. None by default; `null` clears it.
+
+    `crawl.max_depth`.
+    """
+
+    max_path_segments: NotRequired[int | None]
+    """The most segments a URL's path may have, as the WHATWG parser splits it, an empty last segment (a trailing slash) not counted (Heritrix's `maxPathDepth`): a URL with more is not added, with `max_path_segments`, and a finished Run that refused one is `unverified`. 20 by default; `null` turns the cap off.
+
+    `crawl.max_path_segments`.
+    """
+
+    max_requests: NotRequired[int | None]
+    """How many requests a crawl admits, its seeds included: once it admitted this many, a further one is not added, with `max_requests`, and a Run that refused one ends `incomplete`. None by default; `null` clears it.
+
+    `crawl.max_requests`.
+    """
+
+    max_segment_repeats: NotRequired[int | None]
+    """How many times back to back a segment of a URL's path, or a run of segments, may appear (Heritrix's `maxRepetitions`), so `/a/a` passes and `/a/a/a` and `/a/b/a/b/a/b` do not, while numbers that recur apart, as in `/page/1/tag/1/sort/1`, do: a URL past it is not added, with `max_segment_repeats`, and a finished Run that refused one is `unverified`. 2 by default; `null` turns the cap off.
+
+    `crawl.max_segment_repeats`.
+    """
+
+    max_sitemap_nesting: NotRequired[int | None]
+    """How many levels of sitemaps a sitemap seed reads under the sitemap or robots.txt it names, each sitemap an index or a robots.txt names one level deeper than it: a sitemap nested deeper is not fetched, the seed's report keeps its URL with `max_sitemap_nesting`, and a Run that refused one ends `incomplete`. 5 by default; `null` turns the bound off.
+
+    `crawl.max_sitemap_nesting`.
+    """
+
+    max_staged_enqueues: NotRequired[int]
+    """How many admissions one attempt may stage before it commits: its enqueues, `enqueueLinks` calls and seeds added through `ctx.run`, each held in the engine's memory with the attempt until its commit or its discard. One more fails with `staging_full`, and nothing is staged. 10,000 by default.
+
+    `crawl.max_staged_enqueues`.
+    """
+
+    max_url_length: NotRequired[int | None]
+    """The longest URL a crawl admits, in characters as the WHATWG parser serializes it, without its fragment (Scrapy's `URLLENGTH_LIMIT`): a longer one is not added, with `max_url_length`, and a finished Run that refused one is `unverified`. 2,083 by default; `null` turns the cap off.
+
+    `crawl.max_url_length`.
+    """
+
+    min_sink_guarantee: NotRequired[Literal["fenced", "record_fenced", "keyed", "at_least_once"] | None]
+    """The weakest Guarantee class a crawl's Run accepts of each of its Sinks, from the strongest: `fenced`, `record_fenced`, `keyed` or `at_least_once` (ADR 0026). Each Sink is probed at the Run's start, and a Sink whose probe proves a weaker class, or fails, refuses the start with `sink_guarantee_unmet` before the Run does any work. None by default: any class is accepted, and a Sink whose probe fails delivers nothing; `null` clears it.
+
+    `crawl.min_sink_guarantee`.
+    """
+
+    on_sink_failure: NotRequired[Literal["continue", "stop"]]
+    """Whether collection goes on when a Sink fails (`continue`, the default) or stops at the next safe point (`stop`), so a destination's outage never stops a crawl unasked (ADR 0026).
+
+    `crawl.on_sink_failure`.
+    """
+
+    path_budgets: NotRequired[list[CrawlPathBudgetsItem]]
+    """Budgets for sections of a site, each a table of `pattern` (`LinkPattern`: a glob string such as `"/shop?*"` or a regular expression matcher such as `{ "kind": "regex", "pattern": "^/shop\\\\?" }`, or in TOML `{ kind = "regex", pattern = "^/shop\\\\?" }`, matched in the engine against a URL's path and query) and `max_requests`: the first entry whose pattern a request's URL matches counts it, and once that entry counted `max_requests`, a further request it matches first is not added, with `path_budget`, and a Run that refused one ends `incomplete`, its reasons naming the pattern and the count. A later entry the URL also matches does not count it. None by default.
+
+    `crawl.path_budgets`.
+    """
+
+    payload: NotRequired[RunCrawlPayloadSettings]
+
+    retry: NotRequired[RunCrawlRetrySettings]
+
+    revisit: NotRequired[RunCrawlRevisitSettings]
+
+    sample_pages: NotRequired[int]
+    """How many pages the sample crawl visits.
+
+    `crawl.sample_pages`.
+    """
+
+    scope: NotRequired[RunCrawlScopeSettings]
+
+    sitemap: NotRequired[RunCrawlSitemapSettings]
+
+    syndication: NotRequired[RunCrawlSyndicationSettings]
+
+    trap_links: NotRequired[RunCrawlTrapLinksSettings]
 
 
 class RunDatasetQuerySettings(TypedDict):

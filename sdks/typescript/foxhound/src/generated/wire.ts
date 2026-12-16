@@ -293,7 +293,7 @@ export const foxhoundWire: Wire<keyof FoxhoundOperationTypes & string, keyof Fox
     "WaitGroup": { fields: { "domains": ["domains", { items: { type: "HeldDomain" } }], "more_domains": "moreDomains" } },
     "YieldComparisonInput": { fields: { "baseline_eligible": "baselineEligible", "eligible_for_deletion_comparison": "eligibleForDeletionComparison", "withheld_reasons": "withheldReasons", "yield_status": "yieldStatus" } },
     "YieldEndingSnapshot": { fields: { "ended_at": ["endedAt", "time"] } },
-    "YieldReport": { fields: { "comparison": ["comparison", { type: "YieldComparisonInput" }], "normalize_url": "normalizeURL", "prior_endings": ["priorEndings", { items: { type: "YieldEndingSnapshot" } }] } },
+    "YieldReport": { fields: { "comparison": ["comparison", { type: "YieldComparisonInput" }], "normalize_url": "normalizeURL", "pre_yield_verdict": "preYieldVerdict", "prior_endings": ["priorEndings", { items: { type: "YieldEndingSnapshot" } }] } },
   },
   params: {
     "batch.append": { type: "BatchAppendParams" },

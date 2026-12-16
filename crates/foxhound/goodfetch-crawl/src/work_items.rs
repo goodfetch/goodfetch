@@ -160,8 +160,11 @@ pub(crate) const TABLES: RunStateTables = RunStateTables {
         // Never written or read when yield checking is disabled.
         "CREATE TABLE IF NOT EXISTS useful_documents (
             identity TEXT NOT NULL PRIMARY KEY,
-            recorded_at INTEGER NOT NULL
+            recorded_at INTEGER NOT NULL,
+            domain_key TEXT NOT NULL DEFAULT ''
         ) STRICT",
+        "CREATE INDEX IF NOT EXISTS useful_documents_domain_key
+            ON useful_documents (domain_key)",
         // Preserved ending snapshots for yield evaluation across stop/resume
         // cycles (spec #4752, #4846). Never written or read when disabled.
         "CREATE TABLE IF NOT EXISTS yield_endings (
@@ -475,6 +478,25 @@ pub fn url_of(connection: &Connection, id: &str) -> rusqlite::Result<Option<Stri
         .prepare_cached("SELECT url FROM work_items WHERE id = ?1")
         .and_then(|mut cached| cached.query_row([id], |row| row.get(0)))
         .optional()
+}
+
+/// The URL and `domain_key` of work item `id`, read together for yield tracking.
+fn url_and_domain_of(
+    connection: &Connection,
+    id: &str,
+) -> rusqlite::Result<(Option<String>, Option<String>)> {
+    let row = connection
+        .prepare_cached("SELECT url, domain_key FROM work_items WHERE id = ?1")
+        .and_then(|mut cached| {
+            cached.query_row([id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })
+        })
+        .optional()?;
+    Ok(match row {
+        Some((url, domain_key)) => (Some(url), domain_key),
+        None => (None, None),
+    })
 }
 
 /// The URL and depth of `attempt`'s work item while that attempt holds its
@@ -1058,17 +1080,27 @@ pub(crate) fn commit_counting(
     };
     mark_work_item_ended(connection, SUCCEEDED, id)?;
     if let Some(policy) = committed.yield_policy {
-        let label = label_of(connection, id)?.unwrap_or_default();
+        let label = if matches!(
+            policy.eligibility,
+            crate::yield_check::YieldEligibility::Labels(_)
+        ) {
+            label_of(connection, id)?.unwrap_or_default()
+        } else {
+            String::new()
+        };
         if policy.qualifies(&label, &counted, committed.records) {
-            let final_url = match committed.fetched.final_url.as_deref() {
-                Some(url) => Some(url.to_owned()),
-                None => url_of(connection, id)?,
-            };
+            let (fallback_url, domain_key) = url_and_domain_of(connection, id)?;
+            let final_url = committed
+                .fetched
+                .final_url
+                .as_deref()
+                .or(fallback_url.as_deref());
             if let Some(url) = final_url {
                 crate::yield_check::record_useful_document(
                     connection,
                     policy,
-                    &url,
+                    domain_key.as_deref().unwrap_or(""),
+                    url,
                     committed.ended_at,
                 )?;
             }

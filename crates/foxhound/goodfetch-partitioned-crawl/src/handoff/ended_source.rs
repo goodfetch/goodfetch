@@ -466,7 +466,6 @@ fn export_domains_in_txn(
             return Err(EndedSourceError::NotEnded { lifecycle });
         }
         let run_epoch = run_row::epoch(conn)?;
-        let useful_identities = goodfetch_crawl::partition::read_useful_identities(conn)?;
 
         let mut snapshots = Vec::with_capacity(domains.len());
         for domain_key in domains {
@@ -506,13 +505,15 @@ fn export_domains_in_txn(
                 })?;
                 domain_state.insert(area, value);
             }
+            let useful_identities =
+                goodfetch_crawl::partition::read_useful_identities_for_domain(conn, domain_key)?;
 
             snapshots.push(DomainHandoffSnapshot {
                 domain_key: domain_key.clone(),
                 pending: Vec::new(),
                 seen_fingerprints: seen.into_iter().collect(),
                 domain_state,
-                useful_identities: useful_identities.clone(),
+                useful_identities,
             });
         }
         Ok(EndedSourceExport {
@@ -1171,10 +1172,11 @@ pub(crate) fn install_ended_domain_snapshot(
         }
         if !snapshot.useful_identities.is_empty() && has_sqlite_table(conn, "useful_documents")? {
             let mut stmt = conn.prepare_cached(
-                "INSERT OR IGNORE INTO useful_documents (identity, recorded_at) VALUES (?1, 0)",
+                "INSERT OR IGNORE INTO useful_documents (identity, recorded_at, domain_key)
+                 VALUES (?1, 0, ?2)",
             )?;
             for identity in &snapshot.useful_identities {
-                stmt.execute([identity.as_str()])?;
+                stmt.execute((identity.as_str(), snapshot.domain_key.as_str()))?;
             }
         }
         Ok(())

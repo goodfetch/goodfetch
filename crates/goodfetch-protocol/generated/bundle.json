@@ -45760,7 +45760,7 @@
       "properties": {
         "baseline_eligible": {
           "arrived_in": "0.1",
-          "description": "Whether this ending may advance a Baseline or affect a Schedule failure counter\n(`false` for `stopped` or `running`).",
+          "description": "Whether this ending may advance a Baseline (`Finished`, not `Rejected`,\nand not `Incomplete`).",
           "type": "boolean"
         },
         "completeness": {
@@ -45897,7 +45897,7 @@
         },
         "identities": {
           "arrived_in": "0.1",
-          "description": "Minimal hashed identity keys of qualifying documents for Partition union aggregation\nwithout retaining page content or raw URLs.",
+          "description": "Minimal hashed identity keys of qualifying documents for Partition union aggregation\nwithout retaining page content or raw URLs. Omitted on standalone crawls and bounded\nby [`MAX_YIELD_REPORT_IDENTITIES`].",
           "items": {
             "type": "string"
           },
@@ -45919,6 +45919,18 @@
           "arrived_in": "0.1",
           "description": "Required output (`crawl.yield.output`).",
           "type": "string"
+        },
+        "pre_yield_verdict": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Verdict"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The member Run's local Verdict before this yield check was applied, used during\nPartition aggregation so stripping member-local yield verdicts never guesses from\nreason-code strings."
         },
         "prior_endings": {
           "arrived_in": "0.1",
@@ -46540,24 +46552,6 @@
                           }
                         },
                         "type": "object"
-                      }
-                    },
-                    "type": "object"
-                  },
-                  "yield": {
-                    "additionalProperties": false,
-                    "properties": {
-                      "min_documents": {
-                        "anyOf": [
-                          {
-                            "minimum": 0,
-                            "type": "integer"
-                          },
-                          {
-                            "type": "null"
-                          }
-                        ],
-                        "description": "Optional minimum number of distinct qualifying documents a crawl must commit to pass its Success check. Fixed for the Run; absent (`null`) disables yield tracking with zero overhead."
                       }
                     },
                     "type": "object"
@@ -50736,7 +50730,7 @@
                       "min_documents": {
                         "anyOf": [
                           {
-                            "minimum": 0,
+                            "minimum": 1,
                             "type": "integer"
                           },
                           {
@@ -58866,7 +58860,7 @@
                       "min_documents": {
                         "anyOf": [
                           {
-                            "minimum": 0,
+                            "minimum": 1,
                             "type": "integer"
                           },
                           {
@@ -68009,7 +68003,7 @@
                       "min_documents": {
                         "anyOf": [
                           {
-                            "minimum": 0,
+                            "minimum": 1,
                             "type": "integer"
                           },
                           {

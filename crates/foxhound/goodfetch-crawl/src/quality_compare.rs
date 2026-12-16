@@ -13,6 +13,8 @@ use goodfetch_engine::run::{run_error, through_owner};
 use goodfetch_engine::run_state::run_row;
 use goodfetch_engine::runs::RunError;
 use goodfetch_engine::{CallContext, CallError, Handler};
+use goodfetch_protocol::connection::{CALL_CANCELLED, CallCancelledDetails, CancelledBy};
+use goodfetch_protocol::foxhound::dataset::{DATASET_UNKNOWN, DatasetUnknownDetails};
 use goodfetch_protocol::foxhound::outcomes::RESPONSE_UNAVAILABLE;
 use goodfetch_protocol::foxhound::quality_compare::{
     DEFAULT_QUALITY_WINDOW, FieldCoverage, MAX_BASIS_POINTS, MAX_QUALITY_WINDOW,
@@ -25,9 +27,11 @@ use goodfetch_protocol::foxhound::yield_check::{
     CRAWL_YIELD_ELIGIBILITY, CRAWL_YIELD_NORMALIZE_URL, CRAWL_YIELD_OUTPUT, YieldEndingSnapshot,
 };
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
-use goodfetch_protocol::run::{Completeness, Lifecycle, RunId, RunKind};
+use goodfetch_protocol::run::{Completeness, Lifecycle, RunId, RunKind, Verdict};
 use rusqlite::Connection;
 use serde_json::Value;
+
+use crate::batch_ledger::{CallerAuthority, authorize_batch, read_meta};
 
 const RECORD_PAGE_SIZE: usize = 256;
 
@@ -68,7 +72,8 @@ async fn compare_quality(
     }
 
     check_cancelled(&context)?;
-    let (dataset, current_scan) = inspect_current_run(&context, &params).await?;
+    let caller = CallerAuthority::from_context(&context);
+    let (dataset, current_scan) = inspect_current_run(&context, &params, &caller).await?;
     let mut reads_performed = 1_u64;
 
     let expected_eligibility = params
@@ -77,8 +82,16 @@ async fn compare_quality(
         .or_else(|| current_scan.entry.eligibility.clone())
         .unwrap_or_else(|| "committed".to_owned());
 
-    let mut history_scans = Vec::new();
-    for hist_id in params.history_run_ids.iter().take(window as usize) {
+    let mut seen_history = BTreeSet::new();
+    let unique_history: Vec<&RunId> = params
+        .history_run_ids
+        .iter()
+        .filter(|id| seen_history.insert((*id).clone()))
+        .take(window as usize)
+        .collect();
+
+    let mut history_scans = Vec::with_capacity(unique_history.len());
+    for hist_id in unique_history {
         check_cancelled(&context)?;
         if hist_id == &params.run_id {
             history_scans.push(excluded_entry(
@@ -96,6 +109,7 @@ async fn compare_quality(
             &expected_eligibility,
             current_scan.output_scope.as_deref(),
             current_scan.normalize_scope.as_deref(),
+            &caller,
         )
         .await;
         reads_performed = reads_performed.saturating_add(1);
@@ -116,11 +130,11 @@ async fn compare_quality(
 
 fn validate_params(params: &RunCompareQualityParams) -> Result<(), CallError> {
     if let Some(window) = params.window
-        && window > MAX_QUALITY_WINDOW
+        && (window == 0 || window > MAX_QUALITY_WINDOW)
     {
         return Err(CallError::protocol(
             ProtocolFailure::InvalidParams,
-            format!("`window` must be at most {MAX_QUALITY_WINDOW}, got {window}"),
+            format!("`window` must be between 1 and {MAX_QUALITY_WINDOW}, got {window}"),
         ));
     }
     if params.sample_size == Some(0) {
@@ -151,12 +165,21 @@ fn validate_params(params: &RunCompareQualityParams) -> Result<(), CallError> {
     Ok(())
 }
 
+fn cancelled_error() -> CallError {
+    CallError::new(
+        &CALL_CANCELLED,
+        "The call was cancelled by its Client.",
+        &CallCancelledDetails {
+            by: CancelledBy::Client,
+            closed: None,
+            person: None,
+        },
+    )
+}
+
 fn check_cancelled(context: &CallContext) -> Result<(), CallError> {
     if context.is_cancelled() {
-        return Err(CallError::protocol(
-            ProtocolFailure::InternalError,
-            "run.compare_quality cancelled".to_owned(),
-        ));
+        return Err(cancelled_error());
     }
     Ok(())
 }
@@ -203,6 +226,7 @@ fn disabled_result(
 async fn inspect_current_run(
     context: &CallContext,
     params: &RunCompareQualityParams,
+    caller: &CallerAuthority,
 ) -> Result<(String, ScannedRun), CallError> {
     let failed = |error: RunError| run_error(error, context);
     let mut reader = context
@@ -216,12 +240,21 @@ async fn inspect_current_run(
         .await
         .map_err(failed)?;
 
+    let run_id = params.run_id.clone();
+    let caller = caller.clone();
     let requested_ds = params.dataset.clone();
     let sample_size = params.sample_size;
     let raw = reader
-        .read(move |conn| read_run_snapshot(conn, requested_ds.as_deref(), sample_size))
+        .read(move |conn| {
+            if let Some(meta) = read_meta(conn)?
+                && let Err(err) = authorize_batch(&run_id, Some(&meta), &caller)
+            {
+                return Ok(Err(err));
+            }
+            read_run_snapshot(conn, requested_ds.as_deref(), sample_size).map(Ok)
+        })
         .await
-        .map_err(failed)?;
+        .map_err(failed)??;
 
     if !raw.is_crawl {
         return Err(CallError::protocol(
@@ -232,12 +265,16 @@ async fn inspect_current_run(
     if let Some(explicit) = &params.dataset
         && !raw.dataset_exists
     {
-        return Err(CallError::protocol(
-            ProtocolFailure::InvalidParams,
+        return Err(CallError::new(
+            &DATASET_UNKNOWN,
             format!(
                 "Dataset `{explicit}` is not declared on Run `{}`",
                 params.run_id
             ),
+            &DatasetUnknownDetails {
+                dataset: explicit.clone(),
+                declared: raw.declared_datasets,
+            },
         ));
     }
 
@@ -267,6 +304,10 @@ async fn inspect_current_run(
     ))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "history inspection compares caller authorization and scope invariants against current run"
+)]
 async fn inspect_history_run(
     context: &CallContext,
     hist_id: &RunId,
@@ -275,6 +316,7 @@ async fn inspect_history_run(
     expected_eligibility: &str,
     expected_output: Option<&str>,
     expected_norm: Option<&str>,
+    caller: &CallerAuthority,
 ) -> ScannedRun {
     let Ok(mut reader) = context.runs().reader(hist_id.clone()).await else {
         return excluded_entry(hist_id.clone(), false, "inaccessible_history");
@@ -283,10 +325,22 @@ async fn inspect_history_run(
         return excluded_entry(hist_id.clone(), false, "inaccessible_history");
     };
     let ds = dataset.to_owned();
-    let Ok(raw) = reader
-        .read(move |conn| read_run_snapshot(conn, Some(&ds), sample_size))
+    let hist_run_id = hist_id.clone();
+    let caller = caller.clone();
+    let Ok(raw_result) = reader
+        .read(move |conn| {
+            if let Some(meta) = read_meta(conn)?
+                && let Err(err) = authorize_batch(&hist_run_id, Some(&meta), &caller)
+            {
+                return Ok(Err(err));
+            }
+            read_run_snapshot(conn, Some(&ds), sample_size).map(Ok)
+        })
         .await
     else {
+        return excluded_entry(hist_id.clone(), false, "inaccessible_history");
+    };
+    let Ok(raw) = raw_result else {
         return excluded_entry(hist_id.clone(), false, "inaccessible_history");
     };
     if !raw.is_crawl {
@@ -297,6 +351,10 @@ async fn inspect_history_run(
         Some("mismatched_scope".to_owned())
     } else if report.lifecycle != Lifecycle::Finished {
         Some("history_not_finished".to_owned())
+    } else if report.completeness != Completeness::Complete {
+        Some("history_incomplete".to_owned())
+    } else if report.verdict == Verdict::Rejected {
+        Some("history_rejected".to_owned())
     } else if raw.eligibility != expected_eligibility {
         Some("mismatched_eligibility".to_owned())
     } else if expected_output.is_some_and(|exp| exp != raw.output_scope)
@@ -357,6 +415,7 @@ struct RawRunSnapshot {
     is_crawl: bool,
     resolved_dataset: String,
     dataset_exists: bool,
+    declared_datasets: Vec<String>,
     eligibility: String,
     output_scope: String,
     normalize_scope: String,
@@ -378,6 +437,7 @@ fn read_run_snapshot(
             is_crawl: false,
             resolved_dataset: requested_dataset.unwrap_or("default").to_owned(),
             dataset_exists: false,
+            declared_datasets: Vec::new(),
             eligibility: String::new(),
             output_scope: String::new(),
             normalize_scope: String::new(),
@@ -416,6 +476,11 @@ fn read_run_snapshot(
     let prior_endings = crate::yield_check::read_prior_endings(connection).unwrap_or_default();
 
     let declarations = Declarations::read(connection)?;
+    let declared_datasets: Vec<String> = declarations
+        .declarations()
+        .iter()
+        .map(|d| d.name.clone())
+        .collect();
     let (resolved_dataset, dataset_exists) = resolve_dataset(&declarations, requested_dataset);
     let records_total = record_counts
         .iter()
@@ -432,6 +497,7 @@ fn read_run_snapshot(
         is_crawl: true,
         resolved_dataset,
         dataset_exists,
+        declared_datasets,
         eligibility,
         output_scope,
         normalize_scope,
@@ -588,14 +654,23 @@ fn evaluate_comparison(
         current.entry.exclusion_reason = Some("mismatched_eligibility".to_owned());
         push_unique(&mut suppressed_reasons, "mismatched_eligibility");
     }
-    let current_running = current.entry.lifecycle != Some(Lifecycle::Finished);
-    if current_running {
+    let current_not_finished_reason = match current.entry.lifecycle {
+        Some(Lifecycle::Finished) => None,
+        Some(Lifecycle::Running) => Some("current_run_running"),
+        Some(Lifecycle::Stopped) => Some("current_run_stopped"),
+        Some(Lifecycle::Failed) => Some("current_run_failed"),
+        None => Some("current_run_not_finished"),
+    };
+    if current_not_finished_reason.is_some() {
         incomplete_coverage = true;
     }
 
     let comparable_history: Vec<&ScannedRun> =
         history.iter().filter(|h| h.entry.comparable).collect();
-    if history.iter().any(|h| !h.entry.accessible) {
+    let any_history_excluded = history
+        .iter()
+        .any(|h| !h.entry.accessible || !h.entry.comparable);
+    if any_history_excluded {
         incomplete_coverage = true;
     }
 
@@ -603,8 +678,8 @@ fn evaluate_comparison(
     let mut findings = Vec::new();
 
     if let Some(thresholds) = &params.thresholds {
-        if current_running {
-            push_unique(&mut suppressed_reasons, "current_run_running");
+        if let Some(reason) = current_not_finished_reason {
+            push_unique(&mut suppressed_reasons, reason);
         } else if !current.entry.comparable {
             push_unique(&mut suppressed_reasons, "mismatched_eligibility");
         } else {
@@ -614,12 +689,15 @@ fn evaluate_comparison(
                 &current,
                 &history,
                 &comparable_history,
+                any_history_excluded,
                 &field_coverage,
                 &mut findings,
                 &mut suppressed_reasons,
             );
         }
-    } else if !params.history_run_ids.is_empty() && comparable_history.is_empty() {
+    } else if !params.history_run_ids.is_empty()
+        && (comparable_history.is_empty() || any_history_excluded)
+    {
         record_history_suppression(&history, &mut suppressed_reasons);
     }
 
@@ -714,6 +792,7 @@ fn evaluate_thresholds(
     current: &ScannedRun,
     all_history: &[ScannedRun],
     comparable_history: &[&ScannedRun],
+    any_history_excluded: bool,
     field_coverage: &[FieldCoverage],
     findings: &mut Vec<QualityFinding>,
     suppressed_reasons: &mut Vec<String>,
@@ -724,6 +803,22 @@ fn evaluate_thresholds(
     };
 
     evaluate_current_error_thresholds(thresholds, severity, current, findings, suppressed_reasons);
+
+    // Only a complete current Run may reject on field coverage or volume drops (#4849).
+    if current.entry.completeness != Some(Completeness::Complete) {
+        if thresholds.min_field_coverage_bps.is_some()
+            || thresholds.max_field_drop_bps.is_some()
+            || thresholds.max_volume_drop_bps.is_some()
+        {
+            let reason = match current.entry.completeness {
+                Some(Completeness::Unverified) => "current_run_unverified",
+                _ => "current_run_incomplete",
+            };
+            push_unique(suppressed_reasons, reason);
+        }
+        return;
+    }
+
     evaluate_field_min_threshold(
         thresholds,
         severity,
@@ -737,6 +832,7 @@ fn evaluate_thresholds(
         current,
         all_history,
         comparable_history,
+        any_history_excluded,
         field_coverage,
         findings,
         suppressed_reasons,
@@ -838,6 +934,7 @@ fn evaluate_history_thresholds(
     current: &ScannedRun,
     all_history: &[ScannedRun],
     comparable_history: &[&ScannedRun],
+    any_history_excluded: bool,
     field_coverage: &[FieldCoverage],
     findings: &mut Vec<QualityFinding>,
     suppressed_reasons: &mut Vec<String>,
@@ -845,30 +942,36 @@ fn evaluate_history_thresholds(
     if thresholds.max_field_drop_bps.is_none() && thresholds.max_volume_drop_bps.is_none() {
         return;
     }
-    if comparable_history.is_empty() {
+    // Suppress historical conclusions whenever history is missing or any history
+    // entry in the window is inaccessible/incomparable (#4849).
+    if comparable_history.is_empty() || any_history_excluded {
         record_history_suppression(all_history, suppressed_reasons);
         return;
     }
     if let Some(max_drop) = thresholds.max_field_drop_bps {
-        for fc in field_coverage {
-            let (Some(cur), Some(base)) = (fc.coverage_bps, fc.baseline_coverage_bps) else {
-                push_unique(suppressed_reasons, "zero_denominator");
-                continue;
-            };
-            let drop = base.saturating_sub(cur);
-            if drop > max_drop {
-                findings.push(QualityFinding {
-                    code: "field_coverage_drop".to_owned(),
-                    severity,
-                    field: Some(fc.field.clone()),
-                    observed_bps: drop,
-                    threshold_bps: max_drop,
-                    baseline_bps: Some(base),
-                    message: format!(
-                        "Field `{}` coverage dropped by {drop} bps (from {base} to {cur}), exceeding {max_drop} bps.",
-                        fc.field
-                    ),
-                });
+        if field_coverage.is_empty() {
+            push_unique(suppressed_reasons, "zero_denominator");
+        } else {
+            for fc in field_coverage {
+                let (Some(cur), Some(base)) = (fc.coverage_bps, fc.baseline_coverage_bps) else {
+                    push_unique(suppressed_reasons, "zero_denominator");
+                    continue;
+                };
+                let drop = base.saturating_sub(cur);
+                if drop > max_drop {
+                    findings.push(QualityFinding {
+                        code: "field_coverage_drop".to_owned(),
+                        severity,
+                        field: Some(fc.field.clone()),
+                        observed_bps: drop,
+                        threshold_bps: max_drop,
+                        baseline_bps: Some(base),
+                        message: format!(
+                            "Field `{}` coverage dropped by {drop} bps (from {base} to {cur}), exceeding {max_drop} bps.",
+                            fc.field
+                        ),
+                    });
+                }
             }
         }
     }
@@ -941,5 +1044,16 @@ fn resolve_status(findings: &[QualityFinding], suppressed_reasons: &[String]) ->
 fn push_unique(list: &mut Vec<String>, item: &str) {
     if !list.iter().any(|existing| existing == item) {
         list.push(item.to_owned());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancellation_returns_typed_call_cancelled_error() {
+        let err = cancelled_error();
+        assert_eq!(err.code(), Some(CALL_CANCELLED.name));
     }
 }

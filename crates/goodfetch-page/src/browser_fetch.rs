@@ -3097,28 +3097,46 @@ mod tests {
                         // Drive Navigate -> requestPaused -> continueRequest -> immediate
                         // loadingFailed(ERR_INVALID_HTTP_RESPONSE) with ZERO responsePaused
                         // or responseReceived delivery.
-                        let nav = played.command().await;
-                        assert_eq!(nav["method"], "Page.navigate");
-                        played
-                            .send(&[
-                                replay::answer(
-                                    &nav,
-                                    json!({ "frameId": replay::FRAME, "loaderId": "loader-1" }),
-                                ),
-                                request_paused_event("pause-req-0", "req-bare-cr", url),
-                            ])
-                            .await;
-                        let cont = played.command().await;
-                        assert_eq!(cont["method"], "Fetch.continueRequest");
-                        played
-                            .send(&[
-                                replay::answer(&cont, json!({})),
-                                loading_failed_event(
-                                    "req-bare-cr",
-                                    "net::ERR_INVALID_HTTP_RESPONSE",
-                                ),
-                            ])
-                            .await;
+                        let mut saw_navigate = false;
+                        loop {
+                            let command = played.command().await;
+                            match command["method"].as_str().unwrap_or_default() {
+                                "Page.navigate" => {
+                                    saw_navigate = true;
+                                    played
+                                        .send(&[
+                                            replay::answer(
+                                                &command,
+                                                json!({
+                                                    "frameId": replay::FRAME,
+                                                    "loaderId": "loader-1"
+                                                }),
+                                            ),
+                                            request_paused_event("pause-req-0", "req-bare-cr", url),
+                                        ])
+                                        .await;
+                                }
+                                "Fetch.continueRequest" => {
+                                    played
+                                        .send(&[
+                                            replay::answer(&command, json!({})),
+                                            loading_failed_event(
+                                                "req-bare-cr",
+                                                "net::ERR_INVALID_HTTP_RESPONSE",
+                                            ),
+                                        ])
+                                        .await;
+                                    break;
+                                }
+                                "Fetch.continueResponse" | "Network.getResponseBody" => {
+                                    panic!("unexpected response-stage CDP command: {command}");
+                                }
+                                _ => {
+                                    played.send(&[replay::answer(&command, json!({}))]).await;
+                                }
+                            }
+                        }
+                        assert!(saw_navigate, "expected Page.navigate");
                         played.hold().await;
                     },
                     async {

@@ -295,7 +295,7 @@ fn with_jar_and_follow_reject_bare_cr_without_mutating_cookies_or_redirects(
     use std::time::SystemTime;
 
     use goodfetch_counted_work::CountedWork;
-    use goodfetch_engine::deadlines::Deadline;
+    use goodfetch_engine::deadline::Deadline;
     use goodfetch_engine::dns::{HostMapping, ResolverSource};
     use goodfetch_engine::egress::Policy;
     use goodfetch_engine::response_limits::Limits;
@@ -424,22 +424,24 @@ fn with_jar_and_follow_reject_bare_cr_without_mutating_cookies_or_redirects(
         };
         let owner = TaskOwner::root(BlockingPolicy::Inline);
         let work = CountedWork::default();
+        let run_follow = |url| {
+            let (wrapped, bounds, clock, following, owner, work) =
+                (&wrapped, &bounds, &clock, &following, &owner, &work);
+            async move {
+                follow(
+                    Hop::get(url),
+                    following,
+                    &PassGate,
+                    FollowRuntime { clock, owner, work },
+                    |hop| async move { fetch(wrapped, &hop, bounds, clock).await },
+                )
+                .await
+            }
+        };
 
         for path in ["/bare-cr-cookie", "/bare-cr-redirect"] {
             let url = Url::parse(&format!("http://jar-barecr.test:{}{path}", addr.port())).unwrap();
-            let err = follow(
-                Hop::get(url),
-                &following,
-                &PassGate,
-                FollowRuntime {
-                    clock: &clock,
-                    owner: &owner,
-                    work: &work,
-                },
-                |hop| async { fetch(&wrapped, &hop, &bounds, &clock).await },
-            )
-            .await
-            .unwrap_err();
+            let err = run_follow(url).await.unwrap_err();
             let Stop::Failed(failure) = err else {
                 panic!("expected Stop::Failed, got {err:?}");
             };
@@ -453,19 +455,7 @@ fn with_jar_and_follow_reject_bare_cr_without_mutating_cookies_or_redirects(
 
         let control_url =
             Url::parse(&format!("http://jar-barecr.test:{}/control", addr.port())).unwrap();
-        let control = follow(
-            Hop::get(control_url.clone()),
-            &following,
-            &PassGate,
-            FollowRuntime {
-                clock: &clock,
-                owner: &owner,
-                work: &work,
-            },
-            |hop| async { fetch(&wrapped, &hop, &bounds, &clock).await },
-        )
-        .await
-        .unwrap();
+        let control = run_follow(control_url.clone()).await.unwrap();
         assert_eq!(control.body.as_ref(), b"control");
         assert!(jar.cookie(&control_url).is_none());
         assert!(seen_cookies.lock().is_empty());
@@ -477,33 +467,9 @@ fn with_jar_and_follow_reject_bare_cr_without_mutating_cookies_or_redirects(
             addr.port()
         ))
         .unwrap();
-        let _ = follow(
-            Hop::get(valid_cookie_url),
-            &following,
-            &PassGate,
-            FollowRuntime {
-                clock: &clock,
-                owner: &owner,
-                work: &work,
-            },
-            |hop| async { fetch(&wrapped, &hop, &bounds, &clock).await },
-        )
-        .await
-        .unwrap();
+        let _ = run_follow(valid_cookie_url).await.unwrap();
         assert_eq!(jar.cookie(&control_url).as_deref(), Some("legit=1"));
-        let _ = follow(
-            Hop::get(control_url),
-            &following,
-            &PassGate,
-            FollowRuntime {
-                clock: &clock,
-                owner: &owner,
-                work: &work,
-            },
-            |hop| async { fetch(&wrapped, &hop, &bounds, &clock).await },
-        )
-        .await
-        .unwrap();
+        let _ = run_follow(control_url).await.unwrap();
         assert!(seen_cookies.lock().iter().any(|c| c.contains("legit=1")));
 
         let valid_redirect_url = Url::parse(&format!(
@@ -511,19 +477,7 @@ fn with_jar_and_follow_reject_bare_cr_without_mutating_cookies_or_redirects(
             addr.port()
         ))
         .unwrap();
-        let redirected = follow(
-            Hop::get(valid_redirect_url),
-            &following,
-            &PassGate,
-            FollowRuntime {
-                clock: &clock,
-                owner: &owner,
-                work: &work,
-            },
-            |hop| async { fetch(&wrapped, &hop, &bounds, &clock).await },
-        )
-        .await
-        .unwrap();
+        let redirected = run_follow(valid_redirect_url).await.unwrap();
         assert_eq!(redirected.body.as_ref(), b"redirected");
         assert_eq!(redirects.load(Ordering::SeqCst), 1);
 

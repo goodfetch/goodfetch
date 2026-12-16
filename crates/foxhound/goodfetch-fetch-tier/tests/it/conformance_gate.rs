@@ -615,7 +615,10 @@ fn bare_cr_refusal_prevents_cookie_and_redirect_side_effects_while_keeping_lone_
                     owner: &owner,
                     work: &work,
                 },
-                |next| async { fetch(&transport, &next, &bounds, &clock).await },
+                |next| {
+                    let (transport, bounds, clock) = (&transport, &bounds, &clock);
+                    async move { fetch(transport, &next, bounds, clock).await }
+                },
             )
             .await
             .map_err(|stop| match stop {

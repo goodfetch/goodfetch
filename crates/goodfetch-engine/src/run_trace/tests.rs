@@ -430,7 +430,7 @@ fn provenance_with_skips_formatting_when_trace_is_inactive() {
 /// file or formats subsequent entries (`E5.file_opens == 0`, `E5.spawns == 0`),
 /// and leaves essential WARC output unaffected (#4902; ADRs 0031 and 0122).
 ///
-/// Covers: `row:RT-03`, `row:E5`
+/// Covers: `row:RT-03`
 #[cfg(target_os = "linux")]
 #[test]
 fn a_failed_diagnostic_write_stops_trace_with_no_trace_mark_and_never_reopens() {

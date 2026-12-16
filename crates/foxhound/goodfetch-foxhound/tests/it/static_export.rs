@@ -616,7 +616,7 @@ fn assert_post_switch_eacces_error(details: &Value) {
 /// on HTML/CSS and equal hashes on binary PNG, `manifest.json` SHA-256, and
 /// real headless Chrome for Testing opening `file://<out>/index.html` with 0
 /// counting-proxy hits and 0 non-loopback `NetLog` sockets (#4867).
-/// Covers: operation:run.export_static
+/// Covers: `operation:run.export_static`
 #[test]
 fn static_export_rewrites_sanitizes_hashes_and_renders_offline_with_zero_egress() {
     let env = TestEnv::new();
@@ -996,8 +996,8 @@ fn static_export_rewrites_sanitizes_hashes_and_renders_offline_with_zero_egress(
         .sockets()
         .iter()
         .filter(|socket| {
-            !socket.address.ip().is_loopback()
-                && !(socket.transport == SocketTransport::Udp && socket.address == ipv6_route_probe)
+            !(socket.address.ip().is_loopback()
+                || (socket.transport == SocketTransport::Udp && socket.address == ipv6_route_probe))
         })
         .collect();
     assert!(
@@ -1013,7 +1013,7 @@ fn static_export_rewrites_sanitizes_hashes_and_renders_offline_with_zero_egress(
 /// and a `0o300` parent directory raises post-switch `file_write_failed`
 /// (`replaced: true, durability: "uncertain", side: "program", retryable: false`)
 /// without rolling back (#4867, ADR 0116).
-/// Covers: operation:run.export_static, operation:static_export.save_as
+/// Covers: `operation:run.export_static`, `operation:static_export.save_as`
 #[test]
 fn static_export_atomic_switch_cross_linked_bad_paths_cancel_and_post_switch_eacces() {
     let env = TestEnv::new();
@@ -1317,7 +1317,8 @@ fn static_export_linux_full_disk_fails_before_switch_and_preserves_prior_output(
 /// path, exit 14 `0o300` post-switch `EACCES`) and Rust SDK (async + blocking,
 /// Linked/Attached + Daemon, `CrawlRun::export_static` + `CrawlRunView::export_static`
 /// + `StaticExport::save_as`) (#4867).
-/// Covers: command:run.export-static, operation:run.export_static, operation:static_export.save_as
+///
+/// Covers: `command:run.export-static`, `operation:run.export_static`, `operation:static_export.save_as`
 #[test]
 fn static_export_cli_and_rust_sdk_parity_attached_and_daemon() {
     let env = TestEnv::new();

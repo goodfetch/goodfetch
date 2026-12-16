@@ -135,9 +135,11 @@ fn first_warc_in(dir: &Path) -> PathBuf {
         .unwrap_or_else(|e| panic!("reading {}: {e}", dir.display()))
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.ends_with(".warc") || n.ends_with(".warc.gz"))
+            p.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("warc"))
+                || p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".warc.gz"))
         })
         .collect();
     paths.sort();
@@ -153,7 +155,7 @@ fn first_warc_in(dir: &Path) -> PathBuf {
 ///
 /// Chromium's `net/dns/host_resolver_manager.cc` `IsGloballyReachable` performs
 /// a packetless kernel routing-table check using `socket(AF_INET6, SOCK_DGRAM)`
-/// + `connect(2001:4860:4860::8888, 443)` (a UDP `connect(2)` emits zero wire
+/// and `connect(2001:4860:4860::8888, 443)` (a UDP `connect(2)` emits zero wire
 /// packets on Linux). We track every `(pid, fd)` lifetime and permit ONLY that
 /// exact `SOCK_DGRAM` route-table probe while verifying zero `sendto`/`sendmsg`/
 /// `sendmmsg` calls ever occur on that socket descriptor.

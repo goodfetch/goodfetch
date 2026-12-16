@@ -53,14 +53,13 @@ fn unconfined_host() -> HostFacts {
     }
 }
 
-fn resolved_with(layer: SettingsLayer, settings: Value) -> Resolved {
+fn resolved_with(layer: SettingsLayer, settings: &Value) -> Resolved {
     let map = settings.as_object().cloned().expect("settings object");
     let values = Values::read(layer, &map, Product::Foxhound).expect("valid settings");
     let mut layers = Layers::default();
     match layer {
         SettingsLayer::UserConfiguration => layers.user_configuration = values,
         SettingsLayer::ProjectConfiguration => layers.project_configuration = values,
-        SettingsLayer::Run => layers.run = values,
         _ => layers.run = values,
     }
     resolve(&layers, Product::Foxhound, Product::Foxhound).expect("resolved settings")
@@ -87,7 +86,7 @@ fn parse_details(error: &CallError) -> ReplayNotAllowedDetails {
 
 async fn validate_settings(
     layer: SettingsLayer,
-    settings: Value,
+    settings: &Value,
     exposed: bool,
     allow_remote_transfer: bool,
     checkpoint: Option<&str>,
@@ -110,7 +109,7 @@ async fn validate_settings(
     .await
 }
 
-fn install_plugin(store: &PluginStore, name: &str, manifest: Value) {
+fn install_plugin(store: &PluginStore, name: &str, manifest: &Value) {
     let dir = store.folder().join(name).join("0.1.0");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
@@ -122,10 +121,10 @@ fn install_plugin(store: &PluginStore, name: &str, manifest: Value) {
 
 #[tokio::test]
 async fn clean_local_defaults_pass_and_produce_stable_fingerprint() {
-    let first = validate_settings(SettingsLayer::Run, json!({}), false, false, None)
+    let first = validate_settings(SettingsLayer::Run, &json!({}), false, false, None)
         .await
         .expect("clean defaults allowed");
-    let second = validate_settings(SettingsLayer::Run, json!({}), false, false, None)
+    let second = validate_settings(SettingsLayer::Run, &json!({}), false, false, None)
         .await
         .expect("clean defaults allowed");
     assert_eq!(first.len(), 64);
@@ -134,7 +133,7 @@ async fn clean_local_defaults_pass_and_produce_stable_fingerprint() {
 
 #[tokio::test]
 async fn exposed_daemon_refuses_without_explicit_remote_transfer_opt_in() {
-    let err = validate_settings(SettingsLayer::Run, json!({}), true, false, None)
+    let err = validate_settings(SettingsLayer::Run, &json!({}), true, false, None)
         .await
         .expect_err("exposed without allow_remote_transfer must refuse");
     let details = parse_details(&err);
@@ -144,7 +143,7 @@ async fn exposed_daemon_refuses_without_explicit_remote_transfer_opt_in() {
     );
     assert_eq!(details.service.as_deref(), Some("remote_engine"));
 
-    validate_settings(SettingsLayer::Run, json!({}), true, true, None)
+    validate_settings(SettingsLayer::Run, &json!({}), true, true, None)
         .await
         .expect("explicit allow_remote_transfer passes");
 }
@@ -155,7 +154,7 @@ async fn exposed_daemon_refuses_without_explicit_remote_transfer_opt_in() {
 #[case::az("az://container/run.ckpt")]
 #[tokio::test]
 async fn remote_checkpoint_uris_are_refused_while_local_paths_pass(#[case] uri: &str) {
-    let err = validate_settings(SettingsLayer::Run, json!({}), false, false, Some(uri))
+    let err = validate_settings(SettingsLayer::Run, &json!({}), false, false, Some(uri))
         .await
         .expect_err("remote checkpoint URI must refuse");
     let details = parse_details(&err);
@@ -167,7 +166,7 @@ async fn remote_checkpoint_uris_are_refused_while_local_paths_pass(#[case] uri: 
 
     validate_settings(
         SettingsLayer::Run,
-        json!({}),
+        &json!({}),
         false,
         false,
         Some("/tmp/local-run.ckpt"),
@@ -357,7 +356,7 @@ async fn refuses_every_incompatible_outbound_setting_and_names_service_and_layer
     #[case] expected_setting: &str,
     #[case] expected_service: &str,
 ) {
-    let err = validate_settings(layer, settings, false, false, None)
+    let err = validate_settings(layer, &settings, false, false, None)
         .await
         .expect_err("incompatible setting must be refused");
     let details = parse_details(&err);
@@ -370,7 +369,7 @@ async fn refuses_every_incompatible_outbound_setting_and_names_service_and_layer
 async fn refuses_network_and_embedding_sinks_while_allowing_local_sqlite_sink() {
     let net_sink = validate_settings(
         SettingsLayer::UserConfiguration,
-        json!({
+        &json!({
             "sinks": {
                 "remote": {
                     "type": "webhook",
@@ -393,7 +392,7 @@ async fn refuses_network_and_embedding_sinks_while_allowing_local_sqlite_sink() 
 
     let embedding_sink = validate_settings(
         SettingsLayer::UserConfiguration,
-        json!({
+        &json!({
             "sinks": {
                 "local_embed": {
                     "type": "sqlite",
@@ -419,7 +418,7 @@ async fn refuses_network_and_embedding_sinks_while_allowing_local_sqlite_sink() 
 
     validate_settings(
         SettingsLayer::UserConfiguration,
-        json!({
+        &json!({
             "sinks": {
                 "local": {
                     "type": "sqlite",
@@ -464,7 +463,7 @@ async fn plugins_require_confined_host_network_level_none_and_non_outbound_kind(
     install_plugin(
         &store,
         "local-hook",
-        json!({
+        &json!({
             "manifest_version": "0.1",
             "name": "local-hook",
             "version": "0.1.0",
@@ -477,7 +476,7 @@ async fn plugins_require_confined_host_network_level_none_and_non_outbound_kind(
     install_plugin(
         &store,
         "net-hook",
-        json!({
+        &json!({
             "manifest_version": "0.1",
             "name": "net-hook",
             "version": "0.1.0",
@@ -491,7 +490,7 @@ async fn plugins_require_confined_host_network_level_none_and_non_outbound_kind(
     install_plugin(
         &store,
         "model-plug",
-        json!({
+        &json!({
             "manifest_version": "0.1",
             "name": "model-plug",
             "version": "0.1.0",
@@ -505,7 +504,7 @@ async fn plugins_require_confined_host_network_level_none_and_non_outbound_kind(
     // 1. Confined network-free hook plugin succeeds on confined host.
     let ok_resolved = resolved_with(
         SettingsLayer::UserConfiguration,
-        json!({ "plugins": { "local-hook": {} } }),
+        &json!({ "plugins": { "local-hook": {} } }),
     );
     validate_strict_replay(&StrictReplayContext {
         resolved: &ok_resolved,
@@ -541,7 +540,7 @@ async fn plugins_require_confined_host_network_level_none_and_non_outbound_kind(
     // 3. Network-capable plugin refused.
     let net_resolved = resolved_with(
         SettingsLayer::UserConfiguration,
-        json!({ "plugins": { "net-hook": {} } }),
+        &json!({ "plugins": { "net-hook": {} } }),
     );
     let net_err = validate_strict_replay(&StrictReplayContext {
         resolved: &net_resolved,
@@ -563,7 +562,7 @@ async fn plugins_require_confined_host_network_level_none_and_non_outbound_kind(
     // 4. Outbound plugin kind (model) refused even at network_level=none.
     let model_resolved = resolved_with(
         SettingsLayer::UserConfiguration,
-        json!({ "plugins": { "model-plug": {} } }),
+        &json!({ "plugins": { "model-plug": {} } }),
     );
     let model_err = validate_strict_replay(&StrictReplayContext {
         resolved: &model_resolved,
@@ -585,7 +584,7 @@ async fn plugins_require_confined_host_network_level_none_and_non_outbound_kind(
     // 5. Uninstalled/unknown plugin refused fail-closed.
     let unknown_resolved = resolved_with(
         SettingsLayer::UserConfiguration,
-        json!({ "plugins": { "missing-plug": {} } }),
+        &json!({ "plugins": { "missing-plug": {} } }),
     );
     let unknown_err = validate_strict_replay(&StrictReplayContext {
         resolved: &unknown_resolved,
@@ -610,7 +609,7 @@ fn restrictions_fingerprint_detects_confinement_and_policy_drift() {
     let base = default_resolved();
     let changed = resolved_with(
         SettingsLayer::Run,
-        json!({ "egress": { "allowed_domains": ["example.test"] } }),
+        &json!({ "egress": { "allowed_domains": ["example.test"] } }),
     );
     assert_ne!(
         restrictions_fingerprint(&base, None),

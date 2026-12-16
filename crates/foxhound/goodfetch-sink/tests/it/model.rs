@@ -205,6 +205,10 @@ fn open(vfs: &CrashVfs, create: bool) -> Connection {
     if create {
         flags |= OpenFlags::SQLITE_OPEN_CREATE;
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite on CrashVfs directly to drive crash-recovery sink model"
+    )]
     let connection = Connection::open_with_flags_and_vfs(RUN_FILE, flags, vfs.name()).unwrap();
     connection
         .execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;")

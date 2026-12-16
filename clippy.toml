@@ -76,12 +76,16 @@ disallowed-methods = [
   { path = "rusqlite::Connection::pragma_update_and_check", reason = "switch a file to WAL through goodfetch-engine's sqlite_wal::enter: SQLite answers a switch beside another connection busy at once, never waiting its busy timeout (STYLE.md)", allow-invalid = true },
   { path = "rusqlite::Connection::open", reason = "open SQLite files through the central sqlite_store / sqlite_wal helpers so WAL mode, busy timeout, and durability pragmas apply consistently", allow-invalid = true },
   { path = "rusqlite::Connection::open_with_flags", reason = "open SQLite files through the central sqlite_store / sqlite_wal helpers so WAL mode, busy timeout, and durability pragmas apply consistently", allow-invalid = true },
+  { path = "rusqlite::Connection::open_with_flags_and_vfs", reason = "open SQLite files through the central sqlite_store / sqlite_wal helpers so WAL mode, busy timeout, and durability pragmas apply consistently", allow-invalid = true },
   { path = "rusqlite::Connection::open_in_memory", reason = "open SQLite connections through the central store helpers rather than ad-hoc rusqlite::Connection::open_in_memory calls", allow-invalid = true },
   { path = "rusqlite::Connection::open_in_memory_with_flags", reason = "open SQLite connections through the central store helpers rather than ad-hoc rusqlite::Connection::open_in_memory_with_flags calls", allow-invalid = true },
+  { path = "rusqlite::Connection::open_in_memory_with_flags_and_vfs", reason = "open SQLite connections through the central store helpers rather than ad-hoc rusqlite::Connection::open_in_memory_with_flags_and_vfs calls", allow-invalid = true },
   # Atomic file replacement goes through `goodfetch-saved-file::PartialSave` / `goodfetch_saved_file::persist`
   # so Windows rename semantics (`FILE_RENAME_FLAG_POSIX_SEMANTICS`, #3515) and fsync durability apply.
   { path = "tempfile::NamedTempFile::persist", reason = "write atomic files through goodfetch-saved-file::PartialSave / goodfetch_saved_file::persist so Windows rename semantics (#3515) and durability apply", allow-invalid = true },
   { path = "tempfile::NamedTempFile::persist_noclobber", reason = "write atomic files through goodfetch-saved-file::PartialSave / goodfetch_saved_file::persist so Windows rename semantics (#3515) and durability apply", allow-invalid = true },
+  { path = "tempfile::TempPath::persist", reason = "write atomic files through goodfetch-saved-file::PartialSave / goodfetch_saved_file::persist so Windows rename semantics (#3515) and durability apply", allow-invalid = true },
+  { path = "tempfile::TempPath::persist_noclobber", reason = "write atomic files through goodfetch-saved-file::PartialSave / goodfetch_saved_file::persist so Windows rename semantics (#3515) and durability apply", allow-invalid = true },
   # An HTML parse goes through one counted function (ADR 0140); `dom_query`'s
   # are under `disallowed-types`.
   # A page is parsed once, in the Page analysis (ADR 0138): each call of the
@@ -186,6 +190,7 @@ disallowed-methods = [
 disallowed-types = [
   # Authenticated encryption goes through `goodfetch-engine::run_key::sealing` (ADRs 0015 and 0035).
   { path = "chacha20poly1305::XChaCha20Poly1305", reason = "route authenticated encryption through goodfetch-engine::run_key::sealing (ADRs 0015 and 0035)", allow-invalid = true },
+  { path = "chacha20poly1305::ChaChaPoly1305", reason = "route authenticated encryption through goodfetch-engine::run_key::sealing (ADRs 0015 and 0035)", allow-invalid = true },
   # An HTML parse goes through `CountedWork::parse_html` (ADR 0140). This type,
   # and not `dom_query::Document::from`: that call resolves to the trait's
   # `From::from`, which Clippy cannot single out, and naming the type catches

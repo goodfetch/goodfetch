@@ -1213,11 +1213,8 @@ pub fn reconcile_run_file(
     by: &str,
     at: SystemTime,
 ) -> Result<bool, rusqlite::Error> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "offline testing-kit reconciliation opens a run SQLite file directly and applies store_busy_short (ADR 0106)"
-    )]
-    let connection = rusqlite::Connection::open(run_file)?;
+    let connection = crate::sqlite_store::File::new(run_file, None)
+        .connect(crate::sqlite_store::Access::ReadWrite)?;
     connection.busy_timeout(crate::waits::Waits::catalog_defaults().store_busy_short)?;
     let Some(entry) = entry_for_key(&connection, key)? else {
         return Ok(false);

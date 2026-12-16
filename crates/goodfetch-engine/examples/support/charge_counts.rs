@@ -391,6 +391,10 @@ pub(crate) fn charges(
     charging
         .may_start(now)
         .expect("invariant: the Limits have room for a run to start");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "count-proving fixture opens a spare SQLite connection on CrashVfs outside the ledger (ADR 0140)"
+    )]
     let spare = Connection::open_with_flags_and_vfs(
         folder.join("spare.sqlite"),
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,

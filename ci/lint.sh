@@ -2,9 +2,10 @@
 # Runs `xtask lint` for a declared profile (`all`, `documents`, `drift`,
 # `types`, `fmt`; spec #4334, #4335). Reuses `GOODFETCH_XTASK_BIN` when
 # supplied; otherwise builds `xtask` once and runs its parallel declarative
-# check table. If building `xtask` fails, executes a fallback formatting and
-# non-Cargo lint lane via `ci/keep-going.sh`, marks `xtask`-dependent checks
-# as skipped, and exits non-zero.
+# check table. If building `xtask` fails, executes a fallback non-xtask lint
+# lane via `ci/keep-going.sh` (formatting, non-xtask linters, cargo-deny,
+# cargo-shear, workspace-hack, lock/clippy checks), marks `xtask`-dependent
+# checks as skipped, and exits non-zero.
 set -euo pipefail
 
 profile=${1:?usage: ci/lint.sh <all|documents|drift|types|fmt> [cargo-profile] [extra-args...]}
@@ -98,10 +99,11 @@ if ((_xtask_rc == 0)); then
   exec cargo run --quiet --bin xtask -- lint --profile "$profile" --cargo-profile "$cargo_profile" ${extra_args[@]+"${extra_args[@]}"}
 fi
 
-# Fallback lane: `xtask` failed to compile. Run formatting and non-Cargo lint
-# checks through `ci/keep-going.sh`, report `xtask`-dependent checks as
-# skipped, and exit non-zero.
-echo "== xtask: failed to compile; running fallback formatting and non-Cargo lint lane" >&2
+# Fallback lane: `xtask` failed to compile. Run all non-xtask checks
+# (formatting, linters, cargo-deny, cargo-shear, workspace-hack, lock/clippy)
+# through `ci/keep-going.sh`, report `xtask`-dependent checks as skipped, and
+# exit non-zero.
+echo "== xtask: failed to compile; running fallback non-xtask lint lane" >&2
 _lint_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 # shellcheck source=ci/keep-going.sh
 source "$_lint_dir/keep-going.sh"
@@ -141,6 +143,7 @@ run_drift_fallback() {
   step fuzz-lock 'ci/fuzz-check.sh locked'
   step pnpm-lock 'pnpm install --lockfile-only --frozen-lockfile'
   step uv-lock 'uv lock --check --offline'
+  step workspace-hack 'ci/tool.sh cargo-hakari ci/workspace-hack.sh check'
   step --after xtask xtask-modules 'true'
   step --after xtask xtask-codegen 'true'
   step --after xtask xtask-clients 'true'
@@ -182,9 +185,26 @@ case $profile in
     step zizmor 'env -u GITHUB_TOKEN -u GH_TOKEN -u ZIZMOR_GITHUB_TOKEN ci/tool.sh zizmor zizmor --config zizmor.yml --persona=regular .github/workflows .github/actions'
     step actionlint 'ci/tool.sh actionlint actionlint'
     step gitleaks 'ci/tool.sh gitleaks ci/canary-rule.sh'
-    step shellcheck 'ci/tool.sh shellcheck shellcheck ci/*.sh ci/compiler-cache/sccache ci/deny/*.sh ci/egress/*.sh ci/host/*.sh ci/hosted/*.sh ci/musl/*.sh ci/musl/cargo ci/musl/link-cc ci/musl/stable-metadata/sccache ci/release/*.sh ci/release/deploy-smoke/*.sh ci/results/*.sh ci/runner/*.sh ci/source-build/*.sh ci/test-health/*.sh ci/vm/*.sh ci/visual/*.sh ci/windows/*.sh ci/proofs/run.sh ci/proofs/live.sh install/*.sh kennel/scripts/*.sh proving-ground/deploy/*.sh scripts/seccomp-profile.sh .githooks/pre-commit .githooks/pre-push'
+    IFS= read -r -d '' shellcheck_cmd <<'EOF' || true
+{ git ls-files -z "*.sh" ":!rnd/" ":!vendor/"; printf "%s\0" ci/compiler-cache/sccache ci/musl/cargo ci/musl/link-cc ci/musl/stable-metadata/sccache .githooks/pre-commit .githooks/pre-push; } | { files=(); while IFS= read -r -d "" f; do if [[ -f $f ]]; then files+=("$f"); fi; done; (( ${#files[@]} == 0 )) || ci/tool.sh shellcheck shellcheck "${files[@]}"; }
+EOF
+    step shellcheck "${shellcheck_cmd%$'\n'}"
+    step cargo-deny 'ci/tool.sh cargo-deny cargo deny check -A unused-wrapper -A license-not-encountered bans licenses sources'
+    step cargo-deny-products 'ci/tool.sh cargo-deny ci/deny/products.sh'
+    step cargo-deny-client 'ci/tool.sh cargo-deny cargo deny --manifest-path crates/goodfetch-collie-client/Cargo.toml --config ci/deny/collie-client.toml --all-features --exclude-dev check -A unused-wrapper bans'
+    IFS= read -r -d '' deny_competitors_cmd <<'EOF' || true
+for d in goodfetch-bench/competitors/*; do [[ -f "$d/competitor.toml" && -f "$d/Cargo.toml" ]] || continue; ci/tool.sh cargo-deny cargo deny --all-features --manifest-path "$d/Cargo.toml" --config deny.toml check -A license-not-encountered licenses; done
+EOF
+    step cargo-deny-competitors "${deny_competitors_cmd%$'\n'}"
+    step cargo-deny-kennel-licenses 'ci/tool.sh cargo-deny cargo deny --manifest-path kennel/Cargo.toml --config deny.toml check -A license-not-encountered licenses'
+    step cargo-deny-kennel 'ci/tool.sh cargo-deny cargo deny --manifest-path kennel/Cargo.toml --config kennel/deny.toml check bans sources'
+    step cargo-shear 'ci/tool.sh cargo-shear cargo shear'
     step tool-versions 'ci/tool-versions.sh'
     step ignored-sources 'ci/ignored-sources.sh'
+    step cargo-lock 'cargo metadata --locked --format-version 1 > /dev/null'
+    step kennel-lock 'cd kennel && cargo metadata --locked --offline --format-version 1 > /dev/null'
+    step --after cargo-lock clippy 'cargo clippy --workspace --lib --bins --all-features -- -D warnings && cargo clippy --workspace --tests --benches --examples --all-features -- -D warnings -A clippy::unwrap_used -A clippy::too_many_lines -A clippy::print_stdout -A clippy::print_stderr'
+    step --after cargo-lock --after kennel-lock clippy-excluded 'ci/clippy-excluded.sh'
     for xtask_step in \
       xtask-notices xtask-kennel-manifest xtask-workflow-policy xtask-egress \
       xtask-os-services xtask-fixture-size xtask-image-pins xtask-runtimes \
@@ -192,9 +212,9 @@ case $profile in
       xtask-package-dependencies xtask-mocking-lockfile xtask-telemetry \
       xtask-no-retry xtask-test-seams xtask-test-tiers xtask-received-requests \
       xtask-recordings xtask-mask-writers xtask-interrupted-locks \
-      xtask-expect-invariant xtask-quarantine xtask-chromium-surfaces \
-      xtask-chromium-protocol xtask-probes xtask-seccomp xtask-containment \
-      xtask-container-rm; do
+      xtask-expect-invariant xtask-disallowed-methods xtask-debt-ratchets xtask-quarantine \
+      xtask-chromium-surfaces xtask-chromium-protocol xtask-probes \
+      xtask-seccomp xtask-containment xtask-container-rm xtask-child-cargo; do
       step --after xtask "$xtask_step" 'true'
     done
     ;;

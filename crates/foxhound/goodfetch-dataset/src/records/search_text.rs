@@ -334,6 +334,10 @@ mod tests {
         #[case] json: &str,
         #[case] expected: Option<&str>,
     ) {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test opens SQLite directly to seed or inspect fixture database"
+        )]
         let connection = Connection::open_in_memory().unwrap();
         let sqlite_text: Option<String> = connection
             .prepare_cached(

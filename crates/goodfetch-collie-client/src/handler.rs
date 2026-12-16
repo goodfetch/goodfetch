@@ -238,6 +238,10 @@ impl Streams {
                 },
             ));
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "engine-bounded by handler concurrency so the Connection reader never stalls (ADR 0081)"
+        )]
         let (tx, rx) = mpsc::unbounded_channel();
         if let Some(pending) = state.pending_named.remove(&slot_key) {
             for call in pending {
@@ -268,6 +272,10 @@ impl Streams {
         // would stall the Connection's input, the replies to the program's
         // own calls included, or refuse requests the engine was allowed to
         // send.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "engine-bounded by crawl.handler.concurrency so the Connection reader never stalls (ADR 0081)"
+        )]
         let (stream, requests) = mpsc::unbounded_channel();
         streams.insert(method.to_owned(), stream);
         Ok(HandlerRequests(requests))

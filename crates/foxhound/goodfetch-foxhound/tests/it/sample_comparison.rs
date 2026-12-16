@@ -601,6 +601,10 @@ fn block_resources_on_a_crawls_start_holds_on_every_browser_run_of_a_sample(
 
 /// The `tier_choices` JSON unit stored for `(label, domain_key)` in `run_id`.
 fn stored_tier_choice(env: &TestEnv, run_id: &str, label: &str, domain_key: &str) -> Value {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let connection = Connection::open(HomeLayout::of(env.home()).run_file(run_id)).unwrap();
     let mut statement = connection
         .prepare_cached("SELECT unit FROM tier_choices WHERE label = ?1 AND domain_key = ?2")

@@ -390,6 +390,10 @@ fn read_audit_kinds(home: &Path) -> Vec<String> {
     if !path.exists() {
         return Vec::new();
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let conn = Connection::open(path).unwrap();
     let mut stmt = conn
         .prepare_cached("SELECT entry FROM entries ORDER BY sequence")

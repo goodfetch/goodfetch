@@ -94,6 +94,10 @@ fn ceilings(file: &Path) -> BTreeSet<(String, Option<i64>)> {
 
 /// The backoff the Politeness file holds for the domain key `key`, if any.
 fn backoff(file: &Path, key: &str) -> Option<i64> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let connection = Connection::open(file).unwrap();
     let mut statement = connection
         .prepare_cached("SELECT backoff FROM domain_limits WHERE key = ?1")

@@ -26,9 +26,6 @@ pub(super) use super::budget::{
     DEFAULT_MIN_FREE_GB, HostCapacity, HostOs, IsolationMode, ResourceBudget,
 };
 
-/// Shared exclusive host lock filename coordinated with `goodfetch-bench` (#4152).
-pub(super) const DEFAULT_QUIET_SHARE_LOCK_FILE: &str = "goodfetch-bench-host.lock";
-
 /// Maximum number of 250 ms retries (5 s total) when the shared `quiet share`
 /// host lock is contended with no `.holder` file (transient `LOCK_SH`
 /// housekeeping sweep; `#4527` `X-42`).
@@ -390,8 +387,8 @@ const LAUNCHER_VARIABLES: [&str; 50] = [
     "GOODFETCH_GATE_TIMING_FILE",
     "GOODFETCH_PYTEST_WORKERS",
     "GOODFETCH_QUICK_BASE",
-    "GOODFETCH_QUIET_SHARE_LOCK",
-    "GOODFETCH_QUIET_SHARE_LOCK_HELD",
+    crate::quiet_host::QUIET_SHARE_LOCK_ENV,
+    crate::quiet_host::QUIET_SHARE_LOCK_HELD_ENV,
     "GOODFETCH_RELAY_PUSH",
     "GOODFETCH_RESULTS_DIR",
     "GOODFETCH_T3_CORES",
@@ -1370,7 +1367,7 @@ mod tests {
         use std::process::Stdio;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let lock_path = dir.path().join("goodfetch-bench-host.lock");
+        let lock_path = dir.path().join(crate::quiet_host::DEFAULT_LOCK_FILE);
         std::fs::write(&lock_path, "").expect("create lock");
 
         let mut holder = Process::new("perl")

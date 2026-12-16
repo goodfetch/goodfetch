@@ -1218,6 +1218,10 @@ impl OutboxDb {
 
     fn open_existing(&self) -> Result<Connection, String> {
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "canonical opener for the partitioned-crawl forwarder outbox SQLite store; applies busy timeout, sqlite_wal::enter, and synchronous pragma"
+        )]
         let conn = Connection::open_with_flags(&self.path, flags)
             .map_err(|e| format!("open forward outbox: {e}"))?;
         let busy_timeout = Duration::from_secs(5);

@@ -28,6 +28,10 @@ fn match_criteria_requires_non_empty_value_or_key() {
 
 #[test]
 fn erase_database_removes_matching_baseline_rows_and_key_matched_records() {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let connection = Connection::open_in_memory().unwrap();
     connection
         .execute_batch(
@@ -76,6 +80,10 @@ fn erase_database_removes_matching_baseline_rows_and_key_matched_records() {
 
 #[test]
 fn key_only_erasure_collects_actual_values_and_never_rewrites_json_keys() {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let connection = Connection::open_in_memory().unwrap();
     connection
         .execute_batch(

@@ -111,6 +111,9 @@ impl CrawlRunView {
         self.view.save_recording(path)
     }
 
+    // `CrawlRunView` intentionally mirrors `CrawlRun`'s inherent dataset read/export
+    // façade methods for read-only Run handles (ADRs 0102, 0103, and 0104).
+    // jscpd:ignore-start
     /// Reads the committed Records of one Dataset of a crawl's Run in number
     /// order, from the first, or after the number `after`, which resumes a
     /// reader from the last Record it handled. Each Record goes in a
@@ -223,6 +226,7 @@ impl CrawlRunView {
             format,
         )
     }
+    // jscpd:ignore-end
 
     /// A log of endings, not current state: a re-admitted request's new
     /// outcome supersedes the old by `request.id` (ADRs 0102 and 0117).

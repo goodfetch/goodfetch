@@ -162,6 +162,13 @@ pub(crate) enum Reach {
 }
 
 impl Step {
+    /// Canonical wire/CLI/manifest step-name constants for hot suite boundaries.
+    pub(crate) const T2_SUITE: &'static str = "t2-suite";
+    pub(crate) const PRE_MERGE: &'static str = "pre-merge";
+    pub(crate) const QUICK: &'static str = "quick";
+    pub(crate) const SMOKE_JOURNEYS: &'static str = "smoke-journeys";
+    pub(crate) const STRESS: &'static str = "stress";
+
     /// Every step, in strict ordered stage sequence (`pre-filter` ->
     /// `quick-and-lint` [merged keep-going `cross-compile` + `lint` and
     /// quick-stage siblings] -> `t2-integration`; spec #4186, #4202; P8,
@@ -286,15 +293,15 @@ impl Step {
             Self::CountsFast => "counts-fast",
             Self::Linux => "linux",
             Self::Visual => "visual",
-            Self::Quick => "quick",
+            Self::Quick => Self::QUICK,
             Self::DocsSiteBuild => "docs-site-build",
             Self::DocsSiteLinks => "docs-site-links",
             Self::DocsSiteAxe => "docs-site-axe",
             Self::DocsSamplesChanged => "docs-samples-changed",
-            Self::PreMerge => "pre-merge",
-            Self::T2Suite => "t2-suite",
-            Self::Stress => "stress",
-            Self::SmokeJourneys => "smoke-journeys",
+            Self::PreMerge => Self::PRE_MERGE,
+            Self::T2Suite => Self::T2_SUITE,
+            Self::Stress => Self::STRESS,
+            Self::SmokeJourneys => Self::SMOKE_JOURNEYS,
             Self::Tlc => "tlc",
             Self::Msrv => "msrv",
             Self::Miri => "miri",
@@ -308,6 +315,79 @@ impl Step {
 
     pub(crate) fn from_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|step| step.name() == name)
+    }
+
+    /// Whether `name` equals the canonical `t2-suite` step identifier.
+    pub(crate) fn is_t2_suite_name(name: &str) -> bool {
+        name == Self::T2_SUITE
+    }
+
+    /// Nextest profile (`.config/nextest.toml`) for steps that run `cargo-nextest`.
+    pub(crate) const fn nextest_profile(self) -> Option<&'static str> {
+        match self {
+            Self::T2Suite => Some("t2"),
+            Self::PreMerge | Self::SmokeJourneys => Some("ci"),
+            Self::Quick => Some("quick"),
+            _ => None,
+        }
+    }
+
+    /// Resolves a step name string to its `.config/nextest.toml` profile.
+    pub(crate) fn nextest_profile_for_name(name: &str) -> Option<&'static str> {
+        Self::from_name(name).and_then(Self::nextest_profile)
+    }
+
+    /// Suite argument passed to `just _suite <arg>` and `just test <arg>`.
+    pub(crate) const fn suite_arg(self) -> Option<&'static str> {
+        match self {
+            Self::Quick => Some("quick"),
+            Self::PreMerge => Some("pre-merge"),
+            Self::T2Suite => Some("t2"),
+            _ => None,
+        }
+    }
+
+    /// Relative nextest JUnit XML output path written by a suite step.
+    pub(crate) const fn nextest_junit_rel(self) -> Option<&'static str> {
+        match self {
+            Self::Quick => Some("target/nextest/quick/junit.xml"),
+            Self::PreMerge => Some("target/nextest/ci/junit.xml"),
+            Self::T2Suite => Some("target/nextest/t2/junit.xml"),
+            _ => None,
+        }
+    }
+
+    /// Whether this step runs the multi-runner suite (`pre-merge` or `t2-suite`).
+    pub(crate) const fn is_suite_step(self) -> bool {
+        matches!(self, Self::PreMerge | Self::T2Suite)
+    }
+
+    /// Whether this step must emit an immutable evidence directory and `manifest.json` (`E1`).
+    pub(crate) const fn requires_evidence(self) -> bool {
+        matches!(
+            self,
+            Self::Quick | Self::PreMerge | Self::T2Suite | Self::SmokeJourneys
+        )
+    }
+
+    /// Whether this step executes tests (tracked as `ran_test_step` in `dag_exec`).
+    pub(crate) const fn is_test_step(self) -> bool {
+        matches!(
+            self,
+            Self::Quick
+                | Self::PreMerge
+                | Self::T2Suite
+                | Self::Stress
+                | Self::SmokeJourneys
+                | Self::Linux
+                | Self::Visual
+                | Self::FeaturesTests
+                | Self::Kennel
+                | Self::Simulation
+                | Self::DocsSiteLinks
+                | Self::DocsSiteAxe
+                | Self::DocsSamplesChanged
+        )
     }
 
     pub(crate) const fn reach(self) -> Reach {
@@ -755,25 +835,28 @@ const fn in_the_quick_form(step: Step) -> bool {
 /// over the whole workspace or over what changed takes `all` for the
 /// first, nothing for the second.
 pub(crate) fn just(step: Step, form: Form) -> Vec<&'static str> {
-    let mut arguments = match step {
-        Step::JourneysTasks => return vec!["journeys-tasks", "--check"],
-        // It reads the change itself, and runs no test when the change
-        // reaches nothing only these tests check.
-        Step::CodegenTests => return vec!["codegen-tests"],
-        // One invocation, so the listings `journeys-tests` writes serve both.
-        Step::FeaturesTests => return vec!["features-tests", "clients-tests"],
-        Step::Quick => vec!["_suite", "quick"],
-        Step::PreMerge => vec!["_suite", "pre-merge"],
-        Step::T2Suite => vec!["_suite", "t2"],
-        Step::SmokeJourneys => return vec!["journeys", "--smoke", "--junit", "target/smoke-junit"],
-        Step::Tlc => vec!["_tlc"],
-        Step::Kennel => vec!["_kennel"],
-        // The counted rows are a recipe of their own, apart from `just
-        // perf`, so `just preflight` runs them without the bench build.
-        Step::Counts => return vec!["counted-rows"],
-        // Fast Valgrind-free, --prove-free invariants for T1 (`quick`) / T2 (#4211).
-        Step::CountsFast => return vec!["counts", "--fast"],
-        other => return vec![other.name()],
+    let mut arguments = if let Some(suite) = step.suite_arg() {
+        vec!["_suite", suite]
+    } else {
+        match step {
+            Step::JourneysTasks => return vec!["journeys-tasks", "--check"],
+            // It reads the change itself, and runs no test when the change
+            // reaches nothing only these tests check.
+            Step::CodegenTests => return vec!["codegen-tests"],
+            // One invocation, so the listings `journeys-tests` writes serve both.
+            Step::FeaturesTests => return vec!["features-tests", "clients-tests"],
+            Step::SmokeJourneys => {
+                return vec!["journeys", "--smoke", "--junit", "target/smoke-junit"];
+            }
+            Step::Tlc => vec!["_tlc"],
+            Step::Kennel => vec!["_kennel"],
+            // The counted rows are a recipe of their own, apart from `just
+            // perf`, so `just preflight` runs them without the bench build.
+            Step::Counts => return vec!["counted-rows"],
+            // Fast Valgrind-free, --prove-free invariants for T1 (`quick`) / T2 (#4211).
+            Step::CountsFast => return vec!["counts", "--fast"],
+            other => return vec![other.name()],
+        }
     };
     if matches!(form, Form::All | Form::Quick | Form::T2 | Form::Batch) {
         arguments.push("all");
@@ -802,4 +885,101 @@ pub(crate) fn render_for_version(form: Form, product_version: &str) -> String {
         let _ = writeln!(text, "{}.just={}", entry.name, entry.just.join(" "));
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Step;
+
+    #[test]
+    fn step_name_constants_match_enum_names() {
+        assert_eq!(Step::T2_SUITE, Step::T2Suite.name());
+        assert_eq!(Step::PRE_MERGE, Step::PreMerge.name());
+        assert_eq!(Step::QUICK, Step::Quick.name());
+        assert_eq!(Step::SMOKE_JOURNEYS, Step::SmokeJourneys.name());
+        assert_eq!(Step::STRESS, Step::Stress.name());
+        assert_eq!(Step::T2_SUITE, "t2-suite");
+        assert!(Step::is_t2_suite_name("t2-suite"));
+        assert!(!Step::is_t2_suite_name("pre-merge"));
+        assert!(!Step::is_t2_suite_name("unknown"));
+    }
+
+    #[test]
+    fn step_nextest_profile_suite_arg_and_junit_rel_match_contract() {
+        assert_eq!(Step::T2Suite.nextest_profile(), Some("t2"));
+        assert_eq!(Step::PreMerge.nextest_profile(), Some("ci"));
+        assert_eq!(Step::SmokeJourneys.nextest_profile(), Some("ci"));
+        assert_eq!(Step::Quick.nextest_profile(), Some("quick"));
+        assert_eq!(Step::Lint.nextest_profile(), None);
+
+        assert_eq!(Step::nextest_profile_for_name("t2-suite"), Some("t2"));
+        assert_eq!(Step::nextest_profile_for_name("pre-merge"), Some("ci"));
+        assert_eq!(Step::nextest_profile_for_name("smoke-journeys"), Some("ci"));
+        assert_eq!(Step::nextest_profile_for_name("quick"), Some("quick"));
+        assert_eq!(Step::nextest_profile_for_name("lint"), None);
+        assert_eq!(Step::nextest_profile_for_name("unknown"), None);
+
+        assert_eq!(Step::T2Suite.suite_arg(), Some("t2"));
+        assert_eq!(Step::PreMerge.suite_arg(), Some("pre-merge"));
+        assert_eq!(Step::Quick.suite_arg(), Some("quick"));
+        assert_eq!(Step::Lint.suite_arg(), None);
+
+        assert_eq!(
+            Step::T2Suite.nextest_junit_rel(),
+            Some("target/nextest/t2/junit.xml")
+        );
+        assert_eq!(
+            Step::PreMerge.nextest_junit_rel(),
+            Some("target/nextest/ci/junit.xml")
+        );
+        assert_eq!(
+            Step::Quick.nextest_junit_rel(),
+            Some("target/nextest/quick/junit.xml")
+        );
+        assert_eq!(Step::Lint.nextest_junit_rel(), None);
+    }
+
+    #[test]
+    fn step_classification_predicates_match_dag_exec_contract() {
+        assert!(Step::T2Suite.is_suite_step());
+        assert!(Step::PreMerge.is_suite_step());
+        assert!(!Step::Quick.is_suite_step());
+        assert!(!Step::SmokeJourneys.is_suite_step());
+
+        for step in [
+            Step::Quick,
+            Step::PreMerge,
+            Step::T2Suite,
+            Step::SmokeJourneys,
+        ] {
+            assert!(
+                step.requires_evidence(),
+                "{} must require evidence",
+                step.name()
+            );
+        }
+        assert!(!Step::Lint.requires_evidence());
+        assert!(!Step::Stress.requires_evidence());
+
+        for step in [
+            Step::Quick,
+            Step::PreMerge,
+            Step::T2Suite,
+            Step::Stress,
+            Step::SmokeJourneys,
+            Step::Linux,
+            Step::Visual,
+            Step::FeaturesTests,
+            Step::Kennel,
+            Step::Simulation,
+            Step::DocsSiteLinks,
+            Step::DocsSiteAxe,
+            Step::DocsSamplesChanged,
+        ] {
+            assert!(step.is_test_step(), "{} must be a test step", step.name());
+        }
+        assert!(!Step::Lint.is_test_step());
+        assert!(!Step::CrossCompile.is_test_step());
+        assert!(!Step::DocsSiteBuild.is_test_step());
+    }
 }

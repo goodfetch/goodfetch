@@ -588,6 +588,10 @@ fn free_key_waits_on_judged_without_holding_book_lock_and_respects_cancel() {
 }
 
 fn memory_journal() -> rusqlite::Connection {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let connection = rusqlite::Connection::open_in_memory().unwrap();
     for statement in TABLES.statements {
         connection.execute_batch(statement).unwrap();

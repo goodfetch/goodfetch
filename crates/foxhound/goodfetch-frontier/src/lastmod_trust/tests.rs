@@ -9,6 +9,10 @@ use super::{
 };
 
 fn memory_db() -> Connection {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let conn = Connection::open_in_memory().unwrap();
     for sql in TABLES.statements {
         conn.execute_batch(sql).unwrap();

@@ -14,6 +14,10 @@ pub(crate) const TARGET: &str = "records";
 /// A run file in memory whose Datasets hold `records`, each a Dataset's
 /// name and the values it committed, numbered from 1 in order.
 pub(crate) fn run_file(records: &[(&str, Vec<Value>)]) -> Connection {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let connection = Connection::open_in_memory().unwrap();
     for statement in goodfetch_dataset::TABLES.statements {
         connection.execute_batch(statement).unwrap();
@@ -68,6 +72,10 @@ pub(crate) fn copy(run_epoch: u64) -> RunCopy {
 
 /// The SQLite Sink on the destination file `destination`, opened anew as
 /// a restarted engine opens it.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test opens SQLite directly to seed or inspect fixture database"
+)]
 pub(crate) fn sink(destination: &Path) -> SqliteSink {
     SqliteSink::new(Connection::open(destination).unwrap(), TARGET)
 }
@@ -125,6 +133,10 @@ pub(crate) fn user_record_of(
 
 /// The destination's rows, in the order they were first written.
 pub(crate) fn rows(destination: &Path) -> Vec<Row> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let connection = Connection::open(destination).unwrap();
     let cols = user_columns(&connection, TARGET);
     let extra = if cols.is_empty() {

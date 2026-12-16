@@ -355,6 +355,10 @@ fn assert_no_secrets(label: &str, payload: &str, secrets: &[&str]) {
 }
 
 fn exec_sqlite(db_path: &Path, sql: &str) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let conn = rusqlite::Connection::open(db_path)
         .unwrap_or_else(|err| panic!("open sqlite {}: {err}", db_path.display()));
     conn.execute_batch(sql)

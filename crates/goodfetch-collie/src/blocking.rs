@@ -191,6 +191,9 @@ impl Collie {
 
 goodfetch_collie_client::impl_blocking_collie_plugin_streams!(Collie, EventIter);
 
+// Blocking Connection façade intentionally mirrors async `impl Connection for Collie`
+// (ADRs 0095 and 0099); blocking and async trait impls cannot share a single body.
+// jscpd:ignore-start
 /// The blocking Connection both Products' blocking connections implement
 /// (ADRs 0095 and 0099), so a helper taking `&impl blocking::Connection`
 /// takes a `Collie`; its members are the inherent ones above.
@@ -231,6 +234,7 @@ impl blocking::Connection for Collie {
         Collie::close(self)
     }
 }
+// jscpd:ignore-end
 
 /// The client crate's connection, the way down to its typed `call` of a
 /// runtime method, which the raw `call` (ADR 0099) does not type.

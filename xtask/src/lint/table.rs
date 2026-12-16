@@ -886,6 +886,14 @@ pub(crate) fn checks_for_profile_scoped(
             &["disallowed-methods"],
         ),
         xtask(
+            "xtask-debt-ratchets",
+            &[All],
+            &[],
+            ReadOnly,
+            Scrubbed,
+            &["debt-ratchets"],
+        ),
+        xtask(
             "xtask-quarantine",
             &[All],
             &["cargo-lock"],

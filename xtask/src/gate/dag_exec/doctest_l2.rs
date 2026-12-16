@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 
 use super::super::dag::FatalGateError;
 use super::super::journal::{JournalRunner, TestOutcome};
+use super::super::steps::Step;
 use super::super::subblock_exec::{
     L2Plan, SubblockSession, materialize_filter_invocations, parse_rustdoc_outcomes_for_crate,
     subblock_suite_for,
@@ -168,7 +169,7 @@ impl ProcessStepExecutor {
                 return Ok(true);
             }
             if doc_status != 0 {
-                if step_name == "t2-suite"
+                if Step::is_t2_suite_name(step_name)
                     && let Some(retried_ok) = self.maybe_retry_isolated_rustdoc(
                         step_name,
                         suite,
@@ -242,7 +243,7 @@ impl ProcessStepExecutor {
         base_env: &[(&str, &str)],
         state: &mut ChunkedSuiteState,
     ) -> Result<Option<bool>, FatalGateError> {
-        if step_name != "t2-suite" || log_text.is_empty() {
+        if !Step::is_t2_suite_name(step_name) || log_text.is_empty() {
             return Ok(None);
         }
         let retries = {
@@ -353,7 +354,7 @@ impl ProcessStepExecutor {
     ) -> Result<(), FatalGateError> {
         let target = self.root.join("target");
         let suite = subblock_suite_for(step_name, self.form, self.layer_enum());
-        let nextest_profile = if step_name == "t2-suite" { "t2" } else { "ci" };
+        let nextest_profile = Step::nextest_profile_for_name(step_name).unwrap_or("ci");
         let tools_str = paths.tools_manifest.display().to_string();
         let counts_str = paths.docs_counts_dir.display().to_string();
         let base_env = [
@@ -421,7 +422,7 @@ impl ProcessStepExecutor {
             return Ok(());
         }
         if doc_status != 0 {
-            if step_name == "t2-suite"
+            if Step::is_t2_suite_name(step_name)
                 && self
                     .maybe_retry_isolated_rustdoc(
                         step_name,

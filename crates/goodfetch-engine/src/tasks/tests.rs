@@ -152,6 +152,10 @@ fn an_actor_handles_its_mailbox_in_groups_and_ends_with_its_senders(
     let groups = goodfetch_test_support::runtime().block_on(async {
         let owner = TaskOwner::root(policy);
         let (sender, mailbox) = mpsc::channel(8);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test harness channel collecting finite observations"
+        )]
         let (seen, mut groups) = mpsc::unbounded_channel();
         for message in [1, 2, 3] {
             sender.send(message).await.unwrap();
@@ -188,6 +192,10 @@ fn stopping_an_owner_ends_its_actor_after_its_tasks_though_a_sender_remains(
     let (stopped, handled, refused) = goodfetch_test_support::runtime().block_on(async {
         let owner = TaskOwner::root(policy);
         let (sender, mailbox) = mpsc::channel(8);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test harness channel collecting finite observations"
+        )]
         let (seen, mut groups) = mpsc::unbounded_channel();
         owner
             .actor("test-actor", mailbox, move |group: Vec<i32>| {
@@ -311,6 +319,10 @@ fn no_more_analyses_than_the_cpu_pools_threads_run_at_once() {
             BlockingPolicy::Threads,
             NonZeroUsize::new(2).unwrap(),
         ));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test harness channel collecting finite observations"
+        )]
         let (told, mut events) = mpsc::unbounded_channel();
         let mut releases = Vec::new();
         for analysis in 0..3 {
@@ -402,6 +414,10 @@ fn analyses_never_wait_behind_the_runtimes_blocking_threads() {
             .await;
         });
         blocked.await.expect("the blocking work starts");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test harness channel collecting finite observations"
+        )]
         let (told, mut events) = mpsc::unbounded_channel();
         let mut releases = Vec::new();
         for analysis in 0..3 {

@@ -320,7 +320,8 @@ fn write_sleeping_phase_runner(phase_runner: &Path, pids_dir: &Path) {
              done\n\
              sleep 60 &\n\
              bg_pid=$!\n\
-             printf '%s\\n' \"$bg_pid\" >\"{pids}/$phase.pid\"\n\
+             printf '%s\\n' \"$bg_pid\" >\"{pids}/$phase.pid.tmp\"\n\
+             mv \"{pids}/$phase.pid.tmp\" \"{pids}/$phase.pid\"\n\
              wait \"$bg_pid\"\n",
             pids = pids_dir.display(),
         ),
@@ -1258,7 +1259,8 @@ fn write_real_sigterm_stand_ins(fx: &RunPhaseFixture, pids_dir: &Path, systemd_l
              set -euo pipefail\n\
              sleep 60 &\n\
              gp=$!\n\
-             printf '%s\\n' \"$gp\" >\"{pids}/fuzz-build.pid\"\n\
+             printf '%s\\n' \"$gp\" >\"{pids}/fuzz-build.pid.tmp\"\n\
+             mv \"{pids}/fuzz-build.pid.tmp\" \"{pids}/fuzz-build.pid\"\n\
              wait \"$gp\"\n",
             pids = pids_dir.display(),
         ),
@@ -1975,5 +1977,192 @@ fn post_phase_scope_reaping_and_parent_bindsto_lifecycle() {
     assert!(
         stderr.contains("still active after exit") && stderr.contains("424242,424243"),
         "expected warning with lingering PIDs on stderr, got:\n{stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn t3_phase_meta_and_metrology_junit_cli_delegate_from_t3_run_sh_with_stub_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repo_root();
+
+    // 1. Real CLI `xtask gate t3 phase-meta`
+    let meta_out = Command::new(xtask_bin())
+        .current_dir(root)
+        .args([
+            "gate",
+            "t3",
+            "phase-meta",
+            "--mode",
+            "quiet-window",
+            "--fuzz-mode",
+            "deep",
+            "--cpus",
+            "32",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        meta_out.status.success(),
+        "phase-meta failed: {}",
+        String::from_utf8_lossy(&meta_out.stderr)
+    );
+    let meta_stdout = String::from_utf8_lossy(&meta_out.stdout);
+    for expected in [
+        "serial_phases=nextest-t3 ",
+        "junit_phases=nextest-t3 ",
+        "timeout.nextest-t3=2400",
+        "timeout.junit-scan=900",
+        "kill_after.fuzz-32=360",
+        "kill_after.nextest-t3=30",
+        "fuzz_target_count=",
+        "fuzz_target_seconds=",
+    ] {
+        assert!(
+            meta_stdout.contains(expected),
+            "expected `{expected}` in phase-meta output:\n{meta_stdout}"
+        );
+    }
+
+    // 2. Real CLI `xtask gate t3 write-metrology-junit`
+    let pass_xml_path = dir.path().join("cli/counts-deep/metrology-counts-deep.xml");
+    let pass_out = Command::new(xtask_bin())
+        .current_dir(root)
+        .args([
+            "gate",
+            "t3",
+            "write-metrology-junit",
+            "--phase",
+            "counts-deep",
+            "--status",
+            "0",
+            "--out",
+            pass_xml_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pass_out.status.success(),
+        "write-metrology-junit pass failed: {}",
+        String::from_utf8_lossy(&pass_out.stderr)
+    );
+    let pass_xml = std::fs::read_to_string(&pass_xml_path).unwrap();
+    assert!(
+        pass_xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
+            && pass_xml
+                .contains(r#"<testsuite name="t3.metrology" tests="1" failures="0" errors="0">"#)
+            && pass_xml
+                .contains(r#"<testcase classname="t3.metrology" name="counts-deep" time="0"/>"#),
+        "unexpected pass metrology XML:\n{pass_xml}"
+    );
+
+    let fail_xml_path = dir.path().join("cli/perf/metrology-perf.xml");
+    let fail_out = Command::new(xtask_bin())
+        .current_dir(root)
+        .args([
+            "gate",
+            "t3",
+            "write-metrology-junit",
+            "--phase",
+            "perf",
+            "--status",
+            "2",
+            "--out",
+            fail_xml_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        fail_out.status.success(),
+        "write-metrology-junit fail failed: {}",
+        String::from_utf8_lossy(&fail_out.stderr)
+    );
+    let fail_xml = std::fs::read_to_string(&fail_xml_path).unwrap();
+    assert!(
+        fail_xml.contains(r#"failures="1""#)
+            && fail_xml
+                .contains(r#"<failure message="T3 metrology phase perf exited with status 2"/>"#),
+        "unexpected fail metrology XML:\n{fail_xml}"
+    );
+
+    // 3. `ci/t3-run.sh` delegates cleanly to real `GOODFETCH_XTASK_BIN`, honors xtask values over
+    //    fallback defaults (sentinel stub), AND falls back on empty stub.
+    let empty_stub = dir.path().join("empty-xtask");
+    write_executable(&empty_stub, "#!/usr/bin/env bash\nexit 0\n");
+    let sentinel_stub = dir.path().join("sentinel-xtask");
+    write_executable(
+        &sentinel_stub,
+        "#!/usr/bin/env bash\n\
+         if [[ ${1:-} == gate && ${2:-} == t3 && ${3:-} == phase-meta ]]; then\n\
+           printf 'serial_phases=nextest-t3\\njunit_phases=custom-phase\\ntimeout.nextest-t3=4242\\nkill_after.fuzz-run=777\\nfuzz_target_seconds=555\\n'\n\
+         fi\n",
+    );
+    let mut bash = Command::new("bash");
+    strip_gate_runtime_env(&mut bash);
+    let shell_out = bash
+        .current_dir(root)
+        .env("REAL_XTASK", xtask_bin())
+        .env("EMPTY_STUB", &empty_stub)
+        .env("SENTINEL_STUB", &sentinel_stub)
+        .env("WORK_DIR", dir.path())
+        .args([
+            "-c",
+            r#"
+            set -euo pipefail
+            eval "$(awk '/^phase_timeout_seconds\(\)/,/^}/' ci/t3-run.sh)"
+            eval "$(awk '/^phase_kill_after_seconds\(\)/,/^}/' ci/t3-run.sh)"
+            eval "$(awk '/^junit_producing_phases_recorded\(\)/,/^}/' ci/t3-run.sh)"
+            eval "$(awk '/^emit_metrology_junit_if_missing\(\)/,/^}/' ci/t3-run.sh)"
+            eval "$(awk '/^checkpoint_name_for_phase\(\)/,/^checkpoint_check\(\)/' ci/t3-run.sh | sed '$d')"
+
+            for label in real sentinel stub; do
+              if [[ $label == real ]]; then
+                export GOODFETCH_XTASK_BIN="$REAL_XTASK"
+              elif [[ $label == sentinel ]]; then
+                export GOODFETCH_XTASK_BIN="$SENTINEL_STUB"
+              else
+                export GOODFETCH_XTASK_BIN="$EMPTY_STUB"
+              fi
+              t3_junit_dir="$WORK_DIR/junit-$label"
+              mkdir -p "$t3_junit_dir/perf" "$t3_junit_dir/custom-phase"
+              printf '{"phase":"perf","exit_status":0}\n' >"$t3_junit_dir/perf/phase-exit.json"
+              printf '{"phase":"custom-phase","exit_status":0}\n' >"$t3_junit_dir/custom-phase/phase-exit.json"
+              emit_metrology_junit_if_missing "counts-deep" 0
+              emit_metrology_junit_if_missing "perf" 2
+              fuzz_mode="deep"
+              gate_cores=16
+              printf '%s:to=%s ka=%s jp=%s fz=%s xml_decl=%s\n' \
+                "$label" \
+                "$(phase_timeout_seconds nextest-t3)" \
+                "$(phase_kill_after_seconds fuzz-run)" \
+                "$(junit_producing_phases_recorded)" \
+                "$(realized_fuzz_target_seconds)" \
+                "$(head -n 1 "$t3_junit_dir/counts-deep/metrology-counts-deep.xml")"
+            done
+            "#,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        shell_out.status.success(),
+        "shell delegation probe failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&shell_out.stdout),
+        String::from_utf8_lossy(&shell_out.stderr)
+    );
+    let shell_stdout = String::from_utf8_lossy(&shell_out.stdout);
+    assert!(
+        shell_stdout.contains(
+            "real:to=2400 ka=360 jp=perf fz=1200 xml_decl=<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+        ),
+        "expected real xtask delegation output, got:\n{shell_stdout}"
+    );
+    assert!(
+        shell_stdout
+            .contains("sentinel:to=4242 ka=777 jp=custom-phase fz=555 xml_decl=<testsuites"),
+        "expected sentinel xtask values to win over shell fallback, got:\n{shell_stdout}"
+    );
+    assert!(
+        shell_stdout.contains("stub:to=2400 ka=360 jp=perf fz=1200 xml_decl=<testsuites"),
+        "expected stub fallback output, got:\n{shell_stdout}"
     );
 }

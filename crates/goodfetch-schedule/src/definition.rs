@@ -43,6 +43,10 @@ pub(crate) fn generated_id(wall: SystemTime, mut draw: impl FnMut() -> u64) -> S
         u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
     });
     let random = (u128::from(draw()) << 64 | u128::from(draw())) & ((1_u128 << 80) - 1);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "canonical ScheduleId ULID constructor fed by wall Clock and Entropy draw (ADR 0059)"
+    )]
     let ulid = ulid::Ulid::from_parts(milliseconds, random);
     ScheduleId::parse(&format!("s{}", ulid.to_string().to_lowercase()))
         .expect("invariant: `s` and a lowercase ULID is a Schedule ID")

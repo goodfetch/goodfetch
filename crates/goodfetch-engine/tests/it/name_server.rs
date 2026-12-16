@@ -77,6 +77,10 @@ impl NameServer {
     /// Answers UDP and TCP queries until the future is dropped.
     pub(crate) async fn serve(&mut self) {
         let mut buffer = [0_u8; 4096];
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test harness channel collecting finite observations"
+        )]
         let (queries_tx, mut queries_rx) =
             mpsc::unbounded_channel::<(Vec<u8>, oneshot::Sender<Vec<u8>>)>();
         let mut connections = JoinSet::new();

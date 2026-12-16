@@ -1779,6 +1779,10 @@ fn a_before_record_commit_hook_past_its_timeout_cancels_and_retries() {
 }
 
 fn assert_hook_timeout_attempt_error(env: &TestEnv, run_id: &str, limit_ms: u64, stage: &str) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let db = rusqlite::Connection::open(
         goodfetch_test_client::HomeLayout::of(env.home()).run_file(run_id),
     )

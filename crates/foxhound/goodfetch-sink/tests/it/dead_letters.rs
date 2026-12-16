@@ -166,6 +166,10 @@ fn a_sqlite_constraint_rejecting_one_record_delivers_good_records_and_dead_lette
     let file = folder.path().join("destination.sqlite");
     // Pre-create the target table with a CHECK constraint rejecting `bad = 1`.
     {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test opens SQLite directly to seed or inspect fixture database"
+        )]
         let conn = Connection::open(&file).unwrap();
         conn.execute_batch(&format!(
             "CREATE TABLE \"{TARGET}\" (
@@ -216,6 +220,10 @@ fn a_sqlite_constraint_rejecting_one_record_delivers_good_records_and_dead_lette
         "SQLite's rejection reason is kept on the dead letter"
     );
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let conn = Connection::open(&file).unwrap();
     #[expect(
         clippy::disallowed_methods,
@@ -404,6 +412,10 @@ fn secret_canaries_are_masked_in_dead_letters() {
 /// stored `record` JSON and never inserting a missing or deleted row.
 #[test]
 fn update_retried_preserves_record_json_and_never_resurrects_removed_rows() {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let conn = Connection::open_in_memory().unwrap();
     dead_letters::ensure_table(&conn).unwrap();
     let masks = Masks::new();

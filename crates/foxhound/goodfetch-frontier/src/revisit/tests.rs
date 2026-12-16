@@ -104,6 +104,10 @@ proptest! {
 
 #[test]
 fn revisits_table_due_window_uses_covering_index_and_bounds_results() {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let connection = Connection::open_in_memory().unwrap();
     for statement in TABLES.statements {
         connection
@@ -796,6 +800,10 @@ fn entry_rate_divides_one_week_and_clamps_by_validators_and_floors() {
 #[test]
 fn freshness_aggregates_overdue_lags_outcomes_overall_and_per_domain() {
     use std::time::Duration;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let conn = Connection::open_in_memory().unwrap();
     for stmt in TABLES.statements {
         conn.execute_batch(stmt).unwrap();

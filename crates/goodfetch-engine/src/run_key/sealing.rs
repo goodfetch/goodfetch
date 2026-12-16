@@ -6,7 +6,7 @@
 //! text. A [`RunKey`](super::RunKey) releases its bytes only here.
 
 use chacha20poly1305::aead::{Aead as _, KeyInit as _, Payload};
-use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
+use chacha20poly1305::{Key, XNonce};
 use hkdf::Hkdf;
 use secrecy::zeroize::Zeroizing;
 use secrecy::{ExposeSecret as _, SecretString};
@@ -181,10 +181,14 @@ fn associated(domain: &[u8], fields: &[&str]) -> Vec<u8> {
 
 /// `plaintext` sealed under `key` with `associated` as its associated data,
 /// a fresh random nonce before it.
+#[expect(
+    clippy::disallowed_types,
+    reason = "sealing is the sole module allowed to construct XChaCha20Poly1305 (ADRs 0015 and 0035)"
+)]
 fn seal(key: &[u8; KEY_LENGTH], associated: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, KeyError> {
     let mut nonce = [0; NONCE_LENGTH];
     getrandom::fill(&mut nonce).map_err(KeyError::NoRandomness)?;
-    let ciphertext = XChaCha20Poly1305::new(Key::from_slice(key))
+    let ciphertext = chacha20poly1305::XChaCha20Poly1305::new(Key::from_slice(key))
         .encrypt(
             XNonce::from_slice(&nonce),
             Payload {
@@ -202,6 +206,10 @@ fn seal(key: &[u8; KEY_LENGTH], associated: &[u8], plaintext: &[u8]) -> Result<V
 
 /// The plaintext of `sealed` under `key` with `associated` as its
 /// associated data.
+#[expect(
+    clippy::disallowed_types,
+    reason = "sealing is the sole module allowed to construct XChaCha20Poly1305 (ADRs 0015 and 0035)"
+)]
 fn open(
     key: &[u8; KEY_LENGTH],
     associated: &[u8],
@@ -213,7 +221,7 @@ fn open(
     let Some((nonce, ciphertext)) = rest.split_at_checked(NONCE_LENGTH) else {
         return Err(KeyError::DoesNotOpen);
     };
-    XChaCha20Poly1305::new(Key::from_slice(key))
+    chacha20poly1305::XChaCha20Poly1305::new(Key::from_slice(key))
         .decrypt(
             XNonce::from_slice(nonce),
             Payload {

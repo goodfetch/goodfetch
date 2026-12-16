@@ -640,6 +640,10 @@ fn cut_staged_body_reports_received_expected_and_withholds_observer_and_finished
         let (live, mut engine) = LiveRun::start(&env).await;
         let (driver, mut played, mut connection) = played_page();
         let cell = watch::Sender::new(PageId("page-1".to_owned()));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test harness channel collecting finite observations"
+        )]
         let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
         let observer = Observer::new(RecordingObserver {
             kept: Kept {
@@ -800,6 +804,10 @@ fn frame_navigated_does_not_race_waiter_or_observer_and_waiter_evicts_staged() {
             let (live, mut engine) = LiveRun::start(&env).await;
             let (driver, mut played, mut connection) = played_page();
             let cell = watch::Sender::new(PageId("page-1".to_owned()));
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test harness channel collecting finite observations"
+            )]
             let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
             let observer = Observer::new(RecordingObserver {
                 kept: Kept {
@@ -906,6 +914,10 @@ fn wants_response_body_tracks_observers_listeners_and_open_waiters() {
         let (live, engine) = LiveRun::start(&env).await;
         let (driver, played, connection) = played_page();
         let cell = watch::Sender::new(PageId("page-1".to_owned()));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test harness channel collecting finite observations"
+        )]
         let (seen_tx, _seen_rx) = mpsc::unbounded_channel();
         let observer = Observer::new(RecordingObserver {
             kept: Kept {
@@ -1662,6 +1674,10 @@ fn response_observer_counts_each_observed_body_read_and_ignores_unmatched() {
         let (live, mut engine) = LiveRun::start(&env).await;
         let (driver, mut played, mut connection) = played_page();
         let cell = watch::Sender::new(PageId("page-observed".to_owned()));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test harness channel collecting finite observations"
+        )]
         let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
         let observer = Observer::new(RecordingObserver {
             kept: Kept {
@@ -1879,6 +1895,10 @@ fn documents_only_observer_skips_subresources_carries_request_fields_and_flushes
         let (live, mut engine) = LiveRun::start(&env).await;
         let (driver, mut played, mut connection) = played_page();
         let cell = watch::Sender::new(PageId("page-docs-only".to_owned()));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test harness channel collecting finite observations"
+        )]
         let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
         let observer = Observer::new(DocumentsOnlyObserver {
             documents: vec![UrlPattern::glob("").expect("valid glob")],

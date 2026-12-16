@@ -126,6 +126,10 @@ pub(crate) fn key_all(links: &[Url]) -> usize {
 /// ones did, which it then joins; answers how many were added. A cost per
 /// enqueue that stays flat as `enqueues` grows is what its cases compare.
 pub(crate) fn stage(enqueues: usize) -> usize {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "benchmark opens throwaway SQLite fixture directly"
+    )]
     let connection =
         Connection::open_in_memory().expect("invariant: SQLite opens a database in memory");
     create_tables(&connection);
@@ -269,6 +273,10 @@ impl RunFile {
     /// when given, counted on `metrics`, and admits [`SEED`].
     pub(crate) fn open(budget: Option<u64>, metrics: &Metrics) -> Self {
         let folder = tempfile::tempdir().expect("invariant: a temporary folder is created");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "benchmark opens throwaway SQLite fixture directly"
+        )]
         let connection = Connection::open(folder.path().join("run.sqlite"))
             .expect("invariant: SQLite opens a run file in a new folder");
         #[expect(

@@ -418,6 +418,10 @@ fn a_skip_and_a_swallowed_retry_end_their_attempts_as_asked() {
         site.url("shop.test", "/book"),
         site.url("shop.test", "/empty"),
     );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test harness channel collecting finite observations"
+    )]
     let (seen, mut sightings) = mpsc::unbounded_channel();
     real_time_runtime().block_on(async {
         let foxhound = Foxhound::connect(options(&env, &site)).await.unwrap();
@@ -481,6 +485,10 @@ fn a_request_retried_past_its_retries_fails_with_retry_requested() {
     let env = TestEnv::new();
     let site = ProvingGround::start(&env, SITE).unwrap();
     let book = site.url("shop.test", "/book");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test harness channel collecting finite observations"
+    )]
     let (seen, mut attempts) = mpsc::unbounded_channel();
     real_time_runtime().block_on(async {
         let foxhound = Foxhound::connect(options(&env, &site)).await.unwrap();
@@ -527,6 +535,10 @@ fn dropping_serve_gives_its_requests_back_uncounted() {
     let env = TestEnv::new();
     let site = ProvingGround::start(&env, SITE).unwrap();
     let book = site.url("shop.test", "/book");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test harness channel collecting finite observations"
+    )]
     let (started, mut starts) = mpsc::unbounded_channel();
     let gate = Arc::new(Semaphore::new(0));
     real_time_runtime().block_on(async {
@@ -579,6 +591,10 @@ fn a_spawned_task_serves_a_crawl() {
         let foxhound = Foxhound::connect(options(&env, &site)).await.unwrap();
         let mut crawl = Crawl::new();
         let page = crawl.label::<Visit>("page").unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test harness channel collecting finite observations"
+        )]
         let (seen, mut handled) = mpsc::unbounded_channel();
         crawl
             .handle(&page, move |_ctx: CrawlContext<Visit>| {
@@ -623,6 +639,10 @@ fn a_run_resumed_on_a_new_connection_continues_the_requests_given_back() {
     let site = ProvingGround::start(&env, SITE).unwrap();
     let book = site.url("shop.test", "/book");
     let resumed = RunId::parse("resumed").unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test harness channel collecting finite observations"
+    )]
     let (started, mut starts) = mpsc::unbounded_channel();
     let gate = Arc::new(Semaphore::new(0));
     real_time_runtime().block_on(async {
@@ -1001,6 +1021,10 @@ fn an_enqueue_whose_payload_its_label_refuses_fails_with_payload_invalid_naming_
     let env = TestEnv::new();
     let site = ProvingGround::start(&env, SITE).unwrap();
     let start = site.url("shop.test", "/book");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test harness channel collecting finite observations"
+    )]
     let (seen, mut refusals) = mpsc::unbounded_channel();
     real_time_runtime().block_on(async {
         let foxhound = Foxhound::connect(options(&env, &site)).await.unwrap();

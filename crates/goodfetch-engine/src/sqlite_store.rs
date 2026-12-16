@@ -314,7 +314,15 @@ impl<'a> File<'a> {
                 Access::Create => OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
             };
         match self.vfs {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "sqlite_store::File::connect is the canonical SQLite VFS opener for engine stores"
+            )]
             Some(vfs) => Connection::open_with_flags_and_vfs(self.path, flags, vfs),
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "sqlite_store::File::connect is the canonical SQLite opener for engine stores"
+            )]
             None => Connection::open_with_flags(self.path, flags),
         }
     }

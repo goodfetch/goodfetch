@@ -427,6 +427,10 @@ impl Foxhound {
         self.linked.connection().raw_call(operation)
     }
 
+    // Foxhound's inherent Connection façade intentionally mirrors Collie's surface
+    // because both Products expose inherent methods without requiring a trait import
+    // (ADRs 0095 and 0099).
+    // jscpd:ignore-start
     /// Leaving the scope or `close()` stops the Run with a Checkpoint.
     /// `finish()` ends it.
     ///
@@ -541,6 +545,7 @@ impl Foxhound {
     pub fn explain_settings(&self) -> Query<SettingsExplanation, ConfigExplainParams> {
         self.linked.connection().explain_settings()
     }
+    // jscpd:ignore-end
 
     /// Closes the connection for every clone: first every Run it started
     /// that still runs, then the linked engine, which checkpoints and

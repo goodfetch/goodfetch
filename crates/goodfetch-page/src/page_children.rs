@@ -96,6 +96,10 @@ async fn following(cdp: CdpPage, page: Told, handlers: Arc<[OnChild]>, token: Ca
     // Unbounded, yet each preparation sends at most one, and this loop, which
     // alone runs those in `attaching`, empties it each turn: it never holds
     // more than `attaching` did.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "each in-flight frame preparation sends at most one item and this loop drains it every turn (STYLE.md)"
+    )]
     let (frames, mut new_frames) = mpsc::unbounded_channel();
     let mut attaching = FuturesUnordered::new();
     let mut attached: HashMap<TargetSession, CancellationToken> = HashMap::new();

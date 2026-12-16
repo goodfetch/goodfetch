@@ -1437,6 +1437,10 @@ mod tests {
     /// Covers: story:3-118
     #[test]
     fn per_domain_state_attaches_and_reads_round_trip() {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test opens SQLite directly to seed or inspect fixture database"
+        )]
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         create_handoff_tables(&conn);
         attach_domain_state(

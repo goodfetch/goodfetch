@@ -143,6 +143,10 @@ fn reads_gzip_feed_and_enforces_size_and_entry_limits() {
 }
 
 fn test_db() -> (Connection, Invariants, Policy) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let connection = Connection::open_in_memory().expect("in-memory sqlite");
     for tables in [
         crate::identity::TABLES,

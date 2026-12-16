@@ -14,8 +14,16 @@
 #
 #   ci/deslop-please.sh            the check
 #   ci/deslop-please.sh --shrink   removes from the list the findings that are
-#                                  gone (`just deslop-please-shrink`); it never
-#                                  adds one
+#                                  gone (`GOODFETCH_RUN_DESLOP=1 just deslop-please-shrink`);
+#                                  it never adds one
+#
+# On-demand execution (`OD-01`):
+#   - Never wired into `just lint`, the implementer loop, or merge gates.
+#   - `GOODFETCH_RUN_DESLOP=0` skips cleanly (exit 0).
+#   - Under `CI` (automated pipeline), skips unless `GOODFETCH_RUN_DESLOP=1`.
+#   - Direct local invocation (`ci/deslop-please.sh`, or
+#     `GOODFETCH_RUN_DESLOP=1 just deslop-please` through host `just` shims)
+#     runs the check on demand.
 #
 # Left out: `long-file` and `wide-directory`, which deslop-please also
 # reports. They are caps on a file's lines and a folder's entries, and ADR
@@ -27,12 +35,27 @@
 # types are consumed directly across crates by design. `module-cycle`,
 # `tangle`, and `field-leak` remain gated on them.
 #
-# The list and this script are files of the gate (TESTING.md, Floor): a
-# commit that edits either carries a `Quality-change` trailer naming it.
-# The check reads the tree alone, never the change's base, as the gate
-# reuses a green lint on the same tree.
+# Neither this script nor `ci/deslop-please.allow` is part of the merge gate
+# (`OD-01`; `ci/protected-files.toml`). The check reads the tree alone, never
+# the change's base.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+case "${GOODFETCH_RUN_DESLOP:-}" in
+  "" | 1) ;;
+  0)
+    echo "deslop-please skipped (GOODFETCH_RUN_DESLOP=0; on-demand advisory only per OD-01)"
+    exit 0
+    ;;
+  *)
+    echo "error: GOODFETCH_RUN_DESLOP must be 0 or 1 (got: ${GOODFETCH_RUN_DESLOP})" >&2
+    exit 2
+    ;;
+esac
+if [[ -n ${CI:-} && ${GOODFETCH_RUN_DESLOP:-0} != "1" ]]; then
+  echo "deslop-please skipped in CI (on-demand advisory only per OD-01; set GOODFETCH_RUN_DESLOP=1 to opt in)"
+  exit 0
+fi
 
 list=ci/deslop-please.allow
 ignored='["long-file", "wide-directory"]'
@@ -43,14 +66,14 @@ gated=".diagnostics[] | select((.lint as \$lint | \$ignored | index(\$lint) | no
 # whole; a run that wrote nothing failed on its own.
 if [[ ${1:-} == --shrink ]]; then
   report=$(deslop-please --json) || [[ -n ${report:-} ]] || exit 1
-  current=$(jq -r --argjson ignored "$ignored" --argjson shallow_exempt "$shallow_exempt" "$gated"' | "\(.lint) \(.key)"' <<< "$report" | sort -u)
-  kept=$(grep -v '^#' "$list" | sort -u | comm -12 - <(printf '%s\n' "$current"))
+  current=$(jq -r --argjson ignored "$ignored" --argjson shallow_exempt "$shallow_exempt" "$gated"' | "\(.lint) \(.key)"' <<< "$report" | LC_ALL=C sort -u)
+  kept=$({ grep -v '^#' "$list" || true; } | LC_ALL=C sort -u | LC_ALL=C comm -12 - <(printf '%s\n' "$current"))
   {
-    grep '^#' "$list"
+    grep '^#' "$list" || true
     [[ -z $kept ]] || printf '%s\n' "$kept"
   } > "$list.new"
   mv "$list.new" "$list"
-  echo "$list: $(grep -vc '^#' "$list") findings kept."
+  echo "$list: $({ grep -vc '^#' "$list" || true; }) findings kept."
   exit 0
 fi
 
@@ -59,7 +82,7 @@ new=$(jq -r --argjson ignored "$ignored" --argjson shallow_exempt "$shallow_exem
 gone=$(jq -r '.fixed_allowed' <<< "$report")
 
 if [[ $gone != 0 ]]; then
-  echo "note: $gone findings of $list are gone from the tree; \`just deslop-please-shrink\` removes them."
+  echo "note: $gone findings of $list are gone from the tree; \`ci/deslop-please.sh --shrink\` (or \`GOODFETCH_RUN_DESLOP=1 just deslop-please-shrink\`) removes them."
 fi
 if [[ -n $new ]]; then
   printf '%s\n' "$new"

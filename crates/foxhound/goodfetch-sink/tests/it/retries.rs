@@ -377,6 +377,10 @@ async fn non_retryable_http_4xx_fails_immediately(#[case] code: u16) {
 /// Covers: story:6-290
 #[test]
 fn run_report_gives_each_sink_status_complete_rejections_behind_or_failed() {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(
         "CREATE TABLE run (

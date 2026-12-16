@@ -148,6 +148,10 @@ impl Connect {
         // own here, so the connection fails with the last one's. Unbounded,
         // yet the race tries each address once: it holds at most one error
         // for each address of this name.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "bounded by the finite DNS address list tried once per Happy Eyeballs race (STYLE.md)"
+        )]
         let (failed, mut failures) = mpsc::unbounded_channel();
         let raced = race
             .connect(

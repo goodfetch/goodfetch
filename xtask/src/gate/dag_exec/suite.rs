@@ -11,6 +11,7 @@ use super::super::dag::{
     FatalGateError, HaltKind, NonRustScope, RawExecutionResult, RecordStatus, ResourceDemand,
     StepExecutionRequest,
 };
+use super::super::steps::Step;
 use super::super::subblock_exec::{
     ISOLATED_RETRY_MAX_NEW_FAILURES, ReusedTimestamps, subblock_suite_for,
 };
@@ -147,11 +148,13 @@ impl ProcessStepExecutor {
         request: &StepExecutionRequest,
     ) -> Result<RawExecutionResult, FatalGateError> {
         let step_name = request.node.name.as_str();
-        let (suite_name, junit_rel) = if step_name == "t2-suite" {
-            ("t2", "target/nextest/t2/junit.xml")
-        } else {
-            ("pre-merge", "target/nextest/ci/junit.xml")
-        };
+        let step_opt = Step::from_name(step_name);
+        let suite_name = step_opt
+            .and_then(Step::suite_arg)
+            .unwrap_or(Step::PRE_MERGE);
+        let junit_rel = step_opt
+            .and_then(Step::nextest_junit_rel)
+            .unwrap_or("target/nextest/ci/junit.xml");
         if self.run_mode.is_planned() {
             let rust_crates = self.rust_crates_for_suite(request);
             return self.execute_suite_chunked(
@@ -273,7 +276,7 @@ impl ProcessStepExecutor {
             "GOODFETCH_DOCS_SITE_PREBUILT",
             if docs_site_prebuilt { "1" } else { "0" }.to_owned(),
         ));
-        if step_name == "t2-suite" {
+        if Step::is_t2_suite_name(step_name) {
             env.push(("GOODFETCH_TEST_KEEP_GOING", "1".to_owned()));
             self.t2_flags.append_t2_env_static(&mut env);
         }
@@ -323,7 +326,7 @@ impl ProcessStepExecutor {
         } else {
             RecordStatus::Fail
         };
-        if step_name == "t2-suite" && !manifest_missing && !dirty_tree {
+        if Step::is_t2_suite_name(step_name) && !manifest_missing && !dirty_tree {
             let outcome = self.evaluate_t2_ratchet(
                 step_name,
                 status,
@@ -343,7 +346,7 @@ impl ProcessStepExecutor {
         if halt_kind == HaltKind::CircuitBreaker {
             record_status = RecordStatus::Fail;
         }
-        if step_name == "t2-suite" {
+        if Step::is_t2_suite_name(step_name) {
             self.capture_t2_smoke_evidence(
                 record_status,
                 false,
@@ -402,7 +405,7 @@ impl ProcessStepExecutor {
         let paths = owned_paths.as_paths();
         let l1_active = self.has_subblock_session();
         let subblock_suite = subblock_suite_for(step_name, self.form, self.layer_enum());
-        let nextest_profile = if step_name == "t2-suite" { "t2" } else { "ci" };
+        let nextest_profile = Step::nextest_profile_for_name(step_name).unwrap_or("ci");
         let mut l1_state = SuiteL1State::default();
         let start = Instant::now();
         let started_epoch = jiff::Timestamp::now().as_second();
@@ -428,7 +431,7 @@ impl ProcessStepExecutor {
         )?;
         let rust_flags =
             self.rust_phase_flags(step_name, l1_active, rust_crates, &missing_rust_crates);
-        let extra_env: &[(&str, &str)] = if step_name == "t2-suite" {
+        let extra_env: &[(&str, &str)] = if Step::is_t2_suite_name(step_name) {
             &[("GOODFETCH_TEST_KEEP_GOING", "1")]
         } else {
             &[]
@@ -717,7 +720,7 @@ impl ProcessStepExecutor {
             if state.overall == 0 {
                 state.overall = 1;
             }
-            if step_name == "t2-suite" {
+            if Step::is_t2_suite_name(step_name) {
                 let _ = self.evaluate_t2_ratchet(step_name, state.overall, None, true)?;
             }
         }
@@ -800,7 +803,7 @@ impl ProcessStepExecutor {
             RecordStatus::Pass
         };
         let effective_status = effective_exit(record_status, state.overall);
-        if step_name == "t2-suite" {
+        if Step::is_t2_suite_name(step_name) {
             self.capture_t2_smoke_evidence(
                 record_status,
                 non_rust_waived,

@@ -14,6 +14,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
+use quote::ToTokens as _;
+use syn::ext::IdentExt as _;
 use syn::punctuated::Punctuated;
 
 /// Where the modules a file or an inline module declares find their files.
@@ -513,38 +515,367 @@ fn normalize_relative(base: &str, rel: &str) -> String {
     parts.join("/")
 }
 
-/// Whether `attributes` hold a `#[cfg]` only a test build meets, as
-/// `cfg(test)` or `cfg(all(test, …))`: the items no build a user links
-/// compiles.
+/// Whether `path` is a single unparameterized identifier matching `expected`
+/// after stripping any raw-identifier `r#` prefix.
+pub(crate) fn path_is_unraw_ident(path: &syn::Path, expected: &str) -> bool {
+    path.get_ident()
+        .is_some_and(|ident| ident.unraw() == expected)
+}
+
+/// Splits `tokens` at the first top-level `,` into `(before, after)`.
+/// Returns `None` when `tokens` contains no top-level comma.
+pub(crate) fn split_first_top_level_comma(
+    tokens: &proc_macro2::TokenStream,
+) -> Option<(proc_macro2::TokenStream, proc_macro2::TokenStream)> {
+    let mut before = Vec::new();
+    let mut iter = tokens.clone().into_iter();
+    for tree in iter.by_ref() {
+        if let proc_macro2::TokenTree::Punct(punct) = &tree
+            && punct.as_char() == ','
+        {
+            return Some((before.into_iter().collect(), iter.collect()));
+        }
+        before.push(tree);
+    }
+    None
+}
+
+/// Splits `tokens` into non-empty top-level comma-separated slices.
+fn split_top_level_commas(tokens: &proc_macro2::TokenStream) -> Vec<proc_macro2::TokenStream> {
+    let mut parts = Vec::new();
+    let mut current = Vec::new();
+    for tree in tokens.clone() {
+        if let proc_macro2::TokenTree::Punct(punct) = &tree
+            && punct.as_char() == ','
+        {
+            if !current.is_empty() {
+                parts.push(current.into_iter().collect());
+                current = Vec::new();
+            }
+            continue;
+        }
+        current.push(tree);
+    }
+    if !current.is_empty() {
+        parts.push(current.into_iter().collect());
+    }
+    parts
+}
+
+/// Three-valued evaluation of a `cfg` predicate under a fixed `test` flag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CfgTruth {
+    False,
+    True,
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum CfgAtom {
+    Path(String),
+    NameValue(String, String),
+    Other(String),
+}
+
+/// Maximum number of distinct unconstrained `cfg` atoms evaluated via an exact
+/// truth table before falling back to Kleene three-valued logic.
+const MAX_EXACT_ATOMS: usize = 8;
+
+/// Parsed Rust `cfg(...)` predicate, including Rust 1.88+ boolean literals
+/// (`true` / `false`), recursive `all`/`any`/`not`, and raw identifiers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CfgPredicate(CfgExpr);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CfgExpr {
+    Bool(bool),
+    Test,
+    Atom(CfgAtom),
+    All(Vec<Self>),
+    Any(Vec<Self>),
+    Not(Box<Self>),
+}
+
+impl syn::parse::Parse for CfgPredicate {
+    fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
+        Ok(Self(input.parse::<CfgExpr>()?))
+    }
+}
+
+impl syn::parse::Parse for CfgExpr {
+    fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
+        if input.peek(syn::LitBool) {
+            let lit: syn::LitBool = input.parse()?;
+            return Ok(Self::Bool(lit.value));
+        }
+        let meta: syn::Meta = input.parse()?;
+        Self::from_meta(&meta)
+    }
+}
+
+impl CfgPredicate {
+    pub(crate) const fn always_true() -> Self {
+        Self(CfgExpr::Bool(true))
+    }
+
+    pub(crate) fn and(&self, other: Self) -> Self {
+        Self(CfgExpr::All(vec![self.0.clone(), other.0]))
+    }
+
+    pub(crate) fn from_meta(meta: &syn::Meta) -> syn::Result<Self> {
+        Ok(Self(CfgExpr::from_meta(meta)?))
+    }
+
+    /// Whether this predicate is always false in production builds
+    /// (`test = false`) and satisfiable in test builds (`test = true`).
+    pub(crate) fn needs_test(&self) -> bool {
+        self.0.eval(false) == CfgTruth::False && self.0.eval(true) != CfgTruth::False
+    }
+
+    /// Whether this predicate is always false in production builds
+    /// (`test = false`), regardless of whether it holds in test builds.
+    pub(crate) fn is_inactive_in_prod(&self) -> bool {
+        self.0.eval(false) == CfgTruth::False
+    }
+}
+
+impl CfgExpr {
+    fn from_meta(meta: &syn::Meta) -> syn::Result<Self> {
+        match meta {
+            syn::Meta::Path(path) => {
+                if path_is_unraw_ident(path, "test") {
+                    Ok(Self::Test)
+                } else {
+                    Ok(Self::Atom(CfgAtom::Path(canonical_cfg_path(path))))
+                }
+            }
+            syn::Meta::NameValue(pair) => Ok(Self::Atom(CfgAtom::NameValue(
+                canonical_cfg_path(&pair.path),
+                canonical_cfg_value(&pair.value),
+            ))),
+            syn::Meta::List(list) => {
+                if path_is_unraw_ident(&list.path, "all") {
+                    let args =
+                        list.parse_args_with(Punctuated::<Self, syn::Token![,]>::parse_terminated)?;
+                    Ok(Self::All(args.into_iter().collect()))
+                } else if path_is_unraw_ident(&list.path, "any") {
+                    let args =
+                        list.parse_args_with(Punctuated::<Self, syn::Token![,]>::parse_terminated)?;
+                    Ok(Self::Any(args.into_iter().collect()))
+                } else if path_is_unraw_ident(&list.path, "not") {
+                    let args =
+                        list.parse_args_with(Punctuated::<Self, syn::Token![,]>::parse_terminated)?;
+                    let mut iter = args.into_iter();
+                    match (iter.next(), iter.next()) {
+                        (Some(inner), None) => Ok(Self::Not(Box::new(inner))),
+                        _ => Err(syn::Error::new_spanned(
+                            list,
+                            "expected a single predicate inside `not(...)`",
+                        )),
+                    }
+                } else {
+                    Ok(Self::Atom(CfgAtom::Other(
+                        list.to_token_stream().to_string(),
+                    )))
+                }
+            }
+        }
+    }
+
+    fn eval(&self, test_flag: bool) -> CfgTruth {
+        let mut atoms = BTreeSet::new();
+        self.collect_atoms(&mut atoms);
+        if atoms.len() > MAX_EXACT_ATOMS {
+            return self.eval_kleene(test_flag);
+        }
+        let atom_list: Vec<&CfgAtom> = atoms.into_iter().collect();
+        let combinations = 1usize << atom_list.len();
+        let mut saw_true = false;
+        let mut saw_false = false;
+        for mask in 0..combinations {
+            if self.eval_assignment(test_flag, &atom_list, mask) {
+                saw_true = true;
+            } else {
+                saw_false = true;
+            }
+            if saw_true && saw_false {
+                return CfgTruth::Unknown;
+            }
+        }
+        if saw_true {
+            CfgTruth::True
+        } else {
+            CfgTruth::False
+        }
+    }
+
+    fn collect_atoms<'a>(&'a self, out: &mut BTreeSet<&'a CfgAtom>) {
+        match self {
+            Self::Bool(_) | Self::Test => {}
+            Self::Atom(atom) => {
+                out.insert(atom);
+            }
+            Self::All(items) | Self::Any(items) => {
+                for item in items {
+                    item.collect_atoms(out);
+                }
+            }
+            Self::Not(inner) => inner.collect_atoms(out),
+        }
+    }
+
+    fn eval_assignment(&self, test_flag: bool, atoms: &[&CfgAtom], mask: usize) -> bool {
+        match self {
+            Self::Bool(value) => *value,
+            Self::Test => test_flag,
+            Self::Atom(atom) => atoms
+                .binary_search(&atom)
+                .is_ok_and(|idx| (mask & (1usize << idx)) != 0),
+            Self::All(items) => items
+                .iter()
+                .all(|item| item.eval_assignment(test_flag, atoms, mask)),
+            Self::Any(items) => items
+                .iter()
+                .any(|item| item.eval_assignment(test_flag, atoms, mask)),
+            Self::Not(inner) => !inner.eval_assignment(test_flag, atoms, mask),
+        }
+    }
+
+    fn eval_kleene(&self, test_flag: bool) -> CfgTruth {
+        match self {
+            Self::Bool(true) => CfgTruth::True,
+            Self::Bool(false) => CfgTruth::False,
+            Self::Test => {
+                if test_flag {
+                    CfgTruth::True
+                } else {
+                    CfgTruth::False
+                }
+            }
+            Self::Atom(_) => CfgTruth::Unknown,
+            Self::All(items) => {
+                let mut result = CfgTruth::True;
+                for item in items {
+                    match item.eval_kleene(test_flag) {
+                        CfgTruth::False => return CfgTruth::False,
+                        CfgTruth::Unknown => result = CfgTruth::Unknown,
+                        CfgTruth::True => {}
+                    }
+                }
+                result
+            }
+            Self::Any(items) => {
+                let mut result = CfgTruth::False;
+                for item in items {
+                    match item.eval_kleene(test_flag) {
+                        CfgTruth::True => return CfgTruth::True,
+                        CfgTruth::Unknown => result = CfgTruth::Unknown,
+                        CfgTruth::False => {}
+                    }
+                }
+                result
+            }
+            Self::Not(inner) => match inner.eval_kleene(test_flag) {
+                CfgTruth::True => CfgTruth::False,
+                CfgTruth::False => CfgTruth::True,
+                CfgTruth::Unknown => CfgTruth::Unknown,
+            },
+        }
+    }
+}
+
+fn canonical_cfg_path(path: &syn::Path) -> String {
+    path.segments
+        .iter()
+        .map(|segment| segment.ident.unraw().to_string())
+        .collect::<Vec<_>>()
+        .join("::")
+}
+
+fn canonical_cfg_value(expr: &syn::Expr) -> String {
+    if let syn::Expr::Lit(syn::ExprLit {
+        lit: syn::Lit::Str(lit),
+        ..
+    }) = expr
+    {
+        return lit.value();
+    }
+    expr.to_token_stream().to_string()
+}
+
+fn extract_cfg_predicates_from_meta(meta: &syn::Meta, out: &mut Vec<CfgExpr>) {
+    let syn::Meta::List(list) = meta else {
+        return;
+    };
+    if path_is_unraw_ident(&list.path, "cfg") {
+        if let Ok(predicate) = syn::parse2::<CfgExpr>(list.tokens.clone()) {
+            out.push(predicate);
+        }
+        return;
+    }
+    if path_is_unraw_ident(&list.path, "cfg_attr") {
+        let Some((cond_tokens, rest_tokens)) = split_first_top_level_comma(&list.tokens) else {
+            return;
+        };
+        let Ok(cond) = syn::parse2::<CfgExpr>(cond_tokens) else {
+            return;
+        };
+        for item_tokens in split_top_level_commas(&rest_tokens) {
+            if let Ok(nested_meta) = syn::parse2::<syn::Meta>(item_tokens) {
+                let mut inner = Vec::new();
+                extract_cfg_predicates_from_meta(&nested_meta, &mut inner);
+                for predicate in inner {
+                    out.push(CfgExpr::Any(vec![
+                        CfgExpr::Not(Box::new(cond.clone())),
+                        predicate,
+                    ]));
+                }
+            }
+        }
+    }
+}
+
+/// If `attributes` restrict the item to test builds only (through `#[cfg(...)]`
+/// or active `#[cfg_attr(..., cfg(...))]`), returns the 1-based line number of
+/// the first attribute that gates it to tests.
+pub(crate) fn test_builds_only_line(attributes: &[syn::Attribute]) -> Option<usize> {
+    let mut per_attr = Vec::new();
+    let mut all_predicates = Vec::new();
+    for attr in attributes {
+        let mut attr_predicates = Vec::new();
+        extract_cfg_predicates_from_meta(&attr.meta, &mut attr_predicates);
+        if !attr_predicates.is_empty() {
+            let line = attr.pound_token.span.start().line;
+            all_predicates.extend(attr_predicates.iter().cloned());
+            per_attr.push((line, attr_predicates));
+        }
+    }
+    if all_predicates.is_empty() {
+        return None;
+    }
+    if !CfgPredicate(CfgExpr::All(all_predicates)).needs_test() {
+        return None;
+    }
+    per_attr
+        .iter()
+        .find_map(|(line, predicates)| {
+            CfgPredicate(CfgExpr::All(predicates.clone()))
+                .needs_test()
+                .then_some(*line)
+        })
+        .or_else(|| per_attr.first().map(|(line, _)| *line))
+}
+
+/// Whether `attributes` hold `#[cfg]` / `#[cfg_attr(..., cfg(...))]`
+/// predicates only a test build meets, as `cfg(test)` or `cfg(all(test, …))`:
+/// the items no build a user links compiles.
 pub(crate) fn test_builds_only(attributes: &[syn::Attribute]) -> bool {
-    attributes.iter().any(|attribute| {
-        attribute.path().is_ident("cfg")
-            && attribute
-                .parse_args::<syn::Meta>()
-                .is_ok_and(|predicate| needs_test(&predicate))
-    })
+    test_builds_only_line(attributes).is_some()
 }
 
 /// Whether the `cfg` predicate holds only when `test` does.
 pub(crate) fn needs_test(predicate: &syn::Meta) -> bool {
-    match predicate {
-        syn::Meta::Path(path) => path.is_ident("test"),
-        syn::Meta::List(list) => {
-            let Ok(nested) =
-                list.parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)
-            else {
-                return false;
-            };
-            if list.path.is_ident("all") {
-                nested.iter().any(needs_test)
-            } else if list.path.is_ident("any") {
-                !nested.is_empty() && nested.iter().all(needs_test)
-            } else {
-                false
-            }
-        }
-        syn::Meta::NameValue(_) => false,
-    }
+    CfgPredicate::from_meta(predicate).is_ok_and(|parsed| parsed.needs_test())
 }
 
 /// The path a `#[path = "…"]` attribute names.
@@ -794,5 +1125,101 @@ mod tests {
         assert!(mods.contains("crates/example/src/bridge/bridge_sink/sub.rs"));
         assert!(mods.contains("crates/example/src/custom_tests.rs"));
         assert!(!mods.contains("crates/example/src/prod.rs"));
+    }
+
+    #[rstest::rstest]
+    #[case::bare_test("#[cfg(test)] fn f() {}", true)]
+    #[case::all_test_true("#[cfg(all(test, true))] fn f() {}", true)]
+    #[case::all_true_test("#[cfg(all(true, test))] fn f() {}", true)]
+    #[case::all_test_not_miri("#[cfg(all(test, not(miri)))] fn f() {}", true)]
+    #[case::any_false_test("#[cfg(any(false, test))] fn f() {}", true)]
+    #[case::double_not_test("#[cfg(not(not(test)))] fn f() {}", true)]
+    #[case::raw_ident_cfg_test("#[r#cfg(r#all(true, r#test))] fn f() {}", true)]
+    #[case::cfg_attr_true_cfg_test("#[cfg_attr(true, cfg(test))] fn f() {}", true)]
+    #[case::cfg_attr_all_empty_cfg_test("#[cfg_attr(all(), cfg(test))] fn f() {}", true)]
+    #[case::cfg_attr_nested_cfg_test(
+        "#[cfg_attr(not(false), cfg_attr(true, cfg(test)))] fn f() {}",
+        true
+    )]
+    #[case::cfg_attr_not_test_cfg_false("#[cfg_attr(not(test), cfg(false))] fn f() {}", true)]
+    #[case::cfg_attr_not_test_cfg_any_empty("#[cfg_attr(not(test), cfg(any()))] fn f() {}", true)]
+    #[case::cfg_attr_not_test_cfg_not_true(
+        "#[cfg_attr(not(test), cfg(not(true)))] fn f() {}",
+        true
+    )]
+    #[case::cfg_attr_tautology_cfg_test(
+        "#[cfg_attr(any(unix, not(unix)), cfg(test))] fn f() {}",
+        true
+    )]
+    #[case::split_cfg_attr_partition(
+        "#[cfg_attr(unix, cfg(test))] #[cfg_attr(not(unix), cfg(test))] fn f() {}",
+        true
+    )]
+    #[case::not_test("#[cfg(not(test))] fn f() {}", false)]
+    #[case::any_unix_test("#[cfg(any(unix, test))] fn f() {}", false)]
+    #[case::doctest("#[cfg(doctest)] fn f() {}", false)]
+    #[case::feature_test_util("#[cfg(feature = \"test-util\")] fn f() {}", false)]
+    #[case::literal_false("#[cfg(false)] fn f() {}", false)]
+    #[case::any_empty("#[cfg(any())] fn f() {}", false)]
+    #[case::not_true("#[cfg(not(true))] fn f() {}", false)]
+    #[case::all_test_false("#[cfg(all(test, false))] fn f() {}", false)]
+    #[case::literal_true("#[cfg(true)] fn f() {}", false)]
+    #[case::cfg_attr_unix_cfg_test("#[cfg_attr(unix, cfg(test))] fn f() {}", false)]
+    #[case::cfg_attr_false_cfg_test("#[cfg_attr(false, cfg(test))] fn f() {}", false)]
+    #[case::cfg_attr_test_cfg_false("#[cfg_attr(test, cfg(false))] fn f() {}", false)]
+    fn has_cfg_test_handles_bool_literals_negation_and_cfg_attr(
+        #[case] source: &str,
+        #[case] expected: bool,
+    ) {
+        let item: syn::ItemFn = syn::parse_str(source).unwrap();
+        assert_eq!(has_cfg_test(&item.attrs), expected, "source: {source}");
+    }
+
+    #[test]
+    fn out_of_line_test_mods_tracks_bool_and_cfg_attr_test_modules() {
+        let lib_file = syn::parse_file(
+            r"
+            #[cfg(all(test, true))]
+            mod bool_tests;
+            #[cfg_attr(true, cfg(test))]
+            mod wrapped_tests;
+            #[cfg_attr(not(test), cfg(false))]
+            mod negated_tests;
+            #[cfg_attr(unix, cfg(test))]
+            mod prod_on_windows;
+            ",
+        )
+        .unwrap();
+
+        let mut mods = OutOfLineTestMods::default();
+        mods.collect("crates/example/src/lib.rs", &lib_file);
+
+        assert!(mods.contains("crates/example/src/bool_tests.rs"));
+        assert!(mods.contains("crates/example/src/wrapped_tests.rs"));
+        assert!(mods.contains("crates/example/src/negated_tests.rs"));
+        assert!(!mods.contains("crates/example/src/prod_on_windows.rs"));
+    }
+
+    #[rstest::rstest]
+    #[case::bare_test("test", true)]
+    #[case::all_true_test("all(true, test)", true)]
+    #[case::any_false_test("any(false, test)", true)]
+    #[case::double_not_test("not(not(test))", true)]
+    #[case::literal_false("false", true)]
+    #[case::any_empty("any()", true)]
+    #[case::not_true("not(true)", true)]
+    #[case::literal_true("true", false)]
+    #[case::all_empty("all()", false)]
+    #[case::not_false("not(false)", false)]
+    #[case::not_test("not(test)", false)]
+    #[case::unix("unix", false)]
+    #[case::any_unix_test("any(unix, test)", false)]
+    #[case::all_true_unix("all(true, unix)", false)]
+    fn cfg_predicate_is_inactive_in_prod_matches_prod_build_semantics(
+        #[case] expr: &str,
+        #[case] expected: bool,
+    ) {
+        let predicate: CfgPredicate = syn::parse_str(expr).unwrap();
+        assert_eq!(predicate.is_inactive_in_prod(), expected, "expr: {expr}");
     }
 }

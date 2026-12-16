@@ -129,6 +129,9 @@ impl TestEngine {
         Ok(Self { connection, home })
     }
 
+    // Foxhound's testing-kit façade intentionally mirrors Collie's `TestEngine::connection`
+    // and `reconcile` surface for its Product-specific connection type (ADRs 0029, 0105, and 0106).
+    // jscpd:ignore-start
     /// The connection to the engine, on which the code under test runs
     /// unchanged.
     #[must_use]
@@ -165,6 +168,7 @@ impl TestEngine {
             .run_blocking_in_test(move || reconcile_file(&home, &version, &run_id, &key, answer))
             .await
     }
+    // jscpd:ignore-end
 
     /// Runs one Label's handler as the crawl wired it on one saved document or
     /// Response recording, in a Run of its own with one attempt, no Frontier,

@@ -36,6 +36,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::evidence::{Read as EvidenceRead, RustInputs};
 use super::plan::Layer;
+use super::steps::Step;
 use crate::affected::{self, Job, RepoPath, WorkspaceMembers, strip_runner_prefix};
 use crate::git;
 use crate::runners::Runner;
@@ -1231,7 +1232,7 @@ fn hash_common_envelope(
     hash_field(hasher, "layer", spec.layer.name());
     hash_opt_field(hasher, "nextest_profile", spec.nextest_profile.as_deref());
     hash_opt_field(hasher, "cargo_profile", spec.cargo_profile.as_deref());
-    if spec.step == "t2-suite" || spec.suite == SubblockSuite::T2 {
+    if Step::is_t2_suite_name(&spec.step) || spec.suite == SubblockSuite::T2 {
         hash_opt_field(
             hasher,
             "vitest_t2_tags_filter",
@@ -1407,8 +1408,7 @@ fn hash_t3_lint_docs_subblock(ctx: &SubblockKeyContext<'_>, hasher: &mut Sha256)
 /// Whether `ci/known-failures.toml` influences this sub-block (`t2-suite`,
 /// `smoke-journeys`, `stress:t2`).
 fn includes_known_failures(spec: &SubblockSpec) -> bool {
-    spec.step == "t2-suite"
-        || spec.step == "smoke-journeys"
+    Step::from_name(&spec.step).is_some_and(Step::is_t2_waivable)
         || matches!(spec.kind, SubblockKind::Smoke { .. })
         || matches!(
             spec.kind,

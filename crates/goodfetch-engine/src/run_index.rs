@@ -611,10 +611,7 @@ impl RunIndex {
     /// `run-index.sqlite` file during offline `runs adopt` (ADRs 0052 and 0054).
     #[must_use]
     pub fn read_refetch_stops_file(index_path: &Path, run_id: &RunId) -> Vec<RefetchStopped> {
-        let Ok(connection) = Connection::open_with_flags(
-            index_path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        ) else {
+        let Ok(connection) = File::new(index_path, None).connect(Access::ReadOnly) else {
             return Vec::new();
         };
         #[expect(

@@ -2151,3 +2151,67 @@ fn small_ram_24gib_host_clamps_perf_30gib_token_demand_without_deadlock() {
         "perf must run without deadlocking when mem_available_gib (24) < anon_reservation_gib (30)"
     );
 }
+
+#[test]
+fn render_phase_meta_kv_emits_serial_junit_timeouts_kill_after_and_fuzz_budget() {
+    let kv = super::render_phase_meta_kv(&super::PhaseMetaQuery {
+        mode: T3Mode::QuietWindow,
+        fuzz_mode: FuzzScope::Deep,
+        cpus: 32,
+        fuzz_target_count: 33,
+        caller_fuzz_target_seconds: None,
+        caller_fuzz_seconds: None,
+    });
+    let map: BTreeMap<&str, &str> = kv.lines().filter_map(|line| line.split_once('=')).collect();
+    assert_eq!(
+        map.get("serial_phases").copied(),
+        Some(
+            "nextest-t3 ts-python journeys visual-docs docker-sinks lazyfs-smoke conformance counts-deep perf daemon-soak fuzz-32 swarm-dst-proptest heavy-stress constrained-shuffled junit-scan"
+        )
+    );
+    assert_eq!(
+        map.get("junit_phases").copied(),
+        Some(
+            "nextest-t3 ts-python visual-docs docker-sinks lazyfs-smoke counts-deep perf daemon-soak swarm-dst-proptest heavy-stress constrained-shuffled"
+        )
+    );
+    assert_eq!(map.get("timeout.nextest-t3").copied(), Some("2400"));
+    assert_eq!(map.get("timeout.junit-scan").copied(), Some("900"));
+    assert_eq!(map.get("timeout.fuzz-32").copied(), Some("9000"));
+    assert_eq!(map.get("timeout.fuzz-build").copied(), Some("1800"));
+    assert_eq!(map.get("kill_after.fuzz-32").copied(), Some("360"));
+    assert_eq!(map.get("kill_after.fuzz-run").copied(), Some("360"));
+    assert_eq!(map.get("kill_after.nextest-t3").copied(), Some("30"));
+    assert_eq!(map.get("fuzz_target_count").copied(), Some("33"));
+    assert_eq!(map.get("fuzz_target_seconds").copied(), Some("1800"));
+
+    let disjoint_kv = super::render_phase_meta_kv(&super::PhaseMetaQuery {
+        mode: T3Mode::DisjointCores,
+        fuzz_mode: FuzzScope::Deep,
+        cpus: 16,
+        fuzz_target_count: 33,
+        caller_fuzz_target_seconds: None,
+        caller_fuzz_seconds: Some(3600),
+    });
+    let disjoint: BTreeMap<&str, &str> = disjoint_kv
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .collect();
+    assert_eq!(
+        disjoint.get("serial_phases").copied(),
+        Some(
+            "nextest-t3 ts-python journeys visual-docs docker-sinks lazyfs-smoke conformance fuzz-32 swarm-dst-proptest heavy-stress constrained-shuffled junit-scan"
+        )
+    );
+    assert_eq!(disjoint.get("fuzz_target_seconds").copied(), Some("1200"));
+
+    let replay_kv = super::render_phase_meta_kv(&super::PhaseMetaQuery {
+        mode: T3Mode::QuietWindow,
+        fuzz_mode: FuzzScope::Replay,
+        cpus: 32,
+        fuzz_target_count: 33,
+        caller_fuzz_target_seconds: None,
+        caller_fuzz_seconds: None,
+    });
+    assert!(replay_kv.lines().any(|l| l == "fuzz_target_seconds=0"));
+}

@@ -16,7 +16,7 @@ use super::super::dag::{
 };
 use super::super::host;
 use super::super::plan::Layer;
-use super::super::steps::Form;
+use super::super::steps::{Form, Step};
 use super::super::subblock_exec::IsolatedRetryPlan;
 use super::ProcessStepExecutor;
 use crate::budgets::timings::{format_step_cgroup, resolve_cgroup_dir, sample_cgroup_snapshot};
@@ -151,22 +151,7 @@ impl ProcessStepExecutor {
         }
     }
     pub(super) fn is_test_step(name: &str) -> bool {
-        matches!(
-            name,
-            "quick"
-                | "pre-merge"
-                | "t2-suite"
-                | "stress"
-                | "smoke-journeys"
-                | "linux"
-                | "visual"
-                | "features-tests"
-                | "kennel"
-                | "simulation"
-                | "docs-site-links"
-                | "docs-site-axe"
-                | "docs-samples-changed"
-        )
+        Step::from_name(name).is_some_and(Step::is_test_step)
     }
     pub(super) fn utc_now() -> String {
         jiff::Timestamp::now()

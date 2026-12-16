@@ -1070,23 +1070,19 @@ fn run_host_check(
         },
     };
     overrides.validate()?;
-    let lock_path = if let Some(path) = arguments
-        .quiet_share_lock
-        .filter(|p| !p.as_os_str().is_empty())
-    {
-        environment.path(&path)
-    } else if let Some(raw) = std::env::var_os("GOODFETCH_QUIET_SHARE_LOCK")
-        .filter(|v| !v.is_empty() && !v.to_string_lossy().trim().is_empty())
-    {
-        environment.path(Path::new(&raw))
-    } else {
-        let common = git::line(
-            root,
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        )
-        .map_or_else(|_| root.join("target"), std::path::PathBuf::from);
-        common.join(host::DEFAULT_QUIET_SHARE_LOCK_FILE)
-    };
+    let env_override = std::env::var_os(crate::quiet_host::QUIET_SHARE_LOCK_ENV);
+    let git_common = git::line(
+        root,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .ok()
+    .map(std::path::PathBuf::from);
+    let lock_path = resolve_host_check_lock_path(
+        root,
+        arguments.quiet_share_lock.as_deref(),
+        env_override.as_deref(),
+        git_common.as_deref(),
+    );
     let capacity = budget::detect_host_capacity_with_paths(
         arguments.cgroup_root.as_deref(),
         arguments.proc_cgroup.as_deref(),
@@ -1109,6 +1105,22 @@ fn run_host_check(
         output::line(&budget::render_budget(&budget));
     }
     Ok(())
+}
+
+fn resolve_host_check_lock_path(
+    root: &Path,
+    explicit: Option<&Path>,
+    env_override: Option<&std::ffi::OsStr>,
+    git_common_dir: Option<&Path>,
+) -> std::path::PathBuf {
+    let fallback = Path::new("target");
+    let resolved =
+        crate::quiet_host::resolve_lock_path(explicit, env_override, git_common_dir, fallback);
+    if resolved.is_absolute() {
+        resolved
+    } else {
+        root.join(resolved)
+    }
 }
 
 fn plan_run(environment: &Environment, options: &PlanArguments) -> Result<()> {

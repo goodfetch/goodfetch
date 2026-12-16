@@ -899,6 +899,12 @@ mod tests {
             .expect("missing check xtask-disallowed-methods");
         assert_eq!(disallowed_methods.resource_class, ResourceClass::ReadOnly);
         assert_eq!(disallowed_methods.token_scope, TokenScope::Scrubbed);
+        let debt_ratchets = all
+            .iter()
+            .find(|c| c.name == "xtask-debt-ratchets")
+            .expect("missing check xtask-debt-ratchets");
+        assert_eq!(debt_ratchets.resource_class, ResourceClass::ReadOnly);
+        assert_eq!(debt_ratchets.token_scope, TokenScope::Scrubbed);
 
         // Verify quarantine alone has QuarantineOnly token scope; zizmor is Scrubbed.
         let quarantine_scoped: Vec<&str> = all

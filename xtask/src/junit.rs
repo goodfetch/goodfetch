@@ -15,6 +15,7 @@
 //! per-crate nextest splitting, and deterministic multi-attempt JUnit merging.
 
 pub(crate) mod manifest;
+pub(crate) mod write;
 
 use std::collections::BTreeMap;
 
@@ -885,50 +886,14 @@ fn split_nextest_by_key(
 }
 
 fn wrap_testsuites_ranges(input_bytes: &[u8], acc: &CrateSplitAcc) -> Result<String> {
-    let body_len: usize = acc
-        .suite_ranges
-        .iter()
-        .map(|(start, end)| end.saturating_sub(*start) + 1)
-        .sum();
-    let mut out = Vec::with_capacity(body_len + 160);
-    out.extend_from_slice(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    write_testsuites_open(
-        &mut out,
+    write::wrap_testsuites_ranges(
+        input_bytes,
+        &acc.suite_ranges,
         acc.tests,
         acc.failures,
         acc.errors,
-        acc.time_seconds,
-    )?;
-    if !acc.suite_ranges.is_empty() {
-        for &(start, end) in &acc.suite_ranges {
-            out.push(b'\n');
-            out.extend_from_slice(&input_bytes[start..end]);
-        }
-        out.push(b'\n');
-    }
-    out.extend_from_slice(b"</testsuites>\n");
-    String::from_utf8(out).context("encoding split JUnit XML as UTF-8")
-}
-
-fn write_testsuites_open(
-    out: &mut Vec<u8>,
-    tests: usize,
-    failures: usize,
-    errors: usize,
-    time_seconds: f64,
-) -> Result<()> {
-    let mut root = BytesStart::new("testsuites");
-    let tests_s = tests.to_string();
-    let failures_s = failures.to_string();
-    let errors_s = errors.to_string();
-    let time_s = format!("{time_seconds:.3}");
-    root.push_attribute(("tests", tests_s.as_str()));
-    root.push_attribute(("failures", failures_s.as_str()));
-    root.push_attribute(("errors", errors_s.as_str()));
-    root.push_attribute(("time", time_s.as_str()));
-    Writer::new(out)
-        .write_event(Event::Start(root))
-        .context("writing <testsuites> start")
+        Some(acc.time_seconds),
+    )
 }
 
 fn wrap_testsuites(
@@ -938,16 +903,7 @@ fn wrap_testsuites(
     time_seconds: f64,
     inner_suites: &[u8],
 ) -> Result<String> {
-    let mut out = Vec::with_capacity(inner_suites.len() + 160);
-    out.extend_from_slice(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    write_testsuites_open(&mut out, tests, failures, errors, time_seconds)?;
-    if !inner_suites.is_empty() {
-        out.push(b'\n');
-        out.extend_from_slice(inner_suites);
-        out.push(b'\n');
-    }
-    out.extend_from_slice(b"</testsuites>\n");
-    String::from_utf8(out).context("encoding split JUnit XML as UTF-8")
+    write::wrap_testsuites(tests, failures, errors, Some(time_seconds), inner_suites)
 }
 
 fn verify_split_round_trip(
@@ -1370,35 +1326,20 @@ fn write_merged_testsuite(
     cases: &[CapturedCase],
     out: &mut Vec<u8>,
 ) -> Result<()> {
-    let tests_s = cases.len().to_string();
-    let failures_s = cases.iter().filter(|c| c.has_failure).count().to_string();
-    let errors_s = cases.iter().filter(|c| c.has_error).count().to_string();
-    let skipped_s = cases
-        .iter()
-        .filter(|c| c.ending == Ending::Skipped)
-        .count()
-        .to_string();
-    let time_s = format!("{:.3}", cases.iter().map(|c| c.time_seconds).sum::<f64>());
-
-    let mut start = BytesStart::new("testsuite");
-    start.push_attribute(("name", suite_name));
-    start.push_attribute(("tests", tests_s.as_str()));
-    start.push_attribute(("failures", failures_s.as_str()));
-    start.push_attribute(("errors", errors_s.as_str()));
-    start.push_attribute(("skipped", skipped_s.as_str()));
-    start.push_attribute(("time", time_s.as_str()));
-    Writer::new(&mut *out)
-        .write_event(Event::Start(start))
-        .context("writing merged <testsuite> start")?;
-    for case in cases {
-        out.extend_from_slice(b"\n  ");
-        out.extend_from_slice(&case.xml_bytes);
-    }
-    out.push(b'\n');
-    Writer::new(&mut *out)
-        .write_event(Event::End(BytesEnd::new("testsuite")))
-        .context("writing merged <testsuite> end")?;
-    Ok(())
+    let counts = write::TestSuiteCounts {
+        tests: cases.len(),
+        failures: cases.iter().filter(|c| c.has_failure).count(),
+        errors: cases.iter().filter(|c| c.has_error).count(),
+        skipped: cases.iter().filter(|c| c.ending == Ending::Skipped).count(),
+        time_seconds: Some(cases.iter().map(|c| c.time_seconds).sum::<f64>()),
+    };
+    write::write_testsuite_raw_cases(
+        out,
+        suite_name,
+        counts,
+        cases.iter().map(|c| c.xml_bytes.as_slice()),
+        b"  ",
+    )
 }
 
 fn verify_merge_round_trip(

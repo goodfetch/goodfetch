@@ -590,6 +590,10 @@ fn sealed_session_state_check(
         .map(|hit| format!("{} in {}", hit.canary, hit.output))
         .collect();
     let recorded_states: Vec<(u32, bool, bool)> = {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test opens SQLite directly to seed or inspect fixture database"
+        )]
         let connection = rusqlite::Connection::open(&files[0]).unwrap();
         #[expect(
             clippy::disallowed_methods,

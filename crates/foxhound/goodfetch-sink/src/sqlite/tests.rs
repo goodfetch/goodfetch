@@ -23,6 +23,10 @@ use crate::contract::{FailureKind, Primitives};
 #[case::mismatch(ffi::SQLITE_MISMATCH, FailureKind::RejectedRecords)]
 #[case::unknown_code(ffi::SQLITE_PROTOCOL, FailureKind::Unrecognized)]
 fn sqlite_result_codes_become_delivery_failures(#[case] code: i32, #[case] expected: FailureKind) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let sink = SqliteSink::new(rusqlite::Connection::open_in_memory().unwrap(), "records");
     let error = rusqlite::Error::SqliteFailure(ffi::Error::new(code), None);
 
@@ -31,6 +35,10 @@ fn sqlite_result_codes_become_delivery_failures(#[case] code: i32, #[case] expec
 
 #[test]
 fn a_failure_that_is_not_sqlites_is_unrecognized() {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let sink = SqliteSink::new(rusqlite::Connection::open_in_memory().unwrap(), "records");
 
     assert_eq!(
@@ -42,6 +50,10 @@ fn a_failure_that_is_not_sqlites_is_unrecognized() {
 
 #[test]
 fn a_schema_freeze_refusal_maps_to_rejected_records() {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let sink = SqliteSink::new(rusqlite::Connection::open_in_memory().unwrap(), "records");
 
     assert_eq!(
@@ -57,6 +69,10 @@ fn a_failed_write_leaves_the_declared_schema_and_discard_counts_for_the_retry() 
     use goodfetch_protocol::foxhound::sink::{SchemaContract, SinkSchema};
     use serde_json::json;
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let mut sink = SqliteSink::new(
         rusqlite::Connection::open_in_memory().unwrap(),
         "sale\"items",

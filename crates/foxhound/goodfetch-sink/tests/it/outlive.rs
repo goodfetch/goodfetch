@@ -51,6 +51,10 @@ fn redeliver_preserves_delivery_id_and_deduplicates() {
         ],
     );
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let dest = Connection::open_in_memory().unwrap();
     dest.execute_batch(
         "CREATE TABLE records (
@@ -87,6 +91,10 @@ fn redeliver_preserves_delivery_id_and_deduplicates() {
     // minus the constraint.
     let dir = tempfile::tempdir().unwrap();
     let dest2_path = dir.path().join("dest2.sqlite");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let dest2 = Connection::open(&dest2_path).unwrap();
     let mut driver2 = Driver::new(
         "warehouse",
@@ -117,6 +125,10 @@ fn redeliver_preserves_delivery_id_and_deduplicates() {
     assert!(again.found && again.delivered);
 
     drop(driver2);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let read_dest = Connection::open(&dest2_path).unwrap();
     let rows = target_rows(&read_dest);
     assert_eq!(
@@ -148,6 +160,10 @@ fn backfill_delivers_all_records_to_a_sink_added_later() {
 
     let dir = tempfile::tempdir().unwrap();
     let dest_path = dir.path().join("backfill.sqlite");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let dest = Connection::open(&dest_path).unwrap();
     let mut driver = Driver::new(
         "added_later",
@@ -158,6 +174,10 @@ fn backfill_delivers_all_records_to_a_sink_added_later() {
     assert_eq!(driver.backfill(&run).unwrap(), Status::Complete);
     assert_eq!(driver.delivered_count(), 3);
     drop(driver);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let read_dest = Connection::open(&dest_path).unwrap();
     assert_eq!(
         target_rows(&read_dest),

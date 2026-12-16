@@ -90,6 +90,10 @@ fn deliver(
 /// The target's rows, in the order first written: each one's Run, Dataset
 /// and Record.
 fn held(destination: &Path) -> Vec<(String, String, Value)> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let connection = Connection::open(destination).unwrap();
     let cols = user_columns(&connection, TARGET);
     let extra = if cols.is_empty() {
@@ -124,6 +128,10 @@ fn held(destination: &Path) -> Vec<(String, String, Value)> {
 /// The target's versions under `history`: each one's Record, key and
 /// valid-from and valid-to times, in the order first written.
 fn versions(destination: &Path) -> Vec<(Value, String, String, Option<String>)> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let connection = Connection::open(destination).unwrap();
     let cols = user_columns(&connection, TARGET);
     let extra = if cols.is_empty() {
@@ -436,6 +444,10 @@ fn only_the_driver_that_commits_a_replacement_counts_the_staged_records() {
     };
     let mut first = open();
     assert_eq!(first.deliver(&records).unwrap(), Status::Complete);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let destination = Connection::open(&file).unwrap();
     destination
         .execute_batch(

@@ -25,6 +25,7 @@ use anyhow::{Context as _, Result};
 use serde::Serialize;
 
 use super::plan::UNOWNED;
+use super::steps::Step;
 use crate::affected::{Kind, WorkspaceMembers, strip_runner_prefix};
 use crate::environment::Environment;
 use crate::junit::{self, Ending, manifest::EvidenceManifest};
@@ -813,7 +814,7 @@ fn member_for_junit_case(
 }
 
 fn t2_skips_playwright(step: &str) -> bool {
-    step == "t2-suite"
+    Step::is_t2_suite_name(step)
         && std::env::var("GOODFETCH_T2_SKIP_PLAYWRIGHT")
             .ok()
             .as_deref()
@@ -1207,7 +1208,7 @@ fn live_listing_bytes(
     let (cargo_profile, nextest_profile) = nextest_profiles_for_step(step, ci);
     let mut extra_args: Vec<String> = selection.get(&runner).cloned().unwrap_or_default();
     let mut extra_env: Vec<(&'static str, &'static str)> = Vec::new();
-    if step == "t2-suite" && extra_args.is_empty() {
+    if Step::is_t2_suite_name(step) && extra_args.is_empty() {
         let skip_mcp = std::env::var("GOODFETCH_T2_SKIP_MCP_CONFORMANCE")
             .ok()
             .as_deref()
@@ -1257,7 +1258,7 @@ fn playwright_listing_extra_env(
     step: &str,
     prebuilt_override: Option<&str>,
 ) -> Vec<(&'static str, &'static str)> {
-    if !matches!(step, "t2-suite" | "pre-merge") {
+    if !Step::from_name(step).is_some_and(Step::is_suite_step) {
         return Vec::new();
     }
     let mut extra_env = vec![
@@ -1280,13 +1281,7 @@ fn playwright_listing_extra_env(
 /// `.config/nextest.toml`'s suite profiles.
 fn nextest_profiles_for_step(step: &str, ci: bool) -> (Option<&'static str>, Option<&'static str>) {
     let cargo_profile = if ci { Some("ci-test") } else { Some("test") };
-    let nextest_profile = match step {
-        "t2-suite" => Some("t2"),
-        "pre-merge" | "smoke-journeys" => Some("ci"),
-        "quick" => Some("quick"),
-        _ => None,
-    };
-    (cargo_profile, nextest_profile)
+    (cargo_profile, Step::nextest_profile_for_name(step))
 }
 
 #[cfg(test)]

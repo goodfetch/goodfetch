@@ -11,6 +11,7 @@ use super::super::dag::{
     RawExecutionResult, RecordStatus, ResourceDemand, SchedulerConfig, StepExecutionRequest,
     StepExecutor, StepOutcome, build_non_rust_dag, schedule_dag_with_pool,
 };
+use super::super::steps::Step;
 use super::ProcessStepExecutor;
 use super::args::{
     ChunkedPaths, build_fresh_non_rust_args, build_non_rust_extra_env, sanitize_non_rust_just_args,
@@ -276,7 +277,7 @@ impl StepExecutor for NonRustSubExecutor {
 
         let mut env_owned = self.extra_env.clone();
         env_owned.extend(request.node.env_overrides.iter().cloned());
-        if self.step_name == "t2-suite" {
+        if Step::is_t2_suite_name(&self.step_name) {
             self.parent
                 .t2_flags
                 .append_t2_env(Runner::from_name(unit), &mut env_owned);
@@ -404,7 +405,7 @@ impl NonRustSubExecutor {
                     &format!("docs-samples-check:{raw_status}"),
                 );
             }
-        } else if self.step_name == "t2-suite" && !manifest_missing && !dirty_tree {
+        } else if Step::is_t2_suite_name(&self.step_name) && !manifest_missing && !dirty_tree {
             let explicit_path = ev_dir
                 .map(|d| self.parent.root.join(d))
                 .or_else(|| junit_abs.map(Path::to_path_buf));
@@ -538,11 +539,9 @@ impl NonRustSubExecutor {
             junit_abs,
             prefix,
         } = io;
-        let suite_arg = if self.step_name == "t2-suite" {
-            "t2"
-        } else {
-            "pre-merge"
-        };
+        let suite_arg = Step::from_name(&self.step_name)
+            .and_then(Step::suite_arg)
+            .unwrap_or(Step::PRE_MERGE);
         let (cmd_args, pkg_slice) = build_fresh_non_rust_args(suite_arg, runner, fresh_pkgs);
         let ev_dir = self
             .parent
@@ -584,7 +583,7 @@ impl NonRustSubExecutor {
         if self.parent.interrupted() {
             return Ok(None);
         }
-        if self.step_name == "t2-suite"
+        if Step::is_t2_suite_name(&self.step_name)
             && raw_status != 0
             && let Some(ref xml_path) = xml_src
             && let Some(retried) = self.maybe_retry_isolated_non_rust(

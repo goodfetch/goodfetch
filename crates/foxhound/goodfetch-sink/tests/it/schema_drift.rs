@@ -164,6 +164,10 @@ fn schema_drift_under_evolve_adds_widens_and_splits_without_losing_any_record() 
         FIRST,
     );
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let sqlite =
         SqliteSink::new(Connection::open(&file).unwrap(), TARGET).with_schema(SinkSchema {
             contract: Some(SchemaContract::Evolve),
@@ -287,6 +291,10 @@ fn declared_schema_is_used_first_and_contracts_govern_drift(#[case] contract: Sc
         FIRST,
     );
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let sqlite =
         SqliteSink::new(Connection::open(&file).unwrap(), TARGET).with_schema(SinkSchema {
             contract: Some(contract),
@@ -309,6 +317,10 @@ fn declared_schema_is_used_first_and_contracts_govern_drift(#[case] contract: Sc
         "non-evolve contract {contract:?} must not add extra_field: {cols:?}"
     );
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let conn = Connection::open(&file).unwrap();
     #[expect(
         clippy::disallowed_methods,
@@ -381,6 +393,10 @@ fn names_normalize_with_collision_suffixes_and_flatten_expands_nested_objects() 
         FIRST,
     );
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let sqlite =
         SqliteSink::new(Connection::open(&file).unwrap(), TARGET).with_schema(SinkSchema {
             contract: Some(SchemaContract::Evolve),
@@ -406,6 +422,10 @@ fn names_normalize_with_collision_suffixes_and_flatten_expands_nested_objects() 
         );
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let conn = Connection::open(&file).unwrap();
     let (full_name, born, tags): (String, i64, String) = conn
         .prepare_cached(&format!(

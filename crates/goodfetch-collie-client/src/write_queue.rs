@@ -90,6 +90,10 @@ pub(crate) struct QueuedLines {
 
 /// A new write queue and what its writer takes lines from.
 pub(crate) fn write_queue() -> (WriteQueue, QueuedLines) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "externally bounded by Unwritten admission limits while letting control frames pass a saturated queue (STYLE.md)"
+    )]
     let (lines, taken) = mpsc::unbounded_channel();
     (
         WriteQueue {

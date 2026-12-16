@@ -115,6 +115,10 @@ fn playing<T>(
         }
         Reached::InMemory => {
             let script: Script = serde_json::from_value(played).unwrap();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test harness channel collecting finite observations"
+            )]
             let (links, dialed) = mpsc::unbounded_channel();
             let handle = runtime.handle().clone();
             #[expect(
@@ -413,6 +417,10 @@ struct Peer(mpsc::UnboundedReceiver<DuplexStream>);
 impl Peer {
     /// The network whose dials reach the peer.
     fn network() -> (Network, Self) {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test harness channel collecting finite observations"
+        )]
         let (links, dialed) = mpsc::unbounded_channel();
         (Network::in_memory(Relinked(links)), Self(dialed))
     }

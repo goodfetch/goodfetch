@@ -206,6 +206,10 @@ fn discard_run_on_lead(lead: &TestEnv, run_id: &str) {
 
 fn pending_erasure_count(lead: &TestEnv) -> i64 {
     let path = HomeLayout::of(lead.home()).per_major().join(GROUP_STORE);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     let conn = Connection::open(Path::new(&path)).unwrap();
     conn.prepare_cached("SELECT COUNT(*) FROM pending_erasures")
         .unwrap()

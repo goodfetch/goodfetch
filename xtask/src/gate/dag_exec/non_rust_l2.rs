@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use super::super::dag::{FatalGateError, RawExecutionResult, StepExecutionRequest};
 use super::super::journal::{AttemptSideFragments, JournalRunner};
+use super::super::steps::Step;
 use super::super::subblock_exec::{
     L2Plan, SubblockSession, is_unowned_sentinel, materialize_filter_invocations, non_rust_kind,
     subblock_suite_for,
@@ -27,11 +28,7 @@ impl NonRustSubExecutor {
         interrupted: bool,
     ) {
         let suite = subblock_suite_for(&self.step_name, self.parent.form, self.parent.layer_enum());
-        let nextest_profile = if self.step_name == "t2-suite" {
-            "t2"
-        } else {
-            "ci"
-        };
+        let nextest_profile = Step::nextest_profile_for_name(&self.step_name).unwrap_or("ci");
         let docs_counts_dir = self.parent.root.join("target/docs-samples-counts");
         if let Ok(guard) = self.parent.subblock.lock()
             && let Some(session) = guard.as_ref()
@@ -127,11 +124,7 @@ impl NonRustSubExecutor {
     }
     fn plan_non_rust_l2(&self, runner: Runner) -> Option<Vec<(Option<String>, L2Plan)>> {
         let suite = subblock_suite_for(&self.step_name, self.parent.form, self.parent.layer_enum());
-        let nextest_profile = if self.step_name == "t2-suite" {
-            "t2"
-        } else {
-            "ci"
-        };
+        let nextest_profile = Step::nextest_profile_for_name(&self.step_name).unwrap_or("ci");
         let jrunner = JournalRunner::from(runner);
         let guard = self.parent.subblock.lock().ok()?;
         let session = guard.as_ref()?;
@@ -308,11 +301,9 @@ impl NonRustSubExecutor {
         } = io;
         let jrunner = JournalRunner::from(runner);
         let docs_counts_dir = self.parent.root.join("target/docs-samples-counts");
-        let suite_arg = if self.step_name == "t2-suite" {
-            "t2"
-        } else {
-            "pre-merge"
-        };
+        let suite_arg = Step::from_name(&self.step_name)
+            .and_then(Step::suite_arg)
+            .unwrap_or(Step::PRE_MERGE);
         let only_flag = format!("--{}-only", runner.name());
         let pkg_slug = pkg_opt.unwrap_or("unowned").replace('/', "_");
         let mut batch_failed = 0_i32;
@@ -551,7 +542,7 @@ impl NonRustSubExecutor {
         let mut fresh_pkgs: Vec<Option<String>> = Vec::new();
         let mut base_env = self.extra_env.clone();
         base_env.extend(request.node.env_overrides.iter().cloned());
-        if self.step_name == "t2-suite" {
+        if Step::is_t2_suite_name(&self.step_name) {
             self.parent
                 .t2_flags
                 .append_t2_env(Some(runner), &mut base_env);

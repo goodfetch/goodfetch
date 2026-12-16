@@ -8,7 +8,7 @@ use std::process::Command;
 use std::sync::atomic::Ordering;
 
 use super::super::dag::{FatalGateError, RecordStatus};
-use super::super::steps::Form;
+use super::super::steps::{Form, Step};
 use super::super::verdict::{RATCHET_WAIVED_EXIT_CODE, RatchetOutcome};
 use super::ProcessStepExecutor;
 use super::args::append_prebuilt_nextest_env;
@@ -18,7 +18,7 @@ use crate::output;
 
 impl ProcessStepExecutor {
     pub(super) fn step_requires_evidence(step: &str) -> bool {
-        matches!(step, "quick" | "pre-merge" | "t2-suite" | "smoke-journeys")
+        Step::from_name(step).is_some_and(Step::requires_evidence)
     }
     pub(super) fn allocate_evidence_dir(&self, step: &str, chunk: Option<&str>) -> String {
         let rel = self.next_evidence_dir_rel(step, chunk);
@@ -82,13 +82,15 @@ impl ProcessStepExecutor {
             }
         }
         let mut extra_env: Vec<(String, String)> = Vec::new();
-        if step_name == "t2-suite" {
+        if Step::is_t2_suite_name(step_name) {
             self.t2_flags.append_t2_env(None, &mut extra_env);
         }
-        if matches!(step_name, "t2-suite" | "pre-merge" | "smoke-journeys") {
-            let required_profile = match step_name {
-                "t2-suite" => Some("t2"),
-                "pre-merge" => Some("ci"),
+        if matches!(
+            Step::from_name(step_name),
+            Some(Step::T2Suite | Step::PreMerge | Step::SmokeJourneys)
+        ) {
+            let required_profile = match Step::from_name(step_name) {
+                Some(step) if step.is_suite_step() => step.nextest_profile(),
                 _ => None,
             };
             append_prebuilt_nextest_env(
@@ -209,7 +211,8 @@ impl ProcessStepExecutor {
         }
         let waived = record_status == RecordStatus::Waived || non_rust_waived;
         let provenance = format!(
-            "{{\"head\":\"{head}\",\"step\":\"t2-suite\",\"status\":\"{status_str}\",\"waived\":{waived},\"inventory_fault\":false}}\n"
+            "{{\"head\":\"{head}\",\"step\":\"{}\",\"status\":\"{status_str}\",\"waived\":{waived},\"inventory_fault\":false}}\n",
+            Step::T2_SUITE
         );
         if std::fs::write(smoke_dir.join("provenance.json"), provenance).is_ok()
             && let Ok(mut guard) = self.t2_smoke_evidence.lock()
@@ -239,7 +242,7 @@ impl ProcessStepExecutor {
                 let _ = std::fs::remove_dir_all(target.join("smoke-junit"));
                 let _ = std::fs::remove_file(target.join("non-junit-failure.txt"));
             }
-            "pre-merge" | "t2-suite" => {
+            Step::PRE_MERGE | Step::T2_SUITE => {
                 let _ = std::fs::remove_dir_all(target.join("t2-junit"));
                 let _ = std::fs::remove_dir_all(target.join("t2-smoke-evidence"));
                 let _ = std::fs::remove_dir_all(target.join("t2-metadata"));

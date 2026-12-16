@@ -956,6 +956,10 @@ impl Destination<'_> {
                 if let Some(activation) = activation {
                     activation.ensure_live().map_err(OpenError::Refused)?;
                 }
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "canonical SQLite sink destination opener running under TaskStarter::blocking"
+                )]
                 let connection = Connection::open(path).map_err(|error| {
                     OpenError::Failed(format!(
                         "its SQLite database did not open ({:?})",

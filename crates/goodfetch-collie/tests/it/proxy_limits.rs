@@ -72,6 +72,10 @@ fn a_sites_429_through_a_proxy_writes_no_domain_limit_and_no_proxy_ceiling_where
  {
     let env = TestEnv::new();
     let file = env.home().join("politeness.sqlite");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
     Connection::open(&file)
         .unwrap()
         .execute_batch(DOMAIN_LIMITS)

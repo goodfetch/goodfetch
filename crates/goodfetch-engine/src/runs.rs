@@ -6285,6 +6285,10 @@ impl Registry {
         let random = (u128::from(self.setup.entropy.next_u64()) << 64
             | u128::from(self.setup.entropy.next_u64()))
             & ((1_u128 << 80) - 1);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "canonical RunId ULID constructor fed by Clock and Entropy handles (ADR 0059)"
+        )]
         let ulid = ulid::Ulid::from_parts(milliseconds, random);
         RunId::parse(&ulid.to_string().to_lowercase())
             .expect("invariant: a lowercase ULID is a Run ID")

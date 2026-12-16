@@ -158,8 +158,10 @@ impl Decoding {
     /// # Errors
     ///
     /// [`BodyFailure::Limit`] once the decoded bytes pass a limit;
-    /// [`BodyFailure::Corrupt`] once they show no stream of their coding.
-    /// A failed decoding gives its failure again on each later push.
+    /// [`BodyFailure::ZstdWindowTooBig`] once a zstd frame requests a window
+    /// past 8 MiB; [`BodyFailure::Corrupt`] once they show no stream of their
+    /// coding or exceed [`MAX_CONTENT_CODINGS`] layers. A failed decoding gives
+    /// its failure again on each later push.
     pub fn push(&mut self, received: &[u8]) -> Result<(), BodyFailure> {
         match &self.state {
             State::Reading => {}

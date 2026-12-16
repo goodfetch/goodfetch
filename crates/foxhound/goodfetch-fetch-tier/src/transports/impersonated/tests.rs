@@ -89,13 +89,13 @@ fn the_forks_the_translation_point_reads_are_those_it_was_written_against() {
     &Worded("tunnel error: unexpected end of file"),
     TransportFailure::Other
 )]
-#[case::a_refused_stream(
+#[case::local_refused_stream_fails_closed(
     &http2::Error::from(http2::Reason::REFUSED_STREAM),
-    TransportFailure::RefusedStream
+    TransportFailure::Other
 )]
-#[case::http_1_1_required(
+#[case::local_http_1_1_required_fails_closed(
     &http2::Error::from(http2::Reason::HTTP_1_1_REQUIRED),
-    TransportFailure::Http11Required
+    TransportFailure::Other
 )]
 /// Covers: story:5-132
 #[case::enhance_your_calm(
@@ -130,9 +130,53 @@ fn each_failure_wreq_meets_has_its_variant(
     assert_eq!(classify(error), expected);
 }
 
+/// Drives an in-memory `http2` handshake over `tokio::io::duplex` where the
+/// remote server replies with either a per-stream `RST_STREAM(reason)` or a
+/// connection-level `GOAWAY(reason)`.
+fn remote_http2_error(reason: http2::Reason, go_away: bool) -> http2::Error {
+    goodfetch_test_support::runtime().block_on(async {
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let server = tokio::spawn(async move {
+            let mut conn = http2::server::handshake(server_io).await.unwrap();
+            if let Some(Ok((_req, mut respond))) = conn.accept().await {
+                if go_away {
+                    conn.abrupt_shutdown(reason);
+                } else {
+                    respond.send_reset(reason);
+                }
+            }
+            while let Some(Ok(_)) = conn.accept().await {}
+        });
+        let (mut send_request, conn) = http2::client::handshake(client_io).await.unwrap();
+        let conn_task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let request = http::Request::builder()
+            .uri("https://site.test/")
+            .body(())
+            .unwrap();
+        let (response, _) = send_request.send_request(request, true).unwrap();
+        let error = response
+            .await
+            .expect_err("peer reset/goaway must fail the stream");
+        drop(send_request);
+        let _ = server.await;
+        let _ = conn_task.await;
+        error
+    })
+}
+
 #[test]
 fn a_failure_wrapped_in_an_io_error_is_read_inside_it() {
-    let wrapped = std::io::Error::other(http2::Error::from(http2::Reason::HTTP_1_1_REQUIRED));
+    let remote_refused = remote_http2_error(http2::Reason::REFUSED_STREAM, false);
+    assert_eq!(classify(&remote_refused), TransportFailure::RefusedStream);
 
+    let remote_h11 = remote_http2_error(http2::Reason::HTTP_1_1_REQUIRED, false);
+    let wrapped = std::io::Error::other(remote_h11);
     assert_eq!(classify(&wrapped), TransportFailure::Http11Required);
+
+    // Connection-level GOAWAY(HTTP_1_1_REQUIRED) with last_stream_id >= stream_id
+    // must fail closed to `Other` (never resend non-idempotent POST).
+    let goaway_h11 = remote_http2_error(http2::Reason::HTTP_1_1_REQUIRED, true);
+    assert_eq!(classify(&goaway_h11), TransportFailure::Other);
 }

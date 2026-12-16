@@ -221,6 +221,21 @@ impl Transport for WarcTap {
         self.transport.presents(url)
     }
 
+    fn sign(&self, url: &Url) -> Option<goodfetch_engine::request_signing::SignedHeaders> {
+        self.transport.sign(url)
+    }
+
+    fn resend_trace(&self) -> Option<&goodfetch_engine::run_trace::RequestLog> {
+        self.transport.resend_trace()
+    }
+
+    fn resend_charging(
+        &self,
+        url: &Url,
+    ) -> Option<(&goodfetch_engine::ledger::RunCharging, Option<&str>)> {
+        self.transport.resend_charging(url)
+    }
+
     fn send<'a>(&'a self, hop: &'a Hop, reuse: Reuse) -> Sending<'a, Sent> {
         Box::pin(async move {
             let is_head = hop.method.as_str().eq_ignore_ascii_case("HEAD");
@@ -331,6 +346,10 @@ impl Body for TappedBody {
         Box::pin(async move {
             self.body.abort().await;
         })
+    }
+
+    fn protocol(&self) -> Option<&'static str> {
+        self.body.protocol()
     }
 }
 

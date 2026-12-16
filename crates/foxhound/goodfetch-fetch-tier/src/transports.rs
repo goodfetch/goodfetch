@@ -648,8 +648,11 @@ impl Reqwest {
         } else {
             None
         };
-        let origin = hop.url.origin().ascii_serialization();
-        let checkout = (reuse == Reuse::Allowed).then(|| group.pool.checkout(&origin));
+        let origin: Option<Arc<str>> = (reuse == Reuse::Allowed)
+            .then(|| Arc::<str>::from(hop.url.origin().ascii_serialization()));
+        let checkout = origin
+            .as_ref()
+            .map(|origin| group.pool.checkout(Arc::clone(origin)));
         let mut response = Self::send_once(client, hop, try_http2_priority).await;
         if try_http2_priority.is_some()
             && response
@@ -691,9 +694,10 @@ impl Reqwest {
         // Only an HTTP/1.1 response on a positively proven idle reused
         // connection qualifies for 408 resend (ADR 0118).
         let reused = reused_idle && version == http::Version::HTTP_11;
-        let idle_on_finish = (reuse == Reuse::Allowed
-            && is_keep_alive_http1(&hop.method, status, version, &headers))
-        .then(|| (group.pool.clone(), origin));
+        let idle_on_finish = origin.and_then(|origin| {
+            is_keep_alive_http1(&hop.method, &hop.headers, status, version, &headers)
+                .then(|| (group.pool.clone(), origin))
+        });
         Ok(Sent {
             status,
             headers,
@@ -821,7 +825,8 @@ impl Transport for Reqwest {
         self.resend.trace()
     }
 
-    fn resend_charging(&self) -> Option<(&RunCharging, Option<&str>)> {
+    fn resend_charging(&self, _url: &Url) -> Option<(&RunCharging, Option<&str>)> {
+        self.proxy.as_ref()?;
         self.resend.charging()
     }
 
@@ -861,8 +866,8 @@ pub(super) struct OriginPoolState(Arc<crate::sync::Mutex<OriginPoolInner>>);
 #[derive(Debug, Default)]
 struct OriginPoolInner {
     connects: u64,
-    origins: BTreeMap<String, OriginSlot>,
-    order: VecDeque<String>,
+    origins: BTreeMap<Arc<str>, OriginSlot>,
+    order: VecDeque<Arc<str>>,
 }
 
 #[derive(Debug, Default)]
@@ -876,7 +881,7 @@ struct OriginSlot {
 /// on cancellation or drop, and answers positive idle-reuse proof at head end.
 pub(super) struct PoolCheckout {
     pool: OriginPoolState,
-    origin: String,
+    origin: Arc<str>,
     connects_before: u64,
     raced_before: u64,
     eligible: bool,
@@ -895,8 +900,8 @@ impl OriginPoolState {
         inner.connects = inner.connects.wrapping_add(1);
     }
 
-    fn slot_mut<'a>(inner: &'a mut OriginPoolInner, origin: &str) -> &'a mut OriginSlot {
-        if !inner.origins.contains_key(origin) {
+    fn slot_mut<'a>(inner: &'a mut OriginPoolInner, origin: &Arc<str>) -> &'a mut OriginSlot {
+        if !inner.origins.contains_key(origin.as_ref()) {
             if inner.order.len() >= POOL_ORIGINS {
                 // Prefer evicting an idle origin with zero in-flight hops;
                 // otherwise evict the oldest entry (failing closed on it).
@@ -914,21 +919,22 @@ impl OriginPoolState {
                     inner.origins.remove(&oldest);
                 }
             }
-            let owned = origin.to_owned();
-            inner.order.push_back(owned.clone());
-            inner.origins.insert(owned, OriginSlot::default());
+            inner.order.push_back(Arc::clone(origin));
+            inner
+                .origins
+                .insert(Arc::clone(origin), OriginSlot::default());
         }
         inner
             .origins
-            .get_mut(origin)
+            .get_mut(origin.as_ref())
             .expect("invariant: origin was just ensured in map")
     }
 
     /// Begins tracking one pooled hop to `origin`.
-    pub(super) fn checkout(&self, origin: &str) -> PoolCheckout {
+    pub(super) fn checkout(&self, origin: Arc<str>) -> PoolCheckout {
         let mut inner = self.lock();
         let connects_before = inner.connects;
-        let slot = Self::slot_mut(&mut inner, origin);
+        let slot = Self::slot_mut(&mut inner, &origin);
         let was_alone = slot.in_flight == 0;
         let had_idle = slot.idle_http1 > 0;
         if !was_alone {
@@ -942,7 +948,7 @@ impl OriginPoolState {
         }
         PoolCheckout {
             pool: self.clone(),
-            origin: origin.to_owned(),
+            origin,
             connects_before,
             raced_before,
             eligible,
@@ -952,7 +958,7 @@ impl OriginPoolState {
 
     /// Records positive proof that an HTTP/1.1 keep-alive response finished
     /// reading its body cleanly and returned its connection to the idle pool.
-    pub(super) fn mark_idle(&self, origin: &str) {
+    pub(super) fn mark_idle(&self, origin: &Arc<str>) {
         let mut inner = self.lock();
         let slot = Self::slot_mut(&mut inner, origin);
         slot.idle_http1 = slot.idle_http1.saturating_add(1);
@@ -967,7 +973,7 @@ impl PoolCheckout {
         self.active = false;
         let mut inner = self.pool.lock();
         let connects_after = inner.connects;
-        let Some(slot) = inner.origins.get_mut(&self.origin) else {
+        let Some(slot) = inner.origins.get_mut(self.origin.as_ref()) else {
             return false;
         };
         slot.in_flight = slot.in_flight.saturating_sub(1);
@@ -979,11 +985,11 @@ impl PoolCheckout {
 
 impl Drop for PoolCheckout {
     fn drop(&mut self) {
-        if self.active {
-            let mut inner = self.pool.lock();
-            if let Some(slot) = inner.origins.get_mut(&self.origin) {
-                slot.in_flight = slot.in_flight.saturating_sub(1);
-            }
+        if self.active
+            && let Some(mut inner) = self.pool.0.lock_on_drop()
+            && let Some(slot) = inner.origins.get_mut(self.origin.as_ref())
+        {
+            slot.in_flight = slot.in_flight.saturating_sub(1);
         }
     }
 }
@@ -1010,10 +1016,12 @@ fn headers_contain_token(headers: &Headers, name: &str, token: &str) -> bool {
     })
 }
 
-/// Whether a response on `version` with `headers` keeps its HTTP/1.1
-/// connection alive in the pool once its body finishes cleanly (RFC 9112).
+/// Whether a response on `version` with `request_headers` and `headers` keeps
+/// its HTTP/1.1 connection alive in the pool once its body finishes cleanly
+/// (RFC 9112).
 pub(super) fn is_keep_alive_http1(
     method: &http::Method,
+    request_headers: &Headers,
     status: u16,
     version: http::Version,
     headers: &Headers,
@@ -1021,7 +1029,9 @@ pub(super) fn is_keep_alive_http1(
     if version != http::Version::HTTP_11 {
         return false;
     }
-    if headers_contain_token(headers, "connection", "close") {
+    if headers_contain_token(request_headers, "connection", "close")
+        || headers_contain_token(headers, "connection", "close")
+    {
         return false;
     }
     let bodiless = *method == http::Method::HEAD
@@ -1123,7 +1133,7 @@ struct ReqwestBody {
     response: reqwest::Response,
     url: Url,
     protocol: &'static str,
-    idle_on_finish: Option<(OriginPoolState, String)>,
+    idle_on_finish: Option<(OriginPoolState, Arc<str>)>,
 }
 
 impl Body for ReqwestBody {
@@ -1706,10 +1716,16 @@ fn named(error: &(dyn Error + 'static)) -> Option<TransportFailure> {
     }
     if let Some(h2) = error.downcast_ref::<h2::Error>() {
         return match h2.reason() {
-            Some(h2::Reason::REFUSED_STREAM) if !h2.is_go_away() => {
+            // Only a remote per-stream `RST_STREAM` proves the peer refused
+            // this stream without processing it; a connection-level `GOAWAY`
+            // or local error never proves non-processing for non-idempotent
+            // methods (RFC 9113 §6.4 / §6.8; ADR 0118).
+            Some(h2::Reason::REFUSED_STREAM) if h2.is_remote() && h2.is_reset() => {
                 Some(TransportFailure::RefusedStream)
             }
-            Some(h2::Reason::HTTP_1_1_REQUIRED) => Some(TransportFailure::Http11Required),
+            Some(h2::Reason::HTTP_1_1_REQUIRED) if h2.is_remote() && h2.is_reset() => {
+                Some(TransportFailure::Http11Required)
+            }
             Some(h2::Reason::ENHANCE_YOUR_CALM) => Some(TransportFailure::EnhanceYourCalm),
             // A remote graceful `GOAWAY(NO_ERROR)` fails only streams with
             // `stream_id > last_stream_id` in `h2`, proving the site never

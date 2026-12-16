@@ -815,16 +815,13 @@ fn transport_resend_logs_closed_reasons_and_does_zero_work_when_stopped() {
 
     goodfetch_test_support::runtime().block_on(async {
         for (reason, _) in reasons {
-            requests
-                .record_transport_resend(&TransportResend {
-                    url: "https://site.test/page".to_owned(),
-                    reason,
-                    bytes: 128,
-                    protocol: "h2".to_owned(),
-                    reused: false,
-                })
-                .await
-                .unwrap();
+            requests.transport_resend(&TransportResend {
+                url: "https://site.test/page".to_owned(),
+                reason,
+                bytes: 128,
+                protocol: "h2".to_owned(),
+                reused: false,
+            });
         }
         owner.stop().await;
     });
@@ -836,11 +833,17 @@ fn transport_resend_logs_closed_reasons_and_does_zero_work_when_stopped() {
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
     assert_eq!(written.len(), reasons.len());
-    for (entry, (_, expected)) in written.iter().zip(reasons) {
+    let mut seen_reasons = std::collections::BTreeSet::new();
+    for entry in &written {
         assert_eq!(entry["event"], TRANSPORT_RESEND);
-        assert_eq!(entry["data"]["reason"], expected);
         assert_eq!(entry["data"]["bytes"], 128);
+        seen_reasons.insert(entry["data"]["reason"].as_str().unwrap().to_owned());
     }
+    let expected_reasons: std::collections::BTreeSet<String> = reasons
+        .iter()
+        .map(|(_, expected)| (*expected).to_owned())
+        .collect();
+    assert_eq!(seen_reasons, expected_reasons);
 
     // Stopped trace: zero file opens, zero spawns, zero entries (`E5`).
     let stopped_env = TestEnv::new();
@@ -864,7 +867,6 @@ fn transport_resend_logs_closed_reasons_and_does_zero_work_when_stopped() {
             reused: false,
         };
         stopped_log.transport_resend(&sample);
-        stopped_log.record_transport_resend(&sample).await.unwrap();
         stopped_owner.stop().await;
     });
 

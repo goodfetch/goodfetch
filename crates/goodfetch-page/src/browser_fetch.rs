@@ -2008,20 +2008,6 @@ impl<'a> Load<'a> {
     }
 }
 
-/// Checks whether `driver` can enforce the raw HTTP/1.x response-head boundary
-/// for `url` before Chromium parses response headers, returning an explicit
-/// `navigation_failed` refusal on unsupported paths (Borrowed browser,
-/// `security.raw_cdp_egress_proxy: false`, or non-terminated HTTPS tunnel;
-/// ADRs 0067 and 0118, #4911).
-#[expect(
-    dead_code,
-    reason = "explicit unsupported-path boundary guard consumed by #4911 callers and tests"
-)]
-pub(crate) fn response_head_boundary(driver: &PageDriver, url: &str) -> Result<(), CallError> {
-    crate::egress_relay::response_head_boundary(driver.relay(), driver.access_info().borrowed, url)
-        .map_err(|unsupported| unsupported.error(url))
-}
-
 /// Translates a browser network failure `error` on `driver` into the
 /// engine's [`CallError`], consulting the egress relay and proxy first.
 fn translate_network_failure(
@@ -2982,63 +2968,63 @@ mod tests {
     /// failed body read (`OpenAndRead`) distinguish coding diagnostics
     /// (`ERR_ZSTD_WINDOW_SIZE_TOO_BIG`, `ERR_CONTENT_DECODING_FAILED`) from
     /// an interrupted stream (`Body::Cut` -> `response_truncated`) (#4913).
-    #[test]
-    fn browser_fetch_distinguishes_coding_diagnostics_from_cut_on_early_and_late_reads() {
-        for entry in [ScriptedEntry::Send, ScriptedEntry::OpenAndRead] {
-            for net_error in [
-                "net::ERR_ZSTD_WINDOW_SIZE_TOO_BIG",
-                "net::ERR_CONTENT_DECODING_FAILED",
-            ] {
-                let err = run_scripted(
-                    entry,
-                    Limits::default(),
-                    5,
-                    &ScriptedFetch {
-                        hops: vec![ScriptedHop {
-                            url: "http://coding.test/page".to_owned(),
-                            status: 200,
-                            status_text: "OK",
-                            response_headers: vec![("Content-Encoding", "zstd".to_owned())],
-                            extra_info: ExtraInfo::Absent,
-                        }],
-                        response_received_encoded: 120.0,
-                        loading_finished_encoded: 0.0,
-                        loading_failed: Some(net_error),
-                    },
-                )
-                .err()
-                .expect("coding failure must fail with navigation_failed, never Body::Cut");
-                assert_eq!(err.code(), goodfetch_protocol::page::NAVIGATION_FAILED.name);
-                assert_eq!(
-                    err.details()
-                        .and_then(|details| details.get("error"))
-                        .and_then(Value::as_str),
-                    Some(net_error)
-                );
-            }
+    #[rstest::rstest]
+    #[case::send_zstd_window(ScriptedEntry::Send, "net::ERR_ZSTD_WINDOW_SIZE_TOO_BIG")]
+    #[case::send_content_decoding(ScriptedEntry::Send, "net::ERR_CONTENT_DECODING_FAILED")]
+    #[case::open_zstd_window(ScriptedEntry::OpenAndRead, "net::ERR_ZSTD_WINDOW_SIZE_TOO_BIG")]
+    #[case::open_content_decoding(ScriptedEntry::OpenAndRead, "net::ERR_CONTENT_DECODING_FAILED")]
+    fn browser_fetch_distinguishes_coding_diagnostics_from_cut_on_early_and_late_reads(
+        #[case] entry: ScriptedEntry,
+        #[case] net_error: &'static str,
+    ) {
+        let err = run_scripted(
+            entry,
+            Limits::default(),
+            5,
+            &ScriptedFetch {
+                hops: vec![ScriptedHop {
+                    url: "http://coding.test/page".to_owned(),
+                    status: 200,
+                    status_text: "OK",
+                    response_headers: vec![("Content-Encoding", "zstd".to_owned())],
+                    extra_info: ExtraInfo::Absent,
+                }],
+                response_received_encoded: 120.0,
+                loading_finished_encoded: 0.0,
+                loading_failed: Some(net_error),
+            },
+        )
+        .err()
+        .expect("coding failure must fail with navigation_failed, never Body::Cut");
+        assert_eq!(err.code(), goodfetch_protocol::page::NAVIGATION_FAILED.name);
+        assert_eq!(
+            err.details()
+                .and_then(|details| details.get("error"))
+                .and_then(Value::as_str),
+            Some(net_error)
+        );
 
-            let cut = run_scripted(
-                entry,
-                Limits::default(),
-                5,
-                &ScriptedFetch {
-                    hops: vec![ScriptedHop {
-                        url: "http://coding.test/cut".to_owned(),
-                        status: 200,
-                        status_text: "OK",
-                        response_headers: vec![("Transfer-Encoding", "chunked".to_owned())],
-                        extra_info: ExtraInfo::Absent,
-                    }],
-                    response_received_encoded: 120.0,
-                    loading_finished_encoded: 0.0,
-                    loading_failed: Some("net::ERR_INCOMPLETE_CHUNKED_ENCODING"),
-                },
-            )
-            .expect("interrupted stream must surface Body::Cut");
-            assert!(
-                matches!(cut, Body::Cut { .. }),
-                "expected Body::Cut for interrupted stream"
-            );
-        }
+        let cut = run_scripted(
+            entry,
+            Limits::default(),
+            5,
+            &ScriptedFetch {
+                hops: vec![ScriptedHop {
+                    url: "http://coding.test/cut".to_owned(),
+                    status: 200,
+                    status_text: "OK",
+                    response_headers: vec![("Transfer-Encoding", "chunked".to_owned())],
+                    extra_info: ExtraInfo::Absent,
+                }],
+                response_received_encoded: 120.0,
+                loading_finished_encoded: 0.0,
+                loading_failed: Some("net::ERR_INCOMPLETE_CHUNKED_ENCODING"),
+            },
+        )
+        .expect("interrupted stream must surface Body::Cut");
+        assert!(
+            matches!(cut, Body::Cut { .. }),
+            "expected Body::Cut for interrupted stream"
+        );
     }
 }

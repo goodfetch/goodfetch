@@ -222,97 +222,6 @@ impl Refusal {
     }
 }
 
-/// Why a browser path cannot enforce the raw HTTP/1.x response-head boundary
-/// (rejecting bare CR before Chromium parses headers and mutates Session state;
-/// ADRs 0067 and 0118, #4911).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum UnsupportedResponseBoundary {
-    /// The page runs on a Borrowed browser that bypasses the engine's egress
-    /// relay.
-    BorrowedBrowser,
-    /// The Session has no egress relay (`security.raw_cdp_egress_proxy: false`).
-    NoEgressRelay,
-    /// The URL uses `https:` on a host the egress relay passes through as an
-    /// opaque TLS tunnel rather than terminating.
-    NonTerminatedHttps,
-}
-
-impl UnsupportedResponseBoundary {
-    /// Human-readable explanation of why the boundary cannot be enforced.
-    pub(crate) fn reason(self) -> &'static str {
-        match self {
-            Self::BorrowedBrowser => {
-                "a Borrowed browser bypasses the egress relay and cannot reject bare CR before Chromium parses response headers"
-            }
-            Self::NoEgressRelay => {
-                "security.raw_cdp_egress_proxy is off, so the Session has no egress relay to inspect raw HTTP response heads before Chromium"
-            }
-            Self::NonTerminatedHttps => {
-                "a non-terminated HTTPS tunnel passes ciphertext directly to Chromium without inspecting raw HTTP/1.x response heads"
-            }
-        }
-    }
-
-    /// The typed `navigation_failed` refusal surfaced when the unsupported
-    /// path is explicitly refused.
-    pub(crate) fn error(self, url: &str) -> CallError {
-        CallError::new(
-            &goodfetch_protocol::page::NAVIGATION_FAILED,
-            format!(
-                "cannot enforce the received-header boundary for {url}: {}",
-                self.reason()
-            ),
-            &goodfetch_protocol::page::NavigationFailedDetails {
-                url: Some(url.to_owned()),
-                error: Some(INVALID_HTTP_RESPONSE.to_owned()),
-            },
-        )
-    }
-}
-
-/// Classifies whether a browser path with `relay` and `borrowed` can enforce
-/// the raw HTTP/1.x response-head boundary for `url` before Chromium parses
-/// response headers (ADRs 0067 and 0118, #4911).
-pub(crate) fn response_head_boundary(
-    relay: Option<&EgressRelay>,
-    borrowed: bool,
-    url: &str,
-) -> Result<(), UnsupportedResponseBoundary> {
-    let Ok(parsed) = url::Url::parse(url) else {
-        return Ok(());
-    };
-    match parsed.scheme() {
-        "http" => {
-            if borrowed {
-                return Err(UnsupportedResponseBoundary::BorrowedBrowser);
-            }
-            if relay.is_none() {
-                return Err(UnsupportedResponseBoundary::NoEgressRelay);
-            }
-            Ok(())
-        }
-        "https" => {
-            if borrowed {
-                return Err(UnsupportedResponseBoundary::BorrowedBrowser);
-            }
-            let Some(relay) = relay else {
-                return Err(UnsupportedResponseBoundary::NoEgressRelay);
-            };
-            let host = match parsed.host() {
-                Some(url::Host::Ipv6(address)) => address.to_string(),
-                Some(host) => host.to_string(),
-                None => return Err(UnsupportedResponseBoundary::NonTerminatedHttps),
-            };
-            if relay.terminates(&host) {
-                Ok(())
-            } else {
-                Err(UnsupportedResponseBoundary::NonTerminatedHttps)
-            }
-        }
-        _ => Ok(()),
-    }
-}
-
 /// `relay_for(session)`: where the Session's browser connects, and the
 /// credentials it gives.
 #[derive(Clone, Copy)]
@@ -720,14 +629,6 @@ impl EgressRelay {
             .is_some_and(|terminating| terminating.exceptions.covers(host))
     }
 
-    /// Whether the relay terminates `host`'s TLS connections (via certificate
-    /// exception, `tls.trusted_cas`, or `tls.client_certificates`).
-    pub(crate) fn terminates(&self, host: &str) -> bool {
-        self.terminating
-            .as_deref()
-            .is_some_and(|terminating| terminating.terminates(host))
-    }
-
     /// Whether the relay terminates `host`'s connections under a custom TLS
     /// policy (`tls.accept_invalid_certs` or `tls.trusted_cas`), whose
     /// responses the Response cache never stores (ADR 0046).
@@ -938,7 +839,7 @@ impl Observe for Record {
 
     fn invalid_response(&self, url: &str, method: &str) {
         tracing::debug!(
-            url,
+            url.origin = goodfetch_engine::log::origin(url),
             method,
             "the egress relay rejected a malformed HTTP response head before forwarding it"
         );

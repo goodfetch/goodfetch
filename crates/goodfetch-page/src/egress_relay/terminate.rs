@@ -169,6 +169,19 @@ pub(crate) fn failure_of(
     CertificateFailure::Unrecognized(reason.unwrap_or_else(|| "handshake_failed".to_owned()))
 }
 
+/// The client-side bytes already read and target host for [`terminate`].
+pub(crate) struct TerminatedPeer<'a> {
+    pub(crate) rest: Vec<u8>,
+    pub(crate) host: &'a str,
+}
+
+/// Lifecycle callbacks invoked by [`terminate`] before the browser leg ends.
+pub(crate) struct TerminateEvents<P, S, I> {
+    pub(crate) passed: P,
+    pub(crate) stopped: S,
+    pub(crate) invalid_response: I,
+}
+
 /// Terminates the browser's TLS connection to `host` over `site`, a
 /// connection already open to it, `rest` the browser's bytes read past its
 /// head, as [`Terminating`] says; `passed` learns, before any byte of the
@@ -183,19 +196,6 @@ pub(crate) fn failure_of(
 ///
 /// Dropping the future closes both connections; a pin it was writing may
 /// lose its Audit log entry.
-/// The client-side bytes already read and target host for [`terminate`].
-pub(crate) struct TerminatedPeer<'a> {
-    pub(crate) rest: Vec<u8>,
-    pub(crate) host: &'a str,
-}
-
-/// Lifecycle callbacks invoked by [`terminate`] before the browser leg ends.
-pub(crate) struct TerminateEvents<P, S, I> {
-    pub(crate) passed: P,
-    pub(crate) stopped: S,
-    pub(crate) invalid_response: I,
-}
-
 pub(crate) async fn terminate<B, S, P, St, I>(
     browser: B,
     site: S,

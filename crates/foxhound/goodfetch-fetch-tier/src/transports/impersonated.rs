@@ -467,7 +467,8 @@ impl Transport for Wreq {
         self.resend.trace()
     }
 
-    fn resend_charging(&self) -> Option<(&RunCharging, Option<&str>)> {
+    fn resend_charging(&self, _url: &Url) -> Option<(&RunCharging, Option<&str>)> {
+        self.builder.through.as_ref()?;
         self.resend.charging()
     }
 
@@ -584,8 +585,11 @@ impl Wreq {
             if let Some(body) = &hop.body {
                 request = request.body(body.clone());
             }
-            let origin = hop.url.origin().ascii_serialization();
-            let checkout = (reuse == Reuse::Allowed).then(|| group.pool.checkout(&origin));
+            let origin: Option<Arc<str>> = (reuse == Reuse::Allowed)
+                .then(|| Arc::<str>::from(hop.url.origin().ascii_serialization()));
+            let checkout = origin
+                .as_ref()
+                .map(|origin| group.pool.checkout(Arc::clone(origin)));
             let response = request.send().await;
             let reused_idle = checkout.is_some_and(PoolCheckout::finish_head);
             let response = response.map_err(|error| match failure_of(&error, &hop.url) {
@@ -631,9 +635,10 @@ impl Wreq {
             // Only an HTTP/1.1 response on a positively proven idle reused
             // connection qualifies for 408 resend (ADR 0118).
             let reused = reused_idle && version == http::Version::HTTP_11;
-            let idle_on_finish = (reuse == Reuse::Allowed
-                && is_keep_alive_http1(&hop.method, status, version, &headers))
-            .then(|| (group.pool.clone(), origin));
+            let idle_on_finish = origin.and_then(|origin| {
+                is_keep_alive_http1(&hop.method, &hop.headers, status, version, &headers)
+                    .then(|| (group.pool.clone(), origin))
+            });
             Ok(Sent {
                 status,
                 headers,
@@ -723,7 +728,7 @@ struct WreqBody {
     response: wreq::Response,
     url: Url,
     protocol: &'static str,
-    idle_on_finish: Option<(OriginPoolState, String)>,
+    idle_on_finish: Option<(OriginPoolState, Arc<str>)>,
 }
 
 impl Body for WreqBody {
@@ -782,10 +787,16 @@ fn named(error: &(dyn Error + 'static)) -> Option<TransportFailure> {
     }
     if let Some(h2) = error.downcast_ref::<http2::Error>() {
         return match h2.reason() {
-            Some(http2::Reason::REFUSED_STREAM) if !h2.is_go_away() => {
+            // Only a remote per-stream `RST_STREAM` proves the peer refused
+            // this stream without processing it; a connection-level `GOAWAY`
+            // or local error never proves non-processing for non-idempotent
+            // methods (RFC 9113 §6.4 / §6.8; ADR 0118).
+            Some(http2::Reason::REFUSED_STREAM) if h2.is_remote() && h2.is_reset() => {
                 Some(TransportFailure::RefusedStream)
             }
-            Some(http2::Reason::HTTP_1_1_REQUIRED) => Some(TransportFailure::Http11Required),
+            Some(http2::Reason::HTTP_1_1_REQUIRED) if h2.is_remote() && h2.is_reset() => {
+                Some(TransportFailure::Http11Required)
+            }
             Some(http2::Reason::ENHANCE_YOUR_CALM) => Some(TransportFailure::EnhanceYourCalm),
             // A remote graceful `GOAWAY(NO_ERROR)` fails only streams with
             // `stream_id > last_stream_id` in `http2`, proving the site never

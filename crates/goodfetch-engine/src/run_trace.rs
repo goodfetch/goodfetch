@@ -1147,19 +1147,6 @@ impl RequestLog {
         self.line_now(TRANSPORT_RESEND, resend);
     }
 
-    /// Records a transport-level resend and waits until the Run trace writer
-    /// flushes it, skipping all formatting and I/O when stopped (`E5`).
-    ///
-    /// # Errors
-    ///
-    /// When the file cannot be written.
-    pub async fn record_transport_resend(&self, resend: &TransportResend) -> io::Result<()> {
-        if self.trace.is_stopped() {
-            return Ok(());
-        }
-        self.record_line(TRANSPORT_RESEND, resend).await
-    }
-
     /// Records that a request no call waited for failed, without waiting,
     /// as [`Self::record_now`] records a line.
     pub fn request_failed(&self, failed: &RequestFailed) {

@@ -271,8 +271,10 @@ pub trait Transport: Send + Sync {
     }
 
     /// Usage charging and optional proxy kind for charging transport-level
-    /// resend wire bytes (`PROXY_BYTES`, ADR 0118).
-    fn resend_charging(&self) -> Option<(&RunCharging, Option<&str>)> {
+    /// resend wire bytes (`PROXY_BYTES`, ADR 0118). Returns `None` for direct
+    /// or proxy-bypassed hops so unproxied traffic never charges `PROXY_BYTES`.
+    fn resend_charging(&self, url: &Url) -> Option<(&RunCharging, Option<&str>)> {
+        let _ = url;
         None
     }
 }
@@ -669,7 +671,7 @@ async fn answer(
         hop,
         &plan,
         transport.resend_trace(),
-        transport.resend_charging(),
+        transport.resend_charging(&hop.url),
     ))
     .await;
     transport.send(hop, plan.next_reuse).await

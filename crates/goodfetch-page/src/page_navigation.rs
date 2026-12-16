@@ -27,7 +27,7 @@ use tracing::Instrument as _;
 use crate::cdp::driver::PageDriver;
 use crate::cdp::driver::navigation::{Arrived, Ended};
 use crate::cdp::{CdpPage, Going};
-use crate::egress_relay::{self, EgressRelay};
+use crate::egress_relay::EgressRelay;
 use crate::errors::{
     self, Call, interrupted, network_error, renderer_crashed, too_many_redirects, truncated,
 };
@@ -304,20 +304,6 @@ impl Navigating {
         let error = proxy_status.and_then(proxy_error).unwrap_or_default();
         Some(proxy.answered(url, &error))
     }
-}
-
-/// Checks whether `page` can enforce the raw HTTP/1.x response-head boundary
-/// for `url` before Chromium parses response headers, returning an explicit
-/// `navigation_failed` refusal on unsupported paths (Borrowed browser,
-/// `security.raw_cdp_egress_proxy: false`, or non-terminated HTTPS tunnel;
-/// ADRs 0067 and 0118, #4911).
-#[expect(
-    dead_code,
-    reason = "explicit unsupported-path boundary guard consumed by #4911 callers and tests"
-)]
-pub(crate) fn response_head_boundary(page: &PageDriver, url: &str) -> Result<(), CallError> {
-    egress_relay::response_head_boundary(page.relay(), page.access_info().borrowed, url)
-        .map_err(|unsupported| unsupported.error(url))
 }
 
 /// What a navigation that answers at `wait_until` waits for, as its

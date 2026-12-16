@@ -3085,12 +3085,9 @@ fn plain_relay_refuses_malformed_heads_before_browser_and_keeps_folded_and_lone_
 }
 
 /// `Refusal::InvalidResponse` projects to `navigation_failed` carrying
-/// `net::ERR_INVALID_HTTP_RESPONSE`, and `response_head_boundary` explicitly
-/// refuses unsupported browser paths (Borrowed browser, `raw_cdp_egress_proxy`
-/// off, and non-terminated HTTPS) while admitting plain HTTP and terminated
-/// HTTPS through the relay (ADRs 0067 and 0118, #4911).
+/// `net::ERR_INVALID_HTTP_RESPONSE` (ADRs 0067 and 0118, #4911).
 #[test]
-fn refusal_invalid_response_and_unsupported_boundary_project_navigation_failed() {
+fn refusal_invalid_response_projects_navigation_failed() {
     let url = "http://headers.test/bare-cr";
     let error = super::Refusal::InvalidResponse {
         url: url.to_owned(),
@@ -3102,39 +3099,4 @@ fn refusal_invalid_response_and_unsupported_boundary_project_navigation_failed()
         serde_json::json!("net::ERR_INVALID_HTTP_RESPONSE")
     );
     assert_eq!(error.details().unwrap()["url"], serde_json::json!(url));
-
-    // Unsupported paths without a relay: Borrowed browser and raw_cdp_egress_proxy off.
-    let borrowed = super::response_head_boundary(None, true, url).unwrap_err();
-    assert_eq!(
-        borrowed,
-        super::UnsupportedResponseBoundary::BorrowedBrowser
-    );
-    let borrowed_err = borrowed.error(url);
-    assert_eq!(borrowed_err.code(), "navigation_failed");
-    assert_eq!(
-        borrowed_err.details().unwrap()["error"],
-        serde_json::json!("net::ERR_INVALID_HTTP_RESPONSE")
-    );
-
-    let no_relay = super::response_head_boundary(None, false, url).unwrap_err();
-    assert_eq!(no_relay, super::UnsupportedResponseBoundary::NoEgressRelay);
-    assert_eq!(no_relay.error(url).code(), "navigation_failed");
-
-    let no_relay_https =
-        super::response_head_boundary(None, false, "https://headers.test/bare-cr").unwrap_err();
-    assert_eq!(
-        no_relay_https,
-        super::UnsupportedResponseBoundary::NoEgressRelay
-    );
-
-    let non_http = super::response_head_boundary(None, true, "about:blank");
-    assert!(non_http.is_ok());
-
-    let non_terminated = super::UnsupportedResponseBoundary::NonTerminatedHttps
-        .error("https://headers.test/bare-cr");
-    assert_eq!(non_terminated.code(), "navigation_failed");
-    assert_eq!(
-        non_terminated.details().unwrap()["error"],
-        serde_json::json!("net::ERR_INVALID_HTTP_RESPONSE")
-    );
 }

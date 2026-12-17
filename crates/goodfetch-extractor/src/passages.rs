@@ -606,6 +606,11 @@ pub(crate) fn segment_markdown(
     let mut pending_heading: Option<(usize, usize)> = None;
     let mut pos = 0usize;
     let len = markdown.len();
+    let scanner = BlockScanner {
+        markdown,
+        page_spans,
+        unavailable_ranges,
+    };
 
     while pos < len {
         // Skip blank lines and leading bare blockquote separators between blocks.
@@ -641,16 +646,9 @@ pub(crate) fn segment_markdown(
 
         // Fenced code block: consume atomically through closing fence, stopping
         // before crossing a page-span or unavailable-content boundary.
-        if let Some(fence) = opening_fence(line) {
-            let (block_end, next_pos) = consume_code_block(
-                markdown,
-                pos,
-                line_end,
-                line.len(),
-                fence,
-                page_spans,
-                unavailable_ranges,
-            );
+        if let Some((fence_char, fence_len)) = opening_fence(line) {
+            let (block_end, next_pos) =
+                scanner.consume_code_block(pos, line_end, line.len(), fence_char, fence_len);
             blocks.push(SegmentedBlock {
                 kind: PassageKind::CodeBlock,
                 start: pos,
@@ -665,15 +663,10 @@ pub(crate) fn segment_markdown(
 
         // GFM table: header row + separator row + contiguous pipe rows.
         if is_table_header_at(markdown, pos, line_end) {
-            let (block_end, next_pos) = consume_lines_while(
-                markdown,
-                pos,
-                line_end,
-                line.len(),
-                page_spans,
-                unavailable_ranges,
-                |cur_line, _, _| cur_line.trim_start().starts_with('|'),
-            );
+            let (block_end, next_pos) =
+                scanner.consume_lines_while(pos, line_end, line.len(), |cur_line, _, _| {
+                    cur_line.trim_start().starts_with('|')
+                });
             blocks.push(SegmentedBlock {
                 kind: PassageKind::Table,
                 start: pos,
@@ -694,19 +687,12 @@ pub(crate) fn segment_markdown(
         } else {
             PassageKind::Paragraph
         };
-        let (block_end, next_pos) = consume_lines_while(
-            markdown,
-            pos,
-            line_end,
-            line.len(),
-            page_spans,
-            unavailable_ranges,
-            |cur_line, cursor, next_end| {
+        let (block_end, next_pos) =
+            scanner.consume_lines_while(pos, line_end, line.len(), |cur_line, cursor, next_end| {
                 parse_atx_heading(cur_line).is_none()
                     && opening_fence(cur_line).is_none()
                     && !is_table_header_at(markdown, cursor, next_end)
-            },
-        );
+            });
         blocks.push(SegmentedBlock {
             kind,
             start: pos,
@@ -725,63 +711,68 @@ pub(crate) fn segment_markdown(
     blocks
 }
 
-fn consume_code_block(
-    markdown: &str,
-    pos: usize,
-    line_end: usize,
-    first_len: usize,
-    (fence_char, fence_len): (char, usize),
-    page_spans: &[PageByteSpan],
-    unavailable_ranges: &[UnavailableRange],
-) -> (usize, usize) {
-    let len = markdown.len();
-    let mut cursor = line_end;
-    let mut block_end = pos + first_len;
-    while cursor < len {
-        let next_end = next_line_end(markdown, cursor);
-        let cur_line = strip_line_ending(&markdown[cursor..next_end]);
-        let cur_end = cursor + cur_line.len();
-        if breaks_for_unavailable(block_end, cur_end, unavailable_ranges)
-            || breaks_for_page(pos, block_end, cursor, cur_end, page_spans)
-        {
-            break;
-        }
-        block_end = cur_end;
-        cursor = next_end;
-        if is_closing_fence(cur_line, fence_char, fence_len) {
-            break;
-        }
-    }
-    (block_end, cursor)
+struct BlockScanner<'a> {
+    markdown: &'a str,
+    page_spans: &'a [PageByteSpan],
+    unavailable_ranges: &'a [UnavailableRange],
 }
 
-fn consume_lines_while(
-    markdown: &str,
-    pos: usize,
-    line_end: usize,
-    first_len: usize,
-    page_spans: &[PageByteSpan],
-    unavailable_ranges: &[UnavailableRange],
-    mut should_continue: impl FnMut(&str, usize, usize) -> bool,
-) -> (usize, usize) {
-    let len = markdown.len();
-    let mut cursor = line_end;
-    let mut block_end = pos + first_len;
-    while cursor < len {
-        let next_end = next_line_end(markdown, cursor);
-        let cur_line = strip_line_ending(&markdown[cursor..next_end]);
-        let cur_end = cursor + cur_line.len();
-        if cur_line.trim().is_empty()
-            || breaks_for_unavailable(block_end, cur_end, unavailable_ranges)
-            || breaks_for_page(pos, block_end, cursor, cur_end, page_spans)
-            || !should_continue(cur_line, cursor, next_end)
-        {
-            break;
+impl BlockScanner<'_> {
+    fn consume_code_block(
+        &self,
+        pos: usize,
+        line_end: usize,
+        first_len: usize,
+        fence_char: char,
+        fence_len: usize,
+    ) -> (usize, usize) {
+        let len = self.markdown.len();
+        let mut cursor = line_end;
+        let mut block_end = pos + first_len;
+        while cursor < len {
+            let next_end = next_line_end(self.markdown, cursor);
+            let cur_line = strip_line_ending(&self.markdown[cursor..next_end]);
+            let cur_end = cursor + cur_line.len();
+            if breaks_for_unavailable(block_end, cur_end, self.unavailable_ranges)
+                || breaks_for_page(pos, block_end, cursor, cur_end, self.page_spans)
+            {
+                break;
+            }
+            block_end = cur_end;
+            cursor = next_end;
+            if is_closing_fence(cur_line, fence_char, fence_len) {
+                break;
+            }
         }
-        block_end = cur_end;
-        cursor = next_end;
+        (block_end, cursor)
     }
-    (block_end, cursor)
+
+    fn consume_lines_while(
+        &self,
+        pos: usize,
+        line_end: usize,
+        first_len: usize,
+        mut should_continue: impl FnMut(&str, usize, usize) -> bool,
+    ) -> (usize, usize) {
+        let len = self.markdown.len();
+        let mut cursor = line_end;
+        let mut block_end = pos + first_len;
+        while cursor < len {
+            let next_end = next_line_end(self.markdown, cursor);
+            let cur_line = strip_line_ending(&self.markdown[cursor..next_end]);
+            let cur_end = cursor + cur_line.len();
+            if cur_line.trim().is_empty()
+                || breaks_for_unavailable(block_end, cur_end, self.unavailable_ranges)
+                || breaks_for_page(pos, block_end, cursor, cur_end, self.page_spans)
+                || !should_continue(cur_line, cursor, next_end)
+            {
+                break;
+            }
+            block_end = cur_end;
+            cursor = next_end;
+        }
+        (block_end, cursor)
+    }
 }
 
 pub(crate) fn strip_line_ending(line: &str) -> &str {

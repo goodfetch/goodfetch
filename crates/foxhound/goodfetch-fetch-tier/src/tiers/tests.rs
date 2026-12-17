@@ -4303,3 +4303,355 @@ async fn run_level_http_tier_with_fetch_backend_withholds_proxied_hops_unsent() 
     ));
     live.finish().await;
 }
+
+struct CountingDocumentRequestPages(Arc<std::sync::atomic::AtomicUsize>);
+
+impl goodfetch_page::page_value::BrowserPages for CountingDocumentRequestPages {
+    fn open<'a>(
+        &'a self,
+        _run_id: &'a goodfetch_protocol::run::RunId,
+        _pooled: &'a goodfetch_page::page_value::PooledSession,
+        _own: goodfetch_page::page_value::OwnFetch<'a>,
+        _context: &'a goodfetch_engine::CallContext,
+    ) -> goodfetch_page::page_value::Opening<
+        'a,
+        Result<
+            (
+                goodfetch_protocol::page::PageId,
+                goodfetch_protocol::page::Navigated,
+            ),
+            goodfetch_engine::CallError,
+        >,
+    > {
+        unreachable!("strict_http must never open a browser page")
+    }
+    fn close<'a>(
+        &'a self,
+        _page_id: &'a goodfetch_protocol::page::PageId,
+    ) -> goodfetch_page::page_value::Opening<'a, ()> {
+        Box::pin(std::future::ready(()))
+    }
+    fn document_request<'a>(
+        &'a self,
+        _run: &'a goodfetch_engine::run_identity::RunIdentity,
+    ) -> goodfetch_page::page_value::Opening<
+        'a,
+        Result<
+            Option<goodfetch_page::document_request::DocumentRequest>,
+            goodfetch_page::document_request::Unread,
+        >,
+    > {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(std::future::ready(Ok(None)))
+    }
+    fn certificate_exception<'a>(
+        &'a self,
+        _page_id: &'a goodfetch_protocol::page::PageId,
+        _host: &'a str,
+    ) -> goodfetch_page::page_value::Opening<'a, Option<goodfetch_engine::tls::ExceptionUsed>> {
+        Box::pin(std::future::ready(None))
+    }
+    fn retire<'a>(
+        &'a self,
+        _run_id: &'a goodfetch_protocol::run::RunId,
+        _pooled: &'a goodfetch_protocol::page::SessionId,
+        _context: &'a goodfetch_engine::CallContext,
+    ) -> goodfetch_page::page_value::Opening<'a, Result<(), goodfetch_engine::CallError>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+    fn fetch<'a>(
+        &'a self,
+        _run_id: &'a goodfetch_protocol::run::RunId,
+        _pooled: &'a goodfetch_page::page_value::PooledSession,
+        _value: goodfetch_page::page_value::PageValue,
+        _request: &'a goodfetch_page::page_value::EngineFetch,
+        _context: &'a goodfetch_engine::CallContext,
+    ) -> goodfetch_page::page_value::Opening<
+        'a,
+        Result<goodfetch_page::page_value::EngineFetched, goodfetch_engine::CallError>,
+    > {
+        unreachable!("strict_http must never run browser_fetch")
+    }
+    fn read<'a>(
+        &'a self,
+        _page_id: &'a goodfetch_protocol::page::PageId,
+        _function: &'static str,
+        _argument: serde_json::Value,
+        _cosmetic: goodfetch_page::page_value::CosmeticSelectors,
+        _operation: &'static str,
+    ) -> goodfetch_page::page_value::Opening<
+        'a,
+        Result<Option<serde_json::Value>, goodfetch_engine::CallError>,
+    > {
+        unreachable!("strict_http must never read browser DOM")
+    }
+    fn formats<'a>(
+        &'a self,
+        _page_id: &'a goodfetch_protocol::page::PageId,
+        _request: goodfetch_protocol::page::FormatsRequest,
+    ) -> goodfetch_page::page_value::Opening<
+        'a,
+        Result<goodfetch_protocol::page::PageFormats, goodfetch_engine::CallError>,
+    > {
+        unreachable!("strict_http must never call browser formats")
+    }
+    fn served_formats<'a>(
+        &'a self,
+        _run: &'a goodfetch_page::BrowserRun,
+        _request: goodfetch_protocol::page::FormatsRequest,
+        _label: Option<crate::BuiltIn>,
+    ) -> goodfetch_page::page_value::Opening<
+        'a,
+        Option<Arc<dyn goodfetch_page::page_value::ServedFormatsAhead>>,
+    > {
+        Box::pin(std::future::ready(None))
+    }
+    fn prepare_served_formats(&self, _run: &goodfetch_page::BrowserRun) {}
+    fn classify(
+        &self,
+        _response: &goodfetch_protocol::page::PageResponse,
+        _markup: &str,
+    ) -> Option<goodfetch_page::blocks::Block> {
+        None
+    }
+}
+
+/// `FetchTiers::check` rejects every browser-requiring Run or Label setting
+/// under `fetch.strict_http: true` before dispatch, accepts compatible
+/// settings (including non-browser `session.source`), and `HttpTier::build`
+/// skips `BrowserPages::document_request` (zero `--version` discovery/probes)
+/// under `fetch.strict_http: true` while keeping forced-HTTP control intact
+/// (Spec #4754 / #4850).
+#[test]
+fn strict_http_rejects_early_conflicts_and_skips_browser_version_discovery() {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use goodfetch_engine::settings::{Layers, Values, resolve};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::foxhound::crawl::LabelDeclaration;
+    use goodfetch_protocol::settings::SettingsLayer;
+    use serde_json::json;
+
+    let rt = goodfetch_test_support::runtime();
+    rt.block_on(async {
+        let live = LiveRun::start().await;
+        let resolve_run = |run_json: serde_json::Value| {
+            let layers = Layers {
+                run: Values::read(
+                    SettingsLayer::Run,
+                    run_json.as_object().unwrap(),
+                    Product::Foxhound,
+                )
+                .unwrap(),
+                ..Layers::default()
+            };
+            resolve(&layers, Product::Foxhound, Product::Foxhound).unwrap()
+        };
+        let empty_labels = crate::choice::LabelSettings::of(&BTreeMap::new()).unwrap();
+
+        let conflicts: &[(&str, serde_json::Value, &str)] = &[
+            (
+                "default_consent_answer",
+                json!({ "fetch": { "strict_http": true } }),
+                "consent.handling",
+            ),
+            (
+                "consent_detect",
+                json!({
+                    "fetch": { "strict_http": true },
+                    "consent": { "handling": "detect" }
+                }),
+                "consent.handling",
+            ),
+            (
+                "consent_on_wall_ask",
+                json!({
+                    "fetch": { "strict_http": true },
+                    "consent": { "handling": "off", "on_wall": "ask" }
+                }),
+                "consent.on_wall",
+            ),
+            (
+                "tier_race",
+                json!({
+                    "fetch": { "strict_http": true, "tier_race": true },
+                    "consent": { "handling": "off" }
+                }),
+                "fetch.tier_race",
+            ),
+            (
+                "light_browser",
+                json!({
+                    "fetch": { "strict_http": true, "light_browser": true },
+                    "consent": { "handling": "off" }
+                }),
+                "fetch.light_browser",
+            ),
+            (
+                "run_tier_browser",
+                json!({
+                    "fetch": { "strict_http": true, "tier": "browser" },
+                    "consent": { "handling": "off" }
+                }),
+                "fetch.tier",
+            ),
+            (
+                "run_tier_discovered_api",
+                json!({
+                    "fetch": { "strict_http": true, "tier": "discovered_api" },
+                    "consent": { "handling": "off" }
+                }),
+                "fetch.tier",
+            ),
+            (
+                "run_http_from_browser",
+                json!({
+                    "fetch": { "strict_http": true, "http_from": "browser" },
+                    "consent": { "handling": "off" }
+                }),
+                "fetch.http_from",
+            ),
+            (
+                "run_session_source_cdp",
+                json!({
+                    "fetch": { "strict_http": true },
+                    "consent": { "handling": "off" },
+                    "session": {
+                        "source": {
+                            "kind": "cdp_url",
+                            "url": "ws://127.0.0.1:9222/devtools/browser/1"
+                        }
+                    }
+                }),
+                "session.source",
+            ),
+            (
+                "run_pool_sources_installed",
+                json!({
+                    "fetch": { "strict_http": true },
+                    "consent": { "handling": "off" },
+                    "session": {
+                        "pool": {
+                            "sources": [{
+                                "kind": "installed_browser",
+                                "browser": "chromium",
+                                "domains": ["shop.test"]
+                            }]
+                        }
+                    }
+                }),
+                "session.pool.sources",
+            ),
+        ];
+        for (name, run_json, expected_key) in conflicts {
+            let resolved = resolve_run(run_json.clone());
+            let err = super::FetchTiers::check(&resolved, &empty_labels, &live.context)
+                .expect_err(&format!("case {name} must be refused"));
+            assert_eq!(err.code(), "setting_not_applicable", "case {name}: {err}");
+            assert_eq!(
+                err.details()
+                    .and_then(|d| d.get("key"))
+                    .and_then(|v| v.as_str()),
+                Some(*expected_key),
+                "case {name}: {err}"
+            );
+        }
+
+        // Label forcing non-http tier or `fetch.http_from: browser` is also refused.
+        let valid_strict = resolve_run(json!({
+            "fetch": { "strict_http": true },
+            "consent": { "handling": "off" }
+        }));
+        let bad_tier_labels = crate::choice::LabelSettings::of(&BTreeMap::from([(
+            "browser_label".to_owned(),
+            LabelDeclaration {
+                payload: None,
+                settings: json!({ "fetch": { "tier": "browser" } })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            },
+        )]))
+        .unwrap();
+        let err = super::FetchTiers::check(&valid_strict, &bad_tier_labels, &live.context)
+            .expect_err("label forcing browser must be refused");
+        assert_eq!(err.code(), "setting_not_applicable");
+
+        let bad_from_labels = crate::choice::LabelSettings::of(&BTreeMap::from([(
+            "from_browser".to_owned(),
+            LabelDeclaration {
+                payload: None,
+                settings: json!({ "fetch": { "http_from": "browser" } })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            },
+        )]))
+        .unwrap();
+        let err = super::FetchTiers::check(&valid_strict, &bad_from_labels, &live.context)
+            .expect_err("label setting fetch.http_from: browser must be refused");
+        assert_eq!(err.code(), "setting_not_applicable");
+
+        // Valid strict HTTP with non-browser `session.source` (`cookie_header`) succeeds.
+        let with_cookies = resolve_run(json!({
+            "fetch": { "strict_http": true, "tier": "http" },
+            "consent": { "handling": "off" },
+            "session": {
+                "source": {
+                    "kind": "cookie_header",
+                    "header": "sid=acct-a",
+                    "domain": "shop.test"
+                }
+            }
+        }));
+        super::FetchTiers::check(&with_cookies, &empty_labels, &live.context)
+            .expect("strict_http with consent.handling=off and cookie_header must succeed");
+
+        // `HttpTier::build` skips `document_request` under `fetch.strict_http: true`,
+        // while calling it under ordinary forced HTTP (`fetch.strict_http: false`).
+        let strict_calls = Arc::new(AtomicUsize::new(0));
+        let strict_pages: Arc<dyn goodfetch_page::page_value::BrowserPages> =
+            Arc::new(CountingDocumentRequestPages(Arc::clone(&strict_calls)));
+        let _strict_tier = super::HttpTier::build(
+            Some(&strict_pages),
+            None,
+            &live.browser,
+            &live.context,
+            &valid_strict,
+            None,
+        )
+        .await
+        .expect("strict_http HttpTier must build without browser version discovery");
+        assert_eq!(
+            strict_calls.load(Ordering::SeqCst),
+            0,
+            "fetch.strict_http: true must never invoke BrowserPages::document_request"
+        );
+
+        let control_forced_http = resolve_run(json!({
+            "fetch": { "tier": "http" },
+            "consent": { "handling": "off" }
+        }));
+        let control_calls = Arc::new(AtomicUsize::new(0));
+        let control_pages: Arc<dyn goodfetch_page::page_value::BrowserPages> =
+            Arc::new(CountingDocumentRequestPages(Arc::clone(&control_calls)));
+        let _control_tier = super::HttpTier::build(
+            Some(&control_pages),
+            None,
+            &live.browser,
+            &live.context,
+            &control_forced_http,
+            None,
+        )
+        .await
+        .expect("ordinary forced HTTP HttpTier must build");
+        assert_eq!(
+            control_calls.load(Ordering::SeqCst),
+            1,
+            "ordinary forced HTTP (strict_http=false) keeps browser document_request probe intact"
+        );
+
+        live.finish().await;
+    });
+}

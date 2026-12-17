@@ -298,6 +298,7 @@ mod sql_tab;
 mod staging;
 mod starts;
 mod static_export;
+mod strict_http;
 mod strict_replay;
 mod tier_race;
 mod trap_links;

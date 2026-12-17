@@ -1348,18 +1348,47 @@ async fn validate_crawl_config(
     let fragments = labels::Fragments::of(settings.resolved(), &label_settings);
     let avoid_trap_links = labels::TrapLinksAvoidance::of(settings.resolved(), &label_settings);
     let labels = labels::Declared::of(&params.labels, fragments.clone(), settings.resolved())?;
-    if FetchTiers::strict_http(settings.resolved())
-        && !labels.exempt_pools(settings.resolved()).is_empty()
-    {
-        return Err(CallError::new(
-            &goodfetch_protocol::settings::SETTING_NOT_APPLICABLE,
-            "`fetch.strict_http` prohibits browser work, which conflicts with a browser-backed `session.source` (Profile directory or Borrowed browser) on the Run or a Label: remove browser sources or disable `fetch.strict_http`.".to_owned(),
-            &goodfetch_protocol::settings::SettingNotApplicableDetails {
-                key: goodfetch_protocol::settings::SESSION_SOURCE.name.to_owned(),
-                layer: SettingsLayer::Run,
-                fix: "`fetch.strict_http: false` or remove the browser `session.source`".to_owned(),
-            },
-        ));
+    if FetchTiers::strict_http(settings.resolved()) {
+        for entry in label_pools.own_source_entries() {
+            if entry
+                .source
+                .is_some_and(goodfetch_fetch_tier::source_requires_browser)
+            {
+                return Err(CallError::new(
+                    &goodfetch_protocol::settings::SETTING_NOT_APPLICABLE,
+                    format!(
+                        "`fetch.strict_http` prohibits browser work, which conflicts with Label `{}` setting a browser-backed `session.source`: remove the browser source or disable `fetch.strict_http`.",
+                        entry.label
+                    ),
+                    &goodfetch_protocol::settings::SettingNotApplicableDetails {
+                        key: goodfetch_protocol::settings::SESSION_SOURCE.name.to_owned(),
+                        layer: SettingsLayer::Run,
+                        fix: "`fetch.strict_http: false` or remove the browser `session.source`"
+                            .to_owned(),
+                    },
+                ));
+            }
+            if entry
+                .sources
+                .iter()
+                .any(goodfetch_fetch_tier::source_requires_browser)
+            {
+                return Err(CallError::new(
+                    &goodfetch_protocol::settings::SETTING_NOT_APPLICABLE,
+                    format!(
+                        "`fetch.strict_http` prohibits browser work, which conflicts with Label `{}` setting a browser-backed entry in `session.pool.sources`: remove browser sources or disable `fetch.strict_http`.",
+                        entry.label
+                    ),
+                    &goodfetch_protocol::settings::SettingNotApplicableDetails {
+                        key: goodfetch_protocol::foxhound::session_pool::SESSION_POOL_SOURCES
+                            .name
+                            .to_owned(),
+                        layer: SettingsLayer::Run,
+                        fix: "`fetch.strict_http: false` or remove the browser `session.pool.sources` entry".to_owned(),
+                    },
+                ));
+            }
+        }
     }
     labels.sends_from_login_pools(settings.resolved())?;
     let datasets = pages.map_or_else(|| Datasets::declare(&params.datasets), Ok)?;

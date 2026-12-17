@@ -463,3 +463,74 @@ fn an_undeclared_document_under_a_forced_tier_names_fetch_encoding_and_fetch_tie
         )
     );
 }
+
+/// Under `RunTier::StrictHttp`, every Label resolves to forced `http` with
+/// `strict_http: true`, and both `unserved` and `undeclared` report
+/// `browser_required` naming `fetch.strict_http` (Spec #4754 / #4850).
+#[test]
+fn strict_http_forces_http_across_scopes_and_names_fetch_strict_http_on_refusal() {
+    let tiers = LabelSettings::of(&declared(&[
+        ("list", json!({ "fetch": { "tier": "http" } })),
+        ("auto", json!({ "fetch": { "tier": "auto" } })),
+        ("page", json!({})),
+    ]))
+    .unwrap();
+
+    assert_eq!(
+        tiers.choose("list", RunTier::StrictHttp),
+        Choosing::Forced(TierChoice {
+            tier: FetchTier::Http,
+            forced: Some(Forced {
+                label: Some("list".to_owned()),
+                strict_http: true,
+            }),
+        })
+    );
+    assert_eq!(
+        tiers.choose("auto", RunTier::StrictHttp),
+        Choosing::Forced(TierChoice {
+            tier: FetchTier::Http,
+            forced: Some(Forced {
+                label: None,
+                strict_http: true,
+            }),
+        })
+    );
+    assert_eq!(
+        tiers.choose("page", RunTier::StrictHttp),
+        Choosing::Forced(TierChoice {
+            tier: FetchTier::Http,
+            forced: Some(Forced {
+                label: None,
+                strict_http: true,
+            }),
+        })
+    );
+
+    let strict_choice = TierChoice {
+        tier: FetchTier::Http,
+        forced: Some(Forced {
+            label: None,
+            strict_http: true,
+        }),
+    };
+    let Unserved::Refused(call_error) = unserved(&strict_choice, "page.evaluate", false) else {
+        panic!("strict_http must refuse browser-only calls instead of escalating");
+    };
+    let call_details = call_error.details().cloned().unwrap_or_default();
+    assert_eq!(call_error.code(), "browser_required");
+    assert_eq!(call_details["key"], "fetch.strict_http");
+    assert_eq!(call_details["call"], "page.evaluate");
+    assert!(call_error.message().contains("fetch.strict_http"));
+
+    let enc_error = undeclared(
+        FetchTier::Http,
+        strict_choice.forced.as_ref().unwrap(),
+        "https://shop.test/shift-jis",
+    );
+    let enc_details = enc_error.details().cloned().unwrap_or_default();
+    assert_eq!(enc_error.code(), "browser_required");
+    assert_eq!(enc_details["key"], "fetch.strict_http");
+    assert_eq!(enc_details["call"], "fetch.encoding");
+    assert!(enc_error.message().contains("fetch.strict_http"));
+}

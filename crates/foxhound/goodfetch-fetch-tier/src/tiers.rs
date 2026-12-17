@@ -55,8 +55,8 @@ use goodfetch_protocol::browser_cache::PinnedBy;
 use goodfetch_protocol::connection::CLOSED;
 use goodfetch_protocol::foxhound::crawl::{CRAWL_CONTENT_TYPES, CRAWL_START, CrawlRequest};
 use goodfetch_protocol::foxhound::fetch::{
-    FETCH_BACKEND, FETCH_ENCODING, FETCH_HEDGE_ENABLED, FETCH_LIGHT_BROWSER, FETCH_STRICT_HTTP,
-    FETCH_TIER, FETCH_TIER_RACE, FetchTier,
+    FETCH_BACKEND, FETCH_ENCODING, FETCH_HEDGE_ENABLED, FETCH_HTTP_FROM, FETCH_LIGHT_BROWSER,
+    FETCH_STRICT_HTTP, FETCH_TIER, FETCH_TIER_RACE, FetchTier,
 };
 use goodfetch_protocol::foxhound::frontier::{CRAWL_REQUEST_LINKS, HttpBody};
 use goodfetch_protocol::foxhound::provenance::{CertificateExceptionMark, EncodingProvenance};
@@ -151,7 +151,9 @@ fn strict_http_conflict(
     )
 }
 
-fn source_requires_browser(source: &SessionSource) -> bool {
+/// Whether `source` requires launching or attaching to a browser.
+#[must_use]
+pub fn source_requires_browser(source: &SessionSource) -> bool {
     match source {
         SessionSource::ProfileDirectory { .. }
         | SessionSource::InstalledBrowser { .. }
@@ -249,6 +251,29 @@ fn refuse_strict_http_conflicts(
                     tier.as_str()
                 ),
                 "`fetch.tier: http` or `fetch.strict_http: false`".to_owned(),
+            ));
+        }
+    }
+    if settings.get::<&str>(&FETCH_HTTP_FROM) == "browser" {
+        let layer = settings
+            .effective(&FETCH_HTTP_FROM)
+            .map_or(strict_layer, |effective| effective.layer);
+        return Err(strict_http_conflict(
+            FETCH_HTTP_FROM.name,
+            layer,
+            "`fetch.strict_http` prohibits browser work, which conflicts with `fetch.http_from: browser`: leave `fetch.http_from` at `learned`/`transport` or disable `fetch.strict_http`.".to_owned(),
+            "`fetch.http_from: learned` or `fetch.strict_http: false`".to_owned(),
+        ));
+    }
+    for (label, http_from) in labels.own_http_from() {
+        if http_from == crate::choice::HttpFrom::Browser {
+            return Err(strict_http_conflict(
+                FETCH_HTTP_FROM.name,
+                SettingsLayer::Run,
+                format!(
+                    "`fetch.strict_http` prohibits browser work, which conflicts with Label `{label}` setting `fetch.http_from: browser`: remove `fetch.http_from: browser` or disable `fetch.strict_http`."
+                ),
+                "`fetch.http_from: learned` or `fetch.strict_http: false`".to_owned(),
             ));
         }
     }

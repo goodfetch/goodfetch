@@ -1261,3 +1261,97 @@ fn forced_tier_wall_probe_and_discovered_api_replay_persist() {
         AttemptPlan::ForcedReplayed(forced_api, Some(replay)),
     );
 }
+
+/// Under `fetch.strict_http`, forced HTTP uses `ForcedWallTest::Off` and sends
+/// from `SendsFrom::Transport` with zero wall probe; `servable::check` and
+/// `hooks::validate` reject kept responses, URL fragments, and navigation hooks
+/// before dispatch (Spec #4754 / #4850).
+#[test]
+fn strict_http_plan_and_early_servable_and_hook_conflicts() {
+    use goodfetch_engine::settings::{Layers, Values, resolve};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::foxhound::crawl::LabelDeclaration;
+    use goodfetch_protocol::foxhound::hook::{CrawlHookDeclaration, CrawlHookStage};
+    use goodfetch_protocol::settings::SettingsLayer;
+    use serde_json::json;
+
+    let strict_choice = TierChoice {
+        tier: FetchTier::Http,
+        forced: Some(Forced {
+            label: None,
+            strict_http: true,
+        }),
+    };
+    let choices = TierChoices::default();
+    let plan = choices.serve_forced("page", KEY, strict_choice.clone(), ForcedWallTest::Off);
+    assert_eq!(plan, AttemptPlan::On(strict_choice));
+    assert_eq!(plan.sends_from(SendsFrom::Browser), SendsFrom::Transport);
+
+    let resolve_run = |run_json: serde_json::Value| {
+        let layers = Layers {
+            run: Values::read(
+                SettingsLayer::Run,
+                run_json.as_object().unwrap(),
+                Product::Foxhound,
+            )
+            .unwrap(),
+            ..Layers::default()
+        };
+        resolve(&layers, Product::Foxhound, Product::Foxhound).unwrap()
+    };
+
+    let labels = std::collections::BTreeMap::from([(
+        "page".to_owned(),
+        LabelDeclaration {
+            payload: None,
+            settings: serde_json::Map::new(),
+        },
+    )]);
+    let label_settings = goodfetch_fetch_tier::LabelSettings::of(&labels).unwrap();
+
+    // `fetch.kept_responses.urls` under `fetch.strict_http: true` is refused.
+    let kept_resolved = resolve_run(json!({
+        "fetch": {
+            "strict_http": true,
+            "kept_responses": { "urls": ["https://shop.test/api/*"] }
+        },
+        "consent": { "handling": "off" }
+    }));
+    let err = crate::servable::check(&kept_resolved, &label_settings)
+        .expect_err("kept_responses.urls must be refused under fetch.strict_http");
+    assert_eq!(err.code(), "setting_not_applicable");
+    assert!(err.message().contains("fetch.strict_http"));
+
+    // `crawl.keep_url_fragment` under `fetch.strict_http: true` is refused.
+    let frag_resolved = resolve_run(json!({
+        "fetch": { "strict_http": true },
+        "crawl": { "keep_url_fragment": true },
+        "consent": { "handling": "off" }
+    }));
+    let err = crate::servable::check(&frag_resolved, &label_settings)
+        .expect_err("keep_url_fragment must be refused under fetch.strict_http");
+    assert_eq!(err.code(), "setting_not_applicable");
+    assert!(err.message().contains("fetch.strict_http"));
+
+    // Navigation hooks (`before_navigation`) under `fetch.strict_http: true` are refused.
+    let strict_resolved = resolve_run(json!({
+        "fetch": { "strict_http": true },
+        "consent": { "handling": "off" }
+    }));
+    let datasets = goodfetch_dataset::Datasets::declare(&[]).unwrap();
+    let hooks = vec![CrawlHookDeclaration {
+        name: "nav-hook".to_owned(),
+        stage: CrawlHookStage::BeforeNavigation,
+        labels: None,
+        datasets: None,
+    }];
+    let err = crate::hooks::validate(
+        &hooks,
+        &labels,
+        &datasets,
+        &label_settings,
+        &strict_resolved,
+    )
+    .expect_err("navigation hook must be refused under fetch.strict_http");
+    assert_eq!(err.code(), "hook_ineffective");
+}

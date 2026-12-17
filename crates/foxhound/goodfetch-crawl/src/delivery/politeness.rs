@@ -122,8 +122,11 @@ fn at(until: SystemTime, now: Instant, wall: SystemTime) -> Instant {
 /// it is further away than the Run waits, `longest_wait`, from `asked`, the
 /// moment the site asked: when its handler request went out, never when
 /// the failure arrived, so the time the handler and the engine took to
-/// report it never shortens the site's wait (ADR 0118). `None` for any
-/// other answer, and when the Run waits for nothing.
+/// report it never shortens the site's wait (ADR 0118). Only domain-wide
+/// backoff classes (`rate_limit` 429 and 502/503/504 `response_unavailable`)
+/// hold the domain; a redirect chain's long 3xx wait stays local to that
+/// chain (ADR 0118; Spec #4754). `None` for any other answer, and when the
+/// Run waits for nothing.
 pub(super) fn held_past_bound(
     answer: &Answer,
     asked: SystemTime,
@@ -133,6 +136,14 @@ pub(super) fn held_past_bound(
     let Answer::Failed(failure) = answer else {
         return None;
     };
+    let holds_domain = match failure.why() {
+        Why::Blocked(BlockCause::RateLimit) => true,
+        Why::Unavailable(Some(status)) => class(site_response(*status)) == Class::BackOff,
+        _ => false,
+    };
+    if !holds_domain {
+        return None;
+    }
     failure.retry_after().filter(|until| {
         until
             .duration_since(asked)

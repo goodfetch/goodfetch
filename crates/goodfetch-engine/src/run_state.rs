@@ -1028,6 +1028,48 @@ struct Watched {
     rolled_back: watch::Receiver<RedoneReport>,
 }
 
+struct BatchProofPolicy {
+    has_batch_threshold: bool,
+    can_prove_durable_batch: bool,
+    durable_proof_wait: std::time::Duration,
+}
+
+impl BatchProofPolicy {
+    fn from_durability(durability: Durability) -> Self {
+        let has_batch_threshold = !durability.per_attempt
+            && !matches!(
+                (durability.pages, durability.interval, durability.bytes),
+                (
+                    BatchThreshold::Never,
+                    BatchThreshold::Never,
+                    BatchThreshold::Never,
+                )
+            );
+        let can_prove_durable_batch =
+            matches!(durability.sync, BatchSync::Each | BatchSync::Interval(_));
+        let batch_iv = match durability.interval {
+            BatchThreshold::At(ms) => std::time::Duration::from_millis(ms.get()),
+            BatchThreshold::Never => std::time::Duration::ZERO,
+        };
+        let sync_iv = durability
+            .sync_interval()
+            .unwrap_or(std::time::Duration::ZERO);
+        let base = batch_iv.saturating_add(sync_iv);
+        let durable_proof_wait = if base.is_zero() {
+            std::time::Duration::from_secs(2)
+        } else {
+            base.saturating_mul(2)
+                .saturating_add(std::time::Duration::from_secs(2))
+                .min(std::time::Duration::from_secs(30))
+        };
+        Self {
+            has_batch_threshold,
+            can_prove_durable_batch,
+            durable_proof_wait,
+        }
+    }
+}
+
 impl RunState {
     /// Opens the run file at `path` as its writer under run epoch `epoch`,
     /// creating it and the tables of `tables` when it does not exist, its
@@ -1078,41 +1120,7 @@ impl RunState {
             options.switch_timeout,
         ));
         let open_batch = std::sync::Arc::new(OpenBatchTelemetry::default());
-        let has_batch_threshold = !options.durability.per_attempt
-            && !matches!(
-                (
-                    options.durability.pages,
-                    options.durability.interval,
-                    options.durability.bytes,
-                ),
-                (
-                    BatchThreshold::Never,
-                    BatchThreshold::Never,
-                    BatchThreshold::Never,
-                )
-            );
-        let can_prove_durable_batch = matches!(
-            options.durability.sync,
-            BatchSync::Each | BatchSync::Interval(_)
-        );
-        let durable_proof_wait = {
-            let batch_iv = match options.durability.interval {
-                BatchThreshold::At(ms) => std::time::Duration::from_millis(ms.get()),
-                BatchThreshold::Never => std::time::Duration::ZERO,
-            };
-            let sync_iv = options
-                .durability
-                .sync_interval()
-                .unwrap_or(std::time::Duration::ZERO);
-            let base = batch_iv.saturating_add(sync_iv);
-            if base.is_zero() {
-                std::time::Duration::from_secs(2)
-            } else {
-                base.saturating_mul(2)
-                    .saturating_add(std::time::Duration::from_secs(2))
-                    .min(std::time::Duration::from_secs(30))
-            }
-        };
+        let proof_policy = BatchProofPolicy::from_durability(options.durability);
         let mut writer = Writer {
             connection: WriterConnection {
                 connection,
@@ -1170,9 +1178,9 @@ impl RunState {
             readers,
             batches: std::sync::Arc::new(batch::Batches::new()),
             per_attempt: options.durability.per_attempt,
-            has_batch_threshold,
-            can_prove_durable_batch,
-            durable_proof_wait,
+            has_batch_threshold: proof_policy.has_batch_threshold,
+            can_prove_durable_batch: proof_policy.can_prove_durable_batch,
+            durable_proof_wait: proof_policy.durable_proof_wait,
             open_batch,
             memory_budget: options.memory_budget,
             watching,
@@ -1830,10 +1838,13 @@ impl Writer {
         let declared = commit_group(
             on,
             &self.path,
-            (self.epoch, marks),
+            CommitGroupMeta {
+                epoch: self.epoch,
+                marks,
+                synced: planned.synced || synced_stop,
+                last,
+            },
             group,
-            planned.synced || synced_stop,
-            last,
             &self.signals,
         )?;
         self.deferral.committed(planned, declared);
@@ -2467,22 +2478,28 @@ struct Marks {
     clean: bool,
 }
 
-/// Commits `group` in one transaction under `epoch`, declaring how the
-/// Run's charges reach the file when `marks` say so and clearing its
+#[derive(Clone, Copy)]
+struct CommitGroupMeta {
+    epoch: u64,
+    marks: Marks,
+    synced: bool,
+    last: bool,
+}
+
+/// Commits `group` in one transaction under `meta.epoch`, declaring how the
+/// Run's charges reach the file when `meta.marks` say so and clearing its
 /// "unclean" mark when they say so, counts the commit in
 /// `commits`, then answers each write: all of them with the failure when
 /// the transaction fails or the file holds another epoch, and a full disk or
 /// an I/O error also goes to `failures`. The commit hook counts the commit,
 /// and each other job of its group counts here: a transaction is one job,
 /// whatever group it commits in (ADR 0138's note). Answers, once it
-/// committed, whether it declared what `marks` say.
+/// committed, whether it declared what `meta.marks` say.
 fn commit_group(
     connection: &Connection,
     path: &Path,
-    (epoch, marks): (u64, Marks),
+    meta: CommitGroupMeta,
     group: Vec<QueuedWrite>,
-    synced: bool,
-    last: bool,
     signals: &Signals,
 ) -> Result<bool, RunStateError> {
     let grouped = u64::try_from(group.len().saturating_sub(1)).unwrap_or(u64::MAX);
@@ -2493,21 +2510,22 @@ fn commit_group(
         watch,
     };
     let ending = signals.ending();
-    let (completions, outcome) = match commit_writes(running, ending, (epoch, marks), group) {
-        Ok((completions, declaring)) => {
-            signals.work.count_many(Row::RunTransactions, grouped);
-            signals.note_commit(synced);
-            (completions, Ok(declaring))
-        }
-        Err((completions, error)) => {
-            if !last && matches!(error, RunStateError::Storage { .. }) {
-                let attempts = u64::try_from(completions.len()).unwrap_or(u64::MAX);
-                signals.record_rolled_back(attempts, 0);
+    let (completions, outcome) =
+        match commit_writes(running, ending, (meta.epoch, meta.marks), group) {
+            Ok((completions, declaring)) => {
+                signals.work.count_many(Row::RunTransactions, grouped);
+                signals.note_commit(meta.synced);
+                (completions, Ok(declaring))
             }
-            signals.failed(path, &error);
-            (completions, Err(error))
-        }
-    };
+            Err((completions, error)) => {
+                if !meta.last && matches!(error, RunStateError::Storage { .. }) {
+                    let attempts = u64::try_from(completions.len()).unwrap_or(u64::MAX);
+                    signals.record_rolled_back(attempts, 0);
+                }
+                signals.failed(path, &error);
+                (completions, Err(error))
+            }
+        };
     let committed = outcome.as_ref().map(|_| ()).map_err(Clone::clone);
     for completion in completions {
         completion(committed.clone());

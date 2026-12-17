@@ -3,6 +3,8 @@
 //! across sharing Runs), Bug 3 (cut 429 retaining trusted wait while failing as
 //! `response_truncated`), durable batch proof (`rate_limit_retry_unproved`), and
 //! redirect/robots invariants (Spec #4754 / #4851).
+//!
+//! Covers: `setting:crawl.retry.rate_limit`
 #![expect(
     clippy::disallowed_methods,
     reason = "integration tests run a loopback HTTP fixture and inspect engine RPC replies"
@@ -305,10 +307,8 @@ fn base_settings(hosts: &[&str], extra: Value) -> Value {
         "crawl": { "retry": { "max": 1, "rate_limit": true } },
         "site_preferences": { "respect_robots_txt": false },
     });
-    if let (Some(base_obj), Some(extra_obj)) = (base.as_object_mut(), extra.as_object()) {
-        for (k, v) in extra_obj {
-            base_obj.insert(k.clone(), v.clone());
-        }
+    if let (Some(base_obj), Value::Object(extra_obj)) = (base.as_object_mut(), extra) {
+        base_obj.extend(extra_obj);
     }
     base
 }
@@ -375,7 +375,7 @@ fn rate_limit_retry_recovers_plain_get_429_and_enforces_qualifications() {
     let fixture = RateLimitFixture::start();
     let hosts = ["rl.example.test", "cut.example.test"];
     let env = TestEnv::new();
-    let mut engine = attached_with(&env, Some(Duration::from_secs(60)), |_| {});
+    let mut engine = attached_with(&env, Some(Duration::from_mins(1)), |_| {});
 
     // 1. Default (`crawl.retry.rate_limit` omitted -> false): 429 stays blocked, 1 request.
     let disabled_url = fixture.url("rl.example.test", "/once-429-disabled");
@@ -685,7 +685,7 @@ fn rate_limit_retry_cross_domain_abba_answering_domain_and_redirect_invariants()
     // Ensure at least two concurrent HTTP fetches even under host load so the
     // AB-BA redirect barrier can synchronize both hop-0 requests simultaneously.
     env.user_configuration("governor.http.floor = 4\ngovernor.http.ceiling = 4\n");
-    let mut engine = attached_with(&env, Some(Duration::from_secs(60)), |command| {
+    let mut engine = attached_with(&env, Some(Duration::from_mins(1)), |command| {
         command.env("GF_TEST_RL_TOKEN", "hop-check-secret");
     });
 

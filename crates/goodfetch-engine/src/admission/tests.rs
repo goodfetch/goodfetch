@@ -1695,7 +1695,7 @@ fn answering_domain_429_and_retry_after_shared_across_runs_without_double_releas
                 "origin.test",
                 Some("target.test"),
                 now,
-                Ended::TooManyRequests(Some(now + Duration::from_secs(60))),
+                Ended::TooManyRequests(Some(now + Duration::from_mins(1))),
             )
             .await;
 
@@ -1711,7 +1711,7 @@ fn answering_domain_429_and_retry_after_shared_across_runs_without_double_releas
             .await
             .unwrap();
         assert!(
-            matches!(taken, Taken::Wait(Some((until, Hold::BackOff))) if until == wall + Duration::from_secs(60)),
+            matches!(taken, Taken::Wait(Some((until, Hold::BackOff))) if until == wall + Duration::from_mins(1)),
             "sharing run must observe target.test 60s hold, got {taken:?}"
         );
 

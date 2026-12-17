@@ -1219,70 +1219,73 @@ pub struct CutResponseHead {
     pub forwarded: bool,
 }
 
+#[derive(Clone, Debug)]
+struct FetchFailureInner {
+    error: CallError,
+    transport: Option<TransportFailure>,
+    cut_head: Option<CutResponseHead>,
+}
+
 /// A fetch that failed: the error its attempt ends with, written once
 /// here, and the transport's failure when one made it, which says what
 /// the hop met to whoever retries or paces on it, so no one reads the
 /// error's details back (ADR 0127).
 #[derive(Clone, Debug)]
-pub struct FetchFailure {
-    error: CallError,
-    transport: Option<TransportFailure>,
-    cut_head: Option<Box<CutResponseHead>>,
-}
+pub struct FetchFailure(Box<FetchFailureInner>);
 
 impl FetchFailure {
     /// The failure of a hop to `url` that `transport` gave no whole answer
     /// to, through `proxy` when its transport leaves through one.
     #[must_use]
     pub fn of(transport: TransportFailure, url: &str, proxy: Option<&Url>) -> Self {
-        Self {
+        Self(Box::new(FetchFailureInner {
             error: transport.error_through(url, proxy),
             transport: Some(transport),
             cut_head: None,
-        }
+        }))
     }
 
     /// The error the attempt ends with.
     #[must_use]
     pub fn error(&self) -> &CallError {
-        &self.error
+        &self.0.error
     }
 
     /// The error the attempt ends with, the failure given up.
     #[must_use]
     pub fn into_error(self) -> CallError {
-        self.error
+        self.0.error
     }
 
     /// The transport's failure, when one made it: none for an answer the
     /// crawl refuses, a deadline or a limit.
     #[must_use]
     pub fn transport(&self) -> Option<&TransportFailure> {
-        self.transport.as_ref()
+        self.0.transport.as_ref()
     }
 
     /// Trusted head metadata of a cut 429/502/503/504 response, if this
     /// failure truncated one.
     #[must_use]
     pub fn cut_head(&self) -> Option<&CutResponseHead> {
-        self.cut_head.as_deref()
+        self.0.cut_head.as_ref()
     }
 
     /// Attaches trusted head metadata from a cut 429/502/503/504 response.
     #[must_use]
     pub fn with_cut_head(mut self, head: CutResponseHead) -> Self {
-        self.cut_head = Some(Box::new(head));
+        self.0.cut_head = Some(head);
         self
     }
 }
 
 impl From<CallError> for FetchFailure {
     fn from(error: CallError) -> Self {
-        Self {
+        Self(Box::new(FetchFailureInner {
             error,
             transport: None,
             cut_head: None,
-        }
+        }))
     }
 }
 

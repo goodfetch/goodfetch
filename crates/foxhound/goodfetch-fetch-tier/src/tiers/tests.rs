@@ -4304,6 +4304,10 @@ async fn run_level_http_tier_with_fetch_backend_withholds_proxied_hops_unsent() 
     live.finish().await;
 }
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "test uses AtomicUsize to count browser document-request invocations"
+)]
 struct CountingDocumentRequestPages(Arc<std::sync::atomic::AtomicUsize>);
 
 impl goodfetch_page::page_value::BrowserPages for CountingDocumentRequestPages {
@@ -4422,6 +4426,10 @@ impl goodfetch_page::page_value::BrowserPages for CountingDocumentRequestPages {
 /// skips `BrowserPages::document_request` (zero `--version` discovery/probes)
 /// under `fetch.strict_http: true` while keeping forced-HTTP control intact
 /// (Spec #4754 / #4850).
+#[expect(
+    clippy::disallowed_types,
+    reason = "test uses AtomicUsize to count browser version discovery calls"
+)]
 #[test]
 fn strict_http_rejects_early_conflicts_and_skips_browser_version_discovery() {
     use std::collections::BTreeMap;

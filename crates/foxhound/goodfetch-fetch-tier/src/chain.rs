@@ -249,7 +249,7 @@ pub trait HopGate: Send + Sync {
     /// Releases the crawl request's lead Permit (`Ending::Done`) before a
     /// hop-0 redirect admits hop 1, while keeping the request's lease intact
     /// (ADR 0118; #4851).
-    fn release_lead_permit<'a>(&'a self) -> Gating<'a, ()> {
+    fn release_lead_permit(&self) -> Gating<'_, ()> {
         Box::pin(std::future::ready(()))
     }
 }
@@ -499,24 +499,7 @@ where
             }
             let sent = clock.now();
             let mut fetched = fetch(hop.clone()).await.map_err(|failure| {
-                let failure: FetchFailure = failure.into();
-                if failure.error().code() != EGRESS_REFUSED.name {
-                    return Stop::Failed(failure);
-                }
-                let error = failure.error();
-                let what = if redirects.is_empty() {
-                    "The request to"
-                } else {
-                    "A redirect to"
-                };
-                Stop::Skipped(Skip {
-                    reason: SkipReason::DomainPolicy,
-                    message: format!(
-                        "{what} `{}` reaches an address the Run's egress policy refuses: {}",
-                        hop.url,
-                        error.message()
-                    ),
-                })
+                map_hop_failure(failure.into(), &hop.url, redirects.is_empty())
             })?;
             gate.answered(&hop, clock.now().duration_since(sent)).await;
             // The hop's answer arrived: its permit and HTTP admission are
@@ -590,6 +573,25 @@ where
     walked.map_err(|stop| Unfollowed {
         stop,
         redirects: redirects.into(),
+    })
+}
+
+fn map_hop_failure(failure: FetchFailure, hop_url: &Url, is_first_hop: bool) -> Stop {
+    if failure.error().code() != EGRESS_REFUSED.name {
+        return Stop::Failed(failure);
+    }
+    let error = failure.error();
+    let what = if is_first_hop {
+        "The request to"
+    } else {
+        "A redirect to"
+    };
+    Stop::Skipped(Skip {
+        reason: SkipReason::DomainPolicy,
+        message: format!(
+            "{what} `{hop_url}` reaches an address the Run's egress policy refuses: {}",
+            error.message()
+        ),
     })
 }
 

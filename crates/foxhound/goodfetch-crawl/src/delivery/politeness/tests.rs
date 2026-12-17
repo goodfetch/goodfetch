@@ -275,11 +275,11 @@ fn cut_429_retains_trusted_site_wait_and_ignores_proxy_cut_429() {
 
     assert_eq!(
         domain_ending(&answer, None, now, wall()),
-        Ended::TooManyRequests(Some(now + Duration::from_secs(1200)))
+        Ended::TooManyRequests(Some(now + Duration::from_mins(20)))
     );
     assert_eq!(
-        held_past_bound(&answer, wall(), Some(Duration::from_secs(900))),
-        Some(wall() + Duration::from_secs(1200))
+        held_past_bound(&answer, wall(), Some(Duration::from_mins(15))),
+        Some(wall() + Duration::from_mins(20))
     );
 
     // Forwarded proxy's own cut 429 backs off no site domain.
@@ -299,7 +299,7 @@ fn cut_429_retains_trusted_site_wait_and_ignores_proxy_cut_429() {
     let proxy_answer = Answer::failed(AttemptFailure::of_fetch(&proxy_cut));
     assert_eq!(domain_ending(&proxy_answer, None, now, wall()), Ended::Done);
     assert_eq!(
-        held_past_bound(&proxy_answer, wall(), Some(Duration::from_secs(900))),
+        held_past_bound(&proxy_answer, wall(), Some(Duration::from_mins(15))),
         None
     );
 }
@@ -314,7 +314,7 @@ fn twenty_minute_wait_reported_six_minutes_later_exceeds_fifteen_minute_bound_fo
 
     // Dispatch at 09:00:00Z, Retry-After at 09:20:00Z (20m from dispatch).
     let dispatch = wall();
-    let retry_after_until = dispatch + Duration::from_secs(20 * 60);
+    let retry_after_until = dispatch + Duration::from_mins(20);
     let details: BlockedDetails = serde_json::from_value(json!({
         "cause": "rate_limit",
         "url": "https://shop.test/slow",
@@ -332,13 +332,13 @@ fn twenty_minute_wait_reported_six_minutes_later_exceeds_fifteen_minute_bound_fo
         details,
     ));
 
-    let bound = Duration::from_secs(15 * 60);
+    let bound = Duration::from_mins(15);
     // Observer measures from dispatch (09:00:00Z): 20m > 15m -> held past bound.
     assert_eq!(
         held_past_bound(&answer, dispatch, Some(bound)),
         Some(retry_after_until)
     );
     // Sharing Run admitting 6 minutes later (09:06:00Z): 14m <= 15m -> not past bound.
-    let six_min_later = dispatch + Duration::from_secs(6 * 60);
+    let six_min_later = dispatch + Duration::from_mins(6);
     assert_eq!(held_past_bound(&answer, six_min_later, Some(bound)), None);
 }

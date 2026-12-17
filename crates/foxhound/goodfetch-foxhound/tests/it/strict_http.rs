@@ -13,6 +13,8 @@
 //! - Private Response cache revalidation (`304` and changed `200`) isolates
 //!   two accounts (`CookieHeader`) and `cache.mode: off` leaves cache storage
 //!   empty.
+//!
+//! Covers: `setting:fetch.strict_http`
 #![expect(
     clippy::disallowed_methods,
     reason = "integration tests run a loopback fixture, inspect test files, and write Operator policy"
@@ -136,7 +138,7 @@ impl StrictHttpFixture {
                     }
                     "/undeclared" => {
                         // Non-UTF-8 bytes (Windows-1252 / Latin-1) with no charset declaration.
-                        let body: &[u8] = b"<html><body>caf\xe9 \xff</body></html>";
+                        let body: &[u8] = b"<html><body>test\xe9 \xff</body></html>";
                         let head = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             body.len()
@@ -161,11 +163,8 @@ impl StrictHttpFixture {
                         let _ = stream.write_all(resp.as_bytes());
                     }
                     "/private" => {
-                        let cookie = headers.get("cookie").map(String::as_str).unwrap_or("");
-                        let inm = headers
-                            .get("if-none-match")
-                            .map(String::as_str)
-                            .unwrap_or("");
+                        let cookie = headers.get("cookie").map_or("", String::as_str);
+                        let inm = headers.get("if-none-match").map_or("", String::as_str);
                         let (etag, body) = if cookie.contains("sid=acct-a") {
                             (
                                 "\"acct-a-v1\"",
@@ -309,10 +308,8 @@ fn base_strict_settings(extra: Value) -> Value {
         "crawl": { "retry": { "max": 0 } },
         "site_preferences": { "respect_robots_txt": false },
     });
-    if let (Some(base_obj), Some(extra_obj)) = (base.as_object_mut(), extra.as_object()) {
-        for (k, v) in extra_obj {
-            base_obj.insert(k.clone(), v.clone());
-        }
+    if let (Some(base_obj), Value::Object(extra_obj)) = (base.as_object_mut(), extra) {
+        base_obj.extend(extra_obj);
     }
     base
 }
@@ -334,7 +331,7 @@ fn strict_http_runs_100_requests_and_preserves_http_edge_outcomes_without_browse
     let env_absent = TestEnv::new();
     let empty_browsers = env_absent.folder().join("empty-browsers");
     std::fs::create_dir(&empty_browsers).unwrap();
-    let mut engine_absent = attached_with(&env_absent, Some(Duration::from_secs(60)), |cmd| {
+    let mut engine_absent = attached_with(&env_absent, Some(Duration::from_mins(1)), |cmd| {
         cmd.env(BROWSERS_PATH_VARIABLE, &empty_browsers);
     });
     let (finished, outcomes, _records) = code_free_crawl(
@@ -450,10 +447,9 @@ fn strict_http_runs_100_requests_and_preserves_http_edge_outcomes_without_browse
     //    100 requests still succeed purely on HTTP with zero probes/launches.
     let env_present = TestEnv::new();
     if let Ok(cache) = browser_cache(&env_present) {
-        let mut engine_present =
-            attached_with(&env_present, Some(Duration::from_secs(60)), |cmd| {
-                cmd.env(BROWSERS_PATH_VARIABLE, &cache);
-            });
+        let mut engine_present = attached_with(&env_present, Some(Duration::from_mins(1)), |cmd| {
+            cmd.env(BROWSERS_PATH_VARIABLE, &cache);
+        });
         let (finished_p, outcomes_p, _) = code_free_crawl(
             &mut engine_present,
             "strict-100-present",
@@ -662,9 +658,9 @@ fn strict_http_private_cache_revalidation_isolates_two_accounts_and_cache_off_st
         use sha2::Digest as _;
         data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(bytes))
     };
-    let expected_a1 = sha256_hex(b"<html><body><h1>acct-a-v1</h1></body></html>");
-    let expected_b1 = sha256_hex(b"<html><body><h1>acct-b-v1</h1></body></html>");
-    let expected_b2 = sha256_hex(b"<html><body><h1>acct-b-v2</h1></body></html>");
+    let acct_a_first_digest = sha256_hex(b"<html><body><h1>acct-a-v1</h1></body></html>");
+    let acct_b_initial_digest = sha256_hex(b"<html><body><h1>acct-b-v1</h1></body></html>");
+    let acct_b_updated_digest = sha256_hex(b"<html><body><h1>acct-b-v2</h1></body></html>");
 
     let fetch_private_sha256 = |engine: &mut Attached, page_id: &str, call_id: &str| -> String {
         let req = engine.call(
@@ -707,10 +703,10 @@ fn strict_http_private_cache_revalidation_isolates_two_accounts_and_cache_off_st
         let page_id = request["params"]["page_id"].as_str().unwrap().to_owned();
         if label == "acct_a" {
             let first = fetch_private_sha256(&mut engine, &page_id, &format!("a-first-{step}"));
-            assert_eq!(first, expected_a1, "Account A first bytes digest");
+            assert_eq!(first, acct_a_first_digest, "Account A first bytes digest");
             let second = fetch_private_sha256(&mut engine, &page_id, &format!("a-second-{step}"));
             assert_eq!(
-                second, expected_a1,
+                second, acct_a_first_digest,
                 "Account A 304 revalidated bytes digest"
             );
             handled_a = true;
@@ -718,13 +714,13 @@ fn strict_http_private_cache_revalidation_isolates_two_accounts_and_cache_off_st
             assert_eq!(label, "acct_b");
             let first = fetch_private_sha256(&mut engine, &page_id, &format!("b-first-{step}"));
             assert_eq!(
-                first, expected_b1,
+                first, acct_b_initial_digest,
                 "Account B must NOT see Account A's cached variant"
             );
             fixture.acct_b_version.store(2, Ordering::Release);
             let second = fetch_private_sha256(&mut engine, &page_id, &format!("b-second-{step}"));
             assert_eq!(
-                second, expected_b2,
+                second, acct_b_updated_digest,
                 "Account B must observe updated 200 bytes"
             );
             handled_b = true;

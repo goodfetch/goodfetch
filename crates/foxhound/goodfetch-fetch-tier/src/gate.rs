@@ -1919,7 +1919,7 @@ impl HopGate for ChainGate {
         })
     }
 
-    fn release_lead_permit<'a>(&'a self) -> Gating<'a, ()> {
+    fn release_lead_permit(&self) -> Gating<'_, ()> {
         Box::pin(async move {
             self.hand_over
                 .of_run

@@ -342,16 +342,16 @@ async fn deliver(args: DeliverArgs<'_>) {
             ws.renew_expiring(run, http.as_ref(), now_ms_of(run)).await;
         }
         if !pending_rate_limit.is_empty() {
-            settlement::resolve_pending_rate_limit(
+            settlement::resolve_pending_rate_limit(settlement::ResolvePendingRateLimitArgs {
                 run,
-                &mut admission,
-                &mut state,
+                admission: &mut admission,
+                state: &mut state,
                 in_flight,
-                &mut pending_rate_limit,
-                &mut synced_commits,
-                halt.is_some(),
-                synced_writer_closed,
-            )
+                pending: &mut pending_rate_limit,
+                synced_commits: &mut synced_commits,
+                halting: halt.is_some(),
+                writer_closed: synced_writer_closed,
+            })
             .await;
         }
         if !prepare_and_lease(PrepareAndLeaseArgs {

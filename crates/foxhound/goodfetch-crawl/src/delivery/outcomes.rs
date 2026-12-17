@@ -166,9 +166,7 @@ pub(super) async fn queue_outcome(args: QueueOutcomeArgs<'_>) -> QueuedOutcome {
         document,
         refused: transport_refused,
         response_origin,
-        handler_ran,
-        handles_429,
-        from_backend,
+        rate_limit,
         discovered_feeds,
         warc_exchanges,
         waiting_for_admission,
@@ -182,9 +180,7 @@ pub(super) async fn queue_outcome(args: QueueOutcomeArgs<'_>) -> QueuedOutcome {
         && leased.crawl_request.body.is_none()
         && !run.is_replaying()
         && response_origin.is_none()
-        && !handler_ran
-        && !handles_429
-        && !from_backend
+        && rate_limit.permits_rate_limit_retry()
         && !lease.declares_effect()
         && matches!(
             &answer,

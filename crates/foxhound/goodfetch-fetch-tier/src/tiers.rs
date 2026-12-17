@@ -241,6 +241,22 @@ fn refuse_strict_http_conflicts(
             "`fetch.tier: http` or `fetch.strict_http: false`".to_owned(),
         ));
     }
+    if settings.get::<&str>(&FETCH_HTTP_FROM) == "browser" {
+        let layer = settings
+            .effective(&FETCH_HTTP_FROM)
+            .map_or(strict_layer, |effective| effective.layer);
+        return Err(strict_http_conflict(
+            FETCH_HTTP_FROM.name,
+            layer,
+            "`fetch.strict_http` prohibits browser work, which conflicts with `fetch.http_from: browser`: leave `fetch.http_from` at `learned`/`transport` or disable `fetch.strict_http`.".to_owned(),
+            "`fetch.http_from: learned` or `fetch.strict_http: false`".to_owned(),
+        ));
+    }
+    refuse_strict_http_label_conflicts(labels)?;
+    refuse_strict_http_session_sources(settings)
+}
+
+fn refuse_strict_http_label_conflicts(labels: &LabelSettings) -> Result<(), CallError> {
     for (label, tier) in labels.forced() {
         if tier != FetchTier::Http {
             return Err(strict_http_conflict(
@@ -254,17 +270,6 @@ fn refuse_strict_http_conflicts(
             ));
         }
     }
-    if settings.get::<&str>(&FETCH_HTTP_FROM) == "browser" {
-        let layer = settings
-            .effective(&FETCH_HTTP_FROM)
-            .map_or(strict_layer, |effective| effective.layer);
-        return Err(strict_http_conflict(
-            FETCH_HTTP_FROM.name,
-            layer,
-            "`fetch.strict_http` prohibits browser work, which conflicts with `fetch.http_from: browser`: leave `fetch.http_from` at `learned`/`transport` or disable `fetch.strict_http`.".to_owned(),
-            "`fetch.http_from: learned` or `fetch.strict_http: false`".to_owned(),
-        ));
-    }
     for (label, http_from) in labels.own_http_from() {
         if http_from == crate::choice::HttpFrom::Browser {
             return Err(strict_http_conflict(
@@ -277,6 +282,10 @@ fn refuse_strict_http_conflicts(
             ));
         }
     }
+    Ok(())
+}
+
+fn refuse_strict_http_session_sources(settings: &Resolved) -> Result<(), CallError> {
     if let Some(effective) = settings.effective(&SESSION_SOURCE)
         && let Ok(Some(source)) =
             serde_json::from_value::<Option<SessionSource>>(effective.value.clone())

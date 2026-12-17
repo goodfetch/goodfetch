@@ -584,6 +584,26 @@ pub(crate) async fn run_hand_over(
     )
 }
 
+/// Facts from the attempt run that gate `crawl.retry.rate_limit` eligibility
+/// (#4851).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RateLimitEligibility {
+    /// Whether the crawl's handler (or code-free handler) ran during this
+    /// attempt.
+    pub(super) handler_ran: bool,
+    /// Whether `crawl.handle_statuses` accepts status 429 for this request.
+    pub(super) handles_429: bool,
+    /// Whether this attempt's HTTP tier sent through a configured Fetch
+    /// backend provider rather than direct/Session HTTP.
+    pub(super) from_backend: bool,
+}
+
+impl RateLimitEligibility {
+    pub(super) const fn permits_rate_limit_retry(self) -> bool {
+        !self.handler_ran && !self.handles_429 && !self.from_backend
+    }
+}
+
 pub(super) struct Attempt {
     /// The server, by its place in the delivery's list, its request went to.
     pub(super) server: usize,
@@ -643,14 +663,8 @@ pub(super) struct Attempt {
     /// Where the attempt's document came from when not fetched live from the
     /// origin (`ResponseCache` or `ResponseRecording`; `None` for a live fetch).
     pub(super) response_origin: Option<goodfetch_protocol::foxhound::provenance::ResponseOrigin>,
-    /// Whether the crawl's handler (or code-free handler) ran during this
-    /// attempt.
-    pub(super) handler_ran: bool,
-    /// Whether `crawl.handle_statuses` accepts status 429 for this request.
-    pub(super) handles_429: bool,
-    /// Whether this attempt's HTTP tier sent through a configured Fetch
-    /// backend provider rather than direct/Session HTTP.
-    pub(super) from_backend: bool,
+    /// Attempt-level gates for `crawl.retry.rate_limit` (#4851).
+    pub(super) rate_limit: RateLimitEligibility,
     /// Validators, Page signature, and tier captured for a Continuous crawl
     /// revisit (ADR 0139).
     pub(super) revisit_meta: Option<RevisitMeta>,
@@ -714,46 +728,47 @@ pub(super) struct AttemptArgs<'a> {
 /// panic in the attempt, or in a task it started while it runs, ends it
 /// failed with `engine_panicked` ([`Watch`]); what it holds
 /// is given back as for any other end.
+#[derive(Default)]
+struct AttemptScratch {
+    document: Mutex<Option<Document>>,
+    response_origin: Mutex<Option<goodfetch_protocol::foxhound::provenance::ResponseOrigin>>,
+    sent_at: Mutex<Option<SystemTime>>,
+    revisit_meta: Mutex<Option<RevisitMeta>>,
+    discovered_feeds: Mutex<Vec<String>>,
+    before_request: Mutex<Option<hook_call::BeforeRequestChanges>>,
+    moved: OnceLock<()>,
+    refused: OnceLock<()>,
+    escalated: OnceLock<(ServingSession, goodfetch_fetch_tier::PooledSession)>,
+    handler_ran: OnceLock<()>,
+}
+
 pub(super) async fn attempt(args: AttemptArgs<'_>) -> Attempt {
     let Handling {
-        hand_over,
-        code_free,
-        hooks,
+        ref hand_over,
+        ref code_free,
+        ref hooks,
     } = args.handling;
-    let (document, response_origin, sent_at, revisit_meta, discovered_feeds) = (
-        Mutex::new(None),
-        Mutex::new(None),
-        Mutex::new(None),
-        Mutex::new(None),
-        Mutex::new(Vec::new()),
-    );
-    let before_request = Mutex::new(None);
-    let (moved, refused, escalated, handler_ran) = (
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-    );
+    let scratch = AttemptScratch::default();
     let handles_429 = hand_over.handle_statuses.contains(&429);
     let from_backend = args
         .tiering
         .http
         .as_ref()
         .is_some_and(goodfetch_fetch_tier::HttpTier::has_backend);
-    let attempt_pages = args.tiering.tiers.attempt_pages(Arc::clone(&hand_over));
+    let attempt_pages = args.tiering.tiers.attempt_pages(Arc::clone(hand_over));
     let on = On {
         permit: args.tiering.permit.as_ref(),
         revisit: &args.tiering.revisit,
-        revisit_meta: &revisit_meta,
-        discovered_feeds: &discovered_feeds,
-        document: &document,
-        response_origin: &response_origin,
-        before_request: &before_request,
-        escalated_to: &escalated,
-        sent_at: &sent_at,
-        handler_ran: &handler_ran,
-        moved: &moved,
-        refused: &refused,
+        revisit_meta: &scratch.revisit_meta,
+        discovered_feeds: &scratch.discovered_feeds,
+        document: &scratch.document,
+        response_origin: &scratch.response_origin,
+        before_request: &scratch.before_request,
+        escalated_to: &scratch.escalated,
+        sent_at: &scratch.sent_at,
+        handler_ran: &scratch.handler_ran,
+        moved: &scratch.moved,
+        refused: &scratch.refused,
         run: &args.run,
         context: &args.context,
         leased: &args.leased,
@@ -764,10 +779,10 @@ pub(super) async fn attempt(args: AttemptArgs<'_>) -> Attempt {
         exempt: args.tiering.session_flags.status == PoolStatus::Exempt,
         holds_login: args.tiering.session_flags.holds_login,
         lease: &args.lease,
-        hand_over: &hand_over,
+        hand_over,
         attempt_pages: &attempt_pages,
         code_free: code_free.as_deref(),
-        hooks: &hooks,
+        hooks,
         in_flight: &args.in_flight,
         lessons: args.lessons,
         watch: &args.watch,
@@ -776,55 +791,100 @@ pub(super) async fn attempt(args: AttemptArgs<'_>) -> Attempt {
     // while it runs.
     let ran = args.watch.ended(Box::pin(on.run_plan(&args.tiering))).await;
     drop(attempt_pages);
-    let (answer, sampled, forced, (raced, transport_answered), ran) = match ran {
-        Ok((answer, sampled, forced, raced)) => (answer, sampled, forced, raced, true),
-        // What the attempt met before it panicked says nothing of its site:
-        // its domain neither backs off nor learns from it.
-        Err(panicked) => (
-            Answer::failed(AttemptFailure::panicked(&panicked)),
-            None,
-            None,
-            (None, false),
-            false,
-        ),
-    };
-    let document = document.into_inner().filter(|_| ran);
-    let cut_head = match &answer {
+    let outcome = unpack_run_outcome(ran);
+    let ran = outcome.ran;
+    let document = scratch.document.into_inner().filter(|_| ran);
+    let cut_head = match &outcome.answer {
         Answer::Failed(failure) if ran => failure.cut_head(),
         _ => None,
     };
-    note_unparsable_retry_after(args.run.identity(), &hand_over, document.as_ref(), cut_head).await;
+    note_unparsable_retry_after(args.run.identity(), hand_over, document.as_ref(), cut_head).await;
     let waiting_for_admission = args
         .in_flight
         .lock()
         .await
         .take_admission_wait_loss(&args.leased.crawl_request.id);
-    let rewritten_url = before_request.into_inner().and_then(|changes| changes.url);
-    let answering_url = document
-        .as_ref()
-        .map(|doc| doc.response.url.as_str())
-        .or_else(|| cut_head.map(|head| head.url.as_str()))
-        .or_else(|| {
-            rewritten_url
-                .as_ref()
-                .map(goodfetch_frontier::ParsedUrl::as_str)
-        });
-    let domain_key = answering_url
-        .map(|url| hand_over.of_run.keys.key(url))
-        .filter(|key| key != &args.leased.waiting.key);
+    let rewritten_url = scratch
+        .before_request
+        .into_inner()
+        .and_then(|changes| changes.url);
+    let domain_key = answering_domain_key(
+        &hand_over.of_run.keys,
+        &args.leased.waiting.key,
+        document.as_ref(),
+        cut_head,
+        rewritten_url.as_ref(),
+    );
+    finish_attempt(
+        args,
+        outcome,
+        AttemptCaptured {
+            document,
+            handed_at: scratch.sent_at.into_inner(),
+            moved: scratch.moved.into_inner().is_some(),
+            refused: scratch.refused.into_inner().is_some(),
+            domain_key,
+            response_origin: scratch.response_origin.into_inner(),
+            rate_limit: RateLimitEligibility {
+                handler_ran: ran && scratch.handler_ran.into_inner().is_some(),
+                handles_429,
+                from_backend,
+            },
+            revisit_meta: scratch.revisit_meta.into_inner(),
+            discovered_feeds: scratch.discovered_feeds.into_inner(),
+            escalated: scratch.escalated.into_inner().map(|(session, _)| session),
+            waiting_for_admission,
+        },
+    )
+}
+
+type RunPlanResult = (
+    Answer,
+    Option<(Sampled, Weighed, bool)>,
+    Option<(ForcedSample, ForcedOutcome)>,
+    (Option<(Raced, Duration)>, bool),
+);
+
+struct UnpackedRunOutcome {
+    answer: Answer,
+    sampled: Option<(Sampled, Weighed, bool)>,
+    forced: Option<(ForcedSample, ForcedOutcome)>,
+    raced: Option<(Raced, Duration)>,
+    transport_answered: bool,
+    ran: bool,
+}
+
+struct AttemptCaptured {
+    document: Option<Document>,
+    handed_at: Option<SystemTime>,
+    moved: bool,
+    refused: bool,
+    domain_key: Option<String>,
+    response_origin: Option<goodfetch_protocol::foxhound::provenance::ResponseOrigin>,
+    rate_limit: RateLimitEligibility,
+    revisit_meta: Option<RevisitMeta>,
+    discovered_feeds: Vec<String>,
+    escalated: Option<ServingSession>,
+    waiting_for_admission: Option<goodfetch_protocol::governor::WorkKind>,
+}
+
+fn finish_attempt(
+    args: AttemptArgs<'_>,
+    outcome: UnpackedRunOutcome,
+    captured: AttemptCaptured,
+) -> Attempt {
+    let ran = outcome.ran;
     Attempt {
-        document,
-        handed_at: sent_at.into_inner().filter(|_| ran),
-        moved: ran && moved.into_inner().is_some(),
-        refused: ran && refused.into_inner().is_some(),
-        domain_key,
-        response_origin: response_origin.into_inner().filter(|_| ran),
-        handler_ran: ran && handler_ran.into_inner().is_some(),
-        handles_429,
-        from_backend,
-        revisit_meta: revisit_meta.into_inner().filter(|_| ran),
+        document: captured.document,
+        handed_at: captured.handed_at.filter(|_| ran),
+        moved: ran && captured.moved,
+        refused: ran && captured.refused,
+        domain_key: captured.domain_key,
+        response_origin: captured.response_origin.filter(|_| ran),
+        rate_limit: captured.rate_limit,
+        revisit_meta: captured.revisit_meta.filter(|_| ran),
         discovered_feeds: if ran {
-            discovered_feeds.into_inner()
+            captured.discovered_feeds
         } else {
             Vec::new()
         },
@@ -833,17 +893,56 @@ pub(super) async fn attempt(args: AttemptArgs<'_>) -> Attempt {
         _counted: args.counted,
         session: args.session,
         transport: args.tiering.transport.map(|drawn| drawn.session),
-        transport_answered: ran && transport_answered,
+        transport_answered: ran && outcome.transport_answered,
         site_files: args.tiering.site_files,
-        escalated: escalated.into_inner().map(|(session, _)| session),
+        escalated: captured.escalated,
         lease: args.lease,
-        answer,
-        sampled,
-        forced,
-        raced,
+        answer: outcome.answer,
+        sampled: outcome.sampled,
+        forced: outcome.forced,
+        raced: outcome.raced,
         warc_exchanges: take_warc_exchanges(ran, args.tiering.warc.as_ref()),
-        waiting_for_admission,
+        waiting_for_admission: captured.waiting_for_admission,
     }
+}
+
+fn unpack_run_outcome(ran: Result<RunPlanResult, CallError>) -> UnpackedRunOutcome {
+    match ran {
+        Ok((answer, sampled, forced, (raced, transport_answered))) => UnpackedRunOutcome {
+            answer,
+            sampled,
+            forced,
+            raced,
+            transport_answered,
+            ran: true,
+        },
+        // What the attempt met before it panicked says nothing of its site:
+        // its domain neither backs off nor learns from it.
+        Err(panicked) => UnpackedRunOutcome {
+            answer: Answer::failed(AttemptFailure::panicked(&panicked)),
+            sampled: None,
+            forced: None,
+            raced: None,
+            transport_answered: false,
+            ran: false,
+        },
+    }
+}
+
+fn answering_domain_key(
+    keys: &goodfetch_frontier::DomainKeys,
+    waiting_key: &str,
+    document: Option<&Document>,
+    cut_head: Option<&goodfetch_fetch_tier::CutResponseHead>,
+    rewritten_url: Option<&goodfetch_frontier::ParsedUrl>,
+) -> Option<String> {
+    let answering_url = document
+        .map(|doc| doc.response.url.as_str())
+        .or_else(|| cut_head.map(|head| head.url.as_str()))
+        .or_else(|| rewritten_url.map(goodfetch_frontier::ParsedUrl::as_str));
+    answering_url
+        .map(|url| keys.key(url))
+        .filter(|key| key != waiting_key)
 }
 
 fn take_warc_exchanges(
@@ -2818,24 +2917,29 @@ impl On<'_> {
             let _ = self.run.charging().reclassify_request_as_cache_hit().await;
         }
         if let Some(ended) = self
-            .revisit_gone(
-                facts.response.as_ref().map(|r| r.status),
-                choice.tier.clone(),
-                how,
-            )
-            .await
-        {
-            tiers.close(page_id);
-            return Some(Err(ended));
-        }
-        if let Some(ended) = self
-            .status_rejected(facts.response.as_ref(), facts.forwarded)
+            .reject_readable_page(facts, choice.tier.clone(), how)
             .await
         {
             tiers.close(page_id);
             return Some(Err(ended));
         }
         self.judge_unhandled(tiering, page_id, facts, choice, how)
+            .await
+    }
+
+    async fn reject_readable_page(
+        &self,
+        facts: &PageFacts,
+        tier: FetchTier,
+        how: Chosen,
+    ) -> Option<Answer> {
+        if let Some(ended) = self
+            .revisit_gone(facts.response.as_ref().map(|r| r.status), tier, how)
+            .await
+        {
+            return Some(ended);
+        }
+        self.status_rejected(facts.response.as_ref(), facts.forwarded)
             .await
     }
 

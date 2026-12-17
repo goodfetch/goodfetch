@@ -373,26 +373,17 @@ pub(super) async fn completed(args: CompletedArgs<'_>) {
             ));
         }
         lastmod_generated |= outcome.lastmod_generated;
-        if outcome.again == Again::RateLimitRetried {
-            if synced_now > outcome.commits {
-                state.settled(outcome.leased, Again::Retried, outcome.commits);
-                again.push(Again::Retried);
-            } else {
-                // Hold out of `admission` and `Kept::Pending` until the
-                // existing batch syncs durably (never forcing a flush).
-                let deadline = run.identity().clock().now() + state.durable_proof_wait();
-                pending_rate_limit.push(PendingRateLimitRetry {
-                    leased: outcome.leased,
-                    waiting: settling.waiting.clone(),
-                    written_commits: outcome.commits,
-                    deadline,
-                });
-                again.push(Again::Not);
-            }
-        } else {
-            state.settled(outcome.leased, outcome.again, outcome.commits);
-            again.push(outcome.again);
-        }
+        let next_again = settle_outcome_again(SettleOutcomeAgainArgs {
+            run,
+            state,
+            pending_rate_limit,
+            synced_now,
+            settling,
+            leased: outcome.leased,
+            again: outcome.again,
+            commits: outcome.commits,
+        });
+        again.push(next_again);
         keyed.extend(state.added(outcome.keyed, outcome.commits));
         state.changed(outcome.changed);
     }
@@ -431,6 +422,48 @@ pub(super) async fn completed(args: CompletedArgs<'_>) {
         admission.enqueue(waiting);
     }
     journal(run, state, admission).await;
+}
+
+struct SettleOutcomeAgainArgs<'a> {
+    run: &'a CrawlRun,
+    state: &'a mut RunState,
+    pending_rate_limit: &'a mut Vec<PendingRateLimitRetry>,
+    synced_now: u64,
+    settling: &'a Settling,
+    leased: Leased,
+    again: Again,
+    commits: u64,
+}
+
+fn settle_outcome_again(args: SettleOutcomeAgainArgs<'_>) -> Again {
+    let SettleOutcomeAgainArgs {
+        run,
+        state,
+        pending_rate_limit,
+        synced_now,
+        settling,
+        leased,
+        again,
+        commits,
+    } = args;
+    if again != Again::RateLimitRetried {
+        state.settled(leased, again, commits);
+        return again;
+    }
+    if synced_now > commits {
+        state.settled(leased, Again::Retried, commits);
+        return Again::Retried;
+    }
+    // Hold out of `admission` and `Kept::Pending` until the
+    // existing batch syncs durably (never forcing a flush).
+    let deadline = run.identity().clock().now() + state.durable_proof_wait();
+    pending_rate_limit.push(PendingRateLimitRetry {
+        leased,
+        waiting: settling.waiting.clone(),
+        written_commits: commits,
+        deadline,
+    });
+    Again::Not
 }
 
 /// Waits for every settlement in `settling`, finishing none: the crawl was
@@ -584,20 +617,33 @@ async fn returned(
     }
 }
 
+/// Arguments for [`resolve_pending_rate_limit`].
+pub(super) struct ResolvePendingRateLimitArgs<'a> {
+    pub(super) run: &'a CrawlRun,
+    pub(super) admission: &'a mut Admission,
+    pub(super) state: &'a mut RunState,
+    pub(super) in_flight: &'a crate::progress::SharedInFlight,
+    pub(super) pending: &'a mut Vec<PendingRateLimitRetry>,
+    pub(super) synced_commits: &'a mut watch::Receiver<u64>,
+    pub(super) halting: bool,
+    pub(super) writer_closed: bool,
+}
+
 /// Releases any pending `crawl.retry.rate_limit` items whose durable batch has
 /// synced (`synced_commits > written_commits`), or withholds and restores
 /// `Blocked(RateLimit)` when timely proof fails (deadline, stop, storage fault,
 /// or closed writer) without forcing a flush (ADR 0118; #4851).
-pub(super) async fn resolve_pending_rate_limit(
-    run: &CrawlRun,
-    admission: &mut Admission,
-    state: &mut RunState,
-    in_flight: &crate::progress::SharedInFlight,
-    pending: &mut Vec<PendingRateLimitRetry>,
-    synced_commits: &mut watch::Receiver<u64>,
-    halting: bool,
-    writer_closed: bool,
-) {
+pub(super) async fn resolve_pending_rate_limit(args: ResolvePendingRateLimitArgs<'_>) {
+    let ResolvePendingRateLimitArgs {
+        run,
+        admission,
+        state,
+        in_flight,
+        pending,
+        synced_commits,
+        halting,
+        writer_closed,
+    } = args;
     if pending.is_empty() {
         return;
     }

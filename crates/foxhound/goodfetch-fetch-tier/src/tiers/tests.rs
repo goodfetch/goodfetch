@@ -2573,12 +2573,14 @@ fn replace_body_updates_live_browser_response_and_skips_document_write_for_non_d
         tiers.served.learn_browser_not_document(
             &hand_over,
             &bin_page,
-            "application/octet-stream".to_owned(),
-            "req-bin".to_owned(),
-            "https://example.test/bin".to_owned(),
-            bytes::Bytes::from_static(b"orig"),
-            Arc::clone(&live.browser),
-            false,
+            super::served::NotDocument::new(
+                "application/octet-stream".to_owned(),
+                "req-bin".to_owned(),
+                "https://example.test/bin".to_owned(),
+                bytes::Bytes::from_static(b"orig"),
+                Arc::clone(&live.browser),
+                false,
+            ),
         );
         let replacement = vec![0xFF, 0x00, 0x42];
         tiers

@@ -267,6 +267,25 @@ pub(in crate::tiers) struct NotDocument {
 }
 
 impl NotDocument {
+    pub(in crate::tiers) fn new(
+        content_type: String,
+        request_id: String,
+        url: String,
+        body: Bytes,
+        run: Arc<BrowserRun>,
+        selected_pdf: bool,
+    ) -> Self {
+        let selected_pdf =
+            selected_pdf.then(|| SelectedPdf::new(url, body.clone(), Arc::clone(&run)));
+        Self {
+            content_type,
+            request_id,
+            body,
+            run,
+            selected_pdf,
+        }
+    }
+
     pub(in crate::tiers) fn content_type(&self) -> &str {
         &self.content_type
     }
@@ -992,22 +1011,8 @@ impl Served {
         &self,
         hand_over: &HandOver,
         page_id: &PageId,
-        content_type: String,
-        request_id: String,
-        url: String,
-        body: Bytes,
-        run: Arc<BrowserRun>,
-        selected_pdf: bool,
+        not_document: NotDocument,
     ) {
-        let selected_pdf =
-            selected_pdf.then(|| SelectedPdf::new(url, body.clone(), Arc::clone(&run)));
-        let not_document = NotDocument {
-            content_type,
-            request_id,
-            body,
-            run,
-            selected_pdf,
-        };
         self.learn_browser(hand_over, page_id, |read| {
             read.not_document = Some(not_document);
         });

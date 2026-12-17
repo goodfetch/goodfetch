@@ -377,24 +377,19 @@ impl Decoded {
                 // The formats read a copy of the tree, before the Page
                 // signature takes it as served.
                 let formats = formats_of(Some(&tree));
-                let (untouched, kept) = if own {
-                    let signed = |tree| {
-                        goodfetch_extractor::page_signature_of(
-                            tree,
-                            &goodfetch_extractor::Document {
-                                html: &html,
-                                url: &url,
-                                base_url: &base_url,
-                                serialization: goodfetch_extractor::Serialization::Served,
-                            },
-                            chosen_extractor(&run.identity, extractor).extractor(),
-                            work,
-                        )
-                    };
-                    readers.read(tree, (&url, &base_url), (signed, work))
-                } else {
-                    (untouched::Read::default(), Some(tree))
-                };
+                let (untouched, kept) = read_untouched_tree(
+                    tree,
+                    own,
+                    &UntouchedTreeContext {
+                        html: &html,
+                        url: &url,
+                        base_url: &base_url,
+                        run,
+                        extractor,
+                        readers,
+                        work,
+                    },
+                );
                 (use_signals, untouched, kept.map(KeptFrom::Tree), formats)
             }
             Untouched::Streamed(streamed) => (
@@ -449,6 +444,41 @@ impl Decoded {
             response,
         }
     }
+}
+
+struct UntouchedTreeContext<'a> {
+    html: &'a str,
+    url: &'a str,
+    base_url: &'a str,
+    run: &'a Arc<BrowserRun>,
+    extractor: Option<BuiltIn>,
+    readers: &'a UntouchedReaders,
+    work: &'a CountedWork,
+}
+
+fn read_untouched_tree(
+    tree: goodfetch_counted_work::ParsedHtml,
+    own: bool,
+    ctx: &UntouchedTreeContext<'_>,
+) -> (untouched::Read, Option<goodfetch_counted_work::ParsedHtml>) {
+    if !own {
+        return (untouched::Read::default(), Some(tree));
+    }
+    let signed = |tree| {
+        goodfetch_extractor::page_signature_of(
+            tree,
+            &goodfetch_extractor::Document {
+                html: ctx.html,
+                url: ctx.url,
+                base_url: ctx.base_url,
+                serialization: goodfetch_extractor::Serialization::Served,
+            },
+            chosen_extractor(&ctx.run.identity, ctx.extractor).extractor(),
+            ctx.work,
+        )
+    };
+    ctx.readers
+        .read(tree, (ctx.url, ctx.base_url), (signed, ctx.work))
 }
 
 /// Runs read-ahead Block classification when `ahead` provides a classifier,

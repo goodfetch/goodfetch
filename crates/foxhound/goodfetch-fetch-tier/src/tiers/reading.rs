@@ -129,12 +129,14 @@ impl BrowserReader {
         self.served.learn_browser_not_document(
             &self.hand_over,
             document.page_id,
-            essence,
-            document.request_id.to_owned(),
-            document.url.to_owned(),
-            Bytes::copy_from_slice(body),
-            Arc::clone(self.hand_over.run()),
-            selected_pdf,
+            super::served::NotDocument::new(
+                essence,
+                document.request_id.to_owned(),
+                document.url.to_owned(),
+                Bytes::copy_from_slice(body),
+                Arc::clone(self.hand_over.run()),
+                selected_pdf,
+            ),
         );
         Reading::Stop
     }

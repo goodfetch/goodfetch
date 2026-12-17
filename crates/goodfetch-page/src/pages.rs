@@ -1323,7 +1323,7 @@ struct SettledNav {
 /// Adds the handlers of the page's reads, `page.content`, `page.formats` and `page.read`.
 fn with_page_read_handlers(contribution: Contribution, pages: &Pages) -> Contribution {
     let (content, formatting, reading) = (pages.clone(), pages.clone(), pages.clone());
-    contribution
+    let contribution = contribution
         .with_handler(Handler::new(
             &PAGE_CONTENT,
             move |params: PageContentParams, context: CallContext| {
@@ -1344,7 +1344,8 @@ fn with_page_read_handlers(contribution: Contribution, pages: &Pages) -> Contrib
                 let pages = reading.clone();
                 async move { pages.read_fields(params, &context).await }
             },
-        ))
+        ));
+    crate::convert::with_convert_handler(contribution)
 }
 
 /// Answers `call`, a call of the operation named first, from a Client

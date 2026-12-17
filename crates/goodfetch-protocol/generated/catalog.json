@@ -589,6 +589,45 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "Offline conversion bytes had no BOM, forced `encoding`, recognized `Content-Type` charset, or in-body declaration, and are not valid UTF-8. Conversion never guesses or launches a browser. Supply `encoding` explicitly.",
+      "details": {
+        "$ref": "#/$defs/ConvertEncodingUnresolvedDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "convert_encoding_unresolved",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The supplied content type is unsupported, the requested output formats are incompatible (such as PDF Markdown combined with HTML), requested local OCR assets are unavailable, or `encoding`/`base_url` is invalid.",
+      "details": {
+        "$ref": "#/$defs/ConvertFormatUnsupportedDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "convert_format_unsupported",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "Supplied conversion input could not be decoded or parsed: invalid Base64, unreadable/corrupt document, safety limit exceeded, or invalid field selector.",
+      "details": {
+        "$ref": "#/$defs/ConvertInputInvalidDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "convert_input_invalid",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
       "description": "A crawl started with `workers > 1` cannot be imported by an extra worker process: it was defined inside a function rather than at module level, no module was named, or the named module or export does not yield a `Crawl`. Nothing was started. Define the `Crawl` at module level or name `module`.",
       "details": {
         "$ref": "#/$defs/CrawlNotImportableDetails"
@@ -5394,6 +5433,25 @@
       "reach": "sdk_only",
       "result": {
         "$ref": "#/$defs/DialogAnswered"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Converts caller-supplied Base64 bytes (HTML or PDF) offline into text, Markdown, fields, or per-page/layout views with zero network, browser, Run, or persistence.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "document.convert",
+      "params": {
+        "$ref": "#/$defs/ConvertParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/ConvertResult"
       },
       "stability": "experimental"
     },

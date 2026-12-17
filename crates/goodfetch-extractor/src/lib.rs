@@ -13,6 +13,7 @@ mod blocks;
 mod canonical;
 mod character_references;
 mod contacts;
+pub mod convert;
 mod extractor;
 pub mod fields;
 mod formats;
@@ -35,6 +36,7 @@ mod whitespace;
 
 pub use canonical::{canonical_url, is_canonical_link};
 pub use character_references::{decode_attribute_value, decode_text};
+pub use convert::{ConvertError, ConvertInput, convert_bytes};
 pub use extractor::{
     Attempts, BuiltIn, Chosen, DOM_SMOOTHIE_EXTRACTOR_VERSION, Extractor, ExtractorIdentity, Found,
     MainText, TRAFILATURA_EXTRACTOR_VERSION,

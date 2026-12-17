@@ -32,6 +32,8 @@ import {
   RecordingInvalidError,
   ReplayNotAllowedError,
   type CollieOperationTypes,
+  type ConvertParams,
+  type ConvertResult,
   type DaemonEndpoint,
   type EdgeRuntime,
   type HelloParams,
@@ -886,6 +888,18 @@ export class ClientConnection implements AsyncDisposable {
       ...(keys === undefined ? {} : { keys: [...keys] }),
       ...(project === undefined ? {} : { project }),
     });
+  }
+
+  /**
+   * Converts caller-supplied Base64 bytes (HTML or PDF) offline into text,
+   * Markdown, fields, or per-page/layout views with zero network, browser,
+   * Run, or persistence.
+   *
+   * @experimental
+   */
+  convert(params: ConvertParams, options: CallOptions = {}): Promise<ConvertResult> {
+    this.#openOrThrow("document.convert");
+    return this.#operations.documentConvert(params, options);
   }
 
   /**

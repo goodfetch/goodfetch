@@ -9,8 +9,8 @@ use crate::catalog::{
     SharedType, Yielding,
 };
 use crate::{
-    accounts, audit, block, browser_cache, checkpoint, connection, daemon, dns, download, effect,
-    egress, engine, events, executables, foxhound, governor, group, hook, hostile_input,
+    accounts, audit, block, browser_cache, checkpoint, connection, convert, daemon, dns, download,
+    effect, egress, engine, events, executables, foxhound, governor, group, hook, hostile_input,
     http_listener, key_value_store, live_view, log, mcp, model, needs_you, notifications, ops,
     page, plugin, politeness, recipe, response_cache, response_limits, run, run_trace, sample,
     schedule, schema_validator, secrets, security, settings, site_preferences, skills, storage,
@@ -18,8 +18,9 @@ use crate::{
 };
 
 /// Every module that defines entries.
-pub const MODULES: [&Entries; 99] = [
+pub const MODULES: [&Entries; 100] = [
     &connection::ENTRIES,
+    &convert::ENTRIES,
     &log::ENTRIES,
     &mcp::ENTRIES,
     &daemon::ENTRIES,

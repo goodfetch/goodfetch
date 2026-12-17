@@ -61,6 +61,11 @@ export type CollieWireType =
   | "ContinuationNotFoundDetails"
   | "ContinuationOwnerLostDetails"
   | "ContinuationReadCancelledDetails"
+  | "ConvertEncodingUnresolvedDetails"
+  | "ConvertFormatUnsupportedDetails"
+  | "ConvertFormats"
+  | "ConvertParams"
+  | "ConvertResult"
   | "Cookie"
   | "CpuReading"
   | "DaemonSetupResult"
@@ -74,6 +79,7 @@ export type CollieWireType =
   | "DialogAlreadyHandledDetails"
   | "DialogDismissParams"
   | "DialogHandleParams"
+  | "DocumentPage"
   | "DomainCookieExpiry"
   | "DownloadProgress"
   | "DownloadSaveAsParams"
@@ -141,6 +147,7 @@ export type CollieWireType =
   | "KindConcurrency"
   | "KindUsage"
   | "LastRead"
+  | "LayoutBlock"
   | "LeadEpochStaleDetails"
   | "Limit"
   | "LimitNotUnderstoodDetails"
@@ -446,6 +453,11 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "ContinuationNotFoundDetails": f("uncertain_effect"),
     "ContinuationOwnerLostDetails": f("uncertain_effect"),
     "ContinuationReadCancelledDetails": f("continuation_id", "expires_at"),
+    "ConvertEncodingUnresolvedDetails": f("content_type"),
+    "ConvertFormatUnsupportedDetails": f("content_type"),
+    "ConvertFormats": f("per_page_markdown"),
+    "ConvertParams": f("base_url", "content_type", ["formats", t("ConvertFormats")], "max_bytes"),
+    "ConvertResult": f("base_url", "content_type", "encoding_source", "main_content", ["metadata", t("Metadata")], ["pages", i(t("DocumentPage"))], "raw_bytes_length", ["tables", i(t("Table"))], "text_status"),
     "Cookie": f(["expires", "time"], "http_only", "same_site"),
     "CpuReading": f("tokio_busy"),
     "DaemonSetupResult": f(["completed_at", "time"]),
@@ -459,6 +471,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "DialogAlreadyHandledDetails": f("dialog_id"),
     "DialogDismissParams": f("dialog_id"),
     "DialogHandleParams": f(["dialog", t("Dialog")], "dialog_id", "page_id"),
+    "DocumentPage": f(["layout", i(t("LayoutBlock"))], "omission_reason"),
     "DomainCookieExpiry": f(["earliest_expiry", "time"]),
     "DownloadProgress": f("received_bytes", "total_bytes"),
     "DownloadSaveAsParams": f("download_id"),
@@ -526,6 +539,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "KindConcurrency": f("in_use"),
     "KindUsage": f("usage_kind"),
     "LastRead": f("engine_instance"),
+    "LayoutBlock": f("font_size_centipt", "height_centipt", "width_centipt", "x_centipt", "y_centipt"),
     "LeadEpochStaleDetails": f("highest_lead_epoch", "lead_epoch"),
     "Limit": f("must_understand", ["period", t("Period")], "set_by", "usage_kind"),
     "LimitNotUnderstoodDetails": f(["limit", t("Limit")]),
@@ -786,6 +800,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "connection.set_log_level": t("SetLogLevelParams"),
     "dialog.accept": t("DialogAcceptParams"),
     "dialog.dismiss": t("DialogDismissParams"),
+    "document.convert": t("ConvertParams"),
     "download.save_as": t("DownloadSaveAsParams"),
     "effect.close": t("EffectCloseParams"),
     "effect.open": t("EffectOpenParams"),
@@ -927,6 +942,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "daemon.setup": t("DaemonSetupResult"),
     "daemon.status": t("DaemonState"),
     "daemon.stop": t("DaemonStopping"),
+    "document.convert": t("ConvertResult"),
     "effect.close": t("EffectClosed"),
     "effect.open": t("EffectOpened"),
     "engine.info": t("EngineInfo"),

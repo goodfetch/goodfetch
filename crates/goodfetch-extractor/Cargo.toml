@@ -12,8 +12,10 @@ autobenches = false
 
 [dependencies]
 dom_query.workspace = true
+encoding_rs.workspace = true
 fixed_decimal.workspace = true
 goodfetch-counted-work.workspace = true
+goodfetch-encoding.workspace = true
 dom_smoothie.workspace = true
 goodfetch-protocol.workspace = true
 html5ever.workspace = true

@@ -39,6 +39,14 @@ form = "round_trip"
 
 [[member]]
 crate = "goodfetch-collie-client"
+receiver = "ClientConnection"
+member = "convert"
+entry = "document.convert"
+words = ["convert"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-collie-client"
 receiver = "Connection"
 member = "start"
 entry = "run.start"
@@ -67,6 +75,14 @@ receiver = "Connection"
 member = "explain_settings"
 entry = "config.explain"
 words = ["explain", "settings"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Connection"
+member = "convert"
+entry = "document.convert"
+words = ["convert"]
 form = "round_trip"
 
 [[member]]
@@ -257,6 +273,14 @@ form = "round_trip"
 
 [[member]]
 crate = "goodfetch-collie-client"
+receiver = "blocking::ClientConnection"
+member = "convert"
+entry = "document.convert"
+words = ["convert"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-collie-client"
 receiver = "blocking::Connection"
 member = "start"
 entry = "run.start"
@@ -285,6 +309,14 @@ receiver = "blocking::Connection"
 member = "explain_settings"
 entry = "config.explain"
 words = ["explain", "settings"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::Connection"
+member = "convert"
+entry = "document.convert"
+words = ["convert"]
 form = "round_trip"
 
 [[member]]

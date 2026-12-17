@@ -28,6 +28,7 @@ mod clean_up_versions;
 mod code_sources;
 mod consent;
 mod consent_walls;
+mod convert;
 mod dialogs;
 pub mod document_request;
 mod egress_relay;

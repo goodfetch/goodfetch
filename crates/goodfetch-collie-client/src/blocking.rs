@@ -11,6 +11,7 @@ use std::future::IntoFuture;
 use std::path::Path;
 use std::time::Duration;
 
+use goodfetch_protocol::convert::{ConvertParams, ConvertResult};
 use goodfetch_protocol::page::events::PageRequest;
 use goodfetch_protocol::page::read::{PageRead, PageReadParams};
 use goodfetch_protocol::run::{CatalogTarget, RunId, RunProgress, RunReport};
@@ -193,6 +194,18 @@ impl ClientConnection {
         Query::new(self.0.explain_settings(), self.0.core().runtime())
     }
 
+    /// Converts caller-supplied Base64 bytes (HTML or PDF) offline into text,
+    /// Markdown, fields, or per-page/layout views with zero network, browser,
+    /// Run, or persistence.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn convert(&self, params: &ConvertParams) -> Call<ConvertResult> {
+        Call {
+            call: self.0.convert(params),
+            runtime: self.0.core().runtime(),
+        }
+    }
+
     /// The save of a file to the program's `path`, as
     /// [`crate::ClientConnection::save_file`]'s, which `send()` sends.
     pub fn save_file<T>(
@@ -366,6 +379,13 @@ pub trait Connection {
     /// What the connection runs with, as
     /// [`crate::Connection::explain_settings`] says, which `send()` asks.
     fn explain_settings(&self) -> Query<SettingsExplanation, ConfigExplainParams>;
+
+    /// Converts caller-supplied Base64 bytes (HTML or PDF) offline into text,
+    /// Markdown, fields, or per-page/layout views with zero network, browser,
+    /// Run, or persistence.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    fn convert(&self, params: &ConvertParams) -> Call<ConvertResult>;
 
     /// Closes the connection as [`crate::Connection::close`] does, and
     /// returns once it is closed.

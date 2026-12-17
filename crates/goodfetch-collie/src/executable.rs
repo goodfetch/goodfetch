@@ -111,6 +111,7 @@ pub mod catalog_commands;
 mod certs;
 mod command_line;
 mod config;
+mod convert;
 mod daemon;
 mod daemon_command;
 mod doctor;
@@ -231,6 +232,8 @@ enum Command {
         #[command(flatten)]
         _colour: ColourFlag,
     },
+    /// Converts a local file or stdin offline through the selected engine.
+    Convert(convert::Arguments),
     /// Checks the installation: Goodfetch home, the installed executables,
     /// the Daemon, the version it runs and the browser build a Run
     /// launches, with a fix for each finding not in order, and writes a
@@ -1078,6 +1081,9 @@ fn run(
         }
         Command::Config { command, .. } => {
             config_command(command, (engine, dependencies), &machine, human)
+        }
+        Command::Convert(arguments) => {
+            convert::run(arguments, engine, dependencies, &machine, human)
         }
         Command::Doctor {
             json, include_urls, ..

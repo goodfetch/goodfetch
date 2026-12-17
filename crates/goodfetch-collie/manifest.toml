@@ -37,6 +37,14 @@ form = "round_trip"
 
 [[member]]
 crate = "goodfetch-collie"
+receiver = "Collie"
+member = "convert"
+entry = "document.convert"
+words = ["convert"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-collie"
 receiver = "blocking::Collie"
 member = "start"
 entry = "run.start"
@@ -65,4 +73,12 @@ receiver = "blocking::Collie"
 member = "explain_settings"
 entry = "config.explain"
 words = ["explain", "settings"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "blocking::Collie"
+member = "convert"
+entry = "document.convert"
+words = ["convert"]
 form = "round_trip"

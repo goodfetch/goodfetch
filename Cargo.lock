@@ -3550,9 +3550,11 @@ version = "0.0.0"
 dependencies = [
  "dom_query",
  "dom_smoothie",
+ "encoding_rs",
  "fixed_decimal",
  "goodfetch-counted-work",
  "goodfetch-dev-workspace-hack",
+ "goodfetch-encoding",
  "goodfetch-protocol",
  "goodfetch-sync",
  "goodfetch-test-support",

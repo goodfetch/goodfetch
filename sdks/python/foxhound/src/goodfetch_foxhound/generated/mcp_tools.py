@@ -608,6 +608,7 @@ FOXHOUND_MCP_PROFILES: dict[FoxhoundMcpProfile, tuple[str, ...]] = {
         "dataset_page",
         "dataset_query",
         "dataset_search",
+        "document_convert",
         "engine_info",
         "group_init",
         "group_join",

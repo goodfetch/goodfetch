@@ -153,6 +153,14 @@ pub struct Measured {
 /// the rules changed it.
 #[expect(
     clippy::disallowed_methods,
+    reason = "ADR 0138: single HTML parse for offline conversion sharing formats and fields"
+)]
+pub(crate) fn parse_html_document(work: &CountedWork, html: &str) -> ParsedHtml {
+    work.parse_html(Row::PageParses, html)
+}
+
+#[expect(
+    clippy::disallowed_methods,
     reason = "ADR 0138: the formats read's one tree, for a caller that kept none of the page's"
 )]
 pub fn measured_formats(

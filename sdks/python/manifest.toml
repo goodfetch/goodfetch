@@ -44,6 +44,14 @@ form = "round_trip"
 
 [[member]]
 package = "goodfetch_collie"
+receiver = "Collie"
+member = "convert"
+entry = "document.convert"
+words = ["convert"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_collie"
 receiver = "AsyncCollie"
 member = "start"
 entry = "run.start"
@@ -72,6 +80,14 @@ receiver = "AsyncCollie"
 member = "explain_settings"
 entry = "config.explain"
 words = ["explain", "settings"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "AsyncCollie"
+member = "convert"
+entry = "document.convert"
+words = ["convert"]
 form = "round_trip"
 
 [[member]]
@@ -108,6 +124,14 @@ form = "round_trip"
 
 [[member]]
 package = "goodfetch_collie"
+receiver = "Connection"
+member = "convert"
+entry = "document.convert"
+words = ["convert"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_collie"
 receiver = "AsyncConnection"
 member = "start"
 entry = "run.start"
@@ -136,6 +160,14 @@ receiver = "AsyncConnection"
 member = "explain_settings"
 entry = "config.explain"
 words = ["explain", "settings"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "AsyncConnection"
+member = "convert"
+entry = "document.convert"
+words = ["convert"]
 form = "round_trip"
 
 [[member]]
@@ -536,6 +568,14 @@ form = "round_trip"
 
 [[member]]
 package = "goodfetch_foxhound"
+receiver = "Foxhound"
+member = "convert"
+entry = "document.convert"
+words = ["convert"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_foxhound"
 receiver = "AsyncFoxhound"
 member = "start"
 entry = "run.start"
@@ -796,6 +836,14 @@ receiver = "AsyncFoxhound"
 member = "explain_settings"
 entry = "config.explain"
 words = ["explain", "settings"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncFoxhound"
+member = "convert"
+entry = "document.convert"
+words = ["convert"]
 form = "round_trip"
 
 [[member]]
@@ -1202,6 +1250,14 @@ receiver = "ClientConnection"
 member = "explain_settings"
 entry = "config.explain"
 words = ["explain", "settings"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_collie_client.connection"
+receiver = "ClientConnection"
+member = "convert"
+entry = "document.convert"
+words = ["convert"]
 form = "round_trip"
 
 [[unreached]]

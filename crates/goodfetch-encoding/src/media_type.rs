@@ -40,5 +40,20 @@ pub fn content_type(value: &str) -> (String, Option<&str>) {
     (essence, charset)
 }
 
+/// The essences a `Content-Type` names no usable type by, beside an empty one
+/// and one with no slash: the body is sniffed instead (ADR 0119).
+const UNKNOWN_ESSENCES: [&str; 3] = ["*/*", "unknown/unknown", "application/unknown"];
+
+/// Returns `header` when it names a usable MIME type (`type/subtype` outside
+/// `UNKNOWN_ESSENCES`); returns `None` when absent or unusable so the body is
+/// sniffed. A declared `application/octet-stream` stays declared.
+#[must_use]
+pub fn declared_content_type(header: Option<&str>) -> Option<&str> {
+    header.filter(|value| {
+        let (essence, _) = content_type(value);
+        essence.contains('/') && !UNKNOWN_ESSENCES.contains(&essence.as_str())
+    })
+}
+
 #[cfg(test)]
 mod tests;

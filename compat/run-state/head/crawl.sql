@@ -289,6 +289,12 @@ CREATE TABLE pool_tiers (
             state TEXT NOT NULL DEFAULT 'base'
         ) STRICT;
 INSERT INTO "pool_tiers" VALUES('guarded.test','none',1,'base');
+CREATE TABLE rate_limit_retries (
+            work_item TEXT NOT NULL PRIMARY KEY,
+            retried_from INTEGER NOT NULL,
+            recovery_attempt INTEGER NOT NULL
+        ) STRICT;
+INSERT INTO "rate_limit_retries" VALUES('21',0,2);
 CREATE TABLE record_counts (
             dataset TEXT NOT NULL PRIMARY KEY,
             committed INTEGER NOT NULL,

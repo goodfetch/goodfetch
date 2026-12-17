@@ -52736,6 +52736,29 @@
         "arrived_in": "0.1",
         "authority": "every",
         "clearable": false,
+        "default": false,
+        "deprecated": null,
+        "description": "Retry a plain document GET once when blocked on a live site 429: `false`.",
+        "fixed_for_run": false,
+        "name": "crawl.retry.rate_limit",
+        "product": "foxhound",
+        "products": [
+          "foxhound"
+        ],
+        "scopes": [
+          "connection",
+          "run"
+        ],
+        "value": {
+          "type": "boolean"
+        },
+        "weakening": null,
+        "weakens": false
+      },
+      {
+        "arrived_in": "0.1",
+        "authority": "every",
+        "clearable": false,
         "default": 0.5,
         "deprecated": null,
         "description": "Maximum share of a domain's starts revisits may take while first visits wait on that domain in a Continuous crawl (0.0 to 1.0, `0.5` by default). Accepted on a batch crawl, where `config explain` marks it inactive.",
@@ -55384,6 +55407,29 @@
             "after"
           ],
           "type": "object"
+        },
+        "weakening": null,
+        "weakens": false
+      },
+      {
+        "arrived_in": "0.1",
+        "authority": "every",
+        "clearable": false,
+        "default": false,
+        "deprecated": null,
+        "description": "Prohibits every browser invocation, executable discovery, `--version` probe, download and wall probe for the Run, forcing HTTP across every scope. Off by default with zero added work; rejects browser-requiring policies before dispatch and fails later browser needs with `browser_required`.",
+        "fixed_for_run": false,
+        "name": "fetch.strict_http",
+        "product": "foxhound",
+        "products": [
+          "foxhound"
+        ],
+        "scopes": [
+          "connection",
+          "run"
+        ],
+        "value": {
+          "type": "boolean"
         },
         "weakening": null,
         "weakens": false

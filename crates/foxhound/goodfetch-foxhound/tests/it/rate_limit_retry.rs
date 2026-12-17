@@ -163,7 +163,7 @@ fn handle_connection(
         *entry
     };
 
-    if path == "/robots.txt" && host == "robots503.example.test" {
+    if path == "/robots.txt" && host == "robots503.test" {
         let resp =
             "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         let _ = stream.write_all(resp.as_bytes());
@@ -171,13 +171,13 @@ fn handle_connection(
         return;
     }
 
-    if let Some(rest) = path.strip_prefix("/chain/")
+    if let Some((prefix, rest)) = path.strip_prefix("/chain-").and_then(|s| s.split_once('/'))
         && let Ok(remaining) = rest.parse::<usize>()
     {
         if remaining > 0 {
             let next = remaining - 1;
             let resp = format!(
-                "HTTP/1.1 302 Found\r\nLocation: http://{host}:{port}/chain/{next}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                "HTTP/1.1 302 Found\r\nLocation: http://{host}:{port}/chain-{prefix}/{next}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             );
             let _ = stream.write_all(resp.as_bytes());
         } else {
@@ -210,7 +210,7 @@ fn handle_connection(
                 let _ = stream.write_all(resp.as_bytes());
             }
         }
-        "/always-429" | "/post-429" | "/rewritten-429" | "/handled-429" => {
+        "/always-429" | "/post-429" | "/rewritten-429" | "/handled-429" | "/handled-429-pass" => {
             let body = "<html><body><h1>429-body</h1></body></html>";
             let resp = format!(
                 "HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -234,20 +234,20 @@ fn handle_connection(
             // Wait until both lead hops (a->b and b->a) are in flight concurrently.
             abba_barrier.wait();
             let resp = format!(
-                "HTTP/1.1 302 Found\r\nLocation: http://b.example.test:{port}/abba-b-done\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                "HTTP/1.1 302 Found\r\nLocation: http://abba-b.test:{port}/abba-b-done\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             );
             let _ = stream.write_all(resp.as_bytes());
         }
         "/abba-b" => {
             abba_barrier.wait();
             let resp = format!(
-                "HTTP/1.1 302 Found\r\nLocation: http://a.example.test:{port}/abba-a-done\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                "HTTP/1.1 302 Found\r\nLocation: http://abba-a.test:{port}/abba-a-done\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             );
             let _ = stream.write_all(resp.as_bytes());
         }
         "/redir-to-429" => {
             let resp = format!(
-                "HTTP/1.1 302 Found\r\nLocation: http://answering.example.test:{port}/long-429\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                "HTTP/1.1 302 Found\r\nLocation: http://answering-site.test:{port}/long-429\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             );
             let _ = stream.write_all(resp.as_bytes());
         }
@@ -261,7 +261,7 @@ fn handle_connection(
         }
         "/auth-redirect" => {
             let resp = format!(
-                "HTTP/1.1 302 Found\r\nLocation: http://auth-b.example.test:{port}/auth-check\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                "HTTP/1.1 302 Found\r\nLocation: http://auth-b.test:{port}/auth-check\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             );
             let _ = stream.write_all(resp.as_bytes());
         }
@@ -361,7 +361,7 @@ fn code_free_run(
 fn outcome_for<'a>(outcomes: &'a [Value], url: &str) -> &'a Value {
     outcomes
         .iter()
-        .find(|o| o["request"]["url"].as_str() == Some(url))
+        .rfind(|o| o["request"]["url"].as_str() == Some(url))
         .unwrap_or_else(|| panic!("missing outcome for {url}: {outcomes:?}"))
 }
 
@@ -443,7 +443,9 @@ fn rate_limit_retry_recovers_plain_get_429_and_enforces_qualifications() {
     assert_eq!(outcome_for(&out_m0, &max0_url)["kind"], "blocked");
     assert_eq!(fixture.count("rl.example.test", "/retry-max-0"), 1);
 
-    // 4. `crawl.handle_statuses: [429]` hands 429 to handler without rate-limit retry.
+    // 4. `crawl.handle_statuses: [429]` excludes 429 from `crawl.retry.rate_limit`
+    //    (both with default block classification on, and with `block_classification: false`
+    //    where the 429 reaches the handler and succeeds).
     let handled_url = fixture.url("rl.example.test", "/handled-429");
     let (fin_h429, out_h429) = code_free_run(
         &mut engine,
@@ -460,8 +462,34 @@ fn rate_limit_retry_recovers_plain_get_429_and_enforces_qualifications() {
         ),
     );
     assert_eq!(fin_h429["result"]["lifecycle"], "finished", "{fin_h429}");
-    assert_eq!(outcome_for(&out_h429, &handled_url)["kind"], "succeeded");
+    assert_eq!(outcome_for(&out_h429, &handled_url)["kind"], "blocked");
     assert_eq!(fixture.count("rl.example.test", "/handled-429"), 1);
+
+    let handled_pass_url = fixture.url("rl.example.test", "/handled-429-pass");
+    let (fin_h429_pass, out_h429_pass) = code_free_run(
+        &mut engine,
+        "rl-handled-429-pass",
+        &[json!({ "url": handled_pass_url, "label": "page" })],
+        &base_settings(
+            &hosts,
+            json!({
+                "fetch": { "strict_http": true, "block_classification": false },
+                "crawl": {
+                    "retry": { "max": 1, "rate_limit": true },
+                    "handle_statuses": [429],
+                }
+            }),
+        ),
+    );
+    assert_eq!(
+        fin_h429_pass["result"]["lifecycle"], "finished",
+        "{fin_h429_pass}"
+    );
+    assert_eq!(
+        outcome_for(&out_h429_pass, &handled_pass_url)["kind"],
+        "succeeded"
+    );
+    assert_eq!(fixture.count("rl.example.test", "/handled-429-pass"), 1);
 
     // 5. Cut 429 fails as `response_truncated` (NOT rate-limit retry) AND retains
     //    its trusted `Retry-After` wait so subsequent work on `cut.example.test`
@@ -608,10 +636,10 @@ fn rate_limit_retry_withholds_unproved_sync_never_and_keeps_manual_retry_distinc
     let retried = engine.call(
         "retry-manual",
         "run.retry_failed",
-        &json!({ "run_id": "rl-unproved", "blocked": true }),
+        &json!({ "run_id": "rl-unproved", "blocked": true, "settings": settings }),
         &mut |_| None,
     );
-    assert_eq!(retried["result"]["retried"], 1, "{retried}");
+    assert_eq!(retried["result"]["readmitted"], 1, "{retried}");
     let finished2 = engine.call(
         "finish-after-manual",
         "run.finish",
@@ -644,22 +672,27 @@ fn rate_limit_retry_withholds_unproved_sync_never_and_keeps_manual_retry_distinc
 fn rate_limit_retry_cross_domain_abba_answering_domain_and_redirect_invariants() {
     let fixture = RateLimitFixture::start();
     let hosts = [
-        "a.example.test",
-        "b.example.test",
-        "origin.example.test",
-        "answering.example.test",
-        "chain.example.test",
-        "auth-a.example.test",
-        "auth-b.example.test",
-        "robots503.example.test",
+        "abba-a.test",
+        "abba-b.test",
+        "origin-site.test",
+        "answering-site.test",
+        "chain-site.test",
+        "auth-a.test",
+        "auth-b.test",
+        "robots503.test",
     ];
     let env = TestEnv::new();
-    let mut engine = attached_with(&env, Some(Duration::from_secs(60)), |_| {});
+    // Ensure at least two concurrent HTTP fetches even under host load so the
+    // AB-BA redirect barrier can synchronize both hop-0 requests simultaneously.
+    env.user_configuration("governor.http.floor = 4\ngovernor.http.ceiling = 4\n");
+    let mut engine = attached_with(&env, Some(Duration::from_secs(60)), |command| {
+        command.env("GF_TEST_RL_TOKEN", "hop-check-secret");
+    });
 
     // 1. Bug 1: AB-BA cross-domain redirects at concurrency 1 with barrier forcing
     //    simultaneous hop-0 flight must release lead permits and finish cleanly.
-    let abba_a = fixture.url("a.example.test", "/abba-a");
-    let abba_b = fixture.url("b.example.test", "/abba-b");
+    let abba_a = fixture.url("abba-a.test", "/abba-a");
+    let abba_b = fixture.url("abba-b.test", "/abba-b");
     let (fin_abba, out_abba) = code_free_run(
         &mut engine,
         "rl-abba",
@@ -676,6 +709,7 @@ fn rate_limit_retry_cross_domain_abba_answering_domain_and_redirect_invariants()
                 },
                 "crawl": {
                     "handler": { "concurrency": 4 },
+                    "scope": { "strategy": "all" },
                     "retry": { "max": 0 },
                 },
             }),
@@ -686,10 +720,10 @@ fn rate_limit_retry_cross_domain_abba_answering_domain_and_redirect_invariants()
     assert_eq!(outcome_for(&out_abba, &abba_b)["kind"], "succeeded");
 
     // 2. Bug 2: Answering domain across sharing Runs.
-    //    `origin.example.test/redir-to-429` redirects to `answering.example.test/long-429` (Retry-After: 3600).
-    let redir_url = fixture.url("origin.example.test", "/redir-to-429");
-    let origin_ok = fixture.url("origin.example.test", "/origin-ok");
-    let answering_held_1 = fixture.url("answering.example.test", "/answering-held-1");
+    //    `origin-site.test/redir-to-429` redirects to `answering-site.test/long-429` (Retry-After: 3600).
+    let redir_url = fixture.url("origin-site.test", "/redir-to-429");
+    let origin_ok = fixture.url("origin-site.test", "/origin-ok");
+    let answering_held_1 = fixture.url("answering-site.test", "/answering-held-1");
     let shared_settings = base_settings(
         &hosts,
         json!({
@@ -698,7 +732,10 @@ fn rate_limit_retry_cross_domain_abba_answering_domain_and_redirect_invariants()
                 "retry_after": { "max": 2000 },
                 "sharing": "shared",
             },
-            "crawl": { "retry": { "max": 0, "rate_limit": true } },
+            "crawl": {
+                "scope": { "strategy": "all" },
+                "retry": { "max": 0, "rate_limit": true },
+            },
         }),
     );
     let (fin_r1, out_r1) = code_free_run(
@@ -715,10 +752,10 @@ fn rate_limit_retry_cross_domain_abba_answering_domain_and_redirect_invariants()
     assert_eq!(
         outcome_for(&out_r1, &origin_ok)["kind"],
         "succeeded",
-        "origin.example.test must NOT be held by answering.example.test's 429"
+        "origin-site.test must NOT be held by answering-site.test's 429"
     );
 
-    // Sharing Run 2 on the same Goodfetch home observes answering.example.test's shared hold
+    // Sharing Run 2 on the same Goodfetch home observes answering-site.test's shared hold
     // and fails unsent with `response_unavailable` and `status: null`.
     let (fin_r2, out_r2) = code_free_run(
         &mut engine,
@@ -738,16 +775,16 @@ fn rate_limit_retry_cross_domain_abba_answering_domain_and_redirect_invariants()
         "held unsent request in sharing Run must report null status: {o_held}"
     );
     assert_eq!(
-        fixture.count("answering.example.test", "/answering-held-1"),
+        fixture.count("answering-site.test", "/answering-held-1"),
         0,
         "sharing Run must send zero requests to held answering domain"
     );
 
     // 3. 19 redirects default succeeds (20 requests), 20 fails with `too_many_redirects`,
     //    and cross-origin redirect strips `Authorization`.
-    let chain_19 = fixture.url("chain.example.test", "/chain/19");
-    let chain_20 = fixture.url("chain.example.test", "/chain/20");
-    let auth_start = fixture.url("auth-a.example.test", "/auth-redirect");
+    let chain_19 = fixture.url("chain-site.test", "/chain-ok/19");
+    let chain_20 = fixture.url("chain-site.test", "/chain-over/20");
+    let auth_start = fixture.url("auth-a.test", "/auth-redirect");
     let (fin_chain, out_chain) = code_free_run(
         &mut engine,
         "rl-redirects",
@@ -757,10 +794,32 @@ fn rate_limit_retry_cross_domain_abba_answering_domain_and_redirect_invariants()
             json!({
                 "url": auth_start,
                 "label": "page",
-                "headers": { "Authorization": "Bearer hop-check" },
+                "secret_headers": {
+                    "Authorization": {
+                        "form": "value",
+                        "placeholder": "api_token",
+                        "prefix": "Bearer ",
+                    }
+                },
             }),
         ],
-        &base_settings(&hosts, json!({ "crawl": { "retry": { "max": 0 } } })),
+        &base_settings(
+            &hosts,
+            json!({
+                "crawl": {
+                    "scope": { "strategy": "all" },
+                    "retry": { "max": 0 },
+                },
+                "secrets": {
+                    "placeholders": {
+                        "api_token": {
+                            "reference": "env:GF_TEST_RL_TOKEN",
+                            "domains": ["auth-a.test"],
+                        }
+                    }
+                },
+            }),
+        ),
     );
     assert_eq!(fin_chain["result"]["lifecycle"], "finished", "{fin_chain}");
     assert_eq!(outcome_for(&out_chain, &chain_19)["kind"], "succeeded");
@@ -772,15 +831,17 @@ fn rate_limit_retry_cross_domain_abba_answering_domain_and_redirect_invariants()
     let snap = fixture.snapshot();
     assert!(
         snap.iter().any(|r| {
-            r.host == "auth-a.example.test"
+            r.host == "auth-a.test"
                 && r.path == "/auth-redirect"
-                && r.headers.get("authorization").map(String::as_str) == Some("Bearer hop-check")
+                && r.headers.get("authorization").map(String::as_str)
+                    == Some("Bearer hop-check-secret")
         }),
         "first hop must send Authorization"
     );
     assert!(
         snap.iter().any(|r| {
-            r.host == "auth-b.example.test"
+            r.method == "GET"
+                && r.host == "auth-b.test"
                 && r.path == "/auth-check"
                 && !r.headers.contains_key("authorization")
         }),
@@ -788,7 +849,7 @@ fn rate_limit_retry_cross_domain_abba_answering_domain_and_redirect_invariants()
     );
 
     // 4. Fresh robots.txt returning 503 refuses the target with zero unauthorized requests.
-    let robots_page = fixture.url("robots503.example.test", "/secret-page");
+    let robots_page = fixture.url("robots503.test", "/secret-page");
     let (fin_rob, out_rob) = code_free_run(
         &mut engine,
         "rl-robots-503",
@@ -806,7 +867,7 @@ fn rate_limit_retry_cross_domain_abba_answering_domain_and_redirect_invariants()
     assert_eq!(o_rob["kind"], "skipped", "{o_rob}");
     assert_eq!(o_rob["reason"], "robots_txt", "{o_rob}");
     assert_eq!(
-        fixture.count("robots503.example.test", "/secret-page"),
+        fixture.count("robots503.test", "/secret-page"),
         0,
         "fresh robots.txt 503 must dispatch zero unauthorized origin requests"
     );

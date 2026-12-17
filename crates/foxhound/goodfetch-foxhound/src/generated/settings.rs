@@ -574,6 +574,17 @@ pub mod crawl {
                 ::goodfetch_protocol::catalog::SettingScope::Run,
             ],
         );
+
+        /// Retry a plain document GET once when blocked on a live site 429: `false`.
+        ///
+        /// `crawl.retry.rate_limit`.
+        pub const RATE_LIMIT: crate::settings::Setting<bool> = crate::settings::Setting::new(
+            "crawl.retry.rate_limit",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+            ],
+        );
     }
 
     /// The `crawl.revisit.*` settings.
@@ -1299,6 +1310,17 @@ pub mod fetch {
     /// `fetch.light_browser`.
     pub const LIGHT_BROWSER: crate::settings::Setting<bool> = crate::settings::Setting::new(
         "fetch.light_browser",
+        &[
+            ::goodfetch_protocol::catalog::SettingScope::Connection,
+            ::goodfetch_protocol::catalog::SettingScope::Run,
+        ],
+    );
+
+    /// Prohibits every browser invocation, executable discovery, `--version` probe, download and wall probe for the Run, forcing HTTP across every scope. Off by default with zero added work; rejects browser-requiring policies before dispatch and fails later browser needs with `browser_required`.
+    ///
+    /// `fetch.strict_http`.
+    pub const STRICT_HTTP: crate::settings::Setting<bool> = crate::settings::Setting::new(
+        "fetch.strict_http",
         &[
             ::goodfetch_protocol::catalog::SettingScope::Connection,
             ::goodfetch_protocol::catalog::SettingScope::Run,

@@ -158,6 +158,7 @@ const SPELLING: Spelling = {
       enginePanicked: "engine_panicked",
       handlerFailed: "handler_failed",
       max: "max",
+      rateLimit: "rate_limit",
     }],
     revisit: ["revisit", {
       domainShare: "domain_share",
@@ -304,6 +305,7 @@ const SPELLING: Spelling = {
       count: "count",
       refreshAfter: "refresh_after",
     }],
+    strictHTTP: "strict_http",
     tier: "tier",
     tierRace: "tier_race",
   }],

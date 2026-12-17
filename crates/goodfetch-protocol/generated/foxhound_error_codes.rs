@@ -55,6 +55,11 @@ pub const DATASET_UNKNOWN: ErrorCode = ErrorCode::from_static("dataset_unknown")
 /// The call would stage an output with its attempt (an enqueue, a seed added through `ctx.run`, a Record or a Key-value store write through `ctx.run`) while a declared Effect's body runs in that attempt. A re-run that finds the Effect in the Effect journal does not run the body again, so the output would be lost for good; nothing was staged. The details' `fix` says to stage it after the declaration, from the output the body returned.
 pub const EFFECT_STAGING_REFUSED: ErrorCode = ErrorCode::from_static("effect_staging_refused");
 
+/// `export_selection_changed`, in the `unavailable` group, not retryable.
+///
+/// The authorized retained selection captured when `run.export` started changed before the Export completed, because selected Records expired or were erased (`records_removed`) or the Run's source history changed or was replaced (`history_replaced`). No file or handle was published from this attempt, and any previous file was left intact. Request a fresh Export of the currently retained Records.
+pub const EXPORT_SELECTION_CHANGED: ErrorCode = ErrorCode::from_static("export_selection_changed");
+
 /// `fetch_backend_unavailable`, in the `unavailable` group, retryable.
 ///
 /// No one answers for the Fetch backend `fetch.backend` names: no installed Plugin of the `fetch` kind has its name, its Plugin cannot start, or it is a handler the program registered that left its call unanswered. The details name the backend. Install the Plugin or unset `fetch.backend`, or retry once the program reads its Fetch backend's calls again.
@@ -236,6 +241,7 @@ pub const ALL: &[ErrorCode] = &[
     DATASET_POSITION_EXPIRED,
     DATASET_UNKNOWN,
     EFFECT_STAGING_REFUSED,
+    EXPORT_SELECTION_CHANGED,
     FETCH_BACKEND_UNAVAILABLE,
     FETCH_HANDLER_FAILED,
     HANDLER_FAILED,

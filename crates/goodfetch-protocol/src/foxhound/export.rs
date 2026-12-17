@@ -285,10 +285,50 @@ pub const SHEET_CAPACITY_EXCEEDED: ErrorCodeDefinition = ErrorCodeDefinition {
     arrived_in: ARRIVED_IN,
 };
 
+/// Why a Dataset Export's selection could not be read consistently (ADR 0103).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportSelectionChangeReason {
+    /// One or more selected Records expired or were erased during the Export.
+    RecordsRemoved,
+    /// The Run's source history changed or was replaced during the Export.
+    HistoryReplaced,
+}
+
+/// What `export_selection_changed` details.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ExportSelectionChangedDetails {
+    /// The crawl's Run.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub run_id: RunId,
+    /// The Dataset's name.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub dataset: String,
+    /// Why the selection captured when the Export started could not be verified.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub reason: ExportSelectionChangeReason,
+    /// The upper Record number bound captured when the Export began.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub through: u64,
+    /// What to do instead.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub fix: String,
+}
+
+/// A Dataset Export whose selection changed before publication (ADR 0103).
+pub const EXPORT_SELECTION_CHANGED: ErrorCodeDefinition = ErrorCodeDefinition {
+    name: "export_selection_changed",
+    description: "The authorized retained selection captured when `run.export` started changed before the Export completed, because selected Records expired or were erased (`records_removed`) or the Run's source history changed or was replaced (`history_replaced`). No file or handle was published from this attempt, and any previous file was left intact. Request a fresh Export of the currently retained Records.",
+    group: ErrorGroup::Unavailable,
+    retryable: false,
+    exit_code: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// `run.export`.
 pub const RUN_EXPORT: Operation = Operation {
     name: "run.export",
-    description: "Writes a Dataset Export of committed Records in number order to the Run's folder (`export.save_as` / `export.stream` read it). Supports table, JSON/XML/feed, and typed formats, `gzip`/`zstd` compression, and `wall` filtering. Fails with `dataset_unknown`, `setting_invalid`, `file_write_failed`, or `sheet_capacity_exceeded`.",
+    description: "Writes a Dataset Export of committed Records in number order to the Run's folder (`export.save_as` / `export.stream` read it). Supports table, JSON/XML/feed, and typed formats, `gzip`/`zstd` compression, and `wall` filtering. Fails with `dataset_unknown`, `setting_invalid`, `file_write_failed`, `sheet_capacity_exceeded`, or `export_selection_changed`.",
     class: OperationClass::IdempotentWrite,
     kind: OperationKind::RoundTrip,
     reach: Reach::AllSurfaces,
@@ -639,7 +679,7 @@ pub const ENTRIES: Entries = Entries {
     operations: &[RUN_EXPORT, EXPORT_SAVE_AS, EXPORT_STREAM],
     events: &[],
     handler_requests: &[],
-    error_codes: &[SHEET_CAPACITY_EXCEEDED],
+    error_codes: &[SHEET_CAPACITY_EXCEEDED, EXPORT_SELECTION_CHANGED],
     plugin_kinds: &[],
     metrics: &[],
     settings: &[

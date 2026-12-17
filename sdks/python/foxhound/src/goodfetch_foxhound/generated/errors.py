@@ -154,6 +154,14 @@ class EffectStagingRefusedError(ProgramError):
         super().__init__(message, code="effect_staging_refused", group="program", retryable=False, **fields)
 
 
+class ExportSelectionChangedError(UnavailableError):
+    """The authorized retained selection captured when `run.export` started changed before the Export completed, because selected Records expired or were erased (`records_removed`) or the Run's source history changed or was replaced (`history_replaced`). No file or handle was published from this attempt, and any previous file was left intact. Request a fresh Export of the currently retained Records."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="export_selection_changed", group="unavailable", retryable=False, **fields)
+
+
 class FetchBackendUnavailableError(UnavailableError):
     """No one answers for the Fetch backend `fetch.backend` names: no installed Plugin of the `fetch` kind has its name, its Plugin cannot start, or it is a handler the program registered that left its call unanswered. The details name the backend. Install the Plugin or unset `fetch.backend`, or retry once the program reads its Fetch backend's calls again."""
 
@@ -529,6 +537,7 @@ ERROR_CLASSES: Final[Mapping[str, ErrorClass]] = {
     "dataset_position_expired": DatasetPositionExpiredError,
     "dataset_unknown": DatasetUnknownError,
     "effect_staging_refused": EffectStagingRefusedError,
+    "export_selection_changed": ExportSelectionChangedError,
     "fetch_backend_unavailable": FetchBackendUnavailableError,
     "fetch_handler_failed": FetchHandlerFailedError,
     "handler_failed": HandlerFailedError,

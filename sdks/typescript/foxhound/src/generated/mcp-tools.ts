@@ -186,7 +186,7 @@ inputSchema: {"$defs":{"LinkPattern":{"anyOf":[{"type":"string"},{"$ref":"#/$def
   "run_export": {
 name: "run_export",
 operation: "run.export",
-description: "Writes a Dataset Export of committed Records in number order to the Run's folder (`export.save_as` / `export.stream` read it). Supports table, JSON/XML/feed, and typed formats, `gzip`/`zstd` compression, and `wall` filtering. Fails with `dataset_unknown`, `setting_invalid`, `file_write_failed`, or `sheet_capacity_exceeded`.",
+description: "Writes a Dataset Export of committed Records in number order to the Run's folder (`export.save_as` / `export.stream` read it). Supports table, JSON/XML/feed, and typed formats, `gzip`/`zstd` compression, and `wall` filtering. Fails with `dataset_unknown`, `setting_invalid`, `file_write_failed`, `sheet_capacity_exceeded`, or `export_selection_changed`.",
 class: "idempotent_write",
 readOnly: false,
 destructive: false,

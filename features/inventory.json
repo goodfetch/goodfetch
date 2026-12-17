@@ -2857,6 +2857,16 @@
       ]
     },
     {
+      "id": "error:export_selection_changed",
+      "kind": "error",
+      "area": 6,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
       "id": "error:extract_handler_failed",
       "kind": "error",
       "area": 7,

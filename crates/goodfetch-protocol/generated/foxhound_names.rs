@@ -53,6 +53,7 @@ pub const ERROR_CODES: &[&str] = &[
     "dataset_position_expired",
     "dataset_unknown",
     "effect_staging_refused",
+    "export_selection_changed",
     "fetch_backend_unavailable",
     "fetch_handler_failed",
     "handler_failed",

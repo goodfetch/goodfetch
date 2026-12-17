@@ -181,6 +181,15 @@ export class EffectStagingRefusedError extends ProgramError<"effect_staging_refu
 }
 
 /**
+ * The authorized retained selection captured when `run.export` started changed before the Export completed, because selected Records expired or were erased (`records_removed`) or the Run's source history changed or was replaced (`history_replaced`). No file or handle was published from this attempt, and any previous file was left intact. Request a fresh Export of the currently retained Records.
+ */
+export class ExportSelectionChangedError extends UnavailableError<"export_selection_changed"> {
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "ExportSelectionChangedError", code: "export_selection_changed", group: "unavailable", retryable: false });
+  }
+}
+
+/**
  * No one answers for the Fetch backend `fetch.backend` names: no installed Plugin of the `fetch` kind has its name, its Plugin cannot start, or it is a handler the program registered that left its call unanswered. The details name the backend. Install the Plugin or unset `fetch.backend`, or retry once the program reads its Fetch backend's calls again.
  */
 export class FetchBackendUnavailableError extends UnavailableError<"fetch_backend_unavailable"> {
@@ -655,6 +664,7 @@ export const foxhoundErrorClasses: Readonly<Record<string, ErrorClass>> = {
   dataset_position_expired: DatasetPositionExpiredError,
   dataset_unknown: DatasetUnknownError,
   effect_staging_refused: EffectStagingRefusedError,
+  export_selection_changed: ExportSelectionChangedError,
   fetch_backend_unavailable: FetchBackendUnavailableError,
   fetch_handler_failed: FetchHandlerFailedError,
   handler_failed: HandlerFailedError,
@@ -703,6 +713,7 @@ export type FoxhoundErrorCode =
   | "dataset_position_expired"
   | "dataset_unknown"
   | "effect_staging_refused"
+  | "export_selection_changed"
   | "fetch_backend_unavailable"
   | "fetch_handler_failed"
   | "handler_failed"
@@ -753,6 +764,7 @@ export type FoxhoundError =
   | DatasetPositionExpiredError
   | DatasetUnknownError
   | EffectStagingRefusedError
+  | ExportSelectionChangedError
   | FetchBackendUnavailableError
   | FetchHandlerFailedError
   | HandlerFailedError

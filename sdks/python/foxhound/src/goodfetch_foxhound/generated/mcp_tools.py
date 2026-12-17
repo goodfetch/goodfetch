@@ -203,7 +203,7 @@ _FOXHOUND_ONLY_MCP_TOOLS: dict[str, McpToolSpec] = {
     "run_export": McpToolSpec(
         name="run_export",
         operation="run.export",
-        description="Writes a Dataset Export of committed Records in number order to the Run's folder (`export.save_as` / `export.stream` read it). Supports table, JSON/XML/feed, and typed formats, `gzip`/`zstd` compression, and `wall` filtering. Fails with `dataset_unknown`, `setting_invalid`, `file_write_failed`, or `sheet_capacity_exceeded`.",
+        description="Writes a Dataset Export of committed Records in number order to the Run's folder (`export.save_as` / `export.stream` read it). Supports table, JSON/XML/feed, and typed formats, `gzip`/`zstd` compression, and `wall` filtering. Fails with `dataset_unknown`, `setting_invalid`, `file_write_failed`, `sheet_capacity_exceeded`, or `export_selection_changed`.",
         operation_class="idempotent_write",
         read_only=False,
         destructive=False,

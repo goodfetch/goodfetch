@@ -393,7 +393,9 @@ impl TrackSink for SpanTrack<'_> {
         }
         let mut uniform: Option<u32> = None;
         for &(_, seg_meta) in segments {
-            let page = seg_meta?.page?;
+            let Some(page) = seg_meta.and_then(|s| s.page) else {
+                return Some(m);
+            };
             match uniform {
                 None => uniform = Some(page),
                 Some(prev) if prev == page => {}

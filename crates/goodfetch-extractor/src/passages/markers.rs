@@ -6,7 +6,7 @@
 //! and records byte split offsets when adjacent text nodes are merged across
 //! redacted inline boundaries.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use dom_query::{NodeData, NodeId, NodeRef};
 use goodfetch_counted_work::ParsedHtml;
@@ -30,11 +30,11 @@ pub(crate) fn prepare_detached_markers(
     article: &mut Article,
     source_markers: Option<&DomMarkerMap>,
 ) -> DetachedMarkers {
-    let (markers, removed_any) = collect_article_page_markers(article.root());
+    let (mut markers, removed_any) = collect_article_page_markers(article.root());
     if removed_any {
         article.html = None;
     }
-    let unlocalized = collect_unlocalized_unavailable(source_markers, markers.as_ref());
+    let unlocalized = collect_unlocalized_unavailable(source_markers, markers.as_mut());
     DetachedMarkers {
         markers,
         unlocalized,
@@ -89,6 +89,24 @@ pub(crate) struct DomMarkerMap {
     /// earlier DOM siblings, so unavailable marks inside hoisted subtrees are
     /// pinned at their rendered position.
     pub(crate) subtree_end: HashMap<NodeId, u32>,
+    /// Inclusive `(min_ord, max_ord)` pre-order bounds observed for each 1-based
+    /// page number during the walk, used to detect reordered sentinels in
+    /// detached `Found::of_html` extractions.
+    pub(crate) page_bounds: BTreeMap<u32, (u32, u32)>,
+}
+
+impl DomMarkerMap {
+    fn record_page_ord(&mut self, page: Option<u32>, ord: u32) {
+        if let Some(p) = page {
+            self.page_bounds
+                .entry(p)
+                .and_modify(|(min_ord, max_ord)| {
+                    *min_ord = (*min_ord).min(ord);
+                    *max_ord = (*max_ord).max(ord);
+                })
+                .or_insert((ord, ord));
+        }
+    }
 }
 
 enum WalkStep<'a> {
@@ -213,8 +231,14 @@ pub(crate) fn insert_unavailable_sentinels(tree: &ParsedHtml, markers: &mut DomM
 
 /// Removes any injected `data-goodfetch-unavailable-id` sentinels from `root`
 /// (used when a custom wrapper delegating to a node-ID-preserving extractor
-/// returned `preserves_node_ids = true` after sentinels were injected).
-pub(crate) fn strip_injected_sentinels(root: NodeRef<'_>) {
+/// returned `preserves_node_ids = true` after sentinels were injected),
+/// re-merging any adjacent text nodes that sentinel injection split and
+/// restoring their [`TextSplit`] boundaries in `markers`.
+pub(crate) fn strip_injected_sentinels(
+    root: NodeRef<'_>,
+    markers: Option<&mut DomMarkerMap>,
+) -> bool {
+    let mut removed_any = false;
     let mut stack: Vec<NodeRef<'_>> = root.children_it(true).collect();
     while let Some(node) = stack.pop() {
         if !node.is_element() {
@@ -222,19 +246,44 @@ pub(crate) fn strip_injected_sentinels(root: NodeRef<'_>) {
         }
         if node.attr("data-goodfetch-unavailable-id").is_some() {
             node.remove_from_parent();
+            removed_any = true;
             continue;
         }
         stack.extend(node.children_it(true));
     }
+    if removed_any && let Some(map) = markers {
+        merge_texts_with_markers(root, map);
+    }
+    removed_any
 }
 
-/// Returns every source-tree [`UnavailableMark`] that was not localized in a
-/// detached article's collected markers (for example when a custom
-/// `Found::of_html` extractor stripped unavailable markers after source-tree
-/// redaction).
+fn sentinel_respects_page_order(
+    source_ord: u32,
+    article_ord: u32,
+    source_bounds: &BTreeMap<u32, (u32, u32)>,
+    article_bounds: &BTreeMap<u32, (u32, u32)>,
+) -> bool {
+    for (&page, &(art_min, art_max)) in article_bounds {
+        let Some(&(src_min, src_max)) = source_bounds.get(&page) else {
+            continue;
+        };
+        if art_min < article_ord && src_min >= source_ord {
+            return false;
+        }
+        if art_max > article_ord && src_max <= source_ord {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns every source-tree [`UnavailableMark`] that was not faithfully
+/// localized in a detached article's collected markers (for example when a
+/// custom `Found::of_html` extractor stripped, duplicated, or reordered
+/// unavailable sentinels after source-tree redaction).
 pub(crate) fn collect_unlocalized_unavailable(
     source_markers: Option<&DomMarkerMap>,
-    article_markers: Option<&DomMarkerMap>,
+    article_markers: Option<&mut DomMarkerMap>,
 ) -> Vec<UnavailableMark> {
     let Some(source) = source_markers else {
         return Vec::new();
@@ -242,33 +291,91 @@ pub(crate) fn collect_unlocalized_unavailable(
     if source.unavailable.is_empty() {
         return Vec::new();
     }
-    let mut matched = vec![false; source.unavailable.len()];
-    if let Some(article) = article_markers {
-        for mark in &article.unavailable {
-            if let Some(id) = mark.sentinel_id
-                && let Some(slot) = matched.get_mut(id)
+    let mut matched: Vec<Option<usize>> = vec![None; source.unavailable.len()];
+    let mut tainted: Vec<bool> = vec![false; source.unavailable.len()];
+    if let Some(article) = article_markers
+        && !article.unavailable.is_empty()
+    {
+        let source_bounds = &source.page_bounds;
+        let article_bounds = &article.page_bounds;
+        let mut keep_article = vec![true; article.unavailable.len()];
+        let mut last_sentinel: Option<(usize, usize)> = None;
+
+        for (art_idx, mark) in article.unavailable.iter().enumerate() {
+            let Some(id) = mark.sentinel_id else {
+                continue;
+            };
+            if id >= source.unavailable.len() {
+                keep_article[art_idx] = false;
+                continue;
+            }
+            if let Some(prev_art_idx) = matched[id] {
+                tainted[id] = true;
+                keep_article[prev_art_idx] = false;
+                keep_article[art_idx] = false;
+                continue;
+            }
+            if let Some((prev_id, prev_art_idx)) = last_sentinel
+                && id <= prev_id
             {
-                *slot = true;
+                tainted[id] = true;
+                tainted[prev_id] = true;
+                keep_article[prev_art_idx] = false;
+                keep_article[art_idx] = false;
+                matched[id] = Some(art_idx);
+                continue;
+            }
+            if !sentinel_respects_page_order(
+                source.unavailable[id].ord,
+                mark.ord,
+                source_bounds,
+                article_bounds,
+            ) {
+                tainted[id] = true;
+                keep_article[art_idx] = false;
+                matched[id] = Some(art_idx);
+                continue;
+            }
+            matched[id] = Some(art_idx);
+            last_sentinel = Some((id, art_idx));
+        }
+
+        for (art_idx, mark) in article.unavailable.iter().enumerate() {
+            if mark.sentinel_id.is_some() {
+                continue;
+            }
+            if let Some(idx) = source
+                .unavailable
+                .iter()
+                .enumerate()
+                .find(|(i, s)| {
+                    matched[*i].is_none()
+                        && !tainted[*i]
+                        && s.page == mark.page
+                        && s.reason == mark.reason
+                        && sentinel_respects_page_order(
+                            s.ord,
+                            mark.ord,
+                            source_bounds,
+                            article_bounds,
+                        )
+                })
+                .map(|(i, _)| i)
+            {
+                matched[idx] = Some(art_idx);
             }
         }
-        for mark in &article.unavailable {
-            if mark.sentinel_id.is_none()
-                && let Some(idx) = source
-                    .unavailable
-                    .iter()
-                    .enumerate()
-                    .find(|(i, s)| !matched[*i] && s.page == mark.page && s.reason == mark.reason)
-                    .map(|(i, _)| i)
-            {
-                matched[idx] = true;
-            }
-        }
+
+        let mut keep_iter = keep_article.into_iter();
+        article
+            .unavailable
+            .retain(|_| keep_iter.next().unwrap_or(true));
     }
     source
         .unavailable
         .iter()
         .enumerate()
-        .filter(|(i, _)| !matched[*i])
+        .filter(|(i, _)| matched[*i].is_none() || tainted[*i])
         .map(|(_, mark)| mark.clone())
         .collect()
 }
@@ -366,6 +473,7 @@ fn collect_from_root(root: NodeRef<'_>, include_root: bool) -> (Option<DomMarker
                         }
                         Some((Some(page), None, _)) => {
                             has_any_page = true;
+                            map.record_page_ord(Some(page), ord);
                             map.nodes.insert(
                                 node.id,
                                 NodeMeta {
@@ -381,6 +489,7 @@ fn collect_from_root(root: NodeRef<'_>, include_root: bool) -> (Option<DomMarker
                             stack.extend(node.children_it(true).map(WalkStep::Enter));
                         }
                         Some((None, None, _)) | None => {
+                            map.record_page_ord(current_page, ord);
                             map.nodes.insert(
                                 node.id,
                                 NodeMeta {
@@ -397,6 +506,7 @@ fn collect_from_root(root: NodeRef<'_>, include_root: bool) -> (Option<DomMarker
                 } else if node.is_text() {
                     let ord = next_ord;
                     next_ord = next_ord.saturating_add(1);
+                    map.record_page_ord(current_page, ord);
                     map.nodes.insert(
                         node.id,
                         NodeMeta {
@@ -420,9 +530,25 @@ fn collect_from_root(root: NodeRef<'_>, include_root: bool) -> (Option<DomMarker
     (Some(map), removed_any)
 }
 
+fn tail_meta_for(
+    node_id: NodeId,
+    base_meta: Option<NodeMeta>,
+    map: &DomMarkerMap,
+) -> Option<NodeMeta> {
+    map.splits
+        .get(&node_id)
+        .and_then(|splits| splits.last())
+        .map(|last| NodeMeta {
+            ord: last.right_ord,
+            page: last.right_page,
+        })
+        .or(base_meta)
+}
+
 /// Merges adjacent text nodes left side by side after redaction while recording
 /// [`TextSplit`] boundaries whenever an unavailable element or page boundary
-/// separated the merged text nodes.
+/// separated the merged text nodes, preserving any existing [`TextSplit`]
+/// entries on either side.
 fn merge_texts_with_markers(root: NodeRef<'_>, map: &mut DomMarkerMap) {
     let mut next = vec![root];
     while let Some(node) = next.pop() {
@@ -436,6 +562,8 @@ fn merge_texts_with_markers(root: NodeRef<'_>, map: &mut DomMarkerMap) {
                     let joined = format!("{prev_text}{}", child.text());
                     prev_node.set_text(joined);
                     child.remove_from_parent();
+                    let child_splits = map.splits.remove(&child.id);
+                    let mut new_tail = prev_meta;
                     if let Some(right) = child_meta {
                         let needs_split = match prev_meta {
                             Some(left) => {
@@ -455,11 +583,27 @@ fn merge_texts_with_markers(root: NodeRef<'_>, map: &mut DomMarkerMap) {
                                 right_page: right.page,
                             });
                         }
-                        previous = Some((prev_node, Some(right)));
+                        new_tail = Some(right);
                     }
+                    if let Some(splits) = child_splits {
+                        let entry = map.splits.entry(prev_node.id).or_default();
+                        for s in splits {
+                            new_tail = Some(NodeMeta {
+                                ord: s.right_ord,
+                                page: s.right_page,
+                            });
+                            entry.push(TextSplit {
+                                raw_byte_offset: prev_len + s.raw_byte_offset,
+                                right_ord: s.right_ord,
+                                right_page: s.right_page,
+                            });
+                        }
+                    }
+                    previous = Some((prev_node, new_tail));
                     continue;
                 }
-                previous = Some((child, child_meta));
+                let tail = tail_meta_for(child.id, child_meta, map);
+                previous = Some((child, tail));
             } else {
                 if child.is_element() {
                     next.push(child);

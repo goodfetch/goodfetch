@@ -394,12 +394,13 @@ fn extract_main_with_sentinels(
     if injected_sentinels && let Some(markers) = dom_markers.as_mut() {
         insert_unavailable_sentinels(&tree, markers);
     }
-    let found = main_content(tree, url, extractor, work);
+    let mut found = main_content(tree, url, extractor, work);
     if injected_sentinels
-        && let Some((article, _, _)) = found.as_ref()
+        && let Some((article, _, _)) = found.as_mut()
         && article.preserves_node_ids
+        && strip_injected_sentinels(article.root(), dom_markers.as_mut())
     {
-        strip_injected_sentinels(article.root());
+        article.html = None;
     }
     found
 }

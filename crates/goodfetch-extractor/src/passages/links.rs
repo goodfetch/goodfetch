@@ -7,6 +7,7 @@
 //! Link numbering is strictly separate from passage identity: canonical passage
 //! byte offsets are taken before this transform runs.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 
 use super::{is_bare_blockquote_line, parse_atx_heading, strip_line_ending};
@@ -130,10 +131,11 @@ impl LinkNumberer {
             if bytes[i] == b'['
                 && let Some((label, dest_and_title, total_end)) = parse_inline_link(block, i)
             {
-                let def = dest_and_title.trim();
-                let number = self.allocate(def);
+                let raw_def = dest_and_title.trim();
+                let def = clean_reference_definition(raw_def, blockquote_depth_before(block, i));
+                let number = self.allocate(def.as_ref());
                 if local_seen.insert(number) {
-                    local_refs.push((number, def.to_owned()));
+                    local_refs.push((number, def.into_owned()));
                 }
                 out.push('[');
                 out.push_str(label);
@@ -164,41 +166,129 @@ pub fn number_markdown_links(markdown: &str) -> String {
     LinkNumberer::for_document(markdown).number_text(markdown)
 }
 
+const MAX_CONTAINER_LAYERS: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContainerLayer {
+    Indent(usize),
+    Blockquote,
+}
+
 #[derive(Clone, Copy)]
 struct ActiveFence {
-    blockquote_depth: usize,
+    layers: [ContainerLayer; MAX_CONTAINER_LAYERS],
+    layer_count: usize,
     min_indent: usize,
     fence_char: char,
     fence_len: usize,
 }
 
-fn strip_blockquote_prefixes(mut line: &str) -> (usize, &str) {
-    let mut depth = 0usize;
-    loop {
-        let lead = line.bytes().take(3).take_while(|&b| b == b' ').count();
-        let after_spaces = &line[lead..];
-        let Some(after_gt) = after_spaces.strip_prefix('>') else {
-            break;
-        };
-        depth += 1;
-        line = after_gt
+fn strip_one_blockquote_prefix(line: &str) -> Option<&str> {
+    let lead = line.bytes().take(3).take_while(|&b| b == b' ').count();
+    let after_gt = line[lead..].strip_prefix('>')?;
+    Some(
+        after_gt
             .strip_prefix(' ')
             .or_else(|| after_gt.strip_prefix('\t'))
-            .unwrap_or(after_gt);
-    }
-    (depth, line)
+            .unwrap_or(after_gt),
+    )
 }
 
-fn strip_n_blockquote_prefixes(mut line: &str, count: usize) -> Option<&str> {
-    for _ in 0..count {
-        let lead = line.bytes().take(3).take_while(|&b| b == b' ').count();
-        let after_gt = line[lead..].strip_prefix('>')?;
-        line = after_gt
-            .strip_prefix(' ')
-            .or_else(|| after_gt.strip_prefix('\t'))
-            .unwrap_or(after_gt);
+fn strip_indent_columns(line: &str, min_cols: usize) -> Option<&str> {
+    let mut bytes = 0usize;
+    let mut cols = 0usize;
+    for b in line.bytes() {
+        if cols >= min_cols {
+            break;
+        }
+        match b {
+            b' ' => {
+                bytes += 1;
+                cols += 1;
+            }
+            b'\t' => {
+                bytes += 1;
+                cols += 4 - (cols % 4);
+            }
+            _ => break,
+        }
+    }
+    (cols >= min_cols).then_some(&line[bytes..])
+}
+
+fn strip_container_layers<'a>(mut line: &'a str, fence: &ActiveFence) -> Option<&'a str> {
+    for &layer in &fence.layers[..fence.layer_count] {
+        line = match layer {
+            ContainerLayer::Indent(min_cols) => strip_indent_columns(line, min_cols)?,
+            ContainerLayer::Blockquote => strip_one_blockquote_prefix(line)?,
+        };
     }
     Some(line)
+}
+
+fn blockquote_depth_before(block: &str, idx: usize) -> usize {
+    let line_start = block[..idx].rfind('\n').map_or(0, |nl| nl + 1);
+    let mut rest = &block[line_start..idx];
+    let mut depth = 0usize;
+    loop {
+        let (ws_bytes, _) = leading_indent_columns(rest);
+        let after_ws = &rest[ws_bytes..];
+        if let Some(after_gt) = after_ws.strip_prefix('>') {
+            depth += 1;
+            rest = after_gt
+                .strip_prefix(' ')
+                .or_else(|| after_gt.strip_prefix('\t'))
+                .unwrap_or(after_gt);
+            continue;
+        }
+        if let Some((_, after_marker)) = strip_list_marker_prefix(rest) {
+            rest = after_marker;
+            continue;
+        }
+        break;
+    }
+    depth
+}
+
+fn clean_reference_definition(def: &str, bq_depth: usize) -> Cow<'_, str> {
+    if bq_depth == 0 || (!def.contains('\n') && !def.contains('\r')) {
+        return Cow::Borrowed(def);
+    }
+    let bytes = def.as_bytes();
+    let mut out = String::with_capacity(def.len());
+    let mut pos = 0usize;
+    let mut line_idx = 0usize;
+    while pos < bytes.len() {
+        let rel_nl = bytes[pos..].iter().position(|&b| b == b'\n' || b == b'\r');
+        let line_end = rel_nl.map_or(bytes.len(), |r| pos + r);
+        let mut line = &def[pos..line_end];
+        if line_idx > 0 {
+            for _ in 0..bq_depth {
+                let (ws_bytes, _) = leading_indent_columns(line);
+                let Some(after_gt) = line[ws_bytes..].strip_prefix('>') else {
+                    break;
+                };
+                line = after_gt
+                    .strip_prefix(' ')
+                    .or_else(|| after_gt.strip_prefix('\t'))
+                    .unwrap_or(after_gt);
+            }
+        }
+        out.push_str(line);
+        if line_end < bytes.len() {
+            if bytes[line_end] == b'\r' && bytes.get(line_end + 1) == Some(&b'\n') {
+                out.push_str("\r\n");
+                pos = line_end + 2;
+            } else {
+                out.push(char::from(bytes[line_end]));
+                pos = line_end + 1;
+            }
+        } else {
+            pos = line_end;
+        }
+        line_idx += 1;
+    }
+    Cow::Owned(out)
 }
 
 fn leading_indent_columns(line: &str) -> (usize, usize) {
@@ -260,28 +350,62 @@ fn parse_fence_opener(trimmed: &str) -> Option<(char, usize)> {
 }
 
 fn opening_fence_in_container(line: &str) -> Option<ActiveFence> {
-    let line = strip_line_ending(line);
-    let (blockquote_depth, rest) = strip_blockquote_prefixes(line);
-    let (min_indent, candidate) = if let Some((cols, after_marker)) = strip_list_marker_prefix(rest)
-    {
-        (if cols >= 4 { cols } else { 0 }, after_marker)
-    } else {
-        let (lead_bytes, lead_cols) = leading_indent_columns(rest);
-        (
-            if lead_cols >= 4 { lead_cols } else { 0 },
-            &rest[lead_bytes..],
-        )
-    };
+    let mut rest = strip_line_ending(line);
+    let mut layers = [ContainerLayer::Blockquote; MAX_CONTAINER_LAYERS];
+    let mut layer_count = 0usize;
+    let mut pending_indent = 0usize;
+
+    loop {
+        let (ws_bytes, ws_cols) = leading_indent_columns(rest);
+        let after_ws = &rest[ws_bytes..];
+        if let Some(after_gt) = after_ws.strip_prefix('>') {
+            let needed_indent = if ws_cols >= 4 {
+                pending_indent.saturating_add(ws_cols)
+            } else {
+                pending_indent
+            };
+            if needed_indent > 0 {
+                if layer_count >= MAX_CONTAINER_LAYERS {
+                    return None;
+                }
+                layers[layer_count] = ContainerLayer::Indent(needed_indent);
+                layer_count += 1;
+            }
+            pending_indent = 0;
+            if layer_count >= MAX_CONTAINER_LAYERS {
+                return None;
+            }
+            layers[layer_count] = ContainerLayer::Blockquote;
+            layer_count += 1;
+            rest = after_gt
+                .strip_prefix(' ')
+                .or_else(|| after_gt.strip_prefix('\t'))
+                .unwrap_or(after_gt);
+            continue;
+        }
+        if let Some((cols, after_marker)) = strip_list_marker_prefix(rest) {
+            pending_indent = pending_indent.saturating_add(cols);
+            rest = after_marker;
+            continue;
+        }
+        break;
+    }
+
+    let (ws_bytes, ws_cols) = leading_indent_columns(rest);
+    let total_indent = pending_indent.saturating_add(ws_cols);
+    let min_indent = if total_indent >= 4 { total_indent } else { 0 };
+    let candidate = &rest[ws_bytes..];
     let (fence_char, fence_len) = parse_fence_opener(candidate)?;
     Some(ActiveFence {
-        blockquote_depth,
+        layers,
+        layer_count,
         min_indent,
         fence_char,
         fence_len,
     })
 }
 
-fn is_closing_fence_in_container(rest: &str, fence: ActiveFence) -> bool {
+fn is_closing_fence_in_container(rest: &str, fence: &ActiveFence) -> bool {
     let (lead_bytes, lead_cols) = leading_indent_columns(rest);
     if lead_cols > fence.min_indent + 3 {
         return false;
@@ -315,13 +439,13 @@ fn for_each_markdown_segment(markdown: &str, mut on_segment: impl FnMut(&str, bo
         let line_no_nl = strip_line_ending(line);
 
         if let Some(fence) = active_fence {
-            if let Some(rest) = strip_n_blockquote_prefixes(line_no_nl, fence.blockquote_depth) {
+            if let Some(rest) = strip_container_layers(line_no_nl, &fence) {
                 let stays_in_container = rest.trim().is_empty()
                     || fence.min_indent < 4
                     || leading_indent_columns(rest).1 >= fence.min_indent;
                 if stays_in_container {
                     on_segment(line, true);
-                    if is_closing_fence_in_container(rest, fence) {
+                    if is_closing_fence_in_container(rest, &fence) {
                         active_fence = None;
                     }
                     pos = line_end;

@@ -3097,3 +3097,532 @@ let b = "[Fake](https://fake.test)";</code></pre></li></ol>
     assert!(ol_md.contains("[Real][1]"), "{ol_md}");
     assert!(!ol_md.contains("https://fake.test\n"), "{ol_md}");
 }
+
+/// Custom `Found::of_html` extractor that moves injected unavailable sentinels
+/// to the end of `<body>`, testing fail-closed ordering detection (`adv_r6_04`).
+struct SentinelReorderingExtractor;
+
+impl Extractor for SentinelReorderingExtractor {
+    fn identity(&self) -> ExtractorIdentity {
+        ExtractorIdentity::borrowed("reordering_plugin", "1", "none")
+    }
+
+    fn main_content(&self, document: ParsedHtml, _url: &str) -> Option<Found> {
+        let body = document.body()?;
+        let mut moved = Vec::new();
+        let mut stack: Vec<_> = body.children_it(true).collect();
+        while let Some(node) = stack.pop() {
+            if !node.is_element() {
+                continue;
+            }
+            if node.attr("data-goodfetch-unavailable-id").is_some() {
+                moved.push(node);
+                continue;
+            }
+            stack.extend(node.children_it(true));
+        }
+        for node in moved {
+            body.append_child(&node);
+        }
+        let html = body.inner_html().to_string();
+        Some(Found::of_html(html))
+    }
+}
+
+/// Custom wrapper `Extractor` using default `preserves_node_ids() -> false`
+/// while delegating to `DomSmoothie` (`article.preserves_node_ids == true`),
+/// reproducing `adv_r6_09`.
+struct WrappingDomSmoothieExtractor;
+
+impl Extractor for WrappingDomSmoothieExtractor {
+    fn identity(&self) -> ExtractorIdentity {
+        ExtractorIdentity::borrowed("wrapping_dom_smoothie", "1", "none")
+    }
+
+    fn main_content(&self, document: ParsedHtml, url: &str) -> Option<Found> {
+        Chosen {
+            built_in: BuiltIn::DomSmoothie,
+            attempts: Attempts::Retry,
+        }
+        .extractor()
+        .main_content(document, url)
+    }
+}
+
+/// Regression (R6 B1a / `adv_r6_01`): boilerplate-dropped unavailable markers
+/// (e.g. `<aside>` before `<main>`, `<footer>` after `<main>`, or `<aside>`
+/// inside `<main>`) under `BuiltIn::Trafilatura` preserve valid `<main>`
+/// passages and localize zero-width boundaries at the exact position without
+/// wiping the article.
+#[test]
+fn trafilatura_preserves_main_passages_when_boilerplate_contains_unavailable() {
+    let traf_ctx = Context {
+        extractor: Chosen {
+            built_in: BuiltIn::Trafilatura,
+            attempts: Attempts::Retry,
+        }
+        .extractor(),
+        ..Context::default()
+    };
+    let req: FormatsRequest = serde_json::from_value(json!({
+        "markdown": true,
+        "passages": true,
+        "html": { "kind": "main" },
+        "text": true
+    }))
+    .unwrap();
+    let md_only: FormatsRequest = serde_json::from_value(json!({ "markdown": true })).unwrap();
+
+    // adv_r6_01: <aside> before <main> contains redacted ad.
+    let html_before = r#"<!doctype html><html><body>
+<aside><p data-goodfetch-unavailable="Paywall ad">Secret ad text</p></aside>
+<main><article>
+  <p data-goodfetch-page="1">First main paragraph with enough substance to survive extraction cleanly.</p>
+  <p data-goodfetch-page="2">Second main paragraph with enough substance to survive extraction cleanly.</p>
+</article></main>
+</body></html>"#;
+    let plain_before = formats(&doc(html_before), &md_only, &traf_ctx);
+    let res_before = formats(&doc(html_before), &req, &traf_ctx);
+    assert_eq!(res_before.markdown, plain_before.markdown);
+    assert!(
+        !res_before
+            .html
+            .as_deref()
+            .unwrap_or("")
+            .contains("data-goodfetch-unavailable-id")
+    );
+    let pass_before = res_before.passages.expect("passages");
+    assert_eq!(
+        pass_before.passages.len(),
+        2,
+        "valid main passages must not be wiped: {:#?}",
+        pass_before.passages
+    );
+    assert_eq!(pass_before.passages[0].page, Some(1));
+    assert_eq!(pass_before.passages[1].page, Some(2));
+    assert_eq!(pass_before.unavailable_ranges.len(), 1);
+    assert_eq!(pass_before.unavailable_ranges[0].start, 0);
+    assert_eq!(pass_before.unavailable_ranges[0].end, 0);
+    assert_eq!(
+        resolve_passage(
+            &doc(html_before),
+            &pass_before.passages[0].citation,
+            &traf_ctx
+        )
+        .expect("page 1 resolves")
+        .page,
+        Some(1)
+    );
+    assert_eq!(
+        resolve_passage(
+            &doc(html_before),
+            &pass_before.passages[1].citation,
+            &traf_ctx
+        )
+        .expect("page 2 resolves")
+        .page,
+        Some(2)
+    );
+}
+
+/// Regression (R6 B1a): boilerplate `<footer>` after `<main>` containing an
+/// unavailable marker under `BuiltIn::Trafilatura` places a zero-width
+/// boundary at the end of `<main>` and preserves all valid passages.
+#[test]
+fn trafilatura_preserves_main_passages_when_footer_contains_unavailable() {
+    let traf_ctx = Context {
+        extractor: Chosen {
+            built_in: BuiltIn::Trafilatura,
+            attempts: Attempts::Retry,
+        }
+        .extractor(),
+        ..Context::default()
+    };
+    let req: FormatsRequest =
+        serde_json::from_value(json!({ "markdown": true, "passages": true })).unwrap();
+
+    let html_after = r#"<!doctype html><html><body>
+<main><article>
+  <p data-goodfetch-page="1">First main paragraph with enough substance to survive extraction cleanly.</p>
+  <p data-goodfetch-page="2">Second main paragraph with enough substance to survive extraction cleanly.</p>
+</article></main>
+<footer><p data-goodfetch-unavailable="Footer paywall">Secret footer</p></footer>
+</body></html>"#;
+    let res_after = formats(&doc(html_after), &req, &traf_ctx);
+    let md_after = res_after.markdown.as_deref().unwrap();
+    let pass_after = res_after.passages.expect("passages after");
+    assert_eq!(pass_after.passages.len(), 2);
+    assert_eq!(pass_after.unavailable_ranges.len(), 1);
+    assert_eq!(
+        pass_after.unavailable_ranges[0].start,
+        pass_after.unavailable_ranges[0].end
+    );
+    assert_eq!(
+        pass_after.unavailable_ranges[0].start,
+        md_after.trim_end().len() as u64
+    );
+    assert_eq!(
+        resolve_passage(
+            &doc(html_after),
+            &pass_after.passages[0].citation,
+            &traf_ctx
+        )
+        .expect("page 1 resolves after")
+        .page,
+        Some(1)
+    );
+    assert_eq!(
+        resolve_passage(
+            &doc(html_after),
+            &pass_after.passages[1].citation,
+            &traf_ctx
+        )
+        .expect("page 2 resolves after")
+        .page,
+        Some(2)
+    );
+}
+
+/// Regression (R6 B1a): boilerplate `<aside>` inside `<main>` containing an
+/// unavailable marker under `BuiltIn::Trafilatura` localizes its zero-width
+/// boundary between the surrounding passages rather than wiping the article.
+#[test]
+fn trafilatura_localizes_in_article_boilerplate_unavailable_boundary() {
+    let traf_ctx = Context {
+        extractor: Chosen {
+            built_in: BuiltIn::Trafilatura,
+            attempts: Attempts::Retry,
+        }
+        .extractor(),
+        ..Context::default()
+    };
+    let req: FormatsRequest =
+        serde_json::from_value(json!({ "markdown": true, "passages": true })).unwrap();
+
+    let html_mid = r#"<!doctype html><html><body>
+<main><article>
+  <p data-goodfetch-page="1">First main paragraph with enough substance to survive extraction cleanly.</p>
+  <aside><p data-goodfetch-unavailable="Mid paywall">Secret mid</p></aside>
+  <p data-goodfetch-page="2">Second main paragraph with enough substance to survive extraction cleanly.</p>
+</article></main>
+</body></html>"#;
+    let res_mid = formats(&doc(html_mid), &req, &traf_ctx);
+    let pass_mid = res_mid.passages.expect("passages mid");
+    assert_eq!(pass_mid.passages.len(), 2);
+    assert_eq!(pass_mid.unavailable_ranges.len(), 1);
+    let u_mid = &pass_mid.unavailable_ranges[0];
+    assert_eq!(u_mid.start, u_mid.end);
+    assert!(
+        u_mid.start >= pass_mid.passages[0].citation.end
+            && u_mid.start <= pass_mid.passages[1].citation.start,
+        "mid boilerplate boundary {u_mid:?} must sit between p1 and p2"
+    );
+    let mut cross_mid = pass_mid.passages[0].citation.clone();
+    cross_mid.end = pass_mid.passages[1].citation.end;
+    cross_mid.page = None;
+    cross_mid.excerpt = None;
+    assert_eq!(
+        resolve_passage(&doc(html_mid), &cross_mid, &traf_ctx)
+            .expect_err("crossing mid boilerplate redaction must fail")
+            .reason,
+        PassageRejectionReason::UnavailableContent
+    );
+}
+
+/// Regression (R6 B1b / `adv_r6_02`): `rs-trafilatura` wraps block-level
+/// marker elements (`<figure data-goodfetch-page>`, layout `<table>`) in
+/// `<div>` rather than `<span>`, preserving paragraph separation on both
+/// `{ markdown: true }` and `{ markdown: true, passages: true }`.
+#[test]
+fn trafilatura_wraps_block_marker_containers_without_merging_paragraphs() {
+    let traf_ctx = Context {
+        extractor: Chosen {
+            built_in: BuiltIn::Trafilatura,
+            attempts: Attempts::Retry,
+        }
+        .extractor(),
+        ..Context::default()
+    };
+    let md_only: FormatsRequest = serde_json::from_value(json!({ "markdown": true })).unwrap();
+    let req: FormatsRequest =
+        serde_json::from_value(json!({ "markdown": true, "passages": true })).unwrap();
+
+    // adv_r6_02: <figure data-goodfetch-page> containers.
+    let figure_html = r#"<!doctype html><html><body><main><article>
+<figure data-goodfetch-page="1"><p>Page one figure paragraph must stay completely intact.</p></figure>
+<figure data-goodfetch-page="2"><p>Page two figure paragraph must stay completely intact.</p></figure>
+</article></main></body></html>"#;
+    let plain_fig = formats(&doc(figure_html), &md_only, &traf_ctx);
+    let res_fig = formats(&doc(figure_html), &req, &traf_ctx);
+    assert_eq!(res_fig.markdown, plain_fig.markdown);
+    let fig_md = res_fig.markdown.as_deref().unwrap();
+    assert!(
+        fig_md.contains("intact.\n\nPage two"),
+        "figures must stay separated paragraphs, got: {fig_md:?}"
+    );
+    let fig_pass = res_fig.passages.expect("figure passages");
+    assert_eq!(fig_pass.passages.len(), 2, "{:#?}", fig_pass.passages);
+    assert_eq!(fig_pass.passages[0].page, Some(1));
+    assert_eq!(fig_pass.passages[1].page, Some(2));
+
+    // Layout <table> carrying data-goodfetch-page.
+    let table_html = r#"<!doctype html><html><body><main><article>
+<table role="presentation" data-goodfetch-page="1"><tr><td><p>Layout page one paragraph stays separate.</p></td></tr></table>
+<table role="presentation" data-goodfetch-page="2"><tr><td><p>Layout page two paragraph stays separate.</p></td></tr></table>
+</article></main></body></html>"#;
+    let plain_tbl = formats(&doc(table_html), &md_only, &traf_ctx);
+    let res_tbl = formats(&doc(table_html), &req, &traf_ctx);
+    assert_eq!(res_tbl.markdown, plain_tbl.markdown);
+    let tbl_md = res_tbl.markdown.as_deref().unwrap();
+    assert!(
+        tbl_md.contains("separate.\n\nLayout page two"),
+        "layout tables must stay separated paragraphs, got: {tbl_md:?}"
+    );
+    let tbl_pass = res_tbl.passages.expect("table passages");
+    assert_eq!(tbl_pass.passages.len(), 2, "{:#?}", tbl_pass.passages);
+    assert_eq!(tbl_pass.passages[0].page, Some(1));
+    assert_eq!(tbl_pass.passages[1].page, Some(2));
+}
+
+/// Regression (R6 N3 / `adv_r6_04`): a custom `Found::of_html` extractor that
+/// moves/reorders an injected unavailable sentinel across page boundaries
+/// fails closed on `resolve_passage`.
+#[test]
+fn reordered_or_duplicated_detached_sentinels_fail_closed() {
+    let reorder_ctx = Context {
+        extractor: &SentinelReorderingExtractor,
+        ..Context::default()
+    };
+    let req: FormatsRequest =
+        serde_json::from_value(json!({ "markdown": true, "passages": true })).unwrap();
+    let res = formats(&doc(MULTIPAGE_FIXTURE), &req, &reorder_ctx);
+    let md = res.markdown.as_deref().unwrap();
+    let pass = res.passages.expect("passages");
+    assert!(
+        pass.unavailable_ranges.iter().any(|u| {
+            u.start == 0
+                && u.end == md.len() as u64
+                && u.page == Some(3)
+                && u.reason == "Page 3 scan unreadable"
+        }),
+        "reordered sentinel must fail closed across entire markdown, got {:?}",
+        pass.unavailable_ranges
+    );
+    let p2_start = md.find("Café resonance").expect("page 2 start");
+    let p7_end = md.rfind("verification text.").expect("page 7 end") + "verification text.".len();
+    let crossing = goodfetch_protocol::page::PassageRef {
+        source_sha256: pass.source_sha256,
+        extraction: pass.extraction.id,
+        start: p2_start as u64,
+        end: p7_end as u64,
+        unit: RangeUnit::Utf8Bytes,
+        page: None,
+        excerpt: None,
+    };
+    assert_eq!(
+        resolve_passage(&doc(MULTIPAGE_FIXTURE), &crossing, &reorder_ctx)
+            .expect_err("reordered sentinel crossing must fail closed")
+            .reason,
+        PassageRejectionReason::UnavailableContent
+    );
+}
+
+/// Regression (R6 B2 / `adv_r6_05a`): unannotated math spans (`page: None`)
+/// with a leading redacted child preserve the opening `$`/`$$` delimiter's
+/// `ord` so the unavailable boundary lands inside the delimiters and
+/// `resolve_passage` rejects crossing citations.
+#[test]
+fn math_spans_with_leading_redaction_and_no_page_reject_crossing_resolution() {
+    let req: FormatsRequest = serde_json::from_value(json!({
+        "markdown": { "content": "full" },
+        "passages": true
+    }))
+    .unwrap();
+
+    // adv_r6_05a: inline math span with leading redacted child.
+    let inline_html = r#"<!doctype html><html><body><p><span class="math math-inline"><span data-goodfetch-unavailable="Redacted">SECRET</span>x</span></p></body></html>"#;
+    let res_in = formats(&doc(inline_html), &req, &Context::default());
+    let md_in = res_in.markdown.as_deref().unwrap();
+    assert_eq!(md_in, "$x$\n");
+    let pass_in = res_in.passages.expect("inline math passages");
+    assert!(
+        pass_in.passages.is_empty(),
+        "tainted $x$ must not leak into passages: {:#?}",
+        pass_in.passages
+    );
+    assert_eq!(pass_in.unavailable_ranges.len(), 1);
+    assert_eq!(pass_in.unavailable_ranges[0].start, 1);
+    assert_eq!(pass_in.unavailable_ranges[0].end, 1);
+    let cite_in = goodfetch_protocol::page::PassageRef {
+        source_sha256: pass_in.source_sha256,
+        extraction: pass_in.extraction.id,
+        start: 0,
+        end: 3,
+        unit: RangeUnit::Utf8Bytes,
+        page: None,
+        excerpt: None,
+    };
+    assert_eq!(
+        resolve_passage(&doc(inline_html), &cite_in, &Context::default())
+            .expect_err("crossing leading redaction inside $x$ must fail")
+            .reason,
+        PassageRejectionReason::UnavailableContent
+    );
+
+    // Display math span with leading redacted child.
+    let display_html = r#"<!doctype html><html><body><p><span class="math math-display"><span data-goodfetch-unavailable="Redacted">SECRET</span>x</span></p></body></html>"#;
+    let res_disp = formats(&doc(display_html), &req, &Context::default());
+    let md_disp = res_disp.markdown.as_deref().unwrap();
+    assert_eq!(md_disp, "$$x$$\n");
+    let pass_disp = res_disp.passages.expect("display math passages");
+    assert!(
+        pass_disp.passages.is_empty(),
+        "tainted $$x$$ must not leak into passages: {:#?}",
+        pass_disp.passages
+    );
+    assert_eq!(pass_disp.unavailable_ranges.len(), 1);
+    assert_eq!(pass_disp.unavailable_ranges[0].start, 2);
+    assert_eq!(pass_disp.unavailable_ranges[0].end, 2);
+    let cite_disp = goodfetch_protocol::page::PassageRef {
+        source_sha256: pass_disp.source_sha256,
+        extraction: pass_disp.extraction.id,
+        start: 0,
+        end: 5,
+        unit: RangeUnit::Utf8Bytes,
+        page: None,
+        excerpt: None,
+    };
+    assert_eq!(
+        resolve_passage(&doc(display_html), &cite_disp, &Context::default())
+            .expect_err("crossing leading redaction inside $$x$$ must fail")
+            .reason,
+        PassageRejectionReason::UnavailableContent
+    );
+}
+
+/// Regression (R6 N1 / `adv_r6_07a/b/c/d`): nested container fences
+/// (`<ul><li><blockquote><pre><code>`, 4-space `<ol start="10"><li>Intro<blockquote><pre><code>`,
+/// nested `<ul><li><ul><li><pre><code>`) stay verbatim, and multi-line link
+/// titles inside blockquotes strip the blockquote `> ` prefix from reference
+/// definitions.
+#[test]
+fn numbered_links_handles_nested_container_fences_and_blockquote_multiline_titles() {
+    let numbered_req: FormatsRequest = serde_json::from_value(json!({
+        "markdown": { "content": "full", "numbered_links": true }
+    }))
+    .unwrap();
+
+    // adv_r6_07a: <ul><li><blockquote><pre><code> (`- > ``` `).
+    let html_a = r#"<!doctype html><html><body>
+<ul><li><blockquote><pre><code>let a = 1;
+
+let b = "[Fake](https://fake.test)";</code></pre></blockquote></li></ul>
+<p><a href="https://real.test">Real</a></p>
+</body></html>"#;
+    let md_a = formats(&doc(html_a), &numbered_req, &Context::default())
+        .markdown
+        .unwrap();
+    assert!(
+        md_a.contains("let b = \"[Fake](https://fake.test)\";"),
+        "07a fence corrupted: {md_a}"
+    );
+    assert!(md_a.contains("[Real][1]"), "{md_a}");
+    assert!(!md_a.contains("https://fake.test\n"), "{md_a}");
+
+    // adv_r6_07b: <ol start="10"><li>Intro<blockquote><pre><code> (`    > ``` `).
+    let html_b = r#"<!doctype html><html><body>
+<ol start="10"><li>Intro<blockquote><pre><code>let a = 1;
+
+let b = "[Fake](https://fake.test)";</code></pre></blockquote></li></ol>
+<p><a href="https://real.test">Real</a></p>
+</body></html>"#;
+    let md_b = formats(&doc(html_b), &numbered_req, &Context::default())
+        .markdown
+        .unwrap();
+    assert!(
+        md_b.contains("let b = \"[Fake](https://fake.test)\";"),
+        "07b fence corrupted: {md_b}"
+    );
+    assert!(md_b.contains("[Real][1]"), "{md_b}");
+    assert!(!md_b.contains("https://fake.test\n"), "{md_b}");
+
+    // adv_r6_07c: <ul><li><ul><li><pre><code> (`- - ``` `).
+    let html_c = r#"<!doctype html><html><body>
+<ul><li><ul><li><pre><code>let a = 1;
+
+let b = "[Fake](https://fake.test)";</code></pre></li></ul></li></ul>
+<p><a href="https://real.test">Real</a></p>
+</body></html>"#;
+    let md_c = formats(&doc(html_c), &numbered_req, &Context::default())
+        .markdown
+        .unwrap();
+    assert!(
+        md_c.contains("let b = \"[Fake](https://fake.test)\";"),
+        "07c fence corrupted: {md_c}"
+    );
+    assert!(md_c.contains("[Real][1]"), "{md_c}");
+    assert!(!md_c.contains("https://fake.test\n"), "{md_c}");
+
+    // adv_r6_07d: multi-line link title inside <blockquote> strips `> ` in reference definition.
+    let html_d = r#"<!doctype html><html><body>
+<blockquote><p><a href="https://a.test" title="Line 1&#10;Line 2">Link</a></p></blockquote>
+</body></html>"#;
+    let md_d = formats(&doc(html_d), &numbered_req, &Context::default())
+        .markdown
+        .unwrap();
+    assert!(md_d.contains("> [Link][1]"), "{md_d}");
+    assert!(
+        md_d.contains("[1]: https://a.test \"Line 1\nLine 2\"\n"),
+        "07d leaked blockquote prefix into ref definition: {md_d:?}"
+    );
+    assert!(
+        !md_d.contains("[1]: https://a.test \"Line 1\n> Line 2\""),
+        "{md_d:?}"
+    );
+}
+
+/// Regression (R6 N2 / `adv_r6_09`): stripping injected sentinels from a
+/// node-ID-preserving `Article` returned by a wrapping `Extractor` re-merges
+/// split text nodes so `{ markdown: true }` and `{ markdown: true, passages: true }`
+/// stay byte-identical (`**abc**`, not `**ab****c**`) while keeping the exact
+/// unavailable boundary.
+#[test]
+fn wrapping_extractor_remerges_text_nodes_after_stripping_injected_sentinels() {
+    let wrap_ctx = Context {
+        extractor: &WrappingDomSmoothieExtractor,
+        ..Context::default()
+    };
+    let html = r#"<!doctype html><html><body><article>
+<p><strong>a<span data-goodfetch-unavailable="Redacted">SECRET</span>b</strong><b>c</b></p>
+</article></body></html>"#;
+    let md_only: FormatsRequest = serde_json::from_value(json!({ "markdown": true })).unwrap();
+    let req: FormatsRequest =
+        serde_json::from_value(json!({ "markdown": true, "passages": true })).unwrap();
+
+    let plain = formats(&doc(html), &md_only, &wrap_ctx);
+    let res = formats(&doc(html), &req, &wrap_ctx);
+    assert_eq!(plain.markdown.as_deref(), Some("**abc**\n"));
+    assert_eq!(
+        res.markdown, plain.markdown,
+        "canonical markdown must match plain markdown byte-for-byte"
+    );
+    let pass = res.passages.expect("passages");
+    assert_eq!(pass.unavailable_ranges.len(), 1);
+    assert_eq!(pass.unavailable_ranges[0].start, 3);
+    assert_eq!(pass.unavailable_ranges[0].end, 3);
+    let cross = goodfetch_protocol::page::PassageRef {
+        source_sha256: pass.source_sha256,
+        extraction: pass.extraction.id,
+        start: 0,
+        end: 7,
+        unit: RangeUnit::Utf8Bytes,
+        page: None,
+        excerpt: None,
+    };
+    assert_eq!(
+        resolve_passage(&doc(html), &cross, &wrap_ctx)
+            .expect_err("crossing redacted interior of **abc** must fail")
+            .reason,
+        PassageRejectionReason::UnavailableContent
+    );
+}

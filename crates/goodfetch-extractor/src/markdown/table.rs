@@ -90,14 +90,18 @@ pub(super) fn render_table<'a, S: TrackSink>(
         header.end_meta,
         sink,
     );
-    if let Some(h_idx) = header_head_idx {
+    if sink.is_tracked()
+        && let Some(h_idx) = header_head_idx
+    {
         let end_without_nl = written.len().saturating_sub(1);
         head_row_ranges.push((h_idx, table_rows_start, end_without_nl));
     }
     for (head_idx, row) in &rows {
         let row_start = written.len();
         push_row_line(&mut written, &mut written_buf, row, columns, sink);
-        if let Some(h_idx) = *head_idx {
+        if sink.is_tracked()
+            && let Some(h_idx) = *head_idx
+        {
             let end_without_nl = written.len().saturating_sub(1);
             head_row_ranges.push((h_idx, row_start, end_without_nl));
         }

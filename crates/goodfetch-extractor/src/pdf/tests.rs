@@ -1836,7 +1836,7 @@ fn f5_and_f6_streaming_operands_inline_image_multi_filter_and_contents_order() {
             super::MAX_PDF_DECOMPRESSED_BYTES,
             super::MAX_PDF_OUTPUT_BYTES,
         );
-        let mut caches = super::stream::DocumentCaches::default();
+        let mut caches = super::resources::DocumentCaches::default();
         let outcome = super::stream::extract_raw_page(&doc, page_id, &mut budget, &mut caches)
             .expect("mixed /Contents succeeds");
         let super::stream::RawPageOutcome::Parsed { spans, .. } = outcome else {

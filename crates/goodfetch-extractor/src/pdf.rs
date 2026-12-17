@@ -11,7 +11,10 @@ mod cmap;
 mod decompress;
 mod layout;
 mod preflight;
+mod resources;
 mod stream;
+mod text_decode;
+mod tokens;
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -31,10 +34,9 @@ use self::layout::{
     build_layout_blocks, compute_body_font_size, render_blocks_markdown, render_blocks_text,
 };
 use self::preflight::{MAX_PDF_TOTAL_OBJECTS, preflight_pdf_bytes, validate_objstm_bytes};
-use self::stream::{
-    DocumentCaches, RawPageOutcome, decode_pdf_string_fallback_truncated, extract_raw_page,
-    resolve_dictionary,
-};
+use self::resources::{DocumentCaches, resolve_dictionary};
+use self::stream::{RawPageOutcome, extract_raw_page};
+use self::text_decode::decode_pdf_string_fallback_truncated;
 use crate::convert_error::ConvertError;
 
 /// Maximum number of pages accepted in one PDF document.

@@ -1767,3 +1767,162 @@ fn export_rechecks_authority_handles_cancel_preserves_prior_file_and_allows_fres
         );
     });
 }
+
+/// Finishes `run_id` by pushing every Record JSON string in `records` from the
+/// single crawl request's handler, preserving each Record's exact field order.
+fn finish_batch_sending(engine: &mut Attached, run_id: &str, records: &[String]) {
+    engine.send(&json!({
+        "jsonrpc": "2.0", "id": "finish", "method": "run.finish", "params": { "run_id": run_id },
+    }));
+    let joined = records.join(",");
+    let mut pushed_id: Option<Value> = None;
+    loop {
+        let message = engine.next().expect("the engine closed before replying");
+        if message["method"] == "crawl_request.handle" {
+            let (id, params) = (&message["id"], &message["params"]);
+            engine.send_text(&format!(
+                r#"{{"jsonrpc":"2.0","id":"push-batch","method":"crawl_request.push","params":{{"run_id":{},"crawl_request_id":{},"lease_epoch":{},"dataset":"books","records":[{joined}]}}}}"#,
+                params["run_id"], params["crawl_request"]["id"], params["lease_epoch"]
+            ));
+            pushed_id = Some(id.clone());
+        } else if message["id"] == "push-batch" {
+            assert!(message.get("result").is_some(), "{message}");
+            let handled = pushed_id.take().unwrap();
+            engine.send(&json!({ "jsonrpc": "2.0", "id": handled, "result": {} }));
+        } else if message["id"] == "finish" {
+            assert_eq!(
+                message["result"]["lifecycle"],
+                json!("finished"),
+                "{message}"
+            );
+            return;
+        }
+    }
+}
+
+/// Flattened CSV refuses colliding source paths in one Record, across page
+/// boundaries (>256 Records) and in reverse order with `csv_header_collision`,
+/// distinguishable paths, guidance to use default `json`, zero cell values, no
+/// new handle or kept export file, and intact prior destination; default JSON
+/// nesting decodes both values independently; unambiguous dotted names, repeats,
+/// late columns and JSON arrays succeed under `flatten`; unrelated formats stay
+/// unaffected.
+///
+/// Covers: `operation:run.export`, `operation:export.save_as`, `error:csv_header_collision`, `setting:export.csv.nested`
+#[test]
+fn flattened_csv_refuses_header_collisions_and_preserves_prior_destination() {
+    let env = TestEnv::new();
+    let site = Site::start(&env);
+    let mut engine = site.engine(&env);
+
+    // Pre-existing destination file that must stay intact on refused Exports.
+    let dest = env.folder().join("existing.csv");
+    let prior = b"prior-complete-export\r\n";
+    std::fs::write(&dest, prior).unwrap();
+
+    let flatten = json!({ "export": { "csv": { "nested": "flatten" } } });
+
+    // 1. Same Record, cross-page (>256 Records), and reverse-order cross-page collisions.
+    let mut cross_page = vec![r#"{"a.b":"SECRET_VAL_1"}"#.to_owned()];
+    for i in 2..=258 {
+        cross_page.push(format!(r#"{{"filler":{i}}}"#));
+    }
+    cross_page.push(r#"{"a":{"b":"SECRET_VAL_2"}}"#.to_owned());
+
+    let mut reverse_page = vec![r#"{"a":{"b":"SECRET_VAL_2"}}"#.to_owned()];
+    for i in 2..=258 {
+        reverse_page.push(format!(r#"{{"filler":{i}}}"#));
+    }
+    reverse_page.push(r#"{"a.b":"SECRET_VAL_1"}"#.to_owned());
+
+    let cases: [(&str, Vec<String>, Value); 3] = [
+        (
+            "csv-collide-same",
+            vec![r#"{"a.b":"SECRET_VAL_1","a":{"b":"SECRET_VAL_2"}}"#.to_owned()],
+            json!([["a.b"], ["a", "b"]]),
+        ),
+        (
+            "csv-collide-pages",
+            cross_page,
+            json!([["a.b"], ["a", "b"]]),
+        ),
+        (
+            "csv-collide-reverse",
+            reverse_page,
+            json!([["a", "b"], ["a.b"]]),
+        ),
+    ];
+
+    for (run_id, records, expected_paths) in &cases {
+        crawl((&mut engine, &site), run_id, 1);
+        finish_batch_sending(&mut engine, run_id, records);
+
+        let reply = export_under(&mut engine, run_id, "csv", &flatten);
+        assert!(
+            reply.get("result").is_none(),
+            "must issue no handle: {reply}"
+        );
+        assert_eq!(
+            reply["error"]["data"]["code"],
+            json!("csv_header_collision"),
+            "{reply}"
+        );
+        assert_eq!(reply["error"]["data"]["dataset"], json!("books"), "{reply}");
+        assert_eq!(reply["error"]["data"]["header"], json!("a.b"), "{reply}");
+        assert_eq!(reply["error"]["data"]["paths"], *expected_paths, "{reply}");
+        let fix = reply["error"]["data"]["fix"].as_str().unwrap();
+        assert!(fix.contains("export.csv.nested: json"), "{fix}");
+        let text = reply.to_string();
+        assert!(!text.contains("SECRET_VAL_1"), "leaked cell value: {text}");
+        assert!(!text.contains("SECRET_VAL_2"), "leaked cell value: {text}");
+
+        // No export file kept in Run's exports folder and prior destination unchanged.
+        let exports_dir = run_folder(&env, run_id).join("exports");
+        assert!(
+            !exports_dir.exists() || std::fs::read_dir(&exports_dir).unwrap().count() == 0,
+            "refused export left a file in {exports_dir:?}"
+        );
+        assert_eq!(std::fs::read(&dest).unwrap(), prior);
+    }
+
+    // 2. Default `export.csv.nested: json` succeeds on the colliding Run and
+    //    independently decodes both distinct values; unrelated format ignores flatten.
+    let default_csv = export(&mut engine, "csv-collide-same", "csv");
+    assert!(default_csv.get("result").is_some(), "{default_csv}");
+    let saved_default = save_as(&mut engine, &default_csv["result"]["export_id"], &dest);
+    assert!(saved_default.get("result").is_some(), "{saved_default}");
+    let rows = csv_rows(&std::fs::read(&dest).unwrap(), b',');
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0], vec!["a.b", "a"]);
+    assert_eq!(rows[1][0], "SECRET_VAL_1");
+    let nested_obj: Value = serde_json::from_str(&rows[1][1]).unwrap();
+    assert_eq!(nested_obj, json!({ "b": "SECRET_VAL_2" }));
+
+    let jsonl_with_flatten = export_under(&mut engine, "csv-collide-same", "jsonl", &flatten);
+    assert!(
+        jsonl_with_flatten.get("result").is_some(),
+        "{jsonl_with_flatten}"
+    );
+
+    // 3. Unambiguous dotted field + repeats + late column + JSON array under `flatten`.
+    crawl((&mut engine, &site), "csv-flat-ok", 1);
+    finish_batch_sending(
+        &mut engine,
+        "csv-flat-ok",
+        &[
+            r#"{"a.b":"one","tags":["r","p"]}"#.to_owned(),
+            r#"{"a.b":"two","author":{"name":"Zoé"},"late":9}"#.to_owned(),
+        ],
+    );
+    let ok_flat = export_under(&mut engine, "csv-flat-ok", "csv", &flatten);
+    let ok_bytes = saved(&mut engine, &env, &ok_flat, "flat-ok.csv");
+    assert_eq!(
+        csv_rows(&ok_bytes, b','),
+        vec![
+            vec!["a.b", "tags", "author.name", "late"],
+            vec!["one", r#"["r","p"]"#, "", ""],
+            vec!["two", "", "Zoé", "9"],
+        ]
+    );
+    assert!(engine.finished());
+}

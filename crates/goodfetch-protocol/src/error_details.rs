@@ -173,6 +173,7 @@ details! {
     crate::foxhound::dataset::DatasetUnknownDetails => foxhound::DATASET_UNKNOWN,
     crate::foxhound::dataset::RecordInvalidDetails => foxhound::RECORD_INVALID,
     crate::foxhound::dataset_view::DatasetPositionExpiredDetails => foxhound::DATASET_POSITION_EXPIRED,
+    crate::foxhound::export::CsvHeaderCollisionDetails => foxhound::CSV_HEADER_COLLISION,
     crate::foxhound::export::ExportSelectionChangedDetails => foxhound::EXPORT_SELECTION_CHANGED,
     crate::foxhound::export::SheetCapacityExceededDetails => foxhound::SHEET_CAPACITY_EXCEEDED,
     crate::foxhound::fetch::BrowserRequiredDetails => foxhound::BROWSER_REQUIRED,

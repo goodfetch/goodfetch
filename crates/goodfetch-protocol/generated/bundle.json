@@ -13242,6 +13242,61 @@
       ],
       "type": "object"
     },
+    "ExportSelectionChangeReason": {
+      "description": "Why a Dataset Export's selection could not be read consistently (ADR 0103).",
+      "oneOf": [
+        {
+          "const": "records_removed",
+          "description": "One or more selected Records expired or were erased during the Export.",
+          "type": "string"
+        },
+        {
+          "const": "history_replaced",
+          "description": "The Run's source history changed or was replaced during the Export.",
+          "type": "string"
+        }
+      ]
+    },
+    "ExportSelectionChangedDetails": {
+      "description": "What `export_selection_changed` details.",
+      "properties": {
+        "dataset": {
+          "arrived_in": "0.1",
+          "description": "The Dataset's name.",
+          "type": "string"
+        },
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "What to do instead.",
+          "type": "string"
+        },
+        "reason": {
+          "$ref": "#/$defs/ExportSelectionChangeReason",
+          "arrived_in": "0.1",
+          "description": "Why the selection captured when the Export started could not be verified."
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The crawl's Run."
+        },
+        "through": {
+          "arrived_in": "0.1",
+          "description": "The upper Record number bound captured when the Export began.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "run_id",
+        "dataset",
+        "reason",
+        "through",
+        "fix"
+      ],
+      "type": "object"
+    },
     "ExportStreamParams": {
       "additionalProperties": false,
       "description": "What `export.stream` takes.",
@@ -50254,7 +50309,7 @@
                         "type": "string"
                       },
                       "nested": {
-                        "description": "How a CSV Export writes a field whose value is an object: `json`, the default, its JSON text in the field's column; `flatten`, each of its fields in a column of its own named by its dotted path, such as `author.name`, at any depth. An array, and an empty object, is its JSON text either way. Set for the connection or the Run.",
+                        "description": "How a CSV Export writes a field whose value is an object: `json`, the default, its JSON text in the field's column; `flatten`, each of its fields in a column of its own named by its dotted path, such as `author.name`, at any depth, refusing distinct source paths that collide on one header with `csv_header_collision`. An array, and an empty object, is its JSON text either way. Set for the connection or the Run.",
                         "enum": [
                           "json",
                           "flatten"
@@ -58350,7 +58405,7 @@
                         "type": "string"
                       },
                       "nested": {
-                        "description": "How a CSV Export writes a field whose value is an object: `json`, the default, its JSON text in the field's column; `flatten`, each of its fields in a column of its own named by its dotted path, such as `author.name`, at any depth. An array, and an empty object, is its JSON text either way. Set for the connection or the Run.",
+                        "description": "How a CSV Export writes a field whose value is an object: `json`, the default, its JSON text in the field's column; `flatten`, each of its fields in a column of its own named by its dotted path, such as `author.name`, at any depth, refusing distinct source paths that collide on one header with `csv_header_collision`. An array, and an empty object, is its JSON text either way. Set for the connection or the Run.",
                         "enum": [
                           "json",
                           "flatten"
@@ -67459,7 +67514,7 @@
                         "type": "string"
                       },
                       "nested": {
-                        "description": "How a CSV Export writes a field whose value is an object: `json`, the default, its JSON text in the field's column; `flatten`, each of its fields in a column of its own named by its dotted path, such as `author.name`, at any depth. An array, and an empty object, is its JSON text either way. Set for the connection or the Run.",
+                        "description": "How a CSV Export writes a field whose value is an object: `json`, the default, its JSON text in the field's column; `flatten`, each of its fields in a column of its own named by its dotted path, such as `author.name`, at any depth, refusing distinct source paths that collide on one header with `csv_header_collision`. An array, and an empty object, is its JSON text either way. Set for the connection or the Run.",
                         "enum": [
                           "json",
                           "flatten"

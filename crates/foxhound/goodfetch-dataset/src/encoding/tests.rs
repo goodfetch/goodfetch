@@ -4,8 +4,9 @@ use goodfetch_protocol::foxhound::export::{
 use rstest::rstest;
 
 use super::{
-    Columns, Compressor, EncodingError, ExportEncoder, ExportOptions, Exported, FeedFields, Nested,
-    OptionRefused, ParquetCodec, csv_delimiter, feed_field, json_indent, sheet_name, xml_name,
+    Columns, Compressor, CsvHeaderCollision, EncodingError, ExportEncoder, ExportOptions, Exported,
+    FeedFields, Nested, OptionRefused, ParquetCodec, csv_delimiter, feed_field, json_indent,
+    sheet_name, xml_name,
 };
 
 /// When the test's Records were committed: ADR 0059's test `Clock` start.
@@ -655,4 +656,132 @@ fn columns_see_returns_typed_error_on_malformed_json(#[case] json: &str) {
 
     assert!(matches!(result, Err(EncodingError::InvalidRecordJson(_))));
     assert_eq!(columns.records(), 0);
+}
+
+/// Flattening refuses a literal dotted field colliding with a nested path in
+/// one Record, across Records, in reverse order, and at deeper nesting,
+/// reporting distinguishable segment paths without leaking cell values and
+/// leaving `Columns` unmutated on error.
+///
+/// Covers: `error:csv_header_collision`, `setting:export.csv.nested`
+#[rstest]
+#[case::same_record(
+    &[r#"{"a.b":"SECRET_LITERAL","a":{"b":"SECRET_NESTED"}}"#],
+    "a.b",
+    &["a.b"],
+    &["a", "b"],
+)]
+#[case::across_records(
+    &[r#"{"a.b":"SECRET_LITERAL"}"#, r#"{"a":{"b":"SECRET_NESTED"}}"#],
+    "a.b",
+    &["a.b"],
+    &["a", "b"],
+)]
+#[case::reverse_order(
+    &[r#"{"a":{"b":"SECRET_NESTED"}}"#, r#"{"a.b":"SECRET_LITERAL"}"#],
+    "a.b",
+    &["a", "b"],
+    &["a.b"],
+)]
+#[case::deep_collision(
+    &[r#"{"a.b":{"c":"SECRET_LITERAL"}}"#, r#"{"a":{"b.c":"SECRET_NESTED"}}"#],
+    "a.b.c",
+    &["a.b", "c"],
+    &["a", "b.c"],
+)]
+fn flattened_csv_refuses_colliding_paths_without_leaking_values(
+    #[case] records: &[&str],
+    #[case] expected_header: &str,
+    #[case] expected_first: &[&str],
+    #[case] expected_second: &[&str],
+) {
+    let mut columns = Columns::new(Nested::Flatten);
+    let mut err = None;
+    let mut accepted = 0_u64;
+    for record in records {
+        match columns.see(record) {
+            Ok(()) => accepted += 1,
+            Err(error) => {
+                err = Some(error);
+                break;
+            }
+        }
+    }
+    let Some(EncodingError::CsvHeaderCollision(collision)) = err else {
+        panic!("expected CsvHeaderCollision, got {err:?}");
+    };
+    assert_eq!(
+        collision,
+        CsvHeaderCollision {
+            header: expected_header.to_owned(),
+            first: expected_first.iter().map(|s| (*s).to_owned()).collect(),
+            second: expected_second.iter().map(|s| (*s).to_owned()).collect(),
+        }
+    );
+    let rendered = collision.to_string();
+    assert!(!rendered.contains("SECRET_LITERAL"), "{rendered}");
+    assert!(!rendered.contains("SECRET_NESTED"), "{rendered}");
+    assert_eq!(columns.records(), accepted);
+}
+
+/// Flattening allows an unambiguous dotted field, repeats of the same path,
+/// late columns in first-seen order, JSON arrays, and empty objects; default
+/// JSON nesting decodes both colliding values without error; unrelated formats
+/// ignore CSV flattening; and tracked path evidence stays bounded per column.
+///
+/// Covers: `setting:export.csv.nested`
+#[test]
+fn flattened_csv_allows_unambiguous_paths_and_default_preserves_both_values() {
+    let flatten = ExportOptions::of("books").with_csv_flatten();
+    let unambiguous = [
+        r#"{"a.b":"first","tags":["x","y"]}"#,
+        r#"{"a.b":"second","author":{"name":"Zoé"},"empty":{}}"#,
+        r#"{"author":{"name":"Ada"},"late":42}"#,
+    ];
+    let csv = encoded_with(ExportFormat::Csv, &flatten, &unambiguous);
+    assert_eq!(
+        csv,
+        concat!(
+            "a.b,tags,author.name,empty,late\r\n",
+            "first,\"[\"\"x\"\",\"\"y\"\"]\",,,\r\n",
+            "second,,Zoé,{},\r\n",
+            ",,Ada,,42\r\n",
+        )
+    );
+
+    // Default nesting keeps both colliding fields distinct and decodable.
+    let colliding = [r#"{"a.b":"lit","a":{"b":"nested"}}"#];
+    let default_csv = encoded(ExportFormat::Csv, &colliding);
+    assert_eq!(
+        default_csv,
+        "a.b,a\r\nlit,\"{\"\"b\"\":\"\"nested\"\"}\"\r\n"
+    );
+
+    // Unrelated formats ignore `export.csv.nested: flatten`.
+    let colliding_rows = [(colliding[0], None)];
+    for format in [
+        ExportFormat::Json,
+        ExportFormat::Jsonl,
+        ExportFormat::Xlsx,
+        ExportFormat::HtmlTable,
+        ExportFormat::Markdown,
+        ExportFormat::Parquet,
+        ExportFormat::Avro,
+        ExportFormat::ArrowIpc,
+    ] {
+        let out = bytes_of(format, &flatten, &colliding_rows);
+        assert!(!out.is_empty(), "{format:?} must ignore CSV flatten");
+    }
+
+    // Path evidence is bounded per column (0 under Json, == names.len() under Flatten).
+    let mut json_cols = Columns::new(Nested::Json);
+    let mut flat_cols = Columns::new(Nested::Flatten);
+    for i in 0..100 {
+        let rec = format!(r#"{{"a.b":{i},"nested":{{"k":{i}}}}}"#);
+        json_cols.see(&rec).unwrap();
+        flat_cols.see(&rec).unwrap();
+    }
+    assert_eq!(json_cols.tracked_paths_len(), 0);
+    assert_eq!(flat_cols.tracked_paths_len(), flat_cols.names().len());
+    assert_eq!(flat_cols.names(), &["a.b", "nested.k"]);
 }

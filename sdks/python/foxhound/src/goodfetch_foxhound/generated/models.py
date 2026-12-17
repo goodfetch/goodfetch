@@ -1516,6 +1516,29 @@ class ExportSaved(BaseModel):
     """
 
 
+class ExportSelectionChangeReason(StrEnum):
+    """Why a Dataset Export's selection could not be read consistently (ADR 0103)."""
+
+    records_removed = "records_removed"
+    """One or more selected Records expired or were erased during the Export."""
+    history_replaced = "history_replaced"
+    """The Run's source history changed or was replaced during the Export."""
+
+
+class ExportSelectionChangedDetails(BaseModel):
+    """What `export_selection_changed` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    dataset: str
+    """The Dataset's name."""
+    reason: ExportSelectionChangeReason
+    """Why the selection captured when the Export started could not be verified."""
+    through: Annotated[int, Field(ge=0)]
+    """The upper Record number bound captured when the Export began."""
+
+
 class ExportStreamParams(BaseModel):
     """
     What `export.stream` takes.

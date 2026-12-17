@@ -46,6 +46,7 @@ pub const ERROR_CODES: &[&str] = &[
     "browser_required",
     "client_gone",
     "crawl_not_importable",
+    "csv_header_collision",
     "cursor_invalid",
     "dataset_duplicate",
     "dataset_gap",

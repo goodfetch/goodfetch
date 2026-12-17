@@ -255,3 +255,59 @@ fn part_columns_and_encoder_return_typed_error_on_malformed_json() {
         Err(EncodingError::InvalidRecordJson(_))
     ));
 }
+
+/// Multi-page `write_export` with `export.csv.nested: flatten` refuses a
+/// literal dotted field colliding with a nested path across page boundaries
+/// (both encounter orders) with `csv_header_collision`, distinguishable paths,
+/// guidance for default `json`, and zero cell values.
+///
+/// Covers: `error:csv_header_collision`, `setting:export.csv.nested`
+#[rstest]
+#[case::literal_then_nested(
+    r#"{"a.b":"SECRET_ONE"}"#,
+    r#"{"a":{"b":"SECRET_TWO"}}"#,
+    json!([["a.b"], ["a", "b"]]),
+)]
+#[case::nested_then_literal(
+    r#"{"a":{"b":"SECRET_TWO"}}"#,
+    r#"{"a.b":"SECRET_ONE"}"#,
+    json!([["a", "b"], ["a.b"]]),
+)]
+fn write_export_refuses_cross_page_flattened_csv_collision(
+    #[case] page1: &str,
+    #[case] page2: &str,
+    #[case] expected_paths: Value,
+) {
+    let mut values = Vec::with_capacity(260);
+    values.push(page1.to_owned());
+    for i in 2..=258 {
+        values.push(format!(r#"{{"other":{i}}}"#));
+    }
+    values.push(page2.to_owned());
+    let connection = run_file_of(values);
+
+    let refused = write_export(
+        &connection,
+        "pages",
+        ExportFormat::Csv,
+        ExportOptions::of("pages").with_csv_flatten(),
+        ExportCompression::None,
+    );
+    let Err(WriteExportError::Refused(err)) = refused else {
+        panic!("expected Refused(csv_header_collision), got {refused:?}");
+    };
+    assert_eq!(err.code(), "csv_header_collision");
+    let details = Value::Object(err.details().unwrap().clone());
+    assert_eq!(details["dataset"], json!("pages"));
+    assert_eq!(details["header"], json!("a.b"));
+    assert_eq!(details["paths"], expected_paths);
+    let fix = details["fix"].as_str().unwrap();
+    assert!(fix.contains("export.csv.nested: json"), "{fix}");
+    let combined = format!("{} {}", err.message(), details);
+    assert!(!combined.contains("SECRET_ONE"), "{combined}");
+    assert!(!combined.contains("SECRET_TWO"), "{combined}");
+
+    // Default representation succeeds on the same multi-page selection.
+    let ok = export_of(&connection, ExportFormat::Csv);
+    assert!(ok.is_ok(), "{:?}", ok.err());
+}

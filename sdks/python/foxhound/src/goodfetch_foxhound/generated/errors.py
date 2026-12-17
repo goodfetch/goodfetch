@@ -15,7 +15,7 @@ from goodfetch_collie_client.caller import details_of
 
 if TYPE_CHECKING:
     from goodfetch_collie_client.generated.models import RunDetails
-    from .models import AttemptEndedDetails, BrowserRequiredDetails, CrawlNotImportableDetails, CursorInvalidDetails, DatasetDuplicateDetails, DatasetGapDetails, DatasetKeyInvalidDetails, DatasetPositionExpiredDetails, DatasetUnknownDetails, FetchBackendUnavailableDetails, FetchHandlerFailedDetails, HandlerFailedDetails, HookIneffectiveDetails, HookUndeclaredDetails, HookUnknownDetails, LabelUnknownDetails, PayloadInvalidDetails, PayloadSchemaChangedDetails, QueryInvalidDetails, QueryMemoryExceededDetails, RecordInvalidDetails, ResponseNotDocumentDetails, ResponseUnavailableDetails, ResponsesNotKeptDetails, SheetCapacityExceededDetails, SinkGuaranteeUnmetDetails, StagingFullDetails
+    from .models import AttemptEndedDetails, BrowserRequiredDetails, CrawlNotImportableDetails, CursorInvalidDetails, DatasetDuplicateDetails, DatasetGapDetails, DatasetKeyInvalidDetails, DatasetPositionExpiredDetails, DatasetUnknownDetails, ExportSelectionChangedDetails, FetchBackendUnavailableDetails, FetchHandlerFailedDetails, HandlerFailedDetails, HookIneffectiveDetails, HookUndeclaredDetails, HookUnknownDetails, LabelUnknownDetails, PayloadInvalidDetails, PayloadSchemaChangedDetails, QueryInvalidDetails, QueryMemoryExceededDetails, RecordInvalidDetails, ResponseNotDocumentDetails, ResponseUnavailableDetails, ResponsesNotKeptDetails, SheetCapacityExceededDetails, SinkGuaranteeUnmetDetails, StagingFullDetails
 
 
 class AttemptEndedError(BaseGoodfetchError):
@@ -66,6 +66,14 @@ class CrawlNotImportableError(ProgramError):
         super().__init__(message, code="crawl_not_importable", group="program", retryable=False, **fields)
         from .models import CrawlNotImportableDetails
         self.typed_details = details_of(CrawlNotImportableDetails, self.details)
+
+
+class CsvHeaderCollisionError(ProgramError):
+    """A CSV Export under `export.csv.nested: flatten` encountered two distinct source field paths that flatten to the same column header. Nothing was written, and any previous file was left intact. The details name the Dataset, the colliding header and the two source paths as segment lists without cell values. Export with the default `export.csv.nested: json` so nested objects stay in their own column as JSON text."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="csv_header_collision", group="program", retryable=False, **fields)
 
 
 class CursorInvalidError(ProgramError):
@@ -157,9 +165,14 @@ class EffectStagingRefusedError(ProgramError):
 class ExportSelectionChangedError(UnavailableError):
     """The authorized retained selection captured when `run.export` started changed before the Export completed, because selected Records expired or were erased (`records_removed`) or the Run's source history changed or was replaced (`history_replaced`). No file or handle was published from this attempt, and any previous file was left intact. Request a fresh Export of the currently retained Records."""
 
+    typed_details: ExportSelectionChangedDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="export_selection_changed", group="unavailable", retryable=False, **fields)
+        from .models import ExportSelectionChangedDetails
+        self.typed_details = details_of(ExportSelectionChangedDetails, self.details)
 
 
 class FetchBackendUnavailableError(UnavailableError):
@@ -530,6 +543,7 @@ ERROR_CLASSES: Final[Mapping[str, ErrorClass]] = {
     "browser_required": BrowserRequiredError,
     "client_gone": ClientGoneError,
     "crawl_not_importable": CrawlNotImportableError,
+    "csv_header_collision": CsvHeaderCollisionError,
     "cursor_invalid": CursorInvalidError,
     "dataset_duplicate": DatasetDuplicateError,
     "dataset_gap": DatasetGapError,

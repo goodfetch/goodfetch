@@ -20,6 +20,11 @@ pub const CLIENT_GONE: ErrorCode = ErrorCode::from_static("client_gone");
 /// A crawl started with `workers > 1` cannot be imported by an extra worker process: it was defined inside a function rather than at module level, no module was named, or the named module or export does not yield a `Crawl`. Nothing was started. Define the `Crawl` at module level or name `module`.
 pub const CRAWL_NOT_IMPORTABLE: ErrorCode = ErrorCode::from_static("crawl_not_importable");
 
+/// `csv_header_collision`, in the `program` group, not retryable.
+///
+/// A CSV Export under `export.csv.nested: flatten` encountered two distinct source field paths that flatten to the same column header. Nothing was written, and any previous file was left intact. The details name the Dataset, the colliding header and the two source paths as segment lists without cell values. Export with the default `export.csv.nested: json` so nested objects stay in their own column as JSON text.
+pub const CSV_HEADER_COLLISION: ErrorCode = ErrorCode::from_static("csv_header_collision");
+
 /// `cursor_invalid`, in the `program` group, not retryable.
 ///
 /// The delivery cursor is malformed, belongs to a different Run, or no longer matches the Run's committed delivery history (for example after a Checkpoint rollback replaced a committed delivery).
@@ -234,6 +239,7 @@ pub const ALL: &[ErrorCode] = &[
     BROWSER_REQUIRED,
     CLIENT_GONE,
     CRAWL_NOT_IMPORTABLE,
+    CSV_HEADER_COLLISION,
     CURSOR_INVALID,
     DATASET_DUPLICATE,
     DATASET_GAP,

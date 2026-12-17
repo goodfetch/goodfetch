@@ -316,7 +316,9 @@ impl PartBuffer {
                         committed_at: r.committed_at.as_str(),
                     })
                     .collect();
-                self.columns.see(&part_records)?;
+                self.columns
+                    .see(&part_records)
+                    .map_err(|error| WriteExportError::from_encoding(dataset, error))?;
                 let mut enc = self.columns.begin_part(
                     dataset,
                     config.format,

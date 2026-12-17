@@ -7,12 +7,13 @@
 
 use goodfetch_engine::CallError;
 use goodfetch_protocol::foxhound::export::{
-    ExportCompression, ExportFormat, SHEET_CAPACITY_EXCEEDED, SheetCapacityExceededDetails,
+    CSV_HEADER_COLLISION, CsvHeaderCollisionDetails, ExportCompression, ExportFormat,
+    SHEET_CAPACITY_EXCEEDED, SheetCapacityExceededDetails,
 };
 use rusqlite::Connection;
 
 use crate::encoding::{
-    Columns, Compressor, EncodingError, ExportEncoder, ExportOptions, Exported,
+    Columns, Compressor, CsvHeaderCollision, EncodingError, ExportEncoder, ExportOptions, Exported,
     SheetCapacityExceeded, sheet_fits,
 };
 use crate::records::{CommittedText, Pages, last_number};
@@ -161,6 +162,24 @@ fn sheet_refused(dataset: &str, refused: SheetCapacityExceeded) -> CallError {
     )
 }
 
+/// `csv_header_collision` for the flattened CSV Export of `dataset` whose
+/// source paths collided, without leaking any cell values.
+pub(crate) fn csv_collision_refused(dataset: &str, collision: CsvHeaderCollision) -> CallError {
+    let fix = format!(
+        "Export `{dataset}` with the default `export.csv.nested: json` so nested objects stay in their own column as JSON text."
+    );
+    CallError::new(
+        &CSV_HEADER_COLLISION,
+        format!("The flattened CSV Export of `{dataset}` was refused: {collision}. {fix}"),
+        &CsvHeaderCollisionDetails {
+            dataset: dataset.to_owned(),
+            header: collision.header,
+            paths: vec![collision.first, collision.second],
+            fix,
+        },
+    )
+}
+
 /// Why [`write_export`] wrote no Export.
 #[derive(Debug, thiserror::Error)]
 pub enum WriteExportError {
@@ -171,9 +190,24 @@ pub enum WriteExportError {
     #[error(transparent)]
     Encode(#[from] EncodingError),
     /// The Export was refused, as `run.export` refuses it:
-    /// `sheet_capacity_exceeded` for an XLSX sheet past what Excel opens.
+    /// `sheet_capacity_exceeded` for an XLSX sheet past what Excel opens, or
+    /// `csv_header_collision` for colliding flattened CSV headers.
     #[error(transparent)]
     Refused(#[from] CallError),
+}
+
+impl WriteExportError {
+    /// Maps an [`EncodingError`] for `dataset` into [`WriteExportError`],
+    /// turning flattened CSV header collisions into a typed refusal.
+    #[must_use]
+    pub fn from_encoding(dataset: &str, error: EncodingError) -> Self {
+        match error {
+            EncodingError::CsvHeaderCollision(collision) => {
+                Self::Refused(csv_collision_refused(dataset, collision))
+            }
+            other => Self::Encode(other),
+        }
+    }
 }
 
 /// The Export of the Dataset `dataset`'s Records in the run file
@@ -200,7 +234,9 @@ pub fn write_export(
         let mut pages = Pages::new(dataset, 0, through, None);
         loop {
             let (page, full) = pages.values(connection)?;
-            pipeline.see(&page)?;
+            pipeline
+                .see(&page)
+                .map_err(|error| WriteExportError::from_encoding(dataset, error))?;
             if !full {
                 break;
             }

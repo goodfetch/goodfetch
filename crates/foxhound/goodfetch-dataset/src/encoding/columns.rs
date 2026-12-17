@@ -5,12 +5,38 @@
 //! their own, named by their dotted path.
 
 use std::collections::HashMap;
+use std::fmt;
 
 use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde_json::Value;
 use serde_json::value::RawValue;
 
 use super::EncodingError;
+
+/// Two distinct source field paths that flatten to the same CSV column header
+/// under [`Nested::Flatten`]; carries only header and path segments, never cell
+/// values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CsvHeaderCollision {
+    /// The flattened CSV header produced by both paths.
+    pub header: String,
+    /// The first source path (ordered field segments) seen for `header`.
+    pub first: Vec<String>,
+    /// The distinct source path (ordered field segments) that collided with `first`.
+    pub second: Vec<String>,
+}
+
+impl fmt::Display for CsvHeaderCollision {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "flattened CSV header `{}` collides between source paths {:?} and {:?}",
+            self.header, self.first, self.second
+        )
+    }
+}
+
+impl std::error::Error for CsvHeaderCollision {}
 
 /// How a field whose value is an object is written, `export.csv.nested`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,6 +124,9 @@ pub(crate) struct Columns {
     names: Vec<String>,
     kinds: Vec<Kind>,
     index: HashMap<String, usize>,
+    /// Canonical source path segments per column under [`Nested::Flatten`];
+    /// empty under [`Nested::Json`] (zero allocation).
+    paths: Vec<Vec<String>>,
     records: u64,
     longest: u64,
 }
@@ -111,6 +140,7 @@ impl Columns {
             names: Vec::new(),
             kinds: Vec::new(),
             index: HashMap::new(),
+            paths: Vec::new(),
             records: 0,
             longest: 0,
         }
@@ -121,22 +151,81 @@ impl Columns {
     ///
     /// # Errors
     ///
-    /// [`EncodingError::InvalidRecordJson`] when `json` is not valid JSON.
+    /// [`EncodingError::InvalidRecordJson`] when `json` is not valid JSON, or
+    /// [`EncodingError::CsvHeaderCollision`] under [`Nested::Flatten`] when two
+    /// distinct source paths flatten to the same column header.
     pub(crate) fn see(&mut self, json: &str) -> Result<(), EncodingError> {
-        let fields = self.fields(json)?;
-        for (name, value) in fields {
-            let (cell, kind) = read(value)?;
-            let column = if let Some(&column) = self.index.get(&name) {
-                column
-            } else {
-                self.measure(&name);
-                self.index.insert(name.clone(), self.names.len());
-                self.names.push(name);
-                self.kinds.push(Kind::Unseen);
-                self.names.len() - 1
-            };
-            self.measure(cell.text());
-            self.kinds[column] = self.kinds[column].with(kind);
+        match self.nested {
+            Nested::Json => {
+                let mut parsed = Vec::new();
+                for (name, value) in members(json)?.unwrap_or_default() {
+                    let (cell, kind) = read(value)?;
+                    parsed.push((name, cell, kind));
+                }
+                for (name, cell, kind) in parsed {
+                    let column = if let Some(&column) = self.index.get(&name) {
+                        column
+                    } else {
+                        self.measure(&name);
+                        self.index.insert(name.clone(), self.names.len());
+                        self.names.push(name);
+                        self.kinds.push(Kind::Unseen);
+                        self.names.len() - 1
+                    };
+                    self.measure(cell.text());
+                    self.kinds[column] = self.kinds[column].with(kind);
+                }
+            }
+            Nested::Flatten => {
+                let mut leaves = Vec::new();
+                let mut stack = Vec::new();
+                for (name, value) in members(json)?.unwrap_or_default() {
+                    stack.push(name);
+                    collect_flattened(&mut stack, value, &mut leaves)?;
+                    stack.pop();
+                }
+                let mut seen_in_record: HashMap<&str, &[String]> = HashMap::new();
+                for (name, path, _) in &leaves {
+                    if let Some(&column) = self.index.get(name) {
+                        if self.paths[column] != *path {
+                            return Err(EncodingError::CsvHeaderCollision(CsvHeaderCollision {
+                                header: name.clone(),
+                                first: self.paths[column].clone(),
+                                second: path.clone(),
+                            }));
+                        }
+                    } else if let Some(&prev) = seen_in_record.get(name.as_str()) {
+                        if prev != path.as_slice() {
+                            return Err(EncodingError::CsvHeaderCollision(CsvHeaderCollision {
+                                header: name.clone(),
+                                first: prev.to_vec(),
+                                second: path.clone(),
+                            }));
+                        }
+                    } else {
+                        seen_in_record.insert(name.as_str(), path.as_slice());
+                    }
+                }
+                let mut parsed = Vec::with_capacity(leaves.len());
+                for (name, path, value) in leaves {
+                    let (cell, kind) = read(value)?;
+                    parsed.push((name, path, cell, kind));
+                }
+                for (name, path, cell, kind) in parsed {
+                    let column = if let Some(&column) = self.index.get(&name) {
+                        column
+                    } else {
+                        self.measure(&name);
+                        self.index.insert(name.clone(), self.names.len());
+                        self.names.push(name);
+                        self.paths.push(path);
+                        self.kinds.push(Kind::Unseen);
+                        self.names.len() - 1
+                    };
+                    self.measure(cell.text());
+                    self.kinds[column] = self.kinds[column].with(kind);
+                }
+            }
         }
         self.records += 1;
         Ok(())
@@ -175,6 +264,13 @@ impl Columns {
     #[must_use]
     pub(crate) fn names(&self) -> &[String] {
         &self.names
+    }
+
+    /// Number of tracked source paths (0 under [`Nested::Json`], `names.len()`
+    /// under [`Nested::Flatten`]).
+    #[cfg(test)]
+    pub(crate) fn tracked_paths_len(&self) -> usize {
+        self.paths.len()
     }
 
     /// The cells of the Record whose committed JSON text is `json`, one per
@@ -225,6 +321,25 @@ impl Columns {
         }
         Ok(())
     }
+}
+
+/// Collects each flattened leaf under [`Nested::Flatten`] as its dotted
+/// header, its ordered path segments, and its raw JSON value.
+fn collect_flattened<'a>(
+    stack: &mut Vec<String>,
+    value: &'a RawValue,
+    leaves: &mut Vec<(String, Vec<String>, &'a RawValue)>,
+) -> Result<(), EncodingError> {
+    if let Some(object) = members(value.get())?.filter(|object| !object.is_empty()) {
+        for (inner, child) in object {
+            stack.push(inner);
+            collect_flattened(stack, child, leaves)?;
+            stack.pop();
+        }
+    } else {
+        leaves.push((stack.join("."), stack.clone(), value));
+    }
+    Ok(())
 }
 
 /// The members of `json`, a committed Record's text or a field's within

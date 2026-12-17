@@ -46,7 +46,7 @@ use crate::encoding::{
     sheet_name, xml_name,
 };
 use crate::open::open_run;
-use crate::pipeline::{Encoding, Pipeline};
+use crate::pipeline::{Encoding, Pipeline, csv_collision_refused};
 use crate::records::{self, CommittedText, ExportPage, Pages, SelectionSnapshot};
 
 /// How many encoded pages wait for the file's writer at most.
@@ -155,7 +155,7 @@ async fn export(params: RunExportParams, context: CallContext) -> Result<Export,
         Err(EncodeFailure::Read(error)) => return Err(failed(error)),
         Err(EncodeFailure::Encode(error)) => {
             context.check_authority()?;
-            return Err(encoding_error(&params.run_id, &context, error).await);
+            return Err(encoding_error(&params.run_id, &params.dataset, &context, error).await);
         }
     };
     let kept = match kept {
@@ -266,7 +266,7 @@ async fn discover_columns(
         seen = seen.saturating_add(u64::try_from(records.len()).unwrap_or(u64::MAX));
         if let Err(error) = pipeline.see(&records) {
             context.check_authority()?;
-            return Err(encoding_error(&params.run_id, context, error).await);
+            return Err(encoding_error(&params.run_id, &params.dataset, context, error).await);
         }
         if !full {
             break;
@@ -355,9 +355,18 @@ fn selection_changed(
     )
 }
 
-/// Maps an [`EncodingError`] encountered while reading committed Run records
-/// into `run_state_unavailable`, matching `run.records`.
-async fn encoding_error(run_id: &RunId, context: &CallContext, error: EncodingError) -> CallError {
+/// Maps an [`EncodingError`] encountered while reading committed Run records:
+/// flattened CSV header collisions become `csv_header_collision`, and corrupt
+/// stored JSON becomes `run_state_unavailable`, matching `run.records`.
+async fn encoding_error(
+    run_id: &RunId,
+    dataset: &str,
+    context: &CallContext,
+    error: EncodingError,
+) -> CallError {
+    if let EncodingError::CsvHeaderCollision(collision) = error {
+        return csv_collision_refused(dataset, collision);
+    }
     match context.runs().folder(run_id.clone()).await {
         Ok(folder) => state_unavailable(run_id.clone(), &folder, &error.to_string()),
         Err(run_err) => run_error(run_err, context),

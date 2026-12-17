@@ -40,6 +40,7 @@ use serde_json::Value;
 use self::avro::Avro;
 use self::columnar::Columnar;
 pub(crate) use self::columnar::ParquetCodec;
+pub use self::columns::CsvHeaderCollision;
 pub(crate) use self::columns::{Columns, Nested};
 pub(crate) use self::compression::Compressor;
 use self::csv::Csv;
@@ -73,6 +74,10 @@ pub enum EncodingError {
     /// A parsed JSON value could not be formatted as indented JSON.
     #[error("a committed Record could not be formatted as JSON: {0}")]
     FormatJson(#[source] serde_json::Error),
+    /// A flattened CSV Export encountered two distinct source paths producing
+    /// the same column header.
+    #[error("{0}")]
+    CsvHeaderCollision(#[source] CsvHeaderCollision),
 }
 
 /// One committed Record as an Export writes it.
@@ -185,6 +190,14 @@ impl ExportOptions {
             ),
             ..Self::of(dataset)
         }
+    }
+
+    /// Enables opt-in dotted-path flattening for CSV Exports
+    /// (`export.csv.nested: flatten`).
+    #[must_use]
+    pub fn with_csv_flatten(mut self) -> Self {
+        self.csv_nested = Nested::Flatten;
+        self
     }
 
     /// How a table Export in `format` writes an object: as

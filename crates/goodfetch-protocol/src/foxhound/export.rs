@@ -19,7 +19,9 @@
 //! carries its marker in every format, and an Export can take only those
 //! Records or only the others (ADR 0052). An XLSX Export whose one sheet
 //! would pass what Excel opens, in rows, columns or one cell's length,
-//! fails with `sheet_capacity_exceeded` before any byte is written.
+//! fails with `sheet_capacity_exceeded` before any byte is written, and a
+//! flattened CSV Export where two distinct source paths produce the same
+//! header fails with `csv_header_collision` before any byte is written.
 //! Foxhound's own; the two Error codes of a failed write are Collie's (ADR
 //! 0095).
 
@@ -325,10 +327,38 @@ pub const EXPORT_SELECTION_CHANGED: ErrorCodeDefinition = ErrorCodeDefinition {
     arrived_in: ARRIVED_IN,
 };
 
+/// What `csv_header_collision` details.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CsvHeaderCollisionDetails {
+    /// The Dataset's name.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub dataset: String,
+    /// The flattened CSV header that two distinct source paths produced.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub header: String,
+    /// The distinct source paths, each as its ordered field segments, that
+    /// collided on `header` (without cell values).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub paths: Vec<Vec<String>>,
+    /// What to do instead.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub fix: String,
+}
+
+/// A flattened CSV Export whose source paths collide on one header (ADR 0103).
+pub const CSV_HEADER_COLLISION: ErrorCodeDefinition = ErrorCodeDefinition {
+    name: "csv_header_collision",
+    description: "A CSV Export under `export.csv.nested: flatten` encountered two distinct source field paths that flatten to the same column header. Nothing was written, and any previous file was left intact. The details name the Dataset, the colliding header and the two source paths as segment lists without cell values. Export with the default `export.csv.nested: json` so nested objects stay in their own column as JSON text.",
+    group: ErrorGroup::Program,
+    retryable: false,
+    exit_code: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// `run.export`.
 pub const RUN_EXPORT: Operation = Operation {
     name: "run.export",
-    description: "Writes a Dataset Export of committed Records in number order to the Run's folder (`export.save_as` / `export.stream` read it). Supports table, JSON/XML/feed, and typed formats, `gzip`/`zstd` compression, and `wall` filtering. Fails with `dataset_unknown`, `setting_invalid`, `file_write_failed`, `sheet_capacity_exceeded`, or `export_selection_changed`.",
+    description: "Writes a Dataset Export of committed Records in number order to the Run's folder (`export.save_as` / `export.stream` read it). Supports table, JSON/XML/feed, and typed formats, `gzip`/`zstd` compression, and `wall` filtering. Fails with `dataset_unknown`, `setting_invalid`, `file_write_failed`, `sheet_capacity_exceeded`, `export_selection_changed`, or `csv_header_collision`.",
     class: OperationClass::IdempotentWrite,
     kind: OperationKind::RoundTrip,
     reach: Reach::AllSurfaces,
@@ -472,7 +502,7 @@ pub const CSV_NESTED_VALUES: &[&str] = &["json", "flatten"];
 /// `export.csv.nested` (spec #582, shape).
 pub const EXPORT_CSV_NESTED: Setting = Setting {
     name: "export.csv.nested",
-    description: "How a CSV Export writes a field whose value is an object: `json`, the default, its JSON text in the field's column; `flatten`, each of its fields in a column of its own named by its dotted path, such as `author.name`, at any depth. An array, and an empty object, is its JSON text either way. Set for the connection or the Run.",
+    description: "How a CSV Export writes a field whose value is an object: `json`, the default, its JSON text in the field's column; `flatten`, each of its fields in a column of its own named by its dotted path, such as `author.name`, at any depth, refusing distinct source paths that collide on one header with `csv_header_collision`. An array, and an empty object, is its JSON text either way. Set for the connection or the Run.",
     kind: ValueKind::Choice(CSV_NESTED_VALUES),
     default: json_text,
     clearable: false,
@@ -679,7 +709,11 @@ pub const ENTRIES: Entries = Entries {
     operations: &[RUN_EXPORT, EXPORT_SAVE_AS, EXPORT_STREAM],
     events: &[],
     handler_requests: &[],
-    error_codes: &[SHEET_CAPACITY_EXCEEDED, EXPORT_SELECTION_CHANGED],
+    error_codes: &[
+        SHEET_CAPACITY_EXCEEDED,
+        EXPORT_SELECTION_CHANGED,
+        CSV_HEADER_COLLISION,
+    ],
     plugin_kinds: &[],
     metrics: &[],
     settings: &[

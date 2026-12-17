@@ -24,6 +24,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_protocol::page::read::{
@@ -145,6 +146,20 @@ impl Fields {
     /// its own, or none, found nothing.
     #[must_use]
     pub fn read(&self, found: Vec<Found>, base_url: &str) -> Values {
+        self.read_at(found, base_url, None)
+    }
+
+    /// As [`Self::read`], anchoring localized date and date-time evidence to
+    /// `observed_at` when the document's original observation time is known.
+    /// Invariant machine-readable values and unavailable observation times
+    /// leave `anchor` absent.
+    #[must_use]
+    pub fn read_at(
+        &self,
+        found: Vec<Found>,
+        base_url: &str,
+        observed_at: Option<SystemTime>,
+    ) -> Values {
         let mut read = Values::default();
         let mut found = found.into_iter();
         for (name, declared) in &self.declared {
@@ -160,6 +175,7 @@ impl Fields {
                         (field, reader),
                         element.as_ref(),
                         base_url,
+                        observed_at,
                     ))
                 }
                 Declared::List(field, reader) => Value::Array(
@@ -172,7 +188,13 @@ impl Fields {
                     .enumerate()
                     .map(|(index, element)| {
                         let at = format!("{field_pointer}/{index}");
-                        read.take(read_one(&at, (field, reader), Some(element), base_url))
+                        read.take(read_one(
+                            &at,
+                            (field, reader),
+                            Some(element),
+                            base_url,
+                            observed_at,
+                        ))
                     })
                     .collect(),
                 ),
@@ -186,7 +208,13 @@ impl Fields {
                                 for (name, field, reader) in fields {
                                     let element = first_rung(&mut entries, field, Option::as_ref);
                                     let at = format!("{field_pointer}/{index}{}", pointer(name));
-                                    let one = read_one(&at, (field, reader), element, base_url);
+                                    let one = read_one(
+                                        &at,
+                                        (field, reader),
+                                        element,
+                                        base_url,
+                                        observed_at,
+                                    );
                                     object.insert(name.clone(), read.take(one));
                                 }
                                 Value::Object(object)
@@ -436,6 +464,7 @@ fn read_one(
     (field, reader): (&ValueField, &Reader),
     element: Option<&FieldElement>,
     base_url: &str,
+    observed_at: Option<SystemTime>,
 ) -> Read {
     let mut transforms = Vec::new();
     let unread =
@@ -497,7 +526,12 @@ fn read_one(
             unread: None,
         };
     }
-    let (named, outcome) = typed(&reader.typed, provenance(&text, ValueTransform::Text), form);
+    let (named, outcome) = typed(
+        &reader.typed,
+        provenance(&text, ValueTransform::Text),
+        form,
+        observed_at,
+    );
     transforms.push(named);
     match outcome {
         Ok(value) => Read {
@@ -511,12 +545,14 @@ fn read_one(
 
 /// The value a `number`, `date` or `date_time` gives of the text `named`
 /// holds, read in `form`, and `named` completed as Provenance names that
-/// transform: its outcome, reason on failure, locale, and the time zone
-/// that gave a date-time's offset or was configured for it.
+/// transform: its outcome, reason on failure, locale, the time zone that gave
+/// a date-time's offset or was configured for it, and the original
+/// observation `anchor` when `form` is printed for a date or date-time.
 fn typed(
     transform: &Typed,
     mut named: TransformProvenance,
     form: Form,
+    observed_at: Option<SystemTime>,
 ) -> (TransformProvenance, Result<Value, UnreadReason>) {
     let invariant = form == Form::Invariant;
     let outcome = match transform {
@@ -537,6 +573,9 @@ fn typed(
         Typed::Date { locale, printed } => {
             named.transform = ValueTransform::Date;
             named.locale = Some(locale.clone());
+            if !invariant {
+                named.anchor = observed_at;
+            }
             let value = if invariant {
                 date(&named.text)
             } else {
@@ -554,6 +593,9 @@ fn typed(
         } => {
             named.transform = ValueTransform::DateTime;
             named.locale = Some(locale.clone());
+            if !invariant {
+                named.anchor = observed_at;
+            }
             let read = if invariant {
                 date_time(&named.text, time_zone.as_deref())
             } else {

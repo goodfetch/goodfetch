@@ -454,13 +454,14 @@ fn fields_read(page: Arc<ServedPage>, params: &PageReadParams) -> Served {
     let page_id = params.page_id.clone();
     Box::pin(async move {
         let document = Arc::clone(page.document());
+        let observed_at = page.observed_at();
         let work = document.run.identity.metrics().counted_work().clone();
         let findings = crate::document::findings(&fields, &work)
             .map_err(|sentence| CallError::protocol(ProtocolFailure::InvalidParams, sentence))?;
         let base_url = document.base_url.clone();
         let read = on_tree(&document, move |tree| {
             let found = crate::document::found_in(tree, &findings);
-            Fields::of(&fields, &work).read(found, &base_url)
+            Fields::of(&fields, &work).read_at(found, &base_url, observed_at)
         })
         .await
         .ok_or_else(|| {

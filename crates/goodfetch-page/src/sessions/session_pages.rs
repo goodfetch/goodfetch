@@ -510,6 +510,7 @@ impl Sessions {
             session_quarantine: Arc::clone(&open.lend_quarantine),
             page_quarantine: Arc::new(crate::sync::Mutex::new(None)),
             last_origin: Arc::new(crate::sync::Mutex::new(None)),
+            observed_at: Arc::new(crate::sync::Mutex::new(None)),
         });
         // Its Session holds it before the index names it: a Session that
         // ended meanwhile, or ends now, takes it with its own pages.

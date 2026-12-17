@@ -2008,6 +2008,20 @@ impl BrowserPages for Opener {
         })
     }
 
+    fn observed_at<'a>(
+        &'a self,
+        page_id: &'a PageId,
+    ) -> Opening<'a, Option<std::time::SystemTime>> {
+        Box::pin(async move {
+            self.pages
+                .sessions
+                .page(page_id)
+                .await
+                .ok()
+                .and_then(|page| page.observed_at())
+        })
+    }
+
     fn formats<'a>(
         &'a self,
         page_id: &'a PageId,
@@ -2351,6 +2365,7 @@ impl Pages {
         let blocked_before = page.owner.interception().lists_blocked();
         let applied_scriptlets = prepare_navigation_scriptlets(&page, destination).await;
         page.owner.interception().clear_navigation_cache_hit();
+        page.owner.interception().clear_navigation_observation();
         if navigating == Navigating::Program
             && let Err(error) = page.sending(destination.operation()).await
         {
@@ -2403,6 +2418,12 @@ impl Pages {
         let Some(arrived) = arrival::arrived(page_id, arrived, events).await else {
             return Ok(Navigated { response: None });
         };
+        let observed_at = match page.owner.interception().take_navigation_observation() {
+            crate::interception::NavigationObservation::Live => Some(page.clock.wall()),
+            crate::interception::NavigationObservation::At(at) => Some(at),
+            crate::interception::NavigationObservation::Unknown => None,
+        };
+        page.set_observed_at(observed_at);
         Box::pin(self.finish_navigation(
             page_id,
             &page,
@@ -4053,7 +4074,7 @@ impl Pages {
             )
         })?;
         let answered = fields::answered(&answer, &params.fields, PAGE_READ.name)?;
-        let read = declared.read(answered.found, &answered.base_url);
+        let read = declared.read_at(answered.found, &answered.base_url, page.observed_at());
         Ok(PageRead {
             values: read.values,
             value_transforms: read.transforms,

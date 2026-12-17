@@ -634,13 +634,16 @@ pub enum Judged {
 pub const PAGE_CHECK_CALL: &str = "session.page_check";
 
 /// What each of a code-free crawl's fields found in a page, in the order of
-/// their names, with the document's base URL (ADRs 0123 and 0147).
+/// their names, with the document's base URL and original observation time
+/// (ADRs 0123 and 0147).
 #[derive(Clone, Debug)]
 pub struct FieldsFound {
     /// The document's base URL.
     pub base_url: String,
     /// What each field found.
     pub found: Vec<Found>,
+    /// When the document was originally observed, if known.
+    pub observed_at: Option<std::time::SystemTime>,
 }
 
 /// What the Frontier learns from a served page (ADRs 0005 and 0120): the

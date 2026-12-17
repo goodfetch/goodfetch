@@ -68,6 +68,7 @@ fn state_of(session: &SessionInterception, failure: Option<LeftFailure>) -> Page
         scriptlets: None,
         retrying: AtomicBool::new(false),
         navigation_cache_hit: AtomicBool::new(false),
+        navigation_observation: Mutex::new(super::NavigationObservation::Live),
         lists_blocked: std::sync::atomic::AtomicU64::new(0),
         lists_blocked_wall: std::sync::atomic::AtomicU64::new(0),
         removed_fields: std::sync::atomic::AtomicU16::new(0),

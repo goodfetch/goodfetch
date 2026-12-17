@@ -172,6 +172,10 @@ impl PageContext {
         if served {
             if held.navigation {
                 self.state.mark_navigation_cache_hit();
+                self.state
+                    .note_navigation_observation(super::super::NavigationObservation::At(
+                        fetched_at,
+                    ));
             }
             self.record_cache_hit(
                 held.method(),
@@ -200,6 +204,10 @@ impl PageContext {
         if answered {
             if navigation {
                 self.state.mark_navigation_cache_hit();
+                self.state
+                    .note_navigation_observation(super::super::NavigationObservation::At(
+                        fetched_at,
+                    ));
             }
             self.record_cache_hit(method, paused.url(), status, fetched_at, run_id.as_ref())
                 .await;
@@ -318,6 +326,12 @@ impl PageContext {
                 recorded_at,
             } => {
                 if self.serve(held, served.head.clone(), &served.body).await {
+                    if held.navigation {
+                        self.state.note_navigation_observation(recorded_at.map_or(
+                            super::super::NavigationObservation::Unknown,
+                            super::super::NavigationObservation::At,
+                        ));
+                    }
                     self.record_recording_provenance(held, served.head.status, recorded_at)
                         .await;
                     return Ok(true);

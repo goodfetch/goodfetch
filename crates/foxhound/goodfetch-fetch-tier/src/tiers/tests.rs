@@ -1420,6 +1420,7 @@ async fn http_admission_is_given_back_before_analysis_and_reacquired_on_refresh_
                 pass: None,
                 certificate_exception: None,
                 origin: None,
+                observed_at: None,
                 forwarded: false,
             })
         }
@@ -2189,6 +2190,7 @@ fn all_bodies_refresh_hop_keeps_reservation_until_final_document() {
                     pass: None,
                     certificate_exception: None,
                     origin: None,
+                    observed_at: None,
                     forwarded: false,
                 })
             },

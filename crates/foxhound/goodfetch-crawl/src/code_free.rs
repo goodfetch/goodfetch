@@ -849,7 +849,7 @@ impl CodeFree {
                     &(),
                 )
             })??;
-        let read = reader.read(found.found, &found.base_url);
+        let read = reader.read_at(found.found, &found.base_url, found.observed_at);
         Ok((
             read.values,
             FieldsRead {

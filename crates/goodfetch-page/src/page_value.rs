@@ -581,6 +581,16 @@ pub trait BrowserPages: Send + Sync {
         operation: &'static str,
     ) -> Opening<'a, Result<Option<serde_json::Value>, CallError>>;
 
+    /// The original observation time of `page_id`'s current document, if
+    /// known (for localized date/date-time field evidence; ADR 0123); `None`
+    /// when unavailable or once the page closed.
+    fn observed_at<'a>(
+        &'a self,
+        _page_id: &'a PageId,
+    ) -> Opening<'a, Option<std::time::SystemTime>> {
+        Box::pin(std::future::ready(None))
+    }
+
     /// The formats `request` names of the page `page_id`, as `page.formats`
     /// answers them: a browser page's, or a page a fetch tier serves from a
     /// document ([`HandlerPages::document`]); what a code-free crawl reads

@@ -784,6 +784,9 @@ pub(super) struct PageState {
     /// Response cache so `page.goto` settles its `requests` reservation at 0
     /// and counts only `cache_hits` (ADR 0046, issue 803).
     navigation_cache_hit: AtomicBool,
+    /// Original observation time of the current main-frame navigation when
+    /// answered from the Response cache or a Response recording (ADR 0123).
+    navigation_observation: Mutex<NavigationObservation>,
     /// When `Some(domain)`, this page is performing a Wall refetch without
     /// site data on `domain`: Response cache reads are bypassed and any stored
     /// entry is tagged `EntryScope::wall_refetch(&domain)` (ADR 0052:123).
@@ -812,6 +815,18 @@ pub(super) struct PageState {
     /// `clear_on_close`) so any in-flight `route.fetch` ends promptly with
     /// `closed`.
     pub(super) closed: tokio_util::sync::CancellationToken,
+}
+
+/// When the current main-frame navigation's document was originally observed
+/// (ADR 0123): live (captured from the page clock), preserved from a Response
+/// cache hit or Response recording, or explicitly unknown (e.g. a WARC entry
+/// lacking a date).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum NavigationObservation {
+    #[default]
+    Live,
+    At(std::time::SystemTime),
+    Unknown,
 }
 
 /// Synchronizes lazy `Fetch.enable` between `PageState::ensure_fetch` and
@@ -919,6 +934,7 @@ fn worker_page_state(
         set_cookie_headers: Mutex::owned(std::collections::BTreeMap::new(), owner.clone()),
         blocks: shared.blocks(),
         navigation_cache_hit: AtomicBool::new(false),
+        navigation_observation: Mutex::owned(NavigationObservation::Live, owner.clone()),
         fetch_wanted: AtomicBool::new(true),
         fetch_active: tokio::sync::OnceCell::from(()),
         deferred_driver: Mutex::owned(None, owner.clone()),
@@ -1314,6 +1330,12 @@ impl PageState {
     /// Response cache (ADR 0046, issue 803).
     pub(super) fn mark_navigation_cache_hit(&self) {
         self.navigation_cache_hit.store(true, Ordering::Release);
+    }
+
+    /// Records the observation time reported by the Response cache or Response
+    /// recording for the current main-frame navigation (ADR 0123).
+    pub(super) fn note_navigation_observation(&self, observation: NavigationObservation) {
+        *lock(&self.navigation_observation) = observation;
     }
 
     /// Takes any `Set-Cookie` values recorded for `network_id`.
@@ -2045,6 +2067,7 @@ impl Interception {
             set_cookie_headers: Mutex::owned(std::collections::BTreeMap::new(), owner.clone()),
             blocks: self.shared.blocks(),
             navigation_cache_hit: AtomicBool::new(false),
+            navigation_observation: Mutex::owned(NavigationObservation::Live, owner.clone()),
             fetch_wanted: AtomicBool::new(needs_fetch),
             fetch_active: tokio::sync::OnceCell::new(),
             deferred_driver: Mutex::owned(deferred_driver, owner.clone()),
@@ -2476,6 +2499,7 @@ impl PageInterception {
     pub(crate) fn clear_navigation_cache_hit(&self) {
         if let Some(state) = self.held() {
             state.navigation_cache_hit.store(false, Ordering::Release);
+            *lock(&state.navigation_observation) = NavigationObservation::Live;
         }
     }
 
@@ -2484,6 +2508,24 @@ impl PageInterception {
     pub(crate) fn take_navigation_cache_hit(&self) -> bool {
         self.held()
             .is_some_and(|state| state.navigation_cache_hit.swap(false, Ordering::AcqRel))
+    }
+
+    /// Resets the main-frame observation time before starting a new navigation.
+    pub(crate) fn clear_navigation_observation(&self) {
+        if let Some(state) = self.held() {
+            *lock(&state.navigation_observation) = NavigationObservation::Live;
+        }
+    }
+
+    /// Returns the original observation time recorded by interception for the
+    /// last main-frame navigation, resetting it to [`NavigationObservation::Live`].
+    pub(crate) fn take_navigation_observation(&self) -> NavigationObservation {
+        self.held().map_or(NavigationObservation::Live, |state| {
+            std::mem::replace(
+                &mut *lock(&state.navigation_observation),
+                NavigationObservation::Live,
+            )
+        })
     }
 
     /// Commits any main-frame navigation response held in memory to the
@@ -2741,6 +2783,7 @@ impl PageInterception {
             state.has_hook_blocks.store(false, Ordering::Release);
             lock(&state.pending_cache).take();
             state.navigation_cache_hit.store(false, Ordering::Release);
+            *lock(&state.navigation_observation) = NavigationObservation::Live;
             lock(&state.set_cookie_headers).clear();
             lock(&state.discovery).take();
         }

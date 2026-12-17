@@ -1121,3 +1121,605 @@ fn failed_value_transforms_preserve_ordered_steps_masking_and_page_read_parity()
         ])
     );
 }
+
+fn observation_context_fields() -> Value {
+    json!({
+        "inv_num": {
+            "locator": css(".inv-num"),
+            "transform": { "kind": "number", "locale": "de-DE" },
+        },
+        "inv_bad_prec": {
+            "locator": css(".inv-bad-prec"),
+            "transform": { "kind": "number", "locale": "en-US" },
+        },
+        "inv_date": {
+            "locator": css(".inv-date"),
+            "transform": { "kind": "date", "locale": "de-DE" },
+        },
+        "inv_dt": {
+            "locator": css(".inv-dt"),
+            "transform": { "kind": "date_time", "locale": "de-DE", "time_zone": "Europe/Berlin" },
+        },
+        "printed_num": {
+            "locator": css(".printed-num"),
+            "transform": { "kind": "number", "locale": "de-DE" },
+        },
+        "printed_date": {
+            "locator": css(".printed-date"),
+            "transform": { "kind": "date", "locale": "de-DE" },
+        },
+        "printed_dt": {
+            "locator": css(".printed-dt"),
+            "transform": { "kind": "date_time", "locale": "en-US", "time_zone": "America/New_York" },
+        },
+        "bad_printed_date": {
+            "locator": css(".bad-printed-date"),
+            "transform": { "kind": "date", "locale": "de-DE" },
+        },
+        "no_tz_printed_dt": {
+            "locator": css(".no-tz-printed-dt"),
+            "transform": { "kind": "date_time", "locale": "en-US" },
+        },
+    })
+}
+
+fn observation_context_html(secret: &str) -> String {
+    format!(
+        "<!doctype html><html><head><title>Observation</title></head><body>\
+         <data class=\"inv-num\" value=\"42.125\">9.999,99 €</data>\
+         <data class=\"inv-bad-prec\" value=\"12345678901234567890.12\">1,00</data>\
+         <time class=\"inv-date\" datetime=\"2026-02-01\">15. März 2020</time>\
+         <time class=\"inv-dt\" datetime=\"2026-02-01T10:00\">15. März 2020, 08:00</time>\
+         <span class=\"printed-num\">1.099,98 €</span>\
+         <p class=\"printed-date\">1. Februar 2026</p>\
+         <p class=\"printed-dt\">Feb 1, 2026, 3:05 PM</p>\
+         <p class=\"bad-printed-date\">bad-{secret}</p>\
+         <p class=\"no-tz-printed-dt\">Feb 1, 2026, 3:05 PM</p>\
+         </body></html>"
+    )
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "integration test writes its own WARC fixture into TestEnv"
+)]
+fn write_warc_fixture(path: &std::path::Path, url: &str, html: &str, warc_date: Option<&str>) {
+    let http = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}",
+        html.len(),
+        html
+    );
+    let mut warc = String::from(
+        "WARC/1.1\r\n\
+         WARC-Type: response\r\n\
+         WARC-Record-ID: <urn:uuid:00000000-0000-4000-8000-000000004900>\r\n",
+    );
+    if let Some(date) = warc_date {
+        warc.push_str(&format!("WARC-Date: {date}\r\n"));
+    }
+    warc.push_str(&format!(
+        "WARC-Target-URI: {url}\r\n\
+         Content-Type: application/http; msgtype=response\r\n\
+         Content-Length: {}\r\n\r\n{http}\r\n\r\n",
+        http.len()
+    ));
+    std::fs::write(path, warc).unwrap();
+}
+
+fn expected_observation_transforms(anchor: Option<&str>) -> Value {
+    let with_anchor = |mut entry: Value| -> Value {
+        if let Some(ts) = anchor {
+            entry["anchor"] = json!(ts);
+        }
+        entry
+    };
+    json!([
+        with_anchor(json!({
+            "field": "/bad_printed_date",
+            "text": "bad-%run_state.key_reference%",
+            "transform": "date",
+            "outcome": "failed",
+            "reason": "not_parsed",
+            "locale": "de-DE",
+        })),
+        {
+            "field": "/inv_bad_prec",
+            "text": "12345678901234567890.12",
+            "transform": "number",
+            "outcome": "failed",
+            "reason": "not_parsed",
+            "locale": "en-US",
+        },
+        {
+            "field": "/inv_date",
+            "text": "2026-02-01",
+            "transform": "date",
+            "outcome": "succeeded",
+            "locale": "de-DE",
+        },
+        {
+            "field": "/inv_dt",
+            "text": "2026-02-01T10:00",
+            "transform": "date_time",
+            "outcome": "succeeded",
+            "locale": "de-DE",
+            "time_zone": "Europe/Berlin",
+        },
+        {
+            "field": "/inv_num",
+            "text": "42.125",
+            "transform": "number",
+            "outcome": "succeeded",
+            "locale": "de-DE",
+        },
+        with_anchor(json!({
+            "field": "/no_tz_printed_dt",
+            "text": "Feb 1, 2026, 3:05 PM",
+            "transform": "date_time",
+            "outcome": "failed",
+            "reason": "no_time_zone",
+            "locale": "en-US",
+        })),
+        with_anchor(json!({
+            "field": "/printed_date",
+            "text": "1. Februar 2026",
+            "transform": "date",
+            "outcome": "succeeded",
+            "locale": "de-DE",
+        })),
+        with_anchor(json!({
+            "field": "/printed_dt",
+            "text": "Feb 1, 2026, 3:05 PM",
+            "transform": "date_time",
+            "outcome": "succeeded",
+            "locale": "en-US",
+            "time_zone": "America/New_York",
+        })),
+        {
+            "field": "/printed_num",
+            "text": "1.099,98 €",
+            "transform": "number",
+            "outcome": "succeeded",
+            "locale": "de-DE",
+        },
+    ])
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "in-memory integration test runs on deterministic test Clock and Entropy (ADR 0059)"
+)]
+fn run_observation_crawl(
+    env: &TestEnv,
+    run_id: &str,
+    wall_time: std::time::SystemTime,
+    secret: &str,
+    tiers: goodfetch_fetch_tier::FetchTiers,
+    extra_crawl_params: Value,
+) -> (Vec<Value>, Value, Value) {
+    let version = ProductVersion::parse(env!("CARGO_PKG_VERSION")).unwrap();
+    let identity = Identity {
+        product: Product::Foxhound,
+        product_version: version.clone(),
+        channel: Channel::CratesIo,
+    };
+    let composition = goodfetch_foxhound::composition_with(tiers);
+    let engine = Engine::new(identity, &composition).unwrap();
+    let mut environment = BTreeMap::new();
+    environment.insert(
+        std::ffi::OsString::from(KEY_VARIABLE),
+        std::ffi::OsString::from(secret),
+    );
+    let fields = observation_context_fields();
+    let mut start_params = json!({
+        "run_id": run_id,
+        "seeds": [{ "url": "https://shop.test/item", "label": "product" }],
+        "datasets": [],
+        "declaration": {
+            "labels": [{
+                "name": "product",
+                "extract": [{ "dataset": "items", "fields": fields }],
+            }],
+            "datasets": [{ "name": "items" }],
+        },
+        "settings": {
+            "fetch": { "tier": "http" },
+            "politeness": { "domain": { "delay": 0 } },
+            "crawl": { "handler": { "concurrency": 1 } },
+            "frontier": { "learning": false },
+        },
+    });
+    if let Some(extra) = extra_crawl_params.as_object() {
+        for (k, v) in extra {
+            if k == "settings"
+                && let Some(s) = v.as_object()
+            {
+                for (sk, sv) in s {
+                    start_params["settings"][sk] = sv.clone();
+                }
+            } else {
+                start_params[k] = v.clone();
+            }
+        }
+    }
+    goodfetch_test_support::runtime().block_on(async {
+        let dependencies = Dependencies {
+            environment,
+            keychain: goodfetch_engine::secrets::Keychain::absent(),
+            home: Home::new(env.home().to_owned()),
+            clock: Clock::paused(wall_time),
+            entropy: Entropy::seeded(env.seed()),
+            blocking: BlockingPolicy::Inline,
+            run_state_location: RunStateLocation::PerMajor,
+            run_state: RunStateOptions::default(),
+            politeness: goodfetch_engine::politeness::PolitenessOptions::default(),
+        };
+        let (network, dialer) = transport::in_memory();
+        let (served, out) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), dependencies),
+            async {
+                let mut client = RpcClient::connect(dialer, version).await;
+                let started = client.call("crawl.start", &start_params).await;
+                assert!(
+                    started.get("result").is_some(),
+                    "crawl.start failed: {started}"
+                );
+                let finished = client
+                    .call("run.finish", &json!({ "run_id": run_id }))
+                    .await;
+                assert!(
+                    finished.get("result").is_some(),
+                    "run.finish failed: {finished}"
+                );
+                let records = client.read_records(run_id, "items").await;
+                let projected = client
+                    .call(
+                        "dataset.page",
+                        &json!({
+                            "run_id": run_id,
+                            "dataset": "items",
+                            "columns": ["inv_num", "printed_date"],
+                        }),
+                    )
+                    .await;
+                let refused = client
+                    .call(
+                        "dataset.page",
+                        &json!({ "run_id": run_id, "dataset": "forbidden_dataset" }),
+                    )
+                    .await;
+                client.finish_and_close().await;
+                (records, projected, refused)
+            }
+        );
+        served.unwrap();
+        out
+    })
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "in-memory integration test runs on deterministic test Clock and Entropy (ADR 0059)"
+)]
+fn run_direct_replay_page_read(
+    env: &TestEnv,
+    warc_path: &std::path::Path,
+    wall_time: std::time::SystemTime,
+    secret: &str,
+) -> Value {
+    let version = ProductVersion::parse(env!("CARGO_PKG_VERSION")).unwrap();
+    let identity = Identity {
+        product: Product::Foxhound,
+        product_version: version.clone(),
+        channel: Channel::CratesIo,
+    };
+    let tiers = MemorySite::new(|_| Page::not_found()).tiers();
+    let composition = goodfetch_foxhound::composition_with(tiers);
+    let engine = Engine::new(identity, &composition).unwrap();
+    let mut environment = BTreeMap::new();
+    environment.insert(
+        std::ffi::OsString::from(KEY_VARIABLE),
+        std::ffi::OsString::from(secret),
+    );
+    let fields = observation_context_fields();
+    goodfetch_test_support::runtime().block_on(async {
+        let dependencies = Dependencies {
+            environment,
+            keychain: goodfetch_engine::secrets::Keychain::absent(),
+            home: Home::new(env.home().to_owned()),
+            clock: Clock::paused(wall_time),
+            entropy: Entropy::seeded(env.seed()),
+            blocking: BlockingPolicy::Inline,
+            run_state_location: RunStateLocation::PerMajor,
+            run_state: RunStateOptions::default(),
+            politeness: goodfetch_engine::politeness::PolitenessOptions::default(),
+        };
+        let (network, dialer) = transport::in_memory();
+        let (served, read_reply) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), dependencies),
+            async {
+                let mut client = RpcClient::connect(dialer, version).await;
+                let started = client
+                    .call(
+                        "crawl.start",
+                        &json!({
+                            "run_id": "direct-replay-4900",
+                            "seeds": [{ "url": "https://shop.test/item", "label": "item" }],
+                            "datasets": [],
+                            "labels": { "item": {} },
+                            "recording": {
+                                "mode": "replay",
+                                "path": warc_path.to_str().unwrap(),
+                            },
+                            "settings": {
+                                "fetch": { "tier": "http" },
+                                "politeness": { "domain": { "delay": 0 } },
+                                "crawl": { "handler": { "concurrency": 1 } },
+                                "frontier": { "learning": false },
+                            },
+                        }),
+                    )
+                    .await;
+                assert!(
+                    started.get("result").is_some(),
+                    "crawl.start failed: {started}"
+                );
+                let direct = loop {
+                    let line = client.lines.next_line().await.unwrap().unwrap();
+                    let msg: Value = serde_json::from_str(&line).unwrap();
+                    if msg["method"] != "crawl_request.handle" {
+                        continue;
+                    }
+                    let req_id = msg["id"].clone();
+                    let page_id = msg["params"]["page_id"].as_str().unwrap();
+                    let read = client
+                        .call(
+                            "page.read",
+                            &json!({ "page_id": page_id, "fields": fields }),
+                        )
+                        .await;
+                    client
+                        .send(&json!({ "jsonrpc": "2.0", "id": req_id, "result": {} }))
+                        .await;
+                    break read;
+                };
+                let finished = client
+                    .call("run.finish", &json!({ "run_id": "direct-replay-4900" }))
+                    .await;
+                assert!(
+                    finished.get("result").is_some(),
+                    "run.finish failed: {finished}"
+                );
+                client.finish_and_close().await;
+                direct
+            }
+        );
+        served.unwrap();
+        read_reply
+    })
+}
+
+fn assert_observation_values(values: &Value) {
+    assert_eq!(values["inv_num"], json!(42.125));
+    assert_eq!(values["inv_bad_prec"], Value::Null);
+    assert_eq!(values["inv_date"], json!("2026-02-01"));
+    assert_eq!(values["inv_dt"], json!("2026-02-01T10:00:00+01:00"));
+    assert_eq!(values["printed_num"], json!(1099.98));
+    assert_eq!(values["printed_date"], json!("2026-02-01"));
+    assert_eq!(values["printed_dt"], json!("2026-02-01T15:05:00-05:00"));
+    assert_eq!(values["bad_printed_date"], Value::Null);
+    assert_eq!(values["no_tz_printed_dt"], Value::Null);
+}
+
+fn assert_dated_warc_replay(
+    env: &TestEnv,
+    html: &str,
+    shifted_wall: std::time::SystemTime,
+    secret: &str,
+) {
+    let recorded_iso = "2026-01-10T08:30:00Z";
+    let warc_dated = env.home().join("dated.warc");
+    write_warc_fixture(
+        &warc_dated,
+        "https://shop.test/item",
+        html,
+        Some("2026-01-10T08:30:00Z"),
+    );
+    let (dated_records, projected, refused) = run_observation_crawl(
+        env,
+        "replay-dated-4900",
+        shifted_wall,
+        secret,
+        MemorySite::new(|_| Page::not_found()).tiers(),
+        json!({ "recording": { "mode": "replay", "path": warc_dated.to_str().unwrap() } }),
+    );
+    let [dated_rec] = dated_records.as_slice() else {
+        panic!("expected 1 dated replay record: {dated_records:?}");
+    };
+    assert_observation_values(&dated_rec["value"]);
+    assert_eq!(
+        dated_rec["provenance"]["origin"],
+        json!({ "kind": "response_recording", "recorded_at": recorded_iso })
+    );
+    assert!(dated_rec["provenance"].get("wall").is_none());
+    assert!(dated_rec["provenance"].get("payment").is_none());
+    assert_eq!(
+        dated_rec["provenance"]["value_transforms"],
+        expected_observation_transforms(Some(recorded_iso))
+    );
+    let typed_prov: goodfetch_protocol::foxhound::provenance::RecordProvenance =
+        serde_json::from_value(dated_rec["provenance"].clone()).unwrap();
+    assert_eq!(typed_prov.value_transforms.len(), 9);
+    let projected_rec = &projected["result"]["records"][0];
+    assert_eq!(
+        projected_rec["value"],
+        json!({ "inv_num": 42.125, "printed_date": "2026-02-01" })
+    );
+    assert_eq!(
+        pointer_set(projected_rec["provenance"].get("value_transforms")),
+        BTreeSet::from(["/inv_num".to_owned(), "/printed_date".to_owned()])
+    );
+    assert_eq!(
+        projected_rec["provenance"]["value_transforms"][1]["anchor"],
+        json!(recorded_iso)
+    );
+    assert_eq!(refused["error"]["data"]["code"], json!("dataset_unknown"));
+
+    let direct_reply = run_direct_replay_page_read(env, &warc_dated, shifted_wall, secret);
+    let direct_typed: goodfetch_protocol::page::read::PageRead =
+        serde_json::from_value(direct_reply["result"].clone()).unwrap();
+    assert_eq!(direct_reply["result"]["values"], dated_rec["value"]);
+    assert_eq!(
+        direct_reply["result"]["value_transforms"],
+        dated_rec["provenance"]["value_transforms"]
+    );
+    assert_eq!(
+        direct_reply["result"]["unread"],
+        dated_rec["provenance"]["unread_fields"]
+    );
+    assert_eq!(direct_typed.value_transforms.len(), 9);
+}
+
+fn assert_undated_warc_replay(
+    env: &TestEnv,
+    html: &str,
+    shifted_wall: std::time::SystemTime,
+    secret: &str,
+) {
+    let warc_undated = env.home().join("undated.warc");
+    write_warc_fixture(&warc_undated, "https://shop.test/item", html, None);
+    let (undated_records, _, _) = run_observation_crawl(
+        env,
+        "replay-undated-4900",
+        shifted_wall,
+        secret,
+        MemorySite::new(|_| Page::not_found()).tiers(),
+        json!({ "recording": { "mode": "replay", "path": warc_undated.to_str().unwrap() } }),
+    );
+    let [undated_rec] = undated_records.as_slice() else {
+        panic!("expected 1 undated replay record: {undated_records:?}");
+    };
+    assert_observation_values(&undated_rec["value"]);
+    assert!(
+        undated_rec["provenance"].get("origin").is_none(),
+        "undated WARC must keep origin absent: {}",
+        undated_rec["provenance"]
+    );
+    assert!(undated_rec["provenance"].get("wall").is_none());
+    assert!(undated_rec["provenance"].get("payment").is_none());
+    assert_eq!(
+        undated_rec["provenance"]["value_transforms"],
+        expected_observation_transforms(None)
+    );
+}
+
+fn assert_response_cache_hit(env: &TestEnv, html: &str, secret: &str) {
+    let t1 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_772_000_000);
+    let t2 = t1 + std::time::Duration::from_secs(7_200);
+    let html_seed = html.to_owned();
+    let (seed_records, _, _) = run_observation_crawl(
+        env,
+        "cache-seed-4900",
+        t1,
+        secret,
+        MemorySite::new(move |_| {
+            Page::html(html_seed.clone()).with_header("cache-control", "public, max-age=86400")
+        })
+        .tiers(),
+        json!({ "settings": { "cache": { "mode": "revalidate" } } }),
+    );
+    assert_eq!(seed_records.len(), 1);
+    assert!(seed_records[0]["provenance"].get("origin").is_none());
+    let seed_anchor = seed_records[0]["provenance"]["value_transforms"][0]["anchor"]
+        .as_str()
+        .expect("live fetch must anchor localized date");
+    assert!(
+        seed_anchor.starts_with("2026-02-25T06:13:"),
+        "live fetch anchor should reflect T1 clock, got {seed_anchor}"
+    );
+    assert_eq!(
+        seed_records[0]["provenance"]["value_transforms"],
+        expected_observation_transforms(Some(seed_anchor))
+    );
+
+    let (hit_records, _, _) = run_observation_crawl(
+        env,
+        "cache-hit-4900",
+        t2,
+        secret,
+        MemorySite::new(|_| Page::not_found()).tiers(),
+        json!({ "settings": { "cache": { "mode": "revalidate" } } }),
+    );
+    let [hit_rec] = hit_records.as_slice() else {
+        panic!("expected 1 cache-hit record: {hit_records:?}");
+    };
+    assert_observation_values(&hit_rec["value"]);
+    assert_eq!(
+        hit_rec["provenance"]["origin"]["kind"],
+        json!("response_cache")
+    );
+    assert_eq!(
+        hit_rec["provenance"]["origin"]["run_id"],
+        json!("cache-seed-4900")
+    );
+    let cached_fetched_at = hit_rec["provenance"]["origin"]["fetched_at"]
+        .as_str()
+        .expect("cache origin must report fetched_at");
+    assert!(
+        cached_fetched_at.starts_with("2026-02-25T06:13:"),
+        "cache fetched_at must stay at T1 (not T2 08:13), got {cached_fetched_at}"
+    );
+    assert!(hit_rec["provenance"].get("wall").is_none());
+    assert!(hit_rec["provenance"].get("payment").is_none());
+    assert_eq!(
+        hit_rec["provenance"]["value_transforms"],
+        expected_observation_transforms(Some(cached_fetched_at))
+    );
+}
+
+/// Preserves original observation context (`anchor`, `origin`) across WARC
+/// replay under a shifted wall clock, Response cache hits, and unknown
+/// observation times (WARC lacking `WARC-Date` and HTTP `Date`), while keeping
+/// invariant values unanchored, unavailable Wall/payment/origin facts absent,
+/// sensitive failed inputs masked, and direct `page.read` / committed
+/// `RecordProvenance` / SDK deserialization / projected views consistent
+/// (#4900).
+///
+/// Covers: `operation:page.read`, `operation:crawl.start`, `operation:run.records`, `operation:dataset.page`
+#[test]
+fn localized_observation_context_survives_replay_cache_and_unknown_times() {
+    let mut canaries = Canaries::new(4900);
+    let secret = canaries.plant(SecretKind::RunDataKey).value().to_owned();
+    let html = observation_context_html(&secret);
+    let shifted_wall = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_776_254_400);
+
+    let env_dated = TestEnv::new();
+    env_dated.user_configuration(&format!(
+        "run_state.key_reference = \"env:{KEY_VARIABLE}\"\n"
+    ));
+    assert_dated_warc_replay(&env_dated, &html, shifted_wall, &secret);
+
+    let env_undated = TestEnv::new();
+    env_undated.user_configuration(&format!(
+        "run_state.key_reference = \"env:{KEY_VARIABLE}\"\n"
+    ));
+    assert_undated_warc_replay(&env_undated, &html, shifted_wall, &secret);
+
+    let env_cache = TestEnv::new();
+    env_cache.user_configuration(&format!(
+        "run_state.key_reference = \"env:{KEY_VARIABLE}\"\n"
+    ));
+    assert_response_cache_hit(&env_cache, &html, &secret);
+
+    assert_eq!(
+        canaries
+            .leaks(&[
+                Output::Path(&HomeLayout::of(env_dated.home()).runs()),
+                Output::Path(&HomeLayout::of(env_undated.home()).runs()),
+                Output::Path(&HomeLayout::of(env_cache.home()).runs()),
+            ])
+            .unwrap(),
+        Vec::new(),
+        "raw secret must never land anywhere in any Run folder"
+    );
+}

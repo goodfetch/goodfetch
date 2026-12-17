@@ -1,4 +1,4 @@
-//! Shared harness helpers for `goodfetch-mcp` on-demand benchmarks (#4708, ADR 0071).
+//! Shared harness helpers for `goodfetch-mcp` on-demand `[[example]]` benchmarks (#4708, ADR 0071).
 
 use goodfetch_protocol::jsonrpc::{Message, RequestId};
 use rmcp::handler::client::ClientHandler;

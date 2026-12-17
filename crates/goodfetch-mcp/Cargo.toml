@@ -7,8 +7,6 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
-# benches/mcp_support.rs is a module of the bench targets, not a target.
-autobenches = false
 
 [dependencies]
 bytes.workspace = true
@@ -48,15 +46,17 @@ tiktoken-rs.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
 goodfetch-dev-workspace-hack.workspace = true
 
-[[bench]]
+# On-demand MCP wall-latency benchmarks (#4708, ADR 0071). Kept as
+# `[[example]]` targets rather than `[[bench]]` so `xtask perf` never runs
+# wall-clock harnesses under Valgrind or feeds non-gungraun JSON stdout into
+# `base.jsonl`/`head.jsonl`.
+[[example]]
 name = "mcp-stdio-call"
-path = "benches/mcp_stdio_call.rs"
-harness = false
+path = "examples/mcp_stdio_call.rs"
 
-[[bench]]
+[[example]]
 name = "mcp-http-mux"
-path = "benches/mcp_http_mux.rs"
-harness = false
+path = "examples/mcp_http_mux.rs"
 
 [lints]
 workspace = true

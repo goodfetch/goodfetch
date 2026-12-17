@@ -110,9 +110,9 @@ pub use crawl::{
     AddSeed, AddSeeds, AfterResponseContext, AttemptRun, BeforeRecordCommitContext,
     BeforeRequestContext, Crawl, CrawlCall, CrawlContext, CrawlRun, CrawlRunView, CrawlTarget,
     Dataset, DatasetDeclaration, DatasetRecord, Enqueue, EnqueueLinks, Export, ExportDataset,
-    HookOn, KeptResponse, Label, LabelDeclaration, LinkPayload, PageHookContext,
+    ExportStatic, HookOn, KeptResponse, Label, LabelDeclaration, LinkPayload, PageHookContext,
     ReadFailedRequests, ReadOutcomes, ReadRecords, ReadRejectedRecords, RecordHookOn,
-    RequestChange, ResponseChange, RetryFailed, Seed, StartCrawl,
+    RequestChange, ResponseChange, RetryFailed, Seed, StartCrawl, StaticExport,
 };
 pub use foxhound::{ConnectOptions, Foxhound, PAID_FETCHES};
 pub use goodfetch_collie::{EngineChoice, EngineFallback, EngineInfo, EngineKind, RemoteDaemon};
@@ -168,6 +168,11 @@ pub use goodfetch_protocol::foxhound::outcomes::{
 };
 pub use goodfetch_protocol::foxhound::progress::{CrawlRunProgress, RequestProgress};
 pub use goodfetch_protocol::foxhound::provenance::RecordProvenance;
+pub use goodfetch_protocol::foxhound::quality_compare::{
+    FieldCoverage, QualityErrorBreakdown, QualityFinding, QualityFindingSeverity,
+    QualityPopulation, QualityStatus, QualityThresholds, RunCompareQualityParams,
+    RunCompareQualityResult, RunQualityEntry,
+};
 pub use goodfetch_protocol::foxhound::read::{CrawlReadParams, CrawlReadResult};
 pub use goodfetch_protocol::foxhound::rejections::RejectedRecord;
 pub use goodfetch_protocol::foxhound::report::{
@@ -177,6 +182,13 @@ pub use goodfetch_protocol::foxhound::sink::{
     DeliveredAs, GuaranteeClass, OnSinkFailure, SchemaContract, SinkBatch, SinkEmbedding,
     SinkFilePart, SinkFiles, SinkRate, SinkSchema, SinkSettings, SinkStatus, SinkType, SinkWebhook,
     WebhookPayload, WriteMode,
+};
+pub use goodfetch_protocol::foxhound::static_export::{
+    StaticExportSaved, StaticExportedFile, StaticMissingReason, StaticMissingResource,
+    StaticResourceKind,
+};
+pub use goodfetch_protocol::foxhound::yield_check::{
+    YieldComparisonInput, YieldEndingSnapshot, YieldReport, YieldStatus,
 };
 pub use goodfetch_protocol::notifications::{
     FullNotification, NotificationData, NotificationEvent, NotificationPayload, ThinNotification,

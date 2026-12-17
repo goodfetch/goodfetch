@@ -217,6 +217,7 @@ impl RemovedFields {
     const TABLES: u16 = 1 << 6;
     const METADATA: u16 = 1 << 7;
     const CONTACTS: u16 = 1 << 8;
+    const PASSAGES: u16 = 1 << 9;
 
     /// No field removed.
     pub const EMPTY: Self = Self(0);
@@ -256,6 +257,9 @@ impl RemovedFields {
         if request.contacts.is_some() {
             bits |= Self::CONTACTS;
         }
+        if request.passages.is_some() {
+            bits |= Self::PASSAGES;
+        }
         Self(bits)
     }
 
@@ -285,7 +289,7 @@ impl RemovedFields {
 
     /// The field names marked in this report, in fixed order.
     pub fn names(self) -> impl Iterator<Item = &'static str> {
-        const ALL: [(u16, &str); 9] = [
+        const ALL: [(u16, &str); 10] = [
             (RemovedFields::MAIN_CONTENT, "main_content"),
             (RemovedFields::MARKDOWN, "markdown"),
             (RemovedFields::HTML, "html"),
@@ -295,6 +299,7 @@ impl RemovedFields {
             (RemovedFields::TABLES, "tables"),
             (RemovedFields::METADATA, "metadata"),
             (RemovedFields::CONTACTS, "contacts"),
+            (RemovedFields::PASSAGES, "passages"),
         ];
         ALL.into_iter()
             .filter(move |(bit, _)| self.0 & bit != 0)
@@ -953,6 +958,9 @@ pub enum Refusal {
     /// A file of the site's preferences passed a limit on what the engine
     /// reads: it raises `response_limit_exceeded`.
     PastALimit(LimitExceeded),
+    /// Under `strict_replay`, a required `robots.txt` was absent from the
+    /// Response recording: raises `response_not_recorded` (#4868).
+    NotRecorded(Box<goodfetch_engine::robots_txt::MissingRecorded>),
     /// The Run's egress policy refused the request's URL or an address its
     /// host resolved to: it raises `egress_refused` with the URL and rule.
     Egress(EgressRefused),

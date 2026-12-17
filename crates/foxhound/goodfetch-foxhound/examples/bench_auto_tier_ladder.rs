@@ -348,6 +348,8 @@ impl BrowserPages for MixedBrowser {
                 tables: None,
                 metadata: None,
                 contacts: None,
+                passages: None,
+                resolved: None,
             })
         })
     }

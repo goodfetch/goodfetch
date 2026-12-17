@@ -23,7 +23,7 @@ use goodfetch_collie_client::{
     ClientConnection, ConnectionRuntime, ErrorCode, Limits, Run, UsageKind, blocking,
 };
 use goodfetch_conformance::{ClientCaseRun, RustMode};
-use goodfetch_protocol::run::{CatalogTarget, Recording, RecordingMode, RunId, StartedAs, Tags};
+use goodfetch_protocol::run::{CatalogTarget, Recording, RunId, StartedAs, Tags};
 use goodfetch_test_support::{TestEnv, case_logs, logged, real_time_runtime};
 use serde_json::json;
 
@@ -165,10 +165,7 @@ async fn awaited_starts(opened: &ClientConnection, replay_path: &str) -> [Run; 4
         .tags(Tags::parse(["nightly", "prices"]).unwrap())
         .limits(Limits::new().count(UsageKind::REQUESTS, 500))
         .settings(Settings::new().set(timeout::WAIT, Duration::from_secs(5)))
-        .recording(Recording {
-            mode: RecordingMode::Replay,
-            path: replay_path.to_owned(),
-        })
+        .recording(Recording::replay(replay_path))
         .timeout(Duration::from_secs(3600))
         .detached()
         .await
@@ -228,10 +225,7 @@ fn blocking_starts(connection: &blocking::ClientConnection) -> (blocking::Run, b
             plan: "plans/checkout.json".to_owned(),
         })
         .run_id(&id("checkout-replay"))
-        .recording(Recording {
-            mode: RecordingMode::Record,
-            path: "recordings/checkout.warc".to_owned(),
-        })
+        .recording(Recording::record("recordings/checkout.warc"))
         .detached()
         .send()
         .unwrap();

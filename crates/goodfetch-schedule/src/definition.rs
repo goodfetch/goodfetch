@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use goodfetch_engine::settings::{Layers, MachineLayers, Resolved, SettingsError, Values, resolve};
 use goodfetch_protocol::catalog::Product;
-use goodfetch_protocol::response_cache::{CACHE_MODE, CacheMode};
+use goodfetch_protocol::response_cache::{CACHE_MODE, CacheMode, ReplayNotAllowedDetails};
 use goodfetch_protocol::run::RunLimit;
 use goodfetch_protocol::schedule::{
     SCHEDULE_AUTO_PAUSE_FAILURES, SCHEDULE_CATCH_UP, SCHEDULE_JITTER, SCHEDULE_LIMITS_MAX,
@@ -138,6 +138,13 @@ pub(crate) struct CapExceeded {
     pub(crate) details: ScheduleCapExceededDetails,
 }
 
+/// A `replay_not_allowed` refusal for a Schedule or Watch target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReplayRefusal {
+    pub(crate) message: String,
+    pub(crate) details: ReplayNotAllowedDetails,
+}
+
 /// Why a [`ScheduleDefinition`] was refused.
 #[derive(Debug)]
 pub(crate) enum DefinitionError {
@@ -146,7 +153,7 @@ pub(crate) enum DefinitionError {
     LimitsInvalid(String),
     Settings(SettingsError),
     CapExceeded(CapExceeded),
-    ReplayNotAllowed,
+    ReplayNotAllowed(Box<ReplayRefusal>),
 }
 
 /// Everything [`check`] reads from its caller, with no I/O and no clock.
@@ -200,8 +207,8 @@ pub(crate) fn check(
     if let Some(limits) = &definition.limits {
         limits.check().map_err(DefinitionError::LimitsInvalid)?;
     }
-    if target_sets_cache_replay(&definition.target) {
-        return Err(DefinitionError::ReplayNotAllowed);
+    if let Some(refused) = target_replay_refusal(&definition.target) {
+        return Err(DefinitionError::ReplayNotAllowed(Box::new(refused)));
     }
 
     let schedule_values =
@@ -399,6 +406,58 @@ fn limit_label(limit: &RunLimit) -> String {
     match &limit.currency {
         Some(currency) => format!("`{}` ({currency})", limit.usage_kind),
         None => format!("`{}`", limit.usage_kind),
+    }
+}
+
+/// Refuses a Schedule or Watch target that sets `cache.mode` to `"replay"`
+/// or carries a Response recording input (`recording` / `recording_bytes`,
+/// any mode) (ADRs 0036, 0046 and 0105; #4868).
+fn target_replay_refusal(target: &ScheduleTarget) -> Option<ReplayRefusal> {
+    if target_has_recording(target) {
+        return Some(ReplayRefusal {
+            message: "A Schedule or Watch target may not take a Response recording (`recording`); Response recordings are manual Run inputs only.".to_owned(),
+            details: ReplayNotAllowedDetails {
+                reason: Some("schedule_recording_not_allowed".to_owned()),
+                setting: None,
+                service: Some("schedule".to_owned()),
+                layer: None,
+                fix: Some("Remove `recording` from the Schedule or Watch target, or start a manual Run instead.".to_owned()),
+            },
+        });
+    }
+    if target_sets_cache_replay(target) {
+        return Some(ReplayRefusal {
+            message: "A Schedule's target may not set `cache.mode` to `replay`; set `revalidate` or `off` instead.".to_owned(),
+            details: ReplayNotAllowedDetails {
+                reason: Some("schedule_cache_replay".to_owned()),
+                setting: Some(CACHE_MODE.name.to_owned()),
+                service: Some("schedule".to_owned()),
+                layer: None,
+                fix: Some("Set `cache.mode` to `revalidate` or `off` on the scheduled target.".to_owned()),
+            },
+        });
+    }
+    None
+}
+
+/// Whether `target` names a Response recording input (`recording` or
+/// `recording_bytes`) in its run parameters, nested watch payload, or settings.
+fn target_has_recording(target: &ScheduleTarget) -> bool {
+    let has_key = |map: &Map<String, Value>| {
+        map.get("recording").is_some_and(|v| !v.is_null())
+            || map.get("recording_bytes").is_some_and(|v| !v.is_null())
+    };
+    match target {
+        ScheduleTarget::Recipe(recipe) => recipe.settings.as_ref().is_some_and(has_key),
+        ScheduleTarget::Run(run) => {
+            has_key(&run.run)
+                || run
+                    .run
+                    .get("watch")
+                    .and_then(Value::as_object)
+                    .is_some_and(has_key)
+                || run.settings.as_ref().is_some_and(has_key)
+        }
     }
 }
 

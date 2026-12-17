@@ -60,13 +60,33 @@ pub struct LabelPools {
     run_sources: Vec<SessionSource>,
 }
 
+/// Per-Label `session.source` and `session.pool.sources` declarations owned by
+/// one Label's Session pool (ADRs 0056 and 0093).
+#[derive(Clone, Copy, Debug)]
+pub struct OwnSourceEntry<'a> {
+    /// The declared Label name.
+    pub label: &'a str,
+    /// Whether the Label explicitly set `session.source` (including `null` to
+    /// clear the Run's source).
+    pub source_set: bool,
+    /// The Label's parsed `session.source`, if non-null.
+    pub source: Option<&'a SessionSource>,
+    /// Whether the Label explicitly set `session.pool.sources` (including
+    /// `null` or `[]` to clear the Run's rotation list).
+    pub sources_set: bool,
+    /// The Label's parsed `session.pool.sources` rotation list.
+    pub sources: &'a [SessionSource],
+}
+
 /// A Label's own pool: the Session source its Sessions open from, `None`
 /// for a fresh Session, any `session.pool.sources` rotation list, and the
 /// setting that gives them a login, if one does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct OwnPool {
     source: Option<SessionSource>,
+    source_set: bool,
     sources: Vec<SessionSource>,
+    sources_set: bool,
     login: Option<SettingLimit>,
 }
 
@@ -88,8 +108,10 @@ impl LabelPools {
                 continue;
             }
             let set = at(&declaration.settings, &["session", "source"]);
+            let source_set = set.is_some();
             let source = parse_label_source(name, set)?;
             let set_sources = at(&declaration.settings, &["session", "pool", "sources"]);
+            let sources_set = set_sources.is_some();
             let sources = parse_label_pool_sources(name, set_sources)?;
             let login = match (set_sources, set, at(&declaration.settings, &[LOGIN])) {
                 (Some(value), _, _) if !sources.is_empty() => {
@@ -109,7 +131,9 @@ impl LabelPools {
                 name.clone(),
                 OwnPool {
                     source,
+                    source_set,
                     sources,
+                    sources_set,
                     login,
                 },
             );
@@ -168,6 +192,23 @@ impl LabelPools {
                 }
             }),
         }
+    }
+
+    /// Every declared Label that explicitly sets `session.source` or
+    /// `session.pool.sources`, in Label-name order.
+    pub fn own_source_entries(&self) -> impl Iterator<Item = OwnSourceEntry<'_>> {
+        self.labels.iter().filter_map(|(name, own)| {
+            if !own.source_set && !own.sources_set {
+                return None;
+            }
+            Some(OwnSourceEntry {
+                label: name.as_str(),
+                source_set: own.source_set,
+                source: own.source.as_ref(),
+                sources_set: own.sources_set,
+                sources: &own.sources,
+            })
+        })
     }
 
     /// The setting that gives the Sessions of `pool` a login, a Label's

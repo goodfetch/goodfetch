@@ -19,7 +19,7 @@ use goodfetch_protocol::foxhound::report::{CrawlRunReport, RUN_REPORT_SO_FAR, Ru
 use goodfetch_protocol::run::{RunFinishParams, RunId, RunParams, RunStopParams, StartedAs};
 use serde_json::Value;
 
-use super::export::ExportDataset;
+use super::export::{ExportDataset, ExportStatic};
 use super::outcomes::{ReadFailedRequests, ReadOutcomes, RetryFailed};
 use super::records::{Reach, ReadRecords, ReadRejectedRecords};
 use super::seeds::{AddSeed, AddSeeds};
@@ -474,6 +474,43 @@ impl CrawlRun {
             &dataset.name,
             format,
         )
+    }
+
+    /// Export a crawl Run's captures to a sanitized offline static HTML folder
+    /// with hashes and missing report.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// Returns an [`ExportStatic`] builder that resolves to a
+    /// [`StaticExport`](crate::StaticExport) once the staged folder bundle is
+    /// whole.
+    ///
+    /// ```no_run
+    /// use std::path::Path;
+    /// use goodfetch_foxhound::{ConnectOptions, Crawl, Foxhound, Seed};
+    ///
+    /// # async fn export_site() -> Result<(), goodfetch_foxhound::Error> {
+    /// let foxhound = Foxhound::connect(ConnectOptions::default()).await?;
+    /// let mut crawl = Crawl::new();
+    /// let page = crawl.label::<()>("page")?;
+    /// crawl.handle(&page, |_ctx| async { Ok(()) })?;
+    /// let run = foxhound
+    ///     .start_crawl(&crawl, [Seed::new("https://shop.test/", &page, ())])
+    ///     .await?;
+    /// crawl.serve(&run).await?;
+    /// let export = run.export_static().await?;
+    /// export.save_as(Path::new("out/site")).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Once awaited: `recording_invalid` when the Run has no retained
+    /// captures, `path_not_writable`, `file_write_failed`, `closed`, or the
+    /// engine's error.
+    pub fn export_static(&self) -> ExportStatic {
+        ExportStatic::new(self.connection.clone(), self.id().clone())
     }
 
     /// A log of endings, not current state: a re-admitted request's new

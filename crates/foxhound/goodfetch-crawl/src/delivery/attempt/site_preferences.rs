@@ -111,6 +111,7 @@ impl On<'_> {
                 }
                 NotAllowed::PastALimit(limit) => failed(&limit.error()),
                 NotAllowed::Withheld(error) => failed(&error.0),
+                NotAllowed::NotRecorded(missing) => failed(&missing.to_call_error()),
             })?;
         if allowed.ignored {
             self.lease.robots_txt_ignored();
@@ -166,6 +167,7 @@ impl On<'_> {
                 }
                 NotAllowed::PastALimit(limit) => failed(&limit.error()),
                 NotAllowed::Withheld(error) => failed(&error.0),
+                NotAllowed::NotRecorded(missing) => failed(&missing.to_call_error()),
             })
     }
 }

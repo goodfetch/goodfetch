@@ -10,9 +10,7 @@
 
 use std::time::Duration;
 
-use goodfetch_collie::{
-    Collie, Error, ErrorCode, Recording, RecordingMode, Run, RunId, StartedAs, StopReason,
-};
+use goodfetch_collie::{Collie, Error, ErrorCode, Recording, Run, RunId, StartedAs, StopReason};
 use goodfetch_conformance::{ClientCaseRun, RustMode};
 use goodfetch_protocol::run::{Completeness, Lifecycle, RunConflictDetails, StartInput};
 use goodfetch_test_support::{TestEnv, case_logs, real_time_runtime};
@@ -34,10 +32,7 @@ struct Played {
 async fn play(env: &TestEnv) -> Played {
     let timed = RunId::parse("timed").unwrap();
     let planned = RunId::parse("planned").unwrap();
-    let recording = |path: &str| Recording {
-        mode: RecordingMode::Record,
-        path: path.to_owned(),
-    };
+    let recording = |path: &str| Recording::record(path);
     let collie = Collie::connect(options(env)).await.unwrap();
 
     let run = collie

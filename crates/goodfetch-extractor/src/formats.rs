@@ -2,15 +2,25 @@
 //! tier calls with the document it holds, and the composition of the
 //! main-content step and the converters behind it.
 
+mod canonical;
+
 use std::fmt::{self, Debug, Formatter};
 
-use crate::blocks::{PageLists, fit, text};
+use self::canonical::{
+    MarkdownPassagesInput, MarkdownPassagesOutput, build_markdown_and_passages, wants_slice,
+};
+use crate::blocks::{PageLists, text};
 use crate::canonical::canonical_url;
 use crate::contacts::contacts;
 use crate::extractor::{Article, Chosen, Extractor};
 use crate::light::light;
 use crate::main_content::{main_content, main_text_length};
-use crate::markdown::markdown;
+use crate::markdown::{markdown, markdown_with_markers};
+use crate::passages::{
+    CanonicalExtraction, DomMarkerMap, collect_and_redact_dom_markers, content_from_extraction_id,
+    has_marker_attr_hint, has_unavailable_attr_hint, insert_unavailable_sentinels,
+    redact_unavailable_nodes, strip_injected_sentinels,
+};
 use crate::plan::{Demand, Plan, Reader};
 use crate::references::{Head, References, assets, references};
 use crate::shadow::compose_in_place;
@@ -19,8 +29,9 @@ use crate::tables::tables;
 use dom_query::NodeRef;
 use goodfetch_counted_work::{CountedWork, ParsedHtml, Row};
 use goodfetch_protocol::page::{
-    Asked, Contacts, FormatsRequest, HtmlFormat, HtmlKind, MainContent, MarkdownContent,
-    MarkdownFormat, MarkdownOptions, Metadata, MicrodataItem, PageFormats, Table,
+    Asked, Contacts, FormatsRequest, HtmlFormat, HtmlKind, MainContent, MainContentSource,
+    MarkdownContent, MarkdownFormat, MarkdownOptions, Metadata, MicrodataItem, PageFormats,
+    PassageInvalidDetails, PassageRef, PassageSelection, ResolvedPassage, Table,
 };
 use url::Url;
 
@@ -59,6 +70,11 @@ pub trait CleanUp {
     /// Removes from `document`, the tree of the page at `url`, the elements
     /// the cosmetic rules match; whether it removed any.
     fn remove(&self, document: &ParsedHtml, url: &str) -> bool;
+
+    /// Version digest identifying the Clean-up rules applied, if any (`#4864`).
+    fn version(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// What a call reads with beside its document: the Clean-up rules'
@@ -144,7 +160,31 @@ pub fn measured_formats(
     request: &FormatsRequest,
     context: &Context<'_>,
 ) -> Measured {
-    measured(document, request, context, || {
+    measured(document, request, None, None, context, || {
+        context.work.parse_html(Row::PageParses, document.html)
+    })
+    .expect("invariant: no resolve request cannot return a passage resolution error")
+}
+
+/// [`measured_formats`] with optional passage citation resolution (`#4864`) and
+/// local passage selection/budgeting (`#4866`).
+///
+/// # Errors
+///
+/// Returns [`PassageInvalidDetails`] when `resolve` is `Some` and fails
+/// verification against the observed source or effective extraction.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "ADR 0138: the formats read's one tree, for a caller that kept none of the page's"
+)]
+pub fn measured_formats_with_options(
+    document: &Document<'_>,
+    request: &FormatsRequest,
+    resolve: Option<&PassageRef>,
+    selection: Option<&PassageSelection>,
+    context: &Context<'_>,
+) -> Result<Measured, PassageInvalidDetails> {
+    measured(document, request, resolve, selection, context, || {
         context.work.parse_html(Row::PageParses, document.html)
     })
 }
@@ -159,9 +199,74 @@ pub fn measured_formats_of(
     request: &FormatsRequest,
     context: &Context<'_>,
 ) -> Measured {
-    measured(document, request, context, || {
+    measured(document, request, None, None, context, || {
         context.work.copy_tree(Row::PageTreeCopies, kept)
     })
+    .expect("invariant: no resolve request cannot return a passage resolution error")
+}
+
+/// [`measured_formats_of`] with optional passage citation resolution (`#4864`)
+/// and local passage selection/budgeting (`#4866`).
+///
+/// # Errors
+///
+/// Returns [`PassageInvalidDetails`] when `resolve` is `Some` and fails
+/// verification against the observed source or effective extraction.
+pub fn measured_formats_of_with_options(
+    document: &Document<'_>,
+    kept: &ParsedHtml,
+    request: &FormatsRequest,
+    resolve: Option<&PassageRef>,
+    selection: Option<&PassageSelection>,
+    context: &Context<'_>,
+) -> Result<Measured, PassageInvalidDetails> {
+    measured(document, request, resolve, selection, context, || {
+        context.work.copy_tree(Row::PageTreeCopies, kept)
+    })
+}
+
+/// Resolves `citation` against an authorized caller-supplied `document` and
+/// extraction `context` without network I/O or archiving (`#4864`).
+///
+/// # Errors
+///
+/// Returns [`PassageInvalidDetails`] when source bytes changed, extraction
+/// rules or version differ, the UTF-8 byte range is invalid or bisects a
+/// character, the range crosses unavailable content, or the excerpt differs.
+pub fn resolve_passage(
+    document: &Document<'_>,
+    citation: &PassageRef,
+    context: &Context<'_>,
+) -> Result<ResolvedPassage, PassageInvalidDetails> {
+    let measured = measured_formats_with_options(
+        document,
+        &FormatsRequest::default(),
+        Some(citation),
+        None,
+        context,
+    )?;
+    Ok(measured
+        .formats
+        .resolved
+        .expect("invariant: resolve=Some populates formats.resolved on Ok"))
+}
+
+fn build_demand_plan(
+    request: &FormatsRequest,
+    resolve_content: Option<MarkdownContent>,
+    wants_passages: bool,
+) -> Plan {
+    let mut plan = Plan::of(&Demand {
+        formats: request,
+        learning: false,
+    });
+    if wants_passages {
+        plan.require_markdown(request.passages_content());
+    }
+    if let Some(slice) = resolve_content {
+        plan.require_markdown(slice);
+    }
+    plan
 }
 
 /// [`measured_formats`], its one tree, when a reader reads one or the
@@ -169,67 +274,233 @@ pub fn measured_formats_of(
 fn measured(
     document: &Document<'_>,
     request: &FormatsRequest,
+    resolve: Option<&PassageRef>,
+    selection: Option<&PassageSelection>,
     context: &Context<'_>,
     tree_of: impl FnOnce() -> ParsedHtml,
-) -> Measured {
+) -> Result<Measured, PassageInvalidDetails> {
     let work = &context.work;
-    // The demand plan runs only the readers the request reads from (ADR
-    // 0138). A request that reads nothing of the cleaned page runs no rule.
-    let plan = Plan::of(&Demand {
-        formats: request,
-        learning: false,
+    let resolve_content = resolve.map(|citation| {
+        content_from_extraction_id(&citation.extraction).unwrap_or(MarkdownContent::Main)
     });
+    let wants_passages = request.passages.is_some() || selection.is_some();
+    let plan = build_demand_plan(request, resolve_content, wants_passages);
     let clean_up = context.clean_up.filter(|_| plan.runs(Reader::CleanUp));
-    let full_markdown = request
-        .markdown
-        .is_some_and(|format| format.content() == MarkdownContent::Full);
+    let needs_canonical = wants_passages || resolve.is_some();
+    let full_markdown = wants_slice(
+        request,
+        resolve_content,
+        wants_passages,
+        MarkdownContent::Full,
+    );
     // One tree of the page, when a reader reads one or the rules run.
     let mut tree = (clean_up.is_some()
         || full_markdown
         || plan.runs(Reader::CleanedTree)
         || plan.runs(Reader::MainContent))
     .then(tree_of);
-    let removed = match (clean_up, &tree) {
+    let (cleaned, references, mut dom_markers, whole) = read_cleaned_tree(&TreeReadInput {
+        document,
+        request,
+        plan,
+        clean_up,
+        tree: tree.as_ref(),
+        full_markdown,
+        resolve_content,
+        wants_passages,
+        needs_canonical,
+        work,
+    });
+    let mut read_main = plan
+        .runs(Reader::MainContent)
+        .then(|| tree.take())
+        .flatten()
+        .map(|tree| {
+            extract_main_with_sentinels(
+                tree,
+                document.url,
+                context.extractor,
+                needs_canonical,
+                &mut dom_markers,
+                work,
+            )
+        });
+    let main_source = read_main.as_ref().map(|found| {
+        found
+            .as_ref()
+            .map_or(MainContentSource::None, |(_, _, s)| *s)
+    });
+    let main_mut = read_main
+        .as_mut()
+        .and_then(Option::as_mut)
+        .map(|(article, _, _)| article);
+    let (markdown_out, passages_out, resolved_out) =
+        build_markdown_and_passages(MarkdownPassagesInput {
+            document_html: document.html,
+            request,
+            resolve,
+            resolve_content,
+            selection,
+            main: main_mut,
+            main_source,
+            lists: whole.lists.as_ref(),
+            full: whole.full,
+            dom_markers: dom_markers.as_ref(),
+            clean_up_version: clean_up.and_then(CleanUp::version),
+            extractor_identity: context.extractor.identity(),
+            work,
+        })?;
+    let main = read_main
+        .as_ref()
+        .and_then(Option::as_ref)
+        .map(|(article, _, _)| article);
+    let reports_main_content = request.reads_main_content()
+        || (wants_passages && request.passages_content() != MarkdownContent::Full);
+    let whole_outputs = WholeOutputs {
+        tables: whole.tables,
+        structured: whole.structured,
+        contacts: whole.contacts,
+    };
+    let formats = assemble_formats(
+        document,
+        request,
+        cleaned.as_deref(),
+        references,
+        whole_outputs,
+        main,
+        reports_main_content,
+        read_main.as_ref().is_some_and(Option::is_some),
+        (markdown_out, passages_out, resolved_out),
+    );
+    Ok(Measured {
+        formats,
+        main_content_length: read_main.map(|found| found.map_or(0, |(_, length, _)| length)),
+    })
+}
+
+fn extract_main_with_sentinels(
+    tree: ParsedHtml,
+    url: &str,
+    extractor: &dyn Extractor,
+    needs_canonical: bool,
+    dom_markers: &mut Option<DomMarkerMap>,
+    work: &CountedWork,
+) -> Option<(Article, usize, MainContentSource)> {
+    let injected_sentinels = needs_canonical
+        && !extractor.preserves_node_ids()
+        && dom_markers
+            .as_ref()
+            .is_some_and(|m| !m.unavailable.is_empty());
+    if injected_sentinels && let Some(markers) = dom_markers.as_mut() {
+        insert_unavailable_sentinels(&tree, markers);
+    }
+    let mut found = main_content(tree, url, extractor, work);
+    if injected_sentinels
+        && let Some((article, _, _)) = found.as_mut()
+        && article.preserves_node_ids
+        && strip_injected_sentinels(article.root(), dom_markers.as_mut())
+    {
+        article.html = None;
+    }
+    found
+}
+
+struct WholeOutputs {
+    tables: Option<Vec<Table>>,
+    structured: Option<(Vec<serde_json::Value>, Vec<MicrodataItem>)>,
+    contacts: Option<Contacts>,
+}
+
+struct TreeReadInput<'a> {
+    document: &'a Document<'a>,
+    request: &'a FormatsRequest,
+    plan: Plan,
+    clean_up: Option<&'a dyn CleanUp>,
+    tree: Option<&'a ParsedHtml>,
+    full_markdown: bool,
+    resolve_content: Option<MarkdownContent>,
+    wants_passages: bool,
+    needs_canonical: bool,
+    work: &'a CountedWork,
+}
+
+fn read_cleaned_tree(
+    input: &TreeReadInput<'_>,
+) -> (Option<String>, References, Option<DomMarkerMap>, Whole) {
+    let &TreeReadInput {
+        document,
+        request,
+        plan,
+        clean_up,
+        tree,
+        full_markdown,
+        resolve_content,
+        wants_passages,
+        needs_canonical,
+        work,
+    } = input;
+    let removed = match (clean_up, tree) {
         (Some(clean_up), Some(tree)) => clean_up.remove(tree, document.url),
         _ => false,
     };
-    let (cleaned, references) = as_it_stands(document, request, plan, tree.as_ref(), removed);
+    let (cleaned, references) = as_it_stands(document, request, plan, tree, removed);
+    // The page as a person sees it: its shadow roots composed, in place, and
+    // its text nodes merged as a parse of it would hold them.
+    if let Some(tree) = tree
+        && (compose_in_place(tree, work) || removed)
+    {
+        merge_texts(tree);
+    }
+    let dom_markers = if let Some(tree) = tree {
+        if needs_canonical && has_marker_attr_hint(document.html) {
+            collect_and_redact_dom_markers(tree).0
+        } else {
+            if has_unavailable_attr_hint(document.html) && redact_unavailable_nodes(tree) {
+                merge_texts(tree);
+            }
+            None
+        }
+    } else {
+        None
+    };
+    let whole = tree
+        .map(|tree| {
+            Whole::read(
+                tree,
+                request,
+                full_markdown,
+                resolve_content,
+                wants_passages,
+                dom_markers.as_ref(),
+                document.base_url,
+                work,
+            )
+        })
+        .unwrap_or_default();
+    (cleaned, references, dom_markers, whole)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal assembly helper keeping measured() below clippy's line limit"
+)]
+fn assemble_formats(
+    document: &Document<'_>,
+    request: &FormatsRequest,
+    cleaned: Option<&str>,
+    references: References,
+    whole: WholeOutputs,
+    main: Option<&Article>,
+    reports_main_content: bool,
+    has_main: bool,
+    (markdown_out, passages_out, resolved_out): MarkdownPassagesOutput,
+) -> PageFormats {
     let References {
         links,
         images,
         media,
         head,
     } = references;
-    // The page as a person sees it: its shadow roots composed, in place, and
-    // its text nodes merged as a parse of it would hold them.
-    if let Some(tree) = &tree
-        && (compose_in_place(tree, work) || removed)
-    {
-        merge_texts(tree);
-    }
-    let Whole {
-        full,
-        tables,
-        structured,
-        contacts,
-        lists,
-    } = tree
-        .as_ref()
-        .map(|tree| Whole::read(tree, request, document.base_url, work))
-        .unwrap_or_default();
-    // The main-content step runs only for a format read from its answer
-    // (story 8): outside, none read; inside, none found. It consumes the
-    // tree, its last reader.
-    let read_main = plan
-        .runs(Reader::MainContent)
-        .then(|| tree.take())
-        .flatten()
-        .map(|tree| main_content(tree, document.url, context.extractor, work));
-    let main = read_main
-        .as_ref()
-        .and_then(Option::as_ref)
-        .map(|(article, _)| article);
-    // Its readers, "fit" last, as it takes blocks out of its tree.
     let main_html = request
         .html
         .filter(|format| format.kind() == HtmlKind::Main)
@@ -238,46 +509,33 @@ fn measured(
         main.map(|article| text(article.nodes()))
             .unwrap_or_default()
     });
-    let markdown = request.markdown.map(|format| match format.content() {
-        MarkdownContent::Main => main
-            .map(|article| markdown(article.nodes()))
-            .unwrap_or_default(),
-        MarkdownContent::Full => full.unwrap_or_default(),
-        MarkdownContent::Fit => match (main, &lists) {
-            (Some(article), Some(lists)) if fit(article, lists, work) => markdown(article.nodes()),
-            _ => String::new(),
-        },
-    });
-    let formats = PageFormats {
+    PageFormats {
         url: document.url.to_owned(),
         base_url: document.base_url.to_owned(),
-        main_content: read_main.as_ref().map(|found| {
-            if found.is_some() {
-                MainContent::Found
-            } else {
-                MainContent::None
-            }
+        main_content: reports_main_content.then_some(if has_main {
+            MainContent::Found
+        } else {
+            MainContent::None
         }),
-        markdown,
+        markdown: markdown_out,
         html: request.html.map(|format| match format.kind() {
             HtmlKind::Raw => document.serialization.as_content(document.html),
             HtmlKind::Cleaned => document
                 .serialization
-                .as_content(cleaned.as_deref().unwrap_or(document.html)),
+                .as_content(cleaned.unwrap_or(document.html)),
             HtmlKind::Main => main_html.unwrap_or_default(),
         }),
         text: main_text,
         links: request.links.map(|Asked| links),
         images: request.images.map(|Asked| images),
         media: request.media.map(|Asked| media),
-        tables,
-        metadata: structured
+        tables: whole.tables,
+        metadata: whole
+            .structured
             .map(|(json_ld, microdata)| metadata(head, json_ld, microdata, document.base_url)),
-        contacts,
-    };
-    Measured {
-        formats,
-        main_content_length: read_main.map(|found| found.map_or(0, |(_, length)| length)),
+        contacts: whole.contacts,
+        passages: passages_out,
+        resolved: resolved_out,
     }
 }
 
@@ -318,8 +576,8 @@ fn as_it_stands(
 /// the main-content step consumes its tree.
 #[derive(Default)]
 struct Whole {
-    /// Its Markdown, of its whole body.
-    full: Option<String>,
+    /// Its Markdown (and tracked page/unavailable spans when requested), of its whole body.
+    full: Option<CanonicalExtraction>,
     tables: Option<Vec<Table>>,
     /// Its JSON-LD and microdata.
     structured: Option<(Vec<serde_json::Value>, Vec<MicrodataItem>)>,
@@ -331,21 +589,37 @@ struct Whole {
 impl Whole {
     /// What `request` reads of `tree`, the page whose base URL is
     /// `base_url`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal whole-tree reader mirroring TreeReadInput fields"
+    )]
     fn read(
         tree: &ParsedHtml,
         request: &FormatsRequest,
+        full_markdown: bool,
+        resolve_content: Option<MarkdownContent>,
+        wants_passages: bool,
+        dom_markers: Option<&DomMarkerMap>,
         base_url: &str,
         work: &CountedWork,
     ) -> Self {
-        let asks = |content| {
-            request
-                .markdown
-                .is_some_and(|format| format.content() == content)
-        };
+        let asks_fit = wants_slice(
+            request,
+            resolve_content,
+            wants_passages,
+            MarkdownContent::Fit,
+        );
         Self {
-            full: asks(MarkdownContent::Full).then(|| {
+            full: full_markdown.then(|| {
                 tree.body()
-                    .map(|body| markdown(body.children_it(false)))
+                    .map(|body| match dom_markers {
+                        Some(markers) => markdown_with_markers(body.children_it(false), markers),
+                        None => CanonicalExtraction {
+                            markdown: markdown(body.children_it(false)),
+                            page_spans: Vec::new(),
+                            unavailable_ranges: Vec::new(),
+                        },
+                    })
                     .unwrap_or_default()
             }),
             tables: request.tables.map(|Asked| tables(tree, work)),
@@ -353,7 +627,7 @@ impl Whole {
                 .metadata
                 .map(|Asked| (json_ld(tree), microdata(tree, base_url))),
             contacts: request.contacts.map(|Asked| contacts(tree, base_url)),
-            lists: asks(MarkdownContent::Fit).then(|| PageLists::of(tree, base_url, work)),
+            lists: asks_fit.then(|| PageLists::of(tree, base_url, work)),
         }
     }
 }
@@ -500,6 +774,7 @@ pub fn fuzz_formats(data: &[u8]) {
     let request = FormatsRequest {
         markdown: Some(MarkdownFormat::Options(MarkdownOptions {
             content: MarkdownContent::Fit,
+            numbered_links: false,
         })),
         html: Some(HtmlFormat::Asked(Asked)),
         text: Some(Asked),
@@ -509,11 +784,13 @@ pub fn fuzz_formats(data: &[u8]) {
         tables: Some(Asked),
         metadata: Some(Asked),
         contacts: Some(Asked),
+        passages: None,
     };
     let _ = formats(&document, &request, &Context::default());
     let full = FormatsRequest {
         markdown: Some(MarkdownFormat::Options(MarkdownOptions {
             content: MarkdownContent::Full,
+            numbered_links: false,
         })),
         ..FormatsRequest::default()
     };

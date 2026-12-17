@@ -69,6 +69,9 @@ reason = "It builds both Products' ci executables on Linux x64 to estimate sizes
 job = "release-suite.yml#linux-x64"
 
 [[deny]]
+job = "release-suite.yml#linux-x64-perf"
+
+[[deny]]
 job = "release-suite.yml#skew"
 
 [[deny]]
@@ -76,6 +79,9 @@ job = "release-suite.yml#deploy-smoke"
 
 [[deny]]
 job = "release-suite.yml#linux-arm64"
+
+[[deny]]
+job = "release-suite.yml#linux-arm64-perf"
 
 [[deny]]
 job = "release-suite.yml#confinement-22-04"

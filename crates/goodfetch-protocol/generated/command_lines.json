@@ -1115,6 +1115,10 @@
           },
           {
             "commands": [],
+            "name": "export-static"
+          },
+          {
+            "commands": [],
             "name": "outcomes"
           },
           {

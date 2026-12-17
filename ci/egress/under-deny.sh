@@ -27,8 +27,19 @@ export CARGO_NET_OFFLINE=true UV_OFFLINE=1 npm_config_offline=true
 backend=$(deny_backend)
 case "$backend" in
   namespace)
+    env_args=(
+      "PATH=$PATH"
+      "USER=$(id -un)"
+      "LOGNAME=$(id -un)"
+    )
+    if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
+      env_args+=("XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR")
+    fi
+    if [[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]]; then
+      env_args+=("DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS")
+    fi
     exec sudo --preserve-env ip netns exec "$NAMESPACE" \
-      setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups -- env "PATH=$PATH" "$@"
+      setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups -- env "${env_args[@]}" "$@"
     ;;
   windows) exec "$@" ;;
   vm)

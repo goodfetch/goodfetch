@@ -17,6 +17,7 @@ use std::ops::ControlFlow;
 
 use dom_query::{Matcher, NodeData, NodeRef};
 use goodfetch_counted_work::{CountedWork, ParsedHtml, Row};
+use goodfetch_protocol::page::MainContentSource;
 
 use crate::extractor::{Article, Extractor, Found, MainText, has_non_whitespace};
 use crate::whitespace;
@@ -61,16 +62,20 @@ pub(crate) fn main_content(
     url: &str,
     extractor: &dyn Extractor,
     work: &CountedWork,
-) -> Option<(Article, usize)> {
+) -> Option<(Article, usize, MainContentSource)> {
     if !has_text_outside_landmarks(&tree, work) {
         return None;
     }
     work.count(Row::PageReadabilityRuns);
     match extractor.main_content_or_document(tree, url, work) {
-        Ok(Found { article, text }) => Some((article, length(&text))),
+        Ok(Found { article, text }) => Some((article, length(&text), MainContentSource::Extractor)),
         Err(document) => {
             let remaining_len = text_length_outside_landmarks(&document, work);
-            Some((outside_landmarks(document, work), remaining_len))
+            Some((
+                outside_landmarks(document, work),
+                remaining_len,
+                MainContentSource::Fallback,
+            ))
         }
     }
 }

@@ -32,6 +32,7 @@ from goodfetch_collie_client.generated.models import (
     PageField,
     PageId,
     PageResponse,
+    Passages,
     PlanReport,
     PluginRun,
     Product,
@@ -1581,6 +1582,34 @@ class FetchHandlerFailedDetails(BaseModel):
     """
 
 
+class FieldCoverage(BaseModel):
+    """
+    Field presence coverage for one named field.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    baseline_coverage_bps: Annotated[int | None, Field(ge=0)] = None
+    """Comparable history coverage in basis points; `None` when unavailable or denominator is zero."""
+    baseline_denominator: Annotated[int | None, Field(ge=0)] = None
+    """Aggregated denominator across comparable history Runs."""
+    baseline_numerator: Annotated[int | None, Field(ge=0)] = None
+    """Aggregated numerator across comparable history Runs."""
+    coverage_bps: Annotated[int | None, Field(ge=0)] = None
+    """Current presence coverage in basis points; `None` when `denominator == 0`."""
+    delta_bps: int | None = None
+    """Signed change (`coverage_bps - baseline_coverage_bps`); `None` when incomparable."""
+    denominator: Annotated[int, Field(ge=0)]
+    """Total inspected Records in the current Run."""
+    field: str
+    """Top-level Record field name."""
+    numerator: Annotated[int, Field(ge=0)]
+    """Inspected Records in the current Run where the field is present and non-null."""
+
+
 class FieldFilter1(BaseModel):
     """
     The field equals this JSON value.
@@ -2679,6 +2708,107 @@ class PushedRecord(BaseModel):
     """The Dataset's name."""
 
 
+class QualityErrorBreakdown(BaseModel):
+    """
+    Distinct breakdown of succeeded, blocked, response-unavailable, failed, and
+    skipped requests for one Run.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    blocked: Annotated[int, Field(ge=0)]
+    """Requests blocked by the site (counted separately from failures)."""
+    blocked_bps: Annotated[int | None, Field(ge=0)] = None
+    """Blocked share in basis points; `None` when `denominator == 0`."""
+    denominator: Annotated[int, Field(ge=0)]
+    """Denominator (`succeeded + blocked + response_unavailable + failed`)."""
+    failed: Annotated[int, Field(ge=0)]
+    """Requests that ended in a page/handler failure (excluding blocked and unavailable)."""
+    failed_bps: Annotated[int | None, Field(ge=0)] = None
+    """Page-failure share in basis points; `None` when `denominator == 0`."""
+    response_unavailable: Annotated[int, Field(ge=0)]
+    """Requests where the site response was unavailable (5xx/408/network/timeout/Retry-After)."""
+    skipped: Annotated[int, Field(ge=0)]
+    """Requests skipped by crawl rules."""
+    succeeded: Annotated[int, Field(ge=0)]
+    """Requests that succeeded."""
+    unavailable_bps: Annotated[int | None, Field(ge=0)] = None
+    """Response-unavailable share in basis points; `None` when `denominator == 0`."""
+
+
+class QualityFindingSeverity(StrEnum):
+    """
+    Severity of one threshold finding.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    warn = "warn"
+    """Advisory warning (e.g., from a sampled inspection)."""
+    reject = "reject"
+    """Deterministic rejection backed by complete comparable evidence."""
+
+
+class QualityPopulation(StrEnum):
+    """
+    Whether field coverage inspected the complete population or a bounded sample.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    complete = "complete"
+    """Every committed Record in the Dataset was inspected."""
+    sample = "sample"
+    """A bounded sample of Records was inspected (can warn only, never reject)."""
+
+
+class QualityStatus(StrEnum):
+    """
+    Overall assessment outcome of `run.compare_quality`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    disabled = "disabled"
+    """Comparison was disabled; zero Run or Dataset reads were performed."""
+    suppressed = "suppressed"
+    """Conclusions were suppressed due to missing/inaccessible/incomparable history or zero denominator."""
+    passed = "passed"
+    """All declared deterministic checks passed."""
+    warned = "warned"
+    """One or more checks breached on a sample (advisory warning only)."""
+    rejected = "rejected"
+    """One or more declared deterministic checks failed on complete comparable evidence."""
+
+
+class QualityThresholds(BaseModel):
+    """
+    Explicit deterministic thresholds for `run.compare_quality`, expressed in
+    basis points (`0..=10_000`, where `10_000` equals 100.00%).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    max_blocked_bps: Annotated[int | None, Field(ge=0)] = None
+    """Maximum allowed blocked-response share (`blocked_bps > max` breaches)."""
+    max_error_bps: Annotated[int | None, Field(ge=0)] = None
+    """Maximum allowed page-failure share (`failed_bps > max` breaches)."""
+    max_field_drop_bps: Annotated[int | None, Field(ge=0)] = None
+    """Maximum allowed field presence coverage drop vs comparable history (`drop_bps > max` breaches)."""
+    max_unavailable_bps: Annotated[int | None, Field(ge=0)] = None
+    """Maximum allowed response-unavailable share (`unavailable_bps > max` breaches)."""
+    max_volume_drop_bps: Annotated[int | None, Field(ge=0)] = None
+    """Maximum allowed Record volume drop vs comparable history (`drop_bps > max` breaches)."""
+    min_field_coverage_bps: Annotated[int | None, Field(ge=0)] = None
+    """Minimum required field presence coverage (`observed_bps < min` breaches)."""
+
+
 class QueryColumn(BaseModel):
     """
     One column of a query's result.
@@ -3070,6 +3200,41 @@ class RobotsTxtMark(StrEnum):
     """
 
 
+class RunCompareQualityParams(BaseModel):
+    """
+    Parameters for `run.compare_quality`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+        arbitrary_types_allowed=True,
+    )
+    dataset: str | None = None
+    """Dataset to inspect; defaults to `default` (or `pages` if `default` is undeclared)."""
+    disabled: bool | None = None
+    """When `true`, disables comparison with zero Run or Dataset reads."""
+    eligibility: str | None = None
+    """Expected deterministic eligibility filter; mismatches mark history incomparable."""
+    fields: list[str] | None = None
+    """Field names to measure presence coverage on; empty infers observed top-level fields."""
+    history_run_ids: list[RunId] | None = None
+    """Bounded prior crawl Run IDs to compare against."""
+    run_id: RunId
+    """Current crawl Run ID to evaluate."""
+    sample_size: Annotated[int | None, Field(ge=0)] = None
+    """When set, inspect at most this many committed Records per Run (sample can warn only)."""
+    thresholds: QualityThresholds | None = None
+    """
+    Explicit deterministic comparison thresholds.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+    window: Annotated[int | None, Field(ge=0)] = None
+    """Maximum number of history Runs to read (default 10, max 50)."""
+
+
 class RunExportParams(BaseModel):
     """
     What `run.export` takes.
@@ -3109,6 +3274,29 @@ class RunExportParams(BaseModel):
     `true` writes only the Records whose page was read past a Wall,
     `false` only the others; absent, every Record (ADR 0052).
     """
+
+
+class RunExportStaticParams(BaseModel):
+    """
+    What `run.export_static` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+        arbitrary_types_allowed=True,
+    )
+    include_assets: bool | None = None
+    """Include assets (default true)."""
+    max_bytes: Annotated[int | None, Field(ge=0)] = None
+    """Max bytes."""
+    max_pages: Annotated[int | None, Field(ge=0)] = None
+    """Max pages."""
+    path: str | None = None
+    """Output folder (Attached); omit to stage."""
+    run_id: RunId
+    """Run ID."""
 
 
 class RunFailedRequestsParams(BaseModel):
@@ -4272,6 +4460,117 @@ class StartedPartition(BaseModel):
     """The Partition's Run ID."""
 
 
+class StaticExportSaveAsParams(BaseModel):
+    """
+    What `static_export.save_as` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    export_id: ExportId
+    """The static Export ID returned by `run.export_static`."""
+    path: str | None = None
+    """
+    Destination directory path, absolute, written directly by an Attached
+    engine; omit on a Daemon to receive a framed bundle over `$/chunk`.
+    """
+
+
+class StaticExportSaved(BaseModel):
+    """
+    What `static_export.save_as` answers once the folder is whole.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    files: Annotated[int, Field(ge=0)]
+    """Number of files in the published static folder."""
+    manifest_sha256: str
+    """Lowercase hex SHA-256 of `manifest.json`."""
+    run_epoch: Annotated[int, Field(ge=0)]
+    """Run epoch the static Export was written under (ADR 0003)."""
+    size: Annotated[int, Field(ge=0)]
+    """Total bytes across all published files (or streamed bundle bytes)."""
+    written: bool
+    """
+    Whether the Attached engine switched `path` directly; when false,
+    `$/chunk` notifications carried the framed bundle for the SDK to switch.
+    """
+
+
+class StaticExportedFile(BaseModel):
+    """
+    One exported file inside a static HTML folder, keeping source and rewritten
+    hashes separate.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    content_type: str
+    """Media type of the captured response."""
+    local_path: str
+    """Collision-safe relative path inside the static folder."""
+    redirect_from: list[str] | None = None
+    """Captured redirect source URLs resolved to this file."""
+    rewritten_sha256: str
+    """Lowercase hex SHA-256 of the sanitized, rewritten file written to disk."""
+    source_sha256: str
+    """Lowercase hex SHA-256 of the original captured body."""
+    url: str
+    """Canonical captured URL."""
+
+
+class StaticMissingReason(StrEnum):
+    """
+    Why a referenced dependency was omitted or neutralized in the static Export.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    not_captured = "not_captured"
+    """Not present in the Run's bounded capture snapshot."""
+    unauthorized = "unauthorized"
+    """Capture was excluded by authorization or bounds."""
+    active_code_removed = "active_code_removed"
+    """Active code was stripped during sanitization."""
+    external_reference_stripped = "external_reference_stripped"
+    """Automatic network reference was stripped to prevent offline requests."""
+
+
+class StaticResourceKind(StrEnum):
+    """
+    Kind of dependency listed in a static Export's missing-resource report.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    document = "document"
+    """Linked HTML document."""
+    stylesheet = "stylesheet"
+    """CSS stylesheet."""
+    image = "image"
+    """Image or icon."""
+    script_stripped = "script_stripped"
+    """Removed script reference."""
+    frame = "frame"
+    """Frame or embedded document."""
+    font = "font"
+    """Web font."""
+    media = "media"
+    """Audio or video media."""
+    other = "other"
+    """Any other resource reference."""
+
+
 class SyndicationSeed(BaseModel):
     """
     A syndication feed seed (ADRs 0093, 0119 and 0139): `syndication` names an
@@ -4455,6 +4754,25 @@ class WriteMode(StrEnum):
     """The Records are written apart, then swapped in at once."""
     history = "history"
     """Each Record of a key is kept as a version, valid from and to."""
+
+
+class YieldStatus(StrEnum):
+    """
+    Outcome of the crawl's declared minimum useful-document yield check.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    not_declared = "not_declared"
+    """No minimum useful yield was declared for the Run."""
+    passed = "passed"
+    """Proven distinct qualifying documents met or exceeded `minimum`."""
+    shortfall = "shortfall"
+    """Proven distinct qualifying documents fell below `minimum` (`rejected`)."""
+    unavailable = "unavailable"
+    """Yield evidence could not be read or verified (`needs_review` unless already `rejected`)."""
+    running = "running"
+    """The crawl (or at least one Partition) is still running; no terminal yield verdict yet."""
 
 
 class AttemptEnd6(BaseModel):
@@ -6122,6 +6440,32 @@ class PayloadInvalidDetails(BaseModel):
     """Its JSON's length in bytes, when it is too long."""
 
 
+class QualityFinding(BaseModel):
+    """
+    One deterministic threshold finding produced by `run.compare_quality`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    baseline_bps: Annotated[int | None, Field(ge=0)] = None
+    """Baseline rate in basis points when comparing against history."""
+    code: str
+    """Machine-readable finding code."""
+    field: str | None = None
+    """Affected field name, if field-scoped."""
+    message: str
+    """Human-readable explanation."""
+    observed_bps: Annotated[int, Field(ge=0)]
+    """Observed rate or drop in basis points."""
+    severity: QualityFindingSeverity
+    """Finding severity (`warn` for samples, `reject` only on complete comparable evidence)."""
+    threshold_bps: Annotated[int, Field(ge=0)]
+    """Declared threshold in basis points."""
+
+
 class QueryInvalidDetails(BaseModel):
     """What `query_invalid` details."""
 
@@ -6433,6 +6777,26 @@ class SinkReport(BaseModel):
     """
 
 
+class StaticMissingResource(BaseModel):
+    """
+    One missing or neutralized resource referenced by exported documents.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    kind: StaticResourceKind
+    """Resource kind."""
+    reason: StaticMissingReason
+    """Why it was omitted or stripped."""
+    referenced_by: list[str]
+    """Relative local paths of exported files that referenced it."""
+    url: str
+    """Referenced URL or target."""
+
+
 class TransformProvenance(BaseModel):
     """How a Value transform gave one field (ADR 0123)."""
 
@@ -6457,6 +6821,117 @@ class TransformProvenance(BaseModel):
     """
     transform: ValueTransform
     """The transform."""
+
+
+class YieldComparisonInput(BaseModel):
+    """
+    Typed comparison input produced from a crawl's ending for downstream
+    missing-Record comparison and soft-deletion guards (#1045, #1060, #1106).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    baseline_eligible: bool
+    """
+    Whether this ending may advance a Baseline (`Finished`, not `Rejected`,
+    and not `Incomplete`).
+    """
+    completeness: Completeness
+    """The Run's Completeness at this ending."""
+    eligible_for_deletion_comparison: bool
+    """
+    Whether this ending satisfies the prerequisite proof for downstream
+    missing-Record deletion comparison (never authorizes deletion by itself).
+    """
+    lifecycle: Lifecycle
+    """The Run's Lifecycle at this ending."""
+    minimum: Annotated[int | None, Field(ge=0)] = None
+    """Declared minimum useful documents, or `None` when no minimum was set."""
+    qualified: Annotated[int | None, Field(ge=0)] = None
+    """Proven distinct qualifying documents, if available."""
+    verdict: Verdict
+    """The Run's Verdict at this ending."""
+    withheld_reasons: list[str] | None = None
+    """Reasons withholding deletion eligibility or Baseline advancement."""
+    yield_status: YieldStatus
+    """Yield check status at this ending."""
+
+
+class YieldEndingSnapshot(BaseModel):
+    """
+    A preserved ending snapshot of a crawl's yield assessment across stop/resume cycles.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    completeness: Completeness
+    """The Run's Completeness at this ending."""
+    ended_at: PointInTime
+    """When this ending occurred."""
+    lifecycle: Lifecycle
+    """The Run's Lifecycle at this ending."""
+    qualified: Annotated[int | None, Field(ge=0)] = None
+    """Proven qualifying documents at this ending; `None` when evidence was unavailable."""
+    status: YieldStatus
+    """Yield check status at this ending."""
+    verdict: Verdict
+    """The Run's Verdict at this ending."""
+
+
+class YieldReport(BaseModel):
+    """
+    Useful-document yield report attached to a crawl's `RunReport` when
+    `crawl.yield.min_documents` is declared (spec #4752, #4846, #4847).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    comparison: YieldComparisonInput | None = None
+    """
+    Typed comparison-input decision summary for downstream consumers (#1045, #1060, #1106).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+    eligibility: str
+    """Deterministic eligibility filter (`crawl.yield.eligibility`)."""
+    identities: list[str] | None = None
+    """
+    Minimal hashed identity keys of qualifying documents for Partition union aggregation
+    without retaining page content or raw URLs. Omitted on standalone crawls and bounded
+    by [`MAX_YIELD_REPORT_IDENTITIES`].
+    """
+    minimum: Annotated[int, Field(ge=0)]
+    """Declared minimum useful documents (`crawl.yield.min_documents`)."""
+    normalize_url: str
+    """Final URL normalization rule (`crawl.yield.normalize_url`)."""
+    output: str
+    """Required output (`crawl.yield.output`)."""
+    pre_yield_verdict: Verdict | None = None
+    """
+    The member Run's local Verdict before this yield check was applied, used during
+    Partition aggregation so stripping member-local yield verdicts never guesses from
+    reason-code strings.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+    prior_endings: list[YieldEndingSnapshot] | None = None
+    """Distinct prior ending snapshots preserved across stop/resume cycles, oldest first."""
+    qualified: Annotated[int | None, Field(ge=0)] = None
+    """Proven distinct qualifying documents; `None` when evidence is unavailable."""
+    status: YieldStatus
+    """Assessment status (`passed`, `shortfall`, `unavailable`, or `running`)."""
 
 
 class BatchAppendParams(BaseModel):
@@ -6854,6 +7329,8 @@ class CrawlReadResult(BaseModel):
 
     Experimental: outside semver until it is promoted (ADR 0030).
     """
+    passages: Passages | None = None
+    """Cited passages of the extraction, when requested."""
     run_id: RunId
     """
     The Run's ID, whose `pages` Dataset holds the committed Record when one
@@ -7146,6 +7623,12 @@ class CrawlRunReport(RunReport):
     """What the areas warn of, each with a code and a message."""
     weakened: list[WeakenedSetting] | None = None
     """Every setting that weakened a safeguard for it (ADR 0028)."""
+    yield_report: YieldReport | None = None
+    """
+    Useful-document yield assessment when `crawl.yield.min_documents` is declared (spec #4752).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class DatasetPageParams(BaseModel):
@@ -7316,6 +7799,59 @@ class RunAddSeedParams(BaseModel):
     """The seed."""
 
 
+class RunQualityEntry(BaseModel):
+    """
+    Preserved summary of one Run inspected by `run.compare_quality`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    accessible: bool
+    """Whether this Run was accessible to the calling Client (false reveals zero row data)."""
+    comparable: bool
+    """Whether this Run is comparable with the current Run's scope and eligibility."""
+    completeness: Completeness | None = None
+    """
+    Run Completeness when accessible.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+    eligibility: str | None = None
+    """Effective eligibility filter recorded on this Run, when accessible."""
+    errors: QualityErrorBreakdown | None = None
+    """
+    Separate breakdown of succeeded, blocked, response-unavailable, failed, and skipped requests.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+    exclusion_reason: str | None = None
+    """Reason this Run was inaccessible or excluded from historical comparison, if any."""
+    lifecycle: Lifecycle | None = None
+    """
+    Run Lifecycle when accessible.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+    prior_endings: list[YieldEndingSnapshot] | None = None
+    """Distinct older endings preserved across resume cycles, kept separate from the current Run."""
+    records_inspected: Annotated[int, Field(ge=0)]
+    """Committed Records inspected for field coverage (`<= sample_size` when sampled)."""
+    records_total: Annotated[int | None, Field(ge=0)] = None
+    """Total committed Records in the inspected Dataset; `None` when inaccessible."""
+    run_id: RunId
+    """Run ID."""
+    verdict: Verdict | None = None
+    """
+    Run Verdict when accessible.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+
 class RunReportSoFar(BaseModel):
     """
     What `run.report_so_far` answers for a Continuous crawl while it runs
@@ -7423,6 +7959,12 @@ class RunReportSoFar(BaseModel):
     """What the areas warn of so far, each with a code and a message."""
     weakened: list[WeakenedSetting] | None = None
     """Every setting that weakened a safeguard for it (ADR 0028)."""
+    yield_report: YieldReport | None = None
+    """
+    Useful-document yield progress so far when `crawl.yield.min_documents` is declared (spec #4752).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class SinkList(BaseModel):
@@ -7437,6 +7979,39 @@ class SinkList(BaseModel):
     )
     sinks: list[SinkListEntry]
     """Each Sink, in name order."""
+
+
+class StaticExport(BaseModel):
+    """
+    What `run.export_static` answers once the static folder or staged bundle is
+    whole.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    captured_files: Annotated[int, Field(ge=0)]
+    """Number of committed capture files read for the snapshot."""
+    entry_point: str
+    """Relative path to the entry HTML document inside the folder."""
+    export_id: ExportId
+    """Export ID passed to `static_export.save_as`."""
+    files: list[StaticExportedFile] | None = None
+    """Exported pages and assets with distinct source and rewritten hashes."""
+    manifest_sha256: str
+    """Lowercase hex SHA-256 of `manifest.json`."""
+    missing: list[StaticMissingResource] | None = None
+    """Missing or stripped dependencies reported without fetching."""
+    run_epoch: Annotated[int, Field(ge=0)]
+    """Run epoch of the state read for this Export (ADR 0003)."""
+    snapshot_sequence: Annotated[int, Field(ge=0)]
+    """Highest committed WARC sequence included in the bounded snapshot."""
+    total_bytes: Annotated[int, Field(ge=0)]
+    """Total bytes across all files in the static folder."""
+    written: bool
+    """Whether an Attached engine switched `path` directly."""
 
 
 class BatchDeliveriesPage(BaseModel):
@@ -7660,6 +8235,45 @@ class DatasetSearchPage(BaseModel):
     """The next page's `after`; absent once no Record follows."""
     records: list[DatasetRecord]
     """The Records that hold every word, in number order."""
+
+
+class RunCompareQualityResult(BaseModel):
+    """
+    Answer of `run.compare_quality`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    current: RunQualityEntry
+    """Current Run's preserved quality summary."""
+    dataset: str
+    """Inspected Dataset name."""
+    field_coverage: list[FieldCoverage] | None = None
+    """Field presence coverage table with numerator, denominator, coverage, and baseline delta."""
+    findings: list[QualityFinding] | None = None
+    """Threshold findings (warnings on sample; rejections only on complete comparable evidence)."""
+    history: list[RunQualityEntry] | None = None
+    """Bounded history Runs inspected, preserving known counts and marking inaccessible or incomparable entries."""
+    incomplete_coverage: bool
+    """True when sampling, inaccessible history, or incomplete crawl coverage prevented complete evidence."""
+    population: QualityPopulation
+    """Whether the comparison inspected the complete population or a sample."""
+    reads_performed: Annotated[int, Field(ge=0)]
+    """Number of Runs opened/read (`0` when disabled)."""
+    run_id: RunId
+    """Evaluated current Run ID."""
+    sample_size: Annotated[int | None, Field(ge=0)] = None
+    """Sample cap per Run when sampling was requested."""
+    status: QualityStatus
+    """Overall comparison status (`disabled`, `suppressed`, `passed`, `warned`, or `rejected`)."""
+    suppressed_reasons: list[str] | None = None
+    """Reasons conclusions were suppressed, empty when not suppressed."""
+    window: Annotated[int, Field(ge=0)]
+    """Effective bounded history window applied."""
 
 
 class DatasetPage(BaseModel):

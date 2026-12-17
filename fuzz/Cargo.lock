@@ -777,6 +777,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6bb31b46c14244e20ee9984b11bf5c992b91fb6939fea616e3512c8baecdbe5f"
 dependencies = [
  "memchr",
+ "regex-automata",
  "serde_core",
 ]
 
@@ -2638,6 +2639,7 @@ dependencies = [
  "rs-trafilatura",
  "serde_json",
  "sha2 0.10.9",
+ "tiktoken-rs",
  "url",
  "writeable",
 ]
@@ -2885,6 +2887,7 @@ version = "0.0.0"
 dependencies = [
  "goodfetch-workspace-hack",
  "icu_normalizer",
+ "libc",
  "tempfile",
  "windows-sys 0.61.2",
 ]
@@ -7404,6 +7407,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad99c4c6d32803332c548b1af0540b357b3f5fc0be8f6c6bfe8b2e6ae784070"
 dependencies = [
  "cfg-if",
+]
+
+[[package]]
+name = "tiktoken-rs"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2aeff724640cfe13037336ddf35befdffd2909cbdb65cf041cc8a4cf8c584cfa"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "bstr",
+ "fancy-regex",
+ "regex",
+ "rustc-hash 2.1.3",
 ]
 
 [[package]]

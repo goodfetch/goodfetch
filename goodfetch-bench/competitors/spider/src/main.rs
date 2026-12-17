@@ -324,7 +324,12 @@ async fn run_spider_trial(spec: &TrialSpec) -> Value {
         }
     }
 
-    if let Some(client) = build_local_redirect_client(&mut website, &spec.seed_url) {
+    if let Some(client) = build_local_redirect_client(
+        &mut website,
+        &spec.seed_url,
+        spec.scenario == "polite",
+        target,
+    ) {
         website.set_http_client(client);
     }
 
@@ -665,7 +670,22 @@ async fn fetch_robots_disallows(
         return Vec::new();
     }
     let robots_url = format!("{origin}/robots.txt");
-    let Ok(resp) = spider::reqwest::get(&robots_url).await else {
+    let client = if let Some(host) = parsed.host_str()
+        && is_localhost_domain(host)
+    {
+        let port = parsed.port_or_known_default().unwrap_or(80);
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let Ok(client) = spider::reqwest::Client::builder()
+            .resolve(host, addr)
+            .build()
+        else {
+            return Vec::new();
+        };
+        client
+    } else {
+        spider::reqwest::Client::new()
+    };
+    let Ok(resp) = client.get(&robots_url).send().await else {
         return Vec::new();
     };
     if !resp.status().is_success() {
@@ -746,8 +766,12 @@ fn expand_robots_disallows(
     urls
 }
 
+fn is_localhost_domain(host: &str) -> bool {
+    host == "localhost" || host.ends_with(".localhost")
+}
+
 fn is_local_proving_ground_host(host: &str) -> bool {
-    if host == "localhost" || host.ends_with(".localhost") {
+    if is_localhost_domain(host) {
         return true;
     }
     let ip_host = host
@@ -763,17 +787,22 @@ fn is_local_proving_ground_host(host: &str) -> bool {
 /// and `*.localhost` redirect targets as SSRF even when the seed URL itself is
 /// on the local Proving ground. When crawling a local Proving ground host,
 /// allow redirects within the seed's local host/namespace up to 10 hops while
-/// keeping Spider's standard HTTP client builder settings.
+/// keeping Spider's standard HTTP client builder settings, and map `*.localhost`
+/// directly to `127.0.0.1` so crawls work inside egress-denied network
+/// namespaces whose `/etc/hosts` only lists `localhost`.
 fn build_local_redirect_client(
     website: &mut Website,
     seed_url: &str,
+    include_polite_domains: bool,
+    target: u64,
 ) -> Option<spider::reqwest::Client> {
     let parsed = spider::url::Url::parse(seed_url).ok()?;
     let seed_host = parsed.host_str()?.to_owned();
     if !is_local_proving_ground_host(&seed_host) {
         return None;
     }
-    let allow_localhost_subdomains = seed_host == "localhost" || seed_host.ends_with(".localhost");
+    let allow_localhost_subdomains = is_localhost_domain(&seed_host);
+    let redirect_seed_host = seed_host.clone();
     let policy = spider::reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= 10 {
             return attempt.error("too many redirects");
@@ -786,9 +815,8 @@ fn build_local_redirect_client(
         let Some(target_host) = target_url.host_str() else {
             return attempt.error("redirect missing host");
         };
-        let host_allowed = target_host == seed_host
-            || (allow_localhost_subdomains
-                && (target_host == "localhost" || target_host.ends_with(".localhost")));
+        let host_allowed = target_host == redirect_seed_host
+            || (allow_localhost_subdomains && is_localhost_domain(target_host));
         if host_allowed {
             attempt.follow()
         } else {
@@ -796,11 +824,18 @@ fn build_local_redirect_client(
         }
     });
     website.configure_headers();
-    website
-        .configure_http_client_builder()
-        .redirect(policy)
-        .build()
-        .ok()
+    let mut builder = website.configure_http_client_builder().redirect(policy);
+    if allow_localhost_subdomains {
+        let port = parsed.port_or_known_default().unwrap_or(80);
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        builder = builder.resolve(&seed_host, addr);
+        if include_polite_domains {
+            for d in 1..=target.min(1000) {
+                builder = builder.resolve(&format!("polite-{d}.localhost"), addr);
+            }
+        }
+    }
+    builder.build().ok()
 }
 
 fn error_output(msg: &str, elapsed_ms: f64) -> Value {
@@ -1077,6 +1112,31 @@ Disallow: /corpus/private
             server.disallowed_fetches.load(Ordering::SeqCst),
             0,
             "Spider must not fetch disallowed paths",
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_robots_disallows_resolves_localhost_subdomains_to_loopback() {
+        let server = TestServer::start();
+        let disallows = fetch_robots_disallows(
+            &format!("http://polite-1.localhost:{}/sites/3/1", server.port),
+            true,
+            2,
+        )
+        .await;
+        let strings: Vec<&str> = disallows.iter().map(|s| s.as_str()).collect();
+        assert_eq!(server.robots_fetches.load(Ordering::SeqCst), 1);
+        assert!(
+            strings.contains(
+                &format!("http://polite-1.localhost:{}/sites/3/private", server.port).as_str()
+            ),
+            "expected polite-1 disallow, got {strings:?}"
+        );
+        assert!(
+            strings.contains(
+                &format!("http://polite-2.localhost:{}/sites/3/private", server.port).as_str()
+            ),
+            "expected polite-2 disallow, got {strings:?}"
         );
     }
 

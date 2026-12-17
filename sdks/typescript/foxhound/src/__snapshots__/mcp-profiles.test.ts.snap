@@ -119,7 +119,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "session_new_page",
       "session_pages",
     ],
-    "wireBytes": 135819,
+    "wireBytes": 131895,
   },
   "browser": {
     "count": 54,
@@ -179,7 +179,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "session_new_page",
       "session_pages",
     ],
-    "wireBytes": 135819,
+    "wireBytes": 131895,
   },
   "code": {
     "count": 0,
@@ -187,7 +187,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
     "wireBytes": 12,
   },
   "crawl": {
-    "count": 64,
+    "count": 65,
     "tools": [
       "crawl_map",
       "crawl_read",
@@ -239,6 +239,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "page_touchscreen_tap",
       "run_add_seed",
       "run_export",
+      "run_export_static",
       "run_failed_requests",
       "run_finish",
       "run_new_session",
@@ -254,10 +255,10 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "session_new_page",
       "session_pages",
     ],
-    "wireBytes": 165819,
+    "wireBytes": 160758,
   },
   "data": {
-    "count": 10,
+    "count": 11,
     "tools": [
       "dataset_list",
       "dataset_page",
@@ -265,15 +266,16 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "dataset_search",
       "record_search",
       "run_export",
+      "run_export_static",
       "run_list",
       "run_records",
       "run_rejected_records",
       "run_report",
     ],
-    "wireBytes": 16276,
+    "wireBytes": 17017,
   },
   "full": {
-    "count": 133,
+    "count": 134,
     "tools": [
       "audit_export",
       "audit_verify",
@@ -370,6 +372,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "run_add_seed",
       "run_checkpoint",
       "run_export",
+      "run_export_static",
       "run_failed_requests",
       "run_finish",
       "run_list",
@@ -409,7 +412,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "usage_list",
       "usage_set",
     ],
-    "wireBytes": 250981,
+    "wireBytes": 244540,
   },
   "run": {
     "count": 22,
@@ -437,7 +440,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "usage_list",
       "usage_set",
     ],
-    "wireBytes": 34433,
+    "wireBytes": 33739,
   },
 }
 `;

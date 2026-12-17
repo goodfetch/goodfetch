@@ -21,7 +21,8 @@ use std::path::{Path, PathBuf};
 
 use goodfetch_protocol::checkpoint::{FileWriteFailedDetails, PathNotWritableDetails, WriteSide};
 use goodfetch_saved_file::{
-    PartialSave, PathShape, blames_path, check_path, os_code, reason_of, sync_folder, unix_code,
+    FolderBundleDecoder, FolderError, PartialFolder, PartialSave, PathShape, blames_path,
+    check_path, os_code, reason_of, sync_folder, unix_code,
 };
 
 use crate::error::Error;
@@ -257,5 +258,172 @@ fn failure(
             format!("Free space where `{shown}` is, then call `{call}` again."),
             cause,
         )
+    }
+}
+
+/// A folder on its way to the program's path: its `GFSE` framed bundle bytes
+/// stream directly into a hidden sibling `.<name>.<random>.partial/` staging
+/// directory via [`PartialFolder`], which [`FolderSaving::finish`] verifies
+/// and switches into place as a unit (ADR 0116; spec #4758). Dropped before
+/// then, it removes the staging directory and leaves the destination intact.
+#[derive(Debug)]
+pub struct FolderSaving {
+    folder: PartialFolder,
+    decoder: FolderBundleDecoder,
+    given: PathBuf,
+    call: String,
+}
+
+impl FolderSaving {
+    /// Starts staging a folder for `path`, resolved against the working
+    /// directory when it is relative: refuses bad paths, files, and symbolic
+    /// links at `path` before creating a hidden sibling staging folder.
+    ///
+    /// # Errors
+    ///
+    /// `path_not_writable` when the path cannot hold a folder, and
+    /// `file_write_failed` when storage fails. Either names the path as given.
+    pub fn create(path: &Path, call: &str) -> Result<Self, Error> {
+        let resolved = absolute(path, call)?;
+        Self::create_at(path, &resolved, call)
+    }
+
+    /// Starts staging a folder for `given`, which resolves to the absolute
+    /// `path`, as [`FolderSaving::create`] does.
+    pub(crate) fn create_at(given: &Path, path: &Path, call: &str) -> Result<Self, Error> {
+        if let Err(issue) = check_path(given, PathShape::SavePath) {
+            return Err(folder_error(
+                FolderError::Path {
+                    reason: "invalid_filename",
+                    os_code: None,
+                    message: format!("`{}` cannot be written: {issue}", given.display()),
+                    source: None,
+                },
+                given,
+                call,
+            ));
+        }
+        let folder =
+            PartialFolder::create(path).map_err(|error| folder_error(error, given, call))?;
+        Ok(Self {
+            folder,
+            decoder: FolderBundleDecoder::new(),
+            given: given.to_owned(),
+            call: call.to_owned(),
+        })
+    }
+
+    /// Consumes the next chunk of `GFSE` framed folder bundle bytes.
+    ///
+    /// # Errors
+    ///
+    /// `file_write_failed` when storage fails or the bundle framing is
+    /// invalid, or `path_not_writable` for an unsafe entry path.
+    pub fn write(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        self.decoder
+            .push(bytes, &mut self.folder)
+            .map_err(|error| folder_error(error, &self.given, &self.call))
+    }
+
+    /// Confirms the framed bundle terminated cleanly, switches the staged
+    /// folder into place at `target`, and syncs its parent folder.
+    ///
+    /// # Errors
+    ///
+    /// Before replacement, leaves `target` untouched. If opening or syncing
+    /// the parent folder fails after replacement, returns non-retryable
+    /// `file_write_failed` carrying `side = program`, `replaced = true`, and
+    /// `durability = uncertain`, without rolling back or disturbing any
+    /// concurrent replacement.
+    pub fn finish(self) -> Result<(), Error> {
+        self.decoder
+            .finish()
+            .map_err(|error| folder_error(error, &self.given, &self.call))?;
+        self.folder
+            .switch()
+            .map_err(|error| folder_error(error, &self.given, &self.call))
+    }
+}
+
+/// Maps a [`FolderError`] onto ADR 0116's typed client [`Error`].
+fn folder_error(error: FolderError, path: &Path, call: &str) -> Error {
+    let shown = path.display();
+    match error {
+        FolderError::Path {
+            reason,
+            os_code,
+            message,
+            source,
+        } => {
+            let fix = match reason {
+                "not_a_directory" => format!(
+                    "Give `{call}` a folder path whose target and parent folders are folders, not files or links."
+                ),
+                "invalid_filename" => {
+                    format!("Give `{call}` a folder name this filesystem accepts.")
+                }
+                "file_too_large" => {
+                    format!("Give `{call}` a path on a filesystem that holds a folder this size.")
+                }
+                _ => format!("Give `{call}` a folder path in a parent folder this user can write."),
+            };
+            Error::path_not_writable(
+                &PathNotWritableDetails {
+                    reason: reason.to_owned(),
+                    os_code: os_code.map(str::to_owned),
+                    path: shown.to_string(),
+                    fix,
+                },
+                format!(
+                    "The path `{shown}` cannot be written ({message}); nothing was written there."
+                ),
+                source,
+            )
+        }
+        FolderError::Storage {
+            reason,
+            os_code,
+            message,
+            source,
+        } => Error::file_write_failed(
+            &FileWriteFailedDetails::before_replacement(
+                reason,
+                os_code.map(str::to_owned),
+                Some(shown.to_string()),
+                WriteSide::Program,
+            ),
+            format!(
+                "The folder could not be written at `{shown}` ({message}); the path holds what it held before."
+            ),
+            format!("Free space where `{shown}` is, then call `{call}` again."),
+            source,
+        ),
+        FolderError::ReplacedDurabilityUncertain {
+            reason,
+            os_code,
+            message,
+            source,
+        } => Error::file_write_failed(
+            &FileWriteFailedDetails::after_replacement(
+                reason,
+                os_code.map(str::to_owned),
+                Some(shown.to_string()),
+                WriteSide::Program,
+            ),
+            format!(
+                "The folder replaced `{shown}`, but synchronizing its parent folder failed ({message}); survival of a power cut is not confirmed, and a later writer may have changed that path since."
+            ),
+            format!("Inspect `{shown}` or issue an explicit new `{call}` call."),
+            Some(source),
+        ),
+        FolderError::InvalidBundle { message } => Error::file_write_failed(
+            &FileWriteFailedDetails::before_replacement("other", None, None, WriteSide::Engine),
+            format!(
+                "The static folder bundle could not be read ({message}); `{shown}` holds what it held before."
+            ),
+            format!("Check the engine's storage, then call `{call}` again."),
+            None,
+        ),
+        FolderError::Cancelled => Error::cancelled_by_program(),
     }
 }

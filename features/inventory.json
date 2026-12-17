@@ -1540,6 +1540,16 @@
       ]
     },
     {
+      "id": "command:run.export-static",
+      "kind": "command",
+      "area": 11,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
       "id": "command:run.failed-requests",
       "kind": "command",
       "area": 11,
@@ -3523,6 +3533,17 @@
       "milestone": null,
       "status": "active",
       "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "error:passage_invalid",
+      "kind": "error",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
         "foxhound"
       ]
     },
@@ -7759,6 +7780,16 @@
       ]
     },
     {
+      "id": "operation:run.compare_quality",
+      "kind": "operation",
+      "area": 3,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
       "id": "operation:run.discard",
       "kind": "operation",
       "area": 3,
@@ -7783,6 +7814,16 @@
       "id": "operation:run.export",
       "kind": "operation",
       "area": 6,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "operation:run.export_static",
+      "kind": "operation",
+      "area": 3,
       "milestone": null,
       "status": "active",
       "products": [
@@ -8265,6 +8306,16 @@
     },
     {
       "id": "operation:sink.probe",
+      "kind": "operation",
+      "area": 6,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "operation:static_export.save_as",
       "kind": "operation",
       "area": 6,
       "milestone": null,
@@ -13494,6 +13545,46 @@
       "id": "setting:crawl.trap_links.avoid",
       "kind": "setting",
       "area": 8,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "setting:crawl.yield.eligibility",
+      "kind": "setting",
+      "area": 3,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "setting:crawl.yield.min_documents",
+      "kind": "setting",
+      "area": 3,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "setting:crawl.yield.normalize_url",
+      "kind": "setting",
+      "area": 3,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "setting:crawl.yield.output",
+      "kind": "setting",
+      "area": 3,
       "milestone": null,
       "status": "active",
       "products": [

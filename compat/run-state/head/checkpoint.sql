@@ -582,6 +582,11 @@ CREATE TABLE usage_totals (
         PRIMARY KEY (usage_kind, currency)
     ) STRICT;
 INSERT INTO "usage_totals" VALUES('proxy_bytes','',4096);
+CREATE TABLE useful_documents (
+            identity TEXT NOT NULL PRIMARY KEY,
+            recorded_at INTEGER NOT NULL,
+            domain_key TEXT NOT NULL DEFAULT ''
+        ) STRICT;
 CREATE TABLE visited (
             identity TEXT NOT NULL PRIMARY KEY,
             crawl_request TEXT NOT NULL,
@@ -624,6 +629,13 @@ CREATE TABLE work_items (
             forefront INTEGER,
             initial_interval_ms INTEGER
         ) STRICT;
+CREATE TABLE yield_endings (
+            position INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+            ended_at INTEGER NOT NULL,
+            lifecycle TEXT NOT NULL,
+            verdict TEXT NOT NULL,
+            yield_json TEXT NOT NULL
+        ) STRICT;
 CREATE INDEX idx_batch_deliveries_position
             ON batch_deliveries (position, delivery_seq DESC);
 CREATE INDEX idx_batch_positions_crawl_request
@@ -652,6 +664,8 @@ CREATE INDEX rules_pages_by_url ON rules_pages (url);
 CREATE INDEX rules_residues_by_residue
             ON rules_residues (host, path, residue, parameter);
 CREATE INDEX scope_seeds_by_domain ON scope_seeds (domain);
+CREATE INDEX useful_documents_domain_key
+            ON useful_documents (domain_key);
 CREATE INDEX visited_by_last_seen
             ON visited (last_seen_at) WHERE last_seen_at IS NOT NULL;
 CREATE INDEX work_items_by_domain

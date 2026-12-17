@@ -9,6 +9,7 @@ mod extractors;
 mod live_document;
 mod markdown;
 mod metadata;
+mod passages;
 mod properties;
 mod references;
 mod tables;

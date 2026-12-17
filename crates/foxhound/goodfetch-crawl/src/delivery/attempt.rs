@@ -2455,6 +2455,9 @@ impl On<'_> {
             ..
         } = facts;
         let url = response.as_ref().map(|response| response.url.clone());
+        if let Some(ref final_url) = url {
+            self.lease.set_final_url(final_url);
+        }
         let params = self.params(choice.tier.clone(), page_id.clone(), response);
         let answer = self.page_ready(&params).await;
         let closed = served.close();
@@ -2539,12 +2542,11 @@ impl On<'_> {
             .response
             .as_ref()
             .and_then(|response| served.light_exception(&response.url));
-        let recorded = tier_provenance(choice, how);
         record_tier(RecordTierArgs {
             trace: run.trace(),
             leased,
             lease,
-            tier: recorded,
+            tier: tier_provenance(choice, how),
             no_wall_test,
             encoding: encoding.clone(),
             certificate_exception,
@@ -2562,23 +2564,23 @@ impl On<'_> {
             .lock()
             .await
             .went_on(run, &leased.crawl_request.id, InFlightPhase::Handling);
-        let url = navigated
-            .response
-            .as_ref()
-            .map(|response| response.url.clone());
+        let url = navigated.response.as_ref().map(|r| r.url.clone());
         let params = served.handle_params(run, leased, self.session, navigated.response);
         let answer = self.page_ready(&params).await;
-        let escalated = served.escalated();
-        let ended_at = served.ended_at();
+        let (escalated, ended_at) = (served.escalated(), served.ended_at());
         let sample_facts = served.sample_facts().await;
         let lesson = self.light_redirects_lesson(&answer, &hand_over, how);
         served.close().await;
+        let final_url = ended_at.or(url);
+        if let Some(ref final_url) = final_url {
+            self.lease.set_final_url(final_url);
+        }
         Ok(HttpRun {
             answer,
             escalated,
             document: true,
             encoding: encoding.map(|encoding| encoding.encoding),
-            url: ended_at.or(url),
+            url: final_url,
             removed_fields: sample_facts.removed_fields,
             lesson,
         })
@@ -3409,6 +3411,12 @@ impl On<'_> {
             self.note_redirects(&hand_over.browser_chain.redirects(), how);
         }
         let ended_at = tiers.browser_ended_at(&page_id);
+        if let Some(final_url) = ended_at
+            .as_deref()
+            .or_else(|| document.as_ref().map(|doc| doc.response.url.as_str()))
+        {
+            lease.set_final_url(final_url);
+        }
         let sample_facts = tiers.browser_sample_facts(&page_id).await;
         let healthy = matches!(answer, Answer::Handled(_));
         tiers
@@ -4153,6 +4161,7 @@ async fn record_tier(args: RecordTierArgs<'_>) {
         certificate_exception,
         origin,
         robots_txt: None,
+        final_url: None,
     });
 }
 

@@ -3908,6 +3908,26 @@ class MainContent(StrEnum):
     """
 
 
+class MainContentSource(StrEnum):
+    """
+    Which source produced the extracted Markdown content for an extraction.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    extractor = "extractor"
+    """The chosen built-in or plugin Extractor found Main content."""
+    fallback = "fallback"
+    """
+    The Extractor found nothing, so the supported landmarks fallback
+    supplied Main content.
+    """
+    full = "full"
+    """Whole cleaned body (`content: "full"`)."""
+    none = "none"
+    """The document has no Main content (`main_content: "none"`)."""
+
+
 class ManifestBrowser(BaseModel):
     """
     A browser a Plugin adds (ADR 0033), which the engine downloads, checks
@@ -3956,6 +3976,8 @@ class MarkdownOptions(BaseModel):
     )
     content: MarkdownContent
     """How much of the page it holds."""
+    numbered_links: bool | None = None
+    """Render stable numbered reference links and a reference list."""
 
 
 class MediaKind(StrEnum):
@@ -5080,6 +5102,61 @@ class PanicEnded(StrEnum):
     """A Connection, which ends as when its Client goes away."""
     engine = "engine"
     """The engine, which stops."""
+
+
+class PassageKind(StrEnum):
+    """
+    The structural kind of an extracted passage unit.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    heading = "heading"
+    """An ATX heading when a section has no body block."""
+    paragraph = "paragraph"
+    """A prose paragraph."""
+    code_block = "code_block"
+    """A fenced code block."""
+    table = "table"
+    """A GFM table."""
+    list = "list"
+    """A Markdown list."""
+    blockquote = "blockquote"
+    """A Markdown blockquote."""
+
+
+class PassageRankMode(StrEnum):
+    """
+    Local passage ranking method (`#4866`).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    keyword = "keyword"
+    """Keyword matching."""
+    similarity = "similarity"
+    """Local similarity."""
+
+
+class PassageRejectionReason(StrEnum):
+    """Why resolving a [`PassageRef`] was rejected."""
+
+    source_changed = "source_changed"
+    """The observed source digest differs from the citation's `source_sha256`."""
+    extraction_mismatch = "extraction_mismatch"
+    """
+    The effective Extractor, its version, content mode, readability mode,
+    rules version, or Clean-up rules version differs from the citation.
+    """
+    invalid_range = "invalid_range"
+    """
+    The range is empty, out of bounds, bisects a UTF-8 character, or does
+    not match the cited page.
+    """
+    unavailable_content = "unavailable_content"
+    """The range overlaps or crosses unavailable content."""
+    excerpt_mismatch = "excerpt_mismatch"
+    """The resolved slice does not match the citation's expected excerpt."""
 
 
 class PathHazard(StrEnum):
@@ -6405,6 +6482,17 @@ class PublicSigningKey(BaseModel):
     """The public key, in unpadded Base64url."""
 
 
+class RangeUnit(StrEnum):
+    """
+    Passage citation offset unit.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    utf8_bytes = "utf8_bytes"
+    """Half-open UTF-8 byte offsets."""
+
+
 class Reached(BaseModel):
     """
     What `page.wait_for_url`, `page.wait_for_load_state` and
@@ -6529,15 +6617,11 @@ class RecordingMode(StrEnum):
     """
 
     replay = "replay"
-    """
-    Every request the Run would send to a site is answered from the
-    file, and one it lacks is refused, never sent.
-    """
+    """Answer requests from the file; misses fail without sending."""
+    strict_replay = "strict_replay"
+    """Zero-egress local replay; refuses outbound services and missing robots.txt."""
     record = "record"
-    """
-    The Run fetches as usual and, when it ends, replaces the file with
-    every response it received.
-    """
+    """Fetch normally and replace the file with received responses."""
 
 
 class RecordingReport(BaseModel):
@@ -6722,6 +6806,22 @@ class Refused(StrEnum):
     """The key."""
     value_ = "value"
     """The value."""
+
+
+class ReplayNotAllowedDetails(BaseModel):
+    """What `replay_not_allowed` details (ADRs 0036, 0046 and 0105)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    layer: str | None = None
+    """The settings layer that supplied the incompatible value, when known."""
+    reason: str | None = None
+    """Why replay was refused."""
+    service: str | None = None
+    """The incompatible service, resource, or target input."""
+    setting: str | None = None
+    """The incompatible setting key, when a setting caused the refusal."""
 
 
 class Reported(BaseModel):
@@ -9750,6 +9850,19 @@ class TimeRange(BaseModel):
     """
 
 
+class TokenCountMode(StrEnum):
+    """
+    Token counting mode (`#4866`).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    exact = "exact"
+    """Exact `o200k_base`."""
+    estimate = "estimate"
+    """Labeled estimate."""
+
+
 class TokenRefusalReason(StrEnum):
     """Why a Named token was refused authority for an operation."""
 
@@ -9897,6 +10010,29 @@ class TriggerDescription(BaseModel):
     """
     structured: StructuredTriggerDescription
     """The structured form of the trigger, for a Client's own translation."""
+
+
+class UnavailableRange(BaseModel):
+    """
+    A range in canonical extraction coordinates that represents unavailable
+    content (for example an unavailable page in a multi-page document).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    end: Annotated[int, Field(ge=0)]
+    """Exclusive end byte offset in UTF-8 bytes."""
+    page: Annotated[int | None, Field(ge=0)] = None
+    """1-based page number when the unavailable span belongs to a page."""
+    reason: str
+    """Human-readable reason the span is unavailable."""
+    start: Annotated[int, Field(ge=0)]
+    """Inclusive start byte offset in UTF-8 bytes."""
+    unit: RangeUnit
+    """Explicit offset unit (`utf8_bytes`)."""
 
 
 class UncertainEffect(BaseModel):
@@ -11972,6 +12108,38 @@ class ExportedAuditEntry(BaseModel):
     """When it was recorded."""
 
 
+class ExtractionIdentity(BaseModel):
+    """
+    The extraction rules and version that produced a document's canonical
+    Markdown before link numbering, ranking, or context repetition.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    clean_up_version: str | None = None
+    """Clean-up rules version digest when cosmetic removal ran; omitted when none ran."""
+    content: MarkdownContent
+    """Markdown content slice (`main`, `full`, or `fit`)."""
+    extractor: str
+    """Effective Extractor name (e.g. `dom_smoothie`, `trafilatura`, or plugin name)."""
+    extractor_version: str
+    """Extractor version string."""
+    id: str
+    """
+    Canonical stable identifier encoding extractor, version, content mode,
+    readability mode, rules version, and Clean-up rules version.
+    """
+    main_content_source: MainContentSource
+    """Whether Main content came from the Extractor, supported fallback, full body, or none."""
+    readability: str
+    """Effective readability attempt mode (`retry`, `single_attempt`, or `none`)."""
+    rules_version: str
+    """Passage and Markdown extraction rules version."""
+
+
 class FileWriteFailedDetails(BaseModel):
     """What `file_write_failed` details."""
 
@@ -13776,6 +13944,66 @@ class PageValueInvalidDetails(BaseModel):
     """
 
 
+class PassageInvalidDetails(BaseModel):
+    """Typed details carried by [`PASSAGE_INVALID`]."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    message: str
+    """Diagnostic explanation."""
+    reason: PassageRejectionReason
+    """Machine-readable rejection reason."""
+
+
+class PassageRef(BaseModel):
+    """
+    Verifiable reference to one exact passage occurrence.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    end: Annotated[int, Field(ge=0)]
+    """End UTF-8 byte."""
+    excerpt: str | None = None
+    """Expected excerpt."""
+    extraction: str
+    """Extraction id."""
+    page: Annotated[int | None, Field(ge=0)] = None
+    """1-based page."""
+    source_sha256: str
+    """Source SHA-256 hex."""
+    start: Annotated[int, Field(ge=0)]
+    """Start UTF-8 byte."""
+    unit: RangeUnit
+    """Offset unit."""
+
+
+class PassageSelection(BaseModel):
+    """
+    Local passage ranking and token budget (`#4866`).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    max_tokens: Annotated[int | None, Field(ge=0)] = None
+    """Token budget."""
+    numbered_links: bool | None = None
+    """Numbered links."""
+    query: str | None = None
+    """Ranking query."""
+    rank: PassageRankMode | None = None
+    """Rank mode."""
+    token_count: TokenCountMode | None = None
+    """Count mode."""
+
+
 class PauseUntil2(BaseModel):
     """
     The page's URL matches `url`.
@@ -14442,13 +14670,12 @@ class Recording(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
     )
+    allow_remote_transfer: bool | None = None
+    """Allow transfer to a remote engine in `strict_replay`."""
     mode: RecordingMode
-    """Whether the Run replays the file or records it."""
+    """Recording mode."""
     path: str
-    """
-    The WARC 1.1 file, on the program's machine, relative to its working
-    directory.
-    """
+    """WARC 1.1 file path."""
 
 
 class RecordingReportWriteFailureParams(BaseModel):
@@ -14606,6 +14833,35 @@ class RequestSeed(BaseModel):
     """
     url: str
     """Its URL."""
+
+
+class ResolvedPassage(BaseModel):
+    """
+    A passage citation resolved against an authorized original document and
+    matching extraction.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    end: Annotated[int, Field(ge=0)]
+    """Exclusive end byte offset in UTF-8 bytes."""
+    excerpt: str
+    """Exact resolved excerpt at `[start, end)`."""
+    extraction: ExtractionIdentity
+    """Verified extraction rules and version."""
+    heading_path: list[str]
+    """Enclosing heading hierarchy from outermost to innermost."""
+    page: Annotated[int | None, Field(ge=0)] = None
+    """1-based page number when present."""
+    source_sha256: str
+    """Verified observed source SHA-256 hex digest."""
+    start: Annotated[int, Field(ge=0)]
+    """Inclusive start byte offset in UTF-8 bytes."""
+    unit: RangeUnit
+    """Explicit offset unit (`utf8_bytes`)."""
 
 
 class ResponseOrigin1(BaseModel):
@@ -15793,6 +16049,24 @@ class SystemInfo(BaseModel):
     """
 
 
+class TokenCount(BaseModel):
+    """
+    Token count labeled as exact or estimate (`#4866`).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    counter: str
+    """Tokenizer or estimator name (`o200k_base` or `utf8_chars_div_4`)."""
+    mode: TokenCountMode
+    """Whether the count is exact or a labeled estimate."""
+    tokens: Annotated[int, Field(ge=0)]
+    """Measured token count."""
+
+
 class TokenNotAuthorizedDetails(BaseModel):
     """What `token_not_authorized` details."""
 
@@ -16429,6 +16703,8 @@ class FormatsRequest(BaseModel):
 
     Experimental: outside semver until it is promoted (ADR 0030).
     """
+    passages: Asked | None = None
+    """Cited passages with source and extraction identity and UTF-8 byte ranges."""
     tables: Asked | None = None
     """
     The page's tables, as rows of cells.
@@ -16821,6 +17097,24 @@ class OperatorPolicyRead(BaseModel):
     """Its file's path."""
 
 
+class OversizedUnit(BaseModel):
+    """
+    A required unit that could not fit even alone inside `max_tokens` (`#4866`).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    citation: PassageRef
+    """Citation of the unit that exceeded the budget."""
+    max_tokens: Annotated[int, Field(ge=0)]
+    """Declared token budget that was exceeded."""
+    required: TokenCount
+    """Token count required for this unit with repeated labels and context."""
+
+
 class PageExchange(BaseModel):
     """
     What `page.response` reports, and `page.wait_for_request_finished`
@@ -16918,6 +17212,49 @@ class PageReadParams(BaseModel):
     """The fields, by name."""
     page_id: PageId
     """The page."""
+
+
+class Passage(BaseModel):
+    """
+    One passage of the document's canonical extraction, carrying its verifiable
+    citation, heading hierarchy, optional page number, and exact excerpt.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    citation: PassageRef
+    """Verifiable citation reference for this exact occurrence."""
+    excerpt: str
+    """Exact UTF-8 slice at `[citation.start, citation.end)`."""
+    heading_path: list[str]
+    """Enclosing heading hierarchy from outermost to innermost."""
+    kind: PassageKind
+    """Structural block kind."""
+    page: Annotated[int | None, Field(ge=0)] = None
+    """1-based page number when present."""
+    score: Annotated[int | None, Field(ge=0)] = None
+    """Local relevance score in basis points (`0..=10000`) when ranked by a query."""
+
+
+class PassageChunk(BaseModel):
+    """
+    One complete, self-contained passage chunk under a declared token budget (`#4866`).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    citations: list[PassageRef]
+    """Verifiable canonical citations for every passage included in this chunk."""
+    text: str
+    """Final serialized Markdown chunk including repeated headings, table headers, code fences, separators, and numbered link references."""
+    token_count: TokenCount
+    """Token count of `text` (exact or labeled estimate)."""
 
 
 class PluginIndex(BaseModel):
@@ -17585,6 +17922,28 @@ class BrowserNotInstalledDetails(BaseModel):
     """What was missing."""
 
 
+class BudgetReport(BaseModel):
+    """
+    Budget accounting for budgeted passage selection (`#4866`).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    max_tokens: Annotated[int, Field(ge=0)]
+    """Declared token budget."""
+    omitted_passages: Annotated[int, Field(ge=0)]
+    """Eligible passages omitted because remaining budget was exhausted."""
+    oversized_units: list[OversizedUnit] | None = None
+    """Required units that could not fit even alone inside `max_tokens`."""
+    truncated: bool
+    """True when eligible passages were omitted after the budget filled up."""
+    used: TokenCount
+    """Total tokens across all returned chunks."""
+
+
 class DatasetRecord(BaseModel):
     """One committed Record of a Dataset, as a reader reads it (ADR 0103)."""
 
@@ -17608,7 +17967,8 @@ class DatasetRecord(BaseModel):
 
 class FormatsParams(BaseModel):
     """
-    What `page.formats` takes: the page, and the formats it asks for.
+    What `page.formats` takes: the page, formats, optional citation to resolve,
+    and optional passage selection/budget.
 
     Experimental: outside semver until it is promoted (ADR 0030).
     """
@@ -17620,6 +17980,35 @@ class FormatsParams(BaseModel):
     """The formats."""
     page_id: PageId
     """The page."""
+    resolve: PassageRef | None = None
+    """Resolve a passage citation."""
+    selection: PassageSelection | None = None
+    """Select and budget passages."""
+
+
+class Passages(BaseModel):
+    """
+    The passages extracted from one observation of a page, returned when
+    `formats.passages` is requested.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    budget: BudgetReport | None = None
+    """Budget accounting when `selection.max_tokens` was supplied."""
+    chunks: list[PassageChunk] | None = None
+    """Complete budgeted chunks when `selection.max_tokens` was supplied."""
+    extraction: ExtractionIdentity
+    """Extraction rules and version that produced the canonical Markdown."""
+    passages: list[Passage]
+    """Extracted passages in document order (or ranked order when a query is set)."""
+    source_sha256: str
+    """Observed source document SHA-256 hex digest."""
+    unavailable_ranges: list[UnavailableRange] | None = None
+    """Unavailable spans in canonical coordinates (empty when all content is available)."""
 
 
 class PluginIndexImportParams(BaseModel):
@@ -18371,6 +18760,10 @@ class PageFormats(BaseModel):
     """Its media sources, when the request asked for them."""
     metadata: Metadata | None = None
     """Its metadata, when the request asked for it."""
+    passages: Passages | None = None
+    """Cited passages of the extraction, when requested."""
+    resolved: ResolvedPassage | None = None
+    """Resolved passage when `resolve` was supplied on `page.formats`."""
     tables: list[Table] | None = None
     """Its tables, when the request asked for them."""
     text: str | None = None

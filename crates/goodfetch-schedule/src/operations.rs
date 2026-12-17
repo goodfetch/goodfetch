@@ -267,11 +267,9 @@ fn definition_refusal(error: definition::DefinitionError, context: &CallContext)
         definition::DefinitionError::CapExceeded(refused) => {
             CallError::new(&SCHEDULE_CAP_EXCEEDED, refused.message, &refused.details)
         }
-        definition::DefinitionError::ReplayNotAllowed => CallError::new(
-            &REPLAY_NOT_ALLOWED,
-            "A Schedule's target may not set `cache.mode` to `replay`; set `revalidate` or `off` instead.",
-            &(),
-        ),
+        definition::DefinitionError::ReplayNotAllowed(refused) => {
+            CallError::new(&REPLAY_NOT_ALLOWED, refused.message, &refused.details)
+        }
     }
 }
 

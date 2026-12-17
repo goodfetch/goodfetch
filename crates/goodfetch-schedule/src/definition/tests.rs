@@ -582,10 +582,47 @@ fn target_cache_mode_replay_is_refused_and_other_modes_are_allowed(
     if expect_refused {
         let error = result.expect_err("cache.mode = replay must be refused");
         assert!(
-            matches!(error, DefinitionError::ReplayNotAllowed),
+            matches!(error, DefinitionError::ReplayNotAllowed(_)),
             "expected ReplayNotAllowed, got {error:?}"
         );
     } else {
         result.expect("non-replay cache.mode must be allowed");
+    }
+}
+
+/// Any Schedule or Watch target carrying a `recording` (in `replay`,
+/// `strict_replay`, or `record` mode) or `recording_bytes` is refused with
+/// `replay_not_allowed` (ADR 0105; #4868).
+///
+/// Covers: `error:replay_not_allowed`
+#[rstest]
+#[case::run_strict_replay(json!({ "kind": "page", "recording": { "mode": "strict_replay", "path": "site.warc" } }))]
+#[case::run_replay(json!({ "kind": "page", "recording": { "mode": "replay", "path": "site.warc" } }))]
+#[case::run_record(json!({ "kind": "page", "recording": { "mode": "record", "path": "site.warc" } }))]
+#[case::run_recording_bytes(json!({ "kind": "page", "recording_bytes": "" }))]
+#[case::watch_strict_replay(json!({ "kind": "watch", "watch": { "recording": { "mode": "strict_replay", "path": "site.warc" } } }))]
+fn schedule_and_watch_targets_refuse_response_recordings(#[case] run_params: Value) {
+    let machine = machine_with(None, None, None, None, None);
+    let mut def = base_definition(ScheduleTrigger::Every(EveryTrigger {
+        every: 3_600_000,
+        anchor: None,
+    }));
+    def.target = ScheduleTarget::Run(RunTarget {
+        run: map_of(run_params),
+        settings: None,
+        timeout: None,
+    });
+
+    let error = run_check(def, &machine, 0).expect_err("recording on Schedule/Watch must refuse");
+    match error {
+        DefinitionError::ReplayNotAllowed(refused) => {
+            assert_eq!(
+                refused.details.reason.as_deref(),
+                Some("schedule_recording_not_allowed")
+            );
+            assert_eq!(refused.details.service.as_deref(), Some("schedule"));
+            assert!(refused.details.fix.is_some());
+        }
+        other => panic!("expected ReplayNotAllowed, got {other:?}"),
     }
 }

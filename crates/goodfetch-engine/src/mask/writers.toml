@@ -461,6 +461,10 @@ path = "crates/goodfetch-page/src/sessions/recovery_report.rs"
 how = "holds no value: `page_session_recovery` stores `SessionRecoveryReport` metadata (Session ID, persistence stage, operation name, booleans, cookie/origin counts, registrable domains, and optional Saved identity name), never raw cookies, storage, or resolved Secret values"
 
 [[writer]]
+path = "crates/goodfetch-saved-file/src/folder.rs"
+how = "masked: `PartialFolder` stages and atomically switches ADR 0116 whole-folder exports from `GFSE` framed bundles (`goodfetch-crawl::static_export` builds bundles from committed WARC/recorded captures already masked at `Scope::Kept`; `goodfetch-collie-client::file_saving` unpacks bundles streamed from a Daemon, already masked at `Scope::Returned`)"
+
+[[writer]]
 path = "crates/goodfetch-saved-file/src/partial.rs"
 how = "masked: `PartialSave` creates, writes, and atomically replaces the hidden `.partial` temporary file for ADR 0116 Saved files (`goodfetch-engine::run_files::save` writes the program's own content-addressed files or already-masked trace/export bytes; `goodfetch-collie-client::file_saving` writes bytes streamed from a Daemon, already masked at `Scope::Returned`)"
 

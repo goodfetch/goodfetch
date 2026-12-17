@@ -1161,6 +1161,7 @@ fn an_ended_receiver_without_work_items_or_domain_state_keeps_transferred_visits
         pending: Vec::new(),
         seen_fingerprints: vec!["key:opaque".to_owned()],
         domain_state: BTreeMap::from([("wall".to_owned(), json!({ "stopped": true }))]),
+        useful_identities: Vec::new(),
     };
 
     install_ended_domain_snapshot(&run_file, None, &snapshot).unwrap();
@@ -1181,6 +1182,7 @@ fn install_ended_domain_snapshot_writes_visited_and_state_and_enforces_guards() 
         pending: Vec::new(),
         seen_fingerprints: vec!["https://alpha.test/1".to_owned(), "key:opaque-1".to_owned()],
         domain_state: BTreeMap::from([("wall".to_owned(), json!({ "stopped": true }))]),
+        useful_identities: Vec::new(),
     };
     install_ended_domain_snapshot(&run_file, None, &snapshot)
         .expect("offline install into finished Partition succeeds");
@@ -1302,6 +1304,7 @@ fn install_ended_domain_snapshot_purges_preexisting_pending_work_items_in_seen_f
             seen_frag_ident.clone(),
         ],
         domain_state: BTreeMap::new(),
+        useful_identities: Vec::new(),
     };
     install_ended_domain_snapshot(&run_file, None, &snapshot).expect(
         "offline install must purge matching pending work items before inserting handoff visits",
@@ -1740,6 +1743,7 @@ fn per_install_live_vfs_supports_offline_reads_writes_and_dataset_records() {
         pending: Vec::new(),
         seen_fingerprints: vec!["https://beta.test/9".to_owned()],
         domain_state: BTreeMap::from([("politeness".to_owned(), json!({ "delay_ms": 100 }))]),
+        useful_identities: Vec::new(),
     };
     install_ended_domain_snapshot(&run_file, Some(&per_major), &incoming)
         .expect("live per_install VFS must install adopted snapshot");
@@ -2124,6 +2128,7 @@ fn install_ended_domain_snapshot_rejects_live_writer_lock() {
         pending: Vec::new(),
         seen_fingerprints: vec!["GET https://raced.test/1".to_owned()],
         domain_state: BTreeMap::from([("wall_allowance".to_owned(), json!({ "stopped": true }))]),
+        useful_identities: Vec::new(),
     };
     let err = install_ended_domain_snapshot(&run_file, None, &snapshot)
         .expect_err("live run.lock must reject offline snapshot install");
@@ -2215,6 +2220,7 @@ fn per_install_concurrent_scoped_access_and_missing_run_do_not_clobber_vfs() {
                             "politeness".to_owned(),
                             json!({ "worker": idx, "iter": iter }),
                         )]),
+                        useful_identities: Vec::new(),
                     };
                     install_ended_domain_snapshot(&run_file, Some(&per_major), &snapshot)
                         .expect("concurrent scoped per_install write must succeed");

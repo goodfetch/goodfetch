@@ -24,6 +24,22 @@ pub(crate) fn decode(raw: &str, place: Place) -> String {
     decode_cow(raw, place).into_owned()
 }
 
+/// Decodes HTML character references in a raw attribute value as the WHATWG
+/// HTML tokenizer decodes them, without allocating when `raw` holds no
+/// carriage return, ampersand, or NUL.
+#[must_use]
+pub fn decode_attribute_value(raw: &str) -> Cow<'_, str> {
+    decode_cow(raw, Place::Attribute)
+}
+
+/// Decodes HTML/XML character references in raw text as the WHATWG HTML
+/// tokenizer decodes them, without allocating when `raw` holds no carriage
+/// return, ampersand, or NUL.
+#[must_use]
+pub fn decode_text(raw: &str) -> Cow<'_, str> {
+    decode_cow(raw, Place::Text)
+}
+
 /// `raw`, as written in `place`, decoded without allocating when `raw` holds no
 /// carriage return, ampersand or NUL.
 pub(crate) fn decode_cow(raw: &str, place: Place) -> Cow<'_, str> {

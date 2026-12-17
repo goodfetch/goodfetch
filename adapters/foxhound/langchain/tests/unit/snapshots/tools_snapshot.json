@@ -25,7 +25,9 @@
             "description": "Maximum depth of the snapshot tree; unlimited when absent."
           },
           "locator": {
-            "description": "The locator whose matched element roots the snapshot subtree."
+            "additionalProperties": true,
+            "description": "The locator whose matched element roots the snapshot subtree.",
+            "type": "object"
           },
           "mode": {
             "default": null,
@@ -44,7 +46,9 @@
       "parameters": {
         "properties": {
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -63,7 +67,9 @@
             "description": "Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -82,7 +88,9 @@
             "description": "Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -113,7 +121,9 @@
             "description": "Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -128,7 +138,9 @@
       "parameters": {
         "properties": {
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -155,7 +167,9 @@
             "description": "Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -196,7 +210,9 @@
             "description": "Whether to skip visibility, enabled and editable checks while keeping uniqueness and target-kind validation, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           },
           "secret": {
             "default": null,
@@ -219,7 +235,9 @@
       "parameters": {
         "properties": {
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -238,7 +256,9 @@
             "description": "Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -253,7 +273,9 @@
       "parameters": {
         "properties": {
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -268,7 +290,9 @@
       "parameters": {
         "properties": {
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -295,7 +319,9 @@
             "type": "string"
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["key", "locator"],
@@ -318,7 +344,9 @@
             "description": "Whether to skip actionability checks while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           },
           "secret": {
             "default": null,
@@ -341,7 +369,9 @@
       "parameters": {
         "properties": {
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -360,7 +390,9 @@
             "description": "Whether to skip visibility and enabled checks while keeping uniqueness and target-kind validation, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           },
           "values": {
             "description": "The options to select (by `value`, `label`, or `index`); an empty list clears the selection.",
@@ -384,7 +416,9 @@
             "description": "Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -407,7 +441,9 @@
             "description": "Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["checked", "locator"],
@@ -431,7 +467,9 @@
             "description": "Whether to skip the enabled check while keeping uniqueness and target-kind validation, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["files", "locator"],
@@ -450,7 +488,9 @@
             "description": "Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -469,7 +509,9 @@
             "description": "Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -542,17 +584,45 @@
       "read_only": true
     },
     {
-      "description": "Reads the formats a request names from the page's current document, each read from one serialization of it, and answers only those, with the document's URL, its base URL and, when a format it names is read from the main content (`markdown` of the main content or fit, `html` of the main content, `text`), whether the document has main content. A document with no main content answers those formats empty and `main_content: \"none\"`, a value. It needs neither layout nor pixels, so every tier serves it.",
+      "description": "Reads requested formats and optional cited passages from one serialization of the page's document, returning `url`, `base_url`, and `main_content` (`found`|`none`) when main content is read. Optionally resolves a passage citation. Works on every tier.",
       "name": "page_formats",
       "operation_class": "read",
       "parameters": {
         "properties": {
           "formats": {
-            "description": "The formats."
+            "additionalProperties": true,
+            "description": "The formats.",
+            "type": "object"
           },
           "page_id": {
             "description": "The page.",
             "type": "string"
+          },
+          "resolve": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Resolve a passage citation."
+          },
+          "selection": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Select and budget passages."
           }
         },
         "required": ["formats", "page_id"],
@@ -1217,6 +1287,15 @@
             "description": "The Run's settings, nested by key: the run layer (ADR 0083)."
           },
           "tags": {
+            "anyOf": [
+              {
+                "items": {},
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "default": null,
             "description": "The Run's opaque tags."
           },
@@ -1345,7 +1424,9 @@
             "description": "Maximum depth of the snapshot tree; unlimited when absent."
           },
           "locator": {
-            "description": "The locator whose matched element roots the snapshot subtree."
+            "additionalProperties": true,
+            "description": "The locator whose matched element roots the snapshot subtree.",
+            "type": "object"
           },
           "mode": {
             "default": null,
@@ -1364,7 +1445,9 @@
       "parameters": {
         "properties": {
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -1383,7 +1466,9 @@
             "description": "Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -1402,7 +1487,9 @@
             "description": "Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -1433,7 +1520,9 @@
             "description": "Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -1448,7 +1537,9 @@
       "parameters": {
         "properties": {
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -1475,7 +1566,9 @@
             "description": "Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -1516,7 +1609,9 @@
             "description": "Whether to skip visibility, enabled and editable checks while keeping uniqueness and target-kind validation, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           },
           "secret": {
             "default": null,
@@ -1539,7 +1634,9 @@
       "parameters": {
         "properties": {
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -1558,7 +1655,9 @@
             "description": "Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -1573,7 +1672,9 @@
       "parameters": {
         "properties": {
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -1588,7 +1689,9 @@
       "parameters": {
         "properties": {
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -1615,7 +1718,9 @@
             "type": "string"
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["key", "locator"],
@@ -1638,7 +1743,9 @@
             "description": "Whether to skip actionability checks while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           },
           "secret": {
             "default": null,
@@ -1661,7 +1768,9 @@
       "parameters": {
         "properties": {
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -1680,7 +1789,9 @@
             "description": "Whether to skip visibility and enabled checks while keeping uniqueness and target-kind validation, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           },
           "values": {
             "description": "The options to select (by `value`, `label`, or `index`); an empty list clears the selection.",
@@ -1704,7 +1815,9 @@
             "description": "Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -1727,7 +1840,9 @@
             "description": "Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["checked", "locator"],
@@ -1751,7 +1866,9 @@
             "description": "Whether to skip the enabled check while keeping uniqueness and target-kind validation, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["files", "locator"],
@@ -1770,7 +1887,9 @@
             "description": "Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -1789,7 +1908,9 @@
             "description": "Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -1862,17 +1983,45 @@
       "read_only": true
     },
     {
-      "description": "Reads the formats a request names from the page's current document, each read from one serialization of it, and answers only those, with the document's URL, its base URL and, when a format it names is read from the main content (`markdown` of the main content or fit, `html` of the main content, `text`), whether the document has main content. A document with no main content answers those formats empty and `main_content: \"none\"`, a value. It needs neither layout nor pixels, so every tier serves it.",
+      "description": "Reads requested formats and optional cited passages from one serialization of the page's document, returning `url`, `base_url`, and `main_content` (`found`|`none`) when main content is read. Optionally resolves a passage citation. Works on every tier.",
       "name": "page_formats",
       "operation_class": "read",
       "parameters": {
         "properties": {
           "formats": {
-            "description": "The formats."
+            "additionalProperties": true,
+            "description": "The formats.",
+            "type": "object"
           },
           "page_id": {
             "description": "The page.",
             "type": "string"
+          },
+          "resolve": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Resolve a passage citation."
+          },
+          "selection": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Select and budget passages."
           }
         },
         "required": ["formats", "page_id"],
@@ -2537,6 +2686,15 @@
             "description": "The Run's settings, nested by key: the run layer (ADR 0083)."
           },
           "tags": {
+            "anyOf": [
+              {
+                "items": {},
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "default": null,
             "description": "The Run's opaque tags."
           },
@@ -2656,6 +2814,15 @@
             "description": "Max candidates per page."
           },
           "map_limits": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "default": null,
             "description": "Map limits."
           },
@@ -2776,6 +2943,15 @@
             "description": "The Run's settings, nested by key: the run layer (ADR 0083)."
           },
           "tags": {
+            "anyOf": [
+              {
+                "items": {},
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "default": null,
             "description": "The Run's opaque tags."
           },
@@ -2861,7 +3037,9 @@
             "description": "The Run's ID, as `run.start` takes it."
           },
           "seeds": {
-            "description": "The requests the crawl starts from."
+            "description": "The requests the crawl starts from.",
+            "items": {},
+            "type": "array"
           },
           "settings": {
             "anyOf": [
@@ -2877,6 +3055,15 @@
             "description": "The Run's settings, nested by key: the run layer (ADR 0083)."
           },
           "tags": {
+            "anyOf": [
+              {
+                "items": {},
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "default": null,
             "description": "The Run's opaque tags."
           },
@@ -2915,7 +3102,9 @@
             "description": "Maximum depth of the snapshot tree; unlimited when absent."
           },
           "locator": {
-            "description": "The locator whose matched element roots the snapshot subtree."
+            "additionalProperties": true,
+            "description": "The locator whose matched element roots the snapshot subtree.",
+            "type": "object"
           },
           "mode": {
             "default": null,
@@ -2934,7 +3123,9 @@
       "parameters": {
         "properties": {
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -2953,7 +3144,9 @@
             "description": "Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -2972,7 +3165,9 @@
             "description": "Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -3003,7 +3198,9 @@
             "description": "Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -3018,7 +3215,9 @@
       "parameters": {
         "properties": {
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -3045,7 +3244,9 @@
             "description": "Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -3086,7 +3287,9 @@
             "description": "Whether to skip visibility, enabled and editable checks while keeping uniqueness and target-kind validation, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           },
           "secret": {
             "default": null,
@@ -3109,7 +3312,9 @@
       "parameters": {
         "properties": {
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -3128,7 +3333,9 @@
             "description": "Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -3143,7 +3350,9 @@
       "parameters": {
         "properties": {
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -3158,7 +3367,9 @@
       "parameters": {
         "properties": {
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -3185,7 +3396,9 @@
             "type": "string"
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["key", "locator"],
@@ -3208,7 +3421,9 @@
             "description": "Whether to skip actionability checks while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           },
           "secret": {
             "default": null,
@@ -3231,7 +3446,9 @@
       "parameters": {
         "properties": {
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -3250,7 +3467,9 @@
             "description": "Whether to skip visibility and enabled checks while keeping uniqueness and target-kind validation, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           },
           "values": {
             "description": "The options to select (by `value`, `label`, or `index`); an empty list clears the selection.",
@@ -3274,7 +3493,9 @@
             "description": "Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -3297,7 +3518,9 @@
             "description": "Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["checked", "locator"],
@@ -3321,7 +3544,9 @@
             "description": "Whether to skip the enabled check while keeping uniqueness and target-kind validation, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["files", "locator"],
@@ -3340,7 +3565,9 @@
             "description": "Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -3359,7 +3586,9 @@
             "description": "Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -3432,17 +3661,45 @@
       "read_only": true
     },
     {
-      "description": "Reads the formats a request names from the page's current document, each read from one serialization of it, and answers only those, with the document's URL, its base URL and, when a format it names is read from the main content (`markdown` of the main content or fit, `html` of the main content, `text`), whether the document has main content. A document with no main content answers those formats empty and `main_content: \"none\"`, a value. It needs neither layout nor pixels, so every tier serves it.",
+      "description": "Reads requested formats and optional cited passages from one serialization of the page's document, returning `url`, `base_url`, and `main_content` (`found`|`none`) when main content is read. Optionally resolves a passage citation. Works on every tier.",
       "name": "page_formats",
       "operation_class": "read",
       "parameters": {
         "properties": {
           "formats": {
-            "description": "The formats."
+            "additionalProperties": true,
+            "description": "The formats.",
+            "type": "object"
           },
           "page_id": {
             "description": "The page.",
             "type": "string"
+          },
+          "resolve": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Resolve a passage citation."
+          },
+          "selection": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Select and budget passages."
           }
         },
         "required": ["formats", "page_id"],
@@ -4030,6 +4287,38 @@
       "read_only": false
     },
     {
+      "description": "Export a crawl Run's captures to a sanitized offline static HTML folder with hashes and missing report.",
+      "name": "run_export_static",
+      "operation_class": "idempotent_write",
+      "parameters": {
+        "properties": {
+          "include_assets": {
+            "default": null,
+            "description": "Include assets (default true)."
+          },
+          "max_bytes": {
+            "default": null,
+            "description": "Max bytes."
+          },
+          "max_pages": {
+            "default": null,
+            "description": "Max pages."
+          },
+          "path": {
+            "default": null,
+            "description": "Output folder (Attached); omit to stage."
+          },
+          "run_id": {
+            "description": "Run ID.",
+            "type": "string"
+          }
+        },
+        "required": ["run_id"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
       "description": "Reads from a crawl's committed state the requests whose latest outcome is `failed`, and with `blocked` also `blocked`, each with that outcome: exactly those `run.retry_failed` re-admits with the same option. A skip is a decision and is never listed.",
       "name": "run_failed_requests",
       "operation_class": "read",
@@ -4344,6 +4633,15 @@
             "description": "The Run's settings, nested by key: the run layer (ADR 0083)."
           },
           "tags": {
+            "anyOf": [
+              {
+                "items": {},
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "default": null,
             "description": "The Run's opaque tags."
           },
@@ -4638,6 +4936,38 @@
           }
         },
         "required": ["dataset", "format", "run_id"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Export a crawl Run's captures to a sanitized offline static HTML folder with hashes and missing report.",
+      "name": "run_export_static",
+      "operation_class": "idempotent_write",
+      "parameters": {
+        "properties": {
+          "include_assets": {
+            "default": null,
+            "description": "Include assets (default true)."
+          },
+          "max_bytes": {
+            "default": null,
+            "description": "Max bytes."
+          },
+          "max_pages": {
+            "default": null,
+            "description": "Max pages."
+          },
+          "path": {
+            "default": null,
+            "description": "Output folder (Attached); omit to stage."
+          },
+          "run_id": {
+            "description": "Run ID.",
+            "type": "string"
+          }
+        },
+        "required": ["run_id"],
         "type": "object"
       },
       "read_only": false
@@ -5053,6 +5383,15 @@
             "description": "Run-layer settings."
           },
           "tags": {
+            "anyOf": [
+              {
+                "items": {},
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "default": null,
             "description": "Opaque Run tags."
           },
@@ -5186,6 +5525,15 @@
             "description": "The Run's settings, nested by key: the run layer (ADR 0083)."
           },
           "tags": {
+            "anyOf": [
+              {
+                "items": {},
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "default": null,
             "description": "The Run's opaque tags."
           },
@@ -5284,6 +5632,15 @@
             "description": "Max candidates per page."
           },
           "map_limits": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "default": null,
             "description": "Map limits."
           },
@@ -5404,6 +5761,15 @@
             "description": "The Run's settings, nested by key: the run layer (ADR 0083)."
           },
           "tags": {
+            "anyOf": [
+              {
+                "items": {},
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "default": null,
             "description": "The Run's opaque tags."
           },
@@ -5517,7 +5883,9 @@
             "description": "The Run's ID, as `run.start` takes it."
           },
           "seeds": {
-            "description": "The requests the crawl starts from."
+            "description": "The requests the crawl starts from.",
+            "items": {},
+            "type": "array"
           },
           "settings": {
             "anyOf": [
@@ -5533,6 +5901,15 @@
             "description": "The Run's settings, nested by key: the run layer (ADR 0083)."
           },
           "tags": {
+            "anyOf": [
+              {
+                "items": {},
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "default": null,
             "description": "The Run's opaque tags."
           },
@@ -6069,7 +6446,9 @@
             "description": "Maximum depth of the snapshot tree; unlimited when absent."
           },
           "locator": {
-            "description": "The locator whose matched element roots the snapshot subtree."
+            "additionalProperties": true,
+            "description": "The locator whose matched element roots the snapshot subtree.",
+            "type": "object"
           },
           "mode": {
             "default": null,
@@ -6088,7 +6467,9 @@
       "parameters": {
         "properties": {
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -6107,7 +6488,9 @@
             "description": "Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -6126,7 +6509,9 @@
             "description": "Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -6157,7 +6542,9 @@
             "description": "Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -6172,7 +6559,9 @@
       "parameters": {
         "properties": {
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -6199,7 +6588,9 @@
             "description": "Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -6240,7 +6631,9 @@
             "description": "Whether to skip visibility, enabled and editable checks while keeping uniqueness and target-kind validation, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           },
           "secret": {
             "default": null,
@@ -6263,7 +6656,9 @@
       "parameters": {
         "properties": {
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -6282,7 +6677,9 @@
             "description": "Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -6297,7 +6694,9 @@
       "parameters": {
         "properties": {
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -6312,7 +6711,9 @@
       "parameters": {
         "properties": {
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -6339,7 +6740,9 @@
             "type": "string"
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["key", "locator"],
@@ -6362,7 +6765,9 @@
             "description": "Whether to skip actionability checks while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           },
           "secret": {
             "default": null,
@@ -6385,7 +6790,9 @@
       "parameters": {
         "properties": {
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -6404,7 +6811,9 @@
             "description": "Whether to skip visibility and enabled checks while keeping uniqueness and target-kind validation, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           },
           "values": {
             "description": "The options to select (by `value`, `label`, or `index`); an empty list clears the selection.",
@@ -6428,7 +6837,9 @@
             "description": "Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -6451,7 +6862,9 @@
             "description": "Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["checked", "locator"],
@@ -6475,7 +6888,9 @@
             "description": "Whether to skip the enabled check while keeping uniqueness and target-kind validation, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["files", "locator"],
@@ -6494,7 +6909,9 @@
             "description": "Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -6513,7 +6930,9 @@
             "description": "Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force`."
           },
           "locator": {
-            "description": "The locator."
+            "additionalProperties": true,
+            "description": "The locator.",
+            "type": "object"
           }
         },
         "required": ["locator"],
@@ -6621,17 +7040,45 @@
       "read_only": true
     },
     {
-      "description": "Reads the formats a request names from the page's current document, each read from one serialization of it, and answers only those, with the document's URL, its base URL and, when a format it names is read from the main content (`markdown` of the main content or fit, `html` of the main content, `text`), whether the document has main content. A document with no main content answers those formats empty and `main_content: \"none\"`, a value. It needs neither layout nor pixels, so every tier serves it.",
+      "description": "Reads requested formats and optional cited passages from one serialization of the page's document, returning `url`, `base_url`, and `main_content` (`found`|`none`) when main content is read. Optionally resolves a passage citation. Works on every tier.",
       "name": "page_formats",
       "operation_class": "read",
       "parameters": {
         "properties": {
           "formats": {
-            "description": "The formats."
+            "additionalProperties": true,
+            "description": "The formats.",
+            "type": "object"
           },
           "page_id": {
             "description": "The page.",
             "type": "string"
+          },
+          "resolve": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Resolve a passage citation."
+          },
+          "selection": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Select and budget passages."
           }
         },
         "required": ["formats", "page_id"],
@@ -7249,6 +7696,15 @@
             "description": "The Run's settings, nested by key: the run layer (ADR 0083)."
           },
           "tags": {
+            "anyOf": [
+              {
+                "items": {},
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "default": null,
             "description": "The Run's opaque tags."
           },
@@ -7431,6 +7887,38 @@
           }
         },
         "required": ["dataset", "format", "run_id"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Export a crawl Run's captures to a sanitized offline static HTML folder with hashes and missing report.",
+      "name": "run_export_static",
+      "operation_class": "idempotent_write",
+      "parameters": {
+        "properties": {
+          "include_assets": {
+            "default": null,
+            "description": "Include assets (default true)."
+          },
+          "max_bytes": {
+            "default": null,
+            "description": "Max bytes."
+          },
+          "max_pages": {
+            "default": null,
+            "description": "Max pages."
+          },
+          "path": {
+            "default": null,
+            "description": "Output folder (Attached); omit to stage."
+          },
+          "run_id": {
+            "description": "Run ID.",
+            "type": "string"
+          }
+        },
+        "required": ["run_id"],
         "type": "object"
       },
       "read_only": false
@@ -8005,6 +8493,15 @@
             "description": "The Run's settings, nested by key: the run layer (ADR 0083)."
           },
           "tags": {
+            "anyOf": [
+              {
+                "items": {},
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "default": null,
             "description": "The Run's opaque tags."
           },
@@ -8064,7 +8561,9 @@
       "parameters": {
         "properties": {
           "echo": {
-            "description": "The text each page repeats, a type Collie's catalog defines. No request's params type, which holds `_meta` (ADR 0132), is another type's member."
+            "additionalProperties": true,
+            "description": "The text each page repeats, a type Collie's catalog defines. No request's params type, which holds `_meta` (ADR 0132), is another type's member.",
+            "type": "object"
           },
           "pages": {
             "description": "How many pages to visit.",
@@ -8099,7 +8598,9 @@
       "parameters": {
         "properties": {
           "definition": {
-            "description": "The Schedule."
+            "additionalProperties": true,
+            "description": "The Schedule.",
+            "type": "object"
           },
           "timeout": {
             "default": null,
@@ -8561,6 +9062,15 @@
             "description": "The Run's settings, nested by key: the run layer (ADR 0083)."
           },
           "tags": {
+            "anyOf": [
+              {
+                "items": {},
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "default": null,
             "description": "The Run's opaque tags."
           },
@@ -8646,6 +9156,15 @@
             "description": "The Run's settings, nested by key: the run layer (ADR 0083)."
           },
           "tags": {
+            "anyOf": [
+              {
+                "items": {},
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "default": null,
             "description": "The Run's opaque tags."
           },
@@ -9014,6 +9533,15 @@
             "description": "The Run's settings, nested by key: the run layer (ADR 0083)."
           },
           "tags": {
+            "anyOf": [
+              {
+                "items": {},
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "default": null,
             "description": "The Run's opaque tags."
           },
@@ -9073,7 +9601,9 @@
       "parameters": {
         "properties": {
           "definition": {
-            "description": "The Schedule."
+            "additionalProperties": true,
+            "description": "The Schedule.",
+            "type": "object"
           },
           "timeout": {
             "default": null,

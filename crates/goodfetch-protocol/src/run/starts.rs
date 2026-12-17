@@ -25,12 +25,37 @@ const ARRIVED_IN: ProtocolVersion = ProtocolVersion { major: 0, minor: 1 };
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RecordingMode {
-    /// Every request the Run would send to a site is answered from the
-    /// file, and one it lacks is refused, never sent.
+    /// Answer requests from the file; misses fail without sending.
     Replay,
-    /// The Run fetches as usual and, when it ends, replaces the file with
-    /// every response it received.
+    /// Zero-egress local replay; refuses outbound services and missing robots.txt.
+    StrictReplay,
+    /// Fetch normally and replace the file with received responses.
     Record,
+}
+
+impl RecordingMode {
+    /// Whether this mode answers requests from a recording (`replay` or
+    /// `strict_replay`).
+    #[must_use]
+    pub const fn is_replay(self) -> bool {
+        matches!(self, Self::Replay | Self::StrictReplay)
+    }
+
+    /// Whether this mode enforces strict local zero-egress replay.
+    #[must_use]
+    pub const fn is_strict_replay(self) -> bool {
+        matches!(self, Self::StrictReplay)
+    }
+
+    /// Its canonical `snake_case` wire name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Replay => "replay",
+            Self::StrictReplay => "strict_replay",
+            Self::Record => "record",
+        }
+    }
 }
 
 /// A Response recording a start names (ADR 0105): an input of the Run,
@@ -38,13 +63,16 @@ pub enum RecordingMode {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Recording {
-    /// Whether the Run replays the file or records it.
+    /// Recording mode.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub mode: RecordingMode,
-    /// The WARC 1.1 file, on the program's machine, relative to its working
-    /// directory.
+    /// WARC 1.1 file path.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub path: String,
+    /// Allow transfer to a remote engine in `strict_replay`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub allow_remote_transfer: bool,
 }
 
 impl Recording {
@@ -54,6 +82,18 @@ impl Recording {
         Self {
             mode: RecordingMode::Replay,
             path: path.into(),
+            allow_remote_transfer: false,
+        }
+    }
+
+    /// Strictly replays the Response recording at `path` with zero engine
+    /// egress (ADR 0105).
+    #[must_use]
+    pub fn strict_replay(path: impl Into<String>) -> Self {
+        Self {
+            mode: RecordingMode::StrictReplay,
+            path: path.into(),
+            allow_remote_transfer: false,
         }
     }
 
@@ -63,7 +103,16 @@ impl Recording {
         Self {
             mode: RecordingMode::Record,
             path: path.into(),
+            allow_remote_transfer: false,
         }
+    }
+
+    /// Explicitly permits or refuses transferring bytes to a remote engine
+    /// during `strict_replay`.
+    #[must_use]
+    pub const fn with_remote_transfer(mut self, allow: bool) -> Self {
+        self.allow_remote_transfer = allow;
+        self
     }
 }
 
@@ -466,7 +515,7 @@ mod tests {
     use rstest::rstest;
     use serde_json::{Value, json};
 
-    use super::CatalogTarget;
+    use super::{CatalogTarget, Recording};
 
     /// Each code-free target's kind is its tag on the wire.
     #[rstest]
@@ -478,5 +527,31 @@ mod tests {
             serde_json::from_value(wire.clone()).expect("a target reads from its wire form");
 
         assert_eq!(json!(target.kind()), wire["kind"]);
+    }
+
+    #[test]
+    fn strict_replay_recording_serializes_cleanly_and_defaults_remote_transfer_false() {
+        let local = Recording::strict_replay("site.warc");
+        assert_eq!(
+            serde_json::to_value(&local).unwrap(),
+            json!({ "mode": "strict_replay", "path": "site.warc" })
+        );
+        let parsed: Recording =
+            serde_json::from_value(json!({ "mode": "strict_replay", "path": "site.warc" }))
+                .unwrap();
+        assert_eq!(parsed, local);
+        assert!(parsed.mode.is_replay());
+        assert!(parsed.mode.is_strict_replay());
+        assert!(!parsed.allow_remote_transfer);
+
+        let remote = Recording::strict_replay("site.warc").with_remote_transfer(true);
+        assert_eq!(
+            serde_json::to_value(&remote).unwrap(),
+            json!({
+                "mode": "strict_replay",
+                "path": "site.warc",
+                "allow_remote_transfer": true
+            })
+        );
     }
 }

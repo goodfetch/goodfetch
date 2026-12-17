@@ -3169,6 +3169,7 @@ version = "0.0.0"
 dependencies = [
  "bytes",
  "data-encoding",
+ "dom_query",
  "futures-util",
  "goodfetch-counted-work",
  "goodfetch-dataset",
@@ -3179,11 +3180,13 @@ dependencies = [
  "goodfetch-frontier",
  "goodfetch-memory-site",
  "goodfetch-protocol",
+ "goodfetch-saved-file",
  "goodfetch-session-pool",
  "goodfetch-sink",
  "goodfetch-sync",
  "goodfetch-test-support",
  "goodfetch-workspace-hack",
+ "html5ever",
  "icu_normalizer",
  "opentelemetry",
  "opentelemetry-prometheus",
@@ -3191,6 +3194,7 @@ dependencies = [
  "prometheus",
  "proptest",
  "proptest-state-machine",
+ "quick-xml 0.41.0",
  "rstest",
  "rusqlite",
  "serde",
@@ -3202,6 +3206,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "url",
 ]
 
 [[package]]
@@ -3568,6 +3573,7 @@ dependencies = [
  "rstest",
  "serde_json",
  "sha2 0.10.9",
+ "tiktoken-rs",
  "url",
  "writeable",
 ]
@@ -4152,6 +4158,7 @@ dependencies = [
  "goodfetch-workspace-hack",
  "gungraun",
  "icu_normalizer",
+ "libc",
  "mimalloc",
  "rstest",
  "tempfile",

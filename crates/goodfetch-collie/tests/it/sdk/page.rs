@@ -149,6 +149,7 @@ fn a_program_fills_the_proving_grounds_form_and_reads_its_markdown() {
             .formats(FormatsRequest {
                 markdown: Some(MarkdownFormat::Options(MarkdownOptions {
                     content: MarkdownContent::Full,
+                    numbered_links: false,
                 })),
                 ..FormatsRequest::default()
             })

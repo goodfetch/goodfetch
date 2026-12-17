@@ -29,6 +29,7 @@ use goodfetch_protocol::foxhound::report::{
     CountOf, CrawlRunReport, RUN_NOT_CONTINUOUS, RUN_REPORT_SO_FAR, RequestCounts, RunReportSoFar,
 };
 use goodfetch_protocol::foxhound::settings::FETCH_BLOCK_CLASSIFICATION;
+use goodfetch_protocol::foxhound::yield_check::REPORT_PART_FAILED;
 use goodfetch_protocol::run::{
     AxisReason, Lifecycle, NothingDone, RunDetails, RunKind, RunParams, RunReport, SeedsKept,
 };
@@ -142,75 +143,159 @@ fn apply_weakened_verdict(report: &mut RunReport) {
     }
 }
 
+fn note_component_failure(report: &mut RunReport, component: &str, error: &impl std::fmt::Display) {
+    tracing::warn!(%error, run_id = %report.run_id, component, "a crawl report component could not be read; marking review required");
+    report.needs_review(AxisReason {
+        code: REPORT_PART_FAILED.to_owned(),
+        message: format!(
+            "Crawl report component `{component}` could not be read, so the Verdict requires review: {error}"
+        ),
+        count: None,
+        call_id: None,
+    });
+}
+
+fn read_continuous(connection: &Connection, report: &mut RunReport) -> bool {
+    match run_row::fixed_setting_bool(connection, CRAWL_CONTINUOUS.name) {
+        Ok(continuous) => continuous,
+        Err(error) => {
+            note_component_failure(report, "fixed_settings", &error);
+            false
+        }
+    }
+}
+
+fn fill_frontier_parts(connection: &Connection, continuous: bool, report: &mut RunReport) {
+    match goodfetch_frontier::learned_rules_with_totals(connection, continuous) {
+        Ok(rules) => {
+            report.kind_parts.insert(
+                "learned_rules".to_owned(),
+                serde_json::to_value(rules).expect("invariant: learned rules encode"),
+            );
+        }
+        Err(error) => note_component_failure(report, "learned_rules", &error),
+    }
+    match goodfetch_frontier::sitemap::reports(connection) {
+        Ok(sitemaps) => {
+            if !sitemaps.is_empty() {
+                report.kind_parts.insert(
+                    "sitemaps".to_owned(),
+                    serde_json::to_value(sitemaps).expect("invariant: sitemap counts encode"),
+                );
+            }
+        }
+        Err(error) => note_component_failure(report, "sitemaps", &error),
+    }
+    match goodfetch_frontier::syndication::reports(connection) {
+        Ok(sources) => {
+            if !sources.is_empty() {
+                report.kind_parts.insert(
+                    "sources".to_owned(),
+                    serde_json::to_value(sources).expect("invariant: source counts encode"),
+                );
+            }
+        }
+        Err(error) => note_component_failure(report, "sources", &error),
+    }
+    match goodfetch_frontier::revisit::at_min_floor(connection) {
+        Ok(revisits_at_min) => {
+            if !revisits_at_min.is_empty() {
+                report.kind_parts.insert(
+                    "revisits_at_min".to_owned(),
+                    serde_json::to_value(revisits_at_min)
+                        .expect("invariant: revisits_at_min encodes"),
+                );
+            }
+        }
+        Err(error) => note_component_failure(report, "revisits_at_min", &error),
+    }
+    if continuous {
+        let now_ms = report
+            .ended_at
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        match goodfetch_frontier::revisit::freshness(connection, now_ms) {
+            Ok(freshness) => {
+                report.kind_parts.insert(
+                    "freshness".to_owned(),
+                    serde_json::to_value(freshness).expect("invariant: freshness encodes"),
+                );
+            }
+            Err(error) => note_component_failure(report, "freshness", &error),
+        }
+    }
+}
+
+fn fill_nothing_done(connection: &Connection, report: &mut RunReport) {
+    match connection
+        .prepare_cached("SELECT EXISTS (SELECT 1 FROM work_items WHERE attempts > 0)")
+        .and_then(|mut cached| cached.query_row([], |row| row.get::<_, bool>(0)))
+    {
+        Ok(handled) => {
+            if report.nothing_done.is_none() && report.lifecycle == Lifecycle::Finished && !handled
+            {
+                match kept(connection) {
+                    Ok(seeds) => {
+                        report.nothing_done = Some(NothingDone::NoSeedHandled { seeds });
+                    }
+                    Err(error) => note_component_failure(report, "seeds_kept", &error),
+                }
+            }
+        }
+        Err(error) => note_component_failure(report, "work_items_handled", &error),
+    }
+}
+
 impl ReportPart for CrawlParts {
     fn fill(&self, connection: &Connection, report: &mut RunReport) -> rusqlite::Result<()> {
         if !run_row::is_of_kind(connection, RunKind::Crawl)? {
             return Ok(());
         }
         apply_weakened_verdict(report);
-        let (requests, records) = ended(connection)?;
-        report.kind_parts.insert(
-            "requests".to_owned(),
-            serde_json::to_value(requests).expect("invariant: request counts encode"),
-        );
-        report.kind_parts.insert(
-            "records".to_owned(),
-            serde_json::to_value(records).expect("invariant: Record counts encode"),
-        );
-        let continuous = run_row::fixed_setting_bool(connection, CRAWL_CONTINUOUS.name)?;
-        report.kind_parts.insert(
-            "learned_rules".to_owned(),
-            serde_json::to_value(goodfetch_frontier::learned_rules_with_totals(
-                connection, continuous,
-            )?)
-            .expect("invariant: learned rules encode"),
-        );
-        let sitemaps = goodfetch_frontier::sitemap::reports(connection)?;
-        if !sitemaps.is_empty() {
-            report.kind_parts.insert(
-                "sitemaps".to_owned(),
-                serde_json::to_value(sitemaps).expect("invariant: sitemap counts encode"),
-            );
+        match ended(connection) {
+            Ok((requests, records)) => {
+                report.kind_parts.insert(
+                    "requests".to_owned(),
+                    serde_json::to_value(requests).expect("invariant: request counts encode"),
+                );
+                report.kind_parts.insert(
+                    "records".to_owned(),
+                    serde_json::to_value(records).expect("invariant: Record counts encode"),
+                );
+            }
+            Err(error) => note_component_failure(report, "requests_and_records", &error),
         }
-        let sources = goodfetch_frontier::syndication::reports(connection)?;
-        if !sources.is_empty() {
-            report.kind_parts.insert(
-                "sources".to_owned(),
-                serde_json::to_value(sources).expect("invariant: source counts encode"),
-            );
-        }
-        let revisits_at_min = goodfetch_frontier::revisit::at_min_floor(connection)?;
-        if !revisits_at_min.is_empty() {
-            report.kind_parts.insert(
-                "revisits_at_min".to_owned(),
-                serde_json::to_value(revisits_at_min).expect("invariant: revisits_at_min encodes"),
-            );
-        }
-        if continuous {
-            let now_ms = report
-                .ended_at
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-            let freshness = goodfetch_frontier::revisit::freshness(connection, now_ms)?;
-            report.kind_parts.insert(
-                "freshness".to_owned(),
-                serde_json::to_value(freshness).expect("invariant: freshness encodes"),
-            );
-        }
-        let handled: bool = connection
-            .prepare_cached("SELECT EXISTS (SELECT 1 FROM work_items WHERE attempts > 0)")
-            .and_then(|mut cached| cached.query_row([], |row| row.get(0)))?;
-        if report.nothing_done.is_none() && report.lifecycle == Lifecycle::Finished && !handled {
-            report.nothing_done = Some(NothingDone::NoSeedHandled {
-                seeds: kept(connection)?,
-            });
-        }
+        let continuous = read_continuous(connection, report);
+        fill_frontier_parts(connection, continuous, report);
+        fill_nothing_done(connection, report);
         Ok(())
     }
 
     fn fill_without_state(&self, kind: RunKind, report: &mut RunReport) {
         if kind == RunKind::Crawl {
             apply_weakened_verdict(report);
+        }
+    }
+
+    fn finalize(&self, connection: &Connection, report: &mut RunReport) {
+        match run_row::is_of_kind(connection, RunKind::Crawl) {
+            Ok(false) => return,
+            Ok(true) => {}
+            Err(_) => {
+                crate::yield_check::apply_without_state(report);
+                return;
+            }
+        }
+        match crate::yield_check::YieldPolicy::read_from_run_row(connection) {
+            Ok(Some(policy)) => crate::yield_check::apply_report(connection, &policy, report),
+            Ok(None) => {}
+            Err(_) => crate::yield_check::apply_without_state(report),
+        }
+    }
+
+    fn finalize_without_state(&self, kind: RunKind, report: &mut RunReport) {
+        if kind == RunKind::Crawl {
+            crate::yield_check::apply_without_state(report);
         }
     }
 }

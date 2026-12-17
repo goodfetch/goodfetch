@@ -190,6 +190,12 @@ const SPELLING: Spelling = {
     trapLinks: ["trap_links", {
       avoid: "avoid",
     }],
+    yield: ["yield", {
+      eligibility: "eligibility",
+      minDocuments: "min_documents",
+      normalizeURL: "normalize_url",
+      output: "output",
+    }],
   }],
   daemon: ["daemon", {
     address: "address",

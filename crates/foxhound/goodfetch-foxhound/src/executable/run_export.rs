@@ -23,6 +23,9 @@ use goodfetch_collie::executable::catalog_commands::{Call, OwnCall, OwnCommand, 
 use goodfetch_collie::executable::engine_choice::{self, Answer, CommandCall, Next};
 use goodfetch_collie::executable::exit_codes;
 use goodfetch_collie::executable::output::{self, Human};
+use goodfetch_collie_client::Error as ClientError;
+use goodfetch_collie_client::ErrorCode;
+use goodfetch_collie_client::file_saving::FolderSaving;
 use goodfetch_engine::run_files::{SaveError, Saving};
 use goodfetch_engine::{Dependencies, Engine};
 use goodfetch_protocol::catalog::{ErrorCodeDefinition, Operation};
@@ -46,14 +49,33 @@ pub(super) const COMMAND: OwnCommand = OwnCommand {
     read: read_flags,
 };
 
+/// `run export-static <run> --out <dir>`, written by hand in place of
+/// `run.export_static`'s generated command.
+pub(super) const STATIC_COMMAND: OwnCommand = OwnCommand {
+    operation: STATIC_OPERATION,
+    replaces: STATIC_REPLACES,
+    about: None,
+    args: static_args,
+    read: read_static_flags,
+};
+
 /// The operation whose command this is.
 const OPERATION: &str = "run.export";
 
-/// The params its own flags give.
+/// The static-folder export operation.
+const STATIC_OPERATION: &str = "run.export_static";
+
+/// The params `run export`'s own flags give.
 const REPLACES: &[&str] = &[DATASET];
+
+/// The params `run export-static`'s own flags replace.
+const STATIC_REPLACES: &[&str] = &["path"];
 
 /// The operation that sends an Export's bytes.
 const EXPORT_STREAM: &str = "export.stream";
+
+/// The operation that streams a static Export's `GFSE` folder bundle.
+const STATIC_EXPORT_SAVE_AS: &str = "static_export.save_as";
 
 /// The param, and positional argument, that names the Dataset.
 const DATASET: &str = "dataset";
@@ -414,4 +436,179 @@ fn failure(
             details,
         },
     }
+}
+
+/// Destination folder parsed from `run export-static --out <DIR>`.
+#[derive(Clone, Debug)]
+struct OutDir {
+    given: PathBuf,
+}
+
+fn static_args(command: Command, _operation: &Operation) -> Command {
+    command.arg(
+        Arg::new(OUT)
+            .long(OUT)
+            .value_name("DIR")
+            .required(true)
+            .value_parser(out_dir)
+            .help("Writes the sanitized offline static HTML folder to DIR, whole or not at all"),
+    )
+}
+
+fn out_dir(text: &str) -> Result<OutDir, String> {
+    if text.is_empty() {
+        return Err("`--out` requires a folder path".to_owned());
+    }
+    std::path::absolute(text)
+        .map(|_| OutDir {
+            given: PathBuf::from(text),
+        })
+        .map_err(|error| format!("`{text}` is no path: {error}"))
+}
+
+fn read_static_flags(matches: &ArgMatches, _params: &mut Map<String, Value>) -> Box<dyn OwnCall> {
+    let out = matches
+        .get_one::<OutDir>(OUT)
+        .cloned()
+        .unwrap_or_else(|| OutDir {
+            given: PathBuf::new(),
+        });
+    Box::new(StaticFlags { out })
+}
+
+struct StaticFlags {
+    out: OutDir,
+}
+
+impl OwnCall for StaticFlags {
+    fn run(
+        self: Box<Self>,
+        call: &Call,
+        engine: &Engine,
+        dependencies: Dependencies,
+        machine: &Machine<'_>,
+        human: &Human,
+    ) -> ExitCode {
+        run_static(call, &self, engine, dependencies, machine, human)
+    }
+}
+
+fn run_static(
+    call: &Call,
+    flags: &StaticFlags,
+    engine: &Engine,
+    dependencies: Dependencies,
+    machine: &Machine<'_>,
+    human: &Human,
+) -> ExitCode {
+    let mut saving = match FolderSaving::create(&flags.out.given, "run export-static") {
+        Ok(saving) => saving,
+        Err(error) => return call.fail(folder_save_failed(&error, &flags.out.given), human),
+    };
+    let save_op =
+        operations_of(call.product()).find(|operation| operation.name == STATIC_EXPORT_SAVE_AS);
+    let mut export: Option<Value> = None;
+    let mut next = |answer: &Value| -> Option<Next> {
+        if export.is_some() {
+            return None;
+        }
+        export = Some(answer.clone());
+        Some(Next {
+            method: save_op.map_or(STATIC_EXPORT_SAVE_AS, |operation| operation.name),
+            params: json!({ "export_id": answer["export_id"] }),
+            cancellable: save_op.is_some_and(|operation| operation.cancellable),
+            followed: true,
+        })
+    };
+    let mut failed: Option<ClientError> = None;
+    let mut write = |method: &str, sent: &Value| -> Option<u32> {
+        if method != CHUNK {
+            return Some(0);
+        }
+        let bytes = sent["data"]
+            .as_str()
+            .and_then(|data| data_encoding::BASE64.decode(data.as_bytes()).ok())
+            .unwrap_or_default();
+        if failed.is_none() {
+            failed = saving.write(&bytes).err();
+        }
+        Some(1)
+    };
+    let command_call = CommandCall {
+        method: call.operation().name,
+        params: call.params_value(),
+        cancellable: call.operation().cancellable,
+        follower: Some(&mut write),
+        pager: Some(&mut next),
+        input: None,
+        stopper: None,
+    };
+    let progress = human.progress("run export-static");
+    let warn = |text: &str| human.warning(text);
+    let reach = call.reach(machine, &warn);
+    let answer = engine_choice::call(engine, dependencies, call.product(), &reach, command_call);
+    drop(progress);
+    match answer.into_result() {
+        Ok(_) => {
+            let written = match failed {
+                Some(error) => Err(error),
+                None => saving.finish(),
+            };
+            if let Err(error) = written {
+                return call.fail(folder_save_failed(&error, &flags.out.given), human);
+            }
+            if let Some(mut export) = export {
+                if let Some(fields) = export.as_object_mut() {
+                    fields.insert("written".to_owned(), Value::Bool(true));
+                }
+                call.print(&export, human);
+            }
+            ExitCode::from(exit_codes::SUCCESS)
+        }
+        Err(failure) => call.failed(failure, human),
+    }
+}
+
+fn folder_save_failed(error: &ClientError, path: &Path) -> ErrorObject {
+    let shown = path.display().to_string();
+    if error.code() == ErrorCode::PATH_NOT_WRITABLE {
+        let mut details = error
+            .details::<PathNotWritableDetails>()
+            .unwrap_or_else(|| PathNotWritableDetails {
+                reason: "other".to_owned(),
+                os_code: None,
+                path: shown.clone(),
+                fix: String::new(),
+            });
+        details.fix = match details.reason.as_str() {
+            "not_a_directory" => {
+                "Give `--out` a folder path whose target and parent folders are folders, not files or links.".to_owned()
+            }
+            "invalid_filename" => {
+                "Give `--out` a folder name this filesystem accepts.".to_owned()
+            }
+            _ => "Give `--out` a folder path in a parent folder this user can write.".to_owned(),
+        };
+        return failure(&PATH_NOT_WRITABLE, error.message().to_owned(), &details);
+    }
+    let details = error
+        .details::<FileWriteFailedDetails>()
+        .unwrap_or_else(|| {
+            FileWriteFailedDetails::before_replacement(
+                "other",
+                None,
+                Some(shown.clone()),
+                WriteSide::Program,
+            )
+        });
+    let advice = if details.replaced {
+        format!("Inspect `{shown}` or run the command again.")
+    } else {
+        "Free space there, then run the command again.".to_owned()
+    };
+    failure(
+        &FILE_WRITE_FAILED,
+        format!("{} {advice}", error.message()),
+        &details,
+    )
 }

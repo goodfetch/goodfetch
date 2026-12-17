@@ -184,10 +184,9 @@ pub(crate) fn policy_for_operation(
 ) -> ContinuationPolicy {
     match operation {
         "run.start" | "run.finish" | "run.cancel" | "run.progress" | "run.report"
-        | "run.records" | "run.export" | "run.events" | "run.resume" | "run.retry_failed"
-        | "recipe.start" | "catalog_run.start" | "crawl.start" | "crawl.resume" => {
-            ContinuationPolicy::SuppressUseRunId
-        }
+        | "run.records" | "run.export" | "run.export_static" | "run.events" | "run.resume"
+        | "run.retry_failed" | "recipe.start" | "catalog_run.start" | "crawl.start"
+        | "crawl.resume" => ContinuationPolicy::SuppressUseRunId,
         "page.goto"
         | "page.reload"
         | "page.go_back"

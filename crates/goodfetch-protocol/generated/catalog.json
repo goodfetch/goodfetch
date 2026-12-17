@@ -1688,6 +1688,19 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "The passage citation cannot be resolved against the observed document and extraction (changed source, mismatched extraction rules or version, invalid UTF-8 byte range, unavailable content, or excerpt mismatch).",
+      "details": {
+        "$ref": "#/$defs/PassageInvalidDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "passage_invalid",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
       "description": "The path the program chose cannot be written for a reason the path causes: permission denied, a read-only filesystem, a folder at the path, a file where a parent folder should be, a name the filesystem refuses, a file too large for that filesystem, or a path not found once its parents are made. No partial file is left. Change the path.",
       "details": {
         "$ref": "#/$defs/PathNotWritableDetails"
@@ -2205,7 +2218,10 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "A Schedule's target sets `cache.mode` to `replay`, whose replayed pages would hide a change from the Baseline. Set `revalidate` or `off` for a scheduled target.",
+      "description": "Replay is not allowed for this target or Run setup: a Schedule or Watch target sets `cache.mode: \"replay\"` or a Response recording, or a `strict_replay` Run inherits an incompatible outbound service, loopback mapping, unconfined Plugin, or unapproved remote transfer. Remove the incompatible setting, service, or recording input before starting or resuming.",
+      "details": {
+        "$ref": "#/$defs/ReplayNotAllowedDetails"
+      },
       "exit_code": null,
       "group": "program",
       "json_rpc_class": -32001,
@@ -6638,7 +6654,7 @@
       "cancellable": true,
       "class": "read",
       "deprecated": null,
-      "description": "Reads the formats a request names from the page's current document, each read from one serialization of it, and answers only those, with the document's URL, its base URL and, when a format it names is read from the main content (`markdown` of the main content or fit, `html` of the main content, `text`), whether the document has main content. A document with no main content answers those formats empty and `main_content: \"none\"`, a value. It needs neither layout nor pixels, so every tier serves it.",
+      "description": "Reads requested formats and optional cited passages from one serialization of the page's document, returning `url`, `base_url`, and `main_content` (`found`|`none`) when main content is read. Optionally resolves a passage citation. Works on every tier.",
       "events": [],
       "kind": "round_trip",
       "name": "page.formats",
@@ -7720,6 +7736,25 @@
     },
     {
       "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Compares field presence coverage, Record volume, blocked responses, unavailable responses, and page failures across a bounded history window of crawl Runs.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "run.compare_quality",
+      "params": {
+        "$ref": "#/$defs/RunCompareQualityParams"
+      },
+      "product": "foxhound",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/RunCompareQualityResult"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
       "cancellable": false,
       "class": "idempotent_write",
       "deprecated": null,
@@ -7772,6 +7807,25 @@
       "reach": "all_surfaces",
       "result": {
         "$ref": "#/$defs/Export"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "idempotent_write",
+      "deprecated": null,
+      "description": "Export a crawl Run's captures to a sanitized offline static HTML folder with hashes and missing report.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "run.export_static",
+      "params": {
+        "$ref": "#/$defs/RunExportStaticParams"
+      },
+      "product": "foxhound",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/StaticExport"
       },
       "stability": "experimental"
     },
@@ -8647,6 +8701,25 @@
       "reach": "all_surfaces",
       "result": {
         "$ref": "#/$defs/SinkProbe"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "idempotent_write",
+      "deprecated": null,
+      "description": "Publishes a staged static HTML Export folder whole or not at all (ADR 0116). An Attached engine stages a complete sibling folder and switches `path` directly; any other engine streams a framed bundle in `$/chunk` notifications of at most 64 KiB under `$/credit` for the SDK to stage and switch. Before replacement, bad paths raise `path_not_writable` and storage failures `file_write_failed` with prior output intact; a parent-folder sync failure after switch raises `file_write_failed` with `replaced: true` and `durability: \"uncertain\"`.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "static_export.save_as",
+      "params": {
+        "$ref": "#/$defs/StaticExportSaveAsParams"
+      },
+      "product": "foxhound",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/StaticExportSaved"
       },
       "stability": "experimental"
     },
@@ -13025,6 +13098,103 @@
         ]
       },
       "weakens": true
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": "committed",
+      "deprecated": null,
+      "description": "Deterministic eligibility filter for `crawl.yield.min_documents`: `committed`, `non_empty`, `label:<l1[,l2]>`, or `fields:<f1[,f2]>`. Fixed for the Run.",
+      "fixed_for_run": true,
+      "name": "crawl.yield.eligibility",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "type": "string"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "Optional minimum number of distinct qualifying documents a crawl must commit to pass its Success check. Fixed for the Run; absent (`null`) disables yield tracking with zero overhead.",
+      "fixed_for_run": true,
+      "name": "crawl.yield.min_documents",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "minimum": 1,
+        "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": "canonical",
+      "deprecated": null,
+      "description": "How each committed document's final URL is normalized before counting distinct documents for `crawl.yield.min_documents`: `canonical`, `strip_query`, or `exact`. Fixed for the Run.",
+      "fixed_for_run": true,
+      "name": "crawl.yield.normalize_url",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "enum": [
+          "canonical",
+          "strip_query",
+          "exact"
+        ]
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": "records",
+      "deprecated": null,
+      "description": "Which committed output qualifies a document for `crawl.yield.min_documents`: `records` (any Dataset Record), `dataset:<name>` (Records in that declared Dataset), or `documents` (any committed succeeded page). Fixed for the Run.",
+      "fixed_for_run": true,
+      "name": "crawl.yield.output",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "type": "string"
+      },
+      "weakening": null,
+      "weakens": false
     },
     {
       "arrived_in": "0.1",
@@ -24921,6 +25091,13 @@
       "name": "sink_recovered",
       "product": "foxhound",
       "type": "notification_event"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "One or more admitted discovery sources (sitemap, nested sitemap, or syndication feed) definitively failed to fetch or parse, counted once per affected source: `incomplete`.",
+      "name": "source_failed",
+      "product": "foxhound",
+      "type": "completeness_reason_code"
     },
     {
       "arrived_in": "0.1",

@@ -17,7 +17,7 @@ use goodfetch_protocol::foxhound::report::CrawlRunReport;
 use goodfetch_protocol::run::{RecordingSaved, RunId, RunParams};
 
 use super::Dataset;
-use super::export::ExportDataset;
+use super::export::{ExportDataset, ExportStatic};
 use super::outcomes::{ReadFailedRequests, ReadOutcomes};
 use super::records::{Reach, ReadRecords, ReadRejectedRecords};
 
@@ -181,6 +181,33 @@ impl CrawlRunView {
             &dataset.name,
             format,
         )
+    }
+
+    /// Export a crawl Run's captures to a sanitized offline static HTML folder
+    /// with hashes and missing report.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// ```no_run
+    /// use std::path::Path;
+    /// use goodfetch_foxhound::{ConnectOptions, Foxhound, RunId};
+    ///
+    /// # async fn export_from_view(run_id: &RunId) -> Result<(), goodfetch_foxhound::Error> {
+    /// let foxhound = Foxhound::connect(ConnectOptions::default()).await?;
+    /// let view = foxhound.open_crawl_run(run_id)?;
+    /// let export = view.export_static().await?;
+    /// export.save_as(Path::new("out/site")).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Once awaited: `recording_invalid` when the Run has no retained
+    /// captures, `path_not_writable`, `file_write_failed`, `closed`, or the
+    /// engine's error.
+    pub fn export_static(&self) -> ExportStatic {
+        ExportStatic::new(self.connection.clone(), self.id().clone())
     }
     // jscpd:ignore-end
 

@@ -2865,6 +2865,51 @@
       ],
       "type": "object"
     },
+    "BudgetReport": {
+      "additionalProperties": false,
+      "description": "Budget accounting for budgeted passage selection (`#4866`).",
+      "properties": {
+        "max_tokens": {
+          "arrived_in": "0.1",
+          "description": "Declared token budget.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "omitted_passages": {
+          "arrived_in": "0.1",
+          "description": "Eligible passages omitted because remaining budget was exhausted.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "oversized_units": {
+          "arrived_in": "0.1",
+          "description": "Required units that could not fit even alone inside `max_tokens`.",
+          "items": {
+            "$ref": "#/$defs/OversizedUnit"
+          },
+          "type": "array"
+        },
+        "truncated": {
+          "arrived_in": "0.1",
+          "description": "True when eligible passages were omitted after the budget filled up.",
+          "type": "boolean"
+        },
+        "used": {
+          "$ref": "#/$defs/TokenCount",
+          "arrived_in": "0.1",
+          "description": "Total tokens across all returned chunks."
+        }
+      },
+      "required": [
+        "max_tokens",
+        "used",
+        "truncated",
+        "omitted_passages"
+      ],
+      "type": "object"
+    },
     "CacheBodyProblem": {
       "description": "What `cache.verify` found wrong with a body file.",
       "oneOf": [
@@ -6596,6 +6641,11 @@
           "arrived_in": "0.1",
           "description": "How the single crawl request ended; absent when the seed was not\nadmitted."
         },
+        "passages": {
+          "$ref": "#/$defs/Passages",
+          "arrived_in": "0.1",
+          "description": "Cited passages of the extraction, when requested."
+        },
         "run_id": {
           "$ref": "#/$defs/RunId",
           "arrived_in": "0.1",
@@ -8523,6 +8573,18 @@
             "$ref": "#/$defs/WeakenedSetting"
           },
           "type": "array"
+        },
+        "yield_report": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/YieldReport"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Useful-document yield assessment when `crawl.yield.min_documents` is declared (spec #4752)."
         }
       },
       "required": [
@@ -12331,6 +12393,62 @@
         }
       ]
     },
+    "ExtractionIdentity": {
+      "additionalProperties": false,
+      "description": "The extraction rules and version that produced a document's canonical\nMarkdown before link numbering, ranking, or context repetition.",
+      "properties": {
+        "clean_up_version": {
+          "arrived_in": "0.1",
+          "description": "Clean-up rules version digest when cosmetic removal ran; omitted when none ran.",
+          "type": "string"
+        },
+        "content": {
+          "$ref": "#/$defs/MarkdownContent",
+          "arrived_in": "0.1",
+          "description": "Markdown content slice (`main`, `full`, or `fit`)."
+        },
+        "extractor": {
+          "arrived_in": "0.1",
+          "description": "Effective Extractor name (e.g. `dom_smoothie`, `trafilatura`, or plugin name).",
+          "type": "string"
+        },
+        "extractor_version": {
+          "arrived_in": "0.1",
+          "description": "Extractor version string.",
+          "type": "string"
+        },
+        "id": {
+          "arrived_in": "0.1",
+          "description": "Canonical stable identifier encoding extractor, version, content mode,\nreadability mode, rules version, and Clean-up rules version.",
+          "type": "string"
+        },
+        "main_content_source": {
+          "$ref": "#/$defs/MainContentSource",
+          "arrived_in": "0.1",
+          "description": "Whether Main content came from the Extractor, supported fallback, full body, or none."
+        },
+        "readability": {
+          "arrived_in": "0.1",
+          "description": "Effective readability attempt mode (`retry`, `single_attempt`, or `none`).",
+          "type": "string"
+        },
+        "rules_version": {
+          "arrived_in": "0.1",
+          "description": "Passage and Markdown extraction rules version.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "extractor",
+        "extractor_version",
+        "content",
+        "readability",
+        "rules_version",
+        "main_content_source"
+      ],
+      "type": "object"
+    },
     "ExtractorUnavailableDetails": {
       "description": "What `extractor_unavailable` details.",
       "properties": {
@@ -12551,6 +12669,85 @@
         }
       ],
       "open": true
+    },
+    "FieldCoverage": {
+      "description": "Field presence coverage for one named field.",
+      "properties": {
+        "baseline_coverage_bps": {
+          "arrived_in": "0.1",
+          "description": "Comparable history coverage in basis points; `None` when unavailable or denominator is zero.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "baseline_denominator": {
+          "arrived_in": "0.1",
+          "description": "Aggregated denominator across comparable history Runs.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "baseline_numerator": {
+          "arrived_in": "0.1",
+          "description": "Aggregated numerator across comparable history Runs.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "coverage_bps": {
+          "arrived_in": "0.1",
+          "description": "Current presence coverage in basis points; `None` when `denominator == 0`.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "delta_bps": {
+          "arrived_in": "0.1",
+          "description": "Signed change (`coverage_bps - baseline_coverage_bps`); `None` when incomparable.",
+          "format": "int32",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "denominator": {
+          "arrived_in": "0.1",
+          "description": "Total inspected Records in the current Run.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "field": {
+          "arrived_in": "0.1",
+          "description": "Top-level Record field name.",
+          "type": "string"
+        },
+        "numerator": {
+          "arrived_in": "0.1",
+          "description": "Inspected Records in the current Run where the field is present and non-null.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "field",
+        "numerator",
+        "denominator"
+      ],
+      "type": "object"
     },
     "FieldFilter": {
       "description": "A condition on one top-level field of a Record.",
@@ -13014,7 +13211,7 @@
     },
     "FormatsParams": {
       "additionalProperties": false,
-      "description": "What `page.formats` takes: the page, and the formats it asks for.",
+      "description": "What `page.formats` takes: the page, formats, optional citation to resolve,\nand optional passage selection/budget.",
       "properties": {
         "_meta": {
           "$ref": "#/$defs/RequestMeta",
@@ -13029,6 +13226,16 @@
           "$ref": "#/$defs/PageId",
           "arrived_in": "0.1",
           "description": "The page."
+        },
+        "resolve": {
+          "$ref": "#/$defs/PassageRef",
+          "arrived_in": "0.1",
+          "description": "Resolve a passage citation."
+        },
+        "selection": {
+          "$ref": "#/$defs/PassageSelection",
+          "arrived_in": "0.1",
+          "description": "Select and budget passages."
         }
       },
       "required": [
@@ -13124,6 +13331,11 @@
           ],
           "arrived_in": "0.1",
           "description": "The page's metadata: its title, description, canonical URL,\nlanguage, Open Graph and Twitter tags, JSON-LD blocks and microdata\nitems."
+        },
+        "passages": {
+          "$ref": "#/$defs/Asked",
+          "arrived_in": "0.1",
+          "description": "Cited passages with source and extraction identity and UTF-8 byte ranges."
         },
         "tables": {
           "anyOf": [
@@ -17584,6 +17796,31 @@
         }
       ]
     },
+    "MainContentSource": {
+      "description": "Which source produced the extracted Markdown content for an extraction.",
+      "oneOf": [
+        {
+          "const": "extractor",
+          "description": "The chosen built-in or plugin Extractor found Main content.",
+          "type": "string"
+        },
+        {
+          "const": "fallback",
+          "description": "The Extractor found nothing, so the supported landmarks fallback\nsupplied Main content.",
+          "type": "string"
+        },
+        {
+          "const": "full",
+          "description": "Whole cleaned body (`content: \"full\"`).",
+          "type": "string"
+        },
+        {
+          "const": "none",
+          "description": "The document has no Main content (`main_content: \"none\"`).",
+          "type": "string"
+        }
+      ]
+    },
     "ManifestBrowser": {
       "additionalProperties": false,
       "description": "A browser a Plugin adds (ADR 0033), which the engine downloads, checks\nand launches itself.",
@@ -18050,6 +18287,11 @@
           "$ref": "#/$defs/MarkdownContent",
           "arrived_in": "0.1",
           "description": "How much of the page it holds."
+        },
+        "numbered_links": {
+          "arrived_in": "0.1",
+          "description": "Render stable numbered reference links and a reference list.",
+          "type": "boolean"
         }
       },
       "required": [
@@ -20627,6 +20869,35 @@
         }
       ]
     },
+    "OversizedUnit": {
+      "additionalProperties": false,
+      "description": "A required unit that could not fit even alone inside `max_tokens` (`#4866`).",
+      "properties": {
+        "citation": {
+          "$ref": "#/$defs/PassageRef",
+          "arrived_in": "0.1",
+          "description": "Citation of the unit that exceeded the budget."
+        },
+        "max_tokens": {
+          "arrived_in": "0.1",
+          "description": "Declared token budget that was exceeded.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "required": {
+          "$ref": "#/$defs/TokenCount",
+          "arrived_in": "0.1",
+          "description": "Token count required for this unit with repeated labels and context."
+        }
+      },
+      "required": [
+        "citation",
+        "required",
+        "max_tokens"
+      ],
+      "type": "object"
+    },
     "PageAriaSnapshotParams": {
       "additionalProperties": false,
       "description": "What `page.aria_snapshot` takes: the page and optional snapshot options\n(ADR 0091).",
@@ -21050,6 +21321,16 @@
           "$ref": "#/$defs/Metadata",
           "arrived_in": "0.1",
           "description": "Its metadata, when the request asked for it."
+        },
+        "passages": {
+          "$ref": "#/$defs/Passages",
+          "arrived_in": "0.1",
+          "description": "Cited passages of the extraction, when requested."
+        },
+        "resolved": {
+          "$ref": "#/$defs/ResolvedPassage",
+          "arrived_in": "0.1",
+          "description": "Resolved passage when `resolve` was supplied on `page.formats`."
         },
         "tables": {
           "arrived_in": "0.1",
@@ -22086,6 +22367,327 @@
         }
       ],
       "description": "How many Partitions a Partitioned crawl runs as (ADR 0054): a positive\ninteger count or `\"auto\"` for one per eligible Group member."
+    },
+    "Passage": {
+      "additionalProperties": false,
+      "description": "One passage of the document's canonical extraction, carrying its verifiable\ncitation, heading hierarchy, optional page number, and exact excerpt.",
+      "properties": {
+        "citation": {
+          "$ref": "#/$defs/PassageRef",
+          "arrived_in": "0.1",
+          "description": "Verifiable citation reference for this exact occurrence."
+        },
+        "excerpt": {
+          "arrived_in": "0.1",
+          "description": "Exact UTF-8 slice at `[citation.start, citation.end)`.",
+          "type": "string"
+        },
+        "heading_path": {
+          "arrived_in": "0.1",
+          "description": "Enclosing heading hierarchy from outermost to innermost.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "kind": {
+          "$ref": "#/$defs/PassageKind",
+          "arrived_in": "0.1",
+          "description": "Structural block kind."
+        },
+        "page": {
+          "arrived_in": "0.1",
+          "description": "1-based page number when present.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "score": {
+          "arrived_in": "0.1",
+          "description": "Local relevance score in basis points (`0..=10000`) when ranked by a query.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "citation",
+        "kind",
+        "heading_path",
+        "excerpt"
+      ],
+      "type": "object"
+    },
+    "PassageChunk": {
+      "additionalProperties": false,
+      "description": "One complete, self-contained passage chunk under a declared token budget (`#4866`).",
+      "properties": {
+        "citations": {
+          "arrived_in": "0.1",
+          "description": "Verifiable canonical citations for every passage included in this chunk.",
+          "items": {
+            "$ref": "#/$defs/PassageRef"
+          },
+          "type": "array"
+        },
+        "text": {
+          "arrived_in": "0.1",
+          "description": "Final serialized Markdown chunk including repeated headings, table headers, code fences, separators, and numbered link references.",
+          "type": "string"
+        },
+        "token_count": {
+          "$ref": "#/$defs/TokenCount",
+          "arrived_in": "0.1",
+          "description": "Token count of `text` (exact or labeled estimate)."
+        }
+      },
+      "required": [
+        "text",
+        "citations",
+        "token_count"
+      ],
+      "type": "object"
+    },
+    "PassageInvalidDetails": {
+      "additionalProperties": false,
+      "description": "Typed details carried by [`PASSAGE_INVALID`].",
+      "properties": {
+        "message": {
+          "arrived_in": "0.1",
+          "description": "Diagnostic explanation.",
+          "type": "string"
+        },
+        "reason": {
+          "$ref": "#/$defs/PassageRejectionReason",
+          "arrived_in": "0.1",
+          "description": "Machine-readable rejection reason."
+        }
+      },
+      "required": [
+        "reason",
+        "message"
+      ],
+      "type": "object"
+    },
+    "PassageKind": {
+      "description": "The structural kind of an extracted passage unit.",
+      "oneOf": [
+        {
+          "const": "heading",
+          "description": "An ATX heading when a section has no body block.",
+          "type": "string"
+        },
+        {
+          "const": "paragraph",
+          "description": "A prose paragraph.",
+          "type": "string"
+        },
+        {
+          "const": "code_block",
+          "description": "A fenced code block.",
+          "type": "string"
+        },
+        {
+          "const": "table",
+          "description": "A GFM table.",
+          "type": "string"
+        },
+        {
+          "const": "list",
+          "description": "A Markdown list.",
+          "type": "string"
+        },
+        {
+          "const": "blockquote",
+          "description": "A Markdown blockquote.",
+          "type": "string"
+        }
+      ]
+    },
+    "PassageRankMode": {
+      "description": "Local passage ranking method (`#4866`).",
+      "oneOf": [
+        {
+          "const": "keyword",
+          "description": "Keyword matching.",
+          "type": "string"
+        },
+        {
+          "const": "similarity",
+          "description": "Local similarity.",
+          "type": "string"
+        }
+      ]
+    },
+    "PassageRef": {
+      "additionalProperties": false,
+      "description": "Verifiable reference to one exact passage occurrence.",
+      "properties": {
+        "end": {
+          "arrived_in": "0.1",
+          "description": "End UTF-8 byte.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "excerpt": {
+          "arrived_in": "0.1",
+          "description": "Expected excerpt.",
+          "type": "string"
+        },
+        "extraction": {
+          "arrived_in": "0.1",
+          "description": "Extraction id.",
+          "type": "string"
+        },
+        "page": {
+          "arrived_in": "0.1",
+          "description": "1-based page.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "source_sha256": {
+          "arrived_in": "0.1",
+          "description": "Source SHA-256 hex.",
+          "type": "string"
+        },
+        "start": {
+          "arrived_in": "0.1",
+          "description": "Start UTF-8 byte.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unit": {
+          "$ref": "#/$defs/RangeUnit",
+          "arrived_in": "0.1",
+          "description": "Offset unit."
+        }
+      },
+      "required": [
+        "source_sha256",
+        "extraction",
+        "start",
+        "end",
+        "unit"
+      ],
+      "type": "object"
+    },
+    "PassageRejectionReason": {
+      "description": "Why resolving a [`PassageRef`] was rejected.",
+      "oneOf": [
+        {
+          "const": "source_changed",
+          "description": "The observed source digest differs from the citation's `source_sha256`.",
+          "type": "string"
+        },
+        {
+          "const": "extraction_mismatch",
+          "description": "The effective Extractor, its version, content mode, readability mode,\nrules version, or Clean-up rules version differs from the citation.",
+          "type": "string"
+        },
+        {
+          "const": "invalid_range",
+          "description": "The range is empty, out of bounds, bisects a UTF-8 character, or does\nnot match the cited page.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable_content",
+          "description": "The range overlaps or crosses unavailable content.",
+          "type": "string"
+        },
+        {
+          "const": "excerpt_mismatch",
+          "description": "The resolved slice does not match the citation's expected excerpt.",
+          "type": "string"
+        }
+      ]
+    },
+    "PassageSelection": {
+      "additionalProperties": false,
+      "description": "Local passage ranking and token budget (`#4866`).",
+      "properties": {
+        "max_tokens": {
+          "arrived_in": "0.1",
+          "description": "Token budget.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "numbered_links": {
+          "arrived_in": "0.1",
+          "description": "Numbered links.",
+          "type": "boolean"
+        },
+        "query": {
+          "arrived_in": "0.1",
+          "description": "Ranking query.",
+          "type": "string"
+        },
+        "rank": {
+          "$ref": "#/$defs/PassageRankMode",
+          "arrived_in": "0.1",
+          "description": "Rank mode."
+        },
+        "token_count": {
+          "$ref": "#/$defs/TokenCountMode",
+          "arrived_in": "0.1",
+          "description": "Count mode."
+        }
+      },
+      "type": "object"
+    },
+    "Passages": {
+      "additionalProperties": false,
+      "description": "The passages extracted from one observation of a page, returned when\n`formats.passages` is requested.",
+      "properties": {
+        "budget": {
+          "$ref": "#/$defs/BudgetReport",
+          "arrived_in": "0.1",
+          "description": "Budget accounting when `selection.max_tokens` was supplied."
+        },
+        "chunks": {
+          "arrived_in": "0.1",
+          "description": "Complete budgeted chunks when `selection.max_tokens` was supplied.",
+          "items": {
+            "$ref": "#/$defs/PassageChunk"
+          },
+          "type": "array"
+        },
+        "extraction": {
+          "$ref": "#/$defs/ExtractionIdentity",
+          "arrived_in": "0.1",
+          "description": "Extraction rules and version that produced the canonical Markdown."
+        },
+        "passages": {
+          "arrived_in": "0.1",
+          "description": "Extracted passages in document order (or ranked order when a query is set).",
+          "items": {
+            "$ref": "#/$defs/Passage"
+          },
+          "type": "array"
+        },
+        "source_sha256": {
+          "arrived_in": "0.1",
+          "description": "Observed source document SHA-256 hex digest.",
+          "type": "string"
+        },
+        "unavailable_ranges": {
+          "arrived_in": "0.1",
+          "description": "Unavailable spans in canonical coordinates (empty when all content is available).",
+          "items": {
+            "$ref": "#/$defs/UnavailableRange"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "source_sha256",
+        "extraction",
+        "passages"
+      ],
+      "type": "object"
     },
     "PathHazard": {
       "description": "What makes a name or path unsafe.",
@@ -25548,6 +26150,279 @@
       ],
       "type": "object"
     },
+    "QualityErrorBreakdown": {
+      "description": "Distinct breakdown of succeeded, blocked, response-unavailable, failed, and\nskipped requests for one Run.",
+      "properties": {
+        "blocked": {
+          "arrived_in": "0.1",
+          "description": "Requests blocked by the site (counted separately from failures).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "blocked_bps": {
+          "arrived_in": "0.1",
+          "description": "Blocked share in basis points; `None` when `denominator == 0`.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "denominator": {
+          "arrived_in": "0.1",
+          "description": "Denominator (`succeeded + blocked + response_unavailable + failed`).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "failed": {
+          "arrived_in": "0.1",
+          "description": "Requests that ended in a page/handler failure (excluding blocked and unavailable).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "failed_bps": {
+          "arrived_in": "0.1",
+          "description": "Page-failure share in basis points; `None` when `denominator == 0`.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "response_unavailable": {
+          "arrived_in": "0.1",
+          "description": "Requests where the site response was unavailable (5xx/408/network/timeout/Retry-After).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "skipped": {
+          "arrived_in": "0.1",
+          "description": "Requests skipped by crawl rules.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "succeeded": {
+          "arrived_in": "0.1",
+          "description": "Requests that succeeded.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unavailable_bps": {
+          "arrived_in": "0.1",
+          "description": "Response-unavailable share in basis points; `None` when `denominator == 0`.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "succeeded",
+        "blocked",
+        "response_unavailable",
+        "failed",
+        "skipped",
+        "denominator"
+      ],
+      "type": "object"
+    },
+    "QualityFinding": {
+      "description": "One deterministic threshold finding produced by `run.compare_quality`.",
+      "properties": {
+        "baseline_bps": {
+          "arrived_in": "0.1",
+          "description": "Baseline rate in basis points when comparing against history.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "code": {
+          "arrived_in": "0.1",
+          "description": "Machine-readable finding code.",
+          "type": "string"
+        },
+        "field": {
+          "arrived_in": "0.1",
+          "description": "Affected field name, if field-scoped.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "message": {
+          "arrived_in": "0.1",
+          "description": "Human-readable explanation.",
+          "type": "string"
+        },
+        "observed_bps": {
+          "arrived_in": "0.1",
+          "description": "Observed rate or drop in basis points.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "severity": {
+          "$ref": "#/$defs/QualityFindingSeverity",
+          "arrived_in": "0.1",
+          "description": "Finding severity (`warn` for samples, `reject` only on complete comparable evidence)."
+        },
+        "threshold_bps": {
+          "arrived_in": "0.1",
+          "description": "Declared threshold in basis points.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "code",
+        "severity",
+        "observed_bps",
+        "threshold_bps",
+        "message"
+      ],
+      "type": "object"
+    },
+    "QualityFindingSeverity": {
+      "description": "Severity of one threshold finding.",
+      "oneOf": [
+        {
+          "const": "warn",
+          "description": "Advisory warning (e.g., from a sampled inspection).",
+          "type": "string"
+        },
+        {
+          "const": "reject",
+          "description": "Deterministic rejection backed by complete comparable evidence.",
+          "type": "string"
+        }
+      ]
+    },
+    "QualityPopulation": {
+      "description": "Whether field coverage inspected the complete population or a bounded sample.",
+      "oneOf": [
+        {
+          "const": "complete",
+          "description": "Every committed Record in the Dataset was inspected.",
+          "type": "string"
+        },
+        {
+          "const": "sample",
+          "description": "A bounded sample of Records was inspected (can warn only, never reject).",
+          "type": "string"
+        }
+      ]
+    },
+    "QualityStatus": {
+      "description": "Overall assessment outcome of `run.compare_quality`.",
+      "oneOf": [
+        {
+          "const": "disabled",
+          "description": "Comparison was disabled; zero Run or Dataset reads were performed.",
+          "type": "string"
+        },
+        {
+          "const": "suppressed",
+          "description": "Conclusions were suppressed due to missing/inaccessible/incomparable history or zero denominator.",
+          "type": "string"
+        },
+        {
+          "const": "passed",
+          "description": "All declared deterministic checks passed.",
+          "type": "string"
+        },
+        {
+          "const": "warned",
+          "description": "One or more checks breached on a sample (advisory warning only).",
+          "type": "string"
+        },
+        {
+          "const": "rejected",
+          "description": "One or more declared deterministic checks failed on complete comparable evidence.",
+          "type": "string"
+        }
+      ]
+    },
+    "QualityThresholds": {
+      "additionalProperties": false,
+      "description": "Explicit deterministic thresholds for `run.compare_quality`, expressed in\nbasis points (`0..=10_000`, where `10_000` equals 100.00%).",
+      "properties": {
+        "max_blocked_bps": {
+          "arrived_in": "0.1",
+          "description": "Maximum allowed blocked-response share (`blocked_bps > max` breaches).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_error_bps": {
+          "arrived_in": "0.1",
+          "description": "Maximum allowed page-failure share (`failed_bps > max` breaches).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_field_drop_bps": {
+          "arrived_in": "0.1",
+          "description": "Maximum allowed field presence coverage drop vs comparable history (`drop_bps > max` breaches).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_unavailable_bps": {
+          "arrived_in": "0.1",
+          "description": "Maximum allowed response-unavailable share (`unavailable_bps > max` breaches).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_volume_drop_bps": {
+          "arrived_in": "0.1",
+          "description": "Maximum allowed Record volume drop vs comparable history (`drop_bps > max` breaches).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "min_field_coverage_bps": {
+          "arrived_in": "0.1",
+          "description": "Minimum required field presence coverage (`observed_bps < min` breaches).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "QueryColumn": {
       "description": "One column of a query's result.",
       "properties": {
@@ -25622,6 +26497,16 @@
         {
           "const": "outside_read",
           "description": "It reads a file or URL.",
+          "type": "string"
+        }
+      ]
+    },
+    "RangeUnit": {
+      "description": "Passage citation offset unit.",
+      "oneOf": [
+        {
+          "const": "utf8_bytes",
+          "description": "Half-open UTF-8 byte offsets.",
           "type": "string"
         }
       ]
@@ -26280,14 +27165,19 @@
       "additionalProperties": false,
       "description": "A Response recording a start names (ADR 0105): an input of the Run,\nnever a setting.",
       "properties": {
+        "allow_remote_transfer": {
+          "arrived_in": "0.1",
+          "description": "Allow transfer to a remote engine in `strict_replay`.",
+          "type": "boolean"
+        },
         "mode": {
           "$ref": "#/$defs/RecordingMode",
           "arrived_in": "0.1",
-          "description": "Whether the Run replays the file or records it."
+          "description": "Recording mode."
         },
         "path": {
           "arrived_in": "0.1",
-          "description": "The WARC 1.1 file, on the program's machine, relative to its working\ndirectory.",
+          "description": "WARC 1.1 file path.",
           "type": "string"
         }
       },
@@ -26322,12 +27212,17 @@
       "oneOf": [
         {
           "const": "replay",
-          "description": "Every request the Run would send to a site is answered from the\nfile, and one it lacks is refused, never sent.",
+          "description": "Answer requests from the file; misses fail without sending.",
+          "type": "string"
+        },
+        {
+          "const": "strict_replay",
+          "description": "Zero-egress local replay; refuses outbound services and missing robots.txt.",
           "type": "string"
         },
         {
           "const": "record",
-          "description": "The Run fetches as usual and, when it ends, replaces the file with\nevery response it received.",
+          "description": "Fetch normally and replace the file with received responses.",
           "type": "string"
         }
       ]
@@ -26871,6 +27766,52 @@
       ],
       "type": "object"
     },
+    "ReplayNotAllowedDetails": {
+      "description": "What `replay_not_allowed` details (ADRs 0036, 0046 and 0105).",
+      "properties": {
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "What to change before starting or resuming.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "layer": {
+          "arrived_in": "0.1",
+          "description": "The settings layer that supplied the incompatible value, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "arrived_in": "0.1",
+          "description": "Why replay was refused.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "service": {
+          "arrived_in": "0.1",
+          "description": "The incompatible service, resource, or target input.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "setting": {
+          "arrived_in": "0.1",
+          "description": "The incompatible setting key, when a setting caused the refusal.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "Reported": {
       "description": "The model's claim and its message, absent from a result when no model\nclaimed anything: the work stopped before a claim, or was replayed whole\n(ADR 0100).",
       "properties": {
@@ -27284,6 +28225,71 @@
       "required": [
         "url",
         "label"
+      ],
+      "type": "object"
+    },
+    "ResolvedPassage": {
+      "additionalProperties": false,
+      "description": "A passage citation resolved against an authorized original document and\nmatching extraction.",
+      "properties": {
+        "end": {
+          "arrived_in": "0.1",
+          "description": "Exclusive end byte offset in UTF-8 bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "excerpt": {
+          "arrived_in": "0.1",
+          "description": "Exact resolved excerpt at `[start, end)`.",
+          "type": "string"
+        },
+        "extraction": {
+          "$ref": "#/$defs/ExtractionIdentity",
+          "arrived_in": "0.1",
+          "description": "Verified extraction rules and version."
+        },
+        "heading_path": {
+          "arrived_in": "0.1",
+          "description": "Enclosing heading hierarchy from outermost to innermost.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "page": {
+          "arrived_in": "0.1",
+          "description": "1-based page number when present.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "source_sha256": {
+          "arrived_in": "0.1",
+          "description": "Verified observed source SHA-256 hex digest.",
+          "type": "string"
+        },
+        "start": {
+          "arrived_in": "0.1",
+          "description": "Inclusive start byte offset in UTF-8 bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unit": {
+          "$ref": "#/$defs/RangeUnit",
+          "arrived_in": "0.1",
+          "description": "Explicit offset unit (`utf8_bytes`)."
+        }
+      },
+      "required": [
+        "source_sha256",
+        "extraction",
+        "heading_path",
+        "unit",
+        "start",
+        "end",
+        "excerpt"
       ],
       "type": "object"
     },
@@ -28351,6 +29357,199 @@
       ],
       "type": "object"
     },
+    "RunCompareQualityParams": {
+      "additionalProperties": false,
+      "description": "Parameters for `run.compare_quality`.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "dataset": {
+          "arrived_in": "0.1",
+          "description": "Dataset to inspect; defaults to `default` (or `pages` if `default` is undeclared).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "disabled": {
+          "arrived_in": "0.1",
+          "description": "When `true`, disables comparison with zero Run or Dataset reads.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "eligibility": {
+          "arrived_in": "0.1",
+          "description": "Expected deterministic eligibility filter; mismatches mark history incomparable.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fields": {
+          "arrived_in": "0.1",
+          "description": "Field names to measure presence coverage on; empty infers observed top-level fields.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "history_run_ids": {
+          "arrived_in": "0.1",
+          "description": "Bounded prior crawl Run IDs to compare against.",
+          "items": {
+            "$ref": "#/$defs/RunId"
+          },
+          "type": "array"
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "Current crawl Run ID to evaluate."
+        },
+        "sample_size": {
+          "arrived_in": "0.1",
+          "description": "When set, inspect at most this many committed Records per Run (sample can warn only).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "thresholds": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/QualityThresholds"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Explicit deterministic comparison thresholds."
+        },
+        "window": {
+          "arrived_in": "0.1",
+          "description": "Maximum number of history Runs to read (default 10, max 50).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "run_id"
+      ],
+      "type": "object"
+    },
+    "RunCompareQualityResult": {
+      "description": "Answer of `run.compare_quality`.",
+      "properties": {
+        "current": {
+          "$ref": "#/$defs/RunQualityEntry",
+          "arrived_in": "0.1",
+          "description": "Current Run's preserved quality summary."
+        },
+        "dataset": {
+          "arrived_in": "0.1",
+          "description": "Inspected Dataset name.",
+          "type": "string"
+        },
+        "field_coverage": {
+          "arrived_in": "0.1",
+          "description": "Field presence coverage table with numerator, denominator, coverage, and baseline delta.",
+          "items": {
+            "$ref": "#/$defs/FieldCoverage"
+          },
+          "type": "array"
+        },
+        "findings": {
+          "arrived_in": "0.1",
+          "description": "Threshold findings (warnings on sample; rejections only on complete comparable evidence).",
+          "items": {
+            "$ref": "#/$defs/QualityFinding"
+          },
+          "type": "array"
+        },
+        "history": {
+          "arrived_in": "0.1",
+          "description": "Bounded history Runs inspected, preserving known counts and marking inaccessible or incomparable entries.",
+          "items": {
+            "$ref": "#/$defs/RunQualityEntry"
+          },
+          "type": "array"
+        },
+        "incomplete_coverage": {
+          "arrived_in": "0.1",
+          "description": "True when sampling, inaccessible history, or incomplete crawl coverage prevented complete evidence.",
+          "type": "boolean"
+        },
+        "population": {
+          "$ref": "#/$defs/QualityPopulation",
+          "arrived_in": "0.1",
+          "description": "Whether the comparison inspected the complete population or a sample."
+        },
+        "reads_performed": {
+          "arrived_in": "0.1",
+          "description": "Number of Runs opened/read (`0` when disabled).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "Evaluated current Run ID."
+        },
+        "sample_size": {
+          "arrived_in": "0.1",
+          "description": "Sample cap per Run when sampling was requested.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/QualityStatus",
+          "arrived_in": "0.1",
+          "description": "Overall comparison status (`disabled`, `suppressed`, `passed`, `warned`, or `rejected`)."
+        },
+        "suppressed_reasons": {
+          "arrived_in": "0.1",
+          "description": "Reasons conclusions were suppressed, empty when not suppressed.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "window": {
+          "arrived_in": "0.1",
+          "description": "Effective bounded history window applied.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "run_id",
+        "dataset",
+        "status",
+        "population",
+        "window",
+        "reads_performed",
+        "incomplete_coverage",
+        "current"
+      ],
+      "type": "object"
+    },
     "RunConflictDetails": {
       "description": "What `run_conflict` details.",
       "properties": {
@@ -28592,6 +29791,61 @@
         "run_id",
         "dataset",
         "format"
+      ],
+      "type": "object"
+    },
+    "RunExportStaticParams": {
+      "additionalProperties": false,
+      "description": "What `run.export_static` takes.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "include_assets": {
+          "arrived_in": "0.1",
+          "description": "Include assets (default true).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "max_bytes": {
+          "arrived_in": "0.1",
+          "description": "Max bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_pages": {
+          "arrived_in": "0.1",
+          "description": "Max pages.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "path": {
+          "arrived_in": "0.1",
+          "description": "Output folder (Attached); omit to stage.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "Run ID."
+        }
+      },
+      "required": [
+        "run_id"
       ],
       "type": "object"
     },
@@ -29458,6 +30712,122 @@
       ],
       "type": "object"
     },
+    "RunQualityEntry": {
+      "description": "Preserved summary of one Run inspected by `run.compare_quality`.",
+      "properties": {
+        "accessible": {
+          "arrived_in": "0.1",
+          "description": "Whether this Run was accessible to the calling Client (false reveals zero row data).",
+          "type": "boolean"
+        },
+        "comparable": {
+          "arrived_in": "0.1",
+          "description": "Whether this Run is comparable with the current Run's scope and eligibility.",
+          "type": "boolean"
+        },
+        "completeness": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Completeness"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Run Completeness when accessible."
+        },
+        "eligibility": {
+          "arrived_in": "0.1",
+          "description": "Effective eligibility filter recorded on this Run, when accessible.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "errors": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/QualityErrorBreakdown"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Separate breakdown of succeeded, blocked, response-unavailable, failed, and skipped requests."
+        },
+        "exclusion_reason": {
+          "arrived_in": "0.1",
+          "description": "Reason this Run was inaccessible or excluded from historical comparison, if any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lifecycle": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Lifecycle"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Run Lifecycle when accessible."
+        },
+        "prior_endings": {
+          "arrived_in": "0.1",
+          "description": "Distinct older endings preserved across resume cycles, kept separate from the current Run.",
+          "items": {
+            "$ref": "#/$defs/YieldEndingSnapshot"
+          },
+          "type": "array"
+        },
+        "records_inspected": {
+          "arrived_in": "0.1",
+          "description": "Committed Records inspected for field coverage (`<= sample_size` when sampled).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "records_total": {
+          "arrived_in": "0.1",
+          "description": "Total committed Records in the inspected Dataset; `None` when inaccessible.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "Run ID."
+        },
+        "verdict": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Verdict"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Run Verdict when accessible."
+        }
+      },
+      "required": [
+        "run_id",
+        "accessible",
+        "comparable",
+        "records_inspected"
+      ],
+      "type": "object"
+    },
     "RunRecordsParams": {
       "additionalProperties": false,
       "description": "What `run.records` takes: a crawl's Run, one of its Datasets, and where\nto start.",
@@ -30037,6 +31407,18 @@
             "$ref": "#/$defs/WeakenedSetting"
           },
           "type": "array"
+        },
+        "yield_report": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/YieldReport"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Useful-document yield progress so far when `crawl.yield.min_documents` is declared (spec #4752)."
         }
       },
       "required": [
@@ -36055,6 +37437,308 @@
       ],
       "type": "object"
     },
+    "StaticExport": {
+      "description": "What `run.export_static` answers once the static folder or staged bundle is\nwhole.",
+      "properties": {
+        "captured_files": {
+          "arrived_in": "0.1",
+          "description": "Number of committed capture files read for the snapshot.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "entry_point": {
+          "arrived_in": "0.1",
+          "description": "Relative path to the entry HTML document inside the folder.",
+          "type": "string"
+        },
+        "export_id": {
+          "$ref": "#/$defs/ExportId",
+          "arrived_in": "0.1",
+          "description": "Export ID passed to `static_export.save_as`."
+        },
+        "files": {
+          "arrived_in": "0.1",
+          "description": "Exported pages and assets with distinct source and rewritten hashes.",
+          "items": {
+            "$ref": "#/$defs/StaticExportedFile"
+          },
+          "type": "array"
+        },
+        "manifest_sha256": {
+          "arrived_in": "0.1",
+          "description": "Lowercase hex SHA-256 of `manifest.json`.",
+          "type": "string"
+        },
+        "missing": {
+          "arrived_in": "0.1",
+          "description": "Missing or stripped dependencies reported without fetching.",
+          "items": {
+            "$ref": "#/$defs/StaticMissingResource"
+          },
+          "type": "array"
+        },
+        "run_epoch": {
+          "arrived_in": "0.1",
+          "description": "Run epoch of the state read for this Export (ADR 0003).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "snapshot_sequence": {
+          "arrived_in": "0.1",
+          "description": "Highest committed WARC sequence included in the bounded snapshot.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total_bytes": {
+          "arrived_in": "0.1",
+          "description": "Total bytes across all files in the static folder.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "written": {
+          "arrived_in": "0.1",
+          "description": "Whether an Attached engine switched `path` directly.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "export_id",
+        "run_epoch",
+        "snapshot_sequence",
+        "captured_files",
+        "entry_point",
+        "manifest_sha256",
+        "total_bytes",
+        "written"
+      ],
+      "type": "object"
+    },
+    "StaticExportSaveAsParams": {
+      "additionalProperties": false,
+      "description": "What `static_export.save_as` takes.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "export_id": {
+          "$ref": "#/$defs/ExportId",
+          "arrived_in": "0.1",
+          "description": "The static Export ID returned by `run.export_static`."
+        },
+        "path": {
+          "arrived_in": "0.1",
+          "description": "Destination directory path, absolute, written directly by an Attached\nengine; omit on a Daemon to receive a framed bundle over `$/chunk`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "export_id"
+      ],
+      "type": "object"
+    },
+    "StaticExportSaved": {
+      "description": "What `static_export.save_as` answers once the folder is whole.",
+      "properties": {
+        "files": {
+          "arrived_in": "0.1",
+          "description": "Number of files in the published static folder.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "manifest_sha256": {
+          "arrived_in": "0.1",
+          "description": "Lowercase hex SHA-256 of `manifest.json`.",
+          "type": "string"
+        },
+        "run_epoch": {
+          "arrived_in": "0.1",
+          "description": "Run epoch the static Export was written under (ADR 0003).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "size": {
+          "arrived_in": "0.1",
+          "description": "Total bytes across all published files (or streamed bundle bytes).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "written": {
+          "arrived_in": "0.1",
+          "description": "Whether the Attached engine switched `path` directly; when false,\n`$/chunk` notifications carried the framed bundle for the SDK to switch.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "size",
+        "manifest_sha256",
+        "files",
+        "written",
+        "run_epoch"
+      ],
+      "type": "object"
+    },
+    "StaticExportedFile": {
+      "description": "One exported file inside a static HTML folder, keeping source and rewritten\nhashes separate.",
+      "properties": {
+        "content_type": {
+          "arrived_in": "0.1",
+          "description": "Media type of the captured response.",
+          "type": "string"
+        },
+        "local_path": {
+          "arrived_in": "0.1",
+          "description": "Collision-safe relative path inside the static folder.",
+          "type": "string"
+        },
+        "redirect_from": {
+          "arrived_in": "0.1",
+          "description": "Captured redirect source URLs resolved to this file.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "rewritten_sha256": {
+          "arrived_in": "0.1",
+          "description": "Lowercase hex SHA-256 of the sanitized, rewritten file written to disk.",
+          "type": "string"
+        },
+        "source_sha256": {
+          "arrived_in": "0.1",
+          "description": "Lowercase hex SHA-256 of the original captured body.",
+          "type": "string"
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "Canonical captured URL.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url",
+        "local_path",
+        "content_type",
+        "source_sha256",
+        "rewritten_sha256"
+      ],
+      "type": "object"
+    },
+    "StaticMissingReason": {
+      "description": "Why a referenced dependency was omitted or neutralized in the static Export.",
+      "oneOf": [
+        {
+          "const": "not_captured",
+          "description": "Not present in the Run's bounded capture snapshot.",
+          "type": "string"
+        },
+        {
+          "const": "unauthorized",
+          "description": "Capture was excluded by authorization or bounds.",
+          "type": "string"
+        },
+        {
+          "const": "active_code_removed",
+          "description": "Active code was stripped during sanitization.",
+          "type": "string"
+        },
+        {
+          "const": "external_reference_stripped",
+          "description": "Automatic network reference was stripped to prevent offline requests.",
+          "type": "string"
+        }
+      ]
+    },
+    "StaticMissingResource": {
+      "description": "One missing or neutralized resource referenced by exported documents.",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/StaticResourceKind",
+          "arrived_in": "0.1",
+          "description": "Resource kind."
+        },
+        "reason": {
+          "$ref": "#/$defs/StaticMissingReason",
+          "arrived_in": "0.1",
+          "description": "Why it was omitted or stripped."
+        },
+        "referenced_by": {
+          "arrived_in": "0.1",
+          "description": "Relative local paths of exported files that referenced it.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "Referenced URL or target.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url",
+        "referenced_by",
+        "kind",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "StaticResourceKind": {
+      "description": "Kind of dependency listed in a static Export's missing-resource report.",
+      "oneOf": [
+        {
+          "const": "document",
+          "description": "Linked HTML document.",
+          "type": "string"
+        },
+        {
+          "const": "stylesheet",
+          "description": "CSS stylesheet.",
+          "type": "string"
+        },
+        {
+          "const": "image",
+          "description": "Image or icon.",
+          "type": "string"
+        },
+        {
+          "const": "script_stripped",
+          "description": "Removed script reference.",
+          "type": "string"
+        },
+        {
+          "const": "frame",
+          "description": "Frame or embedded document.",
+          "type": "string"
+        },
+        {
+          "const": "font",
+          "description": "Web font.",
+          "type": "string"
+        },
+        {
+          "const": "media",
+          "description": "Audio or video media.",
+          "type": "string"
+        },
+        {
+          "const": "other",
+          "description": "Any other resource reference.",
+          "type": "string"
+        }
+      ]
+    },
     "StopReason": {
       "description": "Why a Run stopped (ADRs 0029, 0080 and 0102).",
       "oneOf": [
@@ -36803,6 +38487,50 @@
       },
       "type": "object"
     },
+    "TokenCount": {
+      "additionalProperties": false,
+      "description": "Token count labeled as exact or estimate (`#4866`).",
+      "properties": {
+        "counter": {
+          "arrived_in": "0.1",
+          "description": "Tokenizer or estimator name (`o200k_base` or `utf8_chars_div_4`).",
+          "type": "string"
+        },
+        "mode": {
+          "$ref": "#/$defs/TokenCountMode",
+          "arrived_in": "0.1",
+          "description": "Whether the count is exact or a labeled estimate."
+        },
+        "tokens": {
+          "arrived_in": "0.1",
+          "description": "Measured token count.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "tokens",
+        "mode",
+        "counter"
+      ],
+      "type": "object"
+    },
+    "TokenCountMode": {
+      "description": "Token counting mode (`#4866`).",
+      "oneOf": [
+        {
+          "const": "exact",
+          "description": "Exact `o200k_base`.",
+          "type": "string"
+        },
+        {
+          "const": "estimate",
+          "description": "Labeled estimate.",
+          "type": "string"
+        }
+      ]
+    },
     "TokenNotAuthorizedDetails": {
       "description": "What `token_not_authorized` details.",
       "properties": {
@@ -37141,6 +38869,50 @@
         }
       ],
       "open": true
+    },
+    "UnavailableRange": {
+      "additionalProperties": false,
+      "description": "A range in canonical extraction coordinates that represents unavailable\ncontent (for example an unavailable page in a multi-page document).",
+      "properties": {
+        "end": {
+          "arrived_in": "0.1",
+          "description": "Exclusive end byte offset in UTF-8 bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "page": {
+          "arrived_in": "0.1",
+          "description": "1-based page number when the unavailable span belongs to a page.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reason": {
+          "arrived_in": "0.1",
+          "description": "Human-readable reason the span is unavailable.",
+          "type": "string"
+        },
+        "start": {
+          "arrived_in": "0.1",
+          "description": "Inclusive start byte offset in UTF-8 bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unit": {
+          "$ref": "#/$defs/RangeUnit",
+          "arrived_in": "0.1",
+          "description": "Explicit offset unit (`utf8_bytes`)."
+        }
+      },
+      "required": [
+        "start",
+        "end",
+        "unit",
+        "reason"
+      ],
+      "type": "object"
     },
     "UncertainEffect": {
       "description": "An Effect a Run left uncertain (ADR 0106), until a person reconciles it.",
@@ -38658,6 +40430,246 @@
         {
           "const": "program",
           "description": "The program's machine.",
+          "type": "string"
+        }
+      ]
+    },
+    "YieldComparisonInput": {
+      "description": "Typed comparison input produced from a crawl's ending for downstream\nmissing-Record comparison and soft-deletion guards (#1045, #1060, #1106).",
+      "properties": {
+        "baseline_eligible": {
+          "arrived_in": "0.1",
+          "description": "Whether this ending may advance a Baseline (`Finished`, not `Rejected`,\nand not `Incomplete`).",
+          "type": "boolean"
+        },
+        "completeness": {
+          "$ref": "#/$defs/Completeness",
+          "arrived_in": "0.1",
+          "description": "The Run's Completeness at this ending."
+        },
+        "eligible_for_deletion_comparison": {
+          "arrived_in": "0.1",
+          "description": "Whether this ending satisfies the prerequisite proof for downstream\nmissing-Record deletion comparison (never authorizes deletion by itself).",
+          "type": "boolean"
+        },
+        "lifecycle": {
+          "$ref": "#/$defs/Lifecycle",
+          "arrived_in": "0.1",
+          "description": "The Run's Lifecycle at this ending."
+        },
+        "minimum": {
+          "arrived_in": "0.1",
+          "description": "Declared minimum useful documents, or `None` when no minimum was set.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "qualified": {
+          "arrived_in": "0.1",
+          "description": "Proven distinct qualifying documents, if available.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "verdict": {
+          "$ref": "#/$defs/Verdict",
+          "arrived_in": "0.1",
+          "description": "The Run's Verdict at this ending."
+        },
+        "withheld_reasons": {
+          "arrived_in": "0.1",
+          "description": "Reasons withholding deletion eligibility or Baseline advancement.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "yield_status": {
+          "$ref": "#/$defs/YieldStatus",
+          "arrived_in": "0.1",
+          "description": "Yield check status at this ending."
+        }
+      },
+      "required": [
+        "lifecycle",
+        "verdict",
+        "completeness",
+        "yield_status",
+        "eligible_for_deletion_comparison",
+        "baseline_eligible"
+      ],
+      "type": "object"
+    },
+    "YieldEndingSnapshot": {
+      "description": "A preserved ending snapshot of a crawl's yield assessment across stop/resume cycles.",
+      "properties": {
+        "completeness": {
+          "$ref": "#/$defs/Completeness",
+          "arrived_in": "0.1",
+          "description": "The Run's Completeness at this ending."
+        },
+        "ended_at": {
+          "$ref": "#/$defs/PointInTime",
+          "arrived_in": "0.1",
+          "description": "When this ending occurred."
+        },
+        "lifecycle": {
+          "$ref": "#/$defs/Lifecycle",
+          "arrived_in": "0.1",
+          "description": "The Run's Lifecycle at this ending."
+        },
+        "qualified": {
+          "arrived_in": "0.1",
+          "description": "Proven qualifying documents at this ending; `None` when evidence was unavailable.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/YieldStatus",
+          "arrived_in": "0.1",
+          "description": "Yield check status at this ending."
+        },
+        "verdict": {
+          "$ref": "#/$defs/Verdict",
+          "arrived_in": "0.1",
+          "description": "The Run's Verdict at this ending."
+        }
+      },
+      "required": [
+        "ended_at",
+        "lifecycle",
+        "verdict",
+        "completeness",
+        "status"
+      ],
+      "type": "object"
+    },
+    "YieldReport": {
+      "description": "Useful-document yield report attached to a crawl's `RunReport` when\n`crawl.yield.min_documents` is declared (spec #4752, #4846, #4847).",
+      "properties": {
+        "comparison": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/YieldComparisonInput"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Typed comparison-input decision summary for downstream consumers (#1045, #1060, #1106)."
+        },
+        "eligibility": {
+          "arrived_in": "0.1",
+          "description": "Deterministic eligibility filter (`crawl.yield.eligibility`).",
+          "type": "string"
+        },
+        "identities": {
+          "arrived_in": "0.1",
+          "description": "Minimal hashed identity keys of qualifying documents for Partition union aggregation\nwithout retaining page content or raw URLs. Omitted on standalone crawls and bounded\nby [`MAX_YIELD_REPORT_IDENTITIES`].",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "minimum": {
+          "arrived_in": "0.1",
+          "description": "Declared minimum useful documents (`crawl.yield.min_documents`).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "normalize_url": {
+          "arrived_in": "0.1",
+          "description": "Final URL normalization rule (`crawl.yield.normalize_url`).",
+          "type": "string"
+        },
+        "output": {
+          "arrived_in": "0.1",
+          "description": "Required output (`crawl.yield.output`).",
+          "type": "string"
+        },
+        "pre_yield_verdict": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Verdict"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The member Run's local Verdict before this yield check was applied, used during\nPartition aggregation so stripping member-local yield verdicts never guesses from\nreason-code strings."
+        },
+        "prior_endings": {
+          "arrived_in": "0.1",
+          "description": "Distinct prior ending snapshots preserved across stop/resume cycles, oldest first.",
+          "items": {
+            "$ref": "#/$defs/YieldEndingSnapshot"
+          },
+          "type": "array"
+        },
+        "qualified": {
+          "arrived_in": "0.1",
+          "description": "Proven distinct qualifying documents; `None` when evidence is unavailable.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/YieldStatus",
+          "arrived_in": "0.1",
+          "description": "Assessment status (`passed`, `shortfall`, `unavailable`, or `running`)."
+        }
+      },
+      "required": [
+        "minimum",
+        "output",
+        "eligibility",
+        "normalize_url",
+        "status"
+      ],
+      "type": "object"
+    },
+    "YieldStatus": {
+      "description": "Outcome of the crawl's declared minimum useful-document yield check.",
+      "oneOf": [
+        {
+          "const": "not_declared",
+          "description": "No minimum useful yield was declared for the Run.",
+          "type": "string"
+        },
+        {
+          "const": "passed",
+          "description": "Proven distinct qualifying documents met or exceeded `minimum`.",
+          "type": "string"
+        },
+        {
+          "const": "shortfall",
+          "description": "Proven distinct qualifying documents fell below `minimum` (`rejected`).",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "Yield evidence could not be read or verified (`needs_review` unless already `rejected`).",
+          "type": "string"
+        },
+        {
+          "const": "running",
+          "description": "The crawl (or at least one Partition) is still running; no terminal yield verdict yet.",
           "type": "string"
         }
       ]
@@ -40354,6 +42366,19 @@
       },
       {
         "arrived_in": "0.1",
+        "description": "The passage citation cannot be resolved against the observed document and extraction (changed source, mismatched extraction rules or version, invalid UTF-8 byte range, unavailable content, or excerpt mismatch).",
+        "details": {
+          "$ref": "#/$defs/PassageInvalidDetails"
+        },
+        "exit_code": null,
+        "group": "program",
+        "json_rpc_class": -32001,
+        "name": "passage_invalid",
+        "product": "collie",
+        "retryable": false
+      },
+      {
+        "arrived_in": "0.1",
         "description": "The path the program chose cannot be written for a reason the path causes: permission denied, a read-only filesystem, a folder at the path, a file where a parent folder should be, a name the filesystem refuses, a file too large for that filesystem, or a path not found once its parents are made. No partial file is left. Change the path.",
         "details": {
           "$ref": "#/$defs/PathNotWritableDetails"
@@ -40871,7 +42896,10 @@
       },
       {
         "arrived_in": "0.1",
-        "description": "A Schedule's target sets `cache.mode` to `replay`, whose replayed pages would hide a change from the Baseline. Set `revalidate` or `off` for a scheduled target.",
+        "description": "Replay is not allowed for this target or Run setup: a Schedule or Watch target sets `cache.mode: \"replay\"` or a Response recording, or a `strict_replay` Run inherits an incompatible outbound service, loopback mapping, unconfined Plugin, or unapproved remote transfer. Remove the incompatible setting, service, or recording input before starting or resuming.",
+        "details": {
+          "$ref": "#/$defs/ReplayNotAllowedDetails"
+        },
         "exit_code": null,
         "group": "program",
         "json_rpc_class": -32001,
@@ -45304,7 +47332,7 @@
         "cancellable": true,
         "class": "read",
         "deprecated": null,
-        "description": "Reads the formats a request names from the page's current document, each read from one serialization of it, and answers only those, with the document's URL, its base URL and, when a format it names is read from the main content (`markdown` of the main content or fit, `html` of the main content, `text`), whether the document has main content. A document with no main content answers those formats empty and `main_content: \"none\"`, a value. It needs neither layout nor pixels, so every tier serves it.",
+        "description": "Reads requested formats and optional cited passages from one serialization of the page's document, returning `url`, `base_url`, and `main_content` (`found`|`none`) when main content is read. Optionally resolves a passage citation. Works on every tier.",
         "events": [],
         "kind": "round_trip",
         "name": "page.formats",
@@ -46386,6 +48414,25 @@
       },
       {
         "arrived_in": "0.1",
+        "cancellable": true,
+        "class": "read",
+        "deprecated": null,
+        "description": "Compares field presence coverage, Record volume, blocked responses, unavailable responses, and page failures across a bounded history window of crawl Runs.",
+        "events": [],
+        "kind": "round_trip",
+        "name": "run.compare_quality",
+        "params": {
+          "$ref": "#/$defs/RunCompareQualityParams"
+        },
+        "product": "foxhound",
+        "reach": "sdk_only",
+        "result": {
+          "$ref": "#/$defs/RunCompareQualityResult"
+        },
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
         "cancellable": false,
         "class": "idempotent_write",
         "deprecated": null,
@@ -46438,6 +48485,25 @@
         "reach": "all_surfaces",
         "result": {
           "$ref": "#/$defs/Export"
+        },
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
+        "cancellable": true,
+        "class": "idempotent_write",
+        "deprecated": null,
+        "description": "Export a crawl Run's captures to a sanitized offline static HTML folder with hashes and missing report.",
+        "events": [],
+        "kind": "round_trip",
+        "name": "run.export_static",
+        "params": {
+          "$ref": "#/$defs/RunExportStaticParams"
+        },
+        "product": "foxhound",
+        "reach": "all_surfaces",
+        "result": {
+          "$ref": "#/$defs/StaticExport"
         },
         "stability": "experimental"
       },
@@ -47313,6 +49379,25 @@
         "reach": "all_surfaces",
         "result": {
           "$ref": "#/$defs/SinkProbe"
+        },
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
+        "cancellable": true,
+        "class": "idempotent_write",
+        "deprecated": null,
+        "description": "Publishes a staged static HTML Export folder whole or not at all (ADR 0116). An Attached engine stages a complete sibling folder and switches `path` directly; any other engine streams a framed bundle in `$/chunk` notifications of at most 64 KiB under `$/credit` for the SDK to stage and switch. Before replacement, bad paths raise `path_not_writable` and storage failures `file_write_failed` with prior output intact; a parent-folder sync failure after switch raises `file_write_failed` with `replaced: true` and `durability: \"uncertain\"`.",
+        "events": [],
+        "kind": "round_trip",
+        "name": "static_export.save_as",
+        "params": {
+          "$ref": "#/$defs/StaticExportSaveAsParams"
+        },
+        "product": "foxhound",
+        "reach": "sdk_only",
+        "result": {
+          "$ref": "#/$defs/StaticExportSaved"
         },
         "stability": "experimental"
       },
@@ -51691,6 +53776,103 @@
           ]
         },
         "weakens": true
+      },
+      {
+        "arrived_in": "0.1",
+        "authority": "every",
+        "clearable": false,
+        "default": "committed",
+        "deprecated": null,
+        "description": "Deterministic eligibility filter for `crawl.yield.min_documents`: `committed`, `non_empty`, `label:<l1[,l2]>`, or `fields:<f1[,f2]>`. Fixed for the Run.",
+        "fixed_for_run": true,
+        "name": "crawl.yield.eligibility",
+        "product": "foxhound",
+        "products": [
+          "foxhound"
+        ],
+        "scopes": [
+          "connection",
+          "run"
+        ],
+        "value": {
+          "type": "string"
+        },
+        "weakening": null,
+        "weakens": false
+      },
+      {
+        "arrived_in": "0.1",
+        "authority": "every",
+        "clearable": true,
+        "default": null,
+        "deprecated": null,
+        "description": "Optional minimum number of distinct qualifying documents a crawl must commit to pass its Success check. Fixed for the Run; absent (`null`) disables yield tracking with zero overhead.",
+        "fixed_for_run": true,
+        "name": "crawl.yield.min_documents",
+        "product": "foxhound",
+        "products": [
+          "foxhound"
+        ],
+        "scopes": [
+          "connection",
+          "run"
+        ],
+        "value": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "weakening": null,
+        "weakens": false
+      },
+      {
+        "arrived_in": "0.1",
+        "authority": "every",
+        "clearable": false,
+        "default": "canonical",
+        "deprecated": null,
+        "description": "How each committed document's final URL is normalized before counting distinct documents for `crawl.yield.min_documents`: `canonical`, `strip_query`, or `exact`. Fixed for the Run.",
+        "fixed_for_run": true,
+        "name": "crawl.yield.normalize_url",
+        "product": "foxhound",
+        "products": [
+          "foxhound"
+        ],
+        "scopes": [
+          "connection",
+          "run"
+        ],
+        "value": {
+          "enum": [
+            "canonical",
+            "strip_query",
+            "exact"
+          ]
+        },
+        "weakening": null,
+        "weakens": false
+      },
+      {
+        "arrived_in": "0.1",
+        "authority": "every",
+        "clearable": false,
+        "default": "records",
+        "deprecated": null,
+        "description": "Which committed output qualifies a document for `crawl.yield.min_documents`: `records` (any Dataset Record), `dataset:<name>` (Records in that declared Dataset), or `documents` (any committed succeeded page). Fixed for the Run.",
+        "fixed_for_run": true,
+        "name": "crawl.yield.output",
+        "product": "foxhound",
+        "products": [
+          "foxhound"
+        ],
+        "scopes": [
+          "connection",
+          "run"
+        ],
+        "value": {
+          "type": "string"
+        },
+        "weakening": null,
+        "weakens": false
       },
       {
         "arrived_in": "0.1",
@@ -63587,6 +65769,13 @@
         "name": "sink_recovered",
         "product": "foxhound",
         "type": "notification_event"
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "One or more admitted discovery sources (sitemap, nested sitemap, or syndication feed) definitively failed to fetch or parse, counted once per affected source: `incomplete`.",
+        "name": "source_failed",
+        "product": "foxhound",
+        "type": "completeness_reason_code"
       },
       {
         "arrived_in": "0.1",

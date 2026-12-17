@@ -251,6 +251,17 @@ impl Fetching {
         }
     }
 
+    /// Forces offline mode for `strict_replay` Runs so any missing pinned
+    /// artifact fails closed with `artifact_unavailable_offline` without
+    /// attempting any network download (#4868).
+    #[must_use]
+    pub fn force_offline(mut self) -> Self {
+        if self.offline.is_none() {
+            self.offline = Some(SettingsLayer::Run);
+        }
+        self
+    }
+
     /// The network parameters (mapping, trust, clock, and Happy Eyeballs
     /// delays) for a pinned HTTP request.
     pub(crate) fn network(&self) -> http_client::Network<'_> {

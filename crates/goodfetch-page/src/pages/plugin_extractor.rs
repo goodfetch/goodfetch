@@ -20,7 +20,8 @@ use goodfetch_extractor::BuiltIn;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::{
     Asked, CONTENT_EXTRACTOR, FormatsRequest, HtmlFormat, HtmlKind, HtmlOptions, MainContent,
-    MarkdownContent, MarkdownFormat, PageFormats,
+    MainContentSource, MarkdownContent, PASSAGE_INVALID, PageFormats, PassageRef, PassageSelection,
+    Passages, ResolvedPassage,
 };
 use goodfetch_protocol::plugin::extractor::ExtractContentResult;
 use goodfetch_protocol::settings::TIMEOUT_PLUGIN;
@@ -29,10 +30,28 @@ use url::Url;
 use crate::browser_run::BrowserRun;
 use crate::extractor;
 
+/// Whether `resolve` cites a non-`full` extraction slice (`main` or `fit`)
+/// that belongs to the configured Extractor Plugin when one is active.
+pub(super) fn resolve_needs_main(resolve: Option<&PassageRef>) -> bool {
+    resolve.is_some_and(|citation| {
+        goodfetch_extractor::passages::content_from_extraction_id(&citation.extraction)
+            .unwrap_or(MarkdownContent::Main)
+            != MarkdownContent::Full
+    })
+}
+
+/// Whether `selection` implies reading passages from main content (`main`/`fit`).
+pub(super) fn selection_needs_main(
+    asked: FormatsRequest,
+    selection: Option<&PassageSelection>,
+) -> bool {
+    selection.is_some() && asked.passages_content() != MarkdownContent::Full
+}
+
 /// How a page whose formats are `asked` is read: the Extractor Plugin that
-/// reads its main content, when `asked` names it and the nearest of the
-/// Run's settings `run`, the Session's or the crawl request's Label
-/// `scopes` and the page's settings `page` names one
+/// reads its main content, when `asked`, `resolve`, or `selection` names it
+/// and the nearest of the Run's settings `run`, the Session's or the crawl
+/// request's Label `scopes` and the page's settings `page` names one
 /// ([`extractor::plugin`]); the request the page's one read takes; and
 /// whether that read also keeps the page's raw HTML, which only a Plugin's
 /// answer to a request for it needs.
@@ -42,12 +61,16 @@ use crate::extractor;
 /// [`cleaned_request`]'s.
 pub(super) fn chosen(
     asked: FormatsRequest,
+    resolve: Option<&PassageRef>,
+    selection: Option<&PassageSelection>,
     run: Option<&Resolved>,
     scopes: (&Values, Option<BuiltIn>),
     page: &Values,
 ) -> Result<(Option<String>, FormatsRequest, bool), CallError> {
-    let plugin = asked
-        .reads_main_content()
+    let needs_main = asked.reads_main_content()
+        || resolve_needs_main(resolve)
+        || selection_needs_main(asked, selection);
+    let plugin = needs_main
         .then(|| extractor::plugin(run, scopes, page))
         .flatten();
     let Some(name) = plugin else {
@@ -88,8 +111,27 @@ pub(super) fn cleaned_request(
             kind: HtmlKind::Cleaned,
         })),
         text: None,
+        passages: asked
+            .passages
+            .filter(|_| asked.passages_content() == MarkdownContent::Full),
         ..asked
     })
+}
+
+/// Parameters for finishing a page's formats through an active Extractor Plugin.
+pub(super) struct AnsweredInput<'a> {
+    pub(super) run: &'a BrowserRun,
+    pub(super) plugin: Option<&'a str>,
+    pub(super) asked: FormatsRequest,
+    pub(super) resolve: Option<PassageRef>,
+    pub(super) selection: Option<PassageSelection>,
+    pub(super) read: PageFormats,
+    pub(super) raw: Option<String>,
+    /// Precomputed SHA-256 of raw `document.html` bytes (from `TaskOwner::analysis`),
+    /// matching built-in `formats.rs` even on shadow-DOM browser pages.
+    pub(super) source_digest: Option<String>,
+    /// Active Clean-up rules version applied during the page's one read, if any.
+    pub(super) clean_up_version: Option<String>,
 }
 
 /// The formats `asked` names: `read`, what the page's one read answered,
@@ -100,19 +142,30 @@ pub(super) fn cleaned_request(
 /// the Run's first call that names it, and each call is charged to the
 /// Run's Usage and written in its Run trace.
 ///
+/// CPU-heavy post-processing (link numbering, passage segmentation, local
+/// ranking, exact `o200k_base` tokenization, citation resolution) runs on
+/// `TaskOwner::analysis`, never blocking a Tokio async worker (ADR 0138).
+///
 /// # Errors
 ///
 /// `extractor_unavailable` when no installed Extractor Plugin has the name
 /// or it cannot start, `setting_invalid` naming the field of its settings
-/// its schema refuses, and the call's failure, as the Extractor's driver
-/// reads it, when the Plugin fails it or the Run's Usage refuses it.
-pub(super) async fn answered(
-    run: &BrowserRun,
-    plugin: Option<&str>,
-    asked: FormatsRequest,
-    mut read: PageFormats,
-    raw: Option<String>,
-) -> Result<PageFormats, CallError> {
+/// its schema refuses, `passage_invalid` when citation verification fails,
+/// and the call's failure, as the Extractor's driver reads it, when the
+/// Plugin fails it or the Run's Usage refuses it.
+pub(super) async fn answered(input: AnsweredInput<'_>) -> Result<PageFormats, CallError> {
+    let AnsweredInput {
+        run,
+        plugin,
+        asked,
+        resolve,
+        selection,
+        mut read,
+        raw,
+        source_digest,
+        clean_up_version,
+    } = input;
+
     let Some(name) = plugin else {
         return Ok(read);
     };
@@ -122,7 +175,50 @@ pub(super) async fn answered(
         Some(HtmlKind::Raw) => raw,
         Some(HtmlKind::Main) | None => None,
     };
-    let url = Url::parse(&read.url).map_err(|error| {
+    let ExtractContentResult { text, markdown, .. } =
+        invoke_plugin_extractor(run, name, &read.url, cleaned).await?;
+    let found = !text.trim().is_empty() || !markdown.trim().is_empty();
+    let reports_main_content =
+        asked.reads_main_content() || selection_needs_main(asked, selection.as_ref());
+    let (markdown_out, passages, resolved) = post_process_plugin_output(
+        PluginPostProcessInput {
+            run,
+            name,
+            asked,
+            resolve,
+            selection,
+            found,
+            markdown,
+            source_digest,
+            clean_up_version,
+        },
+        &mut read,
+    )
+    .await?;
+
+    let main_content = reports_main_content.then_some(if found {
+        MainContent::Found
+    } else {
+        MainContent::None
+    });
+    Ok(PageFormats {
+        main_content,
+        markdown: markdown_out,
+        html,
+        text: asked.text.map(|Asked| text),
+        passages,
+        resolved,
+        ..read
+    })
+}
+
+async fn invoke_plugin_extractor(
+    run: &BrowserRun,
+    name: &str,
+    page_url: &str,
+    cleaned: String,
+) -> Result<ExtractContentResult, CallError> {
+    let url = Url::parse(page_url).map_err(|error| {
         CallError::protocol(
             ProtocolFailure::InternalError,
             format!("the page's URL does not parse: {error}"),
@@ -144,45 +240,204 @@ pub(super) async fn answered(
         charging: &run.charging,
         trace: &run.trace,
     };
-    let ExtractContentResult { text, markdown, .. } =
-        ExtractorDriver::new(&extractor, &accounts, &clock, &deadline)
-            .content(&url, cleaned)
-            .await
-            .map_err(Failure::into_error)?;
-    let confinement = extractor.confinement();
+    let result = ExtractorDriver::new(&extractor, &accounts, &clock, &deadline)
+        .content(&url, cleaned)
+        .await
+        .map_err(Failure::into_error)?;
+    record_extract_provenance(&run.trace, name, &extractor, &url).await;
+    Ok(result)
+}
+
+struct PluginPostProcessInput<'a> {
+    run: &'a BrowserRun,
+    name: &'a str,
+    asked: FormatsRequest,
+    resolve: Option<PassageRef>,
+    selection: Option<PassageSelection>,
+    found: bool,
+    markdown: String,
+    source_digest: Option<String>,
+    clean_up_version: Option<String>,
+}
+
+async fn post_process_plugin_output(
+    input: PluginPostProcessInput<'_>,
+    read: &mut PageFormats,
+) -> Result<(Option<String>, Option<Passages>, Option<ResolvedPassage>), CallError> {
+    let PluginPostProcessInput {
+        run,
+        name,
+        asked,
+        resolve,
+        selection,
+        found,
+        markdown,
+        source_digest,
+        clean_up_version,
+    } = input;
+    let wants_plugin_passages = (asked.passages.is_some() || selection.is_some())
+        && asked.passages_content() != MarkdownContent::Full;
+    let resolve_for_plugin = resolve.filter(|citation| resolve_needs_main(Some(citation)));
+    let needs_plugin_passages = wants_plugin_passages || resolve_for_plugin.is_some();
+    let needs_numbering = asked
+        .markdown
+        .is_some_and(|f| f.content() != MarkdownContent::Full && f.numbered_links());
+
+    if !(needs_numbering || needs_plugin_passages) {
+        let markdown_out = match asked.markdown {
+            Some(format) if format.content() == MarkdownContent::Full => read.markdown.take(),
+            Some(_) => Some(markdown),
+            None => None,
+        };
+        return Ok((markdown_out, read.passages.take(), read.resolved.take()));
+    }
+
+    let plugin_name = name.to_owned();
+    let existing_markdown = read.markdown.take();
+    let existing_passages = read.passages.take();
+    let existing_resolved = read.resolved.take();
+    run.identity
+        .owner()
+        .analysis(
+            run.identity.metrics().counted_work(),
+            move || -> Result<_, CallError> {
+                let markdown_out = match asked.markdown {
+                    Some(format) if format.content() == MarkdownContent::Full => existing_markdown,
+                    Some(format) => Some(if format.numbered_links() {
+                        goodfetch_extractor::number_markdown_links(&markdown)
+                    } else {
+                        markdown.clone()
+                    }),
+                    None => None,
+                };
+                if needs_plugin_passages {
+                    let digest = source_digest.unwrap_or_default();
+                    let (passages, resolved) = plugin_passages_and_resolve(PluginPassagesInput {
+                        name: &plugin_name,
+                        asked,
+                        resolve: resolve_for_plugin.as_ref(),
+                        selection: selection.as_ref(),
+                        found,
+                        digest: &digest,
+                        clean_up_version: clean_up_version.as_deref(),
+                        canonical_plugin_md: markdown,
+                        existing_passages,
+                        existing_resolved,
+                    })?;
+                    Ok((markdown_out, passages, resolved))
+                } else {
+                    Ok((markdown_out, existing_passages, existing_resolved))
+                }
+            },
+        )
+        .await
+}
+
+async fn record_extract_provenance(
+    trace: &goodfetch_engine::run_trace::RunTrace,
+    name: &str,
+    extractor: &goodfetch_engine::plugin_kinds::extractor::RunExtractor,
+    url: &Url,
+) {
     let (form, confined) = if extractor.is_sdk_handler() {
         ("sdk_handler", false)
     } else {
         ("process", true)
     };
     crate::trace::provenance(
-        &run.trace,
+        trace,
         serde_json::json!({
             "action": "extract_content",
             "extractor": name,
             "form": form,
             "confined": confined,
-            "confinement": confinement.as_str(),
+            "confinement": extractor.confinement().as_str(),
             "url": url.as_str(),
         }),
     )
     .await;
-    let found = !text.trim().is_empty() || !markdown.trim().is_empty();
-    Ok(PageFormats {
-        main_content: Some(if found {
-            MainContent::Found
-        } else {
-            MainContent::None
-        }),
-        markdown: match asked.markdown.map(MarkdownFormat::content) {
-            Some(MarkdownContent::Full) => read.markdown,
-            Some(MarkdownContent::Main | MarkdownContent::Fit) => Some(markdown),
-            None => None,
-        },
-        html,
-        text: asked.text.map(|Asked| text),
-        ..read
-    })
+}
+
+struct PluginPassagesInput<'a> {
+    name: &'a str,
+    asked: FormatsRequest,
+    resolve: Option<&'a PassageRef>,
+    selection: Option<&'a PassageSelection>,
+    found: bool,
+    digest: &'a str,
+    clean_up_version: Option<&'a str>,
+    canonical_plugin_md: String,
+    existing_passages: Option<Passages>,
+    existing_resolved: Option<ResolvedPassage>,
+}
+
+fn plugin_passages_and_resolve(
+    input: PluginPassagesInput<'_>,
+) -> Result<(Option<Passages>, Option<ResolvedPassage>), CallError> {
+    let PluginPassagesInput {
+        name,
+        asked,
+        resolve,
+        selection,
+        found,
+        digest,
+        clean_up_version,
+        canonical_plugin_md,
+        existing_passages,
+        existing_resolved,
+    } = input;
+
+    let src = if found {
+        MainContentSource::Extractor
+    } else {
+        MainContentSource::None
+    };
+    let identity_for = |slice: MarkdownContent| {
+        goodfetch_extractor::passages::extraction_identity(
+            goodfetch_extractor::ExtractorIdentity {
+                name: std::borrow::Cow::Owned(name.to_owned()),
+                version: std::borrow::Cow::Borrowed("plugin"),
+                readability: std::borrow::Cow::Borrowed("none"),
+            },
+            slice,
+            clean_up_version,
+            src,
+        )
+    };
+    let canonical = goodfetch_extractor::CanonicalExtraction {
+        markdown: canonical_plugin_md,
+        page_spans: Vec::new(),
+        unavailable_ranges: Vec::new(),
+    };
+    let passages_slice = asked.passages_content();
+    let passages = if (asked.passages.is_some() || selection.is_some())
+        && passages_slice != MarkdownContent::Full
+    {
+        Some(goodfetch_extractor::extract_passages_with_selection(
+            &canonical,
+            digest.to_owned(),
+            identity_for(passages_slice),
+            selection,
+        ))
+    } else {
+        existing_passages
+    };
+    let resolved = if let Some(citation) = resolve {
+        let resolve_slice =
+            goodfetch_extractor::passages::content_from_extraction_id(&citation.extraction)
+                .unwrap_or(MarkdownContent::Main);
+        let resolved = goodfetch_extractor::resolve_in_canonical(
+            citation,
+            &canonical,
+            digest,
+            identity_for(resolve_slice),
+        )
+        .map_err(|details| CallError::new(&PASSAGE_INVALID, details.message.clone(), &details))?;
+        Some(resolved)
+    } else {
+        existing_resolved
+    };
+    Ok((passages, resolved))
 }
 
 #[cfg(test)]

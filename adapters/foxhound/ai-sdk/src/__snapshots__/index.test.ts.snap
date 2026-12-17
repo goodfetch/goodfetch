@@ -186,7 +186,7 @@ exports[`@goodfetch/foxhound-ai-sdk converted tools and bridge > snapshots conve
       "readOnly": true,
     },
     {
-      "description": "Reads the formats a request names from the page's current document, each read from one serialization of it, and answers only those, with the document's URL, its base URL and, when a format it names is read from the main content (\`markdown\` of the main content or fit, \`html\` of the main content, \`text\`), whether the document has main content. A document with no main content answers those formats empty and \`main_content: "none"\`, a value. It needs neither layout nor pixels, so every tier serves it.",
+      "description": "Reads requested formats and optional cited passages from one serialization of the page's document, returning \`url\`, \`base_url\`, and \`main_content\` (\`found\`|\`none\`) when main content is read. Optionally resolves a passage citation. Works on every tier.",
       "hasObjectSchema": true,
       "name": "page_formats",
       "operationClass": "read",
@@ -566,7 +566,7 @@ exports[`@goodfetch/foxhound-ai-sdk converted tools and bridge > snapshots conve
       "readOnly": true,
     },
     {
-      "description": "Reads the formats a request names from the page's current document, each read from one serialization of it, and answers only those, with the document's URL, its base URL and, when a format it names is read from the main content (\`markdown\` of the main content or fit, \`html\` of the main content, \`text\`), whether the document has main content. A document with no main content answers those formats empty and \`main_content: "none"\`, a value. It needs neither layout nor pixels, so every tier serves it.",
+      "description": "Reads requested formats and optional cited passages from one serialization of the page's document, returning \`url\`, \`base_url\`, and \`main_content\` (\`found\`|\`none\`) when main content is read. Optionally resolves a passage citation. Works on every tier.",
       "hasObjectSchema": true,
       "name": "page_formats",
       "operationClass": "read",
@@ -968,7 +968,7 @@ exports[`@goodfetch/foxhound-ai-sdk converted tools and bridge > snapshots conve
       "readOnly": true,
     },
     {
-      "description": "Reads the formats a request names from the page's current document, each read from one serialization of it, and answers only those, with the document's URL, its base URL and, when a format it names is read from the main content (\`markdown\` of the main content or fit, \`html\` of the main content, \`text\`), whether the document has main content. A document with no main content answers those formats empty and \`main_content: "none"\`, a value. It needs neither layout nor pixels, so every tier serves it.",
+      "description": "Reads requested formats and optional cited passages from one serialization of the page's document, returning \`url\`, \`base_url\`, and \`main_content\` (\`found\`|\`none\`) when main content is read. Optionally resolves a passage citation. Works on every tier.",
       "hasObjectSchema": true,
       "name": "page_formats",
       "operationClass": "read",
@@ -1115,6 +1115,13 @@ exports[`@goodfetch/foxhound-ai-sdk converted tools and bridge > snapshots conve
       "readOnly": false,
     },
     {
+      "description": "Export a crawl Run's captures to a sanitized offline static HTML folder with hashes and missing report.",
+      "hasObjectSchema": true,
+      "name": "run_export_static",
+      "operationClass": "idempotent_write",
+      "readOnly": false,
+    },
+    {
       "description": "Reads from a crawl's committed state the requests whose latest outcome is \`failed\`, and with \`blocked\` also \`blocked\`, each with that outcome: exactly those \`run.retry_failed\` re-admits with the same option. A skip is a decision and is never listed.",
       "hasObjectSchema": true,
       "name": "run_failed_requests",
@@ -1253,6 +1260,13 @@ exports[`@goodfetch/foxhound-ai-sdk converted tools and bridge > snapshots conve
       "description": "Writes a Dataset Export of committed Records in number order to the Run's folder (\`export.save_as\` / \`export.stream\` read it). Supports table, JSON/XML/feed, and typed formats, \`gzip\`/\`zstd\` compression, and \`wall\` filtering. Fails with \`dataset_unknown\`, \`setting_invalid\`, \`file_write_failed\`, or \`sheet_capacity_exceeded\`.",
       "hasObjectSchema": true,
       "name": "run_export",
+      "operationClass": "idempotent_write",
+      "readOnly": false,
+    },
+    {
+      "description": "Export a crawl Run's captures to a sanitized offline static HTML folder with hashes and missing report.",
+      "hasObjectSchema": true,
+      "name": "run_export_static",
       "operationClass": "idempotent_write",
       "readOnly": false,
     },
@@ -1756,7 +1770,7 @@ exports[`@goodfetch/foxhound-ai-sdk converted tools and bridge > snapshots conve
       "readOnly": true,
     },
     {
-      "description": "Reads the formats a request names from the page's current document, each read from one serialization of it, and answers only those, with the document's URL, its base URL and, when a format it names is read from the main content (\`markdown\` of the main content or fit, \`html\` of the main content, \`text\`), whether the document has main content. A document with no main content answers those formats empty and \`main_content: "none"\`, a value. It needs neither layout nor pixels, so every tier serves it.",
+      "description": "Reads requested formats and optional cited passages from one serialization of the page's document, returning \`url\`, \`base_url\`, and \`main_content\` (\`found\`|\`none\`) when main content is read. Optionally resolves a passage citation. Works on every tier.",
       "hasObjectSchema": true,
       "name": "page_formats",
       "operationClass": "read",
@@ -1948,6 +1962,13 @@ exports[`@goodfetch/foxhound-ai-sdk converted tools and bridge > snapshots conve
       "description": "Writes a Dataset Export of committed Records in number order to the Run's folder (\`export.save_as\` / \`export.stream\` read it). Supports table, JSON/XML/feed, and typed formats, \`gzip\`/\`zstd\` compression, and \`wall\` filtering. Fails with \`dataset_unknown\`, \`setting_invalid\`, \`file_write_failed\`, or \`sheet_capacity_exceeded\`.",
       "hasObjectSchema": true,
       "name": "run_export",
+      "operationClass": "idempotent_write",
+      "readOnly": false,
+    },
+    {
+      "description": "Export a crawl Run's captures to a sanitized offline static HTML folder with hashes and missing report.",
+      "hasObjectSchema": true,
+      "name": "run_export_static",
       "operationClass": "idempotent_write",
       "readOnly": false,
     },

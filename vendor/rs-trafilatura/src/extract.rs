@@ -172,6 +172,10 @@ pub(crate) fn extract_document_content_keeping(document: Document, html_len: Opt
         COMMENTS_ARE_CONTENT.with(|c| c.set(true));
     }
 
+    // Snapshot pre-cleaning DOM order of Goodfetch unavailable sentinels (zero-cost
+    // when no `[data-goodfetch-unavailable-id]` attribute exists in the document).
+    let sentinel_index = SentinelIndex::build(&document);
+
     // Clean document before content extraction (go-trafilatura: docCleaning)
     // Uses page-type-specific boilerplate selectors and preserve_tags.
     html_processing::doc_cleaning_with_profile(&document, options, &profile);
@@ -179,15 +183,21 @@ pub(crate) fn extract_document_content_keeping(document: Document, html_len: Opt
     // Find and extract main content (graceful degradation on failure)
     // If we have substantial JSON-LD content, still run DOM extraction but compare results
     let page_title = metadata.title.as_deref();
-    let (mut content_text, mut content_html) = match extract_main_content_with_profile(&document, options, page_title, profile.content_selectors) {
-        Ok((text, html)) => (text, html),
+    let (mut content_text, mut content_html, mut extracted_ord_range) = match extract_main_content_with_profile(
+        &document,
+        options,
+        page_title,
+        profile.content_selectors,
+        sentinel_index.as_ref(),
+    ) {
+        Ok((text, html, ord_range)) => (text, html, ord_range),
         Err(Error::NoContent) => {
             warnings.push("Content extraction failed - no main content found".to_string());
-            (String::new(), None)
+            (String::new(), None, None)
         }
         Err(e) => {
             warnings.push(format!("Content extraction failed: {e}"));
-            (String::new(), None)
+            (String::new(), None, None)
         }
     };
 
@@ -245,6 +255,7 @@ pub(crate) fn extract_document_content_keeping(document: Document, html_len: Opt
             ));
             content_text = fallback_text;
             content_html = Some(html.clone());
+            extracted_ord_range = None;
         }
     }
 
@@ -264,6 +275,7 @@ pub(crate) fn extract_document_content_keeping(document: Document, html_len: Opt
                     ));
                     content_text = merged;
                     content_html = None;
+                    extracted_ord_range = None;
                 }
             }
         }
@@ -283,6 +295,7 @@ pub(crate) fn extract_document_content_keeping(document: Document, html_len: Opt
                     ));
                     content_text = collected;
                     content_html = None;
+                    extracted_ord_range = None;
                 }
             }
         }
@@ -303,6 +316,7 @@ pub(crate) fn extract_document_content_keeping(document: Document, html_len: Opt
                 if desc_len >= 50 {
                     content_text = format!("{desc}\n\n{content_text}");
                     content_html = None;
+                    extracted_ord_range = None;
                 }
             }
         }
@@ -337,6 +351,7 @@ pub(crate) fn extract_document_content_keeping(document: Document, html_len: Opt
             ));
             content_text.clone_from(product_desc);
             content_html = None;
+            extracted_ord_range = None;
         }
     }
 
@@ -382,6 +397,7 @@ pub(crate) fn extract_document_content_keeping(document: Document, html_len: Opt
                 let temp_root = temp_doc.select("div");
                 content_text = crate::dom::text_content(&temp_root).trim().to_string();
                 content_html = Some(structured_text.clone());
+                extracted_ord_range = None;
             } else {
                 // JSON-LD articleBody is plain text
                 content_text.clone_from(structured_text);
@@ -390,6 +406,7 @@ pub(crate) fn extract_document_content_keeping(document: Document, html_len: Opt
                     .replace('<', "&lt;")
                     .replace('>', "&gt;");
                 content_html = Some(format!("<p>{escaped}</p>"));
+                extracted_ord_range = None;
             }
         }
     }
@@ -418,6 +435,16 @@ pub(crate) fn extract_document_content_keeping(document: Document, html_len: Opt
         eprintln!("  Comments: {} chars", comments_text.as_ref().map_or(0, std::string::String::len));
         eprintln!("  Images: {}", images.len());
         eprintln!("  Warnings: {}", warnings.len());
+    }
+
+    // Attach any pre-cleaning unavailable sentinels that lived outside the
+    // selected main-content subtree (strictly before or strictly after it in
+    // document order) at the start/end of `content_html`, preserving exact
+    // zero-width boundaries when boilerplate outside `<main>` is pruned.
+    if let (Some(idx), Some(html), Some(ord_range)) =
+        (sentinel_index.as_ref(), content_html.as_mut(), extracted_ord_range)
+    {
+        idx.wrap_outer_sentinels(html, ord_range);
     }
 
     // Compute extraction quality confidence
@@ -1378,7 +1405,13 @@ fn try_length_based_fallback(
     }
 }
 
-fn extract_main_content_with_profile(doc: &Document, options: &Options, page_title: Option<&str>, profile_selectors: &[&str]) -> Result<(String, Option<String>)> {
+fn extract_main_content_with_profile(
+    doc: &Document,
+    options: &Options,
+    page_title: Option<&str>,
+    profile_selectors: &[&str],
+    sentinel_index: Option<&SentinelIndex>,
+) -> Result<(String, Option<String>, Option<(u32, u32)>)> {
     if cfg!(debug_assertions) {
         eprintln!("DEBUG: Starting main content extraction");
     }
@@ -1396,21 +1429,20 @@ fn extract_main_content_with_profile(doc: &Document, options: &Options, page_tit
         }
     }
 
-    let (mut text, mut html) = if let Some(node) = &content_node {
+    let (mut text, mut html, mut ord_range) = if let Some(node) = &content_node {
         let text = extract_filtered_text_with_title(node, options, page_title);
-        let html = extract_filtered_html(node, options);
+        let (html, range) = extract_filtered_html_with_sentinels(node, options, true, sentinel_index);
         if cfg!(debug_assertions) {
             eprintln!("DEBUG: Extracted from content node: {} chars", text.len());
         }
-        (text, html)
+        (text, html, range)
     } else {
         if cfg!(debug_assertions) {
             eprintln!("DEBUG: Using body extraction fallback");
         }
-        (
-            extract_body_content(doc, options)?,
-            extract_body_content_html(doc, options)?,
-        )
+        let text = extract_body_content(doc, options)?;
+        let (html, range) = extract_body_content_html_with_sentinels(doc, options, sentinel_index)?;
+        (text, html, range)
     };
 
     let mut extracted_from_content_node = content_node.is_some();
@@ -1438,7 +1470,14 @@ fn extract_main_content_with_profile(doc: &Document, options: &Options, page_tit
                         let anc_len = anc_text.chars().count();
                         if anc_len > text_len * 2 {
                             text = anc_text;
-                            html = extract_filtered_html(&ancestor, options);
+                            let (anc_html, anc_range) = extract_filtered_html_with_sentinels(
+                                &ancestor,
+                                options,
+                                true,
+                                sentinel_index,
+                            );
+                            html = anc_html;
+                            ord_range = anc_range;
                             improved = true;
                             break;
                         }
@@ -1458,7 +1497,14 @@ fn extract_main_content_with_profile(doc: &Document, options: &Options, page_tit
                     let current_len = text.chars().count();
                     if bu_len > current_len * 2 && bu_len > 500 {
                         text = bu_text;
-                        html = extract_filtered_html(&bu_node, options);
+                        let (bu_html, bu_range) = extract_filtered_html_with_sentinels(
+                            &bu_node,
+                            options,
+                            true,
+                            sentinel_index,
+                        );
+                        html = bu_html;
+                        ord_range = bu_range;
                     }
                 }
             }
@@ -1470,7 +1516,10 @@ fn extract_main_content_with_profile(doc: &Document, options: &Options, page_tit
             eprintln!("rs-trafilatura: selected content node produced empty text; falling back to body extraction");
         }
         text = extract_body_content(doc, options)?;
-        html = extract_body_content_html(doc, options)?;
+        let (body_html, body_range) =
+            extract_body_content_html_with_sentinels(doc, options, sentinel_index)?;
+        html = body_html;
+        ord_range = body_range;
         extracted_from_content_node = false;
     }
 
@@ -1483,7 +1532,10 @@ fn extract_main_content_with_profile(doc: &Document, options: &Options, page_tit
             }
             text = extract_filtered_text_allow_boilerplate(&node, options);
             if !text.is_empty() {
-                html = extract_filtered_html_allow_boilerplate(&node, options);
+                let (relaxed_html, relaxed_range) =
+                    extract_filtered_html_with_sentinels(&node, options, false, sentinel_index);
+                html = relaxed_html;
+                ord_range = relaxed_range;
                 content_node = Some(node);
                 extracted_from_content_node = true;
                 used_relaxed_filtering = true;
@@ -1493,11 +1545,17 @@ fn extract_main_content_with_profile(doc: &Document, options: &Options, page_tit
 
     if extracted_from_content_node {
         if let Some(node) = &content_node {
-            if let Some((merged_text, merged_html)) =
-                maybe_merge_split_article_bodies(node, options, &text, &html, used_relaxed_filtering)
-            {
+            if let Some((merged_text, merged_html, merged_range)) = maybe_merge_split_article_bodies(
+                node,
+                options,
+                &text,
+                &html,
+                used_relaxed_filtering,
+                sentinel_index,
+            ) {
                 text = merged_text;
                 html = merged_html;
+                ord_range = merged_range;
             }
         }
     }
@@ -1529,7 +1587,7 @@ fn extract_main_content_with_profile(doc: &Document, options: &Options, page_tit
         eprintln!("DEBUG: Extraction complete! Final text length: {} chars", text.len());
     }
 
-    Ok((text, content_html))
+    Ok((text, content_html, ord_range))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1665,7 +1723,8 @@ fn maybe_merge_split_article_bodies(
     baseline_text: &str,
     baseline_html: &str,
     use_relaxed_filtering: bool,
-) -> Option<(String, String)> {
+    sentinel_index: Option<&SentinelIndex>,
+) -> Option<(String, String, Option<(u32, u32)>)> {
     let baseline_len = baseline_text.trim().len();
     if baseline_len >= 5000 {
         return None;
@@ -1690,6 +1749,8 @@ fn maybe_merge_split_article_bodies(
 
     let mut merged_text_parts: Vec<String> = Vec::new();
     let mut merged_html_parts: Vec<String> = Vec::new();
+    let mut first_ord: Option<u32> = None;
+    let mut prev_end_ord: Option<u32> = None;
 
     for chunk in candidates {
 
@@ -1707,12 +1768,25 @@ fn maybe_merge_split_article_bodies(
         }
         merged_text_parts.push(part_text);
 
-        let part_html = if use_relaxed_filtering {
-            extract_filtered_html_allow_boilerplate(&chunk, options)
-        } else {
-            extract_filtered_html(&chunk, options)
-        };
+        let (part_html, part_range) = extract_filtered_html_with_sentinels(
+            &chunk,
+            options,
+            !use_relaxed_filtering,
+            sentinel_index,
+        );
         if !part_html.trim().is_empty() {
+            if let (Some(idx), Some((chunk_start, chunk_end))) = (sentinel_index, part_range) {
+                if let Some(prev_end) = prev_end_ord {
+                    let mut gap_html = String::new();
+                    idx.emit_range(prev_end, chunk_start, "span", &mut gap_html);
+                    if !gap_html.is_empty() {
+                        merged_html_parts.push(gap_html);
+                    }
+                } else {
+                    first_ord = Some(chunk_start);
+                }
+                prev_end_ord = Some(chunk_end);
+            }
             merged_html_parts.push(part_html);
         }
     }
@@ -1736,17 +1810,20 @@ fn maybe_merge_split_article_bodies(
         return None;
     }
 
-    let merged_html = if merged_html_parts.is_empty() {
-        baseline_html.to_string()
+    let (merged_html, merged_range) = if merged_html_parts.is_empty() {
+        (baseline_html.to_string(), None)
     } else {
-        merged_html_parts.join("\n")
+        (
+            merged_html_parts.join("\n"),
+            first_ord.zip(prev_end_ord),
+        )
     };
 
     if merged_text.len() > options.max_extracted_len {
         return None;
     }
 
-    Some((merged_text, merged_html))
+    Some((merged_text, merged_html, merged_range))
 }
 
 /// Normalizes a language code to its primary component.
@@ -2314,12 +2391,21 @@ fn extract_body_content(doc: &Document, options: &Options) -> Result<String> {
     Ok(extract_filtered_text(&body, options))
 }
 
-fn extract_body_content_html(doc: &Document, options: &Options) -> Result<String> {
+fn extract_body_content_html_with_sentinels(
+    doc: &Document,
+    options: &Options,
+    sentinel_index: Option<&SentinelIndex>,
+) -> Result<(String, Option<(u32, u32)>)> {
     let body = doc.select("body");
     if body.length() == 0 {
         return Err(Error::NoContent);
     }
-    Ok(extract_filtered_html(&body, options))
+    Ok(extract_filtered_html_with_sentinels(
+        &body,
+        options,
+        true,
+        sentinel_index,
+    ))
 }
 
 fn extract_filtered_text(root: &Selection, options: &Options) -> String {
@@ -2692,47 +2778,355 @@ fn extract_filtered_text_inner(
     normalize_text_output(&out)
 }
 
-fn extract_filtered_html(root: &Selection, options: &Options) -> String {
-    extract_filtered_html_inner(root, options, true)
-}
-
 fn extract_filtered_html_allow_boilerplate(root: &Selection, options: &Options) -> String {
-    extract_filtered_html_inner(root, options, false)
+    extract_filtered_html_with_sentinels(root, options, false, None).0
 }
 
-fn extract_filtered_html_inner(
+const GOODFETCH_MARKER_ATTRS: [&str; 5] = [
+    "data-goodfetch-page",
+    "data-page",
+    "data-goodfetch-unavailable",
+    "data-page-unavailable",
+    "data-goodfetch-unavailable-id",
+];
+
+fn has_goodfetch_marker_attrs(el: &Selection) -> bool {
+    GOODFETCH_MARKER_ATTRS
+        .iter()
+        .any(|attr| el.attr(attr).is_some())
+}
+
+fn push_goodfetch_marker_attrs(el: &Selection, out: &mut String) {
+    for attr in GOODFETCH_MARKER_ATTRS {
+        if let Some(val) = el.attr(attr) {
+            out.push(' ');
+            out.push_str(attr);
+            out.push_str("=\"");
+            out.push_str(&escape_html(&val));
+            out.push('"');
+        }
+    }
+}
+
+fn is_block_marker_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "address"
+            | "article"
+            | "aside"
+            | "blockquote"
+            | "caption"
+            | "center"
+            | "col"
+            | "colgroup"
+            | "dd"
+            | "details"
+            | "dialog"
+            | "dir"
+            | "div"
+            | "dl"
+            | "dt"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "header"
+            | "hgroup"
+            | "hr"
+            | "legend"
+            | "li"
+            | "main"
+            | "menu"
+            | "nav"
+            | "ol"
+            | "p"
+            | "pre"
+            | "search"
+            | "section"
+            | "summary"
+            | "table"
+            | "tbody"
+            | "td"
+            | "tfoot"
+            | "th"
+            | "thead"
+            | "tr"
+            | "ul"
+    )
+}
+
+fn has_block_descendant(el: &Selection) -> bool {
+    let Some(root_node) = el.nodes().first() else {
+        return false;
+    };
+    let mut stack = root_node.children();
+    while let Some(node) = stack.pop() {
+        if node.is_element() {
+            let sel = Selection::from(node);
+            let tag = dom::tag_name(&sel).unwrap_or_default().to_ascii_lowercase();
+            if is_block_marker_tag(&tag) {
+                return true;
+            }
+            stack.extend(node.children());
+        }
+    }
+    false
+}
+
+fn sentinel_tag_for_parent(parent_tag: &str) -> &'static str {
+    match parent_tag {
+        "table" | "thead" | "tbody" | "tfoot" => "tr",
+        "tr" => "td",
+        "ul" | "ol" => "li",
+        _ => "span",
+    }
+}
+
+struct TrackedSentinel {
+    ord: u32,
+    attrs_html: String,
+}
+
+impl TrackedSentinel {
+    fn write_with_tag(&self, tag: &str, out: &mut String) {
+        out.push('<');
+        out.push_str(tag);
+        out.push_str(&self.attrs_html);
+        out.push_str("></");
+        out.push_str(tag);
+        out.push('>');
+    }
+}
+
+struct SentinelIndex {
+    node_ord: std::collections::HashMap<dom_query::NodeId, u32>,
+    subtree_end: std::collections::HashMap<dom_query::NodeId, u32>,
+    sentinels: Vec<TrackedSentinel>,
+}
+
+enum SentinelWalkStep<'a> {
+    Enter(dom_query::NodeRef<'a>),
+    Exit(dom_query::NodeId),
+}
+
+impl SentinelIndex {
+    fn has_any_sentinel(root: dom_query::NodeRef<'_>) -> bool {
+        let mut stack = root.children();
+        while let Some(node) = stack.pop() {
+            if node.is_element() {
+                if node.attr("data-goodfetch-unavailable-id").is_some() {
+                    return true;
+                }
+                stack.extend(node.children());
+            }
+        }
+        false
+    }
+
+    fn build(doc: &Document) -> Option<Self> {
+        let body_sel = doc.select("body");
+        let root_node = body_sel
+            .nodes()
+            .first()
+            .copied()
+            .unwrap_or_else(|| doc.root());
+        if !Self::has_any_sentinel(root_node) {
+            return None;
+        }
+        let mut node_ord = std::collections::HashMap::new();
+        let mut subtree_end = std::collections::HashMap::new();
+        let mut sentinels = Vec::new();
+        let mut next_ord = 0u32;
+        let mut stack = vec![SentinelWalkStep::Enter(root_node)];
+
+        while let Some(step) = stack.pop() {
+            match step {
+                SentinelWalkStep::Exit(id) => {
+                    subtree_end.insert(id, next_ord);
+                }
+                SentinelWalkStep::Enter(node) => {
+                    if node.is_element() {
+                        let ord = next_ord;
+                        next_ord = next_ord.saturating_add(1);
+                        node_ord.insert(node.id, ord);
+                        if node.attr("data-goodfetch-unavailable-id").is_some() {
+                            let sel = Selection::from(node);
+                            let mut attrs_html = String::new();
+                            push_goodfetch_marker_attrs(&sel, &mut attrs_html);
+                            sentinels.push(TrackedSentinel { ord, attrs_html });
+                        }
+                        stack.push(SentinelWalkStep::Exit(node.id));
+                        let mut children = node.children();
+                        children.reverse();
+                        stack.extend(children.into_iter().map(SentinelWalkStep::Enter));
+                    } else if node.is_text() {
+                        let ord = next_ord;
+                        next_ord = next_ord.saturating_add(1);
+                        node_ord.insert(node.id, ord);
+                    }
+                }
+            }
+        }
+
+        if sentinels.is_empty() {
+            return None;
+        }
+        Some(Self {
+            node_ord,
+            subtree_end,
+            sentinels,
+        })
+    }
+
+    fn ord_range(&self, sel: &Selection) -> Option<(u32, u32)> {
+        let node = sel.nodes().first()?;
+        let start = *self.node_ord.get(&node.id)?;
+        let end = *self.subtree_end.get(&node.id)?;
+        Some((start, end))
+    }
+
+    fn emit_range(&self, start_ord: u32, end_ord: u32, tag: &str, out: &mut String) {
+        let mut idx = self.sentinels.partition_point(|s| s.ord < start_ord);
+        while let Some(s) = self.sentinels.get(idx) {
+            if s.ord >= end_ord {
+                break;
+            }
+            s.write_with_tag(tag, out);
+            idx += 1;
+        }
+    }
+
+    fn wrap_outer_sentinels(&self, html: &mut String, (min_ord, max_ord): (u32, u32)) {
+        let mut prefix = String::new();
+        for s in &self.sentinels {
+            if s.ord < min_ord {
+                s.write_with_tag("span", &mut prefix);
+            } else {
+                break;
+            }
+        }
+        let mut suffix = String::new();
+        let tail_start = self.sentinels.partition_point(|s| s.ord < max_ord);
+        for s in &self.sentinels[tail_start..] {
+            s.write_with_tag("span", &mut suffix);
+        }
+        if !prefix.is_empty() {
+            prefix.push_str(html);
+            *html = prefix;
+        }
+        if !suffix.is_empty() {
+            html.push_str(&suffix);
+        }
+    }
+}
+
+struct SentinelCursor<'a> {
+    index: &'a SentinelIndex,
+    next: usize,
+}
+
+impl SentinelCursor<'_> {
+    fn emit_before(&mut self, ord: u32, limit: u32, tag: &str, out: &mut String) {
+        let bound = ord.min(limit);
+        while let Some(s) = self.index.sentinels.get(self.next) {
+            if s.ord >= bound {
+                break;
+            }
+            s.write_with_tag(tag, out);
+            self.next += 1;
+        }
+    }
+
+    fn consume_if_at(&mut self, ord: u32) {
+        while let Some(s) = self.index.sentinels.get(self.next) {
+            if s.ord == ord {
+                self.next += 1;
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+fn extract_filtered_html_with_sentinels(
     root: &Selection,
     options: &Options,
     filter_named_boilerplate: bool,
-) -> String {
+    sentinel_index: Option<&SentinelIndex>,
+) -> (String, Option<(u32, u32)>) {
     let mut out = String::new();
     let tag = dom::tag_name(root).unwrap_or_default().to_ascii_lowercase();
     let inside_article_or_main = matches!(tag.as_str(), "article" | "main");
+    let ord_range = sentinel_index.and_then(|idx| idx.ord_range(root));
+    let mut cursor = sentinel_index.zip(ord_range).map(|(idx, (start, _))| {
+        let next = idx.sentinels.partition_point(|s| s.ord < start);
+        SentinelCursor { index: idx, next }
+    });
+    let limit = ord_range.map_or(u32::MAX, |(_, end)| end);
+    let wrap_root = has_goodfetch_marker_attrs(root);
+    if wrap_root {
+        if let Some(c) = cursor.as_mut() {
+            if let Some((start, _)) = ord_range {
+                c.consume_if_at(start);
+            }
+        }
+        out.push_str("<div");
+        push_goodfetch_marker_attrs(root, &mut out);
+        out.push('>');
+    }
     push_filtered_html_children(
         root,
+        &tag,
         &mut out,
         inside_article_or_main,
         false,
         options,
         filter_named_boilerplate,
+        cursor.as_mut(),
+        limit,
     );
-    out.trim().to_string()
+    if let Some(c) = cursor.as_mut() {
+        c.emit_before(limit, limit, "span", &mut out);
+    }
+    if wrap_root {
+        out.push_str("</div>");
+    }
+    (out.trim().to_string(), ord_range)
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn push_filtered_html_children(
     root: &Selection,
+    parent_tag: &str,
     out: &mut String,
     inside_article_or_main: bool,
     inside_layout_table: bool,
     options: &Options,
     filter_named_boilerplate: bool,
+    mut sentinel_cursor: Option<&mut SentinelCursor<'_>>,
+    limit_ord: u32,
 ) {
     let Some(root_node) = root.nodes().first() else {
         return;
     };
+    let parent_end = sentinel_cursor
+        .as_deref()
+        .and_then(|c| c.index.subtree_end.get(&root_node.id).copied())
+        .map_or(limit_ord, |end| end.min(limit_ord));
+    let child_sentinel_tag = sentinel_tag_for_parent(parent_tag);
 
     for child_node in root_node.children() {
+        let child_ord = sentinel_cursor
+            .as_deref()
+            .and_then(|c| c.index.node_ord.get(&child_node.id).copied());
+
         if child_node.is_element() {
             let el = Selection::from(child_node);
             let tag = dom::tag_name(&el).unwrap_or_default().to_ascii_lowercase();
@@ -2777,6 +3171,10 @@ fn push_filtered_html_children(
                 }
             }
 
+            if let (Some(c), Some(ord)) = (sentinel_cursor.as_deref_mut(), child_ord) {
+                c.emit_before(ord, parent_end, child_sentinel_tag, out);
+            }
+
             let next_inside_article_or_main = inside_article_or_main || matches!(tag.as_str(), "article" | "main");
 
             if inside_layout_table
@@ -2794,26 +3192,74 @@ fn push_filtered_html_children(
                         | "col"
                 )
             {
-                push_filtered_html_children(
-                    &el,
-                    out,
-                    next_inside_article_or_main,
-                    true,
-                    options,
-                    filter_named_boilerplate,
-                );
+                if has_goodfetch_marker_attrs(&el) {
+                    if let (Some(c), Some(ord)) = (sentinel_cursor.as_deref_mut(), child_ord) {
+                        c.consume_if_at(ord);
+                    }
+                    out.push_str("<div");
+                    push_goodfetch_marker_attrs(&el, out);
+                    out.push('>');
+                    push_filtered_html_children(
+                        &el,
+                        "div",
+                        out,
+                        next_inside_article_or_main,
+                        true,
+                        options,
+                        filter_named_boilerplate,
+                        sentinel_cursor.as_deref_mut(),
+                        parent_end,
+                    );
+                    out.push_str("</div>");
+                } else {
+                    push_filtered_html_children(
+                        &el,
+                        parent_tag,
+                        out,
+                        next_inside_article_or_main,
+                        true,
+                        options,
+                        filter_named_boilerplate,
+                        sentinel_cursor.as_deref_mut(),
+                        parent_end,
+                    );
+                }
                 continue;
             }
 
             if tag == "table" && (!options.include_tables || is_layout_table(&el)) {
-                push_filtered_html_children(
-                    &el,
-                    out,
-                    next_inside_article_or_main,
-                    true,
-                    options,
-                    filter_named_boilerplate,
-                );
+                if has_goodfetch_marker_attrs(&el) {
+                    if let (Some(c), Some(ord)) = (sentinel_cursor.as_deref_mut(), child_ord) {
+                        c.consume_if_at(ord);
+                    }
+                    out.push_str("<div");
+                    push_goodfetch_marker_attrs(&el, out);
+                    out.push('>');
+                    push_filtered_html_children(
+                        &el,
+                        "div",
+                        out,
+                        next_inside_article_or_main,
+                        true,
+                        options,
+                        filter_named_boilerplate,
+                        sentinel_cursor.as_deref_mut(),
+                        parent_end,
+                    );
+                    out.push_str("</div>");
+                } else {
+                    push_filtered_html_children(
+                        &el,
+                        parent_tag,
+                        out,
+                        next_inside_article_or_main,
+                        true,
+                        options,
+                        filter_named_boilerplate,
+                        sentinel_cursor.as_deref_mut(),
+                        parent_end,
+                    );
+                }
                 continue;
             }
 
@@ -2855,6 +3301,9 @@ fn push_filtered_html_children(
                     | "colgroup"
                     | "col"
             ) {
+                if let (Some(c), Some(ord)) = (sentinel_cursor.as_deref_mut(), child_ord) {
+                    c.consume_if_at(ord);
+                }
                 out.push('<');
                 out.push_str(&tag);
                 if tag == "a" && options.include_links {
@@ -2883,15 +3332,19 @@ fn push_filtered_html_children(
                         out.push('"');
                     }
                 }
+                push_goodfetch_marker_attrs(&el, out);
                 out.push('>');
 
                 push_filtered_html_children(
                     &el,
+                    &tag,
                     out,
                     next_inside_article_or_main,
                     inside_layout_table,
                     options,
                     filter_named_boilerplate,
+                    sentinel_cursor.as_deref_mut(),
+                    parent_end,
                 );
 
                 out.push_str("</");
@@ -2899,21 +3352,64 @@ fn push_filtered_html_children(
                 out.push('>');
             } else if tag == "br" {
                 out.push_str("<br>");
-            } else {
+            } else if has_goodfetch_marker_attrs(&el) {
+                if let (Some(c), Some(ord)) = (sentinel_cursor.as_deref_mut(), child_ord) {
+                    c.consume_if_at(ord);
+                }
+                let wrapper = if is_block_marker_tag(&tag) || has_block_descendant(&el) {
+                    "div"
+                } else {
+                    "span"
+                };
+                out.push('<');
+                out.push_str(wrapper);
+                push_goodfetch_marker_attrs(&el, out);
+                out.push('>');
                 push_filtered_html_children(
                     &el,
+                    wrapper,
                     out,
                     next_inside_article_or_main,
                     inside_layout_table,
                     options,
                     filter_named_boilerplate,
+                    sentinel_cursor.as_deref_mut(),
+                    parent_end,
+                );
+                out.push_str("</");
+                out.push_str(wrapper);
+                out.push('>');
+            } else {
+                push_filtered_html_children(
+                    &el,
+                    parent_tag,
+                    out,
+                    next_inside_article_or_main,
+                    inside_layout_table,
+                    options,
+                    filter_named_boilerplate,
+                    sentinel_cursor.as_deref_mut(),
+                    parent_end,
                 );
             }
         } else if child_node.is_text() {
+            if let (Some(c), Some(ord)) = (sentinel_cursor.as_deref_mut(), child_ord) {
+                c.emit_before(ord, parent_end, child_sentinel_tag, out);
+            }
             let text = child_node.text();
             out.push_str(&escape_html(&text));
         }
     }
+
+    if let Some(c) = sentinel_cursor {
+        c.emit_before(parent_end, parent_end, child_sentinel_tag, out);
+    }
+}
+
+fn is_unavailable_sentinel_node(node: &dom_query::NodeRef<'_>) -> bool {
+    node.attr("data-goodfetch-unavailable-id").is_some()
+        || node.attr("data-goodfetch-unavailable").is_some()
+        || node.attr("data-page-unavailable").is_some()
 }
 
 fn is_layout_table(table: &Selection) -> bool {
@@ -2929,7 +3425,10 @@ fn is_layout_table(table: &Selection) -> bool {
 
     let tr_sel = doc.select("tr");
     let mut row_count: usize = 0;
-    for _ in tr_sel.nodes() {
+    for node in tr_sel.nodes() {
+        if is_unavailable_sentinel_node(node) {
+            continue;
+        }
         row_count = row_count.saturating_add(1);
         if row_count > 1 {
             break;
@@ -2941,7 +3440,10 @@ fn is_layout_table(table: &Selection) -> bool {
 
     let cell_sel = doc.select("td, th");
     let mut cell_count: usize = 0;
-    for _ in cell_sel.nodes() {
+    for node in cell_sel.nodes() {
+        if is_unavailable_sentinel_node(node) {
+            continue;
+        }
         cell_count = cell_count.saturating_add(1);
         if cell_count > 1 {
             break;

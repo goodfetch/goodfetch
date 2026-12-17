@@ -115,6 +115,14 @@ form = "opener"
 
 [[member]]
 package = "@goodfetch/foxhound"
+receiver = "Foxhound"
+member = "compareQuality"
+entry = "run.compare_quality"
+words = ["compare", "quality"]
+form = "round_trip"
+
+[[member]]
+package = "@goodfetch/foxhound"
 receiver = "BatchRun"
 member = "append"
 entry = "batch.append"
@@ -285,6 +293,14 @@ form = "round_trip"
 [[member]]
 package = "@goodfetch/foxhound"
 receiver = "CrawlRun"
+member = "exportStatic"
+entry = "run.export_static"
+words = ["export", "static"]
+form = "round_trip"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "CrawlRun"
 member = "outcomes"
 entry = "run.outcomes"
 words = ["outcomes"]
@@ -321,6 +337,14 @@ member = "stream"
 entry = "export.stream"
 words = ["stream"]
 form = "opener"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "StaticExport"
+member = "saveAs"
+entry = "static_export.save_as"
+words = ["save", "as"]
+form = "round_trip"
 
 [[member]]
 package = "@goodfetch/foxhound"
@@ -912,6 +936,14 @@ receiver = "CrawlRunView"
 member = "export"
 entry = "run.export"
 words = ["export"]
+form = "round_trip"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "CrawlRunView"
+member = "exportStatic"
+entry = "run.export_static"
+words = ["export", "static"]
 form = "round_trip"
 
 [[member]]

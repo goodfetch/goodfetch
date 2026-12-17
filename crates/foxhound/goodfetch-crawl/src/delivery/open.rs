@@ -100,6 +100,7 @@ pub(crate) struct DriveArgs {
     pub(crate) choices: TierChoices,
     pub(crate) code_free: Option<CodeFree>,
     pub(crate) hooks: Vec<CrawlHookDeclaration>,
+    pub(crate) yield_policy: Option<crate::yield_check::YieldPolicy>,
 }
 
 /// Drives `run`'s work items to the handler of `client`, and of each
@@ -208,6 +209,7 @@ pub(crate) async fn drive(mut args: DriveArgs) {
         choices,
         fetching: &fetching,
         handing: &handing,
+        yield_policy: args.yield_policy,
     }))
     .await;
     drop(sweep);
@@ -308,7 +310,12 @@ fn sampling(resolved: &Resolved) -> Sampling {
 /// staging, and its commit keying the work items it adds as `admission`'s
 /// gate keys them; each handler call sent under a lease waits under the
 /// Run's `timeout.handler`, resolved once here.
-pub(super) fn leases_of(run: &CrawlRun, arrivals: &Opened, admission: &Admission) -> Leases {
+pub(super) fn leases_of(
+    run: &CrawlRun,
+    arrivals: &Opened,
+    admission: &Admission,
+    yield_policy: Option<crate::yield_check::YieldPolicy>,
+) -> Leases {
     let handler_timeout = Deadline::of_resolved(
         run.identity().settings().map(RunSettings::resolved),
         &TIMEOUT_HANDLER,
@@ -323,6 +330,7 @@ pub(super) fn leases_of(run: &CrawlRun, arrivals: &Opened, admission: &Admission
     .checking_against(arrivals.datasets.clone())
     .counting_on(run.identity().metrics().counted_work().clone())
     .keyed_by(admission.keys())
+    .with_yield_policy(yield_policy)
 }
 
 async fn warn_all_switched_off(run: &CrawlRun, resolved: &Resolved, labels: &labels::Declared) {
@@ -404,50 +412,40 @@ pub(crate) async fn resume(args: ResumeArgs) {
     let policy = CrawlPolicy::of(settings.resolved());
     let retry_max = policy.retry_max;
     let resumed_at = run.identity().point_in_time();
-    let left = recover_resumed_state(&run, &settings, retry_max, resumed_at).await;
-    let left = left.map(
-        |(
-            left,
-            (recovered_leases, has_scheduled_revisits),
-            declared,
-            fragments,
-            choices,
-            (code_free, datasets, invariants),
-        )| {
-            let labels = labels::Declared::of(&declared, fragments, settings.resolved())
-                .unwrap_or_else(|error| {
-                    tracing::warn!(%error, run_id = %run.identity().id(), "the resumed crawl's Labels no longer read; its requests take the Run's tier and pool");
-                    labels::Declared::none(settings.resolved())
-                });
-            let invariants =
-                invariants.with_avoid_trap_links(labels.trap_links_avoidance(settings.resolved()));
-            (
-                left,
-                (recovered_leases, has_scheduled_revisits),
-                (labels, choices, (code_free, datasets, invariants)),
-            )
-        },
-    );
-    let (labels, choices, (code_free, datasets, invariants)) = match left {
+    let recovered = match recover_resumed_state(&run, &settings, retry_max, resumed_at).await {
         Err(error) => {
             tracing::error!(%error, run_id = %run.identity().id(), "the resumed crawl's work items could not be recovered");
             run.end(failed(run.identity(), &error)).await;
             return;
         }
-        Ok((left, (recovered_leases, has_scheduled_revisits), parts)) => {
-            record_resume_warnings(&run, left, recovered_leases, has_scheduled_revisits).await;
-            parts
-        }
+        Ok(recovered) => recovered,
     };
+    let labels = labels::Declared::of(&recovered.declared, recovered.fragments, settings.resolved())
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, run_id = %run.identity().id(), "the resumed crawl's Labels no longer read; its requests take the Run's tier and pool");
+            labels::Declared::none(settings.resolved())
+        });
+    let invariants = recovered
+        .invariants
+        .with_avoid_trap_links(labels.trap_links_avoidance(settings.resolved()));
+    record_resume_warnings(
+        &run,
+        recovered.left,
+        recovered.recovered_leases,
+        recovered.has_scheduled_revisits,
+    )
+    .await;
     let replaying = context
         .engine()
         .recordings()
         .is_replaying(run.identity().id());
     let egress = resumed_domain_policy(settings.resolved(), run.identity().id(), replaying);
     let invariants = invariants.with_partition_router(crawls.router(run.identity().id()));
-    let opened = crawls.open(&run, egress, invariants, datasets).await;
+    let opened = crawls
+        .open(&run, egress, invariants, recovered.datasets)
+        .await;
     opening.finish();
-    let code_free = CodeFree::of(code_free, &crawls, &tiers, run.identity());
+    let code_free = CodeFree::of(recovered.code_free, &crawls, &tiers, run.identity());
     Box::pin(drive(DriveArgs {
         run,
         context,
@@ -456,21 +454,27 @@ pub(crate) async fn resume(args: ResumeArgs) {
         settings,
         tiers,
         labels,
-        choices,
+        choices: recovered.choices,
         code_free,
         hooks,
+        yield_policy: recovered.yield_policy,
     }))
     .await;
 }
 
-type RecoveredResumedState = (
-    u64,
-    (u64, bool),
-    std::collections::BTreeMap<String, goodfetch_protocol::foxhound::crawl::LabelDeclaration>,
-    labels::Fragments,
-    tier_choice::TierChoices,
-    (Option<code_free::CodeFreeCrawl>, Datasets, Invariants),
-);
+struct RecoveredResumedState {
+    left: u64,
+    recovered_leases: u64,
+    has_scheduled_revisits: bool,
+    declared:
+        std::collections::BTreeMap<String, goodfetch_protocol::foxhound::crawl::LabelDeclaration>,
+    fragments: labels::Fragments,
+    choices: tier_choice::TierChoices,
+    code_free: Option<code_free::CodeFreeCrawl>,
+    datasets: Datasets,
+    invariants: Invariants,
+    yield_policy: Option<crate::yield_check::YieldPolicy>,
+}
 
 async fn recover_resumed_state(
     run: &CrawlRun,
@@ -498,18 +502,19 @@ async fn recover_resumed_state(
             invariants.configure_continuous(&resolved);
             let has_scheduled_revisits = resolved.get::<bool>(&CRAWL_CONTINUOUS)
                 && goodfetch_frontier::revisit::earliest_due(connection)?.is_some();
-            Ok((
-                work_items::left(connection)?,
-                (recovered_leases, has_scheduled_revisits),
-                labels::read(connection)?,
+            let yield_policy = crate::yield_check::YieldPolicy::read_from_run_row(connection)?;
+            Ok(RecoveredResumedState {
+                left: work_items::left(connection)?,
+                recovered_leases,
+                has_scheduled_revisits,
+                declared: labels::read(connection)?,
                 fragments,
-                tier_choice::read(connection)?,
-                (
-                    code_free::read(connection)?,
-                    Datasets::read(connection)?,
-                    invariants,
-                ),
-            ))
+                choices: tier_choice::read(connection)?,
+                code_free: code_free::read(connection)?,
+                datasets: Datasets::read(connection)?,
+                invariants,
+                yield_policy,
+            })
         })
         .await
 }

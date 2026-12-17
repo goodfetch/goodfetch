@@ -32,6 +32,7 @@ mod model;
 mod needs_you;
 mod panics;
 mod progress;
+mod quality_compare;
 mod report;
 mod resume;
 mod safe_point;
@@ -41,6 +42,7 @@ mod staging;
 mod start_table;
 mod verdict;
 mod wal;
+mod yield_check;
 
 use std::path::PathBuf;
 use std::sync::mpsc;

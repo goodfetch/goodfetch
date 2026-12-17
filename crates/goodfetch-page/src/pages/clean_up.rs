@@ -27,7 +27,8 @@ use goodfetch_extractor::{
     CleanUp, Context, Demand, Document, Extractor, Measured, Plan, Reader, Serialization,
 };
 use goodfetch_protocol::page::{
-    EXTRACTION_REMOVAL_SHARE, FormatsRequest, PageFormats, PageId, SessionId,
+    EXTRACTION_REMOVAL_SHARE, FormatsRequest, PageFormats, PageId, PassageInvalidDetails,
+    PassageRef, PassageSelection, SessionId,
 };
 use serde_json::{Value, json};
 
@@ -168,6 +169,10 @@ impl CleanUp for Matcher<'_> {
         *self.removal.borrow_mut() = Some(removal);
         took
     }
+
+    fn version(&self) -> Option<&str> {
+        self.cosmetic.map(|cosmetic| cosmetic.version.as_str())
+    }
 }
 
 /// The formats `request` names, read from `document`, serialized as
@@ -200,6 +205,21 @@ pub(super) struct ReadRequest<'a> {
 /// tree, `req.kept`, reads a copy of it, never a parse of its HTML, and leaves
 /// it as it was.
 pub(super) fn read(req: ReadRequest<'_>) -> (PageFormats, Option<FormatsRead>) {
+    read_with_options(req, None, None)
+        .expect("invariant: read without resolve cannot fail passage resolution")
+}
+
+/// Like [`read`], also resolving an optional [`PassageRef`] (`#4864`) and
+/// applying optional [`PassageSelection`] ranking/budgeting (`#4866`).
+///
+/// # Errors
+///
+/// Returns [`PassageInvalidDetails`] when `resolve` fails verification.
+pub(super) fn read_with_options(
+    req: ReadRequest<'_>,
+    resolve: Option<&PassageRef>,
+    selection: Option<&PassageSelection>,
+) -> Result<(PageFormats, Option<FormatsRead>), PassageInvalidDetails> {
     let ReadRequest {
         document,
         kept,
@@ -232,72 +252,114 @@ pub(super) fn read(req: ReadRequest<'_>) -> (PageFormats, Option<FormatsRead>) {
         formats,
         main_content_length,
     } = match kept {
-        Some(kept) => {
-            goodfetch_extractor::measured_formats_of(&of(&document.html), kept, &request, &context)
-        }
-        None => goodfetch_extractor::measured_formats(&of(&document.html), &request, &context),
+        Some(kept) => goodfetch_extractor::measured_formats_of_with_options(
+            &of(&document.html),
+            kept,
+            &request,
+            resolve,
+            selection,
+            &context,
+        )?,
+        None => goodfetch_extractor::measured_formats_with_options(
+            &of(&document.html),
+            &request,
+            resolve,
+            selection,
+            &context,
+        )?,
     };
     let removal = matcher.removal.into_inner();
     let took_any = removal
         .as_ref()
         .is_some_and(|removal| !removal.removed.is_empty());
+    let mut effective = request;
+    if selection.is_some() && effective.passages.is_none() {
+        effective.passages = Some(goodfetch_protocol::page::Asked);
+    }
     let cleaned_up = Plan::of(&Demand {
-        formats: &request,
+        formats: &effective,
         learning: false,
     })
-    .runs(Reader::CleanUp);
+    .runs(Reader::CleanUp)
+        || resolve.is_some();
     let removed_fields = if took_any {
-        RemovedFields::of_request(&request)
+        RemovedFields::of_request(&effective)
     } else {
         RemovedFields::EMPTY
     };
-    let read = cleaned_up.then(|| {
-        let provenance = measure.map(|measure| {
-            let (removed, removed_text, share) = match removal {
-                Some(removal) if !removal.removed.is_empty() => {
-                    // The formats read the main content of the document the rules
-                    // left. The estimate takes the text they removed as what the
-                    // main content lost; the exact share reads the served
-                    // document's main content too. A call that read no main content
-                    // measures no share (story 8).
-                    let share = main_content_length.map(|after| {
-                        let before = match measure {
-                            ShareMeasure::Estimate => removal.removed_text + after,
-                            ShareMeasure::Exact => match kept {
-                                Some(kept) => goodfetch_extractor::main_content_length_of(
-                                    &of(&document.html),
-                                    kept,
-                                    extractor,
-                                    work,
-                                ),
-                                None => goodfetch_extractor::main_content_length(
-                                    &of(&document.html),
-                                    extractor,
-                                    work,
-                                ),
-                            },
-                        };
-                        Share::of(before, after)
-                    });
-                    (removal.removed, removal.removed_text, share)
-                }
-                Some(_) | None => (Vec::new(), 0, None),
-            };
-            FormatsProvenance {
-                url: document.url.clone(),
-                version: cosmetic.map(|cosmetic| cosmetic.version.clone()),
-                removed,
-                removed_text,
-                share,
+    let read = cleaned_up.then(|| FormatsRead {
+        removed_fields,
+        provenance: measure.map(|measure| {
+            build_provenance(
+                document,
+                kept,
+                serialization,
+                extractor,
+                cosmetic,
+                work,
+                removal,
+                main_content_length,
                 measure,
-            }
-        });
-        FormatsRead {
-            removed_fields,
-            provenance,
-        }
+            )
+        }),
     });
-    (formats, read)
+    Ok((formats, read))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal provenance helper keeping read_with_resolve below clippy's line limit"
+)]
+fn build_provenance(
+    document: &SerializedDocument,
+    kept: Option<&ParsedHtml>,
+    serialization: Serialization,
+    extractor: &dyn Extractor,
+    cosmetic: Option<&Cosmetic>,
+    work: &CountedWork,
+    removal: Option<goodfetch_clean_up_rules::removal::Removal>,
+    main_content_length: Option<usize>,
+    measure: ShareMeasure,
+) -> FormatsProvenance {
+    let of = |html| Document {
+        html,
+        url: &document.url,
+        base_url: &document.base_url,
+        serialization,
+    };
+    let (removed, removed_text, share) = match removal {
+        Some(removal) if !removal.removed.is_empty() => {
+            let share = main_content_length.map(|after| {
+                let before = match measure {
+                    ShareMeasure::Estimate => removal.removed_text + after,
+                    ShareMeasure::Exact => match kept {
+                        Some(kept) => goodfetch_extractor::main_content_length_of(
+                            &of(&document.html),
+                            kept,
+                            extractor,
+                            work,
+                        ),
+                        None => goodfetch_extractor::main_content_length(
+                            &of(&document.html),
+                            extractor,
+                            work,
+                        ),
+                    },
+                };
+                Share::of(before, after)
+            });
+            (removal.removed, removal.removed_text, share)
+        }
+        Some(_) | None => (Vec::new(), 0, None),
+    };
+    FormatsProvenance {
+        url: document.url.clone(),
+        version: cosmetic.map(|cosmetic| cosmetic.version.clone()),
+        removed,
+        removed_text,
+        share,
+        measure,
+    }
 }
 
 /// Whether `request` reads nothing of the page, so that reading it needs

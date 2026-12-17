@@ -85,13 +85,57 @@ fn shell_platform_folder() -> Option<String> {
     Some(format!("{CHROME_HEADLESS_SHELL}-{platform}"))
 }
 
+/// Distribution Chromium candidate paths checked on Linux platforms where
+/// Chrome for Testing has no build (`aarch64` and `musl`; matches
+/// `goodfetch-engine/src/browser_cache/platform.rs`).
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_env = "musl")))]
+const DISTRIBUTION_CHROMIUM_CANDIDATES: &[&str] = &[
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "/usr/lib/chromium/chromium",
+];
+
+#[cfg(any(
+    all(target_os = "linux", any(target_arch = "aarch64", target_env = "musl")),
+    test
+))]
+fn distribution_chromium_executable_in(candidates: &[&Path]) -> Option<PathBuf> {
+    candidates
+        .iter()
+        .find(|path| path.is_file())
+        .map(|path| (*path).to_owned())
+}
+
+/// First installed distribution Chromium executable on Linux platforms where
+/// the engine launches distribution Chromium instead of Chrome for Testing
+/// (`aarch64` and `musl`). Returns `None` on platforms with a pinned Chrome
+/// for Testing build.
+fn distribution_chromium_executable() -> Option<PathBuf> {
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_env = "musl")))]
+    {
+        let paths: Vec<&Path> = DISTRIBUTION_CHROMIUM_CANDIDATES
+            .iter()
+            .map(Path::new)
+            .collect();
+        distribution_chromium_executable_in(&paths)
+    }
+    #[cfg(not(all(target_os = "linux", any(target_arch = "aarch64", target_env = "musl"))))]
+    {
+        None
+    }
+}
+
 /// The folder Chrome for Testing's archive unpacks to on this platform.
 fn platform_folder() -> Option<&'static str> {
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         Some("chrome-mac-arm64")
     } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
         Some("chrome-mac-x64")
-    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    } else if cfg!(all(
+        target_os = "linux",
+        target_env = "gnu",
+        target_arch = "x86_64"
+    )) {
         Some("chrome-linux64")
     } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
         Some("chrome-win64")
@@ -202,6 +246,12 @@ pub fn chrome_for_testing_dumping_dom(
     switches: &[&str],
     url: &str,
 ) -> io::Result<Process> {
+    if platform_folder().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            BrowserCacheError::NoBuild.to_string(),
+        ));
+    }
     let mut command = env.process_command(chrome_headless(cache));
     command.args([
         "--headless",
@@ -252,6 +302,12 @@ pub fn chrome_for_testing_debugged(
     profile: &Path,
     switches: impl IntoIterator<Item: AsRef<OsStr>>,
 ) -> io::Result<DebuggedBrowser> {
+    if platform_folder().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            BrowserCacheError::NoBuild.to_string(),
+        ));
+    }
     let mut command = env.process_command(chrome_headless(cache));
     command
         .args([
@@ -384,14 +440,44 @@ fn entry(cache: &Path, name: &str) -> PathBuf {
 /// A Browser cache at `root` holding the pinned Chrome for Testing build,
 /// as [`browser_cache`] describes it, its files linked from Playwright's or
 /// from the build's copy in `tests_folder`, and its headless shell too
-/// where the tests run with no GUI session; `root`.
+/// where the tests run with no GUI session; `root`. On Linux `arm64` and
+/// `musl` hosts where Chrome for Testing has no build (or Playwright's build
+/// is absent) and the distribution's Chromium is installed, creates and
+/// returns the empty cache folder as a no-op so engine callers run against
+/// distribution Chromium (`goodfetch-engine/src/browser_cache/platform.rs`).
 fn chrome_for_testing_at(root: PathBuf, tests_folder: &Path) -> Result<PathBuf, BrowserCacheError> {
-    let platform = platform_folder().ok_or(BrowserCacheError::NoBuild)?;
     let variables = Variables::from_process();
-    let source = playwright_browsers(&variables)
+    chrome_for_testing_at_with(
+        root,
+        tests_folder,
+        &variables,
+        platform_folder(),
+        distribution_chromium_executable().as_deref(),
+    )
+}
+
+fn chrome_for_testing_at_with(
+    root: PathBuf,
+    tests_folder: &Path,
+    variables: &Variables,
+    platform: Option<&str>,
+    distribution_chromium: Option<&Path>,
+) -> Result<PathBuf, BrowserCacheError> {
+    let Some(platform) = platform else {
+        if distribution_chromium.is_some() {
+            fs::create_dir_all(&root)?;
+            return Ok(root);
+        }
+        return Err(BrowserCacheError::NoBuild);
+    };
+    let source = playwright_browsers(variables)
         .unwrap_or_default()
         .join(format!("chromium-{PLAYWRIGHT_REVISION}"))
         .join(platform);
+    if !source.is_dir() && distribution_chromium.is_some() {
+        fs::create_dir_all(&root)?;
+        return Ok(root);
+    }
     lay_out_entry(&root, tests_folder, CHROME_FOR_TESTING, &source, platform)?;
     if variables.no_gui_session() {
         headless_shell_at(&root, tests_folder)?;

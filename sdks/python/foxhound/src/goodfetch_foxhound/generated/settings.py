@@ -362,6 +362,14 @@ class ConnectionCleanUpSettings(TypedDict):
     """
 
 
+_CodeSourcesEntryKeywords = TypedDict(
+    "_CodeSourcesEntryKeywords",
+    {
+        "from": NotRequired[str | None],
+    },
+)
+
+
 class CodeSourcesImap(TypedDict):
     """An IMAP mailbox, reading recent messages over TCP or TLS."""
 
@@ -478,15 +486,24 @@ class CodeSourcesTwilio(TypedDict):
     type: Literal["twilio"]
 
 
-CodeSourcesEntry = TypedDict(
-    "CodeSourcesEntry",
-    {
-        "from": NotRequired[str | None],
-        "kind": CodeSourcesImap | CodeSourcesGmail | CodeSourcesMicrosoftGraph | CodeSourcesWebhook | CodeSourcesEndpoint | CodeSourcesTwilio,
-        "pattern": NotRequired[str | None],
-        "window": NotRequired[int],
-    },
-)
+class CodeSourcesEntry(_CodeSourcesEntryKeywords):
+    """One configured email or SMS two-factor code source (`code_sources.<name>`,
+    ADRs 0006 and 0092).
+    """
+
+    kind: CodeSourcesImap | CodeSourcesGmail | CodeSourcesMicrosoftGraph | CodeSourcesWebhook | CodeSourcesEndpoint | CodeSourcesTwilio
+    """How one-time codes are fetched from this source."""
+
+    pattern: NotRequired[str | None]
+    """Optional regular expression extracting the one-time code (capture group
+    1 if present, else the full match). Defaults to a 4-to-8-digit code.
+    """
+
+    window: NotRequired[int]
+    """How long around the login attempt a code is accepted, in whole
+    milliseconds (ADR 0080); defaults to 5 minutes (`300000`).
+    """
+
 
 class ConnectionConnectionSettings(TypedDict):
     """The `connection` settings of `FoxhoundSettings`."""
@@ -546,6 +563,42 @@ class ConnectionContentSettings(TypedDict):
 
     `content.extractor`.
     """
+
+
+class ConnectionCrawlYieldSettings(TypedDict):
+    """The `crawl.yield` settings of `FoxhoundSettings`."""
+
+    eligibility: NotRequired[str]
+    """Deterministic eligibility filter for `crawl.yield.min_documents`: `committed`, `non_empty`, `label:<l1[,l2]>`, or `fields:<f1[,f2]>`. Fixed for the Run.
+
+    `crawl.yield.eligibility`.
+    """
+
+    min_documents: NotRequired[int | None]
+    """Optional minimum number of distinct qualifying documents a crawl must commit to pass its Success check. Fixed for the Run; absent (`null`) disables yield tracking with zero overhead.
+
+    `crawl.yield.min_documents`.
+    """
+
+    normalize_url: NotRequired[Literal["canonical", "strip_query", "exact"]]
+    """How each committed document's final URL is normalized before counting distinct documents for `crawl.yield.min_documents`: `canonical`, `strip_query`, or `exact`. Fixed for the Run.
+
+    `crawl.yield.normalize_url`.
+    """
+
+    output: NotRequired[str]
+    """Which committed output qualifies a document for `crawl.yield.min_documents`: `records` (any Dataset Record), `dataset:<name>` (Records in that declared Dataset), or `documents` (any committed succeeded page). Fixed for the Run.
+
+    `crawl.yield.output`.
+    """
+
+
+_ConnectionCrawlSettingsKeywords = TypedDict(
+    "_ConnectionCrawlSettingsKeywords",
+    {
+        "yield": NotRequired[ConnectionCrawlYieldSettings],
+    },
+)
 
 
 class ConnectionCrawlAnalysisSettings(TypedDict):
@@ -1110,7 +1163,7 @@ class ConnectionCrawlTrapLinksSettings(TypedDict):
     """
 
 
-class ConnectionCrawlSettings(TypedDict):
+class ConnectionCrawlSettings(_ConnectionCrawlSettingsKeywords):
     """The `crawl` settings of `FoxhoundSettings`."""
 
     analysis: NotRequired[ConnectionCrawlAnalysisSettings]
@@ -3981,6 +4034,42 @@ class RunContentSettings(TypedDict):
     """
 
 
+class RunCrawlYieldSettings(TypedDict):
+    """The `crawl.yield` settings of `CrawlSettings`."""
+
+    eligibility: NotRequired[str]
+    """Deterministic eligibility filter for `crawl.yield.min_documents`: `committed`, `non_empty`, `label:<l1[,l2]>`, or `fields:<f1[,f2]>`. Fixed for the Run.
+
+    `crawl.yield.eligibility`.
+    """
+
+    min_documents: NotRequired[int | None]
+    """Optional minimum number of distinct qualifying documents a crawl must commit to pass its Success check. Fixed for the Run; absent (`null`) disables yield tracking with zero overhead.
+
+    `crawl.yield.min_documents`.
+    """
+
+    normalize_url: NotRequired[Literal["canonical", "strip_query", "exact"]]
+    """How each committed document's final URL is normalized before counting distinct documents for `crawl.yield.min_documents`: `canonical`, `strip_query`, or `exact`. Fixed for the Run.
+
+    `crawl.yield.normalize_url`.
+    """
+
+    output: NotRequired[str]
+    """Which committed output qualifies a document for `crawl.yield.min_documents`: `records` (any Dataset Record), `dataset:<name>` (Records in that declared Dataset), or `documents` (any committed succeeded page). Fixed for the Run.
+
+    `crawl.yield.output`.
+    """
+
+
+_RunCrawlSettingsKeywords = TypedDict(
+    "_RunCrawlSettingsKeywords",
+    {
+        "yield": NotRequired[RunCrawlYieldSettings],
+    },
+)
+
+
 class RunCrawlAnalysisSettings(TypedDict):
     """The `crawl.analysis` settings of `CrawlSettings`."""
 
@@ -4245,7 +4334,7 @@ class RunCrawlTrapLinksSettings(TypedDict):
     """
 
 
-class RunCrawlSettings(TypedDict):
+class RunCrawlSettings(_RunCrawlSettingsKeywords):
     """The `crawl` settings of `CrawlSettings`."""
 
     analysis: NotRequired[RunCrawlAnalysisSettings]

@@ -3,7 +3,7 @@
 import type { CallOptions, Caller } from "@goodfetch/collie-client/generated";
 import { type EntryMarkers, warnExperimental } from "@goodfetch/collie-client/runtime";
 import type { PageResponse, RunParams } from "@goodfetch/collie-client/generated/types";
-import type { BatchAppendParams, BatchAppended, BatchDeliverParams, BatchDeliveriesPage, BatchRetried, BatchRetryParams, BatchSnapshotPage, BatchSnapshotParams, BatchStartParams, BatchStarted, CrawlMapParams, CrawlMapResult, CrawlReadParams, CrawlReadResult, CrawlRequestEnqueueLinksByClickingElementsParams, CrawlRequestEnqueueLinksParams, CrawlRequestEnqueueParams, CrawlRequestKeptResponseParams, CrawlRequestKeptResponses, CrawlRequestKeptResponsesParams, CrawlRequestLinks, CrawlRequestLinksParams, CrawlRequestOutcomes, CrawlRequestPushParams, CrawlRequestPushed, CrawlRunHandlerParams, CrawlRunHandlerResult, CrawlRunHookParams, CrawlRunHookResult, CrawlRunReport, CrawlStartParams, CrawlStarted, DatasetList, DatasetListParams, DatasetPage, DatasetPageParams, DatasetQueryParams, DatasetQueryResult, DatasetSearchPage, DatasetSearchParams, Enqueued, EnqueuedLinks, EnqueuedLinksByClickingElements, Export, ExportSaveAsParams, ExportSaved, ExportStreamParams, ExportStreamed, FailedRequests, RecordSearchParams, RecordSearchResult, RecordsRead, RejectedRecords, RetriedFailed, RunAddSeedParams, RunAddSeedsParams, RunExportParams, RunFailedRequestsParams, RunOutcomesParams, RunRecordsParams, RunRejectedRecordsParams, RunReportSoFar, RunRetryFailedParams, RunSeeds, RunSeedsAdded, RunSeedsParams, SampleCrawlParams, SampleCrawlResult, SinkDeliver, SinkDeliverParams, SinkList, SinkListParams, SinkProbe, SinkProbeParams } from "./types.ts";
+import type { BatchAppendParams, BatchAppended, BatchDeliverParams, BatchDeliveriesPage, BatchRetried, BatchRetryParams, BatchSnapshotPage, BatchSnapshotParams, BatchStartParams, BatchStarted, CrawlMapParams, CrawlMapResult, CrawlReadParams, CrawlReadResult, CrawlRequestEnqueueLinksByClickingElementsParams, CrawlRequestEnqueueLinksParams, CrawlRequestEnqueueParams, CrawlRequestKeptResponseParams, CrawlRequestKeptResponses, CrawlRequestKeptResponsesParams, CrawlRequestLinks, CrawlRequestLinksParams, CrawlRequestOutcomes, CrawlRequestPushParams, CrawlRequestPushed, CrawlRunHandlerParams, CrawlRunHandlerResult, CrawlRunHookParams, CrawlRunHookResult, CrawlRunReport, CrawlStartParams, CrawlStarted, DatasetList, DatasetListParams, DatasetPage, DatasetPageParams, DatasetQueryParams, DatasetQueryResult, DatasetSearchPage, DatasetSearchParams, Enqueued, EnqueuedLinks, EnqueuedLinksByClickingElements, Export, ExportSaveAsParams, ExportSaved, ExportStreamParams, ExportStreamed, FailedRequests, RecordSearchParams, RecordSearchResult, RecordsRead, RejectedRecords, RetriedFailed, RunAddSeedParams, RunAddSeedsParams, RunCompareQualityParams, RunCompareQualityResult, RunExportParams, RunExportStaticParams, RunFailedRequestsParams, RunOutcomesParams, RunRecordsParams, RunRejectedRecordsParams, RunReportSoFar, RunRetryFailedParams, RunSeeds, RunSeedsAdded, RunSeedsParams, SampleCrawlParams, SampleCrawlResult, SinkDeliver, SinkDeliverParams, SinkList, SinkListParams, SinkProbe, SinkProbeParams, StaticExport, StaticExportSaveAsParams, StaticExportSaved } from "./types.ts";
 import { warnDeprecatedSettings } from "./settings.ts";
 
 /** The params and result of each of Foxhound's operations. */
@@ -171,11 +171,23 @@ export interface FoxhoundOperationTypes {
    */
   "run.add_seeds": { params: RunAddSeedsParams; result: RunSeedsAdded };
   /**
+   * Compares field presence coverage, Record volume, blocked responses, unavailable responses, and page failures across a bounded history window of crawl Runs.
+   *
+   * @experimental
+   */
+  "run.compare_quality": { params: RunCompareQualityParams; result: RunCompareQualityResult };
+  /**
    * Writes a Dataset Export of committed Records in number order to the Run's folder (`export.save_as` / `export.stream` read it). Supports table, JSON/XML/feed, and typed formats, `gzip`/`zstd` compression, and `wall` filtering. Fails with `dataset_unknown`, `setting_invalid`, `file_write_failed`, or `sheet_capacity_exceeded`.
    *
    * @experimental
    */
   "run.export": { params: RunExportParams; result: Export };
+  /**
+   * Export a crawl Run's captures to a sanitized offline static HTML folder with hashes and missing report.
+   *
+   * @experimental
+   */
+  "run.export_static": { params: RunExportStaticParams; result: StaticExport };
   /**
    * Reads from a crawl's committed state the requests whose latest outcome is `failed`, and with `blocked` also `blocked`, each with that outcome: exactly those `run.retry_failed` re-admits with the same option. A skip is a decision and is never listed.
    *
@@ -240,6 +252,12 @@ export interface FoxhoundOperationTypes {
    * @experimental
    */
   "sink.probe": { params: SinkProbeParams; result: SinkProbe };
+  /**
+   * Publishes a staged static HTML Export folder whole or not at all (ADR 0116). An Attached engine stages a complete sibling folder and switches `path` directly; any other engine streams a framed bundle in `$/chunk` notifications of at most 64 KiB under `$/credit` for the SDK to stage and switch. Before replacement, bad paths raise `path_not_writable` and storage failures `file_write_failed` with prior output intact; a parent-folder sync failure after switch raises `file_write_failed` with `replaced: true` and `durability: "uncertain"`.
+   *
+   * @experimental
+   */
+  "static_export.save_as": { params: StaticExportSaveAsParams; result: StaticExportSaved };
 }
 
 const STABLE: EntryMarkers = Object.freeze({ experimental: false, deprecated: undefined });
@@ -274,7 +292,9 @@ export const foxhoundOperations: Readonly<Record<keyof FoxhoundOperationTypes, E
   "record.search": EXPERIMENTAL,
   "run.add_seed": EXPERIMENTAL,
   "run.add_seeds": EXPERIMENTAL,
+  "run.compare_quality": EXPERIMENTAL,
   "run.export": EXPERIMENTAL,
+  "run.export_static": EXPERIMENTAL,
   "run.failed_requests": EXPERIMENTAL,
   "run.outcomes": EXPERIMENTAL,
   "run.records": EXPERIMENTAL,
@@ -286,6 +306,7 @@ export const foxhoundOperations: Readonly<Record<keyof FoxhoundOperationTypes, E
   "sink.deliver": EXPERIMENTAL,
   "sink.list": EXPERIMENTAL,
   "sink.probe": EXPERIMENTAL,
+  "static_export.save_as": EXPERIMENTAL,
 };
 
 /** The name of each of Foxhound's operations in TypeScript form, which the runtime's own errors head a call with (ADR 0079's note of 2026-11-19). */
@@ -317,7 +338,9 @@ export const foxhoundOperationNames: Readonly<Record<keyof FoxhoundOperationType
   "record.search": "record.search",
   "run.add_seed": "run.addSeed",
   "run.add_seeds": "run.addSeeds",
+  "run.compare_quality": "run.compareQuality",
   "run.export": "run.export",
+  "run.export_static": "run.exportStatic",
   "run.failed_requests": "run.failedRequests",
   "run.outcomes": "run.outcomes",
   "run.records": "run.records",
@@ -329,6 +352,7 @@ export const foxhoundOperationNames: Readonly<Record<keyof FoxhoundOperationType
   "sink.deliver": "sink.deliver",
   "sink.list": "sink.list",
   "sink.probe": "sink.probe",
+  "static_export.save_as": "staticExport.saveAs",
 };
 
 /** The class of each of Foxhound's operations (ADR 0011): after a reconnect, a call in flight is sent again only when it is a read or an idempotent write (ADR 0079). */
@@ -360,7 +384,9 @@ export const foxhoundOperationClasses: Readonly<Record<keyof FoxhoundOperationTy
   "record.search": "read",
   "run.add_seed": "idempotent_write",
   "run.add_seeds": "idempotent_write",
+  "run.compare_quality": "read",
   "run.export": "idempotent_write",
+  "run.export_static": "idempotent_write",
   "run.failed_requests": "read",
   "run.outcomes": "read",
   "run.records": "read",
@@ -372,6 +398,7 @@ export const foxhoundOperationClasses: Readonly<Record<keyof FoxhoundOperationTy
   "sink.deliver": "idempotent_write",
   "sink.list": "read",
   "sink.probe": "idempotent_write",
+  "static_export.save_as": "idempotent_write",
 };
 
 /** Foxhound's operations that send a message, each an async method. */
@@ -660,6 +687,16 @@ export class FoxhoundOperations {
   }
 
   /**
+   * Compares field presence coverage, Record volume, blocked responses, unavailable responses, and page failures across a bounded history window of crawl Runs.
+   *
+   * @experimental
+   */
+  runCompareQuality(params: RunCompareQualityParams, options: CallOptions = {}): Promise<RunCompareQualityResult> {
+    warnExperimental("run.compare_quality");
+    return this.#caller.call("run.compare_quality", params, options);
+  }
+
+  /**
    * Writes a Dataset Export of committed Records in number order to the Run's folder (`export.save_as` / `export.stream` read it). Supports table, JSON/XML/feed, and typed formats, `gzip`/`zstd` compression, and `wall` filtering. Fails with `dataset_unknown`, `setting_invalid`, `file_write_failed`, or `sheet_capacity_exceeded`.
    *
    * @experimental
@@ -668,6 +705,16 @@ export class FoxhoundOperations {
     warnExperimental("run.export");
     warnDeprecatedSettings(params.settings);
     return this.#caller.call("run.export", params, options);
+  }
+
+  /**
+   * Export a crawl Run's captures to a sanitized offline static HTML folder with hashes and missing report.
+   *
+   * @experimental
+   */
+  runExportStatic(params: RunExportStaticParams, options: CallOptions = {}): Promise<StaticExport> {
+    warnExperimental("run.export_static");
+    return this.#caller.call("run.export_static", params, options);
   }
 
   /**
@@ -779,5 +826,15 @@ export class FoxhoundOperations {
     warnExperimental("sink.probe");
     warnDeprecatedSettings(params.settings);
     return this.#caller.call("sink.probe", params, {});
+  }
+
+  /**
+   * Publishes a staged static HTML Export folder whole or not at all (ADR 0116). An Attached engine stages a complete sibling folder and switches `path` directly; any other engine streams a framed bundle in `$/chunk` notifications of at most 64 KiB under `$/credit` for the SDK to stage and switch. Before replacement, bad paths raise `path_not_writable` and storage failures `file_write_failed` with prior output intact; a parent-folder sync failure after switch raises `file_write_failed` with `replaced: true` and `durability: "uncertain"`.
+   *
+   * @experimental
+   */
+  staticExportSaveAs(params: StaticExportSaveAsParams, options: CallOptions = {}): Promise<StaticExportSaved> {
+    warnExperimental("static_export.save_as");
+    return this.#caller.call("static_export.save_as", params, options);
   }
 }

@@ -18,6 +18,7 @@ use std::time::Duration;
 use goodfetch_protocol::catalog::{Product, SettingScope};
 use goodfetch_protocol::log::LogLevel;
 use goodfetch_protocol::page::{PageAttempt, PageId, SessionId};
+use goodfetch_protocol::response_cache::{REPLAY_NOT_ALLOWED, ReplayNotAllowedDetails};
 use goodfetch_protocol::run::{
     Lifecycle, RECORDING_INVALID, RECORDING_SAVE_AS, RUN_PROGRESS_READ, RUN_START, Recording,
     RecordingInvalidDetails, RecordingMode, RecordingSaveAsParams, RecordingSaved, RunId,
@@ -203,9 +204,9 @@ impl Start {
     ///
     /// ```no_run
     /// # async fn start(connection: goodfetch_collie_client::ClientConnection) -> Result<(), goodfetch_collie_client::Error> {
-    /// use goodfetch_protocol::run::{Recording, RecordingMode};
+    /// use goodfetch_protocol::run::Recording;
     ///
-    /// let recording = Recording { mode: RecordingMode::Replay, path: "site.warc".to_owned() };
+    /// let recording = Recording::replay("site.warc");
     /// let run = connection.start().recording(recording).await?;
     /// # Ok(())
     /// # }
@@ -366,52 +367,95 @@ fn daemon_record_path(core: &Core, recording: Option<&Recording>) -> Option<Path
         .map(|recording| PathBuf::from(&recording.path))
 }
 
-/// Reads a replay recording's bytes on a blocking thread of `core` (ADR 0105),
-/// or produces an empty replay recording on a `TestEngine` when none was named.
+/// Prepares a Response recording on the program's machine (ADR 0105, #4868):
+/// - `mode: "replay"`: reads the local WARC file and sends its Base64 bytes.
+/// - `mode: "strict_replay"`: local engines (Attached / local Daemon) read the
+///   resolved local path directly without IPC transfer; Exposed/remote Daemons
+///   refuse with `replay_not_allowed` unless `allow_remote_transfer: true` is
+///   explicitly set, in which case the file bytes are transferred explicitly.
+/// - absent on a `TestEngine`: produces an empty replay recording.
 async fn prepare_recording(
     core: &Core,
     recording: Option<Recording>,
 ) -> Result<(Option<Recording>, Option<String>), Error> {
-    let Some(recording) = recording else {
+    let Some(mut recording) = recording else {
         return Ok(if core.default_empty_replay() {
             (Some(Recording::replay("")), Some(String::new()))
         } else {
             (None, None)
         });
     };
-    if recording.mode != RecordingMode::Replay {
-        return Ok((Some(recording), None));
+    match recording.mode {
+        RecordingMode::Record => Ok((Some(recording), None)),
+        RecordingMode::StrictReplay => {
+            if core.is_exposed() {
+                if !recording.allow_remote_transfer {
+                    let details = serde_json::to_value(ReplayNotAllowedDetails {
+                        reason: Some("remote_transfer_not_allowed".to_owned()),
+                        setting: None,
+                        service: Some("remote_engine".to_owned()),
+                        layer: None,
+                        fix: Some(
+                            "Run strict replay locally, or set `allow_remote_transfer: true` on `recording` to explicitly transfer the archive."
+                                .to_owned(),
+                        ),
+                    })
+                    .ok()
+                    .and_then(|v| v.as_object().cloned())
+                    .unwrap_or_default();
+                    return Err(Error::of_protocol_details(
+                        &REPLAY_NOT_ALLOWED,
+                        "Strict replay refuses transferring a local Response recording to a remote engine unless `allow_remote_transfer: true` is explicitly set.".to_owned(),
+                        details,
+                    ));
+                }
+                let encoded = read_recording_bytes_base64(core, recording.path.clone()).await?;
+                Ok((Some(recording), Some(encoded)))
+            } else {
+                if !recording.path.is_empty()
+                    && Path::new(&recording.path).is_relative()
+                    && let Ok(cwd) = std::env::current_dir()
+                {
+                    recording.path = cwd.join(&recording.path).to_string_lossy().into_owned();
+                }
+                Ok((Some(recording), None))
+            }
+        }
+        RecordingMode::Replay => {
+            let encoded = read_recording_bytes_base64(core, recording.path.clone()).await?;
+            Ok((Some(recording), Some(encoded)))
+        }
     }
-    let path = recording.path.clone();
-    let encoded = core
-        .run_blocking(move || {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "runs on the Connection's tracked blocking thread pool, off the Tokio async worker (ADR 0060)"
-            )]
-            let bytes = std::fs::read(&path).map_err(|error| {
-                let reason = error.to_string();
-                let mut details = serde_json::to_value(&RecordingInvalidDetails {
-                    recording: path.clone(),
-                    reason: reason.clone(),
-                })
-                .ok()
-                .and_then(|v| v.as_object().cloned())
-                .unwrap_or_default();
-                details.insert(
-                    "fix".to_owned(),
-                    serde_json::Value::String("Record the file again, or name another.".to_owned()),
-                );
-                Error::of_protocol_details(
-                    &RECORDING_INVALID,
-                    format!("Could not read the Response recording `{path}`: {reason}"),
-                    details,
-                )
-            })?;
-            Ok(data_encoding::BASE64.encode(&bytes))
-        })
-        .await?;
-    Ok((Some(recording), Some(encoded)))
+}
+
+async fn read_recording_bytes_base64(core: &Core, path: String) -> Result<String, Error> {
+    core.run_blocking(move || {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "runs on the Connection's tracked blocking thread pool, off the Tokio async worker (ADR 0060)"
+        )]
+        let bytes = std::fs::read(&path).map_err(|error| {
+            let reason = error.to_string();
+            let mut details = serde_json::to_value(&RecordingInvalidDetails {
+                recording: path.clone(),
+                reason: reason.clone(),
+            })
+            .ok()
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+            details.insert(
+                "fix".to_owned(),
+                serde_json::Value::String("Record the file again, or name another.".to_owned()),
+            );
+            Error::of_protocol_details(
+                &RECORDING_INVALID,
+                format!("Could not read the Response recording `{path}`: {reason}"),
+                details,
+            )
+        })?;
+        Ok(data_encoding::BASE64.encode(&bytes))
+    })
+    .await
 }
 
 /// Starts a Run on `core` with `opener`, `params`, `detached`, `dispatch`,

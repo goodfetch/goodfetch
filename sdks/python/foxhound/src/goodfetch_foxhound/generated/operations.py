@@ -14,7 +14,7 @@ from .settings import DEPRECATED_SETTINGS
 
 if TYPE_CHECKING:
     from goodfetch_collie_client.generated.models import PageResponse, RunParams
-    from .models import BatchAppendParams, BatchAppended, BatchDeliverParams, BatchDeliveriesPage, BatchRetried, BatchRetryParams, BatchSnapshotPage, BatchSnapshotParams, BatchStartParams, BatchStarted, CrawlMapParams, CrawlMapResult, CrawlReadParams, CrawlReadResult, CrawlRequestEnqueueLinksByClickingElementsParams, CrawlRequestEnqueueLinksParams, CrawlRequestEnqueueParams, CrawlRequestKeptResponseParams, CrawlRequestKeptResponses, CrawlRequestKeptResponsesParams, CrawlRequestLinks, CrawlRequestLinksParams, CrawlRequestOutcomes, CrawlRequestPushParams, CrawlRequestPushed, CrawlRunHandlerParams, CrawlRunHandlerResult, CrawlRunHookParams, CrawlRunHookResult, CrawlRunReport, CrawlStartParams, CrawlStarted, DatasetList, DatasetListParams, DatasetPage, DatasetPageParams, DatasetQueryParams, DatasetQueryResult, DatasetSearchPage, DatasetSearchParams, Enqueued, EnqueuedLinks, EnqueuedLinksByClickingElements, Export, ExportSaveAsParams, ExportSaved, ExportStreamParams, ExportStreamed, FailedRequests, RecordSearchParams, RecordSearchResult, RecordsRead, RejectedRecords, RetriedFailed, RunAddSeedParams, RunAddSeedsParams, RunExportParams, RunFailedRequestsParams, RunOutcomesParams, RunRecordsParams, RunRejectedRecordsParams, RunReportSoFar, RunRetryFailedParams, RunSeeds, RunSeedsAdded, RunSeedsParams, SampleCrawlParams, SampleCrawlResult, SinkDeliver, SinkDeliverParams, SinkList, SinkListParams, SinkProbe, SinkProbeParams
+    from .models import BatchAppendParams, BatchAppended, BatchDeliverParams, BatchDeliveriesPage, BatchRetried, BatchRetryParams, BatchSnapshotPage, BatchSnapshotParams, BatchStartParams, BatchStarted, CrawlMapParams, CrawlMapResult, CrawlReadParams, CrawlReadResult, CrawlRequestEnqueueLinksByClickingElementsParams, CrawlRequestEnqueueLinksParams, CrawlRequestEnqueueParams, CrawlRequestKeptResponseParams, CrawlRequestKeptResponses, CrawlRequestKeptResponsesParams, CrawlRequestLinks, CrawlRequestLinksParams, CrawlRequestOutcomes, CrawlRequestPushParams, CrawlRequestPushed, CrawlRunHandlerParams, CrawlRunHandlerResult, CrawlRunHookParams, CrawlRunHookResult, CrawlRunReport, CrawlStartParams, CrawlStarted, DatasetList, DatasetListParams, DatasetPage, DatasetPageParams, DatasetQueryParams, DatasetQueryResult, DatasetSearchPage, DatasetSearchParams, Enqueued, EnqueuedLinks, EnqueuedLinksByClickingElements, Export, ExportSaveAsParams, ExportSaved, ExportStreamParams, ExportStreamed, FailedRequests, RecordSearchParams, RecordSearchResult, RecordsRead, RejectedRecords, RetriedFailed, RunAddSeedParams, RunAddSeedsParams, RunCompareQualityParams, RunCompareQualityResult, RunExportParams, RunExportStaticParams, RunFailedRequestsParams, RunOutcomesParams, RunRecordsParams, RunRejectedRecordsParams, RunReportSoFar, RunRetryFailedParams, RunSeeds, RunSeedsAdded, RunSeedsParams, SampleCrawlParams, SampleCrawlResult, SinkDeliver, SinkDeliverParams, SinkList, SinkListParams, SinkProbe, SinkProbeParams, StaticExport, StaticExportSaveAsParams, StaticExportSaved
 
 
 class AsyncFoxhoundOperations:
@@ -274,6 +274,15 @@ class AsyncFoxhoundOperations:
         from .models import RunSeedsAdded
         return result_of(RunSeedsAdded, await self._caller.call("run.add_seeds", params))
 
+    async def run_compare_quality(self, params: RunCompareQualityParams) -> RunCompareQualityResult:
+        """Compares field presence coverage, Record volume, blocked responses, unavailable responses, and page failures across a bounded history window of crawl Runs.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("run.compare_quality")
+        from .models import RunCompareQualityResult
+        return result_of(RunCompareQualityResult, await self._caller.call("run.compare_quality", params))
+
     async def run_export(self, params: RunExportParams) -> Export:
         """Writes a Dataset Export of committed Records in number order to the Run's folder (`export.save_as` / `export.stream` read it). Supports table, JSON/XML/feed, and typed formats, `gzip`/`zstd` compression, and `wall` filtering. Fails with `dataset_unknown`, `setting_invalid`, `file_write_failed`, or `sheet_capacity_exceeded`.
 
@@ -283,6 +292,15 @@ class AsyncFoxhoundOperations:
         warn_deprecated_settings(params.settings, DEPRECATED_SETTINGS)
         from .models import Export
         return result_of(Export, await self._caller.call("run.export", params))
+
+    async def run_export_static(self, params: RunExportStaticParams) -> StaticExport:
+        """Export a crawl Run's captures to a sanitized offline static HTML folder with hashes and missing report.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("run.export_static")
+        from .models import StaticExport
+        return result_of(StaticExport, await self._caller.call("run.export_static", params))
 
     async def run_failed_requests(self, params: RunFailedRequestsParams) -> FailedRequests:
         """Reads from a crawl's committed state the requests whose latest outcome is `failed`, and with `blocked` also `blocked`, each with that outcome: exactly those `run.retry_failed` re-admits with the same option. A skip is a decision and is never listed.
@@ -382,6 +400,15 @@ class AsyncFoxhoundOperations:
         warn_deprecated_settings(params.settings, DEPRECATED_SETTINGS)
         from .models import SinkProbe
         return result_of(SinkProbe, await self._caller.call("sink.probe", params))
+
+    async def static_export_save_as(self, params: StaticExportSaveAsParams) -> StaticExportSaved:
+        """Publishes a staged static HTML Export folder whole or not at all (ADR 0116). An Attached engine stages a complete sibling folder and switches `path` directly; any other engine streams a framed bundle in `$/chunk` notifications of at most 64 KiB under `$/credit` for the SDK to stage and switch. Before replacement, bad paths raise `path_not_writable` and storage failures `file_write_failed` with prior output intact; a parent-folder sync failure after switch raises `file_write_failed` with `replaced: true` and `durability: "uncertain"`.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("static_export.save_as")
+        from .models import StaticExportSaved
+        return result_of(StaticExportSaved, await self._caller.call("static_export.save_as", params))
 
 
 class FoxhoundOperations:
@@ -641,6 +668,15 @@ class FoxhoundOperations:
         from .models import RunSeedsAdded
         return result_of(RunSeedsAdded, self._caller.call("run.add_seeds", params))
 
+    def run_compare_quality(self, params: RunCompareQualityParams) -> RunCompareQualityResult:
+        """Compares field presence coverage, Record volume, blocked responses, unavailable responses, and page failures across a bounded history window of crawl Runs.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("run.compare_quality")
+        from .models import RunCompareQualityResult
+        return result_of(RunCompareQualityResult, self._caller.call("run.compare_quality", params))
+
     def run_export(self, params: RunExportParams) -> Export:
         """Writes a Dataset Export of committed Records in number order to the Run's folder (`export.save_as` / `export.stream` read it). Supports table, JSON/XML/feed, and typed formats, `gzip`/`zstd` compression, and `wall` filtering. Fails with `dataset_unknown`, `setting_invalid`, `file_write_failed`, or `sheet_capacity_exceeded`.
 
@@ -650,6 +686,15 @@ class FoxhoundOperations:
         warn_deprecated_settings(params.settings, DEPRECATED_SETTINGS)
         from .models import Export
         return result_of(Export, self._caller.call("run.export", params))
+
+    def run_export_static(self, params: RunExportStaticParams) -> StaticExport:
+        """Export a crawl Run's captures to a sanitized offline static HTML folder with hashes and missing report.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("run.export_static")
+        from .models import StaticExport
+        return result_of(StaticExport, self._caller.call("run.export_static", params))
 
     def run_failed_requests(self, params: RunFailedRequestsParams) -> FailedRequests:
         """Reads from a crawl's committed state the requests whose latest outcome is `failed`, and with `blocked` also `blocked`, each with that outcome: exactly those `run.retry_failed` re-admits with the same option. A skip is a decision and is never listed.
@@ -750,6 +795,15 @@ class FoxhoundOperations:
         from .models import SinkProbe
         return result_of(SinkProbe, self._caller.call("sink.probe", params))
 
+    def static_export_save_as(self, params: StaticExportSaveAsParams) -> StaticExportSaved:
+        """Publishes a staged static HTML Export folder whole or not at all (ADR 0116). An Attached engine stages a complete sibling folder and switches `path` directly; any other engine streams a framed bundle in `$/chunk` notifications of at most 64 KiB under `$/credit` for the SDK to stage and switch. Before replacement, bad paths raise `path_not_writable` and storage failures `file_write_failed` with prior output intact; a parent-folder sync failure after switch raises `file_write_failed` with `replaced: true` and `durability: "uncertain"`.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("static_export.save_as")
+        from .models import StaticExportSaved
+        return result_of(StaticExportSaved, self._caller.call("static_export.save_as", params))
+
 EXPERIMENTAL_OPERATIONS: Final[frozenset[str]] = frozenset({
     "batch.append",
     "batch.deliver",
@@ -778,7 +832,9 @@ EXPERIMENTAL_OPERATIONS: Final[frozenset[str]] = frozenset({
     "record.search",
     "run.add_seed",
     "run.add_seeds",
+    "run.compare_quality",
     "run.export",
+    "run.export_static",
     "run.failed_requests",
     "run.outcomes",
     "run.records",
@@ -789,6 +845,7 @@ EXPERIMENTAL_OPERATIONS: Final[frozenset[str]] = frozenset({
     "sink.deliver",
     "sink.list",
     "sink.probe",
+    "static_export.save_as",
 })
 """The operations outside semver until they are promoted (ADR 0030)."""
 
@@ -824,7 +881,9 @@ OPERATION_CLASSES: Final[Mapping[str, Literal["read", "idempotent_write", "effec
     "record.search": "read",
     "run.add_seed": "idempotent_write",
     "run.add_seeds": "idempotent_write",
+    "run.compare_quality": "read",
     "run.export": "idempotent_write",
+    "run.export_static": "idempotent_write",
     "run.failed_requests": "read",
     "run.outcomes": "read",
     "run.records": "read",
@@ -836,5 +895,6 @@ OPERATION_CLASSES: Final[Mapping[str, Literal["read", "idempotent_write", "effec
     "sink.deliver": "idempotent_write",
     "sink.list": "read",
     "sink.probe": "idempotent_write",
+    "static_export.save_as": "idempotent_write",
 }
 """The class of each operation (ADR 0011): after a reconnect, a call in flight is sent again only when it is a read or an idempotent write (ADR 0079)."""

@@ -24,7 +24,7 @@
 
 use goodfetch_engine::run::{
     checkpoint_interval, prepare_resumed_driver, run_error, run_layer, settings_error,
-    through_owner,
+    through_owner, verify_strict_replay_resume,
 };
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_state::RunState;
@@ -82,12 +82,24 @@ async fn retry_failed(
     }
     let failed = |error: RunError| run_error(error, &context);
     let blocked = params.blocked;
+    let run_id_for_check = params.run_id.clone();
     let waiting = context
         .runs()
         .reader(params.run_id.clone())
         .await
         .map_err(failed)?
-        .read(move |connection| readmittable(connection, blocked))
+        .read(move |connection| {
+            // Check interruption before returning a zero count (spec #4752, #4846):
+            // a Run whose state still says `running` with no live owner must be
+            // resumed before any retry check can claim 0 failures.
+            if matches!(
+                goodfetch_engine::run_state::run_row::lifecycle(connection),
+                Ok(Lifecycle::Running)
+            ) {
+                return Ok(Err(interrupted(&run_id_for_check)));
+            }
+            readmittable(connection, blocked)
+        })
         .await
         .map_err(failed)??;
     if waiting == 0 {
@@ -146,6 +158,14 @@ where
         })
         .await
         .map_err(|error| settings_error(&error, &context))?;
+    let recorded_recording = context.runs().recorded_recording(&run_id, None).await;
+    let preverified_recording = match recorded_recording.as_ref() {
+        Some(recording_val) => {
+            verify_strict_replay_resume(&run_id, recording_val, settings.resolved(), None, &context)
+                .await?
+        }
+        None => None,
+    };
     // Atomically claim any declarations kept by a prior `crawl.start` so at
     // most one concurrent reopen can authorize them (#3542). If reopening
     // fails before a driver starts, restore the claim for a subsequent retry.
@@ -176,6 +196,12 @@ where
     };
     match resumed {
         Resumed::New { run, kind, .. } => {
+            if let Some(replayed) = preverified_recording {
+                context
+                    .engine()
+                    .recordings()
+                    .attach(run.identity.id().clone(), replayed);
+            }
             let identity = &run.identity;
             // Until delivery the claim restores its declarations on drop.
             let driver =

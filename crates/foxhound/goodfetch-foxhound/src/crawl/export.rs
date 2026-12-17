@@ -15,6 +15,11 @@ use goodfetch_protocol::foxhound::export::{
     EXPORT_SAVE_AS, EXPORT_STREAM, Export as WireExport, ExportCompression, ExportFormat, ExportId,
     ExportSaveAsParams, ExportSaved, ExportStreamParams, RUN_EXPORT, RunExportParams,
 };
+use goodfetch_protocol::foxhound::static_export::{
+    RUN_EXPORT_STATIC, RunExportStaticParams, STATIC_EXPORT_SAVE_AS,
+    StaticExport as WireStaticExport, StaticExportSaveAsParams, StaticExportSaved,
+    StaticExportedFile, StaticMissingResource,
+};
 use goodfetch_protocol::run::RunId;
 use serde_json::Map;
 
@@ -251,6 +256,208 @@ impl IntoFuture for ExportDataset {
             }
             let descriptor = call.await?;
             Ok(Export::new(connection, descriptor))
+        })
+    }
+}
+
+/// A completed browsable static HTML folder Export of a crawl Run's retained
+/// captures (ADRs 0003, 0095, 0103 and 0116; spec #4758): carries its
+/// bounded snapshot summary, distinct `source_sha256` and `rewritten_sha256`
+/// file entries, missing-resource report, and [`StaticExport::save_as`] to
+/// place the complete folder at a path on the program's machine whole or not
+/// at all.
+#[derive(Clone, Debug)]
+pub struct StaticExport {
+    connection: ClientConnection,
+    descriptor: WireStaticExport,
+}
+
+impl StaticExport {
+    /// Wraps a completed wire descriptor with the connection that serves its
+    /// `static_export.save_as` calls.
+    pub(crate) fn new(connection: ClientConnection, descriptor: WireStaticExport) -> Self {
+        Self {
+            connection,
+            descriptor,
+        }
+    }
+
+    /// Its Export ID.
+    pub fn id(&self) -> &ExportId {
+        &self.descriptor.export_id
+    }
+
+    /// The run epoch of the Run's state it was written from (ADR 0003).
+    pub fn run_epoch(&self) -> u64 {
+        self.descriptor.run_epoch
+    }
+
+    /// Highest committed WARC sequence included in the bounded snapshot.
+    pub fn snapshot_sequence(&self) -> u64 {
+        self.descriptor.snapshot_sequence
+    }
+
+    /// Number of committed capture files read for the snapshot.
+    pub fn captured_files(&self) -> u64 {
+        self.descriptor.captured_files
+    }
+
+    /// Relative path to the entry HTML document inside the folder.
+    pub fn entry_point(&self) -> &str {
+        &self.descriptor.entry_point
+    }
+
+    /// Lowercase hex SHA-256 of `manifest.json`.
+    pub fn manifest_sha256(&self) -> &str {
+        &self.descriptor.manifest_sha256
+    }
+
+    /// Total bytes across all files in the static folder.
+    pub fn total_bytes(&self) -> u64 {
+        self.descriptor.total_bytes
+    }
+
+    /// Exported pages and assets with distinct source and rewritten hashes.
+    pub fn files(&self) -> &[StaticExportedFile] {
+        &self.descriptor.files
+    }
+
+    /// Missing or stripped dependencies reported without fetching.
+    pub fn missing(&self) -> &[StaticMissingResource] {
+        &self.descriptor.missing
+    }
+
+    /// Whether an Attached engine switched `path` directly during
+    /// `run.export_static`.
+    pub fn written(&self) -> bool {
+        self.descriptor.written
+    }
+
+    /// Publishes a staged static HTML Export folder whole or not at all
+    /// (ADR 0116). An Attached engine stages a complete sibling folder and
+    /// switches `path` directly; any other engine streams a framed bundle in
+    /// `$/chunk` notifications of at most 64 KiB under `$/credit` for the SDK
+    /// to stage and switch. Before replacement, bad paths raise
+    /// `path_not_writable` and storage failures `file_write_failed` with prior
+    /// output intact; a parent-folder sync failure after switch raises
+    /// `file_write_failed` with `replaced: true` and `durability: "uncertain"`.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// ```no_run
+    /// use std::path::Path;
+    /// use goodfetch_foxhound::{ConnectOptions, Crawl, Foxhound, Seed};
+    ///
+    /// # async fn save_static() -> Result<(), goodfetch_foxhound::Error> {
+    /// let foxhound = Foxhound::connect(ConnectOptions::default()).await?;
+    /// let mut crawl = Crawl::new();
+    /// let page = crawl.label::<()>("page")?;
+    /// crawl.handle(&page, |_ctx| async { Ok(()) })?;
+    /// let run = foxhound
+    ///     .start_crawl(&crawl, [Seed::new("https://shop.test/", &page, ())])
+    ///     .await?;
+    /// crawl.serve(&run).await?;
+    /// let export = run.export_static().await?;
+    /// export.save_as(Path::new("out/site")).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Once awaited: `path_not_writable` when `path` cannot hold a folder,
+    /// `file_write_failed` when storage fails, `closed` once the connection
+    /// has ended, or the engine's error.
+    pub fn save_as(&self, path: impl AsRef<Path>) -> SaveFile<StaticExportSaved> {
+        self.connection.save_folder(
+            STATIC_EXPORT_SAVE_AS.name,
+            &StaticExportSaveAsParams {
+                export_id: self.descriptor.export_id.clone(),
+                path: None,
+            },
+            path.as_ref(),
+            "save_as",
+        )
+    }
+}
+
+/// The call that builds a browsable static HTML folder Export of a crawl
+/// Run's retained captures, built by
+/// [`CrawlRun::export_static`](crate::CrawlRun::export_static): nothing is
+/// sent until it is awaited.
+#[derive(Debug)]
+#[must_use = "a static export sends nothing until it is awaited"]
+pub struct ExportStatic {
+    connection: ClientConnection,
+    params: RunExportStaticParams,
+    timeout: Option<Duration>,
+}
+
+impl ExportStatic {
+    /// Prepares a static HTML folder export of `run_id`.
+    pub(crate) fn new(connection: ClientConnection, run_id: RunId) -> Self {
+        Self {
+            connection,
+            params: RunExportStaticParams {
+                run_id,
+                path: None,
+                include_assets: None,
+                max_pages: None,
+                max_bytes: None,
+            },
+            timeout: None,
+        }
+    }
+
+    /// Sets a direct destination folder path for an Attached engine; omitted
+    /// by default so the bundle is staged for [`StaticExport::save_as`].
+    pub fn path(mut self, path: impl AsRef<Path>) -> Self {
+        self.params.path = Some(path.as_ref().to_string_lossy().into_owned());
+        self
+    }
+
+    /// Controls whether captured non-HTML assets are included (default `true`).
+    pub fn include_assets(mut self, include_assets: bool) -> Self {
+        self.params.include_assets = Some(include_assets);
+        self
+    }
+
+    /// Caps the number of HTML pages included in the static folder.
+    pub fn max_pages(mut self, max_pages: u64) -> Self {
+        self.params.max_pages = Some(max_pages);
+        self
+    }
+
+    /// Caps the total captured bytes included in the static folder.
+    pub fn max_bytes(mut self, max_bytes: u64) -> Self {
+        self.params.max_bytes = Some(max_bytes);
+        self
+    }
+
+    /// Bounds the wait for `run.export_static` to answer.
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+}
+
+impl IntoFuture for ExportStatic {
+    type Output = Result<StaticExport, Error>;
+    type IntoFuture = Reply<StaticExport>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        let Self {
+            connection,
+            params,
+            timeout,
+        } = self;
+        Box::pin(async move {
+            let mut call = connection.call::<WireStaticExport>(RUN_EXPORT_STATIC.name, &params);
+            if let Some(timeout) = timeout {
+                call = call.timeout(timeout);
+            }
+            let descriptor = call.await?;
+            Ok(StaticExport::new(connection, descriptor))
         })
     }
 }

@@ -841,6 +841,77 @@ pub mod crawl {
             ],
         );
     }
+
+    /// The `crawl.yield.*` settings.
+    pub mod r#yield {
+
+        /// Deterministic eligibility filter for `crawl.yield.min_documents`: `committed`, `non_empty`, `label:<l1[,l2]>`, or `fields:<f1[,f2]>`. Fixed for the Run.
+        ///
+        /// `crawl.yield.eligibility`.
+        pub const ELIGIBILITY: crate::settings::Setting<String> = crate::settings::Setting::new(
+            "crawl.yield.eligibility",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+            ],
+        );
+
+        /// Optional minimum number of distinct qualifying documents a crawl must commit to pass its Success check. Fixed for the Run; absent (`null`) disables yield tracking with zero overhead.
+        ///
+        /// `crawl.yield.min_documents`. `None` clears it.
+        pub const MIN_DOCUMENTS: crate::settings::Setting<Option<u64>> =
+            crate::settings::Setting::new(
+                "crawl.yield.min_documents",
+                &[
+                    ::goodfetch_protocol::catalog::SettingScope::Connection,
+                    ::goodfetch_protocol::catalog::SettingScope::Run,
+                ],
+            );
+
+        /// How each committed document's final URL is normalized before counting distinct documents for `crawl.yield.min_documents`: `canonical`, `strip_query`, or `exact`. Fixed for the Run.
+        ///
+        /// `crawl.yield.normalize_url`.
+        pub const NORMALIZE_URL: crate::settings::Setting<NormalizeUrl> =
+            crate::settings::Setting::new(
+                "crawl.yield.normalize_url",
+                &[
+                    ::goodfetch_protocol::catalog::SettingScope::Connection,
+                    ::goodfetch_protocol::catalog::SettingScope::Run,
+                ],
+            );
+
+        /// Which committed output qualifies a document for `crawl.yield.min_documents`: `records` (any Dataset Record), `dataset:<name>` (Records in that declared Dataset), or `documents` (any committed succeeded page). Fixed for the Run.
+        ///
+        /// `crawl.yield.output`.
+        pub const OUTPUT: crate::settings::Setting<String> = crate::settings::Setting::new(
+            "crawl.yield.output",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+            ],
+        );
+
+        /// A word a setting of this module takes, as the catalog spells it.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum NormalizeUrl {
+            /// `canonical`.
+            Canonical,
+            /// `strip_query`.
+            StripQuery,
+            /// `exact`.
+            Exact,
+        }
+
+        impl ::goodfetch_protocol::catalog::SettingWord for NormalizeUrl {
+            fn word(&self) -> &'static str {
+                match self {
+                    Self::Canonical => "canonical",
+                    Self::StripQuery => "strip_query",
+                    Self::Exact => "exact",
+                }
+            }
+        }
+    }
 }
 
 /// The `dataset.*` settings.

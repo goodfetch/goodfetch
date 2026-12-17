@@ -667,6 +667,32 @@ export interface FoxhoundSettings {
        */
       readonly avoid?: boolean;
     };
+    readonly yield?: {
+      /**
+       * Deterministic eligibility filter for `crawl.yield.min_documents`: `committed`, `non_empty`, `label:<l1[,l2]>`, or `fields:<f1[,f2]>`. Fixed for the Run.
+       *
+       * `crawl.yield.eligibility`.
+       */
+      readonly eligibility?: string;
+      /**
+       * Optional minimum number of distinct qualifying documents a crawl must commit to pass its Success check. Fixed for the Run; absent (`null`) disables yield tracking with zero overhead.
+       *
+       * `crawl.yield.min_documents`.
+       */
+      readonly minDocuments?: number | null;
+      /**
+       * How each committed document's final URL is normalized before counting distinct documents for `crawl.yield.min_documents`: `canonical`, `strip_query`, or `exact`. Fixed for the Run.
+       *
+       * `crawl.yield.normalize_url`.
+       */
+      readonly normalizeURL?: "canonical" | "strip_query" | "exact";
+      /**
+       * Which committed output qualifies a document for `crawl.yield.min_documents`: `records` (any Dataset Record), `dataset:<name>` (Records in that declared Dataset), or `documents` (any committed succeeded page). Fixed for the Run.
+       *
+       * `crawl.yield.output`.
+       */
+      readonly output?: string;
+    };
   };
   readonly dataset?: {
     readonly query?: {
@@ -2676,6 +2702,32 @@ export interface CrawlSettings {
        * `crawl.trap_links.avoid`.
        */
       readonly avoid?: boolean;
+    };
+    readonly yield?: {
+      /**
+       * Deterministic eligibility filter for `crawl.yield.min_documents`: `committed`, `non_empty`, `label:<l1[,l2]>`, or `fields:<f1[,f2]>`. Fixed for the Run.
+       *
+       * `crawl.yield.eligibility`.
+       */
+      readonly eligibility?: string;
+      /**
+       * Optional minimum number of distinct qualifying documents a crawl must commit to pass its Success check. Fixed for the Run; absent (`null`) disables yield tracking with zero overhead.
+       *
+       * `crawl.yield.min_documents`.
+       */
+      readonly minDocuments?: number | null;
+      /**
+       * How each committed document's final URL is normalized before counting distinct documents for `crawl.yield.min_documents`: `canonical`, `strip_query`, or `exact`. Fixed for the Run.
+       *
+       * `crawl.yield.normalize_url`.
+       */
+      readonly normalizeURL?: "canonical" | "strip_query" | "exact";
+      /**
+       * Which committed output qualifies a document for `crawl.yield.min_documents`: `records` (any Dataset Record), `dataset:<name>` (Records in that declared Dataset), or `documents` (any committed succeeded page). Fixed for the Run.
+       *
+       * `crawl.yield.output`.
+       */
+      readonly output?: string;
     };
   };
   readonly dataset?: {

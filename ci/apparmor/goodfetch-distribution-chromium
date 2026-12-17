@@ -1,0 +1,18 @@
+# Installed by ci/os-services.sh setup and ci/host/distribution-chromium.sh on
+# a host whose AppArmor restricts unprivileged user namespaces (Ubuntu 23.10
+# and later, its hosted runners included): lets the distribution's Chromium
+# start Chromium's namespace sandbox on Linux arm64 and musl cells (ADR 0024,
+# ADR 0049). The restriction stays on for every other program, and no sysctl
+# changes.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile goodfetch-distribution-chromium /usr/lib/chromium/chromium flags=(unconfined) {
+  userns,
+  include if exists <local/goodfetch-distribution-chromium>
+}
+
+profile goodfetch-distribution-chromium-bin /usr/bin/chromium flags=(unconfined) {
+  userns,
+  include if exists <local/goodfetch-distribution-chromium-bin>
+}

@@ -953,18 +953,35 @@ pub(crate) async fn open_handler_replay(
     context: &CallContext,
 ) -> Result<Replayed, CallError> {
     if let Some(rec) = recording
-        && rec.mode != RecordingMode::Replay
+        && !matches!(
+            rec.mode,
+            RecordingMode::Replay | RecordingMode::StrictReplay
+        )
     {
         return Err(recording_invalid_error(
             &rec.path,
-            "crawl.run_handler only replays Response recordings; use mode `replay`",
+            "crawl.run_handler only replays Response recordings; use mode `replay` or `strict_replay`",
         ));
+    }
+    let strict = recording.is_some_and(|rec| rec.mode == RecordingMode::StrictReplay);
+    if let Some(rec) = recording
+        && strict
+    {
+        goodfetch_engine::run::validate_strict_replay_for_context(
+            settings,
+            rec.allow_remote_transfer,
+            None,
+            context,
+        )
+        .await?;
     }
     if recording_bytes.is_some() || recording.is_some() {
         let display = recording.map_or("", |r| r.path.as_str());
-        return open_replay_bytes_or_path(display, recording_bytes, settings, context).await;
+        return open_replay_bytes_or_path(display, recording_bytes, settings, context)
+            .await
+            .map(|replayed| replayed.with_strict(strict));
     }
-    Ok(context.engine().empty_replay())
+    Ok(context.engine().empty_replay().with_strict(strict))
 }
 
 fn seed_synthetic_work_item(

@@ -740,6 +740,15 @@ async fn gesture(
     acted
 }
 
+/// Maps a passage validation failure into a `PASSAGE_INVALID` call error.
+fn passage_invalid_error(details: &goodfetch_protocol::page::PassageInvalidDetails) -> CallError {
+    CallError::new(
+        &goodfetch_protocol::page::PASSAGE_INVALID,
+        details.message.clone(),
+        details,
+    )
+}
+
 /// Records a `page.formats` Provenance entry, marking it unguarded while
 /// external code (raw CDP session or Lent page) may read the page (ADR 0085).
 async fn record_formats_provenance(page: &OpenPage, mut entry: Value) {
@@ -2008,6 +2017,8 @@ impl BrowserPages for Opener {
             FormatsParams {
                 page_id: page_id.clone(),
                 formats: request,
+                resolve: None,
+                selection: None,
             },
             None,
         ))
@@ -3768,7 +3779,13 @@ impl Pages {
     ) -> Result<PageFormats, CallError> {
         if let Some(served) = self.product.document(&params.page_id) {
             return self
-                .served_formats(&params.page_id, params.formats, &served)
+                .served_formats(
+                    &params.page_id,
+                    params.formats,
+                    params.resolve.as_ref(),
+                    params.selection.as_ref(),
+                    &served,
+                )
                 .await;
         }
         let deadline = |page: &OpenPage| page.driver.navigation_deadline(None);
@@ -3783,14 +3800,30 @@ impl Pages {
                 page_reads::document(&cdp, page.run.identity.settings()),
             )
             .await?;
-        let request = params.formats;
+        self.read_browser_formats(&page, params, document).await
+    }
+
+    /// Reads requested formats from an already-serialized browser `document`,
+    /// running the built-in analysis pass and finishing through any configured
+    /// Extractor Plugin.
+    async fn read_browser_formats(
+        &self,
+        page: &OpenPage,
+        params: FormatsParams,
+        document: SerializedDocument,
+    ) -> Result<PageFormats, CallError> {
+        let (request, resolve, selection) = (params.formats, params.resolve, params.selection);
         let (_, session) = self.sessions.own_settings(&page.session)?;
         let resolved = page.run.identity.settings().map(RunSettings::resolved);
         let label = page.driver.value().extractor();
-        // An Extractor Plugin reads the main content of the page the same
-        // one read cleaned (spec #596).
-        let (plugin, read_request, raw) =
-            plugin_extractor::chosen(request, resolved, (&session, label), &page.settings)?;
+        let (plugin, read_request, raw) = plugin_extractor::chosen(
+            request,
+            resolve.as_ref(),
+            selection.as_ref(),
+            resolved,
+            (&session, label),
+            &page.settings,
+        )?;
         let extractor = extractor::chosen(resolved, (&session, label), &page.settings);
         let measure = page
             .run
@@ -3798,37 +3831,67 @@ impl Pages {
             .logs_provenance()
             .then(|| clean_up::ShareMeasure::of(resolved));
         let cosmetic = page.owner.interception().cosmetic();
+        let clean_up_version = cosmetic.as_ref().map(|c| c.version.clone());
         let hidden = page.owner.hiding().runner_hidden();
         let work = page.run.identity.metrics().counted_work().clone();
-        let ((formats, read), raw) = page
+        let resolve_needs_plugin =
+            plugin.is_some() && plugin_extractor::resolve_needs_main(resolve.as_ref());
+        let resolve_for_built_in = (!resolve_needs_plugin).then(|| resolve.clone()).flatten();
+        let selection_for_built_in = (plugin.is_none()
+            || request.passages_content() == goodfetch_protocol::page::MarkdownContent::Full)
+            .then(|| selection.clone())
+            .flatten();
+        let needs_plugin_digest = plugin.is_some()
+            && (((request.passages.is_some() || selection.is_some())
+                && request.passages_content() != goodfetch_protocol::page::MarkdownContent::Full)
+                || resolve_needs_plugin);
+        let (read_result, raw, source_digest) = page
             .run
             .identity
             .owner()
             .analysis(page.run.identity.metrics().counted_work(), move || {
                 let raw = raw.then(|| Serialization::Dom.as_content(&document.html));
-                let read = clean_up::read(clean_up::ReadRequest {
-                    document: &document,
-                    kept: None,
-                    serialization: Serialization::Dom,
-                    request: read_request,
-                    extractor: extractor.extractor(),
-                    measure,
-                    cosmetic: cosmetic.as_ref(),
-                    hidden: &hidden,
-                    work: &work,
-                });
-                (read, raw)
+                let source_digest = needs_plugin_digest
+                    .then(|| goodfetch_extractor::source_sha256(document.html.as_bytes()));
+                let read = clean_up::read_with_options(
+                    clean_up::ReadRequest {
+                        document: &document,
+                        kept: None,
+                        serialization: Serialization::Dom,
+                        request: read_request,
+                        extractor: extractor.extractor(),
+                        measure,
+                        cosmetic: cosmetic.as_ref(),
+                        hidden: &hidden,
+                        work: &work,
+                    },
+                    resolve_for_built_in.as_ref(),
+                    selection_for_built_in.as_ref(),
+                );
+                (read, raw, source_digest)
             })
             .await;
+        let (formats, read) = read_result.map_err(|details| passage_invalid_error(&details))?;
         if let Some(read) = read {
             page.owner
                 .interception()
                 .record_removed_fields(read.removed_fields());
             if let Some(entry) = read.entry(&params.page_id, Some(&page.session)) {
-                record_formats_provenance(&page, entry).await;
+                record_formats_provenance(page, entry).await;
             }
         }
-        plugin_extractor::answered(&page.run, plugin.as_deref(), request, formats, raw).await
+        plugin_extractor::answered(plugin_extractor::AnsweredInput {
+            run: &page.run,
+            plugin: plugin.as_deref(),
+            asked: request,
+            resolve,
+            selection,
+            read: formats,
+            raw,
+            source_digest,
+            clean_up_version,
+        })
+        .await
     }
 
     /// Reads `request` from a fetch-tier `served` document, using any
@@ -3837,13 +3900,17 @@ impl Pages {
         &self,
         page_id: &PageId,
         request: FormatsRequest,
+        resolve: Option<&goodfetch_protocol::page::PassageRef>,
+        selection: Option<&goodfetch_protocol::page::PassageSelection>,
         served: &crate::page_value::ServedDocument,
     ) -> Result<PageFormats, CallError> {
         let identity = &served.run.identity;
         tracing::Span::current().record("run_id", identity.id().as_str());
         // Formats read ahead in the document's hand-off answer a call
         // asking for them (issue 2189).
-        if let Some(ahead) = &served.formats
+        if resolve.is_none()
+            && selection.is_none()
+            && let Some(ahead) = &served.formats
             && let Some(formats) = ahead.answers(request)
         {
             served.removed_fields.record(ahead.removed_fields());
@@ -3866,9 +3933,11 @@ impl Pages {
             .trace
             .logs_provenance()
             .then(|| clean_up::ShareMeasure::of(resolved));
+        let reads_nothing =
+            clean_up::reads_nothing(&request) && resolve.is_none() && selection.is_none();
         // A request that reads nothing takes no cosmetic rule, so it
         // loads no Filter list (#2573).
-        let cosmetic = if clean_up::reads_nothing(&request) {
+        let cosmetic = if reads_nothing {
             None
         } else {
             self.interception
@@ -3876,25 +3945,31 @@ impl Pages {
                 .await
         };
         let work = identity.metrics().counted_work().clone();
+        let resolve_owned = resolve.cloned();
+        let selection_owned = selection.cloned();
         let read = move |kept: Option<&ParsedHtml>| {
-            clean_up::read(clean_up::ReadRequest {
-                document: &document,
-                kept,
-                serialization: Serialization::Served,
-                request,
-                extractor: extractor.extractor(),
-                measure,
-                cosmetic: cosmetic.as_ref(),
-                hidden: &[],
-                work: &work,
-            })
+            clean_up::read_with_options(
+                clean_up::ReadRequest {
+                    document: &document,
+                    kept,
+                    serialization: Serialization::Served,
+                    request,
+                    extractor: extractor.extractor(),
+                    measure,
+                    cosmetic: cosmetic.as_ref(),
+                    hidden: &[],
+                    work: &work,
+                },
+                resolve_owned.as_ref(),
+                selection_owned.as_ref(),
+            )
         };
         // A page whose handler's reads keep its untouched tree reads a
         // copy of it, on its owner (ADR 0138); any other parses it.
-        let (formats, read) = match &served.tree {
+        let read_result = match &served.tree {
             // A request that reads nothing of the page needs no tree
             // and no blocking thread (issue 2189).
-            _ if clean_up::reads_nothing(&request) => read(None),
+            _ if reads_nothing => read(None),
             // Its tree is gone only as its Run stops, or after a read
             // of it panicked.
             Some(tree) => tree
@@ -3906,6 +3981,7 @@ impl Pages {
                 identity.owner().analysis(counted, move || read(None)).await
             }
         };
+        let (formats, read) = read_result.map_err(|details| passage_invalid_error(&details))?;
         if let Some(read) = read {
             served.removed_fields.record(read.removed_fields());
             if let Some(entry) = read.entry(page_id, None) {

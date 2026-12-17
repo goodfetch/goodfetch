@@ -334,6 +334,13 @@ pub fn prune_html(doc: &Document, opts: &Options) {
             continue;
         }
 
+        if sel.attr("data-goodfetch-unavailable").is_some()
+            || sel.attr("data-page-unavailable").is_some()
+            || sel.attr("data-goodfetch-unavailable-id").is_some()
+        {
+            continue;
+        }
+
         let children = dom::children(&sel);
         let text = etree::text(&sel);
         let tail = etree::tail(&sel);

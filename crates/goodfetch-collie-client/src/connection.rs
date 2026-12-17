@@ -46,7 +46,7 @@ use crate::call_bounds::CallBounds;
 use crate::connect_timeout::{self, ConnectTimeout};
 use crate::error::Error;
 use crate::event_stream::EventStream;
-use crate::file_saving::{self, FileSaving};
+use crate::file_saving::{self, FileSaving, FolderSaving};
 use crate::handler::{HandlerCall, HandlerRequests, Streams};
 use crate::listener_queue::ListenerQueue;
 use crate::logging;
@@ -209,6 +209,9 @@ struct Inner {
     /// Whether this Connection reaches a Daemon (`Endpoint::Daemon` or
     /// `Endpoint::Exposed`) rather than an Attached or in-memory Linked engine.
     is_daemon: bool,
+    /// Whether this Connection reaches an Exposed (remote) Daemon rather than
+    /// a local engine (`Endpoint::Exposed`).
+    is_exposed: bool,
     /// Whether a close has returned, after which closing again does
     /// nothing, even when that close timed out with a task still running.
     closed: AtomicBool,
@@ -331,6 +334,7 @@ impl ClientConnection {
             listener_queue,
         );
         let is_daemon = matches!(endpoint, Endpoint::Daemon(_) | Endpoint::Exposed(_));
+        let is_exposed = matches!(endpoint, Endpoint::Exposed(_));
         let log_level = Arc::new(Mutex::new(hello.log_level.unwrap_or_default()));
         let connection = Self(Core(Arc::new(Inner {
             sender,
@@ -344,6 +348,7 @@ impl ClientConnection {
             log_level: Arc::clone(&log_level),
             project,
             is_daemon,
+            is_exposed,
             closed: AtomicBool::new(false),
             resolve_secret_declared: AtomicBool::new(false),
             default_empty_replay: AtomicBool::new(false),
@@ -568,6 +573,24 @@ impl ClientConnection {
         call: &str,
     ) -> SaveFile<T> {
         self.0.save_file(method, params, path, call)
+    }
+
+    /// The save of a static folder to the program's `path` through the call of
+    /// `method` with `params`, whose reply reads as `T`, which awaiting it
+    /// sends; `call` names the call the program made, which a failure's fix
+    /// names. An Attached engine receives the absolute path and switches it
+    /// directly under ADR 0116; a Daemon streams a `GFSE` framed folder bundle
+    /// in `$/chunk` notifications under `$/credit` and answers `written: false`,
+    /// which the Connection unpacks into a hidden sibling staging folder and
+    /// switches into place atomically on its tracker.
+    pub fn save_folder<T>(
+        &self,
+        method: &str,
+        params: &impl Serialize,
+        path: &Path,
+        call: &str,
+    ) -> SaveFile<T> {
+        self.0.save_folder(method, params, path, call)
     }
 
     /// Runs the blocking `work` on one of the Connection's tracked blocking
@@ -872,6 +895,10 @@ impl Core {
         self.0.is_daemon
     }
 
+    pub(crate) fn is_exposed(&self) -> bool {
+        self.0.is_exposed
+    }
+
     pub(crate) fn default_empty_replay(&self) -> bool {
         self.0.default_empty_replay.load(Ordering::Relaxed)
     }
@@ -899,12 +926,34 @@ impl Core {
         path: &Path,
         call: &str,
     ) -> SaveFile<T> {
+        self.save_with_kind(method, params, path, call, SaveKind::File)
+    }
+
+    pub(crate) fn save_folder<T>(
+        &self,
+        method: &str,
+        params: &impl Serialize,
+        path: &Path,
+        call: &str,
+    ) -> SaveFile<T> {
+        self.save_with_kind(method, params, path, call, SaveKind::Folder)
+    }
+
+    fn save_with_kind<T>(
+        &self,
+        method: &str,
+        params: &impl Serialize,
+        path: &Path,
+        call: &str,
+        kind: SaveKind,
+    ) -> SaveFile<T> {
         SaveFile {
             core: self.clone(),
             method: method.to_owned(),
             params: typed_params(method, params),
             path: path.to_owned(),
             call: call.to_owned(),
+            kind,
             timeout: None,
             reply: PhantomData,
         }
@@ -982,7 +1031,7 @@ impl Core {
         let result = match result? {
             Ok(value) => value,
             Err(error)
-                if saving.file.is_none()
+                if saving.sink.is_none()
                     && error.code() == ErrorCode::RUN_MOVED
                     && let Some(advertise_url) =
                         error.detail_text("advertise_url").map(str::to_owned)
@@ -1041,23 +1090,24 @@ impl Core {
             }
             Heard::Notified { method, params } if method == CHUNK => {
                 let bytes = decode_chunk(params)?;
-                let (given, path, call, file) = (
+                let (given, path, call, kind, sink) = (
                     saving.given.clone(),
                     saving.path.clone(),
                     saving.call.clone(),
-                    saving.file.take(),
+                    saving.kind,
+                    saving.sink.take(),
                 );
-                let file = self
+                let sink = self
                     .run_blocking(move || {
-                        let mut file = match file {
-                            Some(file) => file,
-                            None => FileSaving::create_at(&given, path, &call)?,
+                        let mut sink = match sink {
+                            Some(sink) => sink,
+                            None => SavingSink::create_at(kind, &given, path, &call)?,
                         };
-                        file.write(&bytes)?;
-                        Ok(file)
+                        sink.write(&bytes)?;
+                        Ok(sink)
                     })
                     .await?;
-                saving.file = Some(file);
+                saving.sink = Some(sink);
                 if let Some(id) = saving.id.get() {
                     saving.sender.credit(id, 1);
                 }
@@ -1068,18 +1118,19 @@ impl Core {
     }
 
     async fn finish(&self, mut saving: Saving) -> Result<(), Error> {
-        let (given, path, call, file) = (
+        let (given, path, call, kind, sink) = (
             saving.given.clone(),
             saving.path.clone(),
             saving.call.clone(),
-            saving.file.take(),
+            saving.kind,
+            saving.sink.take(),
         );
         self.run_blocking(move || {
-            let file = match file {
-                Some(file) => file,
-                None => FileSaving::create_at(&given, path, &call)?,
+            let sink = match sink {
+                Some(sink) => sink,
+                None => SavingSink::create_at(kind, &given, path, &call)?,
             };
-            file.finish()
+            sink.finish()
         })
         .await
     }
@@ -1230,17 +1281,52 @@ async fn open_transport(
     joined(opening.await)?
 }
 
-/// The save of a file to the program's path, whose reply reads as `T`.
-/// Nothing is sent until it is awaited.
+#[derive(Clone, Copy, Debug)]
+enum SaveKind {
+    File,
+    Folder,
+}
+
+#[derive(Debug)]
+enum SavingSink {
+    File(FileSaving),
+    Folder(FolderSaving),
+}
+
+impl SavingSink {
+    fn create_at(kind: SaveKind, given: &Path, path: PathBuf, call: &str) -> Result<Self, Error> {
+        match kind {
+            SaveKind::File => FileSaving::create_at(given, path, call).map(Self::File),
+            SaveKind::Folder => FolderSaving::create_at(given, &path, call).map(Self::Folder),
+        }
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        match self {
+            Self::File(file) => file.write(bytes),
+            Self::Folder(folder) => folder.write(bytes),
+        }
+    }
+
+    fn finish(self) -> Result<(), Error> {
+        match self {
+            Self::File(file) => file.finish(),
+            Self::Folder(folder) => folder.finish(),
+        }
+    }
+}
+
+/// The save of a file or folder to the program's path, whose reply reads as
+/// `T`. Nothing is sent until it is awaited.
 ///
 /// Awaiting it fails with `path_not_writable` or
 /// `file_write_failed` when the Connection cannot write the path,
-/// and with whatever the call fails with; none leaves a file beside the
-/// path or changes it.
+/// and with whatever the call fails with; none leaves a partial beside the
+/// path or changes it before replacement.
 ///
 /// # Cancel safety
 ///
-/// Dropping the future removes the file it was writing and stops the
+/// Dropping the future removes the partial it was writing and stops the
 /// engine's call with `$/cancel`; the path holds what it held before.
 #[must_use = "a save is sent only when it is awaited"]
 pub struct SaveFile<T> {
@@ -1249,6 +1335,7 @@ pub struct SaveFile<T> {
     params: Result<Value, Error>,
     path: PathBuf,
     call: String,
+    kind: SaveKind,
     timeout: Option<Duration>,
     reply: PhantomData<fn() -> T>,
 }
@@ -1288,6 +1375,7 @@ impl<T: DeserializeOwned + Send + 'static> IntoFuture for SaveFile<T> {
             params,
             path: given,
             call,
+            kind,
             timeout,
             reply: _,
         } = self;
@@ -1308,8 +1396,9 @@ impl<T: DeserializeOwned + Send + 'static> IntoFuture for SaveFile<T> {
                 given,
                 path,
                 call,
+                kind,
                 id: CallId::default(),
-                file: None,
+                sink: None,
                 sender: core.0.sender.clone(),
             };
             let result = core.saved(method, params, timeout, saving).await?;
@@ -1329,14 +1418,15 @@ fn decode_chunk(params: Value) -> Result<Vec<u8>, Error> {
 }
 
 /// A save under way: the path as given and resolved, the call that writes
-/// it, its id once admitted and the file it has started, if any chunk
-/// came. The Connection retires the id before delivering a reply.
+/// it, its target kind, its id once admitted and the partial it has started,
+/// if any chunk came. The Connection retires the id before delivering a reply.
 struct Saving {
     given: PathBuf,
     path: PathBuf,
     call: String,
+    kind: SaveKind,
     id: CallId,
-    file: Option<FileSaving>,
+    sink: Option<SavingSink>,
     sender: Sender,
 }
 

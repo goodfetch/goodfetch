@@ -367,6 +367,38 @@ impl PartialEq for Withheld {
 
 impl Eq for Withheld {}
 
+/// A missing `robots.txt` under `strict_replay`, preserving the original
+/// `response_not_recorded` message and details so callers raise
+/// `response_not_recorded` instead of synthesizing `404` (#4868).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MissingRecorded {
+    /// The `response_not_recorded` message.
+    pub message: String,
+    /// The `response_not_recorded` structured details object.
+    pub details: serde_json::Map<String, serde_json::Value>,
+}
+
+impl MissingRecorded {
+    /// Captures a `response_not_recorded` [`crate::call_error::CallError`].
+    #[must_use]
+    pub fn from_call_error(error: &crate::call_error::CallError) -> Self {
+        Self {
+            message: error.message().to_owned(),
+            details: error.details().cloned().unwrap_or_default(),
+        }
+    }
+
+    /// Reconstructs the non-retryable `response_not_recorded`
+    /// [`crate::call_error::CallError`].
+    #[must_use]
+    pub fn to_call_error(&self) -> crate::call_error::CallError {
+        crate::call_error::CallError::new(
+            &goodfetch_protocol::run::RESPONSE_NOT_RECORDED,
+            self.message.clone(),
+            &self.details,
+        )
+    }
+}
 /// What one fetch of an origin's robots.txt gave.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Fetched {
@@ -384,6 +416,9 @@ pub enum Fetched {
     /// Withheld unsent by a local failure (e.g. unavailable mandatory proxy
     /// Permit or cancellation): never cached and never blamed on the site.
     Withheld(Withheld),
+    /// Under `strict_replay`, `robots.txt` was absent from the Response
+    /// recording (`response_not_recorded`, #4868).
+    NotRecorded(Box<MissingRecorded>),
 }
 
 impl Fetched {
@@ -419,6 +454,9 @@ pub enum Answer {
     Unreachable(String),
     /// Withheld unsent by a local failure before reaching the site.
     Withheld(Withheld),
+    /// Under `strict_replay`, `robots.txt` was absent from the Response
+    /// recording (`response_not_recorded`, #4868).
+    NotRecorded(Box<MissingRecorded>),
 }
 
 impl Answer {
@@ -441,6 +479,7 @@ impl Answer {
             Self::Response { status, body } => Fetched::of_response(*status, body),
             Self::Unreachable(reason) => Fetched::Unreachable(reason.clone()),
             Self::Withheld(error) => Fetched::Withheld(error.clone()),
+            Self::NotRecorded(missing) => Fetched::NotRecorded(missing.clone()),
         }
     }
 
@@ -723,7 +762,7 @@ async fn keep(state: &RunState, location: &str, answer: &Answer) {
     let (status, body, unreachable) = match answer {
         Answer::Response { status, body } => (Some(*status), Some(body.clone()), None),
         Answer::Unreachable(reason) => (None, None, Some(reason.clone())),
-        Answer::Withheld(_) => return,
+        Answer::Withheld(_) | Answer::NotRecorded(_) => return,
     };
     if let Err(error) = state
         .write(move |connection| {

@@ -1,17 +1,57 @@
 //! Lossless Draft 2020-12 nullable `anyOf` compaction for MCP `inputSchema`s.
 //!
 //! Collapses `"anyOf": [T, {"type": "null"}]` into `"type": [T, "null"]` when
-//! `T` carries only type-scoped validation keywords (plus optional `"enum"`,
-//! appending `null`), both for inline schemas and for `$defs` entries used
-//! exclusively in nullable `anyOf` positions.
+//! `T` carries only type-scoped validation keywords (plus optional `"enum"` or
+//! `"const"`, folding into `"enum": [..., null]`), or appends
+//! `{"type": "null"}` to `oneOf` branches that exclude `null`, both for inline
+//! schemas and for `$defs` entries used exclusively in nullable `anyOf`
+//! positions.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value};
 
 use super::schema::{
-    NON_INTERACTING_ONE_OF_SIBLINGS, decode_defs_ref, walk_subschemas, walk_subschemas_mut,
+    decode_defs_ref, walk_resource_subschemas, walk_resource_subschemas_mut, walk_subschemas,
 };
+
+/// Outer keywords that do not interact semantically with a single `oneOf` or
+/// nullable `anyOf` branch when unwrapping/collapsing into its parent object.
+pub(super) const NON_INTERACTING_ONE_OF_SIBLINGS: &[&str] = &[
+    "$defs",
+    "$schema",
+    "title",
+    "description",
+    "deprecated",
+    "default",
+    "examples",
+    "$comment",
+];
+
+/// Draft 2020-12 resource, anchor, and dynamic-scope keywords that disqualify
+/// a single-use `$defs` entry from being inlined into its call site.
+const SINGLE_USE_DEF_FORBIDDEN_KEYWORDS: &[&str] = &[
+    "$id",
+    "$schema",
+    "$anchor",
+    "$dynamicAnchor",
+    "$dynamicRef",
+    "$defs",
+    "$vocabulary",
+];
+
+pub(super) fn def_has_forbidden_single_use_keyword(def: &Map<String, Value>) -> bool {
+    let mut forbidden = false;
+    walk_subschemas(def, true, &mut |sub| {
+        if SINGLE_USE_DEF_FORBIDDEN_KEYWORDS
+            .iter()
+            .any(|&key| sub.contains_key(key))
+        {
+            forbidden = true;
+        }
+    });
+    forbidden
+}
 
 /// Draft 2020-12 keywords that are either annotations or type-scoped validation
 /// keywords (ignored when the instance is `null`), allowing
@@ -59,7 +99,7 @@ const NULL_SAFE_BRANCH_KEYWORDS: &[&str] = &[
     "$comment",
 ];
 
-fn is_annotation_only_key(key: &str) -> bool {
+pub(super) fn is_annotation_only_key(key: &str) -> bool {
     matches!(
         key,
         "title"
@@ -124,13 +164,22 @@ fn is_nullable_collapsible_branch(obj: &Map<String, Value>) -> bool {
         Some(Value::Array(types)) => {
             !types.is_empty() && types.iter().all(|t| t.as_str().is_some())
         }
-        _ => false,
+        None => false,
+        Some(_) => return false,
     };
-    has_valid_type
-        && obj.keys().all(|k| {
-            NULL_SAFE_BRANCH_KEYWORDS.contains(&k.as_str())
-                || (k == "enum" && obj.get("enum").is_some_and(Value::is_array))
-        })
+    let has_const = obj.contains_key("const");
+    let has_enum = obj.contains_key("enum");
+    if has_const && has_enum {
+        return false;
+    }
+    if !has_valid_type && !has_const {
+        return false;
+    }
+    obj.keys().all(|k| {
+        NULL_SAFE_BRANCH_KEYWORDS.contains(&k.as_str())
+            || (k == "enum" && obj.get("enum").is_some_and(Value::is_array))
+            || k == "const"
+    })
 }
 
 fn make_nullable_in_place(target: &mut Map<String, Value>) {
@@ -161,7 +210,13 @@ fn make_nullable_in_place(target: &mut Map<String, Value>) {
         _ => {}
     }
 
-    if let Some(Value::Array(variants)) = target.get_mut("enum")
+    if let Some(const_val) = target.remove("const") {
+        let mut variants = vec![const_val];
+        if variants[0] != Value::Null {
+            variants.push(Value::Null);
+        }
+        target.insert("enum".to_owned(), Value::Array(variants));
+    } else if let Some(Value::Array(variants)) = target.get_mut("enum")
         && !variants.contains(&Value::Null)
     {
         variants.push(Value::Null);
@@ -170,8 +225,9 @@ fn make_nullable_in_place(target: &mut Map<String, Value>) {
 
 /// Collapses `"anyOf": [T, {"type": "null"}]` (in either order) into
 /// `"type": [T, "null"]` when `T` carries only type-scoped validation keywords
-/// (plus optional `"enum"`, to which `null` is appended) and the parent has no
-/// interacting sibling keywords.
+/// (plus optional `"enum"` or `"const"`, folding into `"enum": [..., null]`),
+/// or appends `{"type": "null"}` to null-excluding `oneOf` branches, provided
+/// the parent has no interacting sibling keywords.
 pub(super) fn collapse_nullable_any_of(map: &mut Map<String, Value>) {
     if !map
         .keys()
@@ -246,10 +302,10 @@ struct NullableRefUsage {
 
 /// Collapses `"anyOf": [{"$ref": "#/$defs/X"}, {"type": "null"}]` when `X` is
 /// nullable-collapsible and referenced exclusively in nullable `anyOf` sites:
-/// - single-use `X` is inlined directly as `"type": [T, "null"]` (saving both
-///   the `$defs` entry and the `anyOf` wrapper),
-/// - multi-use `X` is widened to `"type": [T, "null"]` in `$defs` and each
-///   `anyOf` site becomes `{"$ref": "#/$defs/X"}`.
+/// - single-use `X` is inlined directly in nullable form (saving both the
+///   `$defs` entry and the `anyOf` wrapper),
+/// - multi-use `X` (including null-excluding `oneOf` defs) is widened in place
+///   in `$defs` and each `anyOf` site becomes `{"$ref": "#/$defs/X"}`.
 pub(super) fn collapse_nullable_ref_any_of(schema: &mut Map<String, Value>) {
     for _ in 0..8 {
         if !collapse_nullable_ref_any_of_once(schema) {
@@ -264,7 +320,7 @@ fn collapse_nullable_ref_any_of_once(schema: &mut Map<String, Value>) -> bool {
     };
 
     let mut usages: BTreeMap<String, NullableRefUsage> = BTreeMap::new();
-    walk_subschemas(schema, true, &mut |sub| {
+    walk_resource_subschemas(schema, true, &mut |sub| {
         if let Some(def_name) = sub
             .get("$ref")
             .and_then(Value::as_str)
@@ -290,11 +346,11 @@ fn collapse_nullable_ref_any_of_once(schema: &mut Map<String, Value>) -> bool {
         if !is_nullable_collapsible_branch(def_obj) {
             continue;
         }
-        if usage.total_refs == 1 {
+        if usage.total_refs == 1 && !def_has_forbidden_single_use_keyword(def_obj) {
             let mut inlined = def_obj.clone();
             make_nullable_in_place(&mut inlined);
             inline_defs.insert(name.clone(), inlined);
-        } else if !is_nullable_collapsible_one_of(def_obj) {
+        } else {
             widen_defs.insert(name.clone());
         }
     }
@@ -311,7 +367,7 @@ fn collapse_nullable_ref_any_of_once(schema: &mut Map<String, Value>) -> bool {
         }
     }
 
-    walk_subschemas_mut(schema, true, &mut |sub| {
+    walk_resource_subschemas_mut(schema, true, &mut |sub| {
         let Some((def_name, raw_ref)) = nullable_ref_any_of_target(sub) else {
             return;
         };

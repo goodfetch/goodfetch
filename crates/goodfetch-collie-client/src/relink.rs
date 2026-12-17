@@ -207,6 +207,9 @@ impl Stream {
         };
         if let Some((params, after)) = params.as_object_mut().zip(after) {
             params.insert("after".to_owned(), after);
+            if matches!(self, Self::Records) {
+                params.remove("fresh");
+            }
         }
     }
 }
@@ -220,5 +223,27 @@ mod tests {
         let delays: Vec<u128> = [0, 1, 2, 5, 6, 40].map(|n| delay(n).as_millis()).into();
 
         assert_eq!(delays, [250, 500, 1000, 8000, 10_000, 10_000]);
+    }
+
+    #[test]
+    fn records_resume_drops_fresh_when_inserting_after() {
+        let mut params = serde_json::json!({
+            "run_id": "run-1",
+            "dataset": "pages",
+            "fresh": true,
+            "wall": false,
+        });
+
+        Stream::Records.resume(&mut params, 7, None);
+
+        assert_eq!(
+            params,
+            serde_json::json!({
+                "run_id": "run-1",
+                "dataset": "pages",
+                "after": 7,
+                "wall": false,
+            })
+        );
     }
 }

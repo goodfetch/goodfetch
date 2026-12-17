@@ -13,7 +13,7 @@ use rusqlite::trace::{TraceEvent, TraceEventCodes};
 use rusqlite::{Connection, OpenFlags};
 
 use super::Query;
-use super::gaps::{RecordsPage, read_through_checked};
+use super::gaps::{GapCheck, RecordsPage, read_through_checked};
 
 /// The `pages` Record numbered `number`, as the run file keeps it.
 const INSERT: &str = "INSERT INTO records VALUES ('pages', ?1, ?1, 'https://shop.test/', '2026-01-05T09:00:00Z', '{}', NULL, '{}')";
@@ -123,7 +123,7 @@ fn a_read_through_a_number_answers_its_page_and_whether_it_committed_from_one_st
             wall: None,
         },
         10,
-        true,
+        GapCheck::Always,
     )
     .unwrap()
     else {

@@ -1414,6 +1414,15 @@ impl<I> ReadRecords<I> {
         self.unsent = self.unsent.map(|read| read.after(after));
         self
     }
+
+    /// Requests a fresh read of the currently retained Records without
+    /// requiring unread prior Records to still be present, as
+    /// [`crate::ReadRecords::fresh`]. Cannot be combined with
+    /// [`ReadRecords::after`]. Set before the read is first iterated.
+    pub fn fresh(mut self) -> Self {
+        self.unsent = self.unsent.map(crate::ReadRecords::fresh);
+        self
+    }
 }
 
 impl<I: DeserializeOwned + Send + Sync + 'static> Iterator for ReadRecords<I> {

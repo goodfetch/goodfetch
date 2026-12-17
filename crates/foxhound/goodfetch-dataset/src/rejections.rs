@@ -86,8 +86,9 @@ pub(crate) fn write(
         "INSERT INTO rejected_records (dataset, number, work_item, data, rejection)
          VALUES (?1, ?2, ?3, ?4, ?5)",
     )?;
+    let mut next_number = crate::sequences::prepare_next_rejected(connection)?;
     for rejection in rejections {
-        let number = crate::sequences::next_rejected_number(connection, &rejection.dataset)?;
+        let number = next_number.next(&rejection.dataset)?;
         let why = serde_json::to_value(&rejection.why).expect("invariant: a rejection encodes");
         insert.execute((
             &rejection.dataset,

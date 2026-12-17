@@ -12,6 +12,22 @@ use rusqlite::{Connection, OptionalExtension as _};
 
 use super::{Query, last_number, read};
 
+/// Gap-detection state for a `run.records` cursor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GapCheck {
+    /// Check every unread committed Record number strictly greater than `after`.
+    Always,
+    /// Explicit `fresh: true` read before its first read transaction: captures
+    /// `last_assigned` on the first read and transitions to [`Self::After`],
+    /// skipping pre-existing holes up to that snapshot regardless of credit
+    /// pacing or page size while still detecting gaps in newly committed
+    /// Records above it.
+    FreshStart,
+    /// Suppress gap checks for pre-existing Record numbers `<= floor`; check
+    /// every Record number strictly greater than `after.max(floor)`.
+    After(u64),
+}
+
 /// One step of a gap-checked `run.records` read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RecordsPage {
@@ -32,9 +48,9 @@ pub(crate) enum RecordsPage {
 }
 
 /// Reads at most `most` Records matching `query` in one read transaction,
-/// checking for missing committed Record numbers when `check_gap` is `true`.
+/// checking for missing committed Record numbers according to `gap_check`.
 ///
-/// Returns `(page, next_after, next_check_gap)`.
+/// Returns `(page, next_after, next_gap_check)`.
 ///
 /// # Errors
 ///
@@ -43,11 +59,19 @@ pub(crate) fn read_through_checked(
     connection: &Connection,
     query: Query<'_>,
     most: usize,
-    check_gap: bool,
-) -> rusqlite::Result<(RecordsPage, u64, bool)> {
+    gap_check: GapCheck,
+) -> rusqlite::Result<(RecordsPage, u64, GapCheck)> {
     let most = most.max(1);
     let transaction = connection.unchecked_transaction()?;
     let last_assigned = last_number(&transaction, query.dataset)?;
+    let (next_gap_check, check_from) = match gap_check {
+        GapCheck::Always => (GapCheck::Always, query.after),
+        GapCheck::FreshStart => (
+            GapCheck::After(last_assigned),
+            query.after.max(last_assigned),
+        ),
+        GapCheck::After(floor) => (GapCheck::After(floor), query.after.max(floor)),
+    };
     let committed = query
         .through
         .is_some_and(|through| last_assigned >= through);
@@ -63,13 +87,13 @@ pub(crate) fn read_through_checked(
     };
     let full = hit_limit && window_end < check_to;
 
-    if check_gap && window_end > query.after {
-        let expected = window_end - query.after;
-        let retained = count_retained(&transaction, query.dataset, query.after, window_end)?;
+    if window_end > check_from {
+        let expected = window_end - check_from;
+        let retained = count_retained(&transaction, query.dataset, check_from, window_end)?;
         if retained < expected {
             let first_missing =
-                first_missing_number(&transaction, query.dataset, query.after, window_end)?
-                    .unwrap_or_else(|| query.after.saturating_add(1));
+                first_missing_number(&transaction, query.dataset, check_from, window_end)?
+                    .unwrap_or_else(|| check_from.saturating_add(1));
             let leading: Vec<DatasetRecord> = page
                 .into_iter()
                 .take_while(|record| record.number < first_missing)
@@ -83,18 +107,19 @@ pub(crate) fn read_through_checked(
                         committed: false,
                     },
                     last_leading,
-                    true,
+                    next_gap_check,
                 ));
             }
-            let next_retained = next_retained_number(&transaction, query.dataset, query.after)?;
+            let gap_after = first_missing.saturating_sub(1);
+            let next_retained = next_retained_number(&transaction, query.dataset, first_missing)?;
             transaction.finish()?;
             return Ok((
                 RecordsPage::Gap {
-                    after: query.after,
+                    after: gap_after,
                     next_retained,
                 },
-                query.after,
-                true,
+                gap_after,
+                next_gap_check,
             ));
         }
     }
@@ -108,8 +133,43 @@ pub(crate) fn read_through_checked(
             committed,
         },
         next_after,
-        true,
+        next_gap_check,
     ))
+}
+
+/// Whether any matching Record or unread gap still exists in `(query.after, check_to]`.
+///
+/// # Errors
+///
+/// The run file's, when it cannot be read or a Record is no JSON.
+pub(crate) fn has_unread(
+    connection: &Connection,
+    query: Query<'_>,
+    gap_check: GapCheck,
+) -> rusqlite::Result<bool> {
+    let transaction = connection.unchecked_transaction()?;
+    let last_assigned = last_number(&transaction, query.dataset)?;
+    let check_to = query
+        .through
+        .map_or(last_assigned, |through| last_assigned.min(through));
+    if check_to <= query.after {
+        transaction.finish()?;
+        return Ok(false);
+    }
+    if !read(&transaction, query, 1)?.is_empty() {
+        transaction.finish()?;
+        return Ok(true);
+    }
+    let check_from = match gap_check {
+        GapCheck::Always => query.after,
+        GapCheck::FreshStart => query.after.max(last_assigned),
+        GapCheck::After(floor) => query.after.max(floor),
+    };
+    let has_gap = check_to > check_from
+        && count_retained(&transaction, query.dataset, check_from, check_to)?
+            < check_to - check_from;
+    transaction.finish()?;
+    Ok(has_gap)
 }
 
 fn to_sql_number(value: u64) -> i64 {

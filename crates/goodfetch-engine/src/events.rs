@@ -647,9 +647,13 @@ impl Credits {
             if take == 0 {
                 return 0;
             }
-            if let Ok(permits) = self.0.try_acquire_many(take) {
-                permits.forget();
-                return usize::try_from(take).unwrap_or(0);
+            match self.0.try_acquire_many(take) {
+                Ok(permits) => {
+                    permits.forget();
+                    return usize::try_from(take).unwrap_or(0);
+                }
+                Err(tokio::sync::TryAcquireError::Closed) => return 0,
+                Err(tokio::sync::TryAcquireError::NoPermits) => {}
             }
         }
     }

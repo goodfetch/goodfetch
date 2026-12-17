@@ -46,7 +46,7 @@ use goodfetch_protocol::foxhound::crawl::{
     CRAWL_START, CrawlStartParams, CrawlStarted, Partitions, Seed, StartedPartition,
 };
 use goodfetch_protocol::foxhound::dataset::{
-    DatasetRecord, RECORD, RUN_RECORDS, RecordRead, RecordsRead, RunRecordsParams,
+    DatasetRecord, RECORD, RUN_RECORDS, RecordsRead, RunRecordsParams,
 };
 use goodfetch_protocol::foxhound::dataset_view::{
     DATASET_LIST, DATASET_PAGE, DATASET_PAGE_DEFAULT, DatasetList, DatasetListParams, DatasetPage,
@@ -317,12 +317,16 @@ struct ReadRecordsRequest {
     through: Option<u64>,
     #[serde(default)]
     wall: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    limit: Option<usize>,
 }
 
 /// Response payload for `partition.read_records`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct ReadRecordsResponse {
     records: Vec<DatasetRecord>,
+    #[serde(default)]
+    has_more: bool,
 }
 
 /// Lazily populated handles to the host engine, grouped under one lock so
@@ -3583,6 +3587,44 @@ async fn handle_resume(
     .await
 }
 
+const PARTITION_RECORDS_PAGE: usize = 256;
+
+async fn call_member_read_records(
+    peer: &Arc<dyn GroupPeer>,
+    slot: &PartitionSlot,
+    req: &ReadRecordsRequest,
+) -> Result<ReadRecordsResponse, CallError> {
+    let payload = serde_json::to_value(req).expect("invariant: ReadRecordsRequest encodes");
+    let raw = match peer
+        .call_member_extension(
+            slot.member.clone(),
+            slot.peer_address.clone(),
+            PEER_READ_RECORDS.to_owned(),
+            payload.clone(),
+        )
+        .await
+    {
+        Ok(raw) => raw,
+        Err(error) if is_host_handles_uninitialized(&error) => {
+            warm_member_host_handles(peer, &slot.member, &slot.peer_address, &slot.run_id).await;
+            peer.call_member_extension(
+                slot.member.clone(),
+                slot.peer_address.clone(),
+                PEER_READ_RECORDS.to_owned(),
+                payload,
+            )
+            .await?
+        }
+        Err(error) => return Err(error),
+    };
+    serde_json::from_value(raw).map_err(|error| {
+        CallError::protocol(
+            ProtocolFailure::InternalError,
+            format!("decoding Partition records failed: {error}"),
+        )
+    })
+}
+
 async fn fetch_union_records(
     record: &PartitionedCrawlRecord,
     dataset: &str,
@@ -3613,37 +3655,9 @@ async fn fetch_union_records(
             after: 0,
             through: None,
             wall,
+            limit: None,
         };
-        let payload = serde_json::to_value(&req).expect("invariant: ReadRecordsRequest encodes");
-        let raw = match peer
-            .call_member_extension(
-                slot.member.clone(),
-                slot.peer_address.clone(),
-                PEER_READ_RECORDS.to_owned(),
-                payload.clone(),
-            )
-            .await
-        {
-            Ok(raw) => raw,
-            Err(error) if is_host_handles_uninitialized(&error) => {
-                warm_member_host_handles(peer, &slot.member, &slot.peer_address, &slot.run_id)
-                    .await;
-                peer.call_member_extension(
-                    slot.member.clone(),
-                    slot.peer_address.clone(),
-                    PEER_READ_RECORDS.to_owned(),
-                    payload,
-                )
-                .await?
-            }
-            Err(error) => return Err(error),
-        };
-        let resp: ReadRecordsResponse = serde_json::from_value(raw).map_err(|error| {
-            CallError::protocol(
-                ProtocolFailure::InternalError,
-                format!("decoding Partition records failed: {error}"),
-            )
-        })?;
+        let resp = call_member_read_records(peer, slot, &req).await?;
         for mut rec in resp.records {
             number += 1;
             rec.number = number;
@@ -3669,6 +3683,7 @@ async fn handle_dataset_page(
         })
     });
     let all = fetch_union_records(record, &params.dataset, wall, &peer).await?;
+    context.check_authority()?;
     let total = u64::try_from(all.len()).unwrap_or(u64::MAX);
     let through = params.through.unwrap_or(total);
     let after = params.after.unwrap_or(0);
@@ -3760,47 +3775,212 @@ async fn handle_records(
     params: RunRecordsParams,
     context: &CallContext,
 ) -> Result<RecordsRead, CallError> {
+    context.check_authority()?;
     if params.fresh && params.after.is_some() {
         return Err(CallError::protocol(
             ProtocolFailure::InvalidParams,
             "`fresh` cannot be combined with `after`",
         ));
     }
-    context.check_authority()?;
     let peer = require_peer(context)?;
     let stream = context.stream();
+    let snapshot = stream.is_snapshot();
     let after = params.after.unwrap_or_default();
-    let all = fetch_union_records(record, &params.dataset, params.wall, &peer).await?;
     let mut read = RecordsRead {
         count: 0,
         last: after,
     };
+    let mut union_number = 0_u64;
 
-    for rec in all {
-        if rec.number <= after {
+    // 1. Stream departed-Partition archive records one credit at a time so
+    //    nothing is buffered upfront and revocation stops delivery immediately.
+    for archived in &record.departed {
+        let Some(archived_records) = archived.records.get(&params.dataset) else {
             continue;
+        };
+        for archived_rec in archived_records {
+            if let Some(want_wall) = params.wall
+                && archived_rec.provenance.wall.is_some() != want_wall
+            {
+                continue;
+            }
+            union_number += 1;
+            if union_number <= after {
+                continue;
+            }
+            if let Some(through) = params.through
+                && union_number > through
+            {
+                return Ok(read);
+            }
+            if !snapshot {
+                let spent = stream.spend(1).await;
+                if spent == 0 {
+                    return Ok(read);
+                }
+                if let Err(error) = context.check_authority() {
+                    stream.refund(spent);
+                    return Err(error);
+                }
+            }
+            let mut rec = archived_rec.clone();
+            rec.number = union_number;
+            let sent = stream.notify_record(RECORD, union_number, &rec).await;
+            if !sent {
+                if !snapshot {
+                    stream.refund(1);
+                }
+                return Ok(read);
+            }
+            read.count += 1;
+            read.last = union_number;
         }
-        if let Some(through) = params.through
-            && rec.number > through
-        {
-            return Ok(read);
-        }
-        let number = rec.number;
-        let _ = stream.spend(1).await;
-        let sent = stream
-            .notify(
-                RECORD,
-                &RecordRead {
-                    id: stream.id().clone(),
-                    record: rec,
+    }
+
+    // 2. Stream active Partitions one credit-bounded page at a time, fetching
+    //    from members only once credits are held and reauthorizing after every
+    //    credit pause and member RPC.
+    for slot in &record.map.slots {
+        let mut slot_after = 0_u64;
+        let mut slot_known_non_empty = false;
+        loop {
+            if union_number < after {
+                context.check_authority()?;
+                let to_skip = usize::try_from(after - union_number)
+                    .unwrap_or(PARTITION_RECORDS_PAGE)
+                    .min(PARTITION_RECORDS_PAGE);
+                let resp = call_member_read_records(
+                    &peer,
+                    slot,
+                    &ReadRecordsRequest {
+                        run_id: slot.run_id.clone(),
+                        dataset: params.dataset.clone(),
+                        after: slot_after,
+                        through: None,
+                        wall: params.wall,
+                        limit: Some(to_skip),
+                    },
+                )
+                .await?;
+                if let Some(last) = resp.records.last() {
+                    slot_after = last.number;
+                }
+                union_number = union_number
+                    .saturating_add(u64::try_from(resp.records.len()).unwrap_or(u64::MAX));
+                if !resp.has_more {
+                    break;
+                }
+                slot_known_non_empty = true;
+                continue;
+            }
+
+            if let Some(through) = params.through
+                && union_number >= through
+            {
+                return Ok(read);
+            }
+
+            let want = params.through.map_or(PARTITION_RECORDS_PAGE, |through| {
+                usize::try_from(through - union_number)
+                    .unwrap_or(PARTITION_RECORDS_PAGE)
+                    .min(PARTITION_RECORDS_PAGE)
+            });
+
+            let credits = if snapshot {
+                want
+            } else {
+                let immediate = stream.try_spend(want);
+                if immediate > 0 {
+                    immediate
+                } else {
+                    if !slot_known_non_empty {
+                        // Probe with `limit: Some(0)` (0 records returned) so an
+                        // empty trailing Partition does not stall an exact-credit
+                        // reader at 0 credits.
+                        context.check_authority()?;
+                        let probe = call_member_read_records(
+                            &peer,
+                            slot,
+                            &ReadRecordsRequest {
+                                run_id: slot.run_id.clone(),
+                                dataset: params.dataset.clone(),
+                                after: slot_after,
+                                through: None,
+                                wall: params.wall,
+                                limit: Some(0),
+                            },
+                        )
+                        .await?;
+                        if !probe.has_more {
+                            break;
+                        }
+                    }
+                    stream.spend(want).await
+                }
+            };
+            if credits == 0 {
+                return Ok(read);
+            }
+            if let Err(error) = context.check_authority() {
+                if !snapshot {
+                    stream.refund(credits);
+                }
+                return Err(error);
+            }
+
+            let resp = match call_member_read_records(
+                &peer,
+                slot,
+                &ReadRecordsRequest {
+                    run_id: slot.run_id.clone(),
+                    dataset: params.dataset.clone(),
+                    after: slot_after,
+                    through: None,
+                    wall: params.wall,
+                    limit: Some(credits),
                 },
             )
-            .await;
-        if !sent {
-            return Ok(read);
+            .await
+            {
+                Ok(resp) => resp,
+                Err(error) => {
+                    if !snapshot {
+                        stream.refund(credits);
+                    }
+                    return Err(error);
+                }
+            };
+            if let Err(error) = context.check_authority() {
+                if !snapshot {
+                    stream.refund(credits);
+                }
+                return Err(error);
+            }
+
+            let mut sent_count = 0_usize;
+            for mut rec in resp.records {
+                slot_after = rec.number;
+                union_number += 1;
+                rec.number = union_number;
+                let sent = stream.notify_record(RECORD, union_number, &rec).await;
+                if !sent {
+                    if !snapshot {
+                        stream.refund(credits.saturating_sub(sent_count));
+                    }
+                    return Ok(read);
+                }
+                sent_count += 1;
+                read.count += 1;
+                read.last = union_number;
+            }
+            if !snapshot {
+                stream.refund(credits.saturating_sub(sent_count));
+            }
+            if !resp.has_more {
+                break;
+            }
+            slot_known_non_empty = true;
         }
-        read.count += 1;
-        read.last = number;
     }
     Ok(read)
 }

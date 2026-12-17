@@ -804,7 +804,15 @@ fn revoked_reader_refuses_dataset_page_before_position_and_cancel_works() {
                     },
                 }))
                 .await;
-            tokio::time::sleep(Duration::from_millis(40)).await;
+            // Synchronize deterministically on the same ordered connection:
+            // `engine.info` cannot answer until the daemon has already parsed
+            // and registered `cancel-page` in flight (where it blocks on
+            // `lock_conn`'s EXCLUSIVE SQLite lock).
+            let barrier = admin
+                .call("sync-cancel-page", "engine.info", json!({}))
+                .await;
+            assert_eq!(barrier["id"], json!("sync-cancel-page"), "{barrier}");
+            assert!(barrier.get("result").is_some(), "{barrier}");
             admin
                 .send_raw(json!({
                     "jsonrpc": "2.0",

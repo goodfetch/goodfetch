@@ -348,40 +348,43 @@ impl Committing<'_> {
         let mut bytes: u64 = 0;
         let mut search_text = SearchTextScratch::default();
         let work = self.work;
-        for (record, schema_hash) in records.staged.iter_with_hashes() {
-            // What the row below does per Record: its JSON text, masked as it
-            // is written, its fields in the order pushed.
-            work.count(Row::RecordSerializations);
-            let data = masks.json_text(record.data.raw(), Scope::Kept);
-            let row_bytes = u64::try_from(data.len()).unwrap_or(u64::MAX);
-            let number = sequences::next_record_number(connection, &record.dataset)?;
-            insert.execute((
-                &record.dataset,
-                number,
-                self.request_id,
-                self.url,
-                &committed_at,
-                &data,
-                schema_hash,
-                &provenance,
-            ))?;
-            if let Some(index) = &mut index {
-                let text = extract_search_text(&data, &mut search_text);
-                index.execute((&record.dataset, number, text))?;
-            }
-            bytes = bytes.saturating_add(row_bytes);
-            match counted
-                .iter_mut()
-                .find(|counted| counted.dataset == record.dataset)
-            {
-                Some(counted) => counted.committed += 1,
-                None => counted.push(DatasetRecords {
-                    dataset: record.dataset.clone(),
-                    committed: 1,
-                    dropped: 0,
-                    rejected: 0,
-                    dropped_by_reason: BTreeMap::new(),
-                }),
+        if !records.staged.is_empty() {
+            let mut next_number = sequences::prepare_next_record(connection)?;
+            for (record, schema_hash) in records.staged.iter_with_hashes() {
+                // What the row below does per Record: its JSON text, masked as it
+                // is written, its fields in the order pushed.
+                work.count(Row::RecordSerializations);
+                let data = masks.json_text(record.data.raw(), Scope::Kept);
+                let row_bytes = u64::try_from(data.len()).unwrap_or(u64::MAX);
+                let number = next_number.next(&record.dataset)?;
+                insert.execute((
+                    &record.dataset,
+                    number,
+                    self.request_id,
+                    self.url,
+                    &committed_at,
+                    &data,
+                    schema_hash,
+                    &provenance,
+                ))?;
+                if let Some(index) = &mut index {
+                    let text = extract_search_text(&data, &mut search_text);
+                    index.execute((&record.dataset, number, text))?;
+                }
+                bytes = bytes.saturating_add(row_bytes);
+                match counted
+                    .iter_mut()
+                    .find(|counted| counted.dataset == record.dataset)
+                {
+                    Some(counted) => counted.committed += 1,
+                    None => counted.push(DatasetRecords {
+                        dataset: record.dataset.clone(),
+                        committed: 1,
+                        dropped: 0,
+                        rejected: 0,
+                        dropped_by_reason: BTreeMap::new(),
+                    }),
+                }
             }
         }
         rejections::write(
@@ -652,7 +655,7 @@ pub(crate) struct Pages {
     after: u64,
     through: Option<u64>,
     wall: Option<bool>,
-    check_gap: bool,
+    gap_check: gaps::GapCheck,
 }
 
 impl Pages {
@@ -665,13 +668,13 @@ impl Pages {
             after,
             through,
             wall,
-            check_gap: false,
+            gap_check: gaps::GapCheck::Always,
         }
     }
 
-    /// Enables or disables gap detection for continuing `run.records` reads.
-    pub(crate) fn with_gap_check(mut self, check_gap: bool) -> Self {
-        self.check_gap = check_gap;
+    /// Configures gap detection for `run.records` reads.
+    pub(crate) fn with_gap_check(mut self, gap_check: gaps::GapCheck) -> Self {
+        self.gap_check = gap_check;
         self
     }
 
@@ -748,15 +751,36 @@ impl Pages {
         let mut pages = self.clone();
         let (pages, page) = reader
             .read(move |connection| {
-                let (page, next_after, next_check) =
-                    gaps::read_through_checked(connection, pages.query(), most, pages.check_gap)?;
+                let (page, next_after, next_gap_check) =
+                    gaps::read_through_checked(connection, pages.query(), most, pages.gap_check)?;
                 pages.after = next_after;
-                pages.check_gap = next_check;
+                pages.gap_check = next_gap_check;
                 Ok((pages, page))
             })
             .await?;
         *self = pages;
         Ok(page)
+    }
+
+    /// Whether any matching Record or unread gap remains in `(self.after, through]`
+    /// on `reader`'s read-only connection. Used after confirmed writer exit on a
+    /// bounded read so exact-credit reads finish without waiting for another credit.
+    ///
+    /// # Errors
+    ///
+    /// The Run's, when its run file cannot be read.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel safe: leaves the cursor unchanged.
+    pub(crate) async fn has_unread_in_bound(
+        &self,
+        reader: &mut RunReader,
+    ) -> Result<bool, RunError> {
+        let pages = self.clone();
+        reader
+            .read(move |connection| gaps::has_unread(connection, pages.query(), pages.gap_check))
+            .await
     }
 
     /// The next page `read` reads on `reader`'s read-only connection, the

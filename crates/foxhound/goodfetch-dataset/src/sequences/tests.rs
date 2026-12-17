@@ -237,3 +237,79 @@ fn continuous_pruning_requires_age_and_all_sinks_and_preserves_sequence() {
     );
     assert_eq!(record_numbers(&conn, "beta"), vec![3]);
 }
+
+#[test]
+fn committing_records_and_rejections_runs_zero_sqlite_schema_queries() {
+    use std::cell::Cell;
+
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+
+    thread_local! {
+        static SCHEMA_QUERIES: Cell<u32> = const { Cell::new(0) };
+    }
+
+    let env = TestEnv::in_memory();
+    let file = env.folder().join("seq_no_schema_query.sqlite");
+    let datasets = test_datasets();
+    let t0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let conn = open_db(&file, &datasets);
+
+    // Warm statement cache with one commit first, then trace subsequent batch.
+    commit_value(&conn, &datasets, "alpha", &json!({ "v": 1 }), t0);
+
+    SCHEMA_QUERIES.with(|count| count.set(0));
+    conn.trace_v2(
+        TraceEventCodes::SQLITE_TRACE_STMT,
+        Some(|event: TraceEvent<'_>| {
+            if let TraceEvent::Stmt(_, sql) = event
+                && sql.contains("sqlite_schema")
+            {
+                SCHEMA_QUERIES.with(|count| count.set(count.get() + 1));
+            }
+        }),
+    );
+
+    let work = CountedWork::default();
+    let checked = datasets
+        .check_pushed(
+            "alpha",
+            vec![
+                RecordData::of(&json!({ "v": 2 })).unwrap(),
+                RecordData::of(&json!({ "v": 3 })).unwrap(),
+                RecordData::of(&json!({ "v": 4 })).unwrap(),
+            ],
+            &work,
+        )
+        .unwrap();
+    let p = prov();
+    let masks = Masks::new();
+    commit(
+        &conn,
+        Committing {
+            request_id: "r-batch",
+            url: "https://shop.test/",
+            at: &t0,
+            provenance: &p,
+            masks: &masks,
+            work: &work,
+            index: true,
+        },
+        &checked,
+    )
+    .unwrap();
+    commit_rejected(
+        &conn,
+        &datasets,
+        "alpha",
+        &[json!({ "bad": 1 }), json!({ "bad": 2 })],
+        t0,
+    );
+    conn.trace_v2(TraceEventCodes::empty(), None);
+
+    assert_eq!(
+        SCHEMA_QUERIES.with(Cell::get),
+        0,
+        "F4 commit path must execute zero sqlite_schema queries"
+    );
+    assert_eq!(record_numbers(&conn, "alpha"), vec![1, 2, 3, 4]);
+}

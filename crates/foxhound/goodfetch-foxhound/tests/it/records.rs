@@ -976,6 +976,25 @@ fn zero_credit_pause_detects_gap_and_reauthorizes_before_resuming() {
                 "revoked reader must not learn removed data details: {revoked_reply}"
             );
 
+            // Authority check must precede `fresh && after` parameter validation.
+            let revoked_invalid = revoked
+                .call(
+                    "revoked-fresh-after",
+                    "run.records",
+                    json!({
+                        "run_id": "pause-auth",
+                        "dataset": "pages",
+                        "fresh": true,
+                        "after": 1,
+                    }),
+                )
+                .await;
+            assert_eq!(
+                revoked_invalid["error"]["data"]["code"],
+                json!("token_not_authorized"),
+                "revoked reader must fail authorization before invalid_params: {revoked_invalid}"
+            );
+
             drop(active);
             drop(revoked);
             let mut admin = LineClient::connect(&dialer, DAEMON_TOKEN).await;
@@ -1265,4 +1284,86 @@ fn remote_writer_probe_failure_surfaces_unavailable_and_confirmed_exit_drains() 
     );
     assert_eq!(reader.replies["out-drain"]["result"]["ended"], json!(true));
     assert!(reader.engine.finished());
+}
+
+/// Regression for R1 findings B1 & B3:
+/// - Bounded `run.records { through: 5 }` on a finished 3-record crawl with
+///   exact `credits = 3` completes cleanly without stalling at 0 credits.
+/// - `run.records { fresh: true }` over `{1, [2 erased], 3}` paced with
+///   1 credit then 5 credits delivers `[1, 3]` cleanly without `dataset_gap`.
+///
+/// Covers: `operation:run.records`, `error:dataset_gap`
+#[test]
+fn fresh_one_credit_and_bounded_exact_credits_complete_cleanly() {
+    let env = TestEnv::new();
+    let site = Site::start(&env);
+    {
+        let mut session = Session::new(site.engine(&env));
+        session.crawl(&site, "exact-fresh", 3);
+        for _ in 0..3 {
+            session.answer_next();
+        }
+        let finished = session.finish("exact-fresh", &[]);
+        assert_eq!(finished["result"]["lifecycle"], json!("finished"));
+        assert!(session.engine.finished());
+    }
+
+    // 1. Bounded `through: 5` on dead 3-record Run with exact `credits = 3`
+    //    must complete without waiting for a 4th credit.
+    {
+        let mut session = Session::new(site.engine(&env));
+        session.send(
+            "bounded-exact",
+            "run.records",
+            &json!({ "run_id": "exact-fresh", "dataset": "pages", "through": 5 }),
+        );
+        session.credit("bounded-exact", 3);
+        session.until(|s| s.replies.contains_key("bounded-exact"));
+        assert_eq!(
+            session.records_of("bounded-exact"),
+            vec![page(&site, 1, 1), page(&site, 2, 2), page(&site, 3, 3)]
+        );
+        assert_eq!(
+            session.replies["bounded-exact"]["result"],
+            json!({ "count": 3, "last": 3 })
+        );
+        assert!(session.engine.finished());
+    }
+
+    // 2. Delete interior Record 2 (`{1, [2 erased], 3}`): 1-credit paced
+    //    `fresh: true` must deliver `[1, 3]` cleanly without `dataset_gap`.
+    let run_file = HomeLayout::of(env.home()).run_file("exact-fresh");
+    {
+        let conn = Connection::open(&run_file).unwrap();
+        conn.execute(
+            "DELETE FROM records WHERE dataset = 'pages' AND number = 2",
+            [],
+        )
+        .unwrap();
+    }
+    {
+        let mut session = Session::new(site.engine(&env));
+        session.send(
+            "fresh-paced",
+            "run.records",
+            &json!({ "run_id": "exact-fresh", "dataset": "pages", "fresh": true }),
+        );
+        session.credit("fresh-paced", 1);
+        session.until(|s| s.read_by("fresh-paced") == 1);
+        assert!(
+            !session.replies.contains_key("fresh-paced"),
+            "fresh read should pause cleanly after 1 credit"
+        );
+        session.credit("fresh-paced", 5);
+        session.until(|s| s.replies.contains_key("fresh-paced"));
+        assert_eq!(
+            session.records_of("fresh-paced"),
+            vec![page(&site, 1, 1), page(&site, 3, 3)]
+        );
+        assert_eq!(
+            session.replies["fresh-paced"]["result"],
+            json!({ "count": 2, "last": 3 })
+        );
+        assert!(session.engine.finished());
+    }
 }

@@ -17,7 +17,7 @@ use goodfetch_protocol::foxhound::dataset::{
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 
 use crate::open::open_dataset;
-use crate::records::gaps::RecordsPage;
+use crate::records::gaps::{GapCheck, RecordsPage};
 use crate::records::{PAGE, Pages};
 
 /// The handler of `run.records`.
@@ -29,13 +29,13 @@ async fn read_records(
     params: RunRecordsParams,
     context: CallContext,
 ) -> Result<RecordsRead, CallError> {
+    context.check_authority()?;
     if params.fresh && params.after.is_some() {
         return Err(CallError::protocol(
             ProtocolFailure::InvalidParams,
             "`fresh` cannot be combined with `after`",
         ));
     }
-    context.check_authority()?;
     let failed = |error: RunError| run_error(error, &context);
     let mut reader = open_dataset(&context, params.run_id.clone(), &params.dataset).await?;
     let stream = context.stream();
@@ -47,8 +47,13 @@ async fn read_records(
         count: 0,
         last: after,
     };
-    let mut pages = Pages::new(&params.dataset, after, params.through, params.wall)
-        .with_gap_check(params.after.is_some());
+    let gap_check = if params.fresh {
+        GapCheck::FreshStart
+    } else {
+        GapCheck::Always
+    };
+    let mut pages =
+        Pages::new(&params.dataset, after, params.through, params.wall).with_gap_check(gap_check);
     loop {
         let credits = acquire_credits(stream, snapshot).await;
         if credits == 0 {
@@ -122,6 +127,13 @@ async fn read_records(
             }
             let still_live = reader.probe_live().await.map_err(failed)?;
             if !still_live {
+                if !pages
+                    .has_unread_in_bound(&mut reader)
+                    .await
+                    .map_err(failed)?
+                {
+                    return Ok(read);
+                }
                 // Drain one final read in case the writer committed its last
                 // batch between our read above and `probe_live`.
                 confirmed_dead = true;

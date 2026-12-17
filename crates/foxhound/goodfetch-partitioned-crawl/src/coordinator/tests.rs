@@ -395,6 +395,7 @@ async fn read_records_handler_fails_closed_before_host_handles_hydrated() {
                 after: 0,
                 through: None,
                 wall: None,
+                limit: None,
             })
             .unwrap(),
         )
@@ -3026,4 +3027,424 @@ async fn run_resume_replaces_forwarder_with_pending_outbox_without_poisoning_inc
     );
     served.unwrap();
     assert_reopened_budget(&env, "resume-replace", 0).await;
+}
+
+/// Regression for R1 finding B4:
+/// - `handle_records` checks authority BEFORE `fresh && after` validation.
+/// - `handle_records` streams credit-bounded pages without buffering all union
+///   records upfront at 0 credits, rechecks `check_authority()` after waking
+///   from a credit pause, and terminates cleanly at exact credits even when a
+///   trailing Partition is empty.
+/// - `handle_dataset_page` rechecks `check_authority()` after awaiting member RPCs.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies partitioned handle_records credit pacing, post-pause revocation, exact-credit termination, and handle_dataset_page post-RPC revocation"
+)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "integration test inserts a hashed named token into SQLite accounts store"
+)]
+fn partitioned_records_stream_is_credit_bounded_and_reauthorizes_after_pause() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fmt::Write as _;
+    use std::path::Path;
+    use std::time::{Duration, SystemTime};
+
+    use goodfetch_crawl::CrawlRuntime;
+    use goodfetch_engine::GroupPeer;
+    use goodfetch_engine::accounts::AccountsStore;
+    use goodfetch_engine::clock::Clock;
+    use goodfetch_engine::daemon::{DaemonEnd, DaemonOptions, Drain, Holds, Succession};
+    use goodfetch_engine::transport::{self, Network};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::{HELLO, ProductVersion, Surface};
+    use goodfetch_protocol::daemon::DaemonEndpoint;
+    use goodfetch_protocol::foxhound::dataset::DatasetRecord;
+    use goodfetch_protocol::foxhound::provenance::RecordProvenance;
+    use goodfetch_protocol::run::RunId;
+    use goodfetch_sync::Mutex;
+    use goodfetch_test_client::Hello;
+    use goodfetch_test_support::TestEnv;
+    use serde_json::{Value, json};
+    use sha2::{Digest as _, Sha256};
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    use super::handoff_tests::ScriptedPeer;
+    use super::*;
+    use crate::rendezvous::{PartitionMap, PartitionSlot};
+    use crate::store::PartitionedCrawlRecord;
+
+    const DAEMON_TOKEN: &str = "part-rec-daemon-token";
+    const ACTIVE_TOKEN: &str = "part-rec-active-token";
+    const REVOKED_TOKEN: &str = "part-rec-revoked-token";
+    const PAGE_REVOKED_TOKEN: &str = "part-page-revoked-token";
+
+    struct AlwaysPick;
+    impl Succession for AlwaysPick {
+        fn is_pick(&self) -> bool {
+            true
+        }
+        fn begin_handover(&self) -> Box<dyn Send> {
+            Box::new(())
+        }
+    }
+
+    let sha256_hex = |secret: &str| -> String {
+        let mut hex = String::with_capacity(64);
+        for byte in Sha256::digest(secret.as_bytes()) {
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
+        hex
+    };
+
+    let make_record = |number: u64| -> DatasetRecord {
+        DatasetRecord {
+            number,
+            value: json!({ "n": number }),
+            request_id: format!("req-{number}"),
+            url: format!("https://part.test/{number}"),
+            committed_at: SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + number),
+            provenance: serde_json::from_value::<RecordProvenance>(json!({
+                "request_id": format!("req-{number}")
+            }))
+            .unwrap(),
+        }
+    };
+
+    let env = TestEnv::new();
+    let accounts_path = env.home().join("0.0").join("accounts-store.sqlite");
+    std::fs::create_dir_all(accounts_path.parent().unwrap()).unwrap();
+    let accounts = AccountsStore::open(&accounts_path, None).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&accounts_path).unwrap();
+        for (name, secret) in [
+            ("active-reader", ACTIVE_TOKEN),
+            ("revoked-reader", REVOKED_TOKEN),
+            ("page-revoked-reader", PAGE_REVOKED_TOKEN),
+        ] {
+            conn.execute(
+                "INSERT INTO named_tokens (name, sha256, created, scope) VALUES (?1, ?2, ?3, 'read_only')",
+                (name, sha256_hex(secret), "2026-01-05T09:00:00Z"),
+            )
+            .unwrap();
+        }
+    }
+    let revocations = accounts.revocations();
+    let revocations_peer = revocations.clone();
+
+    let p0 = RunId::parse("part-rec-p0").unwrap();
+    let p1 = RunId::parse("part-rec-p1").unwrap();
+    let p0_records = vec![make_record(1), make_record(2), make_record(3)];
+    let p0_peer = p0.clone();
+    let requested_limits: Arc<Mutex<Vec<(String, u64, Option<usize>)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let requested_limits_peer = Arc::clone(&requested_limits);
+    let revoke_on_next_unbounded = Arc::new(Mutex::new(false));
+    let revoke_on_next_unbounded_peer = Arc::clone(&revoke_on_next_unbounded);
+
+    let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::with_lead(
+        "lead",
+        move |method, payload| {
+            if method == PEER_READ_RECORDS {
+                let req: ReadRecordsRequest = serde_json::from_value(payload.clone()).unwrap();
+                requested_limits_peer.lock().push((
+                    req.run_id.as_str().to_owned(),
+                    req.after,
+                    req.limit,
+                ));
+                if req.limit.is_none() && *revoke_on_next_unbounded_peer.lock() {
+                    revocations_peer.mark_revoked("page-revoked-reader");
+                }
+                let source = if req.run_id == p0_peer {
+                    p0_records.as_slice()
+                } else {
+                    &[]
+                };
+                let filtered: Vec<DatasetRecord> = source
+                    .iter()
+                    .filter(|r| r.number > req.after)
+                    .cloned()
+                    .collect();
+                let (records, has_more) = match req.limit {
+                    Some(max) => {
+                        let has_more = filtered.len() > max;
+                        (filtered.into_iter().take(max).collect(), has_more)
+                    }
+                    None => (filtered, false),
+                };
+                return Ok(
+                    serde_json::to_value(ReadRecordsResponse { records, has_more }).unwrap(),
+                );
+            }
+            Ok(json!({ "ok": true }))
+        },
+        |_, _| Ok(json!({ "ok": true })),
+        |_, _| Ok(json!({ "ok": true })),
+    ));
+
+    let crawl_id = RunId::parse("part-rec").unwrap();
+    let state = Arc::new(State::new(CrawlRuntime::default()));
+    let map = PartitionMap::new(
+        1,
+        vec![
+            PartitionSlot {
+                partition: 0,
+                member: "lead".to_owned(),
+                run_id: p0,
+                peer_address: "lead:9671".to_owned(),
+            },
+            PartitionSlot {
+                partition: 1,
+                member: "worker-1".to_owned(),
+                run_id: p1,
+                peer_address: "worker-1:9671".to_owned(),
+            },
+        ],
+    );
+    state.cache_record(PartitionedCrawlRecord {
+        crawl_id: crawl_id.clone(),
+        map,
+        created_at: 100,
+        start_token: None,
+        domain_keys: BTreeMap::new(),
+        report_domain_bytes: None,
+        start_params: None,
+        known_domains: BTreeSet::new(),
+        departed: Vec::new(),
+        incomplete_forwards: Vec::new(),
+        forwarding_settlements: Vec::new(),
+        report_budget_revision: 0,
+    });
+
+    let runtime = goodfetch_test_support::real_time_runtime();
+    let (engine, dependencies) = build_coordinator_test_engine(
+        &env,
+        &CrawlRuntime::default(),
+        &state,
+        peer,
+        Clock::system(),
+        79,
+    );
+    runtime.block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let (listener, _) = Network::InMemory(network)
+            .listen(Path::new("part-rec-daemon.sock"))
+            .unwrap();
+        let daemon_options = DaemonOptions {
+            token: DAEMON_TOKEN.to_owned(),
+            endpoint: DaemonEndpoint::Unix("part-rec-daemon.sock".into()),
+            pid: 4251,
+            idle_timeout: Duration::from_secs(600),
+            keep_alive: false,
+            holds: Holds::new(),
+            succession: Arc::new(AlwaysPick),
+            drain: Drain {
+                asked: None,
+                grace: Duration::from_secs(30),
+            },
+            install: None,
+            ops: goodfetch_engine::ops::Ops::default(),
+            websocket: None,
+            live_view: None,
+            accounts: Some(accounts),
+            http_listener: None,
+        };
+
+        let connect = |token: &'static str| {
+            let dialer = dialer.clone();
+            async move {
+                let (reader, mut writer) = dialer.connect().await.unwrap().split();
+                let mut lines = BufReader::new(reader).lines();
+                let hello = Hello::needing(Product::Foxhound)
+                    .surface(Surface::Rust)
+                    .with(|params| {
+                        params.product_version = ProductVersion::parse("0.1.0").unwrap();
+                        params.token = Some(token.to_owned());
+                    })
+                    .params();
+                let line = format!(
+                    "{}\n",
+                    json!({ "jsonrpc": "2.0", "id": "hello", "method": HELLO, "params": hello })
+                );
+                writer.write_all(line.as_bytes()).await.unwrap();
+                writer.flush().await.unwrap();
+                let greeted: Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert!(greeted.get("result").is_some(), "hello failed: {greeted}");
+                (writer, lines)
+            }
+        };
+
+        let scenario = async {
+            let (mut revoked_w, mut revoked_l) = connect(REVOKED_TOKEN).await;
+            let (mut active_w, mut active_l) = connect(ACTIVE_TOKEN).await;
+            let (mut page_w, mut page_l) = connect(PAGE_REVOKED_TOKEN).await;
+
+            // 1. Start `run.records` on `revoked-reader` with 1 credit -> receives ONLY Record 1
+            //    (member RPC must be bounded to `limit: Some(1)`, never fetching all 3 records upfront).
+            async fn send(w: &mut transport::ConnectionWriter, v: Value) {
+                let line = format!("{v}\n");
+                w.write_all(line.as_bytes()).await.unwrap();
+                w.flush().await.unwrap();
+            }
+            async fn next_json(
+                l: &mut tokio::io::Lines<BufReader<transport::ConnectionReader>>,
+            ) -> Value {
+                serde_json::from_str::<Value>(&l.next_line().await.unwrap().unwrap()).unwrap()
+            }
+
+            send(
+                &mut revoked_w,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": "part-rev",
+                    "method": "run.records",
+                    "params": { "run_id": "part-rec", "dataset": "pages" },
+                }),
+            )
+            .await;
+            send(
+                &mut revoked_w,
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "$/credit",
+                    "params": { "id": "part-rev", "credits": 1 },
+                }),
+            )
+            .await;
+            let first = next_json(&mut revoked_l).await;
+            assert_eq!(first["method"], json!("$/record"), "{first}");
+            assert_eq!(first["params"]["record"]["number"], json!(1), "{first}");
+
+            // Member RPC must NOT have fetched unbounded records (`limit: None`).
+            {
+                let calls = requested_limits.lock();
+                assert!(
+                    calls.iter().all(|(_, _, limit)| limit.is_some()),
+                    "handle_records must never issue unbounded upfront fetches: {calls:?}"
+                );
+                assert!(
+                    calls.iter().any(|(run, after, limit)| {
+                        run == "part-rec-p0" && *after == 0 && *limit == Some(1)
+                    }),
+                    "expected 1-credit bounded fetch: {calls:?}"
+                );
+            }
+
+            // 2. Revoke `revoked-reader` while paused at 0 credits, then grant 5 credits:
+            //    must immediately fail with `token_not_authorized` without sending Record 2.
+            revocations.mark_revoked("revoked-reader");
+            send(
+                &mut revoked_w,
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "$/credit",
+                    "params": { "id": "part-rev", "credits": 5 },
+                }),
+            )
+            .await;
+            let refused = next_json(&mut revoked_l).await;
+            assert_eq!(refused["id"], json!("part-rev"), "{refused}");
+            assert_eq!(
+                refused["error"]["data"]["code"],
+                json!("token_not_authorized"),
+                "post-pause revocation must refuse without leaking Record 2: {refused}"
+            );
+
+            // 3. Authority check must precede `fresh && after` validation.
+            send(
+                &mut revoked_w,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": "rev-invalid",
+                    "method": "run.records",
+                    "params": {
+                        "run_id": "part-rec",
+                        "dataset": "pages",
+                        "fresh": true,
+                        "after": 1,
+                    },
+                }),
+            )
+            .await;
+            let auth_first = next_json(&mut revoked_l).await;
+            assert_eq!(
+                auth_first["error"]["data"]["code"],
+                json!("token_not_authorized"),
+                "authority check must precede invalid_params: {auth_first}"
+            );
+
+            // 4. Exact-credit drain across 2 Partitions (3 records in p0, 0 in p1)
+            //    must complete cleanly without stalling for a 4th credit.
+            send(
+                &mut active_w,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": "part-exact",
+                    "method": "run.records",
+                    "params": { "run_id": "part-rec", "dataset": "pages" },
+                }),
+            )
+            .await;
+            send(
+                &mut active_w,
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "$/credit",
+                    "params": { "id": "part-exact", "credits": 3 },
+                }),
+            )
+            .await;
+            let mut numbers = Vec::new();
+            for _ in 0..3 {
+                let rec = next_json(&mut active_l).await;
+                assert_eq!(rec["method"], json!("$/record"), "{rec}");
+                numbers.push(rec["params"]["record"]["number"].as_u64().unwrap());
+            }
+            let done = next_json(&mut active_l).await;
+            assert_eq!(numbers, vec![1, 2, 3]);
+            assert_eq!(done["result"], json!({ "count": 3, "last": 3 }), "{done}");
+
+            // 5. `handle_dataset_page` rechecks authority after awaiting member RPCs.
+            *revoke_on_next_unbounded.lock() = true;
+            send(
+                &mut page_w,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": "part-page-rev",
+                    "method": "dataset.page",
+                    "params": { "run_id": "part-rec", "dataset": "pages", "limit": 5 },
+                }),
+            )
+            .await;
+            let page_refused = next_json(&mut page_l).await;
+            assert_eq!(
+                page_refused["error"]["data"]["code"],
+                json!("token_not_authorized"),
+                "handle_dataset_page must recheck authority after member RPCs: {page_refused}"
+            );
+
+            drop((revoked_w, revoked_l, active_w, active_l, page_w, page_l));
+            let (mut admin_w, mut admin_l) = connect(DAEMON_TOKEN).await;
+            send(
+                &mut admin_w,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": "stop",
+                    "method": "daemon.stop",
+                    "params": {},
+                }),
+            )
+            .await;
+            let stopped = next_json(&mut admin_l).await;
+            assert!(stopped.get("error").is_none(), "{stopped}");
+        };
+
+        let (served, ()) = tokio::join!(
+            engine.run_daemon(listener, dependencies, daemon_options),
+            scenario
+        );
+        assert!(matches!(served, DaemonEnd::Stopped), "{served:?}");
+    });
 }

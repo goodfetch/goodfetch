@@ -18,7 +18,6 @@ use goodfetch_protocol::ops::OTLP_METRICS_ENDPOINT;
 use goodfetch_protocol::page::access_mode::IDENTIFIED_SIGNING_KEY;
 use goodfetch_protocol::page::browser_host::BROWSER_HOST;
 use goodfetch_protocol::page::proxy::{PROXY_PROVIDER, PROXY_PROVIDERS, PROXY_SERVER};
-use goodfetch_protocol::plugin::index::PLUGIN_INDEX_URL;
 use goodfetch_protocol::plugin::kinds::{BROWSER_BACKEND, CHALLENGE_SOLVER, SEARCH_PROVIDER};
 use goodfetch_protocol::politeness::store::POLITENESS_STORE;
 use goodfetch_protocol::secrets::code_sources::CODE_SOURCES;
@@ -43,9 +42,10 @@ use crate::settings::Resolved;
 
 use super::{
     CRAWL_SYNDICATION_WEBSUB_MODE_NAME, PAID_FETCH_CHAIN_RPC_ENDPOINTS_NAME,
-    PAID_FETCH_DOMAINS_NAME, SESSION_POOL_SOURCES_NAME, effective_value_named, refuse_setting,
-    refuse_setting_named, reject_non_default_configured, reject_non_empty_array_named,
-    reject_non_empty_map, reject_non_empty_map_named, reject_non_empty_text,
+    PAID_FETCH_DOMAINS_NAME, PLUGIN_INDEX_URL_NAME, SESSION_POOL_SOURCES_NAME,
+    effective_value_named, refuse_setting, refuse_setting_named, reject_non_default_configured,
+    reject_non_default_configured_named, reject_non_empty_array_named, reject_non_empty_map,
+    reject_non_empty_map_named, reject_non_empty_text,
 };
 
 /// Checks browser egress relay confinement and `network.resolve`.
@@ -245,9 +245,9 @@ fn check_telemetry_and_rule_endpoints(resolved: &Resolved) -> Result<(), CallErr
     )?;
 
     // 7. Plugin index (ConfiguredKind::PluginIndex)
-    reject_non_default_configured(
+    reject_non_default_configured_named(
         resolved,
-        &PLUGIN_INDEX_URL,
+        PLUGIN_INDEX_URL_NAME,
         "plugin_index",
         "Unset `plugin.index.url` before starting or resuming a `strict_replay` Run.",
         "Strict replay refuses configured `plugin.index.url` endpoints.",

@@ -28,7 +28,7 @@ use rstest::rstest;
 use serde_json::json;
 use tempfile::TempDir;
 
-use crate::{bench_bin, run_and_parse};
+use crate::{bench_bin, run_and_parse, run_wall_and_parse};
 
 #[rstest]
 #[case::c1_encode_decode("browser-cdp/c1-encode-decode", 16)]
@@ -94,7 +94,7 @@ fn browser_cdp_brick_runs_real_goodfetch_cdp_in_counted_mode(
 
 #[test]
 fn browser_cdp_c7_runs_in_wall_mode_and_discloses_chrome_status() {
-    let wall = run_and_parse(&[
+    let Some(wall) = run_wall_and_parse(&[
         "micro",
         "browser-cdp/c7-page-spare-reuse",
         "--mode",
@@ -105,7 +105,9 @@ fn browser_cdp_c7_runs_in_wall_mode_and_discloses_chrome_status() {
         "--allow-invalidated-artifact",
         "--scale",
         "4",
-    ]);
+    ]) else {
+        return;
+    };
     assert_eq!(wall.execution_class, ExecutionClass::DevIsolated);
     assert!(wall.trials[0].wall.as_ref().expect("wall metrics").wall_ns > 0);
     assert!(

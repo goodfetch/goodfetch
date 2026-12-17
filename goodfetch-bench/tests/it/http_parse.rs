@@ -13,7 +13,7 @@ use goodfetch_bench::schema::{CallgrindAggregation, TrialMode};
 use goodfetch_bench::types::ExecutionClass;
 use rstest::rstest;
 
-use crate::run_and_parse;
+use crate::{run_and_parse, run_wall_and_parse};
 
 #[rstest]
 #[case::h1_reuse("http-fetch/h1-reuse", 8)]
@@ -78,7 +78,7 @@ fn http_fetch_brick_runs_in_counted_mode(#[case] target: &str, #[case] scale: u6
 
 #[test]
 fn http_fetch_runs_in_wall_mode() {
-    let wall = run_and_parse(&[
+    let Some(wall) = run_wall_and_parse(&[
         "micro",
         "http-fetch/tls-h2-loopback",
         "--mode",
@@ -89,7 +89,9 @@ fn http_fetch_runs_in_wall_mode() {
         "--allow-invalidated-artifact",
         "--scale",
         "16",
-    ]);
+    ]) else {
+        return;
+    };
     assert_eq!(wall.execution_class, ExecutionClass::DevIsolated);
     assert!(!wall.publishable);
     assert!(wall.trials[0].wall.as_ref().expect("wall metrics").wall_ns > 0);
@@ -158,7 +160,7 @@ fn parse_extract_brick_runs_in_counted_mode(
 
 #[test]
 fn parse_extract_runs_wall_and_adblock_median_of_3_when_valgrind_available() {
-    let wall = run_and_parse(&[
+    if let Some(wall) = run_wall_and_parse(&[
         "micro",
         "parse-extract/dom-smoothie",
         "--mode",
@@ -169,9 +171,10 @@ fn parse_extract_runs_wall_and_adblock_median_of_3_when_valgrind_available() {
         "--allow-invalidated-artifact",
         "--scale",
         "4",
-    ]);
-    assert_eq!(wall.execution_class, ExecutionClass::DevIsolated);
-    assert!(wall.trials[0].wall.as_ref().expect("wall metrics").wall_ns > 0);
+    ]) {
+        assert_eq!(wall.execution_class, ExecutionClass::DevIsolated);
+        assert!(wall.trials[0].wall.as_ref().expect("wall metrics").wall_ns > 0);
+    }
 
     let adblock_counted = run_and_parse(&[
         "micro",

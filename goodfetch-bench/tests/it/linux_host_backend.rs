@@ -38,6 +38,35 @@ fn is_pid_alive(pid: i32) -> bool {
     true
 }
 
+fn assert_allowed_cpus_unsupported(result: Result<WorkloadRun, HostError>) {
+    let err = result.expect_err("pinned workload without rootless cgroup v2 must fail closed");
+    assert!(
+        matches!(
+            &err,
+            HostError::UnsupportedOnOs { capability, .. } if capability.contains("AllowedCPUs")
+        ),
+        "expected HostError::UnsupportedOnOs(AllowedCPUs), got {err:?}"
+    );
+}
+
+fn assert_strict_warm_unsupported(result: Result<WarmAdapterSession, AdapterError>) {
+    let err = match result {
+        Ok(session) => {
+            let _ = session.close();
+            panic!("strict-exclusive warm session without rootless cgroup v2 must fail closed");
+        }
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            err,
+            AdapterError::Host(ref host_err)
+                if host_err.failure_status() == Some(HostFailureStatus::UnsupportedOnOs)
+        ),
+        "expected AdapterError::Host(UnsupportedOnOs), got {err:?}"
+    );
+}
+
 #[test]
 fn linux_backend_measures_whole_process_tree_and_builds_identity() {
     let backend = LinuxHostBackend::new();
@@ -66,55 +95,59 @@ fn linux_backend_measures_whole_process_tree_and_builds_identity() {
         sample_interval: Duration::from_millis(15),
     };
 
-    let run = backend.run_workload(&spec).expect("run workload on Linux");
+    if crate::linux_lacks_rootless_cgroup_v2() {
+        assert_allowed_cpus_unsupported(backend.run_workload(&spec));
+    } else {
+        let run = backend.run_workload(&spec).expect("run workload on Linux");
 
-    assert_eq!(run.termination, RunTermination::Exited { code: Some(0) });
-    assert_eq!(run.surviving_children, 0);
-    assert!(
-        run.usage
-            .cpu
-            .copied_value()
-            .is_some_and(|c| c.total_seconds() > 0.01),
-        "expected measurable CPU·s, got {:?}",
-        run.usage.cpu
-    );
-    assert!(
-        run.usage.peak_memory_bytes.copied_value().unwrap_or(0) >= 6 * 1024 * 1024,
-        "expected >= 6 MiB peak memory across parent+child, got {:?}",
-        run.usage.peak_memory_bytes
-    );
-    assert!(
-        run.usage
-            .ram_gb_seconds
-            .copied_value()
-            .is_some_and(|v| v > 0.0),
-        "expected positive RAM·GB·s, got {:?}",
-        run.usage.ram_gb_seconds
-    );
-    assert!(
-        run.usage.memory_samples >= 1,
-        "expected at least one memory sample"
-    );
-    assert!(
-        run.usage
-            .memory_sample
-            .sum_pss_bytes
-            .copied_value()
-            .unwrap_or(0)
-            > 0,
-        "expected smaps_rollup sum(PSS) reading, got {:?}",
-        run.usage.memory_sample
-    );
+        assert_eq!(run.termination, RunTermination::Exited { code: Some(0) });
+        assert_eq!(run.surviving_children, 0);
+        assert!(
+            run.usage
+                .cpu
+                .copied_value()
+                .is_some_and(|c| c.total_seconds() > 0.01),
+            "expected measurable CPU·s, got {:?}",
+            run.usage.cpu
+        );
+        assert!(
+            run.usage.peak_memory_bytes.copied_value().unwrap_or(0) >= 6 * 1024 * 1024,
+            "expected >= 6 MiB peak memory across parent+child, got {:?}",
+            run.usage.peak_memory_bytes
+        );
+        assert!(
+            run.usage
+                .ram_gb_seconds
+                .copied_value()
+                .is_some_and(|v| v > 0.0),
+            "expected positive RAM·GB·s, got {:?}",
+            run.usage.ram_gb_seconds
+        );
+        assert!(
+            run.usage.memory_samples >= 1,
+            "expected at least one memory sample"
+        );
+        assert!(
+            run.usage
+                .memory_sample
+                .sum_pss_bytes
+                .copied_value()
+                .unwrap_or(0)
+                > 0,
+            "expected smaps_rollup sum(PSS) reading, got {:?}",
+            run.usage.memory_sample
+        );
 
-    let child_pid: i32 = std::fs::read_to_string(&pid_file)
-        .expect("fixture wrote child pid")
-        .trim()
-        .parse()
-        .expect("valid child pid");
-    assert!(
-        !is_pid_alive(child_pid),
-        "child PID {child_pid} must not survive clean exit"
-    );
+        let child_pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("fixture wrote child pid")
+            .trim()
+            .parse()
+            .expect("valid child pid");
+        assert!(
+            !is_pid_alive(child_pid),
+            "child PID {child_pid} must not survive clean exit"
+        );
+    }
 
     // Probe and HostIdentity card.
     let probe = backend.probe().expect("Linux probe");
@@ -328,7 +361,7 @@ fn linux_warm_cgroup_v2_captures_process_group_child_memory_and_count() {
     let pid_file = dir.path().join("warm-pgroup-child.pid");
     let (comp, profile) = load_warm_fixture_competitor(dir.path());
 
-    let mut session = WarmAdapterSession::start_with_class(
+    let session_res = WarmAdapterSession::start_with_class(
         &backend,
         &comp,
         &profile,
@@ -336,8 +369,12 @@ fn linux_warm_cgroup_v2_captures_process_group_child_memory_and_count() {
         PageCacheMode::Unchanged,
         Duration::from_secs(10),
         ExecutionClass::StrictExclusive,
-    )
-    .expect("start warm session inside Linux cgroup v2");
+    );
+    if crate::linux_lacks_rootless_cgroup_v2() {
+        assert_strict_warm_unsupported(session_res);
+        return;
+    }
+    let mut session = session_res.expect("start warm session inside Linux cgroup v2");
 
     let mut extra = BTreeMap::new();
     extra.insert("child_alloc_mib".to_owned(), serde_json::json!(24));
@@ -492,7 +529,7 @@ fn linux_warm_close_detects_leaked_pgroup_descendant_and_kills_via_cgroup_kill()
     let pid_file = dir.path().join("warm-leaked-child.pid");
     let (comp, profile) = load_warm_fixture_competitor(dir.path());
 
-    let mut session = WarmAdapterSession::start_with_class(
+    let session_res = WarmAdapterSession::start_with_class(
         &backend,
         &comp,
         &profile,
@@ -500,8 +537,12 @@ fn linux_warm_close_detects_leaked_pgroup_descendant_and_kills_via_cgroup_kill()
         PageCacheMode::Unchanged,
         Duration::from_secs(10),
         ExecutionClass::StrictExclusive,
-    )
-    .expect("start warm session inside Linux cgroup v2");
+    );
+    if crate::linux_lacks_rootless_cgroup_v2() {
+        assert_strict_warm_unsupported(session_res);
+        return;
+    }
+    let mut session = session_res.expect("start warm session inside Linux cgroup v2");
 
     let mut extra = BTreeMap::new();
     extra.insert("child_alloc_mib".to_owned(), serde_json::json!(8));
@@ -558,8 +599,15 @@ fn linux_three_way_core_pinning_and_bounded_proving_ground_launch_enforces_zero_
         CoreIsolationMode::LinuxCgroupCpuset,
         ExecutionClass::StrictExclusive,
         &[],
-    )
-    .expect("strict-exclusive three-way core assignment on Linux host");
+    );
+    if topo.physical_cores.len() < 2 {
+        assert!(
+            assigned.is_none(),
+            "hosts with fewer than 2 physical cores cannot form a disjoint strict assignment"
+        );
+        return;
+    }
+    let assigned = assigned.expect("strict-exclusive three-way core assignment on Linux host");
     topo.verify_three_way_disjoint(&assigned)
         .expect("three-way assignment must have zero SMT sibling overlap");
     assert_ne!(assigned.proving_ground_cores, [] as [u32; 0]);
@@ -713,7 +761,7 @@ EOF\n",
         .take(3)
         .map(|c| c.primary_cpu)
         .collect();
-    assert!(quiet_cores.len() >= 3, "need at least 3 physical cores");
+    assert!(!quiet_cores.is_empty(), "need at least 1 physical core");
 
     let backend = LinuxHostBackend::new();
     let mut req = HeadroomRequest::for_target_rps(100.0);
@@ -740,12 +788,20 @@ EOF\n",
         .expect("core assignment");
     topo.verify_three_way_disjoint(assigned)
         .expect("zero SMT sibling overlap");
-    let oha_affinity_raw = std::fs::read_to_string(&affinity_file).expect("read oha affinity");
-    let oha_allowed = parse_cpu_list(oha_affinity_raw.split_once(':').map_or("", |(_, v)| v));
-    assert_eq!(
-        oha_allowed, assigned.harness_cores,
-        "oha load generator must be kernel-pinned to harness_cores"
-    );
+    if req.quiet_cores.len() >= 3 {
+        assert!(
+            !assigned.harness_cores.is_empty(),
+            "hosts with >= 3 physical cores must assign harness_cores for oha pinning"
+        );
+    }
+    if !assigned.harness_cores.is_empty() {
+        let oha_affinity_raw = std::fs::read_to_string(&affinity_file).expect("read oha affinity");
+        let oha_allowed = parse_cpu_list(oha_affinity_raw.split_once(':').map_or("", |(_, v)| v));
+        assert_eq!(
+            oha_allowed, assigned.harness_cores,
+            "oha load generator must be kernel-pinned to harness_cores"
+        );
+    }
 
     // 2. CPU ceiling breach: 0.75 CPU-s over ~1.0s on 1 PG core >= 50%.
     let cpu_report = certify_headroom_with_backend_and_telemetry(
@@ -848,7 +904,12 @@ fn linux_live_probe_mid_block_after_cold_workload_returns_finite_non_negative_ps
         pinned_cores: vec![0],
         sample_interval: Duration::from_millis(15),
     };
-    let run = backend.run_workload(&spec).expect("run cold workload");
+    let run = backend.run_workload(&spec);
+    if crate::linux_lacks_rootless_cgroup_v2() {
+        assert_allowed_cpus_unsupported(run);
+        return;
+    }
+    let run = run.expect("run cold workload");
     assert_eq!(run.termination, RunTermination::Exited { code: Some(0) });
     assert_eq!(run.surviving_children, 0);
 

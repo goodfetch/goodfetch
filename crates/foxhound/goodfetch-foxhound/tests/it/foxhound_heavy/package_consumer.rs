@@ -20,6 +20,63 @@ use goodfetch_test_support::{TestEnv, cargo_command, command};
 const WORKSPACE_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
 const FOXHOUND_MANIFEST: &str = include_str!("../../../Cargo.toml");
 
+/// Environment variables Cargo sets for build scripts / tests that would
+/// invalidate `rerun-if-env-changed` fingerprints when inherited by a child
+/// Cargo invocation (mirrors `xtask/src/child_cargo.rs`).
+const CARGO_RUN_VARIABLES: [&str; 23] = [
+    "CARGO_MANIFEST_DIR",
+    "CARGO_MANIFEST_PATH",
+    "CARGO_MANIFEST_LINKS",
+    "CARGO_PKG_VERSION",
+    "CARGO_PKG_VERSION_MAJOR",
+    "CARGO_PKG_VERSION_MINOR",
+    "CARGO_PKG_VERSION_PATCH",
+    "CARGO_PKG_VERSION_PRE",
+    "CARGO_PKG_AUTHORS",
+    "CARGO_PKG_NAME",
+    "CARGO_PKG_DESCRIPTION",
+    "CARGO_PKG_HOMEPAGE",
+    "CARGO_PKG_REPOSITORY",
+    "CARGO_PKG_LICENSE",
+    "CARGO_PKG_LICENSE_FILE",
+    "CARGO_PKG_RUST_VERSION",
+    "CARGO_PKG_README",
+    "CARGO_CRATE_NAME",
+    "CARGO_BIN_NAME",
+    "CARGO_PRIMARY_PACKAGE",
+    "CARGO_TARGET_TMPDIR",
+    "CARGO_RUSTC_CURRENT_DIR",
+    "OUT_DIR",
+];
+
+#[derive(Debug, PartialEq, Eq)]
+struct PrebuiltCiTest {
+    target: String,
+    target_dir: PathBuf,
+}
+
+fn detect_prebuilt_ci_test(workspace_root: &Path) -> Option<PrebuiltCiTest> {
+    let target = std::env::var("TARGET").ok()?;
+    detect_prebuilt_ci_test_in(workspace_root, &target)
+}
+
+fn detect_prebuilt_ci_test_in(workspace_root: &Path, target: &str) -> Option<PrebuiltCiTest> {
+    let target = target.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let target_dir = workspace_root.join("target");
+    target_dir
+        .join(target)
+        .join("ci-test")
+        .join("deps")
+        .is_dir()
+        .then(|| PrebuiltCiTest {
+            target: target.to_owned(),
+            target_dir,
+        })
+}
+
 #[test]
 fn foxhound_crate_binstall_metadata_points_at_release_archive() {
     let parsed: toml::Value =
@@ -41,8 +98,7 @@ fn foxhound_packaged_crate_consumer_and_dual_cargo_root() {
         .expect("workspace root canonicalizes");
     let work = env.folder().join("foxhound cargo consumer");
 
-    let (staged_manifest, patches, dev_profile) =
-        stage_publishable_foxhound(&workspace_root, &work);
+    let (staged_manifest, patches, profiles) = stage_publishable_foxhound(&workspace_root, &work);
     let crate_file = package_crate(&env, &staged_manifest, &work.join("package target"));
     let unpacked = unpack_crate(&crate_file, &work.join("unpacked"));
 
@@ -61,6 +117,103 @@ fn foxhound_packaged_crate_consumer_and_dual_cargo_root() {
         );
     }
 
+    let cargo_root = work.join("cargo root");
+    let consumer = work.join("consumer");
+    write_consumer_project(&consumer, &unpacked, &workspace_root, &patches, &profiles);
+    write_unpacked_install_workspace(&env, &unpacked, &workspace_root, &patches, &profiles);
+
+    if let Some(prebuilt) = detect_prebuilt_ci_test(&workspace_root) {
+        // Release suite cells keep `target/$TARGET/ci-test/{deps,build,.fingerprint}`
+        // warm from the cell's `build` step (`ci/release/cell.sh`). Reuse it
+        // sequentially so ~590 crates (including `libduckdb-sys` and `aws-lc-sys`)
+        // do not cold-build twice on 2-vCPU runners without `sccache`.
+        let collie_install = build_cargo(&env, &workspace_root)
+            .args(["install", "--path"])
+            .arg(workspace_root.join("crates/goodfetch-collie"))
+            .args(["--features", "executable", "--root"])
+            .arg(&cargo_root)
+            .args([
+                "--offline",
+                "--locked",
+                "--profile",
+                "ci-test",
+                "--target",
+                &prebuilt.target,
+                "--target-dir",
+            ])
+            .arg(&prebuilt.target_dir)
+            .output()
+            .expect("cargo install goodfetch-collie runs");
+        assert!(
+            collie_install.status.success(),
+            "cargo install goodfetch-collie failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&collie_install.stdout),
+            String::from_utf8_lossy(&collie_install.stderr),
+        );
+
+        let build = build_cargo(&env, &workspace_root)
+            .arg("build")
+            .arg("--manifest-path")
+            .arg(consumer.join("Cargo.toml"))
+            .args([
+                "--offline",
+                "--profile",
+                "ci-test",
+                "--target",
+                &prebuilt.target,
+                "--target-dir",
+            ])
+            .arg(&prebuilt.target_dir)
+            .output()
+            .expect("cargo build consumer runs");
+        assert!(
+            build.status.success(),
+            "temporary consumer build against unpacked goodfetch-foxhound .crate failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&build.stdout),
+            String::from_utf8_lossy(&build.stderr),
+        );
+
+        let consumer_bin = prebuilt
+            .target_dir
+            .join(&prebuilt.target)
+            .join("ci-test")
+            .join(format!(
+                "goodfetch-foxhound-consumer{}",
+                std::env::consts::EXE_SUFFIX
+            ));
+        command(&env, &consumer_bin)
+            .assert()
+            .success()
+            .stdout("goodfetch-foxhound-consumer ok\n");
+
+        let foxhound_install = build_cargo(&env, &workspace_root)
+            .args(["install", "--path"])
+            .arg(&unpacked)
+            .args(["--features", "executable", "--root"])
+            .arg(&cargo_root)
+            .args([
+                "--offline",
+                "--locked",
+                "--profile",
+                "ci-test",
+                "--target",
+                &prebuilt.target,
+                "--target-dir",
+            ])
+            .arg(&prebuilt.target_dir)
+            .output()
+            .expect("cargo install goodfetch-foxhound runs");
+        assert!(
+            foxhound_install.status.success(),
+            "cargo install goodfetch-foxhound from unpacked .crate failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&foxhound_install.stdout),
+            String::from_utf8_lossy(&foxhound_install.stderr),
+        );
+
+        assert_installed_executables(&env, &cargo_root);
+        return;
+    }
+
     // Keep the compiled artifacts under `CARGO_TARGET_TMPDIR` (matching
     // `goodfetch-collie`'s `init::projects` Rust starter test) so the ~590
     // dependencies stay warm across runs and match the workspace's `sccache`
@@ -73,7 +226,6 @@ fn foxhound_packaged_crate_consumer_and_dual_cargo_root() {
     let shared_target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("foxhound-package-consumer");
     let foxhound_target = shared_target.join("foxhound");
     let collie_target = shared_target.join("collie");
-    let cargo_root = work.join("cargo root");
 
     let collie_stdout_path = work.join("collie-install.stdout");
     let collie_stderr_path = work.join("collie-install.stderr");
@@ -90,14 +242,6 @@ fn foxhound_packaged_crate_consumer_and_dual_cargo_root() {
     // Enabling `executable` matches step 2's `cargo install --features executable`
     // feature graph so the ~590 dependencies compile once into `foxhound_target`
     // instead of twice with incompatible `tokio`/`reqwest` feature sets.
-    let consumer = work.join("consumer");
-    write_consumer_project(
-        &consumer,
-        &unpacked,
-        &workspace_root,
-        &patches,
-        &dev_profile,
-    );
     let build = build_cargo(&env, &workspace_root)
         .arg("build")
         .arg("--manifest-path")
@@ -135,11 +279,10 @@ fn foxhound_packaged_crate_consumer_and_dual_cargo_root() {
     );
 
     // Enclose the unmodified unpacked `.crate` in a temporary workspace carrying
-    // `[patch.crates-io]`, `[profile.dev]`, and a `Cargo.lock` synced from the
-    // workspace lockfile (keeping every crates.io version pinned to Step 1 so
-    // `cargo install --locked` reuses `foxhound_target` instead of re-resolving
-    // and recompiling ~590 crates a third time).
-    write_unpacked_install_workspace(&env, &unpacked, &workspace_root, &patches, &dev_profile);
+    // `[patch.crates-io]`, `[profile.dev]`/`[profile.ci-test]`, and a `Cargo.lock`
+    // synced from the workspace lockfile (keeping every crates.io version pinned
+    // to Step 1 so `cargo install --locked` reuses `foxhound_target` instead of
+    // re-resolving and recompiling ~590 crates a third time).
     let foxhound_install = build_cargo(&env, &workspace_root)
         .args(["install", "--path"])
         .arg(&unpacked)
@@ -157,6 +300,34 @@ fn foxhound_packaged_crate_consumer_and_dual_cargo_root() {
     );
 
     assert_installed_executables(&env, &cargo_root);
+}
+
+#[test]
+fn prebuilt_ci_test_detection_and_profile_serialization() {
+    let env = TestEnv::new();
+    let root = env.folder().join("ws");
+    let deps = root.join("target/x86_64-unknown-linux-musl/ci-test/deps");
+    assert_eq!(
+        detect_prebuilt_ci_test_in(&root, "x86_64-unknown-linux-musl"),
+        None
+    );
+    std::fs::create_dir_all(&deps).unwrap();
+    assert_eq!(
+        detect_prebuilt_ci_test_in(&root, "x86_64-unknown-linux-musl"),
+        Some(PrebuiltCiTest {
+            target: "x86_64-unknown-linux-musl".to_owned(),
+            target_dir: root.join("target"),
+        })
+    );
+    assert_eq!(detect_prebuilt_ci_test_in(&root, "  "), None);
+
+    let root_text = std::fs::read_to_string(Path::new(WORKSPACE_ROOT).join("Cargo.toml")).unwrap();
+    let root_doc: toml::Table = toml::from_str(&root_text).unwrap();
+    let serialized = serialize_profiles(&root_doc);
+    let reparsed: toml::Table = toml::from_str(&serialized).unwrap();
+    let profiles = reparsed["profile"].as_table().unwrap();
+    assert!(profiles.contains_key("dev"));
+    assert!(profiles.contains_key("ci-test"));
 }
 
 fn assert_installed_executables(env: &TestEnv, cargo_root: &Path) {
@@ -195,7 +366,7 @@ fn stage_publishable_foxhound(
 
     let root_text = std::fs::read_to_string(workspace_root.join("Cargo.toml")).unwrap();
     let mut root_doc: toml::Table = toml::from_str(&root_text).unwrap();
-    let dev_profile = serialize_dev_profile(&root_doc);
+    let profiles = serialize_profiles(&root_doc);
 
     let workspace = root_doc
         .get_mut("workspace")
@@ -290,7 +461,7 @@ fn stage_publishable_foxhound(
 
     let manifest_path = stage_foxhound_crate_sources(workspace_root, &staged_crate);
 
-    (manifest_path, patches, dev_profile)
+    (manifest_path, patches, profiles)
 }
 
 fn stage_foxhound_crate_sources(workspace_root: &Path, staged_crate: &Path) -> PathBuf {
@@ -331,16 +502,19 @@ fn stage_foxhound_crate_sources(workspace_root: &Path, staged_crate: &Path) -> P
     manifest_path
 }
 
-fn serialize_dev_profile(root_doc: &toml::Table) -> String {
-    let Some(dev) = root_doc
-        .get("profile")
-        .and_then(toml::Value::as_table)
-        .and_then(|profile| profile.get("dev"))
-    else {
+fn serialize_profiles(root_doc: &toml::Table) -> String {
+    let Some(profiles) = root_doc.get("profile").and_then(toml::Value::as_table) else {
         return String::new();
     };
     let mut profile_table = toml::Table::new();
-    profile_table.insert("dev".to_owned(), dev.clone());
+    for name in ["dev", "ci-test"] {
+        if let Some(profile) = profiles.get(name) {
+            profile_table.insert(name.to_owned(), profile.clone());
+        }
+    }
+    if profile_table.is_empty() {
+        return String::new();
+    }
     let mut wrapper = toml::Table::new();
     wrapper.insert("profile".to_owned(), toml::Value::Table(profile_table));
     toml::to_string(&wrapper).unwrap()
@@ -468,18 +642,28 @@ fn append_patch_entries(text: &mut String, patches: &BTreeMap<String, PathBuf>) 
 /// compiling DuckDB and BoringSSL cold.
 fn build_cargo(env: &TestEnv, workspace_root: &Path) -> std::process::Command {
     let mut cmd = cargo_command(env);
+    for name in CARGO_RUN_VARIABLES {
+        cmd.env_remove(name);
+    }
     for (key, value) in std::env::vars() {
         let forward = matches!(
             key.as_str(),
-            "RUSTC_WRAPPER"
+            "CARGO"
+                | "RUSTC_WRAPPER"
                 | "GOODFETCH_SCCACHE"
                 | "CARGO_BUILD_JOBS"
                 | "CARGO_PROFILE_DEV_DEBUG"
                 | "CMAKE_C_COMPILER_LAUNCHER"
                 | "CMAKE_CXX_COMPILER_LAUNCHER"
                 | "XDG_RUNTIME_DIR"
+                | "CARGO_ZIGBUILD_ZIG_PATH"
+                | "GOODFETCH_MUSL_LINK_TARGET"
         ) || key.starts_with("SCCACHE_")
-            || (key.starts_with("CARGO_TARGET_") && key.ends_with("_RUSTFLAGS"));
+            || key.starts_with("CC_")
+            || key.starts_with("CXX_")
+            || key.starts_with("AR_")
+            || (key.starts_with("CARGO_TARGET_")
+                && (key.ends_with("_RUSTFLAGS") || key.ends_with("_LINKER")));
         if forward {
             cmd.env(key, value);
         }

@@ -108,9 +108,13 @@ fn distribution_chromium_executable_in(candidates: &[&Path]) -> Option<PathBuf> 
 
 /// First installed distribution Chromium executable on Linux platforms where
 /// the engine launches distribution Chromium instead of Chrome for Testing
-/// (`aarch64` and `musl`). Returns `None` on platforms with a pinned Chrome
-/// for Testing build.
+/// (`aarch64` and true musl hosts). Returns `None` on platforms with a pinned
+/// Chrome for Testing build (including static musl builds running on a glibc
+/// x86-64 host, matching `goodfetch-engine/src/browser_cache/platform.rs`).
 fn distribution_chromium_executable() -> Option<PathBuf> {
+    if platform_folder().is_some() {
+        return None;
+    }
     #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_env = "musl")))]
     {
         let paths: Vec<&Path> = DISTRIBUTION_CHROMIUM_CANDIDATES
@@ -125,22 +129,87 @@ fn distribution_chromium_executable() -> Option<PathBuf> {
     }
 }
 
+/// Where a Linux host keeps `ldd`, which names its C library (mirrors
+/// `goodfetch-engine/src/browser_cache/platform.rs`).
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+const LDD: &str = "/usr/bin/ldd";
+
+/// Maximum bytes of `/usr/bin/ldd` read to detect glibc vs musl.
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+const LDD_READ_LIMIT: u64 = 64 * 1024;
+
+/// Whether `/usr/bin/ldd`'s contents identify a glibc Linux host rather than
+/// a musl host (mirrors `goodfetch-engine/src/browser_cache/platform.rs`'s
+/// `linux_os`).
+#[cfg(any(all(target_os = "linux", target_env = "musl"), test))]
+fn linux_host_is_glibc_from_ldd(ldd: Option<&[u8]>) -> bool {
+    let names =
+        |word: &[u8]| ldd.is_some_and(|text| text.windows(word.len()).any(|window| window == word));
+    names(b"GNU C Library") && !names(b"musl")
+}
+
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+fn host_ldd() -> Option<Vec<u8>> {
+    use std::io::Read as _;
+
+    let mut text = Vec::new();
+    fs::File::open(LDD)
+        .ok()?
+        .take(LDD_READ_LIMIT)
+        .read_to_end(&mut text)
+        .ok()?;
+    Some(text)
+}
+
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+static MUSL_HOST_IS_GLIBC: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| linux_host_is_glibc_from_ldd(host_ldd().as_deref()));
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn linux_host_is_glibc() -> bool {
+    #[cfg(target_env = "musl")]
+    {
+        *MUSL_HOST_IS_GLIBC
+    }
+    #[cfg(target_env = "gnu")]
+    {
+        true
+    }
+    #[cfg(not(any(target_env = "gnu", target_env = "musl")))]
+    {
+        false
+    }
+}
+
+/// Chrome for Testing platform folder on `x86_64` Linux given the host's C
+/// library: static musl builds on glibc hosts use Chrome for Testing, while
+/// true musl hosts (such as Alpine) have no Chrome for Testing build.
+#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), test))]
+const fn linux_x64_platform_folder(host_is_glibc: bool) -> Option<&'static str> {
+    if host_is_glibc {
+        Some("chrome-linux64")
+    } else {
+        None
+    }
+}
+
 /// The folder Chrome for Testing's archive unpacks to on this platform.
 fn platform_folder() -> Option<&'static str> {
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         Some("chrome-mac-arm64")
     } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
         Some("chrome-mac-x64")
-    } else if cfg!(all(
-        target_os = "linux",
-        target_env = "gnu",
-        target_arch = "x86_64"
-    )) {
-        Some("chrome-linux64")
     } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
         Some("chrome-win64")
     } else {
-        None
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            linux_x64_platform_folder(linux_host_is_glibc())
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        {
+            None
+        }
     }
 }
 

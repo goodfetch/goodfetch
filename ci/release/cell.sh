@@ -48,6 +48,51 @@
 # run passed on this tree, separated by spaces (#3384).
 set -euo pipefail
 
+# Writes a bash-3.2 wrapper around `zig cc` or `zig c++` that strips any
+# caller-supplied `--target` / `-target` flag (e.g. `aws-lc-sys` passing
+# `--target=x86_64-unknown-linux-musl`, which Zig rejects with
+# `UnknownOperatingSystem`) before passing Zig's own `-target "$zig_target"`.
+write_zig_cc_wrapper() {
+  local wrapper_path=$1 zig_bin=$2 subcommand=$3 zig_target=$4
+  local zig_bin_q zig_target_q
+  zig_bin_q=$(printf '%q' "$zig_bin")
+  zig_target_q=$(printf '%q' "$zig_target")
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf 'zig_bin=%s\n' "$zig_bin_q"
+    printf 'zig_target=%s\n' "$zig_target_q"
+    printf 'subcommand=%s\n' "$subcommand"
+    cat <<'EOF'
+set -euo pipefail
+args=()
+skip_next=0
+for arg in "$@"; do
+  if [[ "$skip_next" -eq 1 ]]; then
+    skip_next=0
+    continue
+  fi
+  case "$arg" in
+    --target=* | -target=*)
+      ;;
+    --target | -target)
+      skip_next=1
+      ;;
+    *)
+      args+=("$arg")
+      ;;
+  esac
+done
+exec "$zig_bin" "$subcommand" -target "$zig_target" ${args[@]+"${args[@]}"}
+EOF
+  } >"$wrapper_path"
+}
+
+if [[ "${1:-}" == "write-zig-cc-wrapper" ]]; then
+  write_zig_cc_wrapper "${2:?missing wrapper path}" "${3:?missing zig bin}" \
+    "${4:?missing subcommand}" "${5:?missing zig target}"
+  exit 0
+fi
+
 part=${1:?usage: ci/release/cell.sh build|tools|size|rust|lazyfs|typescript|python|adapters-fetch|adapters|rss}
 cell=${CELL:?the job sets CELL}
 target=${TARGET:?the job sets TARGET}
@@ -295,18 +340,12 @@ case "$part" in
       mkdir -p "$musl_wrappers"
       zig_target="${target/-unknown-/-}"
       zig_bin="${musl_toolchain:?ci/musl/toolchain.sh sets musl_toolchain}/zig/zig"
-      cat >"$musl_wrappers/zig-cc" <<EOF
-#!/usr/bin/env bash
-exec "$zig_bin" cc -target "$zig_target" "\$@"
-EOF
-      cat >"$musl_wrappers/zig-cxx" <<EOF
-#!/usr/bin/env bash
-exec "$zig_bin" c++ -target "$zig_target" "\$@"
-EOF
-      cat >"$musl_wrappers/zig-ar" <<EOF
-#!/usr/bin/env bash
-exec "$zig_bin" ar "\$@"
-EOF
+      write_zig_cc_wrapper "$musl_wrappers/zig-cc" "$zig_bin" cc "$zig_target"
+      write_zig_cc_wrapper "$musl_wrappers/zig-cxx" "$zig_bin" c++ "$zig_target"
+      {
+        printf '#!/usr/bin/env bash\n'
+        printf 'exec %s ar "$@"\n' "$(printf '%q' "$zig_bin")"
+      } >"$musl_wrappers/zig-ar"
       chmod +x "$musl_wrappers/zig-cc" "$musl_wrappers/zig-cxx" "$musl_wrappers/zig-ar"
       target_snake="${target//-/_}"
       target_upper=$(tr 'a-z-' 'A-Z_' <<<"$target")

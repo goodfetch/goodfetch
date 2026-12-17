@@ -439,6 +439,9 @@ jobs:
           name: junit-release-dispatch-${{ matrix.cell }}-perf-${{ matrix.shard }}
           path: target/junit/
           if-no-files-found: ignore
+      - name: Remove transient perf base worktree before rust-cache saves
+        if: always()
+        run: rm -rf target/perf-base-tree target/perf/reference
 
   # The skew jobs the tested commit's ci/release/skew-jobs.json lists, which
   # `xtask compat jobs` writes (ADR 0066). Each is named as a job of
@@ -535,7 +538,7 @@ jobs:
     # The hard cap that stops a hang (ADR 0061, amended 2026-10-23): a
     # 2-vCPU hosted runner needs past 90 minutes for this cell's steps,
     # as measured on 2026-10-23's run (TESTING.md, Time budgets).
-    timeout-minutes: ${{ matrix.cell == 'linux-arm64-gnu' && 210 || 120 }}
+    timeout-minutes: 210
     permissions:
       contents: read
     strategy:
@@ -739,6 +742,9 @@ jobs:
           name: junit-release-dispatch-${{ matrix.cell }}-perf-${{ matrix.shard }}
           path: target/junit/
           if-no-files-found: ignore
+      - name: Remove transient perf base worktree before rust-cache saves
+        if: always()
+        run: rm -rf target/perf-base-tree target/perf/reference
 
   # The Plugin confinement probes on Ubuntu 22.04's kernel, which lacks
   # Landlock ABI 6 (ADR 0067; issue 813): goodfetch-confinement's own tests

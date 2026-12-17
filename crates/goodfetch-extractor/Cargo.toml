@@ -11,9 +11,14 @@ publish.workspace = true
 autobenches = false
 
 [dependencies]
+brotli.workspace = true
+brotli-decompressor.workspace = true
+cfb.workspace = true
+csv.workspace = true
 dom_query.workspace = true
 encoding_rs.workspace = true
 fixed_decimal.workspace = true
+flate2.workspace = true
 goodfetch-counted-work.workspace = true
 goodfetch-encoding.workspace = true
 dom_smoothie.workspace = true
@@ -27,15 +32,21 @@ icu_locale_core.workspace = true
 jiff = { workspace = true, features = ["tzdb-zoneinfo", "tzdb-bundle-platform"] }
 lol_html.workspace = true
 lopdf.workspace = true
+mailparse.workspace = true
 phonenumber.workspace = true
+quick-xml.workspace = true
 regex.workspace = true
 rs-trafilatura.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tar.workspace = true
 thiserror.workspace = true
 tiktoken-rs.workspace = true
 url.workspace = true
 writeable.workspace = true
+# NEVER enable `zip`'s `deflate` feature (pulls banned `flate2/zlib-rs`).
+zip = { workspace = true, features = ["deflate-flate2"] }
+zstd.workspace = true
 goodfetch-sync.workspace = true
 goodfetch-workspace-hack.workspace = true
 

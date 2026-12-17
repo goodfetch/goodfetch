@@ -88,6 +88,8 @@ brotli = { version = "9.0.0", default-features = false, features = ["std"] }
 # The build scripts of goodfetch-test-support and goodfetch-engine generate
 # SQLite's VFS bindings, loading libclang at run time where the OS keeps it.
 bindgen = { version = "0.72.1", default-features = false, features = ["runtime"] }
+# Compound File Binary (OLE2 / `.doc` / `.xls` / `.msg`) reader (spec #4755-p2).
+cfb = { version = "0.17.0", default-features = false }
 # A test's own seeded draws, such as a kill's moment (TESTING.md, Randomness:
 # chacha20, portable across versions).
 chacha20 = { version = "0.10.2", default-features = false, features = ["rng"] }
@@ -372,6 +374,8 @@ tokio-rustls = { version = "0.26.4", default-features = false }
 # smtp-proto, mail-send's own parser, names the EHLO capabilities it reads.
 mail-builder = { version = "2.0.1", default-features = false }
 mail-send = { version = "0.7.0", default-features = false }
+# RFC 5322 / MIME email parser (`.eml` / `.mbox`, spec #4755-p2).
+mailparse = { version = "0.19.0", default-features = false }
 smtp-proto = { version = "0.2.5", default-features = false }
 # SFTP and FTP Files-mode Sinks (ADR 0026; issue 1159).
 russh = { version = "0.65.4", default-features = false, features = ["ring"] }

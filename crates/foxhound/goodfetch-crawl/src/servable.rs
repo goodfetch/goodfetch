@@ -13,7 +13,7 @@ use goodfetch_engine::settings::Resolved;
 use goodfetch_fetch_tier::{FetchTiers, KeptResponsesConfig, LabelSettings, RunTier, SetTier};
 use goodfetch_protocol::catalog::Setting;
 use goodfetch_protocol::foxhound::fetch::{
-    FETCH_KEPT_RESPONSES_URLS, FETCH_TIER, FetchTier, KeptResponseUrl,
+    FETCH_KEPT_RESPONSES_URLS, FETCH_STRICT_HTTP, FETCH_TIER, FetchTier, KeptResponseUrl,
 };
 use goodfetch_protocol::foxhound::frontier::CRAWL_KEEP_URL_FRAGMENT;
 use goodfetch_protocol::settings::{
@@ -68,23 +68,27 @@ pub(crate) fn check(settings: &Resolved, labels: &LabelSettings) -> Result<(), C
     let by_label = labels.tiers().map(move |(label, tier)| Served {
         label: Some(label),
         layer: SettingsLayer::Run,
-        tier: match tier {
-            SetTier::Unset => run_tier.clone(),
-            SetTier::Auto => RunTier::Auto,
-            SetTier::Forced(tier) => RunTier::Forced(tier),
+        tier: match (&run_tier, tier) {
+            (RunTier::StrictHttp, _) => RunTier::StrictHttp,
+            (_, SetTier::Unset) => run_tier.clone(),
+            (_, SetTier::Auto) => RunTier::Auto,
+            (_, SetTier::Forced(tier)) => RunTier::Forced(tier),
         },
         keeps_fragment: labels.keeps_fragment(label).unwrap_or(run_keeps_fragment),
         keeps_responses: labels.keeps_responses(label).unwrap_or(run_keeps_responses),
     });
     let scopes: Vec<Served<'_>> = std::iter::once(run).chain(by_label).collect();
     for scope in &scopes {
-        let RunTier::Forced(tier) = &scope.tier else {
-            continue;
+        let (tier, strict_http) = match &scope.tier {
+            RunTier::Forced(tier) => (tier, false),
+            RunTier::StrictHttp => (&FetchTier::Http, true),
+            RunTier::Auto => continue,
         };
         if scope.keeps_responses && matches!(tier, FetchTier::Http | FetchTier::BrowserFetch) {
             return Err(never_served(
                 scope,
                 tier,
+                strict_http,
                 FETCH_KEPT_RESPONSES_URLS.name,
                 "keeps responses for its handler, which only a tier that runs the page's scripts, or `discovered_api`, can keep",
             ));
@@ -98,6 +102,7 @@ pub(crate) fn check(settings: &Resolved, labels: &LabelSettings) -> Result<(), C
             return Err(never_served(
                 scope,
                 tier,
+                strict_http,
                 CRAWL_KEEP_URL_FRAGMENT.name,
                 "keeps its URLs' fragments, whose views only a tier that runs the page's scripts serves: on a document tier every fragment would fetch the same document again",
             ));
@@ -118,23 +123,45 @@ pub(crate) fn check(settings: &Resolved, labels: &LabelSettings) -> Result<(), C
 
 /// `setting_not_applicable` for `key`, which `scope` sets and which `why`,
 /// on the `tier` forced on its requests.
-fn never_served(scope: &Served<'_>, tier: &FetchTier, key: &str, why: &str) -> CallError {
+fn never_served(
+    scope: &Served<'_>,
+    tier: &FetchTier,
+    strict_http: bool,
+    key: &str,
+    why: &str,
+) -> CallError {
     let tier = tier.as_str();
-    CallError::new(
-        &SETTING_NOT_APPLICABLE,
-        format!(
-            "{} sets `{key}`, but its requests are forced onto the `{tier}` tier with `{}`, so it could never be served: it {why}. Set `{}` to `auto` or `browser` for it, or leave `{key}` unset.",
-            capitalized(&named(scope)),
-            FETCH_TIER.name,
-            FETCH_TIER.name,
-        ),
-        &SettingNotApplicableDetails {
-            key: key.to_owned(),
-            layer: scope.layer,
-            fix: format!(
+    let (message, fix) = if strict_http {
+        (
+            format!(
+                "{} sets `{key}`, but `{}` prohibits browser work and forces the `{tier}` tier, so it could never be served: it {why}. Disable `{}` or leave `{key}` unset.",
+                capitalized(&named(scope)),
+                FETCH_STRICT_HTTP.name,
+                FETCH_STRICT_HTTP.name,
+            ),
+            format!("`{}: false`", FETCH_STRICT_HTTP.name),
+        )
+    } else {
+        (
+            format!(
+                "{} sets `{key}`, but its requests are forced onto the `{tier}` tier with `{}`, so it could never be served: it {why}. Set `{}` to `auto` or `browser` for it, or leave `{key}` unset.",
+                capitalized(&named(scope)),
+                FETCH_TIER.name,
+                FETCH_TIER.name,
+            ),
+            format!(
                 "`{}: auto` or `{}: browser`",
                 FETCH_TIER.name, FETCH_TIER.name
             ),
+        )
+    };
+    CallError::new(
+        &SETTING_NOT_APPLICABLE,
+        message,
+        &SettingNotApplicableDetails {
+            key: key.to_owned(),
+            layer: scope.layer,
+            fix,
         },
     )
 }

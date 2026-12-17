@@ -976,7 +976,10 @@ fn a_forced_tier_sends_from_its_own_client_whatever_the_label_sends_its_http_fro
     let forced = |tier| {
         AttemptPlan::On(TierChoice {
             tier,
-            forced: Some(Forced { label: None }),
+            forced: Some(Forced {
+                label: None,
+                strict_http: false,
+            }),
         })
     };
     let learned = AttemptPlan::On(TierChoice {
@@ -1160,17 +1163,24 @@ fn learned_blocking_off_persists_with_the_tier_choice_and_resets_on_invalidation
 fn forced_tier_wall_probe_and_discovered_api_replay_persist() {
     let forced_http = TierChoice {
         tier: FetchTier::Http,
-        forced: Some(Forced { label: None }),
+        forced: Some(Forced {
+            label: None,
+            strict_http: false,
+        }),
     };
     let forced_api = TierChoice {
         tier: FetchTier::DiscoveredApi,
         forced: Some(Forced {
             label: Some("api".to_owned()),
+            strict_http: false,
         }),
     };
     let forced_browser = TierChoice {
         tier: FetchTier::Browser,
-        forced: Some(Forced { label: None }),
+        forced: Some(Forced {
+            label: None,
+            strict_http: false,
+        }),
     };
 
     let mut choices = TierChoices::default();

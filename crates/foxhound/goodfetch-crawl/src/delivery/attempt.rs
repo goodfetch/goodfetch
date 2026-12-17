@@ -2701,7 +2701,11 @@ impl On<'_> {
                 })
                 .await;
                 record_block(run.trace(), leased, self.session, &cause).await;
-                if self.exempt && !matches!(how, Chosen::Sample(_)) && cause.retires_session() {
+                if self.exempt
+                    && choice.forced.is_none()
+                    && !matches!(how, Chosen::Sample(_))
+                    && cause.retires_session()
+                {
                     return Some(Ok(escalated_unhandled(
                         BLOCKED,
                         "A retiring block on an exempt pool Session moved to the browser for a Human pause.",
@@ -2754,7 +2758,8 @@ impl On<'_> {
             tiers.close(page_id);
             return Some(Err(ended));
         }
-        self.judge_unhandled(tiering, page_id, facts, how).await
+        self.judge_unhandled(tiering, page_id, facts, choice, how)
+            .await
     }
 
     /// Judges a served non-browser page against its Page check (and, on a
@@ -2765,6 +2770,7 @@ impl On<'_> {
         tiering: &Tiering,
         page_id: &PageId,
         facts: &PageFacts,
+        choice: &TierChoice,
         how: Chosen,
     ) -> Option<Result<HttpRun, Answer>> {
         let tiers = &tiering.tiers;
@@ -2778,9 +2784,10 @@ impl On<'_> {
                 // `session.page_check` is declared (and it is not explicitly
                 // `off`) and the Session holds a login, check ADR 0006's
                 // built-in login redirect detector and escalate to the browser
-                // recovery ladder. When `revalidate` is `false`, skip this
-                // check completely (#2393).
+                // recovery ladder. When `revalidate` is `false` or the tier is
+                // forced (including `fetch.strict_http`), never escalate (#2393).
                 if self.session.revalidate
+                    && choice.forced.is_none()
                     && !matches!(how, Chosen::Sample(_))
                     && page_check.is_none()
                     && self.holds_login
@@ -2803,6 +2810,7 @@ impl On<'_> {
             }
             Some(Judged::Failed(error))
                 if self.session.revalidate
+                    && choice.forced.is_none()
                     && !matches!(how, Chosen::Sample(_))
                     && error.code() == LOGGED_OUT.name =>
             {

@@ -109,6 +109,21 @@ pub const FETCH_TIER: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
+/// `fetch.strict_http` (Spec #4754 / #4850; ADR 0048).
+pub const FETCH_STRICT_HTTP: Setting = Setting {
+    name: "fetch.strict_http",
+    description: "Prohibits every browser invocation, executable discovery, `--version` probe, download and consent wall probe for the Run, forcing HTTP across every scope. Off by default with zero added work. Resolves before tier selection, executable preparation and dispatch while preserving effective consent policy and locks: fails the crawl's start when `consent.handling` is not `off`, `consent.on_wall` is `ask`, `fetch.tier_race` or `fetch.light_browser` is on, or any Run or Label policy requires a browser (`fetch.tier` other than `auto`/`http`, `fetch.kept_responses.urls`, `crawl.keep_url_fragment`, or a Profile directory / Borrowed browser). Any later rendering, probe or undeclared-encoding requirement fails with `browser_required`.",
+    kind: ValueKind::Boolean,
+    default: off,
+    clearable: false,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// `fetch.tier_race` (ADRs 0040 and 0093).
 pub const FETCH_TIER_RACE: Setting = Setting {
     name: "fetch.tier_race",
@@ -887,6 +902,7 @@ pub const ENTRIES: Entries = Entries {
     metrics: &[],
     settings: &[
         FETCH_TIER,
+        FETCH_STRICT_HTTP,
         FETCH_TIER_RACE,
         FETCH_LIGHT_BROWSER,
         FETCH_HTTP_FROM,

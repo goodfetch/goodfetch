@@ -1587,7 +1587,10 @@ impl Served {
                 http,
                 choice: TierChoice {
                     tier: FetchTier::DiscoveredApi,
-                    forced: Some(crate::choice::Forced { label: None }),
+                    forced: Some(crate::choice::Forced {
+                        label: None,
+                        strict_http: false,
+                    }),
                 },
                 escalated: None,
                 requests: 0,

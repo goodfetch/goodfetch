@@ -55,8 +55,8 @@ use goodfetch_protocol::browser_cache::PinnedBy;
 use goodfetch_protocol::connection::CLOSED;
 use goodfetch_protocol::foxhound::crawl::{CRAWL_CONTENT_TYPES, CRAWL_START, CrawlRequest};
 use goodfetch_protocol::foxhound::fetch::{
-    FETCH_BACKEND, FETCH_ENCODING, FETCH_HEDGE_ENABLED, FETCH_LIGHT_BROWSER, FETCH_TIER,
-    FETCH_TIER_RACE, FetchTier,
+    FETCH_BACKEND, FETCH_ENCODING, FETCH_HEDGE_ENABLED, FETCH_LIGHT_BROWSER, FETCH_STRICT_HTTP,
+    FETCH_TIER, FETCH_TIER_RACE, FetchTier,
 };
 use goodfetch_protocol::foxhound::frontier::{CRAWL_REQUEST_LINKS, HttpBody};
 use goodfetch_protocol::foxhound::provenance::{CertificateExceptionMark, EncodingProvenance};
@@ -70,8 +70,9 @@ use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::settings::page_check::PageCheck;
 use goodfetch_protocol::settings::session_source::SessionSource;
 use goodfetch_protocol::settings::{
-    CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, SETTING_INVALID, SettingInvalidDetails,
-    SettingsLayer,
+    CAPABILITY_UNAVAILABLE, CONSENT_HANDLING, CONSENT_ON_WALL, CapabilityUnavailableDetails,
+    SESSION_SOURCE, SETTING_INVALID, SETTING_NOT_APPLICABLE, SettingInvalidDetails,
+    SettingNotApplicableDetails, SettingsLayer,
 };
 use url::Url;
 
@@ -131,6 +132,151 @@ struct OpenServedContext<'a> {
 #[derive(Clone, Default)]
 pub struct FetchTiers {
     served: Arc<Served>,
+}
+
+fn strict_http_conflict(
+    key: &str,
+    layer: SettingsLayer,
+    message: String,
+    fix: String,
+) -> CallError {
+    CallError::new(
+        &SETTING_NOT_APPLICABLE,
+        message,
+        &SettingNotApplicableDetails {
+            key: key.to_owned(),
+            layer,
+            fix,
+        },
+    )
+}
+
+fn source_requires_browser(source: &SessionSource) -> bool {
+    match source {
+        SessionSource::ProfileDirectory { .. }
+        | SessionSource::InstalledBrowser { .. }
+        | SessionSource::RunningBrowser { .. }
+        | SessionSource::CdpUrl { .. } => true,
+        SessionSource::SavedIdentity { .. }
+        | SessionSource::StateFile { .. }
+        | SessionSource::CookieHeader { .. } => false,
+    }
+}
+
+/// Rejects any resolved setting or Label policy that requires a browser before
+/// choosing tiers, preparing executables or dispatching when
+/// `fetch.strict_http` is enabled (Spec #4754 / #4850; ADR 0048).
+fn refuse_strict_http_conflicts(
+    settings: &Resolved,
+    labels: &LabelSettings,
+) -> Result<(), CallError> {
+    if !FetchTiers::strict_http(settings) {
+        return Ok(());
+    }
+    let strict_layer = settings
+        .effective(&FETCH_STRICT_HTTP)
+        .map_or(SettingsLayer::Run, |effective| effective.layer);
+    let consent = settings.get::<&str>(&CONSENT_HANDLING);
+    if consent != "off" {
+        let layer = settings
+            .effective(&CONSENT_HANDLING)
+            .map_or(strict_layer, |effective| effective.layer);
+        return Err(strict_http_conflict(
+            CONSENT_HANDLING.name,
+            layer,
+            format!(
+                "`fetch.strict_http` prohibits browser work, which conflicts with `consent.handling: {consent}` (the consent prompt runner and wall test require a browser, and strict HTTP never weakens consent policy): set `consent.handling: off` where authorized, or disable `fetch.strict_http`."
+            ),
+            "`consent.handling: off` or `fetch.strict_http: false`".to_owned(),
+        ));
+    }
+    let on_wall = settings.get::<&str>(&CONSENT_ON_WALL);
+    if on_wall != "report" {
+        let layer = settings
+            .effective(&CONSENT_ON_WALL)
+            .map_or(strict_layer, |effective| effective.layer);
+        return Err(strict_http_conflict(
+            CONSENT_ON_WALL.name,
+            layer,
+            format!(
+                "`fetch.strict_http` prohibits browser work, which conflicts with `consent.on_wall: {on_wall}`: set `consent.on_wall: report` or disable `fetch.strict_http`."
+            ),
+            "`consent.on_wall: report` or `fetch.strict_http: false`".to_owned(),
+        ));
+    }
+    if settings.get::<bool>(&FETCH_TIER_RACE) {
+        let layer = settings
+            .effective(&FETCH_TIER_RACE)
+            .map_or(strict_layer, |effective| effective.layer);
+        return Err(strict_http_conflict(
+            FETCH_TIER_RACE.name,
+            layer,
+            "`fetch.strict_http` prohibits browser work, which conflicts with `fetch.tier_race: true`: switch `fetch.tier_race` off or disable `fetch.strict_http`.".to_owned(),
+            "`fetch.tier_race: false` or `fetch.strict_http: false`".to_owned(),
+        ));
+    }
+    if settings.get::<bool>(&FETCH_LIGHT_BROWSER) {
+        let layer = settings
+            .effective(&FETCH_LIGHT_BROWSER)
+            .map_or(strict_layer, |effective| effective.layer);
+        return Err(strict_http_conflict(
+            FETCH_LIGHT_BROWSER.name,
+            layer,
+            "`fetch.strict_http` prohibits browser work, which conflicts with `fetch.light_browser: true`: switch `fetch.light_browser` off or disable `fetch.strict_http`.".to_owned(),
+            "`fetch.light_browser: false` or `fetch.strict_http: false`".to_owned(),
+        ));
+    }
+    if let Some((tier, layer)) = forced(settings)
+        && tier != FetchTier::Http
+    {
+        return Err(strict_http_conflict(
+            FETCH_TIER.name,
+            layer,
+            format!(
+                "`fetch.strict_http` prohibits browser work, which conflicts with the Run's `fetch.tier: {}`: set `fetch.tier` to `http` or `auto`, or disable `fetch.strict_http`.",
+                tier.as_str()
+            ),
+            "`fetch.tier: http` or `fetch.strict_http: false`".to_owned(),
+        ));
+    }
+    for (label, tier) in labels.forced() {
+        if tier != FetchTier::Http {
+            return Err(strict_http_conflict(
+                FETCH_TIER.name,
+                SettingsLayer::Run,
+                format!(
+                    "`fetch.strict_http` prohibits browser work, which conflicts with Label `{label}` forcing `fetch.tier: {}`: set `fetch.tier` to `http` or `auto`, or disable `fetch.strict_http`.",
+                    tier.as_str()
+                ),
+                "`fetch.tier: http` or `fetch.strict_http: false`".to_owned(),
+            ));
+        }
+    }
+    if let Some(effective) = settings.effective(&SESSION_SOURCE)
+        && let Ok(Some(source)) =
+            serde_json::from_value::<Option<SessionSource>>(effective.value.clone())
+        && source_requires_browser(&source)
+    {
+        return Err(strict_http_conflict(
+            SESSION_SOURCE.name,
+            effective.layer,
+            "`fetch.strict_http` prohibits browser work, which conflicts with a browser-backed `session.source`: unset `session.source` or disable `fetch.strict_http`.".to_owned(),
+            "`fetch.strict_http: false` or remove the browser `session.source`".to_owned(),
+        ));
+    }
+    if let Some(effective) = settings.effective(&SESSION_POOL_SOURCES)
+        && let Ok(sources) = serde_json::from_value::<Vec<SessionSource>>(effective.value.clone())
+        && sources.iter().any(source_requires_browser)
+    {
+        return Err(strict_http_conflict(
+            SESSION_POOL_SOURCES.name,
+            effective.layer,
+            "`fetch.strict_http` prohibits browser work, which conflicts with a browser-backed entry in `session.pool.sources`: remove browser sources or disable `fetch.strict_http`.".to_owned(),
+            "`fetch.strict_http: false` or remove the browser `session.pool.sources` entry"
+                .to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Refuses a Run that allows the light-browser tier beside a proxy: the
@@ -288,6 +434,7 @@ impl FetchTiers {
         labels: &LabelSettings,
         context: &CallContext,
     ) -> Result<(), CallError> {
+        refuse_strict_http_conflicts(settings, labels)?;
         let pool_sources = run_pool_sources(settings);
         goodfetch_page::run_signing_plan_for_sources(settings, &pool_sources, context)?;
         goodfetch_frontier::refuse_second_copies(settings, &FETCH_HEDGE_ENABLED)?;
@@ -392,11 +539,22 @@ impl FetchTiers {
         }
     }
 
-    /// The Run's own `fetch.tier`: the tier it forces, else `auto`, set or
-    /// the built-in default, under which the engine chooses each request's
-    /// tier.
+    /// Whether `fetch.strict_http` prohibits every browser invocation,
+    /// executable discovery, `--version` probe, download and wall probe for
+    /// this Run (Spec #4754 / #4850).
+    #[must_use]
+    pub fn strict_http(settings: &Resolved) -> bool {
+        settings.get(&FETCH_STRICT_HTTP)
+    }
+
+    /// The Run's own `fetch.tier`: strict HTTP when `fetch.strict_http` is
+    /// enabled, else the tier `fetch.tier` forces, else `auto`.
     pub fn run_tier(settings: &Resolved) -> RunTier {
-        forced(settings).map_or(RunTier::Auto, |(tier, _)| RunTier::Forced(tier))
+        if Self::strict_http(settings) {
+            RunTier::StrictHttp
+        } else {
+            forced(settings).map_or(RunTier::Auto, |(tier, _)| RunTier::Forced(tier))
+        }
     }
 
     /// An HTTP tier for `run` under its settings, one per Run so its hops

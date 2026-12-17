@@ -41,6 +41,7 @@ fn forced(tier: FetchTier, label: Option<&str>) -> TierChoice {
         tier,
         forced: Some(Forced {
             label: label.map(str::to_owned),
+            strict_http: false,
         }),
     }
 }
@@ -430,6 +431,7 @@ fn an_undeclared_document_under_a_forced_tier_names_fetch_encoding_and_fetch_tie
         FetchTier::Http,
         &Forced {
             label: Some("list".to_owned()),
+            strict_http: false,
         },
         "https://shop.test/a",
     );

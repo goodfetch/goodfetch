@@ -3030,7 +3030,10 @@ impl ServeFixture {
             hits,
             choice: TierChoice {
                 tier: FetchTier::Http,
-                forced: Some(Forced { label: None }),
+                forced: Some(Forced {
+                    label: None,
+                    strict_http: false,
+                }),
             },
             session_id: session("serve-session"),
         }

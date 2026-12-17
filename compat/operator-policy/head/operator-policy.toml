@@ -539,6 +539,12 @@ max_size = 4
 [settings.crawl.trap_links]
 avoid = true
 
+[settings.crawl.yield]
+min_documents = 4
+output = "example"
+eligibility = "example"
+normalize_url = "canonical"
+
 [settings.revisit]
 policy = { kind = "never" }
 change_check = "conditional+signature"
@@ -1190,6 +1196,12 @@ max_size = 4
 
 [lock.crawl.trap_links]
 avoid = true
+
+[lock.crawl.yield]
+min_documents = 4
+output = "example"
+eligibility = "example"
+normalize_url = "canonical"
 
 [lock.revisit]
 policy = { kind = "never" }

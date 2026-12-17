@@ -4609,6 +4609,40 @@
                   }
                 },
                 "type": "object"
+              },
+              "yield": {
+                "additionalProperties": false,
+                "properties": {
+                  "eligibility": {
+                    "description": "Deterministic eligibility filter for `crawl.yield.min_documents`: `committed`, `non_empty`, `label:<l1[,l2]>`, or `fields:<f1[,f2]>`. Fixed for the Run.",
+                    "type": "string"
+                  },
+                  "min_documents": {
+                    "anyOf": [
+                      {
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Optional minimum number of distinct qualifying documents a crawl must commit to pass its Success check. Fixed for the Run; absent (`null`) disables yield tracking with zero overhead."
+                  },
+                  "normalize_url": {
+                    "description": "How each committed document's final URL is normalized before counting distinct documents for `crawl.yield.min_documents`: `canonical`, `strip_query`, or `exact`. Fixed for the Run.",
+                    "enum": [
+                      "canonical",
+                      "strip_query",
+                      "exact"
+                    ]
+                  },
+                  "output": {
+                    "description": "Which committed output qualifies a document for `crawl.yield.min_documents`: `records` (any Dataset Record), `dataset:<name>` (Records in that declared Dataset), or `documents` (any committed succeeded page). Fixed for the Run.",
+                    "type": "string"
+                  }
+                },
+                "type": "object"
               }
             },
             "type": "object"
@@ -12702,6 +12736,40 @@
                   "avoid": {
                     "description": "Whether the Frontier avoids links a person cannot see (ADR 0035), set for the Run or for one of its Labels, whose own value wins for its requests. On by default: on the browser tier, invisible trap links are not added, with `trap_link`, and on the HTTP tier, markup-hidden links are marked as suspected traps that a browser tier never follows (`decoy`). Off, `trap_links::judge` runs on no link of a links batch and nothing of it is written, so hidden links are added and followed like any other; Site preferences such as robots.txt and use signals are still obeyed (ADR 0086). Switching it off is recorded in the Audit log as `feature_switched_off`, listed in the Run report's `weakened`, and carries the warning `trap_links_off` (ADR 0023).",
                     "type": "boolean"
+                  }
+                },
+                "type": "object"
+              },
+              "yield": {
+                "additionalProperties": false,
+                "properties": {
+                  "eligibility": {
+                    "description": "Deterministic eligibility filter for `crawl.yield.min_documents`: `committed`, `non_empty`, `label:<l1[,l2]>`, or `fields:<f1[,f2]>`. Fixed for the Run.",
+                    "type": "string"
+                  },
+                  "min_documents": {
+                    "anyOf": [
+                      {
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Optional minimum number of distinct qualifying documents a crawl must commit to pass its Success check. Fixed for the Run; absent (`null`) disables yield tracking with zero overhead."
+                  },
+                  "normalize_url": {
+                    "description": "How each committed document's final URL is normalized before counting distinct documents for `crawl.yield.min_documents`: `canonical`, `strip_query`, or `exact`. Fixed for the Run.",
+                    "enum": [
+                      "canonical",
+                      "strip_query",
+                      "exact"
+                    ]
+                  },
+                  "output": {
+                    "description": "Which committed output qualifies a document for `crawl.yield.min_documents`: `records` (any Dataset Record), `dataset:<name>` (Records in that declared Dataset), or `documents` (any committed succeeded page). Fixed for the Run.",
+                    "type": "string"
                   }
                 },
                 "type": "object"

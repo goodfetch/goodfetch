@@ -609,6 +609,10 @@ impl<'a> CMapCursor<'a> {
                 }
                 continue;
             }
+            if matches!(b, b')' | b'{' | b'}') {
+                self.pos += 1;
+                continue;
+            }
             let start = self.pos;
             while self.pos < len && !is_ws(self.bytes[self.pos]) && !is_delim(self.bytes[self.pos])
             {

@@ -10,11 +10,14 @@
 mod cmap;
 mod decompress;
 mod layout;
+mod objstm;
 mod preflight;
+mod raw_lex;
 mod resources;
 mod stream;
 mod text_decode;
 mod tokens;
+mod xref;
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -33,7 +36,8 @@ use self::decompress::{ByteBudget, decompress_stream_bounded, is_limit_error};
 use self::layout::{
     build_layout_blocks, compute_body_font_size, render_blocks_markdown, render_blocks_text,
 };
-use self::preflight::{MAX_PDF_TOTAL_OBJECTS, preflight_pdf_bytes, validate_objstm_bytes};
+use self::objstm::validate_objstm_bytes;
+use self::preflight::{MAX_PDF_TOTAL_OBJECTS, preflight_pdf_bytes};
 use self::resources::{DocumentCaches, resolve_dictionary};
 use self::stream::{RawPageOutcome, extract_raw_page};
 use self::text_decode::decode_pdf_string_fallback_truncated;
@@ -51,7 +55,7 @@ pub const MAX_PDF_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 /// Per-stream decompression ceiling for `XRef` / `ObjStm` streams during initial
 /// PDF loading (2 MiB); aggregate `ObjStm` decompression is also charged
 /// against [`MAX_PDF_DECOMPRESSED_BYTES`].
-const MAX_PDF_LOAD_STREAM_BYTES: usize = 2 * 1024 * 1024;
+pub(super) const MAX_PDF_LOAD_STREAM_BYTES: usize = 2 * 1024 * 1024;
 
 /// Maximum number of compressed object streams (`ObjStm`) loaded in one PDF.
 const MAX_PDF_OBJSTM_COUNT: usize = 256;
@@ -64,6 +68,10 @@ const MAX_PDF_OPERATIONS: usize = 2_000_000;
 
 /// Maximum total content-stream tokens scanned across one PDF document.
 const MAX_PDF_TOKENS: usize = 4_000_000;
+
+/// Maximum cumulative content-stream bytes scanned across pages and repeated
+/// Form `XObject` invocations in one PDF document (64 MiB).
+const MAX_PDF_SCANNED_CONTENT_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum total `/Contents` stream entries across one PDF document.
 const MAX_PDF_CONTENTS_TOTAL: usize = 16_384;
@@ -634,6 +642,7 @@ pub(super) struct ParseBudget {
     xobject_invocations: usize,
     operations: usize,
     tokens: usize,
+    scanned_content_bytes: usize,
     contents_entries: usize,
     resources_entries: usize,
 }
@@ -648,6 +657,7 @@ impl ParseBudget {
             xobject_invocations: MAX_PDF_XOBJECT_INVOCATIONS,
             operations: MAX_PDF_OPERATIONS,
             tokens: MAX_PDF_TOKENS,
+            scanned_content_bytes: MAX_PDF_SCANNED_CONTENT_BYTES,
             contents_entries: MAX_PDF_CONTENTS_TOTAL,
             resources_entries: MAX_PDF_RESOURCES_TOTAL,
         }
@@ -709,6 +719,23 @@ impl ParseBudget {
             });
         }
         self.tokens -= count;
+        Ok(())
+    }
+
+    pub(super) fn charge_scanned_content_bytes(
+        &mut self,
+        bytes: usize,
+    ) -> Result<(), ConvertError> {
+        if bytes > self.scanned_content_bytes {
+            return Err(ConvertError::Invalid {
+                reason: ConvertInvalidReason::LimitExceeded,
+                detail: format!(
+                    "PDF scanned content-stream bytes exceeded {MAX_PDF_SCANNED_CONTENT_BYTES}-byte limit"
+                ),
+                fix: "Supply a PDF with less repeated or oversized content-stream data.".to_owned(),
+            });
+        }
+        self.scanned_content_bytes -= bytes;
         Ok(())
     }
 

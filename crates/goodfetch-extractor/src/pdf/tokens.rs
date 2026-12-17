@@ -2,7 +2,9 @@
 //! inline-image skipper (spec #4755 / #4853).
 
 use super::ParseBudget;
-use super::preflight::{is_pdf_delim, is_pdf_ws, scan_regular_token_end, skip_ws_and_comments};
+use super::raw_lex::{
+    decode_pdf_name, is_pdf_delim, is_pdf_ws, scan_regular_token_end, skip_ws_and_comments,
+};
 use super::stream::limit_exceeded_error;
 use crate::convert_error::ConvertError;
 
@@ -387,22 +389,7 @@ pub(super) fn parse_hex_string(bytes: &[u8], start: usize) -> (Vec<u8>, usize) {
 
 pub(super) fn parse_name(bytes: &[u8], start: usize) -> (Vec<u8>, usize) {
     let end = scan_regular_token_end(bytes, start + 1);
-    let raw = &bytes[start + 1..end];
-    let mut out = Vec::with_capacity(raw.len());
-    let mut i = 0usize;
-    while i < raw.len() {
-        if raw[i] == b'#'
-            && i + 2 < raw.len()
-            && let (Some(hi), Some(lo)) = (hex_nibble(raw[i + 1]), hex_nibble(raw[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(raw[i]);
-        i += 1;
-    }
-    (out, end)
+    (decode_pdf_name(&bytes[start + 1..end]).into_owned(), end)
 }
 
 pub(super) fn parse_pdf_number(token: &[u8]) -> Option<f64> {
@@ -434,7 +421,7 @@ pub(super) fn parse_pdf_number(token: &[u8]) -> Option<f64> {
     s.parse::<f64>().ok()
 }
 
-fn hex_nibble(b: u8) -> Option<u8> {
+pub(super) fn hex_nibble(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
         b'a'..=b'f' => Some(b - b'a' + 10),

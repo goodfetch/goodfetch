@@ -1,20 +1,29 @@
-//! Linear preflight PDF scanner and `ObjStm` structural validator (spec #4755 / #4853).
+//! Linear preflight PDF structural scanner (spec #4755 / #4853).
 //!
 //! Runs before `lopdf::Document::load_mem_with_options` to reject raw-byte
 //! structural bombs that `lopdf` would otherwise materialize before
 //! `LoadOptions::filter` executes:
 //! - Excessive indirect objects, top-level streams, or `/Prev` / `/XRefStm` chains
-//! - Overlapping top-level streams or `XRef` entries pointing inside stream payloads
+//! - Unterminated, top-level, or file-spanning literal/hex strings and `XRef`
+//!   entries pointing inside stream payloads or strings
+//! - Overlapping top-level streams
 //! - `Object::Real` stream `/Length` values or indirect `/Length` references not
-//!   pointing to a top-level direct non-negative integer object
-//! - Overlapping `N G obj ... endobj` ranges in `/Encrypt` documents
-//! - Single-`ObjStm` duplicate/non-increasing offsets or dense token array bombs
+//!   pointing to a unique, XRef-matched top-level direct non-negative integer
+//! - Overlapping `N G obj ... endobj` ranges in `/Encrypt` documents and fast
+//!   rejection of encrypted trailers before `lopdf` loads them
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::HashMap;
 
 use goodfetch_protocol::convert::ConvertInvalidReason;
-use lopdf::{Dictionary, Object};
 
+use super::MAX_PDF_DECOMPRESSED_BYTES;
+use super::decompress::ByteBudget;
+use super::raw_lex::{
+    TailXrefMarkers, contains_line_start_obj_header, decode_pdf_name, find_tail_xref_markers,
+    is_pdf_delim, is_pdf_ws, parse_nonneg_u64, scan_regular_token_end, skip_hex_string,
+    skip_literal_string, skip_ws_and_comments,
+};
+use super::xref::{XrefCollector, XrefIdStatus, decode_xref_stream_into, parse_xref_table_offsets};
 use crate::convert_error::ConvertError;
 
 /// Maximum top-level indirect object definitions (`N G obj`) scanned in one PDF.
@@ -32,10 +41,6 @@ pub(super) const MAX_PDF_TOTAL_OBJECTS: usize = 65_536;
 /// Maximum objects allowed inside a single `ObjStm` container.
 pub(super) const MAX_PDF_OBJSTM_OBJECTS_PER_STREAM: usize = 4_096;
 
-/// Maximum tokens allowed across one `ObjStm` body so `[0 0 ...]` cannot
-/// amplify 104x into `lopdf::Object` heap allocations.
-const MAX_PDF_OBJSTM_BODY_TOKENS: usize = 250_000;
-
 #[derive(Clone, Copy, Debug)]
 enum ParsedLength {
     DirectInt(usize),
@@ -52,6 +57,61 @@ enum PendingLength {
     TwoInts(u64, u64),
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum ExpectNext {
+    #[default]
+    None,
+    TypeName,
+    TrailerDict,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum TopDictKind {
+    #[default]
+    Normal,
+    Trailer,
+    XRef,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct TopDictState {
+    start: Option<usize>,
+    kind: TopDictKind,
+    has_encrypt: bool,
+}
+
+impl TopDictState {
+    const fn is_trailer_or_xref_encrypted(self) -> bool {
+        self.has_encrypt && matches!(self.kind, TopDictKind::Trailer | TopDictKind::XRef)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum EncryptStatus {
+    #[default]
+    None,
+    /// `/Encrypt` appeared anywhere in the document (enables overlap checks).
+    NameSeen,
+    /// `/Encrypt` appeared at depth 1 of a `trailer` or `/Type /XRef` dict.
+    Trailer,
+}
+
+impl EncryptStatus {
+    const fn seen_any(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    fn mark_name_seen(&mut self) {
+        if matches!(self, Self::None) {
+            *self = Self::NameSeen;
+        }
+    }
+
+    fn mark_trailer(&mut self) {
+        *self = Self::Trailer;
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct PendingIndirectStream {
     ref_id: (u32, u16),
@@ -59,7 +119,35 @@ struct PendingIndirectStream {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct StreamInterval {
+struct PendingXRefStream {
+    dict_start: usize,
+    dict_end: usize,
+    data_start: usize,
+    data_end: usize,
+}
+
+struct XRefDecompressBudget {
+    remaining: usize,
+}
+
+impl ByteBudget for XRefDecompressBudget {
+    fn remaining(&self) -> usize {
+        self.remaining
+    }
+
+    fn charge(&mut self, bytes: usize) -> Result<(), ConvertError> {
+        if bytes > self.remaining {
+            return Err(preflight_limit(format!(
+                "PDF XRef stream decompression exceeded {MAX_PDF_DECOMPRESSED_BYTES} bytes"
+            )));
+        }
+        self.remaining -= bytes;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ByteInterval {
     start: usize,
     end: usize,
 }
@@ -76,12 +164,25 @@ struct ObjRange {
 ///
 /// Returns [`ConvertError::Invalid`] with [`ConvertInvalidReason::LimitExceeded`]
 /// when the input violates structural safety bounds (excessive objects/streams/
-/// `XRef` chains, overlapping streams or encrypted object definitions, or
-/// non-integer / compressed indirect stream `/Length`).
+/// `XRef` chains, unterminated or file-spanning strings, overlapping streams or
+/// encrypted object definitions, or non-integer / compressed indirect stream
+/// `/Length`), or [`ConvertInvalidReason::UnreadableDocument`] when the trailer
+/// or `/Type /XRef` dictionary declares `/Encrypt`.
 pub(super) fn preflight_pdf_bytes(bytes: &[u8]) -> Result<(), ConvertError> {
-    let mut state = PreflightState::default();
-    state.scan(bytes)?;
-    state.verify_collected(bytes.len())
+    // Match `lopdf::Reader::read`: align all offsets to the `%PDF-` header.
+    // Inputs lacking `%PDF-` fail immediately at `lopdf::parser::header` as
+    // `UnreadableDocument` before reading any XRef or object.
+    let Some(pdf_offset) = bytes.windows(5).position(|w| w == b"%PDF-") else {
+        return Ok(());
+    };
+    let slice = &bytes[pdf_offset..];
+    let tail = find_tail_xref_markers(slice);
+    let mut state = PreflightState {
+        tail,
+        ..PreflightState::default()
+    };
+    state.scan(slice)?;
+    state.verify_collected(slice)
 }
 
 #[derive(Default)]
@@ -92,29 +193,39 @@ struct PreflightState {
     prev_links: usize,
     xrefstm_links: usize,
 
-    has_encrypt: bool,
+    encrypt_status: EncryptStatus,
     has_overlapping_objs: bool,
+    has_unvalidated_xref_stream: bool,
 
     in_obj: Option<((u32, u16), usize)>,
     obj_token_count: usize,
     obj_single_int: Option<usize>,
 
-    direct_int_objects: HashMap<(u32, u16), usize>,
-    stream_intervals: Vec<StreamInterval>,
+    tail: TailXrefMarkers,
+    /// Maps `(obj_num, gen_num)` to `Some((value, obj_start))` when defined
+    /// exactly once as a single non-negative direct integer, or `None` once
+    /// poisoned by any duplicate, unclosed, or non-integer definition.
+    direct_int_objects: HashMap<(u32, u16), Option<(usize, usize)>>,
+    stream_intervals: Vec<ByteInterval>,
+    string_intervals: Vec<ByteInterval>,
     pending_indirect_streams: Vec<PendingIndirectStream>,
+    pending_xref_streams: Vec<PendingXRefStream>,
     obj_ranges: Vec<ObjRange>,
-    xref_normal_offsets: BTreeMap<u32, usize>,
+    xref: XrefCollector,
 
     // Small sliding window of recent numeric tokens for recognizing `N G obj`
     // and `/Length N G R`.
     prev2_int: Option<(u64, usize)>,
     prev1_int: Option<(u64, usize)>,
 
-    // Dict nesting depth and last top-level dict's `/Length` value.
+    // Dict nesting depth and top-level dict `/Length`, `/Type /XRef`, and
+    // trailer `/Encrypt` tracking.
     dict_depth: usize,
     last_dict_length: Option<ParsedLength>,
+    last_dict_xref_span: Option<(usize, usize)>,
     pending_length: PendingLength,
-    expect_type_name: bool,
+    expect_next: ExpectNext,
+    cur_dict: TopDictState,
 }
 
 impl PreflightState {
@@ -129,6 +240,11 @@ impl PreflightState {
             }
 
             let b = bytes[pos];
+            if self.expect_next == ExpectNext::TrailerDict
+                && !(b == b'<' && pos + 1 < len && bytes[pos + 1] == b'<')
+            {
+                self.expect_next = ExpectNext::None;
+            }
             if let Some(next_pos) = self.scan_delimited(bytes, pos, b)? {
                 pos = next_pos;
                 continue;
@@ -138,7 +254,9 @@ impl PreflightState {
             let tok_start = pos;
             pos = scan_regular_token_end(bytes, pos);
             let token = &bytes[tok_start..pos];
-            self.expect_type_name = false;
+            if self.expect_next == ExpectNext::TypeName {
+                self.expect_next = ExpectNext::None;
+            }
 
             // Handle `/Length` value tracking when inside a depth-1 dictionary.
             if self.pending_length != PendingLength::None
@@ -164,6 +282,13 @@ impl PreflightState {
             self.clear_int_window();
         }
 
+        if let Some((unclosed_id, _)) = self.in_obj.take() {
+            self.direct_int_objects.insert(unclosed_id, None);
+        }
+        if self.cur_dict.is_trailer_or_xref_encrypted() {
+            self.encrypt_status.mark_trailer();
+        }
+
         Ok(())
     }
 
@@ -175,53 +300,21 @@ impl PreflightState {
     ) -> Result<Option<usize>, ConvertError> {
         let len = bytes.len();
         match b {
-            // Literal string `(...)`
-            b'(' => {
-                let next_pos = skip_literal_string(bytes, pos);
-                self.clear_int_window();
-                if self.pending_length != PendingLength::None {
-                    self.invalidate_length_value();
-                }
-                self.expect_type_name = false;
-                self.record_obj_non_int_token();
-                Ok(Some(next_pos))
-            }
-            // Dictionary start `<<` or hex string `<...>`
+            b'(' => self.scan_string_token(bytes, pos, true).map(Some),
             b'<' if pos + 1 < len && bytes[pos + 1] == b'<' => {
-                if self.dict_depth == 0 {
-                    self.last_dict_length = None;
-                }
-                self.dict_depth = self.dict_depth.saturating_add(1);
-                self.clear_int_window();
-                self.pending_length = PendingLength::None;
-                self.expect_type_name = false;
-                self.record_obj_non_int_token();
+                self.enter_dict(pos);
                 Ok(Some(pos + 2))
             }
-            b'<' => {
-                let next_pos = skip_hex_string(bytes, pos);
-                self.clear_int_window();
-                if self.pending_length != PendingLength::None {
-                    self.invalidate_length_value();
-                }
-                self.expect_type_name = false;
-                self.record_obj_non_int_token();
-                Ok(Some(next_pos))
-            }
-            // Dictionary end `>>`
+            b'<' => self.scan_string_token(bytes, pos, false).map(Some),
             b'>' if pos + 1 < len && bytes[pos + 1] == b'>' => {
-                self.finalize_pending_length();
-                self.dict_depth = self.dict_depth.saturating_sub(1);
-                self.clear_int_window();
-                self.expect_type_name = false;
-                self.record_obj_non_int_token();
+                self.exit_dict(pos + 2);
                 Ok(Some(pos + 2))
             }
-            // Array or stray delimiter `[` `]` `>`
-            b'[' | b']' | b'>' => {
+            // Array, PostScript procedure, or stray delimiter `[` `]` `>` `)` `{` `}`
+            b'[' | b']' | b'>' | b')' | b'{' | b'}' => {
                 self.finalize_pending_length();
                 self.clear_int_window();
-                self.expect_type_name = false;
+                self.expect_next = ExpectNext::None;
                 self.record_obj_non_int_token();
                 Ok(Some(pos + 1))
             }
@@ -236,21 +329,107 @@ impl PreflightState {
         }
     }
 
-    fn handle_name(&mut self, name: &[u8]) -> Result<(), ConvertError> {
-        self.finalize_pending_length();
+    fn scan_string_token(
+        &mut self,
+        bytes: &[u8],
+        pos: usize,
+        is_literal: bool,
+    ) -> Result<usize, ConvertError> {
+        let kind = if is_literal { "literal" } else { "hex" };
+        if self.in_obj.is_none() && self.dict_depth == 0 {
+            return Err(preflight_limit(format!(
+                "PDF {kind} string is not allowed outside an object or dictionary"
+            )));
+        }
+        let next_pos = if is_literal {
+            skip_literal_string(bytes, pos)
+        } else {
+            skip_hex_string(bytes, pos)
+        };
+        let Some(next_pos) = next_pos else {
+            return Err(preflight_limit(format!(
+                "PDF contains an unterminated {kind} string"
+            )));
+        };
+        self.check_string_interval(bytes, pos, next_pos)?;
+        self.string_intervals.push(ByteInterval {
+            start: pos,
+            end: next_pos,
+        });
+        self.clear_int_window();
+        if self.pending_length != PendingLength::None {
+            self.invalidate_length_value();
+        }
+        self.expect_next = ExpectNext::None;
+        self.record_obj_non_int_token();
+        Ok(next_pos)
+    }
 
-        if self.expect_type_name {
-            self.expect_type_name = false;
+    fn enter_dict(&mut self, pos: usize) {
+        if self.dict_depth == 0 {
+            self.last_dict_length = None;
+            self.last_dict_xref_span = None;
+            let kind = if self.expect_next == ExpectNext::TrailerDict {
+                TopDictKind::Trailer
+            } else {
+                TopDictKind::Normal
+            };
+            self.cur_dict = TopDictState {
+                start: Some(pos),
+                kind,
+                has_encrypt: false,
+            };
+        } else if self.pending_length != PendingLength::None {
+            self.invalidate_length_value();
+        }
+        self.expect_next = ExpectNext::None;
+        self.dict_depth = self.dict_depth.saturating_add(1);
+        self.clear_int_window();
+        self.pending_length = PendingLength::None;
+        self.record_obj_non_int_token();
+    }
+
+    fn exit_dict(&mut self, end_pos: usize) {
+        self.finalize_pending_length();
+        if self.dict_depth == 1 {
+            if self.cur_dict.is_trailer_or_xref_encrypted() {
+                self.encrypt_status.mark_trailer();
+            }
+            self.last_dict_xref_span = if self.cur_dict.kind == TopDictKind::XRef {
+                self.cur_dict.start.map(|start| (start, end_pos))
+            } else {
+                None
+            };
+            self.cur_dict = TopDictState::default();
+        }
+        self.dict_depth = self.dict_depth.saturating_sub(1);
+        self.clear_int_window();
+        self.expect_next = ExpectNext::None;
+        self.record_obj_non_int_token();
+    }
+
+    fn handle_name(&mut self, raw_name: &[u8]) -> Result<(), ConvertError> {
+        self.finalize_pending_length();
+        let decoded = decode_pdf_name(raw_name);
+        let name = decoded.as_ref();
+
+        if self.expect_next == ExpectNext::TypeName {
+            self.expect_next = ExpectNext::None;
             if name == b"XRef" {
+                if self.dict_depth == 1 {
+                    self.cur_dict.kind = TopDictKind::XRef;
+                }
                 self.xref_sections += 1;
                 if self.xref_sections > MAX_PDF_XREF_SECTIONS {
                     return Err(preflight_limit(format!(
                         "PDF XRef sections exceeded {MAX_PDF_XREF_SECTIONS} limit"
                     )));
                 }
+            } else if name == b"Type" && self.dict_depth == 1 {
+                self.expect_next = ExpectNext::TypeName;
             }
-        } else if name == b"Type" {
-            self.expect_type_name = true;
+        } else if name == b"Type" && self.dict_depth == 1 {
+            self.expect_next = ExpectNext::TypeName;
         } else if name == b"Length" && self.dict_depth == 1 {
             self.pending_length = PendingLength::ExpectValue;
         } else if name == b"Prev" {
@@ -268,7 +447,10 @@ impl PreflightState {
                 )));
             }
         } else if name == b"Encrypt" {
-            self.has_encrypt = true;
+            self.encrypt_status.mark_name_seen();
+            if self.dict_depth == 1 {
+                self.cur_dict.has_encrypt = true;
+            }
         }
 
         self.clear_int_window();
@@ -332,14 +514,20 @@ impl PreflightState {
                             "PDF indirect objects exceeded {MAX_PDF_INDIRECT_OBJECTS} limit"
                         )));
                     }
-                    if self.in_obj.is_some() {
+                    if let Some((prev_id, _)) = self.in_obj {
                         self.has_overlapping_objs = true;
+                        self.direct_int_objects.insert(prev_id, None);
+                    }
+                    if self.direct_int_objects.contains_key(&(o, g)) {
+                        self.direct_int_objects.insert((o, g), None);
                     }
                     self.in_obj = Some(((o, g), obj_start));
                     self.obj_token_count = 0;
                     self.obj_single_int = None;
                     self.dict_depth = 0;
                     self.last_dict_length = None;
+                    self.last_dict_xref_span = None;
+                    self.cur_dict = TopDictState::default();
                 }
             }
             b"endobj" => {
@@ -350,14 +538,19 @@ impl PreflightState {
                     });
                     if self.obj_token_count == 1
                         && let Some(val) = self.obj_single_int
+                        && !self.direct_int_objects.contains_key(&obj_id)
                     {
-                        self.direct_int_objects.insert(obj_id, val);
+                        self.direct_int_objects
+                            .insert(obj_id, Some((val, obj_start)));
+                    } else {
+                        self.direct_int_objects.insert(obj_id, None);
                     }
                 }
                 self.obj_token_count = 0;
                 self.obj_single_int = None;
                 self.dict_depth = 0;
                 self.last_dict_length = None;
+                self.last_dict_xref_span = None;
             }
             b"stream" => {
                 pos = self.handle_stream_keyword(bytes, pos)?;
@@ -369,7 +562,13 @@ impl PreflightState {
                         "PDF XRef sections exceeded {MAX_PDF_XREF_SECTIONS} limit"
                     )));
                 }
-                pos = parse_xref_table_offsets(bytes, pos, &mut self.xref_normal_offsets)?;
+                pos = parse_xref_table_offsets(bytes, pos, &mut self.xref)?;
+            }
+            b"trailer" => {
+                if self.dict_depth == 0 {
+                    self.expect_next = ExpectNext::TrailerDict;
+                }
+                self.record_obj_non_int_token();
             }
             _ => self.record_obj_non_int_token(),
         }
@@ -388,6 +587,7 @@ impl PreflightState {
 
         // Per PDF 1.7 §7.3.8.1, `stream` is followed by CRLF or LF
         // (ignoring optional horizontal spaces before EOL, matching lopdf).
+        let xref_dict_span = self.last_dict_xref_span.take();
         let data_start = skip_stream_eol(bytes, pos);
         let next_pos = match self.last_dict_length {
             Some(ParsedLength::DirectInt(stream_len)) => {
@@ -401,8 +601,16 @@ impl PreflightState {
                         "PDF stream /Length extends past end of document".to_owned(),
                     ));
                 }
+                if let Some((dict_start, dict_end)) = xref_dict_span {
+                    self.pending_xref_streams.push(PendingXRefStream {
+                        dict_start,
+                        dict_end,
+                        data_start,
+                        data_end,
+                    });
+                }
                 if let Some(after_endstream) = match_endstream_at(bytes, data_end) {
-                    self.stream_intervals.push(StreamInterval {
+                    self.stream_intervals.push(ByteInterval {
                         start: data_start,
                         end: data_end,
                     });
@@ -410,8 +618,7 @@ impl PreflightState {
                 } else if let Some((found_end, after_endstream)) =
                     find_next_endstream(bytes, data_start)
                 {
-                    // Record the declared range if valid, or the scanned range.
-                    self.stream_intervals.push(StreamInterval {
+                    self.stream_intervals.push(ByteInterval {
                         start: data_start,
                         end: found_end,
                     });
@@ -421,6 +628,9 @@ impl PreflightState {
                 }
             }
             Some(ParsedLength::IndirectRef(ref_id)) => {
+                if xref_dict_span.is_some() {
+                    self.has_unvalidated_xref_stream = true;
+                }
                 self.pending_indirect_streams
                     .push(PendingIndirectStream { ref_id, data_start });
                 if let Some((_, after_endstream)) = find_next_endstream(bytes, data_start) {
@@ -439,17 +649,78 @@ impl PreflightState {
         Ok(next_pos)
     }
 
-    fn verify_collected(mut self, len: usize) -> Result<(), ConvertError> {
-        // Resolve indirect `/Length` references against top-level direct non-negative
-        // integer objects only (rejecting `Object::Real` or objects compressed inside
-        // an `ObjStm`).
-        for pending in self.pending_indirect_streams {
-            let Some(&resolved_len) = self.direct_int_objects.get(&pending.ref_id) else {
+    fn verify_collected(mut self, slice: &[u8]) -> Result<(), ConvertError> {
+        let mut xref_budget = XRefDecompressBudget {
+            remaining: MAX_PDF_DECOMPRESSED_BYTES,
+        };
+        for pending in std::mem::take(&mut self.pending_xref_streams) {
+            let dict_bytes = &slice[pending.dict_start..pending.dict_end];
+            let raw_payload = &slice[pending.data_start..pending.data_end];
+            if !decode_xref_stream_into(dict_bytes, raw_payload, &mut xref_budget, &mut self.xref)?
+            {
+                self.has_unvalidated_xref_stream = true;
+            }
+        }
+
+        self.resolve_indirect_streams(slice)?;
+        self.verify_stream_and_string_intervals()?;
+        let sorted_xref_offsets = self.verify_xref_normal_offsets()?;
+
+        if self.encrypt_status.seen_any()
+            && (self.has_overlapping_objs
+                || xref_overlaps_obj_ranges(&sorted_xref_offsets, &self.obj_ranges))
+        {
+            return Err(preflight_limit(
+                "Encrypted PDF contains overlapping indirect object definitions".to_owned(),
+            ));
+        }
+
+        // Fast-reject encrypted PDFs before `lopdf::Document::load_mem_with_options`
+        // runs `load_encrypted_document` (matching `pdf.rs`'s `UnreadableDocument`
+        // contract for encrypted documents).
+        if self.encrypt_status == EncryptStatus::Trailer {
+            return Err(ConvertError::Invalid {
+                reason: ConvertInvalidReason::UnreadableDocument,
+                detail: "PDF is encrypted and cannot be read without a key".to_owned(),
+                fix: "Supply an unencrypted PDF or decrypt it before converting.".to_owned(),
+            });
+        }
+
+        Ok(())
+    }
+
+    fn resolve_indirect_streams(&mut self, slice: &[u8]) -> Result<(), ConvertError> {
+        let len = slice.len();
+        for pending in std::mem::take(&mut self.pending_indirect_streams) {
+            if self.has_unvalidated_xref_stream {
                 return Err(preflight_limit(format!(
-                    "PDF stream indirect /Length {} {} R does not resolve to a top-level integer object",
+                    "PDF stream indirect /Length {} {} R cannot be validated with an unreadable /Type /XRef stream",
+                    pending.ref_id.0, pending.ref_id.1
+                )));
+            }
+            let Some(&Some((resolved_len, obj_start))) =
+                self.direct_int_objects.get(&pending.ref_id)
+            else {
+                return Err(preflight_limit(format!(
+                    "PDF stream indirect /Length {} {} R does not resolve to a unique top-level integer object",
                     pending.ref_id.0, pending.ref_id.1
                 )));
             };
+            let matches_xref = matches!(
+                self.xref.id_status.get(&pending.ref_id.0),
+                Some(&XrefIdStatus::SingleNormal { offset, generation })
+                    if generation == pending.ref_id.1
+                        && offset <= obj_start
+                        && slice
+                            .get(offset..obj_start)
+                            .is_some_and(|ws| ws.iter().all(u8::is_ascii_whitespace))
+            );
+            if !matches_xref {
+                return Err(preflight_limit(format!(
+                    "PDF stream indirect /Length {} {} R XRef entry does not match top-level integer object offset",
+                    pending.ref_id.0, pending.ref_id.1
+                )));
+            }
             let Some(data_end) = pending.data_start.checked_add(resolved_len) else {
                 return Err(preflight_limit(
                     "PDF indirect stream /Length overflows document bounds".to_owned(),
@@ -460,13 +731,15 @@ impl PreflightState {
                     "PDF indirect stream /Length extends past end of document".to_owned(),
                 ));
             }
-            self.stream_intervals.push(StreamInterval {
+            self.stream_intervals.push(ByteInterval {
                 start: pending.data_start,
                 end: data_end,
             });
         }
+        Ok(())
+    }
 
-        // Verify all top-level stream intervals are strictly non-overlapping.
+    fn verify_stream_and_string_intervals(&mut self) -> Result<(), ConvertError> {
         self.stream_intervals
             .sort_unstable_by_key(|interval| (interval.start, interval.end));
         for pair in self.stream_intervals.windows(2) {
@@ -477,44 +750,52 @@ impl PreflightState {
             }
         }
 
-        // Verify uncompressed XRef offsets are unique across live object numbers
-        // and never point inside a stream payload.
-        if !self.xref_normal_offsets.is_empty() {
-            let mut seen_offsets: HashSet<usize> =
-                HashSet::with_capacity(self.xref_normal_offsets.len());
-            let mut sorted_xref_offsets: Vec<usize> =
-                Vec::with_capacity(self.xref_normal_offsets.len());
-            for &offset in self.xref_normal_offsets.values() {
-                if !seen_offsets.insert(offset) {
+        self.string_intervals
+            .sort_unstable_by_key(|interval| (interval.start, interval.end));
+        if let Some(sx_target) = self.tail.startxref_target {
+            if offset_inside_any_interval(sx_target, &self.stream_intervals) {
+                return Err(preflight_limit(
+                    "PDF startxref offset points inside a stream payload".to_owned(),
+                ));
+            }
+            if offset_inside_any_interval(sx_target, &self.string_intervals) {
+                return Err(preflight_limit(
+                    "PDF startxref offset points inside a string literal".to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_xref_normal_offsets(&self) -> Result<Vec<usize>, ConvertError> {
+        let mut sorted_xref_offsets = Vec::with_capacity(self.xref.normal_entries.len());
+        let mut offset_owner: HashMap<usize, u32> =
+            HashMap::with_capacity(self.xref.normal_entries.len());
+        for &(obj_id, offset) in &self.xref.normal_entries {
+            if let Some(&prev_id) = offset_owner.get(&offset) {
+                if prev_id != obj_id {
                     return Err(preflight_limit(
                         "PDF XRef table contains duplicate offsets for distinct objects".to_owned(),
                     ));
                 }
-                if offset_inside_any_stream(offset, &self.stream_intervals) {
-                    return Err(preflight_limit(
-                        "PDF XRef entry points inside another stream payload".to_owned(),
-                    ));
-                }
-                sorted_xref_offsets.push(offset);
+            } else {
+                offset_owner.insert(offset, obj_id);
             }
-
-            if self.has_encrypt {
-                sorted_xref_offsets.sort_unstable();
-                if self.has_overlapping_objs
-                    || xref_overlaps_obj_ranges(&sorted_xref_offsets, &self.obj_ranges)
-                {
-                    return Err(preflight_limit(
-                        "Encrypted PDF contains overlapping indirect object definitions".to_owned(),
-                    ));
-                }
+            if offset_inside_any_interval(offset, &self.stream_intervals) {
+                return Err(preflight_limit(
+                    "PDF XRef entry points inside another stream payload".to_owned(),
+                ));
             }
-        } else if self.has_encrypt && self.has_overlapping_objs {
-            return Err(preflight_limit(
-                "Encrypted PDF contains overlapping indirect object definitions".to_owned(),
-            ));
+            if offset_inside_any_interval(offset, &self.string_intervals) {
+                return Err(preflight_limit(
+                    "PDF XRef entry points inside a string literal".to_owned(),
+                ));
+            }
+            sorted_xref_offsets.push(offset);
         }
-
-        Ok(())
+        sorted_xref_offsets.sort_unstable();
+        sorted_xref_offsets.dedup();
+        Ok(sorted_xref_offsets)
     }
 
     fn record_obj_non_int_token(&mut self) {
@@ -544,6 +825,34 @@ impl PreflightState {
         self.pending_length = PendingLength::None;
     }
 
+    fn check_string_interval(
+        &self,
+        bytes: &[u8],
+        start: usize,
+        end: usize,
+    ) -> Result<(), ConvertError> {
+        if let Some(sx) = self.tail.startxref_pos
+            && start <= sx
+            && end > sx
+        {
+            return Err(preflight_limit(
+                "PDF string spans past startxref".to_owned(),
+            ));
+        }
+        if let Some(eof) = self.tail.eof_pos
+            && start <= eof
+            && end > eof
+        {
+            return Err(preflight_limit("PDF string spans past %%EOF".to_owned()));
+        }
+        if end > start + 2 && contains_line_start_obj_header(&bytes[start + 1..end - 1]) {
+            return Err(preflight_limit(
+                "PDF string contains embedded indirect object header".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     fn shift_int_window(&mut self, val: (u64, usize)) {
         self.prev2_int = self.prev1_int;
         self.prev1_int = Some(val);
@@ -553,205 +862,6 @@ impl PreflightState {
         self.prev2_int = None;
         self.prev1_int = None;
     }
-}
-
-/// Validates a decompressed `ObjStm` header and body BEFORE `lopdf` invokes
-/// `ObjectStream::new_with_limit`, returning the object count `N`.
-///
-/// Rejects:
-/// - Missing/invalid `/N` or `/First`
-/// - `N > MAX_PDF_OBJSTM_OBJECTS_PER_STREAM` or exceeding `remaining_total_objects`
-/// - Duplicate, decreasing, or out-of-bounds object offsets
-/// - Body token count exceeding `MAX_PDF_OBJSTM_BODY_TOKENS`
-pub(super) fn validate_objstm_bytes(
-    dict: &Dictionary,
-    data: &[u8],
-    remaining_total_objects: usize,
-) -> Result<usize, ConvertError> {
-    let n_i64 = dict
-        .get(b"N")
-        .and_then(Object::as_i64)
-        .map_err(|_| preflight_limit("PDF ObjStm is missing integer /N".to_owned()))?;
-    let first_i64 = dict
-        .get(b"First")
-        .and_then(Object::as_i64)
-        .map_err(|_| preflight_limit("PDF ObjStm is missing integer /First".to_owned()))?;
-
-    let Ok(n) = usize::try_from(n_i64) else {
-        return Err(preflight_limit("PDF ObjStm has negative /N".to_owned()));
-    };
-    let Ok(first) = usize::try_from(first_i64) else {
-        return Err(preflight_limit("PDF ObjStm has negative /First".to_owned()));
-    };
-
-    if n > MAX_PDF_OBJSTM_OBJECTS_PER_STREAM || n > remaining_total_objects {
-        return Err(preflight_limit(format!(
-            "PDF ObjStm object count ({n}) exceeds safety limit"
-        )));
-    }
-    if first > data.len() {
-        return Err(preflight_limit(
-            "PDF ObjStm /First offset exceeds decompressed stream length".to_owned(),
-        ));
-    }
-
-    let header = &data[..first];
-    let body = &data[first..];
-    let mut cursor = 0usize;
-    let mut prev_offset: Option<usize> = None;
-
-    for _ in 0..n {
-        let Some((_, next)) = read_header_u64(header, cursor) else {
-            return Err(preflight_limit(
-                "PDF ObjStm header has malformed object number".to_owned(),
-            ));
-        };
-        let Some((rel_offset_u64, next)) = read_header_u64(header, next) else {
-            return Err(preflight_limit(
-                "PDF ObjStm header has malformed object offset".to_owned(),
-            ));
-        };
-        cursor = next;
-
-        let Ok(rel_offset) = usize::try_from(rel_offset_u64) else {
-            return Err(preflight_limit(
-                "PDF ObjStm offset overflows usize".to_owned(),
-            ));
-        };
-        if rel_offset >= body.len() {
-            return Err(preflight_limit(
-                "PDF ObjStm object offset is out of bounds".to_owned(),
-            ));
-        }
-        if let Some(prev) = prev_offset
-            && rel_offset <= prev
-        {
-            return Err(preflight_limit(
-                "PDF ObjStm contains duplicate or non-increasing object offsets".to_owned(),
-            ));
-        }
-        prev_offset = Some(rel_offset);
-    }
-
-    // Enforce a linear token cap over the ObjStm body so dense primitives like
-    // `[0 0 0 ...]` cannot amplify 104x into `lopdf::Object` heap allocations.
-    if count_objstm_body_tokens(body, MAX_PDF_OBJSTM_BODY_TOKENS).is_none() {
-        return Err(preflight_limit(format!(
-            "PDF ObjStm body exceeded {MAX_PDF_OBJSTM_BODY_TOKENS}-token safety limit"
-        )));
-    }
-
-    Ok(n)
-}
-
-fn read_header_u64(header: &[u8], start: usize) -> Option<(u64, usize)> {
-    let pos = skip_ws_and_comments(header, start);
-    if pos >= header.len() {
-        return None;
-    }
-    let end = scan_regular_token_end(header, pos);
-    let val = parse_nonneg_u64(&header[pos..end])?;
-    Some((val, end))
-}
-
-fn count_objstm_body_tokens(body: &[u8], max_tokens: usize) -> Option<usize> {
-    let mut pos = 0usize;
-    let mut count = 0usize;
-    let len = body.len();
-
-    while pos < len {
-        pos = skip_ws_and_comments(body, pos);
-        if pos >= len {
-            break;
-        }
-        count += 1;
-        if count > max_tokens {
-            return None;
-        }
-        match body[pos] {
-            b'(' => pos = skip_literal_string(body, pos),
-            b'<' if pos + 1 < len && body[pos + 1] == b'<' => pos += 2,
-            b'<' => pos = skip_hex_string(body, pos),
-            b'>' if pos + 1 < len && body[pos + 1] == b'>' => pos += 2,
-            b'[' | b']' | b'>' => pos += 1,
-            b'/' => pos = scan_regular_token_end(body, pos + 1),
-            _ => pos = scan_regular_token_end(body, pos),
-        }
-    }
-    Some(count)
-}
-
-pub(super) fn is_pdf_ws(b: u8) -> bool {
-    matches!(b, 0x00 | b'\t' | b'\n' | 0x0C | b'\r' | b' ')
-}
-
-pub(super) fn is_pdf_delim(b: u8) -> bool {
-    matches!(
-        b,
-        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
-    )
-}
-
-pub(super) fn skip_ws_and_comments(bytes: &[u8], mut pos: usize) -> usize {
-    let len = bytes.len();
-    while pos < len {
-        let b = bytes[pos];
-        if is_pdf_ws(b) {
-            pos += 1;
-        } else if b == b'%' {
-            pos += 1;
-            while pos < len && bytes[pos] != b'\n' && bytes[pos] != b'\r' {
-                pos += 1;
-            }
-        } else {
-            break;
-        }
-    }
-    pos
-}
-
-pub(super) fn scan_regular_token_end(bytes: &[u8], mut pos: usize) -> usize {
-    let len = bytes.len();
-    while pos < len && !is_pdf_ws(bytes[pos]) && !is_pdf_delim(bytes[pos]) {
-        pos += 1;
-    }
-    pos
-}
-
-fn skip_literal_string(bytes: &[u8], mut pos: usize) -> usize {
-    let len = bytes.len();
-    // Skip opening '('
-    pos += 1;
-    let mut depth = 1usize;
-    while pos < len && depth > 0 {
-        match bytes[pos] {
-            b'\\' => {
-                pos = (pos + 2).min(len);
-            }
-            b'(' => {
-                depth += 1;
-                pos += 1;
-            }
-            b')' => {
-                depth -= 1;
-                pos += 1;
-            }
-            _ => pos += 1,
-        }
-    }
-    pos
-}
-
-fn skip_hex_string(bytes: &[u8], mut pos: usize) -> usize {
-    let len = bytes.len();
-    pos += 1;
-    while pos < len {
-        if bytes[pos] == b'>' {
-            return pos + 1;
-        }
-        pos += 1;
-    }
-    len
 }
 
 fn skip_stream_eol(bytes: &[u8], mut pos: usize) -> usize {
@@ -806,107 +916,7 @@ fn find_next_endstream(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
     None
 }
 
-fn parse_nonneg_u64(token: &[u8]) -> Option<u64> {
-    if token.is_empty() || token.len() > 20 {
-        return None;
-    }
-    let mut acc = 0u64;
-    for &b in token {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        acc = acc.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
-    }
-    Some(acc)
-}
-
-/// Parses an uncompressed `xref` table immediately following the `xref` keyword,
-/// recording active (`n`) entry offsets in `offsets`.
-fn parse_xref_table_offsets(
-    bytes: &[u8],
-    mut pos: usize,
-    offsets: &mut BTreeMap<u32, usize>,
-) -> Result<usize, ConvertError> {
-    let len = bytes.len();
-    loop {
-        pos = skip_ws_and_comments(bytes, pos);
-        if pos >= len {
-            return Ok(pos);
-        }
-        let tok_end = scan_regular_token_end(bytes, pos);
-        let tok = &bytes[pos..tok_end];
-        if tok == b"trailer" {
-            return Ok(pos);
-        }
-        let Some(first_id_u64) = parse_nonneg_u64(tok) else {
-            return Ok(pos);
-        };
-        let pos_after_first = skip_ws_and_comments(bytes, tok_end);
-        let count_end = scan_regular_token_end(bytes, pos_after_first);
-        let Some(count_u64) = parse_nonneg_u64(&bytes[pos_after_first..count_end]) else {
-            return Ok(pos);
-        };
-        let Ok(first_id) = u32::try_from(first_id_u64) else {
-            return Err(preflight_limit(
-                "PDF XRef subsection object ID overflows u32".to_owned(),
-            ));
-        };
-        let Ok(count) = usize::try_from(count_u64) else {
-            return Err(preflight_limit(
-                "PDF XRef subsection count overflows usize".to_owned(),
-            ));
-        };
-        if count > MAX_PDF_INDIRECT_OBJECTS {
-            return Err(preflight_limit(format!(
-                "PDF XRef subsection count ({count}) exceeds {MAX_PDF_INDIRECT_OBJECTS} limit"
-            )));
-        }
-        pos = count_end;
-
-        for idx in 0..count {
-            pos = skip_ws_and_comments(bytes, pos);
-            if pos >= len {
-                return Ok(pos);
-            }
-            let off_end = scan_regular_token_end(bytes, pos);
-            let Some(offset_u64) = parse_nonneg_u64(&bytes[pos..off_end]) else {
-                return Ok(pos);
-            };
-            let gen_start = skip_ws_and_comments(bytes, off_end);
-            let gen_end = scan_regular_token_end(bytes, gen_start);
-            if parse_nonneg_u64(&bytes[gen_start..gen_end]).is_none() {
-                return Ok(pos);
-            }
-            let flag_start = skip_ws_and_comments(bytes, gen_end);
-            let flag_end = scan_regular_token_end(bytes, flag_start);
-            let flag = &bytes[flag_start..flag_end];
-            if flag != b"n" && flag != b"f" {
-                return Ok(pos);
-            }
-            pos = flag_end;
-
-            if flag == b"n" {
-                let Ok(offset) = usize::try_from(offset_u64) else {
-                    return Err(preflight_limit(
-                        "PDF XRef entry offset overflows usize".to_owned(),
-                    ));
-                };
-                if let Ok(idx_u32) = u32::try_from(idx)
-                    && let Some(obj_id) = first_id.checked_add(idx_u32)
-                {
-                    offsets.insert(obj_id, offset);
-                    if offsets.len() > MAX_PDF_INDIRECT_OBJECTS {
-                        return Err(preflight_limit(format!(
-                            "PDF XRef entries exceeded {MAX_PDF_INDIRECT_OBJECTS} limit"
-                        )));
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn offset_inside_any_stream(offset: usize, intervals: &[StreamInterval]) -> bool {
+fn offset_inside_any_interval(offset: usize, intervals: &[ByteInterval]) -> bool {
     let idx = intervals.partition_point(|interval| interval.start <= offset);
     if idx == 0 {
         return false;
@@ -927,7 +937,7 @@ fn xref_overlaps_obj_ranges(sorted_offsets: &[usize], obj_ranges: &[ObjRange]) -
     false
 }
 
-fn preflight_limit(detail: String) -> ConvertError {
+pub(super) fn preflight_limit(detail: String) -> ConvertError {
     ConvertError::Invalid {
         reason: ConvertInvalidReason::LimitExceeded,
         detail,

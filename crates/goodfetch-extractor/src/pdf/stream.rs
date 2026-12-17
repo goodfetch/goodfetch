@@ -8,7 +8,7 @@ use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 
 use super::ParseBudget;
 use super::decompress::decompress_stream_bounded;
-use super::preflight::{scan_regular_token_end, skip_ws_and_comments};
+use super::raw_lex::{scan_regular_token_end, skip_ws_and_comments};
 use super::resources::{
     CachedFormResources, DocumentCaches, FontMap, XObjectMap, collect_page_xobjects,
     collect_xobjects_from_resources, load_dict_font_encodings, load_page_font_encodings,
@@ -368,6 +368,8 @@ impl<'a> StreamInterpreter<'a, '_, '_> {
         xobject_stack: &mut Vec<Rc<XObjectMap>>,
         initial_ctm: Matrix,
     ) -> Result<Result<(), String>, ConvertError> {
+        self.budget.charge_scanned_content_bytes(bytes.len())?;
+
         let mut stack: Vec<GraphicsState> = Vec::new();
         let mut gs = GraphicsState::new(initial_ctm);
         let mut tm = Matrix::IDENTITY;

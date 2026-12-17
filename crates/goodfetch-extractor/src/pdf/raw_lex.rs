@@ -8,11 +8,78 @@ use std::borrow::Cow;
 
 use super::tokens::hex_nibble;
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ByteInterval {
+    pub(super) start: usize,
+    pub(super) end: usize,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct TailXrefMarkers {
     pub(super) eof_pos: Option<usize>,
     pub(super) startxref_pos: Option<usize>,
     pub(super) startxref_target: Option<usize>,
+}
+
+pub(super) fn offset_inside_any_interval(offset: usize, intervals: &[ByteInterval]) -> bool {
+    let idx = intervals.partition_point(|interval| interval.start <= offset);
+    if idx == 0 {
+        return false;
+    }
+    let candidate = intervals[idx - 1];
+    offset >= candidate.start && offset < candidate.end
+}
+
+pub(super) fn skip_stream_eol(bytes: &[u8], mut pos: usize) -> usize {
+    let len = bytes.len();
+    while pos < len && matches!(bytes[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    if pos < len && bytes[pos] == b'\r' {
+        pos += 1;
+        if pos < len && bytes[pos] == b'\n' {
+            pos += 1;
+        }
+    } else if pos < len && bytes[pos] == b'\n' {
+        pos += 1;
+    }
+    pos
+}
+
+pub(super) fn match_endstream_at(bytes: &[u8], mut pos: usize) -> Option<usize> {
+    let len = bytes.len();
+    while pos < len && matches!(bytes[pos], b' ' | b'\t' | b'\r' | b'\n') {
+        pos += 1;
+    }
+    if bytes[pos..].starts_with(b"endstream") {
+        let after = pos + b"endstream".len();
+        if after == len || is_pdf_ws(bytes[after]) || is_pdf_delim(bytes[after]) {
+            return Some(after);
+        }
+    }
+    None
+}
+
+pub(super) fn find_next_endstream(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
+    let needle = b"endstream";
+    if start >= bytes.len() || bytes.len() - start < needle.len() {
+        return None;
+    }
+    let mut i = start;
+    let limit = bytes.len() - needle.len();
+    while i <= limit {
+        if &bytes[i..i + needle.len()] == needle {
+            let before_ok = i == start || is_pdf_ws(bytes[i - 1]);
+            let after = i + needle.len();
+            let after_ok =
+                after == bytes.len() || is_pdf_ws(bytes[after]) || is_pdf_delim(bytes[after]);
+            if before_ok && after_ok {
+                return Some((i, after));
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 pub(super) fn is_pdf_ws(b: u8) -> bool {
@@ -140,7 +207,9 @@ pub(super) fn find_tail_xref_markers(slice: &[u8]) -> TailXrefMarkers {
     let startxref_target = startxref_pos.and_then(|sx| {
         let pos = skip_ws_and_comments(slice, sx + b"startxref".len());
         let tok_end = scan_regular_token_end(slice, pos);
-        parse_nonneg_u64(&slice[pos..tok_end]).and_then(|val| usize::try_from(val).ok())
+        let raw_tok = &slice[pos..tok_end];
+        let digits = raw_tok.strip_prefix(b"+").unwrap_or(raw_tok);
+        parse_nonneg_u64(digits).and_then(|val| usize::try_from(val).ok())
     });
     TailXrefMarkers {
         eof_pos,
@@ -175,34 +244,42 @@ pub(super) fn contains_line_start_obj_header(inner: &[u8]) -> bool {
     false
 }
 
-fn starts_indirect_object_header(input: &[u8]) -> bool {
+pub(super) fn starts_indirect_object_header(input: &[u8]) -> bool {
+    parse_indirect_object_header(input).is_some()
+}
+
+pub(super) fn parse_indirect_object_header(input: &[u8]) -> Option<((u32, u16), usize)> {
     let n1 = input.iter().take_while(|b| b.is_ascii_digit()).count();
     if n1 == 0 || n1 > 10 {
-        return false;
+        return None;
     }
+    let obj_num = u32::try_from(parse_nonneg_u64(&input[..n1])?).ok()?;
     let rest = &input[n1..];
     let ws1 = rest
         .iter()
         .take_while(|&&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
         .count();
     if ws1 == 0 {
-        return false;
+        return None;
     }
     let rest = &rest[ws1..];
     let n2 = rest.iter().take_while(|b| b.is_ascii_digit()).count();
     if n2 == 0 || n2 > 5 {
-        return false;
+        return None;
     }
+    let gen_num = u16::try_from(parse_nonneg_u64(&rest[..n2])?).ok()?;
     let rest = &rest[n2..];
     let ws2 = rest
         .iter()
         .take_while(|&&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
         .count();
     if ws2 == 0 {
-        return false;
+        return None;
     }
-    let Some(tail) = rest[ws2..].strip_prefix(b"obj") else {
-        return false;
-    };
-    !matches!(tail.first(), Some(b) if b.is_ascii_alphanumeric())
+    let tail = rest[ws2..].strip_prefix(b"obj")?;
+    if matches!(tail.first(), Some(b) if b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let consumed = n1 + ws1 + n2 + ws2 + b"obj".len();
+    Some(((obj_num, gen_num), consumed))
 }

@@ -7,24 +7,113 @@
 //! and indirect stream `/Length` targets are verified uniformly before `lopdf`
 //! loads the document.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use lopdf::{Dictionary, Object, Stream};
 
+use super::MAX_PDF_DECOMPRESSED_BYTES;
 use super::MAX_PDF_LOAD_STREAM_BYTES;
 use super::decompress::{ByteBudget, decompress_stream_bounded};
 use super::preflight::{MAX_PDF_INDIRECT_OBJECTS, MAX_PDF_XREF_SECTIONS, preflight_limit};
 use super::raw_lex::{
-    decode_pdf_name, parse_nonneg_u64, scan_regular_token_end, skip_hex_string,
-    skip_literal_string, skip_ws_and_comments,
+    ByteInterval, decode_pdf_name, is_pdf_delim, is_pdf_ws, offset_inside_any_interval,
+    parse_indirect_object_header, parse_nonneg_u64, scan_regular_token_end, skip_hex_string,
+    skip_literal_string, skip_stream_eol, skip_ws_and_comments, starts_indirect_object_header,
 };
 use crate::convert_error::ConvertError;
 
-/// Maximum nesting depth permitted inside a `/Type /XRef` stream dictionary.
-const MAX_XREF_DICT_DEPTH: usize = 4;
+/// Maximum nesting depth permitted inside an `XRef` stream or trailer dictionary.
+const MAX_XREF_DICT_DEPTH: usize = 16;
 
-/// Maximum tokens scanned while parsing one `/Type /XRef` stream dictionary.
+/// Maximum tokens scanned while parsing one `XRef` stream or trailer dictionary.
 const MAX_XREF_DICT_TOKENS: usize = 4_096;
+
+/// Recovery window radius matching `lopdf::Reader::correct_xref_offset` (±64 B).
+const XREF_RECOVERY_WINDOW: usize = 64;
+
+/// Maximum raw `trailer` occurrences scanned backwards when no `startxref` is present.
+const MAX_RAW_TRAILER_SCANS: usize = 64;
+
+/// Trailer/XRef-stream metadata extracted from a validated dictionary.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct DecodedXrefMeta {
+    pub(super) has_encrypt: bool,
+    pub(super) prev: Option<usize>,
+    pub(super) xrefstm: Option<usize>,
+}
+
+/// Sorted, disjoint raw-byte intervals skipped by the linear preflight scanner.
+pub(super) struct HiddenIntervals<'a> {
+    pub(super) streams: &'a [ByteInterval],
+    pub(super) strings: &'a [ByteInterval],
+    pub(super) comments: &'a [ByteInterval],
+}
+
+impl HiddenIntervals<'_> {
+    pub(super) fn contains(&self, offset: usize) -> Option<&'static str> {
+        if offset_inside_any_interval(offset, self.streams) {
+            Some("stream payload")
+        } else if offset_inside_any_interval(offset, self.strings) {
+            Some("string literal")
+        } else if offset_inside_any_interval(offset, self.comments) {
+            Some("comment")
+        } else {
+            None
+        }
+    }
+}
+
+/// Result of directly walking the `startxref` -> `/Prev` -> `/XRefStm` chain.
+pub(super) struct XrefChainOutcome {
+    pub(super) trailer_encrypted: bool,
+    pub(super) visited_targets: Vec<usize>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ObjRange {
+    pub(super) start: usize,
+    pub(super) end: usize,
+}
+
+pub(super) struct XRefDecompressBudget {
+    remaining: usize,
+}
+
+impl XRefDecompressBudget {
+    pub(super) const fn new() -> Self {
+        Self {
+            remaining: MAX_PDF_DECOMPRESSED_BYTES,
+        }
+    }
+}
+
+impl ByteBudget for XRefDecompressBudget {
+    fn remaining(&self) -> usize {
+        self.remaining
+    }
+
+    fn charge(&mut self, bytes: usize) -> Result<(), ConvertError> {
+        if bytes > self.remaining {
+            return Err(preflight_limit(format!(
+                "PDF XRef stream decompression exceeded {MAX_PDF_DECOMPRESSED_BYTES} bytes"
+            )));
+        }
+        self.remaining -= bytes;
+        Ok(())
+    }
+}
+
+pub(super) fn xref_overlaps_obj_ranges(sorted_offsets: &[usize], obj_ranges: &[ObjRange]) -> bool {
+    for range in obj_ranges {
+        let idx = sorted_offsets.partition_point(|&offset| offset <= range.start);
+        if let Some(&next_offset) = sorted_offsets.get(idx)
+            && next_offset < range.end
+        {
+            return true;
+        }
+    }
+    false
+}
 
 /// Per-object `XRef` resolution status across all `XRef` sections in the file.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -140,107 +229,197 @@ pub(super) fn parse_xref_table_offsets(
         }
         pos = count_end;
 
-        for idx in 0..count {
-            pos = skip_ws_and_comments(bytes, pos);
-            if pos >= len {
-                return Ok(pos);
-            }
-            let off_end = scan_regular_token_end(bytes, pos);
-            let Some(offset_u64) = parse_nonneg_u64(&bytes[pos..off_end]) else {
-                return Ok(pos);
+        // Match `lopdf::parser::xref`'s `many0(xref_entry)`: consume every
+        // `offset gen (n|f)` line in the subsection regardless of `count`
+        // (defeating `0 0` early-exit desyncs) while still enforcing total and
+        // distinct entry caps.
+        let mut idx = 0u64;
+        loop {
+            let entry_pos = skip_ws_and_comments(bytes, pos);
+            let Some((offset_u64, gen_u64, is_normal, flag_end)) =
+                parse_xref_entry_line(bytes, entry_pos)
+            else {
+                pos = entry_pos;
+                break;
             };
-            let gen_start = skip_ws_and_comments(bytes, off_end);
-            let gen_end = scan_regular_token_end(bytes, gen_start);
-            let Some(gen_u64) = parse_nonneg_u64(&bytes[gen_start..gen_end]) else {
-                return Ok(pos);
-            };
-            let flag_start = skip_ws_and_comments(bytes, gen_end);
-            let flag_end = scan_regular_token_end(bytes, flag_start);
-            let flag = &bytes[flag_start..flag_end];
-            if flag != b"n" && flag != b"f" {
-                return Ok(pos);
-            }
             pos = flag_end;
 
-            if let Ok(idx_u32) = u32::try_from(idx)
-                && let Some(obj_id) = first_id.checked_add(idx_u32)
-            {
-                if flag == b"n" {
-                    let Ok(offset) = usize::try_from(offset_u64) else {
-                        return Err(preflight_limit(
-                            "PDF XRef entry offset overflows usize".to_owned(),
-                        ));
-                    };
-                    let Ok(generation) = u16::try_from(gen_u64) else {
-                        return Err(preflight_limit(
-                            "PDF XRef entry generation overflows u16".to_owned(),
-                        ));
-                    };
-                    collector.record_normal(obj_id, offset, generation)?;
-                } else {
-                    collector.record_non_normal(obj_id)?;
+            let Some(obj_id) = first_id
+                .checked_add(u32::try_from(idx).unwrap_or(u32::MAX))
+                .filter(|_| u32::try_from(idx).is_ok())
+            else {
+                collector.bump_total()?;
+                idx = idx.saturating_add(1);
+                continue;
+            };
+            idx = idx.saturating_add(1);
+
+            if is_normal {
+                if offset_u64 > u64::from(u32::MAX) {
+                    return Err(preflight_limit(
+                        "PDF XRef entry offset overflows u32".to_owned(),
+                    ));
                 }
+                let Ok(offset) = usize::try_from(offset_u64) else {
+                    return Err(preflight_limit(
+                        "PDF XRef entry offset overflows usize".to_owned(),
+                    ));
+                };
+                let Ok(generation) = u16::try_from(gen_u64) else {
+                    return Err(preflight_limit(
+                        "PDF XRef entry generation overflows u16".to_owned(),
+                    ));
+                };
+                collector.record_normal(obj_id, offset, generation)?;
+            } else {
+                collector.record_non_normal(obj_id)?;
             }
         }
     }
 }
 
-/// Decodes a compressed `/Type /XRef` stream's dictionary and binary entry
-/// table into `collector` using bounded stage-charging decompression.
+/// Parses a single `offset gen (n|f)` cross-reference entry on one line
+/// (horizontal spaces only between the three fields so a subsequent subsection
+/// header `start count\n` is never misread as an entry).
+fn parse_xref_entry_line(bytes: &[u8], start: usize) -> Option<(u64, u64, bool, usize)> {
+    let len = bytes.len();
+    if start >= len {
+        return None;
+    }
+    let off_end = scan_regular_token_end(bytes, start);
+    let offset_u64 = parse_nonneg_u64(&bytes[start..off_end])?;
+
+    let mut gen_start = off_end;
+    while gen_start < len && matches!(bytes[gen_start], b' ' | b'\t') {
+        gen_start += 1;
+    }
+    if gen_start == off_end || gen_start >= len {
+        return None;
+    }
+    let gen_end = scan_regular_token_end(bytes, gen_start);
+    let gen_u64 = parse_nonneg_u64(&bytes[gen_start..gen_end])?;
+
+    let mut flag_start = gen_end;
+    while flag_start < len && matches!(bytes[flag_start], b' ' | b'\t') {
+        flag_start += 1;
+    }
+    if flag_start == gen_end || flag_start >= len {
+        return None;
+    }
+    let flag_end = scan_regular_token_end(bytes, flag_start);
+    let flag = &bytes[flag_start..flag_end];
+    let is_normal = match flag {
+        b"n" => true,
+        b"f" => false,
+        _ => return None,
+    };
+    Some((offset_u64, gen_u64, is_normal, flag_end))
+}
+
+/// Decodes a cross-reference stream's dictionary and binary entry table into
+/// `collector` using bounded stage-charging decompression.
 ///
-/// Returns:
-/// - `Ok(true)` when the `/Type /XRef` stream was fully parsed and recorded.
-/// - `Ok(false)` when the stream dictionary or compressed payload is malformed
-///   (non-limit corruption); callers treat this as an unvalidated `XRef` stream.
-/// - `Err(LimitExceeded)` when decompression or entry counts exceed safety caps.
+/// Treats any stream with `/Type /XRef`, both `/Size` and `/W`, or directly
+/// targeted by `startxref` / `/Prev` / `/XRefStm` (`is_targeted == true`) as
+/// an `XRef` stream and fails closed with `LimitExceeded` on any parser
+/// overflow, malformed dictionary/body, `/W` width > 4, or decompression error.
 pub(super) fn decode_xref_stream_into(
     dict_bytes: &[u8],
     raw_payload: &[u8],
     budget: &mut dyn ByteBudget,
     collector: &mut XrefCollector,
-) -> Result<bool, ConvertError> {
-    let Some(dict) = parse_xref_dict(dict_bytes) else {
-        return Ok(false);
-    };
-    if !dict.has_type(b"XRef") {
-        return Ok(false);
+    is_targeted: bool,
+) -> Result<Option<DecodedXrefMeta>, ConvertError> {
+    let dict = parse_xref_dict(dict_bytes)?;
+    let is_xref = is_targeted || dict.has_type(b"XRef") || (dict.has(b"Size") && dict.has(b"W"));
+    if !is_xref {
+        return Ok(None);
     }
 
-    let stream = Stream::new(dict, raw_payload.to_vec());
+    decode_xref_stream_dict(&dict, raw_payload, budget, collector).map(Some)
+}
+
+fn decode_xref_stream_dict(
+    dict: &Dictionary,
+    raw_payload: &[u8],
+    budget: &mut dyn ByteBudget,
+    collector: &mut XrefCollector,
+) -> Result<DecodedXrefMeta, ConvertError> {
+    let meta = extract_trailer_meta(dict)?;
+    let stream = Stream::new(dict.clone(), raw_payload.to_vec());
     let Ok(plain) = decompress_stream_bounded(&stream, budget, MAX_PDF_LOAD_STREAM_BYTES)? else {
-        return Ok(false);
+        return Err(preflight_limit(
+            "PDF XRef stream payload could not be decompressed cleanly".to_owned(),
+        ));
     };
 
-    decode_xref_binary(&stream.dict, &plain, collector)
+    decode_xref_binary(&stream.dict, &plain, collector)?;
+    Ok(meta)
+}
+
+fn extract_trailer_meta(dict: &Dictionary) -> Result<DecodedXrefMeta, ConvertError> {
+    let has_encrypt = dict.has(b"Encrypt");
+    let prev = extract_optional_offset(dict, b"Prev")?;
+    let xrefstm = extract_optional_offset(dict, b"XRefStm")?;
+    Ok(DecodedXrefMeta {
+        has_encrypt,
+        prev,
+        xrefstm,
+    })
+}
+
+fn extract_optional_offset(dict: &Dictionary, key: &[u8]) -> Result<Option<usize>, ConvertError> {
+    let Ok(obj) = dict.get(key) else {
+        return Ok(None);
+    };
+    let Ok(val) = obj.as_i64() else {
+        return Ok(None);
+    };
+    let Ok(offset) = usize::try_from(val) else {
+        return Err(preflight_limit(format!(
+            "PDF trailer /{} offset ({val}) is negative or out of bounds",
+            String::from_utf8_lossy(key)
+        )));
+    };
+    Ok(Some(offset))
 }
 
 fn decode_xref_binary(
     dict: &Dictionary,
     plain: &[u8],
     collector: &mut XrefCollector,
-) -> Result<bool, ConvertError> {
+) -> Result<(), ConvertError> {
     let Ok(size) = dict.get(b"Size").and_then(Object::as_i64) else {
-        return Ok(false);
+        return Err(preflight_limit(
+            "PDF XRef stream is missing integer /Size".to_owned(),
+        ));
     };
     let Some(widths) = dict.get(b"W").ok().and_then(parse_int_array) else {
-        return Ok(false);
+        return Err(preflight_limit(
+            "PDF XRef stream is missing integer array /W".to_owned(),
+        ));
     };
-    if widths.len() < 3
-        || widths[0] < 0
-        || widths[1] < 0
-        || widths[2] < 0
-        || widths[0] > 8
-        || widths[1] > 8
-        || widths[2] > 8
-    {
-        return Ok(false);
+    if widths.len() < 3 || widths[0] < 0 || widths[1] < 0 || widths[2] < 0 {
+        return Err(preflight_limit(
+            "PDF XRef stream /W widths are malformed or negative".to_owned(),
+        ));
+    }
+    // `lopdf::parser_aux::read_big_endian_integer` shifts each field into `u32`,
+    // silently truncating widths > 4 bytes. Reject any field width > 4 so
+    // preflight and `lopdf` cannot diverge on truncated high bytes.
+    if widths[0] > 4 || widths[1] > 4 || widths[2] > 4 {
+        return Err(preflight_limit(
+            "PDF XRef stream /W field width exceeds 4-byte u32 limit".to_owned(),
+        ));
     }
     let w0 = usize::try_from(widths[0]).unwrap_or(0);
     let w1 = usize::try_from(widths[1]).unwrap_or(0);
     let w2 = usize::try_from(widths[2]).unwrap_or(0);
     let entry_width = w0 + w1 + w2;
     if entry_width == 0 {
-        return Ok(false);
+        return Err(preflight_limit(
+            "PDF XRef stream /W total width is zero".to_owned(),
+        ));
     }
 
     let index = dict
@@ -251,16 +430,22 @@ fn decode_xref_binary(
     let mut total_entries = 0usize;
     for section in index.as_chunks::<2>().0 {
         let Ok(count) = usize::try_from(section[1]) else {
-            return Ok(false);
+            return Err(preflight_limit(
+                "PDF XRef stream /Index section count is negative or overflows".to_owned(),
+            ));
         };
         let Some(next_total) = total_entries.checked_add(count) else {
-            return Ok(false);
+            return Err(preflight_limit(
+                "PDF XRef stream /Index entry count overflows".to_owned(),
+            ));
         };
         total_entries = next_total;
     }
     // Mirror `lopdf::parser_aux::decode_xref_stream_with_limit`'s width guard.
     if total_entries > plain.len() / entry_width.max(3) {
-        return Ok(false);
+        return Err(preflight_limit(
+            "PDF XRef stream /Index entry count exceeds decoded stream length".to_owned(),
+        ));
     }
 
     let mut pos = 0usize;
@@ -271,24 +456,29 @@ fn decode_xref_binary(
             let entry_type = if w0 == 0 {
                 1
             } else {
-                let Some(val) = read_be_u64(plain, &mut pos, w0) else {
-                    return Ok(false);
-                };
-                val
+                read_be_u64(plain, &mut pos, w0).ok_or_else(|| {
+                    preflight_limit("PDF XRef stream payload truncated reading type".to_owned())
+                })?
             };
-            let Some(field2) = read_be_u64(plain, &mut pos, w1) else {
-                return Ok(false);
-            };
-            let Some(field3) = read_be_u64(plain, &mut pos, w2) else {
-                return Ok(false);
-            };
+            let field2 = read_be_u64(plain, &mut pos, w1).ok_or_else(|| {
+                preflight_limit("PDF XRef stream payload truncated reading field 2".to_owned())
+            })?;
+            let field3 = read_be_u64(plain, &mut pos, w2).ok_or_else(|| {
+                preflight_limit("PDF XRef stream payload truncated reading field 3".to_owned())
+            })?;
 
             let Some(obj_id) = start.checked_add(j).and_then(|id| u32::try_from(id).ok()) else {
+                collector.bump_total()?;
                 continue;
             };
             match entry_type {
                 0 | 2 => collector.record_non_normal(obj_id)?,
                 1 => {
+                    if field2 > u64::from(u32::MAX) {
+                        return Err(preflight_limit(
+                            "PDF XRef stream entry offset exceeds u32::MAX".to_owned(),
+                        ));
+                    }
                     let Ok(offset) = usize::try_from(field2) else {
                         return Err(preflight_limit(
                             "PDF XRef stream entry offset overflows usize".to_owned(),
@@ -302,7 +492,7 @@ fn decode_xref_binary(
         }
     }
 
-    Ok(true)
+    Ok(())
 }
 
 fn read_be_u64(bytes: &[u8], pos: &mut usize, width: usize) -> Option<u64> {
@@ -324,12 +514,250 @@ fn parse_int_array(obj: &Object) -> Option<Vec<i64>> {
     Some(out)
 }
 
-/// Bounded parser for direct `/Type /XRef` stream dictionaries.
+/// Follows `startxref` -> `/Prev` -> `/XRefStm` targets directly in `slice`,
+/// checking each target and its ±64-byte `correct_xref_offset` neighborhood
+/// against `stream_intervals`, `string_intervals`, and `comment_intervals`, and
+/// validating any `xref` table or `XRef` stream reached along the chain.
+pub(super) fn verify_xref_chain(
+    slice: &[u8],
+    initial_targets: &[usize],
+    parsed_table_ends: &mut HashMap<usize, usize>,
+    decoded_stream_dict_starts: &mut HashSet<usize>,
+    intervals: &HiddenIntervals<'_>,
+    budget: &mut dyn ByteBudget,
+    collector: &mut XrefCollector,
+) -> Result<XrefChainOutcome, ConvertError> {
+    let mut worklist: VecDeque<usize> = initial_targets.iter().copied().collect();
+    let mut visited: HashSet<usize> = HashSet::new();
+    let mut visited_targets = Vec::new();
+    let mut trailer_encrypted = false;
+
+    while let Some(target) = worklist.pop_front() {
+        if !visited.insert(target) {
+            continue;
+        }
+        if visited.len() > MAX_PDF_XREF_SECTIONS {
+            return Err(preflight_limit(format!(
+                "PDF XRef target chain exceeded {MAX_PDF_XREF_SECTIONS} sections"
+            )));
+        }
+        visited_targets.push(target);
+
+        if let Some(kind) = intervals.contains(target) {
+            return Err(preflight_limit(format!(
+                "PDF XRef target offset points inside a {kind}"
+            )));
+        }
+        let Some(rest) = slice.get(target..) else {
+            continue;
+        };
+        if !rest.starts_with(b"xref") && !starts_indirect_object_header(rest) {
+            reject_hidden_recovery_markers(slice, target, intervals)?;
+        }
+
+        if let Some(meta) = inspect_xref_target(
+            slice,
+            target,
+            parsed_table_ends,
+            decoded_stream_dict_starts,
+            intervals,
+            budget,
+            collector,
+        )? {
+            if meta.has_encrypt {
+                trailer_encrypted = true;
+            }
+            if let Some(prev) = meta.prev {
+                worklist.push_back(prev);
+            }
+            if let Some(xrefstm) = meta.xrefstm {
+                worklist.push_back(xrefstm);
+            }
+        }
+    }
+
+    Ok(XrefChainOutcome {
+        trailer_encrypted,
+        visited_targets,
+    })
+}
+
+fn reject_hidden_recovery_markers(
+    slice: &[u8],
+    target: usize,
+    intervals: &HiddenIntervals<'_>,
+) -> Result<(), ConvertError> {
+    let window_start = target.saturating_sub(XREF_RECOVERY_WINDOW);
+    let window_end = slice.len().min(target.saturating_add(XREF_RECOVERY_WINDOW));
+    for pos in window_start..window_end {
+        let is_xref_kw =
+            slice[pos..].starts_with(b"xref") && !(pos >= 5 && &slice[pos - 5..pos] == b"start");
+        let is_obj_hdr = (pos == 0 || !slice[pos - 1].is_ascii_alphanumeric())
+            && starts_indirect_object_header(&slice[pos..]);
+        if (is_xref_kw || is_obj_hdr)
+            && let Some(kind) = intervals.contains(pos)
+        {
+            return Err(preflight_limit(format!(
+                "PDF XRef target recovery window intersects hidden marker inside a {kind}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn inspect_xref_target(
+    slice: &[u8],
+    target: usize,
+    parsed_table_ends: &mut HashMap<usize, usize>,
+    decoded_stream_dict_starts: &mut HashSet<usize>,
+    intervals: &HiddenIntervals<'_>,
+    budget: &mut dyn ByteBudget,
+    collector: &mut XrefCollector,
+) -> Result<Option<DecodedXrefMeta>, ConvertError> {
+    let rest = &slice[target..];
+    if rest.starts_with(b"xref")
+        && rest
+            .get(b"xref".len())
+            .is_none_or(|&b| is_pdf_ws(b) || is_pdf_delim(b))
+    {
+        let after_table = if let Some(&known_end) = parsed_table_ends.get(&target) {
+            known_end
+        } else {
+            let end = parse_xref_table_offsets(slice, target + b"xref".len(), collector)?;
+            parsed_table_ends.insert(target, end);
+            end
+        };
+        let trailer_pos = skip_ws_and_comments(slice, after_table);
+        if let Some(after_kw) = slice
+            .get(trailer_pos..)
+            .and_then(|s| s.strip_prefix(b"trailer"))
+            && after_kw
+                .first()
+                .is_none_or(|&b| is_pdf_ws(b) || is_pdf_delim(b))
+        {
+            let dict_pos = skip_ws_and_comments(slice, trailer_pos + b"trailer".len());
+            if let Some(kind) = intervals.contains(dict_pos) {
+                return Err(preflight_limit(format!(
+                    "PDF trailer dictionary starts inside a {kind}"
+                )));
+            }
+            if slice.get(dict_pos..).is_some_and(|s| s.starts_with(b"<<")) {
+                let (dict, _) = parse_xref_dict_with_end(&slice[dict_pos..])?;
+                return extract_trailer_meta(&dict).map(Some);
+            }
+        }
+        return Ok(None);
+    }
+
+    let obj_pos = skip_ws_and_comments(slice, target);
+    if obj_pos >= slice.len() {
+        return Ok(None);
+    }
+    if let Some(kind) = intervals.contains(obj_pos) {
+        return Err(preflight_limit(format!(
+            "PDF XRef target object header lies inside a {kind}"
+        )));
+    }
+    let Some((_, hdr_len)) = parse_indirect_object_header(&slice[obj_pos..]) else {
+        return Ok(None);
+    };
+    let dict_start = skip_ws_and_comments(slice, obj_pos + hdr_len);
+    if let Some(kind) = intervals.contains(dict_start) {
+        return Err(preflight_limit(format!(
+            "PDF XRef stream dictionary lies inside a {kind}"
+        )));
+    }
+    if !slice
+        .get(dict_start..)
+        .is_some_and(|s| s.starts_with(b"<<"))
+    {
+        return Ok(None);
+    }
+    let (dict, dict_len) = parse_xref_dict_with_end(&slice[dict_start..])?;
+    let meta = extract_trailer_meta(&dict)?;
+    let kw_pos = skip_ws_and_comments(slice, dict_start + dict_len);
+    if slice
+        .get(kw_pos..)
+        .is_some_and(|s| s.starts_with(b"stream"))
+        && decoded_stream_dict_starts.insert(dict_start)
+    {
+        let Ok(len_i64) = dict.get(b"Length").and_then(Object::as_i64) else {
+            return Err(preflight_limit(
+                "PDF targeted XRef stream has missing or non-integer /Length".to_owned(),
+            ));
+        };
+        let Ok(stream_len) = usize::try_from(len_i64) else {
+            return Err(preflight_limit(
+                "PDF targeted XRef stream has negative /Length".to_owned(),
+            ));
+        };
+        let data_start = skip_stream_eol(slice, kw_pos + b"stream".len());
+        let Some(data_end) = data_start.checked_add(stream_len) else {
+            return Err(preflight_limit(
+                "PDF targeted XRef stream /Length overflows document bounds".to_owned(),
+            ));
+        };
+        if data_end > slice.len() {
+            return Err(preflight_limit(
+                "PDF targeted XRef stream /Length extends past end of document".to_owned(),
+            ));
+        }
+        decode_xref_stream_dict(&dict, &slice[data_start..data_end], budget, collector)?;
+    }
+    Ok(Some(meta))
+}
+
+/// Scans backwards for raw `trailer << ... >>` dictionaries outside stream
+/// payloads (mirroring `lopdf::Reader::find_latest_trailer` during
+/// reconstruction fallback when `startxref` is absent), returning `true` if
+/// any candidate declares `/Encrypt`.
+pub(super) fn raw_trailer_has_encrypt_outside_streams(
+    slice: &[u8],
+    stream_intervals: &[ByteInterval],
+) -> bool {
+    let needle = b"trailer";
+    let mut bound = slice.len();
+    for _ in 0..MAX_RAW_TRAILER_SCANS {
+        let Some(pos) = slice[..bound]
+            .windows(needle.len())
+            .rposition(|w| w == needle)
+        else {
+            break;
+        };
+        bound = pos;
+        if offset_inside_any_interval(pos, stream_intervals) {
+            continue;
+        }
+        let after = &slice[pos + needle.len()..];
+        let ws_len = after.iter().take_while(|b| b.is_ascii_whitespace()).count();
+        let dict_slice = &after[ws_len..];
+        if !dict_slice.starts_with(b"<<") {
+            continue;
+        }
+        match parse_xref_dict_with_end(dict_slice) {
+            Ok((dict, _)) if dict.has(b"Encrypt") => return true,
+            Ok(_) => {}
+            Err(_) => {
+                let probe = &dict_slice[..dict_slice.len().min(4096)];
+                if probe.windows(b"/Encrypt".len()).any(|w| w == b"/Encrypt") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Bounded fail-closed parser for `XRef` stream and trailer dictionaries.
 ///
-/// Extracts only direct PDF primitives (`Dictionary`, `Array`, `Name`,
-/// `Integer`, `Reference`, `Null`) needed to validate `/Type /XRef`, `/Size`,
-/// `/W`, `/Index`, `/Filter`, and `/DecodeParms`.
-fn parse_xref_dict(bytes: &[u8]) -> Option<Dictionary> {
+/// Extracts direct PDF primitives (`Dictionary`, `Array`, `Name`, `Integer`,
+/// `Reference`, `Boolean`, `Null`) needed to validate `/Type /XRef`, `/Size`,
+/// `/W`, `/Index`, `/Filter`, `/DecodeParms`, `/Prev`, `/XRefStm`, and `/Encrypt`.
+fn parse_xref_dict(bytes: &[u8]) -> Result<Dictionary, ConvertError> {
+    parse_xref_dict_with_end(bytes).map(|(dict, _)| dict)
+}
+
+fn parse_xref_dict_with_end(bytes: &[u8]) -> Result<(Dictionary, usize), ConvertError> {
     let mut parser = XrefDictParser {
         bytes,
         pos: 0,
@@ -337,8 +765,10 @@ fn parse_xref_dict(bytes: &[u8]) -> Option<Dictionary> {
     };
     parser.skip_ws();
     match parser.parse_dict(1)? {
-        Object::Dictionary(dict) => Some(dict),
-        _ => None,
+        Object::Dictionary(dict) => Ok((dict, parser.pos)),
+        _ => Err(preflight_limit(
+            "PDF XRef or trailer dictionary is malformed".to_owned(),
+        )),
     }
 }
 
@@ -353,32 +783,49 @@ impl XrefDictParser<'_> {
         self.pos = skip_ws_and_comments(self.bytes, self.pos);
     }
 
-    fn charge_token(&mut self) -> Option<()> {
+    fn charge_token(&mut self) -> Result<(), ConvertError> {
         self.tokens += 1;
-        (self.tokens <= MAX_XREF_DICT_TOKENS).then_some(())
+        if self.tokens > MAX_XREF_DICT_TOKENS {
+            return Err(preflight_limit(format!(
+                "PDF XRef or trailer dictionary exceeded {MAX_XREF_DICT_TOKENS}-token limit"
+            )));
+        }
+        Ok(())
     }
 
-    fn parse_dict(&mut self, depth: usize) -> Option<Object> {
+    fn parse_dict(&mut self, depth: usize) -> Result<Object, ConvertError> {
         if depth > MAX_XREF_DICT_DEPTH {
-            return None;
+            return Err(preflight_limit(format!(
+                "PDF XRef or trailer dictionary nesting depth exceeded {MAX_XREF_DICT_DEPTH} limit"
+            )));
         }
         self.charge_token()?;
-        if !self.bytes.get(self.pos..)?.starts_with(b"<<") {
-            return None;
+        if !self
+            .bytes
+            .get(self.pos..)
+            .is_some_and(|rest| rest.starts_with(b"<<"))
+        {
+            return Err(preflight_limit(
+                "PDF XRef or trailer dictionary is missing opening <<".to_owned(),
+            ));
         }
         self.pos += 2;
         let mut dict = Dictionary::new();
         loop {
             self.skip_ws();
             if self.pos >= self.bytes.len() {
-                return None;
+                return Err(preflight_limit(
+                    "PDF XRef or trailer dictionary is unterminated".to_owned(),
+                ));
             }
             if self.bytes[self.pos..].starts_with(b">>") {
                 self.pos += 2;
-                return Some(Object::Dictionary(dict));
+                return Ok(Object::Dictionary(dict));
             }
             if self.bytes[self.pos] != b'/' {
-                return None;
+                return Err(preflight_limit(
+                    "PDF XRef or trailer dictionary has non-name key".to_owned(),
+                ));
             }
             let key = self.parse_name_bytes()?;
             let val = self.parse_value(depth)?;
@@ -386,65 +833,83 @@ impl XrefDictParser<'_> {
         }
     }
 
-    fn parse_array(&mut self, depth: usize) -> Option<Object> {
+    fn parse_array(&mut self, depth: usize) -> Result<Object, ConvertError> {
         if depth > MAX_XREF_DICT_DEPTH {
-            return None;
+            return Err(preflight_limit(format!(
+                "PDF XRef or trailer dictionary nesting depth exceeded {MAX_XREF_DICT_DEPTH} limit"
+            )));
         }
         self.charge_token()?;
         if self.bytes.get(self.pos) != Some(&b'[') {
-            return None;
+            return Err(preflight_limit(
+                "PDF XRef or trailer array is missing opening [".to_owned(),
+            ));
         }
         self.pos += 1;
         let mut items = Vec::new();
         loop {
             self.skip_ws();
             if self.pos >= self.bytes.len() {
-                return None;
+                return Err(preflight_limit(
+                    "PDF XRef or trailer array is unterminated".to_owned(),
+                ));
             }
             if self.bytes[self.pos] == b']' {
                 self.pos += 1;
-                return Some(Object::Array(items));
+                return Ok(Object::Array(items));
             }
             items.push(self.parse_value(depth)?);
         }
     }
 
-    fn parse_value(&mut self, depth: usize) -> Option<Object> {
+    fn parse_value(&mut self, depth: usize) -> Result<Object, ConvertError> {
         self.skip_ws();
-        let &b = self.bytes.get(self.pos)?;
+        let Some(&b) = self.bytes.get(self.pos) else {
+            return Err(preflight_limit(
+                "PDF XRef or trailer dictionary truncated before value".to_owned(),
+            ));
+        };
         match b {
             b'<' if self.bytes.get(self.pos + 1) == Some(&b'<') => self.parse_dict(depth + 1),
             b'[' => self.parse_array(depth + 1),
-            b'/' => Some(Object::Name(self.parse_name_bytes()?)),
+            b'/' => Ok(Object::Name(self.parse_name_bytes()?)),
             b'(' => {
                 self.charge_token()?;
-                self.pos = skip_literal_string(self.bytes, self.pos)?;
-                Some(Object::Null)
+                self.pos = skip_literal_string(self.bytes, self.pos).ok_or_else(|| {
+                    preflight_limit("PDF XRef or trailer literal string is unterminated".to_owned())
+                })?;
+                Ok(Object::Null)
             }
             b'<' => {
                 self.charge_token()?;
-                self.pos = skip_hex_string(self.bytes, self.pos)?;
-                Some(Object::Null)
+                self.pos = skip_hex_string(self.bytes, self.pos).ok_or_else(|| {
+                    preflight_limit("PDF XRef or trailer hex string is unterminated".to_owned())
+                })?;
+                Ok(Object::Null)
             }
-            b'>' | b']' | b')' | b'{' | b'}' => None,
+            b'>' | b']' | b')' | b'{' | b'}' => Err(preflight_limit(
+                "PDF XRef or trailer dictionary contains unexpected delimiter".to_owned(),
+            )),
             _ => self.parse_scalar_or_ref(),
         }
     }
 
-    fn parse_name_bytes(&mut self) -> Option<Vec<u8>> {
+    fn parse_name_bytes(&mut self) -> Result<Vec<u8>, ConvertError> {
         self.charge_token()?;
         let start = self.pos + 1;
         let end = scan_regular_token_end(self.bytes, start);
         self.pos = end;
-        Some(decode_pdf_name(&self.bytes[start..end]).into_owned())
+        Ok(decode_pdf_name(&self.bytes[start..end]).into_owned())
     }
 
-    fn parse_scalar_or_ref(&mut self) -> Option<Object> {
+    fn parse_scalar_or_ref(&mut self) -> Result<Object, ConvertError> {
         self.charge_token()?;
         let start = self.pos;
         let end = scan_regular_token_end(self.bytes, start);
         if end == start {
-            return None;
+            return Err(preflight_limit(
+                "PDF XRef or trailer dictionary contains empty scalar token".to_owned(),
+            ));
         }
         let tok = &self.bytes[start..end];
         self.pos = end;
@@ -462,17 +927,17 @@ impl XrefDictParser<'_> {
                     && let (Ok(o), Ok(g)) = (u32::try_from(first), u16::try_from(gen_u64))
                 {
                     self.pos = r_end;
-                    return Some(Object::Reference((o, g)));
+                    return Ok(Object::Reference((o, g)));
                 }
             }
             self.pos = saved;
-            return Some(Object::Integer(first));
+            return Ok(Object::Integer(first));
         }
 
         match tok {
-            b"true" => Some(Object::Boolean(true)),
-            b"false" => Some(Object::Boolean(false)),
-            _ => Some(Object::Null),
+            b"true" => Ok(Object::Boolean(true)),
+            b"false" => Ok(Object::Boolean(false)),
+            _ => Ok(Object::Null),
         }
     }
 }

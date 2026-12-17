@@ -2783,3 +2783,626 @@ fn b5_repeated_cached_form_xobject_hits_scanned_content_bytes_cap() {
         "expected LimitExceeded for B5 scanned_content_bytes cap, got {err:?}"
     );
 }
+
+#[test]
+fn r4_disp_b1_objstm_overlapping_span_amplification_is_rejected() {
+    let work = CountedWork::default();
+
+    let build_pdf_with_objstm = |n: i64, header: &[u8], body: &[u8]| -> Vec<u8> {
+        let mut doc = Document::with_version("1.5");
+        let page_tree_id = doc.new_object_id();
+        let content_id = doc.add_object(Stream::new(
+            Dictionary::new(),
+            b"BT /F1 12 Tf 72 700 Td (ObjStmSpanOk) Tj ET".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => page_tree_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            page_tree_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id =
+            doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => page_tree_id });
+        let mut raw_objstm = Vec::with_capacity(header.len() + body.len());
+        raw_objstm.extend_from_slice(header);
+        raw_objstm.extend_from_slice(body);
+        let mut objstm = Stream::new(
+            dictionary! {
+                "Type" => "DummyX",
+                "N" => n,
+                "First" => i64::try_from(header.len()).unwrap(),
+            },
+            raw_objstm,
+        );
+        objstm.compress().expect("compress ObjStm");
+        doc.add_object(objstm);
+        doc.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).expect("save ObjStm PDF");
+        let needle = b"/DummyX";
+        for pos in 0..=bytes.len().saturating_sub(needle.len()) {
+            if &bytes[pos..pos + needle.len()] == needle {
+                bytes[pos..pos + needle.len()].copy_from_slice(b"/ObjStm");
+            }
+        }
+        bytes
+    };
+
+    // (1) Whitespace-shifted overlapping offsets pointing to one 64 KiB string.
+    {
+        let mut header = Vec::new();
+        for i in 0..200usize {
+            header.extend_from_slice(format!("{} {i} ", 500 + i).as_bytes());
+        }
+        let mut body = vec![b' '; 200];
+        body.push(b'(');
+        body.resize(200 + 1 + 65_536, b'A');
+        body.push(b')');
+        let bytes = build_pdf_with_objstm(200, &header, &body);
+        let err = parse_pdf_document(&bytes, &work)
+            .expect_err("whitespace-shifted overlapping ObjStm offsets must fail");
+        assert!(
+            matches!(
+                err,
+                ConvertError::Invalid {
+                    reason: ConvertInvalidReason::LimitExceeded,
+                    ..
+                }
+            ),
+            "expected LimitExceeded for whitespace-shifted ObjStm, got {err:?}"
+        );
+    }
+
+    // (2) Comment-shifted overlapping offsets (`%%%...\n(...)`).
+    {
+        let mut header = Vec::new();
+        for i in 0..50usize {
+            header.extend_from_slice(format!("{} {i} ", 500 + i).as_bytes());
+        }
+        let mut body = vec![b'%'; 50];
+        body.push(b'\n');
+        body.extend_from_slice(b"(Payload)");
+        let bytes = build_pdf_with_objstm(50, &header, &body);
+        let err = parse_pdf_document(&bytes, &work)
+            .expect_err("comment-shifted overlapping ObjStm offsets must fail");
+        assert!(
+            matches!(
+                err,
+                ConvertError::Invalid {
+                    reason: ConvertInvalidReason::LimitExceeded,
+                    ..
+                }
+            ),
+            "expected LimitExceeded for comment-shifted ObjStm, got {err:?}"
+        );
+    }
+
+    // (3) Unclosed `[` shifted overlapping offsets (`[[[...(...)...]]]`).
+    {
+        let mut header = Vec::new();
+        for i in 0..50usize {
+            header.extend_from_slice(format!("{} {i} ", 500 + i).as_bytes());
+        }
+        let mut body = vec![b'['; 50];
+        body.push(b'(');
+        body.extend_from_slice(&[b'B'; 4096]);
+        body.push(b')');
+        body.extend_from_slice(&[b']'; 50]);
+        let bytes = build_pdf_with_objstm(50, &header, &body);
+        let err = parse_pdf_document(&bytes, &work)
+            .expect_err("unclosed-bracket shifted overlapping ObjStm offsets must fail");
+        assert!(
+            matches!(
+                err,
+                ConvertError::Invalid {
+                    reason: ConvertInvalidReason::LimitExceeded,
+                    ..
+                }
+            ),
+            "expected LimitExceeded for unclosed-bracket ObjStm, got {err:?}"
+        );
+    }
+
+    // (4) Unclosed `<<`, `(`, `<` crossing slice end are rejected.
+    for (label, header, body) in [
+        (
+            "unclosed dict",
+            b"500 0 501 6 ".as_slice(),
+            b"<< /A (x) >>".as_slice(),
+        ),
+        (
+            "unclosed literal",
+            b"500 0 501 3 ".as_slice(),
+            b"(ab(cd))".as_slice(),
+        ),
+        (
+            "unclosed hex",
+            b"500 0 501 3 ".as_slice(),
+            b"<4142>".as_slice(),
+        ),
+    ] {
+        let bytes = build_pdf_with_objstm(2, header, body);
+        let err = parse_pdf_document(&bytes, &work)
+            .expect_err(&format!("{label} crossing ObjStm slice boundary must fail"));
+        assert!(
+            matches!(
+                err,
+                ConvertError::Invalid {
+                    reason: ConvertInvalidReason::LimitExceeded,
+                    ..
+                }
+            ),
+            "expected LimitExceeded for {label}, got {err:?}"
+        );
+    }
+
+    // (5) Valid multi-object ObjStm with dicts, arrays, strings, hex, refs, and comments succeeds.
+    {
+        let obj0 =
+            b"<< /K [1 -2 3.5 .25 0.0-1 true false null 1 0 R /Name#20Ok (a(b)\\)c) <4142>] >>\n";
+        let obj1 = b"% QDF comment\n[<< /Nested (ok) >>]\n";
+        let header = format!("500 0 501 {} ", obj0.len()).into_bytes();
+        let mut body = Vec::new();
+        body.extend_from_slice(obj0);
+        body.extend_from_slice(obj1);
+        let bytes = build_pdf_with_objstm(2, &header, &body);
+        let parsed = parse_pdf_document(&bytes, &work)
+            .expect("valid multi-object ObjStm with balanced direct objects must succeed");
+        assert_eq!(parsed.combined_text.trim(), "ObjStmSpanOk");
+    }
+}
+
+#[test]
+fn r4_xref_stream_intervals_targets_and_handle_name_bypasses_are_rejected() {
+    let work = CountedWork::default();
+    let assert_limit = |res: Result<(), ConvertError>, label: &str| {
+        let err = res.expect_err(&format!("{label} must fail preflight"));
+        assert!(
+            matches!(
+                err,
+                ConvertError::Invalid {
+                    reason: ConvertInvalidReason::LimitExceeded,
+                    ..
+                }
+            ),
+            "expected LimitExceeded for {label}, got {err:?}"
+        );
+    };
+    let encode_w141 = |kind: u8, field2: u32, field3: u8| -> [u8; 6] {
+        let f2 = field2.to_be_bytes();
+        [kind, f2[0], f2[1], f2[2], f2[3], field3]
+    };
+
+    // (1) rev B1-R4 / disp B2.1: Typeless XRef stream (no `/Type /XRef`, only `/Size` + `/W`)
+    // pointing a normal entry inside stream 1's payload.
+    {
+        let mut raw = b"%PDF-1.5\n".to_vec();
+        let off1 = raw.len();
+        raw.extend_from_slice(b"1 0 obj\n<< /Length 32 >>\nstream\n");
+        let inside_stream = raw.len() + 4;
+        raw.extend_from_slice(&[b'A'; 32]);
+        raw.extend_from_slice(b"\nendstream\nendobj\n");
+        let off_xref = raw.len();
+        let mut xref_data = Vec::new();
+        xref_data.extend_from_slice(&encode_w141(0, 0, 255));
+        xref_data.extend_from_slice(&encode_w141(1, u32::try_from(off1).unwrap(), 0));
+        xref_data.extend_from_slice(&encode_w141(1, u32::try_from(inside_stream).unwrap(), 0));
+        xref_data.extend_from_slice(&encode_w141(1, u32::try_from(off_xref).unwrap(), 0));
+        raw.extend_from_slice(
+            format!(
+                "3 0 obj\n<< /Size 4 /W [1 4 1] /Root 1 0 R /Length {} >>\nstream\n",
+                xref_data.len()
+            )
+            .as_bytes(),
+        );
+        raw.extend_from_slice(&xref_data);
+        raw.extend_from_slice(
+            format!("\nendstream\nendobj\nstartxref\n{off_xref}\n%%EOF\n").as_bytes(),
+        );
+        assert_limit(super::preflight_pdf_bytes(&raw), "typeless XRef stream");
+    }
+
+    // (2) rev B1-R4 / disp B2.2: `/Type /XRef` stream carrying deeply nested `/Extra`
+    // array must fail closed instead of dropping silently with `Ok(false)`.
+    {
+        let mut raw = b"%PDF-1.5\n".to_vec();
+        let off1 = raw.len();
+        raw.extend_from_slice(b"1 0 obj\n<< /Length 32 >>\nstream\n");
+        let inside_stream = raw.len() + 4;
+        raw.extend_from_slice(&[b'A'; 32]);
+        raw.extend_from_slice(b"\nendstream\nendobj\n");
+        let off_xref = raw.len();
+        let mut xref_data = Vec::new();
+        xref_data.extend_from_slice(&encode_w141(0, 0, 255));
+        xref_data.extend_from_slice(&encode_w141(1, u32::try_from(off1).unwrap(), 0));
+        xref_data.extend_from_slice(&encode_w141(1, u32::try_from(inside_stream).unwrap(), 0));
+        xref_data.extend_from_slice(&encode_w141(1, u32::try_from(off_xref).unwrap(), 0));
+        // Depth 20 exceeds `MAX_XREF_DICT_DEPTH` and must fail closed immediately.
+        let deep = format!("{}{}", "[".repeat(20), "]".repeat(20));
+        raw.extend_from_slice(
+            format!(
+                "3 0 obj\n<< /Type /XRef /Size 4 /W [1 4 1] /Extra {deep} /Root 1 0 R /Length {} >>\nstream\n",
+                xref_data.len()
+            )
+            .as_bytes(),
+        );
+        raw.extend_from_slice(&xref_data);
+        raw.extend_from_slice(
+            format!("\nendstream\nendobj\nstartxref\n{off_xref}\n%%EOF\n").as_bytes(),
+        );
+        assert_limit(
+            super::preflight_pdf_bytes(&raw),
+            "XRef dict depth overflow fail-closed",
+        );
+    }
+
+    // (3) disp B2.3: `/W [1 5 1]` with leading `0x01` byte (`0x01_0000_00xx` truncating
+    // into stream 1 in `lopdf::read_big_endian_integer`).
+    {
+        let mut raw = b"%PDF-1.5\n".to_vec();
+        let off1 = raw.len();
+        raw.extend_from_slice(b"1 0 obj\n<< /Length 32 >>\nstream\n");
+        let inside_stream = raw.len() + 4;
+        raw.extend_from_slice(&[b'A'; 32]);
+        raw.extend_from_slice(b"\nendstream\nendobj\n");
+        let off_xref = raw.len();
+        let encode_w151 = |kind: u8, hi: u8, field2: u32, field3: u8| -> [u8; 7] {
+            let f2 = field2.to_be_bytes();
+            [kind, hi, f2[0], f2[1], f2[2], f2[3], field3]
+        };
+        let mut xref_data = Vec::new();
+        xref_data.extend_from_slice(&encode_w151(0, 0, 0, 255));
+        xref_data.extend_from_slice(&encode_w151(1, 0, u32::try_from(off1).unwrap(), 0));
+        xref_data.extend_from_slice(&encode_w151(1, 1, u32::try_from(inside_stream).unwrap(), 0));
+        xref_data.extend_from_slice(&encode_w151(1, 0, u32::try_from(off_xref).unwrap(), 0));
+        raw.extend_from_slice(
+            format!(
+                "3 0 obj\n<< /Type /XRef /Size 4 /W [1 5 1] /Root 1 0 R /Length {} >>\nstream\n",
+                xref_data.len()
+            )
+            .as_bytes(),
+        );
+        raw.extend_from_slice(&xref_data);
+        raw.extend_from_slice(
+            format!("\nendstream\nendobj\nstartxref\n{off_xref}\n%%EOF\n").as_bytes(),
+        );
+        assert_limit(
+            super::preflight_pdf_bytes(&raw),
+            "XRef /W [1 5 1] truncation",
+        );
+    }
+
+    // (4) disp B2.4: Uncompressed `xref\n0 0\n` subsection header with entries following.
+    {
+        let mut raw = b"%PDF-1.4\n".to_vec();
+        let off1 = raw.len();
+        raw.extend_from_slice(b"1 0 obj\n<< /Length 32 >>\nstream\n");
+        let inside_stream = raw.len() + 4;
+        raw.extend_from_slice(&[b'A'; 32]);
+        raw.extend_from_slice(b"\nendstream\nendobj\n");
+        let xref_off = raw.len();
+        raw.extend_from_slice(
+            format!(
+                "xref\n0 0\n0000000000 65535 f \n{off1:010} 00000 n \n{inside_stream:010} 00000 n \n\
+trailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        assert_limit(super::preflight_pdf_bytes(&raw), "xref 0 0 subsection");
+    }
+
+    // (5) rev B2-R4.1: DirectInt stream omitting `endstream` must still cover `[data_start, data_end)`.
+    {
+        let mut raw = b"%PDF-1.4\n".to_vec();
+        let off1 = raw.len();
+        raw.extend_from_slice(b"1 0 obj\n<< /Length 32 >>\nstream\n");
+        let inside_stream = raw.len() + 4;
+        raw.extend_from_slice(&[b'A'; 32]);
+        raw.extend_from_slice(b"\nendobj\n");
+        let xref_off = raw.len();
+        raw.extend_from_slice(
+            format!(
+                "xref\n0 3\n0000000000 65535 f \n{off1:010} 00000 n \n{inside_stream:010} 00000 n \n\
+trailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        assert_limit(
+            super::preflight_pdf_bytes(&raw),
+            "DirectInt missing endstream interval hole",
+        );
+    }
+
+    // (6) rev B2-R4.2: IndirectRef `/Length 5 0 R` resolving to `0` (`< scanned_end`)
+    // must still cover `[data_start, scanned_end)`.
+    {
+        let mut raw = b"%PDF-1.4\n".to_vec();
+        let off1 = raw.len();
+        raw.extend_from_slice(b"1 0 obj\n<< /Length 5 0 R >>\nstream\n");
+        let inside_stream = raw.len() + 4;
+        raw.extend_from_slice(&[b'A'; 32]);
+        raw.extend_from_slice(b"\nendstream\nendobj\n");
+        let off5 = raw.len();
+        raw.extend_from_slice(b"5 0 obj\n0\nendobj\n");
+        let xref_off = raw.len();
+        raw.extend_from_slice(
+            format!(
+                "xref\n0 3\n0000000000 65535 f \n{off1:010} 00000 n \n{inside_stream:010} 00000 n \n\
+5 1\n{off5:010} 00000 n \ntrailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        assert_limit(
+            super::preflight_pdf_bytes(&raw),
+            "IndirectRef shorter than scanned_end interval hole",
+        );
+    }
+
+    // (7) rev B3-R4: `/Prev` and `/XRefStm` pointing inside a balanced string literal
+    // (prefixed with `x ` to avoid line-start `N G obj`).
+    {
+        let mut raw = b"%PDF-1.4\n".to_vec();
+        let off1 = raw.len();
+        raw.extend_from_slice(b"1 0 obj\n(x ");
+        let hidden_xref = raw.len();
+        raw.extend_from_slice(
+            b"xref\n0 1\n0000000000 65535 f \ntrailer\n<< /Size 2 /Root 1 0 R >>)\nendobj\n",
+        );
+        let xref_off = raw.len();
+        raw.extend_from_slice(
+            format!(
+                "xref\n0 2\n0000000000 65535 f \n{off1:010} 00000 n \n\
+trailer\n<< /Size 2 /Root 1 0 R /Prev {hidden_xref} >>\nstartxref\n{xref_off}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        assert_limit(
+            super::preflight_pdf_bytes(&raw),
+            "/Prev pointing inside string literal",
+        );
+    }
+
+    // (8) disp B3.1: `%xref` comment-hiding with `startxref` at `offset_of('%') + 1`.
+    {
+        let mut raw = b"%PDF-1.4\n".to_vec();
+        let off1 = raw.len();
+        raw.extend_from_slice(b"1 0 obj\n<< /Length 32 >>\nstream\n");
+        let inside_stream = raw.len() + 4;
+        raw.extend_from_slice(&[b'A'; 32]);
+        raw.extend_from_slice(b"\nendstream\nendobj\n");
+        raw.push(b'%');
+        let hidden_xref = raw.len();
+        raw.extend_from_slice(
+            format!(
+                "xref\n0 3\n0000000000 65535 f \n{off1:010} 00000 n \n{inside_stream:010} 00000 n \n\
+trailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n{hidden_xref}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        assert_limit(
+            super::preflight_pdf_bytes(&raw),
+            "%xref comment-hiding target",
+        );
+    }
+
+    // (9) disp B3.2 / rev B3-R4.2: `correct_xref_offset` ±64-byte lookback into string.
+    {
+        let mut raw = b"%PDF-1.4\n".to_vec();
+        raw.extend_from_slice(
+            b"1 0 obj (x xref\n0 1\n0000000000 65535 f \ntrailer<</Size 1/Root 1 0 R>>) endobj\n",
+        );
+        let after_paren = raw.iter().position(|&b| b == b')').unwrap() + 1;
+        raw.extend_from_slice(format!("startxref\n{after_paren}\n%%EOF\n").as_bytes());
+        assert_limit(
+            super::preflight_pdf_bytes(&raw),
+            "±64B correct_xref_offset lookback into string",
+        );
+    }
+
+    // (10) disp B3.3: `% trailer << /Root 1 0 R /Encrypt 2 0 R >>` + overlapping objs (no startxref).
+    {
+        let raw = b"%PDF-1.4\n1 0 obj\n2 0 obj\n<< /Type /Catalog >>\nendobj\nendobj\n\
+% trailer << /Root 1 0 R /Encrypt 2 0 R >>\n";
+        assert_limit(
+            super::preflight_pdf_bytes(raw),
+            "commented encrypted trailer + overlapping objs",
+        );
+        // Even without overlapping objects, commented encrypted trailer with no startxref
+        // fast-rejects cleanly as UnreadableDocument.
+        let clean_enc = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n\
+% trailer << /Root 1 0 R /Encrypt 2 0 R >>\n";
+        let err = super::preflight_pdf_bytes(clean_enc)
+            .expect_err("commented encrypted trailer must be rejected");
+        assert!(
+            matches!(
+                err,
+                ConvertError::Invalid {
+                    reason: ConvertInvalidReason::UnreadableDocument,
+                    ..
+                }
+            ),
+            "expected UnreadableDocument for commented encrypted trailer, got {err:?}"
+        );
+    }
+
+    // (11) disp B4: `/Dummy /Type /Encrypt 3 0 R` in trailer must NOT hide `/Encrypt`.
+    {
+        let mut raw = b"%PDF-1.4\n".to_vec();
+        let off1 = raw.len();
+        raw.extend_from_slice(b"1 0 obj\n<< /Type /Catalog >>\nendobj\n");
+        let xref_off = raw.len();
+        raw.extend_from_slice(
+            format!(
+                "xref\n0 2\n0000000000 65535 f \n{off1:010} 00000 n \n\
+trailer\n<< /Size 2 /Root 1 0 R /Dummy /Type /Encrypt 3 0 R >>\nstartxref\n{xref_off}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        let err = parse_pdf_document(&raw, &work)
+            .expect_err("/Dummy /Type /Encrypt must still trigger encrypted rejection");
+        assert!(
+            matches!(
+                err,
+                ConvertError::Invalid {
+                    reason: ConvertInvalidReason::UnreadableDocument,
+                    ..
+                }
+            ),
+            "expected UnreadableDocument for /Dummy /Type /Encrypt, got {err:?}"
+        );
+
+        // (11b) `/Dummy /Type /Length 500000.0` must still reject Real `/Length`.
+        let raw_len = b"%PDF-1.4\n1 0 obj\n<< /Dummy /Type /Length 500000.0 >>\nstream\n\nendstream\nendobj\n";
+        assert_limit(
+            super::preflight_pdf_bytes(raw_len),
+            "/Dummy /Type /Length Real bypass",
+        );
+    }
+
+    // (12) Typeless encrypted XRef stream fast-rejects as UnreadableDocument,
+    // `/XRefStm` pointing inside stream fails, `startxref` at `interval.start - 1`
+    // fails, and `%10 0 obj` comment-hidden object fails.
+    {
+        // Typeless encrypted XRef stream (no `/Type /XRef`, only `/Size` + `/W` + `/Encrypt`).
+        let mut raw = b"%PDF-1.5\n".to_vec();
+        let off1 = raw.len();
+        raw.extend_from_slice(b"1 0 obj\n<< /Filter /Standard /V 2 /R 3 >>\nendobj\n");
+        let off2 = raw.len();
+        let mut xref_data = Vec::new();
+        xref_data.extend_from_slice(&encode_w141(0, 0, 255));
+        xref_data.extend_from_slice(&encode_w141(1, u32::try_from(off1).unwrap(), 0));
+        xref_data.extend_from_slice(&encode_w141(1, u32::try_from(off2).unwrap(), 0));
+        raw.extend_from_slice(
+            format!(
+                "2 0 obj\n<< /Size 3 /W [1 4 1] /Root 1 0 R /Encrypt 1 0 R /Length {} >>\nstream\n",
+                xref_data.len()
+            )
+            .as_bytes(),
+        );
+        raw.extend_from_slice(&xref_data);
+        raw.extend_from_slice(
+            format!("\nendstream\nendobj\nstartxref\n{off2}\n%%EOF\n").as_bytes(),
+        );
+        let err = super::preflight_pdf_bytes(&raw)
+            .expect_err("typeless encrypted XRef stream must fast-reject");
+        assert!(
+            matches!(
+                err,
+                ConvertError::Invalid {
+                    reason: ConvertInvalidReason::UnreadableDocument,
+                    ..
+                }
+            ),
+            "expected UnreadableDocument for typeless encrypted XRef stream, got {err:?}"
+        );
+
+        // `/XRefStm` pointing inside stream + `startxref` at `interval.start - 1`.
+        let mut raw_stm = b"%PDF-1.5\n".to_vec();
+        let off_s = raw_stm.len();
+        raw_stm.extend_from_slice(b"1 0 obj\n<< /Length 48 >>\nstream\n");
+        let stream_start = raw_stm.len();
+        raw_stm.extend_from_slice(b"xref\n0 1\n0000000000 65535 f \n                   ");
+        raw_stm.extend_from_slice(b"\nendstream\nendobj\n");
+        let xref_off = raw_stm.len();
+        let mut with_xrefstm = raw_stm.clone();
+        with_xrefstm.extend_from_slice(
+            format!(
+                "xref\n0 2\n0000000000 65535 f \n{off_s:010} 00000 n \n\
+trailer\n<< /Size 2 /Root 1 0 R /XRefStm {stream_start} >>\nstartxref\n{xref_off}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        assert_limit(
+            super::preflight_pdf_bytes(&with_xrefstm),
+            "/XRefStm pointing inside stream",
+        );
+
+        let mut before_stream = raw_stm;
+        before_stream
+            .extend_from_slice(format!("startxref\n{}\n%%EOF\n", stream_start - 1).as_bytes());
+        assert_limit(
+            super::preflight_pdf_bytes(&before_stream),
+            "startxref at stream interval.start - 1",
+        );
+
+        // Comment-hidden object `%2 0 obj << /Length 500000.0 >> stream` targeted by `xref`.
+        let mut raw_cmt = b"%PDF-1.4\n".to_vec();
+        let off1 = raw_cmt.len();
+        raw_cmt.extend_from_slice(b"1 0 obj\n<< /Type /Catalog >>\nendobj\n%");
+        let hidden_obj = raw_cmt.len();
+        raw_cmt.extend_from_slice(b"2 0 obj << /Length 500000.0 >> stream\nendstream\nendobj\n");
+        let xref_off = raw_cmt.len();
+        raw_cmt.extend_from_slice(
+            format!(
+                "xref\n0 3\n0000000000 65535 f \n{off1:010} 00000 n \n{hidden_obj:010} 00000 n \n\
+trailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        assert_limit(
+            super::preflight_pdf_bytes(&raw_cmt),
+            "comment-hidden object targeted by xref",
+        );
+    }
+
+    // (13) Valid PDF regressions: incremental `/Prev` chain, `%` comments, outline
+    // `/Prev 1 0 R` ref, and zero-length direct + indirect streams all parse cleanly.
+    {
+        let content = b"BT /F1 12 Tf 72 700 Td (IncrementalPrevOk) Tj ET";
+        let mut raw = b"%PDF-1.4\n% comment line\n".to_vec();
+        let off1 = raw.len();
+        raw.extend_from_slice(
+            b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R /Outlines 6 0 R >>\nendobj\n",
+        );
+        let off2 = raw.len();
+        raw.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+        let off3 = raw.len();
+        raw.extend_from_slice(
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>\nendobj\n",
+        );
+        let off4 = raw.len();
+        raw.extend_from_slice(
+            format!("4 0 obj\n<< /Length {} >>\nstream\n", content.len()).as_bytes(),
+        );
+        raw.extend_from_slice(content);
+        raw.extend_from_slice(b"\nendstream\nendobj\n");
+        let off5 = raw.len();
+        raw.extend_from_slice(b"5 0 obj\n0\nendobj\n");
+        let off6 = raw.len();
+        raw.extend_from_slice(b"6 0 obj\n<< /Type /Outlines /Prev 1 0 R >>\nendobj\n");
+        let off7 = raw.len();
+        raw.extend_from_slice(b"7 0 obj\n<< /Length 0 >>\nstream\n\nendstream\nendobj\n");
+        let off8 = raw.len();
+        raw.extend_from_slice(b"8 0 obj\n<< /Length 5 0 R >>\nstream\n\nendstream\nendobj\n");
+        let xref1 = raw.len();
+        raw.extend_from_slice(
+            format!(
+                "xref\n0 9\n0000000000 65535 f \n{off1:010} 00000 n \n{off2:010} 00000 n \n\
+{off3:010} 00000 n \n{off4:010} 00000 n \n{off5:010} 00000 n \n{off6:010} 00000 n \n\
+{off7:010} 00000 n \n{off8:010} 00000 n \n\
+trailer\n<< /Size 9 /Root 1 0 R >>\nstartxref\n{xref1}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        let xref2 = raw.len();
+        raw.extend_from_slice(
+            format!(
+                "xref\n0 1\n0000000000 65535 f \n\
+trailer\n<< /Size 9 /Root 1 0 R /Prev {xref1} >>\nstartxref\n{xref2}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        let parsed = parse_pdf_document(&raw, &work).expect(
+            "valid incremental /Prev PDF with outline /Prev ref and 0-len streams must succeed",
+        );
+        assert_eq!(parsed.combined_text.trim(), "IncrementalPrevOk");
+    }
+}

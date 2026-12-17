@@ -12,18 +12,21 @@
 //! - Overlapping `N G obj ... endobj` ranges in `/Encrypt` documents and fast
 //!   rejection of encrypted trailers before `lopdf` loads them
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use goodfetch_protocol::convert::ConvertInvalidReason;
 
-use super::MAX_PDF_DECOMPRESSED_BYTES;
-use super::decompress::ByteBudget;
 use super::raw_lex::{
-    TailXrefMarkers, contains_line_start_obj_header, decode_pdf_name, find_tail_xref_markers,
-    is_pdf_delim, is_pdf_ws, parse_nonneg_u64, scan_regular_token_end, skip_hex_string,
-    skip_literal_string, skip_ws_and_comments,
+    ByteInterval, TailXrefMarkers, contains_line_start_obj_header, decode_pdf_name,
+    find_next_endstream, find_tail_xref_markers, is_pdf_ws, match_endstream_at,
+    offset_inside_any_interval, parse_nonneg_u64, scan_regular_token_end, skip_hex_string,
+    skip_literal_string, skip_stream_eol,
 };
-use super::xref::{XrefCollector, XrefIdStatus, decode_xref_stream_into, parse_xref_table_offsets};
+use super::xref::{
+    HiddenIntervals, ObjRange, XRefDecompressBudget, XrefCollector, XrefIdStatus,
+    decode_xref_stream_into, parse_xref_table_offsets, raw_trailer_has_encrypt_outside_streams,
+    verify_xref_chain, xref_overlaps_obj_ranges,
+};
 use crate::convert_error::ConvertError;
 
 /// Maximum top-level indirect object definitions (`N G obj`) scanned in one PDF.
@@ -70,19 +73,53 @@ enum TopDictKind {
     #[default]
     Normal,
     Trailer,
-    XRef,
+    TypedXRef,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum XRefDictKeys {
+    #[default]
+    None,
+    SizeOnly,
+    WOnly,
+    Both,
+}
+
+impl XRefDictKeys {
+    fn mark_size(&mut self) {
+        *self = match *self {
+            Self::None | Self::SizeOnly => Self::SizeOnly,
+            Self::WOnly | Self::Both => Self::Both,
+        };
+    }
+
+    fn mark_w(&mut self) {
+        *self = match *self {
+            Self::None | Self::WOnly => Self::WOnly,
+            Self::SizeOnly | Self::Both => Self::Both,
+        };
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 struct TopDictState {
     start: Option<usize>,
     kind: TopDictKind,
+    xref_keys: XRefDictKeys,
     has_encrypt: bool,
 }
 
 impl TopDictState {
+    const fn is_xref_candidate(self) -> bool {
+        matches!(self.kind, TopDictKind::TypedXRef) || matches!(self.xref_keys, XRefDictKeys::Both)
+    }
+
+    const fn is_typeless_xref(self) -> bool {
+        !matches!(self.kind, TopDictKind::TypedXRef) && matches!(self.xref_keys, XRefDictKeys::Both)
+    }
+
     const fn is_trailer_or_xref_encrypted(self) -> bool {
-        self.has_encrypt && matches!(self.kind, TopDictKind::Trailer | TopDictKind::XRef)
+        self.has_encrypt && (matches!(self.kind, TopDictKind::Trailer) || self.is_xref_candidate())
     }
 }
 
@@ -90,17 +127,13 @@ impl TopDictState {
 enum EncryptStatus {
     #[default]
     None,
-    /// `/Encrypt` appeared anywhere in the document (enables overlap checks).
+    /// `/Encrypt` appeared anywhere in the document.
     NameSeen,
-    /// `/Encrypt` appeared at depth 1 of a `trailer` or `/Type /XRef` dict.
+    /// `/Encrypt` appeared at depth 1 of a `trailer` or `XRef` stream dict.
     Trailer,
 }
 
 impl EncryptStatus {
-    const fn seen_any(self) -> bool {
-        !matches!(self, Self::None)
-    }
-
     fn mark_name_seen(&mut self) {
         if matches!(self, Self::None) {
             *self = Self::NameSeen;
@@ -116,6 +149,7 @@ impl EncryptStatus {
 struct PendingIndirectStream {
     ref_id: (u32, u16),
     data_start: usize,
+    scanned_end: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -124,38 +158,6 @@ struct PendingXRefStream {
     dict_end: usize,
     data_start: usize,
     data_end: usize,
-}
-
-struct XRefDecompressBudget {
-    remaining: usize,
-}
-
-impl ByteBudget for XRefDecompressBudget {
-    fn remaining(&self) -> usize {
-        self.remaining
-    }
-
-    fn charge(&mut self, bytes: usize) -> Result<(), ConvertError> {
-        if bytes > self.remaining {
-            return Err(preflight_limit(format!(
-                "PDF XRef stream decompression exceeded {MAX_PDF_DECOMPRESSED_BYTES} bytes"
-            )));
-        }
-        self.remaining -= bytes;
-        Ok(())
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct ByteInterval {
-    start: usize,
-    end: usize,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct ObjRange {
-    start: usize,
-    end: usize,
 }
 
 /// Scans raw PDF bytes once in linear time before handing them to `lopdf`.
@@ -195,7 +197,6 @@ struct PreflightState {
 
     encrypt_status: EncryptStatus,
     has_overlapping_objs: bool,
-    has_unvalidated_xref_stream: bool,
 
     in_obj: Option<((u32, u16), usize)>,
     obj_token_count: usize,
@@ -208,8 +209,10 @@ struct PreflightState {
     direct_int_objects: HashMap<(u32, u16), Option<(usize, usize)>>,
     stream_intervals: Vec<ByteInterval>,
     string_intervals: Vec<ByteInterval>,
+    comment_intervals: Vec<ByteInterval>,
     pending_indirect_streams: Vec<PendingIndirectStream>,
     pending_xref_streams: Vec<PendingXRefStream>,
+    parsed_xref_tables: HashMap<usize, usize>,
     obj_ranges: Vec<ObjRange>,
     xref: XrefCollector,
 
@@ -218,11 +221,13 @@ struct PreflightState {
     prev2_int: Option<(u64, usize)>,
     prev1_int: Option<(u64, usize)>,
 
-    // Dict nesting depth and top-level dict `/Length`, `/Type /XRef`, and
+    // Dict nesting depth and top-level dict `/Length`, `XRef` candidate, and
     // trailer `/Encrypt` tracking.
     dict_depth: usize,
     last_dict_length: Option<ParsedLength>,
-    last_dict_xref_span: Option<(usize, usize)>,
+    /// `(dict_start, dict_end, is_typeless_xref)` for the most recently closed
+    /// top-level `XRef` candidate dictionary.
+    last_dict_xref_span: Option<(usize, usize, bool)>,
     pending_length: PendingLength,
     expect_next: ExpectNext,
     cur_dict: TopDictState,
@@ -234,7 +239,7 @@ impl PreflightState {
         let len = bytes.len();
 
         while pos < len {
-            pos = skip_ws_and_comments(bytes, pos);
+            pos = self.skip_ws_and_record_comments(bytes, pos);
             if pos >= len {
                 break;
             }
@@ -278,7 +283,7 @@ impl PreflightState {
                 continue;
             }
 
-            pos = self.handle_keyword(bytes, token, pos)?;
+            pos = self.handle_keyword(bytes, token, tok_start, pos)?;
             self.clear_int_window();
         }
 
@@ -290,6 +295,27 @@ impl PreflightState {
         }
 
         Ok(())
+    }
+
+    fn skip_ws_and_record_comments(&mut self, bytes: &[u8], mut pos: usize) -> usize {
+        let len = bytes.len();
+        while pos < len {
+            let b = bytes[pos];
+            if is_pdf_ws(b) {
+                pos += 1;
+            } else if b == b'%' {
+                let start = pos;
+                pos += 1;
+                while pos < len && bytes[pos] != b'\n' && bytes[pos] != b'\r' {
+                    pos += 1;
+                }
+                self.comment_intervals
+                    .push(ByteInterval { start, end: pos });
+            } else {
+                break;
+            }
+        }
+        pos
     }
 
     fn scan_delimited(
@@ -377,6 +403,7 @@ impl PreflightState {
             self.cur_dict = TopDictState {
                 start: Some(pos),
                 kind,
+                xref_keys: XRefDictKeys::None,
                 has_encrypt: false,
             };
         } else if self.pending_length != PendingLength::None {
@@ -395,8 +422,10 @@ impl PreflightState {
             if self.cur_dict.is_trailer_or_xref_encrypted() {
                 self.encrypt_status.mark_trailer();
             }
-            self.last_dict_xref_span = if self.cur_dict.kind == TopDictKind::XRef {
-                self.cur_dict.start.map(|start| (start, end_pos))
+            self.last_dict_xref_span = if self.cur_dict.is_xref_candidate() {
+                self.cur_dict
+                    .start
+                    .map(|start| (start, end_pos, self.cur_dict.is_typeless_xref()))
             } else {
                 None
             };
@@ -413,25 +442,27 @@ impl PreflightState {
         let decoded = decode_pdf_name(raw_name);
         let name = decoded.as_ref();
 
+        // Decouple `ExpectNext::TypeName` handling from dictionary key dispatch
+        // so `/Dummy /Type /Encrypt` (or `/Prev` / `/XRefStm` / `/Length`) can
+        // never shadow the following key name.
         if self.expect_next == ExpectNext::TypeName {
             self.expect_next = ExpectNext::None;
             if name == b"XRef" {
                 if self.dict_depth == 1 {
-                    self.cur_dict.kind = TopDictKind::XRef;
+                    self.cur_dict.kind = TopDictKind::TypedXRef;
                 }
-                self.xref_sections += 1;
-                if self.xref_sections > MAX_PDF_XREF_SECTIONS {
-                    return Err(preflight_limit(format!(
-                        "PDF XRef sections exceeded {MAX_PDF_XREF_SECTIONS} limit"
-                    )));
-                }
-            } else if name == b"Type" && self.dict_depth == 1 {
-                self.expect_next = ExpectNext::TypeName;
+                self.bump_xref_sections()?;
             }
-        } else if name == b"Type" && self.dict_depth == 1 {
+        }
+
+        if name == b"Type" && self.dict_depth == 1 {
             self.expect_next = ExpectNext::TypeName;
         } else if name == b"Length" && self.dict_depth == 1 {
             self.pending_length = PendingLength::ExpectValue;
+        } else if name == b"Size" && self.dict_depth == 1 {
+            self.cur_dict.xref_keys.mark_size();
+        } else if name == b"W" && self.dict_depth == 1 {
+            self.cur_dict.xref_keys.mark_w();
         } else if name == b"Prev" {
             self.prev_links += 1;
             if self.prev_links > MAX_PDF_XREF_SECTIONS {
@@ -455,6 +486,16 @@ impl PreflightState {
 
         self.clear_int_window();
         self.record_obj_non_int_token();
+        Ok(())
+    }
+
+    fn bump_xref_sections(&mut self) -> Result<(), ConvertError> {
+        self.xref_sections += 1;
+        if self.xref_sections > MAX_PDF_XREF_SECTIONS {
+            return Err(preflight_limit(format!(
+                "PDF XRef sections exceeded {MAX_PDF_XREF_SECTIONS} limit"
+            )));
+        }
         Ok(())
     }
 
@@ -500,6 +541,7 @@ impl PreflightState {
         &mut self,
         bytes: &[u8],
         token: &[u8],
+        tok_start: usize,
         mut pos: usize,
     ) -> Result<usize, ConvertError> {
         match token {
@@ -556,13 +598,9 @@ impl PreflightState {
                 pos = self.handle_stream_keyword(bytes, pos)?;
             }
             b"xref" => {
-                self.xref_sections += 1;
-                if self.xref_sections > MAX_PDF_XREF_SECTIONS {
-                    return Err(preflight_limit(format!(
-                        "PDF XRef sections exceeded {MAX_PDF_XREF_SECTIONS} limit"
-                    )));
-                }
+                self.bump_xref_sections()?;
                 pos = parse_xref_table_offsets(bytes, pos, &mut self.xref)?;
+                self.parsed_xref_tables.insert(tok_start, pos);
             }
             b"trailer" => {
                 if self.dict_depth == 0 {
@@ -588,6 +626,9 @@ impl PreflightState {
         // Per PDF 1.7 §7.3.8.1, `stream` is followed by CRLF or LF
         // (ignoring optional horizontal spaces before EOL, matching lopdf).
         let xref_dict_span = self.last_dict_xref_span.take();
+        if let Some((_, _, true)) = xref_dict_span {
+            self.bump_xref_sections()?;
+        }
         let data_start = skip_stream_eol(bytes, pos);
         let next_pos = match self.last_dict_length {
             Some(ParsedLength::DirectInt(stream_len)) => {
@@ -601,7 +642,7 @@ impl PreflightState {
                         "PDF stream /Length extends past end of document".to_owned(),
                     ));
                 }
-                if let Some((dict_start, dict_end)) = xref_dict_span {
+                if let Some((dict_start, dict_end, _)) = xref_dict_span {
                     self.pending_xref_streams.push(PendingXRefStream {
                         dict_start,
                         dict_end,
@@ -620,24 +661,36 @@ impl PreflightState {
                 {
                     self.stream_intervals.push(ByteInterval {
                         start: data_start,
-                        end: found_end,
+                        end: found_end.max(data_end),
                     });
                     after_endstream
                 } else {
+                    self.stream_intervals.push(ByteInterval {
+                        start: data_start,
+                        end: data_end,
+                    });
                     data_end
                 }
             }
             Some(ParsedLength::IndirectRef(ref_id)) => {
                 if xref_dict_span.is_some() {
-                    self.has_unvalidated_xref_stream = true;
+                    return Err(preflight_limit(
+                        "PDF XRef stream cannot use an indirect /Length reference".to_owned(),
+                    ));
                 }
-                self.pending_indirect_streams
-                    .push(PendingIndirectStream { ref_id, data_start });
-                if let Some((_, after_endstream)) = find_next_endstream(bytes, data_start) {
-                    after_endstream
+                let (scanned_end, next_pos) = if let Some((found_end, after_endstream)) =
+                    find_next_endstream(bytes, data_start)
+                {
+                    (found_end, after_endstream)
                 } else {
-                    len
-                }
+                    (len, len)
+                };
+                self.pending_indirect_streams.push(PendingIndirectStream {
+                    ref_id,
+                    data_start,
+                    scanned_end,
+                });
+                next_pos
             }
             Some(ParsedLength::Invalid) | None => {
                 return Err(preflight_limit(
@@ -650,29 +703,87 @@ impl PreflightState {
     }
 
     fn verify_collected(mut self, slice: &[u8]) -> Result<(), ConvertError> {
-        let mut xref_budget = XRefDecompressBudget {
-            remaining: MAX_PDF_DECOMPRESSED_BYTES,
-        };
+        let mut xref_budget = XRefDecompressBudget::new();
+        let mut decoded_stream_dict_starts = HashSet::new();
+        let mut initial_targets = Vec::new();
+        if let Some(sx) = self.tail.startxref_target {
+            initial_targets.push(sx);
+        }
+
         for pending in std::mem::take(&mut self.pending_xref_streams) {
             let dict_bytes = &slice[pending.dict_start..pending.dict_end];
             let raw_payload = &slice[pending.data_start..pending.data_end];
-            if !decode_xref_stream_into(dict_bytes, raw_payload, &mut xref_budget, &mut self.xref)?
-            {
-                self.has_unvalidated_xref_stream = true;
+            if let Some(meta) = decode_xref_stream_into(
+                dict_bytes,
+                raw_payload,
+                &mut xref_budget,
+                &mut self.xref,
+                false,
+            )? {
+                decoded_stream_dict_starts.insert(pending.dict_start);
+                if meta.has_encrypt {
+                    self.encrypt_status.mark_trailer();
+                }
+                if let Some(prev) = meta.prev {
+                    initial_targets.push(prev);
+                }
+                if let Some(xrefstm) = meta.xrefstm {
+                    initial_targets.push(xrefstm);
+                }
             }
         }
 
+        self.string_intervals
+            .sort_unstable_by_key(|interval| (interval.start, interval.end));
+        self.comment_intervals
+            .sort_unstable_by_key(|interval| (interval.start, interval.end));
+
+        let mut provisional_streams = self.stream_intervals.clone();
+        for pending in &self.pending_indirect_streams {
+            provisional_streams.push(ByteInterval {
+                start: pending.data_start,
+                end: pending.scanned_end,
+            });
+        }
+        provisional_streams.sort_unstable_by_key(|interval| (interval.start, interval.end));
+
+        let provisional_hidden = HiddenIntervals {
+            streams: &provisional_streams,
+            strings: &self.string_intervals,
+            comments: &self.comment_intervals,
+        };
+        let chain = verify_xref_chain(
+            slice,
+            &initial_targets,
+            &mut self.parsed_xref_tables,
+            &mut decoded_stream_dict_starts,
+            &provisional_hidden,
+            &mut xref_budget,
+            &mut self.xref,
+        )?;
+        if chain.trailer_encrypted {
+            self.encrypt_status.mark_trailer();
+        }
+
         self.resolve_indirect_streams(slice)?;
-        self.verify_stream_and_string_intervals()?;
+        self.verify_stream_intervals(&chain.visited_targets)?;
         let sorted_xref_offsets = self.verify_xref_normal_offsets()?;
 
-        if self.encrypt_status.seen_any()
-            && (self.has_overlapping_objs
-                || xref_overlaps_obj_ranges(&sorted_xref_offsets, &self.obj_ranges))
+        if self.has_overlapping_objs
+            || xref_overlaps_obj_ranges(&sorted_xref_offsets, &self.obj_ranges)
         {
             return Err(preflight_limit(
-                "Encrypted PDF contains overlapping indirect object definitions".to_owned(),
+                "PDF contains overlapping indirect object definitions".to_owned(),
             ));
+        }
+
+        // Guard reconstruction fallback unconditionally when `startxref` is
+        // missing so comment-hidden `% trailer << ... /Encrypt ... >>` cannot
+        // slip into `load_encrypted_document`.
+        if self.tail.startxref_target.is_none()
+            && raw_trailer_has_encrypt_outside_streams(slice, &self.stream_intervals)
+        {
+            self.encrypt_status.mark_trailer();
         }
 
         // Fast-reject encrypted PDFs before `lopdf::Document::load_mem_with_options`
@@ -692,12 +803,6 @@ impl PreflightState {
     fn resolve_indirect_streams(&mut self, slice: &[u8]) -> Result<(), ConvertError> {
         let len = slice.len();
         for pending in std::mem::take(&mut self.pending_indirect_streams) {
-            if self.has_unvalidated_xref_stream {
-                return Err(preflight_limit(format!(
-                    "PDF stream indirect /Length {} {} R cannot be validated with an unreadable /Type /XRef stream",
-                    pending.ref_id.0, pending.ref_id.1
-                )));
-            }
             let Some(&Some((resolved_len, obj_start))) =
                 self.direct_int_objects.get(&pending.ref_id)
             else {
@@ -733,13 +838,13 @@ impl PreflightState {
             }
             self.stream_intervals.push(ByteInterval {
                 start: pending.data_start,
-                end: data_end,
+                end: data_end.max(pending.scanned_end),
             });
         }
         Ok(())
     }
 
-    fn verify_stream_and_string_intervals(&mut self) -> Result<(), ConvertError> {
+    fn verify_stream_intervals(&mut self, visited_targets: &[usize]) -> Result<(), ConvertError> {
         self.stream_intervals
             .sort_unstable_by_key(|interval| (interval.start, interval.end));
         for pair in self.stream_intervals.windows(2) {
@@ -749,18 +854,10 @@ impl PreflightState {
                 ));
             }
         }
-
-        self.string_intervals
-            .sort_unstable_by_key(|interval| (interval.start, interval.end));
-        if let Some(sx_target) = self.tail.startxref_target {
-            if offset_inside_any_interval(sx_target, &self.stream_intervals) {
+        for &target in visited_targets {
+            if offset_inside_any_interval(target, &self.stream_intervals) {
                 return Err(preflight_limit(
-                    "PDF startxref offset points inside a stream payload".to_owned(),
-                ));
-            }
-            if offset_inside_any_interval(sx_target, &self.string_intervals) {
-                return Err(preflight_limit(
-                    "PDF startxref offset points inside a string literal".to_owned(),
+                    "PDF XRef target offset points inside a stream payload".to_owned(),
                 ));
             }
         }
@@ -789,6 +886,11 @@ impl PreflightState {
             if offset_inside_any_interval(offset, &self.string_intervals) {
                 return Err(preflight_limit(
                     "PDF XRef entry points inside a string literal".to_owned(),
+                ));
+            }
+            if offset_inside_any_interval(offset, &self.comment_intervals) {
+                return Err(preflight_limit(
+                    "PDF XRef entry points inside a comment".to_owned(),
                 ));
             }
             sorted_xref_offsets.push(offset);
@@ -862,79 +964,6 @@ impl PreflightState {
         self.prev2_int = None;
         self.prev1_int = None;
     }
-}
-
-fn skip_stream_eol(bytes: &[u8], mut pos: usize) -> usize {
-    let len = bytes.len();
-    while pos < len && matches!(bytes[pos], b' ' | b'\t') {
-        pos += 1;
-    }
-    if pos < len && bytes[pos] == b'\r' {
-        pos += 1;
-        if pos < len && bytes[pos] == b'\n' {
-            pos += 1;
-        }
-    } else if pos < len && bytes[pos] == b'\n' {
-        pos += 1;
-    }
-    pos
-}
-
-fn match_endstream_at(bytes: &[u8], mut pos: usize) -> Option<usize> {
-    let len = bytes.len();
-    while pos < len && matches!(bytes[pos], b' ' | b'\t' | b'\r' | b'\n') {
-        pos += 1;
-    }
-    if bytes[pos..].starts_with(b"endstream") {
-        let after = pos + b"endstream".len();
-        if after == len || is_pdf_ws(bytes[after]) || is_pdf_delim(bytes[after]) {
-            return Some(after);
-        }
-    }
-    None
-}
-
-fn find_next_endstream(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
-    let needle = b"endstream";
-    if start >= bytes.len() || bytes.len() - start < needle.len() {
-        return None;
-    }
-    let mut i = start;
-    let limit = bytes.len() - needle.len();
-    while i <= limit {
-        if &bytes[i..i + needle.len()] == needle {
-            let before_ok = i == start || is_pdf_ws(bytes[i - 1]);
-            let after = i + needle.len();
-            let after_ok =
-                after == bytes.len() || is_pdf_ws(bytes[after]) || is_pdf_delim(bytes[after]);
-            if before_ok && after_ok {
-                return Some((i, after));
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-fn offset_inside_any_interval(offset: usize, intervals: &[ByteInterval]) -> bool {
-    let idx = intervals.partition_point(|interval| interval.start <= offset);
-    if idx == 0 {
-        return false;
-    }
-    let candidate = intervals[idx - 1];
-    offset >= candidate.start && offset < candidate.end
-}
-
-fn xref_overlaps_obj_ranges(sorted_offsets: &[usize], obj_ranges: &[ObjRange]) -> bool {
-    for range in obj_ranges {
-        let idx = sorted_offsets.partition_point(|&offset| offset <= range.start);
-        if let Some(&next_offset) = sorted_offsets.get(idx)
-            && next_offset < range.end
-        {
-            return true;
-        }
-    }
-    false
 }
 
 pub(super) fn preflight_limit(detail: String) -> ConvertError {

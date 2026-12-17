@@ -550,6 +550,27 @@ fn enforce_objstm_load_budget(id: (u32, u16), obj: &mut Object) -> Option<((u32,
     }
 
     if let Object::Stream(stream) = obj {
+        // Fail closed before `lopdf` can defer an uncharged post-filter
+        // `zero_length_streams` read (`start_position.is_some()`, e.g. from
+        // `Object::Real` or an unresolvable indirect `/Length`), or if `/Length`
+        // is missing/non-integer/inconsistent with an empty buffer.
+        let valid_length_entry =
+            matches!(
+                stream.dict.get(b"Length"),
+                Ok(Object::Integer(len)) if *len >= 0
+            ) || matches!(stream.dict.get(b"Length"), Ok(Object::Reference(_)));
+        let deferred_zero_len = stream.start_position.is_some()
+            || (stream.content.is_empty()
+                && !matches!(
+                    stream.dict.get(b"Length"),
+                    Ok(Object::Integer(0) | Object::Reference(_))
+                ));
+        if !valid_length_entry || deferred_zero_len {
+            state.exceeded = true;
+            LOAD_OBJSTM_STATE.with(|cell| cell.set(Some(state)));
+            return None;
+        }
+
         state.total_raw_stream_bytes = state
             .total_raw_stream_bytes
             .saturating_add(stream.content.len());
@@ -612,6 +633,7 @@ fn load_pdf_bounded(bytes: &[u8]) -> Result<(Document, usize), ConvertError> {
     preflight_pdf_bytes(bytes)?;
 
     let options = LoadOptions {
+        strict: true,
         max_decompressed_size: Some(MAX_PDF_LOAD_STREAM_BYTES),
         filter: Some(enforce_objstm_load_budget),
         ..LoadOptions::default()

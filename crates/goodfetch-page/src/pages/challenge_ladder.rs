@@ -509,6 +509,7 @@ impl Pages {
         let window = ladder.wait_window();
         let total = window.duration();
         let started = page.clock.now();
+        page.owner.interception().clear_navigation_observation();
 
         loop {
             let elapsed = page.clock.now().saturating_duration_since(started);
@@ -550,7 +551,7 @@ impl Pages {
                         .await);
                     };
                     *seen_loader = new_loader;
-                    super::record_navigation_observation(page);
+                    super::record_navigation_observation(page, Some(seen_loader.as_str()));
                     page_events.judged(&new_response.request_id);
                     if let Some(passed) = self
                         .judge_timed_wait_document(
@@ -700,6 +701,7 @@ impl Pages {
             until: None,
             timeout: None,
         };
+        page.owner.interception().clear_navigation_observation();
         let paused = Box::pin(self.pause_without_rejudge(
             params,
             form,
@@ -887,7 +889,12 @@ impl Pages {
                 (response, loader, received, read_encoding)
             };
 
-        super::record_navigation_observation(page);
+        super::record_navigation_observation(
+            page,
+            loader
+                .as_deref()
+                .or_else(|| Some(PageEvents::loader_of(&response.request_id))),
+        );
         let judging = arrival::judging(page, page_id, destination, self.blocks.as_ref());
         let DetectedNavigation {
             block,

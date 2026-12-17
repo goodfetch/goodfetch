@@ -989,6 +989,10 @@ impl PageContext {
                 (Ok(Reply::Answered), Some(Routed::Ended))
             }
             (Answer::Abort(reason), _) => {
+                if held.navigation {
+                    self.state
+                        .note_navigation_observation(super::NavigationObservation::Live);
+                }
                 if let Stage::Fetched {
                     carried: Some(page),
                     ..
@@ -1286,6 +1290,10 @@ impl PageContext {
         let id = held.paused.id();
         match (ended, stage) {
             (Err(ClientRequestError::Failed { message, .. }), _) => {
+                if held.navigation {
+                    self.state
+                        .note_navigation_observation(super::NavigationObservation::Live);
+                }
                 if let Stage::Fetched {
                     carried: Some(page),
                     ..

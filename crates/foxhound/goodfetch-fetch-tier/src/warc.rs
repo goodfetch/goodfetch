@@ -24,7 +24,7 @@ use goodfetch_page::url_pattern::UrlPattern;
 use goodfetch_protocol::foxhound::warc::WarcContent;
 use url::Url;
 
-use crate::driver::{Body, Finishing, Hop, Reuse, Sending, Sent, Transport};
+use crate::driver::{Body, Finishing, Hop, ObservationTime, Reuse, Sending, Sent, Transport};
 use crate::sync::Mutex;
 
 /// Per-attempt WARC capture configuration and exchange buffer.
@@ -324,6 +324,10 @@ impl Body for TappedBody {
 
     fn protocol(&self) -> Option<&'static str> {
         self.body.protocol()
+    }
+
+    fn observation_time(&self) -> ObservationTime {
+        self.body.observation_time()
     }
 }
 
@@ -915,6 +919,106 @@ mod tests {
         assert!(
             aborted.load(Ordering::SeqCst),
             "TappedBody must forward Body::abort() to the inner body"
+        );
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tokio::test drives a single in-memory Transport poll with deterministic Clock::paused()"
+    )]
+    #[tokio::test]
+    async fn tapped_body_delegates_observation_time_into_fetched() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        use goodfetch_engine::deadline::Deadline;
+        use goodfetch_engine::response_limits::Limits;
+        use goodfetch_protocol::settings::{SettingsLayer, TIMEOUT_FIRST_BYTE, TIMEOUT_NAVIGATION};
+
+        use crate::driver::{FetchBounds, fetch};
+
+        struct ObservedBody {
+            chunk: Option<Bytes>,
+            observation: ObservationTime,
+        }
+
+        impl Body for ObservedBody {
+            fn chunk(&mut self) -> Sending<'_, Option<Bytes>> {
+                let next = self.chunk.take();
+                Box::pin(async move { Ok(next) })
+            }
+
+            fn observation_time(&self) -> ObservationTime {
+                self.observation
+            }
+        }
+
+        struct ObservedTransport(ObservationTime);
+
+        impl Transport for ObservedTransport {
+            fn send<'a>(&'a self, _hop: &'a Hop, _reuse: Reuse) -> Sending<'a, Sent> {
+                let observation = self.0;
+                Box::pin(async move {
+                    Ok(Sent {
+                        status: 200,
+                        headers: vec![("content-type".to_owned(), "text/html".to_owned())]
+                            .into_iter()
+                            .collect(),
+                        body: Box::new(ObservedBody {
+                            chunk: Some(Bytes::from_static(b"<p>ok</p>")),
+                            observation,
+                        }),
+                        reused: false,
+                        decoded: true,
+                        certificate_exception: None,
+                        custom_tls: false,
+                        origin: None,
+                        forwarded: false,
+                    })
+                })
+            }
+        }
+
+        let owner = TaskOwner::root(BlockingPolicy::Threads);
+        let masks = Masks::new();
+        let live_now = UNIX_EPOCH + Duration::from_hours(500_000);
+        let recorded_at = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let clock = Clock::paused(live_now);
+        let bounds = FetchBounds {
+            first_byte: Deadline::given(&TIMEOUT_FIRST_BYTE, 30_000, SettingsLayer::Run),
+            navigation: Deadline::given(&TIMEOUT_NAVIGATION, 30_000, SettingsLayer::Run),
+            limits: Limits::default(),
+        };
+        let hop = Hop::get(Url::parse("https://example.test/observed").unwrap());
+
+        let check = async |observation: ObservationTime| {
+            let capture = WarcCapture::new(
+                WarcContent::All,
+                masks.for_run(Redaction::On),
+                clock,
+                owner.state_owner(),
+            );
+            let tapped = wrap(capture, Arc::new(ObservedTransport(observation)));
+            fetch(tapped.as_ref(), &hop, &bounds, &clock)
+                .await
+                .expect("tapped fetch succeeds")
+                .observed_at
+        };
+        assert_eq!(
+            check(ObservationTime::At(recorded_at)).await,
+            Some(recorded_at),
+            "TappedBody must preserve ObservationTime::At into Fetched.observed_at"
+        );
+        assert_eq!(
+            check(ObservationTime::Unknown).await,
+            None,
+            "TappedBody must preserve ObservationTime::Unknown into Fetched.observed_at"
+        );
+        let live_observed = check(ObservationTime::Live)
+            .await
+            .expect("TappedBody must resolve ObservationTime::Live via clock");
+        assert!(
+            live_observed >= live_now && live_observed < live_now + Duration::from_secs(60),
+            "TappedBody Live observation {live_observed:?} should be near {live_now:?}"
         );
     }
 }

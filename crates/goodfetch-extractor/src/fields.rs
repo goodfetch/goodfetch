@@ -660,7 +660,7 @@ fn text_of(field: &ValueField, element: &FieldElement) -> Option<(String, Form)>
     }
     if field.transform != FieldTransform::Text {
         let readable = MACHINE_READABLE.iter().find_map(|(tag, name)| {
-            tag.is_none_or(|tag| tag == element.tag)
+            tag.is_none_or(|tag| tag.eq_ignore_ascii_case(&element.tag))
                 .then(|| attribute(name))
                 .flatten()
         });

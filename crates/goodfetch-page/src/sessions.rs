@@ -1207,9 +1207,6 @@ pub(crate) struct OpenPageInner {
     /// departed origin's `localStorage` without adding a capture per click
     /// (#4784).
     pub(crate) last_origin: Arc<crate::sync::Mutex<Option<String>>>,
-    /// When the page's current document was originally observed, if known
-    /// (for localized date/date-time field evidence; ADR 0123).
-    pub(crate) observed_at: Arc<crate::sync::Mutex<Option<std::time::SystemTime>>>,
 }
 
 impl OpenPage {
@@ -1402,19 +1399,13 @@ impl OpenPage {
         Self(Arc::new(OpenPageInner {
             owner,
             page_check,
-            observed_at: Arc::new(crate::sync::Mutex::new(None)),
             ..(*self.0).clone()
         }))
     }
 
     /// The original observation time of this page's current document, if known.
     pub(crate) fn observed_at(&self) -> Option<std::time::SystemTime> {
-        *self.observed_at.lock()
-    }
-
-    /// Records the original observation time of this page's current document.
-    pub(crate) fn set_observed_at(&self, observed_at: Option<std::time::SystemTime>) {
-        *self.observed_at.lock() = observed_at;
+        self.owner.observed_at(&self.clock)
     }
 
     /// Its governor `browser_page` admission.

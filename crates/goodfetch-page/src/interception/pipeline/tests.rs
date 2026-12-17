@@ -773,7 +773,8 @@ fn fulfilled_paths_stage_wire_bytes_for_cache_revalidation_and_route_fetch() {
             )
             .await;
         let (answered, ()) = tokio::join!(
-            h.context.answer(&reval, "GET", true, head, &SHIFT_JIS),
+            h.context
+                .answer_with_observation(&reval, "GET", true, head, &SHIFT_JIS, None),
             ack_command(&mut h.played, "Fetch.fulfillRequest"),
         );
         assert!(answered);
@@ -5423,6 +5424,321 @@ fn served_from_cache_resets_observation_on_live_hop_after_cached_redirect() {
             NavigationObservation::Live,
             "cache-bypassed hop after prior cached hop must reset observation to Live"
         );
+
+        (h, ())
+    });
+}
+
+/// Regression for #4900 (R3): `serve_fresh_hit`, `serve_recorded` (dated &
+/// undated), and `serve_revalidated_hit` must write `navigation_observation`
+/// (and `navigation_cache_hit`) strictly BEFORE `Fetch.fulfillRequest` is sent
+/// to Chromium, and `Answer::Abort` / handler failure on a main-frame route
+/// must reset `navigation_observation` to `Live`.
+#[test]
+fn serve_paths_write_observation_before_fulfill_and_abort_or_fail_resets_live() {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use goodfetch_engine::client::ClientRequestError;
+    use goodfetch_engine::mask::Masks;
+    use goodfetch_engine::response_cache::{CacheRequest, Hit, ResponseHead, ResponseSource};
+    use goodfetch_engine::response_recording::Replayed;
+    use goodfetch_protocol::page::route::{AbortReason, RouteId};
+
+    use crate::cdp::ContinueRequest;
+    use crate::interception::NavigationObservation;
+
+    let plain_continue = |id| ContinueRequest {
+        id,
+        url: None,
+        method: None,
+        post_data: None,
+        headers: None,
+        intercept_response: false,
+    };
+
+    let t1 = UNIX_EPOCH + Duration::from_secs(1_772_000_000);
+    let t2 = t1 + Duration::from_secs(3_600);
+    let mut settings = Map::new();
+    settings.insert("cache".to_owned(), json!({ "mode": "revalidate" }));
+    with_harness(settings, false, true, |mut h| async move {
+        async fn answer_cookies(played: &mut Played) {
+            let cmd = played.command().await;
+            assert_eq!(cmd["method"], "Network.getCookies");
+            assert!(played.send(&[answer(&cmd, json!({ "cookies": [] }))]).await);
+        }
+
+        let caching = h
+            .context
+            .state
+            .caching
+            .clone()
+            .expect("caching enabled under cache.mode=revalidate");
+        let fresh_url = url::Url::parse("https://site.test/fresh").unwrap();
+        let fresh_req = CacheRequest::new("GET", &fresh_url, &[], Bytes::new());
+        caching
+            .store(
+                &fresh_req,
+                &ResponseHead {
+                    status: 200,
+                    headers: vec![
+                        ("content-type".to_owned(), "text/html".to_owned()),
+                        (
+                            "cache-control".to_owned(),
+                            "public, max-age=3600".to_owned(),
+                        ),
+                    ],
+                },
+                Bytes::from_static(b"<p>fresh</p>"),
+            )
+            .await;
+
+        // 1. `serve_fresh_hit` writes observation + cache_hit BEFORE `Fetch.fulfillRequest` replies.
+        let held_fresh = Held {
+            paused: send_paused(
+                &h.cdp,
+                &mut h.played,
+                paused_request_params("r-fresh", "n-fresh", "https://site.test/fresh"),
+            )
+            .await,
+            overrides: Overrides::default(),
+            navigation: true,
+            own_fetch: false,
+        };
+        let mut cmd_fresh = plain_continue(held_fresh.paused.id().clone());
+        let state = Arc::clone(&h.context.state);
+        let (served, ()) = tokio::join!(
+            h.context.served_from_cache(&held_fresh, &mut cmd_fresh),
+            async {
+                answer_cookies(&mut h.played).await;
+                let fulfill = h.played.command().await;
+                assert_eq!(fulfill["method"], "Fetch.fulfillRequest");
+                assert!(
+                    matches!(
+                        *lock(&state.navigation_observation),
+                        NavigationObservation::At(_)
+                    ),
+                    "serve_fresh_hit must set NavigationObservation::At before Fetch.fulfillRequest completes"
+                );
+                assert!(
+                    state.navigation_cache_hit.load(Ordering::Acquire),
+                    "serve_fresh_hit must set navigation_cache_hit before Fetch.fulfillRequest completes"
+                );
+                assert!(h.played.send(&[answer(&fulfill, json!({}))]).await);
+            }
+        );
+        assert!(served.unwrap());
+
+        // 2. `serve_revalidated_hit` writes observation + cache_hit BEFORE `Fetch.fulfillRequest` replies.
+        state.note_navigation_observation(NavigationObservation::Live);
+        state.navigation_cache_hit.store(false, Ordering::Release);
+        let paused_reval = send_paused(
+            &h.cdp,
+            &mut h.played,
+            paused_request_params("r-reval", "n-reval", "https://site.test/reval"),
+        )
+        .await;
+        let hit = Hit {
+            head: ResponseHead {
+                status: 200,
+                headers: vec![("content-type".to_owned(), "text/html".to_owned())],
+            },
+            body: Bytes::from_static(b"<p>reval</p>"),
+            fetched_at: t2,
+            run_id: None,
+        };
+        let (answered, ()) = tokio::join!(
+            h.context
+                .serve_revalidated_hit(&paused_reval, "GET", true, hit),
+            async {
+                let fulfill = h.played.command().await;
+                assert_eq!(fulfill["method"], "Fetch.fulfillRequest");
+                assert_eq!(
+                    *lock(&state.navigation_observation),
+                    NavigationObservation::At(t2),
+                    "serve_revalidated_hit must set NavigationObservation::At(t2) before Fetch.fulfillRequest completes"
+                );
+                assert!(
+                    state.navigation_cache_hit.load(Ordering::Acquire),
+                    "serve_revalidated_hit must set navigation_cache_hit before Fetch.fulfillRequest completes"
+                );
+                assert!(h.played.send(&[answer(&fulfill, json!({}))]).await);
+            }
+        );
+        assert!(answered);
+
+        // 3. `Answer::Abort` after a main-frame routed fetch resets `navigation_observation` to `Live`.
+        state.note_navigation_observation(NavigationObservation::At(t1));
+        let mut held_abort = Held {
+            paused: send_paused(
+                &h.cdp,
+                &mut h.played,
+                paused_request_params("r-abort", "n-abort", "https://site.test/abort"),
+            )
+            .await,
+            overrides: Overrides::default(),
+            navigation: true,
+            own_fetch: false,
+        };
+        let mut stage_abort = Stage::Unanswered;
+        let route_id = RouteId("route-abort".to_owned());
+        let ((reply, _), ()) = tokio::join!(
+            h.context.act(
+                &mut held_abort,
+                &route_id,
+                &mut stage_abort,
+                Answer::Abort(AbortReason::Aborted),
+            ),
+            async {
+                let fail = h.played.command().await;
+                assert_eq!(fail["method"], "Fetch.failRequest");
+                assert_eq!(
+                    *lock(&state.navigation_observation),
+                    NavigationObservation::Live,
+                    "Answer::Abort must reset navigation_observation to Live before Fetch.failRequest"
+                );
+                assert!(h.played.send(&[answer(&fail, json!({}))]).await);
+            }
+        );
+        assert!(reply.is_ok());
+
+        // 4. Route handler failure (`ended` `Err(Failed)`) resets `navigation_observation` to `Live`.
+        state.note_navigation_observation(NavigationObservation::Unknown);
+        let held_fail = Held {
+            paused: send_paused(
+                &h.cdp,
+                &mut h.played,
+                paused_request_params("r-fail", "n-fail", "https://site.test/fail"),
+            )
+            .await,
+            overrides: Overrides::default(),
+            navigation: true,
+            own_fetch: false,
+        };
+        let pattern = crate::url_pattern::UrlPattern::glob("https://site.test/*")
+            .expect("invariant: valid glob pattern");
+        let route = Arc::new(crate::interception::routes::Route::new(
+            pattern,
+            h.live.client.clone(),
+            goodfetch_protocol::jsonrpc::RequestId::Number(99),
+        ));
+        let (_, ()) = tokio::join!(
+            h.context.ended(
+                &route,
+                &held_fail,
+                &Stage::Unanswered,
+                Err(ClientRequestError::Failed {
+                    code: "handler_failed".to_owned(),
+                    message: "boom".to_owned(),
+                    details: Map::new(),
+                    retryable: false,
+                }),
+            ),
+            async {
+                let fail = h.played.command().await;
+                assert_eq!(fail["method"], "Fetch.failRequest");
+                assert_eq!(
+                    *lock(&state.navigation_observation),
+                    NavigationObservation::Live,
+                    "failed main-frame route handler must reset navigation_observation to Live before Fetch.failRequest"
+                );
+                assert!(h.played.send(&[answer(&fail, json!({}))]).await);
+            }
+        );
+
+        // 5. `serve_recorded` (dated and undated WARC replay) sets observation BEFORE `Fetch.fulfillRequest`.
+        let replayed = Arc::new(
+            Replayed::empty(Masks::new())
+                .with_saved_document(
+                    &url::Url::parse("https://site.test/dated").unwrap(),
+                    200,
+                    vec![
+                        ("content-type".to_owned(), "text/html".to_owned()),
+                        (
+                            "date".to_owned(),
+                            "Wed, 25 Feb 2026 10:13:20 GMT".to_owned(),
+                        ),
+                    ],
+                    Bytes::from_static(b"<p>dated</p>"),
+                )
+                .with_saved_document(
+                    &url::Url::parse("https://site.test/undated").unwrap(),
+                    200,
+                    vec![("content-type".to_owned(), "text/html".to_owned())],
+                    Bytes::from_static(b"<p>undated</p>"),
+                ),
+        );
+        let replay_caching = Caching::of(
+            ResponseSource::default().recording(replayed),
+            "test",
+            h.live.run.identity.id().clone(),
+            h.live.run.identity.clock(),
+        );
+        let replay_cell = watch::Sender::new(PageId("page-replay-fulfill".to_owned()));
+        let replay_ctx = page_context(
+            &h.live,
+            &h.context.driver,
+            &h.events,
+            replay_cell.subscribe(),
+            replay_caching,
+        );
+        let replay_state = Arc::clone(&replay_ctx.state);
+
+        let held_dated = Held {
+            paused: send_paused(
+                &h.cdp,
+                &mut h.played,
+                paused_request_params("r-rec-1", "n-rec-1", "https://site.test/dated"),
+            )
+            .await,
+            overrides: Overrides::default(),
+            navigation: true,
+            own_fetch: false,
+        };
+        let mut cmd_dated = plain_continue(held_dated.paused.id().clone());
+        let (served, ()) = tokio::join!(
+            replay_ctx.served_from_cache(&held_dated, &mut cmd_dated),
+            async {
+                let fulfill = h.played.command().await;
+                assert_eq!(fulfill["method"], "Fetch.fulfillRequest");
+                assert!(
+                    matches!(
+                        *lock(&replay_state.navigation_observation),
+                        NavigationObservation::At(_)
+                    ),
+                    "dated serve_recorded must set NavigationObservation::At before Fetch.fulfillRequest completes"
+                );
+                assert!(h.played.send(&[answer(&fulfill, json!({}))]).await);
+            }
+        );
+        assert!(served.unwrap());
+
+        let held_undated = Held {
+            paused: send_paused(
+                &h.cdp,
+                &mut h.played,
+                paused_request_params("r-rec-2", "n-rec-2", "https://site.test/undated"),
+            )
+            .await,
+            overrides: Overrides::default(),
+            navigation: true,
+            own_fetch: false,
+        };
+        let mut cmd_undated = plain_continue(held_undated.paused.id().clone());
+        let (served, ()) = tokio::join!(
+            replay_ctx.served_from_cache(&held_undated, &mut cmd_undated),
+            async {
+                let fulfill = h.played.command().await;
+                assert_eq!(fulfill["method"], "Fetch.fulfillRequest");
+                assert_eq!(
+                    *lock(&replay_state.navigation_observation),
+                    NavigationObservation::Unknown,
+                    "undated serve_recorded must set NavigationObservation::Unknown before Fetch.fulfillRequest completes"
+                );
+                assert!(h.played.send(&[answer(&fulfill, json!({}))]).await);
+            }
+        );
+        assert!(served.unwrap());
 
         (h, ())
     });

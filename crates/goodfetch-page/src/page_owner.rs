@@ -126,6 +126,24 @@ pub(crate) struct RequestPart {
     /// Pending `wall.on_wall: ask` Human pause left by Wall detection for the
     /// page call to raise (ADR 0052; ticket #757).
     pub(crate) wall_ask: crate::wall_state::WallAskSlot,
+    /// The last committed main-frame document loader and its original
+    /// observation time, if known (for localized date/date-time field
+    /// evidence; ADR 0123).
+    pub(crate) observed_document: ObservedDocument,
+}
+
+/// Per-request recorded observation time paired with the document `loaderId`
+/// it belongs to, so repeated reads/re-judges on the same loader are
+/// idempotent while any newly committed loader syncs cleanly (ADR 0123).
+#[derive(Clone, Default)]
+pub(crate) struct ObservedDocument(
+    Arc<crate::sync::Mutex<(Option<String>, Option<std::time::SystemTime>)>>,
+);
+
+impl ObservedDocument {
+    pub(crate) fn reset(&self) {
+        *self.0.lock() = (None, None);
+    }
 }
 
 /// Per-page Challenge ladder active gate (ADR 0092; spec #599, ticket #1058).
@@ -266,6 +284,7 @@ impl RequestPart {
         self.recovery.reset();
         self.challenge.reset();
         self.wall_ask.clear();
+        self.observed_document.reset();
     }
 }
 
@@ -363,6 +382,69 @@ impl PageOwner {
         self.interception().replace_request();
         self.recovery().reset();
         self.parts.request.wall_ask.clear();
+        self.parts.request.observed_document.reset();
+    }
+
+    fn take_navigation_observation_at(
+        &self,
+        clock: &goodfetch_engine::clock::Clock,
+    ) -> Option<std::time::SystemTime> {
+        match self.interception().take_navigation_observation() {
+            crate::interception::NavigationObservation::Live => Some(clock.wall()),
+            crate::interception::NavigationObservation::At(at) => Some(at),
+            crate::interception::NavigationObservation::Unknown => None,
+        }
+    }
+
+    /// Records the observation time for the main-frame document `loader`,
+    /// idempotently skipping when `loader` already matches the recorded
+    /// document (ADR 0123).
+    pub(crate) fn record_navigation_observation(
+        &self,
+        clock: &goodfetch_engine::clock::Clock,
+        loader: Option<&str>,
+    ) {
+        let fallback_loader = if loader.is_none() {
+            self.events().document_loader()
+        } else {
+            None
+        };
+        let effective_loader = loader.or(fallback_loader.as_deref());
+        let mut observed = self.parts.request.observed_document.0.lock();
+        if effective_loader.is_some() && observed.0.as_deref() == effective_loader {
+            return;
+        }
+        let observed_at = self.take_navigation_observation_at(clock);
+        *observed = (effective_loader.map(str::to_owned), observed_at);
+    }
+
+    /// Records the observation time for the main-frame navigation whose
+    /// response carries `request_id`, normalizing it to the document loader ID
+    /// (ADR 0123).
+    pub(crate) fn record_navigation_observation_for_request(
+        &self,
+        clock: &goodfetch_engine::clock::Clock,
+        request_id: &str,
+    ) {
+        self.record_navigation_observation(clock, Some(PageEvents::loader_of(request_id)));
+    }
+
+    /// The original observation time of this page's current document, lazily
+    /// syncing whenever `events().document_loader()` has advanced past the
+    /// last recorded loader (zero CDP calls; ADR 0123).
+    pub(crate) fn observed_at(
+        &self,
+        clock: &goodfetch_engine::clock::Clock,
+    ) -> Option<std::time::SystemTime> {
+        let current_loader = self.events().document_loader();
+        let mut observed = self.parts.request.observed_document.0.lock();
+        if let Some(loader) = current_loader
+            && observed.0.as_deref() != Some(loader.as_str())
+        {
+            let observed_at = self.take_navigation_observation_at(clock);
+            *observed = (Some(loader), observed_at);
+        }
+        observed.1
     }
 
     /// Its Page's events.

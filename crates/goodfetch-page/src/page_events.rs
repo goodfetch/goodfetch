@@ -915,6 +915,12 @@ impl PageEvents {
             .and_then(|tracked| tracked.answered_at)
     }
 
+    /// The loader ID of the document the main frame committed last, if any
+    /// (zero locks or CDP calls via the document watch channel).
+    pub(crate) fn document_loader(&self) -> Option<String> {
+        self.shared.document.borrow().loader().cloned()
+    }
+
     /// The load of the document the main frame committed last, its
     /// response and when it arrived, judged or not; none for the page's
     /// first, blank document, or before its response arrived.

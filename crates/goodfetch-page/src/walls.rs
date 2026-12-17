@@ -347,12 +347,16 @@ async fn attempt_refetch<F, Fut>(
         .map(|parsed| parsed.origin().ascii_serialization())
         .unwrap_or_default();
     let _bypass_cache = ctx.owner.interception().wall_refetch(domain);
+    ctx.owner.interception().clear_navigation_observation();
     let refetch_outcome = CdpPage::of(ctx.driver)
         .clear_site_data_and_reload_uncached(&origin, &response.url)
         .await;
 
     match refetch_outcome {
         Ok(Some(reloaded)) => {
+            let clock = ctx.run.identity.clock();
+            ctx.owner
+                .record_navigation_observation_for_request(&clock, &reloaded.request_id);
             if reloaded.status == 401 || reloaded.status == 403 {
                 ctx.owner.interception().discard_cached_navigation();
                 let cause = format!("http_{}", reloaded.status);

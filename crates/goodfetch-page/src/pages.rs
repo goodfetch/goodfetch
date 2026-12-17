@@ -2226,13 +2226,17 @@ async fn run_navigation(
     }
 }
 
-fn record_navigation_observation(page: &OpenPage) {
-    let observed_at = match page.owner.interception().navigation_observation() {
-        crate::interception::NavigationObservation::Live => Some(page.clock.wall()),
-        crate::interception::NavigationObservation::At(at) => Some(at),
-        crate::interception::NavigationObservation::Unknown => None,
-    };
-    page.set_observed_at(observed_at);
+fn record_navigation_observation(page: &OpenPage, loader: Option<&str>) {
+    page.owner
+        .record_navigation_observation(&page.clock, loader);
+}
+
+fn record_arrived_observation(page: &OpenPage, arrived: &crate::cdp::driver::ArrivedDocument) {
+    let loader = arrived
+        .loader
+        .as_deref()
+        .or(Some(PageEvents::loader_of(&arrived.response.request_id)));
+    record_navigation_observation(page, loader);
 }
 
 async fn settle_request(
@@ -2427,7 +2431,7 @@ impl Pages {
         let Some(arrived) = arrival::arrived(page_id, arrived, events).await else {
             return Ok(Navigated { response: None });
         };
-        record_navigation_observation(&page);
+        record_arrived_observation(&page, &arrived);
         Box::pin(self.finish_navigation(
             page_id,
             &page,
@@ -2629,8 +2633,8 @@ impl Pages {
             .reclassify_replaced_document(page, page_events, response, received, read.markers())
             .await;
         if response.request_id != initial_request_id {
-            record_navigation_observation(page);
             let replacement_loader = PageEvents::loader_of(&response.request_id).to_owned();
+            record_navigation_observation(page, Some(&replacement_loader));
             read.set_loader(replacement_loader.clone());
             if let ConsentObserved::Detected { loader } = consent_observed {
                 *loader = Some(replacement_loader);
@@ -3608,6 +3612,7 @@ impl Pages {
         else {
             return Ok(());
         };
+        record_navigation_observation(page, Some(PageEvents::loader_of(&response.request_id)));
         record_scriptlets_for_url(page_id, page, &response.url, None).await;
         let block_plan = blocked::plan(&page.run, &page.driver, self.blocks.as_ref(), &response);
         let judging =

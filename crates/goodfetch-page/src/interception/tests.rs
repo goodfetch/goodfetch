@@ -37,7 +37,7 @@ use crate::page_value::Permit;
 /// The interception state of a page or a service worker of the Session
 /// whose side is `session`: its handlers' failures wait in `failure`, the
 /// page's own slot, or its Session's for a worker.
-fn state_of(session: &SessionInterception, failure: Option<LeftFailure>) -> PageState {
+pub(crate) fn state_of(session: &SessionInterception, failure: Option<LeftFailure>) -> PageState {
     PageState {
         routes: Arc::default(),
         session: Arc::clone(&session.routes),
@@ -110,8 +110,18 @@ pub(crate) fn hold_serving(
     page: &watch::Receiver<PageId>,
     session: &SessionInterception,
 ) -> PageInterception {
+    hold_serving_with_state(page, session).0
+}
+
+/// Like [`hold_serving`], also returning the page's [`PageState`] so tests can
+/// observe or inject interception-side navigation observation transitions.
+pub(crate) fn hold_serving_with_state(
+    page: &watch::Receiver<PageId>,
+    session: &SessionInterception,
+) -> (PageInterception, Arc<PageState>) {
     let state = Arc::new(state_of(session, Some(LeftFailure::default())));
-    PageInterception::joined(page, &session.pending, &state)
+    let interception = PageInterception::joined(page, &session.pending, &state);
+    (interception, state)
 }
 
 /// The side of the interception of a Session `session-1`, held by its
@@ -454,12 +464,12 @@ fn header_only_gpc_adds_sec_gpc_in_place_of_any_carried_one() {
     );
 }
 
-/// Regression for #4900 (B2b): reading `navigation_observation()` is
-/// non-destructive so repeated post-arrival reads keep a recorded/cached
-/// timestamp intact, while clearing or noting a replacement load updates it
-/// for retries and reloads inside `finish_navigation`.
+/// Regression for #4900 (R3): `take_navigation_observation()` is destructive
+/// (atomically swaps back to `Live`) so subsequent non-Fetch commits
+/// (`about:blank`, `data:`, bfcache, timed waits, pauses) never inherit an
+/// earlier cached or recorded observation.
 #[test]
-fn navigation_observation_stays_readable_until_cleared_or_replaced_by_reload() {
+fn take_navigation_observation_is_destructive_and_resets_to_live() {
     use std::time::{Duration, UNIX_EPOCH};
 
     use super::NavigationObservation;
@@ -475,25 +485,38 @@ fn navigation_observation_stays_readable_until_cleared_or_replaced_by_reload() {
     let t2 = t1 + Duration::from_secs(3_600);
 
     // Default before any cached/recorded response is Live.
-    assert_eq!(page.navigation_observation(), NavigationObservation::Live);
+    assert_eq!(
+        page.take_navigation_observation(),
+        NavigationObservation::Live
+    );
 
-    // Recording a cached/recorded timestamp stays readable across repeated
-    // `record_navigation_observation` calls (e.g. initial arrival + post-check).
+    // Taking a cached/recorded timestamp returns it once and resets to Live.
     state.note_navigation_observation(NavigationObservation::At(t1));
-    assert_eq!(page.navigation_observation(), NavigationObservation::At(t1));
-    assert_eq!(page.navigation_observation(), NavigationObservation::At(t1));
+    assert_eq!(
+        page.take_navigation_observation(),
+        NavigationObservation::At(t1)
+    );
+    assert_eq!(
+        page.take_navigation_observation(),
+        NavigationObservation::Live
+    );
 
-    // A retry/reload clears back to Live before navigating, and a new cached
-    // or undated load replaces it cleanly.
-    page.clear_navigation_observation();
-    assert_eq!(page.navigation_observation(), NavigationObservation::Live);
-
+    // Explicit clear also resets back to Live before a new navigation.
     state.note_navigation_observation(NavigationObservation::At(t2));
-    assert_eq!(page.navigation_observation(), NavigationObservation::At(t2));
+    page.clear_navigation_observation();
+    assert_eq!(
+        page.take_navigation_observation(),
+        NavigationObservation::Live
+    );
 
+    // Unknown is also consumed once and resets to Live.
     state.note_navigation_observation(NavigationObservation::Unknown);
     assert_eq!(
-        page.navigation_observation(),
+        page.take_navigation_observation(),
         NavigationObservation::Unknown
+    );
+    assert_eq!(
+        page.take_navigation_observation(),
+        NavigationObservation::Live
     );
 }

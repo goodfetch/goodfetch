@@ -212,6 +212,7 @@ impl TakenIn {
                     recovery: crate::page_owner::PageRecovery::default(),
                     challenge: crate::page_owner::PageChallenge::default(),
                     wall_ask: crate::wall_state::WallAskSlot::default(),
+                    observed_document: crate::page_owner::ObservedDocument::default(),
                 },
                 tasks: self.tasks.clone(),
             },
@@ -510,7 +511,6 @@ impl Sessions {
             session_quarantine: Arc::clone(&open.lend_quarantine),
             page_quarantine: Arc::new(crate::sync::Mutex::new(None)),
             last_origin: Arc::new(crate::sync::Mutex::new(None)),
-            observed_at: Arc::new(crate::sync::Mutex::new(None)),
         });
         // Its Session holds it before the index names it: a Session that
         // ended meanwhile, or ends now, takes it with its own pages.

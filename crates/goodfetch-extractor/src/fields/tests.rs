@@ -810,4 +810,24 @@ fn observation_anchor_distinguishes_invariant_printed_and_unknown_times() {
     assert_eq!(val, json!(1099.98));
     assert_eq!(unread_list, Vec::new());
     assert_eq!(steps[0].anchor, None);
+
+    // 9. Uppercase XML/XHTML `<TIME datetime="...">` with implicit machine-readable
+    //    lookup (`attribute: None`) resolves as Form::Invariant (overrides printed
+    //    text and omits locale/anchor).
+    let (val, steps, unread_list) = read_at(
+        json!({ "locator": { "kind": "css", "selector": "TIME" }, "transform": { "kind": "date", "locale": "de-DE" } }),
+        element("TIME", "15. März 2020", &[("datetime", "2026-02-01")]),
+        Some(observed),
+    );
+    assert_eq!(val, json!("2026-02-01"));
+    assert_eq!(unread_list, Vec::new());
+    assert_eq!(
+        steps,
+        transforms(json!([{
+            "field": "/v",
+            "text": "2026-02-01",
+            "transform": "date",
+            "locale": "de-DE",
+        }]))
+    );
 }

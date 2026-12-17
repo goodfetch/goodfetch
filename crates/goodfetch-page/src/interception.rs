@@ -2517,12 +2517,16 @@ impl PageInterception {
         }
     }
 
-    /// Returns the original observation time recorded by interception for the
-    /// current main-frame navigation without clearing it, so post-arrival
-    /// checks and reloads can re-read or replace it consistently (ADR 0123).
-    pub(crate) fn navigation_observation(&self) -> NavigationObservation {
+    /// Takes the original observation time recorded by interception for the
+    /// current main-frame navigation, resetting it to `Live` so subsequent
+    /// non-Fetch commits (`about:blank`, `data:`, bfcache, timed waits, pauses)
+    /// never inherit an earlier cached or recorded observation (ADR 0123).
+    pub(crate) fn take_navigation_observation(&self) -> NavigationObservation {
         self.held().map_or(NavigationObservation::Live, |state| {
-            *lock(&state.navigation_observation)
+            std::mem::replace(
+                &mut *lock(&state.navigation_observation),
+                NavigationObservation::Live,
+            )
         })
     }
 

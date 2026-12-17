@@ -48,18 +48,24 @@
 # run passed on this tree, separated by spaces (#3384).
 set -euo pipefail
 
-# Writes a bash-3.2 wrapper around `zig cc` or `zig c++` that strips any
+# Writes a bash-3.2 wrapper around `cargo-zigbuild zig cc|c++` that strips any
 # caller-supplied `--target` / `-target` flag (e.g. `aws-lc-sys` passing
 # `--target=x86_64-unknown-linux-musl`, which Zig rejects with
-# `UnknownOperatingSystem`) before passing Zig's own `-target "$zig_target"`.
+# `UnknownOperatingSystem`) before delegating to `cargo-zigbuild zig <cmd> --
+# -g -fno-sanitize=all -target "$zig_target"` (so both C/C++ builds and
+# `ci/musl/link-cc` static-PIE links work without duplicate `_start` symbols).
 write_zig_cc_wrapper() {
-  local wrapper_path=$1 zig_bin=$2 subcommand=$3 zig_target=$4
-  local zig_bin_q zig_target_q
+  local wrapper_path=$1 cargo_zigbuild_bin=$2 zig_bin=$3 zig_version=$4 subcommand=$5 zig_target=$6
+  local cargo_zigbuild_bin_q zig_bin_q zig_version_q zig_target_q
+  cargo_zigbuild_bin_q=$(printf '%q' "$cargo_zigbuild_bin")
   zig_bin_q=$(printf '%q' "$zig_bin")
+  zig_version_q=$(printf '%q' "$zig_version")
   zig_target_q=$(printf '%q' "$zig_target")
   {
     printf '#!/usr/bin/env bash\n'
-    printf 'zig_bin=%s\n' "$zig_bin_q"
+    printf 'cargo_zigbuild_bin=%s\n' "$cargo_zigbuild_bin_q"
+    printf 'export CARGO_ZIGBUILD_ZIG_COMMAND=%s\n' "$zig_bin_q"
+    printf 'export CARGO_ZIGBUILD_ZIG_VERSION=%s\n' "$zig_version_q"
     printf 'zig_target=%s\n' "$zig_target_q"
     printf 'subcommand=%s\n' "$subcommand"
     cat <<'EOF'
@@ -82,28 +88,33 @@ for arg in "$@"; do
       ;;
   esac
 done
-exec "$zig_bin" "$subcommand" -target "$zig_target" ${args[@]+"${args[@]}"}
+exec "$cargo_zigbuild_bin" zig "$subcommand" -- -g -fno-sanitize=all -target "$zig_target" ${args[@]+"${args[@]}"}
 EOF
   } >"$wrapper_path"
 }
 
 if [[ "${1:-}" == "write-zig-cc-wrapper" ]]; then
-  write_zig_cc_wrapper "${2:?missing wrapper path}" "${3:?missing zig bin}" \
-    "${4:?missing subcommand}" "${5:?missing zig target}"
+  write_zig_cc_wrapper "${2:?missing wrapper path}" "${3:?missing cargo-zigbuild bin}" \
+    "${4:?missing zig bin}" "${5:?missing zig version}" \
+    "${6:?missing subcommand}" "${7:?missing zig target}"
   exit 0
 fi
 
 # Exports the Zig C/C++/linker wrapper environment for `*-linux-musl` targets so
-# `trybuild` compile-fail builds compile and link without host `*-linux-musl-gcc`.
+# both `build` and `rust` (`trybuild`, `package_consumer`, `cargo test --doc`)
+# share identical `CC_<target>`/`CXX_<target>`/`AR_<target>` fingerprints and
+# link static-PIE binaries cleanly through `cargo-zigbuild` + `ci/musl/link-cc`.
 export_musl_trybuild_env() {
   # shellcheck source=ci/musl/toolchain.sh
   source "$root/ci/musl/toolchain.sh"
   local musl_wrappers="$root/target/release-suite/musl-wrappers"
   mkdir -p "$musl_wrappers"
   local zig_target="${target/-unknown-/-}"
-  local zig_bin="${musl_toolchain:?ci/musl/toolchain.sh sets musl_toolchain}/zig/zig"
-  write_zig_cc_wrapper "$musl_wrappers/zig-cc" "$zig_bin" cc "$zig_target"
-  write_zig_cc_wrapper "$musl_wrappers/zig-cxx" "$zig_bin" c++ "$zig_target"
+  local cargo_zigbuild_bin="${musl_toolchain:?ci/musl/toolchain.sh sets musl_toolchain}/bin/cargo-zigbuild"
+  local zig_bin="${musl_toolchain}/zig/zig"
+  local zig_version="${ZIG_VERSION:?ci/musl/toolchain.sh sets ZIG_VERSION}"
+  write_zig_cc_wrapper "$musl_wrappers/zig-cc" "$cargo_zigbuild_bin" "$zig_bin" "$zig_version" cc "$zig_target"
+  write_zig_cc_wrapper "$musl_wrappers/zig-cxx" "$cargo_zigbuild_bin" "$zig_bin" "$zig_version" c++ "$zig_target"
   {
     printf '#!/usr/bin/env bash\n'
     printf 'exec %s ar "$@"\n' "$(printf '%q' "$zig_bin")"
@@ -175,6 +186,7 @@ case "$part" in
     # it for the target.
     nextest=(cargo nextest)
     if [[ "$target" == *-linux-musl ]]; then
+      export_musl_trybuild_env
       nextest=(env CARGO="$root/ci/musl/cargo" cargo-nextest nextest)
     fi
     "${nextest[@]}" archive --workspace --locked --target "$target" \
@@ -196,7 +208,6 @@ case "$part" in
     # run cleanly from the warm trybuild cache under `rust` (#412).
     (
       if [[ "$target" == *-linux-musl ]]; then
-        export_musl_trybuild_env
         export CARGO="$root/ci/musl/cargo"
       fi
       "${cell_cargo[@]}" test --locked --target "$target" --profile ci-test \

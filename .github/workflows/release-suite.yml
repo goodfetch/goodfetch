@@ -442,7 +442,7 @@ jobs:
           if-no-files-found: ignore
       - name: Remove transient perf base and reference artifacts before rust-cache saves
         if: always()
-        run: rm -rf target/perf-base-tree target/perf-base target/perf-reference target/perf-reference-tree
+        run: rm -rf target/perf-base-tree target/perf-base target/perf-reference target/perf/reference
 
   # The skew jobs the tested commit's ci/release/skew-jobs.json lists, which
   # `xtask compat jobs` writes (ADR 0066). Each is named as a job of
@@ -746,7 +746,7 @@ jobs:
           if-no-files-found: ignore
       - name: Remove transient perf base and reference artifacts before rust-cache saves
         if: always()
-        run: rm -rf target/perf-base-tree target/perf-base target/perf-reference target/perf-reference-tree
+        run: rm -rf target/perf-base-tree target/perf-base target/perf-reference target/perf/reference
 
   # The Plugin confinement probes on Ubuntu 22.04's kernel, which lacks
   # Landlock ABI 6 (ADR 0067; issue 813): goodfetch-confinement's own tests

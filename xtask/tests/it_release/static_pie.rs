@@ -245,8 +245,10 @@ fn musl_executable_that_cannot_be_read_is_an_error(#[case] contents: Vec<u8>) {
 /// Regression test for `ci/release/cell.sh`'s `zig-cc` / `zig-cxx` wrappers:
 /// `aws-lc-sys` passes `--target=x86_64-unknown-linux-musl` (and C/C++ build
 /// scripts may pass any of the four `--target` / `-target` forms), which Zig
-/// rejects with `UnknownOperatingSystem` unless stripped before Zig's own
-/// `-target <zig_target>`.
+/// rejects with `UnknownOperatingSystem` unless stripped before delegating to
+/// `cargo-zigbuild zig <cmd> -- -g -fno-sanitize=all -target <zig_target>` (so
+/// static-PIE musl links via `ci/musl/link-cc` also pass without duplicate
+/// `_start` symbols).
 #[cfg(unix)]
 #[rstest]
 #[case::cc("cc", "x86_64-linux-musl", "x86_64-unknown-linux-musl")]
@@ -266,25 +268,27 @@ fn musl_zig_cc_wrapper_strips_all_target_flag_forms_and_preserves_other_args(
     let cell_sh = repo_root.join("ci/release/cell.sh");
     let temp = tempfile::tempdir().expect("tempdir");
 
-    // Place the stub `zig` under a directory with spaces to verify `printf '%q'`.
+    // Place the stubs under a directory with spaces to verify `printf '%q'`.
     let zig_dir = temp.path().join("zig toolchain dir");
     std::fs::create_dir_all(&zig_dir).expect("create zig dir");
+    let stub_cargo_zigbuild = zig_dir.join("cargo-zigbuild");
     let stub_zig = zig_dir.join("zig");
     std::fs::write(
-        &stub_zig,
-        "#!/usr/bin/env bash\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\"; done\n",
+        &stub_cargo_zigbuild,
+        "#!/usr/bin/env bash\nprintf 'ZIG_CMD=%s\\n' \"$CARGO_ZIGBUILD_ZIG_COMMAND\"\nprintf 'ZIG_VER=%s\\n' \"$CARGO_ZIGBUILD_ZIG_VERSION\"\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\"; done\n",
     )
-    .expect("write stub zig");
-    std::fs::set_permissions(&stub_zig, std::fs::Permissions::from_mode(0o755))
-        .expect("chmod stub zig");
+    .expect("write stub cargo-zigbuild");
+    std::fs::set_permissions(&stub_cargo_zigbuild, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod stub cargo-zigbuild");
 
     let wrapper = temp.path().join("zig-wrapper");
     let generate = Command::new("bash")
         .arg(&cell_sh)
         .args(["write-zig-cc-wrapper"])
         .arg(&wrapper)
+        .arg(&stub_cargo_zigbuild)
         .arg(&stub_zig)
-        .args([subcommand, zig_target])
+        .args(["0.17.1", subcommand, zig_target])
         .output()
         .expect("generate zig wrapper");
     assert!(
@@ -320,10 +324,17 @@ fn musl_zig_cc_wrapper_strips_all_target_flag_forms_and_preserves_other_args(
         .expect("utf-8 output")
         .lines()
         .collect();
+    let expected_zig_cmd = format!("ZIG_CMD={}", stub_zig.display());
     assert_eq!(
         received,
         vec![
+            expected_zig_cmd.as_str(),
+            "ZIG_VER=0.17.1",
+            "zig",
             subcommand,
+            "--",
+            "-g",
+            "-fno-sanitize=all",
             "-target",
             zig_target,
             "-O2",
@@ -348,5 +359,18 @@ fn musl_zig_cc_wrapper_strips_all_target_flag_forms_and_preserves_other_args(
         .expect("utf-8 output")
         .lines()
         .collect();
-    assert_eq!(empty_received, vec![subcommand, "-target", zig_target]);
+    assert_eq!(
+        empty_received,
+        vec![
+            expected_zig_cmd.as_str(),
+            "ZIG_VER=0.17.1",
+            "zig",
+            subcommand,
+            "--",
+            "-g",
+            "-fno-sanitize=all",
+            "-target",
+            zig_target,
+        ]
+    );
 }

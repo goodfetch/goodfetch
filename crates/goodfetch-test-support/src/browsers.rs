@@ -135,24 +135,27 @@ fn distribution_chromium_executable() -> Option<PathBuf> {
 
 /// Where a Linux host keeps `ldd`, which names its C library (mirrors
 /// `goodfetch-engine/src/browser_cache/platform.rs`).
-#[cfg(all(target_os = "linux", target_env = "musl"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "musl"))]
 const LDD: &str = "/usr/bin/ldd";
 
 /// Maximum bytes of `/usr/bin/ldd` read to detect glibc vs musl.
-#[cfg(all(target_os = "linux", target_env = "musl"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "musl"))]
 const LDD_READ_LIMIT: u64 = 64 * 1024;
 
 /// Whether `/usr/bin/ldd`'s contents identify a glibc Linux host rather than
 /// a musl host (mirrors `goodfetch-engine/src/browser_cache/platform.rs`'s
 /// `linux_os`).
-#[cfg(any(all(target_os = "linux", target_env = "musl"), test))]
+#[cfg(any(
+    all(target_os = "linux", target_arch = "x86_64", target_env = "musl"),
+    test
+))]
 fn linux_host_is_glibc_from_ldd(ldd: Option<&[u8]>) -> bool {
     let names =
         |word: &[u8]| ldd.is_some_and(|text| text.windows(word.len()).any(|window| window == word));
     names(b"GNU C Library") && !names(b"musl")
 }
 
-#[cfg(all(target_os = "linux", target_env = "musl"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "musl"))]
 fn host_ldd() -> Option<Vec<u8>> {
     use std::io::Read as _;
 
@@ -165,7 +168,7 @@ fn host_ldd() -> Option<Vec<u8>> {
     Some(text)
 }
 
-#[cfg(all(target_os = "linux", target_env = "musl"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "musl"))]
 static MUSL_HOST_IS_GLIBC: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| linux_host_is_glibc_from_ldd(host_ldd().as_deref()));
 

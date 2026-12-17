@@ -593,12 +593,6 @@ fn crawl_pdf_documents(planted: Option<&str>) -> CountedWork {
         };
         let (network, dialer) = transport::in_memory();
         let client = async move {
-            let (reader, mut writer) = dialer
-                .connect()
-                .await
-                .expect("invariant: the engine listens")
-                .split();
-            let mut lines = BufReader::new(reader).lines();
             async fn send_json(writer: &mut ConnectionWriter, value: &Value) {
                 let mut line = serde_json::to_string(value).expect("invariant: JSON encodes");
                 line.push('\n');
@@ -608,6 +602,12 @@ fn crawl_pdf_documents(planted: Option<&str>) -> CountedWork {
                     .expect("invariant: in-memory stream");
                 writer.flush().await.expect("invariant: in-memory stream");
             }
+            let (reader, mut writer) = dialer
+                .connect()
+                .await
+                .expect("invariant: the engine listens")
+                .split();
+            let mut lines = BufReader::new(reader).lines();
             let hello = Hello::needing(Product::Foxhound)
                 .id("hello")
                 .surface(Surface::Rust)

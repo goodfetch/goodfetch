@@ -9,10 +9,11 @@
 //! to read the currently retained Records without retrying crawl work.
 
 use goodfetch_engine::run::run_error;
-use goodfetch_engine::runs::RunError;
+use goodfetch_engine::runs::{RunError, RunReader};
 use goodfetch_engine::{CallContext, CallError, CallStream, Handler};
 use goodfetch_protocol::foxhound::dataset::{
-    DATASET_GAP, DatasetGapDetails, RECORD, RUN_RECORDS, RecordsRead, RunRecordsParams,
+    DATASET_GAP, DatasetGapDetails, DatasetRecord, RECORD, RUN_RECORDS, RecordsRead,
+    RunRecordsParams,
 };
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 
@@ -102,19 +103,9 @@ async fn read_records(
                 return Err(gap_error(&params.dataset, gap_after, next_retained));
             }
         };
-        let mut sent_count = 0_usize;
-        for record in page {
-            let number = record.number;
-            let sent = stream.notify_record(RECORD, number, &record).await;
-            if !sent {
-                refund_if_stream(stream, snapshot, credits.saturating_sub(sent_count));
-                return Ok(read);
-            }
-            sent_count += 1;
-            read.count += 1;
-            read.last = number;
+        if !send_page(stream, snapshot, credits, page, &mut read).await {
+            return Ok(read);
         }
-        refund_if_stream(stream, snapshot, credits.saturating_sub(sent_count));
         if full {
             continue;
         }
@@ -122,28 +113,73 @@ async fn read_records(
             return Ok(read);
         }
         if bounded {
-            if confirmed_dead {
-                return Ok(read);
-            }
-            let still_live = reader.probe_live().await.map_err(failed)?;
-            if !still_live {
-                if !pages
-                    .has_unread_in_bound(&mut reader)
-                    .await
-                    .map_err(failed)?
-                {
-                    return Ok(read);
-                }
-                // Drain one final read in case the writer committed its last
-                // batch between our read above and `probe_live`.
-                confirmed_dead = true;
-                continue;
+            match check_bounded_wait(&mut reader, &pages, &context, &mut confirmed_dead).await? {
+                BoundedWait::Stop => return Ok(read),
+                BoundedWait::DrainNow => continue,
+                BoundedWait::Wait => {}
             }
         } else if !live {
             return Ok(read);
         }
         reader.changed().await;
     }
+}
+
+enum BoundedWait {
+    Stop,
+    DrainNow,
+    Wait,
+}
+
+async fn send_page(
+    stream: &CallStream,
+    snapshot: bool,
+    credits: usize,
+    page: Vec<DatasetRecord>,
+    read: &mut RecordsRead,
+) -> bool {
+    let mut sent_count = 0_usize;
+    for record in page {
+        let number = record.number;
+        if !stream.notify_record(RECORD, number, &record).await {
+            refund_if_stream(stream, snapshot, credits.saturating_sub(sent_count));
+            return false;
+        }
+        sent_count += 1;
+        read.count += 1;
+        read.last = number;
+    }
+    refund_if_stream(stream, snapshot, credits.saturating_sub(sent_count));
+    true
+}
+
+async fn check_bounded_wait(
+    reader: &mut RunReader,
+    pages: &Pages,
+    context: &CallContext,
+    confirmed_dead: &mut bool,
+) -> Result<BoundedWait, CallError> {
+    if *confirmed_dead {
+        return Ok(BoundedWait::Stop);
+    }
+    let still_live = reader
+        .probe_live()
+        .await
+        .map_err(|error| run_error(error, context))?;
+    if still_live {
+        return Ok(BoundedWait::Wait);
+    }
+    if !pages
+        .has_unread_in_bound(reader)
+        .await
+        .map_err(|error| run_error(error, context))?
+    {
+        return Ok(BoundedWait::Stop);
+    }
+    // Drain one final read in case the writer committed its last batch between
+    // our read above and `probe_live`.
+    *confirmed_dead = true;
+    Ok(BoundedWait::DrainNow)
 }
 
 async fn acquire_credits(stream: &CallStream, snapshot: bool) -> usize {

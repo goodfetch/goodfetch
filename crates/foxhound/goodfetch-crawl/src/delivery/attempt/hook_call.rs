@@ -75,7 +75,7 @@ pub(super) struct HookTarget<'a> {
 /// can read, overwrite or remove an earlier Hook's secret header.
 #[derive(Clone, Debug, Default)]
 pub(super) struct BeforeRequestChanges {
-    pub(super) url: Option<String>,
+    pub(super) url: Option<goodfetch_frontier::ParsedUrl>,
     pub(super) headers: BTreeMap<String, String>,
     pub(super) secret_headers: BTreeMap<String, SecretHeader>,
 }
@@ -290,7 +290,7 @@ pub(super) async fn before_request(
     }
     let mut request = target.leased.crawl_request.clone();
     let mut secret_headers: BTreeMap<String, SecretHeader> = target.leased.secret_headers.clone();
-    let mut rewritten_url: Option<String> = None;
+    let mut rewritten_url: Option<goodfetch_frontier::ParsedUrl> = None;
     for hook in hooks {
         let handled = call_hook(target, hook, &request, &secret_headers, None, stage_ctx).await?;
         if let Some(ending) = handled.ending {
@@ -301,7 +301,7 @@ pub(super) async fn before_request(
         }
         if let Some(new_url) = handled.url.as_deref() {
             let checked = check_rewritten_url(target, hook, label, &request, new_url).await?;
-            request.url.clone_from(&checked);
+            request.url = checked.as_str().to_owned();
             rewritten_url = Some(checked);
         }
         apply_before_request_headers(
@@ -327,7 +327,7 @@ async fn check_rewritten_url(
     label: &str,
     request: &CrawlRequest,
     raw: &str,
-) -> Result<String, Answer> {
+) -> Result<goodfetch_frontier::ParsedUrl, Answer> {
     let Ok(parsed) = goodfetch_frontier::Url::parse(raw) else {
         return Err(invalid_hook_change(
             hook,
@@ -352,22 +352,22 @@ async fn check_rewritten_url(
         body: None,
     };
     let judged = target.hand_over.of_run.hops.rewrite(hop).await;
-    classify_rewrite_hop(judged, &parsed, target.run.identity().id(), &hook.name)
+    classify_rewrite_hop(judged, parsed, target.run.identity().id(), &hook.name)
 }
 
 /// Maps a Frontier `hops.rewrite` result for a `before_request` URL rewrite,
 /// failing closed whenever the Run state cannot verify scope or domain policy.
 fn classify_rewrite_hop(
     judged: Result<goodfetch_frontier::Hop, goodfetch_engine::run_state::RunStateError>,
-    parsed: &goodfetch_frontier::Url,
+    parsed: goodfetch_frontier::Url,
     run_id: &RunId,
     hook_name: &str,
-) -> Result<String, Answer> {
+) -> Result<goodfetch_frontier::ParsedUrl, Answer> {
     match judged {
         Ok(goodfetch_frontier::Hop::OutOfScope) => Err(Answer::Refused(SkipReason::OutOfScope)),
         Ok(goodfetch_frontier::Hop::DomainPolicy) => Err(Answer::Refused(SkipReason::DomainPolicy)),
         Ok(goodfetch_frontier::Hop::Follow | goodfetch_frontier::Hop::Duplicate) => {
-            Ok(parsed.to_string())
+            Ok(goodfetch_frontier::ParsedUrl::from_url(parsed))
         }
         Err(error) => {
             tracing::warn!(
@@ -666,7 +666,12 @@ pub(super) async fn after_response(
     let label = target.leased.crawl_request.label.as_str();
     let effective_url = before
         .as_ref()
-        .and_then(|changes| changes.url.as_deref())
+        .and_then(|changes| {
+            changes
+                .url
+                .as_ref()
+                .map(goodfetch_frontier::ParsedUrl::as_str)
+        })
         .unwrap_or(&target.leased.crawl_request.url);
     run_settings_hooks(
         target,
@@ -739,7 +744,7 @@ fn effective_hook_request(
         Some(changes) => {
             let mut request = target.leased.crawl_request.clone();
             if let Some(url) = changes.url {
-                request.url = url;
+                request.url = url.as_str().to_owned();
             }
             request.headers = changes.headers;
             (request, changes.secret_headers)
@@ -764,7 +769,12 @@ pub(super) async fn ended_in_stage(
     let label = target.leased.crawl_request.label.as_str();
     let effective_url = before
         .as_ref()
-        .and_then(|changes| changes.url.as_deref())
+        .and_then(|changes| {
+            changes
+                .url
+                .as_ref()
+                .map(goodfetch_frontier::ParsedUrl::as_str)
+        })
         .unwrap_or(&target.leased.crawl_request.url);
     if !stage_ctx.settings_hooks_already_ran
         && let Err(answer) = run_settings_hooks(

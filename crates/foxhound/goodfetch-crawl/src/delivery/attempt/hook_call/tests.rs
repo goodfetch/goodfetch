@@ -203,13 +203,13 @@ fn check_rewritten_url_fails_closed_on_run_state_errors() {
     let url = goodfetch_frontier::Url::parse("https://other.test/secret").unwrap();
 
     assert!(matches!(
-        classify_rewrite_hop(Err(RunStateError::Closed), &url, &run_id, "rewrite"),
+        classify_rewrite_hop(Err(RunStateError::Closed), url.clone(), &run_id, "rewrite"),
         Err(Answer::LeaseEnded)
     ));
     assert!(matches!(
         classify_rewrite_hop(
             Err(RunStateError::Fenced { held: 1, found: 2 }),
-            &url,
+            url.clone(),
             &run_id,
             "rewrite"
         ),
@@ -221,21 +221,17 @@ fn check_rewritten_url_fails_closed_on_run_state_errors() {
                 path: std::path::PathBuf::from("run.db"),
                 message: "disk full".to_owned(),
             }),
-            &url,
+            url.clone(),
             &run_id,
             "rewrite"
         ),
         Err(Answer::Refused(SkipReason::DomainPolicy))
     ));
     assert_eq!(
-        classify_rewrite_hop(
-            Ok(goodfetch_frontier::Hop::Follow),
-            &url,
-            &run_id,
-            "rewrite"
-        )
-        .ok()
-        .as_deref(),
+        classify_rewrite_hop(Ok(goodfetch_frontier::Hop::Follow), url, &run_id, "rewrite")
+            .ok()
+            .as_ref()
+            .map(goodfetch_frontier::ParsedUrl::as_str),
         Some("https://other.test/secret")
     );
 }

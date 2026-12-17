@@ -8,8 +8,8 @@ use bytestring::ByteString;
 use encoding_rs::Encoding;
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_encoding::Kind;
-use goodfetch_engine::CallError;
 use goodfetch_engine::run_identity::RunIdentity;
+use goodfetch_engine::{CallError, ParsedUrl};
 use goodfetch_extractor::BuiltIn;
 use goodfetch_extractor::fields::Found;
 use goodfetch_page::BrowserRun;
@@ -340,13 +340,18 @@ impl Decoded {
             html,
             untouched,
         } = self;
-        let url = fetched.url.to_string();
+        let url = ParsedUrl::from_url(fetched.url.clone());
         let base_href = match &untouched {
             Untouched::Tree(tree) => readers.base_href(tree),
             Untouched::Streamed(streamed) => streamed.base_href(),
         };
-        let base_url = goodfetch_frontier::document_base(&url, base_href.as_deref())
-            .map_or_else(|| url.clone(), |base| base.to_string());
+        let base_url = match base_href.as_deref() {
+            Some(href) => ParsedUrl::from_url(goodfetch_frontier::document_base_url(
+                url.as_url(),
+                Some(href),
+            )),
+            None => url.clone(),
+        };
         let signals = UseSignals::of(&fetched.headers);
         let work = run.identity.metrics().counted_work();
         // What the hand-off reads ahead, of a crawl request's own document.
@@ -375,8 +380,8 @@ impl Decoded {
                             tree,
                             &goodfetch_extractor::Document {
                                 html: &html,
-                                url: &url,
-                                base_url: &base_url,
+                                url: url.as_str(),
+                                base_url: base_url.as_str(),
                                 serialization: goodfetch_extractor::Serialization::Served,
                             },
                             chosen_extractor(&run.identity, extractor).extractor(),
@@ -490,7 +495,7 @@ impl Opened {
             (None, Some(forced)) => Err(Stop::failed(undeclared(
                 choice.tier.clone(),
                 forced,
-                &self.document.url,
+                self.document.url.as_str(),
             ))),
             (None, None) => Ok(Some(ENCODING_CALL)),
         }
@@ -658,7 +663,7 @@ pub struct Lesson {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Signed {
     /// The URL it was fetched at.
-    pub url: String,
+    pub url: ParsedUrl,
     /// Its page signature.
     pub signature: [u8; 32],
     /// The URL its `rel=canonical` names, resolved, when it names one.

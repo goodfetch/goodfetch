@@ -58,7 +58,7 @@ pub use goodfetch_engine::lease::{LeaseCheck, LeaseEnded, PermitWait};
 use goodfetch_engine::response_limits::LimitExceeded;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::settings::Values;
-use goodfetch_engine::{CallContext, CallError, GuardAnswer, ReadParams};
+use goodfetch_engine::{CallContext, CallError, GuardAnswer, ParsedUrl, ReadParams};
 use goodfetch_extractor::BuiltIn;
 use goodfetch_protocol::page::request::SecretHeader;
 use goodfetch_protocol::page::{
@@ -1469,9 +1469,9 @@ pub struct ServedDocument {
     /// The Run it was fetched for, on whose blocking owner it is read.
     pub run: Arc<BrowserRun>,
     /// Its URL, after redirects.
-    pub url: String,
+    pub url: ParsedUrl,
     /// Its base URL.
-    pub base_url: String,
+    pub base_url: ParsedUrl,
     /// Its HTML, decoded: a UTF-8 body read in place, the bytes its fetch
     /// kept, shared by every reader of it rather than copied (issue 2187).
     pub html: ByteString,
@@ -1500,9 +1500,9 @@ pub struct ServedDocumentSlice<'a> {
     /// Decoded HTML document bytes.
     pub html: &'a ByteString,
     /// Document URL.
-    pub url: &'a str,
+    pub url: &'a ParsedUrl,
     /// Effective base URL.
-    pub base_url: &'a str,
+    pub base_url: &'a ParsedUrl,
 }
 
 /// How the formats of a Run's served documents are read ahead, as

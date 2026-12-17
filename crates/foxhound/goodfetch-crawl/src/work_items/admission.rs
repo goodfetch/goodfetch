@@ -16,7 +16,8 @@ use goodfetch_engine::egress::Policy;
 use goodfetch_frontier::payload::{self, Payload};
 use goodfetch_frontier::trap_links::{self, Mark};
 use goodfetch_frontier::{
-    Candidate, Declared, Entering, Keyed, LANE_FIRST_VISIT, LANE_SOURCE, Url, sitemap, syndication,
+    Candidate, Declared, Entering, Keyed, LANE_FIRST_VISIT, LANE_SOURCE, ParsedUrl, Url, sitemap,
+    syndication,
 };
 use goodfetch_protocol::foxhound::crawl::{Seed, SitemapSeed, SyndicationSeed};
 use goodfetch_protocol::foxhound::frontier::{Enqueued, HttpBody, HttpMethod, NotAddedReason};
@@ -26,7 +27,9 @@ use rusqlite::Connection;
 use serde_json::Value;
 
 use super::validation::CheckedSeed;
-use super::{AttemptKey, Changed, ENDED, Leased, SUCCEEDED, leasable_added, still_leased};
+use super::{
+    AttemptKey, Changed, ENDED, KeyedAdd, Leased, SUCCEEDED, leasable_added, still_leased,
+};
 use crate::invariants::Invariants;
 use crate::partition::{ForwardedItem, PartitionRouter};
 
@@ -150,7 +153,7 @@ pub(crate) fn read_sitemap(
     document: &sitemap::Document,
     (options, hints): (sitemap::ReadOptions, &SitemapHintPolicy),
     (keys, work, changed): (&Keys, &CountedWork, &mut Changed),
-) -> rusqlite::Result<Option<(Vec<Waiting>, sitemap::ReadOutcome)>> {
+) -> rusqlite::Result<Option<(Vec<KeyedAdd>, sitemap::ReadOutcome)>> {
     if !still_leased(connection, AttemptKey::new(id, lease_epoch))? {
         return Ok(None);
     }
@@ -184,7 +187,7 @@ pub(crate) fn read_syndication(
     document: &syndication::FeedDocument,
     options: sitemap::ReadOptions,
     (keys, work, changed): (&Keys, &CountedWork, &mut Changed),
-) -> rusqlite::Result<Option<(Vec<Waiting>, syndication::ReadOutcome)>> {
+) -> rusqlite::Result<Option<(Vec<KeyedAdd>, syndication::ReadOutcome)>> {
     if !still_leased(connection, AttemptKey::new(id, lease_epoch))? {
         return Ok(None);
     }
@@ -854,7 +857,7 @@ pub(crate) struct Positions {
     /// How each work item it adds is keyed as it is added, and those it
     /// keyed, in order: an attempt's commit keys its links so (ADR 0138);
     /// `None` leaves them for the delivery to key.
-    keyed: Option<(Keys, Vec<Waiting>)>,
+    keyed: Option<(Keys, Vec<KeyedAdd>)>,
     /// What the admission staged now decided, in order, while an attempt
     /// stages: what its commit applies (#2245).
     decided: Option<Vec<Decided>>,
@@ -888,7 +891,7 @@ impl Positions {
         self.syndication_seed = true;
     }
 
-    fn take_adds(&mut self) -> (u64, bool, bool, Vec<Waiting>) {
+    fn take_adds(&mut self) -> (u64, bool, bool, Vec<KeyedAdd>) {
         (
             std::mem::take(&mut self.added),
             std::mem::take(&mut self.sitemap_seed),
@@ -997,7 +1000,7 @@ impl Positions {
 
     /// Each work item it added keyed, in order, as it waits for its
     /// domain's queue.
-    fn keyed(&mut self) -> Vec<Waiting> {
+    fn keyed(&mut self) -> Vec<KeyedAdd> {
         self.keyed
             .as_mut()
             .map(|(_, keyed)| std::mem::take(keyed))
@@ -1022,20 +1025,30 @@ impl Positions {
 
     /// Notes one work item added at `position` with `id` and optional domain
     /// `key`, queueing it as [`Waiting`] when these positions key added items.
-    fn record_added(&mut self, id: &str, key: Option<String>, adding: Adding<'_>, position: i64) {
+    fn record_added(
+        &mut self,
+        id: &str,
+        url: &Url,
+        key: Option<String>,
+        adding: Adding<'_>,
+        position: i64,
+    ) {
         self.added += 1;
         if let (Some(key), Some((_, keyed))) = (key, self.keyed.as_mut()) {
-            keyed.push(Waiting {
-                id: id.to_owned(),
-                key,
-                priority: adding.priority,
-                order: position,
-                forefront: adding.forefront,
-                lane: if adding.label.is_empty() {
-                    LANE_SOURCE
-                } else {
-                    LANE_FIRST_VISIT
+            keyed.push(KeyedAdd {
+                waiting: Waiting {
+                    id: id.to_owned(),
+                    key,
+                    priority: adding.priority,
+                    order: position,
+                    forefront: adding.forefront,
+                    lane: if adding.label.is_empty() {
+                        LANE_SOURCE
+                    } else {
+                        LANE_FIRST_VISIT
+                    },
                 },
+                url: ParsedUrl::from_url(url.clone()),
             });
         }
     }
@@ -1131,14 +1144,14 @@ pub(super) fn add(
             initial_interval_ms,
         ), |row| row.get(0)))?;
     payload::store(connection, &id, adding.payload.map(|payload| &**payload))?;
-    positions.record_added(&id, key, adding, position);
+    positions.record_added(&id, url, key, adding, position);
     Ok(id)
 }
 
 impl Changed {
     /// Counts the work items `positions` added, and answers them keyed,
     /// in order, as [`Positions::keyed`] does.
-    pub(crate) fn adds(&mut self, positions: &mut Positions) -> Vec<Waiting> {
+    pub(crate) fn adds(&mut self, positions: &mut Positions) -> Vec<KeyedAdd> {
         let (added, sitemap_seed, syndication_seed, keyed) = positions.take_adds();
         self.record_adds(added, sitemap_seed, syndication_seed);
         keyed

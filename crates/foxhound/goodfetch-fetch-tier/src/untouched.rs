@@ -37,6 +37,7 @@
 use std::sync::Arc;
 
 use goodfetch_counted_work::{CountedWork, ParsedHtml, Row};
+use goodfetch_engine::ParsedUrl;
 use goodfetch_extractor::fields::FieldElement;
 use goodfetch_extractor::{Pass, Query, StreamSelector, Streamed, Streaming};
 use goodfetch_protocol::page::FormatsRequest;
@@ -453,7 +454,12 @@ impl UntouchedReaders {
     /// the streaming path read as `streamed`: the document fetched at
     /// `url`, whose base URL is `base`. It holds no Page signature and no
     /// `rel=canonical`, which only a Run that learns reads, on the tree.
-    pub(crate) fn read_streamed(&self, streamed: StreamRead, url: &str, base: &str) -> Read {
+    pub(crate) fn read_streamed(
+        &self,
+        streamed: StreamRead,
+        url: &ParsedUrl,
+        base: &ParsedUrl,
+    ) -> Read {
         let StreamRead {
             controls,
             robots,
@@ -494,7 +500,7 @@ impl UntouchedReaders {
                     (selector.as_str(), found)
                 })
                 .collect();
-            let verdict = expected_page::judge_with(check, url, |selector| {
+            let verdict = expected_page::judge_with(check, url.as_str(), |selector| {
                 found
                     .iter()
                     .find(|(named, _)| *named == selector)
@@ -513,7 +519,7 @@ impl UntouchedReaders {
         });
         let discovered_feeds = if self.feed_links.is_some() {
             extract_feed_links(
-                base,
+                base.as_url(),
                 feed_links.iter().filter_map(|link| {
                     let own = link.held.first()?;
                     Some((own.attr("rel"), own.attr("type"), own.attr("href")))
@@ -650,7 +656,7 @@ impl UntouchedReaders {
     pub(crate) fn read(
         &self,
         document: ParsedHtml,
-        (url, base): (&str, &str),
+        (url, base): (&ParsedUrl, &ParsedUrl),
         (signed, work): (impl FnOnce(ParsedHtml) -> [u8; 32], &CountedWork),
     ) -> (Read, Option<ParsedHtml>) {
         let links = self
@@ -672,7 +678,7 @@ impl UntouchedReaders {
             (locators.clone(), found)
         });
         let page_check = self.page_check.as_ref().map(|(check, matchers)| {
-            let verdict = expected_page::judge_with(check, url, |selector| {
+            let verdict = expected_page::judge_with(check, url.as_str(), |selector| {
                 let (_, matcher) = matchers.iter().find(|(named, _)| named == selector)?;
                 let matcher = matcher.as_ref()?;
                 Some(!document::matched_in(&document, matcher, &self.controls).is_empty())
@@ -680,13 +686,10 @@ impl UntouchedReaders {
             let robots = expected_page::robots_in(&document, &self.robots);
             (check.clone(), verdict, robots)
         });
-        let canonical = if self.signs {
-            Url::parse(base)
-                .ok()
-                .and_then(|base| canonical::in_head(&document, &self.canonical, &base))
-        } else {
-            None
-        };
+        let canonical = self
+            .signs
+            .then(|| canonical::in_head(&document, &self.canonical, base.as_url()))
+            .flatten();
         let discovered_feeds = match &self.feed_links {
             Some(matcher) => {
                 let selection = document.select_matcher(matcher);
@@ -701,7 +704,7 @@ impl UntouchedReaders {
                     })
                     .collect();
                 extract_feed_links(
-                    base,
+                    base.as_url(),
                     items
                         .iter()
                         .map(|(r, t, h)| (r.as_deref(), t.as_deref(), h.as_deref())),
@@ -749,12 +752,9 @@ const FEED_LINK: &str = "link[rel][href]";
 /// elements (`application/rss+xml` and `application/atom+xml`), deduplicated
 /// in document order (ADR 0139).
 fn extract_feed_links<'a>(
-    base: &str,
+    base_url: &Url,
     elements: impl IntoIterator<Item = (Option<&'a str>, Option<&'a str>, Option<&'a str>)>,
 ) -> Vec<Url> {
-    let Ok(base_url) = Url::parse(base) else {
-        return Vec::new();
-    };
     let mut found = Vec::new();
     for (rel, mime, href) in elements {
         let Some(rel) = rel else { continue };

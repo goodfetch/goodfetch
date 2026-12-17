@@ -452,7 +452,7 @@ fn sitemap_read() -> SitemapRead {
             .map(|(url, _)| url)
             .collect();
         Ok(SitemapRead {
-            keyed,
+            keyed: keyed.into_iter().map(|added| added.waiting).collect(),
             unkeyed,
             changed: [seeded, read.with_sitemaps(connection)?],
         })

@@ -34,7 +34,7 @@ use goodfetch_engine::mask::Masks;
 use goodfetch_engine::run_state::{BatchRows, BatchWriter, RunStateTables, run_row};
 use goodfetch_frontier::payload;
 use goodfetch_frontier::trap_links;
-use goodfetch_frontier::{LANE_FIRST_VISIT, LANE_SOURCE, sitemap, syndication};
+use goodfetch_frontier::{LANE_FIRST_VISIT, LANE_SOURCE, ParsedUrl, sitemap, syndication};
 use goodfetch_protocol::foxhound::block::BlockCause;
 use goodfetch_protocol::foxhound::crawl::CrawlRequest;
 use goodfetch_protocol::foxhound::frontier::{HttpBody, HttpMethod};
@@ -210,11 +210,22 @@ pub(crate) enum SourceKind {
     Syndication,
 }
 
+/// A newly added work item paired with its already-parsed URL so
+/// [`leasable_added`] populates [`Leased::url`] without re-parsing (#5017).
+#[derive(Clone, Debug)]
+pub(crate) struct KeyedAdd {
+    pub(crate) waiting: Waiting,
+    pub(crate) url: ParsedUrl,
+}
+
 /// A work item leased to one attempt.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Leased {
     /// The work item as its handler receives it.
     pub(crate) crawl_request: CrawlRequest,
+    /// The validated, parsed form of `crawl_request.url`, carried across
+    /// internal crawl and fetch-tier boundaries without re-parsing (#5017).
+    pub(crate) url: Option<ParsedUrl>,
     /// Which attempt this is, from 1: attempts count on across a
     /// re-admission.
     pub(crate) attempt: u32,
@@ -640,14 +651,27 @@ pub(crate) fn leasable(connection: &Connection, ids: &[String]) -> rusqlite::Res
 /// its first lease takes it, read in that write's transaction.
 pub(crate) fn leasable_added(
     connection: &Connection,
-    added: &[Waiting],
+    added: &[KeyedAdd],
 ) -> rusqlite::Result<Vec<Leased>> {
-    let ids: Vec<String> = added.iter().map(|waiting| waiting.id.clone()).collect();
-    let mut rows = leasable(connection, &ids)?;
-    // Each waits as it was keyed, which the row holds once its batch does.
-    for (leased, waiting) in rows.iter_mut().zip(added) {
-        if leased.waiting.id == waiting.id {
-            leased.waiting = waiting.clone();
+    let mut statement = connection.prepare_cached(
+        "SELECT id, url, label, attempts + 1, lease_epoch + 1, domain_key, priority, position,
+             forefront IS NOT NULL, method, body, attempts + 1 - retried_from, headers, initial_interval_ms, secret_headers, depth
+         FROM work_items WHERE id = ?1 AND status = 'pending'",
+    )?;
+    let mut rows = Vec::with_capacity(added.len());
+    for keyed in added {
+        if let Some(mut row) = statement
+            .query_row([&keyed.waiting.id], |row| {
+                parse_leased_row_with(row, Some(keyed.url.clone()))
+            })
+            .optional()?
+        {
+            enrich_leased(connection, &mut row)?;
+            // Each waits as it was keyed, which the row holds once its batch does.
+            if row.waiting.id == keyed.waiting.id {
+                row.waiting = keyed.waiting.clone();
+            }
+            rows.push(row);
         }
     }
     Ok(rows)
@@ -845,10 +869,22 @@ pub(crate) fn claim(connection: &Connection, claims: &[Claiming]) -> rusqlite::R
 
 /// Parses a leased work-item row from the standard 16-column projection.
 fn parse_leased_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Leased> {
+    parse_leased_row_with(row, None)
+}
+
+/// Parses a leased work-item row from the standard 16-column projection,
+/// reusing `known_url` when the caller already holds the validated URL
+/// (#5017).
+fn parse_leased_row_with(
+    row: &rusqlite::Row<'_>,
+    known_url: Option<ParsedUrl>,
+) -> rusqlite::Result<Leased> {
+    let url_str: String = row.get(1)?;
+    let url = known_url.or_else(|| ParsedUrl::parse(&url_str).ok());
     Ok(Leased {
         crawl_request: CrawlRequest {
             id: row.get(0)?,
-            url: row.get(1)?,
+            url: url_str,
             label: row.get(2)?,
             payload: None,
             depth: row.get(15)?,
@@ -856,6 +892,7 @@ fn parse_leased_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Leased> {
             headers: decode_optional_sql_json(row, 12)?,
             body: row.get::<_, Option<Vec<u8>>>(10)?.map(HttpBody::new),
         },
+        url,
         attempt: row.get(3)?,
         tries: row.get(11)?,
         lease_epoch: parse_u64(row, 4)?,

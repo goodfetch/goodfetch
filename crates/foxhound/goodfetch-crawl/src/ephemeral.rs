@@ -703,6 +703,7 @@ pub(crate) async fn handle_ask(
                 request,
                 payload,
                 document,
+                from,
             } = enqueue;
             let res = state
                 .write(move |conn| {
@@ -716,7 +717,7 @@ pub(crate) async fn handle_ask(
                                 positions,
                                 (&egress, &invariants),
                                 (&request, payload.as_ref()),
-                                document.as_ref(),
+                                (document.as_ref(), from.as_ref()),
                                 &work,
                             )
                         },

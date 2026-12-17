@@ -27,10 +27,12 @@ const BUDGET: u64 = 1 << 20;
 /// is.
 fn leased(n: u64, domains: u64) -> Leased {
     let id = format!("work-item-{n:08}");
+    let url_str = format!("https://site-{n}.test/");
+    let url = goodfetch_frontier::ParsedUrl::parse(&url_str).ok();
     Leased {
         crawl_request: CrawlRequest {
             id: id.clone(),
-            url: format!("https://site-{n}.test/"),
+            url: url_str,
             label: "seed".to_owned(),
             payload: None,
             depth: 0,
@@ -38,6 +40,7 @@ fn leased(n: u64, domains: u64) -> Leased {
             body: None,
             headers: std::collections::BTreeMap::new(),
         },
+        url,
         attempt: 1,
         tries: 1,
         lease_epoch: 0,

@@ -688,7 +688,7 @@ impl Stored {
                     positions,
                     (&self.egress, &self.invariants),
                     (request, enqueue.payload.as_ref()),
-                    enqueue.document.as_ref(),
+                    (enqueue.document.as_ref(), enqueue.from.as_ref()),
                     &self.work,
                 )
             },

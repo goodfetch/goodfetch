@@ -52,9 +52,10 @@ use crate::sync::{Mutex, MutexGuard};
 
 use goodfetch_dataset::Checked;
 use goodfetch_engine::CallError;
-use goodfetch_engine::admission::{Keys, Waiting};
+use goodfetch_engine::admission::Keys;
 use goodfetch_engine::settings::catalog_default;
 use goodfetch_engine::staging::{AttemptWrites, StagedKey, StagedWrite, Unstaged};
+use goodfetch_frontier::ParsedUrl;
 use goodfetch_protocol::catalog::ErrorCodeDefinition;
 use goodfetch_protocol::foxhound::crawl::PushedRecord;
 use goodfetch_protocol::foxhound::crawl::{
@@ -114,6 +115,9 @@ pub(crate) struct ActivePage {
 struct Entry {
     /// The crawl request the attempt serves.
     request: Arc<CrawlRequestRef>,
+    /// The parsed form of `request.url`, carried for `enqueue` and
+    /// `enqueueLinks` without re-parsing (#5017).
+    url: Option<ParsedUrl>,
     admitted: Vec<Admitted>,
     /// What its admissions did beside the run file, the Frontier
     /// identities of the requests they added among it, which its later
@@ -133,9 +137,10 @@ struct Entry {
 }
 
 impl Entry {
-    fn new(request: Arc<CrawlRequestRef>) -> Self {
+    fn new(request: Arc<CrawlRequestRef>, url: Option<ParsedUrl>) -> Self {
         Self {
             request,
+            url,
             admitted: Vec::new(),
             staged: Arc::default(),
             suspected: Vec::new(),
@@ -270,7 +275,7 @@ pub(crate) struct Staged {
 pub(crate) struct Replayed<'a> {
     pub(crate) writes: &'a [StagedWrite],
     pub(crate) not_added: Vec<NotAddedAtCommit>,
-    pub(crate) keyed: Vec<Waiting>,
+    pub(crate) keyed: Vec<crate::work_items::KeyedAdd>,
     pub(crate) changed: Changed,
 }
 
@@ -426,10 +431,29 @@ impl Staging {
     /// Opens the staging of the attempt of `request` under `lease_epoch`,
     /// as its lease is granted.
     pub(crate) fn open(&self, request: impl Into<Arc<CrawlRequestRef>>, lease_epoch: u64) {
+        self.open_with_url(request, None, lease_epoch);
+    }
+
+    /// Opens the staging of the attempt of `request` under `lease_epoch`,
+    /// keeping its already-parsed `url` for staged admissions (#5017).
+    pub(crate) fn open_with_url(
+        &self,
+        request: impl Into<Arc<CrawlRequestRef>>,
+        url: Option<ParsedUrl>,
+        lease_epoch: u64,
+    ) {
         let request = request.into();
         let key = AttemptKey::new(request.id.clone(), lease_epoch);
         self.ended_reasons().clear(&key);
-        self.entries().insert(key, Entry::new(request));
+        self.entries().insert(key, Entry::new(request, url));
+    }
+
+    /// Returns the validated, parsed URL of the live attempt
+    /// `(work_item, lease_epoch)`, if known (#5017).
+    pub(crate) fn url(&self, work_item: &str, lease_epoch: u64) -> Option<ParsedUrl> {
+        self.entries()
+            .get(&AttemptKey::new(work_item.to_owned(), lease_epoch))
+            .and_then(|entry| entry.url.clone())
     }
 
     /// Registers the active handler page for the attempt `(work_item, lease_epoch)`.
@@ -529,8 +553,9 @@ impl Staging {
         let mut entries = self.entries();
         let entry = entries.get_mut(&attempt.owned())?;
         let request = Arc::clone(&entry.request);
+        let url = entry.url.clone();
         let robots_txt = entry.fetched.robots_txt;
-        let mut fresh = Entry::new(request);
+        let mut fresh = Entry::new(request, url);
         fresh.fetched.robots_txt = robots_txt;
         Some(SetAside(std::mem::replace(entry, fresh)))
     }

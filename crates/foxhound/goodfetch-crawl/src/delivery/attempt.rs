@@ -772,7 +772,7 @@ pub(super) async fn attempt(args: AttemptArgs<'_>) -> Attempt {
     let domain_key = before_request
         .into_inner()
         .and_then(|changes| changes.url)
-        .map(|url| hand_over.of_run.keys.key(&url));
+        .map(|url| hand_over.of_run.keys.key(url.as_str()));
     Attempt {
         document,
         handed_at: sent_at.into_inner().filter(|_| ran),
@@ -1507,6 +1507,7 @@ impl On<'_> {
         hand_over: &Arc<HandOver>,
     ) -> (
         std::borrow::Cow<'_, goodfetch_protocol::foxhound::crawl::CrawlRequest>,
+        Option<goodfetch_frontier::ParsedUrl>,
         Arc<HandOver>,
     ) {
         let guard = self.before_request.lock().await;
@@ -1521,13 +1522,17 @@ impl On<'_> {
             };
             return (
                 std::borrow::Cow::Borrowed(&self.leased.crawl_request),
+                self.leased.url.clone(),
                 hand_over,
             );
         };
         let mut request = self.leased.crawl_request.clone();
-        if let Some(url) = &changes.url {
-            request.url.clone_from(url);
-        }
+        let parsed_url = if let Some(url) = &changes.url {
+            request.url = url.as_str().to_owned();
+            Some(url.clone())
+        } else {
+            self.leased.url.clone()
+        };
         request.headers = changes.headers.clone();
         let hand_over = if changes.secret_headers.is_empty() {
             Arc::clone(hand_over)
@@ -1536,7 +1541,7 @@ impl On<'_> {
             self.attempt_pages.update_hand_over(Arc::clone(&updated));
             updated
         };
-        (std::borrow::Cow::Owned(request), hand_over)
+        (std::borrow::Cow::Owned(request), parsed_url, hand_over)
     }
 
     /// The attempt's handler request `params`, once its page-ready Hooks
@@ -1918,11 +1923,20 @@ impl On<'_> {
         if browser.answer.unanswered() {
             return (browser.answer, None);
         }
-        let replay = goodfetch_frontier::Url::parse(&self.leased.crawl_request.url)
-            .ok()
+        let replay = self
+            .leased
+            .url
+            .clone()
+            .or_else(|| {
+                goodfetch_frontier::ParsedUrl::parse_counted(
+                    self.run.identity().metrics().counted_work(),
+                    &self.leased.crawl_request.url,
+                )
+                .ok()
+            })
             .and_then(|document| {
                 let calls = capture.calls();
-                let plan = infer_plan(&document, &calls);
+                let plan = infer_plan(document.as_url(), &calls);
                 tracing::debug!(
                     run_id = %self.run.identity().id(),
                     work_item = %self.leased.crawl_request.id,
@@ -2207,9 +2221,15 @@ impl On<'_> {
             capture,
             browser,
         } = args;
-        let document = goodfetch_frontier::Url::parse(&self.leased.crawl_request.url).ok()?;
+        let document = self.leased.url.clone().or_else(|| {
+            goodfetch_frontier::ParsedUrl::parse_counted(
+                self.run.identity().metrics().counted_work(),
+                &self.leased.crawl_request.url,
+            )
+            .ok()
+        })?;
         let calls = capture.calls();
-        let plan = infer_plan(&document, &calls);
+        let plan = infer_plan(document.as_url(), &calls);
         tracing::debug!(run_id = %self.run.identity().id(), work_item = %self.leased.crawl_request.id, calls = calls.len(), ?plan, "a sample's browser calls were read as a plan");
         let plan = plan?;
         let from =
@@ -2368,7 +2388,7 @@ impl On<'_> {
         // under `auto` escalate to the browser (or skip a light sample) before
         // fetching.
         if choice.tier == FetchTier::LightBrowser && choice.forced.is_none() {
-            let (effective, effective_hand_over) = self.effective_request(hand_over).await;
+            let (effective, _, effective_hand_over) = self.effective_request(hand_over).await;
             if let Some(outcome) = light_browser_unsent_auto(&effective, &effective_hand_over, how)
             {
                 return outcome;
@@ -2494,14 +2514,21 @@ impl On<'_> {
         if let Some(ended) = self.ended_in(before_fetch(true), before_ctx).await {
             return Err(ended);
         }
-        let (request, hand_over) = self.effective_request(self.hand_over).await;
+        let (request, parsed_url, hand_over) = self.effective_request(self.hand_over).await;
         if choice.forced.is_none()
             && let Some(outcome) = light_browser_unsent_auto(&request, &hand_over, how)
         {
             return outcome;
         }
         let (page_id, navigated) = match self
-            .open_light_page(tiers, http, &request, choice, &hand_over)
+            .open_light_page(
+                tiers,
+                http,
+                &request,
+                parsed_url.as_ref(),
+                choice,
+                &hand_over,
+            )
             .await
         {
             Ok(opened) => opened,
@@ -2860,21 +2887,44 @@ impl On<'_> {
                 .session_open_ended(run, &leased.crawl_request.id);
             opened?;
         }
-        let (request, hand_over) = self.effective_request(hand_over).await;
+        let (request, parsed_url, hand_over) = self.effective_request(hand_over).await;
         let fetched = tokio::select! {
             biased;
             document = async {
-                address_check(run.identity(), http, leased, &request.url).await?;
-                if let Ok(url) = goodfetch_frontier::Url::parse(&request.url) {
-                    self.site_preferences_judged(Request::CrawlRequest, &url)
+                let parsed = parsed_url.or_else(|| {
+                    goodfetch_frontier::ParsedUrl::parse_counted(
+                        run.identity().metrics().counted_work(),
+                        &request.url,
+                    )
+                    .ok()
+                });
+                address_check(run.identity(), http, leased, &request.url, parsed.as_ref()).await?;
+                if let Some(url) = parsed.as_ref() {
+                    self.site_preferences_judged(Request::CrawlRequest, url.as_url())
                         .await?;
                 }
                 let served: Result<PageId, Unfollowed> = if choice.tier == FetchTier::LightBrowser {
-                    run.light_in_memory(tiers, http, &request, &requester, choice, &hand_over)
-                        .await
+                    run.light_in_memory(
+                        tiers,
+                        http,
+                        &request,
+                        parsed.as_ref(),
+                        &requester,
+                        choice,
+                        &hand_over,
+                    )
+                    .await
                 } else {
-                    run.serve(tiers, http, &request, &requester, choice, &hand_over)
-                        .await
+                    run.serve(
+                        tiers,
+                        http,
+                        &request,
+                        parsed.as_ref(),
+                        &requester,
+                        choice,
+                        &hand_over,
+                    )
+                    .await
                 };
                 served.map_err(|unfollowed| {
                     self.unfollowed_to_unserved(unfollowed, choice.tier.clone())
@@ -3019,13 +3069,24 @@ impl On<'_> {
             .await
             .as_ref()
             .and_then(|changes| changes.url.clone());
-        let effective_url = rewritten_url
-            .as_deref()
-            .unwrap_or(&leased.crawl_request.url);
+        let parsed = rewritten_url
+            .clone()
+            .or_else(|| leased.url.clone())
+            .or_else(|| {
+                goodfetch_frontier::ParsedUrl::parse_counted(
+                    run.identity().metrics().counted_work(),
+                    &leased.crawl_request.url,
+                )
+                .ok()
+            });
+        let effective_url = rewritten_url.as_ref().map_or(
+            leased.crawl_request.url.as_str(),
+            goodfetch_frontier::ParsedUrl::as_str,
+        );
         if let Some(http) = self.http {
             tokio::select! {
                 biased;
-                checked = address_check(run.identity(), http, leased, effective_url) => checked?,
+                checked = address_check(run.identity(), http, leased, effective_url, parsed.as_ref()) => checked?,
                 _ = lease.ended() => return Err(Answer::LeaseEnded),
             }
         }
@@ -3034,11 +3095,11 @@ impl On<'_> {
             .of_run
             .site_preferences
             .marks_robots_txt_ignored()
-            && let Ok(url) = goodfetch_frontier::Url::parse(effective_url)
+            && let Some(url) = parsed.as_ref()
         {
             tokio::select! {
                 biased;
-                judged = self.site_preferences_judged(Request::CrawlRequest, &url) => {
+                judged = self.site_preferences_judged(Request::CrawlRequest, url.as_url()) => {
                     judged?;
                 }
                 _ = lease.ended() => return Err(Answer::LeaseEnded),
@@ -3088,15 +3149,28 @@ impl On<'_> {
         tiers: &FetchTiers,
         http: &HttpTier,
         request: &goodfetch_protocol::foxhound::crawl::CrawlRequest,
+        parsed_url: Option<&goodfetch_frontier::ParsedUrl>,
         choice: &TierChoice,
         hand_over: &Arc<HandOver>,
     ) -> Result<(PageId, goodfetch_protocol::page::Navigated), Unserved> {
         tokio::select! {
             biased;
             checked = async {
-                address_check(self.run.identity(), http, self.leased, &request.url).await?;
-                if let Ok(url) = goodfetch_frontier::Url::parse(&request.url) {
-                    self.site_preferences_judged(Request::CrawlRequest, &url)
+                let fallback;
+                let parsed = match parsed_url {
+                    Some(url) => Some(url),
+                    None => {
+                        fallback = goodfetch_frontier::ParsedUrl::parse_counted(
+                            self.run.identity().metrics().counted_work(),
+                            &request.url,
+                        )
+                        .ok();
+                        fallback.as_ref()
+                    }
+                };
+                address_check(self.run.identity(), http, self.leased, &request.url, parsed).await?;
+                if let Some(url) = parsed {
+                    self.site_preferences_judged(Request::CrawlRequest, url.as_url())
                         .await?;
                 }
                 Ok::<(), Unserved>(())
@@ -3325,7 +3399,7 @@ impl On<'_> {
             tracing::debug!(run_id = %run.identity().id(), work_item = %leased.crawl_request.id, "a page reached through a suspected trap link is a decoy on the browser tier");
             return ended(decoy);
         }
-        let (request, base_hand_over) = self.effective_request(self.hand_over).await;
+        let (request, _, base_hand_over) = self.effective_request(self.hand_over).await;
         let (hand_over, _capture_scope) = match capture {
             Some(capture) => {
                 let updated = Arc::new(base_hand_over.capturing(capture.clone()));
@@ -4028,14 +4102,26 @@ async fn address_check(
     http: &HttpTier,
     leased: &Leased,
     effective_url: &str,
+    parsed: Option<&goodfetch_frontier::ParsedUrl>,
 ) -> Result<(), Answer> {
     if http.replaying() {
         return Ok(());
     }
-    let Ok(url) = goodfetch_frontier::Url::parse(effective_url) else {
-        return Ok(());
+    let fallback;
+    let url = match parsed {
+        Some(url) => url.as_url(),
+        None => {
+            let Ok(url) = goodfetch_frontier::ParsedUrl::parse_counted(
+                run.metrics().counted_work(),
+                effective_url,
+            ) else {
+                return Ok(());
+            };
+            fallback = url;
+            fallback.as_url()
+        }
     };
-    http.address_check().check(&url).await.map_err(|refused| {
+    http.address_check().check(url).await.map_err(|refused| {
         tracing::debug!(run_id = %run.id(), work_item = %leased.crawl_request.id, %refused, "the address check refused a crawl request before anything was sent");
         Answer::Refused(SkipReason::DomainPolicy)
     })

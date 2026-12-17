@@ -462,11 +462,20 @@ impl CrawlRun {
         tiers: &'a FetchTiers,
         tier: &'a HttpTier,
         request: &'a CrawlRequest,
+        parsed_url: Option<&'a goodfetch_frontier::ParsedUrl>,
         requester: &'a Requester<'a>,
         choice: &'a TierChoice,
         hand_over: &'a Arc<HandOver>,
     ) -> impl Future<Output = Result<PageId, Unfollowed>> + 'a {
-        tiers.light_in_memory(tier, &self.browser, request, requester, choice, hand_over)
+        tiers.light_in_memory(
+            tier,
+            &self.browser,
+            request,
+            parsed_url,
+            requester,
+            choice,
+            hand_over,
+        )
     }
 
     /// Serves an HTTP or browser-fetch request on `tiers` for this Run.
@@ -475,11 +484,20 @@ impl CrawlRun {
         tiers: &'a FetchTiers,
         tier: &'a HttpTier,
         request: &'a CrawlRequest,
+        parsed_url: Option<&'a goodfetch_frontier::ParsedUrl>,
         requester: &'a Requester<'a>,
         choice: &'a TierChoice,
         hand_over: &'a Arc<HandOver>,
     ) -> impl Future<Output = Result<PageId, Unfollowed>> + 'a {
-        tiers.serve(tier, &self.browser, request, requester, choice, hand_over)
+        tiers.serve(
+            tier,
+            &self.browser,
+            request,
+            parsed_url,
+            requester,
+            choice,
+            hand_over,
+        )
     }
 
     /// Replaces the response body of `page_id` after an `after_response` Hook

@@ -22,13 +22,12 @@ use goodfetch_counted_work::CountedWork;
 use goodfetch_engine::{CallContext, CallError, Handler};
 use goodfetch_fetch_tier::FetchTiers;
 use goodfetch_frontier::payload::Payload;
-use goodfetch_frontier::{Url, document_base};
+use goodfetch_frontier::{ParsedUrl, Url};
 use goodfetch_protocol::connection::CLOSED;
 use goodfetch_protocol::foxhound::crawl::ATTEMPT_ENDED;
 use goodfetch_protocol::foxhound::frontier::{
     CRAWL_REQUEST_ENQUEUE, CrawlRequestEnqueueParams, Enqueued,
 };
-use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::PageId;
 use goodfetch_protocol::run::{RUN_STATE_UNAVAILABLE, RunDetails};
 
@@ -89,11 +88,13 @@ async fn enqueue(
             run.identity().metrics().counted_work(),
         ))
     });
+    let from = staging.url(&params.crawl_request_id, params.lease_epoch);
     let answered = asking
         .enqueue(Enqueue {
             request,
             payload,
             document,
+            from,
         })
         .await;
     match answered {
@@ -123,8 +124,8 @@ async fn base_of(
     tiers: &FetchTiers,
     page_id: &PageId,
     work: &CountedWork,
-) -> Result<Url, CallError> {
-    let base_url = tiers.base_url(page_id, work).await.ok_or_else(|| {
+) -> Result<ParsedUrl, CallError> {
+    tiers.base_url(page_id, work).await.ok_or_else(|| {
         CallError::new(
             &CLOSED,
             format!(
@@ -133,13 +134,7 @@ async fn base_of(
             ),
             &(),
         )
-    })??;
-    document_base(&base_url, None).ok_or_else(|| {
-        CallError::protocol(
-            ProtocolFailure::InvalidParams,
-            format!("The page's base URL `{base_url}` is no absolute URL."),
-        )
-    })
+    })?
 }
 
 pub(crate) mod links;

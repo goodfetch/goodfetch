@@ -492,7 +492,7 @@ class AsyncCrawlRun(AsyncRun):
         )
 
     def records(
-        self, dataset: Dataset[R], *, after: int | None = None
+        self, dataset: Dataset[R], *, after: int | None = None, fresh: bool = False
     ) -> AsyncSequence[DatasetRecord[R]]:
         """The committed Records of `dataset`, read with `async for` (ADR 0103).
 
@@ -520,6 +520,8 @@ class AsyncCrawlRun(AsyncRun):
         params: dict[str, object] = {"run_id": self.id, "dataset": dataset.name}
         if after is not None:
             params["after"] = after
+        if fresh:
+            params["fresh"] = True
 
         def item_of(method: str, notified: object) -> DatasetRecord[R] | None:
             record = _record_of(method, notified)
@@ -1567,7 +1569,7 @@ class CrawlRun(Run):
         return _on_thread(self._loop, "run.add_seeds", opening)
 
     def records(
-        self, dataset: Dataset[R], *, after: int | None = None
+        self, dataset: Dataset[R], *, after: int | None = None, fresh: bool = False
     ) -> Sequence[DatasetRecord[R]]:
         """The committed Records of `dataset`, read with `for`, as the async Run's.
 
@@ -1594,7 +1596,7 @@ class CrawlRun(Run):
         run = self._crawl_run
 
         async def reading() -> AsyncSequence[DatasetRecord[R]]:
-            return run.records(dataset, after=after)
+            return run.records(dataset, after=after, fresh=fresh)
 
         return _on_thread(self._loop, "run.records", reading)
 

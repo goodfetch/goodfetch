@@ -151,6 +151,8 @@ export interface RecordsOptions {
   readonly through?: number | undefined;
   /** `true` reads only Records whose page was read past a Wall, `false` only the others; absent, every Record. */
   readonly wall?: boolean | undefined;
+  /** `true` starts a fresh read of currently retained Records (cannot combine with `after`). */
+  readonly fresh?: boolean | undefined;
   /** Stops reading: the stream is cancelled and the iteration fails with the signal's reason. */
   readonly signal?: AbortSignal | undefined;
 }
@@ -1600,12 +1602,14 @@ export function readCrawlRecords<I extends object, O>(
     after?: number;
     through?: number;
     wall?: boolean;
+    fresh?: boolean;
   } = {
     run_id: runId,
     dataset: dataset.name,
     ...(options.after === undefined ? {} : { after: options.after }),
     ...(options.through === undefined ? {} : { through: options.through }),
     ...(options.wall === undefined ? {} : { wall: options.wall }),
+    ...(options.fresh ? { fresh: true } : {}),
   };
   const send = (opened: Opened, sending: typeof params): Stream =>
     resumable<number>((sent) => connection.stream("run.records", sending, sent), opened, {
@@ -1613,7 +1617,13 @@ export function readCrawlRecords<I extends object, O>(
         const number = method === "$/record" ? recordNumberOf(notification) : undefined;
         return number === undefined ? undefined : { count: 1, last: number };
       },
-      params: (last) => (last === undefined ? sending : { ...sending, after: last }),
+      params: (last) => {
+        if (last === undefined) {
+          return sending;
+        }
+        const { fresh: _fresh, ...continuing } = sending;
+        return { ...continuing, after: last };
+      },
     });
   return new Sequence({
     open: (opened) =>

@@ -5198,6 +5198,26 @@ export interface DatasetDuplicateDetails {
   dataset: string;
 }
 /**
+ * What `dataset_gap` details.
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "DatasetGapDetails".
+ */
+export interface DatasetGapDetails {
+  /**
+   * The number the continuing read resumed after.
+   */
+  after: number;
+  /**
+   * The Dataset's name.
+   */
+  dataset: string;
+  /**
+   * The first retained Record number still present after `after`, if any.
+   */
+  nextRetained?: number | null;
+}
+/**
  * What `dataset.list` answers.
  *
  * @experimental
@@ -6694,6 +6714,10 @@ export interface RunRecordsParams {
    * The Dataset's name.
    */
   dataset: string;
+  /**
+   * `true` reads retained Records fresh; refused with `after`.
+   */
+  fresh?: boolean;
   /**
    * The crawl's Run.
    */

@@ -239,14 +239,14 @@ _FOXHOUND_ONLY_MCP_TOOLS: dict[str, McpToolSpec] = {
     "run_records": McpToolSpec(
         name="run_records",
         operation="run.records",
-        description="Streams committed Records of a crawl Dataset in number order from the start or after `after` via `$/record` notifications paced by `$/credit`. Follows a live Run unless bounded by `through`, supports `wall` filtering, never slows the crawl, and fails with `dataset_unknown`.",
+        description="Streams committed Records of a Dataset in number order from the start or after `after` via `$/record` paced by `$/credit`. Follows a live Run unless bounded by `through`, supports `wall` and `fresh` reads, never slows the crawl, and fails with `dataset_unknown` or `dataset_gap`.",
         operation_class="read",
         read_only=True,
         destructive=False,
         idempotent=False,
         open_world=False,
         cancellable=True,
-        input_schema={"additionalProperties": False, "properties": {"after": {"description": "The number of the last Record the reader handled: the call starts after it. Absent, it starts at the Dataset's first Record.", "minimum": 0, "type": ["integer", "null"]}, "dataset": {"description": "The Dataset's name.", "type": "string"}, "run_id": {"description": "The crawl's Run.", "pattern": "^[a-z0-9]([a-z0-9._-]{0,126}[a-z0-9])?$", "type": "string"}, "through": {"description": "The number of the last Record to read, such as the last one committed when the reader began (`dataset.page`'s `through`): the call answers once it sent every Record numbered through it, waiting on a live Run for those not committed yet. Absent, it follows a live Run until the Run ends.", "minimum": 0, "type": ["integer", "null"]}, "wall": {"description": "`true` reads only the Records whose page was read past a Wall, `false` only the others; absent, every Record (ADR 0052).", "type": ["boolean", "null"]}}, "required": ["run_id", "dataset"], "type": "object"},
+        input_schema={"additionalProperties": False, "properties": {"after": {"description": "The number of the last Record the reader handled: the call starts after it. Absent, it starts at the Dataset's first Record.", "minimum": 0, "type": ["integer", "null"]}, "dataset": {"description": "The Dataset's name.", "type": "string"}, "fresh": {"description": "`true` reads retained Records fresh; refused with `after`.", "type": "boolean"}, "run_id": {"description": "The crawl's Run.", "pattern": "^[a-z0-9]([a-z0-9._-]{0,126}[a-z0-9])?$", "type": "string"}, "through": {"description": "The number of the last Record to read, such as the last one committed when the reader began (`dataset.page`'s `through`): the call answers once it sent every Record numbered through it, waiting on a live Run for those not committed yet. Absent, it follows a live Run until the Run ends.", "minimum": 0, "type": ["integer", "null"]}, "wall": {"description": "`true` reads only the Records whose page was read past a Wall, `false` only the others; absent, every Record (ADR 0052).", "type": ["boolean", "null"]}}, "required": ["run_id", "dataset"], "type": "object"},
     ),
     "run_rejected_records": McpToolSpec(
         name="run_rejected_records",

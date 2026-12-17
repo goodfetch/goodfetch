@@ -168,6 +168,7 @@ details! {
     crate::foxhound::crawl::ResponsesNotKeptDetails => foxhound::RESPONSES_NOT_KEPT,
     crate::foxhound::crawl::StagingFullDetails => foxhound::STAGING_FULL,
     crate::foxhound::dataset::DatasetDuplicateDetails => foxhound::DATASET_DUPLICATE,
+    crate::foxhound::dataset::DatasetGapDetails => foxhound::DATASET_GAP,
     crate::foxhound::dataset::DatasetKeyInvalidDetails => foxhound::DATASET_KEY_INVALID,
     crate::foxhound::dataset::DatasetUnknownDetails => foxhound::DATASET_UNKNOWN,
     crate::foxhound::dataset::RecordInvalidDetails => foxhound::RECORD_INVALID,

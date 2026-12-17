@@ -3759,6 +3759,13 @@ async fn handle_records(
     params: RunRecordsParams,
     context: &CallContext,
 ) -> Result<RecordsRead, CallError> {
+    if params.fresh && params.after.is_some() {
+        return Err(CallError::protocol(
+            ProtocolFailure::InvalidParams,
+            "`fresh` cannot be combined with `after`",
+        ));
+    }
+    context.check_authority()?;
     let peer = require_peer(context)?;
     let stream = context.stream();
     let after = params.after.unwrap_or_default();

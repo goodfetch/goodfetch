@@ -12,7 +12,8 @@ use goodfetch_test_support::TestEnv;
 use rusqlite::trace::{TraceEvent, TraceEventCodes};
 use rusqlite::{Connection, OpenFlags};
 
-use super::{Query, read_through};
+use super::Query;
+use super::gaps::{RecordsPage, read_through_checked};
 
 /// The `pages` Record numbered `number`, as the run file keeps it.
 const INSERT: &str = "INSERT INTO records VALUES ('pages', ?1, ?1, 'https://shop.test/', '2026-01-05T09:00:00Z', '{}', NULL, '{}')";
@@ -105,7 +106,15 @@ fn a_read_through_a_number_answers_its_page_and_whether_it_committed_from_one_st
         Some(commit_before_the_second_read),
     );
 
-    let (page, committed) = read_through(
+    let (
+        RecordsPage::Page {
+            records: page,
+            committed,
+            ..
+        },
+        _,
+        _,
+    ) = read_through_checked(
         &reader,
         Query {
             dataset: "pages",
@@ -114,8 +123,12 @@ fn a_read_through_a_number_answers_its_page_and_whether_it_committed_from_one_st
             wall: None,
         },
         10,
+        true,
     )
-    .unwrap();
+    .unwrap()
+    else {
+        panic!("expected a page, not a gap");
+    };
     reader.trace_v2(TraceEventCodes::empty(), None);
     let numbers: Vec<u64> = page.iter().map(|record| record.number).collect();
     let started = WRITER.with_borrow_mut(|slot| slot.take().map(|(_, started)| started));

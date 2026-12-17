@@ -3,7 +3,7 @@
 import { PageError, ProgramError, RefusedError, UnavailableError, detailsOf, isCollieError, isGoodfetchError, retryAfterOf } from "@goodfetch/collie-client/generated";
 import type { CollieError, ErrorClass, ErrorFields } from "@goodfetch/collie-client/generated";
 import type { RunDetails } from "@goodfetch/collie-client/generated/types";
-import type { AttemptEndedDetails, BrowserRequiredDetails, CrawlNotImportableDetails, CursorInvalidDetails, DatasetDuplicateDetails, DatasetKeyInvalidDetails, DatasetUnknownDetails, FetchBackendUnavailableDetails, FetchHandlerFailedDetails, HandlerFailedDetails, HookIneffectiveDetails, HookUndeclaredDetails, HookUnknownDetails, LabelUnknownDetails, PayloadInvalidDetails, PayloadSchemaChangedDetails, QueryInvalidDetails, QueryMemoryExceededDetails, RecordInvalidDetails, ResponseNotDocumentDetails, ResponseUnavailableDetails, ResponsesNotKeptDetails, SheetCapacityExceededDetails, SinkGuaranteeUnmetDetails, StagingFullDetails } from "./types.ts";
+import type { AttemptEndedDetails, BrowserRequiredDetails, CrawlNotImportableDetails, CursorInvalidDetails, DatasetDuplicateDetails, DatasetGapDetails, DatasetKeyInvalidDetails, DatasetUnknownDetails, FetchBackendUnavailableDetails, FetchHandlerFailedDetails, HandlerFailedDetails, HookIneffectiveDetails, HookUndeclaredDetails, HookUnknownDetails, LabelUnknownDetails, PayloadInvalidDetails, PayloadSchemaChangedDetails, QueryInvalidDetails, QueryMemoryExceededDetails, RecordInvalidDetails, ResponseNotDocumentDetails, ResponseUnavailableDetails, ResponsesNotKeptDetails, SheetCapacityExceededDetails, SinkGuaranteeUnmetDetails, StagingFullDetails } from "./types.ts";
 import { foxhoundWire } from "./wire.ts";
 
 /**
@@ -96,6 +96,26 @@ export class DatasetDuplicateError extends ProgramError<"dataset_duplicate"> {
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "DatasetDuplicateError", code: "dataset_duplicate", group: "program", retryable: false });
     this.typedDetails = detailsOf<DatasetDuplicateDetails>(fields.details, ["dataset"]);
+  }
+}
+
+/**
+ * One or more unread committed Records in the continuing `run.records` range are no longer retained (expired or erased), so the read stopped before skipping past them or claiming completion. The details name the Dataset, the `after` position, and the first remaining retained Record number (`next_retained`) if any. Request a fresh read (`fresh: true` without `after`) to read the currently retained Records without retrying crawl work.
+ */
+export class DatasetGapError extends UnavailableError<"dataset_gap"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<DatasetGapDetails> | undefined;
+
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "DatasetGapDetails" }, types: foxhoundWire.types };
+  }
+
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "DatasetGapError", code: "dataset_gap", group: "unavailable", retryable: false });
+    this.typedDetails = detailsOf<DatasetGapDetails>(fields.details, ["dataset", "after"], DatasetGapError.detailsWire);
   }
 }
 
@@ -614,6 +634,7 @@ export const foxhoundErrorClasses: Readonly<Record<string, ErrorClass>> = {
   crawl_not_importable: CrawlNotImportableError,
   cursor_invalid: CursorInvalidError,
   dataset_duplicate: DatasetDuplicateError,
+  dataset_gap: DatasetGapError,
   dataset_key_invalid: DatasetKeyInvalidError,
   dataset_unknown: DatasetUnknownError,
   effect_staging_refused: EffectStagingRefusedError,
@@ -660,6 +681,7 @@ export type FoxhoundErrorCode =
   | "crawl_not_importable"
   | "cursor_invalid"
   | "dataset_duplicate"
+  | "dataset_gap"
   | "dataset_key_invalid"
   | "dataset_unknown"
   | "effect_staging_refused"
@@ -708,6 +730,7 @@ export type FoxhoundError =
   | CrawlNotImportableError
   | CursorInvalidError
   | DatasetDuplicateError
+  | DatasetGapError
   | DatasetKeyInvalidError
   | DatasetUnknownError
   | EffectStagingRefusedError

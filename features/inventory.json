@@ -2609,6 +2609,16 @@
       ]
     },
     {
+      "id": "error:dataset_gap",
+      "kind": "error",
+      "area": 6,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
       "id": "error:dataset_key_invalid",
       "kind": "error",
       "area": 6,

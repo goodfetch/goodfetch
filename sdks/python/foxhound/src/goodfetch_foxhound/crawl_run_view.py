@@ -162,6 +162,7 @@ class AsyncCrawlRunView(AsyncRunView):
         after: int | None = None,
         through: int | None = None,
         wall: bool | None = None,
+        fresh: bool = False,
     ) -> AsyncSequence[DatasetRecord[R]]:
         """Reads the committed Records of `dataset` in number order (`run.records`).
 
@@ -180,6 +181,8 @@ class AsyncCrawlRunView(AsyncRunView):
             params["through"] = through
         if wall is not None:
             params["wall"] = wall
+        if fresh:
+            params["fresh"] = True
 
         def item_of(method: str, notified: object) -> DatasetRecord[R] | None:
             record = _record_of(method, notified)
@@ -418,6 +421,7 @@ class CrawlRunView(RunView):
         after: int | None = None,
         through: int | None = None,
         wall: bool | None = None,
+        fresh: bool = False,
     ) -> Sequence[DatasetRecord[R]]:
         """Reads the committed Records of `dataset` in number order (`run.records`).
 
@@ -431,7 +435,9 @@ class CrawlRunView(RunView):
         view = self._crawl_view
 
         async def reading() -> AsyncSequence[DatasetRecord[R]]:
-            return view.records(dataset, after=after, through=through, wall=wall)
+            return view.records(
+                dataset, after=after, through=through, wall=wall, fresh=fresh
+            )
 
         try:
             sequence = self._loop.call(reading)

@@ -865,6 +865,20 @@ class DatasetDuplicateDetails(BaseModel):
     """The Dataset's name."""
 
 
+class DatasetGapDetails(BaseModel):
+    """What `dataset_gap` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    after: Annotated[int, Field(ge=0)]
+    """The number the continuing read resumed after."""
+    dataset: str
+    """The Dataset's name."""
+    next_retained: Annotated[int | None, Field(ge=0)] = None
+    """The first retained Record number still present after `after`, if any."""
+
+
 class DatasetKeyInvalidDetails1(BaseModel):
     """
     The key names a field that is no top-level field its schema
@@ -3178,6 +3192,8 @@ class RunRecordsParams(BaseModel):
     """
     dataset: str
     """The Dataset's name."""
+    fresh: bool | None = None
+    """`true` reads retained Records fresh; refused with `after`."""
     run_id: RunId
     """The crawl's Run."""
     through: Annotated[int | None, Field(ge=0)] = None

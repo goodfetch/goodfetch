@@ -12,6 +12,7 @@
 //! [`Query`] takes, in number order: the one query a reader, an Export and
 //! a Sink share, which [`Pages`] reads a page at a time.
 
+pub(crate) mod gaps;
 mod search_text;
 pub(crate) mod sequences;
 
@@ -638,7 +639,7 @@ pub(crate) struct CommittedText {
 }
 
 /// The most Records one read of the run file takes.
-const PAGE: usize = 256;
+pub(crate) const PAGE: usize = 256;
 
 /// A cursor over one Dataset's committed Records that a [`Query`] takes,
 /// read a page of at most 256 at a time in number order, each page after
@@ -651,6 +652,7 @@ pub(crate) struct Pages {
     after: u64,
     through: Option<u64>,
     wall: Option<bool>,
+    check_gap: bool,
 }
 
 impl Pages {
@@ -663,7 +665,14 @@ impl Pages {
             after,
             through,
             wall,
+            check_gap: false,
         }
+    }
+
+    /// Enables or disables gap detection for continuing `run.records` reads.
+    pub(crate) fn with_gap_check(mut self, check_gap: bool) -> Self {
+        self.check_gap = check_gap;
+        self
     }
 
     /// The number of the last Record it read, or the one it started after.
@@ -705,22 +714,6 @@ impl Pages {
         Ok((page, full))
     }
 
-    /// The next page, whether it was full, and whether every Record
-    /// numbered through its `through` has committed (`false` without one),
-    /// all read from one state of the run file, as [`read_through`] does.
-    ///
-    /// # Errors
-    ///
-    /// As [`read`].
-    pub(crate) fn records_through(
-        &mut self,
-        connection: &Connection,
-    ) -> rusqlite::Result<(Vec<DatasetRecord>, bool, bool)> {
-        let (page, committed) = read_through(connection, self.query(), PAGE)?;
-        let full = self.advance(page.len(), page.last().map(|record| record.number));
-        Ok((page, full, committed))
-    }
-
     /// [`Pages::values`] on `reader`'s read-only connection.
     ///
     /// # Errors
@@ -737,7 +730,8 @@ impl Pages {
         self.next_on(reader, Self::values).await
     }
 
-    /// [`Pages::records_through`] on `reader`'s read-only connection.
+    /// Gap-checked read of at most `most` Records on `reader`'s read-only
+    /// connection, updating the cursor atomically inside the same transaction.
     ///
     /// # Errors
     ///
@@ -746,11 +740,23 @@ impl Pages {
     /// # Cancel safety
     ///
     /// Cancel safe: a dropped read leaves the cursor where it was.
-    pub(crate) async fn next_records_through(
+    pub(crate) async fn next_records_through_capped(
         &mut self,
         reader: &mut RunReader,
-    ) -> Result<(Vec<DatasetRecord>, bool, bool), RunError> {
-        self.next_on(reader, Self::records_through).await
+        most: usize,
+    ) -> Result<gaps::RecordsPage, RunError> {
+        let mut pages = self.clone();
+        let (pages, page) = reader
+            .read(move |connection| {
+                let (page, next_after, next_check) =
+                    gaps::read_through_checked(connection, pages.query(), most, pages.check_gap)?;
+                pages.after = next_after;
+                pages.check_gap = next_check;
+                Ok((pages, page))
+            })
+            .await?;
+        *self = pages;
+        Ok(page)
     }
 
     /// The next page `read` reads on `reader`'s read-only connection, the
@@ -864,31 +870,6 @@ pub fn read(
     most: usize,
 ) -> rusqlite::Result<Vec<DatasetRecord>> {
     selected(connection, RECORD_COLUMNS, query, most, dataset_record)
-}
-
-/// The committed Records `query` takes, at most `most`, in number order,
-/// and whether every Record numbered through `query.through` has
-/// committed (`false` without one), both read in one transaction, so from
-/// one state of the run file: when it has and fewer than `most` came, the
-/// page holds the last Record through it, however the writer commits
-/// meanwhile.
-///
-/// # Errors
-///
-/// As [`read`].
-pub(crate) fn read_through(
-    connection: &Connection,
-    query: Query<'_>,
-    most: usize,
-) -> rusqlite::Result<(Vec<DatasetRecord>, bool)> {
-    let transaction = connection.unchecked_transaction()?;
-    let page = read(&transaction, query, most)?;
-    let committed = match query.through {
-        Some(through) => last_number(&transaction, query.dataset)? >= through,
-        None => false,
-    };
-    transaction.finish()?;
-    Ok((page, committed))
 }
 
 /// The columns of `records` [`dataset_record`] reads, in its order.

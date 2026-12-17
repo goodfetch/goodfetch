@@ -187,6 +187,13 @@ impl CallStream {
         self.credits.spend(most).await
     }
 
+    /// Spends at most `most` available credits without waiting; returns `0`
+    /// when no credit is available.
+    #[must_use]
+    pub fn try_spend(&self, most: usize) -> usize {
+        self.credits.try_spend(most)
+    }
+
     /// Gives back `credits` it spent on nothing.
     pub fn refund(&self, credits: usize) {
         self.credits.refund(credits);

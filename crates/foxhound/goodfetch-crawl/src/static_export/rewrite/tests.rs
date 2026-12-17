@@ -485,8 +485,9 @@ fn prefixed_svg_xml_tags_attrs_doctype_and_split_style_chunks_strip_leaks() {
     let mut missing = MissingCollector::default();
 
     let svg = br#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE svg SYSTEM "https://evil.test/ext.dtd">
-<!ENTITY leak SYSTEM "https://evil.test/ent">
+<!DOCTYPE svg SYSTEM "https://evil.test/ext.dtd" [
+  <!ENTITY leak SYSTEM "https://evil.test/ent">
+]>
 <svg:svg xmlns:svg="http://www.w3.org/2000/svg" xmlns:x="http://www.w3.org/1999/xlink" xmlns:xhtml="http://www.w3.org/1999/xhtml">
   <xhtml:head><title>NotHtmlHead</title></xhtml:head>
   <svg:script x:href="https://evil.test/ns-script.js">alert(1)</svg:script>

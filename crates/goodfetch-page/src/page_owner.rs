@@ -388,8 +388,9 @@ impl PageOwner {
     fn take_navigation_observation_at(
         &self,
         clock: &goodfetch_engine::clock::Clock,
+        loader: Option<&str>,
     ) -> Option<std::time::SystemTime> {
-        match self.interception().take_navigation_observation() {
+        match self.interception().take_navigation_observation(loader) {
             crate::interception::NavigationObservation::Live => Some(clock.wall()),
             crate::interception::NavigationObservation::At(at) => Some(at),
             crate::interception::NavigationObservation::Unknown => None,
@@ -414,7 +415,7 @@ impl PageOwner {
         if effective_loader.is_some() && observed.0.as_deref() == effective_loader {
             return;
         }
-        let observed_at = self.take_navigation_observation_at(clock);
+        let observed_at = self.take_navigation_observation_at(clock, effective_loader);
         *observed = (effective_loader.map(str::to_owned), observed_at);
     }
 
@@ -441,7 +442,7 @@ impl PageOwner {
         if let Some(loader) = current_loader
             && observed.0.as_deref() != Some(loader.as_str())
         {
-            let observed_at = self.take_navigation_observation_at(clock);
+            let observed_at = self.take_navigation_observation_at(clock, Some(loader.as_str()));
             *observed = (Some(loader), observed_at);
         }
         observed.1

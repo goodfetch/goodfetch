@@ -306,9 +306,10 @@ impl PageContext {
         if !held.navigation {
             return;
         }
+        let network_id = held.paused.network_id().map(NetworkId::as_str);
         if !self.replays_url(held.url()) {
             self.state
-                .note_navigation_observation(super::super::NavigationObservation::Live);
+                .note_navigation_observation(network_id, super::super::NavigationObservation::Live);
             return;
         }
         let headers: Vec<(String, String)> = fulfillment
@@ -318,11 +319,15 @@ impl PageContext {
             .collect();
         let http_date = goodfetch_engine::response_recording::http_date_from_headers(&headers);
         if let Some(at) = http_date {
-            self.state
-                .note_navigation_observation(super::super::NavigationObservation::At(at));
+            self.state.note_navigation_observation(
+                network_id,
+                super::super::NavigationObservation::At(at),
+            );
         } else if !already_fetched {
-            self.state
-                .note_navigation_observation(super::super::NavigationObservation::Unknown);
+            self.state.note_navigation_observation(
+                network_id,
+                super::super::NavigationObservation::Unknown,
+            );
         }
         let Some(millis) =
             http_date.and_then(goodfetch_engine::response_recording::system_time_millis)
@@ -352,8 +357,10 @@ impl PageContext {
         command: &mut ContinueRequest,
     ) -> Result<bool, CallError> {
         if held.navigation {
-            self.state
-                .note_navigation_observation(super::super::NavigationObservation::Live);
+            self.state.note_navigation_observation(
+                held.paused.network_id().map(NetworkId::as_str),
+                super::super::NavigationObservation::Live,
+            );
         }
         let Some(caching) = self.state.caching.clone() else {
             return Ok(false);
@@ -479,10 +486,13 @@ impl PageContext {
                     );
                 };
                 if held.navigation {
-                    self.state.note_navigation_observation(recorded_at.map_or(
-                        super::super::NavigationObservation::Unknown,
-                        super::super::NavigationObservation::At,
-                    ));
+                    self.state.note_navigation_observation(
+                        held.paused.network_id().map(NetworkId::as_str),
+                        recorded_at.map_or(
+                            super::super::NavigationObservation::Unknown,
+                            super::super::NavigationObservation::At,
+                        ),
+                    );
                 }
                 let map = header_map(&headers);
                 let decoded = Bytes::from(decoded);
@@ -707,7 +717,10 @@ impl PageContext {
                 if nav.cache_hit {
                     self.state.mark_navigation_cache_hit();
                 }
-                self.state.note_navigation_observation(nav.observation);
+                self.state.note_navigation_observation(
+                    held.paused.network_id().map(NetworkId::as_str),
+                    nav.observation,
+                );
             }
             if let Some(on_document) = &self.state.on_document {
                 on_document.received(held.url(), &self.state.engine_requests);
@@ -725,8 +738,16 @@ impl PageContext {
             status,
             &decoded,
         );
-        self.fulfill_whole(held.paused.id(), status, headers, &decoded)
-            .await;
+        if !self
+            .fulfill_whole(held.paused.id(), status, headers, &decoded)
+            .await
+            && held.navigation
+        {
+            self.state.note_navigation_observation(
+                held.paused.network_id().map(NetworkId::as_str),
+                super::super::NavigationObservation::Live,
+            );
+        }
         self.trace_service_worker(held, None);
         true
     }
@@ -1056,7 +1077,10 @@ impl PageContext {
             if nav.cache_hit {
                 self.state.mark_navigation_cache_hit();
             }
-            self.state.note_navigation_observation(nav.observation);
+            self.state.note_navigation_observation(
+                paused.network_id().map(NetworkId::as_str),
+                nav.observation,
+            );
         }
         self.stage_fulfilled(
             paused.network_id(),
@@ -1066,8 +1090,16 @@ impl PageContext {
             status,
             &decoded,
         );
-        self.fulfill_whole(paused.id(), status, headers, &decoded)
-            .await;
+        if !self
+            .fulfill_whole(paused.id(), status, headers, &decoded)
+            .await
+            && navigation
+        {
+            self.state.note_navigation_observation(
+                paused.network_id().map(NetworkId::as_str),
+                super::super::NavigationObservation::Live,
+            );
+        }
         true
     }
 

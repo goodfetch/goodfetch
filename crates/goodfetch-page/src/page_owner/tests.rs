@@ -299,7 +299,7 @@ fn observed_at_tracks_unsent_navigations_non_fetch_commits_and_same_loader_idemp
             assert_eq!(page.observed_at(&clock), None);
 
             // 1. Initial `goto` dated `T1` (`loader-1`).
-            state.note_navigation_observation(NavigationObservation::At(t1));
+            state.note_navigation_observation(Some("loader-1"), NavigationObservation::At(t1));
             assert!(
                 played
                     .send(&[frame_navigated("loader-1", "https://shop.test/list")])
@@ -318,7 +318,7 @@ fn observed_at_tracks_unsent_navigations_non_fetch_commits_and_same_loader_idemp
             );
 
             // 3. Unsent navigation (click/JS/popup) to undated recorded page (`Unknown`, `loader-2`).
-            state.note_navigation_observation(NavigationObservation::Unknown);
+            state.note_navigation_observation(Some("loader-2"), NavigationObservation::Unknown);
             assert!(
                 played
                     .send(&[frame_navigated("loader-2", "https://shop.test/undated")])
@@ -335,7 +335,7 @@ fn observed_at_tracks_unsent_navigations_non_fetch_commits_and_same_loader_idemp
             assert_eq!(page.observed_at(&clock), None);
 
             // 4. Unsent navigation to a second dated page (`T2`, `loader-3`) recorded by `judge_unjudged_once`.
-            state.note_navigation_observation(NavigationObservation::At(t2));
+            state.note_navigation_observation(Some("loader-3"), NavigationObservation::At(t2));
             assert!(
                 played
                     .send(&[frame_navigated("loader-3", "https://shop.test/item-2")])
@@ -361,7 +361,7 @@ fn observed_at_tracks_unsent_navigations_non_fetch_commits_and_same_loader_idemp
             );
 
             // 6. Dated load (`T1`, `loader-5`) followed by non-Fetch commit (`about:blank`, `loader-6`).
-            state.note_navigation_observation(NavigationObservation::At(t1));
+            state.note_navigation_observation(Some("loader-5"), NavigationObservation::At(t1));
             assert!(
                 played
                     .send(&[frame_navigated("loader-5", "https://shop.test/cached")])
@@ -384,7 +384,48 @@ fn observed_at_tracks_unsent_navigations_non_fetch_commits_and_same_loader_idemp
                 "non-Fetch commit after dated load must not inherit T1: got {live_6:?}"
             );
 
-            // 7. Request replacement & release reset observed_document.
+            // 7. Fast JS / `<meta refresh>` redirect (`loader-r1` -> `loader-r2` dated, and
+            //    `loader-u1` -> `loader-u2` undated): interception serves `L2` BEFORE
+            //    `record_navigation_observation(L1)` runs; `L1` must NOT steal `L2`'s observation.
+            state.note_navigation_observation(Some("loader-r1"), NavigationObservation::At(t1));
+            state.note_navigation_observation(Some("loader-r2"), NavigationObservation::At(t2));
+            assert!(
+                played
+                    .send(&[frame_navigated("loader-r1", "https://shop.test/redirect-src")])
+                    .await
+            );
+            wait_for_loader(&page, "loader-r1").await;
+            page.record_navigation_observation(&clock, Some("loader-r1"));
+            assert_eq!(page.observed_at(&clock), Some(t1));
+            assert!(
+                played
+                    .send(&[frame_navigated("loader-r2", "https://shop.test/redirect-dst")])
+                    .await
+            );
+            wait_for_loader(&page, "loader-r2").await;
+            assert_eq!(
+                page.observed_at(&clock),
+                Some(t2),
+                "fast redirect L1 must not steal dated L2's observation or leak replay wall clock"
+            );
+
+            state.note_navigation_observation(Some("loader-u1"), NavigationObservation::At(t1));
+            state.note_navigation_observation(Some("loader-u2"), NavigationObservation::Unknown);
+            page.record_navigation_observation(&clock, Some("loader-u1"));
+            assert_eq!(page.parts.request.observed_document.0.lock().1, Some(t1));
+            assert!(
+                played
+                    .send(&[frame_navigated("loader-u2", "https://shop.test/redirect-undated")])
+                    .await
+            );
+            wait_for_loader(&page, "loader-u2").await;
+            assert_eq!(
+                page.observed_at(&clock),
+                None,
+                "fast redirect L1 must not steal undated L2's Unknown observation or leak replay wall clock"
+            );
+
+            // 8. Request replacement & release reset observed_document.
             page.request_part()
                 .replace_request(PageId("page-obs-reused".to_owned()));
             let after_replace = page

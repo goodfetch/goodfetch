@@ -509,7 +509,6 @@ impl Pages {
         let window = ladder.wait_window();
         let total = window.duration();
         let started = page.clock.now();
-        page.owner.interception().clear_navigation_observation();
 
         loop {
             let elapsed = page.clock.now().saturating_duration_since(started);
@@ -701,7 +700,6 @@ impl Pages {
             until: None,
             timeout: None,
         };
-        page.owner.interception().clear_navigation_observation();
         let paused = Box::pin(self.pause_without_rejudge(
             params,
             form,
@@ -818,7 +816,6 @@ impl Pages {
                         Destination::Reload
                     }
                 };
-                page.owner.interception().clear_navigation_observation();
                 let arrived = page
                     .life
                     .call(

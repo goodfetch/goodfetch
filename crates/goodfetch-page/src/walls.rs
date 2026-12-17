@@ -347,7 +347,6 @@ async fn attempt_refetch<F, Fut>(
         .map(|parsed| parsed.origin().ascii_serialization())
         .unwrap_or_default();
     let _bypass_cache = ctx.owner.interception().wall_refetch(domain);
-    ctx.owner.interception().clear_navigation_observation();
     let refetch_outcome = CdpPage::of(ctx.driver)
         .clear_site_data_and_reload_uncached(&origin, &response.url)
         .await;

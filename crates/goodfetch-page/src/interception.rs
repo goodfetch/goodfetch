@@ -784,9 +784,12 @@ pub(super) struct PageState {
     /// Response cache so `page.goto` settles its `requests` reservation at 0
     /// and counts only `cache_hits` (ADR 0046, issue 803).
     navigation_cache_hit: AtomicBool,
-    /// Original observation time of the current main-frame navigation when
-    /// answered from the Response cache or a Response recording (ADR 0123).
-    navigation_observation: Mutex<NavigationObservation>,
+    /// Original observation times keyed by main-frame `network_id` (Chromium's
+    /// `loaderId`), bounded to [`MAX_NAVIGATION_OBSERVATIONS`], when answered
+    /// from the Response cache, a Response recording, or routed replay
+    /// (ADR 0123). Absence defaults to [`NavigationObservation::Live`].
+    pub(super) navigation_observations:
+        Mutex<std::collections::VecDeque<(String, NavigationObservation)>>,
     /// When `Some(domain)`, this page is performing a Wall refetch without
     /// site data on `domain`: Response cache reads are bypassed and any stored
     /// entry is tagged `EntryScope::wall_refetch(&domain)` (ADR 0052:123).
@@ -817,7 +820,11 @@ pub(super) struct PageState {
     pub(super) closed: tokio_util::sync::CancellationToken,
 }
 
-/// When the current main-frame navigation's document was originally observed
+/// Maximum main-frame navigation observation entries kept on [`PageState`]
+/// before evicting the oldest (ADR 0123).
+const MAX_NAVIGATION_OBSERVATIONS: usize = 16;
+
+/// When a main-frame navigation's document was originally observed
 /// (ADR 0123): live (captured from the page clock), preserved from a Response
 /// cache hit or Response recording, or explicitly unknown (e.g. a WARC entry
 /// lacking a date).
@@ -934,7 +941,7 @@ fn worker_page_state(
         set_cookie_headers: Mutex::owned(std::collections::BTreeMap::new(), owner.clone()),
         blocks: shared.blocks(),
         navigation_cache_hit: AtomicBool::new(false),
-        navigation_observation: Mutex::owned(NavigationObservation::Live, owner.clone()),
+        navigation_observations: Mutex::owned(std::collections::VecDeque::new(), owner.clone()),
         fetch_wanted: AtomicBool::new(true),
         fetch_active: tokio::sync::OnceCell::from(()),
         deferred_driver: Mutex::owned(None, owner.clone()),
@@ -1332,10 +1339,29 @@ impl PageState {
         self.navigation_cache_hit.store(true, Ordering::Release);
     }
 
-    /// Records the observation time reported by the Response cache or Response
-    /// recording for the current main-frame navigation (ADR 0123).
-    pub(super) fn note_navigation_observation(&self, observation: NavigationObservation) {
-        *lock(&self.navigation_observation) = observation;
+    /// Records the observation time reported by the Response cache, Response
+    /// recording, or routed replay for the main-frame navigation identified by
+    /// `network_id` (Chromium's `loaderId`, bounded to
+    /// [`MAX_NAVIGATION_OBSERVATIONS`]; ADR 0123). Recording `Live` removes any
+    /// stored entry for `network_id`, since absence defaults to `Live`.
+    pub(super) fn note_navigation_observation(
+        &self,
+        network_id: Option<&str>,
+        observation: NavigationObservation,
+    ) {
+        let Some(network_id) = network_id else {
+            return;
+        };
+        let mut observations = lock(&self.navigation_observations);
+        if let Some(pos) = observations.iter().position(|(id, _)| id == network_id) {
+            observations.remove(pos);
+        }
+        if observation != NavigationObservation::Live {
+            if observations.len() >= MAX_NAVIGATION_OBSERVATIONS {
+                observations.pop_front();
+            }
+            observations.push_back((network_id.to_owned(), observation));
+        }
     }
 
     /// Takes any `Set-Cookie` values recorded for `network_id`.
@@ -2067,7 +2093,7 @@ impl Interception {
             set_cookie_headers: Mutex::owned(std::collections::BTreeMap::new(), owner.clone()),
             blocks: self.shared.blocks(),
             navigation_cache_hit: AtomicBool::new(false),
-            navigation_observation: Mutex::owned(NavigationObservation::Live, owner.clone()),
+            navigation_observations: Mutex::owned(std::collections::VecDeque::new(), owner.clone()),
             fetch_wanted: AtomicBool::new(needs_fetch),
             fetch_active: tokio::sync::OnceCell::new(),
             deferred_driver: Mutex::owned(deferred_driver, owner.clone()),
@@ -2499,7 +2525,6 @@ impl PageInterception {
     pub(crate) fn clear_navigation_cache_hit(&self) {
         if let Some(state) = self.held() {
             state.navigation_cache_hit.store(false, Ordering::Release);
-            *lock(&state.navigation_observation) = NavigationObservation::Live;
         }
     }
 
@@ -2510,23 +2535,25 @@ impl PageInterception {
             .is_some_and(|state| state.navigation_cache_hit.swap(false, Ordering::AcqRel))
     }
 
-    /// Resets the main-frame observation time before starting a new navigation.
-    pub(crate) fn clear_navigation_observation(&self) {
-        if let Some(state) = self.held() {
-            *lock(&state.navigation_observation) = NavigationObservation::Live;
-        }
-    }
-
     /// Takes the original observation time recorded by interception for the
-    /// current main-frame navigation, resetting it to `Live` so subsequent
-    /// non-Fetch commits (`about:blank`, `data:`, bfcache, timed waits, pauses)
-    /// never inherit an earlier cached or recorded observation (ADR 0123).
-    pub(crate) fn take_navigation_observation(&self) -> NavigationObservation {
+    /// main-frame navigation whose loader ID is `loader`, removing that entry
+    /// and defaulting to `Live` when absent so sibling redirects (`L1`/`L2`)
+    /// never steal each other's observation and non-Fetch commits never inherit
+    /// an earlier cached or recorded observation (ADR 0123).
+    pub(crate) fn take_navigation_observation(
+        &self,
+        loader: Option<&str>,
+    ) -> NavigationObservation {
+        let Some(loader) = loader else {
+            return NavigationObservation::Live;
+        };
         self.held().map_or(NavigationObservation::Live, |state| {
-            std::mem::replace(
-                &mut *lock(&state.navigation_observation),
-                NavigationObservation::Live,
-            )
+            let mut observations = lock(&state.navigation_observations);
+            observations
+                .iter()
+                .position(|(id, _)| id == loader)
+                .and_then(|pos| observations.remove(pos))
+                .map_or(NavigationObservation::Live, |(_, obs)| obs)
         })
     }
 
@@ -2785,7 +2812,7 @@ impl PageInterception {
             state.has_hook_blocks.store(false, Ordering::Release);
             lock(&state.pending_cache).take();
             state.navigation_cache_hit.store(false, Ordering::Release);
-            *lock(&state.navigation_observation) = NavigationObservation::Live;
+            lock(&state.navigation_observations).clear();
             lock(&state.set_cookie_headers).clear();
             lock(&state.discovery).take();
         }

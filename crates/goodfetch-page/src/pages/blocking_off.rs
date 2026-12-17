@@ -159,7 +159,6 @@ impl Pages {
             Destination::Reload | Destination::Back | Destination::Forward => Destination::Reload,
         };
         let lists_off = page.owner.interception().lists_off();
-        page.owner.interception().clear_navigation_observation();
         let navigated = page
             .life
             .call(
@@ -332,7 +331,6 @@ impl Pages {
         };
         let deadline = page.driver.navigation_deadline(first.timeout)?;
         let lists_off = page.owner.interception().lists_off();
-        page.owner.interception().clear_navigation_observation();
         let navigated = page
             .life
             .call(

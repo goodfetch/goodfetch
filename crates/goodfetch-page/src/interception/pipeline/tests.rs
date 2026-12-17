@@ -252,7 +252,7 @@ fn page_context_with_options(
         scriptlets: None,
         retrying: AtomicBool::new(false),
         navigation_cache_hit: AtomicBool::new(false),
-        navigation_observation: Mutex::new(crate::interception::NavigationObservation::Live),
+        navigation_observations: Mutex::new(std::collections::VecDeque::new()),
         lists_blocked: AtomicU64::new(0),
         lists_blocked_wall: AtomicU64::new(0),
         removed_fields: std::sync::atomic::AtomicU16::new(0),
@@ -1281,7 +1281,7 @@ fn clean_non_fetch_state(
         scriptlets: None,
         retrying: AtomicBool::new(false),
         navigation_cache_hit: AtomicBool::new(false),
-        navigation_observation: Mutex::new(crate::interception::NavigationObservation::Live),
+        navigation_observations: Mutex::new(std::collections::VecDeque::new()),
         lists_blocked: AtomicU64::new(0),
         lists_blocked_wall: AtomicU64::new(0),
         removed_fields: std::sync::atomic::AtomicU16::new(0),
@@ -3557,7 +3557,7 @@ fn proxy_permit_service_worker_carried_navigation_withholds_without_gate() {
             scriptlets: None,
             retrying: AtomicBool::new(false),
             navigation_cache_hit: AtomicBool::new(false),
-            navigation_observation: Mutex::new(crate::interception::NavigationObservation::Live),
+            navigation_observations: Mutex::new(std::collections::VecDeque::new()),
             lists_blocked: AtomicU64::new(0),
             lists_blocked_wall: AtomicU64::new(0),
             removed_fields: std::sync::atomic::AtomicU16::new(0),
@@ -3826,7 +3826,7 @@ fn build_sw_carried_fixture(
         scriptlets: None,
         retrying: AtomicBool::new(false),
         navigation_cache_hit: AtomicBool::new(false),
-        navigation_observation: Mutex::new(crate::interception::NavigationObservation::Live),
+        navigation_observations: Mutex::new(std::collections::VecDeque::new()),
         lists_blocked: AtomicU64::new(0),
         lists_blocked_wall: AtomicU64::new(0),
         removed_fields: std::sync::atomic::AtomicU16::new(0),
@@ -5048,6 +5048,21 @@ fn proxy_permit_sw_carried_route_override_fulfill_and_abort() {
     });
 }
 
+/// Reads the observation currently recorded for `network_id` on `state`
+/// without consuming it, defaulting to `Live`.
+fn peek_observation(
+    state: &PageState,
+    network_id: &str,
+) -> crate::interception::NavigationObservation {
+    lock(&state.navigation_observations)
+        .iter()
+        .find(|(id, _)| id == network_id)
+        .map_or(
+            crate::interception::NavigationObservation::Live,
+            |(_, obs)| *obs,
+        )
+}
+
 /// Regression for #4900 (B1): during browser-tier WARC replay, routed
 /// `route.fetch()` (`fetch_from_recording`) and `route.fulfill()`
 /// (`note_routed_document_date`) must record the WARC/HTTP observation
@@ -5129,7 +5144,7 @@ fn routed_replay_navigation_preserves_recorded_and_fulfilled_observation_time() 
             );
             assert!(routed.is_none());
             assert_eq!(
-                *lock(&ctx.state.navigation_observation),
+                peek_observation(&ctx.state, "n-dated"),
                 NavigationObservation::At(expected_dated),
                 "dated WARC route.fetch() must record recorded_at instead of Live"
             );
@@ -5143,7 +5158,7 @@ fn routed_replay_navigation_preserves_recorded_and_fulfilled_observation_time() 
             ctx.note_routed_document_date(&held_dated, &undated_fulfill, true)
                 .await;
             assert_eq!(
-                *lock(&ctx.state.navigation_observation),
+                peek_observation(&ctx.state, "n-dated"),
                 NavigationObservation::At(expected_dated),
                 "post-fetch route.fulfill() without Date must keep WARC recorded_at"
             );
@@ -5169,14 +5184,14 @@ fn routed_replay_navigation_preserves_recorded_and_fulfilled_observation_time() 
                 "undated fetch_from_recording failed: {reply:?}"
             );
             assert_eq!(
-                *lock(&ctx.state.navigation_observation),
+                peek_observation(&ctx.state, "n-undated"),
                 NavigationObservation::Unknown,
                 "undated WARC route.fetch() must set Unknown, not Live"
             );
 
             // 4. Direct `route.fulfill()` during replay with HTTP `Date` sets `At(http_date)`.
             ctx.state
-                .note_navigation_observation(NavigationObservation::Live);
+                .note_navigation_observation(Some("n-dated"), NavigationObservation::Live);
             let mut dated_headers = BTreeMap::new();
             dated_headers.insert("Date".to_owned(), fulfilled_str.to_owned());
             let dated_fulfill = super::Fulfillment {
@@ -5189,7 +5204,7 @@ fn routed_replay_navigation_preserves_recorded_and_fulfilled_observation_time() 
                 ack_command(&mut played, "Page.addScriptToEvaluateOnNewDocument"),
             );
             assert_eq!(
-                *lock(&ctx.state.navigation_observation),
+                peek_observation(&ctx.state, "n-dated"),
                 NavigationObservation::At(expected_fulfilled),
                 "direct replayed route.fulfill() with Date must set At(http_date)"
             );
@@ -5199,20 +5214,21 @@ fn routed_replay_navigation_preserves_recorded_and_fulfilled_observation_time() 
             ctx.note_routed_document_date(&held_undated, &undated_fulfill, false)
                 .await;
             assert_eq!(
-                *lock(&ctx.state.navigation_observation),
+                peek_observation(&ctx.state, "n-undated"),
                 NavigationObservation::Unknown,
                 "direct replayed route.fulfill() without Date must set Unknown"
             );
 
             // 6. Live (non-replaying) `route.fulfill()` resets prior cached `At(t)` to `Live`.
-            live_ctx
-                .state
-                .note_navigation_observation(NavigationObservation::At(expected_dated));
+            live_ctx.state.note_navigation_observation(
+                Some("n-dated"),
+                NavigationObservation::At(expected_dated),
+            );
             live_ctx
                 .note_routed_document_date(&held_dated, &undated_fulfill, false)
                 .await;
             assert_eq!(
-                *lock(&live_ctx.state.navigation_observation),
+                peek_observation(&live_ctx.state, "n-dated"),
                 NavigationObservation::Live,
                 "live route.fulfill() after cached hop must reset observation to Live"
             );
@@ -5331,7 +5347,7 @@ fn served_from_cache_resets_observation_on_live_hop_after_cached_redirect() {
         assert!(served.unwrap(), "cached 302 must be served from cache");
         assert!(
             matches!(
-                *lock(&h.context.state.navigation_observation),
+                peek_observation(&h.context.state, "n-redir"),
                 NavigationObservation::At(_)
             ),
             "cached 302 hop must set NavigationObservation::At(T1)"
@@ -5356,7 +5372,7 @@ fn served_from_cache_resets_observation_on_live_hop_after_cached_redirect() {
         );
         assert!(!served.unwrap(), "uncached live hop must go to network");
         assert_eq!(
-            *lock(&h.context.state.navigation_observation),
+            peek_observation(&h.context.state, "n-redir"),
             NavigationObservation::Live,
             "live hop after cached 302 must reset observation to Live"
         );
@@ -5365,7 +5381,7 @@ fn served_from_cache_resets_observation_on_live_hop_after_cached_redirect() {
         let t1 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_772_000_000);
         h.context
             .state
-            .note_navigation_observation(NavigationObservation::At(t1));
+            .note_navigation_observation(Some("n-stale"), NavigationObservation::At(t1));
         let held_stale = Held {
             paused: send_paused(
                 &h.cdp,
@@ -5384,7 +5400,7 @@ fn served_from_cache_resets_observation_on_live_hop_after_cached_redirect() {
         );
         assert!(!served.unwrap(), "stale hop must send conditional request");
         assert_eq!(
-            *lock(&h.context.state.navigation_observation),
+            peek_observation(&h.context.state, "n-stale"),
             NavigationObservation::Live,
             "stale hop before 304 must reset prior cached observation to Live"
         );
@@ -5400,7 +5416,7 @@ fn served_from_cache_resets_observation_on_live_hop_after_cached_redirect() {
         );
         uncached_ctx
             .state
-            .note_navigation_observation(NavigationObservation::At(t1));
+            .note_navigation_observation(Some("n-uncached"), NavigationObservation::At(t1));
         let held_uncached = Held {
             paused: send_paused(
                 &h.cdp,
@@ -5420,7 +5436,7 @@ fn served_from_cache_resets_observation_on_live_hop_after_cached_redirect() {
                 .unwrap()
         );
         assert_eq!(
-            *lock(&uncached_ctx.state.navigation_observation),
+            peek_observation(&uncached_ctx.state, "n-uncached"),
             NavigationObservation::Live,
             "cache-bypassed hop after prior cached hop must reset observation to Live"
         );
@@ -5515,7 +5531,7 @@ fn serve_paths_write_observation_before_fulfill_and_abort_or_fail_resets_live() 
                 assert_eq!(fulfill["method"], "Fetch.fulfillRequest");
                 assert!(
                     matches!(
-                        *lock(&state.navigation_observation),
+                        peek_observation(&state, "n-fresh"),
                         NavigationObservation::At(_)
                     ),
                     "serve_fresh_hit must set NavigationObservation::At before Fetch.fulfillRequest completes"
@@ -5530,7 +5546,6 @@ fn serve_paths_write_observation_before_fulfill_and_abort_or_fail_resets_live() 
         assert!(served.unwrap());
 
         // 2. `serve_revalidated_hit` writes observation + cache_hit BEFORE `Fetch.fulfillRequest` replies.
-        state.note_navigation_observation(NavigationObservation::Live);
         state.navigation_cache_hit.store(false, Ordering::Release);
         let paused_reval = send_paused(
             &h.cdp,
@@ -5554,7 +5569,7 @@ fn serve_paths_write_observation_before_fulfill_and_abort_or_fail_resets_live() 
                 let fulfill = h.played.command().await;
                 assert_eq!(fulfill["method"], "Fetch.fulfillRequest");
                 assert_eq!(
-                    *lock(&state.navigation_observation),
+                    peek_observation(&state, "n-reval"),
                     NavigationObservation::At(t2),
                     "serve_revalidated_hit must set NavigationObservation::At(t2) before Fetch.fulfillRequest completes"
                 );
@@ -5567,8 +5582,8 @@ fn serve_paths_write_observation_before_fulfill_and_abort_or_fail_resets_live() 
         );
         assert!(answered);
 
-        // 3. `Answer::Abort` after a main-frame routed fetch resets `navigation_observation` to `Live`.
-        state.note_navigation_observation(NavigationObservation::At(t1));
+        // 3. `Answer::Abort` after a main-frame routed fetch resets `n-abort` to `Live`.
+        state.note_navigation_observation(Some("n-abort"), NavigationObservation::At(t1));
         let mut held_abort = Held {
             paused: send_paused(
                 &h.cdp,
@@ -5593,7 +5608,7 @@ fn serve_paths_write_observation_before_fulfill_and_abort_or_fail_resets_live() 
                 let fail = h.played.command().await;
                 assert_eq!(fail["method"], "Fetch.failRequest");
                 assert_eq!(
-                    *lock(&state.navigation_observation),
+                    peek_observation(&state, "n-abort"),
                     NavigationObservation::Live,
                     "Answer::Abort must reset navigation_observation to Live before Fetch.failRequest"
                 );
@@ -5602,8 +5617,8 @@ fn serve_paths_write_observation_before_fulfill_and_abort_or_fail_resets_live() 
         );
         assert!(reply.is_ok());
 
-        // 4. Route handler failure (`ended` `Err(Failed)`) resets `navigation_observation` to `Live`.
-        state.note_navigation_observation(NavigationObservation::Unknown);
+        // 4. Route handler failure (`ended` `Err(Failed)`) resets `n-fail` to `Live`.
+        state.note_navigation_observation(Some("n-fail"), NavigationObservation::Unknown);
         let held_fail = Held {
             paused: send_paused(
                 &h.cdp,
@@ -5638,7 +5653,7 @@ fn serve_paths_write_observation_before_fulfill_and_abort_or_fail_resets_live() 
                 let fail = h.played.command().await;
                 assert_eq!(fail["method"], "Fetch.failRequest");
                 assert_eq!(
-                    *lock(&state.navigation_observation),
+                    peek_observation(&state, "n-fail"),
                     NavigationObservation::Live,
                     "failed main-frame route handler must reset navigation_observation to Live before Fetch.failRequest"
                 );
@@ -5646,7 +5661,60 @@ fn serve_paths_write_observation_before_fulfill_and_abort_or_fail_resets_live() 
             }
         );
 
-        // 5. `serve_recorded` (dated and undated WARC replay) sets observation BEFORE `Fetch.fulfillRequest`.
+        // 5. Blocked/refused Hop 2 on same `network_id` after cached 302 Hop 1 clears
+        //    `n-redir` before early refusal in `send_on`, and `Taken::Refused` clears too.
+        state.note_navigation_observation(Some("n-redir"), NavigationObservation::At(t1));
+        let held_refused_hop2 = Held {
+            paused: send_paused(
+                &h.cdp,
+                &mut h.played,
+                paused_request_params("r-redir-2", "n-redir", "ftp://site.test/hop2"),
+            )
+            .await,
+            overrides: Overrides::default(),
+            navigation: true,
+            own_fetch: false,
+        };
+        let (hop2_res, ()) = tokio::join!(h.context.send_on(&held_refused_hop2, false), async {
+            let fail = h.played.command().await;
+            assert_eq!(fail["method"], "Fetch.failRequest");
+            assert_eq!(
+                peek_observation(&state, "n-redir"),
+                NavigationObservation::Live,
+                "refused Hop 2 after cached 302 must clear prior observation before Fetch.failRequest"
+            );
+            assert!(h.played.send(&[answer(&fail, json!({}))]).await);
+        });
+        assert!(hop2_res.is_err(), "disallowed Hop 2 must be refused");
+
+        state.note_navigation_observation(Some("n-taken-ref"), NavigationObservation::Unknown);
+        let held_taken_refused = Held {
+            paused: send_paused(
+                &h.cdp,
+                &mut h.played,
+                paused_request_params("r-taken-ref", "n-taken-ref", "https://site.test/ref"),
+            )
+            .await,
+            overrides: Overrides::default(),
+            navigation: true,
+            own_fetch: false,
+        };
+        let ((), ()) = tokio::join!(
+            h.context
+                .send_on_fetched(&held_taken_refused, &Taken::Refused, None),
+            async {
+                let fail = h.played.command().await;
+                assert_eq!(fail["method"], "Fetch.failRequest");
+                assert_eq!(
+                    peek_observation(&state, "n-taken-ref"),
+                    NavigationObservation::Live,
+                    "Taken::Refused must clear observation to Live before Fetch.failRequest"
+                );
+                assert!(h.played.send(&[answer(&fail, json!({}))]).await);
+            }
+        );
+
+        // 6. `serve_recorded` (dated and undated WARC replay) sets observation BEFORE `Fetch.fulfillRequest`.
         let replayed = Arc::new(
             Replayed::empty(Masks::new())
                 .with_saved_document(
@@ -5703,7 +5771,7 @@ fn serve_paths_write_observation_before_fulfill_and_abort_or_fail_resets_live() 
                 assert_eq!(fulfill["method"], "Fetch.fulfillRequest");
                 assert!(
                     matches!(
-                        *lock(&replay_state.navigation_observation),
+                        peek_observation(&replay_state, "n-rec-1"),
                         NavigationObservation::At(_)
                     ),
                     "dated serve_recorded must set NavigationObservation::At before Fetch.fulfillRequest completes"
@@ -5731,7 +5799,7 @@ fn serve_paths_write_observation_before_fulfill_and_abort_or_fail_resets_live() 
                 let fulfill = h.played.command().await;
                 assert_eq!(fulfill["method"], "Fetch.fulfillRequest");
                 assert_eq!(
-                    *lock(&replay_state.navigation_observation),
+                    peek_observation(&replay_state, "n-rec-2"),
                     NavigationObservation::Unknown,
                     "undated serve_recorded must set NavigationObservation::Unknown before Fetch.fulfillRequest completes"
                 );
@@ -5739,6 +5807,15 @@ fn serve_paths_write_observation_before_fulfill_and_abort_or_fail_resets_live() 
             }
         );
         assert!(served.unwrap());
+        // Both `n-rec-1` and `n-rec-2` remain independently preserved under their own keys!
+        assert!(matches!(
+            peek_observation(&replay_state, "n-rec-1"),
+            NavigationObservation::At(_)
+        ));
+        assert_eq!(
+            peek_observation(&replay_state, "n-rec-2"),
+            NavigationObservation::Unknown
+        );
 
         (h, ())
     });

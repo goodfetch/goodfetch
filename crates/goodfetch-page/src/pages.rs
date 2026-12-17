@@ -1900,7 +1900,7 @@ impl BrowserPages for Opener {
                     return Err(error);
                 }
             };
-            let (response, body, forwarded) = match opened {
+            let (response, body, forwarded, observation) = match opened {
                 browser_fetch::Opened::Ready { fetched, forwarded } => {
                     let body = finish_hop_body(
                         &self.pages.sessions,
@@ -1910,7 +1910,7 @@ impl BrowserPages for Opener {
                         fetched.body,
                     )
                     .await;
-                    (fetched.response, body, forwarded)
+                    (fetched.response, body, forwarded, fetched.observation)
                 }
                 browser_fetch::Opened::Paused {
                     response,
@@ -1928,6 +1928,7 @@ impl BrowserPages for Opener {
                         },
                     ))),
                     forwarded,
+                    crate::page_value::FetchObservation::Live,
                 ),
             };
             let headers = response
@@ -1945,6 +1946,7 @@ impl BrowserPages for Opener {
                 headers,
                 body,
                 forwarded,
+                observation,
             })
         })
     }
@@ -2378,7 +2380,6 @@ impl Pages {
         let blocked_before = page.owner.interception().lists_blocked();
         let applied_scriptlets = prepare_navigation_scriptlets(&page, destination).await;
         page.owner.interception().clear_navigation_cache_hit();
-        page.owner.interception().clear_navigation_observation();
         if navigating == Navigating::Program
             && let Err(error) = page.sending(destination.operation()).await
         {

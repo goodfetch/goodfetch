@@ -714,6 +714,17 @@ pub struct EngineFetch {
     pub reuse: ReleaseOptions,
 }
 
+/// When a [`BrowserPages::fetch`] response was originally observed (ADR 0123):
+/// live (captured from the Run's clock), preserved from a Response recording,
+/// or explicitly unknown (e.g. a WARC entry lacking a date).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FetchObservation {
+    #[default]
+    Live,
+    At(std::time::SystemTime),
+    Unknown,
+}
+
 /// What [`BrowserPages::fetch`] answers: the response head and its body,
 /// its content codings decoded by the browser.
 #[derive(Debug)]
@@ -729,6 +740,8 @@ pub struct EngineFetched {
     /// Whether an HTTP or HTTPS forward proxy forwarded this response itself
     /// (an `http:` URL not bypassed by `proxy.bypass` and not over SOCKS).
     pub forwarded: bool,
+    /// When the response was originally observed (ADR 0123).
+    pub observation: FetchObservation,
 }
 
 /// Driver backing a [`PendingBody`], owned by `pages` so `page_value` stays

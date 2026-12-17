@@ -990,8 +990,10 @@ impl PageContext {
             }
             (Answer::Abort(reason), _) => {
                 if held.navigation {
-                    self.state
-                        .note_navigation_observation(super::NavigationObservation::Live);
+                    self.state.note_navigation_observation(
+                        held.paused.network_id().map(NetworkId::as_str),
+                        super::NavigationObservation::Live,
+                    );
                 }
                 if let Stage::Fetched {
                     carried: Some(page),
@@ -1271,6 +1273,12 @@ impl PageContext {
                     .await;
             }
             Taken::Refused => {
+                if held.navigation {
+                    self.state.note_navigation_observation(
+                        held.paused.network_id().map(NetworkId::as_str),
+                        super::NavigationObservation::Live,
+                    );
+                }
                 if let Some(page) = carried {
                     page.navigation.release_hop();
                 }
@@ -1291,8 +1299,10 @@ impl PageContext {
         match (ended, stage) {
             (Err(ClientRequestError::Failed { message, .. }), _) => {
                 if held.navigation {
-                    self.state
-                        .note_navigation_observation(super::NavigationObservation::Live);
+                    self.state.note_navigation_observation(
+                        held.paused.network_id().map(NetworkId::as_str),
+                        super::NavigationObservation::Live,
+                    );
                 }
                 if let Stage::Fetched {
                     carried: Some(page),
@@ -1421,6 +1431,15 @@ impl PageContext {
     }
 
     async fn send_on(&self, held: &Held, fetch: bool) -> Result<(), CallError> {
+        // Clear any observation left by a prior cached/recorded 3xx redirect
+        // hop on this same `network_id` before any early refusal, block, or
+        // stand-in can return (ADR 0123).
+        if held.navigation {
+            self.state.note_navigation_observation(
+                held.paused.network_id().map(NetworkId::as_str),
+                super::NavigationObservation::Live,
+            );
+        }
         if !held.navigation && self.state.blocked_by_hook(held.url()) {
             return Err(self.blocked(held).await);
         }
@@ -1463,13 +1482,7 @@ impl PageContext {
                 // Step 5: the Response cache and a replaying Run's Response
                 // recording, before the gate and the proxy, since a response
                 // served here sends no request. Secret-bearing requests bypass
-                // the Response cache. Reset any observation left by a prior
-                // cached/recorded redirect hop before this hop goes live or
-                // consults the cache.
-                if held.navigation {
-                    self.state
-                        .note_navigation_observation(super::NavigationObservation::Live);
-                }
+                // the Response cache.
                 if !fetch
                     && own_secrets.is_none()
                     && self.served_from_cache(held, &mut command).await?
@@ -2234,6 +2247,10 @@ impl PageContext {
         self.refused_by_relay(failed);
         lock(&self.carried_redirects).remove(failed.network_id());
         lock(&self.in_flight_requests).remove(failed.network_id());
+        self.state.note_navigation_observation(
+            Some(failed.network_id()),
+            super::NavigationObservation::Live,
+        );
     }
 
     /// Leaves for the waiting navigation, or the page's next call, the
@@ -3520,14 +3537,15 @@ impl PageContext {
     }
 
     /// Answers the request `id` with `status`, `headers`, each as given,
-    /// and pre-encoded Base64 `body` (C5-7, #1895).
+    /// and pre-encoded Base64 `body` (C5-7, #1895): whether the browser
+    /// accepted the fulfillment.
     async fn fulfill_encoded(
         &self,
         id: &PausedId,
         status: u16,
         headers: Vec<Header>,
         body: String,
-    ) {
+    ) -> bool {
         let fulfilled = self
             .cdp
             .fulfill(Fulfill {
@@ -3539,14 +3557,22 @@ impl PageContext {
             .await;
         if let Err(failure) = fulfilled {
             tracing::debug!(?failure, "a paused request went before it was fulfilled");
+            return false;
         }
+        true
     }
 
     /// Answers the request `id` with `status`, `headers`, each as given,
-    /// and `body`.
-    async fn fulfill_whole(&self, id: &PausedId, status: u16, headers: Vec<Header>, body: &[u8]) {
+    /// and `body`: whether the browser accepted the fulfillment.
+    async fn fulfill_whole(
+        &self,
+        id: &PausedId,
+        status: u16,
+        headers: Vec<Header>,
+        body: &[u8],
+    ) -> bool {
         self.fulfill_encoded(id, status, headers, BASE64.encode(body))
-            .await;
+            .await
     }
 
     /// Lets the response paused at `id` go on as it came.

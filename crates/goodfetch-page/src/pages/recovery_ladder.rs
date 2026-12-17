@@ -700,7 +700,6 @@ impl Pages {
                 .await;
         }
         let reload_target = destination;
-        page.owner.interception().clear_navigation_observation();
         let page_navigation::NavigationArrived {
             arrived,
             read_encoding,

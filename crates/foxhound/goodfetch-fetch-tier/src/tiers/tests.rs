@@ -2283,6 +2283,7 @@ impl goodfetch_page::page_value::BrowserPages for OversizedDomPages {
                 headers: Vec::new(),
                 body: goodfetch_page::page_value::FetchedBody::Whole(Vec::new()),
                 forwarded: false,
+                observation: goodfetch_page::page_value::FetchObservation::Live,
             },
         )))
     }
@@ -2478,6 +2479,7 @@ impl goodfetch_page::page_value::BrowserPages for RecordingReadPages {
                 headers: Vec::new(),
                 body: goodfetch_page::page_value::FetchedBody::Whole(Vec::new()),
                 forwarded: false,
+                observation: goodfetch_page::page_value::FetchObservation::Live,
             },
         )))
     }
@@ -2756,6 +2758,7 @@ impl goodfetch_page::page_value::BrowserPages for RecordingClassifyPages {
                 headers: Vec::new(),
                 body: goodfetch_page::page_value::FetchedBody::Whole(Vec::new()),
                 forwarded: false,
+                observation: goodfetch_page::page_value::FetchObservation::Live,
             },
         )))
     }

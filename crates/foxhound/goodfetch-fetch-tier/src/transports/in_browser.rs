@@ -23,13 +23,16 @@ use bytes::Bytes;
 use goodfetch_engine::CallContext;
 use goodfetch_engine::egress::{self, Judgment, Policy, RequestKind};
 use goodfetch_page::page_value::{
-    BrowserPages, EngineFetch, FetchedBody, PageValue, PooledSession, ReleaseOptions,
+    BrowserPages, EngineFetch, FetchObservation, FetchedBody, PageValue, PooledSession,
+    ReleaseOptions,
 };
 use goodfetch_protocol::foxhound::fetch::FetchTier;
+use goodfetch_protocol::foxhound::provenance::ResponseOrigin;
 use goodfetch_protocol::run::RunId;
 
 use crate::driver::{
-    Body, CallFailure, Finishing, Hop, Reuse, Sending, Sent, Transport, TransportFailure,
+    Body, CallFailure, Finishing, Hop, ObservationTime, Reuse, Sending, Sent, Transport,
+    TransportFailure,
 };
 
 /// Browser-fetch, sending from the browser context of one pool Session.
@@ -92,29 +95,50 @@ impl Transport for BrowserFetch {
                 )
                 .await
                 .map_err(|error| TransportFailure::Browser(CallFailure(error)))?;
-            Ok(Sent {
-                status: fetched.status,
-                headers: fetched.headers.into_iter().collect(),
-                body: Box::new(Handed(Some(fetched.body))),
-                reused: false,
-                decoded: true,
-                certificate_exception: None,
-                custom_tls: false,
-                origin: None,
-                forwarded: fetched.forwarded,
-            })
+            Ok(sent_from_engine_fetched(fetched))
         })
+    }
+}
+
+/// Converts an [`EngineFetched`] from Collie's `browser_fetch` tier into a
+/// driver [`Sent`], preserving any Response recording observation time and
+/// origin on the handed body (ADR 0123).
+fn sent_from_engine_fetched(fetched: goodfetch_page::page_value::EngineFetched) -> Sent {
+    let (observation, origin) = match fetched.observation {
+        FetchObservation::Live => (ObservationTime::Live, None),
+        FetchObservation::At(recorded_at) => (
+            ObservationTime::At(recorded_at),
+            Some(ResponseOrigin::ResponseRecording { recorded_at }),
+        ),
+        FetchObservation::Unknown => (ObservationTime::Unknown, None),
+    };
+    Sent {
+        status: fetched.status,
+        headers: fetched.headers.into_iter().collect(),
+        body: Box::new(Handed {
+            body: Some(fetched.body),
+            observation,
+        }),
+        reused: false,
+        decoded: true,
+        certificate_exception: None,
+        custom_tls: false,
+        origin,
+        forwarded: fetched.forwarded,
     }
 }
 
 /// A body the browser handed over whole, cut, or still paused at its response
 /// stage until read or aborted (issue 1632).
-struct Handed(Option<FetchedBody>);
+struct Handed {
+    body: Option<FetchedBody>,
+    observation: ObservationTime,
+}
 
 impl Body for Handed {
     fn chunk(&mut self) -> Sending<'_, Option<Bytes>> {
         Box::pin(async move {
-            let body = match self.0.take() {
+            let body = match self.body.take() {
                 None => return Ok(None),
                 Some(FetchedBody::Pending(pending)) => pending
                     .read()
@@ -135,9 +159,123 @@ impl Body for Handed {
 
     fn abort(&mut self) -> Finishing<'_> {
         Box::pin(async move {
-            if let Some(FetchedBody::Pending(pending)) = self.0.take() {
+            if let Some(FetchedBody::Pending(pending)) = self.body.take() {
                 pending.abort().await;
             }
         })
+    }
+
+    fn observation_time(&self) -> ObservationTime {
+        self.observation
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use goodfetch_engine::clock::Clock;
+    use goodfetch_engine::deadline::Deadline;
+    use goodfetch_engine::response_limits::Limits;
+    use goodfetch_page::page_value::{EngineFetched, FetchObservation, FetchedBody};
+    use goodfetch_protocol::foxhound::fetch::FetchTier;
+    use goodfetch_protocol::foxhound::provenance::ResponseOrigin;
+    use goodfetch_protocol::settings::{SettingsLayer, TIMEOUT_FIRST_BYTE, TIMEOUT_NAVIGATION};
+    use url::Url;
+
+    use super::sent_from_engine_fetched;
+    use crate::driver::{FetchBounds, Hop, Reuse, Sending, Sent, Transport, fetch};
+
+    struct HandedTransport(FetchObservation);
+
+    impl Transport for HandedTransport {
+        fn tier(&self) -> FetchTier {
+            FetchTier::BrowserFetch
+        }
+
+        fn send<'a>(&'a self, hop: &'a Hop, _reuse: Reuse) -> Sending<'a, Sent> {
+            let url = hop.url.to_string();
+            let observation = self.0;
+            Box::pin(async move {
+                Ok(sent_from_engine_fetched(EngineFetched {
+                    url,
+                    status: 200,
+                    headers: vec![("content-type".to_owned(), "text/html".to_owned())],
+                    body: FetchedBody::Whole(b"<p>browser-fetch</p>".to_vec()),
+                    forwarded: false,
+                    observation,
+                }))
+            })
+        }
+    }
+
+    /// Regression for #4900 (R4 B1): `BrowserFetch` (`sent_from_engine_fetched`
+    /// + `Handed::observation_time`) propagates `FetchObservation::At(recorded_at)`
+    /// and `Unknown` into `driver::fetch`'s `Fetched.observed_at` (and
+    /// `ResponseOrigin::ResponseRecording`) without leaking `clock.wall()`.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tokio::test drives in-memory Handed body with deterministic Clock::paused()"
+    )]
+    #[tokio::test]
+    async fn browser_fetch_transport_preserves_observation_time_through_handed_body() {
+        let live_now = UNIX_EPOCH + Duration::from_hours(500_000);
+        let recorded_at = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let clock = Clock::paused(live_now);
+        let bounds = FetchBounds {
+            first_byte: Deadline::given(&TIMEOUT_FIRST_BYTE, 30_000, SettingsLayer::Run),
+            navigation: Deadline::given(&TIMEOUT_NAVIGATION, 30_000, SettingsLayer::Run),
+            limits: Limits::default(),
+        };
+        let hop = Hop::get(Url::parse("https://example.test/observed").unwrap());
+
+        let dated = fetch(
+            &HandedTransport(FetchObservation::At(recorded_at)),
+            &hop,
+            &bounds,
+            &clock,
+        )
+        .await
+        .expect("dated browser_fetch succeeds");
+        assert_eq!(
+            dated.observed_at,
+            Some(recorded_at),
+            "dated browser_fetch replay must preserve recorded_at, not clock.wall()"
+        );
+        assert_eq!(
+            dated.origin,
+            Some(ResponseOrigin::ResponseRecording { recorded_at }),
+        );
+
+        let undated = fetch(
+            &HandedTransport(FetchObservation::Unknown),
+            &hop,
+            &bounds,
+            &clock,
+        )
+        .await
+        .expect("undated browser_fetch succeeds");
+        assert_eq!(
+            undated.observed_at, None,
+            "undated browser_fetch replay must return None, never clock.wall()"
+        );
+        assert_eq!(undated.origin, None);
+
+        let live = fetch(
+            &HandedTransport(FetchObservation::Live),
+            &hop,
+            &bounds,
+            &clock,
+        )
+        .await
+        .expect("live browser_fetch succeeds");
+        let live_observed = live
+            .observed_at
+            .expect("live browser_fetch must resolve via clock");
+        assert!(
+            live_observed >= live_now && live_observed < live_now + Duration::from_secs(60),
+            "live browser_fetch observation {live_observed:?} should be near {live_now:?}"
+        );
+        assert_eq!(live.origin, None);
     }
 }

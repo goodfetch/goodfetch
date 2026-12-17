@@ -220,7 +220,7 @@ fn attempt_refetch_refreshes_cached_observation_to_live_clock() {
 
             // Initial cached navigation observation at T1.
             let clock = live.run.identity.clock();
-            state.note_navigation_observation(NavigationObservation::At(t1));
+            state.note_navigation_observation(Some("loader-cached"), NavigationObservation::At(t1));
             owner.record_navigation_observation(&clock, Some("loader-cached"));
             assert_eq!(owner.observed_at(&clock), Some(t1));
 

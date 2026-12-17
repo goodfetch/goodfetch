@@ -42,9 +42,9 @@ mod markup;
 pub(super) use css::rewrite_css_text;
 use markup::{
     decoded_attr, extract_pi_href, handle_anchor, handle_img_or_source, handle_meta,
-    handle_removed_element, href_attr_names, is_dangerous_scheme, normalized_scheme,
-    record_stripped_srcset, rewrite_or_strip_attr, set_escaped_attr, strip_external_attr,
-    strip_universal_attrs, xml_local_name,
+    handle_removed_element, href_attr_names, is_dangerous_scheme, normalize_xml_cdata,
+    normalized_scheme, record_stripped_srcset, remove_element, rewrite_or_strip_attr,
+    set_escaped_attr, strip_external_attr, strip_universal_attrs, xml_local_name,
 };
 
 /// Maximum nesting depth when recursively sanitizing `<iframe srcdoc>`.
@@ -142,20 +142,26 @@ impl HtmlSanitizer {
         missing: &mut MissingCollector,
         depth: usize,
     ) -> Result<Vec<u8>, BuildFailure> {
-        let effective_base = self.extract_effective_base(input, doc_url, local_path)?;
+        let normalized = if doc_kind == DocumentKind::Svg {
+            normalize_xml_cdata(input)
+        } else {
+            Cow::Borrowed(input)
+        };
+        let effective_base = self.extract_effective_base(&normalized, doc_url, local_path)?;
         let state = Arc::new(Mutex::new(RewriteState {
             effective_base,
             local_path: local_path.to_owned(),
             ns: Arc::clone(ns),
             doc_kind,
             svg_depth: usize::from(doc_kind == DocumentKind::Svg),
+            math_depth: 0,
             missing: Vec::new(),
             style_stack: Vec::new(),
             depth,
             base: self.base.clone(),
             every: self.every.clone(),
         }));
-        let output = Arc::new(Mutex::new(Vec::with_capacity(input.len())));
+        let output = Arc::new(Mutex::new(Vec::with_capacity(normalized.len())));
 
         let mut settings = Settings::new_send()
             .with_strict(false)
@@ -197,7 +203,7 @@ impl HtmlSanitizer {
         let mut rewriter = HtmlRewriter::new(settings, move |bytes: &[u8]| {
             out_sink.lock().extend_from_slice(bytes);
         });
-        rewriter.write(input).map_err(|error| {
+        rewriter.write(&normalized).map_err(|error| {
             BuildFailure::Unreadable(format!("could not sanitize `{local_path}`: {error}"))
         })?;
         rewriter.end().map_err(|error| {
@@ -270,6 +276,7 @@ struct StyleFrame {
     full_css: String,
     xml_entities: bool,
     is_html_style: bool,
+    saw_non_rawtext: bool,
 }
 
 pub(super) struct RewriteState {
@@ -278,6 +285,7 @@ pub(super) struct RewriteState {
     pub(super) ns: Arc<Namespace>,
     doc_kind: DocumentKind,
     svg_depth: usize,
+    math_depth: usize,
     missing: Vec<(String, StaticResourceKind, StaticMissingReason)>,
     style_stack: Vec<StyleFrame>,
     depth: usize,
@@ -418,6 +426,7 @@ fn handle_comment(state: &Arc<Mutex<RewriteState>>, comment: &mut Comment<'_>) {
     {
         let mut guard = state.lock();
         if let Some(frame) = guard.style_stack.last_mut() {
+            frame.saw_non_rawtext = true;
             flush_style_node_buf(frame);
             if let Some(after_cdata) = text.strip_prefix("[CDATA[") {
                 let inner = after_cdata.strip_suffix("]]").unwrap_or(after_cdata);
@@ -485,6 +494,7 @@ fn flush_style_node_buf(frame: &mut StyleFrame) {
     let should_decode = text_type != Some(TextType::CDataSection)
         && (text_type == Some(TextType::Data) || frame.xml_entities);
     if should_decode {
+        frame.saw_non_rawtext = true;
         frame.full_css.push_str(&decode_text(&raw));
     } else {
         frame.full_css.push_str(&raw);
@@ -496,18 +506,24 @@ fn handle_document_text(state: &Arc<Mutex<RewriteState>>, chunk: &mut TextChunk<
     let Some(frame) = guard.style_stack.last_mut() else {
         return;
     };
+    let text_type = chunk.text_type();
+    if text_type != TextType::RawText {
+        frame.saw_non_rawtext = true;
+    }
     frame.node_buf.push_str(chunk.as_str());
-    let _ = frame
-        .node_text_type
-        .get_or_insert_with(|| chunk.text_type());
+    let _ = frame.node_text_type.get_or_insert(text_type);
     if chunk.last_in_text_node() {
         flush_style_node_buf(frame);
     }
     chunk.remove();
 }
 
-fn rewrite_buffered_style(state: &Arc<Mutex<RewriteState>>, mut frame: StyleFrame) -> String {
+fn rewrite_buffered_style(
+    state: &Arc<Mutex<RewriteState>>,
+    mut frame: StyleFrame,
+) -> (String, bool) {
     flush_style_node_buf(&mut frame);
+    let emit_as_html = frame.is_html_style && !frame.saw_non_rawtext;
     let (base, local_path, ns) = {
         let guard = state.lock();
         (
@@ -522,7 +538,7 @@ fn rewrite_buffered_style(state: &Arc<Mutex<RewriteState>>, mut frame: StyleFram
     for item in local_missing.into_vec() {
         guard.record_missing(item.url, item.kind, item.reason);
     }
-    rewritten
+    (rewritten, emit_as_html)
 }
 
 fn neutralize_html_style_close(css: &str) -> Cow<'_, str> {
@@ -542,8 +558,8 @@ fn neutralize_html_style_close(css: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-fn emit_style_before_end_tag(end_tag: &mut EndTag<'_>, rewritten: &str, is_html_style: bool) {
-    if is_html_style {
+fn emit_style_before_end_tag(end_tag: &mut EndTag<'_>, rewritten: &str, emit_as_html: bool) {
+    if emit_as_html {
         let safe = neutralize_html_style_close(rewritten);
         end_tag.before(&safe, ContentType::Html);
     } else {
@@ -557,9 +573,8 @@ fn handle_document_end(state: &Arc<Mutex<RewriteState>>, end: &mut DocumentEnd<'
         std::mem::take(&mut guard.style_stack)
     };
     for frame in remaining.into_iter().rev() {
-        let is_html_style = frame.is_html_style;
-        let rewritten = rewrite_buffered_style(state, frame);
-        if is_html_style {
+        let (rewritten, emit_as_html) = rewrite_buffered_style(state, frame);
+        if emit_as_html {
             let safe = neutralize_html_style_close(&rewritten);
             end.append(&safe, ContentType::Html);
         } else {
@@ -568,42 +583,95 @@ fn handle_document_end(state: &Arc<Mutex<RewriteState>>, end: &mut DocumentEnd<'
     }
 }
 
+fn track_foreign_depth(
+    state: &Arc<Mutex<RewriteState>>,
+    el: &mut Element<'_, '_>,
+    local: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    match local {
+        "svg" => {
+            state.lock().svg_depth += 1;
+            let end_state = Arc::clone(state);
+            el.on_end_tag(Box::new(move |_| {
+                let mut guard = end_state.lock();
+                guard.svg_depth = guard.svg_depth.saturating_sub(1);
+                Ok(())
+            }))?;
+        }
+        "math" => {
+            state.lock().math_depth += 1;
+            let end_state = Arc::clone(state);
+            el.on_end_tag(Box::new(move |_| {
+                let mut guard = end_state.lock();
+                guard.math_depth = guard.math_depth.saturating_sub(1);
+                Ok(())
+            }))?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn handle_element(
     state: &Arc<Mutex<RewriteState>>,
     el: &mut Element<'_, '_>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let raw_tag = el.tag_name().to_ascii_lowercase();
     let local = xml_local_name(&raw_tag);
+    let is_xml_self_closing = state.lock().doc_kind == DocumentKind::Svg && el.is_self_closing();
+    let is_empty_element = !el.can_have_content() || is_xml_self_closing;
 
     // 1. Completely remove active/base/noscript/SMIL elements (matched by local name).
-    if handle_removed_element(state, el, local) {
+    if handle_removed_element(state, el, local, is_xml_self_closing) {
         return Ok(());
     }
 
-    // Track inline `<svg>` / `<*:svg>` depth for SVG `<style>` and `href` handling.
-    if local == "svg" && !el.is_self_closing() {
-        state.lock().svg_depth += 1;
-        let end_state = Arc::clone(state);
-        el.on_end_tag(Box::new(move |_| {
-            let mut guard = end_state.lock();
-            guard.svg_depth = guard.svg_depth.saturating_sub(1);
-            Ok(())
-        }))?;
-    }
-
-    // Buffer full `<style>` / `<*:style>` contents across text/CDATA/comment chunks.
-    if local == "style" && !el.is_self_closing() {
-        enter_style_element(state, el, &raw_tag)?;
+    // Track inline `<svg>` / `<math>` depth and buffer `<style>` contents.
+    if !is_empty_element {
+        track_foreign_depth(state, el, local)?;
+        if local == "style" {
+            enter_style_element(state, el, &raw_tag)?;
+        }
     }
 
     // 2. Strip inline event handlers (`on*`), `ping`, `attributionsrc`,
     //    neutralize inline `style="..."`, and sanitize SVG presentation `url()`.
     strip_universal_attrs(state, el);
 
-    // 3. Tag-specific link/asset/frame/form/SVG rewriting (matched by XML local name).
-    let in_svg = {
+    // 3. Tag-specific link/asset/frame/form/SVG/MathML rewriting (matched by XML local name).
+    rewrite_tag_specific_attrs(state, el, &raw_tag, local, is_xml_self_closing)?;
+
+    // Legacy `background` attribute on `<body>`/`<table>`/`<td>`.
+    if el.get_attribute("background").is_some() {
+        rewrite_or_strip_attr(
+            state,
+            el,
+            "background",
+            StaticResourceKind::Image,
+            false,
+            true,
+        );
+    }
+    Ok(())
+}
+
+fn rewrite_tag_specific_attrs(
+    state: &Arc<Mutex<RewriteState>>,
+    el: &mut Element<'_, '_>,
+    raw_tag: &str,
+    local: &str,
+    is_xml_self_closing: bool,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let (in_svg, in_math) = {
         let guard = state.lock();
-        guard.doc_kind == DocumentKind::Svg || guard.svg_depth > 0
+        (
+            guard.doc_kind == DocumentKind::Svg
+                || guard.svg_depth > 0
+                || el.namespace_uri() == "http://www.w3.org/2000/svg",
+            local == "math"
+                || guard.math_depth > 0
+                || el.namespace_uri() == "http://www.w3.org/1998/Math/MathML",
+        )
     };
     match local {
         "head" => {
@@ -611,8 +679,8 @@ fn handle_element(
                 el.prepend("<link rel=\"icon\" href=\"data:,\">", ContentType::Html);
             }
         }
-        "meta" => handle_meta(state, el),
-        "link" => handle_link(state, el),
+        "meta" => handle_meta(state, el, is_xml_self_closing),
+        "link" => handle_link(state, el, is_xml_self_closing),
         "a" | "area" => handle_anchor(state, el),
         "img" => handle_img_or_source(state, el, StaticResourceKind::Image, true),
         "source" => handle_img_or_source(state, el, StaticResourceKind::Media, false),
@@ -634,20 +702,30 @@ fn handle_element(
         | "filter" | "cursor" | "font-face-uri" | "color-profile" | "tref" | "altglyph" => {
             rewrite_svg_href_attrs(state, el);
         }
+        _ if in_math => handle_anchor(state, el),
         _ if in_svg => rewrite_svg_href_attrs(state, el),
         _ => {}
     }
 
-    // Legacy `background` attribute on `<body>`/`<table>`/`<td>`.
-    if el.get_attribute("background").is_some() {
-        rewrite_or_strip_attr(
-            state,
-            el,
-            "background",
-            StaticResourceKind::Image,
-            false,
-            true,
-        );
+    if in_math
+        && !el.removed()
+        && matches!(
+            local,
+            "head"
+                | "meta"
+                | "img"
+                | "source"
+                | "iframe"
+                | "frame"
+                | "form"
+                | "button"
+                | "input"
+                | "video"
+                | "audio"
+                | "track"
+        )
+    {
+        handle_anchor(state, el);
     }
     Ok(())
 }
@@ -657,26 +735,29 @@ fn enter_style_element(
     el: &mut Element<'_, '_>,
     raw_tag: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let is_html_style = {
+    let in_foreign_ns = el.namespace_uri() != "http://www.w3.org/1999/xhtml";
+    {
         let mut guard = state.lock();
-        let is_xml_or_svg =
-            guard.doc_kind == DocumentKind::Svg || guard.svg_depth > 0 || raw_tag.contains(':');
-        let is_html_style = !is_xml_or_svg;
+        let is_xml_or_foreign = guard.doc_kind == DocumentKind::Svg
+            || in_foreign_ns
+            || guard.svg_depth > 0
+            || guard.math_depth > 0
+            || raw_tag.contains(':');
         guard.style_stack.push(StyleFrame {
             node_buf: String::new(),
             node_text_type: None,
             full_css: String::new(),
-            xml_entities: is_xml_or_svg,
-            is_html_style,
+            xml_entities: is_xml_or_foreign,
+            is_html_style: !is_xml_or_foreign,
+            saw_non_rawtext: false,
         });
-        is_html_style
-    };
+    }
     let end_state = Arc::clone(state);
     el.on_end_tag(Box::new(move |end_tag| {
         let frame = end_state.lock().style_stack.pop();
         if let Some(frame) = frame {
-            let rewritten = rewrite_buffered_style(&end_state, frame);
-            emit_style_before_end_tag(end_tag, &rewritten, is_html_style);
+            let (rewritten, emit_as_html) = rewrite_buffered_style(&end_state, frame);
+            emit_style_before_end_tag(end_tag, &rewritten, emit_as_html);
         }
         Ok(())
     }))?;
@@ -696,7 +777,11 @@ fn rewrite_svg_href_attrs(state: &Arc<Mutex<RewriteState>>, el: &mut Element<'_,
     }
 }
 
-fn handle_link(state: &Arc<Mutex<RewriteState>>, el: &mut Element<'_, '_>) {
+fn handle_link(
+    state: &Arc<Mutex<RewriteState>>,
+    el: &mut Element<'_, '_>,
+    is_xml_self_closing: bool,
+) {
     // Always strip `imagesrcset`/`imagesizes` (which fire preloads even on
     // multi-token `<link rel="stylesheet preload" ...>`).
     if let Some(imagesrcset) = decoded_attr(el, "imagesrcset") {
@@ -714,7 +799,7 @@ fn handle_link(state: &Arc<Mutex<RewriteState>>, el: &mut Element<'_, '_>) {
 
     if rels.iter().any(|r| r == "stylesheet") {
         let Some(raw_href) = href else {
-            el.remove();
+            remove_element(el, is_xml_self_closing);
             return;
         };
         let outcome =
@@ -731,7 +816,9 @@ fn handle_link(state: &Arc<Mutex<RewriteState>>, el: &mut Element<'_, '_>) {
                 el.remove_attribute("as");
                 set_escaped_attr(el, "href", &rel);
             }
-            RefOutcome::Missing(_) | RefOutcome::ActiveRemoved => el.remove(),
+            RefOutcome::Missing(_) | RefOutcome::ActiveRemoved => {
+                remove_element(el, is_xml_self_closing);
+            }
         }
         return;
     }
@@ -743,7 +830,7 @@ fn handle_link(state: &Arc<Mutex<RewriteState>>, el: &mut Element<'_, '_>) {
         .collect();
     if !icon_rels.is_empty() {
         let Some(raw_href) = href else {
-            el.remove();
+            remove_element(el, is_xml_self_closing);
             return;
         };
         let normalized_rel = icon_rels.join(" ");
@@ -760,7 +847,9 @@ fn handle_link(state: &Arc<Mutex<RewriteState>>, el: &mut Element<'_, '_>) {
                 el.remove_attribute("as");
                 set_escaped_attr(el, "href", &rel);
             }
-            RefOutcome::Missing(_) | RefOutcome::ActiveRemoved => el.remove(),
+            RefOutcome::Missing(_) | RefOutcome::ActiveRemoved => {
+                remove_element(el, is_xml_self_closing);
+            }
         }
         return;
     }
@@ -778,7 +867,7 @@ fn handle_link(state: &Arc<Mutex<RewriteState>>, el: &mut Element<'_, '_>) {
             StaticMissingReason::ExternalReferenceStripped,
         );
     }
-    el.remove();
+    remove_element(el, is_xml_self_closing);
 }
 
 fn handle_frame(

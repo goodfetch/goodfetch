@@ -644,3 +644,217 @@ fn data_uri_allowlist_and_stylesheet_frame_rejection() {
         "iframe data: src survived: {out}"
     );
 }
+
+#[test]
+fn html_decorative_self_closing_style_script_noscript_and_integration_points_are_sanitized() {
+    let ns = sample_namespace();
+    let work = CountedWork::default();
+    let sanitizer = HtmlSanitizer::new(&work);
+    let mut missing = MissingCollector::default();
+
+    let html = br#"<!doctype html><html><body>
+        <style/>body { background: url("https://evil.test/sc-style.png"); } @import url("https://evil.test/sc-a.css");</style>
+        <script/>var x = "<img src='https://evil.test/sc-script.png' onerror='fetch(`https://evil.test/xss`)'>";</script>
+        <noscript/><img src="https://evil.test/sc-noscript.png"></noscript>
+        <object/><img src="https://evil.test/sc-object.png"></object>
+        <svg><foreignObject><style/>p { background: url("https://evil.test/foreign-style.png"); }</style><script/>var y = "<img src='https://evil.test/foreign-script.png' onerror='alert(1)'>";</script></foreignObject></svg>
+        <p id="tail-keep">KeepMe</p>
+    </body></html>"#;
+
+    let out = String::from_utf8(
+        sanitizer
+            .rewrite_document(
+                html,
+                "https://example.test/sub/page.html",
+                "index.html",
+                &ns,
+                DocumentKind::Html,
+                &mut missing,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+
+    assert!(
+        !out.contains("evil.test/sc-style.png"),
+        "<style/> CSS URL leaked: {out}"
+    );
+    assert!(
+        !out.contains("evil.test/sc-a.css"),
+        "<style/> @import leaked: {out}"
+    );
+    assert!(
+        !out.contains("evil.test/sc-script.png") && !out.contains("evil.test/xss"),
+        "<script/> body leaked into DOM: {out}"
+    );
+    assert!(
+        !out.contains("evil.test/sc-noscript.png"),
+        "<noscript/> body leaked into DOM: {out}"
+    );
+    assert!(
+        !out.contains("evil.test/sc-object.png"),
+        "<object/> body leaked into DOM: {out}"
+    );
+    assert!(
+        !out.contains("evil.test/foreign-style.png"),
+        "<svg><foreignObject><style/> leaked: {out}"
+    );
+    assert!(
+        !out.contains("evil.test/foreign-script.png"),
+        "<svg><foreignObject><script/> leaked: {out}"
+    );
+    assert!(
+        out.contains(r#"<p id="tail-keep">KeepMe</p>"#),
+        "trailing content should survive: {out}"
+    );
+
+    let report = missing.into_vec();
+    assert!(
+        report
+            .iter()
+            .any(|m| m.url == "https://evil.test/sc-style.png"),
+        "expected sc-style.png in missing report: {report:?}"
+    );
+    assert!(
+        report
+            .iter()
+            .any(|m| m.url == "https://evil.test/foreign-style.png"),
+        "expected foreign-style.png in missing report: {report:?}"
+    );
+}
+
+#[test]
+fn mathml_style_escapes_text_against_mxss_and_strips_or_rewrites_hrefs() {
+    let ns = sample_namespace();
+    let work = CountedWork::default();
+    let sanitizer = HtmlSanitizer::new(&work);
+    let mut missing = MissingCollector::default();
+
+    let html = br#"<!doctype html><html><body>
+        <math href="javascript:alert(0)">
+            <style>&lt;img src="https://evil.test/mxss-leak" onerror="fetch('https://evil.test/xss')"&gt; a { background: url(&#x68;ttps://evil.test/math-css.png); }</style>
+            <mtext href="javascript:alert(1)">click</mtext>
+            <mi xlink:href="https://evil.test/math-out">out</mi>
+            <mn href="https://example.test/sub/next.html#m">in</mn>
+        </math>
+    </body></html>"#;
+
+    let out = String::from_utf8(
+        sanitizer
+            .rewrite_document(
+                html,
+                "https://example.test/sub/page.html",
+                "index.html",
+                &ns,
+                DocumentKind::Html,
+                &mut missing,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+
+    assert!(
+        !out.contains("<img"),
+        "decoded <math><style> emitted raw <img tag (mXSS): {out}"
+    );
+    assert!(
+        out.contains("&lt;img"),
+        "<math><style> should emit via ContentType::Text: {out}"
+    );
+    assert!(
+        !out.contains("evil.test/math-css.png"),
+        "entity-encoded CSS URL inside <math><style> leaked: {out}"
+    );
+    assert!(
+        !out.contains("javascript:"),
+        "MathML javascript: href survived: {out}"
+    );
+    assert!(
+        !out.contains(r#"xlink:href="https://evil.test/math-out""#),
+        "MathML external xlink:href survived: {out}"
+    );
+    assert!(
+        out.contains(r#"href="pages/example.test/sub/next.html#m""#),
+        "captured MathML href should be rewritten: {out}"
+    );
+
+    let report = missing.into_vec();
+    assert!(
+        report
+            .iter()
+            .any(|m| m.url == "https://evil.test/math-css.png"),
+        "expected math-css.png in missing report: {report:?}"
+    );
+    assert!(
+        report.iter().any(|m| m.url == "javascript:alert(1)"
+            && m.reason == StaticMissingReason::ActiveCodeRemoved),
+        "expected MathML javascript: href in missing report: {report:?}"
+    );
+    assert!(
+        report.iter().any(|m| m.url == "https://evil.test/math-out"),
+        "expected MathML external href in missing report: {report:?}"
+    );
+}
+
+#[test]
+fn standalone_svg_prefixed_style_cdata_with_gt_and_self_closing_xhtml_meta_link() {
+    let ns = sample_namespace();
+    let work = CountedWork::default();
+    let sanitizer = HtmlSanitizer::new(&work);
+    let mut missing = MissingCollector::default();
+
+    let svg = br#"<?xml version="1.0" encoding="UTF-8"?>
+<svg:svg xmlns:svg="http://www.w3.org/2000/svg" xmlns:xhtml="http://www.w3.org/1999/xhtml">
+  <xhtml:meta http-equiv="refresh" content="0;url=https://evil.test/svg-meta"/>
+  <xhtml:link rel="preconnect" href="https://evil.test/svg-link"/>
+  <svg:style><![CDATA[/* > </svg:style> */ svg > rect { fill: url("https://evil.test/cdata-break.png"); }]]></svg:style>
+  <svg:rect id="keep-after-self-closing" width="10" height="10"/>
+</svg:svg>"#;
+
+    let out = String::from_utf8(
+        sanitizer
+            .rewrite_document(
+                svg,
+                "https://example.test/sub/cdata.svg",
+                "assets/example.test/sub/cdata.svg",
+                &ns,
+                DocumentKind::Svg,
+                &mut missing,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+
+    assert!(
+        !out.contains("evil.test/cdata-break.png"),
+        "CDATA URL after > leaked: {out}"
+    );
+    assert!(
+        !out.contains("evil.test/svg-meta") && !out.contains("xhtml:meta"),
+        "xhtml:meta survived: {out}"
+    );
+    assert!(
+        !out.contains("evil.test/svg-link") && !out.contains("xhtml:link"),
+        "xhtml:link survived: {out}"
+    );
+    assert!(
+        out.contains("svg &gt; rect"),
+        "benign child combinator > inside CDATA should be preserved as &gt;: {out}"
+    );
+    assert!(
+        out.contains("&lt;/svg:style&gt;"),
+        "hostile </svg:style> inside CDATA should stay text-escaped: {out}"
+    );
+    assert!(
+        out.contains(r#"<svg:rect id="keep-after-self-closing""#),
+        "self-closing xhtml:meta/xhtml:link must not truncate trailing SVG siblings: {out}"
+    );
+
+    let report = missing.into_vec();
+    assert!(
+        report
+            .iter()
+            .any(|m| m.url == "https://evil.test/cdata-break.png"),
+        "expected cdata-break.png in missing report: {report:?}"
+    );
+}

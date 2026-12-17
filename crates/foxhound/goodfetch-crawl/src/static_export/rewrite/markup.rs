@@ -37,6 +37,80 @@ pub(super) fn xml_local_name(raw_lower: &str) -> &str {
         .map_or(raw_lower, |(_, local)| local)
 }
 
+/// Replaces XML `<![CDATA[...]]>` sections outside comments, processing
+/// instructions, and tag markup with character-escaped text (`&amp;`, `&lt;`,
+/// `&gt;`) so `lol_html`'s HTML5 tokenizer cannot truncate CDATA on `>` inside
+/// standalone XML/SVG documents.
+pub(super) fn normalize_xml_cdata(input: &[u8]) -> Cow<'_, [u8]> {
+    if !input.windows(9).any(|w| w == b"<![CDATA[") {
+        return Cow::Borrowed(input);
+    }
+    let mut out = Vec::with_capacity(input.len() + 32);
+    let mut i = 0;
+    while i < input.len() {
+        if input[i..].starts_with(b"<![CDATA[") {
+            let body_start = i + 9;
+            let (body, next_i) = match find_bytes(&input[body_start..], b"]]>") {
+                Some(rel) => (&input[body_start..body_start + rel], body_start + rel + 3),
+                None => (&input[body_start..], input.len()),
+            };
+            push_xml_escaped(&mut out, body);
+            i = next_i;
+        } else if input[i..].starts_with(b"<!--") {
+            let end =
+                find_bytes(&input[i + 4..], b"-->").map_or(input.len(), |rel| i + 4 + rel + 3);
+            out.extend_from_slice(&input[i..end]);
+            i = end;
+        } else if input[i..].starts_with(b"<?") {
+            let end = find_bytes(&input[i + 2..], b"?>").map_or(input.len(), |rel| i + 2 + rel + 2);
+            out.extend_from_slice(&input[i..end]);
+            i = end;
+        } else if input[i] == b'<' {
+            let end = scan_xml_tag_end(input, i);
+            out.extend_from_slice(&input[i..end]);
+            i = end;
+        } else {
+            out.push(input[i]);
+            i += 1;
+        }
+    }
+    Cow::Owned(out)
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn scan_xml_tag_end(input: &[u8], start: usize) -> usize {
+    let mut i = start + 1;
+    let mut quote: Option<u8> = None;
+    while i < input.len() {
+        let b = input[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return i + 1;
+        }
+        i += 1;
+    }
+    input.len()
+}
+
+fn push_xml_escaped(out: &mut Vec<u8>, bytes: &[u8]) {
+    for &b in bytes {
+        match b {
+            b'&' => out.extend_from_slice(b"&amp;"),
+            b'<' => out.extend_from_slice(b"&lt;"),
+            b'>' => out.extend_from_slice(b"&gt;"),
+            _ => out.push(b),
+        }
+    }
+}
+
 /// Returns every attribute name on `el` whose XML local name is `href`
 /// (`href`, `xlink:href`, `x:href`, etc.).
 pub(super) fn href_attr_names(el: &Element<'_, '_>) -> Vec<String> {
@@ -246,8 +320,15 @@ pub(super) fn is_dangerous_scheme(scheme: &str, raw: &str) -> bool {
     false
 }
 
-fn remove_element(el: &mut Element<'_, '_>) {
-    if el.is_self_closing() {
+/// Removes `el`. In standalone XML/SVG (`is_xml_self_closing == true`),
+/// `lol_html` does not treat `/>` on XML-prefixed tags as empty, so
+/// `remove_and_keep_content` removes only the start tag without discarding
+/// trailing sibling SVG markup. In HTML5 (where `/>` on non-void elements is
+/// decorative and void/foreign empty elements already report
+/// `can_have_content() == false`), `el.remove()` safely removes the element
+/// and its body.
+pub(super) fn remove_element(el: &mut Element<'_, '_>, is_xml_self_closing: bool) {
+    if is_xml_self_closing {
         el.remove_and_keep_content();
     } else {
         el.remove();
@@ -260,10 +341,11 @@ pub(super) fn handle_removed_element(
     state: &Arc<Mutex<RewriteState>>,
     el: &mut Element<'_, '_>,
     local_tag: &str,
+    is_xml_self_closing: bool,
 ) -> bool {
     match local_tag {
         "base" | "noscript" => {
-            remove_element(el);
+            remove_element(el, is_xml_self_closing);
             true
         }
         "script" => {
@@ -286,7 +368,7 @@ pub(super) fn handle_removed_element(
                     StaticMissingReason::ActiveCodeRemoved,
                 );
             }
-            remove_element(el);
+            remove_element(el, is_xml_self_closing);
             true
         }
         "object" | "embed" | "applet" => {
@@ -303,7 +385,7 @@ pub(super) fn handle_removed_element(
                     StaticMissingReason::ActiveCodeRemoved,
                 );
             }
-            remove_element(el);
+            remove_element(el, is_xml_self_closing);
             true
         }
         "set" | "animate" | "animatemotion" | "animatetransform" | "mpath" | "discard" => {
@@ -324,7 +406,7 @@ pub(super) fn handle_removed_element(
                     }
                 }
             }
-            remove_element(el);
+            remove_element(el, is_xml_self_closing);
             true
         }
         _ => false,
@@ -470,7 +552,11 @@ pub(super) fn rewrite_srcset(
 }
 
 /// Strips `<meta http-equiv="refresh">` elements and records their target URL.
-pub(super) fn handle_meta(state: &Arc<Mutex<RewriteState>>, el: &mut Element<'_, '_>) {
+pub(super) fn handle_meta(
+    state: &Arc<Mutex<RewriteState>>,
+    el: &mut Element<'_, '_>,
+    is_xml_self_closing: bool,
+) {
     let is_refresh =
         decoded_attr(el, "http-equiv").is_some_and(|v| v.trim().eq_ignore_ascii_case("refresh"));
     if !is_refresh {
@@ -487,10 +573,11 @@ pub(super) fn handle_meta(state: &Arc<Mutex<RewriteState>>, el: &mut Element<'_,
             StaticMissingReason::ExternalReferenceStripped,
         );
     }
-    el.remove();
+    remove_element(el, is_xml_self_closing);
 }
 
-/// Rewrites or strips every `href` / `*:href` attribute on `<a>` / `<area>`.
+/// Rewrites or strips every `href` / `*:href` attribute on `<a>`, `<area>`,
+/// and `MathML` elements.
 pub(super) fn handle_anchor(state: &Arc<Mutex<RewriteState>>, el: &mut Element<'_, '_>) {
     let mut badged = false;
     for attr_name in href_attr_names(el) {

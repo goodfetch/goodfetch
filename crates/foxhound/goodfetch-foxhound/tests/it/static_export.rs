@@ -676,6 +676,10 @@ fn static_export_rewrites_sanitizes_hashes_and_renders_offline_with_zero_egress(
                <script src=\"https://leak-src.example.invalid/app.js\"></script>\
                <noscript><img src=\"https://leak-noscript.example.invalid/ns.gif\"></noscript>\
                <object data=\"https://leak-obj.example.invalid/a.bin\"></object>\
+               <style/>body {{ background: url(\"https://leak-sc-style.example.invalid/s.png\"); }}</style>\
+               <script/>var s = \"<img src='https://leak-sc-script.example.invalid/a.png' onerror='document.body.setAttribute(\\\"data-\\\"+\\\"xss\\\",\\\"sc\\\");fetch(\\\"https://leak-sc-script.example.invalid/x\\\")'>\";</script>\
+               <noscript/><img src=\"https://leak-sc-noscript.example.invalid/i.png\"></noscript>\
+               <math><style>&lt;img src=\"https://leak-math-mxss.example.invalid/m.png\" onerror=\"document.body.setAttribute('data-'+'xss','mxss');fetch('https://leak-math-mxss.example.invalid/x')\"&gt;</style><mtext href=\"javascript:alert(1)\">MathLink</mtext></math>\
                <form action=\"https://leak-form.example.invalid/submit\"></form>\
                <iframe srcdoc=\"<!doctype html><html><body><script>fetch('https://leak-srcdoc.example.invalid/inline')</script><script src='https://leak-srcdoc.example.invalid/s.js'></script><img src='https://leak-srcdoc.example.invalid/p.png'><a href='/about'>Inner</a></body></html>\"></iframe>\
                <iframe srcdoc=\"&lt;script&gt;fetch('https://leak-entity-srcdoc.example.invalid/x.js')&lt;/script&gt;&lt;img src=&quot;https://leak-entity-srcdoc.example.invalid/p.png&quot;&gt;&lt;p&gt;SafeInner&lt;/p&gt;\"></iframe>\
@@ -903,6 +907,12 @@ fn static_export_rewrites_sanitizes_hashes_and_renders_offline_with_zero_egress(
         Some(StaticResourceKind::Document),
         StaticMissingReason::NotCaptured,
     );
+    assert_missing_contains(
+        missing_list,
+        "leak-sc-style.example.invalid/s.png",
+        Some(StaticResourceKind::Image),
+        StaticMissingReason::NotCaptured,
+    );
 
     // Every exported file exists on disk with matching rewritten_sha256, and
     // forbidden 403 content appears nowhere in the exported folder.
@@ -1063,6 +1073,26 @@ fn static_export_rewrites_sanitizes_hashes_and_renders_offline_with_zero_egress(
     assert!(
         !index_html.contains("src=\"https://leak-input.example.invalid"),
         "{index_html}"
+    );
+    assert!(
+        !index_html.contains("leak-sc-style.example.invalid"),
+        "<style/> CSS URL leaked: {index_html}"
+    );
+    assert!(
+        !index_html.contains("leak-sc-script.example.invalid"),
+        "<script/> body leaked: {index_html}"
+    );
+    assert!(
+        !index_html.contains("leak-sc-noscript.example.invalid"),
+        "<noscript/> body leaked: {index_html}"
+    );
+    assert!(
+        !index_html.contains("<img src=\"https://leak-math-mxss.example.invalid"),
+        "decoded <math><style> emitted raw <img> tag: {index_html}"
+    );
+    assert!(
+        index_html.contains("&lt;img src=\"https://leak-math-mxss.example.invalid"),
+        "<math><style> should keep text-escaped markup: {index_html}"
     );
 
     let svg_entry = find_file(&svg_url);

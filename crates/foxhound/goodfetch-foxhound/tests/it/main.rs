@@ -229,6 +229,7 @@ mod extra_loopback;
 mod fetch_backend;
 mod fetch_backend_retry;
 mod fetch_tiers;
+mod field_evidence;
 mod foxhound_heavy;
 mod frontier;
 mod governor;

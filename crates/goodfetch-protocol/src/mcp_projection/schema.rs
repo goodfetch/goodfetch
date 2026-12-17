@@ -7,7 +7,8 @@ use schemars::generate::SchemaSettings;
 use serde_json::{Map, Value};
 
 use super::nullable::{
-    collapse_nullable_any_of, collapse_nullable_ref_any_of, is_annotation_only_key,
+    NON_INTERACTING_ONE_OF_SIBLINGS, collapse_nullable_any_of, collapse_nullable_ref_any_of,
+    def_has_forbidden_single_use_keyword, is_annotation_only_key,
 };
 use super::{OMITTED_GRANTING_PARAMS, OMITTED_HANDLER_PARAMS};
 use crate::catalog::Operation;
@@ -45,19 +46,6 @@ const SUBSCHEMA_VALUE_KEYWORDS: &[&str] = &[
 /// Draft 2020-12 keywords whose values are arrays of subschemas.
 const SUBSCHEMA_ARRAY_KEYWORDS: &[&str] = &["oneOf", "anyOf", "allOf", "prefixItems"];
 
-/// Outer keywords that do not interact semantically with a single `oneOf`
-/// branch when unwrapping `oneOf: [single]` into its parent schema object.
-pub(super) const NON_INTERACTING_ONE_OF_SIBLINGS: &[&str] = &[
-    "$defs",
-    "$schema",
-    "title",
-    "description",
-    "deprecated",
-    "default",
-    "examples",
-    "$comment",
-];
-
 /// Standalone Draft 2020-12 keywords permitted in a leaf `$defs` entry eligible
 /// for byte-shrinking inlining. Explicitly excludes subschema applicators,
 /// sibling-interacting keywords (`minContains`, `maxContains`, `contentSchema`),
@@ -92,18 +80,6 @@ const LEAF_DEF_ALLOWED_KEYWORDS: &[&str] = &[
     "writeOnly",
     "examples",
     "$comment",
-];
-
-/// Draft 2020-12 resource, anchor, and dynamic-scope keywords that disqualify
-/// a non-leaf single-use `$defs` entry from being inlined into its call site.
-const SINGLE_USE_DEF_FORBIDDEN_KEYWORDS: &[&str] = &[
-    "$id",
-    "$schema",
-    "$anchor",
-    "$dynamicAnchor",
-    "$dynamicRef",
-    "$defs",
-    "$vocabulary",
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -318,6 +294,35 @@ pub(super) fn walk_subschemas_mut(
     });
 }
 
+/// Walks subschemas within the current Draft 2020-12 schema resource, stopping
+/// before any non-root child subschema that declares `"$id"` (an embedded
+/// schema resource whose fragment `$ref`s resolve against its own base URI).
+pub(super) fn walk_resource_subschemas(
+    map: &Map<String, Value>,
+    include_defs: bool,
+    f: &mut impl FnMut(&Map<String, Value>),
+) {
+    f(map);
+    visit_child_subschemas(map, include_defs, &mut |child| {
+        if !child.contains_key("$id") {
+            walk_resource_subschemas(child, include_defs, f);
+        }
+    });
+}
+
+pub(super) fn walk_resource_subschemas_mut(
+    map: &mut Map<String, Value>,
+    include_defs: bool,
+    f: &mut impl FnMut(&mut Map<String, Value>),
+) {
+    f(map);
+    visit_child_subschemas_mut(map, include_defs, &mut |child| {
+        if !child.contains_key("$id") {
+            walk_resource_subschemas_mut(child, include_defs, f);
+        }
+    });
+}
+
 /// Resolves a `$ref` root schema against `$defs` into an inline object schema
 /// so every MCP client and framework adapter receives a top-level
 /// `"type": "object"` schema.
@@ -370,19 +375,7 @@ fn break_ref_cycles(schema: &mut Map<String, Value>) {
             schema.insert("$defs".to_owned(), other);
             return;
         }
-        None => {
-            let mut active = BTreeMap::new();
-            let mut visited = BTreeSet::new();
-            let mut empty = Map::new();
-            break_cycles_in_map(
-                schema,
-                root_is_object,
-                &mut empty,
-                &mut active,
-                &mut visited,
-            );
-            return;
-        }
+        None => Map::new(),
     };
 
     let mut active = BTreeMap::new();
@@ -432,7 +425,9 @@ fn visit_def(
     let mut def_value = std::mem::replace(slot, Value::Null);
     let is_object = def_value.as_object().is_some_and(map_is_object_schema);
     active.insert(name.to_owned(), is_object);
-    if let Some(def_map) = def_value.as_object_mut() {
+    if let Some(def_map) = def_value.as_object_mut()
+        && !def_map.contains_key("$id")
+    {
         break_cycles_in_map(def_map, root_is_object, defs, active, visited);
     }
     active.remove(name);
@@ -461,7 +456,9 @@ fn break_cycles_in_map(
         }
     }
     visit_child_subschemas_mut(map, false, &mut |child| {
-        break_cycles_in_map(child, root_is_object, defs, active, visited);
+        if !child.contains_key("$id") {
+            break_cycles_in_map(child, root_is_object, defs, active, visited);
+        }
     });
 }
 
@@ -484,7 +481,7 @@ fn replace_back_edge(map: &mut Map<String, Value>, target_is_object: bool) {
 fn compact_schema(schema: &mut Map<String, Value>) {
     normalize_schema_map(schema, SchemaScope::Root);
     prune_unreachable_defs(schema);
-    inline_leaf_defs(schema);
+    inline_eligible_defs(schema);
     walk_subschemas_mut(schema, true, &mut collapse_nullable_any_of);
     collapse_nullable_ref_any_of(schema);
     prune_unreachable_defs(schema);
@@ -757,6 +754,7 @@ fn prune_unreachable_defs(schema: &mut Map<String, Value>) {
     while let Some(name) = worklist.pop() {
         if reachable.insert(name.clone())
             && let Some(Value::Object(def_map)) = defs.get(&name)
+            && !def_map.contains_key("$id")
         {
             collect_refs(def_map, &mut worklist);
         }
@@ -772,7 +770,7 @@ fn prune_unreachable_defs(schema: &mut Map<String, Value>) {
 }
 
 fn collect_refs(map: &Map<String, Value>, out: &mut Vec<String>) {
-    walk_subschemas(map, false, &mut |sub| {
+    walk_resource_subschemas(map, false, &mut |sub| {
         if let Some(def_name) = sub
             .get("$ref")
             .and_then(Value::as_str)
@@ -793,32 +791,27 @@ struct RefUsage {
 /// single-use non-cyclic `$defs` whose call site carries only non-conflicting
 /// annotation siblings. Iterates to a fixed point so chained single-use `$defs`
 /// collapse completely.
-fn inline_leaf_defs(schema: &mut Map<String, Value>) {
+fn inline_eligible_defs(schema: &mut Map<String, Value>) {
     let max_passes = schema
         .get("$defs")
         .and_then(Value::as_object)
         .map_or(0, Map::len)
         .max(1);
     for _ in 0..max_passes {
-        if !inline_leaf_defs_once(schema) {
+        if !inline_eligible_defs_once(schema) {
             break;
         }
         prune_unreachable_defs(schema);
     }
 }
 
-fn inline_leaf_defs_once(schema: &mut Map<String, Value>) -> bool {
+fn inline_eligible_defs_once(schema: &mut Map<String, Value>) -> bool {
     let Some(Value::Object(defs)) = schema.get("$defs") else {
         return false;
     };
 
     let mut usages: BTreeMap<String, RefUsage> = BTreeMap::new();
     record_ref_usages(schema, defs, &mut usages);
-    for def_schema in defs.values() {
-        if let Some(def_map) = def_schema.as_object() {
-            record_ref_usages(def_map, defs, &mut usages);
-        }
-    }
 
     let mut inlineable: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
     for (name, def_value) in defs {
@@ -848,13 +841,6 @@ fn inline_leaf_defs_once(schema: &mut Map<String, Value>) -> bool {
     }
 
     replace_inlineable_refs(schema, &inlineable);
-    if let Some(Value::Object(defs_mut)) = schema.get_mut("$defs") {
-        for def_value in defs_mut.values_mut() {
-            if let Some(def_map) = def_value.as_object_mut() {
-                replace_inlineable_refs(def_map, &inlineable);
-            }
-        }
-    }
     true
 }
 
@@ -869,23 +855,13 @@ fn leaf_inline_shrinks_bytes(name: &str, def_value: &Value, count: usize) -> boo
     cost_inline <= cost_keep
 }
 
-fn def_has_forbidden_single_use_keyword(def: &Map<String, Value>) -> bool {
-    let mut forbidden = false;
-    walk_subschemas(def, true, &mut |sub| {
-        if SINGLE_USE_DEF_FORBIDDEN_KEYWORDS
-            .iter()
-            .any(|&key| sub.contains_key(key))
-        {
-            forbidden = true;
-        }
-    });
-    forbidden
-}
-
 fn def_reaches_self(start: &str, defs: &Map<String, Value>) -> bool {
     let Some(Value::Object(start_map)) = defs.get(start) else {
         return false;
     };
+    if start_map.contains_key("$id") {
+        return false;
+    }
     let mut worklist = Vec::new();
     collect_refs(start_map, &mut worklist);
     let mut visited = BTreeSet::new();
@@ -895,6 +871,7 @@ fn def_reaches_self(start: &str, defs: &Map<String, Value>) -> bool {
         }
         if visited.insert(name.clone())
             && let Some(Value::Object(def_map)) = defs.get(&name)
+            && !def_map.contains_key("$id")
         {
             collect_refs(def_map, &mut worklist);
         }
@@ -947,7 +924,7 @@ fn record_ref_usages(
     defs: &Map<String, Value>,
     usages: &mut BTreeMap<String, RefUsage>,
 ) {
-    walk_subschemas(map, false, &mut |sub| {
+    walk_resource_subschemas(map, true, &mut |sub| {
         if let Some(def_name) = sub
             .get("$ref")
             .and_then(Value::as_str)
@@ -978,7 +955,7 @@ fn replace_inlineable_refs(
     map: &mut Map<String, Value>,
     inlineable: &BTreeMap<String, Map<String, Value>>,
 ) {
-    walk_subschemas_mut(map, false, &mut |sub| {
+    walk_resource_subschemas_mut(map, true, &mut |sub| {
         if let Some(def_name) = sub
             .get("$ref")
             .and_then(Value::as_str)
@@ -2486,5 +2463,258 @@ mod tests {
     fn all_mcp_input_schemas_keep_type_on_string_enum_and_const_for_strict_validators() {
         assert_strict_string_enum_and_const_types(Product::Collie);
         assert_strict_string_enum_and_const_types(Product::Foxhound);
+    }
+
+    fn assert_schema_equivalence(
+        before: &Map<String, Value>,
+        after: &Map<String, Value>,
+        valid_payloads: &[Value],
+        invalid_payloads: &[Value],
+    ) {
+        let after_val = Value::Object(after.clone());
+        jsonschema::draft202012::meta::validate(&after_val).expect("valid Draft 2020-12");
+        let v_before = jsonschema::draft202012::new(&Value::Object(before.clone())).unwrap();
+        let v_after = jsonschema::draft202012::new(&after_val).unwrap();
+        for payload in valid_payloads {
+            assert!(v_before.is_valid(payload), "before should accept {payload}");
+            assert!(v_after.is_valid(payload), "after should accept {payload}");
+        }
+        for payload in invalid_payloads {
+            assert!(
+                !v_before.is_valid(payload),
+                "before should reject {payload}"
+            );
+            assert!(!v_after.is_valid(payload), "after should reject {payload}");
+        }
+    }
+
+    #[test]
+    fn b1_does_not_inline_single_use_nullable_def_with_forbidden_keywords() {
+        // Single-use nullable `oneOf` $def with nested `$defs` and an internal
+        // pointer into `#/$defs/Scoped/oneOf/0/$defs/Local` must not be inlined
+        // and pruned (which would leave a dangling `$ref`).
+        let mut scoped_one_of: Map<String, Value> = serde_json::from_value(json!({
+            "type": "object",
+            "properties": {
+                "ext": { "anyOf": [{ "$ref": "#/$defs/Scoped" }, { "type": "null" }] }
+            },
+            "$defs": {
+                "Scoped": {
+                    "oneOf": [
+                        {
+                            "type": "object",
+                            "$defs": { "Local": { "type": "string" } },
+                            "required": ["k"],
+                            "properties": {
+                                "k": { "$ref": "#/$defs/Scoped/oneOf/0/$defs/Local" }
+                            }
+                        },
+                        { "type": "integer" }
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        let before_one_of = scoped_one_of.clone();
+        compact_schema(&mut scoped_one_of);
+
+        assert!(
+            scoped_one_of["$defs"]
+                .as_object()
+                .is_some_and(|defs| defs.contains_key("Scoped")),
+            "single-use nullable $def with nested $defs must stay in $defs: {scoped_one_of:?}"
+        );
+        assert_schema_equivalence(
+            &before_one_of,
+            &scoped_one_of,
+            &[
+                json!({ "ext": { "k": "ok" } }),
+                json!({ "ext": 1 }),
+                json!({ "ext": null }),
+            ],
+            &[json!({ "ext": { "k": 1 } }), json!({ "ext": "bad" })],
+        );
+
+        // Single-use nullable object $def with nested `$id` / `$anchor` / `$dynamicAnchor`
+        // must also stay in `$defs` rather than being inlined.
+        let mut scoped_obj: Map<String, Value> = serde_json::from_value(json!({
+            "type": "object",
+            "properties": {
+                "ext": { "anyOf": [{ "$ref": "#/$defs/Holder" }, { "type": "null" }] }
+            },
+            "$defs": {
+                "Holder": {
+                    "type": "object",
+                    "required": ["inner"],
+                    "properties": {
+                        "inner": {
+                            "$id": "https://example.test/holder-inner.json",
+                            "$anchor": "inner_anchor",
+                            "type": "object",
+                            "required": ["n"],
+                            "properties": { "n": { "type": "integer" } }
+                        }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let before_obj = scoped_obj.clone();
+        compact_schema(&mut scoped_obj);
+
+        assert!(
+            scoped_obj["$defs"]
+                .as_object()
+                .is_some_and(|defs| defs.contains_key("Holder")),
+            "single-use nullable $def with nested $id/$anchor must stay in $defs: {scoped_obj:?}"
+        );
+        assert_schema_equivalence(
+            &before_obj,
+            &scoped_obj,
+            &[
+                json!({ "ext": { "inner": { "n": 3 } } }),
+                json!({ "ext": null }),
+            ],
+            &[
+                json!({ "ext": { "inner": { "n": "bad" } } }),
+                json!({ "ext": 9 }),
+            ],
+        );
+    }
+
+    #[test]
+    fn b1_and_b3_stop_at_call_site_id_resource_boundaries() {
+        // B3: an embedded `$id` subschema referencing `#/$defs/Item` resolves
+        // against its own `$defs`, never the root document's `$defs`.
+        let mut b3_embedded: Map<String, Value> = serde_json::from_value(json!({
+            "type": "object",
+            "properties": {
+                "root_val": { "$ref": "#/$defs/Item" },
+                "embedded": {
+                    "$id": "https://example.test/embedded-b3.json",
+                    "type": "object",
+                    "required": ["val"],
+                    "properties": {
+                        "val": { "$ref": "#/$defs/Item" }
+                    },
+                    "$defs": {
+                        "Item": { "type": "integer" }
+                    }
+                }
+            },
+            "$defs": {
+                "Item": {
+                    "type": "object",
+                    "required": ["s"],
+                    "properties": { "s": { "type": "string" } }
+                }
+            }
+        }))
+        .unwrap();
+        let before_b3 = b3_embedded.clone();
+        compact_schema(&mut b3_embedded);
+
+        assert_eq!(
+            b3_embedded["properties"]["embedded"]["properties"]["val"],
+            json!({ "$ref": "#/$defs/Item" }),
+            "embedded $id subschema must keep its local $ref intact"
+        );
+        assert_eq!(
+            b3_embedded["properties"]["embedded"]["$defs"]["Item"],
+            json!({ "type": "integer" })
+        );
+        assert_schema_equivalence(
+            &before_b3,
+            &b3_embedded,
+            &[
+                json!({ "embedded": { "val": 42 } }),
+                json!({ "root_val": { "s": "hi" }, "embedded": { "val": 42 } }),
+            ],
+            &[
+                json!({ "embedded": { "val": { "s": "hi" } } }),
+                json!({ "root_val": 42, "embedded": { "val": 42 } }),
+            ],
+        );
+
+        // B1: nullable `anyOf` inside an embedded `$id` subschema must never
+        // inline or widen against root `$defs`.
+        let mut b1_embedded: Map<String, Value> = serde_json::from_value(json!({
+            "type": "object",
+            "properties": {
+                "embedded": {
+                    "$id": "https://example.test/embedded-b1.json",
+                    "type": "object",
+                    "properties": {
+                        "val": { "anyOf": [{ "$ref": "#/$defs/Item" }, { "type": "null" }] }
+                    },
+                    "$defs": {
+                        "Item": { "type": "integer" }
+                    }
+                }
+            },
+            "$defs": {
+                "Item": {
+                    "oneOf": [
+                        { "type": "object", "required": ["s"], "properties": { "s": { "type": "string" } } },
+                        { "type": "boolean" }
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        let before_b1 = b1_embedded.clone();
+        compact_schema(&mut b1_embedded);
+
+        assert_eq!(
+            b1_embedded["properties"]["embedded"]["properties"]["val"],
+            json!({ "anyOf": [{ "$ref": "#/$defs/Item" }, { "type": "null" }] }),
+            "B1 must not cross embedded $id boundary to rewrite local nullable $ref"
+        );
+        assert_schema_equivalence(
+            &before_b1,
+            &b1_embedded,
+            &[
+                json!({ "embedded": { "val": 42 } }),
+                json!({ "embedded": { "val": null } }),
+            ],
+            &[
+                json!({ "embedded": { "val": { "s": "hi" } } }),
+                json!({ "embedded": { "val": true } }),
+            ],
+        );
+
+        // Embedded `$id` declared directly on a root `$defs` entry must not
+        // confuse its local `#/$defs/Item` with root's `$defs.Item`.
+        let mut def_embedded: Map<String, Value> = serde_json::from_value(json!({
+            "type": "object",
+            "properties": {
+                "ext": { "$ref": "#/$defs/Scoped" },
+                "root_item": { "$ref": "#/$defs/Item" }
+            },
+            "$defs": {
+                "Scoped": {
+                    "$id": "https://example.test/scoped-def.json",
+                    "type": "object",
+                    "required": ["val"],
+                    "properties": {
+                        "val": { "$ref": "#/$defs/Item" }
+                    },
+                    "$defs": {
+                        "Item": { "type": "integer" }
+                    }
+                },
+                "Item": { "type": "string" }
+            }
+        }))
+        .unwrap();
+        let before_def = def_embedded.clone();
+        compact_schema(&mut def_embedded);
+
+        assert_schema_equivalence(
+            &before_def,
+            &def_embedded,
+            &[json!({ "ext": { "val": 7 }, "root_item": "ok" })],
+            &[json!({ "ext": { "val": "ok" }, "root_item": "ok" })],
+        );
     }
 }

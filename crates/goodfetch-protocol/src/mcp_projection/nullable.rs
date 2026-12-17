@@ -12,8 +12,46 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Map, Value};
 
 use super::schema::{
-    NON_INTERACTING_ONE_OF_SIBLINGS, decode_defs_ref, walk_subschemas, walk_subschemas_mut,
+    decode_defs_ref, walk_resource_subschemas, walk_resource_subschemas_mut, walk_subschemas,
 };
+
+/// Outer keywords that do not interact semantically with a single `oneOf` or
+/// nullable `anyOf` branch when unwrapping/collapsing into its parent object.
+pub(super) const NON_INTERACTING_ONE_OF_SIBLINGS: &[&str] = &[
+    "$defs",
+    "$schema",
+    "title",
+    "description",
+    "deprecated",
+    "default",
+    "examples",
+    "$comment",
+];
+
+/// Draft 2020-12 resource, anchor, and dynamic-scope keywords that disqualify
+/// a single-use `$defs` entry from being inlined into its call site.
+const SINGLE_USE_DEF_FORBIDDEN_KEYWORDS: &[&str] = &[
+    "$id",
+    "$schema",
+    "$anchor",
+    "$dynamicAnchor",
+    "$dynamicRef",
+    "$defs",
+    "$vocabulary",
+];
+
+pub(super) fn def_has_forbidden_single_use_keyword(def: &Map<String, Value>) -> bool {
+    let mut forbidden = false;
+    walk_subschemas(def, true, &mut |sub| {
+        if SINGLE_USE_DEF_FORBIDDEN_KEYWORDS
+            .iter()
+            .any(|&key| sub.contains_key(key))
+        {
+            forbidden = true;
+        }
+    });
+    forbidden
+}
 
 /// Draft 2020-12 keywords that are either annotations or type-scoped validation
 /// keywords (ignored when the instance is `null`), allowing
@@ -187,8 +225,9 @@ fn make_nullable_in_place(target: &mut Map<String, Value>) {
 
 /// Collapses `"anyOf": [T, {"type": "null"}]` (in either order) into
 /// `"type": [T, "null"]` when `T` carries only type-scoped validation keywords
-/// (plus optional `"enum"`, to which `null` is appended) and the parent has no
-/// interacting sibling keywords.
+/// (plus optional `"enum"` or `"const"`, folding into `"enum": [..., null]`),
+/// or appends `{"type": "null"}` to null-excluding `oneOf` branches, provided
+/// the parent has no interacting sibling keywords.
 pub(super) fn collapse_nullable_any_of(map: &mut Map<String, Value>) {
     if !map
         .keys()
@@ -281,7 +320,7 @@ fn collapse_nullable_ref_any_of_once(schema: &mut Map<String, Value>) -> bool {
     };
 
     let mut usages: BTreeMap<String, NullableRefUsage> = BTreeMap::new();
-    walk_subschemas(schema, true, &mut |sub| {
+    walk_resource_subschemas(schema, true, &mut |sub| {
         if let Some(def_name) = sub
             .get("$ref")
             .and_then(Value::as_str)
@@ -307,7 +346,7 @@ fn collapse_nullable_ref_any_of_once(schema: &mut Map<String, Value>) -> bool {
         if !is_nullable_collapsible_branch(def_obj) {
             continue;
         }
-        if usage.total_refs == 1 {
+        if usage.total_refs == 1 && !def_has_forbidden_single_use_keyword(def_obj) {
             let mut inlined = def_obj.clone();
             make_nullable_in_place(&mut inlined);
             inline_defs.insert(name.clone(), inlined);
@@ -328,7 +367,7 @@ fn collapse_nullable_ref_any_of_once(schema: &mut Map<String, Value>) -> bool {
         }
     }
 
-    walk_subschemas_mut(schema, true, &mut |sub| {
+    walk_resource_subschemas_mut(schema, true, &mut |sub| {
         let Some((def_name, raw_ref)) = nullable_ref_any_of_target(sub) else {
             return;
         };

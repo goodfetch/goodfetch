@@ -350,6 +350,9 @@ impl BrowserPages for MixedBrowser {
                 contacts: None,
                 passages: None,
                 resolved: None,
+                pages: None,
+                text_status: None,
+                omissions: None,
             })
         })
     }

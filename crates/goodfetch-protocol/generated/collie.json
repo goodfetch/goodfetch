@@ -7583,6 +7583,11 @@
           "arrived_in": "0.1",
           "description": "The page's images, each with its URL resolved and its `alt`."
         },
+        "layout": {
+          "$ref": "#/$defs/Asked",
+          "arrived_in": "0.1",
+          "description": "Reading-order layout blocks (PDF)."
+        },
         "links": {
           "anyOf": [
             {
@@ -7631,10 +7636,20 @@
           "arrived_in": "0.1",
           "description": "The page's metadata: its title, description, canonical URL,\nlanguage, Open Graph and Twitter tags, JSON-LD blocks and microdata\nitems."
         },
+        "ocr": {
+          "$ref": "#/$defs/Asked",
+          "arrived_in": "0.1",
+          "description": "Local OCR (requires assets)."
+        },
         "passages": {
           "$ref": "#/$defs/Asked",
           "arrived_in": "0.1",
           "description": "Cited passages with source and extraction identity and UTF-8 byte ranges."
+        },
+        "per_page_markdown": {
+          "$ref": "#/$defs/Asked",
+          "arrived_in": "0.1",
+          "description": "Per-page Markdown (PDF)."
         },
         "tables": {
           "anyOf": [
@@ -14022,6 +14037,22 @@
           "arrived_in": "0.1",
           "description": "Its metadata, when the request asked for it."
         },
+        "omissions": {
+          "arrived_in": "0.1",
+          "description": "Omitted pages or positions with explicit reasons for non-HTML documents.",
+          "items": {
+            "$ref": "#/$defs/DocumentOmission"
+          },
+          "type": "array"
+        },
+        "pages": {
+          "arrived_in": "0.1",
+          "description": "Per-page outcomes in `1..=N` page order for paginated documents (PDF).",
+          "items": {
+            "$ref": "#/$defs/DocumentPage"
+          },
+          "type": "array"
+        },
         "passages": {
           "$ref": "#/$defs/Passages",
           "arrived_in": "0.1",
@@ -14044,6 +14075,11 @@
           "arrived_in": "0.1",
           "description": "Its main content's text, when the request asked for it.",
           "type": "string"
+        },
+        "text_status": {
+          "$ref": "#/$defs/DocumentTextStatus",
+          "arrived_in": "0.1",
+          "description": "Selectable-text outcome for paginated/non-HTML documents (PDF)."
         },
         "url": {
           "arrived_in": "0.1",
@@ -31534,6 +31570,7 @@
             "delegation_transactions",
             "delegations",
             "detection_reads",
+            "document_parses",
             "document_worlds",
             "due_window_reads",
             "effect_syncs",

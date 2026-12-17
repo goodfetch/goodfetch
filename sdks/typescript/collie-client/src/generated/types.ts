@@ -8272,6 +8272,10 @@ export interface FormatsRequest {
    */
   images?: Asked | null;
   /**
+   * Reading-order layout blocks (PDF).
+   */
+  layout?: Asked;
+  /**
    * The page's links, each with its URL resolved.
    */
   links?: Asked | null;
@@ -8290,9 +8294,17 @@ export interface FormatsRequest {
    */
   metadata?: Asked | null;
   /**
+   * Local OCR (requires assets).
+   */
+  ocr?: Asked;
+  /**
    * Cited passages with source and extraction identity and UTF-8 byte ranges.
    */
   passages?: Asked;
+  /**
+   * Per-page Markdown (PDF).
+   */
+  perPageMarkdown?: Asked;
   /**
    * The page's tables, as rows of cells.
    */
@@ -12126,6 +12138,14 @@ export interface PageFormats {
    */
   metadata?: Metadata;
   /**
+   * Omitted pages or positions with explicit reasons for non-HTML documents.
+   */
+  omissions?: DocumentOmission[];
+  /**
+   * Per-page outcomes in `1..=N` page order for paginated documents (PDF).
+   */
+  pages?: DocumentPage[];
+  /**
    * Cited passages of the extraction, when requested.
    */
   passages?: Passages;
@@ -12141,6 +12161,10 @@ export interface PageFormats {
    * Its main content's text, when the request asked for it.
    */
   text?: string;
+  /**
+   * Selectable-text outcome for paginated/non-HTML documents (PDF).
+   */
+  textStatus?: DocumentTextStatus;
   /**
    * The document's URL, after redirects.
    */

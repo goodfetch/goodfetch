@@ -16965,6 +16965,8 @@ class FormatsRequest(BaseModel):
 
     Experimental: outside semver until it is promoted (ADR 0030).
     """
+    layout: Asked | None = None
+    """Reading-order layout blocks (PDF)."""
     links: Asked | None = None
     """
     The page's links, each with its URL resolved.
@@ -16991,8 +16993,12 @@ class FormatsRequest(BaseModel):
 
     Experimental: outside semver until it is promoted (ADR 0030).
     """
+    ocr: Asked | None = None
+    """Local OCR (requires assets)."""
     passages: Asked | None = None
     """Cited passages with source and extraction identity and UTF-8 byte ranges."""
+    per_page_markdown: Asked | None = None
+    """Per-page Markdown (PDF)."""
     tables: Asked | None = None
     """
     The page's tables, as rows of cells.
@@ -19112,6 +19118,10 @@ class PageFormats(BaseModel):
     """Its media sources, when the request asked for them."""
     metadata: Metadata | None = None
     """Its metadata, when the request asked for it."""
+    omissions: list[DocumentOmission] | None = None
+    """Omitted pages or positions with explicit reasons for non-HTML documents."""
+    pages: list[DocumentPage] | None = None
+    """Per-page outcomes in `1..=N` page order for paginated documents (PDF)."""
     passages: Passages | None = None
     """Cited passages of the extraction, when requested."""
     resolved: ResolvedPassage | None = None
@@ -19120,6 +19130,8 @@ class PageFormats(BaseModel):
     """Its tables, when the request asked for them."""
     text: str | None = None
     """Its main content's text, when the request asked for it."""
+    text_status: DocumentTextStatus | None = None
+    """Selectable-text outcome for paginated/non-HTML documents (PDF)."""
     url: str
     """The document's URL, after redirects."""
 

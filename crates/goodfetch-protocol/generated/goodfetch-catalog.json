@@ -13956,6 +13956,11 @@
           "arrived_in": "0.1",
           "description": "The page's images, each with its URL resolved and its `alt`."
         },
+        "layout": {
+          "$ref": "#/$defs/Asked",
+          "arrived_in": "0.1",
+          "description": "Reading-order layout blocks (PDF)."
+        },
         "links": {
           "anyOf": [
             {
@@ -14004,10 +14009,20 @@
           "arrived_in": "0.1",
           "description": "The page's metadata: its title, description, canonical URL,\nlanguage, Open Graph and Twitter tags, JSON-LD blocks and microdata\nitems."
         },
+        "ocr": {
+          "$ref": "#/$defs/Asked",
+          "arrived_in": "0.1",
+          "description": "Local OCR (requires assets)."
+        },
         "passages": {
           "$ref": "#/$defs/Asked",
           "arrived_in": "0.1",
           "description": "Cited passages with source and extraction identity and UTF-8 byte ranges."
+        },
+        "per_page_markdown": {
+          "$ref": "#/$defs/Asked",
+          "arrived_in": "0.1",
+          "description": "Per-page Markdown (PDF)."
         },
         "tables": {
           "anyOf": [
@@ -22086,6 +22101,22 @@
           "arrived_in": "0.1",
           "description": "Its metadata, when the request asked for it."
         },
+        "omissions": {
+          "arrived_in": "0.1",
+          "description": "Omitted pages or positions with explicit reasons for non-HTML documents.",
+          "items": {
+            "$ref": "#/$defs/DocumentOmission"
+          },
+          "type": "array"
+        },
+        "pages": {
+          "arrived_in": "0.1",
+          "description": "Per-page outcomes in `1..=N` page order for paginated documents (PDF).",
+          "items": {
+            "$ref": "#/$defs/DocumentPage"
+          },
+          "type": "array"
+        },
         "passages": {
           "$ref": "#/$defs/Passages",
           "arrived_in": "0.1",
@@ -22108,6 +22139,11 @@
           "arrived_in": "0.1",
           "description": "Its main content's text, when the request asked for it.",
           "type": "string"
+        },
+        "text_status": {
+          "$ref": "#/$defs/DocumentTextStatus",
+          "arrived_in": "0.1",
+          "description": "Selectable-text outcome for paginated/non-HTML documents (PDF)."
         },
         "url": {
           "arrived_in": "0.1",
@@ -29213,7 +29249,7 @@
         },
         "fix": {
           "arrived_in": "0.1",
-          "description": "What reads such a response: the handler's `ctx.response`.",
+          "description": "What reads such a response: the handler's `ctx.response`, and `formats`\nwhen the Label explicitly selects a supported non-HTML document type.",
           "type": "string"
         }
       },
@@ -43738,7 +43774,7 @@
       },
       {
         "arrived_in": "0.1",
-        "description": "A handler's call that reads, waits on or acts on the document of a page whose accepted response is not an HTML document, such as a PDF its Label's `crawl.content_types` lists: a locator, `content()`, `formats`, `evaluate`, a screenshot or an AI verb. It fails at once on every tier and never escalates. The details name the response's content type and the call; the fix names `ctx.response`, which holds the body.",
+        "description": "A handler's call that reads, waits on or acts on the DOM document of a page whose accepted response is not an HTML document, such as a PDF its Label's `crawl.content_types` lists: a locator, `content()`, `evaluate`, a screenshot, an AI verb, or `formats` when the type is not explicitly selected for document conversion (such as a wildcard or handler navigation). It fails at once on every tier and never escalates. The details name the response's content type and the call; the fix names `ctx.response`, which holds the body, and `formats` for explicitly selected supported document types.",
         "details": {
           "$ref": "#/$defs/ResponseNotDocumentDetails"
         },
@@ -45483,6 +45519,7 @@
               "delegation_transactions",
               "delegations",
               "detection_reads",
+              "document_parses",
               "document_worlds",
               "due_window_reads",
               "effect_syncs",

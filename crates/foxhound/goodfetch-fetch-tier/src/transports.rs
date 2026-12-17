@@ -116,9 +116,11 @@ use crate::headers::Headers;
 use crate::sync::StaticAtomicU64;
 
 mod connect;
+mod hyper_client;
 mod impersonated;
 mod in_browser;
 
+use hyper_client::{HyperClient, ProxyEndpoint, SendError};
 pub use impersonated::Wreq;
 pub(crate) use in_browser::BrowserFetch;
 
@@ -373,8 +375,8 @@ impl Scopes {
 /// new connection for each request.
 #[derive(Clone, Debug)]
 struct Clients {
-    pooled: reqwest::Client,
-    new: reqwest::Client,
+    pooled: HyperClient,
+    new: HyperClient,
     pool: OriginPoolState,
 }
 
@@ -453,46 +455,18 @@ impl Reqwest {
         self
     }
 
-    /// Builds a single reqwest client for `alpn` and `client`, pooled when
-    /// `pool` is `Some` (attaching [`MarkConnects`]) and dedicated/non-pooled
-    /// when `None`.
+    /// Builds a single direct `hyper-util` client for `alpn` and `client`,
+    /// pooled when `pool` is `Some` and dedicated/non-pooled when `None`.
     fn build_client(
         &self,
         alpn: &[&[u8]],
         client: Option<&Arc<CertifiedKey>>,
         pool: Option<OriginPoolState>,
-    ) -> Result<reqwest::Client, TransportUnavailable> {
+    ) -> Result<HyperClient, TransportUnavailable> {
         let mut tls = self.trust.client_config(client.cloned());
         tls.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
-        let builder = reqwest::Client::builder()
-            .tls_backend_preconfigured(tls)
-            .tcp_connector(self.connect.clone())
-            // A folded header line is read as a space, as Chrome reads it.
-            .http1_allow_obsolete_multiline_headers_in_responses(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never());
-        let builder = match pool {
-            Some(pool) => {
-                let observer_pool = pool.clone();
-                builder
-                    .connector_layer(MarkConnects(pool))
-                    .read_observer(move |uri| observer_pool.read_counter_for_uri(uri))
-            }
-            None => builder.pool_max_idle_per_host(0),
-        };
-        let builder = if alpn.contains(&&b"h2"[..]) {
-            builder
-        } else {
-            builder.http1_only()
-        };
-        let builder = match &self.proxy {
-            Some(route) => builder.proxy(
-                through(route, reqwest::Proxy::all, reqwest::Proxy::basic_auth)
-                    .map_err(|error| TransportUnavailable::Client(error.to_string()))?,
-            ),
-            None => builder.no_proxy(),
-        };
-        build(builder).map_err(|error| TransportUnavailable::Client(error.to_string()))
+        let proxy = self.proxy.as_ref().map(ProxyEndpoint::parse).transpose()?;
+        Ok(HyperClient::new(self.connect.clone(), tls, proxy, pool))
     }
 
     /// The clients of a scope presenting `client`.
@@ -575,7 +549,7 @@ impl Reqwest {
         &self,
         clients: &ScopeClients,
         hop: &Hop,
-    ) -> Result<reqwest::Client, TransportFailure> {
+    ) -> Result<HyperClient, TransportFailure> {
         let alpn: &[&[u8]] = if self.http1_origins.contains(&hop.url) {
             &[b"http/1.1"]
         } else {
@@ -598,24 +572,11 @@ impl Reqwest {
     /// Dispatches `hop` once on `client`, optionally requiring HTTP/2 and
     /// appending `priority` at the end of its headers.
     async fn send_once(
-        client: &reqwest::Client,
+        client: &HyperClient,
         hop: &Hop,
         http2_priority: Option<&str>,
-    ) -> Result<reqwest::Response, reqwest::Error> {
-        let mut request = client.request(hop.method.clone(), hop.url.clone());
-        if http2_priority.is_some() {
-            request = request.version(http::Version::HTTP_2);
-        }
-        for (name, value) in &hop.headers {
-            request = request.header(name, value);
-        }
-        if let Some(priority) = http2_priority {
-            request = request.header("priority", priority);
-        }
-        if let Some(body) = &hop.body {
-            request = request.body(body.clone());
-        }
-        request.send().await
+    ) -> Result<http::Response<hyper::body::Incoming>, SendError> {
+        client.send(hop, http2_priority).await
     }
 
     /// Sends `hop` once on `clients`: its answer, or its failure with the
@@ -662,42 +623,46 @@ impl Reqwest {
             .map(|origin| group.pool.checkout(Arc::clone(origin)));
         let mut response = Self::send_once(client, hop, try_http2_priority).await;
         if try_http2_priority.is_some()
-            && response
-                .as_ref()
-                .is_err_and(|error| is_http2_unsupported(error))
+            && response.as_ref().is_err_and(|error| {
+                matches!(error, SendError::Client(client_err) if is_http2_unsupported(client_err))
+            })
         {
             self.http1_alpn_origins.insert(&hop.url);
             response = Self::send_once(client, hop, None).await;
         }
         let head = checkout.map(PoolCheckout::finish_head).unwrap_or_default();
-        let response = response.map_err(|error| {
-            let failure = match failure_of(&error, &hop.url) {
-                // Every connection a proxied transport opens goes to its
-                // proxy, so one that could not open is the proxy's, never
-                // the site's: a tunnel's says so itself, an `http:` hop's
-                // does not.
-                TransportFailure::ConnectionRefused | TransportFailure::ConnectionTimedOut
-                    if self.proxy.is_some() && error.is_connect() =>
-                {
-                    TransportFailure::ProxyUnreachable
-                }
-                TransportFailure::ConnectionClosed | TransportFailure::ConnectionReset
-                    if head.reused_idle && head.zero_response_bytes =>
-                {
-                    TransportFailure::ClosedAtReuse
-                }
-                TransportFailure::Http11Required => {
-                    self.http1_origins.insert(&hop.url);
-                    TransportFailure::Http11Required
-                }
-                failure => failure,
-            };
-            (failure, tls_error(&error).map(Box::new))
+        let response = response.map_err(|error| match error {
+            SendError::InvalidRequest(failure) => (failure, None),
+            SendError::Client(error) => {
+                let failure = match failure_of(&error, &hop.url) {
+                    // Every connection a proxied transport opens goes to its
+                    // proxy, so one that could not open is the proxy's, never
+                    // the site's: a tunnel's says so itself, an `http:` hop's
+                    // does not.
+                    TransportFailure::ConnectionRefused | TransportFailure::ConnectionTimedOut
+                        if self.proxy.is_some() && error.is_connect() =>
+                    {
+                        TransportFailure::ProxyUnreachable
+                    }
+                    TransportFailure::ConnectionClosed | TransportFailure::ConnectionReset
+                        if head.reused_idle && head.zero_response_bytes =>
+                    {
+                        TransportFailure::ClosedAtReuse
+                    }
+                    TransportFailure::Http11Required => {
+                        self.http1_origins.insert(&hop.url);
+                        TransportFailure::Http11Required
+                    }
+                    failure => failure,
+                };
+                (failure, tls_error(&error).map(Box::new))
+            }
         })?;
-        let status = response.status().as_u16();
-        let version = response.version();
+        let (parts, body) = response.into_parts();
+        let status = parts.status.as_u16();
+        let version = parts.version;
         let protocol = protocol_name(version);
-        let headers = headers_from_map(response.headers());
+        let headers = headers_from_map(&parts.headers);
         // Only an HTTP/1.1 response on a positively proven idle reused
         // connection qualifies for 408 resend (ADR 0118).
         let reused = head.reused_idle && version == http::Version::HTTP_11;
@@ -708,9 +673,8 @@ impl Reqwest {
         Ok(Sent {
             status,
             headers,
-            body: Box::new(ReqwestBody {
-                response,
-                url: hop.url.clone(),
+            body: Box::new(HyperBody {
+                body,
                 protocol,
                 idle_on_finish,
             }),
@@ -790,14 +754,6 @@ fn tls_error(error: &(dyn Error + 'static)) -> Option<rustls::Error> {
         next = next_source(error);
     }
     None
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the HTTP fetch tier's transport opens its own sockets (ADR 0060)"
-)]
-fn build(builder: reqwest::ClientBuilder) -> reqwest::Result<reqwest::Client> {
-    builder.build()
 }
 
 impl Transport for Reqwest {
@@ -1147,7 +1103,10 @@ const HTTP1_ORIGINS: usize = 256;
 /// The origins that answered `HTTP_1_1_REQUIRED`, which keep HTTP/1.1 for
 /// the transport's life (ADR 0118). Clones share them.
 #[derive(Clone, Debug, Default)]
-struct Http1Origins(Arc<crate::sync::Mutex<Remembered>>);
+struct Http1Origins {
+    has_entries: Arc<crate::sync::AtomicBool>,
+    remembered: Arc<crate::sync::Mutex<Remembered>>,
+}
 
 /// The origins [`Http1Origins`] remembers, and the order they came in.
 #[derive(Debug, Default)]
@@ -1158,10 +1117,13 @@ struct Remembered {
 
 impl Http1Origins {
     fn remembered(&self) -> crate::sync::MutexGuard<'_, Remembered> {
-        self.0.lock()
+        self.remembered.lock()
     }
 
     fn contains(&self, url: &Url) -> bool {
+        if !self.has_entries.load(Ordering::Acquire) {
+            return false;
+        }
         self.remembered()
             .origins
             .contains(&url.origin().ascii_serialization())
@@ -1180,31 +1142,36 @@ impl Http1Origins {
         }
         remembered.origins.insert(origin.clone());
         remembered.order.push_back(origin);
+        self.has_entries.store(true, Ordering::Release);
     }
 }
 
-/// A reqwest answer's body.
-struct ReqwestBody {
-    response: reqwest::Response,
-    url: Url,
+/// A direct `hyper` answer's body.
+struct HyperBody {
+    body: hyper::body::Incoming,
     protocol: &'static str,
     idle_on_finish: Option<(OriginPoolState, Arc<str>)>,
 }
 
-impl Body for ReqwestBody {
+impl Body for HyperBody {
     fn chunk(&mut self) -> Sending<'_, Option<Bytes>> {
         Box::pin(async move {
-            let chunk = self
-                .response
-                .chunk()
-                .await
-                .map_err(|error| failure_of(&error, &self.url))?;
-            if chunk.is_none()
-                && let Some((pool, origin)) = self.idle_on_finish.take()
-            {
-                pool.mark_idle(&origin);
+            loop {
+                match http_body_util::BodyExt::frame(&mut self.body).await {
+                    Some(Ok(frame)) => {
+                        if let Ok(data) = frame.into_data() {
+                            return Ok(Some(data));
+                        }
+                    }
+                    Some(Err(error)) => return Err(classify(&error)),
+                    None => {
+                        if let Some((pool, origin)) = self.idle_on_finish.take() {
+                            pool.mark_idle(&origin);
+                        }
+                        return Ok(None);
+                    }
+                }
             }
-            Ok(chunk)
         })
     }
 
@@ -1219,7 +1186,7 @@ impl Body for ReqwestBody {
 }
 
 /// `error`'s failure, as a hop to `url` reports it.
-fn failure_of(error: &reqwest::Error, url: &Url) -> TransportFailure {
+fn failure_of(error: &(dyn Error + 'static), url: &Url) -> TransportFailure {
     classify(error).of_hop(url)
 }
 

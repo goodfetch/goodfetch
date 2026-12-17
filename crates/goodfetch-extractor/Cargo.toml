@@ -26,6 +26,7 @@ icu_locale_core.workspace = true
 # A `date_time` field reads its `time_zone` under the IANA rules (ADR 0123).
 jiff = { workspace = true, features = ["tzdb-zoneinfo", "tzdb-bundle-platform"] }
 lol_html.workspace = true
+lopdf.workspace = true
 phonenumber.workspace = true
 regex.workspace = true
 rs-trafilatura.workspace = true

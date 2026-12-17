@@ -545,7 +545,7 @@ impl Stored {
             work_items::readmit(connection, blocked, &mut changed).map(Ok)
         })?;
         let rows = match &readmitted {
-            Some(Ok(ids)) => work_items::leasable(connection, ids)?,
+            Some(Ok(ids)) => work_items::leasable(connection, ids, &self.work)?,
             Some(Err(_)) | None => Vec::new(),
         };
         let count = readmitted
@@ -657,7 +657,9 @@ impl Stored {
             Ok(Ok((ids, retried_positions)))
         })?;
         let rows = match &readmitted {
-            Some(Ok((ids, _))) if !ids.is_empty() => work_items::leasable(connection, ids)?,
+            Some(Ok((ids, _))) if !ids.is_empty() => {
+                work_items::leasable(connection, ids, &self.work)?
+            }
             _ => Vec::new(),
         };
         let result = readmitted.map(|res| {
@@ -856,12 +858,13 @@ impl Stored {
         let budget = self.shared_budget();
         let beside = self.frontier_bytes();
         let batch_enabled = Arc::clone(&self.batch_enabled);
+        let work = self.work.clone();
         Ok(self
             .writer
             .read(move |connection| {
                 batch_enabled.store(batch::is_batch_run(connection)?, Ordering::Relaxed);
                 let whole = match budget.clone() {
-                    Some(budget) => Whole::read(connection, budget, beside)?,
+                    Some(budget) => Whole::read(connection, budget, beside, &work)?,
                     None => None,
                 };
                 let revisits = if continuous {
@@ -1125,9 +1128,10 @@ impl Stored {
     /// The run file's.
     pub(super) async fn leasable(&self, ids: Vec<String>) -> Result<Vec<Leased>, StateError> {
         self.work.count(Row::LeaseReads);
+        let work = self.work.clone();
         Ok(self
             .writer
-            .read(move |connection| work_items::leasable(connection, &ids))
+            .read(move |connection| work_items::leasable(connection, &ids, &work))
             .await?)
     }
 
@@ -1137,9 +1141,10 @@ impl Stored {
         &self,
         ids: Vec<String>,
     ) -> Result<Vec<Leased>, StateError> {
+        let work = self.work.clone();
         Ok(self
             .writer
-            .read(move |connection| work_items::leasable_revisits(connection, &ids))
+            .read(move |connection| work_items::leasable_revisits(connection, &ids, &work))
             .await?)
     }
 

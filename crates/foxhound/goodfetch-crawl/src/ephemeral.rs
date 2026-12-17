@@ -402,7 +402,11 @@ pub(crate) async fn start_ephemeral_run(
         .open(&run, egress, invariants.clone(), datasets.clone())
         .await;
     run_guard.mark_crawls_opened();
-    opened.staging.open(request_ref, SYNTHETIC_LEASE_EPOCH);
+    opened.staging.open_with_url(
+        request_ref,
+        Some(goodfetch_frontier::ParsedUrl::from_url(parsed_url.clone())),
+        SYNTHETIC_LEASE_EPOCH,
+    );
 
     Ok(StartedEphemeral {
         run_id,

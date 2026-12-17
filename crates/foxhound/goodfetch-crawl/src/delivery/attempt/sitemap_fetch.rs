@@ -56,14 +56,8 @@ impl On<'_> {
                         }
                     },
                 };
-                if let Err(refused) = address_check(
-                    run.identity(),
-                    http,
-                    leased,
-                    &leased.crawl_request.url,
-                    Some(&url),
-                )
-                .await
+                if let Err(refused) =
+                    address_check(run.identity(), http, leased, url.as_url()).await
                 {
                     return refused;
                 }
@@ -158,14 +152,8 @@ impl On<'_> {
                         }
                     },
                 };
-                if let Err(refused) = address_check(
-                    run.identity(),
-                    http,
-                    leased,
-                    &leased.crawl_request.url,
-                    Some(&url),
-                )
-                .await
+                if let Err(refused) =
+                    address_check(run.identity(), http, leased, url.as_url()).await
                 {
                     return refused;
                 }

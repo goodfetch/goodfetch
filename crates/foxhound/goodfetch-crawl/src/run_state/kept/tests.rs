@@ -74,7 +74,13 @@ fn kept(budget: u64) -> Kept {
     for statement in work_items::TABLES.statements {
         connection.execute_batch(statement).unwrap();
     }
-    let whole = Whole::read(&connection, SharedBudget::new(budget), 0).unwrap();
+    let whole = Whole::read(
+        &connection,
+        SharedBudget::new(budget),
+        0,
+        &goodfetch_counted_work::CountedWork::default(),
+    )
+    .unwrap();
     assert!(
         whole.is_some(),
         "an empty run file's pending work items fit"

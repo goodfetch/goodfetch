@@ -602,6 +602,31 @@ fn with_the_resolved_address_check_off_private_answers_are_reached(#[case] addre
 #[case::ipv4_host("http://93.184.216.34/page", RequestKind::Fetch)]
 #[case::ipv6_host("http://[2001:db8::1]/page", RequestKind::Fetch)]
 #[case::websocket_allowed("wss://scope.test/socket", RequestKind::Fetch)]
+#[case::non_canonical_case_and_default_port(
+    "https://WWW.Scope.TEST:443/path?a=1#frag",
+    RequestKind::Fetch
+)]
+#[case::trailing_dot_allowed("https://www.scope.test./news", RequestKind::Fetch)]
+#[case::trailing_dot_blocked("https://shop.scope.test./cart", RequestKind::Fetch)]
+#[case::double_trailing_dot("https://shop.scope.test../", RequestKind::Fetch)]
+#[case::ipv4_decimal("http://2130706433/", RequestKind::Fetch)]
+#[case::ipv4_hex("http://0x7f000001/", RequestKind::Fetch)]
+#[case::ipv4_octal("http://0177.0.0.01/", RequestKind::Fetch)]
+#[case::ipv4_short("http://127.1/", RequestKind::Fetch)]
+#[case::ipv4_fullwidth("http://１２７.０.０.１/", RequestKind::Fetch)]
+#[case::ipv4_mapped_ipv6("http://[::ffff:127.0.0.1]/", RequestKind::Fetch)]
+#[case::punycode_idna("https://bücher.scope.test/page", RequestKind::Fetch)]
+#[case::percent_encoded_userinfo_and_path(
+    "https://user%40evil.test:p%3Ass@scope.test/a%20b/%2e%2e/c",
+    RequestKind::Fetch
+)]
+#[case::file_localhost_fetch("file://localhost/tmp/page.html", RequestKind::Fetch)]
+#[case::file_localhost_navigation(
+    "file://localhost/tmp/page.html",
+    RequestKind::Navigation(Navigator::default())
+)]
+#[case::about_blank("about:blank", RequestKind::Fetch)]
+#[case::blob_scheme("blob:https://scope.test/id", RequestKind::Fetch)]
 fn judge_url_matches_judge_for_all_parsed_urls(#[case] raw: &str, #[case] kind: RequestKind) {
     let session = policy(&["scope.test"], &["shop.scope.test"]);
     let parsed = url::Url::parse(raw).unwrap();

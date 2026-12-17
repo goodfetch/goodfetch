@@ -1782,3 +1782,101 @@ fn domain_handoff_preserves_useful_identities_without_duplicates() {
         "receiver useful_documents must contain the deduplicated union after handoff"
     );
 }
+
+#[test]
+fn leasable_counts_sqlite_fallback_parse_while_leasable_added_reuses_known_url_and_lease_does_not_parse()
+ {
+    use goodfetch_counted_work::Row;
+    use goodfetch_frontier::ParsedUrl;
+
+    let subject = Subject::open();
+    subject.write(|connection| {
+        let invariants =
+            goodfetch_frontier::Invariants::new(Scope::default(), Bounds::read(connection)?)
+                .unwrap();
+        let policy = Policy::new(&["*"], &[] as &[&str]).unwrap();
+        let keys = Keys::new(|_| "shop.test".to_owned());
+        let mut positions = super::Positions::keying(connection, keys)?;
+        let url_a = "https://shop.test/a";
+        let url_b = "https://shop.test/b";
+        let get = HttpMethod::default();
+        let mut add_one = |url: &str| -> rusqlite::Result<String> {
+            let declared = Declared {
+                method: &get,
+                body: None,
+                key: None,
+                keeps_fragment: false,
+            };
+            let Enqueued::Added { id, .. } = admit(
+                connection,
+                &invariants,
+                &policy,
+                Candidate::Seed { url, declared },
+                |request| {
+                    super::add(
+                        connection,
+                        &mut positions,
+                        request,
+                        Adding {
+                            method: &get,
+                            body: None,
+                            headers: None,
+                            secret_headers: None,
+                            label: "page",
+                            payload: None,
+                            priority: 0,
+                            forefront: false,
+                            depth: 0,
+                            initial_interval_ms: None,
+                        },
+                    )
+                },
+            )?
+            else {
+                panic!("candidate {url} must be added");
+            };
+            Ok(id)
+        };
+        let id_a = add_one(url_a)?;
+        let id_b = add_one(url_b)?;
+        let mut changed = Changed::default();
+        let added = changed.adds(&mut positions);
+        assert_eq!(added.len(), 2);
+
+        // `leasable_added` reuses the carried `ParsedUrl` with zero fallback parses.
+        let from_added = super::leasable_added(connection, &added)?;
+        assert_eq!(from_added.len(), 2);
+        assert_eq!(
+            from_added[0].url.as_ref().map(ParsedUrl::as_str),
+            Some(url_a)
+        );
+        assert_eq!(
+            from_added[1].url.as_ref().map(ParsedUrl::as_str),
+            Some(url_b)
+        );
+
+        // Mismatched `known_url` is rejected rather than silently paired with a different row.
+        let mut mismatched = added[0].clone();
+        mismatched.url = ParsedUrl::parse("https://other.test/wrong").unwrap();
+        let from_mismatched = super::leasable_added(connection, &[mismatched])?;
+        assert_eq!(from_mismatched[0].url, None);
+
+        // `leasable` hydrates from SQLite and counts the fallback parse on `Row::PageUrlParses`.
+        let work = CountedWork::default();
+        let from_sqlite = super::leasable(connection, &[id_a], &work)?;
+        assert_eq!(from_sqlite.len(), 1);
+        assert_eq!(
+            from_sqlite[0].url.as_ref().map(ParsedUrl::as_str),
+            Some(url_a)
+        );
+        assert_eq!(work.read(Row::PageUrlParses), 1);
+
+        // `lease` leaves `url: None` without running an uncounted `ParsedUrl::parse`.
+        let leased = super::lease(connection, &[id_b])?;
+        assert_eq!(leased.len(), 1);
+        assert_eq!(leased[0].url, None);
+        assert_eq!(work.read(Row::PageUrlParses), 1);
+
+        Ok(())
+    });
+}

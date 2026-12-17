@@ -2908,21 +2908,35 @@ impl On<'_> {
         let fetched = tokio::select! {
             biased;
             document = async {
-                let parsed = parsed_url.or_else(|| {
-                    goodfetch_frontier::ParsedUrl::parse_counted(
+                let parsed = match parsed_url {
+                    Some(url) => url,
+                    None => match goodfetch_frontier::ParsedUrl::parse_counted(
                         run.identity().metrics().counted_work(),
                         &request.url,
-                    )
-                    .ok()
-                });
-                address_check(run.identity(), http, leased, &request.url, parsed.as_ref()).await?;
-                if let Some(url) = parsed.as_ref() {
-                    self.site_preferences_judged(Request::CrawlRequest, url.as_url())
-                        .await?;
-                }
+                    ) {
+                        Ok(url) => url,
+                        Err(error) => {
+                            return Err(failed(&CallError::new(
+                                &goodfetch_protocol::page::NAVIGATION_FAILED,
+                                format!(
+                                    "The crawl request's URL `{}` does not parse: {error}.",
+                                    request.url
+                                ),
+                                &goodfetch_protocol::page::NavigationFailedDetails {
+                                    url: Some(request.url.clone()),
+                                    error: None,
+                                },
+                            ))
+                            .into());
+                        }
+                    },
+                };
+                address_check(run.identity(), http, leased, parsed.as_url()).await?;
+                self.site_preferences_judged(Request::CrawlRequest, parsed.as_url())
+                    .await?;
                 let serve_request = goodfetch_fetch_tier::ServeRequest {
                     request: &request,
-                    parsed_url: parsed.as_ref(),
+                    parsed_url: Some(&parsed),
                 };
                 let served: Result<PageId, Unfollowed> = if choice.tier == FetchTier::LightBrowser {
                     run.light_in_memory(
@@ -3081,6 +3095,15 @@ impl On<'_> {
     /// robots.txt from the shared copy without obeying it so disallowed
     /// browser-tier Records carry `robots_txt: "ignored"` (issue 1649).
     async fn check_browser_start(&self) -> Result<(), Answer> {
+        let needs_address = self.http.is_some_and(|http| !http.replaying());
+        let needs_robots = self
+            .hand_over
+            .of_run
+            .site_preferences
+            .marks_robots_txt_ignored();
+        if !needs_address && !needs_robots {
+            return Ok(());
+        }
         let (run, leased, lease) = (self.run, self.leased, self.lease);
         let rewritten_url = self
             .before_request
@@ -3088,34 +3111,26 @@ impl On<'_> {
             .await
             .as_ref()
             .and_then(|changes| changes.url.clone());
-        let parsed = rewritten_url
-            .clone()
-            .or_else(|| leased.url.clone())
-            .or_else(|| {
-                goodfetch_frontier::ParsedUrl::parse_counted(
-                    run.identity().metrics().counted_work(),
-                    &leased.crawl_request.url,
-                )
-                .ok()
-            });
-        let effective_url = rewritten_url.as_ref().map_or(
-            leased.crawl_request.url.as_str(),
-            goodfetch_frontier::ParsedUrl::as_str,
-        );
-        if let Some(http) = self.http {
+        let parsed = rewritten_url.or_else(|| leased.url.clone()).or_else(|| {
+            goodfetch_frontier::ParsedUrl::parse_counted(
+                run.identity().metrics().counted_work(),
+                &leased.crawl_request.url,
+            )
+            .ok()
+        });
+        let Some(url) = parsed.as_ref() else {
+            return Ok(());
+        };
+        if let Some(http) = self.http
+            && needs_address
+        {
             tokio::select! {
                 biased;
-                checked = address_check(run.identity(), http, leased, effective_url, parsed.as_ref()) => checked?,
+                checked = address_check(run.identity(), http, leased, url.as_url()) => checked?,
                 _ = lease.ended() => return Err(Answer::LeaseEnded),
             }
         }
-        if self
-            .hand_over
-            .of_run
-            .site_preferences
-            .marks_robots_txt_ignored()
-            && let Some(url) = parsed.as_ref()
-        {
+        if needs_robots {
             tokio::select! {
                 biased;
                 judged = self.site_preferences_judged(Request::CrawlRequest, url.as_url()) => {
@@ -3189,8 +3204,8 @@ impl On<'_> {
                     .ok();
                     fallback.as_ref()
                 };
-                address_check(self.run.identity(), http, self.leased, &request.url, parsed).await?;
                 if let Some(url) = parsed {
+                    address_check(self.run.identity(), http, self.leased, url.as_url()).await?;
                     self.site_preferences_judged(Request::CrawlRequest, url.as_url())
                         .await?;
                 }
@@ -4122,25 +4137,11 @@ async fn address_check(
     run: &RunIdentity,
     http: &HttpTier,
     leased: &Leased,
-    effective_url: &str,
-    parsed: Option<&goodfetch_frontier::ParsedUrl>,
+    url: &url::Url,
 ) -> Result<(), Answer> {
     if http.replaying() {
         return Ok(());
     }
-    let fallback;
-    let url = if let Some(url) = parsed {
-        url.as_url()
-    } else {
-        let Ok(url) = goodfetch_frontier::ParsedUrl::parse_counted(
-            run.metrics().counted_work(),
-            effective_url,
-        ) else {
-            return Ok(());
-        };
-        fallback = url;
-        fallback.as_url()
-    };
     http.address_check().check(url).await.map_err(|refused| {
         tracing::debug!(run_id = %run.id(), work_item = %leased.crawl_request.id, %refused, "the address check refused a crawl request before anything was sent");
         Answer::Refused(SkipReason::DomainPolicy)

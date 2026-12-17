@@ -429,12 +429,6 @@ impl Staging {
     }
 
     /// Opens the staging of the attempt of `request` under `lease_epoch`,
-    /// as its lease is granted.
-    pub(crate) fn open(&self, request: impl Into<Arc<CrawlRequestRef>>, lease_epoch: u64) {
-        self.open_with_url(request, None, lease_epoch);
-    }
-
-    /// Opens the staging of the attempt of `request` under `lease_epoch`,
     /// keeping its already-parsed `url` for staged admissions (#5017).
     pub(crate) fn open_with_url(
         &self,

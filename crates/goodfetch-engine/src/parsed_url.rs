@@ -69,10 +69,14 @@ impl ParsedUrl {
 
     /// Resolves `input` relative to this URL without re-parsing the base.
     ///
+    /// Named `resolve` rather than `join` so it does not shadow
+    /// [`Url::join`](url::Url::join) through [`Deref`] with a different return
+    /// type.
+    ///
     /// # Errors
     ///
     /// Returns [`ParseError`] when `input` cannot be resolved against `self`.
-    pub fn join(&self, input: &str) -> Result<Self, ParseError> {
+    pub fn resolve(&self, input: &str) -> Result<Self, ParseError> {
         self.0.join(input).map(Self::from_url)
     }
 }
@@ -153,9 +157,9 @@ mod tests {
     }
 
     #[test]
-    fn join_resolves_relative_reference_without_reparsing_base() {
+    fn resolve_relative_reference_without_reparsing_base() {
         let base = ParsedUrl::parse("https://scope.test/dir/page.html").unwrap();
-        let resolved = base.join("../next?a=1").unwrap();
+        let resolved = base.resolve("../next?a=1").unwrap();
         assert_eq!(resolved.as_str(), "https://scope.test/next?a=1");
     }
 }

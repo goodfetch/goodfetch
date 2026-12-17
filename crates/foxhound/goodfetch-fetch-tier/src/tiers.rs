@@ -210,9 +210,11 @@ fn light_unavailable(settings: &Resolved, layer: SettingsLayer, label: Option<&s
 
 /// A crawl request together with its already-parsed URL, carried across the
 /// crawl/fetch-tier boundary without re-parsing (#5017).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct ServeRequest<'a> {
+    /// The crawl request being served.
     pub request: &'a CrawlRequest,
+    /// Pre-parsed URL for [`Self::request`], avoiding redundant parses when present.
     pub parsed_url: Option<&'a ParsedUrl>,
 }
 

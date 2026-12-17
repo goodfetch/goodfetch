@@ -96,6 +96,7 @@ impl<I> ReadRecords<I> {
                 after: None,
                 through: None,
                 wall: None,
+                fresh: false,
             },
             reach,
             read: None,
@@ -107,6 +108,15 @@ impl<I> ReadRecords<I> {
     /// type refused included. Set before the read is first polled.
     pub fn after(mut self, after: u64) -> Self {
         self.params.after = Some(after);
+        self
+    }
+
+    /// Requests a fresh read of the currently retained Records without
+    /// requiring unread prior Records to still be present (for recovery after
+    /// `dataset_gap`). Cannot be combined with [`ReadRecords::after`]. Set
+    /// before the read is first polled.
+    pub fn fresh(mut self) -> Self {
+        self.params.fresh = true;
         self
     }
 }

@@ -54,6 +54,7 @@ export type FoxhoundWireType =
   | "CrawlRunReport"
   | "CrawlStartParams"
   | "CrawlStarted"
+  | "DatasetGapDetails"
   | "DatasetKeyInvalidDetails"
   | "DatasetListParams"
   | "DatasetPage"
@@ -206,6 +207,7 @@ export const foxhoundWire: Wire<keyof FoxhoundOperationTypes & string, keyof Fox
     "CrawlRunReport": { fields: { "cache_mode": "cacheMode", "checkpoint": ["checkpoint", { type: "Checkpoint" }], "clean_up_rules": ["cleanUpRules", { type: "CleanUpRulesReport" }], "completeness_reasons": ["completenessReasons", { items: { type: "AxisReason" } }], "ended_at": ["endedAt", "time"], "freshness": ["freshness", { type: "FreshnessReport" }], "learned_rules": ["learnedRules", { items: { type: "LearnedRule" } }], "nothing_done": ["nothingDone", { type: "NothingDone" }], "plan": ["plan", { type: "PlanReport" }], "plugins": ["plugins", { items: { type: "PluginRun" } }], "policy_version": "policyVersion", "recording": ["recording", { type: "RecordingReport" }], "records": ["records", { items: { type: "DatasetRecords" } }], "redone": ["redone", { type: "RedoneReport" }], "requests": ["requests", { type: "RequestCounts" }], "revisits_at_min": "revisitsAtMin", "run_id": "runId", "settings": ["settings", { items: { type: "ExplainedSetting" } }], "sinks": ["sinks", { items: { type: "SinkReport" } }], "sitemaps": ["sitemaps", { items: { type: "SitemapReport" } }], "sources": ["sources", { items: { type: "SourceReport" } }], "started_at": ["startedAt", "time"], "stop_reason": ["stopReason", { type: "StopReason" }], "uncertain_effects": ["uncertainEffects", { items: { type: "UncertainEffect" } }], "usage": ["usage", { type: "RunUsage" }], "verdict_reasons": ["verdictReasons", { items: { type: "AxisReason" } }], "yield_report": ["yieldReport", { type: "YieldReport" }] } },
     "CrawlStartParams": { fields: { "declaration": ["declaration", { type: "CrawlDeclaration" }], "extraction": ["extraction", { type: "CrawlExtraction" }], "group_member": "groupMember", "limits": ["limits", { items: { type: "RunLimit" } }], "recording": ["recording", { type: "Recording" }], "recording_bytes": "recordingBytes", "run_id": "runId", "seeds": ["seeds", { type: "Seeds" }] } },
     "CrawlStarted": { fields: { "partitions": ["partitions", { items: { type: "StartedPartition" } }], "run_id": "runId", "started_as": "startedAs" } },
+    "DatasetGapDetails": { fields: { "next_retained": "nextRetained" } },
     "DatasetKeyInvalidDetails": { fields: { "began_with": "beganWith" } },
     "DatasetListParams": { fields: { "run_id": "runId" } },
     "DatasetPage": { fields: { "records": ["records", { items: { type: "DatasetRecord" } }] } },

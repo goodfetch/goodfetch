@@ -71,6 +71,11 @@ pub const TABLES: RunStateTables = RunStateTables {
             acknowledged_number INTEGER NOT NULL,
             PRIMARY KEY (dataset, sink)
         ) STRICT, WITHOUT ROWID",
+        "CREATE TABLE IF NOT EXISTS dataset_sequences (
+            dataset TEXT NOT NULL PRIMARY KEY,
+            last_record_number INTEGER NOT NULL DEFAULT 0,
+            last_rejected_number INTEGER NOT NULL DEFAULT 0
+        ) STRICT, WITHOUT ROWID",
     ],
 };
 

@@ -122,6 +122,10 @@ pub struct RunRecordsParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub wall: Option<bool>,
+    /// `true` reads retained Records fresh; refused with `after`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub fresh: bool,
 }
 
 /// What `$/record` carries: the next Record a `run.records` call reads.
@@ -163,7 +167,7 @@ fn last_committed(records: &Value) -> Value {
 /// `run.records`.
 pub const RUN_RECORDS: Operation = Operation {
     name: "run.records",
-    description: "Streams committed Records of a crawl Dataset in number order from the start or after `after` via `$/record` notifications paced by `$/credit`. Follows a live Run unless bounded by `through`, supports `wall` filtering, never slows the crawl, and fails with `dataset_unknown`.",
+    description: "Streams committed Records of a Dataset in number order from the start or after `after` via `$/record` paced by `$/credit`. Follows a live Run unless bounded by `through`, supports `wall` and `fresh` reads, never slows the crawl, and fails with `dataset_unknown` or `dataset_gap`.",
     class: OperationClass::Read,
     kind: OperationKind::Sequence,
     reach: Reach::AllSurfaces,
@@ -212,6 +216,16 @@ pub const DATASET_KEY_INVALID: ErrorCodeDefinition = ErrorCodeDefinition {
     arrived_in: ARRIVED_IN,
 };
 
+/// Unread Records vanished before a continuing `run.records` read could observe them (ADR 0103).
+pub const DATASET_GAP: ErrorCodeDefinition = ErrorCodeDefinition {
+    name: "dataset_gap",
+    description: "One or more unread committed Records in the continuing `run.records` range are no longer retained (expired or erased), so the read stopped before skipping past them or claiming completion. The details name the Dataset, the `after` position, and the first remaining retained Record number (`next_retained`) if any. Request a fresh read (`fresh: true` without `after`) to read the currently retained Records without retrying crawl work.",
+    group: ErrorGroup::Unavailable,
+    retryable: false,
+    exit_code: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// A Record that does not hold for its Dataset (ADRs 0082 and 0103).
 pub const RECORD_INVALID: ErrorCodeDefinition = ErrorCodeDefinition {
     name: "record_invalid",
@@ -228,6 +242,25 @@ pub struct DatasetDuplicateDetails {
     /// The Dataset's name.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub dataset: String,
+}
+
+/// What `dataset_gap` details.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DatasetGapDetails {
+    /// The Dataset's name.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub dataset: String,
+    /// The number the continuing read resumed after.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub after: u64,
+    /// The first retained Record number still present after `after`, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub next_retained: Option<u64>,
+    /// Concrete recovery guidance for starting a fresh read without retrying crawl work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub fix: Option<String>,
 }
 
 /// What `dataset_unknown` details.
@@ -388,6 +421,7 @@ pub const ENTRIES: Entries = Entries {
     handler_requests: &[],
     error_codes: &[
         DATASET_DUPLICATE,
+        DATASET_GAP,
         DATASET_UNKNOWN,
         DATASET_KEY_INVALID,
         RECORD_INVALID,

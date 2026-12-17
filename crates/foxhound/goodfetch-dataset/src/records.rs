@@ -12,6 +12,7 @@
 //! [`Query`] takes, in number order: the one query a reader, an Export and
 //! a Sink share, which [`Pages`] reads a page at a time.
 
+pub(crate) mod gaps;
 mod search_text;
 
 use std::collections::BTreeMap;
@@ -29,6 +30,7 @@ use goodfetch_protocol::foxhound::provenance::RecordProvenance;
 use rusqlite::{Connection, ToSql as _};
 
 use crate::rejections::{self, Rejection};
+use crate::sequences;
 use search_text::{SearchTextScratch, extract_search_text};
 
 /// One staged Record paired with the hash of the schema it was checked
@@ -327,8 +329,7 @@ impl Committing<'_> {
     ) -> rusqlite::Result<(Vec<DatasetRecords>, u64)> {
         let mut insert = connection.prepare_cached(
             "INSERT INTO records (dataset, number, work_item, url, committed_at, data, schema_hash, provenance)
-             VALUES (?1, max(coalesce((SELECT max(number) FROM records WHERE dataset = ?1), 0), coalesce((SELECT max(acknowledged_number) FROM sink_acknowledgements WHERE dataset = ?1), 0)) + 1, ?2, ?3, ?4, ?5, ?6, ?7)
-             RETURNING number",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )?;
         let mut index = if self.index {
             Some(connection.prepare_cached(INDEX_RECORD)?)
@@ -347,41 +348,43 @@ impl Committing<'_> {
         let mut bytes: u64 = 0;
         let mut search_text = SearchTextScratch::default();
         let work = self.work;
-        for (record, schema_hash) in records.staged.iter_with_hashes() {
-            // What the row below does per Record: its JSON text, masked as it
-            // is written, its fields in the order pushed.
-            work.count(Row::RecordSerializations);
-            let data = masks.json_text(record.data.raw(), Scope::Kept);
-            let row_bytes = u64::try_from(data.len()).unwrap_or(u64::MAX);
-            let number: i64 = insert.query_row(
-                (
+        if !records.staged.is_empty() {
+            let mut next_number = sequences::prepare_next_record(connection)?;
+            for (record, schema_hash) in records.staged.iter_with_hashes() {
+                // What the row below does per Record: its JSON text, masked as it
+                // is written, its fields in the order pushed.
+                work.count(Row::RecordSerializations);
+                let data = masks.json_text(record.data.raw(), Scope::Kept);
+                let row_bytes = u64::try_from(data.len()).unwrap_or(u64::MAX);
+                let number = next_number.next(&record.dataset)?;
+                insert.execute((
                     &record.dataset,
+                    number,
                     self.request_id,
                     self.url,
                     &committed_at,
                     &data,
                     schema_hash,
                     &provenance,
-                ),
-                |row| row.get(0),
-            )?;
-            if let Some(index) = &mut index {
-                let text = extract_search_text(&data, &mut search_text);
-                index.execute((&record.dataset, number, text))?;
-            }
-            bytes = bytes.saturating_add(row_bytes);
-            match counted
-                .iter_mut()
-                .find(|counted| counted.dataset == record.dataset)
-            {
-                Some(counted) => counted.committed += 1,
-                None => counted.push(DatasetRecords {
-                    dataset: record.dataset.clone(),
-                    committed: 1,
-                    dropped: 0,
-                    rejected: 0,
-                    dropped_by_reason: BTreeMap::new(),
-                }),
+                ))?;
+                if let Some(index) = &mut index {
+                    let text = extract_search_text(&data, &mut search_text);
+                    index.execute((&record.dataset, number, text))?;
+                }
+                bytes = bytes.saturating_add(row_bytes);
+                match counted
+                    .iter_mut()
+                    .find(|counted| counted.dataset == record.dataset)
+                {
+                    Some(counted) => counted.committed += 1,
+                    None => counted.push(DatasetRecords {
+                        dataset: record.dataset.clone(),
+                        committed: 1,
+                        dropped: 0,
+                        rejected: 0,
+                        dropped_by_reason: BTreeMap::new(),
+                    }),
+                }
             }
         }
         rejections::write(
@@ -598,6 +601,7 @@ pub fn prune_acknowledged(connection: &Connection, cutoff: SystemTime) -> rusqli
         if min_ack <= 0 {
             continue;
         }
+        sequences::preserve_record_sequence(connection, &dataset)?;
         delete_index.execute((&dataset, min_ack, &cutoff_sql))?;
         let removed = delete_records.execute((&dataset, min_ack, &cutoff_sql))?;
         deleted = deleted.saturating_add(u64::try_from(removed).unwrap_or(u64::MAX));
@@ -638,7 +642,7 @@ pub(crate) struct CommittedText {
 }
 
 /// The most Records one read of the run file takes.
-const PAGE: usize = 256;
+pub(crate) const PAGE: usize = 256;
 
 /// A cursor over one Dataset's committed Records that a [`Query`] takes,
 /// read a page of at most 256 at a time in number order, each page after
@@ -651,6 +655,7 @@ pub(crate) struct Pages {
     after: u64,
     through: Option<u64>,
     wall: Option<bool>,
+    gap_check: gaps::GapCheck,
 }
 
 impl Pages {
@@ -663,7 +668,14 @@ impl Pages {
             after,
             through,
             wall,
+            gap_check: gaps::GapCheck::Always,
         }
+    }
+
+    /// Configures gap detection for `run.records` reads.
+    pub(crate) fn with_gap_check(mut self, gap_check: gaps::GapCheck) -> Self {
+        self.gap_check = gap_check;
+        self
     }
 
     /// The number of the last Record it read, or the one it started after.
@@ -705,22 +717,6 @@ impl Pages {
         Ok((page, full))
     }
 
-    /// The next page, whether it was full, and whether every Record
-    /// numbered through its `through` has committed (`false` without one),
-    /// all read from one state of the run file, as [`read_through`] does.
-    ///
-    /// # Errors
-    ///
-    /// As [`read`].
-    pub(crate) fn records_through(
-        &mut self,
-        connection: &Connection,
-    ) -> rusqlite::Result<(Vec<DatasetRecord>, bool, bool)> {
-        let (page, committed) = read_through(connection, self.query(), PAGE)?;
-        let full = self.advance(page.len(), page.last().map(|record| record.number));
-        Ok((page, full, committed))
-    }
-
     /// [`Pages::values`] on `reader`'s read-only connection.
     ///
     /// # Errors
@@ -737,7 +733,8 @@ impl Pages {
         self.next_on(reader, Self::values).await
     }
 
-    /// [`Pages::records_through`] on `reader`'s read-only connection.
+    /// Gap-checked read of at most `most` Records on `reader`'s read-only
+    /// connection, updating the cursor atomically inside the same transaction.
     ///
     /// # Errors
     ///
@@ -746,11 +743,44 @@ impl Pages {
     /// # Cancel safety
     ///
     /// Cancel safe: a dropped read leaves the cursor where it was.
-    pub(crate) async fn next_records_through(
+    pub(crate) async fn next_records_through_capped(
         &mut self,
         reader: &mut RunReader,
-    ) -> Result<(Vec<DatasetRecord>, bool, bool), RunError> {
-        self.next_on(reader, Self::records_through).await
+        most: usize,
+    ) -> Result<gaps::RecordsPage, RunError> {
+        let mut pages = self.clone();
+        let (pages, page) = reader
+            .read(move |connection| {
+                let (page, next_after, next_gap_check) =
+                    gaps::read_through_checked(connection, pages.query(), most, pages.gap_check)?;
+                pages.after = next_after;
+                pages.gap_check = next_gap_check;
+                Ok((pages, page))
+            })
+            .await?;
+        *self = pages;
+        Ok(page)
+    }
+
+    /// Whether any matching Record or unread gap remains in `(self.after, through]`
+    /// on `reader`'s read-only connection. Used after confirmed writer exit on a
+    /// bounded read so exact-credit reads finish without waiting for another credit.
+    ///
+    /// # Errors
+    ///
+    /// The Run's, when its run file cannot be read.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel safe: leaves the cursor unchanged.
+    pub(crate) async fn has_unread_in_bound(
+        &self,
+        reader: &mut RunReader,
+    ) -> Result<bool, RunError> {
+        let pages = self.clone();
+        reader
+            .read(move |connection| gaps::has_unread(connection, pages.query(), pages.gap_check))
+            .await
     }
 
     /// The next page `read` reads on `reader`'s read-only connection, the
@@ -778,13 +808,7 @@ impl Pages {
 ///
 /// The run file's, when it cannot be read.
 pub(crate) fn last_number(connection: &Connection, dataset: &str) -> rusqlite::Result<u64> {
-    connection
-        .prepare_cached("SELECT coalesce(max(number), 0) FROM records WHERE dataset = ?1")
-        .and_then(|mut cached| {
-            cached.query_row([dataset], |row| {
-                Ok(u64::try_from(row.get::<_, i64>(0)?).unwrap_or_default())
-            })
-        })
+    sequences::last_record_number(connection, dataset)
 }
 
 /// The committed Records `query` takes, at most `most`, in number order,
@@ -870,31 +894,6 @@ pub fn read(
     most: usize,
 ) -> rusqlite::Result<Vec<DatasetRecord>> {
     selected(connection, RECORD_COLUMNS, query, most, dataset_record)
-}
-
-/// The committed Records `query` takes, at most `most`, in number order,
-/// and whether every Record numbered through `query.through` has
-/// committed (`false` without one), both read in one transaction, so from
-/// one state of the run file: when it has and fewer than `most` came, the
-/// page holds the last Record through it, however the writer commits
-/// meanwhile.
-///
-/// # Errors
-///
-/// As [`read`].
-pub(crate) fn read_through(
-    connection: &Connection,
-    query: Query<'_>,
-    most: usize,
-) -> rusqlite::Result<(Vec<DatasetRecord>, bool)> {
-    let transaction = connection.unchecked_transaction()?;
-    let page = read(&transaction, query, most)?;
-    let committed = match query.through {
-        Some(through) => last_number(&transaction, query.dataset)? >= through,
-        None => false,
-    };
-    transaction.finish()?;
-    Ok((page, committed))
 }
 
 /// The columns of `records` [`dataset_record`] reads, in its order.

@@ -392,6 +392,10 @@ fn erase_database(
             matched
         };
         if !matched.is_empty() {
+            crate::sequences::preserve_record_sequences(
+                connection,
+                matched.iter().map(|(d, _)| d.as_str()),
+            )?;
             if has_search && !secured_search {
                 connection
                     .prepare_cached(
@@ -442,6 +446,10 @@ fn erase_database(
             matched
         };
         if !matched.is_empty() {
+            crate::sequences::preserve_rejected_sequences(
+                connection,
+                matched.iter().map(|(d, _)| d.as_str()),
+            )?;
             let mut delete = connection.prepare_cached(
                 "DELETE FROM rejected_records WHERE dataset = ?1 AND number = ?2",
             )?;
@@ -632,6 +640,7 @@ fn scrub_run_tables(
                 "format"
                     | "run_key"
                     | "datasets"
+                    | "dataset_sequences"
                     | "records"
                     | "rejected_records"
                     | "baselines"
@@ -1014,6 +1023,8 @@ fn scrub_plain_text(text: &str, needles: &BTreeSet<String>) -> String {
 /// The index's `secure-delete` option, which persists in the run file,
 /// has its deleted rows' tokens removed rather than marked.
 fn erase_records(connection: &Connection, dataset: &str) -> rusqlite::Result<(u64, u64)> {
+    crate::sequences::preserve_record_sequence(connection, dataset)?;
+    crate::sequences::preserve_rejected_sequence(connection, dataset)?;
     connection
         .prepare_cached(
             "INSERT INTO record_search(record_search, rank) VALUES ('secure-delete', 1)",

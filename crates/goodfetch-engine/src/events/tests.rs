@@ -154,3 +154,14 @@ fn held_scope_withholds_events_from_model_subscribers_without_extra_encodes() {
         owner.stop().await;
     });
 }
+
+#[test]
+fn credits_try_spend_returns_zero_when_semaphore_closed_with_permits() {
+    let credits = super::Credits::new();
+    credits.grant(5);
+    assert_eq!(credits.try_spend(2), 2);
+    // Closing the underlying semaphore leaves `available_permits() == 3`,
+    // which previously caused an infinite spin loop in `try_spend`.
+    credits.0.close();
+    assert_eq!(credits.try_spend(2), 0);
+}

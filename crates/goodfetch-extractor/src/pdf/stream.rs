@@ -1,5 +1,10 @@
 //! Bounded streaming PDF content-stream interpreter, cached resource scopes,
 //! and incremental text decoding (spec #4755 / #4853).
+//!
+//! Size: one concern — the streaming PDF content-stream tokenizer, graphics
+//! and text state machine, Form `XObject` resource-scope caching, and
+//! budget-checked glyph decoding share `StreamInterpreter`, `DocumentCaches`,
+//! and `ParseBudget` invariants and stay together in one owner module.
 
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
@@ -9,6 +14,7 @@ use lopdf::{Dictionary, Document, Encoding, Object, ObjectId, Stream};
 
 use super::cmap::{MAX_PDF_CMAP_BYTES, PdfToUnicodeCMap};
 use super::decompress::{ByteBudget, decompress_stream_bounded, is_limit_error};
+use super::preflight::{is_pdf_delim, is_pdf_ws, scan_regular_token_end, skip_ws_and_comments};
 use super::{MAX_PDF_OUTPUT_BYTES, ParseBudget};
 use crate::convert_error::ConvertError;
 
@@ -167,22 +173,8 @@ fn read_page_contents_strict(
         Object::Reference(id) => match doc.get_object(*id) {
             Ok(Object::Stream(_)) => sources.push(ContentSource::Indirect(*id)),
             Ok(Object::Array(items)) => {
-                if items.len() > MAX_PDF_CONTENTS_PER_PAGE {
-                    return Err(limit_exceeded_error(format!(
-                        "PDF page /Contents array has {} entries, exceeding the {MAX_PDF_CONTENTS_PER_PAGE}-entry limit",
-                        items.len()
-                    )));
-                }
-                for item in items {
-                    match item {
-                        Object::Reference(sid) => sources.push(ContentSource::Indirect(*sid)),
-                        Object::Stream(stream) => sources.push(ContentSource::Inline(stream)),
-                        _ => {
-                            return Ok(Err(
-                                "page /Contents array holds a non-stream entry".to_owned()
-                            ));
-                        }
-                    }
+                if let Err(detail) = collect_contents_array_sources(items, &mut sources)? {
+                    return Ok(Err(detail));
                 }
             }
             Ok(Object::Null) => return Ok(Ok(Vec::new())),
@@ -193,22 +185,8 @@ fn read_page_contents_strict(
             }
         },
         Object::Array(items) => {
-            if items.len() > MAX_PDF_CONTENTS_PER_PAGE {
-                return Err(limit_exceeded_error(format!(
-                    "PDF page /Contents array has {} entries, exceeding the {MAX_PDF_CONTENTS_PER_PAGE}-entry limit",
-                    items.len()
-                )));
-            }
-            for item in items {
-                match item {
-                    Object::Reference(sid) => sources.push(ContentSource::Indirect(*sid)),
-                    Object::Stream(stream) => sources.push(ContentSource::Inline(stream)),
-                    _ => {
-                        return Ok(Err(
-                            "page /Contents array holds a non-stream entry".to_owned()
-                        ));
-                    }
-                }
+            if let Err(detail) = collect_contents_array_sources(items, &mut sources)? {
+                return Ok(Err(detail));
             }
         }
         Object::Stream(stream) => sources.push(ContentSource::Inline(stream)),
@@ -1765,41 +1743,28 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn is_pdf_ws(b: u8) -> bool {
-    matches!(b, 0x00 | b'\t' | b'\n' | 0x0C | b'\r' | b' ')
-}
-
-fn is_pdf_delim(b: u8) -> bool {
-    matches!(
-        b,
-        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
-    )
-}
-
-fn skip_ws_and_comments(bytes: &[u8], mut pos: usize) -> usize {
-    let len = bytes.len();
-    while pos < len {
-        let b = bytes[pos];
-        if is_pdf_ws(b) {
-            pos += 1;
-        } else if b == b'%' {
-            pos += 1;
-            while pos < len && bytes[pos] != b'\n' && bytes[pos] != b'\r' {
-                pos += 1;
+fn collect_contents_array_sources<'a>(
+    items: &'a [Object],
+    sources: &mut Vec<ContentSource<'a>>,
+) -> Result<Result<(), String>, ConvertError> {
+    if items.len() > MAX_PDF_CONTENTS_PER_PAGE {
+        return Err(limit_exceeded_error(format!(
+            "PDF page /Contents array has {} entries, exceeding the {MAX_PDF_CONTENTS_PER_PAGE}-entry limit",
+            items.len()
+        )));
+    }
+    for item in items {
+        match item {
+            Object::Reference(sid) => sources.push(ContentSource::Indirect(*sid)),
+            Object::Stream(stream) => sources.push(ContentSource::Inline(stream)),
+            _ => {
+                return Ok(Err(
+                    "page /Contents array holds a non-stream entry".to_owned()
+                ));
             }
-        } else {
-            break;
         }
     }
-    pos
-}
-
-fn scan_regular_token_end(bytes: &[u8], mut pos: usize) -> usize {
-    let len = bytes.len();
-    while pos < len && !is_pdf_ws(bytes[pos]) && !is_pdf_delim(bytes[pos]) {
-        pos += 1;
-    }
-    pos
+    Ok(Ok(()))
 }
 
 fn limit_exceeded_error(detail: String) -> ConvertError {

@@ -684,18 +684,18 @@ fn clear_int_window(prev2: &mut Option<(u64, usize)>, prev1: &mut Option<(u64, u
     *prev1 = None;
 }
 
-fn is_pdf_ws(b: u8) -> bool {
+pub(super) fn is_pdf_ws(b: u8) -> bool {
     matches!(b, 0x00 | b'\t' | b'\n' | 0x0C | b'\r' | b' ')
 }
 
-fn is_pdf_delim(b: u8) -> bool {
+pub(super) fn is_pdf_delim(b: u8) -> bool {
     matches!(
         b,
         b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
     )
 }
 
-fn skip_ws_and_comments(bytes: &[u8], mut pos: usize) -> usize {
+pub(super) fn skip_ws_and_comments(bytes: &[u8], mut pos: usize) -> usize {
     let len = bytes.len();
     while pos < len {
         let b = bytes[pos];
@@ -713,7 +713,7 @@ fn skip_ws_and_comments(bytes: &[u8], mut pos: usize) -> usize {
     pos
 }
 
-fn scan_regular_token_end(bytes: &[u8], mut pos: usize) -> usize {
+pub(super) fn scan_regular_token_end(bytes: &[u8], mut pos: usize) -> usize {
     let len = bytes.len();
     while pos < len && !is_pdf_ws(bytes[pos]) && !is_pdf_delim(bytes[pos]) {
         pos += 1;

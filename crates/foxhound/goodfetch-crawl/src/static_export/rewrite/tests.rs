@@ -859,3 +859,546 @@ fn standalone_svg_prefixed_style_cdata_with_gt_and_self_closing_xhtml_meta_link(
         "expected cdata-break.png in missing report: {report:?}"
     );
 }
+
+#[test]
+fn html5_foreign_self_closing_annotation_xml_and_multilevel_breakout_sanitize_style() {
+    let ns = sample_namespace();
+    let work = CountedWork::default();
+    let sanitizer = HtmlSanitizer::new(&work);
+    let mut missing = MissingCollector::default();
+
+    let svg_sc = br#"<!doctype html><html><body><svg/><style/>body{background:url("https://evil.test/sc-svg-style.png")}</style></body></html>"#;
+    let out_svg_sc = String::from_utf8(
+        sanitizer
+            .rewrite_document(
+                svg_sc,
+                "https://example.test/sub/page.html",
+                "index.html",
+                &ns,
+                DocumentKind::Html,
+                &mut missing,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !out_svg_sc.contains("evil.test/sc-svg-style.png"),
+        "F1a <svg/><style/> leaked CSS URL: {out_svg_sc}"
+    );
+
+    let math_sc = br#"<!doctype html><html><body><math/><style/>body{background:url("https://evil.test/sc-math-style.png")}</style></body></html>"#;
+    let out_math_sc = String::from_utf8(
+        sanitizer
+            .rewrite_document(
+                math_sc,
+                "https://example.test/sub/page.html",
+                "index.html",
+                &ns,
+                DocumentKind::Html,
+                &mut missing,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !out_math_sc.contains("evil.test/sc-math-style.png"),
+        "F1b <math/><style/> leaked CSS URL: {out_math_sc}"
+    );
+
+    let ann_html = br#"<!doctype html><html><body><math><annotation-xml encoding="&#x74;ext/html"><style/>body{background:url("https://evil.test/ann-entity.png")}</style></annotation-xml></math></body></html>"#;
+    let out_ann_html = String::from_utf8(
+        sanitizer
+            .rewrite_document(
+                ann_html,
+                "https://example.test/sub/page.html",
+                "index.html",
+                &ns,
+                DocumentKind::Html,
+                &mut missing,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !out_ann_html.contains("evil.test/ann-entity.png")
+            && !out_ann_html.contains("<annotation-xml"),
+        "F2a entity annotation-xml text/html leaked: {out_ann_html}"
+    );
+
+    let ann_xhtml = br#"<!doctype html><html><body><math><annotation-xml encoding="&#x61;pplication/xhtml+xml"><style/>body{background:url("https://evil.test/ann-xhtml.png")}</style></annotation-xml></math></body></html>"#;
+    let out_ann_xhtml = String::from_utf8(
+        sanitizer
+            .rewrite_document(
+                ann_xhtml,
+                "https://example.test/sub/page.html",
+                "index.html",
+                &ns,
+                DocumentKind::Html,
+                &mut missing,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !out_ann_xhtml.contains("evil.test/ann-xhtml.png")
+            && !out_ann_xhtml.contains("<annotation-xml"),
+        "F2a entity annotation-xml xhtml+xml leaked: {out_ann_xhtml}"
+    );
+
+    let double_svg = br#"<!doctype html><html><body><svg><svg><p><style/>body{background:url("https://evil.test/double-svg-p.png")}</style></body></html>"#;
+    let out_double_svg = String::from_utf8(
+        sanitizer
+            .rewrite_document(
+                double_svg,
+                "https://example.test/sub/page.html",
+                "index.html",
+                &ns,
+                DocumentKind::Html,
+                &mut missing,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !out_double_svg.contains("evil.test/double-svg-p.png"),
+        "F2b <svg><svg><p><style/> leaked: {out_double_svg}"
+    );
+
+    let double_math = br#"<!doctype html><html><body><math><math><p><style/>body{background:url("https://evil.test/double-math-p.png")}</style></body></html>"#;
+    let out_double_math = String::from_utf8(
+        sanitizer
+            .rewrite_document(
+                double_math,
+                "https://example.test/sub/page.html",
+                "index.html",
+                &ns,
+                DocumentKind::Html,
+                &mut missing,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !out_double_math.contains("evil.test/double-math-p.png"),
+        "F2b <math><math><p><style/> leaked: {out_double_math}"
+    );
+
+    let svg_math = br#"<!doctype html><html><body><svg><math><p><style/>body{background:url("https://evil.test/svg-math-p.png")}</style></body></html>"#;
+    let out_svg_math = String::from_utf8(
+        sanitizer
+            .rewrite_document(
+                svg_math,
+                "https://example.test/sub/page.html",
+                "index.html",
+                &ns,
+                DocumentKind::Html,
+                &mut missing,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !out_svg_math.contains("evil.test/svg-math-p.png"),
+        "F2b <svg><math><p><style/> leaked: {out_svg_math}"
+    );
+
+    let report = missing.into_vec();
+    assert!(
+        report
+            .iter()
+            .any(|m| m.url == "https://evil.test/sc-svg-style.png"),
+        "missing sc-svg-style.png: {report:?}"
+    );
+    assert!(
+        report
+            .iter()
+            .any(|m| m.url == "https://evil.test/sc-math-style.png"),
+        "missing sc-math-style.png: {report:?}"
+    );
+    assert!(
+        report
+            .iter()
+            .any(|m| m.url == "https://evil.test/double-svg-p.png"),
+        "missing double-svg-p.png: {report:?}"
+    );
+    assert!(
+        report
+            .iter()
+            .any(|m| m.url == "https://evil.test/double-math-p.png"),
+        "missing double-math-p.png: {report:?}"
+    );
+    assert!(
+        report
+            .iter()
+            .any(|m| m.url == "https://evil.test/svg-math-p.png"),
+        "missing svg-math-p.png: {report:?}"
+    );
+}
+
+#[test]
+fn mathml_mglyph_malignmark_select_xmp_and_foster_parent_mxss_strip_active_code() {
+    let ns = sample_namespace();
+    let work = CountedWork::default();
+    let sanitizer = HtmlSanitizer::new(&work);
+    let mut missing = MissingCollector::default();
+
+    let f3_script = br#"<!doctype html><html><body><math><mtext><mglyph><title><p><script>fetch("https://evil.test/mglyph-xss")</script></title></mglyph></mtext></math></body></html>"#;
+    let out_f3_script = String::from_utf8(
+        sanitizer
+            .rewrite_document(
+                f3_script,
+                "https://example.test/sub/page.html",
+                "index.html",
+                &ns,
+                DocumentKind::Html,
+                &mut missing,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !out_f3_script.contains("<script") && !out_f3_script.contains("mglyph-xss"),
+        "F3a <mglyph><title><p><script> survived: {out_f3_script}"
+    );
+
+    let f3_img = br#"<!doctype html><html><body><math><mtext><mglyph><title><img src="https://evil.test/mglyph-img.png" onerror="alert(1)"></title></mglyph></mtext></math></body></html>"#;
+    let out_f3_img = String::from_utf8(
+        sanitizer
+            .rewrite_document(
+                f3_img,
+                "https://example.test/sub/page.html",
+                "index.html",
+                &ns,
+                DocumentKind::Html,
+                &mut missing,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !out_f3_img.contains("onerror")
+            && !out_f3_img.contains("src=\"https://evil.test/mglyph-img.png\""),
+        "F3b <mglyph><title><img onerror> survived: {out_f3_img}"
+    );
+
+    let f3_malign = br#"<!doctype html><html><body><math><mi><malignmark><xmp><img src="https://evil.test/malign-img.png" onerror="alert(1)"></xmp></malignmark></mi></math></body></html>"#;
+    let out_f3_malign = String::from_utf8(
+        sanitizer
+            .rewrite_document(
+                f3_malign,
+                "https://example.test/sub/page.html",
+                "index.html",
+                &ns,
+                DocumentKind::Html,
+                &mut missing,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !out_f3_malign.contains("onerror")
+            && !out_f3_malign.contains("<xmp")
+            && !out_f3_malign.contains("src=\"https://evil.test/malign-img.png\""),
+        "F3c <malignmark><xmp><img onerror> survived: {out_f3_malign}"
+    );
+
+    let f4_select = br#"<!doctype html><html><body><select><xmp><script>fetch("https://evil.test/select-xmp")</script></xmp></select></body></html>"#;
+    let out_f4 = String::from_utf8(
+        sanitizer
+            .rewrite_document(
+                f4_select,
+                "https://example.test/sub/page.html",
+                "index.html",
+                &ns,
+                DocumentKind::Html,
+                &mut missing,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !out_f4.contains("<script") && !out_f4.contains("select-xmp"),
+        "F4 <select><xmp><script> survived: {out_f4}"
+    );
+
+    // Foster-parented `<mglyph>` inside `<math><mtext><table>` must be stripped
+    // and re-sanitizing the serialized output must be idempotent (no mXSS).
+    let foster = br#"<!doctype html><html><body><math><mtext><table><mglyph><style><!--</style><img title="--&gt;&lt;img src=&quot;https://evil.test/foster-mxss.png&quot; onerror=alert(1)&gt;"></style></mglyph></table></mtext></math></body></html>"#;
+    let out_foster = String::from_utf8(
+        sanitizer
+            .rewrite_document(
+                foster,
+                "https://example.test/sub/page.html",
+                "index.html",
+                &ns,
+                DocumentKind::Html,
+                &mut missing,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !out_foster.contains("<mglyph") && !out_foster.contains("onerror=alert(1)"),
+        "foster-parented <mglyph> mXSS survived: {out_foster}"
+    );
+
+    let mut second_missing = MissingCollector::default();
+    let reparsed_foster = String::from_utf8(
+        sanitizer
+            .rewrite_document(
+                out_foster.as_bytes(),
+                "https://example.test/sub/page.html",
+                "index.html",
+                &ns,
+                DocumentKind::Html,
+                &mut second_missing,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !reparsed_foster.contains("<script") && !reparsed_foster.contains("onerror="),
+        "reparsed foster-parented HTML introduced active markup: {reparsed_foster}"
+    );
+
+    let report = missing.into_vec();
+    assert!(
+        report
+            .iter()
+            .any(|m| m.url == "https://evil.test/mglyph-img.png"),
+        "missing mglyph-img.png: {report:?}"
+    );
+}
+
+#[test]
+fn html_style_combinators_mathml_link_xlink_template_shadowroot_and_reparse_idempotency() {
+    let ns = sample_namespace();
+    let work = CountedWork::default();
+    let sanitizer = HtmlSanitizer::new(&work);
+    let mut missing = MissingCollector::default();
+
+    // P2 #1: HTML `<style>` inside `<svg><foreignObject>` and after `<math><p>` preserves `>`.
+    // P2 #2: `<math><link>` strips `xlink:href="javascript:..."` while keeping safe `data:` href.
+    // Declarative Shadow DOM: `<template shadowroot*>` strips `shadowroot*` and sanitizes contents.
+    // Raw `<` inside HTML `<style>` is neutralized while preserving `>` combinators.
+    let html = br#"<!doctype html><html><head>
+        <style>/* <img src="x"> */ body > main::before { content: "</style><script>alert(1)</script>"; }</style>
+    </head><body>
+        <svg><foreignObject><style>body > p { color: red; }</style></foreignObject></svg>
+        <math><p>hi</p><style>div > span { color: blue; }</style>
+        <math><link rel="icon" href="data:image/png;base64,AA==" xlink:href="javascript:alert(1)"></math>
+        <div><template shadowrootmode="open" shadowrootdelegatesfocus shadowrootclonable><script>fetch("https://evil.test/dsd-script")</script><img src="https://evil.test/dsd-img.png" onerror="alert(1)"><style>p { background: url("https://evil.test/dsd-css.png"); }</style><p>SafeDSD</p></template></div>
+    </body></html>"#;
+
+    let out = String::from_utf8(
+        sanitizer
+            .rewrite_document(
+                html,
+                "https://example.test/sub/page.html",
+                "index.html",
+                &ns,
+                DocumentKind::Html,
+                &mut missing,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+
+    assert!(
+        out.contains("body > p { color: red; }") && !out.contains("body &gt; p"),
+        "P2 #1 foreignObject HTML <style> corrupted >: {out}"
+    );
+    assert!(
+        out.contains("div > span { color: blue; }") && !out.contains("div &gt; span"),
+        "P2 #1 post-<math><p> HTML <style> corrupted >: {out}"
+    );
+    assert!(
+        out.contains("body > main::before") && !out.contains("<script"),
+        "HTML <style> raw < neutralization broke combinator or leaked script: {out}"
+    );
+    assert!(
+        !out.contains("javascript:") && !out.contains("xlink:href"),
+        "P2 #2 <math><link xlink:href=javascript:...> survived: {out}"
+    );
+    assert!(
+        out.contains(r#"href="data:image/png;base64,AA==""#),
+        "P2 #2 safe data: href on <math><link> should remain: {out}"
+    );
+    assert!(
+        !out.contains("shadowrootmode")
+            && !out.contains("shadowrootdelegatesfocus")
+            && !out.contains("shadowrootclonable"),
+        "Declarative Shadow DOM shadowroot* attrs survived: {out}"
+    );
+    assert!(
+        !out.contains("dsd-script")
+            && !out.contains("onerror")
+            && !out.contains("src=\"https://evil.test/dsd-img.png\"")
+            && !out.contains("evil.test/dsd-css.png"),
+        "<template> content vectors survived: {out}"
+    );
+    assert!(
+        out.contains("<p>SafeDSD</p>"),
+        "benign <template> content should survive: {out}"
+    );
+
+    // Reparse idempotency: sanitizing the already-sanitized `<style>` document a second
+    // time must not break out of `<style>` or introduce active tags.
+    let mut second_missing = MissingCollector::default();
+    let reparsed = String::from_utf8(
+        sanitizer
+            .rewrite_document(
+                out.as_bytes(),
+                "https://example.test/sub/page.html",
+                "index.html",
+                &ns,
+                DocumentKind::Html,
+                &mut second_missing,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !reparsed.contains("<script")
+            && reparsed.contains("body > p { color: red; }")
+            && reparsed.contains("body > main::before"),
+        "reparse idempotency check failed: {reparsed}"
+    );
+
+    let report = missing.into_vec();
+    assert!(
+        report.iter().any(|m| m.url == "javascript:alert(1)"
+            && m.reason == StaticMissingReason::ActiveCodeRemoved),
+        "missing MathML link javascript: {report:?}"
+    );
+    assert!(
+        report
+            .iter()
+            .any(|m| m.url == "https://evil.test/dsd-img.png"),
+        "missing dsd-img.png: {report:?}"
+    );
+    assert!(
+        report
+            .iter()
+            .any(|m| m.url == "https://evil.test/dsd-css.png"),
+        "missing dsd-css.png: {report:?}"
+    );
+}
+
+#[test]
+fn standalone_svg_dtd_comment_quote_general_ref_style_and_malformed_xml_fail_closed() {
+    let ns = sample_namespace();
+    let work = CountedWork::default();
+    let sanitizer = HtmlSanitizer::new(&work);
+    let mut missing = MissingCollector::default();
+
+    // F5: XML DTD internal subset containing a single quote inside a comment
+    // must not desync `<svg:style><![CDATA[...]]>` sanitization.
+    let f5_svg = br#"<?xml version="1.0"?><!DOCTYPE svg [ <!-- ' --> ]><svg:svg xmlns:svg="http://www.w3.org/2000/svg"><svg:style><![CDATA[/* > </svg:style> */ svg > rect { fill: url("https://evil.test/dtd-cdata-bypass.png"); }]]></svg:style><!-- ' --></svg:svg>"#;
+    let out_f5 = String::from_utf8(
+        sanitizer
+            .rewrite_document(
+                f5_svg,
+                "https://example.test/sub/f5.svg",
+                "assets/example.test/sub/f5.svg",
+                &ns,
+                DocumentKind::Svg,
+                &mut missing,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !out_f5.contains("<!DOCTYPE")
+            && !out_f5.contains("evil.test/dtd-cdata-bypass.png")
+            && out_f5.contains("svg &gt; rect")
+            && out_f5.contains("&lt;/svg:style&gt;"),
+        "F5 DTD comment-quote CDATA bypass: {out_f5}"
+    );
+
+    // Numeric `GeneralRef` (`&#117;`) inside `<svg:style>` must decode before CSS rewriting.
+    let gref_svg = br#"<?xml version="1.0"?><svg:svg xmlns:svg="http://www.w3.org/2000/svg"><svg:style>rect { fill: &#117;rl("https://evil.test/svg-gref.png"); }</svg:style></svg:svg>"#;
+    let out_gref = String::from_utf8(
+        sanitizer
+            .rewrite_document(
+                gref_svg,
+                "https://example.test/sub/gref.svg",
+                "assets/example.test/sub/gref.svg",
+                &ns,
+                DocumentKind::Svg,
+                &mut missing,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !out_gref.contains("evil.test/svg-gref.png"),
+        "GeneralRef &#117; inside <svg:style> leaked: {out_gref}"
+    );
+
+    // Ill-formed standalone SVG XML must fail closed to an inert empty `<svg/>`.
+    let inert = r#"<svg xmlns="http://www.w3.org/2000/svg"/>"#;
+    let mismatched =
+        br#"<svg xmlns="http://www.w3.org/2000/svg"><g><script>alert(1)</script></svg>"#;
+    let out_mismatched = String::from_utf8(
+        sanitizer
+            .rewrite_document(
+                mismatched,
+                "https://example.test/sub/bad1.svg",
+                "assets/example.test/sub/bad1.svg",
+                &ns,
+                DocumentKind::Svg,
+                &mut missing,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(out_mismatched, inert);
+
+    let unclosed_style =
+        br#"<svg xmlns="http://www.w3.org/2000/svg"><style>rect { fill: url(https://evil.test/unclosed.png); }"#;
+    let out_unclosed = String::from_utf8(
+        sanitizer
+            .rewrite_document(
+                unclosed_style,
+                "https://example.test/sub/bad2.svg",
+                "assets/example.test/sub/bad2.svg",
+                &ns,
+                DocumentKind::Svg,
+                &mut missing,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(out_unclosed, inert);
+
+    let garbage = b"not xml at all";
+    let out_garbage = String::from_utf8(
+        sanitizer
+            .rewrite_document(
+                garbage,
+                "https://example.test/sub/bad3.svg",
+                "assets/example.test/sub/bad3.svg",
+                &ns,
+                DocumentKind::Svg,
+                &mut missing,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(out_garbage, inert);
+
+    let report = missing.into_vec();
+    assert!(
+        report
+            .iter()
+            .any(|m| m.url == "https://evil.test/dtd-cdata-bypass.png"),
+        "missing dtd-cdata-bypass.png: {report:?}"
+    );
+    assert!(
+        report
+            .iter()
+            .any(|m| m.url == "https://evil.test/svg-gref.png"),
+        "missing svg-gref.png: {report:?}"
+    );
+}

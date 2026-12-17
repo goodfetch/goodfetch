@@ -680,6 +680,15 @@ fn static_export_rewrites_sanitizes_hashes_and_renders_offline_with_zero_egress(
                <script/>var s = \"<img src='https://leak-sc-script.example.invalid/a.png' onerror='document.body.setAttribute(\\\"data-\\\"+\\\"xss\\\",\\\"sc\\\");fetch(\\\"https://leak-sc-script.example.invalid/x\\\")'>\";</script>\
                <noscript/><img src=\"https://leak-sc-noscript.example.invalid/i.png\"></noscript>\
                <math><style>&lt;img src=\"https://leak-math-mxss.example.invalid/m.png\" onerror=\"document.body.setAttribute('data-'+'xss','mxss');fetch('https://leak-math-mxss.example.invalid/x')\"&gt;</style><mtext href=\"javascript:alert(1)\">MathLink</mtext></math>\
+               <svg/><style/>body {{ background: url(\"https://leak-f1-svg.example.invalid/a.png\"); }}</style>\
+               <math/><style/>body {{ background: url(\"https://leak-f1-math.example.invalid/b.png\"); }}</style>\
+               <math><annotation-xml encoding=\"&#x74;ext/html\"><style/>body {{ background: url(\"https://leak-f2-ann.example.invalid/c.png\"); }}</style></annotation-xml></math>\
+               <svg><svg><p><style/>body {{ background: url(\"https://leak-f2-breakout.example.invalid/d.png\"); }}</style></p>\
+               <math><mtext><mglyph><title><p><script>document.body.setAttribute('data-xss','f3a');fetch('https://leak-f3a.example.invalid/x')</script></p></title></mglyph></mtext></math>\
+               <math><mtext><mglyph><title><img src=\"https://leak-f3b.example.invalid/i.png\" onerror=\"document.body.setAttribute('data-xss','f3b');fetch('https://leak-f3b.example.invalid/x')\"></title></mglyph></mtext></math>\
+               <select><xmp><script>document.body.setAttribute('data-xss','f4');fetch('https://leak-f4.example.invalid/x')</script></xmp></select>\
+               <math><mtext><table><mglyph><style><!--</style><img title=\"--&gt;&lt;img src='https://leak-foster.example.invalid/f.png' onerror=document.body.setAttribute('data-xss','foster')&gt;\"></style></mglyph></table></mtext></math>\
+               <div><template shadowrootmode=\"open\"><script>document.body.setAttribute('data-xss','dsd');fetch('https://leak-dsd.example.invalid/x')</script><img src=\"https://leak-dsd.example.invalid/i.png\"><style>p {{ background: url(\"https://leak-dsd.example.invalid/c.png\"); }}</style><p>SafeDSD</p></template></div>\
                <form action=\"https://leak-form.example.invalid/submit\"></form>\
                <iframe srcdoc=\"<!doctype html><html><body><script>fetch('https://leak-srcdoc.example.invalid/inline')</script><script src='https://leak-srcdoc.example.invalid/s.js'></script><img src='https://leak-srcdoc.example.invalid/p.png'><a href='/about'>Inner</a></body></html>\"></iframe>\
                <iframe srcdoc=\"&lt;script&gt;fetch('https://leak-entity-srcdoc.example.invalid/x.js')&lt;/script&gt;&lt;img src=&quot;https://leak-entity-srcdoc.example.invalid/p.png&quot;&gt;&lt;p&gt;SafeInner&lt;/p&gt;\"></iframe>\
@@ -695,9 +704,10 @@ fn static_export_rewrites_sanitizes_hashes_and_renders_offline_with_zero_egress(
                    .esc { background-image: \\75rl(\"https://leak-css-escape.example.invalid/esc.png\"); }\n\
                    .imgset { background-image: image-set(\"https://leak-imageset.example.invalid/1x.png\" 1x, \"pixel.png\" 2x); }\n";
         let svg = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                   <!DOCTYPE svg [ <!-- ' --> ]>\n\
                    <?xml-stylesheet type=\"text/css\" href=\"https://leak-svg-pi.example.invalid/pi.css\"?>\n\
                    <svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" viewBox=\"0 0 10 10\">\n\
-                     <style><![CDATA[@\\69mport \"https://leak-svg-css.example.invalid/s.css\";]]></style>\n\
+                     <style><![CDATA[/* > </style> */ @\\69mport \"https://leak-svg-css.example.invalid/s.css\"; svg > rect { fill: url(\"https://leak-svg-f5.example.invalid/f5.png\"); }]]></style>\n\
                      <rect width=\"10\" height=\"10\" fill=\"url(https://leak-svg-pres.example.invalid/grad.svg#g)\" filter=\"url(https://leak-svg-pres.example.invalid/f.svg#f)\">\n\
                        <animate attributeName=\"x\" from=\"0\" to=\"5\" dur=\"1s\"/>\n\
                      </rect>\n\
@@ -913,6 +923,48 @@ fn static_export_rewrites_sanitizes_hashes_and_renders_offline_with_zero_egress(
         Some(StaticResourceKind::Image),
         StaticMissingReason::NotCaptured,
     );
+    assert_missing_contains(
+        missing_list,
+        "leak-f1-svg.example.invalid/a.png",
+        Some(StaticResourceKind::Image),
+        StaticMissingReason::NotCaptured,
+    );
+    assert_missing_contains(
+        missing_list,
+        "leak-f1-math.example.invalid/b.png",
+        Some(StaticResourceKind::Image),
+        StaticMissingReason::NotCaptured,
+    );
+    assert_missing_contains(
+        missing_list,
+        "leak-f2-breakout.example.invalid/d.png",
+        Some(StaticResourceKind::Image),
+        StaticMissingReason::NotCaptured,
+    );
+    assert_missing_contains(
+        missing_list,
+        "leak-f3b.example.invalid/i.png",
+        Some(StaticResourceKind::Image),
+        StaticMissingReason::NotCaptured,
+    );
+    assert_missing_contains(
+        missing_list,
+        "leak-dsd.example.invalid/i.png",
+        Some(StaticResourceKind::Image),
+        StaticMissingReason::NotCaptured,
+    );
+    assert_missing_contains(
+        missing_list,
+        "leak-dsd.example.invalid/c.png",
+        Some(StaticResourceKind::Image),
+        StaticMissingReason::NotCaptured,
+    );
+    assert_missing_contains(
+        missing_list,
+        "leak-svg-f5.example.invalid/f5.png",
+        Some(StaticResourceKind::Image),
+        StaticMissingReason::NotCaptured,
+    );
 
     // Every exported file exists on disk with matching rewritten_sha256, and
     // forbidden 403 content appears nowhere in the exported folder.
@@ -1094,6 +1146,20 @@ fn static_export_rewrites_sanitizes_hashes_and_renders_offline_with_zero_egress(
         index_html.contains("&lt;img src=\"https://leak-math-mxss.example.invalid"),
         "<math><style> should keep text-escaped markup: {index_html}"
     );
+    assert!(
+        !index_html.contains("leak-f1-svg.example.invalid")
+            && !index_html.contains("leak-f1-math.example.invalid")
+            && !index_html.contains("leak-f2-ann.example.invalid")
+            && !index_html.contains("leak-f2-breakout.example.invalid")
+            && !index_html.contains("leak-f3a.example.invalid")
+            && !index_html.contains("leak-f3b.example.invalid/x")
+            && !index_html.contains("leak-f4.example.invalid")
+            && !index_html.contains("leak-dsd.example.invalid/c.png")
+            && !index_html.contains("shadowrootmode")
+            && !index_html.contains("src=\"https://leak-f3b.example.invalid/i.png\"")
+            && !index_html.contains("leak-foster.example.invalid"),
+        "R5 HTML5/MathML/DSD vector survived in index.html: {index_html}"
+    );
 
     let svg_entry = find_file(&svg_url);
     assert_ne!(
@@ -1111,6 +1177,11 @@ fn static_export_rewrites_sanitizes_hashes_and_renders_offline_with_zero_egress(
     assert!(
         !rewritten_svg.contains("leak-svg-css.example.invalid"),
         "{rewritten_svg}"
+    );
+    assert!(
+        !rewritten_svg.contains("leak-svg-f5.example.invalid")
+            && !rewritten_svg.contains("<!DOCTYPE"),
+        "F5 DTD/CDATA vector survived in SVG: {rewritten_svg}"
     );
     assert!(
         !rewritten_svg.contains("leak-svg-pres.example.invalid"),

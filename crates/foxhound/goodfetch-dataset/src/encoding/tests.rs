@@ -785,3 +785,59 @@ fn flattened_csv_allows_unambiguous_paths_and_default_preserves_both_values() {
     assert_eq!(flat_cols.tracked_paths_len(), flat_cols.names().len());
     assert_eq!(flat_cols.names(), &["a.b", "nested.k"]);
 }
+
+/// Exact-in-`f64` check matches IEEE 754 binary64 integer precision boundaries,
+/// including powers of two, `2^53`, `2^53 + 1`, `2^53 + 2`, `i64::MIN`, and `i64::MAX`.
+#[test]
+fn exact_f64_i64_boundaries() {
+    use super::columns::is_exact_f64_i64;
+
+    assert!(is_exact_f64_i64(0));
+    assert!(is_exact_f64_i64(1));
+    assert!(is_exact_f64_i64(-1));
+    assert!(is_exact_f64_i64(9_007_199_254_740_992)); // 2^53
+    assert!(is_exact_f64_i64(-9_007_199_254_740_992)); // -2^53
+    assert!(!is_exact_f64_i64(9_007_199_254_740_993)); // 2^53 + 1
+    assert!(!is_exact_f64_i64(-9_007_199_254_740_993)); // -(2^53 + 1)
+    assert!(is_exact_f64_i64(9_007_199_254_740_994)); // 2^53 + 2 (even -> 53 bits)
+    assert!(is_exact_f64_i64(i64::MIN)); // -2^63
+    assert!(!is_exact_f64_i64(i64::MAX)); // 2^63 - 1
+}
+
+/// Column kind discovery keeps integer-only columns integral (`LossyFloatInteger` /
+/// `ExactFloatInteger`), promotes exact mixed integers + floats to `Float`, demotes
+/// lossy mixed integers + floats to `Text` in either encounter order (even when an
+/// exact integer intervenes before the first fraction), and represents non-`i64`
+/// integer literals as `Text` without rounding.
+#[test]
+fn columns_kind_preserves_exact_integers_in_mixed_numeric_columns() {
+    use super::columns::Kind;
+
+    let mut cols = Columns::new(Nested::Json);
+    let records = [
+        r#"{"lossy_first":9007199254740993,"float_first":0.5,"neg_lossy":-9007199254740993,"exact_mix":9007199254740992,"int_only":9007199254740993,"u64_big":18446744073709551615,"neg_big":-9223372036854775809}"#,
+        r#"{"lossy_first":42,"float_first":null,"neg_lossy":null,"exact_mix":-9007199254740992,"int_only":-9007199254740993}"#,
+        r#"{"lossy_first":0.5,"float_first":9007199254740993,"neg_lossy":0.5,"exact_mix":0.5,"int_only":42}"#,
+        r#"{"lossy_first":null,"float_first":42,"neg_lossy":-1,"exact_mix":null,"int_only":null}"#,
+    ];
+    for record in records {
+        cols.see(record).unwrap();
+    }
+    let schema: Vec<(&str, Kind)> = cols.schema().collect();
+    assert_eq!(
+        schema,
+        vec![
+            ("lossy_first", Kind::Text),
+            ("float_first", Kind::Text),
+            ("neg_lossy", Kind::Text),
+            ("exact_mix", Kind::Float),
+            ("int_only", Kind::LossyFloatInteger),
+            ("u64_big", Kind::Text),
+            ("neg_big", Kind::Text),
+        ]
+    );
+    // Verify negative integer below i64::MIN preserved exact digits in its cell.
+    let row0 = cols.row(records[0]).unwrap();
+    assert_eq!(row0[5].text(), "18446744073709551615");
+    assert_eq!(row0[6].text(), "-9223372036854775809");
+}

@@ -1069,3 +1069,93 @@ async fn files_mode_refuses_flattened_csv_collision_without_acknowledging_part()
     assert!(!rendered2.contains("SECRET_PART_1"), "{rendered2}");
     assert!(!rendered2.contains("SECRET_PART_2"), "{rendered2}");
 }
+
+/// Files-mode Avro part produced through the shared encoder preserves
+/// `9007199254740993` + `0.5` + `null` as nullable `string`, `9007199254740992` +
+/// `0.5` as nullable `double`, and integer-only columns as nullable `long` in its
+/// OCF schema and payload while acknowledging the published part.
+///
+/// Covers: `format:export`, `story:6-287`
+#[tokio::test(start_paused = true)]
+async fn files_mode_avro_part_preserves_exact_mixed_integers() {
+    let dest = MemoryFiles::new();
+    let clock = Clock::paused(std::time::UNIX_EPOCH);
+    let config = FilesConfig {
+        format: ExportFormat::Avro,
+        compression: ExportCompression::None,
+        max_records: 10,
+        ..FilesConfig::default()
+    };
+    let sink = FilesSink::new(SINK, "exports", config, clock, dest.clone());
+    let records = run_file(&[(
+        "products",
+        vec![
+            json!({
+                "lossy_id": 9_007_199_254_740_993_i64,
+                "exact_mix": 9_007_199_254_740_992_i64,
+                "int_only": 9_007_199_254_740_993_i64,
+            }),
+            json!({
+                "lossy_id": 0.5,
+                "exact_mix": 0.5,
+                "int_only": -9_007_199_254_740_993_i64,
+            }),
+            json!({
+                "lossy_id": null,
+                "exact_mix": null,
+                "int_only": null,
+            }),
+        ],
+    )]);
+    let mut driver = Driver::new(SINK, sink, copy(1), vec!["products".to_owned()])
+        .with_clock(clock)
+        .with_batch_records(10);
+
+    assert_eq!(driver.deliver(&records).unwrap(), Status::Complete);
+    assert_eq!(driver.finish(), Status::Complete);
+    assert_eq!(driver.acknowledged().get("products").copied(), Some(3));
+
+    let objects = dest.snapshot();
+    assert_eq!(objects.len(), 1);
+    let (key, bytes) = objects.iter().next().unwrap();
+    assert!(
+        std::path::Path::new(key)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("avro")),
+        "{key}"
+    );
+    assert!(bytes.starts_with(b"Obj\x01"), "missing Avro OCF magic");
+
+    // Extract the embedded JSON schema from the Avro OCF metadata map.
+    let schema_key = b"avro.schema";
+    let key_pos = bytes
+        .windows(schema_key.len())
+        .position(|w| w == schema_key)
+        .expect("avro.schema key present");
+    let after_key = &bytes[key_pos + schema_key.len()..];
+    let json_start = after_key.iter().position(|&b| b == b'{').unwrap();
+    let json_slice = &after_key[json_start..];
+    let mut stream = serde_json::Deserializer::from_slice(json_slice).into_iter::<Value>();
+    let schema = stream.next().unwrap().unwrap();
+    let fields: Vec<(&str, &Value)> = schema["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| (f["name"].as_str().unwrap(), &f["type"]))
+        .collect();
+    assert_eq!(
+        fields,
+        vec![
+            ("exact_mix", &json!(["null", "double"])),
+            ("int_only", &json!(["null", "long"])),
+            ("lossy_id", &json!(["null", "string"])),
+        ]
+    );
+    // Exact integer text appears intact in the Avro data block.
+    assert!(
+        bytes
+            .windows("9007199254740993".len())
+            .any(|w| w == b"9007199254740993"),
+        "exact lossy integer text must be preserved in Avro data block"
+    );
+}

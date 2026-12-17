@@ -178,7 +178,7 @@ impl Columnar {
 fn data_type(kind: Kind) -> DataType {
     match kind {
         Kind::Boolean => DataType::Boolean,
-        Kind::Integer => DataType::Int64,
+        Kind::ExactFloatInteger | Kind::LossyFloatInteger => DataType::Int64,
         Kind::Float => DataType::Float64,
         Kind::Unseen | Kind::Text => DataType::Utf8,
     }
@@ -197,7 +197,7 @@ fn array<'a>(kind: Kind, cells: impl Iterator<Item = &'a Cell>) -> ArrayRef {
             }
             Arc::new(builder.finish())
         }
-        Kind::Integer => {
+        Kind::ExactFloatInteger | Kind::LossyFloatInteger => {
             let mut builder = Int64Builder::new();
             for cell in cells {
                 builder.append_option(match cell {

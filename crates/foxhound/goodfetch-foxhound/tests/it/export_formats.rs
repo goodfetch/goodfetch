@@ -26,8 +26,8 @@ use quick_xml::events::Event;
 use serde_json::{Map, Value, json};
 
 use crate::exports::{
-    book, crawl, csv_rows, export_under, finish, html_rows, markdown_rows, saved, table_of,
-    third_book, unicode_value, xlsx_rows,
+    book, crawl, csv_rows, export_under, finish, finish_batch_sending, html_rows, markdown_rows,
+    saved, table_of, third_book, unicode_value, xlsx_rows,
 };
 use crate::site::Site;
 
@@ -776,4 +776,359 @@ fn the_export_settings_shape_json_xml_parquet_and_the_feeds() {
             ],
         )
     );
+}
+
+/// Independently reads an Avro file's field schemas (`(name, nullable_inner_type)`)
+/// and every row (preserving explicit `Value::Null` for null cells).
+fn avro_schema_and_rows(bytes: &[u8]) -> (Vec<(String, String)>, Vec<Value>) {
+    use apache_avro::Schema;
+    use apache_avro::types::Value as Avro;
+
+    let reader = apache_avro::Reader::new(bytes).unwrap();
+    let Schema::Record(record_schema) = reader.writer_schema().clone() else {
+        panic!("expected Avro record schema");
+    };
+    let fields: Vec<(String, String)> = record_schema
+        .fields
+        .iter()
+        .map(|field| {
+            let name = field.doc.clone().unwrap_or_else(|| field.name.clone());
+            let Schema::Union(union) = &field.schema else {
+                panic!("expected nullable Avro union for field `{name}`");
+            };
+            let variants = union.variants();
+            assert_eq!(variants.len(), 2, "expected [null, T] union for `{name}`");
+            assert_eq!(variants[0], Schema::Null, "first union branch must be null");
+            let ty = match &variants[1] {
+                Schema::Boolean => "boolean",
+                Schema::Long => "long",
+                Schema::Double => "double",
+                Schema::String => "string",
+                other => panic!("unexpected Avro field type {other:?} for `{name}`"),
+            };
+            (name, ty.to_owned())
+        })
+        .collect();
+    let rows = reader
+        .map(|record| {
+            let Avro::Record(entries) = record.unwrap() else {
+                panic!("expected Avro record");
+            };
+            let mut map = Map::new();
+            for ((name, _), (_, value)) in fields.iter().zip(entries) {
+                let inner = match value {
+                    Avro::Union(_, boxed) => *boxed,
+                    other => other,
+                };
+                let cell = match inner {
+                    Avro::Null => Value::Null,
+                    Avro::Boolean(b) => json!(b),
+                    Avro::Long(n) => json!(n),
+                    Avro::Double(f) => json!(f),
+                    Avro::String(s) => json!(s),
+                    other => panic!("unexpected Avro value {other:?}"),
+                };
+                map.insert(name.clone(), cell);
+            }
+            Value::Object(map)
+        })
+        .collect();
+    (fields, rows)
+}
+
+/// Independently reads nullable column types and full rows (preserving explicit
+/// `Value::Null` for null cells) from Arrow `RecordBatch`es.
+fn arrow_schema_and_nullable_rows(
+    batches: &[RecordBatch],
+) -> (Vec<(String, DataType, bool)>, Vec<Value>) {
+    let mut columns = Vec::new();
+    let mut rows = Vec::new();
+    for batch in batches {
+        columns = batch
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| (f.name().clone(), f.data_type().clone(), f.is_nullable()))
+            .collect();
+        for row in 0..batch.num_rows() {
+            let mut cells = Map::new();
+            for (idx, (name, dt, _)) in columns.iter().enumerate() {
+                let col = batch.column(idx);
+                let cell = if col.is_null(row) {
+                    Value::Null
+                } else {
+                    match dt {
+                        DataType::Boolean => json!(col.as_boolean().value(row)),
+                        DataType::Int64 => json!(col.as_primitive::<Int64Type>().value(row)),
+                        DataType::Float64 => json!(col.as_primitive::<Float64Type>().value(row)),
+                        DataType::Utf8 => json!(col.as_string::<i32>().value(row)),
+                        other => panic!("unexpected column type {other}"),
+                    }
+                };
+                cells.insert(name.clone(), cell);
+            }
+            rows.push(Value::Object(cells));
+        }
+    }
+    (columns, rows)
+}
+
+fn read_parquet_full(bytes: Vec<u8>) -> (Vec<(String, DataType, bool)>, Vec<Value>) {
+    let batches: Vec<RecordBatch> =
+        parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(
+            bytes,
+        ))
+        .unwrap()
+        .build()
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    arrow_schema_and_nullable_rows(&batches)
+}
+
+fn read_arrow_full(bytes: Vec<u8>) -> (Vec<(String, DataType, bool)>, Vec<Value>) {
+    let batches: Vec<RecordBatch> =
+        arrow_ipc::reader::FileReader::try_new(std::io::Cursor::new(bytes), None)
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+    arrow_schema_and_nullable_rows(&batches)
+}
+
+/// Combining committed `9007199254740993` with `0.5` and `null` across page
+/// boundaries (>256 Records) in both encounter orders produces a nullable text
+/// column preserving exact numeric text and actual nulls in Parquet, Arrow IPC
+/// and Avro, while `9007199254740992` + `0.5` retains `Float64`/`double`,
+/// integer-only data retains `Int64`/`long`, negative lossy integers demote to
+/// nullable text, unrelated columns keep their types, whole-file compression
+/// and independent Parquet codecs preserve both schema and values, and the
+/// shared encoder produces matching Files-mode parts.
+///
+/// Covers: `operation:run.export`, `format:export`, `setting:export.parquet.compression`, `story:6-276`, `story:6-287`
+#[test]
+fn exact_integers_in_mixed_numeric_columns_across_parquet_arrow_and_avro() {
+    let env = TestEnv::new();
+    let site = Site::start(&env);
+    let mut engine = site.engine(&env);
+
+    // Build two multi-page runs (>256 Records so page 1 and page 2 are separate):
+    // - `mixed-int-first`: lossy integer + exact integer on page 1, fraction + null on page 2
+    // - `mixed-float-first`: fraction + null on page 1, lossy integer + exact integer on page 2
+    let make_records = |int_first: bool| -> Vec<String> {
+        let first_val = if int_first {
+            r#"{"lossy_id":9007199254740993,"neg_lossy":-9007199254740993,"exact_mix":9007199254740992,"int_only":9007199254740993,"flag":true,"note":"p1"}"#
+        } else {
+            r#"{"lossy_id":0.5,"neg_lossy":0.5,"exact_mix":0.5,"int_only":42,"flag":true,"note":"p1"}"#
+        };
+        let second_val = if int_first {
+            // Exact integer between lossy integer and first fraction: safety must remember lossy!
+            r#"{"lossy_id":42,"neg_lossy":null,"exact_mix":-9007199254740992,"int_only":-9007199254740993,"flag":false,"note":null}"#
+        } else {
+            r#"{"lossy_id":null,"neg_lossy":null,"exact_mix":null,"int_only":null,"flag":null,"note":null}"#
+        };
+        let page2_val = if int_first {
+            r#"{"lossy_id":0.5,"neg_lossy":0.5,"exact_mix":0.5,"int_only":42,"flag":true,"note":"p2"}"#
+        } else {
+            r#"{"lossy_id":9007199254740993,"neg_lossy":-9007199254740993,"exact_mix":9007199254740992,"int_only":9007199254740993,"flag":false,"note":"p2"}"#
+        };
+        let page2_null = r#"{"lossy_id":null,"neg_lossy":-1,"exact_mix":null,"int_only":null,"flag":null,"note":"end"}"#;
+        let mut records = Vec::with_capacity(260);
+        records.push(first_val.to_owned());
+        records.push(second_val.to_owned());
+        for _ in 3..=258 {
+            records.push(r#"{"lossy_id":null,"neg_lossy":null,"exact_mix":null,"int_only":null,"flag":null,"note":null}"#.to_owned());
+        }
+        records.push(page2_val.to_owned());
+        records.push(page2_null.to_owned());
+        records
+    };
+
+    let expected_arrow_schema = vec![
+        ("lossy_id".to_owned(), DataType::Utf8, true),
+        ("neg_lossy".to_owned(), DataType::Utf8, true),
+        ("exact_mix".to_owned(), DataType::Float64, true),
+        ("int_only".to_owned(), DataType::Int64, true),
+        ("flag".to_owned(), DataType::Boolean, true),
+        ("note".to_owned(), DataType::Utf8, true),
+    ];
+    let expected_avro_schema = vec![
+        ("lossy_id".to_owned(), "string".to_owned()),
+        ("neg_lossy".to_owned(), "string".to_owned()),
+        ("exact_mix".to_owned(), "double".to_owned()),
+        ("int_only".to_owned(), "long".to_owned()),
+        ("flag".to_owned(), "boolean".to_owned()),
+        ("note".to_owned(), "string".to_owned()),
+    ];
+
+    for (run_id, int_first) in [("mixed-int-first", true), ("mixed-float-first", false)] {
+        crawl((&mut engine, &site), run_id, 1);
+        finish_batch_sending(&mut engine, run_id, &make_records(int_first));
+
+        for (format, compression) in [
+            ("parquet", "none"),
+            ("parquet", "zstd"),
+            ("arrow_ipc", "none"),
+            ("arrow_ipc", "gzip"),
+            ("avro", "none"),
+            ("avro", "zstd"),
+        ] {
+            let reply = exported(&mut engine, run_id, format, compression, None);
+            assert!(reply.get("result").is_some(), "{reply}");
+            let raw = saved(
+                &mut engine,
+                &env,
+                &reply,
+                &format!("{run_id}.{format}.{compression}"),
+            );
+            let bytes = plain(&raw, compression);
+
+            let rows = match format {
+                "parquet" => {
+                    let (schema, rows) = read_parquet_full(bytes);
+                    assert_eq!(schema, expected_arrow_schema, "{run_id} {format}");
+                    rows
+                }
+                "arrow_ipc" => {
+                    let (schema, rows) = read_arrow_full(bytes);
+                    assert_eq!(schema, expected_arrow_schema, "{run_id} {format}");
+                    rows
+                }
+                "avro" => {
+                    let (schema, rows) = avro_schema_and_rows(&bytes);
+                    assert_eq!(schema, expected_avro_schema, "{run_id} {format}");
+                    rows
+                }
+                other => unreachable!("{other}"),
+            };
+            assert_eq!(rows.len(), 260, "{run_id} {format}");
+            if int_first {
+                assert_eq!(rows[0]["lossy_id"], json!("9007199254740993"));
+                assert_eq!(rows[0]["neg_lossy"], json!("-9007199254740993"));
+                assert_eq!(rows[0]["exact_mix"], json!(9_007_199_254_740_992.0_f64));
+                assert_eq!(rows[0]["int_only"], json!(9_007_199_254_740_993_i64));
+                assert_eq!(rows[1]["lossy_id"], json!("42"));
+                assert_eq!(rows[1]["int_only"], json!(-9_007_199_254_740_993_i64));
+                assert_eq!(rows[258]["lossy_id"], json!("0.5"));
+                assert_eq!(rows[258]["neg_lossy"], json!("0.5"));
+                assert_eq!(rows[258]["exact_mix"], json!(0.5_f64));
+                assert_eq!(rows[259]["lossy_id"], Value::Null);
+            } else {
+                assert_eq!(rows[0]["lossy_id"], json!("0.5"));
+                assert_eq!(rows[0]["exact_mix"], json!(0.5_f64));
+                assert_eq!(rows[1]["lossy_id"], Value::Null);
+                assert_eq!(rows[258]["lossy_id"], json!("9007199254740993"));
+                assert_eq!(rows[258]["neg_lossy"], json!("-9007199254740993"));
+                assert_eq!(rows[258]["exact_mix"], json!(9_007_199_254_740_992.0_f64));
+                assert_eq!(rows[258]["int_only"], json!(9_007_199_254_740_993_i64));
+                assert_eq!(rows[259]["lossy_id"], Value::Null);
+            }
+        }
+    }
+
+    // Verify independent Parquet codec (`snappy`, `none`, `zstd`) preserves schema and exact text.
+    for (codec, expected_codec) in [
+        ("zstd", "ZSTD(ZstdLevel(1))"),
+        ("snappy", "SNAPPY"),
+        ("none", "UNCOMPRESSED"),
+    ] {
+        let reply = export_under(
+            &mut engine,
+            "mixed-int-first",
+            "parquet",
+            &json!({ "export": { "parquet": { "compression": codec } } }),
+        );
+        let bytes = saved(&mut engine, &env, &reply, &format!("mixed.{codec}.parquet"));
+        let actual_codec = parquet::file::reader::FileReader::metadata(
+            &parquet::file::serialized_reader::SerializedFileReader::new(bytes::Bytes::from(
+                bytes.clone(),
+            ))
+            .unwrap(),
+        )
+        .row_group(0)
+        .column(0)
+        .compression()
+        .to_string();
+        assert_eq!(actual_codec, expected_codec);
+        let (schema, rows) = read_parquet_full(bytes);
+        assert_eq!(schema, expected_arrow_schema);
+        assert_eq!(rows[0]["lossy_id"], json!("9007199254740993"));
+        assert_eq!(rows[258]["lossy_id"], json!("0.5"));
+        assert_eq!(rows[259]["lossy_id"], Value::Null);
+    }
+    assert!(engine.finished());
+
+    // Exercise the shared encoder (`PartColumns`) as Files-mode parts in all three typed formats.
+    let part_values = [
+        r#"{"lossy_id":9007199254740993,"exact_mix":9007199254740992,"int_only":9007199254740993}"#,
+        r#"{"lossy_id":0.5,"exact_mix":0.5,"int_only":-9007199254740993}"#,
+        r#"{"lossy_id":null,"exact_mix":null,"int_only":null}"#,
+    ];
+    let part_records: Vec<goodfetch_dataset::PartRecord<'_>> = part_values
+        .iter()
+        .enumerate()
+        .map(|(i, value)| goodfetch_dataset::PartRecord {
+            number: (i + 1) as u64,
+            value,
+            committed_at: "2026-01-05T09:00:00Z",
+        })
+        .collect();
+    let part_opts = goodfetch_dataset::ExportOptions::of("books");
+    for format in [
+        goodfetch_protocol::foxhound::export::ExportFormat::Parquet,
+        goodfetch_protocol::foxhound::export::ExportFormat::ArrowIpc,
+        goodfetch_protocol::foxhound::export::ExportFormat::Avro,
+    ] {
+        let mut cols = goodfetch_dataset::PartColumns::new(format, &part_opts);
+        cols.see(&part_records).unwrap();
+        let compressed = cols
+            .encode(
+                "books",
+                format,
+                &part_opts,
+                goodfetch_protocol::foxhound::export::ExportCompression::Zstd,
+                &part_records,
+            )
+            .unwrap();
+        let decoded_bytes = plain(&compressed, "zstd");
+        match format {
+            goodfetch_protocol::foxhound::export::ExportFormat::Parquet => {
+                let (schema, rows) = read_parquet_full(decoded_bytes);
+                assert_eq!(
+                    schema,
+                    vec![
+                        ("lossy_id".to_owned(), DataType::Utf8, true),
+                        ("exact_mix".to_owned(), DataType::Float64, true),
+                        ("int_only".to_owned(), DataType::Int64, true),
+                    ]
+                );
+                assert_eq!(rows[0]["lossy_id"], json!("9007199254740993"));
+                assert_eq!(rows[1]["lossy_id"], json!("0.5"));
+                assert_eq!(rows[2]["lossy_id"], Value::Null);
+            }
+            goodfetch_protocol::foxhound::export::ExportFormat::ArrowIpc => {
+                let (schema, rows) = read_arrow_full(decoded_bytes);
+                assert_eq!(schema[0], ("lossy_id".to_owned(), DataType::Utf8, true));
+                assert_eq!(schema[1], ("exact_mix".to_owned(), DataType::Float64, true));
+                assert_eq!(schema[2], ("int_only".to_owned(), DataType::Int64, true));
+                assert_eq!(rows[0]["lossy_id"], json!("9007199254740993"));
+                assert_eq!(rows[1]["lossy_id"], json!("0.5"));
+                assert_eq!(rows[2]["lossy_id"], Value::Null);
+            }
+            goodfetch_protocol::foxhound::export::ExportFormat::Avro => {
+                let (schema, rows) = avro_schema_and_rows(&decoded_bytes);
+                assert_eq!(
+                    schema,
+                    vec![
+                        ("lossy_id".to_owned(), "string".to_owned()),
+                        ("exact_mix".to_owned(), "double".to_owned()),
+                        ("int_only".to_owned(), "long".to_owned()),
+                    ]
+                );
+                assert_eq!(rows[0]["lossy_id"], json!("9007199254740993"));
+                assert_eq!(rows[1]["lossy_id"], json!("0.5"));
+                assert_eq!(rows[2]["lossy_id"], Value::Null);
+            }
+            _ => unreachable!(),
+        }
+    }
 }

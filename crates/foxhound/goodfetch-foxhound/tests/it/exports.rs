@@ -1770,7 +1770,7 @@ fn export_rechecks_authority_handles_cancel_preserves_prior_file_and_allows_fres
 
 /// Finishes `run_id` by pushing every Record JSON string in `records` from the
 /// single crawl request's handler, preserving each Record's exact field order.
-fn finish_batch_sending(engine: &mut Attached, run_id: &str, records: &[String]) {
+pub(crate) fn finish_batch_sending(engine: &mut Attached, run_id: &str, records: &[String]) {
     engine.send(&json!({
         "jsonrpc": "2.0", "id": "finish", "method": "run.finish", "params": { "run_id": run_id },
     }));

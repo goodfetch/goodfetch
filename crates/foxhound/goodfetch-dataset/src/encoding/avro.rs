@@ -83,7 +83,7 @@ impl Avro {
             long(1, &mut self.block);
             match (kind, cell) {
                 (Kind::Boolean, Cell::Boolean(boolean)) => self.block.push(u8::from(*boolean)),
-                (Kind::Integer, Cell::Number(text)) => long(
+                (Kind::ExactFloatInteger | Kind::LossyFloatInteger, Cell::Number(text)) => long(
                     text.parse()
                         .expect("invariant: an integer column holds 64-bit integers"),
                     &mut self.block,
@@ -128,7 +128,7 @@ impl Avro {
 fn type_of(kind: Kind) -> &'static str {
     match kind {
         Kind::Boolean => "boolean",
-        Kind::Integer => "long",
+        Kind::ExactFloatInteger | Kind::LossyFloatInteger => "long",
         Kind::Float => "double",
         Kind::Unseen | Kind::Text => "string",
     }

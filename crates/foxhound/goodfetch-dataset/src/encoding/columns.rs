@@ -86,6 +86,14 @@ impl Cell {
     }
 }
 
+/// Whether `value` is exactly representable in IEEE 754 binary64 (`f64`)
+/// without rounding: `0` or a significand of at most 53 bits once trailing
+/// binary zeros are stripped.
+pub(super) const fn is_exact_f64_i64(value: i64) -> bool {
+    let magnitude = value.unsigned_abs();
+    magnitude == 0 || (magnitude >> magnitude.trailing_zeros()) < (1_u64 << 53)
+}
+
 /// The type a typed format (Parquet, Avro, Arrow IPC) gives a column, from
 /// every value seen in it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -95,11 +103,15 @@ pub(crate) enum Kind {
     Unseen,
     /// Only `true` and `false`.
     Boolean,
-    /// Only whole numbers a 64-bit integer holds.
-    Integer,
-    /// Only numbers, some not such whole numbers.
+    /// Only signed 64-bit integers, each exactly representable as IEEE 754 `f64`.
+    ExactFloatInteger,
+    /// Only signed 64-bit integers, at least one not exactly representable as `f64`.
+    LossyFloatInteger,
+    /// Only numbers, with at least one fractional/float value and every integer
+    /// exactly representable as `f64`.
     Float,
-    /// Anything else: each cell's text.
+    /// Anything else (including non-`i64` integers or lossy integers mixed with
+    /// floats): each cell's exact text.
     Text,
 }
 
@@ -111,7 +123,11 @@ impl Kind {
             (old, Self::Unseen) => old,
             (Self::Unseen, kind) => kind,
             (old, new) if old == new => old,
-            (Self::Integer | Self::Float, Self::Integer | Self::Float) => Self::Float,
+            (Self::ExactFloatInteger, Self::LossyFloatInteger)
+            | (Self::LossyFloatInteger, Self::ExactFloatInteger) => Self::LossyFloatInteger,
+            (Self::ExactFloatInteger, Self::Float) | (Self::Float, Self::ExactFloatInteger) => {
+                Self::Float
+            }
             _ => Self::Text,
         }
     }
@@ -395,14 +411,24 @@ fn read(value: &RawValue) -> Result<(Cell, Kind), EncodingError> {
         Value::String(text) => (Cell::Text(text), Kind::Text),
         Value::Bool(boolean) => (Cell::Boolean(boolean), Kind::Boolean),
         Value::Number(number) => {
-            let kind = if number.is_i64() {
-                Kind::Integer
+            if let Some(integer) = number.as_i64() {
+                let kind = if is_exact_f64_i64(integer) {
+                    Kind::ExactFloatInteger
+                } else {
+                    Kind::LossyFloatInteger
+                };
+                (Cell::Number(number.to_string()), kind)
+            } else if number.is_u64() {
+                (Cell::Number(number.to_string()), Kind::Text)
+            } else if !text.contains(['.', 'e', 'E']) {
+                // Integer literal outside signed 64-bit range (e.g. below `i64::MIN`):
+                // preserve the committed JSON digits as text rather than rounding via `f64`.
+                (Cell::Number(text.trim().to_owned()), Kind::Text)
             } else if number.is_f64() {
-                Kind::Float
+                (Cell::Number(number.to_string()), Kind::Float)
             } else {
-                Kind::Text
-            };
-            (Cell::Number(number.to_string()), kind)
+                (Cell::Number(text.trim().to_owned()), Kind::Text)
+            }
         }
         Value::Array(_) | Value::Object(_) => (Cell::Json(text.to_owned()), Kind::Text),
     })

@@ -2311,7 +2311,7 @@ pub(crate) fn recover_leases(
              FROM work_items w
              JOIN rate_limit_retries r
                ON r.work_item = w.id AND r.retried_from = w.retried_from
-             WHERE w.status = ?1 AND w.attempts <= r.recovery_attempt
+             WHERE w.status = ?1 AND w.attempts < r.recovery_attempt
              ORDER BY w.position",
         )?
         .query_map([PENDING], |row| row.get(0))?

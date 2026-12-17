@@ -1014,14 +1014,14 @@ async fn fetch_on(
                 if failure.error().code() == RESPONSE_TRUNCATED.name
                     && matches!(sent.status, 429 | 502 | 503 | 504)
                 {
-                    failure.cut_head = Some(Box::new(CutResponseHead {
+                    failure = failure.with_cut_head(CutResponseHead {
                         url: hop.url.to_string(),
                         status: sent.status,
                         retry_after: sent.headers.get("retry-after").map(str::to_owned),
                         date: sent.headers.get("date").map(str::to_owned),
                         proxy_status: sent.headers.get("proxy-status").map(str::to_owned),
                         forwarded: sent.forwarded,
-                    }));
+                    });
                 }
                 failure
             })?;
@@ -1266,6 +1266,13 @@ impl FetchFailure {
     #[must_use]
     pub fn cut_head(&self) -> Option<&CutResponseHead> {
         self.cut_head.as_deref()
+    }
+
+    /// Attaches trusted head metadata from a cut 429/502/503/504 response.
+    #[must_use]
+    pub fn with_cut_head(mut self, head: CutResponseHead) -> Self {
+        self.cut_head = Some(Box::new(head));
+        self
     }
 }
 

@@ -245,3 +245,100 @@ fn a_withheld_local_failure_ends_done_unlike_unreachable_robots_txt(#[case] code
         Ended::BackOff(None)
     );
 }
+
+/// A cut 429 retains its trusted site backoff and `Retry-After` on the
+/// answering domain, ignores a forwarded proxy's cut 429, and triggers
+/// `held_past_bound` when `Retry-After` exceeds the Run's bound (#4851).
+#[test]
+fn cut_429_retains_trusted_site_wait_and_ignores_proxy_cut_429() {
+    use goodfetch_engine::CallError;
+    use goodfetch_fetch_tier::{CutResponseHead, FetchFailure};
+    use goodfetch_protocol::page::RESPONSE_TRUNCATED;
+
+    use super::held_past_bound;
+
+    let now = Instant::now();
+    let site_cut = FetchFailure::from(CallError::new(
+        &RESPONSE_TRUNCATED,
+        "cut 429".to_owned(),
+        &json!({ "url": "https://site.test/429", "received": 8, "expected": 200 }),
+    ))
+    .with_cut_head(CutResponseHead {
+        url: "https://site.test/429".to_owned(),
+        status: 429,
+        retry_after: Some("1200".to_owned()),
+        date: None,
+        proxy_status: None,
+        forwarded: false,
+    });
+    let answer = Answer::failed(AttemptFailure::of_fetch(&site_cut));
+
+    assert_eq!(
+        domain_ending(&answer, None, now, wall()),
+        Ended::TooManyRequests(Some(now + Duration::from_secs(1200)))
+    );
+    assert_eq!(
+        held_past_bound(&answer, wall(), Some(Duration::from_secs(900))),
+        Some(wall() + Duration::from_secs(1200))
+    );
+
+    // Forwarded proxy's own cut 429 backs off no site domain.
+    let proxy_cut = FetchFailure::from(CallError::new(
+        &RESPONSE_TRUNCATED,
+        "proxy cut 429".to_owned(),
+        &json!({ "url": "http://site.test/429", "received": 8, "expected": 200 }),
+    ))
+    .with_cut_head(CutResponseHead {
+        url: "http://site.test/429".to_owned(),
+        status: 429,
+        retry_after: Some("1200".to_owned()),
+        date: None,
+        proxy_status: Some("proxy.test; error=http_request_denied".to_owned()),
+        forwarded: true,
+    });
+    let proxy_answer = Answer::failed(AttemptFailure::of_fetch(&proxy_cut));
+    assert_eq!(domain_ending(&proxy_answer, None, now, wall()), Ended::Done);
+    assert_eq!(
+        held_past_bound(&proxy_answer, wall(), Some(Duration::from_secs(900))),
+        None
+    );
+}
+
+/// A 20-minute `Retry-After` reported 6 minutes after dispatch still exceeds a
+/// 15-minute bound for the observing Run (measured from dispatch time), whereas
+/// a sharing Run admitting 6 minutes later judges the remaining 14 minutes
+/// separately and waits within its 15-minute bound (ADR 0118; #4851).
+#[test]
+fn twenty_minute_wait_reported_six_minutes_later_exceeds_fifteen_minute_bound_for_observer() {
+    use super::held_past_bound;
+
+    // Dispatch at 09:00:00Z, Retry-After at 09:20:00Z (20m from dispatch).
+    let dispatch = wall();
+    let retry_after_until = dispatch + Duration::from_secs(20 * 60);
+    let details: BlockedDetails = serde_json::from_value(json!({
+        "cause": "rate_limit",
+        "url": "https://shop.test/slow",
+        "status": 429,
+        "retry_after": "2026-01-05T09:20:00Z",
+    }))
+    .unwrap();
+    let Value::Object(details) = serde_json::to_value(details).unwrap() else {
+        panic!("details are a table");
+    };
+    let answer = Answer::failed(AttemptFailure::entered(
+        BLOCKED.name.to_owned(),
+        true,
+        String::new(),
+        details,
+    ));
+
+    let bound = Duration::from_secs(15 * 60);
+    // Observer measures from dispatch (09:00:00Z): 20m > 15m -> held past bound.
+    assert_eq!(
+        held_past_bound(&answer, dispatch, Some(bound)),
+        Some(retry_after_until)
+    );
+    // Sharing Run admitting 6 minutes later (09:06:00Z): 14m <= 15m -> not past bound.
+    let six_min_later = dispatch + Duration::from_secs(6 * 60);
+    assert_eq!(held_past_bound(&answer, six_min_later, Some(bound)), None);
+}

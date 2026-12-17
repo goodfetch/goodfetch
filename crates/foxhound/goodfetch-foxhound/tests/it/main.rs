@@ -272,6 +272,7 @@ mod politeness_records;
 mod pool_proxies;
 mod provenance;
 mod proxy_limits;
+mod rate_limit_retry;
 mod records;
 mod redundant_requests;
 mod rejections;

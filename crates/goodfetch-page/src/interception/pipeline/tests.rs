@@ -656,7 +656,7 @@ fn read_document_respects_stop_missing_and_charset_staging() {
                 .await;
             tokio::join!(
                 h.context
-                    .read_document(&stop_reader, &stop_paused, 200, false, None),
+                    .read_document(&stop_reader, &stop_paused, 200, false, None, None),
                 reply_body_and_next(&mut h.played, "Fetch.fulfillRequest", Some(&SHIFT_JIS)),
             );
             finish_network(
@@ -686,7 +686,7 @@ fn read_document_respects_stop_missing_and_charset_staging() {
                 .await;
             tokio::join!(
                 h.context
-                    .read_document(&charset_reader, &missing_paused, 200, false, None),
+                    .read_document(&charset_reader, &missing_paused, 200, false, None, None),
                 reply_body_and_next(&mut h.played, "Fetch.fulfillRequest", None),
             );
             finish_network(
@@ -713,7 +713,7 @@ fn read_document_respects_stop_missing_and_charset_staging() {
                 .await;
             tokio::join!(
                 h.context
-                    .read_document(&charset_reader, &charset_paused, 200, false, None),
+                    .read_document(&charset_reader, &charset_paused, 200, false, None, None),
                 reply_body_and_next(&mut h.played, "Fetch.fulfillRequest", Some(&SHIFT_JIS)),
             );
             let charset_bytes = h
@@ -2394,15 +2394,16 @@ fn verify_charset_body_skips_live_refetch_during_replay() {
     use goodfetch_engine::response_cache::ResponseSource;
     use goodfetch_engine::response_recording::Replayed;
 
-    use crate::interception::{CharsetRefetch, CharsetVerification};
+    use crate::interception::{CharsetExpected, CharsetRefetch, CharsetVerification};
 
     struct CountingRefetch(Arc<AtomicUsize>);
 
     impl CharsetRefetch for CountingRefetch {
         fn verify<'a>(
             &'a self,
-            _url: &'a str,
+            _expected: CharsetExpected<'a>,
             _steps: &'a EngineRequests,
+            _nav: crate::cdp::driver::NavigationGuard,
         ) -> Pin<Box<dyn std::future::Future<Output = CharsetVerification> + Send + 'a>> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { CharsetVerification::Whole })
@@ -2458,7 +2459,8 @@ fn verify_charset_body_skips_live_refetch_during_replay() {
             let headers = paused.response_header_list();
             assert!(
                 matches!(
-                    ctx.verify_charset_body(&paused, 200, &headers, 12).await,
+                    ctx.verify_charset_body(&paused, 200, &headers, b"0123456789ab", None)
+                        .await,
                     super::CharsetBodyCheck::Whole
                 ),
                 "replay must accept recorded response without issuing a live charset refetch"
@@ -2492,11 +2494,9 @@ fn verify_charset_body_skips_live_refetch_during_replay() {
 /// `truncated = true` while storing zero Response cache entries for cuts (#4915).
 #[test]
 fn read_document_records_whole_and_charset_cut_responses_without_caching_cuts() {
-    use std::pin::Pin;
-
     use goodfetch_engine::response_cache::{CacheRequest, Capture, Capturing, ResponseSource};
 
-    use crate::interception::{CharsetRefetch, CharsetVerification};
+    use crate::interception::{CharsetExpected, CharsetRefetch, CharsetVerification};
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct RecordedEntry {
@@ -2540,9 +2540,11 @@ fn read_document_records_whole_and_charset_cut_responses_without_caching_cuts() 
     impl CharsetRefetch for CutRefetch {
         fn verify<'a>(
             &'a self,
-            _url: &'a str,
+            _expected: CharsetExpected<'a>,
             _steps: &'a EngineRequests,
-        ) -> Pin<Box<dyn std::future::Future<Output = CharsetVerification> + Send + 'a>> {
+            _nav: crate::cdp::driver::NavigationGuard,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = CharsetVerification> + Send + 'a>>
+        {
             Box::pin(async {
                 CharsetVerification::Cut {
                     received: 4,
@@ -2615,6 +2617,7 @@ fn read_document_records_whole_and_charset_cut_responses_without_caching_cuts() 
                     200,
                     false,
                     Some(make_storing(short_url, &short_paused)),
+                    None,
                 ),
                 reply_body_and_next(&mut played, "Fetch.failRequest", Some(b"half")),
             );
@@ -2648,6 +2651,7 @@ fn read_document_records_whole_and_charset_cut_responses_without_caching_cuts() 
                     200,
                     false,
                     Some(make_storing(verify_url, &verify_paused)),
+                    None,
                 ),
                 reply_body_and_next(&mut played, "Fetch.failRequest", Some(b"part")),
             );
@@ -2678,6 +2682,7 @@ fn read_document_records_whole_and_charset_cut_responses_without_caching_cuts() 
                     200,
                     false,
                     Some(make_storing(whole_url, &whole_paused)),
+                    None,
                 ),
                 reply_body_and_next(&mut played, "Fetch.fulfillRequest", Some(b"hello")),
             );
@@ -2707,6 +2712,7 @@ fn read_document_records_whole_and_charset_cut_responses_without_caching_cuts() 
                     200,
                     false,
                     Some(make_storing(as_it_came_url, &as_it_came_paused)),
+                    None,
                 ),
                 reply_body_and_next(&mut played, "Fetch.continueResponse", Some(b"ok")),
             );
@@ -2758,6 +2764,448 @@ fn read_document_records_whole_and_charset_cut_responses_without_caching_cuts() 
                 content_length: None,
             },
         ]
+    );
+}
+
+/// When `CharsetRefetch::verify` fails (mismatch, 429, denied permit, proxy
+/// store failure, or cancellation), `read_document` forwards the exact
+/// `CharsetExpected { url, status, body }` and fails the navigation without
+/// fulfilling, caching, or recording the response (#4914).
+#[test]
+fn verify_charset_body_passes_expected_and_withholds_fulfill_cache_and_recording_on_failure() {
+    use goodfetch_engine::response_cache::{CacheRequest, Capture, Capturing, ResponseSource};
+    use goodfetch_protocol::page::{NAVIGATION_FAILED, NavigationFailedDetails};
+
+    use crate::interception::{CharsetExpected, CharsetRefetch, CharsetVerification};
+
+    #[derive(Debug, Default)]
+    struct SeenExpected {
+        calls: Mutex<Vec<(String, u16, Vec<u8>)>>,
+    }
+
+    impl CharsetRefetch for SeenExpected {
+        fn verify<'a>(
+            &'a self,
+            expected: CharsetExpected<'a>,
+            _steps: &'a EngineRequests,
+            _nav: crate::cdp::driver::NavigationGuard,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = CharsetVerification> + Send + 'a>>
+        {
+            lock(&self.calls).push((
+                expected.url.to_owned(),
+                expected.status,
+                expected.body.to_vec(),
+            ));
+            let error = CallError::new(
+                &NAVIGATION_FAILED,
+                "charset verification body mismatch",
+                &NavigationFailedDetails {
+                    url: Some(expected.url.to_owned()),
+                    error: Some("charset_verification_body_mismatch".to_owned()),
+                },
+            );
+            Box::pin(async move { CharsetVerification::Failed(error) })
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct RecordingSpy(Mutex<Vec<String>>);
+
+    impl Capture for RecordingSpy {
+        fn capture(
+            &self,
+            request: CacheRequest,
+            _head: ResponseHead,
+            _body: Bytes,
+            _truncated: bool,
+            _recorded_at: std::time::SystemTime,
+        ) -> Capturing<'_> {
+            lock(&self.0).push(request.url);
+            Box::pin(async { 1_u64 })
+        }
+
+        fn mark_truncated(&self, _sequence: u64) {}
+    }
+
+    let seen = Arc::new(SeenExpected::default());
+    let seen_ref = Arc::clone(&seen);
+    let recorded = Arc::new(RecordingSpy::default());
+    let recorded_ref = Arc::clone(&recorded);
+    let mut left_error: Option<CallError> = None;
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start_with_settings(&env, Map::new()).await;
+        let (driver, mut played, mut connection) = played_page();
+        let page_id = PageId("page-charset-fail".to_owned());
+        let cell = watch::Sender::new(page_id.clone());
+        let events = crate::page_events::tests::started(cell.subscribe(), &driver, &live);
+        let cdp = CdpPage::of(&driver);
+
+        let caching = Caching::of(
+            ResponseSource::default().capturing(Arc::clone(&recorded_ref) as Arc<dyn Capture>),
+            "test",
+            live.run.identity.id().clone(),
+            live.run.identity.clock(),
+        );
+        let ctx = page_context_with_options(
+            &live,
+            &driver,
+            &events,
+            cell.subscribe(),
+            caching,
+            false,
+            Refusals::default(),
+            Some(Arc::clone(&seen_ref) as Arc<dyn CharsetRefetch>),
+        );
+        let charset_reader = Reader::new(ScriptedReader {
+            after_body: Reading::Charset("utf-8".to_owned()),
+        });
+        let target_url = "https://site.test/mismatch-charset";
+        let storing = |paused: &PausedRequest| Storing {
+            network_id: paused.network_id().cloned(),
+            request: CacheRequest::new("GET", &target_url.parse().unwrap(), &[], Bytes::new()),
+            kept_out: None,
+            stale: None,
+            navigation: true,
+            scope: EntryScope::default(),
+        };
+
+        let run_case = async {
+            let _waiting = driver.navigation_waiting(None);
+            let paused = send_paused(
+                &cdp,
+                &mut played,
+                paused_response_params(
+                    "f-mismatch",
+                    "n-mismatch",
+                    replay::FRAME,
+                    target_url,
+                    200,
+                    &[
+                        ("Content-Type", "text/html"),
+                        ("Transfer-Encoding", "chunked"),
+                    ],
+                ),
+            )
+            .await;
+            tokio::join!(
+                ctx.read_document(
+                    &charset_reader,
+                    &paused,
+                    200,
+                    false,
+                    Some(storing(&paused)),
+                    None,
+                ),
+                reply_body_and_next(&mut played, "Fetch.failRequest", Some("café".as_bytes())),
+            );
+            assert!(
+                lock(&ctx.state.pending_cache).is_none(),
+                "CharsetVerification::Failed must never stage a Response cache entry"
+            );
+            left_error = lock(&ctx.state.failure).take();
+        };
+
+        let timed = Box::pin(tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            async {
+                tokio::select! {
+                    biased;
+                    () = run_case => {}
+                    () = &mut engine => panic!("the engine ended before the test"),
+                    () = &mut connection => panic!("the page's connection ended before the test"),
+                }
+            },
+        ))
+        .await;
+        assert!(timed.is_ok(), "charset verification failure test timed out");
+
+        drop((ctx, cdp, events, driver, played, live));
+        tokio::join!(engine, connection);
+    });
+
+    assert_eq!(
+        lock(&seen.calls).clone(),
+        vec![(
+            "https://site.test/mismatch-charset".to_owned(),
+            200,
+            "café".as_bytes().to_vec(),
+        )]
+    );
+    assert!(
+        lock(&recorded.0).is_empty(),
+        "CharsetVerification::Failed must not write a recording entry"
+    );
+    let error = left_error.expect("left failure for waiting navigation");
+    assert_eq!(error.code(), NAVIGATION_FAILED.name);
+    assert_eq!(
+        error
+            .details()
+            .and_then(|d| d.get("error"))
+            .and_then(|v| v.as_str()),
+        Some("charset_verification_body_mismatch")
+    );
+}
+
+/// Request-stage `NavigationGuard` capture is preserved across redirects of the
+/// same `NetworkId` and aborts charset verification before invoking
+/// `CharsetRefetch::verify` whenever the originating `page.goto` ends (timeout
+/// or cancellation) or is superseded by a newer `page.goto`, leaving zero
+/// verification calls, zero `state.leave` poisoning, and zero refusal/recording
+/// writes (#4914).
+#[test]
+fn request_stage_navigation_guard_aborts_abandoned_and_superseded_charset_verification() {
+    use crate::interception::{CharsetExpected, CharsetRefetch, CharsetVerification};
+
+    #[derive(Default)]
+    struct CountingRefetch(std::sync::atomic::AtomicUsize);
+
+    impl CharsetRefetch for CountingRefetch {
+        fn verify<'a>(
+            &'a self,
+            _expected: CharsetExpected<'a>,
+            _steps: &'a EngineRequests,
+            _nav: crate::cdp::driver::NavigationGuard,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = CharsetVerification> + Send + 'a>>
+        {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { CharsetVerification::Whole })
+        }
+    }
+
+    let refetch_calls = Arc::new(CountingRefetch::default());
+    let refetch_ref = Arc::clone(&refetch_calls);
+    let mut left_after_abandoned: Option<CallError> = None;
+    let mut left_after_superseded: Option<CallError> = None;
+    let mut fail_reasons = Vec::new();
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start_with_settings(&env, Map::new()).await;
+        let (driver, mut played, mut connection) = played_page();
+        let charset_reader = Reader::new(ScriptedReader {
+            after_body: Reading::Charset("utf-8".to_owned()),
+        });
+        let driver = driver.with_reader(Some(charset_reader));
+        let page_id = PageId("page-nav-guard".to_owned());
+        let cell = watch::Sender::new(page_id.clone());
+        let events = crate::page_events::tests::started(cell.subscribe(), &driver, &live);
+        let cdp = CdpPage::of(&driver);
+        let ctx = page_context_with_options(
+            &live,
+            &driver,
+            &events,
+            cell.subscribe(),
+            Caching::of(
+                goodfetch_engine::response_cache::ResponseSource::default(),
+                "test",
+                live.run.identity.id().clone(),
+                live.run.identity.clock(),
+            ),
+            false,
+            Refusals::default(),
+            Some(Arc::clone(&refetch_ref) as Arc<dyn CharsetRefetch>),
+        );
+
+        let run_case = async {
+            // 1. Capture Request-stage guard on hop 1, preserve across 302 redirect on
+            //    the same NetworkId, drop NavigationCall before final response arrives.
+            let _superseded_1 = driver.navigation_started();
+            let waiting_1 = driver.navigation_waiting(None);
+            let hop1_req = send_paused(
+                &cdp,
+                &mut played,
+                paused_request_params("f-r1", "n-redir", "https://site.test/hop1"),
+            )
+            .await;
+            tokio::join!(ctx.intercept(hop1_req), async {
+                let cmd = played.command().await;
+                assert_eq!(cmd["method"], "Fetch.continueRequest");
+                played.send(&[replay::answer(&cmd, json!({}))]).await;
+            });
+
+            // 302 redirect response keeps the NavigationGuard keyed by `n-redir`.
+            let hop1_resp = send_paused(
+                &cdp,
+                &mut played,
+                paused_response_params(
+                    "f-r1",
+                    "n-redir",
+                    replay::FRAME,
+                    "https://site.test/hop1",
+                    302,
+                    &[("Location", "https://site.test/hop2")],
+                ),
+            )
+            .await;
+            tokio::join!(ctx.responded(&hop1_resp), async {
+                let cmd = played.command().await;
+                assert_eq!(cmd["method"], "Fetch.continueResponse");
+                played.send(&[replay::answer(&cmd, json!({}))]).await;
+            });
+
+            // Drop `waiting_1` BEFORE hop 2's request & response complete: hop 2 must
+            // preserve hop 1's captured guard (not overwrite it with `captured = None`).
+            drop(waiting_1);
+
+            let hop2_req = send_paused(
+                &cdp,
+                &mut played,
+                json!({
+                    "requestId": "f-r2",
+                    "networkId": "n-redir",
+                    "redirectedRequestId": "f-r1",
+                    "frameId": replay::FRAME,
+                    "resourceType": "Document",
+                    "request": {
+                        "url": "https://site.test/hop2",
+                        "method": "GET",
+                        "headers": {},
+                        "initialPriority": "VeryHigh",
+                        "referrerPolicy": "strict-origin-when-cross-origin",
+                    },
+                }),
+            )
+            .await;
+            tokio::join!(ctx.intercept(hop2_req), async {
+                let cmd = played.command().await;
+                assert_eq!(cmd["method"], "Fetch.continueRequest");
+                played.send(&[replay::answer(&cmd, json!({}))]).await;
+            });
+
+            let hop2_resp = send_paused(
+                &cdp,
+                &mut played,
+                paused_response_params(
+                    "f-r2",
+                    "n-redir",
+                    replay::FRAME,
+                    "https://site.test/hop2",
+                    200,
+                    &[
+                        ("Content-Type", "text/html"),
+                        ("Transfer-Encoding", "chunked"),
+                    ],
+                ),
+            )
+            .await;
+            let ((), reason_1) = tokio::join!(ctx.responded(&hop2_resp), async {
+                let body_cmd = played.command().await;
+                assert_eq!(body_cmd["method"], "Fetch.getResponseBody");
+                played
+                    .send(&[replay::answer(
+                        &body_cmd,
+                        json!({
+                            "body": BASE64.encode("café".as_bytes()),
+                            "base64Encoded": true,
+                        }),
+                    )])
+                    .await;
+                let fail_cmd = played.command().await;
+                assert_eq!(fail_cmd["method"], "Fetch.failRequest");
+                let reason = fail_cmd["params"]["errorReason"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                played.send(&[replay::answer(&fail_cmd, json!({}))]).await;
+                reason
+            });
+            fail_reasons.push(reason_1);
+            left_after_abandoned = lock(&ctx.state.failure).take();
+
+            // 2. Originating navigation superseded by a NEW `page.goto` while GET #1 is in
+            //    flight: late response must abort without poisoning the new waiting call.
+            let _superseded_2 = driver.navigation_started();
+            let waiting_2 = driver.navigation_waiting(None);
+            let old_req = send_paused(
+                &cdp,
+                &mut played,
+                paused_request_params("f-old", "n-old", "https://site.test/old"),
+            )
+            .await;
+            tokio::join!(ctx.intercept(old_req), async {
+                let cmd = played.command().await;
+                assert_eq!(cmd["method"], "Fetch.continueRequest");
+                played.send(&[replay::answer(&cmd, json!({}))]).await;
+            });
+
+            drop(waiting_2);
+            let _superseded_3 = driver.navigation_started();
+            let _waiting_3 = driver.navigation_waiting(None);
+
+            let old_resp = send_paused(
+                &cdp,
+                &mut played,
+                paused_response_params(
+                    "f-old",
+                    "n-old",
+                    replay::FRAME,
+                    "https://site.test/old",
+                    200,
+                    &[
+                        ("Content-Type", "text/html"),
+                        ("Transfer-Encoding", "chunked"),
+                    ],
+                ),
+            )
+            .await;
+            let ((), reason_2) = tokio::join!(ctx.responded(&old_resp), async {
+                let body_cmd = played.command().await;
+                assert_eq!(body_cmd["method"], "Fetch.getResponseBody");
+                played
+                    .send(&[replay::answer(
+                        &body_cmd,
+                        json!({
+                            "body": BASE64.encode("café".as_bytes()),
+                            "base64Encoded": true,
+                        }),
+                    )])
+                    .await;
+                let fail_cmd = played.command().await;
+                assert_eq!(fail_cmd["method"], "Fetch.failRequest");
+                let reason = fail_cmd["params"]["errorReason"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                played.send(&[replay::answer(&fail_cmd, json!({}))]).await;
+                reason
+            });
+            fail_reasons.push(reason_2);
+            left_after_superseded = lock(&ctx.state.failure).take();
+        };
+
+        let timed = Box::pin(tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            async {
+                tokio::select! {
+                    biased;
+                    () = run_case => {}
+                    () = &mut engine => panic!("the engine ended before the test"),
+                    () = &mut connection => panic!("the page's connection ended before the test"),
+                }
+            },
+        ))
+        .await;
+        assert!(timed.is_ok(), "navigation guard pipeline test timed out");
+
+        drop((ctx, cdp, events, driver, played, live));
+        tokio::join!(engine, connection);
+    });
+
+    assert_eq!(
+        refetch_calls.0.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "abandoned and superseded navigations must never invoke CharsetRefetch::verify"
+    );
+    assert_eq!(fail_reasons, vec!["Aborted", "Aborted"]);
+    assert!(
+        left_after_abandoned.is_none(),
+        "abandoned late response must leave no state failure"
+    );
+    assert!(
+        left_after_superseded.is_none(),
+        "superseded late response must not poison the new waiting navigation"
     );
 }
 
@@ -3306,7 +3754,7 @@ fn proxy_permit_take_failure_and_cancellation_contrast_ordinary_grant() {
     });
 }
 
-/// When a navigation call is waiting (`driver.navigation_waiting()`, as in
+/// When a navigation call is waiting (`driver.navigation_waiting(None)`, as in
 /// `page.goto`), a withheld mandatory proxy Permit leaves `run_state_unavailable`
 /// on the page's failure slot (for `PageInterception::take_failure`) without
 /// emitting a duplicate Run outcome on `Network.loadingFailed`, and cancelling
@@ -3395,7 +3843,7 @@ fn proxy_permit_waiting_navigation_leaves_failure_and_cancellation_through_inter
                 // 1. Active navigation call (`waiting == true`): withheld hop leaves
                 //    `run_state_unavailable` on `state.failure` (read by `take_failure`)
                 //    and does not record a separate non-reply Run outcome.
-                let _waiting = driver.navigation_waiting();
+                let _waiting = driver.navigation_waiting(None);
                 let req1 = send_paused(
                     &cdp,
                     &mut played,
@@ -3603,7 +4051,7 @@ fn proxy_permit_service_worker_carried_navigation_withholds_without_gate() {
         let sw_cdp = CdpPage::of(&sw_driver);
 
         let run_case = async {
-            let _waiting = page_driver.navigation_waiting();
+            let _waiting = page_driver.navigation_waiting(None);
             page_state.navigation.started("http://proxied.test/sw-nav");
             let paused = send_paused(
                 &sw_cdp,
@@ -3993,7 +4441,7 @@ fn proxy_permit_sw_carried_redirects_withhold_and_release() {
         let (mut fx_open, mut page_conn_1, mut sw_conn_1) =
             build_sw_carried_fixture(&live, &open_proxy, "page-sw-open", "s-sw-open");
         let case_open = async {
-            let _waiting = fx_open.page_driver.navigation_waiting();
+            let _waiting = fx_open.page_driver.navigation_waiting(None);
             fx_open
                 .page_state
                 .navigation
@@ -4098,7 +4546,7 @@ fn proxy_permit_sw_carried_redirects_withhold_and_release() {
         let (mut fx_take, mut page_conn_2, mut sw_conn_2) =
             build_sw_carried_fixture(&live, &take_proxy, "page-sw-take", "s-sw-take");
         let case_take = async {
-            let _waiting = fx_take.page_driver.navigation_waiting();
+            let _waiting = fx_take.page_driver.navigation_waiting(None);
             fx_take
                 .page_state
                 .navigation
@@ -4328,7 +4776,7 @@ fn proxy_permit_sw_carried_error_close_and_route_fetch_release() {
             let (mut fx, mut page_conn, mut sw_conn) =
                 build_sw_carried_fixture(&live, &proxy, "page-sw-rel", "s-sw-rel");
             let case_sw = async {
-                let _waiting = fx.page_driver.navigation_waiting();
+                let _waiting = fx.page_driver.navigation_waiting(None);
 
                 // 1. NIT 1: `!paused.responded()` (responseErrorReason) releases permit immediately.
                 fx.page_state.navigation.started("http://proxied.test/err");
@@ -4468,7 +4916,7 @@ fn proxy_permit_sw_carried_error_close_and_route_fetch_release() {
                 let p_ctx = page_context(&live, &p_driver, &p_events, p_cell.subscribe(), None);
                 let p_cdp = CdpPage::of(&p_driver);
                 let nit4_case = async {
-                    let _w = p_driver.navigation_waiting();
+                    let _w = p_driver.navigation_waiting(None);
                     let no_net = send_paused(
                         &p_cdp,
                         &mut p_played,
@@ -4638,7 +5086,7 @@ fn proxy_permit_sw_carried_route_override_fulfill_and_abort() {
         let (mut fx_open, mut page_conn_open, mut sw_conn_open) =
             build_sw_carried_fixture(&live, &open_proxy, "page-sw-r3-open", "s-sw-r3-open");
         let case_open = async {
-            let _waiting = fx_open.page_driver.navigation_waiting();
+            let _waiting = fx_open.page_driver.navigation_waiting(None);
             let route_id = RouteId("route-sw-r3".to_owned());
 
             // 1. B1: `route.continue({ url })` rewriting direct -> proxied still matches
@@ -4870,7 +5318,7 @@ fn proxy_permit_sw_carried_route_override_fulfill_and_abort() {
         let (mut fx_vfs, mut page_conn_vfs, mut sw_conn_vfs) =
             build_sw_carried_fixture(&live, &vfs_proxy, "page-sw-r3-vfs", "s-sw-r3-vfs");
         let case_vfs = async {
-            let _waiting = fx_vfs.page_driver.navigation_waiting();
+            let _waiting = fx_vfs.page_driver.navigation_waiting(None);
             let route_id = RouteId("route-sw-r3-vfs".to_owned());
 
             // 3a. NIT 2: `route.fetch(200)` -> `route.abort()` releases concurrency: 1 permit.

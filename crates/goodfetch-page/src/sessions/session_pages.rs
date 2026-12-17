@@ -625,6 +625,7 @@ impl Sessions {
         let charset_refetch = driver.reader().is_some().then(|| {
             Arc::new(charset_refetch::Refetcher::of(
                 Arc::downgrade(open),
+                taken_in.served.subscribe(),
                 session,
                 driver,
                 run,

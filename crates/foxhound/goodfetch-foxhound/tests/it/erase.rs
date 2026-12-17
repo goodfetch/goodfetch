@@ -62,16 +62,93 @@ fn crawled_index(env: &TestEnv, proving_ground: &ProvingGround, run_id: &str) {
     assert_eq!(followed.exit, Some(0), "{followed}");
 }
 
+/// What a non-fresh `run records` read observes: either the retained Records
+/// when intact, or `dataset_gap` (ADR 0103, spec #4876) when committed
+/// Records were erased.
+#[derive(Debug, PartialEq, Eq)]
+enum NonFreshRecords {
+    Count(usize),
+    DatasetGap {
+        after: u64,
+        next_retained: Option<u64>,
+        retryable: bool,
+    },
+}
+
+/// What each read of `pages` of `run_id` observes: a page of the Dataset,
+/// non-fresh `run records`, `run records --fresh` and a search for [`WORD`].
+#[derive(Debug, PartialEq, Eq)]
+struct DatasetReads {
+    page: usize,
+    records: NonFreshRecords,
+    fresh_records: usize,
+    search: usize,
+}
+
+const ONE_RECORD: DatasetReads = DatasetReads {
+    page: 1,
+    records: NonFreshRecords::Count(1),
+    fresh_records: 1,
+    search: 1,
+};
+
+const ERASED_DATASET: DatasetReads = DatasetReads {
+    page: 0,
+    records: NonFreshRecords::DatasetGap {
+        after: 0,
+        next_retained: None,
+        retryable: false,
+    },
+    fresh_records: 0,
+    search: 0,
+};
+
 /// How many Records of `pages` of `run_id` each read finds: a page of the
-/// Dataset, `run records` and a search for [`WORD`].
-fn records_read(env: &TestEnv, run_id: &str) -> [usize; 3] {
+/// Dataset, non-fresh `run records` (which reports `dataset_gap` once
+/// committed Records are erased, spec #4876), `run records --fresh` and a
+/// search for [`WORD`].
+fn records_read(env: &TestEnv, run_id: &str) -> DatasetReads {
     let page = cli(env, FOXHOUND)
         .args(["dataset", "page", "--run-id", run_id, "--dataset", "pages"])
         .arg("--json")
         .json("DatasetPage")
         .unwrap();
-    let records = cli(env, FOXHOUND)
+    let count = |value: &Value| value.as_array().map_or(usize::MAX, Vec::len);
+    let non_fresh_out = cli(env, FOXHOUND)
         .args(["run", "records", run_id, "--dataset", "pages", "--json"])
+        .run()
+        .unwrap();
+    let records = if non_fresh_out.exit == Some(0) {
+        let printed: Value = serde_json::from_str(&non_fresh_out.stdout)
+            .unwrap_or_else(|_| panic!("{non_fresh_out}"));
+        NonFreshRecords::Count(count(&printed))
+    } else {
+        assert!(non_fresh_out.exit.is_some(), "{non_fresh_out}");
+        let printed: Value = serde_json::from_str(&non_fresh_out.stdout)
+            .unwrap_or_else(|_| panic!("{non_fresh_out}"));
+        let error = &printed["error"];
+        assert_eq!(error["code"], json!("dataset_gap"), "{non_fresh_out}");
+        assert_eq!(error["dataset"], json!("pages"), "{non_fresh_out}");
+        assert!(
+            error["fix"].as_str().is_some_and(|fix| !fix.is_empty()),
+            "{non_fresh_out}"
+        );
+        NonFreshRecords::DatasetGap {
+            after: error["after"].as_u64().unwrap_or(u64::MAX),
+            next_retained: error.get("next_retained").and_then(Value::as_u64),
+            retryable: error["retryable"].as_bool().unwrap_or(true),
+        }
+    };
+    let fresh_records = cli(env, FOXHOUND)
+        .args([
+            "run",
+            "records",
+            run_id,
+            "--dataset",
+            "pages",
+            "--fresh",
+            "--json",
+        ])
         .json_array("RecordRead")
         .unwrap();
     let searched = cli(env, FOXHOUND)
@@ -86,12 +163,12 @@ fn records_read(env: &TestEnv, run_id: &str) -> [usize; 3] {
         .args(["--text", WORD, "--json"])
         .json("DatasetSearchPage")
         .unwrap();
-    let count = |value: &Value| value.as_array().map_or(usize::MAX, Vec::len);
-    [
-        count(&page.documents[0]["records"]),
-        count(&records.documents[0]),
-        count(&searched.documents[0]["records"]),
-    ]
+    DatasetReads {
+        page: count(&page.documents[0]["records"]),
+        records,
+        fresh_records: count(&fresh_records.documents[0]),
+        search: count(&searched.documents[0]["records"]),
+    }
 }
 
 /// The run folder's Exports, which a run's `run export` keeps.
@@ -147,16 +224,17 @@ fn an_export_starts_from_the_command_line_in_each_format_and_is_fetched_by_handl
 
 /// Erasing a Dataset applies at once, asked in a pseudo-terminal once,
 /// after its warning, on a run no engine runs: a yes erases every Record,
-/// so a page of the Dataset, `run records` and a search all find none, and
-/// the run's kept Exports go with them; a no erases nothing.
+/// so a page of the Dataset, `run records --fresh` and a search all find
+/// none (while non-fresh `run records` reports `dataset_gap`), and the
+/// run's kept Exports go with them; a no erases nothing.
 ///
 /// Covers: `story:12-214`, `command:dataset.erase`
 #[rstest::rstest]
-#[case::answered_yes("y", [0, 0, 0], false)]
-#[case::answered_no("n", [1, 1, 1], true)]
+#[case::answered_yes("y", ERASED_DATASET, false)]
+#[case::answered_no("n", ONE_RECORD, true)]
 fn erasing_a_dataset_at_the_terminal_applies_at_once(
     #[case] answer: &str,
-    #[case] read: [usize; 3],
+    #[case] read: DatasetReads,
     #[case] exports: bool,
 ) {
     let env = TestEnv::new();
@@ -198,7 +276,7 @@ fn erasing_a_dataset_at_the_terminal_applies_at_once(
             records_read(&env, "erased"),
             exports_kept(&env, "erased"),
         ),
-        ([1, 1, 1], Some(0), true, read, exports),
+        (ONE_RECORD, Some(0), true, read, exports),
         "{}",
         erased.stripped()
     );
@@ -281,7 +359,7 @@ fn erasing_a_dataset_is_refused_where_no_person_answers() {
         (refused, records_read(&env, "kept")),
         (
             vec![(Some(4), json!("person_required"), json!(false), true); 3],
-            [1, 1, 1]
+            ONE_RECORD
         )
     );
 }
@@ -472,7 +550,7 @@ fn run_erase_cli_prompt_applies_at_terminal_and_refuses_non_person_calls() {
         (refused, records_read(&env, "run-erased")),
         (
             vec![(Some(4), json!("person_required"), json!(false), true); 3],
-            [1, 1, 1]
+            ONE_RECORD
         )
     );
 
@@ -507,7 +585,7 @@ fn run_erase_cli_prompt_applies_at_terminal_and_refuses_non_person_calls() {
             exports_kept(&env, "run-erased"),
             has_audit,
         ),
-        (Some(0), true, [0, 0, 0], false, true),
+        (Some(0), true, ERASED_DATASET, false, true),
         "{}",
         erased.stripped()
     );

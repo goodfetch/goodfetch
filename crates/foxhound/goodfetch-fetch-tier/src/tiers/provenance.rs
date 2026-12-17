@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use goodfetch_counted_work::CountedWork;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::known_certificates::ExceptionKind;
 use goodfetch_engine::retry_after::{self, RetryAfter};
@@ -14,7 +15,7 @@ use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_trace::RunTrace;
 use goodfetch_engine::settings::{Resolved, RunSettings, get_or_default};
 use goodfetch_engine::tls::ExceptionUsed;
-use goodfetch_engine::{CallError, named};
+use goodfetch_engine::{CallError, ParsedUrl, named};
 use goodfetch_extractor::BuiltIn;
 use goodfetch_page::blocks::Block;
 use goodfetch_page::{BrowserRun, HeaderPlaceholders};
@@ -363,20 +364,29 @@ impl SecretHop {
 /// # Errors
 ///
 /// `navigation_failed` for a URL that does not parse.
-fn first_hop(request: &CrawlRequest) -> Result<Hop, Stop> {
-    let url = Url::parse(&request.url).map_err(|error| {
-        Stop::failed(CallError::new(
-            &goodfetch_protocol::page::NAVIGATION_FAILED,
-            format!(
-                "The crawl request's URL `{}` does not parse: {error}.",
-                request.url
-            ),
-            &goodfetch_protocol::page::NavigationFailedDetails {
-                url: Some(request.url.clone()),
-                error: None,
-            },
-        ))
-    })?;
+fn first_hop(
+    request: &CrawlRequest,
+    parsed_url: Option<&ParsedUrl>,
+    work: &CountedWork,
+) -> Result<Hop, Stop> {
+    let url = match parsed_url {
+        Some(parsed) => parsed.to_url(),
+        None => ParsedUrl::parse_counted(work, &request.url)
+            .map(ParsedUrl::into_url)
+            .map_err(|error| {
+                Stop::failed(CallError::new(
+                    &goodfetch_protocol::page::NAVIGATION_FAILED,
+                    format!(
+                        "The crawl request's URL `{}` does not parse: {error}.",
+                        request.url
+                    ),
+                    &goodfetch_protocol::page::NavigationFailedDetails {
+                        url: Some(request.url.clone()),
+                        error: None,
+                    },
+                ))
+            })?,
+    };
     Ok(Hop {
         url,
         method: http::Method::from_bytes(request.method.as_str().as_bytes())
@@ -471,9 +481,11 @@ pub(super) fn chosen_extractor(
 pub(super) fn prepare_serve_hop(
     tier: &HttpTier,
     request: &CrawlRequest,
+    parsed_url: Option<&ParsedUrl>,
     hand_over: &HandOver,
+    work: &CountedWork,
 ) -> Result<(Hop, Following), Unfollowed> {
-    let mut hop = first_hop(request)?;
+    let mut hop = first_hop(request, parsed_url, work)?;
     let mut following = tier.following().clone();
     following.handled.clone_from(&hand_over.handle_statuses);
     apply_conditional_revisit(

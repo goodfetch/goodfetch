@@ -83,7 +83,7 @@ mod answers;
 pub(crate) mod authentication;
 mod clean_up;
 pub(crate) use self::clean_up::ConsentHandling;
-mod hops;
+pub(crate) mod hops;
 mod hosts;
 mod lookups;
 mod navigations;
@@ -144,7 +144,7 @@ use self::routes::{Route, RouteTable};
 use crate::approvals::{Approvals, SourceDomains};
 use crate::blocks::{BlockClassifier, NoBlocks};
 use crate::browser_run::BrowserRun;
-use crate::cdp::driver::{AttachedTarget, OnWorker, PageDriver, ServiceWorkers};
+use crate::cdp::driver::{AttachedTarget, NavigationGuard, OnWorker, PageDriver, ServiceWorkers};
 use crate::cdp::{
     CdpPage, ContinueRequest, Fulfill, Header, InitScriptId, PausedId, RequestHeaders,
 };
@@ -1562,16 +1562,32 @@ pub(crate) enum CharsetVerification {
     /// The second GET failed before finishing (lease ended, limit reached, or
     /// network failure).
     Failed(CallError),
+    /// The originating navigation was cancelled, timed out, or superseded
+    /// before verification finished; withhold the paused response without
+    /// storing a stale refusal for a later call (#4914).
+    Abandoned,
+}
+
+/// What the first intercepted response delivered on the charset path, which
+/// the single verification GET must match before the original document is
+/// fulfilled (#4914).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CharsetExpected<'a> {
+    pub(crate) url: &'a str,
+    pub(crate) status: u16,
+    pub(crate) body: &'a [u8],
 }
 
 /// Sends a single verification GET for a chunked or content-coded document
-/// whose charset the document reader supplies (ADR 0118, D13, #1783).
+/// whose charset the document reader supplies (ADR 0118, D13, #1783, #4914).
 pub(crate) trait CharsetRefetch: Send + Sync {
-    /// Verifies `url` with a single GET using `steps`.
+    /// Verifies `expected` with a single GET using `steps`, bound to the
+    /// originating navigation's `nav` guard captured at Request stage.
     fn verify<'a>(
         &'a self,
-        url: &'a str,
+        expected: CharsetExpected<'a>,
         steps: &'a EngineRequests,
+        nav: NavigationGuard,
     ) -> Pin<Box<dyn Future<Output = CharsetVerification> + Send + 'a>>;
 }
 
@@ -1629,17 +1645,30 @@ impl EngineRequests {
         }
     }
 
+    /// The Session's egress and domain policy, used to judge redirect hops
+    /// before following them.
+    pub(crate) fn policy(&self) -> &Policy {
+        &self.policy
+    }
+
     /// The Session's Response cache and recording source, if enabled.
     pub(crate) fn caching(&self) -> Option<&Arc<Caching>> {
         self.caching.as_ref()
     }
 
-    /// The same steps with Response cache and recording detached, so a charset
-    /// verification GET checks the live wire without double-storing (#1783).
+    /// The same steps with Response cache and `mode: "record"` capture
+    /// detached while preserving strict `mode: "replay"` recording
+    /// restrictions, so a charset verification GET checks loopback-mapped
+    /// hosts live without double-storing and refuses any redirect hop to a
+    /// replay-restricted URL unsent (#1783, #4914).
     #[must_use]
-    pub(crate) fn without_caching(&self) -> Self {
+    pub(crate) fn without_cache_and_capture(&self) -> Self {
         let mut copy = self.clone();
-        copy.caching = None;
+        copy.caching = self
+            .caching
+            .as_ref()
+            .filter(|caching| caching.replaying() && !caching.recording())
+            .cloned();
         copy
     }
 

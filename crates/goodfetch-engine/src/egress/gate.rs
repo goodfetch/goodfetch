@@ -95,6 +95,34 @@ impl<'policy> Gate<'policy> {
             Judgment::Allowed(allowed) => allowed,
             Judgment::Refused(refused) => return Err(refused),
         };
+        Ok(self.into_judged(url, allowed))
+    }
+
+    /// Judges an already-parsed `url` before any lookup without re-parsing:
+    /// under a Session's policy, its scheme and the domain policy; for an
+    /// endpoint, its scheme alone (#5017).
+    ///
+    /// # Errors
+    ///
+    /// [`Refused`] with the exact rule and setting [`Self::judge`] returns.
+    pub fn judge_url<'named>(self, url: &'named Url) -> Result<Judged<'named, 'policy>, Refused> {
+        match self {
+            Self::Session { policy, kind } => super::judge_url(url, kind, policy)?,
+            Self::Endpoint(_) | Self::PluginEndpoint(_) => {
+                if !super::SCHEMES.contains(&url.scheme()) {
+                    return Err(Refused {
+                        url: url.as_str().to_owned(),
+                        rule: EgressRule::Scheme,
+                        address: None,
+                        setting: None,
+                    });
+                }
+            }
+        }
+        Ok(self.into_judged(url.as_str(), url.clone()))
+    }
+
+    fn into_judged<'named>(self, named: &'named str, allowed: Url) -> Judged<'named, 'policy> {
         let (host, name) = match allowed.host() {
             Some(Host::Domain(domain)) => (host_name::without_root(domain).to_owned(), true),
             Some(Host::Ipv4(address)) => (address.to_string(), false),
@@ -102,13 +130,13 @@ impl<'policy> Gate<'policy> {
             // A `file:` URL a navigation may load reaches no host.
             None => (String::new(), false),
         };
-        Ok(Judged {
+        Judged {
             gate: self,
-            named: url,
+            named,
             url: Some(allowed),
             host,
             name,
-        })
+        }
     }
 
     /// Judges `host`, the host a connection reaches, before any lookup,

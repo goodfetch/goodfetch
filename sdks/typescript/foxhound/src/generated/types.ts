@@ -5393,6 +5393,26 @@ export interface DatasetDuplicateDetails {
   dataset: string;
 }
 /**
+ * What `dataset_gap` details.
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "DatasetGapDetails".
+ */
+export interface DatasetGapDetails {
+  /**
+   * The number the continuing read resumed after.
+   */
+  after: number;
+  /**
+   * The Dataset's name.
+   */
+  dataset: string;
+  /**
+   * The first retained Record number still present after `after`, if any.
+   */
+  nextRetained?: number | null;
+}
+/**
  * What `dataset.list` answers.
  *
  * @experimental
@@ -5755,6 +5775,22 @@ export interface RecordSort {
    * The field's name.
    */
   field: string;
+}
+/**
+ * What `dataset_position_expired` details.
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "DatasetPositionExpiredDetails".
+ */
+export interface DatasetPositionExpiredDetails {
+  /**
+   * The `after` Record number whose sort position could not be recovered.
+   */
+  after: number;
+  /**
+   * The Dataset's name.
+   */
+  dataset: string;
 }
 /**
  * What `dataset.query` takes.
@@ -7211,6 +7247,10 @@ export interface RunRecordsParams {
    * The Dataset's name.
    */
   dataset: string;
+  /**
+   * `true` reads retained Records fresh; refused with `after`.
+   */
+  fresh?: boolean;
   /**
    * The crawl's Run.
    */

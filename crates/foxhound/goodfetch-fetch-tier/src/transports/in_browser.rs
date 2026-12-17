@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use goodfetch_engine::CallContext;
-use goodfetch_engine::egress::{self, Judgment, Policy, RequestKind};
+use goodfetch_engine::egress::{self, Policy, RequestKind};
 use goodfetch_page::page_value::{
     BrowserPages, EngineFetch, FetchObservation, FetchedBody, PageValue, PooledSession,
     ReleaseOptions,
@@ -63,14 +63,9 @@ impl Transport for BrowserFetch {
                 .engine()
                 .recordings()
                 .is_replaying(&self.run_id)
+                && let Err(refused) = egress::judge_url(&hop.url, RequestKind::Fetch, &self.egress)
             {
-                let request = egress::Request {
-                    url: hop.url.as_str(),
-                    kind: RequestKind::Fetch,
-                };
-                if let Judgment::Refused(refused) = egress::judge(&request, &self.egress) {
-                    return Err(TransportFailure::Egress(refused));
-                }
+                return Err(TransportFailure::Egress(refused));
             }
             let request = EngineFetch {
                 url: hop.url.to_string(),

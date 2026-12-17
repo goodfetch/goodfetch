@@ -30,7 +30,7 @@ use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::{CallContext, CallError};
 use goodfetch_fetch_tier::{
     BrowserRun, BuiltError, FetchTiers, HandOver, HopChecks, HttpTier, LocalSource, PooledSession,
-    Requester, RobotsTxtCopies, RunHandOver, SitePreferences, TierChoice, Unfollowed,
+    Requester, RobotsTxtCopies, RunHandOver, ServeRequest, SitePreferences, TierChoice, Unfollowed,
 };
 use goodfetch_frontier::DomainKeys;
 use goodfetch_protocol::browser_cache::PinnedBy;
@@ -461,7 +461,7 @@ impl CrawlRun {
         &'a self,
         tiers: &'a FetchTiers,
         tier: &'a HttpTier,
-        request: &'a CrawlRequest,
+        request: ServeRequest<'a>,
         requester: &'a Requester<'a>,
         choice: &'a TierChoice,
         hand_over: &'a Arc<HandOver>,
@@ -474,7 +474,7 @@ impl CrawlRun {
         &'a self,
         tiers: &'a FetchTiers,
         tier: &'a HttpTier,
-        request: &'a CrawlRequest,
+        request: ServeRequest<'a>,
         requester: &'a Requester<'a>,
         choice: &'a TierChoice,
         hand_over: &'a Arc<HandOver>,

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use goodfetch_engine::clock::Clock;
-use goodfetch_engine::egress::{Judgment, Policy, Request as EgressRequest, RequestKind, judge};
+use goodfetch_engine::egress::{Policy, RequestKind, judge_url};
 use goodfetch_engine::response_limits::Limits as ResponseLimits;
 use goodfetch_engine::robots_txt::{
     self, Answer, Copies, Fetched as RobotsFetched, MAX_REDIRECTS, MAX_SIZE,
@@ -112,11 +112,7 @@ struct MapSession {
 
 impl MapSession {
     fn egress_allowed(&self, url: &Url) -> bool {
-        let req = EgressRequest {
-            url: url.as_str(),
-            kind: RequestKind::Fetch,
-        };
-        matches!(judge(&req, &self.policy), Judgment::Allowed(_))
+        judge_url(url, RequestKind::Fetch, &self.policy).is_ok()
     }
 
     async fn read_robots_for(&self, url: &Url) -> Option<(Url, Arc<RobotsFetched>)> {
@@ -234,11 +230,7 @@ async fn fetch_robots_answer(
     let mut url = location.clone();
     let mut redirects = 0;
     loop {
-        let req = EgressRequest {
-            url: url.as_str(),
-            kind: RequestKind::Fetch,
-        };
-        if let Judgment::Refused(_) = judge(&req, policy) {
+        if judge_url(&url, RequestKind::Fetch, policy).is_err() {
             return Answer::Unreachable("domain_policy".to_owned());
         }
         let fetched = match fetch(transport.as_ref(), &Hop::get(url.clone()), bounds, clock).await {

@@ -196,17 +196,19 @@ impl Leases {
         self
     }
 
-    /// Grants the lease of epoch `lease_epoch` on `request`, which the
-    /// run file already holds, for `length` from now.
-    pub(crate) fn grant(
+    /// Grants the lease of epoch `lease_epoch` on `request`, keeping its
+    /// already-parsed `url` in staging for the attempt (#5017).
+    pub(crate) fn grant_with_url(
         &self,
         request: CrawlRequestRef,
+        url: Option<goodfetch_frontier::ParsedUrl>,
         lease_epoch: u64,
         length: Duration,
     ) -> WorkItemLease {
         let lease = Lease::granted(lease_epoch, self.clock.now(), length);
         let request = Arc::new(request);
-        self.staging.open(Arc::clone(&request), lease_epoch);
+        self.staging
+            .open_with_url(Arc::clone(&request), url.clone(), lease_epoch);
         let (state, _) = watch::channel(Held {
             lease,
             released: false,
@@ -216,6 +218,7 @@ impl Leases {
         let granted = WorkItemLease(Arc::new(Shared {
             leases: self.clone(),
             request,
+            url,
             length,
             state,
             handler: watch::Sender::new(None),
@@ -243,6 +246,8 @@ pub(crate) struct WorkItemLease(Arc<Shared>);
 struct Shared {
     leases: Leases,
     request: Arc<CrawlRequestRef>,
+    /// Validated, parsed URL of `request`, preserved across restaging (#5017).
+    url: Option<goodfetch_frontier::ParsedUrl>,
     /// How long it was granted for, which each renewal grants again.
     length: Duration,
     state: watch::Sender<Held>,
@@ -637,7 +642,7 @@ impl WorkItemLease {
         let robots_txt = staging.robots_txt(work_item, epoch);
         let pushed = staging.discard(work_item, epoch);
         if self.check().is_ok() {
-            staging.open(Arc::clone(&self.0.request), epoch);
+            staging.open_with_url(Arc::clone(&self.0.request), self.0.url.clone(), epoch);
             if robots_txt.is_some() {
                 staging.fetched(
                     AttemptKey::new(work_item, epoch),

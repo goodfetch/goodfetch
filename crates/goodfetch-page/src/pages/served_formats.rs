@@ -72,8 +72,8 @@ impl ServedFormatsAhead for ServedFormatsReader {
     ) -> Arc<dyn FormatsReadAhead> {
         let document = SerializedDocument {
             html: slice.html.clone(),
-            url: slice.url.to_owned(),
-            base_url: slice.base_url.to_owned(),
+            url: slice.url.as_str().to_owned(),
+            base_url: slice.base_url.as_str().to_owned(),
         };
         let (formats, read) = clean_up::read(ReadRequest {
             document: &document,

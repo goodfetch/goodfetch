@@ -15,7 +15,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
-use goodfetch_engine::egress::{Judgment, Policy, Request, RequestKind, judge};
+use goodfetch_engine::egress::{Policy, RequestKind, judge_url};
 use goodfetch_engine::response_limits::Limits as ResponseLimits;
 use goodfetch_engine::url_pattern::{UnsupportedPattern, UrlPattern};
 use goodfetch_protocol::foxhound::frontier::{HttpMethod, NotAddedReason};
@@ -186,11 +186,7 @@ pub fn evaluate_candidate(
         }
     };
 
-    let request = Request {
-        url: url.as_str(),
-        kind: RequestKind::Fetch,
-    };
-    if let Judgment::Refused(_) = judge(&request, policy) {
+    if judge_url(&url, RequestKind::Fetch, policy).is_err() {
         let reason = match &asked {
             Some(asked) if !invariants.reached(connection, &url, asked, None)? => {
                 NotAddedReason::OutOfScope

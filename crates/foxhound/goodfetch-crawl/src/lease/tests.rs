@@ -26,8 +26,21 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
-use super::{Lease, Leases, request_ref};
+use super::{Lease, Leases, WorkItemLease, request_ref};
 use crate::staging::Staging;
+
+impl Leases {
+    /// Grants the lease of epoch `lease_epoch` on `request` without a
+    /// pre-parsed URL, for tests that do not exercise the parsed-URL fast path.
+    pub(crate) fn grant(
+        &self,
+        request: CrawlRequestRef,
+        lease_epoch: u64,
+        length: Duration,
+    ) -> WorkItemLease {
+        self.grant_with_url(request, None, lease_epoch, length)
+    }
+}
 
 fn request(id: &str) -> CrawlRequestRef {
     CrawlRequestRef {

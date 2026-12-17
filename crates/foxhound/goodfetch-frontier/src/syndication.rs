@@ -23,7 +23,7 @@
 use std::collections::BTreeMap;
 
 use goodfetch_counted_work::CountedWork;
-use goodfetch_engine::egress::{Judgment, Policy, Request, RequestKind, judge};
+use goodfetch_engine::egress::{Policy, RequestKind, judge_url};
 use goodfetch_engine::response_limits::Limits;
 use goodfetch_engine::run_state::RunStateTables;
 use goodfetch_protocol::foxhound::crawl::SyndicationSeed;
@@ -868,11 +868,7 @@ pub fn admit_seed_in(
             url: seed.syndication.clone(),
         }
     };
-    let request = Request {
-        url: url.as_str(),
-        kind: RequestKind::Fetch,
-    };
-    if let Judgment::Refused(_) = judge(&request, policy) {
+    if judge_url(&url, RequestKind::Fetch, policy).is_err() {
         return Ok(not_added(admitting, NotAddedReason::DomainPolicy));
     }
     let known = connection
@@ -941,11 +937,7 @@ pub fn admit_discovered(
             });
         }
     };
-    let request = Request {
-        url: url.as_str(),
-        kind: RequestKind::Fetch,
-    };
-    if let Judgment::Refused(_) = judge(&request, policy) {
+    if judge_url(&url, RequestKind::Fetch, policy).is_err() {
         return Ok(Enqueued::NotAdded {
             reason: NotAddedReason::DomainPolicy,
             url: seed.syndication.clone(),

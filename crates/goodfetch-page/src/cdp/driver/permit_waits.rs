@@ -22,6 +22,10 @@ pub(super) struct PermitWaits {
 struct Waits {
     /// How many are under way.
     pending: u32,
+    /// Cumulative permit-wait duration completed so far on the page's clock.
+    excluded: Duration,
+    /// Start instant of the current non-zero permit-wait interval, if active.
+    since: Option<tokio::time::Instant>,
 }
 
 /// One wait under way, which ends when dropped.
@@ -29,8 +33,16 @@ pub(super) struct Waiting(Arc<PermitWaits>);
 
 impl Drop for Waiting {
     fn drop(&mut self) {
+        let now = self.0.clock.now();
         self.0.state.send_modify(|waits| {
             waits.pending = waits.pending.saturating_sub(1);
+            if waits.pending == 0
+                && let Some(since) = waits.since.take()
+            {
+                waits.excluded = waits
+                    .excluded
+                    .saturating_add(now.saturating_duration_since(since));
+            }
         });
     }
 }
@@ -62,10 +74,26 @@ impl PermitWaits {
 
     /// Starts a wait, under way until the answer drops.
     pub(super) fn begin(self: &Arc<Self>) -> Waiting {
+        let now = self.clock.now();
         self.state.send_modify(|waits| {
+            if waits.pending == 0 {
+                waits.since = Some(now);
+            }
             waits.pending += 1;
         });
         Waiting(Arc::clone(self))
+    }
+
+    /// Total elapsed permit-wait duration excluded from this page's deadlines
+    /// so far on the page's clock (#4914).
+    pub(super) fn excluded_elapsed(&self) -> Duration {
+        let waits = *self.state.borrow();
+        match waits.since {
+            Some(since) => waits
+                .excluded
+                .saturating_add(self.clock.now().saturating_duration_since(since)),
+            None => waits.excluded,
+        }
     }
 
     /// Runs `future` within `limit`, counting neither permit waits nor active

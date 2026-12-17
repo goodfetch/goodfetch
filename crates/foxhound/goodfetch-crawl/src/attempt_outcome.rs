@@ -552,7 +552,7 @@ fn write_source(mut write: SourceWrite<'_>, document: &SourceDocument) -> rusqli
 }
 
 type SourceWriteParts = (
-    Option<Vec<goodfetch_engine::admission::Waiting>>,
+    Option<Vec<work_items::KeyedAdd>>,
     Option<Box<RevisitRow>>,
     Vec<RevisitRow>,
     bool,

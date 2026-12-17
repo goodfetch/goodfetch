@@ -501,14 +501,14 @@ class AsyncCrawlRun(AsyncRun):
         )
 
     def records(
-        self, dataset: Dataset[R], *, after: int | None = None
+        self, dataset: Dataset[R], *, after: int | None = None, fresh: bool = False
     ) -> AsyncSequence[DatasetRecord[R]]:
         """The committed Records of `dataset`, read with `async for` (ADR 0103).
 
-        Streams committed Records of a crawl Dataset in number order from the
-        start or after `after` via `$/record` notifications paced by `$/credit`.
-        Follows a live Run unless bounded by `through`, supports `wall`
-        filtering, never slows the crawl, and fails with `dataset_unknown`.
+        Streams committed Records of a Dataset in number order from the start or
+        after `after` via `$/record` paced by `$/credit`. Follows a live Run
+        unless bounded by `through`, supports `wall` and `fresh` reads, never
+        slows the crawl, and fails with `dataset_unknown` or `dataset_gap`.
 
         Each Record's `value` is the Dataset's own type, parsed by its model
         with each field the model does not declare kept in `model_extra`; a
@@ -529,6 +529,8 @@ class AsyncCrawlRun(AsyncRun):
         params: dict[str, object] = {"run_id": self.id, "dataset": dataset.name}
         if after is not None:
             params["after"] = after
+        if fresh:
+            params["fresh"] = True
 
         def item_of(method: str, notified: object) -> DatasetRecord[R] | None:
             record = _record_of(method, notified)
@@ -1606,14 +1608,14 @@ class CrawlRun(Run):
         return _on_thread(self._loop, "run.add_seeds", opening)
 
     def records(
-        self, dataset: Dataset[R], *, after: int | None = None
+        self, dataset: Dataset[R], *, after: int | None = None, fresh: bool = False
     ) -> Sequence[DatasetRecord[R]]:
         """The committed Records of `dataset`, read with `for`, as the async Run's.
 
-        Streams committed Records of a crawl Dataset in number order from the
-        start or after `after` via `$/record` notifications paced by `$/credit`.
-        Follows a live Run unless bounded by `through`, supports `wall`
-        filtering, never slows the crawl, and fails with `dataset_unknown`.
+        Streams committed Records of a Dataset in number order from the start or
+        after `after` via `$/record` paced by `$/credit`. Follows a live Run
+        unless bounded by `through`, supports `wall` and `fresh` reads, never
+        slows the crawl, and fails with `dataset_unknown` or `dataset_gap`.
 
         Each Record's `value` is the Dataset's own type, parsed by its model
         with each field the model does not declare kept in `model_extra`; a
@@ -1633,7 +1635,7 @@ class CrawlRun(Run):
         run = self._crawl_run
 
         async def reading() -> AsyncSequence[DatasetRecord[R]]:
-            return run.records(dataset, after=after)
+            return run.records(dataset, after=after, fresh=fresh)
 
         return _on_thread(self._loop, "run.records", reading)
 

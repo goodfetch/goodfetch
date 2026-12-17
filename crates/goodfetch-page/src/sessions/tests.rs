@@ -780,6 +780,10 @@ fn engine() -> Engine {
                 .with_handler(Handler::new(
                     &REIMPORT_SOURCE_ADDITIVE_MERGE,
                     reimport_source_additive_merge,
+                ))
+                .with_handler(Handler::new(
+                    &CHARSET_REFETCHER_CANCEL_AND_REFUSALS,
+                    charset_refetcher_cancel_and_refusals,
                 )),
         );
     Engine::new(identity, &composition).unwrap()
@@ -5880,4 +5884,404 @@ fn reimport_source_merges_off_origin_storage_additively_by_key() {
         "{reply}"
     );
     assert_eq!(r["durable_other"], json!([["other_k", "stay"]]), "{reply}");
+}
+
+const CHARSET_REFETCHER_CANCEL_AND_REFUSALS: Operation = Operation {
+    name: "test.charset_refetcher_cancel_and_refusals",
+    description: "Exercises Refetcher::verify cancel-before-send, denied Permit, broken proxy store, and active navigation deadline.",
+    ..STOPPED_OPEN
+};
+
+async fn charset_refetcher_cancel_and_refusals(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    use goodfetch_sync::{AtomicUsize, Ordering};
+
+    use goodfetch_counted_work::Row;
+    use goodfetch_engine::deadline::Deadline;
+    use goodfetch_protocol::page::SitePreference;
+    use goodfetch_protocol::page::session::NewSessionParams;
+    use goodfetch_protocol::settings::TIMEOUT_NAVIGATION;
+    use goodfetch_test_support::{CdpPipeAction, RecordedCdpCommand};
+    use tokio::sync::Notify;
+
+    use super::charset_refetch::Refetcher;
+    use crate::interception::{CharsetExpected, CharsetRefetch, CharsetVerification};
+
+    #[derive(Debug)]
+    struct BlockingGate {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    impl NavigationGate for BlockingGate {
+        fn admit<'a>(&'a self, _navigation: &'a Navigation) -> Admission<'a> {
+            let entered = Arc::clone(&self.entered);
+            let release = Arc::clone(&self.release);
+            Box::pin(async move {
+                entered.notify_one();
+                release.notified().await;
+                Ok(Permit::unlimited())
+            })
+        }
+
+        fn sending<'a>(&'a self, _url: &'a str) -> Sending<'a> {
+            Box::pin(async {})
+        }
+
+        fn judge_document<'a>(
+            &'a self,
+            _response: &'a DocumentResponse<'a>,
+        ) -> DocumentJudgment<'a> {
+            Box::pin(std::future::ready(Ok(())))
+        }
+
+        fn reads_document_body(&self) -> bool {
+            false
+        }
+    }
+
+    #[derive(Debug)]
+    struct DenyGate;
+
+    impl NavigationGate for DenyGate {
+        fn admit<'a>(&'a self, _navigation: &'a Navigation) -> Admission<'a> {
+            Box::pin(async {
+                Err(crate::page_value::Refusal::Preference {
+                    reason: SitePreference::RobotsTxt,
+                    message: "disallowed by robots.txt".to_owned(),
+                })
+            })
+        }
+
+        fn sending<'a>(&'a self, _url: &'a str) -> Sending<'a> {
+            Box::pin(async {})
+        }
+
+        fn judge_document<'a>(
+            &'a self,
+            _response: &'a DocumentResponse<'a>,
+        ) -> DocumentJudgment<'a> {
+            Box::pin(std::future::ready(Ok(())))
+        }
+
+        fn reads_document_body(&self) -> bool {
+            false
+        }
+    }
+
+    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+    let run = context.runs().live(run_id.clone()).await.expect("run live");
+    let browser = browser_run(&run, &context);
+    let continues = Arc::new(AtomicUsize::new(0));
+    let continues_hook = Arc::clone(&continues);
+    let pause_seq = Arc::new(AtomicUsize::new(0));
+    let pause_hook = Arc::clone(&pause_seq);
+
+    let fake = CertifiedFakeCdpWs::start_with_hook(
+        CertifiedFakeCdp::new(),
+        Box::new(
+            move |cmd: &RecordedCdpCommand, fake: &mut CertifiedFakeCdp| {
+                let Some(id) = cmd.id else {
+                    return CdpPipeAction::Forward;
+                };
+                match cmd.method.as_str() {
+                    "Page.navigate" => {
+                        let sid = cmd.session_id.as_deref().unwrap_or_default();
+                        let frame_id = fake
+                            .frame_id_for_session(sid)
+                            .unwrap_or("TARGET-1")
+                            .to_owned();
+                        let raw_url = cmd
+                            .params
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .unwrap_or("about:blank");
+                        let n = pause_hook.fetch_add(1, Ordering::AcqRel) + 1;
+                        CdpPipeAction::Respond {
+                            messages: vec![
+                                json!({
+                                    "id": id,
+                                    "sessionId": cmd.session_id,
+                                    "result": {
+                                        "frameId": frame_id,
+                                        "loaderId": format!("loader-{n}")
+                                    }
+                                }),
+                                json!({
+                                    "method": "Fetch.requestPaused",
+                                    "sessionId": cmd.session_id,
+                                    "params": {
+                                        "requestId": format!("paused-{n}"),
+                                        "request": {
+                                            "url": raw_url,
+                                            "method": "GET",
+                                            "headers": {},
+                                            "initialPriority": "VeryHigh",
+                                            "referrerPolicy": "strict-origin-when-cross-origin"
+                                        },
+                                        "frameId": frame_id,
+                                        "resourceType": "Document",
+                                        "networkId": format!("net-{n}")
+                                    }
+                                }),
+                            ],
+                            close_transport: false,
+                        }
+                    }
+                    "Fetch.continueRequest" => {
+                        continues_hook.fetch_add(1, Ordering::AcqRel);
+                        CdpPipeAction::Forward
+                    }
+                    _ => CdpPipeAction::Forward,
+                }
+            },
+        ),
+    )
+    .expect("fake cdp ws");
+
+    let sessions = Sessions::new(
+        (Vec::new(), Launcher::cdp_endpoint(fake.url(), None)),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    sessions.reach(&browser, &context).await?;
+    let opened = sessions
+        .new_session(
+            NewSessionParams {
+                run_id: run_id.clone(),
+                source: None,
+                settings: Map::new(),
+            },
+            &context,
+        )
+        .await?;
+    let page_opened = sessions
+        .new_page(
+            &opened.session_id,
+            &Map::new(),
+            &HeldPlace::default(),
+            super::PageOpening::own(None),
+            &context,
+        )
+        .await?;
+    let open_session = sessions
+        .index
+        .session(&opened.session_id)
+        .expect("open session");
+    let open_page = sessions.page_raw(&page_opened.page_id).expect("open page");
+    let steps = open_page
+        .owner
+        .interception()
+        .engine_requests()
+        .expect("engine requests");
+    let expected = CharsetExpected {
+        url: "https://site.test/doc",
+        status: 200,
+        body: b"body",
+    };
+
+    // 1. Cancel originating navigation while verification is blocked on a site Permit.
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    open_page
+        .driver
+        .replace_value(PageValue::gate_only(BlockingGate {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        }));
+    let refetcher = Refetcher::of(
+        Arc::downgrade(&open_session),
+        open_page.owner.request_part().page_id.subscribe(),
+        &opened.session_id,
+        &open_page.driver,
+        &browser,
+    );
+    let dl = Deadline::argument(&TIMEOUT_NAVIGATION, 5_000).expect("deadline");
+    let waiting = open_page.driver.navigation_waiting(Some(&dl));
+    let cancel_nav = open_page.driver.watch_navigation();
+    let cancel_outcome = {
+        let mut verify_fut = Box::pin(refetcher.verify(expected, &steps, cancel_nav));
+        tokio::select! {
+            _ = &mut verify_fut => panic!("verify must wait on BlockingGate"),
+            () = entered.notified() => {}
+        }
+        // Dropping `NavigationCall` simulates cancelled `page.goto` while Run & page remain open.
+        drop(waiting);
+        verify_fut.await
+    };
+    let cancel_abandoned = matches!(cancel_outcome, CharsetVerification::Abandoned);
+
+    // 2. Denied site Permit (`DenyGate`) through Refetcher -> 0 sends, 0 Usage, 0 C5.charset_refetches.
+    open_page
+        .driver
+        .replace_value(PageValue::gate_only(DenyGate));
+    let deny_nav = open_page.driver.watch_navigation();
+    let deny_code = match refetcher.verify(expected, &steps, deny_nav).await {
+        CharsetVerification::Failed(error) => error.code().to_owned(),
+        _ => "unexpected".to_owned(),
+    };
+
+    // 3. Active navigation remaining deadline exhausted before sending -> `deadline_exceeded`.
+    open_page.driver.replace_value(PageValue::empty());
+    let short_dl = Deadline::argument(&TIMEOUT_NAVIGATION, 25).expect("short deadline");
+    let spent_driver = open_page.driver.having_spent(Duration::from_millis(25));
+    let expired_waiting = spent_driver.navigation_waiting(Some(&short_dl));
+    let expired_nav = open_page.driver.watch_navigation();
+    let deadline_code = match refetcher.verify(expected, &steps, expired_nav).await {
+        CharsetVerification::Failed(error) => error.code().to_owned(),
+        _ => "unexpected".to_owned(),
+    };
+    drop(expired_waiting);
+
+    // 3b. Pre-abandoned Request-stage guard (even after a NEW `page.goto` started) ->
+    //     `Abandoned` immediately with 0 sends, 0 Usage, 0 C5.charset_refetches.
+    let stale_waiting = open_page.driver.navigation_waiting(Some(&dl));
+    let stale_nav = open_page.driver.watch_navigation();
+    drop(stale_waiting);
+    let _superseding = open_page.driver.navigation_started();
+    let new_waiting = open_page.driver.navigation_waiting(Some(&dl));
+    let stale_abandoned = matches!(
+        refetcher.verify(expected, &steps, stale_nav).await,
+        CharsetVerification::Abandoned
+    );
+    drop(new_waiting);
+
+    // 4. Broken proxy store (`run_state_unavailable`) through Refetcher -> 0 sends, 0 Usage, 0 C5.charset_refetches.
+    let proxy_opened = sessions
+        .new_session(
+            NewSessionParams {
+                run_id: run_id.clone(),
+                source: None,
+                settings: serde_json::from_value(json!({
+                    "proxy": { "server": "http://127.0.0.1:3128", "username": "broken-refetch" }
+                }))
+                .unwrap(),
+            },
+            &context,
+        )
+        .await?;
+    let proxy_page_opened = sessions
+        .new_page(
+            &proxy_opened.session_id,
+            &Map::new(),
+            &HeldPlace::default(),
+            super::PageOpening::own(None),
+            &context,
+        )
+        .await?;
+    let proxy_open_session = sessions
+        .index
+        .session(&proxy_opened.session_id)
+        .expect("proxy session");
+    let proxy_page = sessions
+        .page_raw(&proxy_page_opened.page_id)
+        .expect("proxy page");
+    let proxy_steps = proxy_page
+        .owner
+        .interception()
+        .engine_requests()
+        .expect("proxy engine requests");
+    let proxy_refetcher = Refetcher::of(
+        Arc::downgrade(&proxy_open_session),
+        proxy_page.owner.request_part().page_id.subscribe(),
+        &proxy_opened.session_id,
+        &proxy_page.driver,
+        &browser,
+    );
+    let proxy_nav = proxy_page.driver.watch_navigation();
+    let proxy_code = match proxy_refetcher
+        .verify(expected, &proxy_steps, proxy_nav)
+        .await
+    {
+        CharsetVerification::Failed(error) => error.code().to_owned(),
+        _ => "unexpected".to_owned(),
+    };
+
+    let charset_refetches = browser
+        .identity
+        .metrics()
+        .counted_work()
+        .read(Row::CharsetRefetches);
+    let sent_continues = continues.load(Ordering::Acquire);
+
+    drop((
+        proxy_page,
+        proxy_open_session,
+        open_page,
+        open_session,
+        sessions,
+    ));
+    fake.shutdown();
+
+    Ok(json!({
+        "cancel_abandoned": cancel_abandoned,
+        "stale_abandoned": stale_abandoned,
+        "deny_code": deny_code,
+        "deadline_code": deadline_code,
+        "proxy_code": proxy_code,
+        "charset_refetches": charset_refetches,
+        "sent_continues": sent_continues,
+    }))
+}
+
+#[test]
+fn charset_refetcher_cancels_before_send_and_settles_zero_usage_on_refusals() {
+    let env = TestEnv::new();
+    // Place a directory at `POLITENESS_FILE` so opening the proxy Politeness store fails (`run_state_unavailable`).
+    let politeness_blocker = env.home().join(goodfetch_protocol::home::POLITENESS_FILE);
+    std::fs::create_dir_all(&politeness_blocker).unwrap();
+
+    let [start, checked, finished] = calls_on(
+        &env,
+        [
+            (
+                "run.start",
+                json!({
+                    "run_id": "charset-refetch-cancel-refusals",
+                    "settings": {
+                        "browser": { "headless": false },
+                        "politeness": { "delegation": false, "proxy": { "concurrency": 1 } },
+                    },
+                }),
+            ),
+            (
+                "test.charset_refetcher_cancel_and_refusals",
+                json!({
+                    "run_id": "charset-refetch-cancel-refusals",
+                }),
+            ),
+            (
+                "run.finish",
+                json!({
+                    "run_id": "charset-refetch-cancel-refusals",
+                }),
+            ),
+        ],
+        false,
+    );
+    assert_eq!(start["error"], Value::Null, "{start}");
+    assert_eq!(checked["error"], Value::Null, "{checked}");
+    assert_eq!(finished["error"], Value::Null, "{finished}");
+
+    let r = &checked["result"];
+    assert_eq!(r["cancel_abandoned"], json!(true), "{checked}");
+    assert_eq!(r["stale_abandoned"], json!(true), "{checked}");
+    assert_eq!(
+        r["deny_code"],
+        json!("site_preferences_refused"),
+        "{checked}"
+    );
+    assert_eq!(r["deadline_code"], json!("deadline_exceeded"), "{checked}");
+    assert_eq!(r["proxy_code"], json!("run_state_unavailable"), "{checked}");
+    assert_eq!(r["charset_refetches"], json!(0), "{checked}");
+    assert_eq!(r["sent_continues"], json!(0), "{checked}");
+    assert_eq!(
+        finished["result"]["usage"]["requests"],
+        json!(0),
+        "all pre-send cancellations and refusals must settle Usage to 0: {finished}"
+    );
 }

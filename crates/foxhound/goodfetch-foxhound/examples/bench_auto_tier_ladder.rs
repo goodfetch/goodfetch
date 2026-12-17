@@ -328,7 +328,7 @@ impl BrowserPages for MixedBrowser {
                 .or_else(|| {
                     self.tiers
                         .document(&page_id)
-                        .map(|d| (d.url.clone(), d.base_url.clone()))
+                        .map(|d| (d.url.as_str().to_owned(), d.base_url.as_str().to_owned()))
                 });
             let Some((url, base_url)) = urls else {
                 return Err(CallError::protocol(

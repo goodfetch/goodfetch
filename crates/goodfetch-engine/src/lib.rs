@@ -75,6 +75,7 @@ pub mod notification;
 pub mod notification_endpoint;
 pub mod ops;
 pub mod otlp;
+pub mod parsed_url;
 pub mod pinned_download;
 pub mod plugin_add;
 pub mod plugin_bundle;
@@ -161,6 +162,7 @@ pub use engine_context::{
 pub use forward::DaemonReach;
 pub use info::{browser_host_contribution, contribution};
 pub use kept_by_the_daemon::kept_by_the_daemon;
+pub use parsed_url::ParsedUrl;
 pub use product::{Channel, Identity, Requested};
 pub use run_index::{RefetchStopped, RunIndex};
 pub use stored_time::StoredTime;

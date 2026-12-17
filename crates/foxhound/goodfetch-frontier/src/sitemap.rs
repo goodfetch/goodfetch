@@ -40,7 +40,7 @@
 use std::collections::BTreeMap;
 
 use goodfetch_counted_work::CountedWork;
-use goodfetch_engine::egress::{Judgment, Policy, Request, RequestKind, judge};
+use goodfetch_engine::egress::{Policy, RequestKind, judge_url};
 use goodfetch_engine::response_limits::{BodyFailure, Decoding, GZIP_MAGIC, LimitExceeded, Limits};
 use goodfetch_engine::run_state::RunStateTables;
 use goodfetch_protocol::foxhound::crawl::SitemapSeed;
@@ -1026,11 +1026,7 @@ fn admit_fetch(
             url: given.to_owned(),
         }
     };
-    let request = Request {
-        url: url.as_str(),
-        kind: RequestKind::Fetch,
-    };
-    if let Judgment::Refused(_) = judge(&request, policy) {
+    if judge_url(&url, RequestKind::Fetch, policy).is_err() {
         return Ok(not_added(admitting, NotAddedReason::DomainPolicy));
     }
     let known = connection

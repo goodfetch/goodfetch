@@ -186,7 +186,7 @@ impl Navigating {
         let relay_mark = self.page.relay().map(EgressRelay::mark);
         let mut events = cdp.navigation_events();
         let superseded = self.page.navigation_started();
-        let waiting = self.page.navigation_waiting();
+        let waiting = self.page.navigation_waiting(self.deadline.as_ref());
         let followed = self
             .page
             .within(

@@ -468,6 +468,12 @@ impl NotTaken {
     pub(crate) fn gone() -> Self {
         Self(Failure::Disconnected)
     }
+
+    /// Whether the command was withheld unsent because the page's work-item
+    /// attempt lease had ended (ADR 0087, #4914).
+    pub(crate) fn is_withheld(&self) -> bool {
+        matches!(self.0, Failure::Withheld { .. })
+    }
 }
 
 impl From<Failure> for NotTaken {

@@ -15,7 +15,7 @@ use crate::cdp::driver::cdp_response;
 /// The refusal of the redirect answered to `url` with `status` and the
 /// `Location` header `location`, when it names a scheme no request may
 /// use; a `Location` the browser cannot follow it fails itself.
-pub(super) fn redirect(
+pub(crate) fn redirect(
     url: &str,
     status: u16,
     location: Option<&str>,

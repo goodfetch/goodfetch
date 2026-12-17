@@ -48,12 +48,14 @@
 //! body reading, cache/recording capture and browser failure translation
 //! over the same CDP interception state.
 
+use goodfetch_sync::{AtomicBool, Ordering};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use data_encoding::BASE64;
 use goodfetch_counted_work::Row;
+use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::net_error::NetError;
 use goodfetch_engine::response_cache::{CacheRequest, Caching, ResponseHead, Source};
 use goodfetch_engine::response_limits::{BodyFailure, Decoding, Limits};
@@ -74,7 +76,7 @@ use crate::cdp::{
     AuthChallenge, CdpPage, ContinueRequest, Header, HopEvent, HopEvents, NetworkId, NotTaken,
     PausedId, PausedRequest, ResponseBody, durable_body_cap,
 };
-use crate::errors::{gate_refused, network_error};
+use crate::errors::{Call, gate_refused, network_error};
 use crate::interception::{EngineRequest, EngineRequests, Overrides, authentication};
 use crate::page_value::{Navigation, NavigationKind, Permit};
 use crate::paused_body::{declared_within_limits, streamed};
@@ -892,6 +894,7 @@ pub(crate) async fn open(
             driver,
             page: &page,
             document_continued,
+            sent_any_hop: None,
         },
         sender,
         request,
@@ -977,26 +980,70 @@ pub(crate) async fn send(
     sender: &EngineRequests,
     request: &Request<'_>,
 ) -> Result<Fetched, CallError> {
+    send_inner(
+        driver,
+        document_continued,
+        sender,
+        request,
+        None,
+        Some(driver.default_navigation_deadline()),
+    )
+    .await
+}
+
+/// As [`send`], setting `sent_any_hop` to `true` only once at least one
+/// permitted hop has actually been continued onto the network, so callers can
+/// settle Usage to `0` on pre-send refusals or cancellations even if dropped
+/// mid-flight, and bounding the load by `deadline` (`None` matches
+/// `timeout: null`) rather than resetting to a fresh Run-default
+/// `timeout.navigation` (#4914).
+pub(crate) async fn send_tracking(
+    driver: &PageDriver,
+    document_continued: &mut bool,
+    sender: &EngineRequests,
+    request: &Request<'_>,
+    sent_any_hop: &AtomicBool,
+    deadline: Option<&Deadline>,
+) -> Result<Fetched, CallError> {
+    send_inner(
+        driver,
+        document_continued,
+        sender,
+        request,
+        Some(sent_any_hop),
+        deadline,
+    )
+    .await
+}
+
+async fn send_inner(
+    driver: &PageDriver,
+    document_continued: &mut bool,
+    sender: &EngineRequests,
+    request: &Request<'_>,
+    sent_any_hop: Option<&AtomicBool>,
+    deadline: Option<&Deadline>,
+) -> Result<Fetched, CallError> {
     let page = CdpPage::of(driver);
     let mut events = page.hop_events();
-    page.isolate_opening(request.limits.max_body_size).await?;
     // A wait for the navigation gate's permits counts against no timeout.
-    let outcome = driver
-        .within_navigation_deadline(
-            WaitedFor::RESPONSE,
-            Load::new(
-                LoadTarget {
-                    driver,
-                    page: &page,
-                    document_continued,
-                },
-                sender,
-                request,
-                false,
-            )
-            .follow(&mut events),
+    let outcome = Box::pin(driver.within(deadline, WaitedFor::RESPONSE, async {
+        page.isolate_opening(request.limits.max_body_size).await?;
+        Load::new(
+            LoadTarget {
+                driver,
+                page: &page,
+                document_continued,
+                sent_any_hop,
+            },
+            sender,
+            request,
+            false,
         )
-        .await??;
+        .follow(&mut events)
+        .await
+    }))
+    .await??;
     match outcome {
         FollowOutcome::Ready(fetched) => Ok(fetched),
         FollowOutcome::PausedHead(_) => {
@@ -1082,6 +1129,9 @@ struct Load<'a> {
     /// Monotonic send instant of the active hop for `NavigationGate::answered`
     /// (#1621).
     sent_at: Option<tokio::time::Instant>,
+    /// Set once at least one admitted hop has been sent onto the network
+    /// (#4914).
+    sent_any_hop: Option<&'a AtomicBool>,
 }
 
 /// The page target state passed when constructing a [`Load`].
@@ -1089,6 +1139,7 @@ struct LoadTarget<'a> {
     driver: &'a PageDriver,
     page: &'a CdpPage,
     document_continued: &'a mut bool,
+    sent_any_hop: Option<&'a AtomicBool>,
 }
 
 /// Mutable request fields updated in place when following a replay redirect.
@@ -1109,6 +1160,7 @@ impl<'a> Load<'a> {
             driver,
             page,
             document_continued,
+            sent_any_hop,
         } = target;
         Self {
             driver,
@@ -1135,6 +1187,7 @@ impl<'a> Load<'a> {
             recording_request: None,
             recording_headers: Vec::new(),
             sent_at: None,
+            sent_any_hop,
         }
     }
 
@@ -1406,19 +1459,49 @@ impl<'a> Load<'a> {
             .gate()
             .and_then(|_| self.driver.clock())
             .map(|clock| clock.now());
+        self.continue_admitted_hop(command, navigation.url).await
+    }
+
+    /// Sends an admitted hop on to CDP, surfacing lease withholding as an
+    /// error or recording the hop as sent once accepted.
+    async fn continue_admitted_hop(
+        &mut self,
+        command: ContinueRequest,
+        url: String,
+    ) -> Option<Result<FollowOutcome, CallError>> {
         if let Err(failure) = self.page.continue_request(command).await {
             self.permit = None;
             self.proxy_permit = None;
+            if failure.is_withheld() {
+                let error = self.page.raised(&Call::Navigation { url }, &failure).await;
+                return Some(Err(error));
+            }
             went(Err(failure));
             return None;
         }
+        if let Some(sent) = self.sent_any_hop {
+            sent.store(true, Ordering::Release);
+        }
         // The gate that admitted it hears it leave (ADR 0086).
-        self.driver.sent(&navigation.url).await;
+        self.driver.sent(&url).await;
         None
     }
 
-    /// Admits a live outgoing hop through the page's navigation gate, the
-    /// Session's mandatory proxy permit, and Secret placeholder filling.
+    /// Rechecks the page's attempt lease before a hop proceeds; releases any
+    /// held permits and aborts `paused` unsent once the lease has ended (#4914).
+    async fn check_lease(&mut self, paused: &PausedRequest) -> Result<(), CallError> {
+        if let Err(error) = self.driver.check_lease("Fetch.continueRequest") {
+            self.permit = None;
+            self.proxy_permit = None;
+            self.fail(paused.id(), AbortReason::Aborted).await;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Admits a live outgoing hop through the page's attempt lease, navigation
+    /// gate, mandatory proxy permit, and Secret placeholder filling, rechecking
+    /// the lease after every await so an expired attempt never sends (#4914).
     async fn admit_hop(
         &mut self,
         paused: &PausedRequest,
@@ -1426,6 +1509,7 @@ impl<'a> Load<'a> {
         carries_body: bool,
         command: &mut ContinueRequest,
     ) -> Result<(), CallError> {
+        self.check_lease(paused).await?;
         match self.driver.admit(navigation).await {
             Ok(permit) => self.permit = permit,
             Err(refusal) => {
@@ -1433,6 +1517,7 @@ impl<'a> Load<'a> {
                 return Err(gate_refused(&navigation.url, &refusal));
             }
         }
+        self.check_lease(paused).await?;
         self.proxy_permit = None;
         match self.driver.proxy_permit(&navigation.url).await {
             Ok(permit) => self.proxy_permit = permit,
@@ -1442,16 +1527,19 @@ impl<'a> Load<'a> {
                 return Err(error);
             }
         }
+        self.check_lease(paused).await?;
         // Step 7: the Secret placeholders' values, at a hop admitted above.
-        if let Some(placeholders) = self.request.placeholders
-            && let Err(refused) = placeholders
+        if let Some(placeholders) = self.request.placeholders {
+            if let Err(refused) = placeholders
                 .fill(&navigation.url, carries_body, paused.headers(), command)
                 .await
-        {
-            self.permit = None;
-            self.proxy_permit = None;
-            self.fail(paused.id(), AbortReason::BlockedByClient).await;
-            return Err(refused);
+            {
+                self.permit = None;
+                self.proxy_permit = None;
+                self.fail(paused.id(), AbortReason::BlockedByClient).await;
+                return Err(refused);
+            }
+            self.check_lease(paused).await?;
         }
         Ok(())
     }
@@ -1747,6 +1835,43 @@ impl<'a> Load<'a> {
         }
     }
 
+    /// Handles a 3xx redirect response on `paused`, enforcing `max_redirects`
+    /// and refusing non-HTTP(S) `Location` targets unsent with `egress_refused`.
+    async fn handle_redirect(
+        &mut self,
+        paused: &PausedRequest,
+        response: PageResponse,
+        raw_headers: Vec<(String, String)>,
+    ) -> Option<Result<FollowOutcome, CallError>> {
+        self.proxy_permit = None;
+        self.record_hop(response.status, raw_headers, &[], false)
+            .await;
+        let followed = u32::try_from(self.chain.len().saturating_sub(1)).unwrap_or(u32::MAX);
+        if self.request.max_redirects == 0 {
+            self.fail(paused.id(), AbortReason::Aborted).await;
+            return Some(Ok(FollowOutcome::Ready(Fetched {
+                response,
+                body: Body::Whole(Vec::new()),
+            })));
+        }
+        if followed >= self.request.max_redirects {
+            self.fail(paused.id(), AbortReason::Aborted).await;
+            return Some(Err(self.too_many_redirects()));
+        }
+        if let Some(refused) = crate::interception::hops::redirect(
+            &response.url,
+            response.status,
+            paused.response_header("location"),
+            self.sender.policy(),
+        ) {
+            self.fail(paused.id(), AbortReason::Aborted).await;
+            return Some(Err(refused.error()));
+        }
+        self.header_encoded = None;
+        self.continue_as_it_came(paused.id()).await;
+        None
+    }
+
     /// Acts on the load's response at `paused`: a redirect is followed or
     /// counted, a failure left to the browser to report, and any other either
     /// paused for its caller (`pause_at_head`) or read and sent on as text.
@@ -1779,24 +1904,7 @@ impl<'a> Load<'a> {
         let raw_headers = paused.response_header_list();
         let redirect = redirects(response.status) && response.headers.contains_key("location");
         if redirect {
-            self.proxy_permit = None;
-            self.record_hop(response.status, raw_headers, &[], false)
-                .await;
-            let followed = u32::try_from(self.chain.len().saturating_sub(1)).unwrap_or(u32::MAX);
-            if self.request.max_redirects == 0 {
-                self.fail(paused.id(), AbortReason::Aborted).await;
-                return Some(Ok(FollowOutcome::Ready(Fetched {
-                    response,
-                    body: Body::Whole(Vec::new()),
-                })));
-            }
-            if followed >= self.request.max_redirects {
-                self.fail(paused.id(), AbortReason::Aborted).await;
-                return Some(Err(self.too_many_redirects()));
-            }
-            self.header_encoded = None;
-            self.continue_as_it_came(paused.id()).await;
-            return None;
+            return self.handle_redirect(&paused, response, raw_headers).await;
         }
         if let Err(exceeded) =
             declared_within_limits(&response.url, &response.headers, &self.request.limits)
@@ -3729,6 +3837,996 @@ mod tests {
             store_owner.stop().await;
             drop(live);
             engine.await;
+        });
+    }
+
+    /// `send_tracking` keeps `sent_any_hop == false` when a `NavigationGate`
+    /// denies admission or when the mandatory proxy store fails to open, and
+    /// refuses a non-HTTP(S) redirect (`file://`) unsent with `egress_refused`
+    /// (#4914).
+    #[test]
+    fn send_tracking_leaves_unsent_on_refusal_and_blocks_non_http_redirect() {
+        use goodfetch_sync::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        use goodfetch_engine::clock::Clock;
+        use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+        use goodfetch_protocol::egress::EGRESS_REFUSED;
+        use goodfetch_protocol::page::{SITE_PREFERENCES_REFUSED, SitePreference};
+        use goodfetch_protocol::run::RUN_STATE_UNAVAILABLE;
+        use goodfetch_test_support::TestEnv;
+
+        use super::send_tracking;
+        use crate::page_value::{
+            Admission, DocumentJudgment, DocumentResponse, Navigation, NavigationGate, PageValue,
+            Refusal, Sending,
+        };
+
+        #[derive(Debug)]
+        struct DenyGate;
+
+        impl NavigationGate for DenyGate {
+            fn admit<'a>(&'a self, _navigation: &'a Navigation) -> Admission<'a> {
+                Box::pin(async {
+                    Err(Refusal::Preference {
+                        reason: SitePreference::RobotsTxt,
+                        message: "disallowed by robots.txt".to_owned(),
+                    })
+                })
+            }
+
+            fn sending<'a>(&'a self, _url: &'a str) -> Sending<'a> {
+                Box::pin(async {})
+            }
+
+            fn judge_document<'a>(
+                &'a self,
+                _response: &'a DocumentResponse<'a>,
+            ) -> DocumentJudgment<'a> {
+                Box::pin(std::future::ready(Ok(())))
+            }
+
+            fn reads_document_body(&self) -> bool {
+                false
+            }
+        }
+
+        async fn run_tracked_refusal(
+            driver: PageDriver,
+            run_conn: impl Future<Output = ()>,
+            mut played: replay::Played,
+            sender: &super::EngineRequests,
+            request: &Request<'_>,
+            tag: &str,
+            redirect_hop: Option<&ScriptedHop>,
+        ) -> (Result<super::Fetched, goodfetch_engine::CallError>, bool) {
+            let reading = driver.reading(None);
+            let sent_any_hop = AtomicBool::new(false);
+            let mut document_continued = false;
+            let (res, (), ()) = tokio::join!(
+                async {
+                    let out = send_tracking(
+                        &driver,
+                        &mut document_continued,
+                        sender,
+                        request,
+                        &sent_any_hop,
+                        Some(driver.default_navigation_deadline()),
+                    )
+                    .await;
+                    drop(driver);
+                    out
+                },
+                async {
+                    loop {
+                        let cmd = played.command().await;
+                        match cmd["method"].as_str().unwrap_or_default() {
+                            "Page.navigate" => {
+                                played
+                                    .send(&[
+                                        replay::answer(
+                                            &cmd,
+                                            json!({ "frameId": replay::FRAME, "loaderId": format!("l-{tag}") }),
+                                        ),
+                                        request_paused_event(
+                                            &format!("p-{tag}"),
+                                            &format!("n-{tag}"),
+                                            request.url,
+                                        ),
+                                    ])
+                                    .await;
+                            }
+                            "Fetch.continueRequest" => {
+                                let hop = redirect_hop.unwrap_or_else(|| {
+                                    panic!("{tag}: refused case must never continueRequest")
+                                });
+                                played
+                                    .send(&[
+                                        replay::answer(&cmd, json!({})),
+                                        response_paused_event(
+                                            &format!("p-{tag}-resp"),
+                                            &format!("n-{tag}"),
+                                            hop,
+                                        ),
+                                    ])
+                                    .await;
+                            }
+                            "Fetch.continueResponse" => {
+                                panic!("{tag}: refused redirect must never continueResponse");
+                            }
+                            method => {
+                                played.send(&[replay::answer(&cmd, json!({}))]).await;
+                                if method == "Fetch.failRequest" {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    played.hold().await;
+                },
+                async {
+                    let _ = tokio::join!(run_conn, reading);
+                },
+            );
+            (res, sent_any_hop.load(Ordering::Acquire))
+        }
+
+        runtime().block_on(async {
+            let env = TestEnv::new();
+            let (live, mut engine) = crate::live_run::LiveRun::start(&env).await;
+            let store_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+            let broken_proxy = open_test_proxy(
+                &env,
+                &live,
+                env.home().to_path_buf(),
+                &store_owner,
+                None,
+                json!({
+                    "proxy": { "server": "http://127.0.0.1:3128", "username": "bf-broken" },
+                    "politeness": { "delegation": false, "proxy": { "concurrency": 1 } },
+                }),
+            )
+            .await;
+
+            let run_case = async {
+                let request = Request {
+                    url: "https://site.test/denied",
+                    method: None,
+                    headers: None,
+                    post_data: None,
+                    max_redirects: 5,
+                    option: "fetch.redirect.max",
+                    limits: Limits::default(),
+                    read: BodyRead::Whole,
+                    placeholders: None,
+                    observer: None,
+                };
+                let session = session_side();
+
+                // 1. Denied NavigationGate permit -> 0 sends (`sent_any_hop == false`).
+                let ((connection, conn_driver), played) = replay::connected();
+                let driver = PageDriver::played(connection)
+                    .with_value(PageValue::gate_only(DenyGate), Clock::system());
+                let held = hold_page(&PageId("page-deny-gate".to_owned()), &session);
+                let sender = held.engine_requests().expect("engine requests");
+                let (res, sent) = run_tracked_refusal(
+                    driver,
+                    async move {
+                        let _ = conn_driver.run().await;
+                    },
+                    played,
+                    &sender,
+                    &request,
+                    "deny",
+                    None,
+                )
+                .await;
+                assert_eq!(
+                    res.err().expect("denied permit must error").code(),
+                    SITE_PREFERENCES_REFUSED.name
+                );
+                assert!(!sent, "denied permit must record sent_any_hop = false");
+
+                // 2. Broken proxy store -> 0 sends (`sent_any_hop == false`, `run_state_unavailable`).
+                let ((connection, conn_driver), played) = replay::connected();
+                let driver = PageDriver::played(connection).with_proxy(Arc::clone(&broken_proxy));
+                let held = hold_page(&PageId("page-broken-proxy".to_owned()), &session);
+                let sender = held.engine_requests().expect("engine requests");
+                let (res, sent) = run_tracked_refusal(
+                    driver,
+                    async move {
+                        let _ = conn_driver.run().await;
+                    },
+                    played,
+                    &sender,
+                    &request,
+                    "proxy",
+                    None,
+                )
+                .await;
+                assert_eq!(
+                    res.err().expect("broken proxy store must error").code(),
+                    RUN_STATE_UNAVAILABLE.name
+                );
+                assert!(
+                    !sent,
+                    "proxy store failure must record sent_any_hop = false"
+                );
+
+                // 3. Permitted hop 1 returning 302 to `file:///etc/passwd` -> fails unsent with `egress_refused`.
+                let ((connection, conn_driver), played) = replay::connected();
+                let driver = PageDriver::played(connection);
+                let held = hold_page(&PageId("page-scheme-redirect".to_owned()), &session);
+                let sender = held.engine_requests().expect("engine requests");
+                let file_redirect = ScriptedHop {
+                    url: "https://site.test/denied".to_owned(),
+                    status: 302,
+                    status_text: "Found",
+                    response_headers: vec![("Location", "file:///etc/passwd".to_owned())],
+                    extra_info: ExtraInfo::Absent,
+                };
+                let (res, sent) = run_tracked_refusal(
+                    driver,
+                    async move {
+                        let _ = conn_driver.run().await;
+                    },
+                    played,
+                    &sender,
+                    &request,
+                    "file",
+                    Some(&file_redirect),
+                )
+                .await;
+                assert_eq!(
+                    res.err().expect("file:// redirect must error").code(),
+                    EGRESS_REFUSED.name
+                );
+                assert!(sent, "hop 1 was sent before 302 file:// refusal");
+            };
+
+            tokio::select! {
+                biased;
+                () = run_case => {}
+                () = &mut engine => panic!("engine ended before test"),
+            }
+            store_owner.stop().await;
+            drop(live);
+            engine.await;
+        });
+    }
+
+    /// `EngineRequests::without_cache_and_capture()` strips `mode: "record"`
+    /// capture while preserving `mode: "replay"` restrictions so a
+    /// loopback-mapped verification GET that redirects to a non-loopback host
+    /// fails unsent with `response_not_recorded` instead of touching the live
+    /// network (#4914).
+    #[test]
+    fn send_tracking_preserves_replay_restrictions_on_redirect_hops() {
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::sync::Arc;
+
+        use bytes::Bytes;
+        use goodfetch_engine::dns::HostMapping;
+        use goodfetch_engine::mask::Masks;
+        use goodfetch_engine::response_cache::{
+            CacheRequest, Caching, Capture, Capturing, ResponseHead, ResponseSource,
+        };
+        use goodfetch_engine::response_recording::Replayed;
+        use goodfetch_protocol::run::RESPONSE_NOT_RECORDED;
+        use goodfetch_sync::{AtomicBool, Ordering};
+        use goodfetch_test_support::TestEnv;
+
+        use super::send_tracking;
+
+        #[derive(Debug)]
+        struct NoopCapture;
+
+        impl Capture for NoopCapture {
+            fn capture(
+                &self,
+                _request: CacheRequest,
+                _head: ResponseHead,
+                _body: Bytes,
+                _truncated: bool,
+                _recorded_at: std::time::SystemTime,
+            ) -> Capturing<'_> {
+                Box::pin(async { 1_u64 })
+            }
+
+            fn mark_truncated(&self, _sequence: u64) {}
+        }
+
+        runtime().block_on(async {
+            let env = TestEnv::new();
+            let (live, mut engine) = crate::live_run::LiveRun::start(&env).await;
+            let run_case = async {
+                let resolve = Arc::new(
+                    HostMapping::default()
+                        .with("live.test", vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+                );
+                let replay_caching = Caching::of(
+                    ResponseSource::default()
+                        .recording(Arc::new(Replayed::empty(Masks::new())))
+                        .resolve(resolve),
+                    "test",
+                    live.run.identity.id().clone(),
+                    live.run.identity.clock(),
+                );
+                let record_caching = Caching::of(
+                    ResponseSource::default().capturing(Arc::new(NoopCapture)),
+                    "test",
+                    live.run.identity.id().clone(),
+                    live.run.identity.clock(),
+                );
+
+                // `mode: "record"` is detached so verification never double-records.
+                let record_session = session_side().with_caching(record_caching);
+                let record_held = hold_page(&PageId("page-rec".to_owned()), &record_session);
+                let record_sender = record_held
+                    .engine_requests()
+                    .expect("engine requests")
+                    .without_cache_and_capture();
+                assert!(
+                    record_sender.caching().is_none(),
+                    "mode: record capture must be detached on verification"
+                );
+
+                // `mode: "replay"` is retained so non-loopback redirect hops stay replay-restricted.
+                let replay_session = session_side().with_caching(replay_caching);
+                let replay_held = hold_page(&PageId("page-replay".to_owned()), &replay_session);
+                let replay_sender = replay_held
+                    .engine_requests()
+                    .expect("engine requests")
+                    .without_cache_and_capture();
+                assert!(!replay_sender.replays_url("http://live.test/doc"));
+                assert!(replay_sender.replays_url("https://unrecorded.example/x"));
+
+                // 1. Hop 1 loopback-mapped -> 302 to non-loopback unrecorded host -> fails unsent with `response_not_recorded`.
+                let ((connection, conn_driver), mut played) = replay::connected();
+                let driver = PageDriver::played(connection);
+                let reading = driver.reading(None);
+                let sent_any_hop = AtomicBool::new(false);
+                let mut document_continued = false;
+                let request = Request {
+                    url: "http://live.test/doc",
+                    method: None,
+                    headers: None,
+                    post_data: None,
+                    max_redirects: 5,
+                    option: "fetch.redirect.max",
+                    limits: Limits::default(),
+                    read: BodyRead::Whole,
+                    placeholders: None,
+                    observer: None,
+                };
+                let (res, (), ()) = tokio::join!(
+                    async {
+                        let out = send_tracking(
+                            &driver,
+                            &mut document_continued,
+                            &replay_sender,
+                            &request,
+                            &sent_any_hop,
+                            Some(driver.default_navigation_deadline()),
+                        )
+                        .await;
+                        drop(driver);
+                        out
+                    },
+                    async {
+                        loop {
+                            let cmd = played.command().await;
+                            match cmd["method"].as_str().unwrap_or_default() {
+                                "Page.navigate" => {
+                                    played
+                                        .send(&[
+                                            replay::answer(
+                                                &cmd,
+                                                json!({ "frameId": replay::FRAME, "loaderId": "l-replay-hop" }),
+                                            ),
+                                            request_paused_event(
+                                                "p-hop1",
+                                                "n-replay-hop",
+                                                "http://live.test/doc",
+                                            ),
+                                        ])
+                                        .await;
+                                }
+                                "Fetch.continueRequest" => {
+                                    match cmd["params"]["requestId"].as_str() {
+                                        Some("p-hop1") => {
+                                            let hop1 = ScriptedHop {
+                                                url: "http://live.test/doc".to_owned(),
+                                                status: 302,
+                                                status_text: "Found",
+                                                response_headers: vec![(
+                                                    "Location",
+                                                    "https://unrecorded.example/x".to_owned(),
+                                                )],
+                                                extra_info: ExtraInfo::Absent,
+                                            };
+                                            played
+                                                .send(&[
+                                                    replay::answer(&cmd, json!({})),
+                                                    response_paused_event(
+                                                        "p-hop1-resp",
+                                                        "n-replay-hop",
+                                                        &hop1,
+                                                    ),
+                                                ])
+                                                .await;
+                                        }
+                                        Some("p-hop1-resp") => {
+                                            played
+                                                .send(&[
+                                                    replay::answer(&cmd, json!({})),
+                                                    request_paused_event(
+                                                        "p-hop2",
+                                                        "n-replay-hop",
+                                                        "https://unrecorded.example/x",
+                                                    ),
+                                                ])
+                                                .await;
+                                        }
+                                        Some("p-hop2") => {
+                                            panic!(
+                                                "non-loopback redirect hop must never be continued live"
+                                            );
+                                        }
+                                        other => {
+                                            panic!("unexpected Fetch.continueRequest id: {other:?}")
+                                        }
+                                    }
+                                }
+                                method => {
+                                    played.send(&[replay::answer(&cmd, json!({}))]).await;
+                                    if method == "Fetch.failRequest" {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        played.hold().await;
+                    },
+                    async {
+                        let _ = tokio::join!(
+                            async move {
+                                let _ = conn_driver.run().await;
+                            },
+                            reading
+                        );
+                    },
+                );
+                assert_eq!(
+                    res.err()
+                        .expect("unrecorded redirect hop must fail")
+                        .code(),
+                    RESPONSE_NOT_RECORDED.name
+                );
+                assert!(
+                    sent_any_hop.load(Ordering::Acquire),
+                    "loopback hop 1 was sent before unrecorded hop 2 failed unsent"
+                );
+
+                // 2. Direct replay-restricted hop 1 fails unsent with `sent_any_hop == false`.
+                let ((connection, conn_driver), mut played) = replay::connected();
+                let driver = PageDriver::played(connection);
+                let reading = driver.reading(None);
+                let sent_any_hop = AtomicBool::new(false);
+                let mut document_continued = false;
+                let direct_req = Request {
+                    url: "https://unrecorded.example/x",
+                    ..request
+                };
+                let (res, (), ()) = tokio::join!(
+                    async {
+                        let out = send_tracking(
+                            &driver,
+                            &mut document_continued,
+                            &replay_sender,
+                            &direct_req,
+                            &sent_any_hop,
+                            Some(driver.default_navigation_deadline()),
+                        )
+                        .await;
+                        drop(driver);
+                        out
+                    },
+                    async {
+                        loop {
+                            let cmd = played.command().await;
+                            match cmd["method"].as_str().unwrap_or_default() {
+                                "Page.navigate" => {
+                                    played
+                                        .send(&[
+                                            replay::answer(
+                                                &cmd,
+                                                json!({ "frameId": replay::FRAME, "loaderId": "l-direct-replay" }),
+                                            ),
+                                            request_paused_event(
+                                                "p-direct",
+                                                "n-direct-replay",
+                                                "https://unrecorded.example/x",
+                                            ),
+                                        ])
+                                        .await;
+                                }
+                                "Fetch.continueRequest" => {
+                                    panic!("replay-restricted hop 1 must never continueRequest");
+                                }
+                                method => {
+                                    played.send(&[replay::answer(&cmd, json!({}))]).await;
+                                    if method == "Fetch.failRequest" {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        played.hold().await;
+                    },
+                    async {
+                        let _ = tokio::join!(
+                            async move {
+                                let _ = conn_driver.run().await;
+                            },
+                            reading
+                        );
+                    },
+                );
+                assert_eq!(
+                    res.err()
+                        .expect("replay-restricted hop 1 must fail")
+                        .code(),
+                    RESPONSE_NOT_RECORDED.name
+                );
+                assert!(
+                    !sent_any_hop.load(Ordering::Acquire),
+                    "replay-restricted hop 1 must keep sent_any_hop == false"
+                );
+            };
+
+            tokio::select! {
+                biased;
+                () = run_case => {}
+                () = &mut engine => panic!("engine ended before test"),
+            }
+            drop(live);
+            engine.await;
+        });
+    }
+
+    /// `Load::admit_hop` rechecks `LeaseCheck` after awaiting a site Permit
+    /// (both on hop 1 and on redirect hops) so an expired attempt never sends,
+    /// and `send_tracking` honors the passed remaining navigation `Deadline`
+    /// (#4914).
+    #[test]
+    fn send_tracking_rechecks_lease_mid_wait_and_honors_remaining_deadline() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use goodfetch_engine::CallError;
+        use goodfetch_engine::clock::Clock;
+        use goodfetch_engine::deadline::Deadline;
+        use goodfetch_engine::lease::{LeaseCheck, LeaseEnded};
+        use goodfetch_protocol::connection::{CancelledBy, ClosedValue, DEADLINE_EXCEEDED};
+        use goodfetch_protocol::settings::TIMEOUT_NAVIGATION;
+        use goodfetch_sync::{AtomicBool, AtomicUsize, Ordering};
+
+        use super::send_tracking;
+        use crate::page_value::{
+            Admission, DocumentJudgment, DocumentResponse, Navigation, NavigationGate, PageValue,
+            Permit, Sending,
+        };
+
+        #[derive(Debug)]
+        struct ToggleLease(Arc<AtomicBool>);
+
+        impl LeaseCheck for ToggleLease {
+            fn check(&self) -> Result<(), LeaseEnded> {
+                if self.0.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(LeaseEnded::Released)
+                }
+            }
+
+            fn withheld(&self, _ended: LeaseEnded, _method: &str) -> CallError {
+                crate::errors::cancelled(CancelledBy::Client, ClosedValue::Page)
+            }
+        }
+
+        #[derive(Debug)]
+        struct EndLeaseOnAdmit {
+            held: Arc<AtomicBool>,
+            fail_on_call: usize,
+            calls: AtomicUsize,
+        }
+
+        impl NavigationGate for EndLeaseOnAdmit {
+            fn admit<'a>(&'a self, _navigation: &'a Navigation) -> Admission<'a> {
+                let n = self.calls.fetch_add(1, Ordering::AcqRel) + 1;
+                let held = Arc::clone(&self.held);
+                let fail_on = self.fail_on_call;
+                Box::pin(async move {
+                    if n == fail_on {
+                        held.store(false, Ordering::Release);
+                    }
+                    Ok(Permit::unlimited())
+                })
+            }
+
+            fn sending<'a>(&'a self, _url: &'a str) -> Sending<'a> {
+                Box::pin(async {})
+            }
+
+            fn judge_document<'a>(
+                &'a self,
+                _response: &'a DocumentResponse<'a>,
+            ) -> DocumentJudgment<'a> {
+                Box::pin(std::future::ready(Ok(())))
+            }
+
+            fn reads_document_body(&self) -> bool {
+                false
+            }
+        }
+
+        runtime().block_on(async {
+            async fn run_lease_case(
+                session: &crate::interception::SessionInterception,
+                request: &Request<'_>,
+                fail_on_call: usize,
+                page_name: &str,
+                redirect_hop1: bool,
+            ) -> (Result<super::Fetched, CallError>, bool) {
+                let held_flag = Arc::new(AtomicBool::new(true));
+                let value = PageValue::new(
+                    EndLeaseOnAdmit {
+                        held: Arc::clone(&held_flag),
+                        fail_on_call,
+                        calls: AtomicUsize::new(0),
+                    },
+                    ToggleLease(held_flag),
+                );
+                let ((connection, conn_driver), mut played) = replay::connected();
+                let driver = PageDriver::played(connection).with_value(value, Clock::system());
+                let held = hold_page(&PageId(page_name.to_owned()), session);
+                let sender = held.engine_requests().expect("engine requests");
+                let reading = driver.reading(None);
+                let sent_any_hop = AtomicBool::new(false);
+                let mut document_continued = false;
+                let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
+                let (res, (), ()) = tokio::join!(
+                    async {
+                        let out = send_tracking(
+                            &driver,
+                            &mut document_continued,
+                            &sender,
+                            request,
+                            &sent_any_hop,
+                            Some(driver.default_navigation_deadline()),
+                        )
+                        .await;
+                        drop(driver);
+                        let _ = done_tx.send(());
+                        out
+                    },
+                    async {
+                        loop {
+                            let cmd = tokio::select! {
+                                biased;
+                                _ = &mut done_rx => break,
+                                cmd = played.command() => cmd,
+                            };
+                            match cmd["method"].as_str().unwrap_or_default() {
+                                "Page.navigate" => {
+                                    played
+                                        .send(&[
+                                            replay::answer(
+                                                &cmd,
+                                                json!({ "frameId": replay::FRAME, "loaderId": "l-lease" }),
+                                            ),
+                                            request_paused_event(
+                                                "p-lease-1",
+                                                "n-lease",
+                                                "https://site.test/leased",
+                                            ),
+                                        ])
+                                        .await;
+                                }
+                                "Fetch.continueRequest" => {
+                                    match (redirect_hop1, cmd["params"]["requestId"].as_str()) {
+                                        (true, Some("p-lease-1")) => {
+                                            let hop1 = ScriptedHop {
+                                                url: "https://site.test/leased".to_owned(),
+                                                status: 302,
+                                                status_text: "Found",
+                                                response_headers: vec![(
+                                                    "Location",
+                                                    "https://site.test/hop2".to_owned(),
+                                                )],
+                                                extra_info: ExtraInfo::Absent,
+                                            };
+                                            played
+                                                .send(&[
+                                                    replay::answer(&cmd, json!({})),
+                                                    response_paused_event(
+                                                        "p-lease-1r",
+                                                        "n-lease",
+                                                        &hop1,
+                                                    ),
+                                                ])
+                                                .await;
+                                        }
+                                        (true, Some("p-lease-1r")) => {
+                                            played
+                                                .send(&[
+                                                    replay::answer(&cmd, json!({})),
+                                                    request_paused_event(
+                                                        "p-lease-2",
+                                                        "n-lease",
+                                                        "https://site.test/hop2",
+                                                    ),
+                                                ])
+                                                .await;
+                                        }
+                                        _ => {
+                                            panic!(
+                                                "expired lease must never continueRequest: {cmd}"
+                                            );
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    played.send(&[replay::answer(&cmd, json!({}))]).await;
+                                }
+                            }
+                        }
+                        played.hold().await;
+                    },
+                    async {
+                        let _ = tokio::join!(
+                            async move {
+                                let _ = conn_driver.run().await;
+                            },
+                            reading
+                        );
+                    },
+                );
+                (res, sent_any_hop.load(Ordering::Acquire))
+            }
+
+            let session = session_side();
+            let request = Request {
+                url: "https://site.test/leased",
+                method: None,
+                headers: None,
+                post_data: None,
+                max_redirects: 5,
+                option: "fetch.redirect.max",
+                limits: Limits::default(),
+                read: BodyRead::Whole,
+                placeholders: None,
+                observer: None,
+            };
+
+            // 1. Lease expires while awaiting hop 1 permit -> `call_cancelled`, 0 sends (`sent_any_hop == false`).
+            let (res, sent) = run_lease_case(&session, &request, 1, "page-lease-hop1", false).await;
+            assert_eq!(
+                res.err().expect("expired lease must fail").code(),
+                goodfetch_protocol::connection::CALL_CANCELLED.name
+            );
+            assert!(
+                !sent,
+                "mid-wait lease expiry on hop 1 must leave sent_any_hop == false"
+            );
+
+            // 2. Lease expires while awaiting redirect hop 2 permit -> hop 2 never continues.
+            let (res, sent) = run_lease_case(&session, &request, 2, "page-lease-hop2", true).await;
+            assert_eq!(
+                res.err().expect("expired lease on hop 2 must fail").code(),
+                goodfetch_protocol::connection::CALL_CANCELLED.name
+            );
+            assert!(sent);
+
+            // 3. Exhausted remaining navigation deadline fails BEFORE sending (`sent_any_hop == false`).
+            let ((connection, conn_driver), played) = replay::connected();
+            let driver = PageDriver::played(connection);
+            let held = hold_page(&PageId("page-expired-dl".to_owned()), &session);
+            let sender = held.engine_requests().expect("engine requests");
+            let reading = driver.reading(None);
+            let sent_any_hop = AtomicBool::new(false);
+            let mut document_continued = false;
+            let short_deadline =
+                Deadline::argument(&TIMEOUT_NAVIGATION, 50).expect("valid 50ms deadline");
+            let (res, (), ()) = tokio::join!(
+                async {
+                    let spent_driver = driver.having_spent(Duration::from_millis(50));
+                    let out = send_tracking(
+                        &spent_driver,
+                        &mut document_continued,
+                        &sender,
+                        &request,
+                        &sent_any_hop,
+                        Some(&short_deadline),
+                    )
+                    .await;
+                    drop(spent_driver);
+                    drop(driver);
+                    out
+                },
+                async {
+                    played.hold().await;
+                },
+                async {
+                    let _ = tokio::join!(
+                        async move {
+                            let _ = conn_driver.run().await;
+                        },
+                        reading
+                    );
+                },
+            );
+            let err = res.err().expect("exhausted deadline must fail immediately");
+            assert_eq!(err.code(), DEADLINE_EXCEEDED.name);
+            assert!(
+                !sent_any_hop.load(Ordering::Acquire),
+                "exhausted deadline must fail before sending"
+            );
+            assert_eq!(
+                err.details()
+                    .and_then(|d| d.get("limit"))
+                    .and_then(|l| l.get("value"))
+                    .and_then(Value::as_u64),
+                Some(50)
+            );
+
+            // 4. Lease ends in the synchronous window between `admit_hop`'s final
+            //    `check_lease` and `continue_request`: `NotTaken(Failure::Withheld)`
+            //    must surface `call_cancelled` immediately instead of hanging until deadline.
+            {
+                #[derive(Debug)]
+                struct CountdownLease {
+                armed: Arc<AtomicBool>,
+                remaining_after_admit: AtomicUsize,
+            }
+
+            impl LeaseCheck for CountdownLease {
+                fn check(&self) -> Result<(), LeaseEnded> {
+                    if !self.armed.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    if self
+                        .remaining_after_admit
+                        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                        .is_ok()
+                    {
+                        Ok(())
+                    } else {
+                        Err(LeaseEnded::Released)
+                    }
+                }
+
+                fn withheld(&self, _ended: LeaseEnded, _method: &str) -> CallError {
+                    crate::errors::cancelled(CancelledBy::Client, ClosedValue::Page)
+                }
+            }
+
+            #[derive(Debug)]
+            struct ArmCountdownOnAdmit(Arc<AtomicBool>);
+
+            impl NavigationGate for ArmCountdownOnAdmit {
+                fn admit<'a>(&'a self, _navigation: &'a Navigation) -> Admission<'a> {
+                    self.0.store(true, Ordering::Release);
+                    Box::pin(async { Ok(Permit::unlimited()) })
+                }
+
+                fn sending<'a>(&'a self, _url: &'a str) -> Sending<'a> {
+                    Box::pin(async {})
+                }
+
+                fn judge_document<'a>(
+                    &'a self,
+                    _response: &'a DocumentResponse<'a>,
+                ) -> DocumentJudgment<'a> {
+                    Box::pin(std::future::ready(Ok(())))
+                }
+
+                fn reads_document_body(&self) -> bool {
+                    false
+                }
+            }
+
+            // After `admit` arms the countdown, the 2 remaining `admit_hop` `check_lease`
+            // calls pass; the next check inside `Fetch.continueRequest` withholds the
+            // CDP command unsent (`NotTaken(Failure::Withheld)`).
+            let armed = Arc::new(AtomicBool::new(false));
+            let ((connection, conn_driver), mut played) = replay::connected();
+            let driver = PageDriver::played(connection).with_value(
+                PageValue::new(
+                    ArmCountdownOnAdmit(Arc::clone(&armed)),
+                    CountdownLease {
+                        armed,
+                        remaining_after_admit: AtomicUsize::new(2),
+                    },
+                ),
+                Clock::system(),
+            );
+            let held = hold_page(&PageId("page-withheld-continue".to_owned()), &session);
+            let sender = held.engine_requests().expect("engine requests");
+            let reading = driver.reading(None);
+            let sent_any_hop = AtomicBool::new(false);
+            let mut document_continued = false;
+            let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
+            let (res, (), ()) = tokio::join!(
+                async {
+                    let out = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        send_tracking(
+                            &driver,
+                            &mut document_continued,
+                            &sender,
+                            &request,
+                            &sent_any_hop,
+                            Some(driver.default_navigation_deadline()),
+                        ),
+                    )
+                    .await
+                    .expect("withheld continue_request must not hang until deadline");
+                    let _ = done_tx.send(());
+                    drop(driver);
+                    out
+                },
+                async {
+                    loop {
+                        let cmd = tokio::select! {
+                            biased;
+                            _ = &mut done_rx => break,
+                            cmd = played.command() => cmd,
+                        };
+                        match cmd["method"].as_str().unwrap_or_default() {
+                            "Page.navigate" => {
+                                played
+                                    .send(&[
+                                        replay::answer(
+                                            &cmd,
+                                            json!({
+                                                "frameId": replay::FRAME,
+                                                "loaderId": "l-withheld",
+                                            }),
+                                        ),
+                                        request_paused_event("p-withheld", "n-withheld", request.url),
+                                    ])
+                                    .await;
+                            }
+                            "Fetch.continueRequest" => {
+                                panic!("withheld continue_request must never leave for CDP: {cmd}");
+                            }
+                            _ => {
+                                played.send(&[replay::answer(&cmd, json!({}))]).await;
+                            }
+                        }
+                    }
+                    played.hold().await;
+                },
+                async {
+                    let _ = tokio::join!(
+                        async move {
+                            let _ = conn_driver.run().await;
+                        },
+                        reading
+                    );
+                },
+            );
+            assert_eq!(
+                res.err().expect("withheld continue_request must fail").code(),
+                goodfetch_protocol::connection::CALL_CANCELLED.name
+            );
+                assert!(
+                    !sent_any_hop.load(Ordering::Acquire),
+                    "withheld continue_request must leave sent_any_hop == false"
+                );
+            }
         });
     }
 }

@@ -471,6 +471,10 @@ fn blocking_read_records_fresh_recovers_after_dataset_gap() {
 
     // Erase interior Record 2 so `after(1)` fails with `dataset_gap`.
     let run_file = goodfetch_test_client::HomeLayout::of(env.home()).run_file(run_id.as_str());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "integration test directly deletes a run-state SQLite row to simulate expiry"
+    )]
     {
         let conn = rusqlite::Connection::open(&run_file).unwrap();
         conn.execute(

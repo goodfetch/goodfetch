@@ -3131,14 +3131,13 @@ fn partitioned_records_stream_is_credit_bounded_and_reauthorizes_after_pause() {
         }
     }
     let revocations = accounts.revocations();
-    let revocations_peer = revocations.clone();
+    let revocations_peer = Arc::clone(&revocations);
 
     let p0 = RunId::parse("part-rec-p0").unwrap();
     let p1 = RunId::parse("part-rec-p1").unwrap();
     let p0_records = vec![make_record(1), make_record(2), make_record(3)];
     let p0_peer = p0.clone();
-    let requested_limits: Arc<Mutex<Vec<(String, u64, Option<usize>)>>> =
-        Arc::new(Mutex::new(Vec::new()));
+    let requested_limits = Arc::new(Mutex::new(Vec::new()));
     let requested_limits_peer = Arc::clone(&requested_limits);
     let revoke_on_next_unbounded = Arc::new(Mutex::new(false));
     let revoke_on_next_unbounded_peer = Arc::clone(&revoke_on_next_unbounded);
@@ -3277,12 +3276,6 @@ fn partitioned_records_stream_is_credit_bounded_and_reauthorizes_after_pause() {
         };
 
         let scenario = async {
-            let (mut revoked_w, mut revoked_l) = connect(REVOKED_TOKEN).await;
-            let (mut active_w, mut active_l) = connect(ACTIVE_TOKEN).await;
-            let (mut page_w, mut page_l) = connect(PAGE_REVOKED_TOKEN).await;
-
-            // 1. Start `run.records` on `revoked-reader` with 1 credit -> receives ONLY Record 1
-            //    (member RPC must be bounded to `limit: Some(1)`, never fetching all 3 records upfront).
             async fn send(w: &mut transport::ConnectionWriter, v: Value) {
                 let line = format!("{v}\n");
                 w.write_all(line.as_bytes()).await.unwrap();
@@ -3293,6 +3286,13 @@ fn partitioned_records_stream_is_credit_bounded_and_reauthorizes_after_pause() {
             ) -> Value {
                 serde_json::from_str::<Value>(&l.next_line().await.unwrap().unwrap()).unwrap()
             }
+
+            let (mut revoked_w, mut revoked_l) = connect(REVOKED_TOKEN).await;
+            let (mut active_w, mut active_l) = connect(ACTIVE_TOKEN).await;
+            let (mut page_w, mut page_l) = connect(PAGE_REVOKED_TOKEN).await;
+
+            // 1. Start `run.records` on `revoked-reader` with 1 credit -> receives ONLY Record 1
+            //    (member RPC must be bounded to `limit: Some(1)`, never fetching all 3 records upfront).
 
             send(
                 &mut revoked_w,

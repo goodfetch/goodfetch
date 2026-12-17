@@ -1639,7 +1639,7 @@ class ConvertInvalidReason(StrEnum):
     limit_exceeded = "limit_exceeded"
     """Document exceeded bounded parse, expansion, or page safety limits."""
     invalid_field = "invalid_field"
-    """A named field selector or XPath expression is invalid."""
+    """A named field CSS selector is invalid."""
 
 
 class ConvertUnsupportedReason(StrEnum):
@@ -11768,7 +11768,7 @@ class ConvertParams(BaseModel):
     encoding: str | None = None
     """Optional forced WHATWG encoding label applied after BOM and before header/meta declarations."""
     fields: dict[str, str] | None = None
-    """Named fields read from HTML (`name -> CSS selector or xpath:<expr>`)."""
+    """Named fields read from HTML (`name -> CSS selector`)."""
     filename: str | None = None
     """Optional filename hint used only for sniffing when `content_type` is absent; never opened on disk."""
     formats: ConvertFormats | None = None

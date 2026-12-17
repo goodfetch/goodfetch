@@ -41,7 +41,7 @@ pub struct ConvertInput<'a> {
     pub base_url: Option<&'a str>,
     /// Requested output formats.
     pub formats: Option<ConvertFormats>,
-    /// Named CSS or `xpath:` fields for HTML documents.
+    /// Named CSS selector fields for HTML documents.
     pub fields: &'a BTreeMap<String, String>,
     /// Effective decoded input byte limit.
     pub max_bytes: u64,
@@ -168,6 +168,9 @@ fn classify_input(
             let (essence, charset) = content_type(header);
             (essence, charset.map(str::to_owned))
         }
+        // Empty untyped input (such as empty stdin) has no bytes to sniff;
+        // default to HTML so callers receive an empty conversion rather than an
+        // unsupported `text/plain` refusal.
         None if bytes.is_empty() => ("text/html".to_owned(), None),
         None => (sniff(bytes, filename.unwrap_or("")).to_owned(), None),
     }

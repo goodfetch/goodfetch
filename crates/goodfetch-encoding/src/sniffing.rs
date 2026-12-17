@@ -174,17 +174,18 @@ fn sniff_office(content: &[u8], path: &str) -> Option<&'static str> {
     if !cfb && !magic.starts_with(OOXML) {
         return None;
     }
-    let ends = |extension: &str| {
-        path.len() >= extension.len()
-            && path[path.len() - extension.len()..].eq_ignore_ascii_case(extension)
+    let path_bytes = path.as_bytes();
+    let ends = |extension: &[u8]| {
+        path_bytes.len() >= extension.len()
+            && path_bytes[path_bytes.len() - extension.len()..].eq_ignore_ascii_case(extension)
     };
     let kind = [
-        (".doc", 0),
-        (".xls", 1),
-        (".ppt", 2),
-        (".docx", 0),
-        (".xlsx", 1),
-        (".pptx", 2),
+        (b".doc".as_slice(), 0),
+        (b".xls".as_slice(), 1),
+        (b".ppt".as_slice(), 2),
+        (b".docx".as_slice(), 0),
+        (b".xlsx".as_slice(), 1),
+        (b".pptx".as_slice(), 2),
     ]
     .into_iter()
     .find(|(extension, _)| ends(extension))?
@@ -204,3 +205,6 @@ fn sniff_office(content: &[u8], path: &str) -> Option<&'static str> {
     };
     Some(types[kind])
 }
+
+#[cfg(test)]
+mod tests;

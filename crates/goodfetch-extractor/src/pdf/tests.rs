@@ -14,6 +14,7 @@ use super::{parse_pdf_document, pdf_page_formats};
 use crate::convert::{ConvertError, ConvertInput, convert_bytes};
 
 /// Builds an in-memory multi-page PDF with caller-specified page definitions.
+#[derive(Clone)]
 enum TestPage<'a> {
     /// Text content stream using Helvetica `/F1`.
     Text(&'a str),
@@ -507,4 +508,660 @@ fn unreadable_pdf_incompatible_markdown_plus_html_and_ocr_fail_explicitly() {
             ..
         }) if ct == "application/octet-stream"
     ));
+}
+
+#[test]
+fn layout_sort_handles_staggered_baselines_without_panicking() {
+    use super::layout::build_layout_blocks;
+    use super::stream::TextSpan;
+
+    // 1. Minimal 3-span cycle that panics a non-transitive fuzzy-Y comparator.
+    let cycle_spans = vec![
+        TextSpan {
+            x_pt: 100.0,
+            top_y_pt: 0.0,
+            width_pt: 30.0,
+            font_size_pt: 12.0,
+            text: "Right".to_owned(),
+        },
+        TextSpan {
+            x_pt: 50.0,
+            top_y_pt: 5.0,
+            width_pt: 30.0,
+            font_size_pt: 12.0,
+            text: "Middle".to_owned(),
+        },
+        TextSpan {
+            x_pt: 10.0,
+            top_y_pt: 10.0,
+            width_pt: 30.0,
+            font_size_pt: 12.0,
+            text: "Below".to_owned(),
+        },
+    ];
+    let cycle_blocks = build_layout_blocks(1, &cycle_spans, 12.0);
+    assert_ne!(
+        cycle_blocks,
+        [] as [goodfetch_protocol::convert::LayoutBlock; 0]
+    );
+    let joined: String = cycle_blocks
+        .iter()
+        .map(|b| b.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(joined.contains("Middle Right"), "got: {joined}");
+    assert!(joined.contains("Below"), "got: {joined}");
+
+    // 2. 64 staggered spans across a 20 pt band (exact driftsort repro).
+    let mut jitter_spans = Vec::with_capacity(64);
+    for i in 0..64_u32 {
+        let y = f64::from(i % 20);
+        let x = f64::from((64 - i) * 7 % 200);
+        jitter_spans.push(TextSpan {
+            x_pt: x,
+            top_y_pt: y,
+            width_pt: 18.0,
+            font_size_pt: 12.0,
+            text: format!("w{i}"),
+        });
+    }
+    let jitter_blocks = build_layout_blocks(1, &jitter_spans, 12.0);
+    assert_ne!(
+        jitter_blocks,
+        [] as [goodfetch_protocol::convert::LayoutBlock; 0]
+    );
+}
+
+#[test]
+fn form_xobject_inheriting_parent_xobject_marks_page_scanned_not_blank() {
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+
+    let font_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+        "Encoding" => "WinAnsiEncoding",
+    });
+    let image_id = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => 2,
+            "Height" => 2,
+            "ColorSpace" => "DeviceGray",
+            "BitsPerComponent" => 8,
+        },
+        vec![0xFF, 0x00, 0x00, 0xFF],
+    ));
+    // Form 1 omits `/Resources` completely and inherits `/Im1` from its page.
+    let form_no_res = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+        },
+        b"q /Im1 Do Q".to_vec(),
+    ));
+    // Form 2 defines `/Font` only and inherits `/Im1` from its page `/XObject`.
+    let form_font_only = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+            "Resources" => dictionary! {
+                "Font" => dictionary! { "F1" => font_id },
+            },
+        },
+        b"q /Im1 Do Q".to_vec(),
+    ));
+
+    let resources_id = doc.add_object(dictionary! {
+        "Font" => dictionary! { "F1" => font_id },
+        "XObject" => dictionary! {
+            "Im1" => image_id,
+            "FmNoRes" => form_no_res,
+            "FmFontOnly" => form_font_only,
+        },
+    });
+
+    let c1 = doc.add_object(Stream::new(Dictionary::new(), b"/FmNoRes Do".to_vec()));
+    let c2 = doc.add_object(Stream::new(Dictionary::new(), b"/FmFontOnly Do".to_vec()));
+    let p1 = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Resources" => resources_id,
+        "Contents" => c1,
+    });
+    let p2 = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Resources" => resources_id,
+        "Contents" => c2,
+    });
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![p1.into(), p2.into()],
+            "Count" => 2,
+        }),
+    );
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).expect("save form inheritance PDF");
+
+    let work = CountedWork::default();
+    let result = convert_bytes(
+        &ConvertInput {
+            bytes: &bytes,
+            content_type: Some("application/pdf"),
+            filename: None,
+            encoding: None,
+            base_url: None,
+            formats: Some(ConvertFormats {
+                text: Some(true),
+                ..ConvertFormats::default()
+            }),
+            fields: &BTreeMap::new(),
+            max_bytes: 10 * 1024 * 1024,
+        },
+        &work,
+    )
+    .expect("PDF converts");
+
+    assert_eq!(
+        result.text_status,
+        Some(DocumentTextStatus::InsufficientText)
+    );
+    let pages = result.pages.as_ref().expect("pages");
+    assert_eq!(pages.len(), 2);
+    for (idx, page) in pages.iter().enumerate() {
+        assert_eq!(
+            page.status,
+            DocumentPageStatus::Scanned,
+            "page {} should inherit parent /XObject and classify as Scanned",
+            idx + 1
+        );
+        assert_eq!(
+            page.omission_reason,
+            Some(DocumentOmissionReason::ScannedNoSelectableText)
+        );
+    }
+}
+
+#[test]
+fn encrypted_pdf_is_rejected_as_unreadable() {
+    let mut doc = Document::with_version("1.5");
+    let page_tree_id = doc.new_object_id();
+    let content_id = doc.add_object(Stream::new(
+        Dictionary::new(),
+        b"BT (Secret) Tj ET".to_vec(),
+    ));
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => page_tree_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Contents" => content_id,
+    });
+    doc.objects.insert(
+        page_tree_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => page_tree_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+    // Standard security handler with non-empty owner/user hashes so lopdf
+    // cannot decrypt with the empty password and leaves `doc.is_encrypted()`.
+    let encrypt_id = doc.add_object(dictionary! {
+        "Filter" => "Standard",
+        "V" => 2,
+        "R" => 3,
+        "Length" => 128,
+        "P" => -4_i64,
+        "O" => Object::string_literal(vec![0xAB_u8; 32]),
+        "U" => Object::string_literal(vec![0xCD_u8; 32]),
+    });
+    doc.trailer.set("Encrypt", encrypt_id);
+    doc.trailer.set(
+        "ID",
+        vec![
+            Object::string_literal(vec![0x11_u8; 16]),
+            Object::string_literal(vec![0x22_u8; 16]),
+        ],
+    );
+
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).expect("save encrypted PDF");
+
+    let work = CountedWork::default();
+    let err = parse_pdf_document(&bytes, &work).expect_err("encrypted PDF must fail");
+    assert!(
+        matches!(
+            err,
+            ConvertError::Invalid {
+                reason: ConvertInvalidReason::UnreadableDocument,
+                ..
+            }
+        ),
+        "expected UnreadableDocument, got {err:?}"
+    );
+}
+
+#[test]
+fn decompression_bomb_tounicode_cmap_and_objstm_aggregate_limits_fail_closed() {
+    let work = CountedWork::default();
+
+    // 1. Single content stream decompression bomb (> 64 MiB uncompressed).
+    {
+        let mut doc = Document::with_version("1.5");
+        let page_tree_id = doc.new_object_id();
+        let mut bomb = Stream::new(Dictionary::new(), vec![b' '; 65 * 1024 * 1024]);
+        bomb.compress().expect("compress content bomb");
+        let bomb_id = doc.add_object(bomb);
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => page_tree_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Contents" => bomb_id,
+        });
+        doc.objects.insert(
+            page_tree_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => page_tree_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).expect("save content bomb");
+
+        let err = parse_pdf_document(&bytes, &work).expect_err("content bomb must fail");
+        assert!(
+            matches!(
+                err,
+                ConvertError::Invalid {
+                    reason: ConvertInvalidReason::LimitExceeded,
+                    ..
+                }
+            ),
+            "expected LimitExceeded for content bomb, got {err:?}"
+        );
+    }
+
+    // 2. Two inline font dicts each referencing a 40 MiB ToUnicode CMap (80 MiB > 64 MiB)
+    // proves ToUnicode CMap decompression is charged against ParseBudget.
+    {
+        let mut doc = Document::with_version("1.5");
+        let page_tree_id = doc.new_object_id();
+        let mut cmap_bytes =
+            b"/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n".to_vec();
+        cmap_bytes.resize(40 * 1024 * 1024, b' ');
+        cmap_bytes.extend_from_slice(b"\nendcmap\n");
+        let mut cmap_stream = Stream::new(Dictionary::new(), cmap_bytes);
+        cmap_stream.compress().expect("compress cmap");
+        let cmap_id = doc.add_object(cmap_stream);
+
+        let inline_font = dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+            "ToUnicode" => cmap_id,
+        };
+        let content_id = doc.add_object(Stream::new(
+            Dictionary::new(),
+            b"BT /F1 12 Tf 72 700 Td (Hi) Tj ET".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => page_tree_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! {
+                "Font" => dictionary! {
+                    "F1" => Object::Dictionary(inline_font.clone()),
+                    "F2" => Object::Dictionary(inline_font),
+                },
+            },
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            page_tree_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => page_tree_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).expect("save cmap bomb");
+
+        let err = parse_pdf_document(&bytes, &work).expect_err("aggregate CMap bomb must fail");
+        assert!(
+            matches!(
+                err,
+                ConvertError::Invalid {
+                    reason: ConvertInvalidReason::LimitExceeded,
+                    ..
+                }
+            ),
+            "expected LimitExceeded for aggregate CMap bomb, got {err:?}"
+        );
+    }
+
+    // 3. Five compressed 15 MiB ObjStm streams (75 MiB aggregate > 64 MiB, each < 16 MiB
+    // per-stream cap) proves aggregate ObjStm load budget is enforced.
+    {
+        let mut doc = Document::with_version("1.5");
+        let page_tree_id = doc.new_object_id();
+        let content_id = doc.add_object(Stream::new(Dictionary::new(), b"BT (Ok) Tj ET".to_vec()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => page_tree_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            page_tree_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => page_tree_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut payload = b"999 0 ".to_vec();
+        payload.resize(15 * 1024 * 1024, b' ');
+        payload.extend_from_slice(b"null");
+        // `lopdf::Document::save_to` strips `/Type /ObjStm` on save, so write
+        // a same-length placeholder type (`/DummyX`) and patch in-place to
+        // preserve exact xref offsets.
+        let mut template = Stream::new(
+            dictionary! {
+                "Type" => "DummyX",
+                "N" => 1,
+                "First" => 6,
+            },
+            payload,
+        );
+        template.compress().expect("compress ObjStm");
+        for _ in 0..5 {
+            doc.add_object(template.clone());
+        }
+
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).expect("save ObjStm bomb");
+        let needle = b"/DummyX";
+        let mut patched = 0usize;
+        for pos in 0..=bytes.len().saturating_sub(needle.len()) {
+            if &bytes[pos..pos + needle.len()] == needle {
+                bytes[pos..pos + needle.len()].copy_from_slice(b"/ObjStm");
+                patched += 1;
+            }
+        }
+        assert_eq!(patched, 5, "all 5 ObjStm markers patched in place");
+
+        let err = parse_pdf_document(&bytes, &work).expect_err("aggregate ObjStm bomb must fail");
+        assert!(
+            matches!(
+                err,
+                ConvertError::Invalid {
+                    reason: ConvertInvalidReason::LimitExceeded,
+                    ..
+                }
+            ),
+            "expected LimitExceeded for aggregate ObjStm bomb, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn form_xobject_exponential_dag_page_limit_and_output_limit_fail_closed() {
+    let work = CountedWork::default();
+
+    // 1. Zero-byte Form XObject exponential DAG (`F0 -> 20x F1 -> ... -> 20x F6`).
+    {
+        let mut doc = Document::with_version("1.5");
+        let page_tree_id = doc.new_object_id();
+
+        let leaf_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+            },
+            Vec::new(),
+        ));
+        let mut child_id = leaf_id;
+        for level in (0..6).rev() {
+            let child_name = format!("F{}", level + 1);
+            let ops = format!("/{child_name} Do\n").repeat(20);
+            child_id = doc.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Form",
+                    "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+                    "Resources" => dictionary! {
+                        "XObject" => dictionary! { child_name.as_str() => child_id },
+                    },
+                },
+                ops.into_bytes(),
+            ));
+        }
+
+        let content_id = doc.add_object(Stream::new(Dictionary::new(), b"/F0 Do".to_vec()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => page_tree_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! {
+                "XObject" => dictionary! { "F0" => child_id },
+            },
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            page_tree_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => page_tree_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).expect("save Form DAG bomb");
+
+        let err = parse_pdf_document(&bytes, &work).expect_err("Form DAG bomb must fail fast");
+        assert!(
+            matches!(
+                err,
+                ConvertError::Invalid {
+                    reason: ConvertInvalidReason::LimitExceeded,
+                    ..
+                }
+            ),
+            "expected LimitExceeded for Form DAG bomb, got {err:?}"
+        );
+    }
+
+    // 2. Page count exceeding MAX_PDF_PAGES (2,001 blank pages).
+    {
+        let many_pages = vec![TestPage::Blank; super::MAX_PDF_PAGES + 1];
+        let bytes = build_pdf(&many_pages, None, None);
+        let err = parse_pdf_document(&bytes, &work).expect_err("2,001-page PDF must fail");
+        assert!(
+            matches!(
+                err,
+                ConvertError::Invalid {
+                    reason: ConvertInvalidReason::LimitExceeded,
+                    ..
+                }
+            ),
+            "expected LimitExceeded for page count, got {err:?}"
+        );
+    }
+
+    // 3. Extracted text exceeding MAX_PDF_OUTPUT_BYTES (16 MiB) rejected mid-stream.
+    {
+        let mut doc = Document::with_version("1.5");
+        let page_tree_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+            "Encoding" => "WinAnsiEncoding",
+        });
+        // One 64 KiB text Form XObject invoked 300 times -> ~19.2 MiB extracted text
+        // from a tiny compressed PDF, hitting `remaining_raw_text` inside `push_span`.
+        let chunk = format!("BT /F1 12 Tf 72 700 Td ({}) Tj ET", "A".repeat(65_536));
+        let mut form = Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            },
+            chunk.into_bytes(),
+        );
+        form.compress().expect("compress text form");
+        let form_id = doc.add_object(form);
+        let content_id = doc.add_object(Stream::new(
+            Dictionary::new(),
+            "/Big Do\n".repeat(300).into_bytes(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => page_tree_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! {
+                "Font" => dictionary! { "F1" => font_id },
+                "XObject" => dictionary! { "Big" => form_id },
+            },
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            page_tree_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => page_tree_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).expect("save output bomb");
+
+        let err = parse_pdf_document(&bytes, &work).expect_err("output text bomb must fail");
+        assert!(
+            matches!(
+                err,
+                ConvertError::Invalid {
+                    reason: ConvertInvalidReason::LimitExceeded,
+                    ..
+                }
+            ),
+            "expected LimitExceeded for output text bomb, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn multi_pdf_batch_keeps_sibling_results_independent_of_unreadable_pdfs() {
+    let valid_a = build_pdf(
+        &[TestPage::Text(
+            "BT /F1 12 Tf 72 700 Td (Sibling Alpha) Tj ET",
+        )],
+        Some("Alpha"),
+        None,
+    );
+    let corrupt = b"%PDF-1.7\ncorrupted-payload".to_vec();
+    let valid_b = build_pdf(
+        &[
+            TestPage::Text("BT /F1 12 Tf 72 700 Td (Sibling Beta P1) Tj ET"),
+            TestPage::Scanned,
+            TestPage::Text("BT /F1 12 Tf 72 700 Td (Sibling Beta P3) Tj ET"),
+        ],
+        Some("Beta"),
+        None,
+    );
+
+    let work = CountedWork::default();
+    let batch: Vec<_> = [&valid_a, &corrupt, &valid_b]
+        .into_iter()
+        .map(|bytes| {
+            convert_bytes(
+                &ConvertInput {
+                    bytes,
+                    content_type: Some("application/pdf"),
+                    filename: None,
+                    encoding: None,
+                    base_url: None,
+                    formats: Some(ConvertFormats {
+                        text: Some(true),
+                        metadata: Some(true),
+                        ..ConvertFormats::default()
+                    }),
+                    fields: &BTreeMap::new(),
+                    max_bytes: 10 * 1024 * 1024,
+                },
+                &work,
+            )
+        })
+        .collect();
+
+    let first = batch[0].as_ref().expect("first valid PDF succeeds");
+    assert_eq!(first.text.as_deref(), Some("Sibling Alpha"));
+    assert_eq!(
+        first.metadata.as_ref().and_then(|m| m.title.as_deref()),
+        Some("Alpha")
+    );
+
+    assert!(matches!(
+        batch[1],
+        Err(ConvertError::Invalid {
+            reason: ConvertInvalidReason::UnreadableDocument,
+            ..
+        })
+    ));
+
+    let third = batch[2].as_ref().expect("third valid PDF succeeds intact");
+    assert!(third.text.as_deref().unwrap().contains("Sibling Beta P1"));
+    assert!(third.text.as_deref().unwrap().contains("Sibling Beta P3"));
+    let pages = third.pages.as_ref().expect("pages preserved");
+    assert_eq!(pages.len(), 3);
+    assert_eq!(pages[1].status, DocumentPageStatus::Scanned);
 }

@@ -2325,13 +2325,24 @@ pub fn page_formats_schema(request: &FormatsRequest) -> Value {
         asked.insert("pages".to_owned(), Value::Bool(true));
     }
     asked.remove("ocr");
-    if request.reads_main_content() {
-        asked.insert("main_content".to_owned(), Value::Bool(true));
-    }
     let allows_document_fields = request.text.is_some()
         || request.markdown.is_some()
+        || request.metadata.is_some()
         || request.per_page_markdown.is_some()
         || request.layout.is_some();
+    let pdf_compatible = allows_document_fields
+        && request.html.is_none()
+        && request.links.is_none()
+        && request.images.is_none()
+        && request.media.is_none()
+        && request.tables.is_none()
+        && request.contacts.is_none()
+        && request.passages.is_none()
+        && request.ocr.is_none();
+    let conditional_main_content = request.reads_main_content() && pdf_compatible;
+    if request.reads_main_content() && !conditional_main_content {
+        asked.insert("main_content".to_owned(), Value::Bool(true));
+    }
     let mut required: Vec<Value> = schema["required"].as_array().cloned().unwrap_or_default();
     let envelope: Vec<String> = required
         .iter()
@@ -2341,12 +2352,22 @@ pub fn page_formats_schema(request: &FormatsRequest) -> Value {
         properties.retain(|name, _| {
             envelope.contains(name)
                 || asked.contains_key(name)
-                || (allows_document_fields
+                || (conditional_main_content && name == "main_content")
+                || (pdf_compatible
                     && matches!(name.as_str(), "text_status" | "pages" | "omissions"))
         });
     }
     required.extend(asked.keys().map(|name| Value::String(name.clone())));
     schema["required"] = Value::Array(required);
+    if conditional_main_content {
+        // HTML records carry `main_content`; paginated PDF records omit
+        // `main_content` (no fabricated main content, spec #4755) and carry
+        // `text_status` + `pages` instead.
+        schema["oneOf"] = serde_json::json!([
+            { "required": ["main_content"] },
+            { "required": ["text_status", "pages"] }
+        ]);
+    }
     schema["additionalProperties"] = Value::Bool(false);
     schema
 }

@@ -10,7 +10,9 @@
 mod layout;
 mod stream;
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::io::Write;
 
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_protocol::convert::{
@@ -26,7 +28,8 @@ use self::layout::{
     build_layout_blocks, compute_body_font_size, render_blocks_markdown, render_blocks_text,
 };
 use self::stream::{
-    RawPageOutcome, decode_pdf_string_fallback, extract_raw_page, resolve_dictionary,
+    DocumentCaches, RawPageOutcome, decode_pdf_string_fallback, extract_raw_page,
+    resolve_dictionary,
 };
 use crate::convert_error::ConvertError;
 
@@ -38,6 +41,23 @@ pub const MAX_PDF_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum extracted UTF-8 text budget across one PDF document (16 MiB).
 pub const MAX_PDF_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Per-stream decompression ceiling for `XRef` / `ObjStm` streams during initial
+/// PDF loading (16 MiB); aggregate `ObjStm` decompression is also charged
+/// against [`MAX_PDF_DECOMPRESSED_BYTES`].
+const MAX_PDF_LOAD_STREAM_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum number of compressed object streams (`ObjStm`) loaded in one PDF.
+const MAX_PDF_OBJSTM_COUNT: usize = 256;
+
+/// Maximum total Form `XObject` invocations across one PDF document.
+const MAX_PDF_XOBJECT_INVOCATIONS: usize = 4_096;
+
+/// Maximum total content-stream operations interpreted across one PDF document.
+const MAX_PDF_OPERATIONS: usize = 2_000_000;
+
+/// Maximum total extracted [`TextSpan`] records kept in memory for one PDF.
+const MAX_PDF_SPANS: usize = 500_000;
 
 /// Canonical MIME type essence for PDF documents.
 pub const PDF_CONTENT_TYPE: &str = "application/pdf";
@@ -77,9 +97,7 @@ struct ParsedPdfPage {
 pub fn parse_pdf_document(bytes: &[u8], work: &CountedWork) -> Result<ParsedPdf, ConvertError> {
     work.count(Row::PageDocumentParses);
 
-    let options = LoadOptions::with_max_decompressed_size(MAX_PDF_DECOMPRESSED_BYTES);
-    let doc =
-        Document::load_mem_with_options(bytes, options).map_err(|err| map_load_error(&err))?;
+    let (doc, load_decompressed_bytes) = load_pdf_bounded(bytes)?;
 
     if doc.is_encrypted() {
         return Err(ConvertError::Invalid {
@@ -109,9 +127,11 @@ pub fn parse_pdf_document(bytes: &[u8], work: &CountedWork) -> Result<ParsedPdf,
     }
 
     let mut budget = ParseBudget::new(MAX_PDF_DECOMPRESSED_BYTES, MAX_PDF_OUTPUT_BYTES);
+    budget.charge_decompressed(load_decompressed_bytes)?;
+    let mut caches = DocumentCaches::default();
     let mut raw_pages = Vec::with_capacity(page_map.len());
     for (page_num, page_id) in page_map {
-        let outcome = extract_raw_page(&doc, page_id, &mut budget)?;
+        let outcome = extract_raw_page(&doc, page_id, &mut budget, &mut caches)?;
         raw_pages.push((page_num, outcome));
     }
 
@@ -234,7 +254,7 @@ pub fn validate_pdf_convert_formats(
     }
     if !fields.is_empty() {
         return Err(incompatible_pdf_format(
-            "CSS/XPath `fields` apply only to HTML documents; omit `fields` for PDF inputs.",
+            "CSS `fields` apply only to HTML documents; omit `fields` for PDF inputs.",
         ));
     }
     if formats.links == Some(true)
@@ -417,25 +437,173 @@ pub(super) fn is_limit_error(err: &LopdfError) -> bool {
     )
 }
 
-pub(super) struct ParseBudget {
+pub(super) struct CountingSink(pub(super) usize);
+
+impl Write for CountingSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LoadObjStmState {
     remaining_decompressed: usize,
-    remaining_output: usize,
+    charged_decompressed: usize,
+    objstm_count: usize,
+    exceeded: bool,
+}
+
+impl LoadObjStmState {
+    const fn new(max_decompressed: usize) -> Self {
+        Self {
+            remaining_decompressed: max_decompressed,
+            charged_decompressed: 0,
+            objstm_count: 0,
+            exceeded: false,
+        }
+    }
+}
+
+thread_local! {
+    static LOAD_OBJSTM_STATE: Cell<Option<LoadObjStmState>> = const { Cell::new(None) };
+}
+
+struct LoadObjStmGuard;
+
+impl LoadObjStmGuard {
+    fn install(max_decompressed: usize) -> Self {
+        LOAD_OBJSTM_STATE.with(|cell| cell.set(Some(LoadObjStmState::new(max_decompressed))));
+        Self
+    }
+
+    fn finish(self) -> LoadObjStmState {
+        let state = LOAD_OBJSTM_STATE
+            .with(|cell| cell.replace(None))
+            .unwrap_or_else(|| LoadObjStmState::new(0));
+        std::mem::forget(self);
+        state
+    }
+}
+
+impl Drop for LoadObjStmGuard {
+    fn drop(&mut self) {
+        LOAD_OBJSTM_STATE.with(|cell| cell.set(None));
+    }
+}
+
+/// `lopdf` load filter enforcing an aggregate `ObjStm` decompression and count
+/// budget across the document before `lopdf` decompresses each `ObjStm`.
+fn enforce_objstm_load_budget(id: (u32, u16), obj: &mut Object) -> Option<((u32, u16), Object)> {
+    let mut state = LOAD_OBJSTM_STATE.with(Cell::get)?;
+    if state.exceeded {
+        return None;
+    }
+
+    if let Object::Stream(stream) = obj {
+        if stream.dict.has_type(b"ObjStm") {
+            if state.objstm_count >= MAX_PDF_OBJSTM_COUNT {
+                state.exceeded = true;
+                LOAD_OBJSTM_STATE.with(|cell| cell.set(Some(state)));
+                return None;
+            }
+            state.objstm_count += 1;
+
+            let stream_bytes = if stream.is_compressed() {
+                let mut sink = CountingSink(0);
+                match stream.decompress_to_writer(&mut sink, state.remaining_decompressed) {
+                    Ok(len) => Some(len),
+                    Err(err) if is_limit_error(&err) => {
+                        state.exceeded = true;
+                        LOAD_OBJSTM_STATE.with(|cell| cell.set(Some(state)));
+                        return None;
+                    }
+                    // Non-limit corrupt ObjStm errors are left to lopdf's loader.
+                    Err(_) => None,
+                }
+            } else {
+                Some(stream.content.len())
+            };
+
+            if let Some(bytes) = stream_bytes {
+                if bytes > state.remaining_decompressed {
+                    state.exceeded = true;
+                    LOAD_OBJSTM_STATE.with(|cell| cell.set(Some(state)));
+                    return None;
+                }
+                state.remaining_decompressed -= bytes;
+                state.charged_decompressed += bytes;
+            }
+            LOAD_OBJSTM_STATE.with(|cell| cell.set(Some(state)));
+        }
+        // Top-level `Object::Stream` hits only `filter_func(id, &mut obj).is_none()`,
+        // which discards the returned `Object` and keeps `obj` in place (avoiding
+        // cloning large streams). PDF 1.7 forbids streams inside `ObjStm`.
+        return Some((id, Object::Null));
+    }
+
+    Some((id, obj.clone()))
+}
+
+fn load_pdf_bounded(bytes: &[u8]) -> Result<(Document, usize), ConvertError> {
+    let options = LoadOptions {
+        max_decompressed_size: Some(MAX_PDF_LOAD_STREAM_BYTES),
+        filter: Some(enforce_objstm_load_budget),
+        ..LoadOptions::default()
+    };
+    let guard = LoadObjStmGuard::install(MAX_PDF_DECOMPRESSED_BYTES);
+    let loaded = Document::load_mem_with_options(bytes, options);
+    let state = guard.finish();
+
+    if state.exceeded {
+        return Err(ConvertError::Invalid {
+            reason: ConvertInvalidReason::LimitExceeded,
+            detail: format!(
+                "PDF object streams exceeded aggregate safety budget ({MAX_PDF_DECOMPRESSED_BYTES} bytes / {MAX_PDF_OBJSTM_COUNT} object streams)"
+            ),
+            fix: "Supply a smaller or less deeply compressed PDF.".to_owned(),
+        });
+    }
+
+    let doc = loaded.map_err(|err| map_load_error(&err))?;
+    Ok((doc, state.charged_decompressed))
+}
+
+pub(super) struct ParseBudget {
+    decompressed: usize,
+    output: usize,
+    raw_text: usize,
+    spans: usize,
+    xobject_invocations: usize,
+    operations: usize,
 }
 
 impl ParseBudget {
     const fn new(max_decompressed: usize, max_output: usize) -> Self {
         Self {
-            remaining_decompressed: max_decompressed,
-            remaining_output: max_output,
+            decompressed: max_decompressed,
+            output: max_output,
+            raw_text: max_output,
+            spans: MAX_PDF_SPANS,
+            xobject_invocations: MAX_PDF_XOBJECT_INVOCATIONS,
+            operations: MAX_PDF_OPERATIONS,
         }
     }
 
     pub(super) const fn remaining_decompressed(&self) -> usize {
-        self.remaining_decompressed
+        self.decompressed
+    }
+
+    pub(super) const fn remaining_raw_text(&self) -> usize {
+        self.raw_text
     }
 
     pub(super) fn charge_decompressed(&mut self, bytes: usize) -> Result<(), ConvertError> {
-        if bytes > self.remaining_decompressed {
+        if bytes > self.decompressed {
             return Err(ConvertError::Invalid {
                 reason: ConvertInvalidReason::LimitExceeded,
                 detail: format!(
@@ -444,19 +612,68 @@ impl ParseBudget {
                 fix: "Supply a smaller PDF within the decompression safety budget.".to_owned(),
             });
         }
-        self.remaining_decompressed -= bytes;
+        self.decompressed -= bytes;
         Ok(())
     }
 
-    fn charge_output(&mut self, bytes: usize) -> Result<(), ConvertError> {
-        if bytes > self.remaining_output {
+    pub(super) fn charge_xobject_invocation(&mut self) -> Result<(), ConvertError> {
+        if self.xobject_invocations == 0 {
+            return Err(ConvertError::Invalid {
+                reason: ConvertInvalidReason::LimitExceeded,
+                detail: format!(
+                    "PDF Form XObject invocations exceeded {MAX_PDF_XOBJECT_INVOCATIONS} limit"
+                ),
+                fix: "Supply a PDF without excessive or recursive Form XObject expansion."
+                    .to_owned(),
+            });
+        }
+        self.xobject_invocations -= 1;
+        Ok(())
+    }
+
+    pub(super) fn charge_operations(&mut self, count: usize) -> Result<(), ConvertError> {
+        if count > self.operations {
+            return Err(ConvertError::Invalid {
+                reason: ConvertInvalidReason::LimitExceeded,
+                detail: format!(
+                    "PDF content-stream operations exceeded {MAX_PDF_OPERATIONS} limit"
+                ),
+                fix: "Supply a simpler PDF within the content-stream safety budget.".to_owned(),
+            });
+        }
+        self.operations -= count;
+        Ok(())
+    }
+
+    pub(super) fn charge_span(&mut self, text_bytes: usize) -> Result<(), ConvertError> {
+        if self.spans == 0 {
+            return Err(ConvertError::Invalid {
+                reason: ConvertInvalidReason::LimitExceeded,
+                detail: format!("PDF extracted text spans exceeded {MAX_PDF_SPANS} limit"),
+                fix: "Supply a smaller PDF within the extracted text span budget.".to_owned(),
+            });
+        }
+        if text_bytes > self.raw_text {
             return Err(ConvertError::Invalid {
                 reason: ConvertInvalidReason::LimitExceeded,
                 detail: format!("PDF extracted text exceeded {MAX_PDF_OUTPUT_BYTES} bytes"),
                 fix: "Supply a smaller PDF within the extracted text budget.".to_owned(),
             });
         }
-        self.remaining_output -= bytes;
+        self.spans -= 1;
+        self.raw_text -= text_bytes;
+        Ok(())
+    }
+
+    fn charge_output(&mut self, bytes: usize) -> Result<(), ConvertError> {
+        if bytes > self.output {
+            return Err(ConvertError::Invalid {
+                reason: ConvertInvalidReason::LimitExceeded,
+                detail: format!("PDF extracted text exceeded {MAX_PDF_OUTPUT_BYTES} bytes"),
+                fix: "Supply a smaller PDF within the extracted text budget.".to_owned(),
+            });
+        }
+        self.output -= bytes;
         Ok(())
     }
 }

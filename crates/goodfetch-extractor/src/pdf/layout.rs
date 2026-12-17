@@ -48,14 +48,13 @@ pub(super) fn build_layout_blocks(
         return Vec::new();
     }
 
-    // Sort top-to-bottom (y ascending), then left-to-right (x ascending).
+    // Sort by a strict total order (y ascending, then x ascending) so `sort_by`
+    // can never violate transitivity on staggered baselines; line bucketing and
+    // per-line x sorting happen in a separate pass below.
     visible.sort_by(|a, b| {
-        let y_tol = (a.font_size_pt.min(b.font_size_pt) * 0.45).max(2.0);
-        if (a.top_y_pt - b.top_y_pt).abs() <= y_tol {
-            a.x_pt.total_cmp(&b.x_pt)
-        } else {
-            a.top_y_pt.total_cmp(&b.top_y_pt)
-        }
+        a.top_y_pt
+            .total_cmp(&b.top_y_pt)
+            .then_with(|| a.x_pt.total_cmp(&b.x_pt))
     });
 
     let lines = merge_spans_into_lines(visible);
@@ -71,36 +70,58 @@ pub(super) fn build_layout_blocks(
 }
 
 fn merge_spans_into_lines(visible: Vec<&TextSpan>) -> Vec<TextLine> {
-    let mut lines: Vec<TextLine> = Vec::new();
+    let mut bands: Vec<(f64, f64, Vec<&TextSpan>)> = Vec::new();
     for span in visible {
-        let span_text = normalize_span_text(&span.text);
-        if span_text.is_empty() {
-            continue;
-        }
-        let span_right = span.x_pt + span.width_pt;
-        if let Some(last) = lines.last_mut() {
-            let y_tol = (last.font_size_pt.min(span.font_size_pt) * 0.45).max(2.0);
-            if (span.top_y_pt - last.top_y_pt).abs() <= y_tol && span.x_pt >= last.x_pt - 2.0 {
-                let gap = span.x_pt - last.right_pt;
-                let needs_space = gap > (span.font_size_pt * 0.18).max(1.5)
-                    && !last.text.ends_with(' ')
-                    && !span_text.starts_with(' ');
-                if needs_space {
-                    last.text.push(' ');
-                }
-                last.text.push_str(&span_text);
-                last.right_pt = last.right_pt.max(span_right);
-                last.font_size_pt = last.font_size_pt.max(span.font_size_pt);
+        if let Some((anchor_y, min_font, band)) = bands.last_mut() {
+            let y_tol = (min_font.min(span.font_size_pt) * 0.45).max(2.0);
+            if (span.top_y_pt - *anchor_y).abs() <= y_tol {
+                *min_font = min_font.min(span.font_size_pt);
+                band.push(span);
                 continue;
             }
         }
-        lines.push(TextLine {
-            x_pt: span.x_pt,
-            top_y_pt: span.top_y_pt,
-            right_pt: span_right,
-            font_size_pt: span.font_size_pt,
-            text: span_text,
+        bands.push((span.top_y_pt, span.font_size_pt, vec![span]));
+    }
+
+    let mut lines: Vec<TextLine> = Vec::with_capacity(bands.len());
+    for (_, _, mut band) in bands {
+        band.sort_by(|a, b| {
+            a.x_pt
+                .total_cmp(&b.x_pt)
+                .then_with(|| a.top_y_pt.total_cmp(&b.top_y_pt))
         });
+
+        let mut current: Option<TextLine> = None;
+        for span in band {
+            let span_text = normalize_span_text(&span.text);
+            if span_text.is_empty() {
+                continue;
+            }
+            let span_right = span.x_pt + span.width_pt;
+            if let Some(line) = current.as_mut() {
+                let gap = span.x_pt - line.right_pt;
+                let needs_space = gap > (span.font_size_pt * 0.18).max(1.5)
+                    && !line.text.ends_with(' ')
+                    && !span_text.starts_with(' ');
+                if needs_space {
+                    line.text.push(' ');
+                }
+                line.text.push_str(&span_text);
+                line.right_pt = line.right_pt.max(span_right);
+                line.font_size_pt = line.font_size_pt.max(span.font_size_pt);
+            } else {
+                current = Some(TextLine {
+                    x_pt: span.x_pt,
+                    top_y_pt: span.top_y_pt,
+                    right_pt: span_right,
+                    font_size_pt: span.font_size_pt,
+                    text: span_text,
+                });
+            }
+        }
+        if let Some(line) = current {
+            lines.push(line);
+        }
     }
     lines
 }

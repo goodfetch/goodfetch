@@ -178,7 +178,7 @@ fn cli_convert_file_and_stdin_offline_no_persistence_and_remote_notice() {
         "stderr must explicitly name remote transfer before sending: {remote_stderr}"
     );
 
-    // 4. Oversized input and unresolved encoding fail cleanly.
+    // 4. Oversized input (both stdin and local file) and unresolved encoding fail cleanly.
     let oversized_out = run_collie_convert(
         &env,
         &["convert", "-", "--attached", "--max-bytes", "8", "--json"],
@@ -188,6 +188,60 @@ fn cli_convert_file_and_stdin_offline_no_persistence_and_remote_notice() {
     assert!(!oversized_out.status.success());
     let oversized_json: Value = serde_json::from_slice(&oversized_out.stdout).unwrap();
     assert_eq!(oversized_json["error"]["code"], "response_limit_exceeded");
+
+    let oversized_file_out = run_collie_convert(
+        &env,
+        &[
+            "convert",
+            html_path.to_str().unwrap(),
+            "--attached",
+            "--max-bytes",
+            "8",
+            "--json",
+        ],
+        None,
+        &[],
+    );
+    assert!(!oversized_file_out.status.success());
+    let oversized_file_json: Value = serde_json::from_slice(&oversized_file_out.stdout).unwrap();
+    assert_eq!(
+        oversized_file_json["error"]["code"],
+        "response_limit_exceeded"
+    );
+
+    // 5. Offline zero-egress check: external subresources on a local listener receive 0 hits.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind local listener");
+    listener
+        .set_nonblocking(true)
+        .expect("set listener nonblocking");
+    let addr = listener.local_addr().expect("listener addr");
+    let external_html = format!(
+        "<!doctype html><html><head><link rel=\"stylesheet\" href=\"http://{addr}/s.css\"></head><body><article><p>Offline</p><img src=\"http://{addr}/p.png\" alt=\"x\"></article></body></html>"
+    );
+    let offline_out = run_collie_convert(
+        &env,
+        &[
+            "convert",
+            "-",
+            "--attached",
+            "--format",
+            "markdown",
+            "--format",
+            "images",
+            "--json",
+        ],
+        Some(external_html.as_bytes()),
+        &[],
+    );
+    assert!(
+        offline_out.status.success(),
+        "offline convert failed: stderr={}",
+        String::from_utf8_lossy(&offline_out.stderr)
+    );
+    assert!(
+        matches!(listener.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "offline document.convert must make zero network connections to external subresources"
+    );
 
     let unresolved_out = run_collie_convert(
         &env,

@@ -80,7 +80,7 @@ pub(super) fn run(
         }
     };
 
-    let (raw_bytes, filename) = match read_input(args.file.as_ref()) {
+    let (raw_bytes, filename) = match read_input(args.file.as_ref(), args.max_bytes) {
         Ok(read) => read,
         Err(message) => {
             output::note(&format!("error: {message}"));
@@ -165,18 +165,35 @@ fn announce_engine_and_transfer(choice: Choice, machine: &Machine<'_>, byte_len:
     clippy::disallowed_methods,
     reason = "the CLI reads the caller's input file or stdin before starting the engine call (ADR 0060)"
 )]
-fn read_input(file: Option<&PathBuf>) -> Result<(Vec<u8>, Option<String>), String> {
-    let from_stdin = file.is_none_or(|path| path.as_os_str() == "-");
-    if from_stdin {
+fn read_input(
+    file: Option<&PathBuf>,
+    max_bytes: Option<u64>,
+) -> Result<(Vec<u8>, Option<String>), String> {
+    let read_bounded = |reader: &mut dyn std::io::Read, label: &str| -> Result<Vec<u8>, String> {
         let mut buf = Vec::new();
-        std::io::stdin()
-            .read_to_end(&mut buf)
-            .map_err(|err| format!("failed to read stdin: {err}"))?;
+        match max_bytes {
+            // Read at most `max_bytes + 1` locally so oversized inputs avoid
+            // unbounded RAM/Base64 allocation while still letting the engine
+            // emit the canonical `response_limit_exceeded` error.
+            Some(limit) => reader
+                .take(limit.saturating_add(1))
+                .read_to_end(&mut buf)
+                .map_err(|err| format!("failed to read {label}: {err}"))?,
+            None => reader
+                .read_to_end(&mut buf)
+                .map_err(|err| format!("failed to read {label}: {err}"))?,
+        };
+        Ok(buf)
+    };
+
+    let Some(path) = file.filter(|path| path.as_os_str() != "-") else {
+        let mut stdin = std::io::stdin();
+        let buf = read_bounded(&mut stdin, "stdin")?;
         return Ok((buf, None));
-    }
-    let path = file.expect("invariant: checked non-stdin file path");
-    let bytes =
-        std::fs::read(path).map_err(|err| format!("failed to read `{}`: {err}", path.display()))?;
+    };
+    let mut handle = std::fs::File::open(path)
+        .map_err(|err| format!("failed to read `{}`: {err}", path.display()))?;
+    let bytes = read_bounded(&mut handle, &format!("`{}`", path.display()))?;
     let filename = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned());

@@ -1,13 +1,25 @@
 //! Bounded PDF content-stream interpreter and strict stream decompression.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 
 use goodfetch_protocol::convert::ConvertInvalidReason;
 use lopdf::content::Content;
 use lopdf::{Dictionary, Document, Encoding, Object, ObjectId};
 
-use super::{ParseBudget, is_limit_error};
+use super::{CountingSink, MAX_PDF_OUTPUT_BYTES, ParseBudget, is_limit_error};
 use crate::convert_error::ConvertError;
+
+/// Per-document caches so shared font `ToUnicode` `CMaps` and Form `XObject`
+/// streams are decompressed and parsed at most once across pages and nested
+/// Form invocations.
+#[derive(Default)]
+pub(super) struct DocumentCaches<'a> {
+    font_encodings: HashMap<ObjectId, Option<Rc<Encoding<'a>>>>,
+    form_contents: HashMap<ObjectId, Result<Rc<Content>, String>>,
+}
+
+type FontMap<'a> = BTreeMap<Vec<u8>, Rc<Encoding<'a>>>;
 
 /// Maximum Form `XObject` nesting depth while walking a page content stream.
 const MAX_XOBJECT_DEPTH: usize = 8;
@@ -32,10 +44,11 @@ pub(super) enum RawPageOutcome {
     Unreadable(String),
 }
 
-pub(super) fn extract_raw_page(
-    doc: &Document,
+pub(super) fn extract_raw_page<'a>(
+    doc: &'a Document,
     page_id: ObjectId,
     budget: &mut ParseBudget,
+    caches: &mut DocumentCaches<'a>,
 ) -> Result<RawPageOutcome, ConvertError> {
     let Ok(page_dict) = doc.get_dictionary(page_id) else {
         return Ok(RawPageOutcome::Unreadable(
@@ -62,13 +75,14 @@ pub(super) fn extract_raw_page(
         ));
     };
 
-    let font_encodings = load_page_font_encodings(doc, page_id, budget)?;
+    let font_encodings = load_page_font_encodings(doc, page_id, budget, caches)?;
     let xobjects = collect_page_xobjects(doc, page_id);
 
     let mut ctx = StreamInterpreter {
         doc,
         page_height,
         budget,
+        caches,
         spans: Vec::new(),
         has_visual_content: false,
         depth: 0,
@@ -235,28 +249,18 @@ fn load_page_font_encodings<'a>(
     doc: &'a Document,
     page_id: ObjectId,
     budget: &mut ParseBudget,
-) -> Result<BTreeMap<Vec<u8>, Encoding<'a>>, ConvertError> {
+    caches: &mut DocumentCaches<'a>,
+) -> Result<FontMap<'a>, ConvertError> {
     let mut out = BTreeMap::new();
-    let Ok(fonts) = doc.get_page_fonts(page_id) else {
+    let Ok((maybe_dict, resource_ids)) = doc.get_page_resources(page_id) else {
         return Ok(out);
     };
-    for (name, font_dict) in fonts {
-        match font_dict.get_font_encoding_with_limit(doc, budget.remaining_decompressed()) {
-            Ok(encoding) => {
-                out.insert(name, encoding);
-            }
-            Err(err) => {
-                if is_limit_error(&err) {
-                    return Err(ConvertError::Invalid {
-                        reason: ConvertInvalidReason::LimitExceeded,
-                        detail: format!("PDF font encoding stream exceeded limit: {err}"),
-                        fix: "Supply a smaller PDF within the decompression safety budget."
-                            .to_owned(),
-                    });
-                }
-                // Non-limit font encoding parse failures fall back to the default PDF encoding.
-                drop(err);
-            }
+    if let Some(dict) = maybe_dict {
+        load_dict_font_encodings_into(doc, dict, budget, caches, &mut out)?;
+    }
+    for id in resource_ids {
+        if let Ok(dict) = doc.get_dictionary(id) {
+            load_dict_font_encodings_into(doc, dict, budget, caches, &mut out)?;
         }
     }
     Ok(out)
@@ -266,37 +270,99 @@ fn load_dict_font_encodings<'a>(
     doc: &'a Document,
     resources: &'a Dictionary,
     budget: &mut ParseBudget,
-) -> Result<BTreeMap<Vec<u8>, Encoding<'a>>, ConvertError> {
+    caches: &mut DocumentCaches<'a>,
+) -> Result<FontMap<'a>, ConvertError> {
     let mut out = BTreeMap::new();
+    load_dict_font_encodings_into(doc, resources, budget, caches, &mut out)?;
+    Ok(out)
+}
+
+fn load_dict_font_encodings_into<'a>(
+    doc: &'a Document,
+    resources: &'a Dictionary,
+    budget: &mut ParseBudget,
+    caches: &mut DocumentCaches<'a>,
+    out: &mut FontMap<'a>,
+) -> Result<(), ConvertError> {
     let Ok(font_obj) = resources.get(b"Font") else {
-        return Ok(out);
+        return Ok(());
     };
     let Ok(font_dict) = resolve_dictionary(doc, font_obj) else {
-        return Ok(out);
+        return Ok(());
     };
     for (name, entry) in font_dict {
-        let Ok(dict) = resolve_dictionary(doc, entry) else {
+        if out.contains_key(name) {
             continue;
-        };
-        match dict.get_font_encoding_with_limit(doc, budget.remaining_decompressed()) {
-            Ok(encoding) => {
-                out.insert(name.clone(), encoding);
+        }
+        let resolved = match entry {
+            Object::Reference(font_id) => {
+                if let Some(cached) = caches.font_encodings.get(font_id) {
+                    cached.clone()
+                } else {
+                    let loaded = match doc.get_dictionary(*font_id) {
+                        Ok(dict) => load_single_font_encoding(doc, dict, budget)?,
+                        Err(_) => None,
+                    };
+                    caches.font_encodings.insert(*font_id, loaded.clone());
+                    loaded
+                }
             }
-            Err(err) => {
-                if is_limit_error(&err) {
+            Object::Dictionary(dict) => load_single_font_encoding(doc, dict, budget)?,
+            _ => None,
+        };
+        if let Some(encoding) = resolved {
+            out.insert(name.clone(), encoding);
+        }
+    }
+    Ok(())
+}
+
+/// Charges any `/ToUnicode` `CMap` stream decompression against `budget` before
+/// delegating font encoding resolution to `lopdf`.
+fn load_single_font_encoding<'a>(
+    doc: &'a Document,
+    font_dict: &'a Dictionary,
+    budget: &mut ParseBudget,
+) -> Result<Option<Rc<Encoding<'a>>>, ConvertError> {
+    let limit_before = budget.remaining_decompressed();
+    if let Ok(cmap_stream) = font_dict
+        .get_deref(b"ToUnicode", doc)
+        .and_then(Object::as_stream)
+    {
+        let cmap_len = if cmap_stream.is_compressed() {
+            let mut sink = CountingSink(0);
+            match cmap_stream.decompress_to_writer(&mut sink, limit_before) {
+                Ok(decompressed_len) => Some(decompressed_len),
+                Err(err) if is_limit_error(&err) => {
                     return Err(ConvertError::Invalid {
                         reason: ConvertInvalidReason::LimitExceeded,
-                        detail: format!("PDF XObject font encoding exceeded limit: {err}"),
+                        detail: format!("PDF font ToUnicode CMap exceeded limit: {err}"),
                         fix: "Supply a smaller PDF within the decompression safety budget."
                             .to_owned(),
                     });
                 }
-                // Non-limit font encoding parse failures fall back to the default PDF encoding.
-                drop(err);
+                // Non-limit CMap decompression failures fall through to lopdf's
+                // `/Encoding` fallback.
+                Err(_) => None,
             }
+        } else {
+            Some(cmap_stream.content.len())
+        };
+        if let Some(decompressed_len) = cmap_len {
+            budget.charge_decompressed(decompressed_len)?;
         }
     }
-    Ok(out)
+
+    match font_dict.get_font_encoding_with_limit(doc, limit_before) {
+        Ok(encoding) => Ok(Some(Rc::new(encoding))),
+        Err(err) if is_limit_error(&err) => Err(ConvertError::Invalid {
+            reason: ConvertInvalidReason::LimitExceeded,
+            detail: format!("PDF font encoding stream exceeded limit: {err}"),
+            fix: "Supply a smaller PDF within the decompression safety budget.".to_owned(),
+        }),
+        // Non-limit font encoding parse failures fall back to the default PDF encoding.
+        Err(_) => Ok(None),
+    }
 }
 
 fn collect_page_xobjects(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, ObjectId> {
@@ -474,23 +540,26 @@ impl GraphicsState {
     }
 }
 
-struct StreamInterpreter<'a, 'b> {
+struct StreamInterpreter<'a, 'b, 'c> {
     doc: &'a Document,
     page_height: f64,
     budget: &'b mut ParseBudget,
+    caches: &'c mut DocumentCaches<'a>,
     spans: Vec<TextSpan>,
     has_visual_content: bool,
     depth: usize,
 }
 
-impl<'a> StreamInterpreter<'a, '_> {
+impl<'a> StreamInterpreter<'a, '_, '_> {
     fn interpret(
         &mut self,
         operations: &[lopdf::content::Operation],
-        fonts: &BTreeMap<Vec<u8>, Encoding<'a>>,
+        fonts: &FontMap<'a>,
         xobjects: &BTreeMap<Vec<u8>, ObjectId>,
         initial_ctm: Matrix,
     ) -> Result<Result<(), String>, ConvertError> {
+        self.budget.charge_operations(operations.len())?;
+
         let mut stack: Vec<GraphicsState> = Vec::new();
         let mut gs = GraphicsState::new(initial_ctm);
         let mut tm = Matrix::IDENTITY;
@@ -521,12 +590,13 @@ impl<'a> StreamInterpreter<'a, '_> {
                     apply_text_state_operator(op, &mut gs, &mut tm, &mut tlm);
                 }
                 "Tj" | "'" | "\"" | "TJ" => {
-                    self.apply_text_show_operator(op, &gs, &mut tm, &mut tlm, fonts);
+                    self.apply_text_show_operator(op, &gs, &mut tm, &mut tlm, fonts)?;
                 }
                 "Do" => {
                     if let Some(Ok(name)) = op.operands.first().map(Object::as_name)
                         && let Some(&xobj_id) = xobjects.get(name)
-                        && let Err(detail) = self.invoke_xobject(xobj_id, gs.ctm, fonts)?
+                        && let Err(detail) =
+                            self.invoke_xobject(xobj_id, gs.ctm, fonts, xobjects)?
                     {
                         return Ok(Err(detail));
                     }
@@ -548,13 +618,13 @@ impl<'a> StreamInterpreter<'a, '_> {
         gs: &GraphicsState,
         tm: &mut Matrix,
         tlm: &mut Matrix,
-        fonts: &BTreeMap<Vec<u8>, Encoding<'a>>,
-    ) {
+        fonts: &FontMap<'a>,
+    ) -> Result<(), ConvertError> {
         match op.operator.as_str() {
             "Tj" => {
                 if let Some(Object::String(bytes, _)) = op.operands.first() {
                     let decoded = decode_pdf_text(bytes, gs.font_name.as_deref(), fonts);
-                    self.push_span(gs, tm, decoded);
+                    self.push_span(gs, tm, decoded)?;
                 }
             }
             "'" => {
@@ -562,7 +632,7 @@ impl<'a> StreamInterpreter<'a, '_> {
                 *tm = *tlm;
                 if let Some(Object::String(bytes, _)) = op.operands.first() {
                     let decoded = decode_pdf_text(bytes, gs.font_name.as_deref(), fonts);
-                    self.push_span(gs, tm, decoded);
+                    self.push_span(gs, tm, decoded)?;
                 }
             }
             "\"" => {
@@ -570,23 +640,31 @@ impl<'a> StreamInterpreter<'a, '_> {
                 *tm = *tlm;
                 if let Some(Object::String(bytes, _)) = op.operands.get(2) {
                     let decoded = decode_pdf_text(bytes, gs.font_name.as_deref(), fonts);
-                    self.push_span(gs, tm, decoded);
+                    self.push_span(gs, tm, decoded)?;
                 }
             }
             "TJ" => {
                 if let Some(Object::Array(items)) = op.operands.first() {
-                    let text = decode_tj_array(items, gs.font_name.as_deref(), fonts);
-                    self.push_span(gs, tm, text);
+                    let text = decode_tj_array(items, gs.font_name.as_deref(), fonts, self.budget)?;
+                    self.push_span(gs, tm, text)?;
                 }
             }
             _ => {}
         }
+        Ok(())
     }
 
-    fn push_span(&mut self, gs: &GraphicsState, tm: &mut Matrix, text: String) {
+    fn push_span(
+        &mut self,
+        gs: &GraphicsState,
+        tm: &mut Matrix,
+        text: String,
+    ) -> Result<(), ConvertError> {
         if text.is_empty() {
-            return;
+            return Ok(());
         }
+        self.budget.charge_span(text.len())?;
+
         let world = tm.mul(gs.ctm);
         let eff_size = (gs.font_size * world.scale_y()).clamp(1.0, 200.0);
         let char_count = f64::from(u32::try_from(text.chars().count()).unwrap_or(u32::MAX));
@@ -605,13 +683,15 @@ impl<'a> StreamInterpreter<'a, '_> {
         let advance_text_space = char_count * gs.font_size * 0.52 * gs.horizontal_scale;
         tm.e += advance_text_space * tm.a;
         tm.f += advance_text_space * tm.b;
+        Ok(())
     }
 
     fn invoke_xobject(
         &mut self,
         xobj_id: ObjectId,
         ctm: Matrix,
-        parent_fonts: &BTreeMap<Vec<u8>, Encoding<'a>>,
+        parent_fonts: &FontMap<'a>,
+        parent_xobjects: &BTreeMap<Vec<u8>, ObjectId>,
     ) -> Result<Result<(), String>, ConvertError> {
         let Ok(Object::Stream(stream)) = self.doc.get_object(xobj_id) else {
             return Ok(Ok(()));
@@ -627,18 +707,30 @@ impl<'a> StreamInterpreter<'a, '_> {
                 Ok(Ok(()))
             }
             Some(b"Form") => {
+                self.budget.charge_xobject_invocation()?;
                 if self.depth >= MAX_XOBJECT_DEPTH {
                     return Ok(Ok(()));
                 }
-                let data = match decompress_stream_strict(stream, self.budget)? {
-                    Ok(data) => data,
-                    Err(detail) => return Ok(Err(detail)),
+
+                let content = if let Some(cached) = self.caches.form_contents.get(&xobj_id) {
+                    match cached {
+                        Ok(content) => Rc::clone(content),
+                        Err(detail) => return Ok(Err(detail.clone())),
+                    }
+                } else {
+                    let decoded = match decompress_stream_strict(stream, self.budget)? {
+                        Ok(data) => Content::decode(&data)
+                            .map(Rc::new)
+                            .map_err(|_| "Form XObject content stream failed to decode".to_owned()),
+                        Err(detail) => Err(detail),
+                    };
+                    self.caches.form_contents.insert(xobj_id, decoded.clone());
+                    match decoded {
+                        Ok(content) => content,
+                        Err(detail) => return Ok(Err(detail)),
+                    }
                 };
-                let Ok(content) = Content::decode(&data) else {
-                    return Ok(Err(
-                        "Form XObject content stream failed to decode".to_owned()
-                    ));
-                };
+
                 let form_matrix = stream
                     .dict
                     .get(b"Matrix")
@@ -653,16 +745,29 @@ impl<'a> StreamInterpreter<'a, '_> {
                 if let Ok(res_obj) = stream.dict.get(b"Resources")
                     && let Ok(res_dict) = resolve_dictionary(self.doc, res_obj)
                 {
-                    form_fonts = load_dict_font_encodings(self.doc, res_dict, self.budget)?;
+                    form_fonts =
+                        load_dict_font_encodings(self.doc, res_dict, self.budget, self.caches)?;
                     collect_xobjects_from_resources(self.doc, res_dict, &mut form_xobjects);
                 }
 
+                // Inherit parent `/Font` and `/XObject` resources when the Form
+                // omits `/Resources` or defines only a subset (PDF 1.7 §8.10.2).
+                let merged_fonts = (!form_fonts.is_empty()).then(|| {
+                    let mut merged = parent_fonts.clone();
+                    merged.extend(form_fonts);
+                    merged
+                });
+                let merged_xobjects = (!form_xobjects.is_empty()).then(|| {
+                    let mut merged = parent_xobjects.clone();
+                    merged.extend(form_xobjects);
+                    merged
+                });
+                let active_fonts = merged_fonts.as_ref().unwrap_or(parent_fonts);
+                let active_xobjects = merged_xobjects.as_ref().unwrap_or(parent_xobjects);
+
                 self.depth += 1;
-                let res = if form_fonts.is_empty() {
-                    self.interpret(&content.operations, parent_fonts, &form_xobjects, next_ctm)
-                } else {
-                    self.interpret(&content.operations, &form_fonts, &form_xobjects, next_ctm)
-                };
+                let res =
+                    self.interpret(&content.operations, active_fonts, active_xobjects, next_ctm);
                 self.depth -= 1;
                 res
             }
@@ -738,8 +843,10 @@ fn apply_text_state_operator(
 fn decode_tj_array(
     items: &[Object],
     font_name: Option<&[u8]>,
-    fonts: &BTreeMap<Vec<u8>, Encoding<'_>>,
-) -> String {
+    fonts: &FontMap<'_>,
+    budget: &ParseBudget,
+) -> Result<String, ConvertError> {
+    let limit = budget.remaining_raw_text();
     let mut text = String::new();
     for item in items {
         match item {
@@ -754,18 +861,21 @@ fn decode_tj_array(
             }
             _ => {}
         }
+        if text.len() > limit {
+            return Err(ConvertError::Invalid {
+                reason: ConvertInvalidReason::LimitExceeded,
+                detail: format!("PDF extracted text exceeded {MAX_PDF_OUTPUT_BYTES} bytes"),
+                fix: "Supply a smaller PDF within the extracted text budget.".to_owned(),
+            });
+        }
     }
-    text
+    Ok(text)
 }
 
-fn decode_pdf_text(
-    bytes: &[u8],
-    font_name: Option<&[u8]>,
-    fonts: &BTreeMap<Vec<u8>, Encoding<'_>>,
-) -> String {
+fn decode_pdf_text(bytes: &[u8], font_name: Option<&[u8]>, fonts: &FontMap<'_>) -> String {
     if let Some(name) = font_name
         && let Some(encoding) = fonts.get(name)
-        && let Ok(decoded) = Document::decode_text(encoding, bytes)
+        && let Ok(decoded) = Document::decode_text(encoding.as_ref(), bytes)
     {
         return decoded;
     }

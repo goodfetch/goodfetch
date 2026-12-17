@@ -6119,7 +6119,7 @@
               }
             ],
             "default": null,
-            "description": "Named fields read from HTML (`name -> CSS selector or xpath:<expr>`)."
+            "description": "Named fields read from HTML (`name -> CSS selector`)."
           },
           "filename": {
             "default": null,

@@ -5759,7 +5759,7 @@
         },
         {
           "const": "invalid_field",
-          "description": "A named field selector or XPath expression is invalid.",
+          "description": "A named field CSS selector is invalid.",
           "type": "string"
         }
       ]
@@ -5806,7 +5806,7 @@
             "type": "string"
           },
           "arrived_in": "0.1",
-          "description": "Named fields read from HTML (`name -> CSS selector or xpath:<expr>`).",
+          "description": "Named fields read from HTML (`name -> CSS selector`).",
           "type": "object"
         },
         "filename": {

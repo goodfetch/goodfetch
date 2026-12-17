@@ -437,22 +437,32 @@ fn wildcard_content_types_keep_pdf_bytes_but_refuse_page_formats(
 ///
 /// Covers: `story:5-130`, `error:response_not_document`, `operation:page.goto`, `operation:response.body`
 #[rstest::rstest]
-#[case::http("http")]
-#[case::browser("browser")]
-fn a_handlers_own_goto_to_a_pdf_answers_its_response_and_body_and_no_document(#[case] tier: &str) {
+#[case::http("http", false)]
+#[case::browser("browser", false)]
+#[case::http_label_selects_pdf("http", true)]
+#[case::browser_label_selects_pdf("browser", true)]
+fn a_handlers_own_goto_to_a_pdf_answers_its_response_and_body_and_no_document(
+    #[case] tier: &str,
+    #[case] select_pdf: bool,
+) {
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     let mut engine = engine(&env);
-    let run_id = format!("goto-pdf-{tier}");
+    let run_id = format!("goto-pdf-{tier}-{select_pdf}");
     let index = proving_ground.url(FILES, "/files");
     let pdf = proving_ground.url(FILES, "/files/report.pdf");
+    let labels = if select_pdf {
+        json!({ "page": { "settings": { "crawl": { "content_types": ["text/html", "application/pdf"] } } } })
+    } else {
+        json!({ "page": {} })
+    };
 
     let mut seen = Vec::new();
     let finished = crawl_declaring(
         &mut engine,
         &run_id,
         &[json!({ "url": index, "label": "page" })],
-        &json!({ "page": {} }),
+        &labels,
         &on(&proving_ground, tier, &json!({})),
         &mut |inside: &mut Inside<'_>, handle: &Value| {
             let page_id = &handle["page_id"];

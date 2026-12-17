@@ -135,7 +135,7 @@ pub struct ConvertParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub formats: Option<ConvertFormats>,
-    /// Named fields read from HTML (`name -> CSS selector or xpath:<expr>`).
+    /// Named fields read from HTML (`name -> CSS selector`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub fields: BTreeMap<String, String>,
@@ -272,7 +272,7 @@ pub enum ConvertInvalidReason {
     UnreadableDocument,
     /// Document exceeded bounded parse, expansion, or page safety limits.
     LimitExceeded,
-    /// A named field selector or XPath expression is invalid.
+    /// A named field CSS selector is invalid.
     InvalidField,
 }
 

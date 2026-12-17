@@ -28,7 +28,7 @@ pub(crate) fn with_convert_handler(contribution: Contribution) -> Contribution {
 
 async fn handle(params: ConvertParams, context: &CallContext) -> Result<ConvertResult, CallError> {
     if context.is_cancelled() {
-        return Err(cancelled(context));
+        return Err(cancelled());
     }
 
     let configured_limit = context
@@ -93,7 +93,7 @@ async fn handle(params: ConvertParams, context: &CallContext) -> Result<ConvertR
     }
 
     if context.is_cancelled() {
-        return Err(cancelled(context));
+        return Err(cancelled());
     }
 
     let work = context.engine().counted_work().clone();
@@ -118,13 +118,14 @@ async fn handle(params: ConvertParams, context: &CallContext) -> Result<ConvertR
         .await;
 
     if context.is_cancelled() {
-        return Err(cancelled(context));
+        return Err(cancelled());
     }
 
     outcome.map_err(|err| map_convert_error(err, base_url_for_err.as_deref()))
 }
 
-fn cancelled(_context: &CallContext) -> CallError {
+/// `CallContext::is_cancelled` tracks the client's `$/cancel` token for this call.
+fn cancelled() -> CallError {
     CallError::from_wire(cancelled_call(
         CancelledBy::Client,
         "`document.convert` was cancelled.",

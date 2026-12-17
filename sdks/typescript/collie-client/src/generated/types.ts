@@ -5979,7 +5979,7 @@ export interface ConvertParams {
    */
   encoding?: string | null;
   /**
-   * Named fields read from HTML (`name -> CSS selector or xpath:<expr>`).
+   * Named fields read from HTML (`name -> CSS selector`).
    */
   fields?: {
     [k: string]: string;

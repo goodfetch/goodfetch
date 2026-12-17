@@ -1127,7 +1127,7 @@ Options:
       --bytes <BYTES>                Base64-encoded input bytes to convert offline
       --content-type <CONTENT_TYPE>  Optional declared `Content-Type` header (for example `text/html; charset=shift_jis` or `application/pdf`)
       --encoding <ENCODING>          Optional forced WHATWG encoding label applied after BOM and before header/meta declarations
-      --fields <FIELDS>              Named fields read from HTML (`name -> CSS selector or xpath:<expr>`)
+      --fields <FIELDS>              Named fields read from HTML (`name -> CSS selector`)
       --filename <FILENAME>          Optional filename hint used only for sniffing when `content_type` is absent; never opened on disk
       --color <WHEN>                 When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
       --formats <FORMATS>            Requested output formats; defaults to `markdown: true` when omitted and `fields` is empty

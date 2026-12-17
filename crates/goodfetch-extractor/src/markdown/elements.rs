@@ -753,6 +753,7 @@ pub(super) fn format_math_span_tracked<S: TrackSink>(
     raw_text: &str,
     segments: &[(usize, Option<NodeMeta>)],
     node_meta: Option<NodeMeta>,
+    end_node: NodeRef<'_>,
     sink: &S,
 ) -> (String, S::Buf) {
     let mut out = String::with_capacity(delim.len() * 2 + raw_text.len());
@@ -779,7 +780,7 @@ pub(super) fn format_math_span_tracked<S: TrackSink>(
             }
         }
         let close_start = delim_len + raw_text.len();
-        let end_meta = sink.max_ord(&mbuf, open_meta);
+        let end_meta = sink.closing_meta(end_node, &mbuf, open_meta);
         sink.push_span(&mut mbuf, close_start, close_start + delim_len, end_meta);
     }
     (out, mbuf)
@@ -801,7 +802,14 @@ pub(super) fn render_span<'a, S: TrackSink>(
         {
             collect_text_segments(tc, 0, child_ctx.inherited_meta, sink, &mut segments);
         }
-        return format_math_span_tracked(delim, &text, &segments, child_ctx.inherited_meta, sink);
+        return format_math_span_tracked(
+            delim,
+            &text,
+            &segments,
+            child_ctx.inherited_meta,
+            node,
+            sink,
+        );
     }
     let mut inner = String::new();
     let mut ibuf = sink.new_buf();

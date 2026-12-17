@@ -426,7 +426,18 @@ fn tracks_subtree_end(node: NodeRef<'_>) -> bool {
         let NodeData::Element(el) = &n.data else {
             return false;
         };
-        matches!(el.name.local.as_ref(), "thead" | "caption")
+        match el.name.local.as_ref() {
+            "thead" | "caption" => true,
+            "span" => {
+                el.attrs.len() == 1
+                    && el.attrs[0].name.local.as_ref() == "class"
+                    && matches!(
+                        el.attrs[0].value.as_ref(),
+                        "math math-inline" | "math math-display"
+                    )
+            }
+            _ => false,
+        }
     })
     .unwrap_or(false)
 }

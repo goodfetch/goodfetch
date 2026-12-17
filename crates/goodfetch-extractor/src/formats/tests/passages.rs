@@ -3626,3 +3626,319 @@ fn wrapping_extractor_remerges_text_nodes_after_stripping_injected_sentinels() {
         PassageRejectionReason::UnavailableContent
     );
 }
+
+/// Regression (R7 B1 / `adv_r7_01a/c/d`): `rs-trafilatura`'s `is_layout_table`
+/// excludes injected unavailable sentinel `<tr>`/`<td>`/`<th>` elements from
+/// row and cell counts so `{ markdown: true }` and
+/// `{ markdown: true, passages: true }` stay byte-identical with exact
+/// zero-width unavailable boundaries.
+#[test]
+fn trafilatura_layout_table_excludes_unavailable_sentinels_from_row_and_cell_counts() {
+    let traf_ctx = Context {
+        extractor: Chosen {
+            built_in: BuiltIn::Trafilatura,
+            attempts: Attempts::Retry,
+        }
+        .extractor(),
+        ..Context::default()
+    };
+    let md_only: FormatsRequest = serde_json::from_value(json!({ "markdown": true })).unwrap();
+    let req: FormatsRequest =
+        serde_json::from_value(json!({ "markdown": true, "passages": true })).unwrap();
+
+    // adv_r7_01a: 1 redacted <tr> + 1 surviving <tr> with 2 <td> cells.
+    let html_a = r#"<!doctype html><html><body><article>
+<p>Intro paragraph with enough words for trafilatura main content extraction to succeed cleanly.</p>
+<table>
+  <tr data-goodfetch-unavailable="Redacted row"><td>Secret A</td><td>Secret B</td></tr>
+  <tr><td>Visible cell A</td><td>Visible cell B</td></tr>
+</table>
+<p>Outro paragraph with enough words for trafilatura main content extraction to succeed cleanly.</p>
+</article></body></html>"#;
+    let plain_a = formats(&doc(html_a), &md_only, &traf_ctx);
+    let res_a = formats(&doc(html_a), &req, &traf_ctx);
+    assert_eq!(
+        res_a.markdown, plain_a.markdown,
+        "adv_r7_01a markdown diverged"
+    );
+    let md_a = res_a.markdown.as_deref().unwrap();
+    assert!(!md_a.contains("Secret"), "{md_a}");
+    let pass_a = res_a.passages.expect("passages a");
+    assert_eq!(pass_a.unavailable_ranges.len(), 1);
+    let u_a = &pass_a.unavailable_ranges[0];
+    assert_eq!(u_a.start, u_a.end);
+    let intro_a = pass_a
+        .passages
+        .iter()
+        .find(|p| p.excerpt.starts_with("Intro paragraph"))
+        .expect("intro a");
+    let visible_a = pass_a
+        .passages
+        .iter()
+        .find(|p| p.excerpt.contains("Visible cell A"))
+        .expect("visible a");
+    assert!(
+        u_a.start >= intro_a.citation.end && u_a.start <= visible_a.citation.start,
+        "adv_r7_01a boundary {u_a:?} must sit between intro and visible cell"
+    );
+    let mut cross_a = intro_a.citation.clone();
+    cross_a.end = visible_a.citation.end;
+    cross_a.excerpt = None;
+    assert_eq!(
+        resolve_passage(&doc(html_a), &cross_a, &traf_ctx)
+            .expect_err("adv_r7_01a crossing must fail")
+            .reason,
+        PassageRejectionReason::UnavailableContent
+    );
+
+    // adv_r7_01c: <thead> with 1 surviving <tr> + <tbody> with 1 redacted <tr>.
+    let html_c = r#"<!doctype html><html><body><article>
+<p>Intro paragraph with enough words for trafilatura main content extraction to succeed cleanly.</p>
+<table>
+  <thead><tr><th>Header A</th><th>Header B</th></tr></thead>
+  <tbody><tr data-goodfetch-unavailable="Redacted row"><td>Secret A</td><td>Secret B</td></tr></tbody>
+</table>
+<p>Outro paragraph with enough words for trafilatura main content extraction to succeed cleanly.</p>
+</article></body></html>"#;
+    let plain_c = formats(&doc(html_c), &md_only, &traf_ctx);
+    let res_c = formats(&doc(html_c), &req, &traf_ctx);
+    assert_eq!(
+        res_c.markdown, plain_c.markdown,
+        "adv_r7_01c markdown diverged"
+    );
+    let md_c = res_c.markdown.as_deref().unwrap();
+    assert!(
+        !md_c.contains("| Header A |"),
+        "layout table rendered as GFM: {md_c}"
+    );
+    assert!(!md_c.contains("Secret"), "{md_c}");
+    let pass_c = res_c.passages.expect("passages c");
+    assert_eq!(pass_c.unavailable_ranges.len(), 1);
+    let u_c = &pass_c.unavailable_ranges[0];
+    assert_eq!(u_c.start, u_c.end);
+    let header_c = pass_c
+        .passages
+        .iter()
+        .find(|p| p.excerpt.contains("Header A"))
+        .expect("header c");
+    let outro_c = pass_c
+        .passages
+        .iter()
+        .find(|p| p.excerpt.starts_with("Outro paragraph"))
+        .expect("outro c");
+    assert!(
+        u_c.start >= header_c.citation.end && u_c.start <= outro_c.citation.start,
+        "adv_r7_01c boundary {u_c:?} must sit between header and outro"
+    );
+    let mut cross_c = header_c.citation.clone();
+    cross_c.end = outro_c.citation.end;
+    cross_c.excerpt = None;
+    assert_eq!(
+        resolve_passage(&doc(html_c), &cross_c, &traf_ctx)
+            .expect_err("adv_r7_01c crossing must fail")
+            .reason,
+        PassageRejectionReason::UnavailableContent
+    );
+
+    // adv_r7_01d: 2 <tr>s with 1 redacted <th> and 1 surviving <th>.
+    let html_d = r#"<!doctype html><html><body><article>
+<p>Intro paragraph with enough words for trafilatura main content extraction to succeed cleanly.</p>
+<table>
+  <tr><th data-goodfetch-unavailable="Redacted header">Secret</th></tr>
+  <tr><th>Only surviving</th></tr>
+</table>
+<p>Outro paragraph with enough words for trafilatura main content extraction to succeed cleanly.</p>
+</article></body></html>"#;
+    let plain_d = formats(&doc(html_d), &md_only, &traf_ctx);
+    let res_d = formats(&doc(html_d), &req, &traf_ctx);
+    assert_eq!(
+        res_d.markdown, plain_d.markdown,
+        "adv_r7_01d markdown diverged"
+    );
+    let md_d = res_d.markdown.as_deref().unwrap();
+    assert!(
+        !md_d.contains("| Only surviving |"),
+        "layout table rendered as GFM: {md_d}"
+    );
+    assert!(!md_d.contains("Secret"), "{md_d}");
+    let pass_d = res_d.passages.expect("passages d");
+    assert_eq!(pass_d.unavailable_ranges.len(), 1);
+    let u_d = &pass_d.unavailable_ranges[0];
+    assert_eq!(u_d.start, u_d.end);
+    let intro_d = pass_d
+        .passages
+        .iter()
+        .find(|p| p.excerpt.starts_with("Intro paragraph"))
+        .expect("intro d");
+    let surviving_d = pass_d
+        .passages
+        .iter()
+        .find(|p| p.excerpt.contains("Only surviving"))
+        .expect("surviving d");
+    assert!(
+        u_d.start >= intro_d.citation.end && u_d.start <= surviving_d.citation.start,
+        "adv_r7_01d boundary {u_d:?} must sit between intro and surviving cell"
+    );
+    let mut cross_d = intro_d.citation.clone();
+    cross_d.end = surviving_d.citation.end;
+    cross_d.excerpt = None;
+    assert_eq!(
+        resolve_passage(&doc(html_d), &cross_d, &traf_ctx)
+            .expect_err("adv_r7_01d crossing must fail")
+            .reason,
+        PassageRejectionReason::UnavailableContent
+    );
+}
+
+/// Regression (R7 N1 / `adv_r7_06c`): multi-line link titles inside lists
+/// (`<ul><li>`, `<blockquote><ul><li>`, `<ol start="10"><li>`) strip container
+/// continuation indentation and blockquote prefixes so identical `(url, title)`
+/// links deduplicate to a single reference number.
+#[test]
+fn numbered_links_strips_list_and_blockquote_list_indent_from_multiline_titles() {
+    let numbered_req: FormatsRequest = serde_json::from_value(json!({
+        "markdown": { "content": "full", "numbered_links": true }
+    }))
+    .unwrap();
+
+    let html = r#"<!doctype html><html><body>
+<p><a href="https://a.test" title="Line 1&#10;Line 2">Outside</a></p>
+<ul><li><a href="https://a.test" title="Line 1&#10;Line 2">In list</a></li></ul>
+<blockquote><ul><li><a href="https://a.test" title="Line 1&#10;Line 2">In quote list</a></li></ul></blockquote>
+<ol start="10"><li><a href="https://a.test" title="Line 1&#10;Line 2">In ol10</a></li></ol>
+</body></html>"#;
+
+    let md = formats(&doc(html), &numbered_req, &Context::default())
+        .markdown
+        .unwrap();
+    assert!(md.contains("[Outside][1]"), "{md}");
+    assert!(md.contains("- [In list][1]"), "{md}");
+    assert!(md.contains("> - [In quote list][1]"), "{md}");
+    assert!(md.contains("10. [In ol10][1]"), "{md}");
+    assert!(
+        md.contains("[1]: https://a.test \"Line 1\nLine 2\"\n"),
+        "list continuation indent leaked into ref definition: {md:?}"
+    );
+    assert!(
+        !md.contains("[2]: "),
+        "duplicate ref definitions emitted: {md:?}"
+    );
+}
+
+/// Regression (R7 N2 / `adv_r7_05c/d`): trailing redacted children inside
+/// `<span class="math math-inline">` and `<span class="math math-display">`
+/// (and consecutive combined math spans) place their zero-width unavailable
+/// boundary before the closing `$`/`$$` delimiter, while a redacted sibling
+/// immediately following a clean math span stays outside `$x$`.
+#[test]
+fn math_span_trailing_redacted_child_rejects_resolve_passage() {
+    let req: FormatsRequest = serde_json::from_value(json!({
+        "markdown": { "content": "full" },
+        "passages": true
+    }))
+    .unwrap();
+
+    // adv_r7_05c: inline math span with trailing redacted child.
+    let inline_html = r#"<!doctype html><html><body><p><span class="math math-inline">x<span data-goodfetch-unavailable="Redacted">SECRET</span></span></p></body></html>"#;
+    let res_in = formats(&doc(inline_html), &req, &Context::default());
+    assert_eq!(res_in.markdown.as_deref(), Some("$x$\n"));
+    let pass_in = res_in.passages.expect("inline math passages");
+    assert!(
+        pass_in.passages.is_empty(),
+        "tainted $x$ must not leak into passages: {:#?}",
+        pass_in.passages
+    );
+    assert_eq!(pass_in.unavailable_ranges.len(), 1);
+    assert_eq!(pass_in.unavailable_ranges[0].start, 2);
+    assert_eq!(pass_in.unavailable_ranges[0].end, 2);
+    let cite_in = goodfetch_protocol::page::PassageRef {
+        source_sha256: pass_in.source_sha256,
+        extraction: pass_in.extraction.id,
+        start: 0,
+        end: 3,
+        unit: RangeUnit::Utf8Bytes,
+        page: None,
+        excerpt: None,
+    };
+    assert_eq!(
+        resolve_passage(&doc(inline_html), &cite_in, &Context::default())
+            .expect_err("crossing trailing redaction inside $x$ must fail")
+            .reason,
+        PassageRejectionReason::UnavailableContent
+    );
+
+    // adv_r7_05d: display math span with trailing redacted child.
+    let display_html = r#"<!doctype html><html><body><p><span class="math math-display">x<span data-goodfetch-unavailable="Redacted">SECRET</span></span></p></body></html>"#;
+    let res_disp = formats(&doc(display_html), &req, &Context::default());
+    assert_eq!(res_disp.markdown.as_deref(), Some("$$x$$\n"));
+    let pass_disp = res_disp.passages.expect("display math passages");
+    assert!(
+        pass_disp.passages.is_empty(),
+        "tainted $$x$$ must not leak into passages: {:#?}",
+        pass_disp.passages
+    );
+    assert_eq!(pass_disp.unavailable_ranges.len(), 1);
+    assert_eq!(pass_disp.unavailable_ranges[0].start, 3);
+    assert_eq!(pass_disp.unavailable_ranges[0].end, 3);
+    let cite_disp = goodfetch_protocol::page::PassageRef {
+        source_sha256: pass_disp.source_sha256,
+        extraction: pass_disp.extraction.id,
+        start: 0,
+        end: 5,
+        unit: RangeUnit::Utf8Bytes,
+        page: None,
+        excerpt: None,
+    };
+    assert_eq!(
+        resolve_passage(&doc(display_html), &cite_disp, &Context::default())
+            .expect_err("crossing trailing redaction inside $$x$$ must fail")
+            .reason,
+        PassageRejectionReason::UnavailableContent
+    );
+
+    // Combined consecutive math spans with trailing redacted child in the second span.
+    let combined_html = r#"<!doctype html><html><body><p><span class="math math-inline">x</span><span class="math math-inline">y<span data-goodfetch-unavailable="Redacted">SECRET</span></span></p></body></html>"#;
+    let res_comb = formats(&doc(combined_html), &req, &Context::default());
+    assert_eq!(res_comb.markdown.as_deref(), Some("$xy$\n"));
+    let pass_comb = res_comb.passages.expect("combined math passages");
+    assert!(
+        pass_comb.passages.is_empty(),
+        "tainted $xy$ must not leak into passages: {:#?}",
+        pass_comb.passages
+    );
+    assert_eq!(pass_comb.unavailable_ranges.len(), 1);
+    assert_eq!(pass_comb.unavailable_ranges[0].start, 3);
+    assert_eq!(pass_comb.unavailable_ranges[0].end, 3);
+    let cite_comb = goodfetch_protocol::page::PassageRef {
+        source_sha256: pass_comb.source_sha256,
+        extraction: pass_comb.extraction.id,
+        start: 0,
+        end: 4,
+        unit: RangeUnit::Utf8Bytes,
+        page: None,
+        excerpt: None,
+    };
+    assert_eq!(
+        resolve_passage(&doc(combined_html), &cite_comb, &Context::default())
+            .expect_err("crossing trailing redaction inside combined $xy$ must fail")
+            .reason,
+        PassageRejectionReason::UnavailableContent
+    );
+
+    // Clean math span followed by a sibling redacted element must stay citable.
+    let sibling_html = r#"<!doctype html><html><body><p><span class="math math-inline">x</span><span data-goodfetch-unavailable="Redacted">AFTER</span></p></body></html>"#;
+    let res_sib = formats(&doc(sibling_html), &req, &Context::default());
+    assert_eq!(res_sib.markdown.as_deref(), Some("$x$\n"));
+    let pass_sib = res_sib.passages.expect("sibling math passages");
+    assert_eq!(pass_sib.passages.len(), 1);
+    assert_eq!(pass_sib.passages[0].excerpt, "$x$");
+    assert_eq!(pass_sib.unavailable_ranges.len(), 1);
+    assert_eq!(pass_sib.unavailable_ranges[0].start, 3);
+    assert_eq!(pass_sib.unavailable_ranges[0].end, 3);
+    resolve_passage(
+        &doc(sibling_html),
+        &pass_sib.passages[0].citation,
+        &Context::default(),
+    )
+    .expect("clean $x$ before sibling redaction must resolve");
+}

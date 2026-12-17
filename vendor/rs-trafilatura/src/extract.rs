@@ -3406,6 +3406,12 @@ fn push_filtered_html_children(
     }
 }
 
+fn is_unavailable_sentinel_node(node: &dom_query::NodeRef<'_>) -> bool {
+    node.attr("data-goodfetch-unavailable-id").is_some()
+        || node.attr("data-goodfetch-unavailable").is_some()
+        || node.attr("data-page-unavailable").is_some()
+}
+
 fn is_layout_table(table: &Selection) -> bool {
     if let Some(role) = table.attr("role") {
         if role.eq_ignore_ascii_case("presentation") {
@@ -3419,7 +3425,10 @@ fn is_layout_table(table: &Selection) -> bool {
 
     let tr_sel = doc.select("tr");
     let mut row_count: usize = 0;
-    for _ in tr_sel.nodes() {
+    for node in tr_sel.nodes() {
+        if is_unavailable_sentinel_node(node) {
+            continue;
+        }
         row_count = row_count.saturating_add(1);
         if row_count > 1 {
             break;
@@ -3431,7 +3440,10 @@ fn is_layout_table(table: &Selection) -> bool {
 
     let cell_sel = doc.select("td, th");
     let mut cell_count: usize = 0;
-    for _ in cell_sel.nodes() {
+    for node in cell_sel.nodes() {
+        if is_unavailable_sentinel_node(node) {
+            continue;
+        }
         cell_count = cell_count.saturating_add(1);
         if cell_count > 1 {
             break;

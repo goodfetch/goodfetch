@@ -132,7 +132,8 @@ impl LinkNumberer {
                 && let Some((label, dest_and_title, total_end)) = parse_inline_link(block, i)
             {
                 let raw_def = dest_and_title.trim();
-                let def = clean_reference_definition(raw_def, blockquote_depth_before(block, i));
+                let prefix = container_prefix_before(block, i);
+                let def = clean_reference_definition(raw_def, &prefix);
                 let number = self.allocate(def.as_ref());
                 if local_seen.insert(number) {
                     local_refs.push((number, def.into_owned()));
@@ -226,32 +227,65 @@ fn strip_container_layers<'a>(mut line: &'a str, fence: &ActiveFence) -> Option<
     Some(line)
 }
 
-fn blockquote_depth_before(block: &str, idx: usize) -> usize {
+#[derive(Clone, Copy)]
+struct ContainerPrefix {
+    layers: [ContainerLayer; MAX_CONTAINER_LAYERS],
+    layer_count: usize,
+}
+
+fn container_prefix_before(block: &str, idx: usize) -> ContainerPrefix {
     let line_start = block[..idx].rfind('\n').map_or(0, |nl| nl + 1);
     let mut rest = &block[line_start..idx];
-    let mut depth = 0usize;
+    let mut layers = [ContainerLayer::Blockquote; MAX_CONTAINER_LAYERS];
+    let mut layer_count = 0usize;
+    let mut pending_indent = 0usize;
+
     loop {
-        let (ws_bytes, _) = leading_indent_columns(rest);
+        let (ws_bytes, ws_cols) = leading_indent_columns(rest);
         let after_ws = &rest[ws_bytes..];
         if let Some(after_gt) = after_ws.strip_prefix('>') {
-            depth += 1;
+            let needed_indent = if ws_cols >= 4 {
+                pending_indent.saturating_add(ws_cols)
+            } else {
+                pending_indent
+            };
+            if needed_indent > 0 && layer_count < MAX_CONTAINER_LAYERS {
+                layers[layer_count] = ContainerLayer::Indent(needed_indent);
+                layer_count += 1;
+            }
+            pending_indent = 0;
+            if layer_count >= MAX_CONTAINER_LAYERS {
+                break;
+            }
+            layers[layer_count] = ContainerLayer::Blockquote;
+            layer_count += 1;
             rest = after_gt
                 .strip_prefix(' ')
                 .or_else(|| after_gt.strip_prefix('\t'))
                 .unwrap_or(after_gt);
             continue;
         }
-        if let Some((_, after_marker)) = strip_list_marker_prefix(rest) {
+        if let Some((cols, after_marker)) = strip_list_marker_prefix(rest) {
+            pending_indent = pending_indent.saturating_add(cols);
             rest = after_marker;
             continue;
         }
+        let final_indent = pending_indent.saturating_add(ws_cols);
+        if final_indent > 0 && layer_count < MAX_CONTAINER_LAYERS {
+            layers[layer_count] = ContainerLayer::Indent(final_indent);
+            layer_count += 1;
+        }
         break;
     }
-    depth
+
+    ContainerPrefix {
+        layers,
+        layer_count,
+    }
 }
 
-fn clean_reference_definition(def: &str, bq_depth: usize) -> Cow<'_, str> {
-    if bq_depth == 0 || (!def.contains('\n') && !def.contains('\r')) {
+fn clean_reference_definition<'a>(def: &'a str, prefix: &ContainerPrefix) -> Cow<'a, str> {
+    if prefix.layer_count == 0 || (!def.contains('\n') && !def.contains('\r')) {
         return Cow::Borrowed(def);
     }
     let bytes = def.as_bytes();
@@ -263,15 +297,15 @@ fn clean_reference_definition(def: &str, bq_depth: usize) -> Cow<'_, str> {
         let line_end = rel_nl.map_or(bytes.len(), |r| pos + r);
         let mut line = &def[pos..line_end];
         if line_idx > 0 {
-            for _ in 0..bq_depth {
-                let (ws_bytes, _) = leading_indent_columns(line);
-                let Some(after_gt) = line[ws_bytes..].strip_prefix('>') else {
-                    break;
+            for &layer in &prefix.layers[..prefix.layer_count] {
+                let next = match layer {
+                    ContainerLayer::Indent(min_cols) => strip_indent_columns(line, min_cols),
+                    ContainerLayer::Blockquote => strip_one_blockquote_prefix(line),
                 };
-                line = after_gt
-                    .strip_prefix(' ')
-                    .or_else(|| after_gt.strip_prefix('\t'))
-                    .unwrap_or(after_gt);
+                match next {
+                    Some(rest) => line = rest,
+                    None => break,
+                }
             }
         }
         out.push_str(line);

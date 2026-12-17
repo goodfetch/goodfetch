@@ -306,6 +306,7 @@ fn walk_siblings<'a, S: TrackSink>(
         {
             let mut combined = first_text;
             let mut segments = Vec::new();
+            let mut last_node = child;
             if sink.is_tracked() {
                 let el_meta = sink.resolve_meta(child, ctx.inherited_meta);
                 if let Some(tc) = child.first_child() {
@@ -314,6 +315,7 @@ fn walk_siblings<'a, S: TrackSink>(
             }
             while let Some(next) = iter.next_if(|next| can_combine_inline(child, *next)) {
                 if let Some(next_text) = single_text_child(next) {
+                    last_node = next;
                     if sink.is_tracked() {
                         let el_meta = sink.resolve_meta(next, ctx.inherited_meta);
                         if let Some(tc) = next.first_child() {
@@ -323,7 +325,9 @@ fn walk_siblings<'a, S: TrackSink>(
                     combined.push_str(&next_text);
                 }
             }
-            render_combined_inline(child, kind, &combined, &segments, output, buf, ctx, sink);
+            render_combined_inline(
+                child, last_node, kind, &combined, &segments, output, buf, ctx, sink,
+            );
         } else {
             walk_element(child, kind, output, buf, deferred, ctx, sink);
         }
@@ -474,6 +478,7 @@ fn can_combine_inline(first: NodeRef<'_>, second: NodeRef<'_>) -> bool {
 )]
 fn render_combined_inline<S: TrackSink>(
     node: NodeRef<'_>,
+    last_node: NodeRef<'_>,
     kind: TagKind,
     combined_text: &str,
     segments: &[(usize, Option<NodeMeta>)],
@@ -530,8 +535,14 @@ fn render_combined_inline<S: TrackSink>(
         }
         TagKind::Span => {
             if let Some(delim) = math_span_delimiter(node) {
-                let (math, mbuf) =
-                    format_math_span_tracked(delim, combined_text, segments, node_meta, sink);
+                let (math, mbuf) = format_math_span_tracked(
+                    delim,
+                    combined_text,
+                    segments,
+                    node_meta,
+                    last_node,
+                    sink,
+                );
                 append_normalized_tracked(output, buf, &math, &mbuf, ctx.is_pre, sink);
                 return;
             }

@@ -69,6 +69,13 @@ pub(super) trait TrackSink {
 
     fn max_ord(&self, buf: &Self::Buf, fallback: Option<NodeMeta>) -> Option<NodeMeta>;
 
+    fn closing_meta(
+        &self,
+        node: NodeRef<'_>,
+        buf: &Self::Buf,
+        fallback: Option<NodeMeta>,
+    ) -> Option<NodeMeta>;
+
     fn inherit_page_in(
         &self,
         meta: Option<NodeMeta>,
@@ -187,6 +194,16 @@ impl TrackSink for NoTrack {
 
     #[inline]
     fn max_ord(&self, _buf: &(), _fallback: Option<NodeMeta>) -> Option<NodeMeta> {
+        None
+    }
+
+    #[inline]
+    fn closing_meta(
+        &self,
+        _node: NodeRef<'_>,
+        _buf: &(),
+        _fallback: Option<NodeMeta>,
+    ) -> Option<NodeMeta> {
         None
     }
 
@@ -370,6 +387,22 @@ impl TrackSink for SpanTrack<'_> {
             }),
             (None, None) => None,
         }
+    }
+
+    fn closing_meta(
+        &self,
+        node: NodeRef<'_>,
+        buf: &SpanBuf,
+        fallback: Option<NodeMeta>,
+    ) -> Option<NodeMeta> {
+        let end_meta = self.max_ord(buf, fallback);
+        let Some(&sub_end) = self.markers.subtree_end.get(&node.id) else {
+            return end_meta;
+        };
+        end_meta.map(|meta| NodeMeta {
+            ord: meta.ord.max(sub_end),
+            page: meta.page,
+        })
     }
 
     fn inherit_page_in(

@@ -309,44 +309,28 @@ pub(crate) struct EphemeralRunArgs<'a> {
 pub(crate) async fn start_ephemeral_run(
     args: EphemeralRunArgs<'_>,
 ) -> Result<StartedEphemeral, CallError> {
-    let EphemeralRunArgs {
-        context,
-        crawls,
-        settings,
-        labels,
-        datasets,
-        invariants,
-        request_id,
-        url,
-        parsed_url,
-        label,
-        attempt_num,
-        depth,
-        effects,
-        attached_replay,
-        operation,
-    } = args;
     let request_ref = CrawlRequestRef {
-        id: request_id.to_owned(),
-        url: url.to_owned(),
-        label: label.to_owned(),
+        id: args.request_id.to_owned(),
+        url: args.url.to_owned(),
+        label: args.label.to_owned(),
     };
-    let egress = crawl_domain_policy(settings.resolved(), true)?;
+    let egress = crawl_domain_policy(args.settings.resolved(), true)?;
     let initialize = build_ephemeral_initializer(EphemeralInitializerArgs {
-        labels: labels.clone(),
-        datasets: datasets.clone(),
-        invariants: invariants.clone(),
-        request_id: request_id.to_owned(),
-        url: url.to_owned(),
-        parsed_url: parsed_url.clone(),
-        label: label.to_owned(),
-        attempt_num,
-        depth,
-        effects: effects.clone(),
-        now: context.engine().clock().wall(),
+        labels: args.labels.clone(),
+        datasets: args.datasets.clone(),
+        invariants: args.invariants.clone(),
+        request_id: args.request_id.to_owned(),
+        url: args.url.to_owned(),
+        parsed_url: args.parsed_url.clone(),
+        label: args.label.to_owned(),
+        attempt_num: args.attempt_num,
+        depth: args.depth,
+        effects: args.effects.clone(),
+        now: args.context.engine().clock().wall(),
     });
 
-    let started = context
+    let started = args
+        .context
         .runs()
         .start(Start {
             run_id: None,
@@ -356,13 +340,13 @@ pub(crate) async fn start_ephemeral_run(
             inputs: BTreeMap::new(),
             ended_by: EndedBy::Driver,
             initialize: Some(initialize),
-            policy_version: settings.resolved().policy_version().map(str::to_owned),
+            policy_version: args.settings.resolved().policy_version().map(str::to_owned),
             weakened: Vec::new(),
             binding: None,
             clean_up_digest: None,
             checkpoint_interval: None,
             timeout: None,
-            settings: Some(settings.clone()),
+            settings: Some(args.settings.clone()),
             detached: false,
         })
         .await
@@ -373,38 +357,41 @@ pub(crate) async fn start_ephemeral_run(
         Started::Interrupted(_) | Started::Ended(_) => {
             return Err(CallError::protocol(
                 ProtocolFailure::InternalError,
-                format!("{operation} unexpectedly opened a non-new Run"),
+                format!("{} unexpectedly opened a non-new Run", args.operation),
             ));
         }
     };
     let run_id = parts.identity.id().clone();
     let send_window = parts.send_window.clone();
-    context
+    args.context
         .engine()
         .recordings()
-        .attach(run_id.clone(), attached_replay);
+        .attach(run_id.clone(), args.attached_replay);
 
     let run = CrawlRun::of(
         &parts,
-        context,
-        (Sinks::new(), settings.resolved()),
+        args.context,
+        (Sinks::new(), args.settings.resolved()),
         None,
         &BTreeSet::new(),
     );
     let mut run_guard = EphemeralRunGuard::new(
         run_id.clone(),
-        crawls.clone(),
-        context.engine().clone(),
+        args.crawls.clone(),
+        args.context.engine().clone(),
         send_window.clone(),
         Arc::clone(&run),
     );
-    let opened = crawls
-        .open(&run, egress, invariants.clone(), datasets.clone())
+    let opened = args
+        .crawls
+        .open(&run, egress, args.invariants.clone(), args.datasets.clone())
         .await;
     run_guard.mark_crawls_opened();
     opened.staging.open_with_url(
         request_ref,
-        Some(goodfetch_frontier::ParsedUrl::from_url(parsed_url.clone())),
+        Some(goodfetch_frontier::ParsedUrl::from_url(
+            args.parsed_url.clone(),
+        )),
         SYNTHETIC_LEASE_EPOCH,
     );
 

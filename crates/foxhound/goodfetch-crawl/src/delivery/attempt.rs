@@ -2908,29 +2908,7 @@ impl On<'_> {
         let fetched = tokio::select! {
             biased;
             document = async {
-                let parsed = match parsed_url {
-                    Some(url) => url,
-                    None => match goodfetch_frontier::ParsedUrl::parse_counted(
-                        run.identity().metrics().counted_work(),
-                        &request.url,
-                    ) {
-                        Ok(url) => url,
-                        Err(error) => {
-                            return Err(failed(&CallError::new(
-                                &goodfetch_protocol::page::NAVIGATION_FAILED,
-                                format!(
-                                    "The crawl request's URL `{}` does not parse: {error}.",
-                                    request.url
-                                ),
-                                &goodfetch_protocol::page::NavigationFailedDetails {
-                                    url: Some(request.url.clone()),
-                                    error: None,
-                                },
-                            ))
-                            .into());
-                        }
-                    },
-                };
+                let parsed = self.parse_document_url(&request.url, parsed_url)?;
                 address_check(run.identity(), http, leased, parsed.as_url()).await?;
                 self.site_preferences_judged(Request::CrawlRequest, parsed.as_url())
                     .await?;
@@ -2984,6 +2962,31 @@ impl On<'_> {
             return Err(refused.into());
         }
         Ok((served, facts))
+    }
+
+    fn parse_document_url(
+        &self,
+        url: &str,
+        parsed_url: Option<goodfetch_frontier::ParsedUrl>,
+    ) -> Result<goodfetch_frontier::ParsedUrl, Unserved> {
+        match parsed_url {
+            Some(url) => Ok(url),
+            None => goodfetch_frontier::ParsedUrl::parse_counted(
+                self.run.identity().metrics().counted_work(),
+                url,
+            )
+            .map_err(|error| {
+                failed(&CallError::new(
+                    &goodfetch_protocol::page::NAVIGATION_FAILED,
+                    format!("The crawl request's URL `{url}` does not parse: {error}."),
+                    &goodfetch_protocol::page::NavigationFailedDetails {
+                        url: Some(url.to_owned()),
+                        error: None,
+                    },
+                ))
+                .into()
+            }),
+        }
     }
 
     fn unfollowed_to_unserved(&self, unfollowed: Unfollowed, tier: FetchTier) -> Unserved {

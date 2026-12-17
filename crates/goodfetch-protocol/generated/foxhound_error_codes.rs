@@ -40,6 +40,11 @@ pub const DATASET_GAP: ErrorCode = ErrorCode::from_static("dataset_gap");
 /// A Dataset's key names a field that is no top-level field its JSON Schema requires, so a Record could lack it and the crawl was not started (`reason` `not_required`, naming the field); or a start under the ID of a Run changes the key of a Dataset that holds Records, so the Run did no work and a Sink's upsert never mixes two identities (`reason` `changed`, naming both keys). The details name the Dataset. Key a Dataset only by fields its schema requires, and keep its key for the Run's life or start a new Run.
 pub const DATASET_KEY_INVALID: ErrorCode = ErrorCode::from_static("dataset_key_invalid");
 
+/// `dataset_position_expired`, in the `unavailable` group, not retryable.
+///
+/// The Record `after` names for a field-sorted `dataset.page` is no longer present in the same authorized view (expired, erased, or excluded), so its sort key cannot be recovered to order the next page. The details name the Dataset and `after`. Start a fresh first page without `after`.
+pub const DATASET_POSITION_EXPIRED: ErrorCode = ErrorCode::from_static("dataset_position_expired");
+
 /// `dataset_unknown`, in the `program` group, not retryable.
 ///
 /// A Record was pushed into a Dataset the crawl does not declare, such as another crawl's, so it was not staged; `run.records` read such a Dataset, so nothing was read; or a start under the ID of a Run whose Dataset holds Records no longer declares it, a renamed one included, so the Run did no work and no Record is orphaned. The details name the Dataset and those the crawl declares. Declare the Dataset again, or start a new Run.
@@ -228,6 +233,7 @@ pub const ALL: &[ErrorCode] = &[
     DATASET_DUPLICATE,
     DATASET_GAP,
     DATASET_KEY_INVALID,
+    DATASET_POSITION_EXPIRED,
     DATASET_UNKNOWN,
     EFFECT_STAGING_REFUSED,
     FETCH_BACKEND_UNAVAILABLE,

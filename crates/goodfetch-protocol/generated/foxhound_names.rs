@@ -50,6 +50,7 @@ pub const ERROR_CODES: &[&str] = &[
     "dataset_duplicate",
     "dataset_gap",
     "dataset_key_invalid",
+    "dataset_position_expired",
     "dataset_unknown",
     "effect_staging_refused",
     "fetch_backend_unavailable",

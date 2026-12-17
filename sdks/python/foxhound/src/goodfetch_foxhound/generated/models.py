@@ -935,6 +935,18 @@ class DatasetListParams(BaseModel):
     """The crawl's Run."""
 
 
+class DatasetPositionExpiredDetails(BaseModel):
+    """What `dataset_position_expired` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    after: Annotated[int, Field(ge=0)]
+    """The `after` Record number whose sort position could not be recovered."""
+    dataset: str
+    """The Dataset's name."""
+
+
 class DatasetQueryParams(BaseModel):
     """
     What `dataset.query` takes.

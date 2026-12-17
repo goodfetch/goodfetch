@@ -5618,6 +5618,22 @@ export interface RecordSort {
   field: string;
 }
 /**
+ * What `dataset_position_expired` details.
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "DatasetPositionExpiredDetails".
+ */
+export interface DatasetPositionExpiredDetails {
+  /**
+   * The `after` Record number whose sort position could not be recovered.
+   */
+  after: number;
+  /**
+   * The Dataset's name.
+   */
+  dataset: string;
+}
+/**
  * What `dataset.query` takes.
  *
  * @experimental

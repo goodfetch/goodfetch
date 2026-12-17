@@ -2629,6 +2629,16 @@
       ]
     },
     {
+      "id": "error:dataset_position_expired",
+      "kind": "error",
+      "area": 12,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
       "id": "error:dataset_unknown",
       "kind": "error",
       "area": 6,

@@ -6,10 +6,34 @@
 //! engine, a page never repeating or skipping a Record while the crawl
 //! commits more.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 
+use goodfetch_engine::accounts::{AccountsStore, TokenScope};
+use goodfetch_engine::clock::Clock;
+use goodfetch_engine::daemon::{DaemonEnd, DaemonOptions, Drain, Holds};
+use goodfetch_engine::entropy::Entropy;
+use goodfetch_engine::home::{Home, RunStateLocation};
+use goodfetch_engine::ops::Ops;
+use goodfetch_engine::run_state::RunStateOptions;
+use goodfetch_engine::tasks::BlockingPolicy;
+use goodfetch_engine::transport::{
+    self, ConnectionReader, ConnectionWriter, InMemoryDialer, Network,
+};
+use goodfetch_engine::{Channel, Dependencies, Engine, Identity};
+use goodfetch_protocol::catalog::Product;
+use goodfetch_protocol::connection::{HELLO, ProductVersion, Surface};
+use goodfetch_protocol::daemon::DaemonEndpoint;
+use goodfetch_protocol::foxhound::dataset_view::DATASET_PAGE;
+use goodfetch_test_client::{Hello, HomeLayout};
 use goodfetch_test_support::TestEnv;
+use jiff::Timestamp;
+use rusqlite::Connection;
+use secrecy::SecretString;
 use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
 use crate::frontier::{Inside, crawl_from};
 use crate::site::Site;
@@ -312,4 +336,502 @@ fn filters_sorts_and_columns_run_in_the_engine() {
             &json!(-32602),
         )
     );
+}
+
+/// Paging across equal keys, a present JSON null, and a missing sort field
+/// works in both directions with the `number` tie-breaker and ignores appends
+/// above `through`. Deleting a field-sorted anchor returns
+/// `dataset_position_expired` both when later rows remain and when none remain,
+/// while a fresh first page succeeds, `sort: None` continues by number after
+/// the consumed anchor expires, and a present last anchor still returns an
+/// empty final page.
+///
+/// Covers: `operation:dataset.page`, `error:dataset_position_expired`
+#[test]
+fn sparse_null_missing_and_deleted_sort_anchors_behave_unambiguously() {
+    let env = TestEnv::new();
+    let site = Site::start(&env);
+    let mut engine = site.engine(&env);
+    let mut asc_pages: Vec<Value> = Vec::new();
+    let mut desc_pages: Vec<Value> = Vec::new();
+    let report = crawl_from(
+        &mut engine,
+        &json!({
+            "run_id": "sparse-expiry",
+            "seeds": seeds(&site, 2),
+            "datasets": declared(),
+            "settings": at_full(),
+            "labels": { "page": {} },
+        }),
+        &mut |inside, handle| {
+            let n = page_of(handle);
+            if n == 1 {
+                for note in [
+                    json!({ "rank": 20 }),
+                    json!({ "rank": 10 }),
+                    json!({ "rank": 10 }),
+                    json!({ "rank": null }),
+                    json!({ "other": "missing" }),
+                    json!({ "rank": null }),
+                ] {
+                    push(inside, handle, "notes", &note);
+                }
+            } else if n == 2 {
+                // Capture first page before pushing record 7 (rank: 5), then push 7
+                // and verify all remaining pages bound through=6 ignore record 7.
+                let first_asc = inside.call(
+                    "dataset.page",
+                    &json!({
+                        "run_id": "sparse-expiry",
+                        "dataset": "notes",
+                        "sort": { "field": "rank", "direction": "ascending" },
+                        "limit": 2,
+                    }),
+                );
+                let first_desc = inside.call(
+                    "dataset.page",
+                    &json!({
+                        "run_id": "sparse-expiry",
+                        "dataset": "notes",
+                        "sort": { "field": "rank", "direction": "descending" },
+                        "limit": 2,
+                    }),
+                );
+                asc_pages.push(first_asc);
+                desc_pages.push(first_desc);
+                // Append above `through = 6` with rank 5 (would sort first in ASC).
+                push(inside, handle, "notes", &json!({ "rank": 5 }));
+            }
+            json!({ "result": {} })
+        },
+    );
+    assert_eq!(report["result"]["lifecycle"], json!("finished"));
+
+    // Finish paging ASC and DESC within `through = 6` after record 7 committed.
+    for (pages, direction) in [
+        (&mut asc_pages, "ascending"),
+        (&mut desc_pages, "descending"),
+    ] {
+        while let Some(next) = pages.last().and_then(|p| p["result"].get("next")).cloned() {
+            let through = pages[0]["result"]["through"].clone();
+            let reply = engine.call(
+                "page",
+                "dataset.page",
+                &json!({
+                    "run_id": "sparse-expiry",
+                    "dataset": "notes",
+                    "after": next,
+                    "through": through,
+                    "sort": { "field": "rank", "direction": direction },
+                    "limit": 2,
+                }),
+                &mut |_| None,
+            );
+            pages.push(reply);
+        }
+    }
+
+    let asc_numbers: Vec<u64> = asc_pages
+        .iter()
+        .flat_map(|p| read(p).into_iter().map(|(n, _)| n))
+        .collect();
+    let desc_numbers: Vec<u64> = desc_pages
+        .iter()
+        .flat_map(|p| read(p).into_iter().map(|(n, _)| n))
+        .collect();
+    assert_eq!(asc_numbers, vec![2, 3, 1, 4, 5, 6]);
+    assert_eq!(desc_numbers, vec![1, 2, 3, 4, 5, 6]);
+
+    // Delete anchor 3 (second in ASC order; later rows 1, 4, 5, 6 remain).
+    let run_file = HomeLayout::of(env.home()).run_file("sparse-expiry");
+    {
+        let conn = Connection::open(&run_file).unwrap();
+        conn.execute(
+            "DELETE FROM records WHERE dataset = 'notes' AND number = 3",
+            [],
+        )
+        .unwrap();
+    }
+
+    let expired_with_later = engine.call(
+        "expired-later",
+        "dataset.page",
+        &json!({
+            "run_id": "sparse-expiry",
+            "dataset": "notes",
+            "after": 3,
+            "through": 6,
+            "sort": { "field": "rank", "direction": "ascending" },
+            "limit": 2,
+        }),
+        &mut |_| None,
+    );
+    assert_eq!(
+        expired_with_later["error"]["data"]["code"],
+        json!("dataset_position_expired"),
+        "{expired_with_later}"
+    );
+    assert_eq!(
+        expired_with_later["error"]["data"]["dataset"],
+        json!("notes")
+    );
+    assert_eq!(expired_with_later["error"]["data"]["after"], json!(3));
+    assert!(
+        expired_with_later["error"]["data"]["fix"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "{expired_with_later}"
+    );
+
+    // Fresh first page succeeds without retaining the deleted key.
+    let fresh = engine.call(
+        "fresh",
+        "dataset.page",
+        &json!({
+            "run_id": "sparse-expiry",
+            "dataset": "notes",
+            "through": 6,
+            "sort": { "field": "rank", "direction": "ascending" },
+            "limit": 2,
+        }),
+        &mut |_| None,
+    );
+    assert_eq!(
+        read(&fresh).into_iter().map(|(n, _)| n).collect::<Vec<_>>(),
+        vec![2, 1]
+    );
+
+    // Number-ordered continuation succeeds after only the consumed anchor expired.
+    let by_number = engine.call(
+        "by-number",
+        "dataset.page",
+        &json!({
+            "run_id": "sparse-expiry",
+            "dataset": "notes",
+            "after": 3,
+            "through": 6,
+            "limit": 10,
+        }),
+        &mut |_| None,
+    );
+    assert_eq!(
+        read(&by_number)
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect::<Vec<_>>(),
+        vec![4, 5, 6]
+    );
+
+    // Delete anchor 6 (last row in ASC order, NO later rows remain).
+    {
+        let conn = Connection::open(&run_file).unwrap();
+        conn.execute(
+            "DELETE FROM records WHERE dataset = 'notes' AND number = 6",
+            [],
+        )
+        .unwrap();
+    }
+    let expired_no_later = engine.call(
+        "expired-end",
+        "dataset.page",
+        &json!({
+            "run_id": "sparse-expiry",
+            "dataset": "notes",
+            "after": 6,
+            "through": 6,
+            "sort": { "field": "rank", "direction": "ascending" },
+            "limit": 2,
+        }),
+        &mut |_| None,
+    );
+    assert_eq!(
+        expired_no_later["error"]["data"]["code"],
+        json!("dataset_position_expired"),
+        "{expired_no_later}"
+    );
+    assert_eq!(expired_no_later["error"]["data"]["after"], json!(6));
+
+    // Contrast actual end of data: anchor 5 is still present and nothing follows it.
+    let actual_end = engine.call(
+        "actual-end",
+        "dataset.page",
+        &json!({
+            "run_id": "sparse-expiry",
+            "dataset": "notes",
+            "after": 5,
+            "through": 6,
+            "sort": { "field": "rank", "direction": "ascending" },
+            "limit": 2,
+        }),
+        &mut |_| None,
+    );
+    assert_eq!(read(&actual_end), vec![]);
+    assert!(
+        actual_end["result"].get("next").is_none(),
+        "actual end of data must omit `next`: {actual_end}"
+    );
+    assert!(engine.finished());
+}
+
+struct PageDaemonAlwaysPick;
+
+impl goodfetch_engine::daemon::Succession for PageDaemonAlwaysPick {
+    fn is_pick(&self) -> bool {
+        true
+    }
+
+    fn begin_handover(&self) -> Box<dyn Send> {
+        Box::new(())
+    }
+}
+
+/// Revocation refuses `dataset.page` with `token_not_authorized` before
+/// exposing whether a sort position exists, and `dataset.page` is cancellable
+/// in flight via `$/cancel`.
+///
+/// Covers: `operation:dataset.page`, `error:token_not_authorized`, `error:call_cancelled`
+#[test]
+fn revoked_reader_refuses_dataset_page_before_position_and_cancel_works() {
+    assert!(DATASET_PAGE.cancellable, "dataset.page must be cancellable");
+
+    const DAEMON_TOKEN: &str = "page-auth-daemon-token";
+    const READER_TOKEN: &str = "page-auth-reader-token";
+    const PRODUCT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+    struct LineClient {
+        lines: tokio::io::Lines<BufReader<ConnectionReader>>,
+        writer: ConnectionWriter,
+    }
+
+    impl LineClient {
+        async fn connect(dialer: &InMemoryDialer, token: &str) -> Self {
+            let (reader, writer) = dialer.connect().await.unwrap().split();
+            let mut client = Self {
+                lines: BufReader::new(reader).lines(),
+                writer,
+            };
+            let hello = Hello::needing(Product::Foxhound)
+                .surface(Surface::Rust)
+                .with(|params| {
+                    params.product_version = ProductVersion::parse(PRODUCT_VERSION).unwrap();
+                    params.token = Some(token.to_owned());
+                })
+                .params();
+            let greeted = client.call("hello", HELLO, hello).await;
+            assert!(greeted.get("result").is_some(), "hello failed: {greeted}");
+            client
+        }
+
+        async fn send_raw(&mut self, value: Value) {
+            let line = format!("{value}\n");
+            self.writer.write_all(line.as_bytes()).await.unwrap();
+            self.writer.flush().await.unwrap();
+        }
+
+        async fn next_json(&mut self) -> Value {
+            let line = self
+                .lines
+                .next_line()
+                .await
+                .unwrap()
+                .expect("daemon connection remained open");
+            serde_json::from_str(&line).unwrap()
+        }
+
+        async fn call(&mut self, id: &str, method: &str, params: Value) -> Value {
+            self.send_raw(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            }))
+            .await;
+            self.next_json().await
+        }
+    }
+
+    let env = TestEnv::new();
+    let site = Site::start(&env);
+    {
+        let mut engine = site.engine(&env);
+        let report = crawl_from(
+            &mut engine,
+            &json!({
+                "run_id": "page-auth",
+                "seeds": seeds(&site, 1),
+                "datasets": declared(),
+                "settings": at_full(),
+                "labels": { "page": {} },
+            }),
+            &mut |inside, handle| {
+                push(inside, handle, "notes", &json!({ "rank": 1 }));
+                push(inside, handle, "notes", &json!({ "rank": 2 }));
+                json!({ "result": {} })
+            },
+        );
+        assert_eq!(report["result"]["lifecycle"], json!("finished"));
+        assert!(engine.finished());
+    }
+
+    // Delete anchor 1 so an authorized caller would observe `dataset_position_expired`.
+    let run_file = HomeLayout::of(env.home()).run_file("page-auth");
+    {
+        let conn = Connection::open(&run_file).unwrap();
+        conn.execute(
+            "DELETE FROM records WHERE dataset = 'notes' AND number = 1",
+            [],
+        )
+        .unwrap();
+    }
+
+    let accounts_path = env.home().join("1").join("accounts-store.sqlite");
+    let accounts = AccountsStore::open(&accounts_path, None).unwrap();
+    let now: Timestamp = "2026-01-05T09:00:00Z".parse().unwrap();
+    accounts
+        .add_scoped_named_token(
+            "page-reader",
+            &SecretString::from(READER_TOKEN),
+            TokenScope::ReadOnly,
+            now,
+        )
+        .unwrap();
+    let revocations = accounts.revocations();
+
+    let identity = Identity {
+        product: Product::Foxhound,
+        product_version: ProductVersion::parse(PRODUCT_VERSION).unwrap(),
+        channel: Channel::CratesIo,
+    };
+    let composition = goodfetch_foxhound::composition();
+    let engine = Engine::new(identity, &composition).unwrap();
+
+    let runtime = goodfetch_test_support::real_time_runtime();
+    runtime.block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let (listener, _) = Network::InMemory(network)
+            .listen(Path::new("page-auth-daemon.sock"))
+            .unwrap();
+        let dependencies = Dependencies {
+            environment: BTreeMap::new(),
+            keychain: goodfetch_engine::secrets::Keychain::absent(),
+            home: Home::new(env.home().to_owned()),
+            clock: Clock::system(),
+            entropy: Entropy::from_os().unwrap(),
+            blocking: BlockingPolicy::Threads,
+            run_state_location: RunStateLocation::PerMajor,
+            run_state: RunStateOptions::default(),
+            politeness: goodfetch_engine::politeness::PolitenessOptions::default(),
+        };
+        let daemon_options = DaemonOptions {
+            token: DAEMON_TOKEN.to_owned(),
+            endpoint: DaemonEndpoint::Unix("page-auth-daemon.sock".into()),
+            pid: 4244,
+            idle_timeout: Duration::from_secs(600),
+            keep_alive: false,
+            holds: Holds::new(),
+            succession: Arc::new(PageDaemonAlwaysPick),
+            drain: Drain {
+                asked: None,
+                grace: Duration::from_secs(30),
+            },
+            install: None,
+            ops: Ops::default(),
+            websocket: None,
+            live_view: None,
+            accounts: Some(accounts),
+            http_listener: None,
+        };
+
+        let scenario = async {
+            let mut reader = LineClient::connect(&dialer, READER_TOKEN).await;
+            // Revoke before calling `dataset.page` with an expired anchor.
+            revocations.mark_revoked("page-reader");
+            let refused = reader
+                .call(
+                    "revoked-page",
+                    "dataset.page",
+                    json!({
+                        "run_id": "page-auth",
+                        "dataset": "notes",
+                        "after": 1,
+                        "through": 2,
+                        "sort": { "field": "rank", "direction": "ascending" },
+                        "limit": 2,
+                    }),
+                )
+                .await;
+            assert_eq!(
+                refused["error"]["data"]["code"],
+                json!("token_not_authorized"),
+                "revoked reader must not learn whether position exists: {refused}"
+            );
+            assert_eq!(refused["error"]["data"]["reason"], json!("revoked"));
+            assert!(
+                refused["error"]["data"].get("after").is_none(),
+                "revoked refusal must leak no position: {refused}"
+            );
+            assert!(
+                refused["error"]["data"].get("dataset").is_none(),
+                "revoked refusal must leak no dataset details: {refused}"
+            );
+
+            // Verify in-flight cancellation of `dataset.page` via `$/cancel`:
+            // hold an EXCLUSIVE SQLite lock on `run.sqlite` so `dataset.page`'s
+            // blocking read waits inside SQLite's busy timeout while `$/cancel`
+            // aborts the call cleanly.
+            let mut admin = LineClient::connect(&dialer, DAEMON_TOKEN).await;
+            let lock_conn = Connection::open(&run_file).unwrap();
+            lock_conn
+                .execute_batch(
+                    "PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; DELETE FROM records WHERE number = -1;",
+                )
+                .unwrap();
+
+            admin
+                .send_raw(json!({
+                    "jsonrpc": "2.0",
+                    "id": "cancel-page",
+                    "method": "dataset.page",
+                    "params": {
+                        "run_id": "page-auth",
+                        "dataset": "notes",
+                        "limit": 2,
+                    },
+                }))
+                .await;
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            admin
+                .send_raw(json!({
+                    "jsonrpc": "2.0",
+                    "method": "$/cancel",
+                    "params": { "id": "cancel-page" },
+                }))
+                .await;
+            let cancelled = admin.next_json().await;
+            lock_conn
+                .execute_batch("ROLLBACK; PRAGMA locking_mode = NORMAL;")
+                .unwrap();
+            drop(lock_conn);
+
+            assert_eq!(cancelled["id"], json!("cancel-page"), "{cancelled}");
+            assert_eq!(
+                cancelled["error"]["data"]["code"],
+                json!("call_cancelled"),
+                "in-flight dataset.page must answer call_cancelled: {cancelled}"
+            );
+
+            drop(reader);
+            let stopped = admin.call("stop-daemon", "daemon.stop", json!({})).await;
+            assert!(stopped.get("error").is_none(), "{stopped}");
+        };
+
+        let (served, ()) = tokio::join!(
+            engine.run_daemon(listener, dependencies, daemon_options),
+            scenario
+        );
+        assert!(
+            matches!(served, DaemonEnd::Stopped),
+            "expected DaemonEnd::Stopped, got {served:?}"
+        );
+    });
 }

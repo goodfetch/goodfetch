@@ -3,7 +3,7 @@
 import { PageError, ProgramError, RefusedError, UnavailableError, detailsOf, isCollieError, isGoodfetchError, retryAfterOf } from "@goodfetch/collie-client/generated";
 import type { CollieError, ErrorClass, ErrorFields } from "@goodfetch/collie-client/generated";
 import type { RunDetails } from "@goodfetch/collie-client/generated/types";
-import type { AttemptEndedDetails, BrowserRequiredDetails, CrawlNotImportableDetails, CursorInvalidDetails, DatasetDuplicateDetails, DatasetGapDetails, DatasetKeyInvalidDetails, DatasetUnknownDetails, FetchBackendUnavailableDetails, FetchHandlerFailedDetails, HandlerFailedDetails, HookIneffectiveDetails, HookUndeclaredDetails, HookUnknownDetails, LabelUnknownDetails, PayloadInvalidDetails, PayloadSchemaChangedDetails, QueryInvalidDetails, QueryMemoryExceededDetails, RecordInvalidDetails, ResponseNotDocumentDetails, ResponseUnavailableDetails, ResponsesNotKeptDetails, SheetCapacityExceededDetails, SinkGuaranteeUnmetDetails, StagingFullDetails } from "./types.ts";
+import type { AttemptEndedDetails, BrowserRequiredDetails, CrawlNotImportableDetails, CursorInvalidDetails, DatasetDuplicateDetails, DatasetGapDetails, DatasetKeyInvalidDetails, DatasetPositionExpiredDetails, DatasetUnknownDetails, FetchBackendUnavailableDetails, FetchHandlerFailedDetails, HandlerFailedDetails, HookIneffectiveDetails, HookUndeclaredDetails, HookUnknownDetails, LabelUnknownDetails, PayloadInvalidDetails, PayloadSchemaChangedDetails, QueryInvalidDetails, QueryMemoryExceededDetails, RecordInvalidDetails, ResponseNotDocumentDetails, ResponseUnavailableDetails, ResponsesNotKeptDetails, SheetCapacityExceededDetails, SinkGuaranteeUnmetDetails, StagingFullDetails } from "./types.ts";
 import { foxhoundWire } from "./wire.ts";
 
 /**
@@ -136,6 +136,22 @@ export class DatasetKeyInvalidError extends ProgramError<"dataset_key_invalid"> 
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "DatasetKeyInvalidError", code: "dataset_key_invalid", group: "program", retryable: false });
     this.typedDetails = detailsOf<DatasetKeyInvalidDetails>(fields.details, ["dataset"], DatasetKeyInvalidError.detailsWire);
+  }
+}
+
+/**
+ * The Record `after` names for a field-sorted `dataset.page` is no longer present in the same authorized view (expired, erased, or excluded), so its sort key cannot be recovered to order the next page. The details name the Dataset and `after`. Start a fresh first page without `after`.
+ */
+export class DatasetPositionExpiredError extends UnavailableError<"dataset_position_expired"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<DatasetPositionExpiredDetails> | undefined;
+
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "DatasetPositionExpiredError", code: "dataset_position_expired", group: "unavailable", retryable: false });
+    this.typedDetails = detailsOf<DatasetPositionExpiredDetails>(fields.details, ["dataset", "after"]);
   }
 }
 
@@ -636,6 +652,7 @@ export const foxhoundErrorClasses: Readonly<Record<string, ErrorClass>> = {
   dataset_duplicate: DatasetDuplicateError,
   dataset_gap: DatasetGapError,
   dataset_key_invalid: DatasetKeyInvalidError,
+  dataset_position_expired: DatasetPositionExpiredError,
   dataset_unknown: DatasetUnknownError,
   effect_staging_refused: EffectStagingRefusedError,
   fetch_backend_unavailable: FetchBackendUnavailableError,
@@ -683,6 +700,7 @@ export type FoxhoundErrorCode =
   | "dataset_duplicate"
   | "dataset_gap"
   | "dataset_key_invalid"
+  | "dataset_position_expired"
   | "dataset_unknown"
   | "effect_staging_refused"
   | "fetch_backend_unavailable"
@@ -732,6 +750,7 @@ export type FoxhoundError =
   | DatasetDuplicateError
   | DatasetGapError
   | DatasetKeyInvalidError
+  | DatasetPositionExpiredError
   | DatasetUnknownError
   | EffectStagingRefusedError
   | FetchBackendUnavailableError

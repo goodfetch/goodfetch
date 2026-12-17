@@ -3658,6 +3658,7 @@ async fn handle_dataset_page(
     params: DatasetPageParams,
     context: &CallContext,
 ) -> Result<DatasetPage, CallError> {
+    context.check_authority()?;
     let peer = require_peer(context)?;
     let wall = params.filter.as_ref().and_then(|f| {
         f.wall.map(|w| {

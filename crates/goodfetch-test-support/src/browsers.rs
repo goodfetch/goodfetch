@@ -13,6 +13,10 @@
 //! the gate host, Linux's `protected_hardlinks` refuses the link, and each
 //! test's folder held a 400 MB copy). A file is copied only where neither
 //! link can be made.
+//!
+//! Size: one concern — laying out prepared test Browser cache entries (Chrome
+//! for Testing, headless shell, Lightpanda, Proving ground, and distribution
+//! Chromium fallback), hard-linking their files, and launching test browsers.
 #![expect(
     clippy::disallowed_methods,
     reason = "test support lays out the cache in the test's thread, never on an async worker"

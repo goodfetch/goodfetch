@@ -307,6 +307,54 @@ pub fn resolve_in_canonical(
             ),
         });
     }
+
+    let (start, end) = validate_citation_range(citation, canonical)?;
+
+    let resolved_page = page_for_range(&canonical.page_spans, start, end);
+    if let Some(expected_page) = citation.page
+        && resolved_page != Some(expected_page)
+    {
+        return Err(PassageInvalidDetails {
+            reason: PassageRejectionReason::InvalidRange,
+            message: format!(
+                "byte range [{start}, {end}) does not lie within cited page {expected_page}"
+            ),
+        });
+    }
+
+    let slice = &canonical.markdown[start..end];
+    if let Some(expected_excerpt) = &citation.excerpt
+        && expected_excerpt != slice
+    {
+        return Err(PassageInvalidDetails {
+            reason: PassageRejectionReason::ExcerptMismatch,
+            message: "resolved slice does not match citation excerpt".to_owned(),
+        });
+    }
+
+    let heading_path = heading_path_at(
+        &canonical.markdown,
+        start,
+        &canonical.page_spans,
+        &canonical.unavailable_ranges,
+    );
+
+    Ok(ResolvedPassage {
+        source_sha256: actual_source_sha256.to_owned(),
+        extraction: actual_extraction,
+        heading_path,
+        page: resolved_page,
+        unit: RangeUnit::Utf8Bytes,
+        start: citation.start,
+        end: citation.end,
+        excerpt: slice.to_owned(),
+    })
+}
+
+fn validate_citation_range(
+    citation: &PassageRef,
+    canonical: &CanonicalExtraction,
+) -> Result<(usize, usize), PassageInvalidDetails> {
     if citation.unit != RangeUnit::Utf8Bytes {
         return Err(PassageInvalidDetails {
             reason: PassageRejectionReason::InvalidRange,
@@ -378,45 +426,7 @@ pub fn resolve_in_canonical(
         });
     }
 
-    let resolved_page = page_for_range(&canonical.page_spans, start, end);
-    if let Some(expected_page) = citation.page
-        && resolved_page != Some(expected_page)
-    {
-        return Err(PassageInvalidDetails {
-            reason: PassageRejectionReason::InvalidRange,
-            message: format!(
-                "byte range [{start}, {end}) does not lie within cited page {expected_page}"
-            ),
-        });
-    }
-
-    let slice = &canonical.markdown[start..end];
-    if let Some(expected_excerpt) = &citation.excerpt
-        && expected_excerpt != slice
-    {
-        return Err(PassageInvalidDetails {
-            reason: PassageRejectionReason::ExcerptMismatch,
-            message: "resolved slice does not match citation excerpt".to_owned(),
-        });
-    }
-
-    let heading_path = heading_path_at(
-        &canonical.markdown,
-        start,
-        &canonical.page_spans,
-        &canonical.unavailable_ranges,
-    );
-
-    Ok(ResolvedPassage {
-        source_sha256: actual_source_sha256.to_owned(),
-        extraction: actual_extraction,
-        heading_path,
-        page: resolved_page,
-        unit: RangeUnit::Utf8Bytes,
-        start: citation.start,
-        end: citation.end,
-        excerpt: slice.to_owned(),
-    })
+    Ok((start, end))
 }
 
 /// Returns the 1-based page number if `[start, end)` lies completely within one

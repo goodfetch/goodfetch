@@ -188,6 +188,7 @@ fn scenario() -> Vec<Value> {
                         "max_depth": 3,
                         "max_requests": 100,
                         "path_budgets": [{ "pattern": "/pages/*", "max_requests": 1 }],
+                        "yield": { "min_documents": 1 },
                     },
                     "egress": { "local_addresses": ["127.0.0.1"] },
                     "fetch": fetch,

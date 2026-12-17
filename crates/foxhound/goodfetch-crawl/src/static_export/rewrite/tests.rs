@@ -925,11 +925,11 @@ fn html5_foreign_self_closing_annotation_xml_and_multilevel_breakout_sanitize_st
         "F2a entity annotation-xml text/html leaked: {out_ann_html}"
     );
 
-    let ann_xhtml = br#"<!doctype html><html><body><math><annotation-xml encoding="&#x61;pplication/xhtml+xml"><style/>body{background:url("https://evil.test/ann-xhtml.png")}</style></annotation-xml></math></body></html>"#;
-    let out_ann_xhtml = String::from_utf8(
+    let xhtml_ann = br#"<!doctype html><html><body><math><annotation-xml encoding="&#x61;pplication/xhtml+xml"><style/>body{background:url("https://evil.test/ann-xhtml.png")}</style></annotation-xml></math></body></html>"#;
+    let xhtml_out = String::from_utf8(
         sanitizer
             .rewrite_document(
-                ann_xhtml,
+                xhtml_ann,
                 "https://example.test/sub/page.html",
                 "index.html",
                 &ns,
@@ -940,9 +940,8 @@ fn html5_foreign_self_closing_annotation_xml_and_multilevel_breakout_sanitize_st
     )
     .unwrap();
     assert!(
-        !out_ann_xhtml.contains("evil.test/ann-xhtml.png")
-            && !out_ann_xhtml.contains("<annotation-xml"),
-        "F2a entity annotation-xml xhtml+xml leaked: {out_ann_xhtml}"
+        !xhtml_out.contains("evil.test/ann-xhtml.png") && !xhtml_out.contains("<annotation-xml"),
+        "F2a entity annotation-xml xhtml+xml leaked: {xhtml_out}"
     );
 
     let double_svg = br#"<!doctype html><html><body><svg><svg><p><style/>body{background:url("https://evil.test/double-svg-p.png")}</style></body></html>"#;

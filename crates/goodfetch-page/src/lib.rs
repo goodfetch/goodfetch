@@ -83,6 +83,7 @@ pub use access_mode::{SigningPlan, run_signing_plan_for_sources};
 pub use browser_run::BrowserRun;
 pub use cdp::launch::{CdpEndpoint, Launcher};
 pub use clean_up_versions::manifest_file;
+pub use convert::map_convert_error;
 pub use fingerprint_method::{WPT_IDENTITY_SEED, WptLaunchArgs, wpt_launch_args};
 pub use goodfetch_engine::url_pattern;
 pub use human_input::{CURSORY_NAME, cursory_pin};

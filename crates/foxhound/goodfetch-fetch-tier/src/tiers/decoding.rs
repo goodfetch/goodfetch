@@ -187,6 +187,8 @@ enum Untouched {
     Tree(goodfetch_counted_work::ParsedHtml),
     /// What they read of it in one streaming pass, with no tree.
     Streamed(untouched::StreamRead),
+    /// Non-HTML response holding no HTML document (zero HTML parses, ADR 0119).
+    NotDocument,
 }
 
 impl Decoding {
@@ -246,8 +248,8 @@ impl Decoding {
     /// (issue 2189): its readers need its tree, or `ahead` reads its
     /// formats, which a document only a guess could read never has.
     pub(super) fn on_pool(&self, ahead: &ReadAhead) -> bool {
-        self.streamed.is_none()
-            || (ahead.formats.is_some() && self.not_document.is_none() && self.read.is_some())
+        self.not_document.is_none()
+            && (self.streamed.is_none() || (ahead.formats.is_some() && self.read.is_some()))
     }
 
     /// Parses (if needed) and opens a crawl request's own fetched document.
@@ -283,13 +285,17 @@ impl Decoding {
             html,
             streamed,
         } = self;
-        let untouched = match streamed {
-            Some(streamed) => Untouched::Streamed(streamed),
-            None => Untouched::Tree(
-                run.metrics()
-                    .counted_work()
-                    .parse_html(Row::PageParses, &html),
-            ),
+        let untouched = if not_document.is_some() {
+            Untouched::NotDocument
+        } else {
+            match streamed {
+                Some(streamed) => Untouched::Streamed(streamed),
+                None => Untouched::Tree(
+                    run.metrics()
+                        .counted_work()
+                        .parse_html(Row::PageParses, &html),
+                ),
+            }
         };
         Decoded {
             not_document,
@@ -317,6 +323,7 @@ impl Decoded {
         match &self.untouched {
             Untouched::Tree(tree) => readers.refresh(&fetched.url, tree),
             Untouched::Streamed(streamed) => streamed.refresh(&fetched.url),
+            Untouched::NotDocument => None,
         }
     }
 
@@ -344,6 +351,7 @@ impl Decoded {
         let base_href = match &untouched {
             Untouched::Tree(tree) => readers.base_href(tree),
             Untouched::Streamed(streamed) => streamed.base_href(),
+            Untouched::NotDocument => None,
         };
         let base_url = goodfetch_frontier::document_base(&url, base_href.as_deref())
             .map_or_else(|| url.clone(), |base| base.to_string());
@@ -398,6 +406,12 @@ impl Decoded {
                 },
                 None,
                 formats_of(None),
+            ),
+            Untouched::NotDocument => (
+                UntouchedReaders::streamed_use_signals(signals, &fetched.url),
+                untouched::Read::default(),
+                None,
+                None,
             ),
         };
         let links = fetched

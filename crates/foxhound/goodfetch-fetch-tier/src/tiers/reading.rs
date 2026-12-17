@@ -25,6 +25,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use goodfetch_encoding::Kind;
 use goodfetch_engine::response_limits::Limits;
+use goodfetch_extractor::PDF_CONTENT_TYPE;
 use goodfetch_page::page_value::{DocumentReader, ReadDocument, Reading};
 use url::Url;
 
@@ -122,13 +123,18 @@ impl BrowserReader {
             }
             return Reading::Stop;
         }
+        let selected_pdf = document.own
+            && essence == PDF_CONTENT_TYPE
+            && self.hand_over.content_types.selects_exact(PDF_CONTENT_TYPE);
         self.served.learn_browser_not_document(
             &self.hand_over,
             document.page_id,
             essence,
             document.request_id.to_owned(),
+            document.url.to_owned(),
             Bytes::copy_from_slice(body),
             Arc::clone(self.hand_over.run()),
+            selected_pdf,
         );
         Reading::Stop
     }

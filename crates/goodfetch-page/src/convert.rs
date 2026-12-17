@@ -143,7 +143,10 @@ fn limit_exceeded_error(base_url: Option<&str>, limit: u64) -> CallError {
     )
 }
 
-fn map_convert_error(err: ConvertError, base_url: Option<&str>) -> CallError {
+/// Maps an offline conversion error from `goodfetch-extractor` to its protocol
+/// [`CallError`].
+#[must_use]
+pub fn map_convert_error(err: ConvertError, base_url: Option<&str>) -> CallError {
     match err {
         ConvertError::LimitExceeded { limit, .. } => limit_exceeded_error(base_url, limit),
         ConvertError::EncodingUnresolved { content_type } => CallError::new(

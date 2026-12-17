@@ -357,6 +357,20 @@ tolerance = 0
 checked_by = "`just counts --fast`"
 
 [[row]]
+id = "F1.document_parses"
+path = "F1"
+family = "B4"
+unit = "pdf_documents"
+metric = "document parses per explicitly selected PDF document across text, per-page Markdown, layout, and repeated reads (0 on HTML pages and unselected PDFs; ADR 0119)"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "≤ 1 per selected PDF document (0 on HTML and unselected PDFs)" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
 id = "F2.transactions"
 path = "F2"
 family = "B1"

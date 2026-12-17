@@ -3778,6 +3778,26 @@ impl Pages {
         params: FormatsParams,
         context: Option<&CallContext>,
     ) -> Result<PageFormats, CallError> {
+        if params.formats.ocr.is_some() {
+            return Err(crate::convert::map_convert_error(
+                goodfetch_extractor::ConvertError::Unsupported {
+                    content_type: Some("text/html".to_owned()),
+                    reason: goodfetch_protocol::convert::ConvertUnsupportedReason::OcrAssetsUnavailable,
+                    fix: "Local OCR is not available in this build; omit `ocr` or use a document with selectable text.".to_owned(),
+                },
+                None,
+            ));
+        }
+        if params.formats.per_page_markdown.is_some() || params.formats.layout.is_some() {
+            return Err(crate::convert::map_convert_error(
+                goodfetch_extractor::ConvertError::Unsupported {
+                    content_type: Some("text/html".to_owned()),
+                    reason: goodfetch_protocol::convert::ConvertUnsupportedReason::IncompatibleFormats,
+                    fix: "`per_page_markdown` and `layout` apply only to paginated documents (such as PDF); use `markdown` or `text` for HTML.".to_owned(),
+                },
+                None,
+            ));
+        }
         if let Some(served) = self.product.document(&params.page_id) {
             return self
                 .served_formats(

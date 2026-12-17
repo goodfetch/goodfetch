@@ -80,8 +80,8 @@ impl ProxyEndpoint {
     /// URLs.
     pub(super) fn parse(route: &ProxyRoute) -> Result<Self, TransportUnavailable> {
         let url = match Url::parse(&route.url) {
-            Ok(url) => url,
-            Err(url::ParseError::RelativeUrlWithoutBase) => {
+            Ok(url) if !url.cannot_be_a_base() => url,
+            Ok(_) | Err(url::ParseError::RelativeUrlWithoutBase) => {
                 Url::parse(&format!("http://{}", route.url))
                     .map_err(|error| TransportUnavailable::Client(error.to_string()))?
             }
@@ -373,7 +373,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ObservedStream<S> {
 }
 
 /// Established HTTP/HTTPS connection handed to `hyper_util::client::legacy::Client`.
-pub(super) struct HyperConn {
+struct HyperConn {
     io: TokioIo<ObservedStream<TransportStream>>,
     is_proxy: bool,
     negotiated_h2: bool,
@@ -409,7 +409,7 @@ impl_hyper_io!(HyperConn, io);
 
 /// Connector supporting direct HTTP/HTTPS and proxied HTTP/`CONNECT` HTTPS.
 #[derive(Clone)]
-pub(super) struct HyperConnector {
+struct HyperConnector {
     connect: connect::Connect,
     tls: Arc<ClientConfig>,
     tls_proxy: Arc<ClientConfig>,
@@ -609,13 +609,15 @@ pub(super) fn build_request(
     let uri = build_uri(&hop.url)?;
     let extra = 2 + usize::from(http2_priority.is_some()) + usize::from(proxy_http_auth.is_some());
     let mut headers = HeaderMap::with_capacity(hop.headers.len() + extra);
-    if let Some(auth) = url_basic_auth(&hop.url) {
-        headers.append(AUTHORIZATION, auth);
-    }
     for (name, value) in &hop.headers {
         let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| TransportFailure::Other)?;
         let value = HeaderValue::from_str(value).map_err(|_| TransportFailure::Other)?;
         headers.append(name, value);
+    }
+    if !headers.contains_key(AUTHORIZATION)
+        && let Some(auth) = url_basic_auth(&hop.url)
+    {
+        headers.insert(AUTHORIZATION, auth);
     }
     if let Some(priority) = http2_priority {
         let value = HeaderValue::from_str(priority).map_err(|_| TransportFailure::Other)?;
@@ -654,14 +656,20 @@ fn server_name(uri: &Uri) -> Result<ServerName<'static>, BoxError> {
     ServerName::try_from(host.to_owned()).map_err(|_| "invalid server name".into())
 }
 
-/// Builds a sensitive `Basic <base64>` HTTP header value.
+/// Builds a sensitive `Basic <base64>` HTTP header value from UTF-8 strings.
 pub(super) fn basic_auth_header(username: &str, password: Option<&str>) -> HeaderValue {
-    let password = password.unwrap_or("");
-    let mut raw = String::with_capacity(username.len() + 1 + password.len());
-    raw.push_str(username);
-    raw.push(':');
-    raw.push_str(password);
-    let encoded = BASE64.encode(raw.as_bytes());
+    basic_auth_bytes(username.as_bytes(), password.map(str::as_bytes))
+}
+
+/// Builds a sensitive `Basic <base64>` HTTP header value from raw credential
+/// octets (RFC 7617).
+fn basic_auth_bytes(username: &[u8], password: Option<&[u8]>) -> HeaderValue {
+    let password = password.unwrap_or(b"");
+    let mut raw = Vec::with_capacity(username.len() + 1 + password.len());
+    raw.extend_from_slice(username);
+    raw.push(b':');
+    raw.extend_from_slice(password);
+    let encoded = BASE64.encode(&raw);
     let mut value = String::with_capacity("Basic ".len() + encoded.len());
     value.push_str("Basic ");
     value.push_str(&encoded);
@@ -672,23 +680,24 @@ pub(super) fn basic_auth_header(username: &str, password: Option<&str>) -> Heade
 }
 
 /// Extracts URL embedded userinfo into a sensitive `Authorization: Basic`
-/// header, matching `reqwest::RequestBuilder::new`.
-pub(super) fn url_basic_auth(url: &Url) -> Option<HeaderValue> {
+/// header, decoding raw percent-encoded octets directly before Base64 encoding.
+fn url_basic_auth(url: &Url) -> Option<HeaderValue> {
     let raw_user = url.username();
     let raw_pass = url.password();
     if raw_user.is_empty() && raw_pass.is_none() {
         return None;
     }
-    let username = percent_decode_utf8(raw_user)?;
-    let password = raw_pass.and_then(percent_decode_utf8);
-    Some(basic_auth_header(&username, password.as_deref()))
+    let username = percent_decode_bytes(raw_user);
+    let password = raw_pass.map(percent_decode_bytes);
+    Some(basic_auth_bytes(&username, password.as_deref()))
 }
 
-/// Percent-decodes UTF-8 URL userinfo without allocating when no `%` is present.
-fn percent_decode_utf8(input: &str) -> Option<Cow<'_, str>> {
+/// Percent-decodes URL userinfo into raw octets without allocating when no `%`
+/// is present.
+fn percent_decode_bytes(input: &str) -> Cow<'_, [u8]> {
     let bytes = input.as_bytes();
     if !bytes.contains(&b'%') {
-        return Some(Cow::Borrowed(input));
+        return Cow::Borrowed(bytes);
     }
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -705,7 +714,7 @@ fn percent_decode_utf8(input: &str) -> Option<Cow<'_, str>> {
         decoded.push(bytes[index]);
         index += 1;
     }
-    String::from_utf8(decoded).ok().map(Cow::Owned)
+    Cow::Owned(decoded)
 }
 
 fn hex_nibble(byte: u8) -> Option<u8> {

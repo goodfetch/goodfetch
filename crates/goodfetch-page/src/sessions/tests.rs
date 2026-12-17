@@ -6143,12 +6143,12 @@ async fn charset_refetcher_cancel_and_refusals(
     let stale_nav = open_page.driver.watch_navigation();
     drop(stale_waiting);
     let _superseding = open_page.driver.navigation_started();
-    let _new_waiting = open_page.driver.navigation_waiting(Some(&dl));
+    let new_waiting = open_page.driver.navigation_waiting(Some(&dl));
     let stale_abandoned = matches!(
         refetcher.verify(expected, &steps, stale_nav).await,
         CharsetVerification::Abandoned
     );
-    drop(_new_waiting);
+    drop(new_waiting);
 
     // 4. Broken proxy store (`run_state_unavailable`) through Refetcher -> 0 sends, 0 Usage, 0 C5.charset_refetches.
     let proxy_opened = sessions

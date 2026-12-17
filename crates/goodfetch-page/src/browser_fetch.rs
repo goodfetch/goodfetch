@@ -1459,19 +1459,21 @@ impl<'a> Load<'a> {
             .gate()
             .and_then(|_| self.driver.clock())
             .map(|clock| clock.now());
+        self.continue_admitted_hop(command, navigation.url).await
+    }
+
+    /// Sends an admitted hop on to CDP, surfacing lease withholding as an
+    /// error or recording the hop as sent once accepted.
+    async fn continue_admitted_hop(
+        &mut self,
+        command: ContinueRequest,
+        url: String,
+    ) -> Option<Result<FollowOutcome, CallError>> {
         if let Err(failure) = self.page.continue_request(command).await {
             self.permit = None;
             self.proxy_permit = None;
             if failure.is_withheld() {
-                let error = self
-                    .page
-                    .raised(
-                        &Call::Navigation {
-                            url: navigation.url,
-                        },
-                        &failure,
-                    )
-                    .await;
+                let error = self.page.raised(&Call::Navigation { url }, &failure).await;
                 return Some(Err(error));
             }
             went(Err(failure));
@@ -1481,7 +1483,7 @@ impl<'a> Load<'a> {
             sent.store(true, Ordering::Release);
         }
         // The gate that admitted it hears it leave (ADR 0086).
-        self.driver.sent(&navigation.url).await;
+        self.driver.sent(&url).await;
         None
     }
 
@@ -4682,8 +4684,9 @@ mod tests {
             // 4. Lease ends in the synchronous window between `admit_hop`'s final
             //    `check_lease` and `continue_request`: `NotTaken(Failure::Withheld)`
             //    must surface `call_cancelled` immediately instead of hanging until deadline.
-            #[derive(Debug)]
-            struct CountdownLease {
+            {
+                #[derive(Debug)]
+                struct CountdownLease {
                 armed: Arc<AtomicBool>,
                 remaining_after_admit: AtomicUsize,
             }
@@ -4819,10 +4822,11 @@ mod tests {
                 res.err().expect("withheld continue_request must fail").code(),
                 goodfetch_protocol::connection::CALL_CANCELLED.name
             );
-            assert!(
-                !sent_any_hop.load(Ordering::Acquire),
-                "withheld continue_request must leave sent_any_hop == false"
-            );
+                assert!(
+                    !sent_any_hop.load(Ordering::Acquire),
+                    "withheld continue_request must leave sent_any_hop == false"
+                );
+            }
         });
     }
 }

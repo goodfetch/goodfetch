@@ -1602,17 +1602,7 @@ impl PageContext {
                 (command, gated)
             }
             Ok(steps::Sent::StandIn(stand_in)) => {
-                if held.navigation {
-                    self.drop_navigation_guard(&held.paused);
-                }
-                self.state.blocked_by_lists();
-                self.trace_service_worker(held, None);
-                if let Err(failure) = self.cdp.fulfill(stand_in).await {
-                    tracing::debug!(
-                        ?failure,
-                        "a paused request went before its stand-in answered it"
-                    );
-                }
+                self.fulfill_stand_in(held, stand_in).await;
                 return Ok(());
             }
             Err(Stopped::Blocked { by_list }) => {
@@ -1650,6 +1640,20 @@ impl PageContext {
             command.intercept_response = true;
         }
         self.sent_on(held, command, fetch, &gated).await
+    }
+
+    async fn fulfill_stand_in(&self, held: &Held, stand_in: Fulfill) {
+        if held.navigation {
+            self.drop_navigation_guard(&held.paused);
+        }
+        self.state.blocked_by_lists();
+        self.trace_service_worker(held, None);
+        if let Err(failure) = self.cdp.fulfill(stand_in).await {
+            tracing::debug!(
+                ?failure,
+                "a paused request went before its stand-in answered it"
+            );
+        }
     }
 
     /// Runs post-egress guards on a request cleared to continue: step 3's

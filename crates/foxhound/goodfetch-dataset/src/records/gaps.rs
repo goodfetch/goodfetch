@@ -55,12 +55,13 @@ pub(crate) fn read_through_checked(
         .through
         .map_or(last_assigned, |through| last_assigned.min(through));
     let page = read(&transaction, query, most)?;
-    let full = page.len() == most;
-    let window_end = if full {
+    let hit_limit = page.len() == most;
+    let window_end = if hit_limit {
         page.last().map_or(query.after, |record| record.number)
     } else {
         check_to.max(query.after)
     };
+    let full = hit_limit && window_end < check_to;
 
     if check_gap && window_end > query.after {
         let expected = window_end - query.after;

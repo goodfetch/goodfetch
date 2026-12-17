@@ -299,3 +299,86 @@ fn intact_leading_record_is_delivered_before_reporting_a_later_gap() {
     );
     assert_eq!(after_second, 2);
 }
+
+#[test]
+fn exact_limit_reaching_last_assigned_record_is_not_full() {
+    let conn = run_file();
+    assert_eq!(insert_record(&conn, "pages", false), 1);
+    assert_eq!(insert_record(&conn, "pages", false), 2);
+    assert_eq!(insert_record(&conn, "pages", false), 3);
+
+    // Reading exactly all 3 committed Records with `most = 3` reaches
+    // `last_assigned`, so the caller must not loop waiting for a 4th credit.
+    let (page, next_after, _) = read_through_checked(
+        &conn,
+        Query {
+            dataset: "pages",
+            after: 0,
+            through: None,
+            wall: None,
+        },
+        3,
+        false,
+    )
+    .unwrap();
+    match page {
+        RecordsPage::Page { records, full, .. } => {
+            let numbers: Vec<u64> = records.into_iter().map(|r| r.number).collect();
+            assert_eq!(numbers, vec![1, 2, 3]);
+            assert!(!full);
+        }
+        RecordsPage::Gap { .. } => panic!("unexpected gap"),
+    }
+    assert_eq!(next_after, 3);
+
+    // Bounded read hitting `through` exactly with `most = 2` is also not full.
+    let (bounded, bounded_after, _) = read_through_checked(
+        &conn,
+        Query {
+            dataset: "pages",
+            after: 0,
+            through: Some(2),
+            wall: None,
+        },
+        2,
+        false,
+    )
+    .unwrap();
+    match bounded {
+        RecordsPage::Page {
+            records,
+            full,
+            committed,
+        } => {
+            let numbers: Vec<u64> = records.into_iter().map(|r| r.number).collect();
+            assert_eq!(numbers, vec![1, 2]);
+            assert!(!full);
+            assert!(committed);
+        }
+        RecordsPage::Gap { .. } => panic!("unexpected gap"),
+    }
+    assert_eq!(bounded_after, 2);
+
+    // Reading only 2 of 3 committed Records still sets `full = true`.
+    let (partial, partial_after, _) = read_through_checked(
+        &conn,
+        Query {
+            dataset: "pages",
+            after: 0,
+            through: None,
+            wall: None,
+        },
+        2,
+        false,
+    )
+    .unwrap();
+    match partial {
+        RecordsPage::Page { records, full, .. } => {
+            let numbers: Vec<u64> = records.into_iter().map(|r| r.number).collect();
+            assert_eq!(numbers, vec![1, 2]);
+            assert!(full);
+        }
+        RecordsPage::Gap { .. } => panic!("unexpected gap"),
+    }
+    assert_eq!(partial_after, 2);
+}

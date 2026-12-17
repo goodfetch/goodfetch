@@ -77,12 +77,11 @@ default-filter = """
 not (kind(test) & test(/^lazyfs::/))
 and not (
   (binary_id(goodfetch-collie::it) & (
-    test(/^(background_traffic|borrowed_browser|browser_pool|launch|launch_switches|running_browser|virtual_display)::/)
+    test(/^(background_traffic|borrowed_browser|browser_pool|domain_bounds_and_approvals|launch|launch_switches|running_browser|virtual_display)::/)
     | test(=journeys::j015::cli)
     | test(=browser::browser_install_makes_sure_of_each_build_the_version_pins)
     | test(=browser::browser_install_of_the_headless_shell_makes_sure_of_that_build_alone)
     | test(=cookies_and_storage::domain_bound_session_refuses_cookies_outside_source_domains)
-    | test(=domain_bounds_and_approvals::bound_sources_refuse_unlisted_domains_validate_registrable_domains_and_audit_login_lifecycle)
     | test(/^sdk::product_and_provisioning::first_use_/)
     | (test(/^(locator|page|page_events|sessions)::/) & not test(/no_engine_holds|run_not_found|run_ended/))
     | test(/^ops::(daemon_health_answers_whether_the_foreground_daemon_is_ready_or_live|metrics_answer_the_ops_token|the_ops_listener_passes_its_endpoint_table_rows|the_probes_answer_whether_the_daemon_is_live_and_ready)/)

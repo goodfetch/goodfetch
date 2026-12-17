@@ -102,7 +102,7 @@ case "$part" in
     selection=$(xtask affected --base HEAD^1 --head HEAD)
     all_targets=$(output_value bench-targets "$selection")
     shard_targets=$(select_shard_targets "$all_targets")
-    if [[ -z "$shard_targets" ]]; then
+    if ((perf_shard > 1)) && [[ -z "$shard_targets" ]]; then
       mkdir -p target/perf
       echo "shard ${perf_shard}/${perf_shards} has no assigned bench targets" >"$empty_shard_marker"
       echo "perf shard ${perf_shard}/${perf_shards}: no assigned bench targets; skipping build."

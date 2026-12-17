@@ -136,7 +136,7 @@ nodes:
         readOnly: true
 EOF
   kind create cluster --name "$cluster" --config "$kind_cfg" --wait 60s
-  trap 'kind delete cluster --name "'"$cluster"'" >/dev/null 2>&1 || true' RETURN
+  trap 'kind delete cluster --name "'"$cluster"'" >/dev/null 2>&1 || true' EXIT
   kind load docker-image "$image" --name "$cluster"
   docker exec -e KUBECONFIG=/etc/kubernetes/admin.conf "$cp_node" \
     /usr/local/bin/helm upgrade --install "goodfetch-${product}" /goodfetch-chart \
@@ -183,7 +183,7 @@ run_lambda() {
   cid=$(docker run -d --entrypoint "$rie" -v "${rie}:${rie}:ro" \
     -e "GOODFETCH_PROVING_GROUND_URL=${pg_url}" \
     "$image" "/usr/local/bin/goodfetch-${product}" --version)
-  trap 'docker rm -f "'"$cid"'" >/dev/null 2>&1 || true' RETURN
+  trap 'docker rm -f "'"$cid"'" >/dev/null 2>&1 || true' EXIT
   local invoked=0
   for _ in $(seq 40); do
     # Trigger RIE over loopback inside the container via bash /dev/tcp so the
@@ -281,7 +281,7 @@ EOF
     -e "GOODFETCH_OPS_ADDRESS=0.0.0.0:8081" \
     -e "GOODFETCH_PROVING_GROUND_URL=${pg_url}" \
     "$image" daemon run)
-  trap 'docker rm -f "'"$cid"'" >/dev/null 2>&1 || true' RETURN
+  trap 'docker rm -f "'"$cid"'" >/dev/null 2>&1 || true' EXIT
   local ready=0
   local daemon_code=""
   # Probe ops /livez (http://127.0.0.1:8081/livez) and daemon PORT=8080
@@ -341,7 +341,8 @@ run_browser_host() {
   "$exe" browser-host --listen ws://127.0.0.1:0 --token-file "$token_file" \
     >"$ready_json" 2>"$bh_log" &
   local bh_pid=$!
-  trap 'if [[ -n "${bh_pid:-}" ]]; then kill "$bh_pid" 2>/dev/null || true; wait "$bh_pid" 2>/dev/null || true; fi' RETURN
+  bh_cleanup_pid=$bh_pid
+  trap 'if [[ -n "${bh_cleanup_pid:-}" ]]; then kill "$bh_cleanup_pid" 2>/dev/null || true; wait "$bh_cleanup_pid" 2>/dev/null || true; fi' EXIT
   local listening=0
   for _ in $(seq 40); do
     if [[ -s "$ready_json" ]] && jq -e '.address | type == "string" and length > 0' "$ready_json" >/dev/null 2>&1; then
@@ -361,7 +362,7 @@ run_browser_host() {
   kill -TERM "$bh_pid"
   local bh_rc=0
   wait "$bh_pid" || bh_rc=$?
-  bh_pid=""
+  bh_cleanup_pid=""
   if [[ "$bh_rc" -ne 0 && "$bh_rc" -ne 143 ]]; then
     echo "browser-host ${product}: unclean shutdown (exit ${bh_rc})" >&2
     [[ -s "$bh_log" ]] && cat "$bh_log" >&2

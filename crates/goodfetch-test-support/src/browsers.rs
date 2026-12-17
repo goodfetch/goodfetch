@@ -131,7 +131,11 @@ fn platform_folder() -> Option<&'static str> {
         Some("chrome-mac-arm64")
     } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
         Some("chrome-mac-x64")
-    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    } else if cfg!(all(
+        target_os = "linux",
+        target_env = "gnu",
+        target_arch = "x86_64"
+    )) {
         Some("chrome-linux64")
     } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
         Some("chrome-win64")

@@ -4056,6 +4056,7 @@ impl Pages {
         let read = declared.read(answered.found, &answered.base_url);
         Ok(PageRead {
             values: read.values,
+            value_transforms: read.transforms,
             unread: read.unread,
         })
     }

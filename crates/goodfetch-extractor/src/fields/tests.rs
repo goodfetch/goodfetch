@@ -209,6 +209,118 @@ fn a_field_its_page_does_not_give_is_null_with_its_reason(
     assert_eq!((value, unread_field), (Value::Null, unread(reason)));
 }
 
+/// Ordered attempted Value transforms distinguish absence (no steps),
+/// failed `match` (failed match alone with no subsequent conversion), and
+/// successful `match` followed by a failed typed conversion (both steps in
+/// order with outcome, reason, locale, and configured time zone) (#4899).
+#[rstest]
+#[case::no_element_runs_no_steps(
+    json!({
+        "locator": { "kind": "css", "selector": ".price" },
+        "match": { "pattern": "Price: (\\S+)" },
+        "transform": { "kind": "number", "locale": "de-DE" },
+    }),
+    None,
+    json!([]),
+    json!({ "field": "/price", "reason": "no_element" }),
+)]
+#[case::no_attribute_runs_no_steps(
+    json!({
+        "locator": { "kind": "css", "selector": "data" },
+        "attribute": "value",
+        "transform": { "kind": "number", "locale": "de-DE" },
+    }),
+    Some(element("data", "12,50", &[])),
+    json!([]),
+    json!({ "field": "/price", "reason": "no_attribute" }),
+)]
+#[case::failed_match_runs_no_subsequent_conversion(
+    json!({
+        "locator": { "kind": "css", "selector": ".price" },
+        "match": { "pattern": "Price: (\\S+)" },
+        "transform": { "kind": "number", "locale": "de-DE" },
+    }),
+    Some(element("p", "Call for quote", &[])),
+    json!([{
+        "field": "/price",
+        "text": "Call for quote",
+        "transform": "match",
+        "outcome": "failed",
+        "reason": "no_match",
+    }]),
+    json!({ "field": "/price", "reason": "no_match", "text": "Call for quote" }),
+)]
+#[case::successful_match_then_failed_number_preserves_both_steps(
+    json!({
+        "locator": { "kind": "css", "selector": ".price" },
+        "match": { "pattern": "Price: (\\S+)" },
+        "transform": { "kind": "number", "locale": "de-DE" },
+    }),
+    Some(element("p", "Price: TBD", &[])),
+    json!([
+        {
+            "field": "/price",
+            "text": "Price: TBD",
+            "transform": "match",
+            "outcome": "succeeded",
+        },
+        {
+            "field": "/price",
+            "text": "TBD",
+            "transform": "number",
+            "outcome": "failed",
+            "reason": "not_parsed",
+            "locale": "de-DE",
+        },
+    ]),
+    json!({ "field": "/price", "reason": "not_parsed", "text": "TBD" }),
+)]
+#[case::failed_date_time_preserves_locale_and_configured_time_zone(
+    json!({
+        "locator": { "kind": "css", "selector": ".at" },
+        "transform": { "kind": "date_time", "locale": "en-US", "time_zone": "America/New_York" },
+    }),
+    Some(element("p", "soon-ish", &[])),
+    json!([{
+        "field": "/price",
+        "text": "soon-ish",
+        "transform": "date_time",
+        "outcome": "failed",
+        "reason": "not_parsed",
+        "locale": "en-US",
+        "time_zone": "America/New_York",
+    }]),
+    json!({ "field": "/price", "reason": "not_parsed", "text": "soon-ish" }),
+)]
+#[case::missing_time_zone_marks_failed_date_time_with_no_time_zone(
+    json!({
+        "locator": { "kind": "css", "selector": ".at" },
+        "transform": { "kind": "date_time", "locale": "en-US" },
+    }),
+    Some(element("p", "Feb 1, 2026, 3:05 PM", &[])),
+    json!([{
+        "field": "/price",
+        "text": "Feb 1, 2026, 3:05 PM",
+        "transform": "date_time",
+        "outcome": "failed",
+        "reason": "no_time_zone",
+        "locale": "en-US",
+    }]),
+    json!({ "field": "/price", "reason": "no_time_zone", "text": "Feb 1, 2026, 3:05 PM" }),
+)]
+fn failed_value_transforms_preserve_ordered_steps_and_reasons(
+    #[case] declared: Value,
+    #[case] found: Option<FieldElement>,
+    #[case] expected_transforms: Value,
+    #[case] expected_unread: Value,
+) {
+    let (value, steps, unread_field) = read_one("price", declared, found);
+
+    assert_eq!(value, Value::Null);
+    assert_eq!(steps, transforms(expected_transforms));
+    assert_eq!(unread_field, unread(expected_unread));
+}
+
 /// A field name is written into its JSON Pointer escaped, `~` and `/` as
 /// RFC 6901 writes them.
 #[test]
@@ -434,6 +546,8 @@ fn a_list_or_rows_finding_nothing_is_empty(#[case] declared: Value, #[case] foun
     let read = read(&[("items", declared)], vec![found]);
 
     assert_eq!(read.values["items"], json!([]));
+    assert!(read.transforms.is_empty());
+    assert!(read.unread.is_empty());
 }
 
 /// A field the engine could never read is refused at the start, its

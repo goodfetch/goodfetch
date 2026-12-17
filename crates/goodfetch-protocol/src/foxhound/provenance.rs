@@ -350,7 +350,9 @@ mod tests {
 
     #[test]
     fn scope_fields_matches_exact_and_indexed_pointers_without_prefix_leak() {
-        use crate::page::read::{TransformProvenance, UnreadField, UnreadReason, ValueTransform};
+        use crate::page::read::{
+            TransformOutcome, TransformProvenance, UnreadField, UnreadReason, ValueTransform,
+        };
 
         let mut prov = provenance(Some("sha256:1111"));
         prov.value_transforms = vec![
@@ -358,6 +360,8 @@ mod tests {
                 field: "/price".to_owned(),
                 text: "10".to_owned(),
                 transform: ValueTransform::Number,
+                outcome: TransformOutcome::Succeeded,
+                reason: None,
                 locale: Some("en-US".to_owned()),
                 time_zone: None,
                 pattern: None,
@@ -367,6 +371,8 @@ mod tests {
                 field: "/price_usd".to_owned(),
                 text: "12".to_owned(),
                 transform: ValueTransform::Number,
+                outcome: TransformOutcome::Failed,
+                reason: Some(UnreadReason::NotParsed),
                 locale: Some("en-US".to_owned()),
                 time_zone: None,
                 pattern: None,
@@ -376,6 +382,8 @@ mod tests {
                 field: "/offers/0/price".to_owned(),
                 text: "9".to_owned(),
                 transform: ValueTransform::Number,
+                outcome: TransformOutcome::Succeeded,
+                reason: None,
                 locale: Some("en-US".to_owned()),
                 time_zone: None,
                 pattern: None,
@@ -385,6 +393,8 @@ mod tests {
                 field: "/a~1b~0c".to_owned(),
                 text: "escaped".to_owned(),
                 transform: ValueTransform::Text,
+                outcome: TransformOutcome::Succeeded,
+                reason: None,
                 locale: None,
                 time_zone: None,
                 pattern: None,

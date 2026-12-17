@@ -197,7 +197,7 @@ pub use goodfetch_protocol::notifications::{
 pub use goodfetch_protocol::page::events::PageRequest;
 pub use goodfetch_protocol::page::read::{
     FieldLocator, FieldMatch, FieldTransform, ListField, PageField, PageRead, RowsField,
-    UnreadField, UnreadReason, ValueField,
+    TransformOutcome, TransformProvenance, UnreadField, UnreadReason, ValueField, ValueTransform,
 };
 pub use goodfetch_protocol::run::{
     CatalogTarget, Recording, RecordingMode, RunId, RunInstance, RunReport, StartedAs, Tags,

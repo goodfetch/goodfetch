@@ -391,6 +391,7 @@ struct ExpectedScopedSets {
 fn expected_scoped_sets() -> ExpectedScopedSets {
     ExpectedScopedSets {
         price_transforms: BTreeSet::from([
+            "/discount".to_owned(),
             "/label".to_owned(),
             "/offers/0/amount".to_owned(),
             "/offers/0/seller".to_owned(),
@@ -401,6 +402,7 @@ fn expected_scoped_sets() -> ExpectedScopedSets {
         price_unread: BTreeSet::from(["/discount".to_owned(), "/offers/1/amount".to_owned()]),
         contact_transforms: BTreeSet::from([
             "/email".to_owned(),
+            "/secret_code".to_owned(),
             "/secret_note".to_owned(),
             "/sku".to_owned(),
         ]),
@@ -662,5 +664,460 @@ fn declared_record_field_evidence_stays_scoped_to_each_extract() {
         rollback.sqlite_rows.is_empty(),
         "rolled-back attempt must commit 0 rows: {:?}",
         rollback.sqlite_rows
+    );
+}
+
+fn transform_failure_fields() -> Value {
+    json!({
+        "absent_el": {
+            "locator": css(".no-such-element"),
+            "match": { "pattern": "Price: (\\S+)" },
+            "transform": { "kind": "number", "locale": "de-DE" },
+        },
+        "absent_attr": {
+            "locator": css(".attr-host"),
+            "attribute": "data-missing",
+            "transform": { "kind": "number", "locale": "de-DE" },
+        },
+        "empty_list": {
+            "list": {
+                "locator": css(".no-list-items"),
+                "transform": { "kind": "number", "locale": "de-DE" },
+            },
+        },
+        "failed_match": {
+            "locator": css(".failed-match"),
+            "match": { "pattern": "Price: (\\S+)" },
+            "transform": { "kind": "number", "locale": "de-DE" },
+        },
+        "matched_bad_num": {
+            "locator": css(".sensitive-bad"),
+            "match": { "pattern": "Price: (\\S+)" },
+            "transform": { "kind": "number", "locale": "de-DE" },
+        },
+        "ok_neighbor": {
+            "locator": css(".ok-neighbor"),
+            "transform": { "kind": "number", "locale": "de-DE" },
+        },
+        "rows": {
+            "rows": css(".row"),
+            "fields": {
+                "label": { "locator": css(".r-label") },
+                "amount": {
+                    "locator": css(".r-amount"),
+                    "match": { "pattern": "Amt: (\\S+)" },
+                    "transform": { "kind": "number", "locale": "de-DE" },
+                },
+            },
+        },
+    })
+}
+
+fn transform_failure_html(secret: &str) -> String {
+    format!(
+        "<!doctype html><html><head><title>Transforms</title></head><body>\
+         <span class=\"attr-host\">42</span>\
+         <p class=\"failed-match\">Call for quote</p>\
+         <p class=\"sensitive-bad\">Price: bad-{secret}</p>\
+         <span class=\"ok-neighbor\">1.099,98 €</span>\
+         <div class=\"row\"><span class=\"r-label\">RowA</span><span class=\"r-amount\">Amt: 12,50</span></div>\
+         <div class=\"row\"><span class=\"r-label\">RowB</span><span class=\"r-amount\">Amt: bad-num</span></div>\
+         <div class=\"row\"><span class=\"r-label\">RowC</span></div>\
+         </body></html>"
+    )
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "in-memory integration test runs on deterministic test Clock and Entropy (ADR 0059)"
+)]
+fn run_direct_page_read_and_caller_push(
+    secret: &str,
+    fields: &Value,
+) -> (Value, Value, Vec<Value>, u64, TestEnv) {
+    let env = TestEnv::new();
+    env.user_configuration(&format!(
+        "run_state.key_reference = \"env:{KEY_VARIABLE}\"\n"
+    ));
+    let html = transform_failure_html(secret);
+    let tiers = MemorySite::new(move |_| Page::html(html.clone())).tiers();
+    let metrics = Metrics::none();
+    let work = metrics.counted_work().clone();
+    let version = ProductVersion::parse(env!("CARGO_PKG_VERSION")).unwrap();
+    let identity = Identity {
+        product: Product::Foxhound,
+        product_version: version.clone(),
+        channel: Channel::CratesIo,
+    };
+    let composition = goodfetch_foxhound::composition_with(tiers);
+    let engine = Engine::new(identity, &composition)
+        .unwrap()
+        .with_metrics(metrics);
+    let mut environment = BTreeMap::new();
+    environment.insert(
+        std::ffi::OsString::from(KEY_VARIABLE),
+        std::ffi::OsString::from(secret),
+    );
+    let mut twenty = serde_json::Map::new();
+    for idx in 0..20 {
+        twenty.insert(format!("f{idx}"), json!({ "locator": css(".ok-neighbor") }));
+    }
+
+    let (direct_read, twenty_read, caller_records) = goodfetch_test_support::runtime().block_on(
+        async {
+            let dependencies = Dependencies {
+                environment,
+                keychain: goodfetch_engine::secrets::Keychain::absent(),
+                home: Home::new(env.home().to_owned()),
+                clock: Clock::paused(env.start_time()),
+                entropy: Entropy::seeded(env.seed()),
+                blocking: BlockingPolicy::Inline,
+                run_state_location: RunStateLocation::PerMajor,
+                run_state: RunStateOptions::default(),
+                politeness: goodfetch_engine::politeness::PolitenessOptions::default(),
+            };
+            let (network, dialer) = transport::in_memory();
+            let (served, done) = tokio::join!(
+                engine.run_attached(Network::InMemory(network), dependencies),
+                async {
+                    let mut client = RpcClient::connect(dialer, version).await;
+                    let started = client
+                        .call(
+                            "crawl.start",
+                            &json!({
+                                "run_id": "direct-4899",
+                                "seeds": [
+                                    { "url": "https://shop.test/direct", "label": "item" },
+                                    { "url": "https://shop.test/aborted", "label": "item" },
+                                ],
+                                "datasets": [{ "name": "manual" }],
+                                "labels": { "item": {} },
+                                "settings": {
+                                    "fetch": { "tier": "http" },
+                                    "politeness": { "domain": { "delay": 0 } },
+                                    "crawl": { "handler": { "concurrency": 1 } },
+                                    "frontier": { "learning": false },
+                                },
+                            }),
+                        )
+                        .await;
+                    assert!(
+                        started.get("result").is_some(),
+                        "crawl.start failed: {started}"
+                    );
+                    let mut direct_read = Value::Null;
+                    let mut twenty_read = Value::Null;
+                    let mut handled = 0;
+                    while handled < 2 {
+                        let line = client.lines.next_line().await.unwrap().unwrap();
+                        let msg: Value = serde_json::from_str(&line).unwrap();
+                        if msg["method"] != "crawl_request.handle" {
+                            continue;
+                        }
+                        let req_id = msg["id"].clone();
+                        let params = &msg["params"];
+                        let url = params["crawl_request"]["url"].as_str().unwrap();
+                        let page_id = params["page_id"].as_str().unwrap();
+                        if url.ends_with("/direct") {
+                            let one = client
+                                .call(
+                                    "page.read",
+                                    &json!({
+                                        "page_id": page_id,
+                                        "fields": { "ok": { "locator": css(".ok-neighbor") } },
+                                    }),
+                                )
+                                .await;
+                            assert!(one.get("result").is_some(), "1-field read failed: {one}");
+                            twenty_read = client
+                                .call(
+                                    "page.read",
+                                    &json!({ "page_id": page_id, "fields": twenty }),
+                                )
+                                .await;
+                            direct_read = client
+                                .call(
+                                    "page.read",
+                                    &json!({ "page_id": page_id, "fields": fields }),
+                                )
+                                .await;
+                            let pushed = client
+                                .call(
+                                    "crawl_request.push",
+                                    &json!({
+                                        "run_id": "direct-4899",
+                                        "crawl_request_id": params["crawl_request"]["id"],
+                                        "lease_epoch": params["lease_epoch"],
+                                        "dataset": "manual",
+                                        "records": [{ "parsed_by_caller": 1099.98 }],
+                                    }),
+                                )
+                                .await;
+                            assert!(pushed.get("result").is_some(), "push failed: {pushed}");
+                            client
+                                .send(&json!({ "jsonrpc": "2.0", "id": req_id, "result": {} }))
+                                .await;
+                        } else {
+                            // Interrupted / failed handler attempt commits no Record even after pushing.
+                            let _ = client
+                                .call(
+                                    "crawl_request.push",
+                                    &json!({
+                                        "run_id": "direct-4899",
+                                        "crawl_request_id": params["crawl_request"]["id"],
+                                        "lease_epoch": params["lease_epoch"],
+                                        "dataset": "manual",
+                                        "records": [{ "should_not_commit": true }],
+                                    }),
+                                )
+                                .await;
+                            client
+                                .send(&json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "error": {
+                                        "code": -32001,
+                                        "message": "handler interrupted",
+                                        "data": { "code": "code_handler_failed", "retryable": false },
+                                    },
+                                }))
+                                .await;
+                        }
+                        handled += 1;
+                    }
+                    let finished = client
+                        .call("run.finish", &json!({ "run_id": "direct-4899" }))
+                        .await;
+                    assert!(
+                        finished.get("result").is_some(),
+                        "run.finish failed: {finished}"
+                    );
+                    let caller_records = client.read_records("direct-4899", "manual").await;
+                    client.finish_and_close().await;
+                    (direct_read, twenty_read, caller_records)
+                }
+            );
+            served.unwrap();
+            done
+        },
+    );
+    (
+        direct_read,
+        twenty_read,
+        caller_records,
+        work.read(Row::PageParses),
+        env,
+    )
+}
+
+/// Failed Value transforms record ordered attempted steps and reasons without
+/// running steps on absence or conversions after a failed match, mask
+/// sensitive failed inputs before release (`page.read`) and retention
+/// (`run.records`), preserve partial indexed rows and valid neighbors, keep
+/// caller-side pushes free of engine transforms, and share the page parse
+/// across one and twenty fields (#4899).
+///
+/// Covers: `operation:page.read`, `operation:crawl.start`, `operation:run.records`
+#[test]
+fn failed_value_transforms_preserve_ordered_steps_masking_and_page_read_parity() {
+    let mut canaries = Canaries::new(4899);
+    let secret = canaries.plant(SecretKind::RunDataKey).value().to_owned();
+    let fields = transform_failure_fields();
+
+    // 1. Direct `page.read` + 1-vs-20-field shared read + caller-side push + failed attempt.
+    let (direct_reply, twenty_reply, caller_records, direct_parses, direct_env) =
+        run_direct_page_read_and_caller_push(&secret, &fields);
+    assert_eq!(
+        direct_parses, 1,
+        "1-field, 20-field, and full page.read calls on one page must share a single parse (F1)"
+    );
+    assert_eq!(
+        twenty_reply["result"]["values"].as_object().unwrap().len(),
+        20
+    );
+    assert_eq!(
+        caller_records.len(),
+        1,
+        "interrupted attempt must not commit"
+    );
+    assert_eq!(
+        caller_records[0]["provenance"]["value_transforms"],
+        json!([]),
+        "caller-side parsing must create no engine transform"
+    );
+
+    let direct = &direct_reply["result"];
+    let direct_json = direct.to_string();
+    assert!(
+        !direct_json.contains(&secret),
+        "direct page.read must mask sensitive failed input before release: {direct_json}"
+    );
+    assert!(
+        direct_json.contains("%run_state.key_reference%"),
+        "expected masked placeholder in direct page.read: {direct_json}"
+    );
+
+    // 2. Code-free crawl committing the exact same fields & HTML -> reread Provenance matches.
+    let env = TestEnv::new();
+    env.user_configuration(&format!(
+        "run_state.key_reference = \"env:{KEY_VARIABLE}\"\n"
+    ));
+    let html = transform_failure_html(&secret);
+    let tiers = MemorySite::new(move |_| Page::html(html.clone())).tiers();
+    let version = ProductVersion::parse(env!("CARGO_PKG_VERSION")).unwrap();
+    let identity = Identity {
+        product: Product::Foxhound,
+        product_version: version.clone(),
+        channel: Channel::CratesIo,
+    };
+    let composition = goodfetch_foxhound::composition_with(tiers);
+    let engine = Engine::new(identity, &composition).unwrap();
+    let mut environment = BTreeMap::new();
+    environment.insert(
+        std::ffi::OsString::from(KEY_VARIABLE),
+        std::ffi::OsString::from(&secret),
+    );
+    let decl = json!({
+        "labels": [{
+            "name": "product",
+            "extract": [{ "dataset": "items", "fields": fields }],
+        }],
+        "datasets": [{ "name": "items" }],
+    });
+    let committed_records = goodfetch_test_support::runtime().block_on(async {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "in-memory integration test runs on deterministic test Clock and Entropy (ADR 0059)"
+        )]
+        let dependencies = Dependencies {
+            environment,
+            keychain: goodfetch_engine::secrets::Keychain::absent(),
+            home: Home::new(env.home().to_owned()),
+            clock: Clock::paused(env.start_time()),
+            entropy: Entropy::seeded(env.seed()),
+            blocking: BlockingPolicy::Inline,
+            run_state_location: RunStateLocation::PerMajor,
+            run_state: RunStateOptions::default(),
+            politeness: goodfetch_engine::politeness::PolitenessOptions::default(),
+        };
+        let (network, dialer) = transport::in_memory();
+        let (served, (_, by_ds, _, _)) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), dependencies),
+            drive_scoped_client(dialer, version, "cf-4899", &decl, true, &["items"]),
+        );
+        served.unwrap();
+        by_ds
+    });
+    assert_eq!(
+        canaries
+            .leaks(&[
+                Output::Path(&HomeLayout::of(env.home()).runs()),
+                Output::Path(&HomeLayout::of(direct_env.home()).runs()),
+            ])
+            .unwrap(),
+        Vec::new(),
+        "raw secret must never land anywhere in either Run folder"
+    );
+
+    let [rec] = committed_records["items"].as_slice() else {
+        panic!("expected 1 committed record: {:?}", committed_records);
+    };
+    assert_eq!(rec["value"], direct["values"]);
+    assert_eq!(
+        rec["provenance"]["value_transforms"],
+        direct["value_transforms"]
+    );
+    assert_eq!(rec["provenance"]["unread_fields"], direct["unread"]);
+
+    // Verify exact ordered steps and absence semantics.
+    let expected_steps = json!([
+        {
+            "field": "/failed_match",
+            "text": "Call for quote",
+            "transform": "match",
+            "outcome": "failed",
+            "reason": "no_match",
+        },
+        {
+            "field": "/matched_bad_num",
+            "text": "Price: bad-%run_state.key_reference%",
+            "transform": "match",
+            "outcome": "succeeded",
+        },
+        {
+            "field": "/matched_bad_num",
+            "text": "bad-%run_state.key_reference%",
+            "transform": "number",
+            "outcome": "failed",
+            "reason": "not_parsed",
+            "locale": "de-DE",
+        },
+        {
+            "field": "/ok_neighbor",
+            "text": "1.099,98 €",
+            "transform": "number",
+            "outcome": "succeeded",
+            "locale": "de-DE",
+        },
+        {
+            "field": "/rows/0/amount",
+            "text": "Amt: 12,50",
+            "transform": "match",
+            "outcome": "succeeded",
+        },
+        {
+            "field": "/rows/0/amount",
+            "text": "12,50",
+            "transform": "number",
+            "outcome": "succeeded",
+            "locale": "de-DE",
+        },
+        {
+            "field": "/rows/0/label",
+            "text": "RowA",
+            "transform": "text",
+            "outcome": "succeeded",
+        },
+        {
+            "field": "/rows/1/amount",
+            "text": "Amt: bad-num",
+            "transform": "match",
+            "outcome": "succeeded",
+        },
+        {
+            "field": "/rows/1/amount",
+            "text": "bad-num",
+            "transform": "number",
+            "outcome": "failed",
+            "reason": "not_parsed",
+            "locale": "de-DE",
+        },
+        {
+            "field": "/rows/1/label",
+            "text": "RowB",
+            "transform": "text",
+            "outcome": "succeeded",
+        },
+        {
+            "field": "/rows/2/label",
+            "text": "RowC",
+            "transform": "text",
+            "outcome": "succeeded",
+        },
+    ]);
+    assert_eq!(rec["provenance"]["value_transforms"], expected_steps);
+    assert_eq!(rec["value"]["absent_el"], Value::Null);
+    assert_eq!(rec["value"]["absent_attr"], Value::Null);
+    assert_eq!(rec["value"]["empty_list"], json!([]));
+    assert_eq!(rec["value"]["failed_match"], Value::Null);
+    assert_eq!(rec["value"]["matched_bad_num"], Value::Null);
+    assert_eq!(rec["value"]["ok_neighbor"], json!(1099.98));
+    assert_eq!(
+        rec["value"]["rows"],
+        json!([
+            { "amount": 12.5, "label": "RowA" },
+            { "amount": null, "label": "RowB" },
+            { "amount": null, "label": "RowC" },
+        ])
     );
 }

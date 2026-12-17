@@ -27,8 +27,8 @@ use std::sync::Arc;
 
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_protocol::page::read::{
-    FieldTransform, PageField, TransformProvenance, UnreadField, UnreadReason, ValueField,
-    ValueTransform,
+    FieldTransform, PageField, TransformOutcome, TransformProvenance, UnreadField, UnreadReason,
+    ValueField, ValueTransform,
 };
 use jiff::Timestamp;
 use jiff::civil::Date;
@@ -458,6 +458,8 @@ fn read_one(
         field: field_pointer.to_owned(),
         text: text.to_owned(),
         transform,
+        outcome: TransformOutcome::Succeeded,
+        reason: None,
         locale: None,
         time_zone: None,
         pattern: None,
@@ -472,14 +474,18 @@ fn read_one(
     };
     let mut read_text = raw;
     if field.matched.is_some() {
-        transforms.push(provenance(&text, ValueTransform::Match));
         let group = reader.matched.as_ref().and_then(|(regex, group)| {
             let captures = regex.captures(&text)?;
             Some(captures.get(*group)?.as_str().to_owned())
         });
         let Some(group) = group else {
+            let mut failed = provenance(&text, ValueTransform::Match);
+            failed.outcome = TransformOutcome::Failed;
+            failed.reason = Some(UnreadReason::NoMatch);
+            transforms.push(failed);
             return unread(UnreadReason::NoMatch, Some(text), transforms);
         };
+        transforms.push(provenance(&text, ValueTransform::Match));
         text.clone_from(&group);
         read_text = group;
     }
@@ -491,54 +497,55 @@ fn read_one(
             unread: None,
         };
     }
-    match typed(&reader.typed, provenance(&text, ValueTransform::Text), form) {
-        Ok((named, value)) => {
-            transforms.push(named);
-            Read {
-                value,
-                transforms,
-                unread: None,
-            }
-        }
+    let (named, outcome) = typed(&reader.typed, provenance(&text, ValueTransform::Text), form);
+    transforms.push(named);
+    match outcome {
+        Ok(value) => Read {
+            value,
+            transforms,
+            unread: None,
+        },
         Err(reason) => unread(reason, Some(text), transforms),
     }
 }
 
 /// The value a `number`, `date` or `date_time` gives of the text `named`
 /// holds, read in `form`, and `named` completed as Provenance names that
-/// transform: its locale, and the time zone that gave a date-time's
-/// offset; why the field is null otherwise.
+/// transform: its outcome, reason on failure, locale, and the time zone
+/// that gave a date-time's offset or was configured for it.
 fn typed(
     transform: &Typed,
     mut named: TransformProvenance,
     form: Form,
-) -> Result<(TransformProvenance, Value), UnreadReason> {
+) -> (TransformProvenance, Result<Value, UnreadReason>) {
     let invariant = form == Form::Invariant;
-    let value = match transform {
-        Typed::Text => Some(Value::String(named.text.clone())),
+    let outcome = match transform {
+        Typed::Text => Ok(Value::String(named.text.clone())),
         Typed::Number { locale, printed } => {
             named.transform = ValueTransform::Number;
             named.locale = Some(locale.clone());
-            if invariant {
+            let value = if invariant {
                 number(&named.text)
             } else {
                 printed
                     .as_ref()
                     .and_then(|printed| printed.read(&named.text))
                     .and_then(|read| number(&read))
-            }
+            };
+            value.ok_or(UnreadReason::NotParsed)
         }
         Typed::Date { locale, printed } => {
             named.transform = ValueTransform::Date;
             named.locale = Some(locale.clone());
-            if invariant {
+            let value = if invariant {
                 date(&named.text)
             } else {
                 printed
                     .as_ref()
                     .and_then(|printed| printed.read(&named.text))
                     .map(Value::String)
-            }
+            };
+            value.ok_or(UnreadReason::NotParsed)
         }
         Typed::DateTime {
             locale,
@@ -562,16 +569,21 @@ fn typed(
                     if zoned {
                         named.time_zone.clone_from(time_zone);
                     }
-                    Some(value)
+                    Ok(value)
                 }
-                DateTime::NoTimeZone => return Err(UnreadReason::NoTimeZone),
-                DateTime::NotParsed => None,
+                DateTime::NoTimeZone => Err(UnreadReason::NoTimeZone),
+                DateTime::NotParsed => {
+                    named.time_zone.clone_from(time_zone);
+                    Err(UnreadReason::NotParsed)
+                }
             }
         }
     };
-    value
-        .map(|value| (named, value))
-        .ok_or(UnreadReason::NotParsed)
+    if let Err(reason) = outcome {
+        named.outcome = TransformOutcome::Failed;
+        named.reason = Some(reason);
+    }
+    (named, outcome)
 }
 
 /// The text `field` reads of `element`, and its form: the attribute it

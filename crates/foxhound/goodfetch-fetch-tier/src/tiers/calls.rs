@@ -472,6 +472,7 @@ fn fields_read(page: Arc<ServedPage>, params: &PageReadParams) -> Served {
         })?;
         Ok(encoded(&PageRead {
             values: read.values,
+            value_transforms: read.transforms,
             unread: read.unread,
         }))
     })

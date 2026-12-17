@@ -22,6 +22,9 @@ use serde_json::{Map, Value};
 use url::Url;
 
 use crate::formats::{Context, Document, Serialization, measured_formats_of, parse_html_document};
+use crate::pdf::{
+    PDF_CONTENT_TYPE, parse_pdf_document, pdf_convert_result, validate_pdf_convert_formats,
+};
 
 /// Inputs to pure offline conversion.
 #[derive(Clone, Debug)]
@@ -155,11 +158,22 @@ pub fn convert_bytes(
             raw_bytes_length,
             work,
         ),
+        PDF_CONTENT_TYPE => {
+            validate_pdf_convert_formats(formats, input.fields)?;
+            let parsed = parse_pdf_document(input.bytes, work)?;
+            pdf_convert_result(
+                &parsed,
+                formats,
+                input.fields,
+                parsed_base_url.map(String::from),
+                raw_bytes_length,
+            )
+        }
         _ => Err(ConvertError::Unsupported {
             content_type: Some(essence.clone()),
             reason: ConvertUnsupportedReason::UnsupportedContentType,
             fix: format!(
-                "`{essence}` has no built-in offline converter in this build; supply `text/html` or `application/xhtml+xml`."
+                "`{essence}` has no built-in offline converter in this build; supply `text/html`, `application/xhtml+xml`, or `application/pdf`."
             ),
         }),
     }
@@ -298,6 +312,9 @@ fn to_formats_request(formats: ConvertFormats) -> FormatsRequest {
         metadata: (formats.metadata == Some(true)).then_some(Asked),
         contacts: (formats.contacts == Some(true)).then_some(Asked),
         passages: None,
+        per_page_markdown: None,
+        layout: None,
+        ocr: None,
     }
 }
 

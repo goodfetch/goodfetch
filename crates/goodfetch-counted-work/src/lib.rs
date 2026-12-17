@@ -566,6 +566,10 @@ rows! {
     /// response observer (`Network.getResponseBody` or staged wire bytes; 0 on
     /// pages with no observer, ADR 0140, #2381).
     ObservedBodyReads => "C5.observed_body_reads", "intercepted_request", "observed_body_reads";
+    /// `F1.document_parses`: a non-HTML document (such as a PDF) parsed for
+    /// extraction on Page analysis (ADR 0119, ADR 0140, #4853), counted apart
+    /// from `F1.parses` (HTML parses).
+    PageDocumentParses => "F1.document_parses", "page_analysis", "document_parses";
 }
 
 /// The counts of one engine's Counted work, shared by every clone. A thread

@@ -444,7 +444,8 @@ pub struct ResponseNotDocumentDetails {
     /// The call on the document, by its operation's name.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub call: String,
-    /// What reads such a response: the handler's `ctx.response`.
+    /// What reads such a response: the handler's `ctx.response`, and `formats`
+    /// when the Label explicitly selects a supported non-HTML document type.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub fix: String,
 }
@@ -453,7 +454,7 @@ pub struct ResponseNotDocumentDetails {
 /// (ADR 0119).
 pub const RESPONSE_NOT_DOCUMENT: ErrorCodeDefinition = ErrorCodeDefinition {
     name: "response_not_document",
-    description: "A handler's call that reads, waits on or acts on the document of a page whose accepted response is not an HTML document, such as a PDF its Label's `crawl.content_types` lists: a locator, `content()`, `formats`, `evaluate`, a screenshot or an AI verb. It fails at once on every tier and never escalates. The details name the response's content type and the call; the fix names `ctx.response`, which holds the body.",
+    description: "A handler's call that reads, waits on or acts on the DOM document of a page whose accepted response is not an HTML document, such as a PDF its Label's `crawl.content_types` lists: a locator, `content()`, `evaluate`, a screenshot, an AI verb, or `formats` when the type is not explicitly selected for document conversion (such as a wildcard or handler navigation). It fails at once on every tier and never escalates. The details name the response's content type and the call; the fix names `ctx.response`, which holds the body, and `formats` for explicitly selected supported document types.",
     group: ErrorGroup::Program,
     retryable: false,
     exit_code: None,

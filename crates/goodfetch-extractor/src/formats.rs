@@ -544,6 +544,9 @@ fn assemble_formats(
         contacts: whole.contacts,
         passages: passages_out,
         resolved: resolved_out,
+        text_status: None,
+        pages: None,
+        omissions: None,
     }
 }
 
@@ -792,7 +795,7 @@ pub fn fuzz_formats(data: &[u8]) {
         tables: Some(Asked),
         metadata: Some(Asked),
         contacts: Some(Asked),
-        passages: None,
+        ..FormatsRequest::default()
     };
     let _ = formats(&document, &request, &Context::default());
     let full = FormatsRequest {

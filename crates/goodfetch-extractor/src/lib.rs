@@ -23,6 +23,7 @@ mod markdown;
 #[cfg(test)]
 mod metamorphic;
 pub mod passages;
+pub mod pdf;
 mod plan;
 mod references;
 mod shadow;
@@ -54,6 +55,10 @@ pub use passages::{
     resolve_in_canonical,
     selection::{ESTIMATE_TOKEN_COUNTER, EXACT_TOKEN_COUNTER, count_tokens},
     source_sha256,
+};
+pub use pdf::{
+    PDF_CONTENT_TYPE, ParsedPdf, parse_pdf_document, pdf_convert_result, pdf_page_formats,
+    validate_pdf_convert_formats, validate_pdf_page_formats,
 };
 pub use plan::{Demand, Plan, Product, Reader};
 pub use signature::{page_signature, page_signature_of};

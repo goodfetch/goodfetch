@@ -48,6 +48,7 @@ use crate::catalog::{
     OperationClass, OperationKind, ProtocolVersion, Reach, Setting, Stability, ValueKind,
     ValueShape, schema_of,
 };
+use crate::convert::{DocumentOmission, DocumentPage, DocumentTextStatus};
 use crate::jsonrpc::{ErrorData, RequestId};
 use crate::run::RunId;
 use crate::settings::SettingLimit;
@@ -1892,6 +1893,18 @@ pub struct FormatsRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Asked", extend("arrived_in" = "0.1"))]
     pub passages: Option<Asked>,
+    /// Per-page Markdown (PDF).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Asked", extend("arrived_in" = "0.1"))]
+    pub per_page_markdown: Option<Asked>,
+    /// Reading-order layout blocks (PDF).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Asked", extend("arrived_in" = "0.1"))]
+    pub layout: Option<Asked>,
+    /// Local OCR (requires assets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Asked", extend("arrived_in" = "0.1"))]
+    pub ocr: Option<Asked>,
 }
 
 impl FormatsRequest {
@@ -2272,6 +2285,18 @@ pub struct PageFormats {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ResolvedPassage", extend("arrived_in" = "0.1"))]
     pub resolved: Option<ResolvedPassage>,
+    /// Selectable-text outcome for paginated/non-HTML documents (PDF).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "DocumentTextStatus", extend("arrived_in" = "0.1"))]
+    pub text_status: Option<DocumentTextStatus>,
+    /// Per-page outcomes in `1..=N` page order for paginated documents (PDF).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<DocumentPage>", extend("arrived_in" = "0.1"))]
+    pub pages: Option<Vec<DocumentPage>>,
+    /// Omitted pages or positions with explicit reasons for non-HTML documents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<DocumentOmission>", extend("arrived_in" = "0.1"))]
+    pub omissions: Option<Vec<DocumentOmission>>,
 }
 
 /// The JSON Schema of what `page.formats` answers to `request`: the
@@ -2290,16 +2315,31 @@ pub fn page_formats_schema(request: &FormatsRequest) -> Value {
     let Ok(Value::Object(mut asked)) = serde_json::to_value(request) else {
         unreachable!("invariant: a formats request serializes as an object");
     };
+    let wants_pages =
+        asked.remove("per_page_markdown").is_some() | asked.remove("layout").is_some();
+    if wants_pages {
+        asked.insert("pages".to_owned(), Value::Bool(true));
+    }
+    asked.remove("ocr");
     if request.reads_main_content() {
         asked.insert("main_content".to_owned(), Value::Bool(true));
     }
+    let allows_document_fields = request.text.is_some()
+        || request.markdown.is_some()
+        || request.per_page_markdown.is_some()
+        || request.layout.is_some();
     let mut required: Vec<Value> = schema["required"].as_array().cloned().unwrap_or_default();
     let envelope: Vec<String> = required
         .iter()
         .filter_map(|name| name.as_str().map(ToOwned::to_owned))
         .collect();
     if let Some(properties) = schema["properties"].as_object_mut() {
-        properties.retain(|name, _| envelope.contains(name) || asked.contains_key(name));
+        properties.retain(|name, _| {
+            envelope.contains(name)
+                || asked.contains_key(name)
+                || (allows_document_fields
+                    && matches!(name.as_str(), "text_status" | "pages" | "omissions"))
+        });
     }
     required.extend(asked.keys().map(|name| Value::String(name.clone())));
     schema["required"] = Value::Array(required);

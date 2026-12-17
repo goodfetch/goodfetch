@@ -3,12 +3,18 @@
 //! Spins up a real loopback `BoundHttpServer` and opens multiple concurrent
 //! Streamable HTTP MCP client sessions issuing parallel `tools/call` requests,
 //! measuring multiplexed throughput and latency. Runs strictly on-demand via
-//! `cargo bench -p goodfetch-mcp --bench mcp-http-mux`.
+//! `cargo run --release -p goodfetch-mcp --example mcp-http-mux`.
+//!
+//! Kept as an `[[example]]` rather than a `[[bench]]` so `xtask perf` never
+//! runs wall-clock MCP harnesses under Valgrind or feeds their JSON stdout
+//! into `base.jsonl`/`head.jsonl`.
 #![expect(
     clippy::disallowed_methods,
-    reason = "on-demand MCP benchmark measures wall latency with Instant::now (ADR 0071, #4708)"
+    clippy::print_stdout,
+    reason = "on-demand MCP benchmark measures wall latency with Instant::now and prints JSON summary to stdout (ADR 0071, #4708)"
 )]
 
+#[path = "support/mcp_support.rs"]
 mod mcp_support;
 
 use std::time::Instant;

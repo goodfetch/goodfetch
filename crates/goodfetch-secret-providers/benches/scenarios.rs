@@ -21,6 +21,7 @@ pub(crate) struct ProviderFixture {
     resolved: Resolved,
     owner: TaskOwner,
     env: BTreeMap<OsString, OsString>,
+    runtime: tokio::runtime::Runtime,
     _contrib: Contribution,
 }
 
@@ -28,6 +29,11 @@ pub(crate) fn provider_fixture(repeats: usize) -> ProviderFixture {
     let resolved = resolve(&Layers::default(), Product::Collie, Product::Collie)
         .expect("invariant: default settings resolve");
     let owner = TaskOwner::root(BlockingPolicy::Inline);
+    let runtime = goodfetch_runtime::current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .expect("invariant: current-thread paused runtime builds");
 
     let mut env = BTreeMap::new();
     env.insert(
@@ -49,6 +55,7 @@ pub(crate) fn provider_fixture(repeats: usize) -> ProviderFixture {
         resolved,
         owner,
         env,
+        runtime,
         _contrib: contribution(),
     }
 }
@@ -58,6 +65,7 @@ pub(crate) fn provider_fixture(repeats: usize) -> ProviderFixture {
     reason = "benchmark scenario uses deterministic paused clock (ADR 0059, ADR 0071)"
 )]
 pub(crate) fn check_provider_configs(fixture: &ProviderFixture) -> usize {
+    let _runtime = fixture.runtime.enter();
     let blocking = fixture.owner.blocking_threads();
     let inputs = ProviderInputs {
         settings: &fixture.resolved,

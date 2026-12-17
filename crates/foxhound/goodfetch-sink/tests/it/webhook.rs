@@ -607,7 +607,7 @@ async fn end_with_failed_sink(
     let run = context.runs().live(id.clone()).await.unwrap();
     let prepared = AlertDelivery::prepare(case, &context, &run, &original).await;
     if let AlertRun::Stale(order) = case {
-        return Ok(stale_activation(order, &pause, &context, &run, prepared).await);
+        return Ok(Box::pin(stale_activation(order, &pause, &context, &run, prepared)).await);
     }
     let AlertDelivery {
         delivery,

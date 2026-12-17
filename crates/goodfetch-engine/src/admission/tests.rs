@@ -1861,7 +1861,7 @@ fn ended_saturates_extreme_retry_after_without_panicking() {
 /// Under `politeness.sharing: "run"` (`OwnPoliteness`, `concurrency: 1`), when
 /// `a1` on `a.test` redirects to `b.test` (`release_lead_permit("a1", "a.test")`),
 /// queued `b1` on `b.test` hits `Taken::Wait(None)` (parked in `shared.waiting`
-/// + `Held::Concurrency`), and `a1` later settles `Ended::Done` on `b.test`,
+/// and `Held::Concurrency`), and `a1` later settles `Ended::Done` on `b.test`,
 /// `b1` wakes immediately at `now` without waiting for `reclaim_check`
 /// (Spec #4754 / #4851).
 #[test]

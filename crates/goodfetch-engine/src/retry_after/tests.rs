@@ -177,7 +177,7 @@ fn a_retry_after_detail_names_the_time_the_site_asked_for() {
 }
 
 /// `MAX_WAIT` stays safely below `i64::MAX` nanoseconds (~292 years), so it
-/// fits without overflow on both `i64`-ns and macOS x86_64 `u64`-ns `Instant`
+/// fits without overflow on both `i64`-ns and macOS `x86_64` `u64`-ns `Instant`
 /// representations while staying strictly above 100 years (ADR 0118; #4851).
 #[test]
 fn max_wait_fits_safely_in_signed_and_unsigned_64bit_nanoseconds() {

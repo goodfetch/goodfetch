@@ -7,12 +7,14 @@
 //! `unreadable`), explicit omissions, optional per-page Markdown, and optional
 //! reading-order layout blocks.
 
+mod cmap;
+mod decompress;
 mod layout;
+mod preflight;
 mod stream;
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::io::Write;
 
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_protocol::convert::{
@@ -24,11 +26,13 @@ use goodfetch_protocol::page::{FormatsRequest, Metadata, PageFormats};
 use lopdf::{Dictionary, Document, Error as LopdfError, LoadOptions, Object};
 use serde_json::Map;
 
+use self::decompress::{ByteBudget, decompress_stream_bounded, is_limit_error};
 use self::layout::{
     build_layout_blocks, compute_body_font_size, render_blocks_markdown, render_blocks_text,
 };
+use self::preflight::{MAX_PDF_TOTAL_OBJECTS, preflight_pdf_bytes, validate_objstm_bytes};
 use self::stream::{
-    DocumentCaches, RawPageOutcome, decode_pdf_string_fallback, extract_raw_page,
+    DocumentCaches, RawPageOutcome, decode_pdf_string_fallback_truncated, extract_raw_page,
     resolve_dictionary,
 };
 use crate::convert_error::ConvertError;
@@ -43,9 +47,9 @@ pub const MAX_PDF_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_PDF_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Per-stream decompression ceiling for `XRef` / `ObjStm` streams during initial
-/// PDF loading (16 MiB); aggregate `ObjStm` decompression is also charged
+/// PDF loading (2 MiB); aggregate `ObjStm` decompression is also charged
 /// against [`MAX_PDF_DECOMPRESSED_BYTES`].
-const MAX_PDF_LOAD_STREAM_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PDF_LOAD_STREAM_BYTES: usize = 2 * 1024 * 1024;
 
 /// Maximum number of compressed object streams (`ObjStm`) loaded in one PDF.
 const MAX_PDF_OBJSTM_COUNT: usize = 256;
@@ -55,6 +59,18 @@ const MAX_PDF_XOBJECT_INVOCATIONS: usize = 4_096;
 
 /// Maximum total content-stream operations interpreted across one PDF document.
 const MAX_PDF_OPERATIONS: usize = 2_000_000;
+
+/// Maximum total content-stream tokens scanned across one PDF document.
+const MAX_PDF_TOKENS: usize = 4_000_000;
+
+/// Maximum total `/Contents` stream entries across one PDF document.
+const MAX_PDF_CONTENTS_TOTAL: usize = 16_384;
+
+/// Maximum total `/Font` and `/XObject` resource entries collected across one PDF.
+const MAX_PDF_RESOURCES_TOTAL: usize = 65_536;
+
+/// Maximum decoded UTF-8 byte length for each `/Info` metadata string (64 KiB).
+const MAX_PDF_INFO_STRING_BYTES: usize = 64 * 1024;
 
 /// Maximum total extracted [`TextSpan`] records kept in memory for one PDF.
 const MAX_PDF_SPANS: usize = 500_000;
@@ -107,36 +123,39 @@ pub fn parse_pdf_document(bytes: &[u8], work: &CountedWork) -> Result<ParsedPdf,
         });
     }
 
-    let page_map = doc.get_pages();
-    if page_map.is_empty() {
+    let mut page_ids = Vec::new();
+    for page_id in doc.page_iter() {
+        if page_ids.len() >= MAX_PDF_PAGES {
+            return Err(ConvertError::Invalid {
+                reason: ConvertInvalidReason::LimitExceeded,
+                detail: format!(
+                    "PDF has more than {MAX_PDF_PAGES} pages, exceeding the {MAX_PDF_PAGES}-page limit"
+                ),
+                fix: format!("Supply a PDF with at most {MAX_PDF_PAGES} pages."),
+            });
+        }
+        page_ids.push(page_id);
+    }
+    if page_ids.is_empty() {
         return Err(ConvertError::Invalid {
             reason: ConvertInvalidReason::UnreadableDocument,
             detail: "PDF contains no readable pages".to_owned(),
             fix: "Supply a valid PDF with at least one page.".to_owned(),
         });
     }
-    if page_map.len() > MAX_PDF_PAGES {
-        return Err(ConvertError::Invalid {
-            reason: ConvertInvalidReason::LimitExceeded,
-            detail: format!(
-                "PDF has {} pages, exceeding the {MAX_PDF_PAGES}-page limit",
-                page_map.len()
-            ),
-            fix: format!("Supply a PDF with at most {MAX_PDF_PAGES} pages."),
-        });
-    }
 
     let mut budget = ParseBudget::new(MAX_PDF_DECOMPRESSED_BYTES, MAX_PDF_OUTPUT_BYTES);
     budget.charge_decompressed(load_decompressed_bytes)?;
     let mut caches = DocumentCaches::default();
-    let mut raw_pages = Vec::with_capacity(page_map.len());
-    for (page_num, page_id) in page_map {
+    let mut raw_pages = Vec::with_capacity(page_ids.len());
+    for (idx, page_id) in page_ids.into_iter().enumerate() {
+        let page_num = u32::try_from(idx + 1).unwrap_or(u32::MAX);
         let outcome = extract_raw_page(&doc, page_id, &mut budget, &mut caches)?;
         raw_pages.push((page_num, outcome));
     }
 
     let body_font_size = compute_body_font_size(&raw_pages);
-    let metadata = extract_pdf_metadata(&doc);
+    let metadata = extract_pdf_metadata(&doc, &mut budget)?;
     assemble_parsed_pdf(raw_pages, body_font_size, metadata, &mut budget)
 }
 
@@ -430,31 +449,14 @@ fn map_load_error(err: &LopdfError) -> ConvertError {
     }
 }
 
-pub(super) fn is_limit_error(err: &LopdfError) -> bool {
-    matches!(
-        err,
-        LopdfError::Decompress(lopdf::DecompressError::MemoryLimitExceeded { .. })
-    )
-}
-
-pub(super) struct CountingSink(pub(super) usize);
-
-impl Write for CountingSink {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0 = self.0.saturating_add(buf.len());
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 #[derive(Clone, Copy)]
 struct LoadObjStmState {
     remaining_decompressed: usize,
     charged_decompressed: usize,
     objstm_count: usize,
+    object_count: usize,
+    objstm_objects: usize,
+    total_raw_stream_bytes: usize,
     exceeded: bool,
 }
 
@@ -464,8 +466,33 @@ impl LoadObjStmState {
             remaining_decompressed: max_decompressed,
             charged_decompressed: 0,
             objstm_count: 0,
+            object_count: 0,
+            objstm_objects: 0,
+            total_raw_stream_bytes: 0,
             exceeded: false,
         }
+    }
+}
+
+impl ByteBudget for LoadObjStmState {
+    fn remaining(&self) -> usize {
+        self.remaining_decompressed
+    }
+
+    fn charge(&mut self, bytes: usize) -> Result<(), ConvertError> {
+        if bytes > self.remaining_decompressed {
+            self.exceeded = true;
+            return Err(ConvertError::Invalid {
+                reason: ConvertInvalidReason::LimitExceeded,
+                detail: format!(
+                    "PDF object stream decompression exceeded {MAX_PDF_DECOMPRESSED_BYTES} bytes"
+                ),
+                fix: "Supply a smaller or less deeply compressed PDF.".to_owned(),
+            });
+        }
+        self.remaining_decompressed -= bytes;
+        self.charged_decompressed += bytes;
+        Ok(())
     }
 }
 
@@ -496,16 +523,39 @@ impl Drop for LoadObjStmGuard {
     }
 }
 
-/// `lopdf` load filter enforcing an aggregate `ObjStm` decompression and count
-/// budget across the document before `lopdf` decompresses each `ObjStm`.
+/// `lopdf` load filter enforcing aggregate object count, raw stream bytes, and
+/// `ObjStm` decompression/offset/token caps BEFORE `lopdf` invokes
+/// `ObjectStream::new_with_limit`.
 fn enforce_objstm_load_budget(id: (u32, u16), obj: &mut Object) -> Option<((u32, u16), Object)> {
     let mut state = LOAD_OBJSTM_STATE.with(Cell::get)?;
     if state.exceeded {
         return None;
     }
 
+    state.object_count += 1;
+    if state.object_count.saturating_add(state.objstm_objects) > MAX_PDF_TOTAL_OBJECTS {
+        state.exceeded = true;
+        LOAD_OBJSTM_STATE.with(|cell| cell.set(Some(state)));
+        return None;
+    }
+
     if let Object::Stream(stream) = obj {
-        if stream.dict.has_type(b"ObjStm") {
+        state.total_raw_stream_bytes = state
+            .total_raw_stream_bytes
+            .saturating_add(stream.content.len());
+        if state.total_raw_stream_bytes > MAX_PDF_DECOMPRESSED_BYTES {
+            state.exceeded = true;
+            LOAD_OBJSTM_STATE.with(|cell| cell.set(Some(state)));
+            return None;
+        }
+
+        // Treat any stream with `/Type /ObjStm` OR integer `/N` + `/First` keys
+        // as an object stream to close typeless `ObjStm` bypasses.
+        let is_objstm = stream.dict.has_type(b"ObjStm")
+            || (stream.dict.get(b"N").and_then(Object::as_i64).is_ok()
+                && stream.dict.get(b"First").and_then(Object::as_i64).is_ok());
+
+        if is_objstm {
             if state.objstm_count >= MAX_PDF_OBJSTM_COUNT {
                 state.exceeded = true;
                 LOAD_OBJSTM_STATE.with(|cell| cell.set(Some(state)));
@@ -513,43 +563,47 @@ fn enforce_objstm_load_budget(id: (u32, u16), obj: &mut Object) -> Option<((u32,
             }
             state.objstm_count += 1;
 
-            let stream_bytes = if stream.is_compressed() {
-                let mut sink = CountingSink(0);
-                match stream.decompress_to_writer(&mut sink, state.remaining_decompressed) {
-                    Ok(len) => Some(len),
-                    Err(err) if is_limit_error(&err) => {
+            let decompressed =
+                match decompress_stream_bounded(stream, &mut state, MAX_PDF_LOAD_STREAM_BYTES) {
+                    Ok(Ok(data)) => data,
+                    Ok(Err(_)) => {
+                        LOAD_OBJSTM_STATE.with(|cell| cell.set(Some(state)));
+                        return None;
+                    }
+                    Err(_) => {
                         state.exceeded = true;
                         LOAD_OBJSTM_STATE.with(|cell| cell.set(Some(state)));
                         return None;
                     }
-                    // Non-limit corrupt ObjStm errors are left to lopdf's loader.
-                    Err(_) => None,
-                }
-            } else {
-                Some(stream.content.len())
-            };
+                };
 
-            if let Some(bytes) = stream_bytes {
-                if bytes > state.remaining_decompressed {
+            let remaining_objects = MAX_PDF_TOTAL_OBJECTS
+                .saturating_sub(state.object_count.saturating_add(state.objstm_objects));
+            match validate_objstm_bytes(&stream.dict, &decompressed, remaining_objects) {
+                Ok(n) => {
+                    state.objstm_objects += n;
+                }
+                Err(_) => {
                     state.exceeded = true;
                     LOAD_OBJSTM_STATE.with(|cell| cell.set(Some(state)));
                     return None;
                 }
-                state.remaining_decompressed -= bytes;
-                state.charged_decompressed += bytes;
             }
-            LOAD_OBJSTM_STATE.with(|cell| cell.set(Some(state)));
         }
+        LOAD_OBJSTM_STATE.with(|cell| cell.set(Some(state)));
         // Top-level `Object::Stream` hits only `filter_func(id, &mut obj).is_none()`,
         // which discards the returned `Object` and keeps `obj` in place (avoiding
         // cloning large streams). PDF 1.7 forbids streams inside `ObjStm`.
         return Some((id, Object::Null));
     }
 
+    LOAD_OBJSTM_STATE.with(|cell| cell.set(Some(state)));
     Some((id, obj.clone()))
 }
 
 fn load_pdf_bounded(bytes: &[u8]) -> Result<(Document, usize), ConvertError> {
+    preflight_pdf_bytes(bytes)?;
+
     let options = LoadOptions {
         max_decompressed_size: Some(MAX_PDF_LOAD_STREAM_BYTES),
         filter: Some(enforce_objstm_load_budget),
@@ -580,6 +634,9 @@ pub(super) struct ParseBudget {
     spans: usize,
     xobject_invocations: usize,
     operations: usize,
+    tokens: usize,
+    contents_entries: usize,
+    resources_entries: usize,
 }
 
 impl ParseBudget {
@@ -591,11 +648,10 @@ impl ParseBudget {
             spans: MAX_PDF_SPANS,
             xobject_invocations: MAX_PDF_XOBJECT_INVOCATIONS,
             operations: MAX_PDF_OPERATIONS,
+            tokens: MAX_PDF_TOKENS,
+            contents_entries: MAX_PDF_CONTENTS_TOTAL,
+            resources_entries: MAX_PDF_RESOURCES_TOTAL,
         }
-    }
-
-    pub(super) const fn remaining_decompressed(&self) -> usize {
-        self.decompressed
     }
 
     pub(super) const fn remaining_raw_text(&self) -> usize {
@@ -645,6 +701,46 @@ impl ParseBudget {
         Ok(())
     }
 
+    pub(super) fn charge_tokens(&mut self, count: usize) -> Result<(), ConvertError> {
+        if count > self.tokens {
+            return Err(ConvertError::Invalid {
+                reason: ConvertInvalidReason::LimitExceeded,
+                detail: format!("PDF content-stream tokens exceeded {MAX_PDF_TOKENS} limit"),
+                fix: "Supply a simpler PDF within the content-stream token budget.".to_owned(),
+            });
+        }
+        self.tokens -= count;
+        Ok(())
+    }
+
+    pub(super) fn charge_contents_entries(&mut self, count: usize) -> Result<(), ConvertError> {
+        if count > self.contents_entries {
+            return Err(ConvertError::Invalid {
+                reason: ConvertInvalidReason::LimitExceeded,
+                detail: format!(
+                    "PDF /Contents entries exceeded {MAX_PDF_CONTENTS_TOTAL} document limit"
+                ),
+                fix: "Supply a PDF with fewer fragmented /Contents streams.".to_owned(),
+            });
+        }
+        self.contents_entries -= count;
+        Ok(())
+    }
+
+    pub(super) fn charge_resource_entries(&mut self, count: usize) -> Result<(), ConvertError> {
+        if count > self.resources_entries {
+            return Err(ConvertError::Invalid {
+                reason: ConvertInvalidReason::LimitExceeded,
+                detail: format!(
+                    "PDF resource dictionary entries exceeded {MAX_PDF_RESOURCES_TOTAL} document limit"
+                ),
+                fix: "Supply a PDF with fewer font/XObject resource entries.".to_owned(),
+            });
+        }
+        self.resources_entries -= count;
+        Ok(())
+    }
+
     pub(super) fn charge_span(&mut self, text_bytes: usize) -> Result<(), ConvertError> {
         if self.spans == 0 {
             return Err(ConvertError::Invalid {
@@ -678,7 +774,20 @@ impl ParseBudget {
     }
 }
 
-fn extract_pdf_metadata(doc: &Document) -> Metadata {
+impl ByteBudget for ParseBudget {
+    fn remaining(&self) -> usize {
+        self.decompressed
+    }
+
+    fn charge(&mut self, bytes: usize) -> Result<(), ConvertError> {
+        self.charge_decompressed(bytes)
+    }
+}
+
+fn extract_pdf_metadata(
+    doc: &Document,
+    budget: &mut ParseBudget,
+) -> Result<Metadata, ConvertError> {
     let mut title = None;
     let mut description = None;
     let mut meta = BTreeMap::new();
@@ -686,22 +795,29 @@ fn extract_pdf_metadata(doc: &Document) -> Metadata {
     if let Ok(info_obj) = doc.trailer.get(b"Info")
         && let Ok(info_dict) = resolve_dictionary(doc, info_obj)
     {
-        title = info_string(doc, info_dict, b"Title");
-        description = info_string(doc, info_dict, b"Subject");
+        if let Some(val) = info_string(doc, info_dict, b"Title") {
+            budget.charge_output(val.len())?;
+            title = Some(val);
+        }
+        if let Some(subject) = info_string(doc, info_dict, b"Subject") {
+            budget.charge_output(subject.len())?;
+            meta.insert("subject".to_owned(), subject.clone());
+            description = Some(subject);
+        }
         for (pdf_key, meta_key) in [
             (b"Author".as_slice(), "author"),
-            (b"Subject".as_slice(), "subject"),
             (b"Keywords".as_slice(), "keywords"),
             (b"Creator".as_slice(), "creator"),
             (b"Producer".as_slice(), "producer"),
         ] {
             if let Some(val) = info_string(doc, info_dict, pdf_key) {
+                budget.charge_output(val.len())?;
                 meta.insert(meta_key.to_owned(), val);
             }
         }
     }
 
-    Metadata {
+    Ok(Metadata {
         title,
         description,
         canonical: None,
@@ -711,7 +827,7 @@ fn extract_pdf_metadata(doc: &Document) -> Metadata {
         json_ld: Vec::new(),
         microdata: Vec::new(),
         meta,
-    }
+    })
 }
 
 fn info_string(doc: &Document, dict: &Dictionary, key: &[u8]) -> Option<String> {
@@ -721,7 +837,7 @@ fn info_string(doc: &Document, dict: &Dictionary, key: &[u8]) -> Option<String> 
         other => other,
     };
     let bytes = resolved.as_str().ok()?;
-    let decoded = decode_pdf_string_fallback(bytes);
+    let decoded = decode_pdf_string_fallback_truncated(bytes, MAX_PDF_INFO_STRING_BYTES);
     let trimmed = decoded.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }

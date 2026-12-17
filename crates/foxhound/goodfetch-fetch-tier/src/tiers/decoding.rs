@@ -267,9 +267,9 @@ impl Decoding {
 
     /// Whether reading it further in a redirect chain needs the CPU pool:
     /// its readers need its tree, `ahead` reads its formats, or its body,
-    /// typed as no document, is parsed for a refresh directive.
+    /// sniffed as `text/plain`, is checked for an untyped refresh directive.
     fn on_pool_for_chain(&self, ahead: &ReadAhead) -> bool {
-        self.not_document.is_some() || self.on_pool(ahead)
+        self.not_document.as_deref() == Some("text/plain") || self.on_pool(ahead)
     }
 
     /// It, parsed once when its streaming pass did not read it.
@@ -309,8 +309,10 @@ impl Decoding {
 
 impl Decoded {
     /// The refresh directive the markup of the HTML hop `fetched` holds,
-    /// read on its tree with `readers`: a body whose type sniffs as no
-    /// document is read whole for it, as the chain reads every HTML hop.
+    /// read on its tree with `readers`: an untyped body that sniffs as
+    /// `text/plain` is still checked for an HTML `<meta http-equiv="refresh">`
+    /// stub, whereas binary MIME types such as `application/pdf` are never
+    /// parsed as HTML (zero `Row::PageParses`, ADR 0119).
     fn refresh(
         &self,
         fetched: &crate::driver::Fetched,
@@ -318,7 +320,10 @@ impl Decoded {
         work: &CountedWork,
     ) -> Option<crate::refresh::Refresh> {
         if self.not_document.is_some() {
-            return crate::refresh::in_markup(&fetched.url, &fetched.body, work);
+            if self.not_document.as_deref() == Some("text/plain") {
+                return crate::refresh::in_markup(&fetched.url, &fetched.body, work);
+            }
+            return None;
         }
         match &self.untouched {
             Untouched::Tree(tree) => readers.refresh(&fetched.url, tree),

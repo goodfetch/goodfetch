@@ -1165,3 +1165,859 @@ fn multi_pdf_batch_keeps_sibling_results_independent_of_unreadable_pdfs() {
     assert_eq!(pages.len(), 3);
     assert_eq!(pages[1].status, DocumentPageStatus::Scanned);
 }
+
+#[test]
+fn f2_pdf_load_time_structural_bombs_are_rejected_without_oom() {
+    let work = CountedWork::default();
+
+    // (a) Single-ObjStm duplicate/overlapping offsets rejected as LimitExceeded.
+    {
+        let mut doc = Document::with_version("1.5");
+        let page_tree_id = doc.new_object_id();
+        let content_id = doc.add_object(Stream::new(Dictionary::new(), b"BT (Ok) Tj ET".to_vec()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => page_tree_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            page_tree_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => page_tree_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        // Two objects pointing at the same offset 0 inside ObjStm.
+        let header = b"500 0 501 0 ";
+        let mut payload = header.to_vec();
+        payload.extend_from_slice(b"(shared-payload)");
+        let mut objstm = Stream::new(
+            dictionary! {
+                "Type" => "DummyX",
+                "N" => 2,
+                "First" => i64::try_from(header.len()).unwrap(),
+            },
+            payload,
+        );
+        objstm.compress().expect("compress duplicate-offset ObjStm");
+        doc.add_object(objstm);
+
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).expect("save pdf");
+        let needle = b"/DummyX";
+        for pos in 0..=bytes.len().saturating_sub(needle.len()) {
+            if &bytes[pos..pos + needle.len()] == needle {
+                bytes[pos..pos + needle.len()].copy_from_slice(b"/ObjStm");
+            }
+        }
+
+        let err = parse_pdf_document(&bytes, &work)
+            .expect_err("duplicate ObjStm offsets must be rejected");
+        assert!(
+            matches!(
+                err,
+                ConvertError::Invalid {
+                    reason: ConvertInvalidReason::LimitExceeded,
+                    ..
+                }
+            ),
+            "expected LimitExceeded for duplicate-offset ObjStm, got {err:?}"
+        );
+    }
+
+    // (b1) Typeless ObjStm container (no /Type /ObjStm, only /N + /First) with
+    // duplicate offsets is still caught and rejected as LimitExceeded.
+    {
+        let mut doc = Document::with_version("1.5");
+        let page_tree_id = doc.new_object_id();
+        let content_id = doc.add_object(Stream::new(Dictionary::new(), b"BT (Ok) Tj ET".to_vec()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => page_tree_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            page_tree_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => page_tree_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let header = b"600 0 601 0 ";
+        let mut payload = header.to_vec();
+        payload.extend_from_slice(b"(typeless-bomb)");
+        let mut typeless_objstm = Stream::new(
+            dictionary! {
+                "N" => 2,
+                "First" => i64::try_from(header.len()).unwrap(),
+            },
+            payload,
+        );
+        typeless_objstm
+            .compress()
+            .expect("compress typeless ObjStm");
+        doc.add_object(typeless_objstm);
+
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).expect("save typeless ObjStm pdf");
+
+        let err =
+            parse_pdf_document(&bytes, &work).expect_err("typeless ObjStm bomb must be rejected");
+        assert!(
+            matches!(
+                err,
+                ConvertError::Invalid {
+                    reason: ConvertInvalidReason::LimitExceeded,
+                    ..
+                }
+            ),
+            "expected LimitExceeded for typeless ObjStm, got {err:?}"
+        );
+    }
+
+    // (b2) Indirect `/Length` pointing to an object not defined as a top-level
+    // direct integer (e.g., compressed inside an ObjStm) is rejected at preflight.
+    {
+        let raw = b"%PDF-1.5\n\
+1 0 obj\n<< /Length 99 0 R >>\nstream\nBT (Hi) Tj ET\nendstream\nendobj\n\
+xref\n0 2\n0000000000 65535 f \n0000000009 00000 n \ntrailer\n<< /Size 2 /Root 1 0 R >>\nstartxref\n73\n%%EOF\n";
+        let err = parse_pdf_document(raw, &work)
+            .expect_err("indirect /Length referencing missing/compressed object must fail");
+        assert!(
+            matches!(
+                err,
+                ConvertError::Invalid {
+                    reason: ConvertInvalidReason::LimitExceeded,
+                    ..
+                }
+            ),
+            "expected LimitExceeded for non-top-level indirect /Length, got {err:?}"
+        );
+    }
+
+    // (c1) Overlapping top-level streams sharing one trailing `endstream` rejected.
+    {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"%PDF-1.4\n");
+        let off1 = raw.len();
+        raw.extend_from_slice(b"1 0 obj\n<< /Length 64 >>\nstream\n");
+        let off2 = raw.len();
+        raw.extend_from_slice(b"2 0 obj\n<< /Length 30 >>\nstream\n");
+        raw.extend_from_slice(&vec![b'A'; 32]);
+        raw.extend_from_slice(b"\nendstream\nendobj\n");
+        let xref_off = raw.len();
+        raw.extend_from_slice(
+            format!(
+                "xref\n0 3\n0000000000 65535 f \n{off1:010} 00000 n \n{off2:010} 00000 n \ntrailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+
+        let err =
+            parse_pdf_document(&raw, &work).expect_err("overlapping top-level streams must fail");
+        assert!(
+            matches!(
+                err,
+                ConvertError::Invalid {
+                    reason: ConvertInvalidReason::LimitExceeded,
+                    ..
+                }
+            ),
+            "expected LimitExceeded for overlapping top-level streams, got {err:?}"
+        );
+    }
+
+    // (c2) Integral `Object::Real` stream `/Length` (`10.0`) rejected at preflight.
+    {
+        let raw = b"%PDF-1.4\n\
+1 0 obj\n<< /Length 10.0 >>\nstream\n0123456789\nendstream\nendobj\n\
+xref\n0 2\n0000000000 65535 f \n0000000009 00000 n \ntrailer\n<< /Size 2 /Root 1 0 R >>\nstartxref\n68\n%%EOF\n";
+        let err =
+            parse_pdf_document(raw, &work).expect_err("Real /Length must be rejected at preflight");
+        assert!(
+            matches!(
+                err,
+                ConvertError::Invalid {
+                    reason: ConvertInvalidReason::LimitExceeded,
+                    ..
+                }
+            ),
+            "expected LimitExceeded for Real /Length, got {err:?}"
+        );
+    }
+
+    // (d) `/Prev` chain > 16 sections rejected at preflight.
+    {
+        let mut raw = b"%PDF-1.4\n1 0 obj\n<< >>\nendobj\n".to_vec();
+        for i in 0..18 {
+            raw.extend_from_slice(format!("trailer\n<< /Size 2 /Prev {} >>\n", i * 10).as_bytes());
+        }
+        raw.extend_from_slice(b"%%EOF\n");
+        let err = parse_pdf_document(&raw, &work)
+            .expect_err("/Prev chain exceeding 16 sections must fail");
+        assert!(
+            matches!(
+                err,
+                ConvertError::Invalid {
+                    reason: ConvertInvalidReason::LimitExceeded,
+                    ..
+                }
+            ),
+            "expected LimitExceeded for excessive /Prev chain, got {err:?}"
+        );
+    }
+
+    // (e) `/Encrypt` with overlapping `obj` headers sharing one `endobj` rejected without OOM.
+    {
+        let mut raw = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for i in 1..=200 {
+            offsets.push(raw.len());
+            raw.extend_from_slice(format!("{i} 0 obj\n").as_bytes());
+        }
+        raw.extend_from_slice(b"<< /Filter /Standard >>\nendobj\n");
+        let xref_off = raw.len();
+        raw.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).as_bytes(),
+        );
+        for off in offsets {
+            raw.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        raw.extend_from_slice(
+            format!(
+                "trailer\n<< /Size 201 /Root 1 0 R /Encrypt 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        let err = parse_pdf_document(&raw, &work)
+            .expect_err("encrypted PDF with overlapping obj headers must fail at preflight");
+        assert!(
+            matches!(
+                err,
+                ConvertError::Invalid {
+                    reason: ConvertInvalidReason::LimitExceeded,
+                    ..
+                }
+            ),
+            "expected LimitExceeded for encrypted overlapping obj headers, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn f3_and_f4_tounicode_cmap_amplification_bfrange_hang_dedup_and_info_caps() {
+    let work = CountedWork::default();
+
+    // (a1) 1-byte -> 256-code-unit ToUnicode CMap fails fast with LimitExceeded.
+    {
+        let mut doc = Document::with_version("1.5");
+        let page_tree_id = doc.new_object_id();
+        let target_256 = "4E00".repeat(256);
+        let cmap_src = format!(
+            "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n\
+1 begincodespacerange\n<00> <FF>\nendcodespacerange\n\
+1 beginbfchar\n<41> <{target_256}>\nendbfchar\n\
+endcmap\n"
+        );
+        let cmap_id = doc.add_object(Stream::new(Dictionary::new(), cmap_src.into_bytes()));
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+            "ToUnicode" => cmap_id,
+        });
+        let content_id = doc.add_object(Stream::new(
+            Dictionary::new(),
+            format!("BT /F1 12 Tf 72 700 Td ({}) Tj ET", "A".repeat(1_000)).into_bytes(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => page_tree_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            page_tree_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id =
+            doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => page_tree_id });
+        doc.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).expect("save 256-unit cmap bomb");
+
+        let err = parse_pdf_document(&bytes, &work)
+            .expect_err("256-code-unit CMap amplification must fail fast");
+        assert!(
+            matches!(
+                err,
+                ConvertError::Invalid {
+                    reason: ConvertInvalidReason::LimitExceeded,
+                    ..
+                }
+            ),
+            "expected LimitExceeded for 256-unit CMap, got {err:?}"
+        );
+    }
+
+    // (a2) 64-code-unit CMap (within per-mapping cap) with 100 KB Tj string
+    // expanding to ~19.2 MiB > MAX_PDF_OUTPUT_BYTES aborts incrementally with LimitExceeded.
+    {
+        let mut doc = Document::with_version("1.5");
+        let page_tree_id = doc.new_object_id();
+        let target_64 = "4E00".repeat(64);
+        let cmap_src = format!(
+            "begincmap\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n\
+1 beginbfchar\n<41> <{target_64}>\nendbfchar\nendcmap\n"
+        );
+        let cmap_id = doc.add_object(Stream::new(Dictionary::new(), cmap_src.into_bytes()));
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+            "ToUnicode" => cmap_id,
+        });
+        let mut content = Stream::new(
+            Dictionary::new(),
+            format!("BT /F1 12 Tf 72 700 Td ({}) Tj ET", "A".repeat(100_000)).into_bytes(),
+        );
+        content.compress().expect("compress content");
+        let content_id = doc.add_object(content);
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => page_tree_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            page_tree_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id =
+            doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => page_tree_id });
+        doc.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes)
+            .expect("save 64-unit amplification pdf");
+
+        let err = parse_pdf_document(&bytes, &work)
+            .expect_err("64-unit CMap Tj expansion past MAX_PDF_OUTPUT_BYTES must fail fast");
+        assert!(
+            matches!(
+                err,
+                ConvertError::Invalid {
+                    reason: ConvertInvalidReason::LimitExceeded,
+                    ..
+                }
+            ),
+            "expected LimitExceeded for incremental CMap text cap, got {err:?}"
+        );
+    }
+
+    // (b) `<00000000> <FFFFFFFF> [<0041>]` bfrange array completes in milliseconds
+    // without hanging and decodes `<00000000>` to `A`.
+    {
+        let mut doc = Document::with_version("1.5");
+        let page_tree_id = doc.new_object_id();
+        let cmap_src =
+            b"begincmap\n1 begincodespacerange\n<00000000> <FFFFFFFF>\nendcodespacerange\n\
+1 beginbfrange\n<00000000> <FFFFFFFF> [<0041>]\nendbfrange\nendcmap\n";
+        let cmap_id = doc.add_object(Stream::new(Dictionary::new(), cmap_src.to_vec()));
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type0",
+            "BaseFont" => "Identity",
+            "ToUnicode" => cmap_id,
+        });
+        let content_id = doc.add_object(Stream::new(
+            Dictionary::new(),
+            b"BT /F1 12 Tf 72 700 Td <00000000> Tj ET".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => page_tree_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            page_tree_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id =
+            doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => page_tree_id });
+        doc.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).expect("save bfrange pdf");
+
+        let started = std::time::Instant::now();
+        let parsed = parse_pdf_document(&bytes, &work).expect("wide bfrange array must not hang");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "wide bfrange array took too long: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(parsed.combined_text.trim(), "A");
+    }
+
+    // (c) Many inline fonts (500) sharing one `/ToUnicode` stream deduplicate
+    // without OOM or duplicate decompression.
+    {
+        let mut doc = Document::with_version("1.5");
+        let page_tree_id = doc.new_object_id();
+        let cmap_src = b"begincmap\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n\
+1 beginbfrange\n<00> <FF> <0000>\nendbfrange\nendcmap\n";
+        let cmap_id = doc.add_object(Stream::new(Dictionary::new(), cmap_src.to_vec()));
+        let mut fonts = Dictionary::new();
+        for i in 0..500 {
+            fonts.set(
+                format!("F{i}"),
+                Object::Dictionary(dictionary! {
+                    "Type" => "Font",
+                    "Subtype" => "Type1",
+                    "BaseFont" => "Helvetica",
+                    "ToUnicode" => cmap_id,
+                }),
+            );
+        }
+        let content_id = doc.add_object(Stream::new(
+            Dictionary::new(),
+            b"BT /F0 12 Tf 72 700 Td (SharedCMapOK) Tj ET".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => page_tree_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! { "Font" => fonts },
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            page_tree_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id =
+            doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => page_tree_id });
+        doc.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).expect("save shared cmap pdf");
+
+        let parsed =
+            parse_pdf_document(&bytes, &work).expect("shared CMap across 500 fonts succeeds");
+        assert_eq!(parsed.combined_text.trim(), "SharedCMapOK");
+    }
+
+    // (d) Oversized `/Info` strings are capped at MAX_PDF_INFO_STRING_BYTES (64 KiB)
+    // and `/Subject` populates both `description` and `meta["subject"]`.
+    {
+        let mut doc = Document::with_version("1.5");
+        let page_tree_id = doc.new_object_id();
+        let content_id = doc.add_object(Stream::new(
+            Dictionary::new(),
+            b"BT (MetaTest) Tj ET".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => page_tree_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            page_tree_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id =
+            doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => page_tree_id });
+        doc.trailer.set("Root", catalog_id);
+        let huge_title = "T".repeat(128 * 1024);
+        let huge_subject = "S".repeat(128 * 1024);
+        let info_id = doc.add_object(dictionary! {
+            "Title" => Object::string_literal(huge_title),
+            "Subject" => Object::string_literal(huge_subject),
+        });
+        doc.trailer.set("Info", info_id);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).expect("save huge info pdf");
+
+        let parsed = parse_pdf_document(&bytes, &work).expect("oversized /Info capped cleanly");
+        let title = parsed.metadata.title.as_deref().expect("title present");
+        assert_eq!(title.len(), super::MAX_PDF_INFO_STRING_BYTES);
+        let desc = parsed
+            .metadata
+            .description
+            .as_deref()
+            .expect("description present");
+        assert_eq!(desc.len(), super::MAX_PDF_INFO_STRING_BYTES);
+        assert_eq!(
+            parsed.metadata.meta.get("subject").map(String::as_str),
+            Some(desc)
+        );
+    }
+}
+
+#[test]
+fn f5_and_f6_streaming_operands_inline_image_multi_filter_and_contents_order() {
+    let work = CountedWork::default();
+
+    // (a) Single-op excessive operands (`0 ` repeated 20,000 times + `Q`) rejected.
+    {
+        let mut ops = "0 ".repeat(20_000);
+        ops.push('Q');
+        let pdf = build_pdf(&[TestPage::Text(&ops)], None, None);
+        let err = parse_pdf_document(&pdf, &work)
+            .expect_err("single-op operand flood must fail with LimitExceeded");
+        assert!(
+            matches!(
+                err,
+                ConvertError::Invalid {
+                    reason: ConvertInvalidReason::LimitExceeded,
+                    ..
+                }
+            ),
+            "expected LimitExceeded for single-op operand flood, got {err:?}"
+        );
+    }
+
+    // (b) Inline image `BI /F /Fl ID <flate-bomb> EI` skipped without decompressing,
+    // marking `has_visual_content = true` (Scanned) and completing fast.
+    {
+        let mut bomb_stream = Stream::new(Dictionary::new(), vec![0u8; 4 * 1024 * 1024]);
+        bomb_stream.compress().expect("compress inline image bomb");
+        let mut ops = Vec::new();
+        ops.extend_from_slice(b"q BI /W 1 /H 1 /CS /G /BPC 8 /F /Fl ID ");
+        ops.extend_from_slice(&bomb_stream.content);
+        ops.extend_from_slice(b"\nEI Q");
+
+        let mut doc = Document::with_version("1.5");
+        let page_tree_id = doc.new_object_id();
+        let content_id = doc.add_object(Stream::new(Dictionary::new(), ops));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => page_tree_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            page_tree_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id =
+            doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => page_tree_id });
+        doc.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).expect("save inline image pdf");
+
+        let parsed = parse_pdf_document(&bytes, &work).expect("inline image skipped safely");
+        assert_eq!(parsed.pages.len(), 1);
+        assert_eq!(parsed.pages[0].status, DocumentPageStatus::Scanned);
+    }
+
+    // (c) Multi-filter `[/FlateDecode /ASCIIHexDecode]` zero-output EOD bomb
+    // charges stage 1 bytes across pages and rejects as LimitExceeded.
+    {
+        let mut stage1_payload = Vec::with_capacity(8 * 1024 * 1024);
+        stage1_payload.push(b'>'); // Immediate ASCIIHexDecode EOD -> 0 output bytes!
+        stage1_payload.resize(8 * 1024 * 1024, b' ');
+        let mut compressed = Stream::new(Dictionary::new(), stage1_payload);
+        compressed.compress().expect("compress multi-filter stage1");
+
+        let mut doc = Document::with_version("1.5");
+        let page_tree_id = doc.new_object_id();
+        let bomb_stream_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Filter" => vec![Object::Name(b"FlateDecode".to_vec()), Object::Name(b"ASCIIHexDecode".to_vec())],
+            },
+            compressed.content,
+        ));
+        let mut kids = Vec::new();
+        // 10 pages * 8 MiB stage1 = 80 MiB > 64 MiB aggregate budget.
+        for _ in 0..10 {
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => page_tree_id,
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Contents" => bomb_stream_id,
+            });
+            kids.push(page_id.into());
+        }
+        doc.objects.insert(
+            page_tree_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => kids,
+                "Count" => 10,
+            }),
+        );
+        let catalog_id =
+            doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => page_tree_id });
+        doc.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).expect("save multi-filter bomb");
+
+        let err = parse_pdf_document(&bytes, &work)
+            .expect_err("multi-filter zero-output bomb must fail with LimitExceeded");
+        assert!(
+            matches!(
+                err,
+                ConvertError::Invalid {
+                    reason: ConvertInvalidReason::LimitExceeded,
+                    ..
+                }
+            ),
+            "expected LimitExceeded for multi-filter EOD bomb, got {err:?}"
+        );
+    }
+
+    // (d) Mixed indirect + inline `/Contents` preserves exact array order, and
+    // excessive `/Contents` array (> 1,024 entries) is rejected as LimitExceeded.
+    {
+        let mut doc = Document::with_version("1.5");
+        let page_tree_id = doc.new_object_id();
+        let s1 = doc.add_object(Stream::new(
+            Dictionary::new(),
+            b"BT /F1 12 Tf 72 720 Td (First) Tj ET".to_vec(),
+        ));
+        let s3 = doc.add_object(Stream::new(
+            Dictionary::new(),
+            b"BT /F1 12 Tf 72 680 Td (Third) Tj ET".to_vec(),
+        ));
+        let inline_s2 = Object::Stream(Stream::new(
+            Dictionary::new(),
+            b"BT /F1 12 Tf 72 700 Td (Second) Tj ET".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => page_tree_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Contents" => vec![s1.into(), inline_s2, s3.into()],
+        });
+        let mut budget = super::ParseBudget::new(
+            super::MAX_PDF_DECOMPRESSED_BYTES,
+            super::MAX_PDF_OUTPUT_BYTES,
+        );
+        let mut caches = super::stream::DocumentCaches::default();
+        let outcome = super::stream::extract_raw_page(&doc, page_id, &mut budget, &mut caches)
+            .expect("mixed /Contents succeeds");
+        let super::stream::RawPageOutcome::Parsed { spans, .. } = outcome else {
+            panic!("expected Parsed outcome");
+        };
+        let texts: Vec<&str> = spans.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(texts, vec!["First", "Second", "Third"]);
+
+        // Excessive /Contents array (> 1,024) fails with LimitExceeded.
+        let mut doc2 = Document::with_version("1.5");
+        let pt2 = doc2.new_object_id();
+        let tiny = doc2.add_object(Stream::new(Dictionary::new(), b" ".to_vec()));
+        let many: Vec<Object> = (0..1_050).map(|_| tiny.into()).collect();
+        let p2 = doc2.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pt2,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Contents" => many,
+        });
+        doc2.objects.insert(
+            pt2,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![p2.into()],
+                "Count" => 1,
+            }),
+        );
+        let c2 = doc2.add_object(dictionary! { "Type" => "Catalog", "Pages" => pt2 });
+        doc2.trailer.set("Root", c2);
+        let mut bytes2 = Vec::new();
+        doc2.save_to(&mut bytes2).expect("save excessive /Contents");
+        let err =
+            parse_pdf_document(&bytes2, &work).expect_err("excessive /Contents array must fail");
+        assert!(
+            matches!(
+                err,
+                ConvertError::Invalid {
+                    reason: ConvertInvalidReason::LimitExceeded,
+                    ..
+                }
+            ),
+            "expected LimitExceeded for >1024 /Contents, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn f8_f9_f10_indirect_form_matrix_nonfinite_numbers_and_page_iter_cap() {
+    let work = CountedWork::default();
+
+    // (F8) Indirect `/Matrix` on a Form XObject is dereferenced and shifts layout
+    // coordinates cleanly across repeated Form invocations with Form `/Resources`.
+    {
+        let mut doc = Document::with_version("1.5");
+        let page_tree_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+            "Encoding" => "WinAnsiEncoding",
+        });
+        // Indirect matrix shifting y by +100 pt so Form text appears ABOVE body text.
+        let matrix_id = doc.add_object(Object::Array(vec![
+            1.into(),
+            0.into(),
+            0.into(),
+            1.into(),
+            0.into(),
+            700.into(),
+        ]));
+        let form_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Matrix" => matrix_id,
+                "Resources" => dictionary! { "Font" => dictionary! { "FF" => font_id } },
+            },
+            b"BT /FF 12 Tf 72 0 Td (TopForm) Tj ET".to_vec(),
+        ));
+        let content_id = doc.add_object(Stream::new(
+            Dictionary::new(),
+            b"BT /F1 12 Tf 72 100 Td (BottomPage) Tj ET\n/Fm1 Do\n/Fm1 Do\n".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => page_tree_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! {
+                "Font" => dictionary! { "F1" => font_id },
+                "XObject" => dictionary! { "Fm1" => form_id },
+            },
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            page_tree_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id =
+            doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => page_tree_id });
+        doc.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).expect("save indirect matrix pdf");
+
+        let parsed = parse_pdf_document(&bytes, &work).expect("indirect Form /Matrix succeeds");
+        let top_idx = parsed
+            .combined_text
+            .find("TopForm")
+            .expect("TopForm extracted");
+        let bottom_idx = parsed
+            .combined_text
+            .find("BottomPage")
+            .expect("BottomPage extracted");
+        assert!(
+            top_idx < bottom_idx,
+            "indirect /Matrix must shift TopForm (y=700) above BottomPage (y=100): {:?}",
+            parsed.combined_text
+        );
+    }
+
+    // (F9) Non-finite `f64` operands (320-digit real -> Infinity) and overflowing
+    // matrix products (`1e200 * 1e200`) are ignored without poisoning subsequent spans.
+    {
+        let huge = "9".repeat(320);
+        let big = format!("1{}", "0".repeat(200));
+        let ops = format!(
+            "q {huge} 0 0 {huge} 0 0 cm {big} 0 0 {big} 0 0 cm {big} 0 0 {big} 0 0 cm \
+BT /F1 {huge} Tf {huge} TL {huge} Tz 72 700 Td (Survived) Tj ET Q"
+        );
+        let pdf = build_pdf(&[TestPage::Text(&ops)], None, None);
+        let parsed = parse_pdf_document(&pdf, &work)
+            .expect("non-finite f64 operands and matrix overflow must not poison extraction");
+        assert!(
+            parsed.combined_text.contains("Survived"),
+            "subsequent span must survive non-finite operands: {:?}",
+            parsed.combined_text
+        );
+    }
+
+    // (F10) > 2,000 pages fails fast via `page_iter()` without materializing all pages.
+    {
+        let mut doc = Document::with_version("1.5");
+        let page_tree_id = doc.new_object_id();
+        let mut kids = Vec::with_capacity(super::MAX_PDF_PAGES + 1);
+        for _ in 0..=super::MAX_PDF_PAGES {
+            let pid = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => page_tree_id,
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            });
+            kids.push(pid.into());
+        }
+        doc.objects.insert(
+            page_tree_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => kids,
+                "Count" => i64::try_from(super::MAX_PDF_PAGES + 1).unwrap(),
+            }),
+        );
+        let catalog_id =
+            doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => page_tree_id });
+        doc.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).expect("save >2000 pages pdf");
+
+        let err =
+            parse_pdf_document(&bytes, &work).expect_err("PDF with >MAX_PDF_PAGES must fail fast");
+        assert!(
+            matches!(
+                err,
+                ConvertError::Invalid {
+                    reason: ConvertInvalidReason::LimitExceeded,
+                    ..
+                }
+            ),
+            "expected LimitExceeded for >MAX_PDF_PAGES, got {err:?}"
+        );
+    }
+}

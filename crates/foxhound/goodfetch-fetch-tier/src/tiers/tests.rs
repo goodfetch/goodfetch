@@ -4300,3 +4300,158 @@ async fn run_level_http_tier_with_fetch_backend_withholds_proxied_hops_unsent() 
     ));
     live.finish().await;
 }
+
+/// Regression test for F7: an untyped `%PDF-` response accepted with
+/// `fetch.refresh = true` must record zero `Row::PageParses` and ignore any
+/// embedded `<meta http-equiv="refresh">` bytes, while an untyped `text/plain`
+/// refresh stub still follows refresh.
+#[test]
+fn untyped_pdf_with_fetch_refresh_records_zero_page_parses_and_ignores_meta_refresh() {
+    use goodfetch_counted_work::Row;
+
+    use super::decoding::{OpenedReading, ReadAhead};
+    use crate::chain::{Following, ReadingRuntime, follow_reading};
+    use crate::driver::{FetchFailure, Fetched, Hop};
+    use crate::gate::ChainGate;
+    use crate::headers::Headers;
+    use crate::untouched::{UntouchedDemand, UntouchedReaders};
+
+    let rt = goodfetch_test_support::runtime();
+    rt.block_on(async {
+        let live = LiveRun::start().await;
+        let layers = goodfetch_engine::settings::Layers {
+            run: goodfetch_engine::settings::Values::read(
+                goodfetch_protocol::settings::SettingsLayer::Run,
+                serde_json::json!({
+                    "site_preferences": {
+                        "respect_robots_txt": false,
+                        "respect_use_signals": false,
+                    }
+                })
+                .as_object()
+                .unwrap(),
+                goodfetch_protocol::catalog::Product::Foxhound,
+            )
+            .unwrap(),
+            ..goodfetch_engine::settings::Layers::default()
+        };
+        let (of_run, second_copies) = test_run_hand_over_with(&live, &layers);
+        let hand_over = test_hand_over(
+            &of_run,
+            &second_copies,
+            "req-untyped-pdf-refresh",
+            1,
+            Arc::new(AlwaysLiveLease),
+        );
+        let gate = ChainGate {
+            hand_over: Arc::clone(&hand_over),
+        };
+        let reading = Arc::new(OpenedReading::new(
+            Arc::clone(&live.browser),
+            None,
+            None,
+            Arc::new(UntouchedReaders::of(
+                UntouchedDemand::default(),
+                live.browser.identity.metrics().counted_work(),
+            )),
+            ReadAhead::default(),
+        ));
+        let following = Following {
+            max: 5,
+            refresh: true,
+            refresh_max_delay: Some(std::time::Duration::from_secs(5)),
+            handled: std::collections::BTreeSet::new(),
+            retry_after_max: None,
+            conditional_revisit: false,
+        };
+
+        // 1. Untyped `%PDF-` response containing an embedded `<meta http-equiv="refresh">`.
+        let pdf_hop = Hop::get(url::Url::parse("https://docs.test/report").unwrap());
+        let pdf_followed = follow_reading(
+            pdf_hop,
+            &following,
+            &gate,
+            ReadingRuntime {
+                clock: &live.browser.identity.clock(),
+                owner: live.browser.identity.owner(),
+                reading: &reading,
+            },
+            |hop| async move {
+                let body: &'static [u8] =
+                    b"%PDF-1.7\n%<meta http-equiv=\"refresh\" content=\"0;url=/hijack\">\n%%EOF\n";
+                Ok::<_, FetchFailure>(Fetched {
+                    url: hop.url,
+                    status: 200,
+                    headers: Headers::from_pairs(Vec::new()),
+                    body: bytes::Bytes::from_static(body),
+                    unaccepted: None,
+                    text: None,
+                    pass: None,
+                    certificate_exception: None,
+                    origin: None,
+                    forwarded: false,
+                })
+            },
+        )
+        .await
+        .expect("untyped PDF hop must succeed");
+
+        assert!(
+            pdf_followed.redirects.is_empty(),
+            "binary PDF must not follow embedded meta refresh"
+        );
+        let pdf_parts = pdf_followed
+            .read
+            .expect("OpenedReading produces Opened")
+            .into_parts();
+        assert_eq!(pdf_parts.not_document.as_deref(), Some("application/pdf"));
+        assert_eq!(
+            live.browser
+                .identity
+                .metrics()
+                .counted_work()
+                .read(Row::PageParses),
+            0,
+            "untyped PDF must trigger zero HTML Row::PageParses"
+        );
+
+        // 2. Untyped `text/plain` refresh stub still follows `<meta http-equiv="refresh">`.
+        let stub_hop = Hop::get(url::Url::parse("https://docs.test/stub").unwrap());
+        let stub_followed = follow_reading(
+            stub_hop,
+            &following,
+            &gate,
+            ReadingRuntime {
+                clock: &live.browser.identity.clock(),
+                owner: live.browser.identity.owner(),
+                reading: &reading,
+            },
+            |hop| async move {
+                let body: &'static [u8] = if hop.url.path() == "/stub" {
+                    br#"<meta http-equiv="refresh" content="0;url=/landing">"#
+                } else {
+                    b"<!doctype html><html><body>Landed</body></html>"
+                };
+                Ok::<_, FetchFailure>(Fetched {
+                    url: hop.url,
+                    status: 200,
+                    headers: Headers::from_pairs(Vec::new()),
+                    body: bytes::Bytes::from_static(body),
+                    unaccepted: None,
+                    text: None,
+                    pass: None,
+                    certificate_exception: None,
+                    origin: None,
+                    forwarded: false,
+                })
+            },
+        )
+        .await
+        .expect("untyped text/plain refresh stub must succeed");
+
+        assert_eq!(stub_followed.redirects.len(), 1);
+        assert_eq!(stub_followed.fetched.url.path(), "/landing");
+
+        live.finish().await;
+    });
+}

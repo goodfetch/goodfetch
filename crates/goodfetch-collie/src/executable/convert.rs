@@ -14,8 +14,13 @@ use goodfetch_engine::settings::deployment_variable;
 use goodfetch_engine::{Dependencies, Engine};
 use goodfetch_protocol::convert::{ConvertFormats, ConvertParams, DOCUMENT_CONVERT};
 use goodfetch_protocol::page::HtmlKind;
+use goodfetch_protocol::response_limits::{DEFAULT_MAX_BODY_SIZE, NETWORK_MAX_BODY_SIZE};
 use goodfetch_protocol::settings::URL_VARIABLE;
 use serde_json::Value;
+
+/// Hard local read ceiling when `--max-bytes` is omitted and targeting a remote
+/// engine whose `network.max_body_size` may exceed the local default (256 MiB).
+const MAX_CLI_CONVERT_BYTES: u64 = 256 * 1024 * 1024;
 
 use super::daemon::Machine;
 use super::engine_choice::{Choice, EngineChoice, EngineFlags};
@@ -80,7 +85,9 @@ pub(super) fn run(
         }
     };
 
-    let (raw_bytes, filename) = match read_input(args.file.as_ref(), args.max_bytes) {
+    let choice = args.engine.choice();
+    let read_limit = resolve_read_limit(choice, machine, args.max_bytes);
+    let (raw_bytes, filename) = match read_input(args.file.as_ref(), read_limit) {
         Ok(read) => read,
         Err(message) => {
             output::note(&format!("error: {message}"));
@@ -88,7 +95,6 @@ pub(super) fn run(
         }
     };
 
-    let choice = args.engine.choice();
     announce_engine_and_transfer(choice, machine, raw_bytes.len());
 
     let params = ConvertParams {
@@ -161,28 +167,41 @@ fn announce_engine_and_transfer(choice: Choice, machine: &Machine<'_>, byte_len:
     }
 }
 
+fn resolve_read_limit(choice: Choice, machine: &Machine<'_>, max_bytes: Option<u64>) -> u64 {
+    let is_remote = choice != Choice::Attached
+        && deployment_variable(machine.environment, URL_VARIABLE).is_some();
+    let configured_limit = if is_remote {
+        MAX_CLI_CONVERT_BYTES
+    } else {
+        machine
+            .settings
+            .as_ref()
+            .map_or(DEFAULT_MAX_BODY_SIZE, |resolved| {
+                resolved.get::<u64>(&NETWORK_MAX_BODY_SIZE)
+            })
+    };
+    max_bytes.map_or(configured_limit, |requested| {
+        requested.min(configured_limit)
+    })
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "the CLI reads the caller's input file or stdin before starting the engine call (ADR 0060)"
 )]
 fn read_input(
     file: Option<&PathBuf>,
-    max_bytes: Option<u64>,
+    read_limit: u64,
 ) -> Result<(Vec<u8>, Option<String>), String> {
     let read_bounded = |reader: &mut dyn std::io::Read, label: &str| -> Result<Vec<u8>, String> {
         let mut buf = Vec::new();
-        match max_bytes {
-            // Read at most `max_bytes + 1` locally so oversized inputs avoid
-            // unbounded RAM/Base64 allocation while still letting the engine
-            // emit the canonical `response_limit_exceeded` error.
-            Some(limit) => reader
-                .take(limit.saturating_add(1))
-                .read_to_end(&mut buf)
-                .map_err(|err| format!("failed to read {label}: {err}"))?,
-            None => reader
-                .read_to_end(&mut buf)
-                .map_err(|err| format!("failed to read {label}: {err}"))?,
-        };
+        // Read at most `read_limit + 1` bytes locally so oversized inputs avoid
+        // unbounded RAM/Base64 allocation while still letting the engine emit
+        // the canonical `response_limit_exceeded` error.
+        reader
+            .take(read_limit.saturating_add(1))
+            .read_to_end(&mut buf)
+            .map_err(|err| format!("failed to read {label}: {err}"))?;
         Ok(buf)
     };
 
@@ -248,4 +267,23 @@ fn parse_fields(values: &[String]) -> Result<BTreeMap<String, String>, String> {
         out.insert(name.to_owned(), selector.to_owned());
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write as _;
+
+    use super::read_input;
+
+    #[test]
+    fn read_input_caps_file_reads_at_limit_plus_one_byte() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("big.bin");
+        let mut file = std::fs::File::create(&path).expect("create file");
+        file.write_all(&vec![b'x'; 1_024]).expect("write bytes");
+
+        let (bytes, filename) = read_input(Some(&path), 64).expect("bounded read");
+        assert_eq!(bytes.len(), 65, "read must stop at read_limit + 1 bytes");
+        assert_eq!(filename.as_deref(), Some("big.bin"));
+    }
 }

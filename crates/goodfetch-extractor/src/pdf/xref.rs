@@ -115,6 +115,40 @@ pub(super) fn xref_overlaps_obj_ranges(sorted_offsets: &[usize], obj_ranges: &[O
     false
 }
 
+/// Deduplicates `entries`' offsets and resolves `skip_ws_and_comments` for each
+/// in one `O(slice.len() + E log E)` reverse pass.
+pub(super) fn canonicalize_xref_offsets(
+    slice: &[u8],
+    entries: &[(u32, usize)],
+) -> (Vec<usize>, Vec<usize>) {
+    let mut unique: Vec<usize> = entries.iter().map(|&(_, offset)| offset).collect();
+    unique.sort_unstable();
+    unique.dedup();
+    let len = slice.len();
+    let mut out = unique.clone();
+    let mut idx = unique.partition_point(|&offset| offset < len);
+    if idx == 0 {
+        return (unique, out);
+    }
+    let (mut canonical, mut eol_canonical) = (len, len);
+    for p in (0..len).rev() {
+        match slice[p] {
+            b'\n' | b'\r' => eol_canonical = canonical,
+            b'%' => canonical = eol_canonical,
+            b if !is_pdf_ws(b) => canonical = p,
+            _ => {}
+        }
+        if unique[idx - 1] == p {
+            idx -= 1;
+            out[idx] = canonical;
+            if idx == 0 {
+                break;
+            }
+        }
+    }
+    (unique, out)
+}
+
 /// Per-object `XRef` resolution status across all `XRef` sections in the file.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum XrefIdStatus {

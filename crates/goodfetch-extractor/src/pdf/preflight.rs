@@ -20,12 +20,12 @@ use super::raw_lex::{
     ByteInterval, TailXrefMarkers, contains_line_start_obj_header, decode_pdf_name,
     find_next_endstream, find_tail_xref_markers, is_pdf_ws, match_endstream_at,
     offset_inside_any_interval, parse_nonneg_u64, scan_regular_token_end, skip_hex_string,
-    skip_literal_string, skip_stream_eol, skip_ws_and_comments,
+    skip_literal_string, skip_stream_eol,
 };
 use super::xref::{
     HiddenIntervals, ObjRange, XRefDecompressBudget, XrefCollector, XrefIdStatus,
-    decode_xref_stream_into, parse_xref_table_offsets, raw_trailer_has_encrypt_outside_streams,
-    verify_xref_chain, xref_overlaps_obj_ranges,
+    canonicalize_xref_offsets, decode_xref_stream_into, parse_xref_table_offsets,
+    raw_trailer_has_encrypt_outside_streams, verify_xref_chain, xref_overlaps_obj_ranges,
 };
 use crate::convert_error::ConvertError;
 
@@ -610,6 +610,8 @@ impl PreflightState {
                 self.dict_depth = 0;
                 self.last_dict_length = None;
                 self.last_dict_xref_span = None;
+                self.commit_top_dict()?;
+                self.cur_dict = TopDictState::default();
             }
             b"stream" => {
                 pos = self.handle_stream_keyword(bytes, pos)?;
@@ -882,21 +884,26 @@ impl PreflightState {
     }
 
     fn verify_xref_normal_offsets(&self, slice: &[u8]) -> Result<Vec<usize>, ConvertError> {
-        let mut sorted_xref_offsets = Vec::with_capacity(self.xref.normal_entries.len() * 2);
-        let mut offset_owner: HashMap<usize, u32> =
-            HashMap::with_capacity(self.xref.normal_entries.len());
-        let hidden = HiddenIntervals {
-            streams: &self.stream_intervals,
-            strings: &self.string_intervals,
-            comments: &self.comment_intervals,
-        };
+        let (unique_offsets, canonical_for) =
+            canonicalize_xref_offsets(slice, &self.xref.normal_entries);
+        let mut offset_owner: HashMap<usize, u32> = HashMap::with_capacity(unique_offsets.len());
         for &(obj_id, offset) in &self.xref.normal_entries {
-            let canonical = skip_ws_and_comments(slice, offset);
+            let canonical = unique_offsets
+                .binary_search(&offset)
+                .map_or(offset, |idx| canonical_for[idx]);
             if *offset_owner.entry(canonical).or_insert(obj_id) != obj_id {
                 return Err(preflight_limit(
                     "PDF XRef table contains duplicate offsets for distinct objects".to_owned(),
                 ));
             }
+        }
+        let mut sorted_xref_offsets = Vec::with_capacity(unique_offsets.len() * 2);
+        let hidden = HiddenIntervals {
+            streams: &self.stream_intervals,
+            strings: &self.string_intervals,
+            comments: &self.comment_intervals,
+        };
+        for (&offset, &canonical) in unique_offsets.iter().zip(&canonical_for) {
             for probe in [offset, canonical] {
                 if let Some(kind) = hidden.contains(probe) {
                     return Err(preflight_limit(format!(

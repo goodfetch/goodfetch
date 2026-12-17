@@ -3602,3 +3602,60 @@ fn r5_disp_b3_conforming_twenty_bookmark_outline_pdf_parses_cleanly() {
         "expected LimitExceeded for excessive XRef /Prev keys, got {err:?}"
     );
 }
+
+#[test]
+fn r6_disp_b1_same_obj_id_repeated_and_shifted_xref_offsets_are_linear() {
+    use std::fmt::Write as _;
+
+    // Verify exact equivalence of batch canonicalization against `skip_ws_and_comments`
+    // across whitespace, `\r`, `\n`, `%` comments, interleaved ` % %` runs, and EOF/OOB.
+    let probe = b"  % cmt\r\n\t % % % abc\n2 0 obj % tail";
+    let entries: Vec<(u32, usize)> = (0..=probe.len() + 2).map(|o| (2, o)).collect();
+    let (unique, batch) = super::xref::canonicalize_xref_offsets(probe, &entries);
+    for (&off, &got) in unique.iter().zip(&batch) {
+        assert_eq!(
+            got,
+            super::raw_lex::skip_ws_and_comments(probe, off),
+            "batch canonicalization mismatch at offset {off}"
+        );
+    }
+
+    // Repeated `(2, pad_start)` AND shifted `(2, pad_start + k)` same-`obj_id` entries
+    // over a 250 KB whitespace + `%\n` + interleaved ` %` run must finish in linear time.
+    let mut raw = b"%PDF-1.4\n".to_vec();
+    let off1 = raw.len();
+    raw.extend_from_slice(b"1 0 obj\n<< /Type /Catalog >>\nendobj\n");
+    let ws_start = raw.len();
+    let ws_len = 200_000usize;
+    raw.extend(std::iter::repeat_n(b' ', ws_len));
+    let mut nl_offsets = Vec::with_capacity(2_000);
+    for _ in 0..2_000 {
+        raw.push(b'%');
+        nl_offsets.push(raw.len());
+        raw.push(b'\n');
+    }
+    raw.extend_from_slice(b"2 0 obj\n[0 0]\nendobj\n");
+
+    let xref_off = raw.len();
+    let mut xref = format!("xref\n0 2\n0000000000 65535 f \n{off1:010} 00000 n \n");
+    // 10,000 repeated `(2, ws_start)` + 5,000 shifted `(2, ws_start + k)` + 2,000 `%\n` offsets.
+    for _ in 0..10_000 {
+        let _ = writeln!(xref, "2 1\n{ws_start:010} 00000 n ");
+    }
+    for k in 0..5_000 {
+        let _ = writeln!(xref, "2 1\n{:010} 00000 n ", ws_start + k);
+    }
+    for off in nl_offsets {
+        let _ = writeln!(xref, "2 1\n{off:010} 00000 n ");
+    }
+    let _ = write!(
+        xref,
+        "trailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n"
+    );
+    raw.extend_from_slice(xref.as_bytes());
+
+    // Without linear-time batch canonicalization this payload exceeds nextest's
+    // quick-profile slow/kill timeout (~15 s); with it, preflight finishes in ms.
+    super::preflight_pdf_bytes(&raw)
+        .expect("same-obj_id repeated/shifted valid XRef entries must pass preflight");
+}

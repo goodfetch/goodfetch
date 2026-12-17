@@ -121,7 +121,7 @@ fn build_pdf(pages: &[PageSpec<'_>], title: Option<&str>, author: Option<&str>) 
     bytes
 }
 
-/// Seven-page PDF with identical accented (`café`, WinAnsi `\351`) passages on
+/// Seven-page PDF with identical accented (`résumé`, `WinAnsi` `\351`) passages on
 /// pages 2 and 7 around an unavailable page 3 (`Scanned` or `CorruptStream`)
 /// and blank middle pages 4..=6.
 fn seven_page_repeated_pdf(page3: PageSpec<'static>, title: Option<&str>) -> Vec<u8> {
@@ -132,7 +132,7 @@ fn seven_page_repeated_pdf(page3: PageSpec<'static>, title: Option<&str>) -> Vec
     // WinAnsi 0xE9 = octal \351 = UTF-8 `é` (2 bytes: 0xC3 0xA9).
     let repeated = concat!(
         "BT /F1 16 Tf 72 720 Td (Findings) Tj ET\n",
-        "BT /F1 12 Tf 72 680 Td (Repeated caf\\351 observation holds steady.) Tj ET\n",
+        "BT /F1 12 Tf 72 680 Td (Repeated r\\351sum\\351 observation holds steady.) Tj ET\n",
     );
     build_pdf(
         &[
@@ -151,167 +151,167 @@ fn seven_page_repeated_pdf(page3: PageSpec<'static>, title: Option<&str>) -> Vec
 
 #[test]
 fn pdf_passages_resolve_page_2_and_page_7_separately_across_unavailable_page_3() {
-    for (label, page3, expected_reason) in [
-        ("scanned", PageSpec::Scanned, "scanned_no_selectable_text"),
-        ("unreadable", PageSpec::CorruptStream, "unreadable_page"),
-    ] {
-        let pdf_bytes = seven_page_repeated_pdf(page3, Some("Audit v1"));
-        let work = CountedWork::default();
-        let parsed = parse_pdf_document(&pdf_bytes, &work).expect("parse 7-page PDF");
+    assert_repeated_pdf_passages("scanned", PageSpec::Scanned, "scanned_no_selectable_text");
+    assert_repeated_pdf_passages("unreadable", PageSpec::CorruptStream, "unreadable_page");
+}
 
-        let res = pdf_page_formats_with_options(
-            &parsed,
-            Some(&pdf_bytes),
-            &FormatsRequest {
-                markdown: Some(MarkdownFormat::Asked(Asked)),
-                passages: Some(Asked),
-                ..FormatsRequest::default()
-            },
-            None,
-            None,
-            "https://example.test/report.pdf",
-        )
-        .expect("extract PDF passages");
+fn assert_repeated_pdf_passages(label: &str, page3: PageSpec<'static>, expected_reason: &str) {
+    let pdf_bytes = seven_page_repeated_pdf(page3, Some("Audit v1"));
+    let work = CountedWork::default();
+    let parsed = parse_pdf_document(&pdf_bytes, &work).expect("parse 7-page PDF");
 
-        let passages = res.passages.as_ref().expect("passages populated");
-        assert_eq!(passages.source_sha256, source_sha256(&pdf_bytes));
-        assert_eq!(passages.extraction, pdf_extraction_identity());
-        assert_eq!(passages.extraction.extractor, PDF_EXTRACTOR_NAME);
-        assert_eq!(passages.extraction.extractor_version, PDF_EXTRACTOR_VERSION);
-        assert_eq!(passages.extraction.content, MarkdownContent::Full);
-        assert_eq!(
-            passages.extraction.main_content_source,
-            MainContentSource::Full
-        );
+    let res = pdf_page_formats_with_options(
+        &parsed,
+        Some(&pdf_bytes),
+        &FormatsRequest {
+            markdown: Some(MarkdownFormat::Asked(Asked)),
+            passages: Some(Asked),
+            ..FormatsRequest::default()
+        },
+        None,
+        None,
+        "https://example.test/report.pdf",
+    )
+    .expect("extract PDF passages");
 
-        // Unavailable page 3 is recorded and never shifts page 7's numbering.
-        assert_eq!(passages.unavailable_ranges.len(), 1, "{label}");
-        assert_eq!(passages.unavailable_ranges[0].page, Some(3), "{label}");
-        assert_eq!(
-            passages.unavailable_ranges[0].reason, expected_reason,
-            "{label}"
-        );
+    let passages = res.passages.as_ref().expect("passages populated");
+    assert_eq!(passages.source_sha256, source_sha256(&pdf_bytes));
+    assert_eq!(passages.extraction, pdf_extraction_identity());
+    assert_eq!(passages.extraction.extractor, PDF_EXTRACTOR_NAME);
+    assert_eq!(passages.extraction.extractor_version, PDF_EXTRACTOR_VERSION);
+    assert_eq!(passages.extraction.content, MarkdownContent::Full);
+    assert_eq!(
+        passages.extraction.main_content_source,
+        MainContentSource::Full
+    );
 
-        let repeated: Vec<_> = passages
-            .passages
-            .iter()
-            .filter(|p| p.excerpt == "Repeated café observation holds steady.")
-            .collect();
-        assert_eq!(
-            repeated.len(),
-            2,
-            "{label}: expected two copies: {:#?}",
-            passages.passages
-        );
-        assert_eq!(repeated[0].page, Some(2), "{label}");
-        assert_eq!(repeated[0].citation.page, Some(2), "{label}");
-        assert_eq!(repeated[1].page, Some(7), "{label}");
-        assert_eq!(repeated[1].citation.page, Some(7), "{label}");
-        assert_ne!(
-            repeated[0].citation.start, repeated[1].citation.start,
-            "{label}: copies must occupy distinct byte ranges"
-        );
-        assert_eq!(
-            repeated[0].heading_path,
-            vec!["Quarterly Report", "Findings"]
-        );
-        assert_eq!(
-            repeated[1].heading_path,
-            vec!["Quarterly Report", "Findings"]
-        );
+    // Unavailable page 3 is recorded and never shifts page 7's numbering.
+    assert_eq!(passages.unavailable_ranges.len(), 1, "{label}");
+    assert_eq!(passages.unavailable_ranges[0].page, Some(3), "{label}");
+    assert_eq!(
+        passages.unavailable_ranges[0].reason, expected_reason,
+        "{label}"
+    );
 
-        // Canonical byte ranges slice the returned Markdown directly.
-        let md = res.markdown.as_deref().expect("markdown present");
-        for copy in &repeated {
-            let s = usize::try_from(copy.citation.start).unwrap();
-            let e = usize::try_from(copy.citation.end).unwrap();
-            assert_eq!(&md[s..e], copy.excerpt, "{label}");
-        }
+    let repeated: Vec<_> = passages
+        .passages
+        .iter()
+        .filter(|p| p.excerpt == "Repeated résumé observation holds steady.")
+        .collect();
+    assert_eq!(
+        repeated.len(),
+        2,
+        "{label}: expected two copies: {:#?}",
+        passages.passages
+    );
+    assert_eq!(repeated[0].page, Some(2), "{label}");
+    assert_eq!(repeated[0].citation.page, Some(2), "{label}");
+    assert_eq!(repeated[1].page, Some(7), "{label}");
+    assert_eq!(repeated[1].citation.page, Some(7), "{label}");
+    assert_ne!(
+        repeated[0].citation.start, repeated[1].citation.start,
+        "{label}: copies must occupy distinct byte ranges"
+    );
+    assert_eq!(
+        repeated[0].heading_path,
+        vec!["Quarterly Report", "Findings"]
+    );
+    assert_eq!(
+        repeated[1].heading_path,
+        vec!["Quarterly Report", "Findings"]
+    );
 
-        // Resolve page 2 and page 7 independently.
-        let resolved_p2 = resolve_pdf_passage(&parsed, Some(&pdf_bytes), &repeated[0].citation)
-            .expect("page 2 resolves");
-        let resolved_p7 = resolve_pdf_passage(&parsed, Some(&pdf_bytes), &repeated[1].citation)
-            .expect("page 7 resolves");
-        assert_eq!(resolved_p2.page, Some(2), "{label}");
-        assert_eq!(resolved_p7.page, Some(7), "{label}");
-        assert_eq!(resolved_p2.start, repeated[0].citation.start);
-        assert_eq!(resolved_p7.start, repeated[1].citation.start);
-        assert_eq!(
-            resolved_p2.excerpt,
-            "Repeated café observation holds steady."
-        );
-        assert_eq!(
-            resolved_p7.excerpt,
-            "Repeated café observation holds steady."
-        );
-        assert_eq!(
-            resolved_p7.heading_path,
-            vec!["Quarterly Report", "Findings"]
-        );
-
-        // Swapping cited page numbers must fail with InvalidRange.
-        let mut wrong_page = repeated[1].citation.clone();
-        wrong_page.page = Some(2);
-        let err = resolve_pdf_passage(&parsed, Some(&pdf_bytes), &wrong_page)
-            .expect_err("page 7 bytes cited as page 2 must fail");
-        assert!(
-            matches!(
-                err,
-                ConvertError::PassageInvalid(ref d)
-                    if d.reason == PassageRejectionReason::InvalidRange
-            ),
-            "{label}: got {err:?}"
-        );
-
-        // Spanning across unavailable page 3 must fail with UnavailableContent.
-        let crossing = PassageRef {
-            source_sha256: passages.source_sha256.clone(),
-            extraction: passages.extraction.id.clone(),
-            start: repeated[0].citation.start,
-            end: repeated[1].citation.end,
-            unit: RangeUnit::Utf8Bytes,
-            page: None,
-            excerpt: None,
-        };
-        let err = resolve_pdf_passage(&parsed, Some(&pdf_bytes), &crossing)
-            .expect_err("range crossing unavailable page 3 must fail");
-        assert!(
-            matches!(
-                err,
-                ConvertError::PassageInvalid(ref d)
-                    if d.reason == PassageRejectionReason::UnavailableContent
-            ),
-            "{label}: got {err:?}"
-        );
-
-        // Cutting through the two UTF-8 bytes of `é` must fail with InvalidRange.
-        let accent_rel = repeated[1].excerpt.find('é').expect("accented é present");
-        let mid_accent = repeated[1].citation.start + u64::try_from(accent_rel + 1).unwrap();
-        let bisected = PassageRef {
-            source_sha256: passages.source_sha256.clone(),
-            extraction: passages.extraction.id.clone(),
-            start: mid_accent,
-            end: repeated[1].citation.end,
-            unit: RangeUnit::Utf8Bytes,
-            page: Some(7),
-            excerpt: None,
-        };
-        let err = resolve_pdf_passage(&parsed, Some(&pdf_bytes), &bisected)
-            .expect_err("bisecting UTF-8 character é must fail");
-        assert!(
-            matches!(
-                err,
-                ConvertError::PassageInvalid(ref d)
-                    if d.reason == PassageRejectionReason::InvalidRange
-            ),
-            "{label}: got {err:?}"
-        );
-
-        // All repeated projections and resolutions reuse the single parse.
-        assert_eq!(work.read(Row::PageDocumentParses), 1, "{label}");
-        assert_eq!(work.read(Row::PageParses), 0, "{label}");
+    // Canonical byte ranges slice the returned Markdown directly.
+    let md = res.markdown.as_deref().expect("markdown present");
+    for copy in &repeated {
+        let s = usize::try_from(copy.citation.start).unwrap();
+        let e = usize::try_from(copy.citation.end).unwrap();
+        assert_eq!(&md[s..e], copy.excerpt, "{label}");
     }
+
+    // Resolve page 2 and page 7 independently.
+    let resolved_p2 = resolve_pdf_passage(&parsed, Some(&pdf_bytes), &repeated[0].citation)
+        .expect("page 2 resolves");
+    let resolved_p7 = resolve_pdf_passage(&parsed, Some(&pdf_bytes), &repeated[1].citation)
+        .expect("page 7 resolves");
+    assert_eq!(resolved_p2.page, Some(2), "{label}");
+    assert_eq!(resolved_p7.page, Some(7), "{label}");
+    assert_eq!(resolved_p2.start, repeated[0].citation.start);
+    assert_eq!(resolved_p7.start, repeated[1].citation.start);
+    assert_eq!(
+        resolved_p2.excerpt,
+        "Repeated résumé observation holds steady."
+    );
+    assert_eq!(
+        resolved_p7.excerpt,
+        "Repeated résumé observation holds steady."
+    );
+    assert_eq!(
+        resolved_p7.heading_path,
+        vec!["Quarterly Report", "Findings"]
+    );
+
+    // Swapping cited page numbers must fail with InvalidRange.
+    let mut wrong_page = repeated[1].citation.clone();
+    wrong_page.page = Some(2);
+    let err = resolve_pdf_passage(&parsed, Some(&pdf_bytes), &wrong_page)
+        .expect_err("page 7 bytes cited as page 2 must fail");
+    assert!(
+        matches!(
+            err,
+            ConvertError::PassageInvalid(ref d)
+                if d.reason == PassageRejectionReason::InvalidRange
+        ),
+        "{label}: got {err:?}"
+    );
+
+    // Spanning across unavailable page 3 must fail with UnavailableContent.
+    let crossing = PassageRef {
+        source_sha256: passages.source_sha256.clone(),
+        extraction: passages.extraction.id.clone(),
+        start: repeated[0].citation.start,
+        end: repeated[1].citation.end,
+        unit: RangeUnit::Utf8Bytes,
+        page: None,
+        excerpt: None,
+    };
+    let err = resolve_pdf_passage(&parsed, Some(&pdf_bytes), &crossing)
+        .expect_err("range crossing unavailable page 3 must fail");
+    assert!(
+        matches!(
+            err,
+            ConvertError::PassageInvalid(ref d)
+                if d.reason == PassageRejectionReason::UnavailableContent
+        ),
+        "{label}: got {err:?}"
+    );
+
+    // Cutting through the two UTF-8 bytes of `é` must fail with InvalidRange.
+    let accent_rel = repeated[1].excerpt.find('é').expect("accented é present");
+    let mid_accent = repeated[1].citation.start + u64::try_from(accent_rel + 1).unwrap();
+    let bisected = PassageRef {
+        source_sha256: passages.source_sha256.clone(),
+        extraction: passages.extraction.id.clone(),
+        start: mid_accent,
+        end: repeated[1].citation.end,
+        unit: RangeUnit::Utf8Bytes,
+        page: Some(7),
+        excerpt: None,
+    };
+    let err = resolve_pdf_passage(&parsed, Some(&pdf_bytes), &bisected)
+        .expect_err("bisecting UTF-8 character é must fail");
+    assert!(
+        matches!(
+            err,
+            ConvertError::PassageInvalid(ref d)
+                if d.reason == PassageRejectionReason::InvalidRange
+        ),
+        "{label}: got {err:?}"
+    );
+
+    // All repeated projections and resolutions reuse the single parse.
+    assert_eq!(work.read(Row::PageDocumentParses), 1, "{label}");
+    assert_eq!(work.read(Row::PageParses), 0, "{label}");
 }
 
 #[test]
@@ -447,11 +447,11 @@ fn pdf_selection_ranking_budgeting_and_numbered_links_preserve_canonical_citatio
     );
     let page2 = concat!(
         "BT /F1 16 Tf 72 720 Td (Alpha) Tj ET\n",
-        "BT /F1 12 Tf 72 680 Td (Repeated budget note with caf\\351 details.) Tj ET\n",
+        "BT /F1 12 Tf 72 680 Td (Repeated budget note with r\\351sum\\351 details.) Tj ET\n",
     );
     let page7 = concat!(
         "BT /F1 16 Tf 72 720 Td (Beta) Tj ET\n",
-        "BT /F1 12 Tf 72 680 Td (Repeated budget note with caf\\351 details.) Tj ET\n",
+        "BT /F1 12 Tf 72 680 Td (Repeated budget note with r\\351sum\\351 details.) Tj ET\n",
     );
     let pdf_bytes = build_pdf(
         &[
@@ -483,7 +483,7 @@ fn pdf_selection_ranking_budgeting_and_numbered_links_preserve_canonical_citatio
         },
         None,
         Some(&PassageSelection {
-            query: Some("budget café".to_owned()),
+            query: Some("budget résumé".to_owned()),
             rank: Some(PassageRankMode::Keyword),
             max_tokens: Some(40),
             token_count: Some(TokenCountMode::Estimate),
@@ -503,13 +503,13 @@ fn pdf_selection_ranking_budgeting_and_numbered_links_preserve_canonical_citatio
     assert_eq!(budget.max_tokens, 40);
     assert_eq!(budget.used.mode, TokenCountMode::Estimate);
     assert!(budget.used.tokens <= 40);
-    assert!(!passages.chunks.is_empty());
+    assert_ne!(passages.chunks, []);
 
     // Deterministic tie-breaking: page 2 appears before page 7 when scores match.
     let tied: Vec<_> = passages
         .passages
         .iter()
-        .filter(|p| p.excerpt == "Repeated budget note with café details.")
+        .filter(|p| p.excerpt == "Repeated budget note with résumé details.")
         .collect();
     assert_eq!(tied.len(), 2);
     assert_eq!(tied[0].score, tied[1].score);
@@ -626,39 +626,12 @@ fn pdf_heading_only_cover_page_and_scanned_only_pdf_and_incompatible_formats() {
         Some(DocumentTextStatus::InsufficientText)
     );
     let scanned_passages = scanned_res.passages.as_ref().expect("passages");
-    assert!(scanned_passages.passages.is_empty());
+    assert_eq!(scanned_passages.passages, []);
     assert_eq!(scanned_passages.unavailable_ranges.len(), 1);
     assert_eq!(scanned_passages.unavailable_ranges[0].page, Some(1));
 
     // 3. Incompatible format combinations with `passages` fail before projection.
-    for (req, expected_reason) in [
-        (
-            FormatsRequest {
-                passages: Some(Asked),
-                html: Some(HtmlFormat::Options(goodfetch_protocol::page::HtmlOptions {
-                    kind: HtmlKind::Main,
-                })),
-                ..FormatsRequest::default()
-            },
-            ConvertUnsupportedReason::IncompatibleFormats,
-        ),
-        (
-            FormatsRequest {
-                passages: Some(Asked),
-                ocr: Some(Asked),
-                ..FormatsRequest::default()
-            },
-            ConvertUnsupportedReason::OcrAssetsUnavailable,
-        ),
-        (
-            FormatsRequest {
-                passages: Some(Asked),
-                links: Some(Asked),
-                ..FormatsRequest::default()
-            },
-            ConvertUnsupportedReason::IncompatibleFormats,
-        ),
-    ] {
+    let assert_incompatible = |req: FormatsRequest, expected_reason: ConvertUnsupportedReason| {
         let err = pdf_page_formats_with_options(
             &parsed_cover,
             Some(&cover_pdf),
@@ -672,5 +645,31 @@ fn pdf_heading_only_cover_page_and_scanned_only_pdf_and_incompatible_formats() {
             matches!(err, ConvertError::Unsupported { reason, .. } if reason == expected_reason),
             "got {err:?}"
         );
-    }
+    };
+    assert_incompatible(
+        FormatsRequest {
+            passages: Some(Asked),
+            html: Some(HtmlFormat::Options(goodfetch_protocol::page::HtmlOptions {
+                kind: HtmlKind::Main,
+            })),
+            ..FormatsRequest::default()
+        },
+        ConvertUnsupportedReason::IncompatibleFormats,
+    );
+    assert_incompatible(
+        FormatsRequest {
+            passages: Some(Asked),
+            ocr: Some(Asked),
+            ..FormatsRequest::default()
+        },
+        ConvertUnsupportedReason::OcrAssetsUnavailable,
+    );
+    assert_incompatible(
+        FormatsRequest {
+            passages: Some(Asked),
+            links: Some(Asked),
+            ..FormatsRequest::default()
+        },
+        ConvertUnsupportedReason::IncompatibleFormats,
+    );
 }

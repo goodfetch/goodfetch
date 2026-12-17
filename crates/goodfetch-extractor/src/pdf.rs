@@ -78,7 +78,8 @@ pub fn parse_pdf_document(bytes: &[u8], work: &CountedWork) -> Result<ParsedPdf,
     work.count(Row::PageDocumentParses);
 
     let options = LoadOptions::with_max_decompressed_size(MAX_PDF_DECOMPRESSED_BYTES);
-    let doc = Document::load_mem_with_options(bytes, options).map_err(map_load_error)?;
+    let doc =
+        Document::load_mem_with_options(bytes, options).map_err(|err| map_load_error(&err))?;
 
     if doc.is_encrypted() {
         return Err(ConvertError::Invalid {
@@ -109,13 +110,22 @@ pub fn parse_pdf_document(bytes: &[u8], work: &CountedWork) -> Result<ParsedPdf,
 
     let mut budget = ParseBudget::new(MAX_PDF_DECOMPRESSED_BYTES, MAX_PDF_OUTPUT_BYTES);
     let mut raw_pages = Vec::with_capacity(page_map.len());
-
     for (page_num, page_id) in page_map {
         let outcome = extract_raw_page(&doc, page_id, &mut budget)?;
         raw_pages.push((page_num, outcome));
     }
 
     let body_font_size = compute_body_font_size(&raw_pages);
+    let metadata = extract_pdf_metadata(&doc);
+    assemble_parsed_pdf(raw_pages, body_font_size, metadata, &mut budget)
+}
+
+fn assemble_parsed_pdf(
+    raw_pages: Vec<(u32, RawPageOutcome)>,
+    body_font_size: f64,
+    metadata: Metadata,
+    budget: &mut ParseBudget,
+) -> Result<ParsedPdf, ConvertError> {
     let mut pages = Vec::with_capacity(raw_pages.len());
     let mut omissions = Vec::new();
     let mut combined_text_parts = Vec::new();
@@ -191,7 +201,6 @@ pub fn parse_pdf_document(bytes: &[u8], work: &CountedWork) -> Result<ParsedPdf,
     } else {
         DocumentTextStatus::InsufficientText
     };
-    let metadata = extract_pdf_metadata(&doc);
 
     Ok(ParsedPdf {
         text_status,
@@ -386,8 +395,8 @@ fn incompatible_pdf_format(fix: &str) -> ConvertError {
     }
 }
 
-fn map_load_error(err: LopdfError) -> ConvertError {
-    if is_limit_error(&err) {
+fn map_load_error(err: &LopdfError) -> ConvertError {
+    if is_limit_error(err) {
         return ConvertError::Invalid {
             reason: ConvertInvalidReason::LimitExceeded,
             detail: format!("PDF decompression exceeded safety limit: {err}"),

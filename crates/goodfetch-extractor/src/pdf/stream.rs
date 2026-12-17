@@ -9,7 +9,7 @@ use lopdf::{Dictionary, Document, Encoding, Object, ObjectId};
 use super::{ParseBudget, is_limit_error};
 use crate::convert_error::ConvertError;
 
-/// Maximum Form XObject nesting depth while walking a page content stream.
+/// Maximum Form `XObject` nesting depth while walking a page content stream.
 const MAX_XOBJECT_DEPTH: usize = 8;
 
 /// Default page height in PDF points (US Letter) when MediaBox/CropBox is absent.
@@ -255,7 +255,7 @@ fn load_page_font_encodings<'a>(
                     });
                 }
                 // Non-limit font encoding parse failures fall back to the default PDF encoding.
-                continue;
+                drop(err);
             }
         }
     }
@@ -292,7 +292,7 @@ fn load_dict_font_encodings<'a>(
                     });
                 }
                 // Non-limit font encoding parse failures fall back to the default PDF encoding.
-                continue;
+                drop(err);
             }
         }
     }
@@ -386,7 +386,7 @@ fn box_height_pt(doc: &Document, dict: &Dictionary, key: &[u8]) -> Option<f64> {
 fn obj_as_f64(obj: &Object) -> Option<f64> {
     match obj {
         Object::Integer(v) => Some(f64::from(i32::try_from(*v).unwrap_or(0))),
-        Object::Real(v) => Some(f64::from(*v)),
+        Object::Real(v) => Some(*v),
         _ => None,
     }
 }
@@ -517,109 +517,11 @@ impl<'a> StreamInterpreter<'a, '_> {
                     tm = Matrix::IDENTITY;
                     tlm = Matrix::IDENTITY;
                 }
-                "ET" => {}
-                "Tf" => {
-                    if op.operands.len() >= 2 {
-                        if let Ok(name) = op.operands[0].as_name() {
-                            gs.font_name = Some(name.to_vec());
-                        }
-                        if let Some(size) = obj_as_f64(&op.operands[1])
-                            && size.abs() > 0.01
-                        {
-                            gs.font_size = size.abs();
-                        }
-                    }
+                "Tf" | "TL" | "Tz" | "Tm" | "Td" | "TD" | "T*" => {
+                    apply_text_state_operator(op, &mut gs, &mut tm, &mut tlm);
                 }
-                "TL" => {
-                    if let Some(leading) = op.operands.first().and_then(obj_as_f64) {
-                        gs.leading = leading;
-                    }
-                }
-                "Tz" => {
-                    if let Some(scale) = op.operands.first().and_then(obj_as_f64)
-                        && scale > 0.0
-                    {
-                        gs.horizontal_scale = scale / 100.0;
-                    }
-                }
-                "Tm" => {
-                    if let Some(m) = Matrix::from_operands(&op.operands) {
-                        tm = m;
-                        tlm = m;
-                    }
-                }
-                "Td" => {
-                    if op.operands.len() >= 2
-                        && let (Some(tx), Some(ty)) =
-                            (obj_as_f64(&op.operands[0]), obj_as_f64(&op.operands[1]))
-                    {
-                        tlm = Matrix::translate(tx, ty).mul(tlm);
-                        tm = tlm;
-                    }
-                }
-                "TD" => {
-                    if op.operands.len() >= 2
-                        && let (Some(tx), Some(ty)) =
-                            (obj_as_f64(&op.operands[0]), obj_as_f64(&op.operands[1]))
-                    {
-                        gs.leading = -ty;
-                        tlm = Matrix::translate(tx, ty).mul(tlm);
-                        tm = tlm;
-                    }
-                }
-                "T*" => {
-                    tlm = Matrix::translate(0.0, -gs.leading).mul(tlm);
-                    tm = tlm;
-                }
-                "Tj" => {
-                    if let Some(Object::String(bytes, _)) = op.operands.first() {
-                        let decoded = decode_pdf_text(bytes, gs.font_name.as_deref(), fonts);
-                        self.push_span(&gs, &mut tm, decoded);
-                    }
-                }
-                "'" => {
-                    tlm = Matrix::translate(0.0, -gs.leading).mul(tlm);
-                    tm = tlm;
-                    if let Some(Object::String(bytes, _)) = op.operands.first() {
-                        let decoded = decode_pdf_text(bytes, gs.font_name.as_deref(), fonts);
-                        self.push_span(&gs, &mut tm, decoded);
-                    }
-                }
-                "\"" => {
-                    tlm = Matrix::translate(0.0, -gs.leading).mul(tlm);
-                    tm = tlm;
-                    if let Some(Object::String(bytes, _)) = op.operands.get(2) {
-                        let decoded = decode_pdf_text(bytes, gs.font_name.as_deref(), fonts);
-                        self.push_span(&gs, &mut tm, decoded);
-                    }
-                }
-                "TJ" => {
-                    if let Some(Object::Array(items)) = op.operands.first() {
-                        let mut text = String::new();
-                        for item in items {
-                            match item {
-                                Object::String(bytes, _) => {
-                                    text.push_str(&decode_pdf_text(
-                                        bytes,
-                                        gs.font_name.as_deref(),
-                                        fonts,
-                                    ));
-                                }
-                                Object::Integer(adj) if *adj <= -120 => {
-                                    if !text.ends_with(' ') && !text.is_empty() {
-                                        text.push(' ');
-                                    }
-                                }
-                                Object::Real(adj) if *adj <= -120.0 => {
-                                    if !text.ends_with(' ') && !text.is_empty() {
-                                        text.push(' ');
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        self.push_span(&gs, &mut tm, text);
-                    }
+                "Tj" | "'" | "\"" | "TJ" => {
+                    self.apply_text_show_operator(op, &gs, &mut tm, &mut tlm, fonts);
                 }
                 "Do" => {
                     if let Some(Ok(name)) = op.operands.first().map(Object::as_name)
@@ -633,10 +535,52 @@ impl<'a> StreamInterpreter<'a, '_> {
                 | "sh" => {
                     self.has_visual_content = true;
                 }
+                // Includes "ET" and other operators that do not affect text or visual tracking.
                 _ => {}
             }
         }
         Ok(Ok(()))
+    }
+
+    fn apply_text_show_operator(
+        &mut self,
+        op: &lopdf::content::Operation,
+        gs: &GraphicsState,
+        tm: &mut Matrix,
+        tlm: &mut Matrix,
+        fonts: &BTreeMap<Vec<u8>, Encoding<'a>>,
+    ) {
+        match op.operator.as_str() {
+            "Tj" => {
+                if let Some(Object::String(bytes, _)) = op.operands.first() {
+                    let decoded = decode_pdf_text(bytes, gs.font_name.as_deref(), fonts);
+                    self.push_span(gs, tm, decoded);
+                }
+            }
+            "'" => {
+                *tlm = Matrix::translate(0.0, -gs.leading).mul(*tlm);
+                *tm = *tlm;
+                if let Some(Object::String(bytes, _)) = op.operands.first() {
+                    let decoded = decode_pdf_text(bytes, gs.font_name.as_deref(), fonts);
+                    self.push_span(gs, tm, decoded);
+                }
+            }
+            "\"" => {
+                *tlm = Matrix::translate(0.0, -gs.leading).mul(*tlm);
+                *tm = *tlm;
+                if let Some(Object::String(bytes, _)) = op.operands.get(2) {
+                    let decoded = decode_pdf_text(bytes, gs.font_name.as_deref(), fonts);
+                    self.push_span(gs, tm, decoded);
+                }
+            }
+            "TJ" => {
+                if let Some(Object::Array(items)) = op.operands.first() {
+                    let text = decode_tj_array(items, gs.font_name.as_deref(), fonts);
+                    self.push_span(gs, tm, text);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn push_span(&mut self, gs: &GraphicsState, tm: &mut Matrix, text: String) {
@@ -727,6 +671,93 @@ impl<'a> StreamInterpreter<'a, '_> {
     }
 }
 
+fn apply_text_state_operator(
+    op: &lopdf::content::Operation,
+    gs: &mut GraphicsState,
+    tm: &mut Matrix,
+    tlm: &mut Matrix,
+) {
+    match op.operator.as_str() {
+        "Tf" => {
+            if op.operands.len() >= 2 {
+                if let Ok(name) = op.operands[0].as_name() {
+                    gs.font_name = Some(name.to_vec());
+                }
+                if let Some(size) = obj_as_f64(&op.operands[1])
+                    && size.abs() > 0.01
+                {
+                    gs.font_size = size.abs();
+                }
+            }
+        }
+        "TL" => {
+            if let Some(leading) = op.operands.first().and_then(obj_as_f64) {
+                gs.leading = leading;
+            }
+        }
+        "Tz" => {
+            if let Some(scale) = op.operands.first().and_then(obj_as_f64)
+                && scale > 0.0
+            {
+                gs.horizontal_scale = scale / 100.0;
+            }
+        }
+        "Tm" => {
+            if let Some(m) = Matrix::from_operands(&op.operands) {
+                *tm = m;
+                *tlm = m;
+            }
+        }
+        "Td" => {
+            if op.operands.len() >= 2
+                && let (Some(tx), Some(ty)) =
+                    (obj_as_f64(&op.operands[0]), obj_as_f64(&op.operands[1]))
+            {
+                *tlm = Matrix::translate(tx, ty).mul(*tlm);
+                *tm = *tlm;
+            }
+        }
+        "TD" => {
+            if op.operands.len() >= 2
+                && let (Some(tx), Some(ty)) =
+                    (obj_as_f64(&op.operands[0]), obj_as_f64(&op.operands[1]))
+            {
+                gs.leading = -ty;
+                *tlm = Matrix::translate(tx, ty).mul(*tlm);
+                *tm = *tlm;
+            }
+        }
+        "T*" => {
+            *tlm = Matrix::translate(0.0, -gs.leading).mul(*tlm);
+            *tm = *tlm;
+        }
+        _ => {}
+    }
+}
+
+fn decode_tj_array(
+    items: &[Object],
+    font_name: Option<&[u8]>,
+    fonts: &BTreeMap<Vec<u8>, Encoding<'_>>,
+) -> String {
+    let mut text = String::new();
+    for item in items {
+        match item {
+            Object::String(bytes, _) => {
+                text.push_str(&decode_pdf_text(bytes, font_name, fonts));
+            }
+            Object::Integer(adj) if *adj <= -120 && !text.ends_with(' ') && !text.is_empty() => {
+                text.push(' ');
+            }
+            Object::Real(adj) if *adj <= -120.0 && !text.ends_with(' ') && !text.is_empty() => {
+                text.push(' ');
+            }
+            _ => {}
+        }
+    }
+    text
+}
+
 fn decode_pdf_text(
     bytes: &[u8],
     font_name: Option<&[u8]>,
@@ -744,8 +775,10 @@ fn decode_pdf_text(
 pub(super) fn decode_pdf_string_fallback(bytes: &[u8]) -> String {
     if bytes.starts_with(&[0xFE, 0xFF]) {
         let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[hi, lo]| u16::from_be_bytes([hi, lo]))
             .collect();
         return String::from_utf16_lossy(&units);
     }

@@ -58,7 +58,19 @@ pub(super) fn build_layout_blocks(
         }
     });
 
-    // Merge spans on the same horizontal line.
+    let lines = merge_spans_into_lines(visible);
+    let grouped = group_lines_into_blocks(lines, body_font_size);
+
+    let mut blocks = Vec::with_capacity(grouped.len());
+    for (idx, group) in grouped.into_iter().enumerate() {
+        if let Some(block) = finalize_layout_block(page_num, idx, &group, body_font_size) {
+            blocks.push(block);
+        }
+    }
+    blocks
+}
+
+fn merge_spans_into_lines(visible: Vec<&TextSpan>) -> Vec<TextLine> {
     let mut lines: Vec<TextLine> = Vec::new();
     for span in visible {
         let span_text = normalize_span_text(&span.text);
@@ -90,8 +102,10 @@ pub(super) fn build_layout_blocks(
             text: span_text,
         });
     }
+    lines
+}
 
-    // Group lines into reading-order blocks.
+fn group_lines_into_blocks(lines: Vec<TextLine>, body_font_size: f64) -> Vec<Vec<TextLine>> {
     let mut grouped: Vec<Vec<TextLine>> = Vec::new();
     for line in lines {
         let start_new = match grouped.last().and_then(|group| group.last()) {
@@ -111,50 +125,54 @@ pub(super) fn build_layout_blocks(
             group.push(line);
         }
     }
+    grouped
+}
 
-    let mut blocks = Vec::with_capacity(grouped.len());
-    for (idx, group) in grouped.into_iter().enumerate() {
-        let min_x = group.iter().map(|l| l.x_pt).fold(f64::INFINITY, f64::min);
-        let max_right = group
-            .iter()
-            .map(|l| l.right_pt)
-            .fold(f64::NEG_INFINITY, f64::max);
-        let top_y = group
-            .iter()
-            .map(|l| l.top_y_pt)
-            .fold(f64::INFINITY, f64::min);
-        let bottom_y = group
-            .iter()
-            .map(|l| l.top_y_pt + l.font_size_pt)
-            .fold(f64::NEG_INFINITY, f64::max);
-        let max_font = group.iter().map(|l| l.font_size_pt).fold(0.0_f64, f64::max);
-        let text = group
-            .iter()
-            .map(|l| l.text.trim())
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
-        if text.is_empty() {
-            continue;
-        }
-        let kind = if is_heading_font(max_font, body_font_size) && text.chars().count() <= 160 {
-            LayoutBlockKind::Heading
-        } else {
-            LayoutBlockKind::Paragraph
-        };
-        blocks.push(LayoutBlock {
-            page: page_num,
-            index: u32::try_from(idx).unwrap_or(u32::MAX),
-            x_centipt: to_centipt_i32(min_x),
-            y_centipt: to_centipt_i32(top_y),
-            width_centipt: to_centipt_u32((max_right - min_x).max(0.0)),
-            height_centipt: to_centipt_u32((bottom_y - top_y).max(max_font)),
-            font_size_centipt: Some(to_centipt_u32(max_font)),
-            kind,
-            text,
-        });
+fn finalize_layout_block(
+    page_num: u32,
+    idx: usize,
+    group: &[TextLine],
+    body_font_size: f64,
+) -> Option<LayoutBlock> {
+    let min_x = group.iter().map(|l| l.x_pt).fold(f64::INFINITY, f64::min);
+    let max_right = group
+        .iter()
+        .map(|l| l.right_pt)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let top_y = group
+        .iter()
+        .map(|l| l.top_y_pt)
+        .fold(f64::INFINITY, f64::min);
+    let bottom_y = group
+        .iter()
+        .map(|l| l.top_y_pt + l.font_size_pt)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let max_font = group.iter().map(|l| l.font_size_pt).fold(0.0_f64, f64::max);
+    let text = group
+        .iter()
+        .map(|l| l.text.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if text.is_empty() {
+        return None;
     }
-    blocks
+    let kind = if is_heading_font(max_font, body_font_size) && text.chars().count() <= 160 {
+        LayoutBlockKind::Heading
+    } else {
+        LayoutBlockKind::Paragraph
+    };
+    Some(LayoutBlock {
+        page: page_num,
+        index: u32::try_from(idx).unwrap_or(u32::MAX),
+        x_centipt: to_centipt_i32(min_x),
+        y_centipt: to_centipt_i32(top_y),
+        width_centipt: to_centipt_u32((max_right - min_x).max(0.0)),
+        height_centipt: to_centipt_u32((bottom_y - top_y).max(max_font)),
+        font_size_centipt: Some(to_centipt_u32(max_font)),
+        kind,
+        text,
+    })
 }
 
 fn is_heading_font(font_size_pt: f64, body_font_size_pt: f64) -> bool {

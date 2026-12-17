@@ -17,11 +17,11 @@ use crate::convert::{ConvertError, ConvertInput, convert_bytes};
 enum TestPage<'a> {
     /// Text content stream using Helvetica `/F1`.
     Text(&'a str),
-    /// Scanned page containing an Image XObject `/Im1` and no selectable text.
+    /// Scanned page containing an Image `XObject` `/Im1` and no selectable text.
     Scanned,
     /// Blank page with no content stream.
     Blank,
-    /// Corrupt FlateDecode content stream that fails strict decompression.
+    /// Corrupt `FlateDecode` content stream that fails strict decompression.
     CorruptStream,
 }
 
@@ -83,8 +83,8 @@ fn build_pdf(pages: &[TestPage<'_>], title: Option<&str>, author: Option<&str>) 
                 page_dict.set("Contents", stream_id);
             }
         }
-        let page_id = doc.add_object(page_dict);
-        kids.push(Object::Reference(page_id));
+        let leaf_id = doc.add_object(page_dict);
+        kids.push(Object::Reference(leaf_id));
     }
 
     doc.objects.insert(
@@ -188,18 +188,18 @@ fn pdf_preserves_page_order_distinguishes_text_scanned_blank_and_unreadable_and_
         Some("Finance Team")
     );
 
-    let pages = result.pages.as_ref().expect("pages present");
-    assert_eq!(pages.len(), 4);
-    assert_eq!(pages[0].page, 1);
-    assert_eq!(pages[0].status, DocumentPageStatus::Text);
+    let doc_pages = result.pages.as_ref().expect("pages present");
+    assert_eq!(doc_pages.len(), 4);
+    assert_eq!(doc_pages[0].page, 1);
+    assert_eq!(doc_pages[0].status, DocumentPageStatus::Text);
     assert!(
-        pages[0]
+        doc_pages[0]
             .markdown
             .as_deref()
             .unwrap()
             .contains("# Quarterly Report")
     );
-    let layout = pages[0].layout.as_ref().expect("layout requested");
+    let layout = doc_pages[0].layout.as_ref().expect("layout requested");
     assert_eq!(layout.len(), 2);
     assert_eq!(layout[0].page, 1);
     assert_eq!(layout[0].index, 0);
@@ -209,26 +209,29 @@ fn pdf_preserves_page_order_distinguishes_text_scanned_blank_and_unreadable_and_
     assert_eq!(layout[1].kind, LayoutBlockKind::Paragraph);
     assert!(layout[0].y_centipt < layout[1].y_centipt);
 
-    assert_eq!(pages[1].page, 2);
-    assert_eq!(pages[1].status, DocumentPageStatus::Scanned);
+    assert_eq!(doc_pages[1].page, 2);
+    assert_eq!(doc_pages[1].status, DocumentPageStatus::Scanned);
     assert_eq!(
-        pages[1].omission_reason,
+        doc_pages[1].omission_reason,
         Some(DocumentOmissionReason::ScannedNoSelectableText)
     );
-    assert!(pages[1].text.is_none());
-    assert!(pages[1].markdown.is_none());
-    assert!(pages[1].layout.is_none());
+    assert!(doc_pages[1].text.is_none());
+    assert!(doc_pages[1].markdown.is_none());
+    assert!(doc_pages[1].layout.is_none());
 
-    assert_eq!(pages[2].page, 3);
-    assert_eq!(pages[2].status, DocumentPageStatus::Blank);
+    assert_eq!(doc_pages[2].page, 3);
+    assert_eq!(doc_pages[2].status, DocumentPageStatus::Blank);
     assert_eq!(
-        pages[2].omission_reason,
+        doc_pages[2].omission_reason,
         Some(DocumentOmissionReason::BlankPage)
     );
 
-    assert_eq!(pages[3].page, 4);
-    assert_eq!(pages[3].status, DocumentPageStatus::Text);
-    assert_eq!(pages[3].text.as_deref(), Some("Closing appendix notes."));
+    assert_eq!(doc_pages[3].page, 4);
+    assert_eq!(doc_pages[3].status, DocumentPageStatus::Text);
+    assert_eq!(
+        doc_pages[3].text.as_deref(),
+        Some("Closing appendix notes.")
+    );
 
     assert_eq!(result.omissions.len(), 2);
     assert_eq!(result.omissions[0].page, Some(2));

@@ -395,10 +395,10 @@ export class CrawlRun extends Run {
   }
 
   /**
-   * Streams committed Records of a crawl Dataset in number order from the
-   * start or after `after` via `$/record` notifications paced by `$/credit`.
-   * Follows a live Run unless bounded by `through`, supports `wall`
-   * filtering, never slows the crawl, and fails with `dataset_unknown`.
+   * Streams committed Records of a Dataset in number order from the start or
+   * after `after` via `$/record` paced by `$/credit`. Follows a live Run
+   * unless bounded by `through`, supports `wall` and `fresh` reads, never
+   * slows the crawl, and fails with `dataset_unknown` or `dataset_gap`.
    *
    * Reads `dataset`'s Records (ADR 0103), each as the engine streams it,
    * and the iteration ends once the engine answers. Each Record's value is

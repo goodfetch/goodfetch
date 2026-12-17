@@ -87,8 +87,7 @@ pub(crate) fn write(
          VALUES (?1, ?2, ?3, ?4, ?5)",
     )?;
     for rejection in rejections {
-        let number =
-            crate::records::sequences::next_rejected_number(connection, &rejection.dataset)?;
+        let number = crate::sequences::next_rejected_number(connection, &rejection.dataset)?;
         let why = serde_json::to_value(&rejection.why).expect("invariant: a rejection encodes");
         insert.execute((
             &rejection.dataset,
@@ -190,7 +189,7 @@ pub(crate) fn page(
             })
         })
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let last = crate::records::sequences::last_rejected_number(&transaction, dataset)?;
+    let last = crate::sequences::last_rejected_number(&transaction, dataset)?;
     transaction.finish()?;
     let next = match records.last() {
         Some(entry) if records.len() == REJECTED_RECORDS_PAGE => entry.number,

@@ -89,7 +89,7 @@ pub fn prune_expired(
         if expired.is_empty() {
             continue;
         }
-        crate::records::sequences::preserve_record_sequence(connection, dataset)?;
+        crate::sequences::preserve_record_sequence(connection, dataset)?;
         if has_search && !secured {
             connection
                 .prepare_cached(

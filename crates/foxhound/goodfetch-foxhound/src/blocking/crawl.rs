@@ -1298,10 +1298,10 @@ impl CrawlRun {
         self.run.progress().typed()
     }
 
-    /// Streams committed Records of a crawl Dataset in number order from the
-    /// start or after `after` via `$/record` notifications paced by `$/credit`.
-    /// Follows a live Run unless bounded by `through`, supports `wall`
-    /// filtering, never slows the crawl, and fails with `dataset_unknown`.
+    /// Streams committed Records of a Dataset in number order from the start or
+    /// after `after` via `$/record` paced by `$/credit`. Follows a live Run
+    /// unless bounded by `through`, supports `wall` and `fresh` reads, never
+    /// slows the crawl, and fails with `dataset_unknown` or `dataset_gap`.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
     ///

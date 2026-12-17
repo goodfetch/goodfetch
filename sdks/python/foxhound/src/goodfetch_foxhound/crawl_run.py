@@ -496,10 +496,10 @@ class AsyncCrawlRun(AsyncRun):
     ) -> AsyncSequence[DatasetRecord[R]]:
         """The committed Records of `dataset`, read with `async for` (ADR 0103).
 
-        Streams committed Records of a crawl Dataset in number order from the
-        start or after `after` via `$/record` notifications paced by `$/credit`.
-        Follows a live Run unless bounded by `through`, supports `wall`
-        filtering, never slows the crawl, and fails with `dataset_unknown`.
+        Streams committed Records of a Dataset in number order from the start or
+        after `after` via `$/record` paced by `$/credit`. Follows a live Run
+        unless bounded by `through`, supports `wall` and `fresh` reads, never
+        slows the crawl, and fails with `dataset_unknown` or `dataset_gap`.
 
         Each Record's `value` is the Dataset's own type, parsed by its model
         with each field the model does not declare kept in `model_extra`; a
@@ -1573,10 +1573,10 @@ class CrawlRun(Run):
     ) -> Sequence[DatasetRecord[R]]:
         """The committed Records of `dataset`, read with `for`, as the async Run's.
 
-        Streams committed Records of a crawl Dataset in number order from the
-        start or after `after` via `$/record` notifications paced by `$/credit`.
-        Follows a live Run unless bounded by `through`, supports `wall`
-        filtering, never slows the crawl, and fails with `dataset_unknown`.
+        Streams committed Records of a Dataset in number order from the start or
+        after `after` via `$/record` paced by `$/credit`. Follows a live Run
+        unless bounded by `through`, supports `wall` and `fresh` reads, never
+        slows the crawl, and fails with `dataset_unknown` or `dataset_gap`.
 
         Each Record's `value` is the Dataset's own type, parsed by its model
         with each field the model does not declare kept in `model_extra`; a

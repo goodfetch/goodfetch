@@ -7,7 +7,7 @@ use rusqlite::Connection;
 
 use super::{RecordsPage, read_through_checked};
 use crate::records::Query;
-use crate::records::sequences;
+use crate::sequences;
 
 fn run_file() -> Connection {
     let connection = Connection::open_in_memory().unwrap();

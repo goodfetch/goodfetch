@@ -14,7 +14,6 @@
 
 pub(crate) mod gaps;
 mod search_text;
-pub(crate) mod sequences;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -31,6 +30,7 @@ use goodfetch_protocol::foxhound::provenance::RecordProvenance;
 use rusqlite::{Connection, ToSql as _};
 
 use crate::rejections::{self, Rejection};
+use crate::sequences;
 use search_text::{SearchTextScratch, extract_search_text};
 
 /// One staged Record paired with the hash of the schema it was checked

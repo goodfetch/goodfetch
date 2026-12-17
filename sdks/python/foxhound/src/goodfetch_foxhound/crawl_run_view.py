@@ -166,10 +166,10 @@ class AsyncCrawlRunView(AsyncRunView):
     ) -> AsyncSequence[DatasetRecord[R]]:
         """Reads the committed Records of `dataset` in number order (`run.records`).
 
-        Streams committed Records of a crawl Dataset in number order from the
-        start or after `after` via `$/record` notifications paced by `$/credit`.
-        Follows a live Run unless bounded by `through`, supports `wall`
-        filtering, never slows the crawl, and fails with `dataset_unknown`.
+        Streams committed Records of a Dataset in number order from the start or
+        after `after` via `$/record` paced by `$/credit`. Follows a live Run
+        unless bounded by `through`, supports `wall` and `fresh` reads, never
+        slows the crawl, and fails with `dataset_unknown` or `dataset_gap`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
@@ -425,10 +425,10 @@ class CrawlRunView(RunView):
     ) -> Sequence[DatasetRecord[R]]:
         """Reads the committed Records of `dataset` in number order (`run.records`).
 
-        Streams committed Records of a crawl Dataset in number order from the
-        start or after `after` via `$/record` notifications paced by `$/credit`.
-        Follows a live Run unless bounded by `through`, supports `wall`
-        filtering, never slows the crawl, and fails with `dataset_unknown`.
+        Streams committed Records of a Dataset in number order from the start or
+        after `after` via `$/record` paced by `$/credit`. Follows a live Run
+        unless bounded by `through`, supports `wall` and `fresh` reads, never
+        slows the crawl, and fails with `dataset_unknown` or `dataset_gap`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """

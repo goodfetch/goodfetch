@@ -111,10 +111,13 @@ run_kind() {
   command -v kind >/dev/null 2>&1 || return 77
   command -v helm >/dev/null 2>&1 || return 77
   command -v kubectl >/dev/null 2>&1 || return 77
+  local helm_bin
+  helm_bin=$(command -v helm)
   local image="goodfetch/${product}:deploy-smoke"
   docker image inspect "$image" >/dev/null 2>&1 || return 77
   start_proving_ground
   local cluster="goodfetch-smoke-${product}"
+  local cp_node="${cluster}-control-plane"
   local kind_cfg="$scratch/kind-${product}.yaml"
   cat >"$kind_cfg" <<EOF
 kind: Cluster
@@ -125,18 +128,27 @@ nodes:
       - hostPath: ${root}/packaging/oci/seccomp-profile.json
         containerPath: /var/lib/kubelet/seccomp/profiles/goodfetch-seccomp.json
         readOnly: true
+      - hostPath: ${root}/packaging/helm/goodfetch
+        containerPath: /goodfetch-chart
+        readOnly: true
+      - hostPath: ${helm_bin}
+        containerPath: /usr/local/bin/helm
+        readOnly: true
 EOF
   kind create cluster --name "$cluster" --config "$kind_cfg" --wait 60s
-  trap 'kind delete cluster --name "'"$cluster"'" >/dev/null 2>&1 || true' RETURN
+  trap 'kind delete cluster --name "'"$cluster"'" >/dev/null 2>&1 || true' EXIT
   kind load docker-image "$image" --name "$cluster"
-  helm upgrade --install "goodfetch-${product}" packaging/helm/goodfetch \
+  docker exec -e KUBECONFIG=/etc/kubernetes/admin.conf "$cp_node" \
+    /usr/local/bin/helm upgrade --install "goodfetch-${product}" /goodfetch-chart \
+    --kubeconfig /etc/kubernetes/admin.conf \
     --set "product=${product}" \
     --set "image.repository=goodfetch/${product}" \
     --set "image.tag=deploy-smoke" \
     --set "image.pullPolicy=Never" \
     --wait --timeout 120s
   # Delete a pod to verify graceful drain on SIGTERM (drain to resumable checkpoint).
-  kubectl delete pod -l "app.kubernetes.io/instance=goodfetch-${product}" --grace-period=10 --wait=true
+  docker exec -e KUBECONFIG=/etc/kubernetes/admin.conf "$cp_node" \
+    kubectl delete pod -l "app.kubernetes.io/instance=goodfetch-${product}" --grace-period=10 --wait=true
 }
 
 run_systemd() {
@@ -167,9 +179,49 @@ run_lambda() {
   local rie="${GOODFETCH_LAMBDA_RIE:-/usr/local/bin/aws-lambda-rie}"
   [[ -x "$rie" ]] || return 77
   start_proving_ground
-  docker run --rm --network host --entrypoint "$rie" -v "${rie}:${rie}:ro" \
+  local cid
+  cid=$(docker run -d --entrypoint "$rie" -v "${rie}:${rie}:ro" \
     -e "GOODFETCH_PROVING_GROUND_URL=${pg_url}" \
-    "$image" "/usr/local/bin/goodfetch-${product}" --version
+    "$image" "/usr/local/bin/goodfetch-${product}" --version)
+  trap 'docker rm -f "'"$cid"'" >/dev/null 2>&1 || true' EXIT
+  local invoked=0
+  for _ in $(seq 40); do
+    # Trigger RIE over loopback inside the container via bash /dev/tcp so the
+    # check works when run.sh executes inside goodfetch-egress netns; RIE
+    # returns HTTP 500 Runtime.ExitError after `--version` exits 0, so any HTTP
+    # status line confirms the invocation completed.
+    if docker exec -i "$cid" /bin/bash >/dev/null 2>&1 <<'EOF'
+      exec 3<>/dev/tcp/127.0.0.1/8080 || exit 1
+      printf "POST /2015-03-31/functions/function/invocations HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}" >&3
+      IFS= read -r -t 5 status <&3 || true
+      exec 3>&- 3<&-
+      [[ -n "$status" ]]
+EOF
+    then
+      invoked=1
+      break
+    fi
+    sleep 0.25
+  done
+  if [[ $invoked -ne 1 ]]; then
+    echo "lambda ${product}: RIE did not answer /2015-03-31/functions/function/invocations" >&2
+    docker logs "$cid" >&2 || true
+    return 1
+  fi
+  local logs=""
+  for _ in $(seq 20); do
+    logs=$(docker logs "$cid" 2>&1 || true)
+    if [[ "$logs" == *"goodfetch-${product}"* ]]; then
+      break
+    fi
+    sleep 0.1
+  done
+  if [[ "$logs" != *"goodfetch-${product}"* ]]; then
+    echo "lambda ${product}: expected goodfetch-${product} banner in RIE logs" >&2
+    echo "$logs" >&2
+    return 1
+  fi
+  docker rm -f "$cid" >/dev/null 2>&1 || true
 }
 
 run_edge() {
@@ -229,15 +281,32 @@ EOF
     -e "GOODFETCH_OPS_ADDRESS=0.0.0.0:8081" \
     -e "GOODFETCH_PROVING_GROUND_URL=${pg_url}" \
     "$image" daemon run)
-  trap 'docker rm -f "'"$cid"'" >/dev/null 2>&1 || true' RETURN
+  trap 'docker rm -f "'"$cid"'" >/dev/null 2>&1 || true' EXIT
   local ready=0
   local daemon_code=""
+  # Probe ops /livez (http://127.0.0.1:8081/livez) and daemon PORT=8080
+  # (http://127.0.0.1:8080/) from inside the container via bash /dev/tcp so
+  # the check works when run.sh executes inside goodfetch-egress netns.
   for _ in $(seq 40); do
-    if curl -fsS -H "X-Forwarded-Proto: https" "http://127.0.0.1:8081/livez" >/dev/null 2>&1; then
-      daemon_code=$(curl -sS -o /dev/null -w '%{http_code}' \
-        -H "X-Forwarded-Proto: https" \
-        -H "X-Forwarded-Host: 127.0.0.1:8080" \
-        "http://127.0.0.1:8080/" 2>/dev/null || true)
+    if docker exec -i "$cid" /bin/bash >/dev/null 2>&1 <<'EOF'
+      exec 3<>/dev/tcp/127.0.0.1/8081 || exit 1
+      printf "GET /livez HTTP/1.1\r\nHost: 127.0.0.1:8081\r\nX-Forwarded-Proto: https\r\nConnection: close\r\n\r\n" >&3
+      IFS= read -r -t 5 status <&3 || exit 1
+      exec 3>&- 3<&-
+      status=${status%$'\r'}
+      [[ "$status" =~ ^HTTP/1\.[01][[:space:]]+200([[:space:]]|$) ]]
+EOF
+    then
+      daemon_code=$(docker exec -i "$cid" /bin/bash 2>/dev/null <<'EOF' || true
+        exec 3<>/dev/tcp/127.0.0.1/8080 || exit 0
+        printf "GET / HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: 127.0.0.1:8080\r\nConnection: close\r\n\r\n" >&3
+        IFS= read -r -t 5 status <&3 || exit 0
+        exec 3>&- 3<&-
+        status=${status%$'\r'}
+        set -- $status
+        printf "%s" "${2:-}"
+EOF
+      )
       if [[ "$daemon_code" =~ ^(101|200|400|403|404|426)$ ]]; then
         ready=1
         break
@@ -246,7 +315,7 @@ EOF
     sleep 0.25
   done
   if [[ $ready -ne 1 ]]; then
-    echo "cloud-run ${product}: readiness probe failed (ops /livez or daemon PORT=8080, daemon_code=${daemon_code:-none})" >&2
+    echo "cloud-run ${product}: readiness probe failed (ops /livez or daemon http://127.0.0.1:8080/, daemon_code=${daemon_code:-none})" >&2
     docker logs "$cid" >&2 || true
     return 1
   fi
@@ -272,7 +341,8 @@ run_browser_host() {
   "$exe" browser-host --listen ws://127.0.0.1:0 --token-file "$token_file" \
     >"$ready_json" 2>"$bh_log" &
   local bh_pid=$!
-  trap 'if [[ -n "${bh_pid:-}" ]]; then kill "$bh_pid" 2>/dev/null || true; wait "$bh_pid" 2>/dev/null || true; fi' RETURN
+  bh_cleanup_pid=$bh_pid
+  trap 'if [[ -n "${bh_cleanup_pid:-}" ]]; then kill "$bh_cleanup_pid" 2>/dev/null || true; wait "$bh_cleanup_pid" 2>/dev/null || true; fi' EXIT
   local listening=0
   for _ in $(seq 40); do
     if [[ -s "$ready_json" ]] && jq -e '.address | type == "string" and length > 0' "$ready_json" >/dev/null 2>&1; then
@@ -292,7 +362,7 @@ run_browser_host() {
   kill -TERM "$bh_pid"
   local bh_rc=0
   wait "$bh_pid" || bh_rc=$?
-  bh_pid=""
+  bh_cleanup_pid=""
   if [[ "$bh_rc" -ne 0 && "$bh_rc" -ne 143 ]]; then
     echo "browser-host ${product}: unclean shutdown (exit ${bh_rc})" >&2
     [[ -s "$bh_log" ]] && cat "$bh_log" >&2

@@ -131,8 +131,9 @@ case "$part" in
     fi
     rm -rf "target/$target/ci-test/examples" "target/$target/ci-test/incremental" \
       "target/ci-test/incremental"
-    cargo run --quiet --locked --bin xtask -- test-tools build --cargo-profile ci \
-      --target "$target" --out "$rss_tools"
+    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo run --quiet --locked --bin xtask -- test-tools build \
+      --cargo-profile ci --target "$target" \
+      --tool collie --tool foxhound --tool proving_ground --out "$rss_tools"
     # Only the top-level `ci` executables in `target/$target/ci/` are read by
     # `size` and `rss`; reclaim `ci` intermediate objects so `perf.sh` and
     # `nextest` archive extraction have headroom on hosted runners.
@@ -282,9 +283,51 @@ case "$part" in
       filter=(-E "not (${joined:3})")
       echo "Release: skipping the tests of the crates a hosted run passed on this tree: ${GOODFETCH_RELEASE_REUSED}"
     fi
-    cargo nextest run --archive-file "$archive" --workspace-remap . \
+    df -h || true
+    # On musl targets, export the Zig C/C++/linker wrapper env and run nextest
+    # with `CARGO=ci/musl/cargo` (matching `build`) so `trybuild` compile-fail
+    # tests compile and link without host `*-linux-musl-gcc`.
+    nextest=(cargo nextest)
+    if [[ "$target" == *-linux-musl ]]; then
+      # shellcheck source=ci/musl/toolchain.sh
+      source "$root/ci/musl/toolchain.sh"
+      musl_wrappers="$root/target/release-suite/musl-wrappers"
+      mkdir -p "$musl_wrappers"
+      zig_target="${target/-unknown-/-}"
+      zig_bin="${musl_toolchain:?ci/musl/toolchain.sh sets musl_toolchain}/zig/zig"
+      cat >"$musl_wrappers/zig-cc" <<EOF
+#!/usr/bin/env bash
+exec "$zig_bin" cc -target "$zig_target" "\$@"
+EOF
+      cat >"$musl_wrappers/zig-cxx" <<EOF
+#!/usr/bin/env bash
+exec "$zig_bin" c++ -target "$zig_target" "\$@"
+EOF
+      cat >"$musl_wrappers/zig-ar" <<EOF
+#!/usr/bin/env bash
+exec "$zig_bin" ar "\$@"
+EOF
+      chmod +x "$musl_wrappers/zig-cc" "$musl_wrappers/zig-cxx" "$musl_wrappers/zig-ar"
+      target_snake="${target//-/_}"
+      target_upper=$(tr 'a-z-' 'A-Z_' <<<"$target")
+      export CARGO_ZIGBUILD_ZIG_PATH="$zig_bin"
+      export GOODFETCH_MUSL_LINK_TARGET="$target"
+      export "CARGO_TARGET_${target_upper}_LINKER=$root/ci/musl/link-cc"
+      export "CC_${target_snake}=$musl_wrappers/zig-cc"
+      export "CXX_${target_snake}=$musl_wrappers/zig-cxx"
+      export "AR_${target_snake}=$musl_wrappers/zig-ar"
+      nextest=(env CARGO="$root/ci/musl/cargo" cargo-nextest nextest)
+    fi
+    "${nextest[@]}" run --archive-file "$archive" --workspace-remap . \
       --profile ci --partition "hash:$shard" ${filter[@]+"${filter[@]}"} ${skipped[@]+"${skipped[@]}"} || status=$?
     [[ -f target/nextest/ci/junit.xml ]] && cp target/nextest/ci/junit.xml "target/junit/nextest-$cell.xml"
+    # Reclaim transient `trybuild` build trees and (except on `linux-x64-gnu`,
+    # where `lazyfs` still reads the archive) `tests.tar.zst` while keeping
+    # `target/$target/ci-test` intact for `cargo test --doc`.
+    rm -rf target/tests/trybuild
+    if [[ "$cell" != "linux-x64-gnu" ]]; then
+      rm -f "$archive"
+    fi
     # nextest's archive holds no doctests; the first shard runs them.
     if [[ "$shard" == 1/* ]]; then
       "${cell_cargo[@]}" test --workspace ${excluded[@]+"${excluded[@]}"} --locked --doc --target "$target" --profile ci-test || status=$?
@@ -301,6 +344,7 @@ case "$part" in
     cargo nextest run --archive-file "$archive" --workspace-remap . \
       --profile ci --ignore-default-filter -E 'kind(test) & test(/^lazyfs::/)' || status=$?
     [[ -f target/nextest/ci/junit.xml ]] && cp target/nextest/ci/junit.xml "target/junit/nextest-$cell-lazyfs.xml"
+    rm -f "$archive"
     exit "$status"
     ;;
   typescript)

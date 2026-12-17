@@ -103,7 +103,7 @@ setup_user_namespaces() {
   parser=$(PATH="$PATH:/usr/sbin:/sbin" command -v apparmor_parser || true)
   if [[ "$(cat "$restricted" 2>/dev/null)" == 1 && -n "$parser" ]]; then
     local profile
-    for profile in goodfetch-test-unshare goodfetch-chrome-for-testing; do
+    for profile in goodfetch-test-unshare goodfetch-chrome-for-testing goodfetch-distribution-chromium; do
       as_root install -m 0644 "$root/ci/apparmor/$profile" "/etc/apparmor.d/$profile"
       as_root "$parser" --replace "/etc/apparmor.d/$profile"
     done
@@ -115,33 +115,42 @@ setup_user_namespaces() {
   echo "$TEST_UNSHARE makes user namespaces."
 }
 
-# What a transient scope of the user's manager limited to 64 MiB reads as its
-# own memory limit: the cgroup it runs in, then that cgroup's `memory.max`
-# (67108864 when the limit holds) and its parent's controllers.
+# What a transient scope of the user's manager limited to 64 MiB and CPU 0
+# reads as its own memory and cpuset limits: the cgroup it runs in, then that
+# cgroup's `memory.max` (67108864 when the limit holds), `cpuset.cpus` (0 when
+# the cpuset limit holds), and its parent's controllers.
 scope_memory_limit() {
   # The script expands in the scope's own shell, not here.
   # shellcheck disable=SC2016
-  systemd-run --user --scope --quiet -p MemoryMax=64M -- sh -c '
+  systemd-run --user --scope --quiet -p MemoryMax=64M -p AllowedCPUs=0 -- sh -c '
     cgroup=$(sed -n "s/^0:://p" /proc/self/cgroup)
     echo "cgroup $cgroup"
     echo "memory.max $(cat "/sys/fs/cgroup$cgroup/memory.max" 2>&1)"
-    echo "controllers $(cat "/sys/fs/cgroup$cgroup/../cgroup.controllers" 2>&1)"' 2>&1
+    echo "cpuset.cpus $(cat "/sys/fs/cgroup$cgroup/cpuset.cpus" 2>&1)"
+    echo "controllers $(cat "/sys/fs/cgroup$cgroup/../cgroup.controllers" 2>&1)"' 2>&1 || true
 }
 
-# Collie's governor test runs the engine in a transient scope of the user's
-# manager with a memory limit (crates/goodfetch-collie/tests/it/governor.rs).
-# On 2026-10-23's hosted Release run the engine read no limit there on any
-# Linux cell. When a scope's limit does not hold on a GitHub-hosted runner,
-# the user's manager gets every controller delegated, as systemd's docs on
-# delegation and rootless Podman's set it up, and the probe runs again. What
-# each probe read is printed, and a limit that still does not hold is a
+scope_limits_hold() {
+  printf '%s\n' "$1" | grep -Fxq 'memory.max 67108864' &&
+    printf '%s\n' "$1" | grep -Fxq 'cpuset.cpus 0'
+}
+
+# Collie's governor test and CPU-bound bench tests run processes in a transient
+# scope of the user's manager with memory (`MemoryMax`) and CPU (`AllowedCPUs`)
+# limits (crates/goodfetch-collie/tests/it/governor.rs, goodfetch-bench).
+# Ubuntu 24.04's stock `user@.service` delegates `pids memory cpu` (omitting
+# `cpuset`), so probing memory alone can pass while `AllowedCPUs` still fails.
+# When either limit does not hold on a GitHub-hosted runner, the user's manager
+# gets every controller delegated (`cpu cpuset io memory pids`), as systemd's
+# docs on delegation and rootless Podman's set it up, and the probe runs again.
+# What each probe read is printed, and a limit that still does not hold is a
 # warning naming it: the test then fails with its own message.
 setup_memory_scopes() {
   local probe uid
   uid=$(id -u)
   probe=$(scope_memory_limit)
-  if [[ "$probe" != *"memory.max 67108864"* && "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
-    echo "A user scope's memory limit did not hold:"
+  if ! scope_limits_hold "$probe" && [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
+    echo "A user scope's memory or cpuset limit did not hold:"
     echo "  ${probe//$'\n'/$'\n'  }"
     as_root mkdir -p /etc/systemd/system/user@.service.d
     printf '[Service]\nDelegate=cpu cpuset io memory pids\n' |
@@ -150,10 +159,10 @@ setup_memory_scopes() {
     as_root systemctl restart "user@$uid.service"
     probe=$(scope_memory_limit)
   fi
-  echo "A user scope limited to 64 MiB reads:"
+  echo "A user scope limited to 64 MiB and CPU 0 reads:"
   echo "  ${probe//$'\n'/$'\n'  }"
-  if [[ "$probe" != *"memory.max 67108864"* ]]; then
-    echo "::warning::A transient scope of the user's manager does not limit its memory here, so Collie's governor test fails: ${probe//$'\n'/; }"
+  if ! scope_limits_hold "$probe"; then
+    echo "::warning::A transient scope of the user's manager does not limit its memory or cpuset here, so Collie's governor or CPU-bound tests fail: ${probe//$'\n'/; }"
   fi
 }
 

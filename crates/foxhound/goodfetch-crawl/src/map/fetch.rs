@@ -673,50 +673,13 @@ async fn sitemap_source_allowed(
                 .site_preferences
                 .judge_fetched(SiteRequest::Sitemap, sitemap_url, &copy)
     {
-        match not_allowed {
-            NotAllowed::Refused(refusal) => match refusal.by {
-                RefusedBy::UnreachableRobotsTxt => {
-                    collector.record_source_failed(
-                        MapSourceKind::Sitemap,
-                        sitemap_url.as_str(),
-                        depth,
-                        refusal.message,
-                    );
-                }
-                _ => {
-                    collector.record_source_policy_excluded(
-                        MapSourceKind::Sitemap,
-                        sitemap_url.as_str(),
-                        depth,
-                        refusal.message,
-                    );
-                }
-            },
-            NotAllowed::PastALimit(limit) => {
-                collector.record_source_failed(
-                    MapSourceKind::Sitemap,
-                    sitemap_url.as_str(),
-                    depth,
-                    limit.error().message().to_owned(),
-                );
-            }
-            NotAllowed::Withheld(error) => {
-                collector.record_source_failed(
-                    MapSourceKind::Sitemap,
-                    sitemap_url.as_str(),
-                    depth,
-                    error.0.message().to_owned(),
-                );
-            }
-            NotAllowed::NotRecorded(missing) => {
-                collector.record_source_failed(
-                    MapSourceKind::Sitemap,
-                    sitemap_url.as_str(),
-                    depth,
-                    missing.message,
-                );
-            }
-        }
+        record_not_allowed_source(
+            collector,
+            MapSourceKind::Sitemap,
+            sitemap_url,
+            depth,
+            not_allowed,
+        );
         return false;
     }
     true
@@ -882,53 +845,43 @@ async fn seed_source_allowed(
                 .site_preferences
                 .judge_fetched(SiteRequest::CrawlRequest, seed_url, &copy)
     {
-        match not_allowed {
-            NotAllowed::Refused(refusal) => match refusal.by {
-                RefusedBy::UnreachableRobotsTxt => {
-                    collector.record_source_failed(
-                        MapSourceKind::SeedHtml,
-                        seed_url.as_str(),
-                        0,
-                        refusal.message,
-                    );
-                }
-                _ => {
-                    collector.record_source_policy_excluded(
-                        MapSourceKind::SeedHtml,
-                        seed_url.as_str(),
-                        0,
-                        refusal.message,
-                    );
-                }
-            },
-            NotAllowed::PastALimit(limit) => {
-                collector.record_source_failed(
-                    MapSourceKind::SeedHtml,
-                    seed_url.as_str(),
-                    0,
-                    limit.error().message().to_owned(),
-                );
-            }
-            NotAllowed::Withheld(error) => {
-                collector.record_source_failed(
-                    MapSourceKind::SeedHtml,
-                    seed_url.as_str(),
-                    0,
-                    error.0.message().to_owned(),
-                );
-            }
-            NotAllowed::NotRecorded(missing) => {
-                collector.record_source_failed(
-                    MapSourceKind::SeedHtml,
-                    seed_url.as_str(),
-                    0,
-                    missing.message,
-                );
-            }
-        }
+        record_not_allowed_source(collector, MapSourceKind::SeedHtml, seed_url, 0, not_allowed);
         return false;
     }
     true
+}
+
+fn record_not_allowed_source(
+    collector: &mut MapCollector,
+    kind: MapSourceKind,
+    url: &Url,
+    depth: u32,
+    not_allowed: NotAllowed,
+) {
+    match not_allowed {
+        NotAllowed::Refused(refusal) => match refusal.by {
+            RefusedBy::UnreachableRobotsTxt => {
+                collector.record_source_failed(kind, url.as_str(), depth, refusal.message);
+            }
+            _ => {
+                collector.record_source_policy_excluded(kind, url.as_str(), depth, refusal.message);
+            }
+        },
+        NotAllowed::PastALimit(limit) => {
+            collector.record_source_failed(
+                kind,
+                url.as_str(),
+                depth,
+                limit.error().message().to_owned(),
+            );
+        }
+        NotAllowed::Withheld(error) => {
+            collector.record_source_failed(kind, url.as_str(), depth, error.0.message().to_owned());
+        }
+        NotAllowed::NotRecorded(missing) => {
+            collector.record_source_failed(kind, url.as_str(), depth, missing.message);
+        }
+    }
 }
 
 async fn consume_seed_doc(

@@ -10,6 +10,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap};
 
+use goodfetch_counted_work::CountedWork;
 use goodfetch_engine::admission::Waiting;
 use goodfetch_frontier::{SharedBudget, hash_table_bytes};
 use rusqlite::Connection;
@@ -397,6 +398,7 @@ impl Whole {
         connection: &Connection,
         budget: SharedBudget,
         beside: u64,
+        work: &CountedWork,
     ) -> rusqlite::Result<Option<Self>> {
         let room =
             budget.bytes().saturating_sub(beside) / u64::try_from(ROW_BYTES).unwrap_or(u64::MAX);
@@ -414,7 +416,7 @@ impl Whole {
             held: 0,
             budget,
         };
-        for leased in work_items::leasable(connection, &ids)? {
+        for leased in work_items::leasable(connection, &ids, work)? {
             if !whole.insert(&leased, beside) {
                 return Ok(None);
             }

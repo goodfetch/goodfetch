@@ -730,6 +730,19 @@ fn judge_endpoint_addresses(
 /// The schemes a request may use; every other is refused (ADR 0017).
 const SCHEMES: [&str; 4] = ["http", "https", "ws", "wss"];
 
+/// Judges an already-parsed `url` for a request of `kind` under `session`'s
+/// policy, before any lookup.
+///
+/// Shares the exact scheme, domain-policy, and refusal-reason rules with
+/// [`judge`], without re-parsing `url` (#5017).
+///
+/// # Errors
+///
+/// [`Refused`] with the same rule and setting [`judge`] returns for `url`.
+pub fn judge_url(url: &Url, kind: RequestKind, session: &Policy) -> Result<(), Refused> {
+    judge_parsed(url, url.as_str(), kind, session)
+}
+
 /// Judges `request` under `session`'s policy, before any lookup.
 pub fn judge(request: &Request<'_>, session: &Policy) -> Judgment {
     let refused = |rule, setting| {
@@ -754,11 +767,36 @@ pub fn judge(request: &Request<'_>, session: &Policy) -> Judgment {
         }
         return refused(EgressRule::DomainPolicy, None);
     };
+    match judge_parsed(&url, request.url, request.kind, session) {
+        Ok(()) => Judgment::Allowed(url),
+        Err(refused) => Judgment::Refused(refused),
+    }
+}
+
+/// Shared post-parse scheme and domain-policy check for [`judge`] and
+/// [`judge_url`].
+fn judge_parsed(
+    url: &Url,
+    named: &str,
+    kind: RequestKind,
+    session: &Policy,
+) -> Result<(), Refused> {
+    let refused = |rule, setting| {
+        Err(Refused {
+            url: named.to_owned(),
+            rule,
+            address: None,
+            setting,
+        })
+    };
+    if kind == RequestKind::Unseen {
+        return refused(EgressRule::DomainPolicy, None);
+    }
     if url.scheme() == FILE
-        && let RequestKind::Navigation(navigator) = request.kind
+        && let RequestKind::Navigation(navigator) = kind
         && navigator.reads_files()
     {
-        return Judgment::Allowed(url);
+        return Ok(());
     }
     if !SCHEMES.contains(&url.scheme()) {
         return refused(EgressRule::Scheme, None);
@@ -769,7 +807,7 @@ pub fn judge(request: &Request<'_>, session: &Policy) -> Judgment {
     if let Err(setting) = session.judge_domain_host(&host) {
         return refused(EgressRule::DomainPolicy, Some(setting));
     }
-    Judgment::Allowed(url)
+    Ok(())
 }
 
 /// The address of a URL whose host is an IPv6 address with a zone ID, such

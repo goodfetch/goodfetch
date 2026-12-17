@@ -29,6 +29,7 @@ async fn rejected_records(
     context: CallContext,
     request_url: RequestUrl,
 ) -> Result<RejectedRecords, CallError> {
+    context.check_authority()?;
     if let Some(answer) =
         through_owner(&context, &RUN_REJECTED_RECORDS, &params.run_id, &params).await?
     {
@@ -40,7 +41,12 @@ async fn rejected_records(
     let through = params.through;
     let mut after = params.after.unwrap_or_default();
     loop {
-        let live = reader.is_live().await;
+        context.check_authority()?;
+        let live = if through.is_some() {
+            false
+        } else {
+            reader.probe_live().await.map_err(failed)?
+        };
         let read = dataset.clone();
         let Page { records, next } = reader
             .read(move |connection| {

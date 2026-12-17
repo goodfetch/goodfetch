@@ -172,13 +172,14 @@ class AsyncCrawlRunView(AsyncRunView):
         after: int | None = None,
         through: int | None = None,
         wall: bool | None = None,
+        fresh: bool = False,
     ) -> AsyncSequence[DatasetRecord[R]]:
         """Reads the committed Records of `dataset` in number order (`run.records`).
 
-        Streams committed Records of a crawl Dataset in number order from the
-        start or after `after` via `$/record` notifications paced by `$/credit`.
-        Follows a live Run unless bounded by `through`, supports `wall`
-        filtering, never slows the crawl, and fails with `dataset_unknown`.
+        Streams committed Records of a Dataset in number order from the start or
+        after `after` via `$/record` paced by `$/credit`. Follows a live Run
+        unless bounded by `through`, supports `wall` and `fresh` reads, never
+        slows the crawl, and fails with `dataset_unknown` or `dataset_gap`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
@@ -190,6 +191,8 @@ class AsyncCrawlRunView(AsyncRunView):
             params["through"] = through
         if wall is not None:
             params["wall"] = wall
+        if fresh:
+            params["fresh"] = True
 
         def item_of(method: str, notified: object) -> DatasetRecord[R] | None:
             record = _record_of(method, notified)
@@ -459,20 +462,23 @@ class CrawlRunView(RunView):
         after: int | None = None,
         through: int | None = None,
         wall: bool | None = None,
+        fresh: bool = False,
     ) -> Sequence[DatasetRecord[R]]:
         """Reads the committed Records of `dataset` in number order (`run.records`).
 
-        Streams committed Records of a crawl Dataset in number order from the
-        start or after `after` via `$/record` notifications paced by `$/credit`.
-        Follows a live Run unless bounded by `through`, supports `wall`
-        filtering, never slows the crawl, and fails with `dataset_unknown`.
+        Streams committed Records of a Dataset in number order from the start or
+        after `after` via `$/record` paced by `$/credit`. Follows a live Run
+        unless bounded by `through`, supports `wall` and `fresh` reads, never
+        slows the crawl, and fails with `dataset_unknown` or `dataset_gap`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         view = self._crawl_view
 
         async def reading() -> AsyncSequence[DatasetRecord[R]]:
-            return view.records(dataset, after=after, through=through, wall=wall)
+            return view.records(
+                dataset, after=after, through=through, wall=wall, fresh=fresh
+            )
 
         try:
             sequence = self._loop.call(reading)

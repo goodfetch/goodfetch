@@ -3,7 +3,7 @@
 import { PageError, ProgramError, RefusedError, UnavailableError, detailsOf, isCollieError, isGoodfetchError, retryAfterOf } from "@goodfetch/collie-client/generated";
 import type { CollieError, ErrorClass, ErrorFields } from "@goodfetch/collie-client/generated";
 import type { RunDetails } from "@goodfetch/collie-client/generated/types";
-import type { AttemptEndedDetails, BrowserRequiredDetails, CrawlNotImportableDetails, CursorInvalidDetails, DatasetDuplicateDetails, DatasetKeyInvalidDetails, DatasetUnknownDetails, FetchBackendUnavailableDetails, FetchHandlerFailedDetails, HandlerFailedDetails, HookIneffectiveDetails, HookUndeclaredDetails, HookUnknownDetails, LabelUnknownDetails, PayloadInvalidDetails, PayloadSchemaChangedDetails, QueryInvalidDetails, QueryMemoryExceededDetails, RecordInvalidDetails, ResponseNotDocumentDetails, ResponseUnavailableDetails, ResponsesNotKeptDetails, SheetCapacityExceededDetails, SinkGuaranteeUnmetDetails, StagingFullDetails } from "./types.ts";
+import type { AttemptEndedDetails, BrowserRequiredDetails, CrawlNotImportableDetails, CursorInvalidDetails, DatasetDuplicateDetails, DatasetGapDetails, DatasetKeyInvalidDetails, DatasetPositionExpiredDetails, DatasetUnknownDetails, FetchBackendUnavailableDetails, FetchHandlerFailedDetails, HandlerFailedDetails, HookIneffectiveDetails, HookUndeclaredDetails, HookUnknownDetails, LabelUnknownDetails, PayloadInvalidDetails, PayloadSchemaChangedDetails, QueryInvalidDetails, QueryMemoryExceededDetails, RecordInvalidDetails, ResponseNotDocumentDetails, ResponseUnavailableDetails, ResponsesNotKeptDetails, SheetCapacityExceededDetails, SinkGuaranteeUnmetDetails, StagingFullDetails } from "./types.ts";
 import { foxhoundWire } from "./wire.ts";
 
 /**
@@ -100,6 +100,26 @@ export class DatasetDuplicateError extends ProgramError<"dataset_duplicate"> {
 }
 
 /**
+ * One or more unread committed Records in the continuing `run.records` range are no longer retained (expired or erased), so the read stopped before skipping past them or claiming completion. The details name the Dataset, the `after` position, and the first remaining retained Record number (`next_retained`) if any. Request a fresh read (`fresh: true` without `after`) to read the currently retained Records without retrying crawl work.
+ */
+export class DatasetGapError extends UnavailableError<"dataset_gap"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<DatasetGapDetails> | undefined;
+
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "DatasetGapDetails" }, types: foxhoundWire.types };
+  }
+
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "DatasetGapError", code: "dataset_gap", group: "unavailable", retryable: false });
+    this.typedDetails = detailsOf<DatasetGapDetails>(fields.details, ["dataset", "after"], DatasetGapError.detailsWire);
+  }
+}
+
+/**
  * A Dataset's key names a field that is no top-level field its JSON Schema requires, so a Record could lack it and the crawl was not started (`reason` `not_required`, naming the field); or a start under the ID of a Run changes the key of a Dataset that holds Records, so the Run did no work and a Sink's upsert never mixes two identities (`reason` `changed`, naming both keys). The details name the Dataset. Key a Dataset only by fields its schema requires, and keep its key for the Run's life or start a new Run.
  */
 export class DatasetKeyInvalidError extends ProgramError<"dataset_key_invalid"> {
@@ -116,6 +136,22 @@ export class DatasetKeyInvalidError extends ProgramError<"dataset_key_invalid"> 
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "DatasetKeyInvalidError", code: "dataset_key_invalid", group: "program", retryable: false });
     this.typedDetails = detailsOf<DatasetKeyInvalidDetails>(fields.details, ["dataset"], DatasetKeyInvalidError.detailsWire);
+  }
+}
+
+/**
+ * The Record `after` names for a field-sorted `dataset.page` is no longer present in the same authorized view (expired, erased, or excluded), so its sort key cannot be recovered to order the next page. The details name the Dataset and `after`. Start a fresh first page without `after`.
+ */
+export class DatasetPositionExpiredError extends UnavailableError<"dataset_position_expired"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<DatasetPositionExpiredDetails> | undefined;
+
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "DatasetPositionExpiredError", code: "dataset_position_expired", group: "unavailable", retryable: false });
+    this.typedDetails = detailsOf<DatasetPositionExpiredDetails>(fields.details, ["dataset", "after"]);
   }
 }
 
@@ -614,7 +650,9 @@ export const foxhoundErrorClasses: Readonly<Record<string, ErrorClass>> = {
   crawl_not_importable: CrawlNotImportableError,
   cursor_invalid: CursorInvalidError,
   dataset_duplicate: DatasetDuplicateError,
+  dataset_gap: DatasetGapError,
   dataset_key_invalid: DatasetKeyInvalidError,
+  dataset_position_expired: DatasetPositionExpiredError,
   dataset_unknown: DatasetUnknownError,
   effect_staging_refused: EffectStagingRefusedError,
   fetch_backend_unavailable: FetchBackendUnavailableError,
@@ -660,7 +698,9 @@ export type FoxhoundErrorCode =
   | "crawl_not_importable"
   | "cursor_invalid"
   | "dataset_duplicate"
+  | "dataset_gap"
   | "dataset_key_invalid"
+  | "dataset_position_expired"
   | "dataset_unknown"
   | "effect_staging_refused"
   | "fetch_backend_unavailable"
@@ -708,7 +748,9 @@ export type FoxhoundError =
   | CrawlNotImportableError
   | CursorInvalidError
   | DatasetDuplicateError
+  | DatasetGapError
   | DatasetKeyInvalidError
+  | DatasetPositionExpiredError
   | DatasetUnknownError
   | EffectStagingRefusedError
   | FetchBackendUnavailableError

@@ -25,6 +25,18 @@ use super::{Answered, AttemptKey, Staging};
 use crate::invariants::fixture;
 use crate::work_items::{self, Adding, Positions};
 
+impl Staging {
+    /// Opens the staging of `request` under `lease_epoch` without a pre-parsed
+    /// URL, for tests that do not exercise the parsed-URL fast path.
+    pub(crate) fn open(
+        &self,
+        request: impl Into<std::sync::Arc<CrawlRequestRef>>,
+        lease_epoch: u64,
+    ) {
+        self.open_with_url(request, None, lease_epoch);
+    }
+}
+
 fn request(id: &str) -> CrawlRequestRef {
     CrawlRequestRef {
         id: id.to_owned(),

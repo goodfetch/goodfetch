@@ -68,6 +68,7 @@ async fn outcomes(
     params: RunOutcomesParams,
     context: CallContext,
 ) -> Result<CrawlRequestOutcomes, CallError> {
+    context.check_authority()?;
     if let Some(answer) = through_owner(&context, &RUN_OUTCOMES, &params.run_id, &params).await? {
         return Ok(answer);
     }
@@ -84,7 +85,8 @@ async fn outcomes(
         Some(OutcomesAfter::Now(_)) => reader.read(last_position).await.map_err(failed)?,
     };
     loop {
-        let live = reader.is_live().await;
+        context.check_authority()?;
+        let live = reader.probe_live().await.map_err(failed)?;
         let page = read_page(&mut reader, after, &filter)
             .await
             .map_err(failed)?;

@@ -235,8 +235,9 @@ async fn lease_to_servers(
                 site_files,
                 attempt_bytes,
             } = drawn;
-            let lease = run_leases.grant(
+            let lease = run_leases.grant_with_url(
                 crate::lease::request_ref(&leased.crawl_request),
+                leased.url.clone(),
                 leased.lease_epoch,
                 policy.lease_length(),
             );

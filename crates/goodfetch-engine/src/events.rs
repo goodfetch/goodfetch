@@ -634,6 +634,30 @@ impl Credits {
         1
     }
 
+    /// Spends at most `most` available credits without waiting; returns `0`
+    /// when no credit is available.
+    #[must_use]
+    pub(crate) fn try_spend(&self, most: usize) -> usize {
+        if most == 0 {
+            return 0;
+        }
+        loop {
+            let take = self.0.available_permits().min(most);
+            let take = u32::try_from(take).unwrap_or(u32::MAX);
+            if take == 0 {
+                return 0;
+            }
+            match self.0.try_acquire_many(take) {
+                Ok(permits) => {
+                    permits.forget();
+                    return usize::try_from(take).unwrap_or(0);
+                }
+                Err(tokio::sync::TryAcquireError::Closed) => return 0,
+                Err(tokio::sync::TryAcquireError::NoPermits) => {}
+            }
+        }
+    }
+
     /// Gives back `credits` spent on nothing.
     pub(crate) fn refund(&self, credits: usize) {
         self.0.add_permits(credits);

@@ -30,10 +30,20 @@ pub const CURSOR_INVALID: ErrorCode = ErrorCode::from_static("cursor_invalid");
 /// The crawl declares a second Dataset of a name it already declares, so it was not started. The details name the Dataset. Give each Dataset its own name.
 pub const DATASET_DUPLICATE: ErrorCode = ErrorCode::from_static("dataset_duplicate");
 
+/// `dataset_gap`, in the `unavailable` group, not retryable.
+///
+/// One or more unread committed Records in the continuing `run.records` range are no longer retained (expired or erased), so the read stopped before skipping past them or claiming completion. The details name the Dataset, the `after` position, and the first remaining retained Record number (`next_retained`) if any. Request a fresh read (`fresh: true` without `after`) to read the currently retained Records without retrying crawl work.
+pub const DATASET_GAP: ErrorCode = ErrorCode::from_static("dataset_gap");
+
 /// `dataset_key_invalid`, in the `program` group, not retryable.
 ///
 /// A Dataset's key names a field that is no top-level field its JSON Schema requires, so a Record could lack it and the crawl was not started (`reason` `not_required`, naming the field); or a start under the ID of a Run changes the key of a Dataset that holds Records, so the Run did no work and a Sink's upsert never mixes two identities (`reason` `changed`, naming both keys). The details name the Dataset. Key a Dataset only by fields its schema requires, and keep its key for the Run's life or start a new Run.
 pub const DATASET_KEY_INVALID: ErrorCode = ErrorCode::from_static("dataset_key_invalid");
+
+/// `dataset_position_expired`, in the `unavailable` group, not retryable.
+///
+/// The Record `after` names for a field-sorted `dataset.page` is no longer present in the same authorized view (expired, erased, or excluded), so its sort key cannot be recovered to order the next page. The details name the Dataset and `after`. Start a fresh first page without `after`.
+pub const DATASET_POSITION_EXPIRED: ErrorCode = ErrorCode::from_static("dataset_position_expired");
 
 /// `dataset_unknown`, in the `program` group, not retryable.
 ///
@@ -221,7 +231,9 @@ pub const ALL: &[ErrorCode] = &[
     CRAWL_NOT_IMPORTABLE,
     CURSOR_INVALID,
     DATASET_DUPLICATE,
+    DATASET_GAP,
     DATASET_KEY_INVALID,
+    DATASET_POSITION_EXPIRED,
     DATASET_UNKNOWN,
     EFFECT_STAGING_REFUSED,
     FETCH_BACKEND_UNAVAILABLE,

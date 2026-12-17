@@ -432,3 +432,77 @@ fn assert_the_keyless_kettle_rejected(
         )]
     );
 }
+
+/// Blocking Rust SDK `blocking::ReadRecords::fresh` recovers currently retained
+/// Records after an unread gap, matching async `ReadRecords::fresh` (ADR 0081).
+///
+/// Covers: `operation:run.records`, `error:dataset_gap`
+#[test]
+fn blocking_read_records_fresh_recovers_after_dataset_gap() {
+    let env = TestEnv::new();
+    let site = ProvingGround::start(&env, SEED).unwrap();
+    let start = site.start_url(TASK).unwrap();
+    let (crawl, listing, products) = kettle_shelf();
+
+    let run_id = real_time_runtime().block_on(async {
+        let foxhound = Foxhound::connect(super::options(&env).settings(site_settings(&site)))
+            .await
+            .unwrap();
+        let run = foxhound
+            .start_crawl(&crawl, [Seed::new(&start, &listing, ())])
+            .await
+            .unwrap();
+        let (served, read) = tokio::join!(
+            crawl.serve(&run),
+            run.records(&products).try_collect::<Vec<_>>()
+        );
+        served.unwrap();
+        let all: Vec<u64> = read
+            .unwrap()
+            .into_iter()
+            .map(|record| record.number)
+            .collect();
+        assert_eq!(all, vec![1, 2, 3]);
+        let run_id = run.id().clone();
+        drop(run);
+        foxhound.close().await.unwrap();
+        run_id
+    });
+
+    // Erase interior Record 2 so `after(1)` fails with `dataset_gap`.
+    let run_file = goodfetch_test_client::HomeLayout::of(env.home()).run_file(run_id.as_str());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "integration test directly deletes a run-state SQLite row to simulate expiry"
+    )]
+    {
+        let conn = rusqlite::Connection::open(&run_file).unwrap();
+        conn.execute(
+            "DELETE FROM records WHERE dataset = 'products' AND number = 2",
+            [],
+        )
+        .unwrap();
+    }
+
+    let foxhound = goodfetch_foxhound::blocking::Foxhound::connect(
+        super::options(&env).settings(site_settings(&site)),
+    )
+    .unwrap();
+    let view = foxhound.open_crawl_run(&run_id).unwrap();
+    let gap_err = view
+        .records(&products)
+        .after(1)
+        .next()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(gap_err.code(), error_code::DATASET_GAP);
+
+    let fresh_numbers: Vec<u64> = view
+        .records(&products)
+        .fresh()
+        .map(|item| item.unwrap().number)
+        .collect();
+    assert_eq!(fresh_numbers, vec![1, 3]);
+    view.close();
+    foxhound.close().unwrap();
+}

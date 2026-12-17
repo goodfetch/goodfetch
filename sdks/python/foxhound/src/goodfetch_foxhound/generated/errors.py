@@ -15,7 +15,7 @@ from goodfetch_collie_client.caller import details_of
 
 if TYPE_CHECKING:
     from goodfetch_collie_client.generated.models import RunDetails
-    from .models import AttemptEndedDetails, BrowserRequiredDetails, CrawlNotImportableDetails, CursorInvalidDetails, DatasetDuplicateDetails, DatasetKeyInvalidDetails, DatasetUnknownDetails, FetchBackendUnavailableDetails, FetchHandlerFailedDetails, HandlerFailedDetails, HookIneffectiveDetails, HookUndeclaredDetails, HookUnknownDetails, LabelUnknownDetails, PayloadInvalidDetails, PayloadSchemaChangedDetails, QueryInvalidDetails, QueryMemoryExceededDetails, RecordInvalidDetails, ResponseNotDocumentDetails, ResponseUnavailableDetails, ResponsesNotKeptDetails, SheetCapacityExceededDetails, SinkGuaranteeUnmetDetails, StagingFullDetails
+    from .models import AttemptEndedDetails, BrowserRequiredDetails, CrawlNotImportableDetails, CursorInvalidDetails, DatasetDuplicateDetails, DatasetGapDetails, DatasetKeyInvalidDetails, DatasetPositionExpiredDetails, DatasetUnknownDetails, FetchBackendUnavailableDetails, FetchHandlerFailedDetails, HandlerFailedDetails, HookIneffectiveDetails, HookUndeclaredDetails, HookUnknownDetails, LabelUnknownDetails, PayloadInvalidDetails, PayloadSchemaChangedDetails, QueryInvalidDetails, QueryMemoryExceededDetails, RecordInvalidDetails, ResponseNotDocumentDetails, ResponseUnavailableDetails, ResponsesNotKeptDetails, SheetCapacityExceededDetails, SinkGuaranteeUnmetDetails, StagingFullDetails
 
 
 class AttemptEndedError(BaseGoodfetchError):
@@ -94,6 +94,19 @@ class DatasetDuplicateError(ProgramError):
         self.typed_details = details_of(DatasetDuplicateDetails, self.details)
 
 
+class DatasetGapError(UnavailableError):
+    """One or more unread committed Records in the continuing `run.records` range are no longer retained (expired or erased), so the read stopped before skipping past them or claiming completion. The details name the Dataset, the `after` position, and the first remaining retained Record number (`next_retained`) if any. Request a fresh read (`fresh: true` without `after`) to read the currently retained Records without retrying crawl work."""
+
+    typed_details: DatasetGapDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="dataset_gap", group="unavailable", retryable=False, **fields)
+        from .models import DatasetGapDetails
+        self.typed_details = details_of(DatasetGapDetails, self.details)
+
+
 class DatasetKeyInvalidError(ProgramError):
     """A Dataset's key names a field that is no top-level field its JSON Schema requires, so a Record could lack it and the crawl was not started (`reason` `not_required`, naming the field); or a start under the ID of a Run changes the key of a Dataset that holds Records, so the Run did no work and a Sink's upsert never mixes two identities (`reason` `changed`, naming both keys). The details name the Dataset. Key a Dataset only by fields its schema requires, and keep its key for the Run's life or start a new Run."""
 
@@ -105,6 +118,19 @@ class DatasetKeyInvalidError(ProgramError):
         super().__init__(message, code="dataset_key_invalid", group="program", retryable=False, **fields)
         from .models import DatasetKeyInvalidDetails
         self.typed_details = details_of(DatasetKeyInvalidDetails, self.details)
+
+
+class DatasetPositionExpiredError(UnavailableError):
+    """The Record `after` names for a field-sorted `dataset.page` is no longer present in the same authorized view (expired, erased, or excluded), so its sort key cannot be recovered to order the next page. The details name the Dataset and `after`. Start a fresh first page without `after`."""
+
+    typed_details: DatasetPositionExpiredDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="dataset_position_expired", group="unavailable", retryable=False, **fields)
+        from .models import DatasetPositionExpiredDetails
+        self.typed_details = details_of(DatasetPositionExpiredDetails, self.details)
 
 
 class DatasetUnknownError(ProgramError):
@@ -498,7 +524,9 @@ ERROR_CLASSES: Final[Mapping[str, ErrorClass]] = {
     "crawl_not_importable": CrawlNotImportableError,
     "cursor_invalid": CursorInvalidError,
     "dataset_duplicate": DatasetDuplicateError,
+    "dataset_gap": DatasetGapError,
     "dataset_key_invalid": DatasetKeyInvalidError,
+    "dataset_position_expired": DatasetPositionExpiredError,
     "dataset_unknown": DatasetUnknownError,
     "effect_staging_refused": EffectStagingRefusedError,
     "fetch_backend_unavailable": FetchBackendUnavailableError,

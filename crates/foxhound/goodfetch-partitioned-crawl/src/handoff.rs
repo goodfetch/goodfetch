@@ -38,7 +38,7 @@ mod ended_source;
 pub(crate) use ended_source::{
     EndedSourceError, delete_refetch_stops_atomic, insert_transferred_refetch_stops_atomic,
     install_ended_domain_snapshot, lookup_run_folder_in_index, read_ended_domain_snapshots,
-    read_partition_dataset_records_offline, read_partition_records_offline,
+    read_partition_dataset_records_page_offline, read_partition_records_offline,
     remove_ended_domain_state,
 };
 

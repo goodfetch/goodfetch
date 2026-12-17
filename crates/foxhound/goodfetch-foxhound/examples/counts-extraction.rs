@@ -107,11 +107,23 @@ use goodfetch_clean_up_rules::matching::Choices;
 use goodfetch_clean_up_rules::removal::{self, HostCache, Rules};
 use goodfetch_clean_up_rules::rules::FilterLists;
 use goodfetch_counted_work::{CountedWork, Row};
+use goodfetch_engine::clock::Clock;
+use goodfetch_engine::entropy::Entropy;
+use goodfetch_engine::home::{Home, RunStateLocation};
 use goodfetch_engine::metrics::Metrics;
-use goodfetch_fetch_tier::{Body, Hop, Reuse, Sending, Sent, Transport};
+use goodfetch_engine::politeness::PolitenessOptions;
+use goodfetch_engine::run_state::RunStateOptions;
+use goodfetch_engine::tasks::BlockingPolicy;
+use goodfetch_engine::transport::{self, ConnectionWriter, Network};
+use goodfetch_engine::{Channel, Dependencies, Engine, Identity};
+use goodfetch_fetch_tier::{Body, FetchTiers, Hop, Reuse, Sending, Sent, Transport};
+use goodfetch_protocol::catalog::Product;
+use goodfetch_protocol::connection::{ProductVersion, Surface};
+use goodfetch_test_client::Hello;
 use goodfetch_test_support::callgrind;
 use scenarios::{AfterStart, Driven, Navigation, Plant, drive};
 use serde_json::{Map, Value, json};
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
 /// The article site of 16 pages, its documents in page order.
 const SITE: &str = include_str!("../benches/fixtures/article-site-16.html");
@@ -168,6 +180,14 @@ const DEFAULT: &str = "default";
 
 /// The cell whose main-content step tries each page once.
 const SINGLE_ATTEMPT: &str = "single_attempt";
+
+/// The cell that reads explicitly selected PDF documents via `page.formats`
+/// across text, Markdown, opt-in per-page Markdown, opt-in layout, and a
+/// repeated read alongside an unlisted PDF inactive control (ADR 0119, #4853).
+const PDF_DOCUMENTS_CELL: &str = "pdf_documents";
+
+/// Number of explicitly selected PDF documents crawled by [`PDF_DOCUMENTS_CELL`].
+const PDF_DOCUMENT_COUNT: usize = 4;
 
 /// The pages of [`SITE`].
 fn pages() -> Vec<&'static str> {
@@ -394,6 +414,9 @@ fn plant(name: &str, work: &CountedWork) -> Plant {
             std::hint::black_box(removal::remove(&document, &url, rules, &apart));
         });
     }
+    if name == Row::PageDocumentParses.name() {
+        return Arc::new(|_: &str| {});
+    }
     let Some(row) = PER_PAGE
         .into_iter()
         .chain(PER_CRAWL)
@@ -403,6 +426,379 @@ fn plant(name: &str, work: &CountedWork) -> Plant {
     };
     let work = work.clone();
     Arc::new(move |_: &str| work.count(row))
+}
+
+/// Builds a minimal valid two-page PDF 1.4 document with distinct text per
+/// document index so `counts-extraction` exercises real PDF parsing without
+/// external fixture files.
+fn build_minimal_pdf(doc_index: usize) -> Bytes {
+    let stream1 = format!(
+        "BT /F1 18 Tf 72 720 Td (Report {doc_index} Heading) Tj /F1 12 Tf 0 -24 Td (Document {doc_index} page one body text.) Tj ET"
+    );
+    let stream2 = format!("BT /F1 12 Tf 72 700 Td (Document {doc_index} page two details.) Tj ET");
+    let objects: Vec<String> = vec![
+        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_owned(),
+        "2 0 obj\n<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>\nendobj\n".to_owned(),
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 7 0 R >> >> /Contents 4 0 R >>\nendobj\n".to_owned(),
+        format!(
+            "4 0 obj\n<< /Length {} >>\nstream\n{stream1}\nendstream\nendobj\n",
+            stream1.len()
+        ),
+        "5 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 7 0 R >> >> /Contents 6 0 R >>\nendobj\n".to_owned(),
+        format!(
+            "6 0 obj\n<< /Length {} >>\nstream\n{stream2}\nendstream\nendobj\n",
+            stream2.len()
+        ),
+        "7 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_owned(),
+    ];
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::with_capacity(objects.len());
+    for obj in &objects {
+        offsets.push(out.len());
+        out.extend_from_slice(obj.as_bytes());
+    }
+    let xref_offset = out.len();
+    out.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
+    for offset in offsets {
+        out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    Bytes::from(out)
+}
+
+/// In-memory PDF site serving [`PDF_DOCUMENT_COUNT`] selected PDFs and one
+/// unlisted PDF inactive control.
+struct PdfSite {
+    docs: Vec<Bytes>,
+    unlisted: Bytes,
+    plant_document_parse: Option<CountedWork>,
+}
+
+impl Transport for PdfSite {
+    fn send<'a>(&'a self, hop: &'a Hop, _reuse: Reuse) -> Sending<'a, Sent> {
+        let path = hop.url.path();
+        let selected = path
+            .strip_prefix("/pdfs/doc-")
+            .and_then(|rest| rest.strip_suffix(".pdf"))
+            .and_then(|num| num.parse::<usize>().ok())
+            .and_then(|num| self.docs.get(num.checked_sub(1)?))
+            .cloned();
+        if selected.is_some()
+            && let Some(work) = &self.plant_document_parse
+        {
+            work.count(Row::PageDocumentParses);
+        }
+        let (status, content_type, body) = if let Some(pdf) = selected {
+            (200, "application/pdf", pdf)
+        } else if path == "/pdfs/unlisted.pdf" {
+            (200, "application/pdf", self.unlisted.clone())
+        } else {
+            (404, "text/plain", Bytes::new())
+        };
+        Box::pin(std::future::ready(Ok(Sent {
+            status,
+            headers: [
+                ("content-type", content_type.to_owned()),
+                ("content-length", body.len().to_string()),
+            ]
+            .into_iter()
+            .collect(),
+            body: Box::new(Whole(Some(body))),
+            reused: false,
+            decoded: false,
+            certificate_exception: None,
+            custom_tls: false,
+            origin: None,
+            forwarded: false,
+        })))
+    }
+}
+
+/// Runs the [`PDF_DOCUMENTS_CELL`] crawl: [`PDF_DOCUMENT_COUNT`] explicitly
+/// selected PDFs each queried for text+Markdown, opt-in per-page Markdown,
+/// opt-in layout, and a repeated text read, plus one unlisted PDF inactive
+/// control skipped at the response head.
+fn crawl_pdf_documents(planted: Option<&str>) -> CountedWork {
+    let home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
+    let metrics = Metrics::none();
+    let work = metrics.counted_work().clone();
+    let plant_document_parse =
+        (planted == Some(Row::PageDocumentParses.name())).then(|| work.clone());
+    let site = Arc::new(PdfSite {
+        docs: (1..=PDF_DOCUMENT_COUNT).map(build_minimal_pdf).collect(),
+        unlisted: build_minimal_pdf(99),
+        plant_document_parse,
+    });
+    let tiers = FetchTiers::serving(site);
+    let identity = Identity {
+        product: Product::Foxhound,
+        product_version: ProductVersion::parse("1.4.0").expect("invariant: a literal version"),
+        channel: Channel::CratesIo,
+    };
+    let composition = goodfetch_foxhound::composition_with(tiers);
+    let engine = Engine::new(identity, &composition)
+        .expect("invariant: one handler each")
+        .with_metrics(metrics);
+    let home_path = home.path().to_owned();
+    let mut seeds: Vec<Value> = (1..=PDF_DOCUMENT_COUNT)
+        .map(|idx| json!({ "url": format!("http://{HOST}/pdfs/doc-{idx}.pdf"), "label": "pdf" }))
+        .collect();
+    seeds.push(json!({ "url": format!("http://{HOST}/pdfs/unlisted.pdf"), "label": "html" }));
+    let start_call = json!({
+        "jsonrpc": "2.0",
+        "id": "start",
+        "method": "crawl.start",
+        "params": {
+            "run_id": "pdfs",
+            "seeds": seeds,
+            "labels": {
+                "pdf": {
+                    "settings": {
+                        "crawl": { "content_types": ["application/pdf"] }
+                    }
+                },
+                "html": {}
+            },
+            "datasets": [],
+            "settings": {
+                "crawl": { "handler": { "concurrency": 1 } },
+                "fetch": { "tier": "http" },
+                "politeness": { "domain": { "delay": 0 } },
+                "site_preferences": { "respect_robots_txt": false },
+                "network": { "resolve": { HOST: ["127.0.0.1"] } },
+                "egress": { "private_ranges": [HOST] }
+            }
+        }
+    });
+
+    let handled = goodfetch_test_support::runtime().block_on(async move {
+        let deps = Dependencies {
+            environment: std::collections::BTreeMap::new(),
+            keychain: goodfetch_engine::secrets::Keychain::absent(),
+            home: Home::new(home_path),
+            clock: Clock::paused(std::time::UNIX_EPOCH),
+            entropy: Entropy::seeded(0),
+            blocking: BlockingPolicy::Inline,
+            run_state_location: RunStateLocation::PerMajor,
+            run_state: RunStateOptions::default(),
+            politeness: PolitenessOptions::default(),
+        };
+        let (network, dialer) = transport::in_memory();
+        let client = async move {
+            async fn send_json(writer: &mut ConnectionWriter, value: &Value) {
+                let mut line = serde_json::to_string(value).expect("invariant: JSON encodes");
+                line.push('\n');
+                writer
+                    .write_all(line.as_bytes())
+                    .await
+                    .expect("invariant: in-memory stream");
+                writer.flush().await.expect("invariant: in-memory stream");
+            }
+            let (reader, mut writer) = dialer
+                .connect()
+                .await
+                .expect("invariant: the engine listens")
+                .split();
+            let mut lines = BufReader::new(reader).lines();
+            let hello = Hello::needing(Product::Foxhound)
+                .id("hello")
+                .surface(Surface::Rust)
+                .with(|params| {
+                    params.product_version =
+                        ProductVersion::parse("1.4.0").expect("invariant: 1.4.0 is valid");
+                })
+                .message();
+            send_json(&mut writer, &hello).await;
+            send_json(&mut writer, &start_call).await;
+            let mut next_call_id = 1_u64;
+            let mut handled_pdfs = 0_usize;
+            let mut pending: std::collections::BTreeMap<
+                String,
+                (Value, String, usize, Option<String>),
+            > = std::collections::BTreeMap::new();
+            while let Some(line) = lines
+                .next_line()
+                .await
+                .expect("invariant: in-memory stream")
+            {
+                let msg: Value = serde_json::from_str(&line).expect("invariant: valid JSON");
+                if msg["method"] == "crawl_request.handle" {
+                    let label = msg["params"]["crawl_request"]["label"]
+                        .as_str()
+                        .unwrap_or_default();
+                    assert_eq!(
+                        label, "pdf",
+                        "unlisted PDF must be skipped at response head: {msg}"
+                    );
+                    let page_id = msg["params"]["page_id"]
+                        .as_str()
+                        .expect("invariant: page_id")
+                        .to_owned();
+                    let call_id = format!("fmt-{next_call_id}");
+                    next_call_id += 1;
+                    send_json(
+                        &mut writer,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": call_id,
+                            "method": "page.formats",
+                            "params": {
+                                "page_id": page_id,
+                                "formats": { "text": true, "markdown": true }
+                            }
+                        }),
+                    )
+                    .await;
+                    pending.insert(call_id, (msg["id"].clone(), page_id, 0, None));
+                    continue;
+                }
+                if let Some(id_str) = msg["id"].as_str()
+                    && let Some((handle_id, page_id, step, first_text)) = pending.remove(id_str)
+                {
+                    assert!(
+                        msg.get("result").is_some(),
+                        "pdf_documents page.formats step {step} failed: {msg}"
+                    );
+                    let res = &msg["result"];
+                    assert_eq!(res["text_status"], "present", "{res}");
+                    assert_eq!(res["pages"].as_array().map(Vec::len), Some(2), "{res}");
+                    match step {
+                        0 => {
+                            let text = res["text"].as_str().unwrap_or_default().to_owned();
+                            assert!(text.contains("page one body text"), "{res}");
+                            let next_id = format!("fmt-{next_call_id}");
+                            next_call_id += 1;
+                            send_json(
+                                &mut writer,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": next_id,
+                                    "method": "page.formats",
+                                    "params": {
+                                        "page_id": page_id,
+                                        "formats": { "per_page_markdown": true }
+                                    }
+                                }),
+                            )
+                            .await;
+                            pending.insert(next_id, (handle_id, page_id, 1, Some(text)));
+                        }
+                        1 => {
+                            assert!(res["pages"][0]["markdown"].is_string(), "{res}");
+                            let next_id = format!("fmt-{next_call_id}");
+                            next_call_id += 1;
+                            send_json(
+                                &mut writer,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": next_id,
+                                    "method": "page.formats",
+                                    "params": {
+                                        "page_id": page_id,
+                                        "formats": { "layout": true }
+                                    }
+                                }),
+                            )
+                            .await;
+                            pending.insert(next_id, (handle_id, page_id, 2, first_text));
+                        }
+                        2 => {
+                            let layout = res["pages"][0]["layout"]
+                                .as_array()
+                                .expect("layout requested");
+                            assert!(!layout.is_empty(), "{res}");
+                            let next_id = format!("fmt-{next_call_id}");
+                            next_call_id += 1;
+                            send_json(
+                                &mut writer,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": next_id,
+                                    "method": "page.formats",
+                                    "params": {
+                                        "page_id": page_id,
+                                        "formats": { "text": true }
+                                    }
+                                }),
+                            )
+                            .await;
+                            pending.insert(next_id, (handle_id, page_id, 3, first_text));
+                        }
+                        _ => {
+                            assert_eq!(res["text"].as_str(), first_text.as_deref(), "{res}");
+                            handled_pdfs += 1;
+                            send_json(
+                                &mut writer,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": handle_id,
+                                    "result": {}
+                                }),
+                            )
+                            .await;
+                        }
+                    }
+                    continue;
+                }
+                if msg["id"] == "hello" {
+                    assert!(msg.get("result").is_some(), "hello failed: {msg}");
+                    continue;
+                }
+                if msg["id"] == "start" {
+                    assert!(msg.get("result").is_some(), "{msg}");
+                    send_json(
+                        &mut writer,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": "finish",
+                            "method": "run.finish",
+                            "params": { "run_id": "pdfs" }
+                        }),
+                    )
+                    .await;
+                } else if msg["id"] == "finish" {
+                    assert!(msg.get("result").is_some(), "{msg}");
+                    break;
+                }
+            }
+            writer.shutdown().await.expect("invariant: in memory");
+            while let Ok(Some(_)) = lines.next_line().await {}
+            handled_pdfs
+        };
+        let (served, handled) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), deps),
+            client
+        );
+        served.expect("invariant: the engine got its Connection");
+        handled
+    });
+
+    assert_eq!(
+        handled, PDF_DOCUMENT_COUNT,
+        "pdf_documents cell handled every selected PDF once"
+    );
+    assert_eq!(
+        work.read(Row::PageParses),
+        0,
+        "pdf_documents cell must record zero HTML parses"
+    );
+    let expected_docs = u64::try_from(PDF_DOCUMENT_COUNT).expect("invariant: small count");
+    if planted != Some(Row::PageDocumentParses.name()) {
+        assert_eq!(
+            work.read(Row::PageDocumentParses),
+            expected_docs,
+            "pdf_documents cell must parse each selected PDF exactly once across repeated views"
+        );
+    }
+    work
 }
 
 /// The crawl of `cell`, on an engine and in a home of its own, with the
@@ -593,7 +989,7 @@ fn main() {
     // within their minute. In `--fast` mode, skip all Callgrind runs completely
     // so deterministic `CountedWork` counters run natively across every OS.
     let reads = |row: &str| !fast && planted.is_none_or(|planted| planted == row);
-    let (counted, read_under_callgrind) = std::thread::scope(|scope| {
+    let (counted, pdf_work, read_under_callgrind) = std::thread::scope(|scope| {
         let runs = [
             ((INSTRUCTIONS, REMOVAL), "callgrind"),
             ((COMPILATIONS, COMPILE), "callgrind-compilations"),
@@ -605,6 +1001,7 @@ fn main() {
                 reads(row.0).then(|| scope.spawn(move || instructions_samples(row, run, planted))),
             )
         });
+        let pdf_handle = scope.spawn(move || crawl_pdf_documents(planted));
         let cells: Vec<_> = cells()
             .into_iter()
             .map(|cell| scope.spawn(move || (crawl(&cell, planted), cell)))
@@ -613,6 +1010,9 @@ fn main() {
             .into_iter()
             .map(|cell| cell.join().expect("invariant: a cell's checks passed"))
             .collect();
+        let pdf_work = pdf_handle
+            .join()
+            .expect("invariant: the pdf_documents cell's checks passed");
         let read_under_callgrind = runs.map(|(row, run)| {
             let samples = run.and_then(|run| {
                 run.join()
@@ -620,7 +1020,7 @@ fn main() {
             });
             (row, samples)
         });
-        (counted, read_under_callgrind)
+        (counted, pdf_work, read_under_callgrind)
     });
     if planted.is_none() {
         // The number of attempts is inside one run of the step: a single
@@ -641,6 +1041,7 @@ fn main() {
         let mut counts: Map<String, Value> = PER_PAGE
             .iter()
             .chain(&PER_CRAWL)
+            .chain(std::iter::once(&Row::PageDocumentParses))
             .map(|row| (row.name().to_owned(), json!(work.read(*row))))
             .collect();
         let mut samples_map: Map<String, Value> = Map::new();
@@ -662,6 +1063,7 @@ fn main() {
                 "units": {
                     "pages": cell.pages(),
                     "crawls": 1,
+                    "pdf_documents": 0,
                     "callgrind_pages": if read && !fast { cell.pages() } else { 0 },
                     "callgrind_crawls": usize::from(read && !fast),
                 },
@@ -670,4 +1072,30 @@ fn main() {
             })
         );
     }
+    let mut pdf_counts: Map<String, Value> = PER_PAGE
+        .iter()
+        .chain(&PER_CRAWL)
+        .chain(std::iter::once(&Row::PageDocumentParses))
+        .map(|row| (row.name().to_owned(), json!(pdf_work.read(*row))))
+        .collect();
+    if !fast {
+        for (row, _) in &read_under_callgrind {
+            pdf_counts.insert((*row).to_owned(), json!(0));
+        }
+    }
+    println!(
+        "{}",
+        json!({
+            "cell": PDF_DOCUMENTS_CELL,
+            "units": {
+                "pages": 0,
+                "crawls": 1,
+                "pdf_documents": PDF_DOCUMENT_COUNT,
+                "callgrind_pages": 0,
+                "callgrind_crawls": 0,
+            },
+            "counts": pdf_counts,
+            "samples": {},
+        })
+    );
 }

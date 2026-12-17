@@ -1475,6 +1475,12 @@ impl EngineContext {
         &self.held.metrics
     }
 
+    /// The engine's Counted work accumulator (ADR 0140).
+    #[must_use]
+    pub fn counted_work(&self) -> &goodfetch_counted_work::CountedWork {
+        self.held.metrics.counted_work()
+    }
+
     /// The engine's Resource governor (ADR 0040).
     pub(crate) fn governor(&self) -> &Governor {
         &self.held.governor

@@ -1,13 +1,19 @@
 // The Connection (ADRs 0078, 0095 and 0099), declared once: what every
 // Product's Connection type (`Collie`, `Foxhound`) offers, so a helper typed
 // for it accepts either.
+import type { CallOptions } from "./caller.ts";
 import type {
   ClientConnection,
   EngineInfo,
   HandlerlessStartOptions,
   StartOptions,
 } from "./client-connection.ts";
-import type { CatalogTarget, SettingsExplanation } from "./generated/index.ts";
+import type {
+  CatalogTarget,
+  ConvertParams,
+  ConvertResult,
+  SettingsExplanation,
+} from "./generated/index.ts";
 import type { Identities } from "./identities.ts";
 import type { JSONValue } from "./json.ts";
 import type { RawCallOptions, RawParams } from "./raw-call.ts";
@@ -98,6 +104,14 @@ export interface Connection extends AsyncDisposable {
    * once the Connection is closed.
    */
   explainSettings(keys?: readonly string[]): Promise<SettingsExplanation>;
+  /**
+   * Converts caller-supplied Base64 bytes (HTML or PDF) offline into text,
+   * Markdown, fields, or per-page/layout views with zero network, browser,
+   * Run, or persistence.
+   *
+   * @experimental
+   */
+  convert(params: ConvertParams, options?: CallOptions): Promise<ConvertResult>;
   /**
    * The Schedules of the engine's major: create, list and get each one
    * (spec 589). Reached without a round trip.
@@ -254,6 +268,17 @@ export abstract class BaseConnection<
    */
   explainSettings(keys?: readonly string[]): Promise<SettingsExplanation> {
     return this.#connection.explainSettings(keys);
+  }
+
+  /**
+   * Converts caller-supplied Base64 bytes (HTML or PDF) offline into text,
+   * Markdown, fields, or per-page/layout views with zero network, browser,
+   * Run, or persistence.
+   *
+   * @experimental
+   */
+  convert(params: ConvertParams, options?: CallOptions): Promise<ConvertResult> {
+    return this.#connection.convert(params, options);
   }
 
   /**

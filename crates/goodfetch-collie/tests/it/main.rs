@@ -50,6 +50,7 @@ mod client_conformance;
 mod command_line;
 mod commands;
 mod config;
+mod convert;
 #[cfg(unix)]
 mod cookies_and_storage;
 mod daemon;

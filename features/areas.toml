@@ -101,6 +101,21 @@ prefix = "page.body"
 
 [[area]]
 number = 6
+kind = "command"
+prefix = "convert"
+
+[[area]]
+number = 6
+kind = "command"
+prefix = "document."
+
+[[area]]
+number = 6
+kind = "operation"
+prefix = "document."
+
+[[area]]
+number = 6
 kind = "operation"
 prefix = "page.formats"
 
@@ -276,6 +291,11 @@ prefix = "attempt_ended"
 number = 6
 kind = "error"
 prefix = "browser_required"
+
+[[area]]
+number = 6
+kind = "error"
+prefix = "convert_"
 
 [[area]]
 number = 6

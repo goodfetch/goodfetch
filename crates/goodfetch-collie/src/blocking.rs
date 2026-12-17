@@ -5,6 +5,7 @@
 //! works inside one too, where it blocks only the thread that calls it.
 
 use goodfetch_collie_client::{SecretRequest, blocking};
+use goodfetch_protocol::convert::{ConvertParams, ConvertResult};
 use goodfetch_protocol::run::{CatalogTarget, RunId};
 use goodfetch_protocol::settings::{ConfigExplainParams, SettingsExplanation};
 
@@ -179,6 +180,15 @@ impl Collie {
         self.connection.explain_settings()
     }
 
+    /// Converts caller-supplied Base64 bytes (HTML or PDF) offline into text,
+    /// Markdown, fields, or per-page/layout views with zero network, browser,
+    /// Run, or persistence.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn convert(&self, params: &ConvertParams) -> Call<ConvertResult> {
+        self.connection.convert(params)
+    }
+
     /// Closes the connection for every clone, as [`crate::Collie::close`]
     /// does, and returns once its linked engine, if any, has stopped.
     ///
@@ -229,6 +239,10 @@ impl blocking::Connection for Collie {
 
     fn explain_settings(&self) -> Query<SettingsExplanation, ConfigExplainParams> {
         Collie::explain_settings(self)
+    }
+
+    fn convert(&self, params: &ConvertParams) -> Call<ConvertResult> {
+        Collie::convert(self, params)
     }
 
     fn close(&self) -> Result<(), Error> {

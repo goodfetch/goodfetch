@@ -6111,6 +6111,59 @@
       "read_only": true
     },
     {
+      "description": "Converts caller-supplied Base64 bytes (HTML or PDF) offline into text, Markdown, fields, or per-page/layout views with zero network, browser, Run, or persistence.",
+      "name": "document_convert",
+      "operation_class": "read",
+      "parameters": {
+        "properties": {
+          "base_url": {
+            "default": null,
+            "description": "Optional base URL used only to resolve relative references offline; never fetched or invented."
+          },
+          "bytes": {
+            "description": "Base64-encoded input bytes to convert offline.",
+            "type": "string"
+          },
+          "content_type": {
+            "default": null,
+            "description": "Optional declared `Content-Type` header (for example `text/html; charset=shift_jis` or `application/pdf`)."
+          },
+          "encoding": {
+            "default": null,
+            "description": "Optional forced WHATWG encoding label applied after BOM and before header/meta declarations."
+          },
+          "fields": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Named fields read from HTML (`name -> CSS selector`)."
+          },
+          "filename": {
+            "default": null,
+            "description": "Optional filename hint used only for sniffing when `content_type` is absent; never opened on disk."
+          },
+          "formats": {
+            "default": null,
+            "description": "Requested output formats; defaults to `markdown: true` when omitted and `fields` is empty."
+          },
+          "max_bytes": {
+            "default": null,
+            "description": "Optional caller-lowered decoded input byte limit (capped by `network.max_body_size`)."
+          }
+        },
+        "required": ["bytes"],
+        "type": "object"
+      },
+      "read_only": true
+    },
+    {
       "description": "Says which Product the engine runs as, its Product version and major, and the protocol version it speaks.",
       "name": "engine_info",
       "operation_class": "read",

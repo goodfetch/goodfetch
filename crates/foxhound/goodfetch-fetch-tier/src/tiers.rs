@@ -1636,6 +1636,9 @@ impl FetchTiers {
         page_id: &PageId,
         request: FormatsRequest,
     ) -> Option<Result<PageFormats, CallError>> {
+        if let Some(pdf) = self.served.selected_pdf(page_id) {
+            return Some(pdf.formats(request).await);
+        }
         let pages = Arc::clone(self.served.browser()?);
         Some(pages.formats(page_id, request).await)
     }

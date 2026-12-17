@@ -28,6 +28,7 @@ use std::time::Duration;
 
 use data_encoding::BASE64;
 use goodfetch_protocol::connection::{HELLO, HelloParams, HelloResult};
+use goodfetch_protocol::convert::{ConvertParams, ConvertResult, DOCUMENT_CONVERT};
 use goodfetch_protocol::error_code::ErrorCode;
 use goodfetch_protocol::jsonrpc::META;
 use goodfetch_protocol::log::{CONNECTION_SET_LOG_LEVEL, LogLevel, LogLevelSet, SetLogLevelParams};
@@ -472,6 +473,15 @@ impl ClientConnection {
     /// the wire's JSON, which awaiting sends: the Products' `call`.
     pub fn raw_call(&self, operation: &str) -> RawCall {
         RawCall::new(self.sender(), self.redirect_slot(), operation, None)
+    }
+
+    /// Converts caller-supplied Base64 bytes (HTML or PDF) offline into text,
+    /// Markdown, fields, or per-page/layout views with zero network, browser,
+    /// Run, or persistence.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn convert(&self, params: &ConvertParams) -> Call<ConvertResult> {
+        self.call(DOCUMENT_CONVERT.name, params)
     }
 
     /// The query of `method` with `params`, whose answer reads as `T`.

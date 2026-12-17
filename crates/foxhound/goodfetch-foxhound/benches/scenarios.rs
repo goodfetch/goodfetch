@@ -968,6 +968,9 @@ impl BrowserPages for ScriptedBrowser {
                 contacts: None,
                 passages: None,
                 resolved: None,
+                text_status: None,
+                pages: None,
+                omissions: None,
             })
         })
     }

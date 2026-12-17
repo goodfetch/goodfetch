@@ -86,9 +86,9 @@ use goodfetch_protocol::page::waits::{
     Reached, WaitForCountParams, WaitForExchangeParams, WaitForLoadStateParams, WaitForUrlParams,
 };
 use goodfetch_protocol::page::{
-    GotoParams, NAVIGATION_FAILED, NavigationFailedDetails, PAGE_CONTENT, PAGE_FORMATS,
-    PAGE_GO_BACK, PAGE_GO_FORWARD, PAGE_GOTO, PAGE_RELOAD, PageId, PageResponse, RedirectLimit,
-    SITE_PREFERENCES_REFUSED, SitePreferencesRefusedDetails, TOO_MANY_REDIRECTS,
+    FormatsParams, GotoParams, NAVIGATION_FAILED, NavigationFailedDetails, PAGE_CONTENT,
+    PAGE_FORMATS, PAGE_GO_BACK, PAGE_GO_FORWARD, PAGE_GOTO, PAGE_RELOAD, PageId, PageResponse,
+    RedirectLimit, SITE_PREFERENCES_REFUSED, SitePreferencesRefusedDetails, TOO_MANY_REDIRECTS,
     TooManyRedirectsDetails,
 };
 use goodfetch_protocol::settings::{SETTING_INVALID, SettingInvalidDetails, SettingsLayer};
@@ -98,7 +98,7 @@ use url::Url;
 
 use super::http_tier::HttpTier;
 use super::provenance::page_response;
-use super::served::{Served as ServedState, ServedPage};
+use super::served::{SelectedPdf, Served as ServedState, ServedPage};
 use crate::driver::{FetchFailure, Fetched, Hop};
 use crate::gate::{self, Gate, HandOver};
 use crate::redirects;
@@ -126,6 +126,12 @@ pub(super) fn answer(
         LightAnswer::NotLight => {}
     }
     let page = tiers.served_page(page_id)?;
+    if operation == PAGE_FORMATS.name
+        && let Some(pdf) = page.selected_pdf()
+    {
+        let params: &FormatsParams = read(params)?;
+        return Some(pdf_formats_call(pdf.clone(), params));
+    }
     if let Some(refused) = check_served_gate(tiers, page_id, &page, operation) {
         return Some(refused);
     }
@@ -357,6 +363,12 @@ pub(super) fn on_browser(
         kept_responses,
     } = tiers.browser_page_state(page_id)?;
     if let Some(held) = held_not_document {
+        if operation == PAGE_FORMATS.name
+            && let Some(pdf) = held.selected_pdf()
+        {
+            let params: &FormatsParams = read(params)?;
+            return Some(pdf_formats_call(pdf.clone(), params));
+        }
         if Row::of(operation).is_some_and(Row::reads_document) {
             return Some(ready(Err(not_document(held.content_type(), operation))));
         }
@@ -403,6 +415,23 @@ pub(super) fn on_browser(
     None
 }
 
+/// Serves `page.formats` on an explicitly selected crawl PDF page.
+fn pdf_formats_call(pdf: SelectedPdf, params: &FormatsParams) -> Served {
+    if params.resolve.is_some() || params.selection.is_some() {
+        let err = goodfetch_extractor::ConvertError::Unsupported {
+            content_type: Some(goodfetch_extractor::PDF_CONTENT_TYPE.to_owned()),
+            reason: goodfetch_protocol::convert::ConvertUnsupportedReason::IncompatibleFormats,
+            fix: "Passage `resolve` and `selection` apply only to HTML documents; omit them when reading a PDF with `page.formats`.".to_owned(),
+        };
+        return ready(Err(goodfetch_page::map_convert_error(err, Some(pdf.url()))));
+    }
+    let request = params.formats;
+    Box::pin(async move {
+        let formats = pdf.formats(request).await?;
+        Ok(encoded(&formats))
+    })
+}
+
 /// `response_not_document` for the call `operation` on a page whose
 /// response, of the type `content_type`, holds no document (ADR 0119).
 fn not_document(content_type: &str, operation: &str) -> CallError {
@@ -414,7 +443,7 @@ fn not_document(content_type: &str, operation: &str) -> CallError {
         &ResponseNotDocumentDetails {
             content_type: content_type.to_owned(),
             call: operation.to_owned(),
-            fix: "Read the body from the handler's response (`ctx.response`); its page holds no document.".to_owned(),
+            fix: "Read the body from the handler's response (`ctx.response`), or select a supported document type explicitly in `crawl.content_types` and read it with `formats`; this page holds no DOM document.".to_owned(),
         },
     )
 }

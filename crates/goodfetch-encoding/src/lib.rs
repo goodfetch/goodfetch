@@ -10,6 +10,10 @@
 
 mod declaration;
 mod media_type;
+mod offline;
+mod sniffing;
 
 pub use declaration::{Prescanned, UNCONDITIONAL, declared, prescan, prescanned, xml_declaration};
-pub use media_type::{Kind, content_type};
+pub use media_type::{Kind, content_type, declared_content_type};
+pub use offline::{EncodingOrigin, ResolvedEncoding, decode_with, resolve_encoding};
+pub use sniffing::{MAX_BYTES_TO_SNIFF, sniff};

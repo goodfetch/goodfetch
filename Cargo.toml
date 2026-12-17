@@ -121,6 +121,9 @@ html5ever = { version = "0.39.0", default-features = false }
 # The page formats' streaming pass over a document for its links, images and
 # media (spec #580; ADR 0007): no tree, one pass.
 lol_html = { version = "3.0.2", default-features = false }
+# Built-in PDF reader (spec #4755, #4853; ADR 0088, ADR 0119): pure-Rust PDF
+# parsing with `default-features = false` (no `rayon`, no `chrono`).
+lopdf = { version = "0.48.0", default-features = false }
 # Model-checks the engine CPU pool's locks under `--cfg goodfetch_loom`
 # (`just loom`, ADR 0060).
 loom = { version = "0.7.3", default-features = false }

@@ -370,6 +370,24 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
         "openWorldHint": false,
         "readOnlyHint": true
       },
+      "input_schema_keys": [
+        "base_url",
+        "bytes",
+        "content_type",
+        "encoding",
+        "fields",
+        "filename",
+        "formats",
+        "max_bytes"
+      ],
+      "name": "document_convert",
+      "operation": "document.convert"
+    },
+    {
+      "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
       "input_schema_keys": [],
       "name": "engine_info",
       "operation": "engine.info"
@@ -1932,5 +1950,5 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       "operation": "usage.set"
     }
   ],
-  "tools_list_bytes": 241930
+  "tools_list_bytes": 244247
 }

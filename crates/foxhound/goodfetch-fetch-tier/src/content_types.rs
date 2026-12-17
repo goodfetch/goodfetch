@@ -89,6 +89,15 @@ impl ContentTypes {
             Range::Exact(taken) => taken == essence,
         })
     }
+
+    /// Whether `essence`, lower-cased, is explicitly named as an exact
+    /// `type/subtype` entry in `crawl.content_types`. Wildcards (`*/*` and
+    /// `type/*`) never select document conversion (ADR 0119; spec #4755).
+    pub fn selects_exact(&self, essence: &str) -> bool {
+        self.0
+            .iter()
+            .any(|range| matches!(range, Range::Exact(taken) if taken == essence))
+    }
 }
 
 /// The media range `text` names, in any case; `None` when it is none.

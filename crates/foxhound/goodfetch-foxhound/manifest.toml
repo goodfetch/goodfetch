@@ -40,6 +40,14 @@ form = "round_trip"
 [[member]]
 crate = "goodfetch-foxhound"
 receiver = "Foxhound"
+member = "convert"
+entry = "document.convert"
+words = ["convert"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "Foxhound"
 member = "start_crawl"
 entry = "crawl.start"
 words = ["start", "crawl"]
@@ -429,6 +437,14 @@ receiver = "blocking::Foxhound"
 member = "explain_settings"
 entry = "config.explain"
 words = ["explain", "settings"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::Foxhound"
+member = "convert"
+entry = "document.convert"
+words = ["convert"]
 form = "round_trip"
 
 [[member]]

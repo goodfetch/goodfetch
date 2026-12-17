@@ -187,6 +187,8 @@ enum Untouched {
     Tree(goodfetch_counted_work::ParsedHtml),
     /// What they read of it in one streaming pass, with no tree.
     Streamed(untouched::StreamRead),
+    /// Non-HTML response holding no HTML document (zero HTML parses, ADR 0119).
+    NotDocument,
 }
 
 impl Decoding {
@@ -246,8 +248,8 @@ impl Decoding {
     /// (issue 2189): its readers need its tree, or `ahead` reads its
     /// formats, which a document only a guess could read never has.
     pub(super) fn on_pool(&self, ahead: &ReadAhead) -> bool {
-        self.streamed.is_none()
-            || (ahead.formats.is_some() && self.not_document.is_none() && self.read.is_some())
+        self.not_document.is_none()
+            && (self.streamed.is_none() || (ahead.formats.is_some() && self.read.is_some()))
     }
 
     /// Parses (if needed) and opens a crawl request's own fetched document.
@@ -265,9 +267,9 @@ impl Decoding {
 
     /// Whether reading it further in a redirect chain needs the CPU pool:
     /// its readers need its tree, `ahead` reads its formats, or its body,
-    /// typed as no document, is parsed for a refresh directive.
+    /// sniffed as `text/plain`, is checked for an untyped refresh directive.
     fn on_pool_for_chain(&self, ahead: &ReadAhead) -> bool {
-        self.not_document.is_some() || self.on_pool(ahead)
+        self.not_document.as_deref() == Some("text/plain") || self.on_pool(ahead)
     }
 
     /// It, parsed once when its streaming pass did not read it.
@@ -283,13 +285,17 @@ impl Decoding {
             html,
             streamed,
         } = self;
-        let untouched = match streamed {
-            Some(streamed) => Untouched::Streamed(streamed),
-            None => Untouched::Tree(
-                run.metrics()
-                    .counted_work()
-                    .parse_html(Row::PageParses, &html),
-            ),
+        let untouched = if not_document.is_some() {
+            Untouched::NotDocument
+        } else {
+            match streamed {
+                Some(streamed) => Untouched::Streamed(streamed),
+                None => Untouched::Tree(
+                    run.metrics()
+                        .counted_work()
+                        .parse_html(Row::PageParses, &html),
+                ),
+            }
         };
         Decoded {
             not_document,
@@ -303,8 +309,10 @@ impl Decoding {
 
 impl Decoded {
     /// The refresh directive the markup of the HTML hop `fetched` holds,
-    /// read on its tree with `readers`: a body whose type sniffs as no
-    /// document is read whole for it, as the chain reads every HTML hop.
+    /// read on its tree with `readers`: an untyped body that sniffs as
+    /// `text/plain` is still checked for an HTML `<meta http-equiv="refresh">`
+    /// stub, whereas binary MIME types such as `application/pdf` are never
+    /// parsed as HTML (zero `Row::PageParses`, ADR 0119).
     fn refresh(
         &self,
         fetched: &crate::driver::Fetched,
@@ -312,11 +320,15 @@ impl Decoded {
         work: &CountedWork,
     ) -> Option<crate::refresh::Refresh> {
         if self.not_document.is_some() {
-            return crate::refresh::in_markup(&fetched.url, &fetched.body, work);
+            if self.not_document.as_deref() == Some("text/plain") {
+                return crate::refresh::in_markup(&fetched.url, &fetched.body, work);
+            }
+            return None;
         }
         match &self.untouched {
             Untouched::Tree(tree) => readers.refresh(&fetched.url, tree),
             Untouched::Streamed(streamed) => streamed.refresh(&fetched.url),
+            Untouched::NotDocument => None,
         }
     }
 
@@ -364,24 +376,19 @@ impl Decoded {
                 // The formats read a copy of the tree, before the Page
                 // signature takes it as served.
                 let formats = formats_of(Some(&tree));
-                let (untouched, kept) = if own {
-                    let signed = |tree| {
-                        goodfetch_extractor::page_signature_of(
-                            tree,
-                            &goodfetch_extractor::Document {
-                                html: &html,
-                                url: url.as_str(),
-                                base_url: base_url.as_str(),
-                                serialization: goodfetch_extractor::Serialization::Served,
-                            },
-                            chosen_extractor(&run.identity, extractor).extractor(),
-                            work,
-                        )
-                    };
-                    readers.read(tree, (&url, &base_url), (signed, work))
-                } else {
-                    (untouched::Read::default(), Some(tree))
-                };
+                let (untouched, kept) = read_untouched_tree(
+                    tree,
+                    own,
+                    &UntouchedTreeContext {
+                        html: &html,
+                        url: &url,
+                        base_url: &base_url,
+                        run,
+                        extractor,
+                        readers,
+                        work,
+                    },
+                );
                 (use_signals, untouched, kept.map(KeptFrom::Tree), formats)
             }
             Untouched::Streamed(streamed) => (
@@ -393,6 +400,12 @@ impl Decoded {
                 },
                 None,
                 formats_of(None),
+            ),
+            Untouched::NotDocument => (
+                UntouchedReaders::streamed_use_signals(signals, &fetched.url),
+                untouched::Read::default(),
+                None,
+                None,
             ),
         };
         let links = fetched
@@ -432,6 +445,41 @@ impl Decoded {
     }
 }
 
+struct UntouchedTreeContext<'a> {
+    html: &'a str,
+    url: &'a ParsedUrl,
+    base_url: &'a ParsedUrl,
+    run: &'a Arc<BrowserRun>,
+    extractor: Option<BuiltIn>,
+    readers: &'a UntouchedReaders,
+    work: &'a CountedWork,
+}
+
+fn read_untouched_tree(
+    tree: goodfetch_counted_work::ParsedHtml,
+    own: bool,
+    ctx: &UntouchedTreeContext<'_>,
+) -> (untouched::Read, Option<goodfetch_counted_work::ParsedHtml>) {
+    if !own {
+        return (untouched::Read::default(), Some(tree));
+    }
+    let signed = |tree| {
+        goodfetch_extractor::page_signature_of(
+            tree,
+            &goodfetch_extractor::Document {
+                html: ctx.html,
+                url: ctx.url.as_str(),
+                base_url: ctx.base_url.as_str(),
+                serialization: goodfetch_extractor::Serialization::Served,
+            },
+            chosen_extractor(&ctx.run.identity, ctx.extractor).extractor(),
+            ctx.work,
+        )
+    };
+    ctx.readers
+        .read(tree, (ctx.url, ctx.base_url), (signed, ctx.work))
+}
+
 /// Resolves the document's `<base href>` against `url` without re-parsing `url`
 /// when no `<base>` element is present (#5017).
 fn resolved_base_url(
@@ -442,6 +490,7 @@ fn resolved_base_url(
     let base_href = match untouched {
         Untouched::Tree(tree) => readers.base_href(tree),
         Untouched::Streamed(streamed) => streamed.base_href(),
+        Untouched::NotDocument => None,
     };
     match base_href.as_deref() {
         Some(href) => ParsedUrl::from_url(goodfetch_frontier::document_base_url(

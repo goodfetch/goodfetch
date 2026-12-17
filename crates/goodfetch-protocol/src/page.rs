@@ -62,6 +62,11 @@ pub mod cdp_session;
 pub mod cdp_url;
 pub mod challenge;
 pub mod dialog;
+pub mod document;
+pub use document::{
+    DocumentOmission, DocumentOmissionReason, DocumentPage, DocumentPageStatus, DocumentTextStatus,
+    LayoutBlock, LayoutBlockKind,
+};
 pub mod emulation;
 pub mod events;
 pub mod functions;
@@ -1892,6 +1897,18 @@ pub struct FormatsRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Asked", extend("arrived_in" = "0.1"))]
     pub passages: Option<Asked>,
+    /// Per-page Markdown (PDF).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Asked", extend("arrived_in" = "0.1"))]
+    pub per_page_markdown: Option<Asked>,
+    /// Reading-order layout blocks (PDF).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Asked", extend("arrived_in" = "0.1"))]
+    pub layout: Option<Asked>,
+    /// Local OCR (requires assets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Asked", extend("arrived_in" = "0.1"))]
+    pub ocr: Option<Asked>,
 }
 
 impl FormatsRequest {
@@ -2272,6 +2289,18 @@ pub struct PageFormats {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ResolvedPassage", extend("arrived_in" = "0.1"))]
     pub resolved: Option<ResolvedPassage>,
+    /// Selectable-text outcome for paginated/non-HTML documents (PDF).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "DocumentTextStatus", extend("arrived_in" = "0.1"))]
+    pub text_status: Option<DocumentTextStatus>,
+    /// Per-page outcomes in `1..=N` page order for paginated documents (PDF).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<DocumentPage>", extend("arrived_in" = "0.1"))]
+    pub pages: Option<Vec<DocumentPage>>,
+    /// Omitted pages or positions with explicit reasons for non-HTML documents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<DocumentOmission>", extend("arrived_in" = "0.1"))]
+    pub omissions: Option<Vec<DocumentOmission>>,
 }
 
 /// The JSON Schema of what `page.formats` answers to `request`: the
@@ -2290,7 +2319,28 @@ pub fn page_formats_schema(request: &FormatsRequest) -> Value {
     let Ok(Value::Object(mut asked)) = serde_json::to_value(request) else {
         unreachable!("invariant: a formats request serializes as an object");
     };
-    if request.reads_main_content() {
+    let wants_pages =
+        asked.remove("per_page_markdown").is_some() | asked.remove("layout").is_some();
+    if wants_pages {
+        asked.insert("pages".to_owned(), Value::Bool(true));
+    }
+    asked.remove("ocr");
+    let allows_document_fields = request.text.is_some()
+        || request.markdown.is_some()
+        || request.metadata.is_some()
+        || request.per_page_markdown.is_some()
+        || request.layout.is_some();
+    let pdf_compatible = allows_document_fields
+        && request.html.is_none()
+        && request.links.is_none()
+        && request.images.is_none()
+        && request.media.is_none()
+        && request.tables.is_none()
+        && request.contacts.is_none()
+        && request.passages.is_none()
+        && request.ocr.is_none();
+    let conditional_main_content = request.reads_main_content() && pdf_compatible;
+    if request.reads_main_content() && !conditional_main_content {
         asked.insert("main_content".to_owned(), Value::Bool(true));
     }
     let mut required: Vec<Value> = schema["required"].as_array().cloned().unwrap_or_default();
@@ -2299,10 +2349,25 @@ pub fn page_formats_schema(request: &FormatsRequest) -> Value {
         .filter_map(|name| name.as_str().map(ToOwned::to_owned))
         .collect();
     if let Some(properties) = schema["properties"].as_object_mut() {
-        properties.retain(|name, _| envelope.contains(name) || asked.contains_key(name));
+        properties.retain(|name, _| {
+            envelope.contains(name)
+                || asked.contains_key(name)
+                || (conditional_main_content && name == "main_content")
+                || (pdf_compatible
+                    && matches!(name.as_str(), "text_status" | "pages" | "omissions"))
+        });
     }
     required.extend(asked.keys().map(|name| Value::String(name.clone())));
     schema["required"] = Value::Array(required);
+    if conditional_main_content {
+        // HTML records carry `main_content`; paginated PDF records omit
+        // `main_content` (no fabricated main content, spec #4755) and carry
+        // `text_status` + `pages` instead.
+        schema["oneOf"] = serde_json::json!([
+            { "required": ["main_content"] },
+            { "required": ["text_status", "pages"] }
+        ]);
+    }
     schema["additionalProperties"] = Value::Bool(false);
     schema
 }

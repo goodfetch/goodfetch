@@ -461,7 +461,7 @@ export class RecordInvalidError extends ProgramError<"record_invalid"> {
 }
 
 /**
- * A handler's call that reads, waits on or acts on the document of a page whose accepted response is not an HTML document, such as a PDF its Label's `crawl.content_types` lists: a locator, `content()`, `formats`, `evaluate`, a screenshot or an AI verb. It fails at once on every tier and never escalates. The details name the response's content type and the call; the fix names `ctx.response`, which holds the body.
+ * A handler's call that reads, waits on or acts on the DOM document of a page whose accepted response is not an HTML document, such as a PDF its Label's `crawl.content_types` lists: a locator, `content()`, `evaluate`, a screenshot, an AI verb, or `formats` when the type is not explicitly selected for document conversion (such as a wildcard or handler navigation). It fails at once on every tier and never escalates. The details name the response's content type and the call; the fix names `ctx.response`, which holds the body, and `formats` for explicitly selected supported document types.
  */
 export class ResponseNotDocumentError extends ProgramError<"response_not_document"> {
   /**

@@ -1323,7 +1323,7 @@ struct SettledNav {
 /// Adds the handlers of the page's reads, `page.content`, `page.formats` and `page.read`.
 fn with_page_read_handlers(contribution: Contribution, pages: &Pages) -> Contribution {
     let (content, formatting, reading) = (pages.clone(), pages.clone(), pages.clone());
-    contribution
+    let contribution = contribution
         .with_handler(Handler::new(
             &PAGE_CONTENT,
             move |params: PageContentParams, context: CallContext| {
@@ -1344,7 +1344,8 @@ fn with_page_read_handlers(contribution: Contribution, pages: &Pages) -> Contrib
                 let pages = reading.clone();
                 async move { pages.read_fields(params, &context).await }
             },
-        ))
+        ));
+    crate::convert::with_convert_handler(contribution)
 }
 
 /// Answers `call`, a call of the operation named first, from a Client
@@ -3810,6 +3811,7 @@ impl Pages {
         context: Option<&CallContext>,
     ) -> Result<PageFormats, CallError> {
         if let Some(served) = self.product.document(&params.page_id) {
+            validate_html_page_formats(&params.formats)?;
             return self
                 .served_formats(
                     &params.page_id,
@@ -3823,6 +3825,7 @@ impl Pages {
         let deadline = |page: &OpenPage| page.driver.navigation_deadline(None);
         let (page, _) = self.open(&params.page_id, deadline, context).await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
+        validate_html_page_formats(&params.formats)?;
         let cdp = CdpPage::of(&page.driver);
         let for_model = context.is_some_and(|ctx| ctx.surface().acts_for_model());
         let document = page
@@ -4427,6 +4430,30 @@ fn resolve_call_force(
     .map_err(|error| settings_error(&error, context))
 }
 
+fn validate_html_page_formats(formats: &FormatsRequest) -> Result<(), CallError> {
+    if formats.ocr.is_some() {
+        return Err(crate::convert::map_convert_error(
+            goodfetch_extractor::ConvertError::Unsupported {
+                content_type: None,
+                reason: goodfetch_protocol::convert::ConvertUnsupportedReason::OcrAssetsUnavailable,
+                fix: "Local OCR is not available in this build; omit `ocr` or use a document with selectable text.".to_owned(),
+            },
+            None,
+        ));
+    }
+    if formats.per_page_markdown.is_some() || formats.layout.is_some() {
+        return Err(crate::convert::map_convert_error(
+            goodfetch_extractor::ConvertError::Unsupported {
+                content_type: Some("text/html".to_owned()),
+                reason: goodfetch_protocol::convert::ConvertUnsupportedReason::IncompatibleFormats,
+                fix: "`per_page_markdown` and `layout` apply only to paginated documents (such as PDF); use `markdown` or `text` for HTML.".to_owned(),
+            },
+            None,
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod force_tests {
     use goodfetch_engine::settings::{Effective, Layers, Policy, Values, resolve};
@@ -4482,5 +4509,34 @@ mod force_tests {
         assert!(!Action::Blur.supports_force());
         assert!(Action::ScrollIntoViewIfNeeded.supports_force());
         assert!(Action::Hover.supports_force());
+    }
+
+    #[test]
+    fn html_page_formats_validation_uses_none_content_type_for_ocr_and_rejects_pdf_only_views() {
+        use goodfetch_protocol::page::{Asked, FormatsRequest};
+
+        let ocr_req = FormatsRequest {
+            ocr: Some(Asked),
+            ..FormatsRequest::default()
+        };
+        let ocr_err = super::validate_html_page_formats(&ocr_req)
+            .expect_err("ocr must fail with OcrAssetsUnavailable");
+        assert_eq!(ocr_err.code(), "convert_format_unsupported");
+        let ocr_details = ocr_err.details().expect("details present");
+        assert_eq!(ocr_details["reason"], "ocr_assets_unavailable");
+        assert!(
+            ocr_details.get("content_type").is_none() || ocr_details["content_type"].is_null(),
+            "OcrAssetsUnavailable must use content_type: None, got {ocr_details:?}"
+        );
+
+        let layout_req = FormatsRequest {
+            layout: Some(Asked),
+            ..FormatsRequest::default()
+        };
+        let layout_err = super::validate_html_page_formats(&layout_req)
+            .expect_err("layout on HTML must fail with IncompatibleFormats");
+        assert_eq!(layout_err.code(), "convert_format_unsupported");
+        let layout_details = layout_err.details().expect("details present");
+        assert_eq!(layout_details["reason"], "incompatible_formats");
     }
 }

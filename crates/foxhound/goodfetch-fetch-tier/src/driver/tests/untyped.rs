@@ -229,3 +229,86 @@ async fn a_content_type_naming_no_type_is_sniffed(#[case] content_type: &'static
         (Some((None, 1_500)), Some((Some("application/pdf"), 0)))
     );
 }
+
+/// The untyped sniff window is capped at 1,024 decoded bytes (ADR 0119;
+/// spec #4755 / #4853): when 2,048 bytes arrive, a NUL byte at index 1,023
+/// classifies the response as `application/octet-stream`, whereas a NUL byte
+/// at index 1,024 falls outside the window and classifies it as `text/plain`.
+#[tokio::test(start_paused = true)]
+async fn an_untyped_body_sniff_window_stops_at_1024_bytes() {
+    let mut nul_inside = vec![b'a'; 2_048];
+    nul_inside[1_023] = 0x00;
+    let mut nul_outside = vec![b'a'; 2_048];
+    nul_outside[1_024] = 0x00;
+
+    let inside = Untyped {
+        encoding: None,
+        content_type: None,
+        chunks: vec![Bytes::from(nul_inside)],
+        ends: false,
+    };
+    let outside = Untyped {
+        encoding: None,
+        content_type: None,
+        chunks: vec![Bytes::from(nul_outside)],
+        ends: false,
+    };
+
+    let (inside, outside) = (fetched(&inside).await, fetched(&outside).await);
+
+    assert_eq!(
+        (judged(&inside), judged(&outside)),
+        (
+            Some((Some("application/octet-stream"), 0)),
+            Some((Some("text/plain"), 0)),
+        )
+    );
+}
+
+/// A declared `application/octet-stream` response is never sniffed or promoted
+/// from its `.pdf` URL path or `%PDF-` magic bytes (ADR 0119; spec #4755 /
+/// #4853): even when `crawl.content_types` explicitly accepts
+/// `application/pdf`, the response stays `application/octet-stream` and is
+/// refused at the head with zero body bytes read.
+#[tokio::test(start_paused = true)]
+async fn declared_octet_stream_on_a_pdf_url_stays_declared_and_is_not_sniffed() {
+    let transport = Untyped {
+        encoding: None,
+        content_type: Some("application/octet-stream"),
+        chunks: vec![Bytes::from(pdf())],
+        ends: false,
+    };
+    let bounds = FetchBounds {
+        first_byte: Deadline::given(&TIMEOUT_FIRST_BYTE, 30_000, SettingsLayer::Run),
+        navigation: Deadline::given(&TIMEOUT_NAVIGATION, 30_000, SettingsLayer::Run),
+        limits: Limits::default(),
+    };
+    let clock = Clock::paused(UNIX_EPOCH + Duration::from_hours(491_001));
+    let hop = Hop::get(Url::parse("http://files.test/report.pdf").unwrap());
+    let pdf_only = crate::content_types::ContentTypes::of(&serde_json::json!(["application/pdf"]))
+        .expect("valid content types");
+    let accepts = Accepts {
+        types: pdf_only,
+        handled: std::collections::BTreeSet::new(),
+    };
+    let own = OwnDocument {
+        accepts: &accepts,
+        encoding: None,
+        readers: None,
+    };
+
+    let answer = fetch_with(
+        &transport,
+        &hop,
+        &bounds,
+        &clock,
+        FetchOptions {
+            own: Some(own),
+            ..FetchOptions::default()
+        },
+    )
+    .await
+    .map_err(crate::driver::FetchFailure::into_error);
+
+    assert_eq!(judged(&answer), Some((Some("application/octet-stream"), 0)));
+}

@@ -1599,6 +1599,64 @@ class ContinuationUnsupportedReason(StrEnum):
     """One or more required `mcp.continuation.*` Limit settings are unset or zero."""
 
 
+class ConvertEncodingSource(StrEnum):
+    """
+    Where the character encoding of converted text/HTML bytes came from
+    (ADR 0119 decoding order).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    bom = "bom"
+    """Byte order mark at the start of the input."""
+    forced = "forced"
+    """Caller-forced `encoding` parameter."""
+    header = "header"
+    """Recognized `charset` parameter on `content_type`."""
+    meta = "meta"
+    """HTML `<meta>` prescan or leading XML declaration in the bytes."""
+    utf8 = "utf8"
+    """Undeclared bytes that are valid UTF-8."""
+
+
+class ConvertEncodingUnresolvedDetails(BaseModel):
+    """Details of `convert_encoding_unresolved`."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    content_type: str
+    """Resolved content type whose encoding could not be determined offline."""
+
+
+class ConvertInvalidReason(StrEnum):
+    """Why supplied conversion bytes could not be read."""
+
+    invalid_base64 = "invalid_base64"
+    """`bytes` is not valid Base64."""
+    unreadable_document = "unreadable_document"
+    """Document structure is corrupt, encrypted without key, or unreadable."""
+    limit_exceeded = "limit_exceeded"
+    """Document exceeded bounded parse, expansion, or page safety limits."""
+    invalid_field = "invalid_field"
+    """A named field CSS selector is invalid."""
+
+
+class ConvertUnsupportedReason(StrEnum):
+    """Why a conversion format or option combination was refused."""
+
+    unsupported_content_type = "unsupported_content_type"
+    """The input content type has no built-in converter."""
+    incompatible_formats = "incompatible_formats"
+    """Two or more requested representations cannot be produced for this content type."""
+    ocr_assets_unavailable = "ocr_assets_unavailable"
+    """Local OCR was requested but local OCR assets are not available."""
+    invalid_encoding = "invalid_encoding"
+    """The supplied `encoding` label is not a recognized WHATWG encoding."""
+    invalid_base_url = "invalid_base_url"
+    """The supplied `base_url` is not a valid absolute URL."""
+
+
 class CookieSameSite(StrEnum):
     """
     A cookie's `SameSite` attribute (`strict`, `lax`, or `none`).
@@ -1932,6 +1990,53 @@ class DialogsEnded(BaseModel):
     model_config = ConfigDict(
         extra="allow",
     )
+
+
+class DocumentOmissionReason(StrEnum):
+    """
+    Why a document page or position omitted selectable text.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    blank_page = "blank_page"
+    """The page is blank."""
+    scanned_no_selectable_text = "scanned_no_selectable_text"
+    """The page appears scanned with no selectable text layer."""
+    ocr_assets_unavailable = "ocr_assets_unavailable"
+    """Local OCR was requested but required local OCR assets are not available."""
+    unreadable_page = "unreadable_page"
+    """The page stream or object structure could not be parsed."""
+
+
+class DocumentPageStatus(StrEnum):
+    """
+    Classification of one page in a paginated document (such as a PDF).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    text = "text"
+    """Selectable text was extracted from this page."""
+    blank = "blank"
+    """Page contains no selectable text and no image/drawing content."""
+    scanned = "scanned"
+    """Page contains image or graphic content without selectable text."""
+    unreadable = "unreadable"
+    """Page content stream or objects could not be read cleanly."""
+
+
+class DocumentTextStatus(StrEnum):
+    """
+    Overall selectable-text status of a non-HTML document such as a PDF.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    present = "present"
+    """At least one page yielded selectable text."""
+    insufficient_text = "insufficient_text"
+    """No page yielded selectable text (for example all pages are blank or scanned)."""
 
 
 class DomainCookieExpiry(BaseModel):
@@ -3543,6 +3648,19 @@ class KnownCertificateFailure(StrEnum):
     """Its own key signed it."""
     revoked = "revoked"
     """Its issuer revoked it."""
+
+
+class LayoutBlockKind(StrEnum):
+    """
+    Structural role of a positioned layout block on a document page.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    heading = "heading"
+    """A heading-sized text block."""
+    paragraph = "paragraph"
+    """A body text paragraph or line block."""
 
 
 class LeadEpoch(RootModel[int]):
@@ -11578,6 +11696,100 @@ class ContinuationUnsupportedDetails(BaseModel):
     """Structured reason why continuation was refused before execution."""
 
 
+class ConvertFormatUnsupportedDetails(BaseModel):
+    """Details of `convert_format_unsupported`."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    content_type: str | None = None
+    """Resolved or declared content type when known."""
+    reason: ConvertUnsupportedReason
+    """Typed reason for the refusal."""
+
+
+class ConvertFormats(BaseModel):
+    """
+    Compact requested output formats for `document.convert`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    contacts: bool | None = None
+    """Contacts (HTML)."""
+    html: HtmlKind | None = None
+    """
+    HTML slice (`main`, `cleaned`, or `raw`); refused for non-HTML files such as PDFs.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+    images: bool | None = None
+    """Resolved images (HTML)."""
+    layout: bool | None = None
+    """Opt-in positioned layout blocks in reading order for paginated documents (PDF)."""
+    links: bool | None = None
+    """Resolved links (HTML)."""
+    markdown: bool | None = None
+    """Document content as Markdown."""
+    metadata: bool | None = None
+    """Document metadata."""
+    ocr: bool | None = None
+    """Opt-in local OCR; fails explicitly when local OCR assets are unavailable."""
+    per_page_markdown: bool | None = None
+    """Opt-in per-page Markdown for paginated documents (PDF)."""
+    tables: bool | None = None
+    """Extracted tables."""
+    text: bool | None = None
+    """Plain text content."""
+
+
+class ConvertInputInvalidDetails(BaseModel):
+    """Details of `convert_input_invalid`."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    detail: str
+    """Diagnostic detail."""
+    reason: ConvertInvalidReason
+    """Typed reason the input could not be converted."""
+
+
+class ConvertParams(BaseModel):
+    """
+    Input parameters for `document.convert`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    base_url: str | None = None
+    """Optional base URL used only to resolve relative references offline; never fetched or invented."""
+    bytes: str
+    """Base64-encoded input bytes to convert offline."""
+    content_type: str | None = None
+    """Optional declared `Content-Type` header (for example `text/html; charset=shift_jis` or `application/pdf`)."""
+    encoding: str | None = None
+    """Optional forced WHATWG encoding label applied after BOM and before header/meta declarations."""
+    fields: dict[str, str] | None = None
+    """Named fields read from HTML (`name -> CSS selector`)."""
+    filename: str | None = None
+    """Optional filename hint used only for sniffing when `content_type` is absent; never opened on disk."""
+    formats: ConvertFormats | None = None
+    """
+    Requested output formats; defaults to `markdown: true` when omitted and `fields` is empty.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+    max_bytes: Annotated[int | None, Field(ge=0)] = None
+    """Optional caller-lowered decoded input byte limit (capped by `network.max_body_size`)."""
+
+
 class Cookie(BaseModel):
     """
     One cookie of a Session, carrying Playwright's fields with an RFC 3339
@@ -11778,6 +11990,24 @@ class DialogHandleParams(BaseModel):
     """The id of the `page.on_dialog` call whose handler is asked."""
     page_id: PageId
     """The page that opened it."""
+
+
+class DocumentOmission(BaseModel):
+    """
+    One recorded omission in a converted or read document.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    detail: str | None = None
+    """Optional human-readable detail."""
+    page: Annotated[int | None, Field(ge=0)] = None
+    """Original 1-based page number when tied to a page."""
+    reason: DocumentOmissionReason
+    """Typed reason for the omission."""
 
 
 class DownloadProgress(BaseModel):
@@ -12790,6 +13020,36 @@ class LastRead(BaseModel):
     """The engine instance, as its `hello` named it."""
     position: Position
     """The event's position."""
+
+
+class LayoutBlock(BaseModel):
+    """
+    One positioned text block on a document page in reading order.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    font_size_centipt: Annotated[int | None, Field(ge=0)] = None
+    """Font size in hundredths of a PDF point when known."""
+    height_centipt: Annotated[int, Field(ge=0)]
+    """Estimated block height in hundredths of a PDF point."""
+    index: Annotated[int, Field(ge=0)]
+    """0-based reading-order index on the page."""
+    kind: LayoutBlockKind
+    """Structural role of the block."""
+    page: Annotated[int, Field(ge=0)]
+    """1-based page number."""
+    text: str
+    """Block text content."""
+    width_centipt: Annotated[int, Field(ge=0)]
+    """Estimated block width in hundredths of a PDF point."""
+    x_centipt: int
+    """Left coordinate in hundredths of a PDF point (1 pt = 100 units)."""
+    y_centipt: int
+    """Top-origin vertical coordinate in hundredths of a PDF point."""
 
 
 class LinkPattern(RootModel[str | UrlMatcher]):
@@ -16537,6 +16797,34 @@ class DeadlineExceededDetails(BaseModel):
     """What it waited for, such as `first_byte` or `navigation`."""
 
 
+class DocumentPage(BaseModel):
+    """
+    One page of a paginated document in original `1..=N` page order.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    layout: list[LayoutBlock] | None = None
+    """Positioned layout blocks in reading order when `layout` was requested."""
+    markdown: str | None = None
+    """Per-page Markdown when `per_page_markdown` was requested and text exists."""
+    omission_reason: DocumentOmissionReason | None = None
+    """
+    Explicit omission reason when this page has no selectable text.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+    page: Annotated[int, Field(ge=0)]
+    """Original 1-based page number, never shifted by preceding omissions."""
+    status: DocumentPageStatus
+    """Outcome classification for this page."""
+    text: str | None = None
+    """Extracted text for this page when present."""
+
+
 class EventBatch(BaseModel):
     """
     What `$/events` carries: a batch of one subscription's events, in the
@@ -16699,6 +16987,8 @@ class FormatsRequest(BaseModel):
 
     Experimental: outside semver until it is promoted (ADR 0030).
     """
+    layout: Asked | None = None
+    """Reading-order layout blocks (PDF)."""
     links: Asked | None = None
     """
     The page's links, each with its URL resolved.
@@ -16725,8 +17015,12 @@ class FormatsRequest(BaseModel):
 
     Experimental: outside semver until it is promoted (ADR 0030).
     """
+    ocr: Asked | None = None
+    """Local OCR (requires assets)."""
     passages: Asked | None = None
     """Cited passages with source and extraction identity and UTF-8 byte ranges."""
+    per_page_markdown: Asked | None = None
+    """Per-page Markdown (PDF)."""
     tables: Asked | None = None
     """
     The page's tables, as rows of cells.
@@ -18218,6 +18512,70 @@ class ClickParams(BaseModel):
     """The locator."""
 
 
+class ConvertResult(BaseModel):
+    """
+    Output of `document.convert`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    base_url: str | None = None
+    """Resolved base URL when supplied; `null`/omitted when none was given (never invented for stdin)."""
+    contacts: Contacts | None = None
+    """
+    Extracted contacts when requested.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+    content_type: str
+    """Resolved MIME type essence (for example `text/html` or `application/pdf`)."""
+    encoding: str | None = None
+    """Canonical WHATWG encoding name used to decode text/HTML bytes."""
+    encoding_source: ConvertEncodingSource | None = None
+    """
+    Where the character encoding came from in ADR 0119 order.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+    fields: dict[str, Any] | None = None
+    """Evaluated named fields for HTML inputs, `null` where absent."""
+    html: str | None = None
+    """Extracted HTML slice when requested (HTML inputs only)."""
+    images: list[Image] | None = None
+    """Extracted images when requested."""
+    links: list[Link] | None = None
+    """Extracted links when requested."""
+    main_content: MainContent | None = None
+    """Whether main content was found for HTML main-content formats; absent for non-HTML files."""
+    markdown: str | None = None
+    """Converted Markdown when requested."""
+    metadata: Metadata | None = None
+    """
+    Extracted metadata when requested.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+    omissions: list[DocumentOmission] | None = None
+    """Omitted pages or positions with explicit reasons."""
+    pages: list[DocumentPage] | None = None
+    """Per-page outcomes in `1..=N` page order for paginated documents (PDF)."""
+    raw_bytes_length: Annotated[int, Field(ge=0)]
+    """Decoded input size in bytes."""
+    tables: list[Table] | None = None
+    """Extracted tables when requested."""
+    text: str | None = None
+    """Extracted plain text when requested."""
+    text_status: DocumentTextStatus | None = None
+    """
+    Selectable-text outcome for paginated/non-HTML documents.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+
 class DblclickParams(BaseModel):
     """
     What `locator.dblclick` takes: the locator, optional mouse button, optional
@@ -18789,6 +19147,10 @@ class PageFormats(BaseModel):
     """Its media sources, when the request asked for them."""
     metadata: Metadata | None = None
     """Its metadata, when the request asked for it."""
+    omissions: list[DocumentOmission] | None = None
+    """Omitted pages or positions with explicit reasons for non-HTML documents."""
+    pages: list[DocumentPage] | None = None
+    """Per-page outcomes in `1..=N` page order for paginated documents (PDF)."""
     passages: Passages | None = None
     """Cited passages of the extraction, when requested."""
     resolved: ResolvedPassage | None = None
@@ -18797,6 +19159,8 @@ class PageFormats(BaseModel):
     """Its tables, when the request asked for them."""
     text: str | None = None
     """Its main content's text, when the request asked for it."""
+    text_status: DocumentTextStatus | None = None
+    """Selectable-text outcome for paginated/non-HTML documents (PDF)."""
     url: str
     """The document's URL, after redirects."""
 
@@ -19004,6 +19368,7 @@ class MicrodataValue(RootModel[str | MicrodataItem]):
 
 
 ClickParams.model_rebuild()
+ConvertResult.model_rebuild()
 DblclickParams.model_rebuild()
 DragToParams.model_rebuild()
 FillParams.model_rebuild()

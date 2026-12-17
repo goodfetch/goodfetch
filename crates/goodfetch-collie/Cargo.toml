@@ -13,7 +13,7 @@ readme = "README.md"
 # The executable's own dependencies (ADR 0094): `cargo install
 # goodfetch-collie --locked --features executable` builds Collie's
 # executable; a program embedding the crate never compiles them.
-executable = ["dep:clap", "dep:goodfetch-conformance", "dep:goodfetch-mcp", "dep:jiff", "dep:mimalloc", "dep:regex", "dep:schemars", "dep:secrecy", "dep:serde", "dep:tempfile", "dep:thiserror", "dep:tokio-rustls", "dep:url", "dep:zstd", "dep:libc", "dep:windows-sys", "dep:tracing-subscriber", "dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:opentelemetry-http", "dep:opentelemetry-prometheus", "dep:prometheus", "dep:tracing-opentelemetry", "dep:async-trait", "dep:bytes", "dep:http", "tokio/io-util", "tokio/macros", "tokio/rt-multi-thread", "tokio/signal"]
+executable = ["dep:clap", "dep:data-encoding", "dep:goodfetch-conformance", "dep:goodfetch-mcp", "dep:jiff", "dep:mimalloc", "dep:regex", "dep:schemars", "dep:secrecy", "dep:serde", "dep:tempfile", "dep:thiserror", "dep:tokio-rustls", "dep:url", "dep:zstd", "dep:libc", "dep:windows-sys", "dep:tracing-subscriber", "dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:opentelemetry-http", "dep:opentelemetry-prometheus", "dep:prometheus", "dep:tracing-opentelemetry", "dep:async-trait", "dep:bytes", "dep:http", "tokio/io-util", "tokio/macros", "tokio/rt-multi-thread", "tokio/signal"]
 # The program's OpenTelemetry context, read from its current `tracing` span
 # through `tracing-opentelemetry`, in each request it sends (ADR 0132);
 # without it, a request carries none. The engine, which the SDK links,
@@ -28,6 +28,8 @@ test-util = ["dep:tempfile", "goodfetch-collie-client/test-util"]
 # The command line both executables carry (ADR 0090): owned names and help,
 # which the catalog gives at run time.
 clap = { workspace = true, optional = true, features = ["string"] }
+# Base64 encoding for `convert` supplied file/stdin bytes (spec #4755).
+data-encoding = { workspace = true, optional = true }
 # Goodfetch home in the OS's data folder when `GOODFETCH_HOME` is unset.
 dirs.workspace = true
 # The Rust SDK's connection to its linked engine (ADRs 0078 and 0081).

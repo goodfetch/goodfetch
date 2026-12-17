@@ -167,6 +167,25 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
         "openWorldHint": false,
         "readOnlyHint": true
       },
+      "description": "Converts caller-supplied Base64 bytes (HTML or PDF) offline into text, Markdown, fields, or per-page/layout views with zero network, browser, Run, or persistence.",
+      "input_schema_keys": [
+        "base_url",
+        "bytes",
+        "content_type",
+        "encoding",
+        "fields",
+        "filename",
+        "formats",
+        "max_bytes"
+      ],
+      "name": "document_convert",
+      "operation": "document.convert"
+    },
+    {
+      "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
       "description": "Says which Product the engine runs as, its Product version and major, and the protocol version it speaks.",
       "input_schema_keys": [],
       "name": "engine_info",
@@ -1605,5 +1624,5 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       "operation": "usage.set"
     }
   ],
-  "tools_list_bytes": 189716
+  "tools_list_bytes": 191793
 }

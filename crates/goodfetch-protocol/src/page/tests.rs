@@ -298,6 +298,76 @@ fn metadata_and_contacts_are_asked_for_with_true_alone(#[case] value: Value) {
     assert!(parsed.is_err(), "{parsed:?}");
 }
 
+#[rstest]
+#[case::pdf_markdown_without_main_content(
+    json!({ "markdown": true }),
+    json!({
+        "url": "https://a.test/report.pdf",
+        "base_url": "https://a.test/report.pdf",
+        "markdown": "# Report",
+        "text_status": "present",
+        "pages": [{ "page": 1, "status": "text", "text": "Report" }],
+    }),
+    true
+)]
+#[case::pdf_markdown_with_omissions(
+    json!({ "markdown": true, "per_page_markdown": true, "layout": true }),
+    json!({
+        "url": "https://a.test/report.pdf",
+        "base_url": "https://a.test/report.pdf",
+        "markdown": "# Report",
+        "text_status": "present",
+        "pages": [
+            { "page": 1, "status": "text", "text": "Report", "markdown": "# Report", "layout": [] },
+            { "page": 2, "status": "scanned", "omission_reason": "scanned_no_selectable_text" },
+        ],
+        "omissions": [{ "page": 2, "reason": "scanned_no_selectable_text" }],
+    }),
+    true
+)]
+#[case::pdf_markdown_rejects_fabricated_main_content(
+    json!({ "markdown": true }),
+    json!({
+        "url": "https://a.test/report.pdf",
+        "base_url": "https://a.test/report.pdf",
+        "main_content": "found",
+        "markdown": "# Report",
+        "text_status": "present",
+        "pages": [{ "page": 1, "status": "text", "text": "Report" }],
+    }),
+    false
+)]
+#[case::pdf_metadata_only(
+    json!({ "metadata": true }),
+    json!({
+        "url": "https://a.test/report.pdf",
+        "base_url": "https://a.test/report.pdf",
+        "metadata": {
+            "title": "Annual Report",
+            "description": null,
+            "canonical": null,
+            "lang": null,
+            "open_graph": [],
+            "twitter": [],
+            "json_ld": [],
+            "microdata": [],
+            "meta": { "author": "Finance" },
+        },
+        "text_status": "present",
+        "pages": [{ "page": 1, "status": "text", "text": "Report" }],
+    }),
+    true
+)]
+fn the_schema_of_pdf_compatible_requests_accepts_pdf_records_without_fabricating_main_content(
+    #[case] req: Value,
+    #[case] result: Value,
+    #[case] holds: bool,
+) {
+    let schema = page_formats_schema(&request(req));
+
+    assert_eq!(valid(&schema, &result), holds);
+}
+
 #[test]
 fn page_navigation_params_carry_the_three_timeout_states() {
     let absent: super::PageParams = serde_json::from_value(json!({ "page_id": "page_1" })).unwrap();

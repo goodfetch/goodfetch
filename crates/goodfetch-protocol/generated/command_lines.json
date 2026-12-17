@@ -130,6 +130,10 @@
       },
       {
         "commands": [],
+        "name": "convert"
+      },
+      {
+        "commands": [],
         "name": "doctor"
       },
       {
@@ -261,6 +265,15 @@
       {
         "commands": [],
         "name": "upgrade-files"
+      },
+      {
+        "commands": [
+          {
+            "commands": [],
+            "name": "convert"
+          }
+        ],
+        "name": "document"
       },
       {
         "commands": [
@@ -843,6 +856,10 @@
       },
       {
         "commands": [],
+        "name": "convert"
+      },
+      {
+        "commands": [],
         "name": "doctor"
       },
       {
@@ -986,6 +1003,15 @@
       {
         "commands": [],
         "name": "read"
+      },
+      {
+        "commands": [
+          {
+            "commands": [],
+            "name": "convert"
+          }
+        ],
+        "name": "document"
       },
       {
         "commands": [

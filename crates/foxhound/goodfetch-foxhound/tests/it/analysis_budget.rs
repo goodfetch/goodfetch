@@ -788,6 +788,9 @@ mod sampled_browser {
                 contacts: None,
                 passages: None,
                 resolved: None,
+                pages: None,
+                text_status: None,
+                omissions: None,
             })))
         }
         fn served_formats<'a>(

@@ -41,11 +41,11 @@ goodfetch-dev-workspace-hack.workspace = true
 
 # ADR 0071: instruction counts under Callgrind, heap metrics under DHAT.
 [[bench]]
-name = "instructions"
+name = "provider_instructions"
 harness = false
 
 [[bench]]
-name = "heap"
+name = "provider_heap"
 harness = false
 
 # Its tests start the Proving ground through the test tool manifest, so a

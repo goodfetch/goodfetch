@@ -83,7 +83,7 @@ mod answers;
 pub(crate) mod authentication;
 mod clean_up;
 pub(crate) use self::clean_up::ConsentHandling;
-mod hops;
+pub(crate) mod hops;
 mod hosts;
 mod lookups;
 mod navigations;
@@ -1516,13 +1516,23 @@ pub(crate) enum CharsetVerification {
     Failed(CallError),
 }
 
+/// What the first intercepted response delivered on the charset path, which
+/// the single verification GET must match before the original document is
+/// fulfilled (#4914).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CharsetExpected<'a> {
+    pub(crate) url: &'a str,
+    pub(crate) status: u16,
+    pub(crate) body: &'a [u8],
+}
+
 /// Sends a single verification GET for a chunked or content-coded document
-/// whose charset the document reader supplies (ADR 0118, D13, #1783).
+/// whose charset the document reader supplies (ADR 0118, D13, #1783, #4914).
 pub(crate) trait CharsetRefetch: Send + Sync {
-    /// Verifies `url` with a single GET using `steps`.
+    /// Verifies `expected` with a single GET using `steps`.
     fn verify<'a>(
         &'a self,
-        url: &'a str,
+        expected: CharsetExpected<'a>,
         steps: &'a EngineRequests,
     ) -> Pin<Box<dyn Future<Output = CharsetVerification> + Send + 'a>>;
 }
@@ -1579,6 +1589,12 @@ impl EngineRequests {
             signing: self.signing.as_deref(),
             send_gpc_header: self.send_gpc_header,
         }
+    }
+
+    /// The Session's egress and domain policy, used to judge redirect hops
+    /// before following them.
+    pub(crate) fn policy(&self) -> &Policy {
+        &self.policy
     }
 
     /// The Session's Response cache and recording source, if enabled.

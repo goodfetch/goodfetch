@@ -3021,9 +3021,16 @@ impl PageContext {
         strip_location: bool,
         storing: Option<cached::Storing>,
     ) {
-        let judged = body.map_or(&[][..], ReadBody::as_slice);
+        let owned;
+        let read_body = if let Some(read) = body {
+            read
+        } else {
+            owned = self.read_paused_body(paused.id()).await;
+            &owned
+        };
+        let judged = read_body.as_slice();
         match self
-            .verify_charset_body(paused, status, headers, judged.len())
+            .verify_charset_body(paused, status, headers, judged)
             .await
         {
             CharsetBodyCheck::Whole => {
@@ -3048,9 +3055,7 @@ impl PageContext {
                 stopped: false,
             },
         );
-        if let Some(read) = body {
-            self.stage_read_paused(paused, read);
-        }
+        self.stage_read_paused(paused, read_body);
         let essence = headers
             .iter()
             .find(|(name, _)| name == "content-type")
@@ -3089,9 +3094,9 @@ impl PageContext {
         paused: &PausedRequest,
         status: u16,
         headers: &[(String, String)],
-        received: usize,
+        body: &[u8],
     ) -> CharsetBodyCheck {
-        match charset_completeness(paused.method(), status, headers, received) {
+        match charset_completeness(paused.method(), status, headers, body.len()) {
             CharsetCompleteness::Whole => CharsetBodyCheck::Whole,
             CharsetCompleteness::Cut { received, expected } => {
                 self.fail_navigation(
@@ -3108,10 +3113,12 @@ impl PageContext {
                 let Some(refetch) = &self.state.charset_refetch else {
                     return CharsetBodyCheck::Whole;
                 };
-                match refetch
-                    .verify(paused.url(), &self.state.engine_requests)
-                    .await
-                {
+                let expected = super::CharsetExpected {
+                    url: paused.url(),
+                    status,
+                    body,
+                };
+                match refetch.verify(expected, &self.state.engine_requests).await {
                     CharsetVerification::Whole => CharsetBodyCheck::Whole,
                     CharsetVerification::Cut { received, expected } => {
                         self.fail_navigation(

@@ -18,7 +18,7 @@ use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::home::{Home, RunStateLocation};
 use goodfetch_engine::metrics::{METER, Metrics};
 use goodfetch_engine::politeness::store::{
-    HeartbeatParams, Lease, Pace, PolitenessStore, StoreError, TakeShared,
+    HeartbeatParams, LAYOUT_MAJOR, Lease, Pace, PolitenessStore, StoreError, TakeShared,
 };
 use goodfetch_engine::politeness::{
     Ending, Holder, KeyState, MemoryTables, PermitRule, Politeness, PolitenessOptions,
@@ -83,6 +83,23 @@ async fn require_password(valkey: &Valkey, password: &str) {
         .exec_async(&mut connection)
         .await
         .unwrap();
+}
+
+/// Deletes a key's shared state hash in `valkey` to simulate remote TTL expiry.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test deletes the key's remote state hash through a client of its own to simulate TTL expiry, outside the Simulation (ADR 0060)"
+)]
+async fn delete_remote_state(valkey: &Valkey, namespace: &str, key: &str) {
+    let client = redis::Client::open(valkey.url()).unwrap();
+    let mut connection = client.get_multiplexed_async_connection().await.unwrap();
+    let state_key = format!("{namespace}:politeness:{LAYOUT_MAJOR}:{{{key}}}:state");
+    let deleted: i64 = redis::cmd("DEL")
+        .arg(&state_key)
+        .query_async(&mut connection)
+        .await
+        .unwrap();
+    assert_eq!(deleted, 1, "expected remote state hash key {state_key}");
 }
 
 /// A store that asks for a password is reached with the password its
@@ -3770,19 +3787,7 @@ fn non_delegated_record_ending_preserves_preexisting_remote_ready_at_and_ceiling
         // stale `ready_at = 20m, ceiling = 1` cached in `self.tables`. Recording
         // a fresh 5s Retry-After must clear the stale local entry on `Ok(None)`
         // rather than reusing the expired 20m hold and ceiling 1 (F6, #4851).
-        let client = redis::Client::open(valkey.url()).unwrap();
-        let mut conn = client.get_multiplexed_async_connection().await.unwrap();
-        let keys: Vec<String> = redis::cmd("KEYS")
-            .arg("*ready_ceiling*")
-            .query_async(&mut conn)
-            .await
-            .unwrap();
-        assert!(!keys.is_empty(), "expected remote ready_ceiling key");
-        let _: i64 = redis::cmd("DEL")
-            .arg(&keys)
-            .query_async(&mut conn)
-            .await
-            .unwrap();
+        delete_remote_state(&valkey, "record-ending-hydrate", "answering.test").await;
         assert!(
             store_b
                 .load_state("answering.test", "ready_ceiling")

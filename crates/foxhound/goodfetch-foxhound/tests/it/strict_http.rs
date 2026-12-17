@@ -1172,7 +1172,7 @@ fn strict_http_refuses_browser_run_operations_inside_handler_and_externally_and_
                 "name": "strict-ext-recipe",
                 "product": "foxhound",
                 "entry": { "program": "main.ts" },
-                "runtime": "node",
+                "runtime": { "language": "node", "version": "24" },
             },
             "settings": settings,
         }),
@@ -1249,7 +1249,7 @@ fn strict_http_foxhound_recipe_run_start_and_resume_enforce_conflicts_and_refuse
         "name": "foxhound-strict-recipe",
         "product": "foxhound",
         "entry": { "program": "main.ts" },
-        "runtime": "node",
+        "runtime": { "language": "node", "version": "24" },
     });
 
     // 1. Conflicting default `consent.handling` is rejected at `run.start`.
@@ -1292,22 +1292,29 @@ fn strict_http_foxhound_recipe_run_start_and_resume_enforce_conflicts_and_refuse
     );
     assert!(started.get("result").is_some(), "{started}");
 
-    for (id, op, params) in [
-        ("r-new-page", "run.new_page", json!({ "run_id": run_id })),
-        (
-            "r-new-session",
-            "run.new_session",
-            json!({ "run_id": run_id }),
-        ),
-        (
-            "r-borrow",
-            "run.borrow",
-            json!({ "run_id": run_id, "browser": "chromium" }),
-        ),
-    ] {
-        let reply = engine.call(id, op, &params, &mut |_| None);
-        assert_strict_http_browser_required(&reply, op);
-    }
+    let r_new_page = engine.call(
+        "r-new-page",
+        "run.new_page",
+        &json!({ "run_id": run_id }),
+        &mut |_| None,
+    );
+    assert_strict_http_browser_required(&r_new_page, "run.new_page");
+
+    let r_new_session = engine.call(
+        "r-new-session",
+        "run.new_session",
+        &json!({ "run_id": run_id }),
+        &mut |_| None,
+    );
+    assert_strict_http_browser_required(&r_new_session, "run.new_session");
+
+    let r_borrow = engine.call(
+        "r-borrow",
+        "run.borrow",
+        &json!({ "run_id": run_id, "browser": "chromium" }),
+        &mut |_| None,
+    );
+    assert_strict_http_browser_required(&r_borrow, "run.borrow");
 
     // 3. Pause and verify `run.resume` with conflicting `consent.handling`
     //    is rejected before reopening.
@@ -1381,13 +1388,17 @@ fn strict_http_hook_free_checkpoint_resume_validates_new_labels_not_stale_browse
     });
 
     let run_id = "strict-checkpoint-redeclare";
-    let seed_url = fixture.url("/ckpt-1");
+    let seed_url_1 = fixture.url("/ckpt-1");
+    let seed_url_2 = fixture.url("/ckpt-2");
     let started = engine.call(
         "start-initial",
         "crawl.start",
         &json!({
             "run_id": run_id,
-            "seeds": [{ "url": seed_url, "label": "http_page" }],
+            "seeds": [
+                { "url": seed_url_1, "label": "http_page" },
+                { "url": seed_url_2, "label": "http_page" },
+            ],
             "labels": {
                 "http_page": { "settings": { "fetch": { "tier": "http" } } },
                 "stale_browser": { "settings": { "fetch": { "tier": "browser" } } },
@@ -1399,7 +1410,7 @@ fn strict_http_hook_free_checkpoint_resume_validates_new_labels_not_stale_browse
                 "fetch": { "tier": "http" },
                 "consent": { "handling": "off" },
                 "crawl": { "retry": { "max": 0 } },
-                "politeness": { "domain": { "delay": 0, "concurrency": 1 } },
+                "politeness": { "domain": { "delay": 60000, "concurrency": 1 } },
             },
         }),
         &mut |_| None,
@@ -1411,36 +1422,52 @@ fn strict_http_hook_free_checkpoint_resume_validates_new_labels_not_stale_browse
             break msg;
         }
     };
-    let paused = engine.call(
-        "pause-initial",
-        "run.pause",
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": request["id"],
+        "result": {},
+    }));
+    let checkpoint_file = env.folder().join("strict-redeclare.sqlite");
+    let checkpointed = engine.call(
+        "checkpoint-initial",
+        "run.checkpoint",
+        &json!({
+            "run_id": run_id,
+            "location": checkpoint_file.display().to_string(),
+        }),
+        &mut |_| None,
+    );
+    let checkpoint_path = checkpointed["result"]["location"]
+        .as_str()
+        .unwrap_or_else(|| panic!("run.checkpoint must return location: {checkpointed}"))
+        .to_owned();
+    let stopped = engine.call(
+        "stop-initial",
+        "run.stop",
         &json!({ "run_id": run_id }),
         &mut |_| None,
     );
-    assert_eq!(paused["result"]["lifecycle"], "stopped", "{paused}");
-    let checkpoint_path = paused["result"]["checkpoint"]["path"]
-        .as_str()
-        .expect("run.pause returns checkpoint path")
-        .to_owned();
-    // Reply to the paused handler request if still pending.
-    let _ = request;
+    assert_eq!(stopped["result"]["lifecycle"], "stopped", "{stopped}");
+    let _ = engine.finish();
 
-    // Resume from the Checkpoint via `crawl.start` (no Hooks) with
-    // `fetch.strict_http: true` and newly redeclared HTTP-only Labels.
-    let resumed = engine.call(
+    // Resume from the Checkpoint on a fresh home via `crawl.start` (no Hooks)
+    // with `fetch.strict_http: true` and newly redeclared HTTP-only Labels.
+    let env_resumed = TestEnv::new();
+    let mut engine_resumed = attached_with(&env_resumed, Some(Duration::from_secs(30)), |cmd| {
+        cmd.env(BROWSERS_PATH_VARIABLE, &empty_browsers);
+    });
+    let resumed = engine_resumed.call(
         "resume-from-ckpt",
         "crawl.start",
         &json!({
             "run_id": run_id,
             "checkpoint": checkpoint_path,
-            "seeds": [{ "url": seed_url, "label": "http_page" }],
+            "seeds": [
+                { "url": seed_url_1, "label": "http_page" },
+                { "url": seed_url_2, "label": "http_page" },
+            ],
             "labels": {
                 "http_page": { "settings": { "fetch": { "tier": "http" } } },
-            },
-            "datasets": [],
-            "extraction": {
-                "formats": { "markdown": true },
-                "follow": "none",
             },
             "settings": base_strict_settings(json!({})),
         }),
@@ -1450,12 +1477,30 @@ fn strict_http_hook_free_checkpoint_resume_validates_new_labels_not_stale_browse
         resumed.get("result").is_some(),
         "hook-free Checkpoint resume with redeclared HTTP Labels must succeed under strict_http: {resumed}"
     );
-    let finished = engine.call(
+    assert_eq!(resumed["result"]["started_as"], "resumed", "{resumed}");
+    let resumed_request = loop {
+        let msg = engine_resumed
+            .next()
+            .expect("expected resumed crawl_request.handle");
+        if msg.get("method").and_then(Value::as_str) == Some("crawl_request.handle") {
+            break msg;
+        }
+    };
+    engine_resumed.send(&json!({
+        "jsonrpc": "2.0",
+        "id": resumed_request["id"],
+        "result": {},
+    }));
+    let finished = engine_resumed.call(
         "finish-resumed",
         "run.finish",
         &json!({ "run_id": run_id }),
         &mut |_| None,
     );
     assert_eq!(finished["result"]["lifecycle"], "finished", "{finished}");
-    let _ = engine.finish();
+    assert!(
+        std::fs::read_dir(&empty_browsers).unwrap().next().is_none(),
+        "hook-free Checkpoint resume under strict_http must never touch GOODFETCH_BROWSERS_PATH"
+    );
+    let _ = engine_resumed.finish();
 }

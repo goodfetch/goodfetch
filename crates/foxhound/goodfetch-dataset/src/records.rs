@@ -13,6 +13,7 @@
 //! a Sink share, which [`Pages`] reads a page at a time.
 
 mod search_text;
+pub(crate) mod sequences;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -327,8 +328,7 @@ impl Committing<'_> {
     ) -> rusqlite::Result<(Vec<DatasetRecords>, u64)> {
         let mut insert = connection.prepare_cached(
             "INSERT INTO records (dataset, number, work_item, url, committed_at, data, schema_hash, provenance)
-             VALUES (?1, max(coalesce((SELECT max(number) FROM records WHERE dataset = ?1), 0), coalesce((SELECT max(acknowledged_number) FROM sink_acknowledgements WHERE dataset = ?1), 0)) + 1, ?2, ?3, ?4, ?5, ?6, ?7)
-             RETURNING number",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )?;
         let mut index = if self.index {
             Some(connection.prepare_cached(INDEX_RECORD)?)
@@ -353,18 +353,17 @@ impl Committing<'_> {
             work.count(Row::RecordSerializations);
             let data = masks.json_text(record.data.raw(), Scope::Kept);
             let row_bytes = u64::try_from(data.len()).unwrap_or(u64::MAX);
-            let number: i64 = insert.query_row(
-                (
-                    &record.dataset,
-                    self.request_id,
-                    self.url,
-                    &committed_at,
-                    &data,
-                    schema_hash,
-                    &provenance,
-                ),
-                |row| row.get(0),
-            )?;
+            let number = sequences::next_record_number(connection, &record.dataset)?;
+            insert.execute((
+                &record.dataset,
+                number,
+                self.request_id,
+                self.url,
+                &committed_at,
+                &data,
+                schema_hash,
+                &provenance,
+            ))?;
             if let Some(index) = &mut index {
                 let text = extract_search_text(&data, &mut search_text);
                 index.execute((&record.dataset, number, text))?;
@@ -598,6 +597,7 @@ pub fn prune_acknowledged(connection: &Connection, cutoff: SystemTime) -> rusqli
         if min_ack <= 0 {
             continue;
         }
+        sequences::preserve_record_sequence(connection, &dataset)?;
         delete_index.execute((&dataset, min_ack, &cutoff_sql))?;
         let removed = delete_records.execute((&dataset, min_ack, &cutoff_sql))?;
         deleted = deleted.saturating_add(u64::try_from(removed).unwrap_or(u64::MAX));
@@ -778,13 +778,7 @@ impl Pages {
 ///
 /// The run file's, when it cannot be read.
 pub(crate) fn last_number(connection: &Connection, dataset: &str) -> rusqlite::Result<u64> {
-    connection
-        .prepare_cached("SELECT coalesce(max(number), 0) FROM records WHERE dataset = ?1")
-        .and_then(|mut cached| {
-            cached.query_row([dataset], |row| {
-                Ok(u64::try_from(row.get::<_, i64>(0)?).unwrap_or_default())
-            })
-        })
+    sequences::last_record_number(connection, dataset)
 }
 
 /// The committed Records `query` takes, at most `most`, in number order,

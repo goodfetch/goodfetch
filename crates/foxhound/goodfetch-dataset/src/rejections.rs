@@ -82,12 +82,17 @@ pub(crate) fn write(
     if rejections.is_empty() {
         return Ok(());
     }
-    let mut insert = connection.prepare_cached("INSERT INTO rejected_records (dataset, number, work_item, data, rejection)
-         VALUES (?1, (SELECT coalesce(max(number), 0) + 1 FROM rejected_records WHERE dataset = ?1), ?2, ?3, ?4)")?;
+    let mut insert = connection.prepare_cached(
+        "INSERT INTO rejected_records (dataset, number, work_item, data, rejection)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
     for rejection in rejections {
+        let number =
+            crate::records::sequences::next_rejected_number(connection, &rejection.dataset)?;
         let why = serde_json::to_value(&rejection.why).expect("invariant: a rejection encodes");
         insert.execute((
             &rejection.dataset,
+            number,
             work_item,
             masks.json_text(rejection.data.raw(), Scope::Kept),
             masks.json(&why, Scope::Kept),
@@ -185,16 +190,11 @@ pub(crate) fn page(
             })
         })
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let last: i64 = transaction
-        .prepare_cached("SELECT coalesce(max(number), 0) FROM rejected_records WHERE dataset = ?1")
-        .and_then(|mut cached| cached.query_row([dataset], |row| row.get(0)))?;
+    let last = crate::records::sequences::last_rejected_number(&transaction, dataset)?;
     transaction.finish()?;
     let next = match records.last() {
         Some(entry) if records.len() == REJECTED_RECORDS_PAGE => entry.number,
-        _ => u64::try_from(last)
-            .unwrap_or_default()
-            .min(through)
-            .max(after),
+        _ => last.min(through).max(after),
     };
     Ok(Page { records, next })
 }

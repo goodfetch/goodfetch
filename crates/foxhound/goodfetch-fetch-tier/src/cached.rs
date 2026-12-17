@@ -21,11 +21,14 @@
 //! tier stored is served to the other.
 
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use crate::sync::Mutex;
 
 use bytes::{Bytes, BytesMut};
-use goodfetch_engine::response_cache::{CacheRequest, Caching, KeptOut, ResponseHead, Source};
+use goodfetch_engine::response_cache::{
+    CacheRequest, Caching, Hit, KeptOut, ResponseHead, Served, Source,
+};
 use goodfetch_engine::response_recording::not_recorded_error;
 use goodfetch_protocol::foxhound::provenance::ResponseOrigin;
 
@@ -185,18 +188,7 @@ impl Transport for Cached {
                 Source::Recorded {
                     served,
                     recorded_at,
-                } => {
-                    let origin = recorded_at
-                        .map(|recorded_at| ResponseOrigin::ResponseRecording { recorded_at });
-                    let observed_at =
-                        recorded_at.map_or(ObservationTime::Unknown, ObservationTime::At);
-                    return Ok(whole(
-                        served.head.clone(),
-                        served.body.clone(),
-                        origin,
-                        observed_at,
-                    ));
-                }
+                } => return Ok(whole_recorded(&served, recorded_at)),
                 Source::RecordedCut(served) => {
                     return Ok(cut_body(served.head.clone(), served.body.clone()));
                 }
@@ -205,18 +197,7 @@ impl Transport for Cached {
                         &miss,
                     ))));
                 }
-                Source::Fresh(hit) => {
-                    let observed_at = ObservationTime::At(hit.fetched_at);
-                    return Ok(whole(
-                        hit.head,
-                        hit.body,
-                        Some(ResponseOrigin::ResponseCache {
-                            fetched_at: hit.fetched_at,
-                            run_id: hit.run_id,
-                        }),
-                        observed_at,
-                    ));
-                }
+                Source::Fresh(hit) => return Ok(whole_cache_hit(hit)),
                 Source::Network => {
                     let sent = self.transport.send(hop, reuse).await?;
                     return Ok(kept(
@@ -252,18 +233,9 @@ impl Transport for Cached {
                 headers: sent.headers.as_pairs().to_vec(),
             };
             if let Some(hit) = caching.revalidated(stale, &request, &head).await {
-                let observed_at = ObservationTime::At(hit.fetched_at);
                 return Ok(Sent {
                     reused: sent.reused,
-                    ..whole(
-                        hit.head,
-                        hit.body,
-                        Some(ResponseOrigin::ResponseCache {
-                            fetched_at: hit.fetched_at,
-                            run_id: hit.run_id,
-                        }),
-                        observed_at,
-                    )
+                    ..whole_cache_hit(hit)
                 });
             }
             // The entry or its body is gone: the request is sent again
@@ -279,6 +251,32 @@ impl Transport for Cached {
             ))
         })
     }
+}
+
+/// A recorded response answered whole, preserving its recording timestamp.
+fn whole_recorded(served: &Served, recorded_at: Option<SystemTime>) -> Sent {
+    let origin = recorded_at.map(|recorded_at| ResponseOrigin::ResponseRecording { recorded_at });
+    let observed_at = recorded_at.map_or(ObservationTime::Unknown, ObservationTime::At);
+    whole(
+        served.head.clone(),
+        served.body.clone(),
+        origin,
+        observed_at,
+    )
+}
+
+/// A fresh or revalidated Response cache hit answered whole.
+fn whole_cache_hit(hit: Hit) -> Sent {
+    let observed_at = ObservationTime::At(hit.fetched_at);
+    whole(
+        hit.head,
+        hit.body,
+        Some(ResponseOrigin::ResponseCache {
+            fetched_at: hit.fetched_at,
+            run_id: hit.run_id,
+        }),
+        observed_at,
+    )
 }
 
 /// `head` and `body` as a hop's answer, its body whole.

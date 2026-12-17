@@ -9991,6 +9991,15 @@ class TraceStreamed(BaseModel):
     """The file's size in bytes."""
 
 
+class TransformOutcome(StrEnum):
+    """Whether an attempted Value transform produced a value or failed (ADR 0123)."""
+
+    succeeded = "succeeded"
+    """The step produced its output."""
+    failed = "failed"
+    """The step did not produce a value; `reason` names why."""
+
+
 class TriggerDescription(BaseModel):
     """
     The plain-words description of a trigger (ADR 0073): a structured form
@@ -16078,20 +16087,33 @@ class TokenNotAuthorizedDetails(BaseModel):
 
 
 class TransformProvenance(BaseModel):
-    """How a Value transform gave one field (ADR 0123)."""
+    """How one attempted Value transform acted on a field (ADR 0123)."""
 
     model_config = ConfigDict(
         extra="allow",
         arbitrary_types_allowed=True,
     )
     anchor: PointInTime | None = None
-    """A relative time's anchor: the fetch time of the page's document."""
+    """
+    The original observation time anchoring a localized date, date-time,
+    or relative time; absent when invariant or unavailable.
+    """
     field: str
     """The field, a JSON Pointer into the Record."""
     locale: str | None = None
     """Its resolved locale, a BCP 47 tag, for a locale-dependent one."""
+    outcome: TransformOutcome | None = TransformOutcome.succeeded
+    """
+    Whether the step succeeded or failed; defaults to `succeeded` when
+    omitted by older records.
+    """
     pattern: str | None = None
     """The stated CLDR pattern, such as `dd/MM/yyyy`, when one was."""
+    reason: UnreadReason | None = None
+    """
+    Why a failed step did not produce a value; absent when `outcome` is
+    `succeeded`.
+    """
     text: str
     """The page text exactly as read."""
     time_zone: str | None = None
@@ -17174,8 +17196,9 @@ class PagePauseParams(BaseModel):
 
 class PageRead(BaseModel):
     """
-    What `page.read` answers: each field's value by its name, and each
-    value the page did not give, with why.
+    What `page.read` answers: each field's value by its name, each Value
+    transform attempted in order, and each value the page did not give,
+    with why.
 
     Experimental: outside semver until it is promoted (ADR 0030).
     """
@@ -17187,6 +17210,11 @@ class PageRead(BaseModel):
     """
     Each null the page did not give, in the order read; absent where
     every value was read.
+    """
+    value_transforms: list[TransformProvenance] | None = None
+    """
+    Each Value transform attempted in order, including failed steps with
+    their reason; absent where no transform ran.
     """
     values: dict[str, Any]
     """
@@ -17426,15 +17454,16 @@ class RecordProvenance(BaseModel):
     """
     unread_fields: list[UnreadField] | None = None
     """
-    Each field of a code-free crawl the page did not give, null in the
-    Record, with why; absent where every field was read.
+    Each field of this Record's extract that the page did not give, null
+    in the Record, with why; absent where every field was read.
     """
     value_transforms: Annotated[
         list[TransformProvenance] | None, Field(validate_default=True)
     ] = []
     """
-    Each field whose value an engine Value transform gave, in the
-    order read; empty where the program parsed its own values.
+    Each Value transform attempted for the fields of this Record's
+    extract, in the order read; empty where the program parsed its own
+    values.
     """
     wall: WallMarker | None = None
     """The Wall its page was read past; none where no Wall was met."""

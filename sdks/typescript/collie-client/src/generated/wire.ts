@@ -215,6 +215,7 @@ export type CollieWireType =
   | "PagePauseAnswerParams"
   | "PagePauseParams"
   | "PagePopup"
+  | "PageRead"
   | "PageReadParams"
   | "PageRequest"
   | "PageRequestParams"
@@ -600,6 +601,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "PagePauseAnswerParams": f("page_id"),
     "PagePauseParams": f("page_id"),
     "PagePopup": f("page_id", ["popup", t("PageOpened")]),
+    "PageRead": f(["value_transforms", i(t("TransformProvenance"))]),
     "PageReadParams": f(["fields", v(t("PageField"))], "page_id"),
     "PageRequest": f(["failure", t("RequestFailure")], "is_navigation_request", "page_id", "post_data", "redirect_chain", "redirected_from", "request_id", "resource_type"),
     "PageRequestParams": f("json_secrets", "max_redirects", "page_id", "post_data", "secret_headers"),
@@ -948,6 +950,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "page.lend": t("CdpEndpointOpened"),
     "page.new_cdp_session": t("CdpSessionOpened"),
     "page.pause": t("HumanPauseResult"),
+    "page.read": t("PageRead"),
     "page.reload": t("Navigated"),
     "page.request": t("PageResponse"),
     "page.wait_for_request": t("PageRequest"),

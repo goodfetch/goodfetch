@@ -1066,9 +1066,12 @@ fn commit(
                 &goodfetch_counted_work::CountedWork::default(),
             )
             .unwrap();
-        let _ = subject
-            .staging
-            .push(&leased.crawl_request.id, leased.lease_epoch, checked);
+        let _ = subject.staging.push_with_fields(
+            &leased.crawl_request.id,
+            leased.lease_epoch,
+            checked,
+            None,
+        );
     }
     let link = format!(
         "https://shop.test/link/{}-{}",

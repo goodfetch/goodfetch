@@ -13686,13 +13686,21 @@
       "type": "object"
     },
     "PageRead": {
-      "description": "What `page.read` answers: each field's value by its name, and each\nvalue the page did not give, with why.",
+      "description": "What `page.read` answers: each field's value by its name, each Value\ntransform attempted in order, and each value the page did not give,\nwith why.",
       "properties": {
         "unread": {
           "arrived_in": "0.1",
           "description": "Each null the page did not give, in the order read; absent where\nevery value was read.",
           "items": {
             "$ref": "#/$defs/UnreadField"
+          },
+          "type": "array"
+        },
+        "value_transforms": {
+          "arrived_in": "0.1",
+          "description": "Each Value transform attempted in order, including failed steps with\ntheir reason; absent where no transform ran.",
+          "items": {
+            "$ref": "#/$defs/TransformProvenance"
           },
           "type": "array"
         },
@@ -25844,6 +25852,101 @@
       ],
       "type": "object"
     },
+    "TransformOutcome": {
+      "description": "Whether an attempted Value transform produced a value or failed (ADR 0123).",
+      "oneOf": [
+        {
+          "const": "succeeded",
+          "description": "The step produced its output.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "The step did not produce a value; `reason` names why.",
+          "type": "string"
+        }
+      ]
+    },
+    "TransformProvenance": {
+      "description": "How one attempted Value transform acted on a field (ADR 0123).",
+      "properties": {
+        "anchor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PointInTime"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The original observation time anchoring a localized date, date-time,\nor relative time; absent when invariant or unavailable."
+        },
+        "field": {
+          "arrived_in": "0.1",
+          "description": "The field, a JSON Pointer into the Record.",
+          "type": "string"
+        },
+        "locale": {
+          "arrived_in": "0.1",
+          "description": "Its resolved locale, a BCP 47 tag, for a locale-dependent one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "outcome": {
+          "$ref": "#/$defs/TransformOutcome",
+          "arrived_in": "0.1",
+          "default": "succeeded",
+          "description": "Whether the step succeeded or failed; defaults to `succeeded` when\nomitted by older records."
+        },
+        "pattern": {
+          "arrived_in": "0.1",
+          "description": "The stated CLDR pattern, such as `dd/MM/yyyy`, when one was.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UnreadReason"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Why a failed step did not produce a value; absent when `outcome` is\n`succeeded`."
+        },
+        "text": {
+          "arrived_in": "0.1",
+          "description": "The page text exactly as read.",
+          "type": "string"
+        },
+        "time_zone": {
+          "arrived_in": "0.1",
+          "description": "Its resolved time zone, an IANA name, for a date-time or a\nrelative time.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "transform": {
+          "$ref": "#/$defs/ValueTransform",
+          "arrived_in": "0.1",
+          "description": "The transform."
+        }
+      },
+      "required": [
+        "field",
+        "text",
+        "transform"
+      ],
+      "type": "object"
+    },
     "TriggerDescription": {
       "description": "The plain-words description of a trigger (ADR 0073): a structured form\na Client can render in its own locale, and the engine's English\nrendering.",
       "properties": {
@@ -26510,6 +26613,51 @@
         {
           "const": "value_schema",
           "description": "The value given, or the one stored, is rejected by the Standard\nSchema the call named, first at `path`: the SDK's own check through\nthe schema's parse (ADR 0082).",
+          "type": "string"
+        }
+      ]
+    },
+    "ValueTransform": {
+      "description": "One of the engine's closed list of Value transforms (ADR 0123).",
+      "oneOf": [
+        {
+          "const": "text",
+          "description": "The element's text, or one attribute.",
+          "type": "string"
+        },
+        {
+          "const": "match",
+          "description": "A capture group of a regular expression over that text.",
+          "type": "string"
+        },
+        {
+          "const": "number",
+          "description": "A number or an amount under its locale.",
+          "type": "string"
+        },
+        {
+          "const": "currency",
+          "description": "A currency symbol or code under its locale.",
+          "type": "string"
+        },
+        {
+          "const": "date",
+          "description": "A date under its locale or a stated pattern.",
+          "type": "string"
+        },
+        {
+          "const": "date_time",
+          "description": "A date and time with its time zone.",
+          "type": "string"
+        },
+        {
+          "const": "relative_time",
+          "description": "A relative time under its locale, anchored at the fetch time.",
+          "type": "string"
+        },
+        {
+          "const": "map",
+          "description": "An exact text looked up in the transform's table.",
           "type": "string"
         }
       ]

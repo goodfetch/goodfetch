@@ -189,6 +189,31 @@ impl PageContext {
         served
     }
 
+    async fn serve_recorded(
+        &self,
+        held: &Held,
+        served: &goodfetch_engine::response_cache::Served,
+        recorded_at: Option<std::time::SystemTime>,
+    ) -> Result<bool, CallError> {
+        if self.serve(held, served.head.clone(), &served.body).await {
+            if held.navigation {
+                self.state.note_navigation_observation(recorded_at.map_or(
+                    super::super::NavigationObservation::Unknown,
+                    super::super::NavigationObservation::At,
+                ));
+            }
+            self.record_recording_provenance(held, served.head.status, recorded_at)
+                .await;
+            return Ok(true);
+        }
+        let error = network_error(held.url(), "net::ERR_CONTENT_DECODING_FAILED");
+        if held.navigation {
+            self.state.leave(error.clone());
+        }
+        self.fail(held.paused.id(), AbortReason::Failed).await;
+        Err(error)
+    }
+
     /// Serves a 304-revalidated cache hit and records its Usage and Provenance.
     async fn serve_revalidated_hit(
         &self,
@@ -324,25 +349,7 @@ impl PageContext {
             Source::Recorded {
                 served,
                 recorded_at,
-            } => {
-                if self.serve(held, served.head.clone(), &served.body).await {
-                    if held.navigation {
-                        self.state.note_navigation_observation(recorded_at.map_or(
-                            super::super::NavigationObservation::Unknown,
-                            super::super::NavigationObservation::At,
-                        ));
-                    }
-                    self.record_recording_provenance(held, served.head.status, recorded_at)
-                        .await;
-                    return Ok(true);
-                }
-                let error = network_error(held.url(), "net::ERR_CONTENT_DECODING_FAILED");
-                if held.navigation {
-                    self.state.leave(error.clone());
-                }
-                self.fail(held.paused.id(), AbortReason::Failed).await;
-                return Err(error);
-            }
+            } => return self.serve_recorded(held, &served, recorded_at).await,
             Source::RecordedCut(served) => {
                 let expected = cdp_response::declared_length(&cdp_response::headers_of_list(
                     &served.head.headers,

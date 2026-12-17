@@ -13,7 +13,6 @@ This guide is for a person testing a program written against Goodfetch Collie's 
 A test uses a Response recording and never the Response cache, whose `replay` mode stays the development loop (ADRs 0046, 0105).
 
 - A **Response recording** is a WARC file committed with the test suite and passed to `start({ recording: { mode: "replay", path } })`. Every request the Run sends to a site is answered from the recording; a missing request is refused with `response_not_recorded` and never reaches the network.
-- Replaying a recording preserves the original observation context on localized `date` and `date_time` Value transforms: `value_transforms[].anchor` records the entry's original `WARC-Date` (or HTTP `Date`) instead of the replay wall clock, and stays absent when the recording has no timestamp or when an invariant machine value (`<time datetime>`, `<data value>`, `content`) was read. Commit time and Response cache origin never fabricate missing observation evidence.
 - The **Response cache** (`cache.mode: "replay"`) is per user, partitioned, expiring, and fetches on a miss, so it stays for local development rather than deterministic tests.
 - `TestEngine` replays an empty recording for every Run that names none, isolates its temporary home and environment, reads no project file unless named, and reaches only hosts that `network.resolve` maps to loopback.
 
@@ -70,9 +69,11 @@ test("starts an offline test engine", async () => {
 
 ### Replaying localized fields
 
-When replaying a recorded page under any wall clock, `page.read` and committed Record `provenance.value_transforms` keep the entry's original observation timestamp as `anchor` on localized `date` and `date_time` transforms (and omit `anchor` for invariant machine values or recordings without a timestamp):
+When replaying a recorded page under any wall clock, `page.read` and committed Record `provenance.value_transforms` keep the entry's original observation timestamp (`WARC-Date` or HTTP `Date`) as `anchor` on localized `date` and `date_time` transforms instead of the replay wall clock, and omit `anchor` for invariant machine values (`<time datetime>`, `<data value>`, `content`) or recordings without a timestamp; commit time and Response cache origin never fabricate missing observation evidence:
 
-```ts
+```ts no_run
+import { TestEngine } from "@goodfetch/collie/testing";
+
 await using engine = await TestEngine.start();
 const run = await engine.connection.start({
   recording: { mode: "replay", path: "./fixtures/article.warc" },
@@ -86,7 +87,7 @@ const read = await page.read({
     transform: { kind: "date", locale: "de-DE" },
   },
 });
-// read.value_transforms[0] carries { locale: "de-DE", anchor: "<WARC-Date>" }
+// read.valueTransforms?.[0] carries { locale: "de-DE", anchor: "<WARC-Date>" }
 ```
 
 ### Rust

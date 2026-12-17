@@ -547,8 +547,8 @@ fn a_list_or_rows_finding_nothing_is_empty(#[case] declared: Value, #[case] foun
     let read = read(&[("items", declared)], vec![found]);
 
     assert_eq!(read.values["items"], json!([]));
-    assert!(read.transforms.is_empty());
-    assert!(read.unread.is_empty());
+    assert_eq!(read.transforms, Vec::new());
+    assert_eq!(read.unread, Vec::new());
 }
 
 /// A field the engine could never read is refused at the start, its
@@ -646,7 +646,7 @@ fn observation_anchor_distinguishes_invariant_printed_and_unknown_times() {
         Some(observed),
     );
     assert_eq!(val, json!(42.125));
-    assert!(unread_list.is_empty());
+    assert_eq!(unread_list, Vec::new());
     assert_eq!(
         steps,
         transforms(json!([{
@@ -665,7 +665,7 @@ fn observation_anchor_distinguishes_invariant_printed_and_unknown_times() {
         Some(observed),
     );
     assert_eq!(val, json!("2026-02-01"));
-    assert!(unread_list.is_empty());
+    assert_eq!(unread_list, Vec::new());
     assert_eq!(steps[0].text, "2026-02-01");
     assert_eq!(steps[0].anchor, None);
 
@@ -680,7 +680,7 @@ fn observation_anchor_distinguishes_invariant_printed_and_unknown_times() {
         Some(observed),
     );
     assert_eq!(val, json!("2026-02-01T10:00:00+01:00"));
-    assert!(unread_list.is_empty());
+    assert_eq!(unread_list, Vec::new());
     assert_eq!(steps[0].time_zone.as_deref(), Some("Europe/Berlin"));
     assert_eq!(steps[0].anchor, None);
 
@@ -691,7 +691,7 @@ fn observation_anchor_distinguishes_invariant_printed_and_unknown_times() {
         Some(observed),
     );
     assert_eq!(val, json!("2026-02-01"));
-    assert!(unread_list.is_empty());
+    assert_eq!(unread_list, Vec::new());
     assert_eq!(
         steps,
         transforms(json!([{
@@ -710,7 +710,7 @@ fn observation_anchor_distinguishes_invariant_printed_and_unknown_times() {
         Some(observed),
     );
     assert_eq!(val, json!("2026-02-01T15:05:00-05:00"));
-    assert!(unread_list.is_empty());
+    assert_eq!(unread_list, Vec::new());
     assert_eq!(
         steps,
         transforms(json!([{
@@ -771,7 +771,7 @@ fn observation_anchor_distinguishes_invariant_printed_and_unknown_times() {
         None,
     );
     assert_eq!(val, json!("2026-02-01"));
-    assert!(unread_list.is_empty());
+    assert_eq!(unread_list, Vec::new());
     assert_eq!(steps[0].anchor, None);
 
     // 8. Printed number leaves anchor absent even when observation time is known.
@@ -781,6 +781,6 @@ fn observation_anchor_distinguishes_invariant_printed_and_unknown_times() {
         Some(observed),
     );
     assert_eq!(val, json!(1099.98));
-    assert!(unread_list.is_empty());
+    assert_eq!(unread_list, Vec::new());
     assert_eq!(steps[0].anchor, None);
 }

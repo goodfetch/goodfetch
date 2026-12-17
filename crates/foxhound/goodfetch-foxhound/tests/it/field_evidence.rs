@@ -3,6 +3,7 @@
 //! #4900; ADRs 0103, 0123, 0138 and 0147).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 use goodfetch_counted_work::Row;
 use goodfetch_engine::clock::Clock;
@@ -1020,7 +1021,7 @@ fn failed_value_transforms_preserve_ordered_steps_masking_and_page_read_parity()
     );
 
     let [rec] = committed_records["items"].as_slice() else {
-        panic!("expected 1 committed record: {:?}", committed_records);
+        panic!("expected 1 committed record: {committed_records:?}");
     };
     assert_eq!(rec["value"], direct["values"]);
     assert_eq!(
@@ -1195,14 +1196,15 @@ fn write_warc_fixture(path: &std::path::Path, url: &str, html: &str, warc_date: 
          WARC-Record-ID: <urn:uuid:00000000-0000-4000-8000-000000004900>\r\n",
     );
     if let Some(date) = warc_date {
-        warc.push_str(&format!("WARC-Date: {date}\r\n"));
+        let _ = write!(warc, "WARC-Date: {date}\r\n");
     }
-    warc.push_str(&format!(
+    let _ = write!(
+        warc,
         "WARC-Target-URI: {url}\r\n\
          Content-Type: application/http; msgtype=response\r\n\
          Content-Length: {}\r\n\r\n{http}\r\n\r\n",
         http.len()
-    ));
+    );
     std::fs::write(path, warc).unwrap();
 }
 
@@ -1295,7 +1297,7 @@ fn run_observation_crawl(
     wall_time: std::time::SystemTime,
     secret: &str,
     tiers: goodfetch_fetch_tier::FetchTiers,
-    extra_crawl_params: Value,
+    extra_crawl_params: &Value,
 ) -> (Vec<Value>, Value, Value) {
     let version = ProductVersion::parse(env!("CARGO_PKG_VERSION")).unwrap();
     let identity = Identity {
@@ -1531,7 +1533,7 @@ fn assert_dated_warc_replay(
         shifted_wall,
         secret,
         MemorySite::new(|_| Page::not_found()).tiers(),
-        json!({ "recording": { "mode": "replay", "path": warc_dated.to_str().unwrap() } }),
+        &json!({ "recording": { "mode": "replay", "path": warc_dated.to_str().unwrap() } }),
     );
     let [dated_rec] = dated_records.as_slice() else {
         panic!("expected 1 dated replay record: {dated_records:?}");
@@ -1594,7 +1596,7 @@ fn assert_undated_warc_replay(
         shifted_wall,
         secret,
         MemorySite::new(|_| Page::not_found()).tiers(),
-        json!({ "recording": { "mode": "replay", "path": warc_undated.to_str().unwrap() } }),
+        &json!({ "recording": { "mode": "replay", "path": warc_undated.to_str().unwrap() } }),
     );
     let [undated_rec] = undated_records.as_slice() else {
         panic!("expected 1 undated replay record: {undated_records:?}");
@@ -1615,7 +1617,7 @@ fn assert_undated_warc_replay(
 
 fn assert_response_cache_hit(env: &TestEnv, html: &str, secret: &str) {
     let t1 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_772_000_000);
-    let t2 = t1 + std::time::Duration::from_secs(7_200);
+    let t2 = t1 + std::time::Duration::from_hours(2);
     let html_seed = html.to_owned();
     let (seed_records, _, _) = run_observation_crawl(
         env,
@@ -1626,7 +1628,7 @@ fn assert_response_cache_hit(env: &TestEnv, html: &str, secret: &str) {
             Page::html(html_seed.clone()).with_header("cache-control", "public, max-age=86400")
         })
         .tiers(),
-        json!({ "settings": { "cache": { "mode": "revalidate" } } }),
+        &json!({ "settings": { "cache": { "mode": "revalidate" } } }),
     );
     assert_eq!(seed_records.len(), 1);
     assert!(seed_records[0]["provenance"].get("origin").is_none());
@@ -1648,7 +1650,7 @@ fn assert_response_cache_hit(env: &TestEnv, html: &str, secret: &str) {
         t2,
         secret,
         MemorySite::new(|_| Page::not_found()).tiers(),
-        json!({ "settings": { "cache": { "mode": "revalidate" } } }),
+        &json!({ "settings": { "cache": { "mode": "revalidate" } } }),
     );
     let [hit_rec] = hit_records.as_slice() else {
         panic!("expected 1 cache-hit record: {hit_records:?}");
@@ -1691,7 +1693,7 @@ fn localized_observation_context_survives_replay_cache_and_unknown_times() {
     let mut canaries = Canaries::new(4900);
     let secret = canaries.plant(SecretKind::RunDataKey).value().to_owned();
     let html = observation_context_html(&secret);
-    let shifted_wall = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_776_254_400);
+    let shifted_wall = std::time::UNIX_EPOCH + std::time::Duration::from_hours(493_404);
 
     let env_dated = TestEnv::new();
     env_dated.user_configuration(&format!(

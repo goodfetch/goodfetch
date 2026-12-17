@@ -633,20 +633,6 @@ impl Staging {
             .and_then(|entry| entry.fetched.robots_txt)
     }
 
-    /// Stages `records`, as their Datasets checked them, with the attempt of
-    /// `work_item` under `lease_epoch`, after those it staged before:
-    /// `None` once the attempt ended, or the refusal of a declared
-    /// Effect's body.
-    #[cfg(test)]
-    pub(crate) fn push(
-        &self,
-        work_item: &str,
-        lease_epoch: u64,
-        records: Checked,
-    ) -> Option<Result<(), CallError>> {
-        self.push_with_fields(work_item, lease_epoch, records, None)
-    }
-
     /// Stages `records` with optional scoped field evidence `fields` attached
     /// to each accepted staged Record in `records` (ADR 0123, #4898).
     pub(crate) fn push_with_fields(

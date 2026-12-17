@@ -2226,6 +2226,15 @@ async fn run_navigation(
     }
 }
 
+fn record_navigation_observation(page: &OpenPage) {
+    let observed_at = match page.owner.interception().take_navigation_observation() {
+        crate::interception::NavigationObservation::Live => Some(page.clock.wall()),
+        crate::interception::NavigationObservation::At(at) => Some(at),
+        crate::interception::NavigationObservation::Unknown => None,
+    };
+    page.set_observed_at(observed_at);
+}
+
 async fn settle_request(
     page: &OpenPage,
     reservation: Option<goodfetch_engine::ledger::Reservation>,
@@ -2418,12 +2427,7 @@ impl Pages {
         let Some(arrived) = arrival::arrived(page_id, arrived, events).await else {
             return Ok(Navigated { response: None });
         };
-        let observed_at = match page.owner.interception().take_navigation_observation() {
-            crate::interception::NavigationObservation::Live => Some(page.clock.wall()),
-            crate::interception::NavigationObservation::At(at) => Some(at),
-            crate::interception::NavigationObservation::Unknown => None,
-        };
-        page.set_observed_at(observed_at);
+        record_navigation_observation(&page);
         Box::pin(self.finish_navigation(
             page_id,
             &page,

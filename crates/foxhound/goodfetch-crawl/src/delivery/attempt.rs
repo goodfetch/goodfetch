@@ -4359,7 +4359,10 @@ mod blocking_sample_tests {
             label: "page".to_owned(),
         });
         staging.open(request, 1);
-        staging.push("1", 1, checked).unwrap().unwrap();
+        staging
+            .push_with_fields("1", 1, checked, None)
+            .unwrap()
+            .unwrap();
         staging.set_aside(AttemptKey::new("1", 1)).unwrap()
     }
 

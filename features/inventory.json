@@ -337,7 +337,7 @@
     {
       "id": "command:convert",
       "kind": "command",
-      "area": null,
+      "area": 6,
       "milestone": null,
       "status": "active",
       "products": [
@@ -570,7 +570,7 @@
     {
       "id": "command:document.convert",
       "kind": "command",
-      "area": null,
+      "area": 6,
       "milestone": null,
       "status": "active",
       "products": [
@@ -2580,7 +2580,7 @@
     {
       "id": "error:convert_encoding_unresolved",
       "kind": "error",
-      "area": null,
+      "area": 6,
       "milestone": null,
       "status": "active",
       "products": [
@@ -2591,7 +2591,7 @@
     {
       "id": "error:convert_format_unsupported",
       "kind": "error",
-      "area": null,
+      "area": 6,
       "milestone": null,
       "status": "active",
       "products": [
@@ -2602,7 +2602,7 @@
     {
       "id": "error:convert_input_invalid",
       "kind": "error",
-      "area": null,
+      "area": 6,
       "milestone": null,
       "status": "active",
       "products": [
@@ -6511,7 +6511,7 @@
     {
       "id": "operation:document.convert",
       "kind": "operation",
-      "area": null,
+      "area": 6,
       "milestone": null,
       "status": "active",
       "products": [

@@ -389,7 +389,7 @@ fn rewrite_tag_specific(
     let mut survived = true;
     match local {
         "meta" => survived = handle_meta(node, ctx),
-        "link" => survived = handle_link(node, name, tree, ctx),
+        "link" => survived = handle_link(node, tree, ctx),
         "a" | "area" => handle_anchor(node, tree, ctx),
         "img" => handle_img_or_source(node, StaticResourceKind::Image, true, tree, ctx),
         "source" => handle_img_or_source(node, StaticResourceKind::Media, false, tree, ctx),
@@ -491,12 +491,7 @@ fn handle_meta(node: NodeRef<'_>, ctx: &mut RewriteContext<'_>) -> bool {
     false
 }
 
-fn handle_link(
-    node: NodeRef<'_>,
-    name: &QualName,
-    tree: &Tree,
-    ctx: &mut RewriteContext<'_>,
-) -> bool {
+fn handle_link(node: NodeRef<'_>, tree: &Tree, ctx: &mut RewriteContext<'_>) -> bool {
     if let Some(imagesrcset_qname) = find_plain_attr_name(node, "imagesrcset") {
         if let Some(val) = read_attr_by_qname(node, &imagesrcset_qname) {
             ctx.record_stripped_srcset(&val, StaticResourceKind::Image);
@@ -505,15 +500,6 @@ fn handle_link(
     }
     if let Some(imagesizes_qname) = find_plain_attr_name(node, "imagesizes") {
         remove_attr_by_qname(node, &imagesizes_qname);
-    }
-
-    if name.ns == ns!(mathml) {
-        handle_anchor(node, tree, ctx);
-        return true;
-    }
-    if name.ns == ns!(svg) {
-        rewrite_svg_href_attrs(node, tree, ctx);
-        return true;
     }
 
     let rel_raw = read_plain_attr(node, "rel").unwrap_or_default();
@@ -538,7 +524,7 @@ fn handle_link(
         ) {
             return false;
         }
-        sanitize_prefixed_link_hrefs(node, tree, ctx);
+        sanitize_prefixed_link_hrefs(node, false, tree, ctx);
         return true;
     }
 
@@ -560,11 +546,11 @@ fn handle_link(
         ) {
             return false;
         }
-        sanitize_prefixed_link_hrefs(node, tree, ctx);
+        sanitize_prefixed_link_hrefs(node, true, tree, ctx);
         return true;
     }
 
-    if let Some(raw_href) = href {
+    for (_, raw_href) in collect_href_attrs(node) {
         ctx.record_resolved(
             &raw_href,
             StaticResourceKind::Other,
@@ -611,7 +597,12 @@ fn rewrite_html_link_href(
     }
 }
 
-fn sanitize_prefixed_link_hrefs(node: NodeRef<'_>, tree: &Tree, ctx: &mut RewriteContext<'_>) {
+fn sanitize_prefixed_link_hrefs(
+    node: NodeRef<'_>,
+    allow_data: bool,
+    tree: &Tree,
+    ctx: &mut RewriteContext<'_>,
+) {
     for (qname, _) in collect_href_attrs(node) {
         if qname.ns != ns!() || qname.local != local_name!("href") {
             rewrite_or_strip_attr(
@@ -619,7 +610,7 @@ fn sanitize_prefixed_link_hrefs(node: NodeRef<'_>, tree: &Tree, ctx: &mut Rewrit
                 &qname,
                 StaticResourceKind::Image,
                 false,
-                true,
+                allow_data,
                 tree,
                 ctx,
             );
@@ -771,12 +762,30 @@ fn strip_external_attr(node: NodeRef<'_>, attr_name: &str, ctx: &mut RewriteCont
 }
 
 fn insert_missing_badge(node: NodeRef<'_>, tree: &Tree, url: &str) {
+    if !parent_allows_html_badge(node) {
+        return;
+    }
     let badge = tree.new_element("span");
     badge.set_attr("class", "goodfetch-missing-badge");
     badge.set_attr("data-goodfetch-missing", url);
     let label = tree.new_text(format!("[missing: {url}]"));
     badge.append_child(&label);
     node.insert_after(&badge);
+}
+
+/// Never inject an HTML `<span>` badge under a non-HTML parent (`<svg>`/`<math>`),
+/// where WHATWG §13.2.6.5 treats `<span>` as a foreign-content breakout tag on reparse.
+fn parent_allows_html_badge(node: NodeRef<'_>) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    parent
+        .query(|tn| match &tn.data {
+            NodeData::Element(el) => el.name.ns == ns!(html),
+            NodeData::Document | NodeData::Fragment => true,
+            _ => false,
+        })
+        .unwrap_or(false)
 }
 
 fn find_plain_attr_name(node: NodeRef<'_>, local: &str) -> Option<QualName> {

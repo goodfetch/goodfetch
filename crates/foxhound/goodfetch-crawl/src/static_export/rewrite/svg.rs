@@ -116,6 +116,9 @@ fn sanitize_svg_stream(
                 if state.skip_depth > 0 {
                     continue;
                 }
+                if state.open_depth == 0 {
+                    return Err(SvgMalformed);
+                }
                 let text = cd
                     .xml_content(state.xml_version)
                     .map_err(|_| SvgMalformed)?;
@@ -173,6 +176,13 @@ fn handle_text(
         return Ok(());
     }
     let text = t.xml_content(state.xml_version).map_err(|_| SvgMalformed)?;
+    if state.open_depth == 0
+        && !text
+            .bytes()
+            .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+    {
+        return Err(SvgMalformed);
+    }
     if let Some(style) = state.style.as_mut() {
         style.css.push_str(&text);
     } else {
@@ -190,6 +200,9 @@ fn handle_general_ref(
 ) -> Result<(), SvgMalformed> {
     if state.skip_depth > 0 {
         return Ok(());
+    }
+    if state.open_depth == 0 {
+        return Err(SvgMalformed);
     }
     if gref.is_char_ref() {
         let ch = gref
@@ -241,7 +254,6 @@ fn handle_open_tag(
         return Ok(());
     }
 
-    state.saw_root = true;
     let tag_name = e.name();
     let qname = std::str::from_utf8(tag_name.as_ref()).map_err(|_| SvgMalformed)?;
     let lower = qname.to_ascii_lowercase();
@@ -254,6 +266,8 @@ fn handle_open_tag(
         }
         return Ok(());
     }
+
+    state.saw_root = true;
 
     let out_tag = build_sanitized_tag(qname, local, &attrs, ctx);
     if local == "style" && !is_empty {

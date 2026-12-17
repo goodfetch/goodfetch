@@ -1401,3 +1401,337 @@ fn standalone_svg_dtd_comment_quote_general_ref_style_and_malformed_xml_fail_clo
         "missing svg-gref.png: {report:?}"
     );
 }
+
+#[test]
+fn foreign_missing_badges_and_foreign_links_prevent_breakout_and_preserve_math_style() {
+    let ns = sample_namespace();
+    let work = CountedWork::default();
+    let sanitizer = HtmlSanitizer::new(&work);
+    let mut missing = MissingCollector::default();
+
+    // F1 Repro 1a (quirks mode): `<svg><a>` missing badge must not inject `<span>`
+    // and foreign `<link rel="stylesheet" href="data:...">` must be stripped.
+    let svg_a_html = br#"<html><body><svg><a href="https://evil.test/trigger">x</a><link rel="stylesheet" href="data:image/png,@import url('https://evil.test/svg-badge-link.css');"></svg></body></html>"#;
+    let out_svg_a = String::from_utf8(
+        sanitizer
+            .rewrite_document(
+                svg_a_html,
+                "https://example.test/sub/page.html",
+                "index.html",
+                &ns,
+                DocumentKind::Html,
+                &mut missing,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !out_svg_a.contains("goodfetch-missing-badge") && !out_svg_a.contains("<span"),
+        "HTML <span> badge leaked into <svg>: {out_svg_a}"
+    );
+    assert!(
+        out_svg_a.contains(r#"data-goodfetch-missing="https://evil.test/trigger""#)
+            && out_svg_a.contains(r#"aria-disabled="true""#),
+        "missing markers should remain on <svg><a>: {out_svg_a}"
+    );
+    assert!(
+        !out_svg_a.contains("svg-badge-link.css")
+            && !out_svg_a.contains("data:image/png,@import")
+            && !out_svg_a.contains(r#"rel="stylesheet""#),
+        "foreign <svg><link rel=stylesheet href=data:...> survived: {out_svg_a}"
+    );
+    let mut reparse_missing_a = MissingCollector::default();
+    let reparsed_svg_a = String::from_utf8(
+        sanitizer
+            .rewrite_document(
+                out_svg_a.as_bytes(),
+                "https://example.test/sub/page.html",
+                "index.html",
+                &ns,
+                DocumentKind::Html,
+                &mut reparse_missing_a,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        reparse_missing_a.into_vec().is_empty() && !reparsed_svg_a.contains("svg-badge-link.css"),
+        "reparse of sanitized <svg><a> was not idempotent: {reparsed_svg_a}"
+    );
+
+    // P1 inline `<svg>` truncation: missing `<svg><a>` must not evict sibling `<rect>`.
+    let svg_rect_html = br#"<!doctype html><html><body><svg><a href="https://evil.test/svg-trunc">x</a><rect id="kept-rect" width="4" height="4"/></svg></body></html>"#;
+    let out_svg_rect = String::from_utf8(
+        sanitizer
+            .rewrite_document(
+                svg_rect_html,
+                "https://example.test/sub/page.html",
+                "index.html",
+                &ns,
+                DocumentKind::Html,
+                &mut missing,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !out_svg_rect.contains("<span")
+            && out_svg_rect
+                .contains(r#"</a><rect id="kept-rect" width="4" height="4"></rect></svg>"#),
+        "missing <svg><a> evicted or truncated sibling <rect>: {out_svg_rect}"
+    );
+
+    // F1 Repro 1b (quirks mode): `<math><mi>` missing badge + foreign `<link>`.
+    let math_mi_html = br#"<html><body><math><mi href="https://evil.test/math-trigger">x</mi><link rel="stylesheet" href="data:image/png,@import url('https://evil.test/math-badge-link.css');"></math></body></html>"#;
+    let out_math_mi = String::from_utf8(
+        sanitizer
+            .rewrite_document(
+                math_mi_html,
+                "https://example.test/sub/page.html",
+                "index.html",
+                &ns,
+                DocumentKind::Html,
+                &mut missing,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !out_math_mi.contains("goodfetch-missing-badge") && !out_math_mi.contains("<span"),
+        "HTML <span> badge leaked into <math>: {out_math_mi}"
+    );
+    assert!(
+        out_math_mi.contains(r#"data-goodfetch-missing="https://evil.test/math-trigger""#)
+            && out_math_mi.contains(r#"aria-disabled="true""#),
+        "missing markers should remain on <math><mi>: {out_math_mi}"
+    );
+    assert!(
+        !out_math_mi.contains("math-badge-link.css")
+            && !out_math_mi.contains("data:image/png,@import"),
+        "foreign <math><link rel=stylesheet href=data:...> survived: {out_math_mi}"
+    );
+    let mut reparse_missing_b = MissingCollector::default();
+    let _reparsed_math_mi = sanitizer
+        .rewrite_document(
+            out_math_mi.as_bytes(),
+            "https://example.test/sub/page.html",
+            "index.html",
+            &ns,
+            DocumentKind::Html,
+            &mut reparse_missing_b,
+        )
+        .unwrap();
+    assert!(
+        reparse_missing_b.into_vec().is_empty(),
+        "reparse of sanitized <math><mi> recorded unexpected missing items"
+    );
+
+    // F1 Repro 1c (quirks mode): `<svg><iframe>` missing badge + foreign `<link>`.
+    let svg_iframe_html = br#"<html><body><svg><iframe src="https://evil.test/frame-trigger"></iframe><link rel="stylesheet" href="data:image/png,@import url('https://evil.test/svg-iframe-link.css');"></svg></body></html>"#;
+    let out_svg_iframe = String::from_utf8(
+        sanitizer
+            .rewrite_document(
+                svg_iframe_html,
+                "https://example.test/sub/page.html",
+                "index.html",
+                &ns,
+                DocumentKind::Html,
+                &mut missing,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !out_svg_iframe.contains("goodfetch-missing-badge") && !out_svg_iframe.contains("<span"),
+        "HTML <span> badge leaked into <svg><iframe>: {out_svg_iframe}"
+    );
+    assert!(
+        out_svg_iframe.contains(r#"data-goodfetch-missing="https://evil.test/frame-trigger""#),
+        "missing marker should remain on <svg><iframe>: {out_svg_iframe}"
+    );
+    assert!(
+        !out_svg_iframe.contains("svg-iframe-link.css")
+            && !out_svg_iframe.contains("data:image/png,@import"),
+        "foreign <svg><link> after <iframe> survived: {out_svg_iframe}"
+    );
+
+    // F1 P1 (standards mode): `<math><mi href="...">` followed by `<style>body > p</style>`
+    // must not inject a breakout `<span>` that ejects `<style>` into HTML RAWTEXT.
+    let math_style_html = br#"<!doctype html><html><body><math><mi href="https://evil.test/math-style-trigger">x</mi><style>body > p { color: red; }</style></math></body></html>"#;
+    let out_math_style = String::from_utf8(
+        sanitizer
+            .rewrite_document(
+                math_style_html,
+                "https://example.test/sub/page.html",
+                "index.html",
+                &ns,
+                DocumentKind::Html,
+                &mut missing,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !out_math_style.contains("goodfetch-missing-badge") && !out_math_style.contains("<span"),
+        "HTML <span> badge broke out of <math> before <style>: {out_math_style}"
+    );
+    assert!(
+        out_math_style.contains("</mi><style>body &gt; p { color: red; }</style></math>"),
+        "<math><style> should remain directly inside <math>: {out_math_style}"
+    );
+    let mut reparse_missing_style = MissingCollector::default();
+    let reparsed_math_style = String::from_utf8(
+        sanitizer
+            .rewrite_document(
+                out_math_style.as_bytes(),
+                "https://example.test/sub/page.html",
+                "index.html",
+                &ns,
+                DocumentKind::Html,
+                &mut reparse_missing_style,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        reparse_missing_style.into_vec().is_empty()
+            && reparsed_math_style
+                .contains("</mi><style>body &gt; p { color: red; }</style></math>"),
+        "reparse of <math><mi><style> was not idempotent: {reparsed_math_style}"
+    );
+}
+
+#[test]
+fn svg_animate_color_stripped_and_root_stripped_or_prolog_cdata_fail_closed() {
+    let ns = sample_namespace();
+    let work = CountedWork::default();
+    let sanitizer = HtmlSanitizer::new(&work);
+    let mut missing = MissingCollector::default();
+    let inert = r#"<svg xmlns="http://www.w3.org/2000/svg"/>"#;
+
+    // P2 #1: `<animateColor>` stripped in both HTML and standalone SVG.
+    let html_ac = br#"<!doctype html><html><body><svg><rect width="10" height="10"><animateColor attributeName="fill" to="url(https://evil.test/ac-html.svg#g)" dur="1s" fill="freeze"/><animateColor attributeName="href" to="https://evil.test/ac-html-href.png"/></rect></svg></body></html>"#;
+    let out_html_ac = String::from_utf8(
+        sanitizer
+            .rewrite_document(
+                html_ac,
+                "https://example.test/sub/page.html",
+                "index.html",
+                &ns,
+                DocumentKind::Html,
+                &mut missing,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !out_html_ac.to_ascii_lowercase().contains("animatecolor")
+            && !out_html_ac.contains("ac-html.svg")
+            && !out_html_ac.contains("ac-html-href.png"),
+        "HTML <animateColor> survived: {out_html_ac}"
+    );
+
+    let svg_ac = br#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"><animateColor attributeName="fill" to="url(https://evil.test/ac-svg.svg#g)" dur="1s" fill="freeze"/><animateColor attributeName="href" to="https://evil.test/ac-svg-href.png"/></rect></svg>"#;
+    let out_svg_ac = String::from_utf8(
+        sanitizer
+            .rewrite_document(
+                svg_ac,
+                "https://example.test/sub/ac.svg",
+                "assets/example.test/sub/ac.svg",
+                &ns,
+                DocumentKind::Svg,
+                &mut missing,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !out_svg_ac.to_ascii_lowercase().contains("animatecolor")
+            && !out_svg_ac.contains("ac-svg.svg")
+            && !out_svg_ac.contains("ac-svg-href.png"),
+        "standalone SVG <animateColor> survived: {out_svg_ac}"
+    );
+
+    // P2 #2: standalone SVG whose root element is stripped fails closed to `INERT_SVG`.
+    let stripped_root =
+        br#"<?xml version="1.0"?><script xmlns="http://www.w3.org/2000/svg">alert(1)</script>"#;
+    let out_stripped_root = String::from_utf8(
+        sanitizer
+            .rewrite_document(
+                stripped_root,
+                "https://example.test/sub/root.svg",
+                "assets/example.test/sub/root.svg",
+                &ns,
+                DocumentKind::Svg,
+                &mut missing,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(out_stripped_root, inert);
+
+    // P2 #3: standalone SVG CDATA, non-whitespace text, or entity ref outside root fails closed.
+    let prolog_cdata = br#"<![CDATA[oops]]><svg xmlns="http://www.w3.org/2000/svg"/>"#;
+    let out_prolog_cdata = String::from_utf8(
+        sanitizer
+            .rewrite_document(
+                prolog_cdata,
+                "https://example.test/sub/cdata.svg",
+                "assets/example.test/sub/cdata.svg",
+                &ns,
+                DocumentKind::Svg,
+                &mut missing,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(out_prolog_cdata, inert);
+
+    let prolog_text = br#"oops<svg xmlns="http://www.w3.org/2000/svg"/>"#;
+    let out_prolog_text = String::from_utf8(
+        sanitizer
+            .rewrite_document(
+                prolog_text,
+                "https://example.test/sub/text.svg",
+                "assets/example.test/sub/text.svg",
+                &ns,
+                DocumentKind::Svg,
+                &mut missing,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(out_prolog_text, inert);
+
+    let prolog_ref = br#"&#65;<svg xmlns="http://www.w3.org/2000/svg"/>"#;
+    let out_prolog_ref = String::from_utf8(
+        sanitizer
+            .rewrite_document(
+                prolog_ref,
+                "https://example.test/sub/ref.svg",
+                "assets/example.test/sub/ref.svg",
+                &ns,
+                DocumentKind::Svg,
+                &mut missing,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(out_prolog_ref, inert);
+
+    let report = missing.into_vec();
+    assert!(
+        report
+            .iter()
+            .any(|m| m.url == "https://evil.test/ac-html-href.png"
+                && m.reason == StaticMissingReason::ActiveCodeRemoved),
+        "missing HTML animateColor href: {report:?}"
+    );
+    assert!(
+        report
+            .iter()
+            .any(|m| m.url == "https://evil.test/ac-svg-href.png"
+                && m.reason == StaticMissingReason::ActiveCodeRemoved),
+        "missing SVG animateColor href: {report:?}"
+    );
+}

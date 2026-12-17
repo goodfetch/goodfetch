@@ -30,7 +30,13 @@ pub(super) fn xml_local_name(raw_lower: &str) -> &str {
 pub(super) fn is_smil_element(local: &str) -> bool {
     matches!(
         local,
-        "set" | "animate" | "animatemotion" | "animatetransform" | "mpath" | "discard"
+        "set"
+            | "animate"
+            | "animatecolor"
+            | "animatemotion"
+            | "animatetransform"
+            | "mpath"
+            | "discard"
     )
 }
 

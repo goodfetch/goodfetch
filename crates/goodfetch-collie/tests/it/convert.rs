@@ -339,7 +339,7 @@ fn http_rpc_convert_succeeds_without_run_or_browser() {
 
 /// Builds a synthetic 4-page PDF 1.4 with:
 /// - page 1: selectable text (`Quarterly PDF Summary`)
-/// - page 2: scanned Image XObject `/Im1` with no selectable text
+/// - page 2: scanned Image `XObject` `/Im1` with no selectable text
 /// - page 3: blank page with no `/Contents`
 /// - page 4: corrupt `FlateDecode` stream (unreadable page)
 fn build_multi_status_pdf() -> Vec<u8> {
@@ -525,7 +525,10 @@ fn pdf_convert_end_to_end_across_cli_sdk_http_rpc_and_mcp() {
             .unwrap_or_default()
             .contains("Quarterly PDF Summary")
     );
-    assert!(!cli_pages[0]["layout"].as_array().unwrap().is_empty());
+    assert_ne!(
+        cli_pages[0]["layout"].as_array().unwrap().as_slice(),
+        &[] as &[serde_json::Value]
+    );
     assert_eq!(cli_pages[1]["status"], "scanned");
     assert_eq!(
         cli_pages[1]["omission_reason"],

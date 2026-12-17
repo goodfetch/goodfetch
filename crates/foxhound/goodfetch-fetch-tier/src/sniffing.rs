@@ -4,6 +4,3 @@
 
 pub(crate) use goodfetch_encoding::MAX_BYTES_TO_SNIFF;
 pub use goodfetch_encoding::sniff;
-
-#[cfg(test)]
-mod tests;

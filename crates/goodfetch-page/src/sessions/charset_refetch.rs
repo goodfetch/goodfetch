@@ -115,6 +115,30 @@ impl Refetcher {
             })
     }
 
+    async fn open_verification_page(
+        &self,
+        open: &Session,
+        value: &crate::page_value::PageValue,
+        open_remaining: Option<&crate::cdp::driver::RemainingDeadline>,
+    ) -> Result<super::EnginePage, CallError> {
+        match open_remaining {
+            Some(rem) => self
+                .driver
+                .having_spent(rem.spent)
+                .within(
+                    Some(&rem.deadline),
+                    WaitedFor::BROWSER_ANSWER,
+                    open.open_engine_page(value, EngineWork::ArrivingDocument),
+                )
+                .await
+                .and_then(|res| res),
+            None => {
+                open.open_engine_page(value, EngineWork::ArrivingDocument)
+                    .await
+            }
+        }
+    }
+
     async fn send_verification(
         &self,
         open: Arc<Session>,
@@ -126,24 +150,6 @@ impl Refetcher {
     ) -> SendOutcome {
         let open_started = self.run.identity.clock().now();
         let open_remaining = self.driver.remaining_navigation_deadline();
-        let open_page = async {
-            match open_remaining.as_ref() {
-                Some(rem) => self
-                    .driver
-                    .having_spent(rem.spent)
-                    .within(
-                        Some(&rem.deadline),
-                        WaitedFor::BROWSER_ANSWER,
-                        open.open_engine_page(value, EngineWork::ArrivingDocument),
-                    )
-                    .await
-                    .and_then(|res| res),
-                None => {
-                    open.open_engine_page(value, EngineWork::ArrivingDocument)
-                        .await
-                }
-            }
-        };
         let mut engine_page = tokio::select! {
             biased;
             () = self.run.identity.owner().cancelled() => {
@@ -159,7 +165,7 @@ impl Refetcher {
             () = nav.ended() => {
                 return SendOutcome::Abandoned;
             }
-            page = open_page => match page {
+            page = self.open_verification_page(&open, value, open_remaining.as_ref()) => match page {
                 Ok(page) => page,
                 Err(error) => return SendOutcome::Finished(Err(error)),
             },

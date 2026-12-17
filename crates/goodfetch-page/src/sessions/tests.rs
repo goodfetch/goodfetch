@@ -5896,7 +5896,7 @@ async fn charset_refetcher_cancel_and_refusals(
     params: Value,
     context: CallContext,
 ) -> Result<Value, CallError> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use goodfetch_sync::{AtomicUsize, Ordering};
 
     use goodfetch_counted_work::Row;
     use goodfetch_engine::deadline::Deadline;
@@ -6127,66 +6127,58 @@ async fn charset_refetcher_cancel_and_refusals(
     open_page.driver.replace_value(PageValue::empty());
     let short_dl = Deadline::argument(&TIMEOUT_NAVIGATION, 25).expect("short deadline");
     let spent_driver = open_page.driver.having_spent(Duration::from_millis(25));
-    let _expired_waiting = spent_driver.navigation_waiting(Some(&short_dl));
+    let expired_waiting = spent_driver.navigation_waiting(Some(&short_dl));
     let deadline_code = match refetcher.verify(expected, &steps).await {
         CharsetVerification::Failed(error) => error.code().to_owned(),
         _ => "unexpected".to_owned(),
     };
-    drop(_expired_waiting);
+    drop(expired_waiting);
 
     // 4. Broken proxy store (`run_state_unavailable`) through Refetcher -> 0 sends, 0 Usage, 0 C5.charset_refetches.
-    let broken_proxy_dir = std::path::PathBuf::from(params["broken_proxy_dir"].as_str().unwrap());
-    let broken_session = sessions
+    let proxy_opened = sessions
         .new_session(
             NewSessionParams {
                 run_id: run_id.clone(),
                 source: None,
                 settings: serde_json::from_value(json!({
-                    "proxy": { "server": "http://127.0.0.1:3128", "username": "broken-refetch" },
-                    "politeness": { "delegation": false, "proxy": { "concurrency": 1 } }
+                    "proxy": { "server": "http://127.0.0.1:3128", "username": "broken-refetch" }
                 }))
                 .unwrap(),
             },
             &context,
         )
-        .await;
-    let _ = broken_proxy_dir;
-    let proxy_code = match broken_session {
-        Ok(proxy_opened) => {
-            let proxy_page_opened = sessions
-                .new_page(
-                    &proxy_opened.session_id,
-                    &Map::new(),
-                    &HeldPlace::default(),
-                    super::PageOpening::own(None),
-                    &context,
-                )
-                .await?;
-            let proxy_open_session = sessions
-                .index
-                .session(&proxy_opened.session_id)
-                .expect("proxy session");
-            let proxy_page = sessions
-                .page_raw(&proxy_page_opened.page_id)
-                .expect("proxy page");
-            let proxy_steps = proxy_page
-                .owner
-                .interception()
-                .engine_requests()
-                .expect("proxy engine requests");
-            let proxy_refetcher = Refetcher::of(
-                Arc::downgrade(&proxy_open_session),
-                proxy_page.owner.request_part().page_id.subscribe(),
-                &proxy_opened.session_id,
-                &proxy_page.driver,
-                &browser,
-            );
-            match proxy_refetcher.verify(expected, &proxy_steps).await {
-                CharsetVerification::Failed(error) => error.code().to_owned(),
-                _ => "unexpected".to_owned(),
-            }
-        }
-        Err(error) => error.code().to_owned(),
+        .await?;
+    let proxy_page_opened = sessions
+        .new_page(
+            &proxy_opened.session_id,
+            &Map::new(),
+            &HeldPlace::default(),
+            super::PageOpening::own(None),
+            &context,
+        )
+        .await?;
+    let proxy_open_session = sessions
+        .index
+        .session(&proxy_opened.session_id)
+        .expect("proxy session");
+    let proxy_page = sessions
+        .page_raw(&proxy_page_opened.page_id)
+        .expect("proxy page");
+    let proxy_steps = proxy_page
+        .owner
+        .interception()
+        .engine_requests()
+        .expect("proxy engine requests");
+    let proxy_refetcher = Refetcher::of(
+        Arc::downgrade(&proxy_open_session),
+        proxy_page.owner.request_part().page_id.subscribe(),
+        &proxy_opened.session_id,
+        &proxy_page.driver,
+        &browser,
+    );
+    let proxy_code = match proxy_refetcher.verify(expected, &proxy_steps).await {
+        CharsetVerification::Failed(error) => error.code().to_owned(),
+        _ => "unexpected".to_owned(),
     };
 
     let charset_refetches = browser
@@ -6196,8 +6188,13 @@ async fn charset_refetcher_cancel_and_refusals(
         .read(Row::CharsetRefetches);
     let sent_continues = continues.load(Ordering::Acquire);
 
-    drop((open_page, open_session, sessions));
-    let_go(&run).await;
+    drop((
+        proxy_page,
+        proxy_open_session,
+        open_page,
+        open_session,
+        sessions,
+    ));
     fake.shutdown();
 
     Ok(json!({
@@ -6213,9 +6210,9 @@ async fn charset_refetcher_cancel_and_refusals(
 #[test]
 fn charset_refetcher_cancels_before_send_and_settles_zero_usage_on_refusals() {
     let env = TestEnv::new();
-    // Place a regular file at `politeness/` so opening the proxy Politeness store fails (`run_state_unavailable`).
-    let politeness_blocker = env.home().join("politeness");
-    std::fs::write(&politeness_blocker, b"not-a-directory").unwrap();
+    // Place a directory at `POLITENESS_FILE` so opening the proxy Politeness store fails (`run_state_unavailable`).
+    let politeness_blocker = env.home().join(goodfetch_protocol::home::POLITENESS_FILE);
+    std::fs::create_dir_all(&politeness_blocker).unwrap();
 
     let [start, checked, finished] = calls_on(
         &env,
@@ -6224,13 +6221,16 @@ fn charset_refetcher_cancels_before_send_and_settles_zero_usage_on_refusals() {
                 "run.start",
                 json!({
                     "run_id": "charset-refetch-cancel-refusals",
+                    "settings": {
+                        "browser": { "headless": false },
+                        "politeness": { "delegation": false, "proxy": { "concurrency": 1 } },
+                    },
                 }),
             ),
             (
                 "test.charset_refetcher_cancel_and_refusals",
                 json!({
                     "run_id": "charset-refetch-cancel-refusals",
-                    "broken_proxy_dir": politeness_blocker.display().to_string(),
                 }),
             ),
             (

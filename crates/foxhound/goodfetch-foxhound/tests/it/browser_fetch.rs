@@ -1289,9 +1289,10 @@ enum CharsetReply {
     RobotsTxt {
         body: Vec<u8>,
     },
+    Stall(Duration),
 }
 
-fn write_charset_reply(stream: &mut TcpStream, reply: &CharsetReply) {
+fn write_charset_reply(stream: &mut TcpStream, reply: &CharsetReply, stop: &AtomicBool) {
     match reply {
         CharsetReply::Chunked { status, body, cut } => {
             let reason = if *status == 200 { "OK" } else { "Created" };
@@ -1337,6 +1338,15 @@ fn write_charset_reply(stream: &mut TcpStream, reply: &CharsetReply) {
             let _ = stream.write_all(head.as_bytes());
             let _ = stream.write_all(body);
         }
+        CharsetReply::Stall(duration) => {
+            let mut waited = Duration::ZERO;
+            let poll_interval = Duration::from_millis(50);
+            while waited < *duration && !stop.load(Ordering::Acquire) {
+                thread::sleep(poll_interval);
+                waited += poll_interval;
+            }
+            return;
+        }
     }
     let _ = stream.flush();
 }
@@ -1366,6 +1376,7 @@ impl CharsetVerifySite {
                 }
                 let counts = Arc::clone(&counts_loop);
                 let routes = Arc::clone(&routes);
+                let stop_conn = Arc::clone(&stop_loop);
                 thread::spawn(move || {
                     let mut buf = [0_u8; 4096];
                     let n = stream.read(&mut buf).unwrap_or(0);
@@ -1388,7 +1399,7 @@ impl CharsetVerifySite {
                             .get(hit)
                             .or_else(|| seq.last())
                             .expect("non-empty route replies");
-                        write_charset_reply(&mut stream, reply);
+                        write_charset_reply(&mut stream, reply, &stop_conn);
                     } else {
                         let _ = stream.write_all(
                             b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -1408,6 +1419,10 @@ impl CharsetVerifySite {
 
     fn url(&self, path: &str) -> String {
         format!("http://{}{path}", self.addr)
+    }
+
+    fn url_for_host(&self, host: &str, path: &str) -> String {
+        format!("http://{host}:{}{path}", self.addr.port())
     }
 
     fn hits(&self, path: &str) -> usize {
@@ -2152,4 +2167,227 @@ fn charset_verification_enforces_robots_limits_and_proxy() {
     );
     assert_eq!(proxy_err_site.hits("/proxied-fail"), 1);
     assert_eq!(proxy_err.count(), 2);
+}
+
+/// Real-Chromium verification of `#4914` Client `page.goto` error surface,
+/// per-call navigation `timeout` on a stalled verifying read, and strict
+/// `recording.mode: "replay"` enforcement across verification redirect hops:
+/// - direct Client `page.goto` surfaces typed `navigation_failed`
+///   (`charset_verification_body_mismatch`) and `response_truncated` errors;
+/// - per-call `page.goto` `timeout` expires a stalled verifying read with
+///   `deadline_exceeded` naming the call's timeout;
+/// - under `recording.mode: "replay"` with loopback `network.resolve`, a
+///   verifying read that redirects to an unrecorded non-loopback host fails
+///   unsent with `response_not_recorded`.
+#[test]
+fn charset_verification_client_goto_timeout_and_replay_restrictions() {
+    let env = TestEnv::new();
+    let mut routes = BTreeMap::new();
+    routes.insert(
+        "/seed".to_owned(),
+        vec![CharsetReply::PlainUtf8 {
+            body: b"<html><body>seed-ok</body></html>".to_vec(),
+        }],
+    );
+    routes.insert(
+        "/goto-mismatch".to_owned(),
+        vec![
+            CharsetReply::Chunked {
+                status: 200,
+                body: "<html><body>café-G111</body></html>".as_bytes().to_vec(),
+                cut: false,
+            },
+            CharsetReply::Chunked {
+                status: 200,
+                body: "<html><body>café-G222</body></html>".as_bytes().to_vec(),
+                cut: false,
+            },
+        ],
+    );
+    routes.insert(
+        "/goto-cut".to_owned(),
+        vec![
+            CharsetReply::Chunked {
+                status: 200,
+                body: "<html><body>café-Gcut</body></html>".as_bytes().to_vec(),
+                cut: false,
+            },
+            CharsetReply::Chunked {
+                status: 200,
+                body: "<html><body>café-Gcut".as_bytes().to_vec(),
+                cut: true,
+            },
+        ],
+    );
+    routes.insert(
+        "/goto-stall".to_owned(),
+        vec![
+            CharsetReply::Chunked {
+                status: 200,
+                body: "<html><body>café-Gstl</body></html>".as_bytes().to_vec(),
+                cut: false,
+            },
+            CharsetReply::Stall(Duration::from_secs(10)),
+        ],
+    );
+    routes.insert(
+        "/replay-redirect".to_owned(),
+        vec![
+            CharsetReply::Chunked {
+                status: 200,
+                body: "<html><body>café-rply</body></html>".as_bytes().to_vec(),
+                cut: false,
+            },
+            CharsetReply::Redirect {
+                location: "https://unrecorded-charset.example/target".to_owned(),
+            },
+        ],
+    );
+    let site = CharsetVerifySite::start(routes);
+
+    let mut engine = engine_silent_for(&env, Duration::from_secs(120));
+    let warc_path = env.folder().join("charset-replay-seed.warc");
+
+    // 1. Direct Client `page.goto` calls on a crawl page surface typed
+    //    `navigation_failed`, `response_truncated`, and `deadline_exceeded`
+    //    errors; recording the `/seed` crawl also produces a valid WARC for
+    //    the replay run below.
+    let url_seed = site.url("/seed");
+    let url_goto_mismatch = site.url("/goto-mismatch");
+    let url_goto_cut = site.url("/goto-cut");
+    let url_goto_stall = site.url("/goto-stall");
+    let mut goto_mismatch = Value::Null;
+    let mut goto_cut = Value::Null;
+    let mut goto_stall = Value::Null;
+    let mut stall_elapsed = Duration::ZERO;
+
+    let finished_goto = crawl_from(
+        &mut engine,
+        &json!({
+            "run_id": "charset-verify-client-goto",
+            "seeds": [{ "url": url_seed, "label": "page" }],
+            "labels": { "page": {} },
+            "recording": { "mode": "record", "path": warc_path.to_string_lossy() },
+            "settings": {
+                "egress": { "private_ranges": ["127.0.0.1/32"] },
+                "fetch": { "tier": "browser" },
+                "session": { "pool": { "max_size": 1 } },
+                "site_preferences": { "respect_robots_txt": false },
+                "crawl": { "retry": { "max": 0 } },
+                "politeness": { "domain": { "delay": 0 } },
+            },
+        }),
+        &mut |inside, handle| {
+            let page_id = handle["page_id"].as_str().expect("browser page_id");
+            goto_mismatch = inside.call(
+                "page.goto",
+                &json!({ "page_id": page_id, "url": url_goto_mismatch }),
+            );
+            goto_cut = inside.call(
+                "page.goto",
+                &json!({ "page_id": page_id, "url": url_goto_cut }),
+            );
+            let started = std::time::Instant::now();
+            goto_stall = inside.call(
+                "page.goto",
+                &json!({ "page_id": page_id, "url": url_goto_stall, "timeout": 1_500 }),
+            );
+            stall_elapsed = started.elapsed();
+            json!({ "result": {} })
+        },
+    );
+    assert_eq!(
+        finished_goto["result"]["lifecycle"], "finished",
+        "{finished_goto}"
+    );
+
+    // 2. Strict `recording.mode: "replay"` with loopback `network.resolve`
+    //    reaches `live-charset.test` live, triggers charset verification, and
+    //    refuses the 302 redirect to unrecorded `unrecorded-charset.example`
+    //    unsent with `response_not_recorded`.
+    let url_replay = site.url_for_host("live-charset.test", "/replay-redirect");
+    let mut handled_replay = Vec::new();
+    let finished_replay = crawl_from(
+        &mut engine,
+        &json!({
+            "run_id": "charset-verify-replay-redirect",
+            "seeds": [{ "url": url_replay, "label": "page" }],
+            "labels": { "page": {} },
+            "recording": { "mode": "replay", "path": warc_path.to_string_lossy() },
+            "settings": {
+                "network": { "resolve": { "live-charset.test": ["127.0.0.1"] } },
+                "egress": { "private_ranges": ["live-charset.test", "127.0.0.1/32"] },
+                "fetch": { "tier": "browser" },
+                "session": { "pool": { "max_size": 1 } },
+                "site_preferences": { "respect_robots_txt": false },
+                "crawl": { "retry": { "max": 0 } },
+                "politeness": { "domain": { "delay": 0 } },
+            },
+        }),
+        &mut |_, handle| {
+            handled_replay.push(handle["crawl_request"]["url"].as_str().unwrap().to_owned());
+            json!({ "result": {} })
+        },
+    );
+    assert_eq!(
+        finished_replay["result"]["lifecycle"], "finished",
+        "{finished_replay}"
+    );
+    let outcomes_replay = outcome_map(&mut engine, "charset-verify-replay-redirect");
+    assert!(engine.finished());
+
+    // Direct Client `page.goto` assertions.
+    assert_eq!(
+        goto_mismatch["error"]["data"]["code"],
+        json!("navigation_failed"),
+        "direct page.goto mismatch must surface navigation_failed: {goto_mismatch}"
+    );
+    assert_eq!(
+        goto_mismatch["error"]["data"]["error"],
+        json!("charset_verification_body_mismatch"),
+        "direct page.goto mismatch must carry body mismatch detail: {goto_mismatch}"
+    );
+    assert_eq!(site.hits("/goto-mismatch"), 2);
+
+    assert_eq!(
+        goto_cut["error"]["data"]["code"],
+        json!("response_truncated"),
+        "direct page.goto cut verifier must surface response_truncated: {goto_cut}"
+    );
+    assert_eq!(site.hits("/goto-cut"), 2);
+
+    assert_eq!(
+        goto_stall["error"]["data"]["code"],
+        json!("deadline_exceeded"),
+        "per-call page.goto timeout on stalled verifying read must fail deadline_exceeded: {goto_stall}"
+    );
+    assert_eq!(
+        goto_stall["error"]["data"]["limit"]["value"],
+        json!(1_500),
+        "deadline_exceeded must report the per-call 1500ms timeout: {goto_stall}"
+    );
+    assert!(
+        stall_elapsed < Duration::from_secs(9),
+        "per-call 1500ms timeout must abort well before the 10s stall / 30s default (took {stall_elapsed:?})"
+    );
+    assert_eq!(site.hits("/goto-stall"), 2);
+
+    // Replay redirect restriction assertions.
+    assert!(
+        handled_replay.is_empty(),
+        "replay-refused redirect hop must not deliver original document to handler"
+    );
+    assert_eq!(site.hits("/replay-redirect"), 2);
+    assert_eq!(
+        outcomes_replay[&url_replay]["kind"],
+        json!("failed"),
+        "{:?}",
+        outcomes_replay[&url_replay]
+    );
+    assert_eq!(
+        outcomes_replay[&url_replay]["error"]["code"],
+        json!("response_not_recorded"),
+        "verification redirect to unrecorded host must fail response_not_recorded: {:?}",
+        outcomes_replay[&url_replay]
+    );
 }

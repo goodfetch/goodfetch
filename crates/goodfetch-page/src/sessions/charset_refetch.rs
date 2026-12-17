@@ -470,6 +470,7 @@ mod tests {
     use goodfetch_protocol::page::{BLOCKED, NAVIGATION_FAILED, RESPONSE_TRUNCATED};
 
     use super::*;
+    use crate::page_value::FetchObservation;
 
     fn fetched_response(url: &str, status: u16, headers: &[(&str, &str)], body: Body) -> Fetched {
         Fetched {
@@ -487,6 +488,7 @@ mod tests {
                 redirect_chain: Vec::new(),
             },
             body,
+            observation: FetchObservation::Live,
         }
     }
 

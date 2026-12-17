@@ -1900,7 +1900,7 @@ impl BrowserPages for Opener {
                     return Err(error);
                 }
             };
-            let (response, body, forwarded) = match opened {
+            let (response, body, forwarded, observation) = match opened {
                 browser_fetch::Opened::Ready { fetched, forwarded } => {
                     let body = finish_hop_body(
                         &self.pages.sessions,
@@ -1910,7 +1910,7 @@ impl BrowserPages for Opener {
                         fetched.body,
                     )
                     .await;
-                    (fetched.response, body, forwarded)
+                    (fetched.response, body, forwarded, fetched.observation)
                 }
                 browser_fetch::Opened::Paused {
                     response,
@@ -1928,6 +1928,7 @@ impl BrowserPages for Opener {
                         },
                     ))),
                     forwarded,
+                    crate::page_value::FetchObservation::Live,
                 ),
             };
             let headers = response
@@ -1945,6 +1946,7 @@ impl BrowserPages for Opener {
                 headers,
                 body,
                 forwarded,
+                observation,
             })
         })
     }
@@ -2005,6 +2007,20 @@ impl BrowserPages for Opener {
                         .await
                 }
             }
+        })
+    }
+
+    fn observed_at<'a>(
+        &'a self,
+        page_id: &'a PageId,
+    ) -> Opening<'a, Option<std::time::SystemTime>> {
+        Box::pin(async move {
+            self.pages
+                .sessions
+                .page(page_id)
+                .await
+                .ok()
+                .and_then(|page| page.observed_at())
         })
     }
 
@@ -2212,6 +2228,19 @@ async fn run_navigation(
     }
 }
 
+fn record_navigation_observation(page: &OpenPage, loader: Option<&str>) {
+    page.owner
+        .record_navigation_observation(&page.clock, loader);
+}
+
+fn record_arrived_observation(page: &OpenPage, arrived: &crate::cdp::driver::ArrivedDocument) {
+    let loader = arrived
+        .loader
+        .as_deref()
+        .or(Some(PageEvents::loader_of(&arrived.response.request_id)));
+    record_navigation_observation(page, loader);
+}
+
 async fn settle_request(
     page: &OpenPage,
     reservation: Option<goodfetch_engine::ledger::Reservation>,
@@ -2403,6 +2432,7 @@ impl Pages {
         let Some(arrived) = arrival::arrived(page_id, arrived, events).await else {
             return Ok(Navigated { response: None });
         };
+        record_arrived_observation(&page, &arrived);
         Box::pin(self.finish_navigation(
             page_id,
             &page,
@@ -2605,6 +2635,7 @@ impl Pages {
             .await;
         if response.request_id != initial_request_id {
             let replacement_loader = PageEvents::loader_of(&response.request_id).to_owned();
+            record_navigation_observation(page, Some(&replacement_loader));
             read.set_loader(replacement_loader.clone());
             if let ConsentObserved::Detected { loader } = consent_observed {
                 *loader = Some(replacement_loader);
@@ -3582,6 +3613,7 @@ impl Pages {
         else {
             return Ok(());
         };
+        record_navigation_observation(page, Some(PageEvents::loader_of(&response.request_id)));
         record_scriptlets_for_url(page_id, page, &response.url, None).await;
         let block_plan = blocked::plan(&page.run, &page.driver, self.blocks.as_ref(), &response);
         let judging =
@@ -4053,9 +4085,10 @@ impl Pages {
             )
         })?;
         let answered = fields::answered(&answer, &params.fields, PAGE_READ.name)?;
-        let read = declared.read(answered.found, &answered.base_url);
+        let read = declared.read_at(answered.found, &answered.base_url, page.observed_at());
         Ok(PageRead {
             values: read.values,
+            value_transforms: read.transforms,
             unread: read.unread,
         })
     }

@@ -625,6 +625,16 @@ impl FetchTiers {
         origin: Option<goodfetch_protocol::foxhound::provenance::ResponseOrigin>,
     ) -> Result<PageId, Stop> {
         let ahead = self.read_ahead(run, hand_over).await;
+        let observed_at = match origin {
+            Some(goodfetch_protocol::foxhound::provenance::ResponseOrigin::ResponseRecording {
+                recorded_at,
+            }) => Some(recorded_at),
+            Some(goodfetch_protocol::foxhound::provenance::ResponseOrigin::ResponseCache {
+                fetched_at,
+                ..
+            }) => Some(fetched_at),
+            None => goodfetch_engine::response_recording::http_date_from_headers(&headers),
+        };
         let fetched = crate::driver::Fetched {
             url,
             status,
@@ -633,6 +643,7 @@ impl FetchTiers {
             unaccepted: None,
             certificate_exception: None,
             origin,
+            observed_at,
             forwarded: false,
             text: None,
             pass: None,
@@ -769,6 +780,7 @@ impl FetchTiers {
                 escalated,
                 certificate_exception,
                 fetched.origin,
+                fetched.observed_at,
                 fetched.forwarded,
             ),
             (redirects, deferred_cache, body_guard),
@@ -1066,6 +1078,7 @@ impl FetchTiers {
             unaccepted: None,
             certificate_exception: None,
             origin: None,
+            observed_at: None,
             forwarded: false,
             text: None,
             pass: None,
@@ -1320,7 +1333,7 @@ impl FetchTiers {
         page_id: &PageId,
         fields: &BTreeMap<String, PageField>,
     ) -> Option<Result<FieldsFound, CallError>> {
-        let Some((served, untouched)) = self.served.open_for_fields(page_id) else {
+        let Some((served, untouched, observed_at)) = self.served.open_for_fields(page_id) else {
             return self.browser_field_elements(page_id, fields).await;
         };
         let invalid =
@@ -1334,6 +1347,7 @@ impl FetchTiers {
                 read.map(|elements| FieldsFound {
                     base_url: served.base_url.as_str().to_owned(),
                     found: elements.into_iter().map(Found::One).collect(),
+                    observed_at,
                 })
                 .map_err(|refused| invalid(refused.to_string())),
             );
@@ -1342,7 +1356,11 @@ impl FetchTiers {
         let work = served.run.identity.metrics().counted_work().clone();
         let base_url = served.base_url.as_str().to_owned();
         let read = calls::on_tree(&served, move |tree| {
-            document::found(tree, &fields, &work).map(|found| FieldsFound { base_url, found })
+            document::found(tree, &fields, &work).map(|found| FieldsFound {
+                base_url,
+                found,
+                observed_at,
+            })
         })
         .await?;
         Some(read.map_err(invalid))
@@ -1373,11 +1391,13 @@ impl FetchTiers {
             Err(error) if error.code() == CLOSED.name => return None,
             Err(error) => return Some(Err(error)),
         };
+        let observed_at = pages.observed_at(page_id).await;
         Some(
             goodfetch_page::fields::answered(&answer, fields, CRAWL_START.name).map(|answered| {
                 FieldsFound {
                     base_url: answered.base_url,
                     found: answered.found,
+                    observed_at,
                 }
             }),
         )

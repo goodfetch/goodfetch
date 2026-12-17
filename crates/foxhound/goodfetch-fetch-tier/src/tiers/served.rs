@@ -523,10 +523,11 @@ impl Served {
         (tier, choice, hand_over): (&HttpTier, &TierChoice, &Arc<HandOver>),
         opened: Opened,
         (url, status, headers, body): (&Url, u16, crate::headers::Headers, Bytes),
-        (escalated, certificate_exception, origin, forwarded): (
+        (escalated, certificate_exception, origin, observed_at, forwarded): (
             Option<&'static str>,
             Option<CertificateExceptionMark>,
             Option<goodfetch_protocol::foxhound::provenance::ResponseOrigin>,
+            Option<std::time::SystemTime>,
             bool,
         ),
         (redirects, deferred_cache, body_guard): (
@@ -585,6 +586,7 @@ impl Served {
                 own: Some((response, body)),
                 certificate_exception,
                 origin,
+                observed_at,
                 forwarded,
                 hand_over: Arc::clone(hand_over),
                 redirects: redirects.into(),
@@ -726,12 +728,19 @@ impl Served {
     pub(super) fn open_for_fields(
         &self,
         page_id: &PageId,
-    ) -> Option<(Arc<ServedDocument>, Arc<untouched::Read>)> {
+    ) -> Option<(
+        Arc<ServedDocument>,
+        Arc<untouched::Read>,
+        Option<std::time::SystemTime>,
+    )> {
         let pages = lock(&self.pages);
-        pages
-            .open
-            .get(page_id)
-            .map(|page| (Arc::clone(&page.document), Arc::clone(&page.untouched)))
+        pages.open.get(page_id).map(|page| {
+            (
+                Arc::clone(&page.document),
+                Arc::clone(&page.untouched),
+                page.observed_at,
+            )
+        })
     }
 
     pub(super) fn replay_on(&self, page_id: &PageId, plan: Plan) {
@@ -1179,7 +1188,13 @@ impl Served {
     /// Puts the document `opened`, which a navigation of the served page
     /// `page_id` reached, in its old one's place, where `at` says in the
     /// page's history.
-    pub(in crate::tiers) fn navigated(&self, page_id: &PageId, opened: Opened, at: History) {
+    pub(in crate::tiers) fn navigated(
+        &self,
+        page_id: &PageId,
+        opened: Opened,
+        observed_at: Option<std::time::SystemTime>,
+        at: History,
+    ) {
         let super::decoding::OpenedParts {
             document,
             not_document,
@@ -1215,6 +1230,7 @@ impl Served {
         page.read = read;
         page.untouched = untouched;
         page.classified = Classified::NotRead;
+        page.observed_at = observed_at;
         pages.record_opened(page_id, encoding, links, use_signals);
     }
 
@@ -1601,6 +1617,7 @@ impl Served {
                 own: None,
                 certificate_exception: None,
                 origin: None,
+                observed_at: None,
                 forwarded: false,
                 hand_over,
                 redirects: Arc::from([]),
@@ -2054,6 +2071,8 @@ pub(in crate::tiers) struct ServedPage {
     /// The Response recording or Response cache that answered in place of
     /// the network (ADRs 0046 and 0105, issue 802).
     origin: Option<goodfetch_protocol::foxhound::provenance::ResponseOrigin>,
+    /// When the page's current document was originally observed, if known.
+    observed_at: Option<std::time::SystemTime>,
     /// Whether an HTTP or HTTPS forward proxy forwarded its crawl request's
     /// own document itself (ADR 0053).
     forwarded: bool,
@@ -2084,6 +2103,10 @@ impl ServedPage {
 
     pub(in crate::tiers) fn document(&self) -> &Arc<ServedDocument> {
         &self.document
+    }
+
+    pub(in crate::tiers) fn observed_at(&self) -> Option<std::time::SystemTime> {
+        self.observed_at
     }
 
     pub(super) fn status(&self) -> u16 {

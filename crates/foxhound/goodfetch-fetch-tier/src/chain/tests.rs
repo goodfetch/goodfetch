@@ -42,6 +42,7 @@ fn stub(content: &str) -> Fetched {
         unaccepted: None,
         certificate_exception: None,
         origin: None,
+        observed_at: None,
         forwarded: false,
         text: None,
         pass: None,
@@ -130,6 +131,7 @@ async fn conditional_revisit_304_ends_not_modified_with_zero_parses() {
         pass: None,
         forwarded: false,
         origin: None,
+        observed_at: None,
     };
     let hop = Hop {
         url: fetched.url.clone(),

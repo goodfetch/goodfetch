@@ -78,8 +78,8 @@ pub use document::{
     Matched, SelectorInvalid, check_fields, check_selector, check_xpath, value_locators,
 };
 pub use driver::{
-    Body, CallFailure, FetchBounds, FetchFailure, Fetched, Finishing, Hop, Reuse, Sending, Sent,
-    Transport, TransportFailure, fetch,
+    Body, CallFailure, FetchBounds, FetchFailure, Fetched, Finishing, Hop, ObservationTime, Reuse,
+    Sending, Sent, Transport, TransportFailure, fetch,
 };
 pub use gate::{
     BrowserChain, BrowserStop, ChainHop, ConditionalRevisit, FetchAdmission, HandOver, HopAnswer,

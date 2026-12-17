@@ -50,6 +50,7 @@ pub(crate) fn parts(
             recovery: crate::page_owner::PageRecovery::default(),
             challenge: crate::page_owner::PageChallenge::default(),
             wall_ask: crate::wall_state::WallAskSlot::default(),
+            observed_document: crate::page_owner::ObservedDocument::default(),
         },
         tasks: run.clone(),
     }
@@ -208,4 +209,246 @@ fn closing_a_page_clears_its_consent_wall_and_tears_down_events_dialogs_and_rout
         "closed page must clear pending Consent first-pass state"
     );
     assert!(owner_removed, "closed page must be removed from PageOwners");
+}
+
+/// Regression for #4900 (R3): `PageOwner::observed_at` lazily syncs across
+/// unsent/click/JS/popup/post-pause/non-Fetch (`about:blank`) navigations
+/// whenever `PageEvents::document_loader()` advances, while repeated
+/// `record_navigation_observation` calls on the same loader remain idempotent
+/// (e.g. `recovery_ladder`'s `allow_current_page`) and `replace_request` /
+/// `clear_for_release` clear `observed_document`.
+#[test]
+fn observed_at_tracks_unsent_navigations_non_fetch_commits_and_same_loader_idempotency() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use goodfetch_engine::clock::Clock;
+
+    use crate::cdp::driver::replay::{FRAME, event};
+    use crate::interception::NavigationObservation;
+    use crate::interception::tests::hold_serving_with_state;
+
+    fn frame_navigated(loader_id: &str, url: &str) -> Value {
+        event(
+            "Page.frameNavigated",
+            json!({
+                "frame": {
+                    "id": FRAME,
+                    "loaderId": loader_id,
+                    "url": url,
+                    "domainAndRegistry": "shop.test",
+                    "securityOrigin": "https://shop.test",
+                    "mimeType": "text/html",
+                    "secureContextType": "Secure",
+                    "crossOriginIsolatedContextType": "NotIsolated",
+                    "gatedAPIFeatures": [],
+                },
+                "type": "Navigation",
+            }),
+        )
+    }
+
+    async fn wait_for_loader(page: &PageOwner, expected: &str) {
+        for _ in 0..200 {
+            if page.events().document_loader().as_deref() == Some(expected) {
+                return;
+            }
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        panic!(
+            "timed out waiting for document_loader={expected}, got {:?}",
+            page.events().document_loader()
+        );
+    }
+
+    let t1 = UNIX_EPOCH + Duration::from_mins(29_500_000);
+    let t2 = t1 + Duration::from_secs(3_600);
+    let live_now = t1 + Duration::from_hours(24);
+    let page_id = PageId("page-obs-r3".to_owned());
+
+    runtime().block_on(async {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "deterministic observation-time test on Clock::paused() (ADRs 0059 and 0123)"
+        )]
+        let clock = Clock::paused(live_now);
+        let env = TestEnv::new();
+        let (live, mut engine): (LiveRun, Served) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let cell = Arc::new(watch::Sender::new(page_id.clone()));
+        let session_interception = session_side();
+        let (interception, state) =
+            hold_serving_with_state(&cell.subscribe(), &session_interception);
+        let page_parts = parts(
+            (&cell, &driver, &live),
+            &Dialogs::default(),
+            (started(cell.subscribe(), &driver, &live), interception),
+        );
+
+        let body = async {
+            let session = TaskOwner::root(BlockingPolicy::Inline);
+            let page = PageOwner::start(
+                (&session, session.child()),
+                &tracing::Span::none(),
+                (page_parts, GestureOrder::new().0),
+                page_closed(&page_id),
+                &Metrics::default(),
+            );
+
+            // Before any committed document, observed_at is None.
+            assert_eq!(page.observed_at(&clock), None);
+
+            // 1. Initial `goto` dated `T1` (`loader-1`).
+            state.note_navigation_observation(Some("loader-1"), NavigationObservation::At(t1));
+            assert!(
+                played
+                    .send(&[frame_navigated("loader-1", "https://shop.test/list")])
+                    .await
+            );
+            wait_for_loader(&page, "loader-1").await;
+            page.record_navigation_observation(&clock, Some("loader-1"));
+            assert_eq!(page.observed_at(&clock), Some(t1));
+
+            // 2. Same-loader re-record (`allow_current_page`) is idempotent (must not clobber T1 with live_now).
+            page.record_navigation_observation(&clock, Some("loader-1"));
+            assert_eq!(
+                page.observed_at(&clock),
+                Some(t1),
+                "re-recording the same loader must keep T1 intact"
+            );
+
+            // 3. Unsent navigation (click/JS/popup) to undated recorded page (`Unknown`, `loader-2`).
+            state.note_navigation_observation(Some("loader-2"), NavigationObservation::Unknown);
+            assert!(
+                played
+                    .send(&[frame_navigated("loader-2", "https://shop.test/undated")])
+                    .await
+            );
+            wait_for_loader(&page, "loader-2").await;
+            assert_eq!(
+                page.observed_at(&clock),
+                None,
+                "unsent navigation to undated recording must sync to None instead of leaking T1"
+            );
+            // Subsequent `judge_unjudged_once` record for `loader-2` is idempotent.
+            page.record_navigation_observation(&clock, Some("loader-2"));
+            assert_eq!(page.observed_at(&clock), None);
+
+            // 4. Unsent navigation to a second dated page (`T2`, `loader-3`) recorded by `judge_unjudged_once`.
+            state.note_navigation_observation(Some("loader-3"), NavigationObservation::At(t2));
+            assert!(
+                played
+                    .send(&[frame_navigated("loader-3", "https://shop.test/item-2")])
+                    .await
+            );
+            wait_for_loader(&page, "loader-3").await;
+            page.record_navigation_observation(&clock, Some("loader-3"));
+            assert_eq!(page.observed_at(&clock), Some(t2));
+
+            // 5. Unsent navigation to live URL (`Live`, `loader-4`).
+            assert!(
+                played
+                    .send(&[frame_navigated("loader-4", "https://shop.test/live")])
+                    .await
+            );
+            wait_for_loader(&page, "loader-4").await;
+            let live_4 = page
+                .observed_at(&clock)
+                .expect("live unsent navigation must resolve via clock");
+            assert!(
+                live_4 >= live_now && live_4 < live_now + Duration::from_secs(60),
+                "live unsent navigation observation {live_4:?} should be near {live_now:?}"
+            );
+
+            // 6. Dated load (`T1`, `loader-5`) followed by non-Fetch commit (`about:blank`, `loader-6`).
+            state.note_navigation_observation(Some("loader-5"), NavigationObservation::At(t1));
+            assert!(
+                played
+                    .send(&[frame_navigated("loader-5", "https://shop.test/cached")])
+                    .await
+            );
+            wait_for_loader(&page, "loader-5").await;
+            assert_eq!(page.observed_at(&clock), Some(t1));
+
+            assert!(
+                played
+                    .send(&[frame_navigated("loader-6", "about:blank")])
+                    .await
+            );
+            wait_for_loader(&page, "loader-6").await;
+            let live_6 = page
+                .observed_at(&clock)
+                .expect("non-Fetch commit after dated load must resolve via clock");
+            assert!(
+                live_6 >= live_now && live_6 < live_now + Duration::from_secs(60),
+                "non-Fetch commit after dated load must not inherit T1: got {live_6:?}"
+            );
+
+            // 7. Fast JS / `<meta refresh>` redirect (`loader-r1` -> `loader-r2` dated, and
+            //    `loader-u1` -> `loader-u2` undated): interception serves `L2` BEFORE
+            //    `record_navigation_observation(L1)` runs; `L1` must NOT steal `L2`'s observation.
+            state.note_navigation_observation(Some("loader-r1"), NavigationObservation::At(t1));
+            state.note_navigation_observation(Some("loader-r2"), NavigationObservation::At(t2));
+            assert!(
+                played
+                    .send(&[frame_navigated("loader-r1", "https://shop.test/redirect-src")])
+                    .await
+            );
+            wait_for_loader(&page, "loader-r1").await;
+            page.record_navigation_observation(&clock, Some("loader-r1"));
+            assert_eq!(page.observed_at(&clock), Some(t1));
+            assert!(
+                played
+                    .send(&[frame_navigated("loader-r2", "https://shop.test/redirect-dst")])
+                    .await
+            );
+            wait_for_loader(&page, "loader-r2").await;
+            assert_eq!(
+                page.observed_at(&clock),
+                Some(t2),
+                "fast redirect L1 must not steal dated L2's observation or leak replay wall clock"
+            );
+
+            state.note_navigation_observation(Some("loader-u1"), NavigationObservation::At(t1));
+            state.note_navigation_observation(Some("loader-u2"), NavigationObservation::Unknown);
+            page.record_navigation_observation(&clock, Some("loader-u1"));
+            assert_eq!(page.parts.request.observed_document.0.lock().1, Some(t1));
+            assert!(
+                played
+                    .send(&[frame_navigated("loader-u2", "https://shop.test/redirect-undated")])
+                    .await
+            );
+            wait_for_loader(&page, "loader-u2").await;
+            assert_eq!(
+                page.observed_at(&clock),
+                None,
+                "fast redirect L1 must not steal undated L2's Unknown observation or leak replay wall clock"
+            );
+
+            // 8. Request replacement & release reset observed_document.
+            page.request_part()
+                .replace_request(PageId("page-obs-reused".to_owned()));
+            let after_replace = page
+                .observed_at(&clock)
+                .expect("reused page syncs current document loader via clock");
+            assert!(
+                after_replace >= live_now && after_replace < live_now + Duration::from_secs(60)
+            );
+            page.clear_for_release();
+            assert_eq!(page.parts.request.observed_document.0.lock().0, None);
+            assert_eq!(page.parts.request.observed_document.0.lock().1, None);
+
+            session.stop().await;
+        };
+
+        tokio::select! {
+            biased;
+            () = body => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        }
+        drop(live);
+        drop((driver, played));
+        tokio::join!(engine, connection);
+    });
 }

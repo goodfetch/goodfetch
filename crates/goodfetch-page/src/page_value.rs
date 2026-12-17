@@ -581,6 +581,20 @@ pub trait BrowserPages: Send + Sync {
         operation: &'static str,
     ) -> Opening<'a, Result<Option<serde_json::Value>, CallError>>;
 
+    /// The original observation time of `page_id`'s current document, if
+    /// known (for localized date/date-time field evidence; ADR 0123); `None`
+    /// when unavailable or once the page closed.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future loses only what it reads.
+    fn observed_at<'a>(
+        &'a self,
+        _page_id: &'a PageId,
+    ) -> Opening<'a, Option<std::time::SystemTime>> {
+        Box::pin(std::future::ready(None))
+    }
+
     /// The formats `request` names of the page `page_id`, as `page.formats`
     /// answers them: a browser page's, or a page a fetch tier serves from a
     /// document ([`HandlerPages::document`]); what a code-free crawl reads
@@ -700,6 +714,17 @@ pub struct EngineFetch {
     pub reuse: ReleaseOptions,
 }
 
+/// When a [`BrowserPages::fetch`] response was originally observed (ADR 0123):
+/// live (captured from the Run's clock), preserved from a Response recording,
+/// or explicitly unknown (e.g. a WARC entry lacking a date).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FetchObservation {
+    #[default]
+    Live,
+    At(std::time::SystemTime),
+    Unknown,
+}
+
 /// What [`BrowserPages::fetch`] answers: the response head and its body,
 /// its content codings decoded by the browser.
 #[derive(Debug)]
@@ -715,6 +740,8 @@ pub struct EngineFetched {
     /// Whether an HTTP or HTTPS forward proxy forwarded this response itself
     /// (an `http:` URL not bypassed by `proxy.bypass` and not over SOCKS).
     pub forwarded: bool,
+    /// When the response was originally observed (ADR 0123).
+    pub observation: FetchObservation,
 }
 
 /// Driver backing a [`PendingBody`], owned by `pages` so `page_value` stays

@@ -50,7 +50,7 @@ use std::sync::Arc;
 
 use crate::sync::{Mutex, MutexGuard};
 
-use goodfetch_dataset::Checked;
+use goodfetch_dataset::{Checked, StagedRecords};
 use goodfetch_engine::CallError;
 use goodfetch_engine::admission::Keys;
 use goodfetch_engine::settings::catalog_default;
@@ -127,9 +127,12 @@ struct Entry {
     /// each with its URL, as they answered when staged.
     suspected: Vec<(String, String)>,
     records: Checked,
+    /// Per-staged-Record field evidence, 1:1 with `records.records()`: `Some`
+    /// for Records staged by a code-free extract, `None` for handler pushes
+    /// (ADR 0123, #4898).
+    record_fields: Vec<Option<FieldsRead>>,
     writes: Vec<StagedWrite>,
     fetched: Fetched,
-    fields: FieldsRead,
     /// How many declared Effects' bodies run in it.
     effects: u32,
     /// The page this attempt's handler is currently running on, if any.
@@ -145,9 +148,9 @@ impl Entry {
             staged: Arc::default(),
             suspected: Vec::new(),
             records: Checked::default(),
+            record_fields: Vec::new(),
             writes: Vec::new(),
             fetched: Fetched::default(),
-            fields: FieldsRead::default(),
             effects: 0,
             active_page: None,
         }
@@ -250,6 +253,27 @@ impl SetAside {
         &mut self.0.records
     }
 
+    /// Takes the staged Records together with their 1:1 per-Record field
+    /// evidence for in-place `before_record_commit` Hook processing without
+    /// copying Record data (ADR 0104, ADR 0123, #4898).
+    pub(crate) fn take_staged_with_fields(&mut self) -> (StagedRecords, Vec<Option<FieldsRead>>) {
+        let staged = self.0.records.take_staged();
+        let fields = std::mem::take(&mut self.0.record_fields);
+        (staged, fields)
+    }
+
+    /// Restores the kept staged Records together with their 1:1 per-Record
+    /// field evidence after `before_record_commit` Hook processing.
+    pub(crate) fn restore_staged_with_fields(
+        &mut self,
+        staged: StagedRecords,
+        fields: Vec<Option<FieldsRead>>,
+    ) {
+        debug_assert_eq!(staged.len(), fields.len());
+        self.0.records.restore_staged(staged);
+        self.0.record_fields = fields;
+    }
+
     /// The Frontier identities of the requests the attempt staged.
     pub(crate) fn enqueues(&self) -> BTreeSet<String> {
         enqueues_of(&self.0.staged)
@@ -262,9 +286,9 @@ pub(crate) struct Staged {
     admitted: Vec<Admitted>,
     suspected: Vec<(String, String)>,
     records: Checked,
+    record_fields: Vec<Option<FieldsRead>>,
     writes: Vec<StagedWrite>,
     fetched: Fetched,
-    fields: FieldsRead,
 }
 
 /// What a commit admitted of what its attempt staged: the Key-value store
@@ -360,14 +384,10 @@ impl Staged {
         &self.fetched
     }
 
-    /// What the attempt read of its page's fields.
-    pub(crate) fn fields(&self) -> &FieldsRead {
-        &self.fields
-    }
-
-    /// The Records the attempt pushed, in order.
-    pub(crate) fn records(self) -> Checked {
-        self.records
+    /// The Records the attempt pushed, in order, together with each staged
+    /// Record's scoped field evidence (1:1 with `records.records()`).
+    pub(crate) fn into_records(self) -> (Checked, Vec<Option<FieldsRead>>) {
+        (self.records, self.record_fields)
     }
 
     /// The staged Records held in this attempt's staging, read without
@@ -581,9 +601,9 @@ impl Staging {
                 admitted: entry.admitted,
                 suspected: entry.suspected,
                 records: entry.records,
+                record_fields: entry.record_fields,
                 writes: entry.writes,
                 fetched: entry.fetched,
-                fields: entry.fields,
             })
             .unwrap_or_default()
     }
@@ -624,14 +644,6 @@ impl Staging {
         }
     }
 
-    /// Notes what `attempt` read of its page's fields, in place of what an
-    /// earlier run of it noted; nothing once the attempt ended.
-    pub(crate) fn fields_read(&self, attempt: AttemptKey<&str>, fields: FieldsRead) {
-        if let Some(entry) = self.entries().get_mut(&attempt.owned()) {
-            entry.fields = fields;
-        }
-    }
-
     /// The robots.txt mark the attempt of `work_item` under `lease_epoch`
     /// noted, if any.
     pub(crate) fn robots_txt(&self, work_item: &str, lease_epoch: u64) -> Option<RobotsTxtMark> {
@@ -640,15 +652,14 @@ impl Staging {
             .and_then(|entry| entry.fetched.robots_txt)
     }
 
-    /// Stages `records`, as their Datasets checked them, with the attempt of
-    /// `work_item` under `lease_epoch`, after those it staged before:
-    /// `None` once the attempt ended, or the refusal of a declared
-    /// Effect's body.
-    pub(crate) fn push(
+    /// Stages `records` with optional scoped field evidence `fields` attached
+    /// to each accepted staged Record in `records` (ADR 0123, #4898).
+    pub(crate) fn push_with_fields(
         &self,
         work_item: &str,
         lease_epoch: u64,
         records: Checked,
+        fields: Option<FieldsRead>,
     ) -> Option<Result<(), CallError>> {
         let mut entries = self.entries();
         let entry = entries.get_mut(&AttemptKey::new(work_item.to_owned(), lease_epoch))?;
@@ -658,7 +669,19 @@ impl Staging {
                 lease_epoch,
             ))));
         }
+        let added = records.records().len();
         entry.records.append(records);
+        match added {
+            0 => {}
+            1 => entry.record_fields.push(fields),
+            count => {
+                entry.record_fields.reserve(count);
+                for _ in 1..count {
+                    entry.record_fields.push(fields.clone());
+                }
+                entry.record_fields.push(fields);
+            }
+        }
         Some(Ok(()))
     }
 

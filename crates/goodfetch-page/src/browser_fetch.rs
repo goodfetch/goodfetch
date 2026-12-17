@@ -78,7 +78,7 @@ use crate::cdp::{
 };
 use crate::errors::{Call, gate_refused, network_error};
 use crate::interception::{EngineRequest, EngineRequests, Overrides, authentication};
-use crate::page_value::{Navigation, NavigationKind, Permit};
+use crate::page_value::{FetchObservation, Navigation, NavigationKind, Permit};
 use crate::paused_body::{declared_within_limits, streamed};
 use crate::placeholders::Placeholders;
 use crate::proxy::{self, PROXY_STATUS, ProxyPermit};
@@ -485,14 +485,32 @@ fn cut_body(response: &PageResponse, bytes: &[u8]) -> Body {
 
 /// `response`, whose body broke off after `bytes`, decoded.
 fn cut(response: PageResponse, bytes: &[u8]) -> Fetched {
+    cut_with_observation(response, bytes, FetchObservation::Live)
+}
+
+/// `response`, whose body broke off after `bytes`, decoded, preserving
+/// `observation` (ADR 0123).
+fn cut_with_observation(
+    response: PageResponse,
+    bytes: &[u8],
+    observation: FetchObservation,
+) -> Fetched {
     let body = cut_body(&response, bytes);
-    Fetched { response, body }
+    Fetched {
+        response,
+        body,
+        observation,
+    }
 }
 
 /// `response`, whose body broke off after `received` decoded bytes.
 fn cut_count(response: PageResponse, received: u64) -> Fetched {
     let body = cut_body_bytes(&response, received);
-    Fetched { response, body }
+    Fetched {
+        response,
+        body,
+        observation: FetchObservation::Live,
+    }
 }
 
 /// One request, as its caller gives it.
@@ -543,6 +561,7 @@ pub(crate) enum BodyRead {
 pub(crate) struct Fetched {
     pub(crate) response: PageResponse,
     pub(crate) body: Body,
+    pub(crate) observation: FetchObservation,
 }
 
 /// A response's body, as it arrived.
@@ -1363,6 +1382,7 @@ impl<'a> Load<'a> {
             FollowOutcome::Ready(Fetched {
                 response,
                 body: Body::Whole(bytes),
+                observation: FetchObservation::Live,
             })
         })
     }
@@ -1606,12 +1626,18 @@ impl<'a> Load<'a> {
                 Source::RecordedCut(served) => {
                     let response = self.recorded_response(current_url.as_str(), &served.head);
                     self.fail(paused.id(), AbortReason::Aborted).await;
-                    return Ok(cut(response, &served.body));
+                    return Ok(cut_with_observation(
+                        response,
+                        &served.body,
+                        FetchObservation::Unknown,
+                    ));
                 }
                 Source::Recorded {
                     served,
                     recorded_at,
                 } => {
+                    let observation =
+                        recorded_at.map_or(FetchObservation::Unknown, FetchObservation::At);
                     let response = self.recorded_response(current_url.as_str(), &served.head);
                     if let Some(trace) = self.sender.trace().filter(|t| t.logs_provenance()) {
                         let mut origin = serde_json::json!({ "kind": "response_recording" });
@@ -1637,6 +1663,7 @@ impl<'a> Load<'a> {
                             paused.id(),
                             &response,
                             &current_url,
+                            observation,
                             ReplayRequest {
                                 method: &mut method,
                                 headers: &mut headers,
@@ -1653,7 +1680,8 @@ impl<'a> Load<'a> {
                             ReplayStep::Stop(fetched) => return Ok(fetched),
                         }
                     }
-                    let fetched = self.decode_recorded(response, &served.head, &served.body);
+                    let fetched =
+                        self.decode_recorded(response, &served.head, &served.body, observation);
                     self.fail(paused.id(), AbortReason::Aborted).await;
                     return fetched;
                 }
@@ -1672,6 +1700,7 @@ impl<'a> Load<'a> {
         id: &PausedId,
         response: &PageResponse,
         current_url: &url::Url,
+        observation: FetchObservation,
         request: ReplayRequest<'_>,
     ) -> Result<Option<ReplayStep>, CallError> {
         let ReplayRequest {
@@ -1691,6 +1720,7 @@ impl<'a> Load<'a> {
             return Ok(Some(ReplayStep::Stop(Fetched {
                 response: response.clone(),
                 body: Body::Whole(Vec::new()),
+                observation,
             })));
         }
         if followed >= self.request.max_redirects {
@@ -1728,6 +1758,7 @@ impl<'a> Load<'a> {
         response: PageResponse,
         head: &ResponseHead,
         raw: &[u8],
+        observation: FetchObservation,
     ) -> Result<Fetched, CallError> {
         declared_within_limits(&response.url, &response.headers, &self.request.limits)?;
         let codings = head
@@ -1740,6 +1771,7 @@ impl<'a> Load<'a> {
             Ok(decoded) => Ok(Fetched {
                 response,
                 body: Body::Whole(decoded),
+                observation,
             }),
             Err(BodyFailure::Limit(exceeded)) => Err(exceeded.error()),
             Err(BodyFailure::Corrupt) => Err(network_error(
@@ -1750,7 +1782,7 @@ impl<'a> Load<'a> {
                 &response.url,
                 "net::ERR_ZSTD_WINDOW_SIZE_TOO_BIG",
             )),
-            Err(BodyFailure::Cut) => Ok(cut(response, raw)),
+            Err(BodyFailure::Cut) => Ok(cut_with_observation(response, raw, observation)),
         }
     }
 
@@ -1852,6 +1884,7 @@ impl<'a> Load<'a> {
             return Some(Ok(FollowOutcome::Ready(Fetched {
                 response,
                 body: Body::Whole(Vec::new()),
+                observation: FetchObservation::Live,
             })));
         }
         if followed >= self.request.max_redirects {
@@ -2015,6 +2048,7 @@ impl<'a> Load<'a> {
                 Ok(Fetched {
                     response,
                     body: Body::Whole(Vec::new()),
+                    observation: FetchObservation::Live,
                 })
             }
             Some(response) if cut_after_sent_on(error) => {
@@ -2051,6 +2085,7 @@ impl<'a> Load<'a> {
         Fetched {
             response,
             body: Body::Whole(bytes),
+            observation: FetchObservation::Live,
         }
     }
 
@@ -3840,6 +3875,168 @@ mod tests {
         });
     }
 
+    /// Regression for #4900 (R4 B1): `browser_fetch::open` during WARC replay
+    /// preserves `recorded_at` as `FetchObservation::At(recorded_at)` on dated
+    /// entries (both 200 and `max_redirects: 0` 302 responses) and
+    /// `FetchObservation::Unknown` on undated entries, never falling back to
+    /// `FetchObservation::Live`.
+    #[test]
+    fn replay_open_preserves_dated_and_undated_warc_observation() {
+        use std::sync::Arc;
+
+        use bytes::Bytes;
+        use goodfetch_engine::mask::Masks;
+        use goodfetch_engine::response_cache::{Caching, ResponseSource};
+        use goodfetch_engine::response_recording::{Replayed, http_date_from_headers};
+        use goodfetch_test_support::{TestEnv, runtime};
+        use serde_json::json;
+
+        use crate::interception::tests::engine_requests_with_caching;
+        use crate::live_run::LiveRun;
+        use crate::page_value::FetchObservation;
+
+        let dated_header = "Sat, 10 Jan 2026 08:30:00 GMT";
+        let expected_dated =
+            http_date_from_headers(&[("Date".to_owned(), dated_header.to_owned())]).unwrap();
+
+        runtime().block_on(async {
+            let env = TestEnv::new();
+            let (live, mut engine) = LiveRun::start(&env).await;
+            let replayed = Arc::new(
+                Replayed::empty(Masks::new())
+                    .with_saved_document(
+                        &url::Url::parse("https://replay.test/dated").unwrap(),
+                        200,
+                        vec![
+                            ("content-type".to_owned(), "text/html".to_owned()),
+                            ("date".to_owned(), dated_header.to_owned()),
+                        ],
+                        Bytes::from_static(b"<p>dated</p>"),
+                    )
+                    .with_saved_document(
+                        &url::Url::parse("https://replay.test/undated").unwrap(),
+                        200,
+                        vec![("content-type".to_owned(), "text/html".to_owned())],
+                        Bytes::from_static(b"<p>undated</p>"),
+                    )
+                    .with_saved_document(
+                        &url::Url::parse("https://replay.test/redir").unwrap(),
+                        302,
+                        vec![
+                            ("location".to_owned(), "/dated".to_owned()),
+                            ("date".to_owned(), dated_header.to_owned()),
+                        ],
+                        Bytes::new(),
+                    ),
+            );
+            let caching = Caching::of(
+                ResponseSource::default().recording(replayed),
+                "test",
+                live.run.identity.id().clone(),
+                live.run.identity.clock(),
+            );
+            let sender = engine_requests_with_caching(caching);
+
+            let open_replayed = |url: &'static str, max_redirects: u32| {
+                let sender = sender.clone();
+                async move {
+                    let ((connection, conn_driver), mut played) = replay::connected();
+                    let driver = PageDriver::played(connection);
+                    let reading = driver.reading(None);
+                    let request = Request {
+                        url,
+                        method: None,
+                        headers: None,
+                        post_data: None,
+                        max_redirects,
+                        option: "fetch.redirect.max",
+                        limits: Limits::default(),
+                        read: BodyRead::Whole,
+                        placeholders: None,
+                        observer: None,
+                    };
+                    let mut document_continued = false;
+                    let mut isolated = false;
+                    let (opened, (), ()) = tokio::join!(
+                        async {
+                            let res = open(
+                                &driver,
+                                &mut document_continued,
+                                &mut isolated,
+                                &sender,
+                                &request,
+                            )
+                            .await
+                            .expect("replayed browser_fetch::open must succeed");
+                            drop(driver);
+                            res
+                        },
+                        async {
+                            loop {
+                                let cmd = played.command().await;
+                                let method = cmd["method"].as_str().unwrap_or_default();
+                                if method == "Page.navigate" {
+                                    played
+                                        .send(&[
+                                            replay::answer(
+                                                &cmd,
+                                                json!({ "frameId": replay::FRAME, "loaderId": "l-rec" }),
+                                            ),
+                                            request_paused_event("pause-rec", "net-rec", url),
+                                        ])
+                                        .await;
+                                    continue;
+                                }
+                                played.send(&[replay::answer(&cmd, json!({}))]).await;
+                                if method == "Fetch.failRequest" {
+                                    break;
+                                }
+                            }
+                            played.hold().await;
+                        },
+                        async {
+                            let _ = tokio::join!(conn_driver.run(), reading);
+                        },
+                    );
+                    opened
+                }
+            };
+
+            let run_case = async {
+                let Opened::Ready { fetched: dated, .. } =
+                    open_replayed("https://replay.test/dated", 5).await
+                else {
+                    panic!("dated WARC replay must return Opened::Ready");
+                };
+                assert_eq!(dated.observation, FetchObservation::At(expected_dated));
+
+                let Opened::Ready {
+                    fetched: undated, ..
+                } = open_replayed("https://replay.test/undated", 5).await
+                else {
+                    panic!("undated WARC replay must return Opened::Ready");
+                };
+                assert_eq!(undated.observation, FetchObservation::Unknown);
+
+                let Opened::Ready { fetched: redir, .. } =
+                    open_replayed("https://replay.test/redir", 0).await
+                else {
+                    panic!("dated 302 WARC replay with max_redirects=0 must return Opened::Ready");
+                };
+                assert_eq!(redir.response.status, 302);
+                assert_eq!(redir.observation, FetchObservation::At(expected_dated));
+            };
+
+            tokio::select! {
+                biased;
+                () = run_case => {}
+                () = &mut engine => panic!("engine ended before test"),
+            }
+            drop(live);
+            engine.await;
+        });
+    }
+
     /// `send_tracking` keeps `sent_any_hop == false` when a `NavigationGate`
     /// denies admission or when the mandatory proxy store fails to open, and
     /// refuses a non-HTTP(S) redirect (`file://`) unsent with `egress_refused`
@@ -4394,7 +4591,6 @@ mod tests {
             engine.await;
         });
     }
-
     /// `Load::admit_hop` rechecks `LeaseCheck` after awaiting a site Permit
     /// (both on hop 1 and on redirect hops) so an expired attempt never sends,
     /// and `send_tracking` honors the passed remaining navigation `Deadline`

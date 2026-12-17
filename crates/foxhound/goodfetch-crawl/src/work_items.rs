@@ -28,7 +28,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use goodfetch_counted_work::CountedWork;
-use goodfetch_dataset::{Checked, Committing};
+use goodfetch_dataset::{Checked, Committing, StagedRecords};
 use goodfetch_engine::admission::Waiting;
 use goodfetch_engine::mask::Masks;
 use goodfetch_engine::run_state::{BatchRows, BatchWriter, RunStateTables, run_row};
@@ -44,6 +44,7 @@ use goodfetch_protocol::foxhound::outcomes::{
 };
 use goodfetch_protocol::foxhound::provenance::{
     CertificateExceptionMark, EncodingProvenance, RecordProvenance, RobotsTxtMark, TierProvenance,
+    pointer_matches_any_field,
 };
 use goodfetch_protocol::foxhound::report::{SitemapReport, SourceReport};
 use goodfetch_protocol::page::read::{TransformProvenance, UnreadField};
@@ -1008,14 +1009,37 @@ pub(crate) struct FieldsRead {
     pub(crate) unread: Vec<UnreadField>,
 }
 
+impl FieldsRead {
+    /// Returns the subset of field-level evidence whose JSON Pointer addresses
+    /// one of the top-level field names in `declared`, preserving order
+    /// (ADR 0123, #4898).
+    #[must_use]
+    pub(crate) fn scoped_to(&self, declared: &[String]) -> Self {
+        Self {
+            value_transforms: self
+                .value_transforms
+                .iter()
+                .filter(|entry| pointer_matches_any_field(&entry.field, declared))
+                .cloned()
+                .collect(),
+            unread: self
+                .unread
+                .iter()
+                .filter(|entry| pointer_matches_any_field(&entry.field, declared))
+                .cloned()
+                .collect(),
+        }
+    }
+}
+
 /// What an attempt commits: its Records, how its run fetched its
-/// document, what it read of its page's fields, the masks that hold the
-/// values its Run resolved, and when it ended.
-#[derive(Clone, Copy, Debug)]
+/// document, per-Record scoped field evidence (1:1 with `records.records()`),
+/// the masks that hold the values its Run resolved, and when it ended.
+#[derive(Debug)]
 pub(crate) struct Committed<'a> {
-    pub(crate) records: &'a Checked,
+    pub(crate) records: &'a mut Checked,
     pub(crate) fetched: &'a Fetched,
-    pub(crate) fields: &'a FieldsRead,
+    pub(crate) record_fields: &'a [Option<FieldsRead>],
     pub(crate) masks: &'a Masks,
     pub(crate) ended_at: SystemTime,
     /// Each request the attempt staged that the commit did not add.
@@ -1113,14 +1137,14 @@ pub(crate) fn commit_counting(
     connection: &Connection,
     id: &str,
     lease_epoch: u64,
-    committed: Committed<'_>,
+    mut committed: Committed<'_>,
     changed: &mut Changed,
 ) -> rusqlite::Result<Option<u64>> {
     if !still_leased(connection, AttemptKey::new(id, lease_epoch))? {
         return Ok(None);
     }
     let (counted, record_bytes) = if committed.keeps_records {
-        commit_records(connection, id, committed)?
+        commit_records(connection, id, &mut committed)?
     } else {
         (Vec::new(), 0)
     };
@@ -1169,41 +1193,125 @@ pub(crate) fn commit_counting(
     Ok(Some(record_bytes))
 }
 
-/// Commits the attempt `id`'s Records, each numbered in its Dataset and
-/// naming its Provenance: its request, how its document was fetched and
-/// the Clean-up rules the Run holds to, under the Run's masks, counted in
-/// `work` and indexed for search when `indexes_records`; answers what each
-/// Dataset counted and the accepted Record row bytes written.
-fn commit_records(
-    connection: &Connection,
+/// Merges per-Dataset commit/drop/rejection counts from `incoming` into
+/// `target`, preserving first-seen Dataset order.
+fn merge_dataset_records(target: &mut Vec<DatasetRecords>, incoming: Vec<DatasetRecords>) {
+    for part in incoming {
+        match target
+            .iter_mut()
+            .find(|existing| existing.dataset == part.dataset)
+        {
+            Some(existing) => {
+                existing.committed += part.committed;
+                existing.dropped += part.dropped;
+                existing.rejected += part.rejected;
+                for (reason, count) in part.dropped_by_reason {
+                    *existing.dropped_by_reason.entry(reason).or_insert(0) += count;
+                }
+            }
+            None => target.push(part),
+        }
+    }
+}
+
+/// Builds a [`RecordProvenance`] from shared request facts and optional
+/// per-Record scoped field evidence.
+fn build_provenance(
     id: &str,
-    committed: Committed<'_>,
-) -> rusqlite::Result<(Vec<DatasetRecords>, u64)> {
-    let url = url_of(connection, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-    let clean_up_rules = committed.clean_up_rules.digest(connection)?;
-    let provenance = RecordProvenance {
+    fetched: &Fetched,
+    clean_up_rules: Option<String>,
+    fields: Option<&FieldsRead>,
+) -> RecordProvenance {
+    RecordProvenance {
         request_id: id.to_owned(),
-        tier: committed.fetched.tier.clone(),
-        encoding: committed.fetched.encoding.clone(),
-        origin: committed.fetched.origin.clone(),
+        tier: fetched.tier.clone(),
+        encoding: fetched.encoding.clone(),
+        origin: fetched.origin.clone(),
         clean_up_rules,
         wall: None,
         payment: None,
-        certificate_exception: committed.fetched.certificate_exception.clone(),
-        robots_txt: committed.fetched.robots_txt,
-        value_transforms: committed.fields.value_transforms.clone(),
-        unread_fields: committed.fields.unread.clone(),
-    };
-    let committing = Committing {
-        request_id: id,
-        url: &url,
-        at: &committed.ended_at,
-        provenance: &provenance,
-        masks: committed.masks,
-        work: committed.work,
-        index: committed.indexes_records,
-    };
-    committing.commit_counting(connection, committed.records)
+        certificate_exception: fetched.certificate_exception.clone(),
+        robots_txt: fetched.robots_txt,
+        value_transforms: fields
+            .map(|read| read.value_transforms.clone())
+            .unwrap_or_default(),
+        unread_fields: fields.map(|read| read.unread.clone()).unwrap_or_default(),
+    }
+}
+
+/// Commits the attempt `id`'s Records, each numbered in its Dataset and
+/// naming its Provenance: its request, how its document was fetched, the
+/// Clean-up rules the Run holds to, and only the field evidence of its own
+/// extract, under the Run's masks, counted in `work` and indexed for search
+/// when `indexes_records`; answers what each Dataset counted and the accepted
+/// Record row bytes written.
+fn commit_records(
+    connection: &Connection,
+    id: &str,
+    committed: &mut Committed<'_>,
+) -> rusqlite::Result<(Vec<DatasetRecords>, u64)> {
+    let url = url_of(connection, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    let clean_up_rules = committed.clean_up_rules.digest(connection)?;
+    let record_count = committed.records.records().len();
+    let has_scoped = committed.record_fields.iter().any(Option::is_some);
+    if record_count <= 1 || !has_scoped {
+        let fields = committed.record_fields.first().and_then(Option::as_ref);
+        let provenance = build_provenance(id, committed.fetched, clean_up_rules, fields);
+        let committing = Committing {
+            request_id: id,
+            url: &url,
+            at: &committed.ended_at,
+            provenance: &provenance,
+            masks: committed.masks,
+            work: committed.work,
+            index: committed.indexes_records,
+        };
+        return committing.commit_counting(connection, committed.records);
+    }
+
+    let staged = committed.records.take_staged();
+    let total = staged.len();
+    let mut restored = StagedRecords::with_capacity(total);
+    let mut counted = Vec::new();
+    let mut total_bytes = 0_u64;
+    let mut one_checked = Checked::default();
+    let mut fields_iter = committed.record_fields.iter();
+    for (idx, staged_record) in staged.into_iter().enumerate() {
+        let fields = fields_iter.next().and_then(Option::as_ref);
+        let provenance = build_provenance(id, committed.fetched, clean_up_rules.clone(), fields);
+        let committing = Committing {
+            request_id: id,
+            url: &url,
+            at: &committed.ended_at,
+            provenance: &provenance,
+            masks: committed.masks,
+            work: committed.work,
+            index: committed.indexes_records,
+        };
+        let mut single = StagedRecords::with_capacity(1);
+        single.push(staged_record);
+        if idx + 1 < total {
+            one_checked.restore_staged(single);
+            let (part_counted, part_bytes) =
+                committing.commit_counting(connection, &one_checked)?;
+            merge_dataset_records(&mut counted, part_counted);
+            total_bytes = total_bytes.saturating_add(part_bytes);
+            for back in one_checked.take_staged() {
+                restored.push(back);
+            }
+        } else {
+            committed.records.restore_staged(single);
+            let (part_counted, part_bytes) =
+                committing.commit_counting(connection, committed.records)?;
+            merge_dataset_records(&mut counted, part_counted);
+            total_bytes = total_bytes.saturating_add(part_bytes);
+            for back in committed.records.take_staged() {
+                restored.push(back);
+            }
+        }
+    }
+    committed.records.restore_staged(restored);
+    Ok((counted, total_bytes))
 }
 
 /// Updates a work item's `status` and optional `error_code`.

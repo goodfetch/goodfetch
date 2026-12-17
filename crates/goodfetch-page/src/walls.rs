@@ -353,6 +353,9 @@ async fn attempt_refetch<F, Fut>(
 
     match refetch_outcome {
         Ok(Some(reloaded)) => {
+            let clock = ctx.run.identity.clock();
+            ctx.owner
+                .record_navigation_observation_for_request(&clock, &reloaded.request_id);
             if reloaded.status == 401 || reloaded.status == 403 {
                 ctx.owner.interception().discard_cached_navigation();
                 let cause = format!("http_{}", reloaded.status);

@@ -265,6 +265,7 @@ impl BrowserPages for MixedBrowser {
                 )],
                 body: FetchedBody::Whole(body.into_bytes()),
                 forwarded: false,
+                observation: goodfetch_page::page_value::FetchObservation::Live,
             })
         })
     }

@@ -4292,10 +4292,7 @@ async fn handled(
         return tokio::select! {
             biased;
             handled = code_free.handled(params, run.identity().point_in_time()) => match handled {
-                Ok((handled, fields)) => {
-                    lease.fields_read(fields);
-                    Answer::Handled(handled)
-                }
+                Ok(handled) => Answer::Handled(handled),
                 Err(error) => failed(&error),
             },
             _ = lease.ended() => Answer::LeaseEnded,
@@ -4472,7 +4469,10 @@ mod blocking_sample_tests {
             label: "page".to_owned(),
         });
         staging.open(request, 1);
-        staging.push("1", 1, checked).unwrap().unwrap();
+        staging
+            .push_with_fields("1", 1, checked, None)
+            .unwrap()
+            .unwrap();
         staging.set_aside(AttemptKey::new("1", 1)).unwrap()
     }
 

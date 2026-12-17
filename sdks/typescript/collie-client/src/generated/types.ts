@@ -1088,6 +1088,13 @@ export type ForcedBy = "run" | "label";
  */
 export type UnreadReason = "no_element" | "no_attribute" | "no_match" | "not_parsed" | "no_time_zone";
 /**
+ * Whether an attempted Value transform produced a value or failed (ADR 0123).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "TransformOutcome".
+ */
+export type TransformOutcome = "succeeded" | "failed";
+/**
  * One of the engine's closed list of Value transforms (ADR 0123).
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -6179,13 +6186,14 @@ export interface RecordProvenance {
    */
   tier?: TierProvenance | null;
   /**
-   * Each field of a code-free crawl the page did not give, null in the
-   * Record, with why; absent where every field was read.
+   * Each field of this Record's extract that the page did not give, null
+   * in the Record, with why; absent where every field was read.
    */
   unreadFields?: UnreadField[];
   /**
-   * Each field whose value an engine Value transform gave, in the
-   * order read; empty where the program parsed its own values.
+   * Each Value transform attempted for the fields of this Record's
+   * extract, in the order read; empty where the program parsed its own
+   * values.
    */
   valueTransforms?: TransformProvenance[];
   /**
@@ -6294,14 +6302,15 @@ export interface UnreadField {
   text?: string | null;
 }
 /**
- * How a Value transform gave one field (ADR 0123).
+ * How one attempted Value transform acted on a field (ADR 0123).
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "TransformProvenance".
  */
 export interface TransformProvenance {
   /**
-   * A relative time's anchor: the fetch time of the page's document.
+   * The original observation time anchoring a localized date, date-time,
+   * or relative time; absent when invariant or unavailable.
    */
   anchor?: PointInTime | null;
   /**
@@ -6313,9 +6322,19 @@ export interface TransformProvenance {
    */
   locale?: string | null;
   /**
+   * Whether the step succeeded or failed; defaults to `succeeded` when
+   * omitted by older records.
+   */
+  outcome?: TransformOutcome & string;
+  /**
    * The stated CLDR pattern, such as `dd/MM/yyyy`, when one was.
    */
   pattern?: string | null;
+  /**
+   * Why a failed step did not produce a value; absent when `outcome` is
+   * `succeeded`.
+   */
+  reason?: UnreadReason | null;
   /**
    * The page text exactly as read.
    */
@@ -12187,8 +12206,9 @@ export interface PagePopup {
   popup: PageOpened;
 }
 /**
- * What `page.read` answers: each field's value by its name, and each
- * value the page did not give, with why.
+ * What `page.read` answers: each field's value by its name, each Value
+ * transform attempted in order, and each value the page did not give,
+ * with why.
  *
  * @experimental
  *
@@ -12201,6 +12221,11 @@ export interface PageRead {
    * every value was read.
    */
   unread?: UnreadField[];
+  /**
+   * Each Value transform attempted in order, including failed steps with
+   * their reason; absent where no transform ran.
+   */
+  valueTransforms?: TransformProvenance[];
   /**
    * Each field's value, by name: a value field's value or null, a
    * list's array of values or nulls, rows' array of objects, each

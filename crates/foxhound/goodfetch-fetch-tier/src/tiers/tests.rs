@@ -1420,6 +1420,7 @@ async fn http_admission_is_given_back_before_analysis_and_reacquired_on_refresh_
                 pass: None,
                 certificate_exception: None,
                 origin: None,
+                observed_at: None,
                 forwarded: false,
             })
         }
@@ -2190,6 +2191,7 @@ fn all_bodies_refresh_hop_keeps_reservation_until_final_document() {
                     pass: None,
                     certificate_exception: None,
                     origin: None,
+                    observed_at: None,
                     forwarded: false,
                 })
             },
@@ -2282,6 +2284,7 @@ impl goodfetch_page::page_value::BrowserPages for OversizedDomPages {
                 headers: Vec::new(),
                 body: goodfetch_page::page_value::FetchedBody::Whole(Vec::new()),
                 forwarded: false,
+                observation: goodfetch_page::page_value::FetchObservation::Live,
             },
         )))
     }
@@ -2477,6 +2480,7 @@ impl goodfetch_page::page_value::BrowserPages for RecordingReadPages {
                 headers: Vec::new(),
                 body: goodfetch_page::page_value::FetchedBody::Whole(Vec::new()),
                 forwarded: false,
+                observation: goodfetch_page::page_value::FetchObservation::Live,
             },
         )))
     }
@@ -2755,6 +2759,7 @@ impl goodfetch_page::page_value::BrowserPages for RecordingClassifyPages {
                 headers: Vec::new(),
                 body: goodfetch_page::page_value::FetchedBody::Whole(Vec::new()),
                 forwarded: false,
+                observation: goodfetch_page::page_value::FetchObservation::Live,
             },
         )))
     }
@@ -3412,6 +3417,49 @@ async fn fetch_tiers_open_served_preserves_non_document_redirects_and_saved_resp
     assert_eq!(
         resp_saved.headers.get("x-dup").map(String::as_str),
         Some("v1, v2")
+    );
+    assert_eq!(
+        fx.tiers.served.open_for_fields(&page_saved).unwrap().2,
+        None,
+        "undated inline SavedResponse must leave observed_at None"
+    );
+
+    // 4. Inline SavedResponse with HTTP Date header keeps observed_at on HTTP tier (browser parity).
+    let expected_date = goodfetch_engine::response_recording::http_date_from_headers(&[(
+        "Date".to_owned(),
+        "Sat, 10 Jan 2026 08:30:00 GMT".to_owned(),
+    )])
+    .expect("valid HTTP Date");
+    let ho_dated = fx.hand_over("req-saved-dated", true, ContentTypes::default());
+    let _g_dated = fx.tiers.attempt_pages(Arc::clone(&ho_dated));
+    let page_dated = fx
+        .tiers
+        .serve_saved(
+            &fx.http,
+            &fx.live.browser,
+            &fx.choice,
+            &ho_dated,
+            Url::parse("http://shop.test/saved-dated").unwrap(),
+            200,
+            vec![
+                (
+                    "Content-Type".to_owned(),
+                    "text/html; charset=utf-8".to_owned(),
+                ),
+                (
+                    "Date".to_owned(),
+                    "Sat, 10 Jan 2026 08:30:00 GMT".to_owned(),
+                ),
+            ],
+            Bytes::from_static(b"<html><body><main>Dated body</main></body></html>"),
+            None,
+        )
+        .await
+        .expect("serve_saved dated");
+    assert_eq!(
+        fx.tiers.served.open_for_fields(&page_dated).unwrap().2,
+        Some(expected_date),
+        "inline SavedResponse with HTTP Date header must set observed_at on HTTP tier"
     );
 
     fx.live.finish().await;

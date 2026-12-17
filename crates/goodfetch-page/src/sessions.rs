@@ -1403,6 +1403,11 @@ impl OpenPage {
         }))
     }
 
+    /// The original observation time of this page's current document, if known.
+    pub(crate) fn observed_at(&self) -> Option<std::time::SystemTime> {
+        self.owner.observed_at(&self.clock)
+    }
+
     /// Its governor `browser_page` admission.
     pub(super) fn admission(&self) -> &Permit {
         &self.admission

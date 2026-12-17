@@ -1012,3 +1012,88 @@ async fn two_sessions_share_proxy_account_capacity_and_cancellation_contrasts_gr
     drop((session_a, session_b, proxies, run));
     live.finish().await;
 }
+
+#[tokio::test]
+async fn holding_body_delegates_observation_time_into_fetched() {
+    use std::time::UNIX_EPOCH;
+
+    use bytes::Bytes;
+
+    use super::Holding;
+    use crate::driver::{Body, ObservationTime};
+
+    struct ObservedBody {
+        chunk: Option<Bytes>,
+        observation: ObservationTime,
+    }
+
+    impl Body for ObservedBody {
+        fn chunk(&mut self) -> Sending<'_, Option<Bytes>> {
+            let next = self.chunk.take();
+            Box::pin(async move { Ok(next) })
+        }
+
+        fn observation_time(&self) -> ObservationTime {
+            self.observation
+        }
+    }
+
+    struct HoldingTransport(ObservationTime);
+
+    impl Transport for HoldingTransport {
+        fn send<'a>(&'a self, _hop: &'a Hop, _reuse: Reuse) -> Sending<'a, Sent> {
+            let observation = self.0;
+            Box::pin(async move {
+                Ok(Sent {
+                    status: 200,
+                    headers: vec![("content-type".to_owned(), "text/html".to_owned())]
+                        .into_iter()
+                        .collect(),
+                    body: Box::new(Holding {
+                        body: Box::new(ObservedBody {
+                            chunk: Some(Bytes::from_static(b"<p>proxied</p>")),
+                            observation,
+                        }),
+                        permit: None,
+                    }),
+                    reused: false,
+                    decoded: true,
+                    certificate_exception: None,
+                    custom_tls: false,
+                    origin: None,
+                    forwarded: false,
+                })
+            })
+        }
+    }
+
+    let live_now = UNIX_EPOCH + Duration::from_hours(500_000);
+    let recorded_at = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let clock = Clock::paused(live_now);
+    let bounds = fetch_bounds();
+    let hop = Hop::get(Url::parse("https://proxied.test/observed").unwrap());
+
+    let check = async |observation: ObservationTime| {
+        fetch(&HoldingTransport(observation), &hop, &bounds, &clock)
+            .await
+            .expect("holding fetch succeeds")
+            .observed_at
+    };
+    assert_eq!(
+        check(ObservationTime::At(recorded_at)).await,
+        Some(recorded_at),
+        "Holding must preserve ObservationTime::At into Fetched.observed_at"
+    );
+    assert_eq!(
+        check(ObservationTime::Unknown).await,
+        None,
+        "Holding must preserve ObservationTime::Unknown into Fetched.observed_at"
+    );
+    let live_observed = check(ObservationTime::Live)
+        .await
+        .expect("Holding must resolve ObservationTime::Live via clock");
+    assert!(
+        live_observed >= live_now && live_observed < live_now + Duration::from_secs(60),
+        "Holding Live observation {live_observed:?} should be near {live_now:?}"
+    );
+}

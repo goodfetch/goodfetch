@@ -67,6 +67,29 @@ test("starts an offline test engine", async () => {
 });
 ```
 
+### Replaying localized fields
+
+When replaying a recorded page under any wall clock, `page.read` (and, in Foxhound, committed Record `provenance.value_transforms`) keeps the entry's original observation timestamp (`WARC-Date` or HTTP `Date`) as `anchor` on localized `date` and `date_time` Value transforms instead of the replay wall clock, and omits `anchor` for invariant machine values (`<time datetime>`, `<data value>`, `content`) or recordings without a timestamp; commit time and Response cache origin never fabricate missing observation evidence:
+
+```ts no_run
+import { TestEngine } from "@goodfetch/collie/testing";
+
+await using engine = await TestEngine.start();
+const run = await engine.connection.start({
+  recording: { mode: "replay", path: "./fixtures/article.warc" },
+});
+const session = await run.newSession();
+const page = await session.newPage();
+await page.goto("https://shop.test/item");
+const read = await page.read({
+  published: {
+    locator: { kind: "css", selector: ".published" },
+    transform: { kind: "date", locale: "de-DE" },
+  },
+});
+// read.valueTransforms?.[0] carries { locale: "de-DE", anchor: "<WARC-Date>" }
+```
+
 ### Rust
 
 In Rust, enable the `test-util` dev-dependency feature on `goodfetch-collie` for `TestEngine` and `fake` constructors:

@@ -200,7 +200,7 @@ fn committing(pages: &Pages, (leased, lease): &(Leased, WorkItemLease), signatur
         .unwrap();
     pages
         .staging
-        .push(&leased.crawl_request.id, leased.lease_epoch, checked)
+        .push_with_fields(&leased.crawl_request.id, leased.lease_epoch, checked, None)
         .unwrap()
         .unwrap();
     Outcome {

@@ -92,7 +92,7 @@ pub use goodfetch_protocol::page::ai_work::{Claim, NotVerifiedDetails, Reported}
 pub use goodfetch_protocol::page::events::PageRequest;
 pub use goodfetch_protocol::page::read::{
     FieldLocator, FieldMatch, FieldTransform, ListField, PageField, PageRead, RowsField,
-    UnreadField, UnreadReason, ValueField,
+    TransformOutcome, TransformProvenance, UnreadField, UnreadReason, ValueField, ValueTransform,
 };
 pub use goodfetch_protocol::run::{
     AxisReason, CatalogTarget, Recording, RecordingMode, RunId, RunInstance, RunReport, StartedAs,

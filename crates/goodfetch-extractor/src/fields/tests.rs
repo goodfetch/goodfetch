@@ -4,6 +4,7 @@
 //! value is null, and the type each field takes in a Dataset's schema.
 
 use std::collections::BTreeMap;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_protocol::page::read::{PageField, TransformProvenance, UnreadField};
@@ -207,6 +208,118 @@ fn a_field_its_page_does_not_give_is_null_with_its_reason(
     let (value, _, unread_field) = read_one("name", declared, found);
 
     assert_eq!((value, unread_field), (Value::Null, unread(reason)));
+}
+
+/// Ordered attempted Value transforms distinguish absence (no steps),
+/// failed `match` (failed match alone with no subsequent conversion), and
+/// successful `match` followed by a failed typed conversion (both steps in
+/// order with outcome, reason, locale, and configured time zone) (#4899).
+#[rstest]
+#[case::no_element_runs_no_steps(
+    json!({
+        "locator": { "kind": "css", "selector": ".price" },
+        "match": { "pattern": "Price: (\\S+)" },
+        "transform": { "kind": "number", "locale": "de-DE" },
+    }),
+    None,
+    json!([]),
+    json!({ "field": "/price", "reason": "no_element" }),
+)]
+#[case::no_attribute_runs_no_steps(
+    json!({
+        "locator": { "kind": "css", "selector": "data" },
+        "attribute": "value",
+        "transform": { "kind": "number", "locale": "de-DE" },
+    }),
+    Some(element("data", "12,50", &[])),
+    json!([]),
+    json!({ "field": "/price", "reason": "no_attribute" }),
+)]
+#[case::failed_match_runs_no_subsequent_conversion(
+    json!({
+        "locator": { "kind": "css", "selector": ".price" },
+        "match": { "pattern": "Price: (\\S+)" },
+        "transform": { "kind": "number", "locale": "de-DE" },
+    }),
+    Some(element("p", "Call for quote", &[])),
+    json!([{
+        "field": "/price",
+        "text": "Call for quote",
+        "transform": "match",
+        "outcome": "failed",
+        "reason": "no_match",
+    }]),
+    json!({ "field": "/price", "reason": "no_match", "text": "Call for quote" }),
+)]
+#[case::successful_match_then_failed_number_preserves_both_steps(
+    json!({
+        "locator": { "kind": "css", "selector": ".price" },
+        "match": { "pattern": "Price: (\\S+)" },
+        "transform": { "kind": "number", "locale": "de-DE" },
+    }),
+    Some(element("p", "Price: TBD", &[])),
+    json!([
+        {
+            "field": "/price",
+            "text": "Price: TBD",
+            "transform": "match",
+            "outcome": "succeeded",
+        },
+        {
+            "field": "/price",
+            "text": "TBD",
+            "transform": "number",
+            "outcome": "failed",
+            "reason": "not_parsed",
+            "locale": "de-DE",
+        },
+    ]),
+    json!({ "field": "/price", "reason": "not_parsed", "text": "TBD" }),
+)]
+#[case::failed_date_time_preserves_locale_and_configured_time_zone(
+    json!({
+        "locator": { "kind": "css", "selector": ".at" },
+        "transform": { "kind": "date_time", "locale": "en-US", "time_zone": "America/New_York" },
+    }),
+    Some(element("p", "soon-ish", &[])),
+    json!([{
+        "field": "/price",
+        "text": "soon-ish",
+        "transform": "date_time",
+        "outcome": "failed",
+        "reason": "not_parsed",
+        "locale": "en-US",
+        "time_zone": "America/New_York",
+    }]),
+    json!({ "field": "/price", "reason": "not_parsed", "text": "soon-ish" }),
+)]
+#[case::missing_time_zone_marks_failed_date_time_with_no_time_zone(
+    json!({
+        "locator": { "kind": "css", "selector": ".at" },
+        "transform": { "kind": "date_time", "locale": "en-US" },
+    }),
+    Some(element("p", "Feb 1, 2026, 3:05 PM", &[])),
+    json!([{
+        "field": "/price",
+        "text": "Feb 1, 2026, 3:05 PM",
+        "transform": "date_time",
+        "outcome": "failed",
+        "reason": "no_time_zone",
+        "locale": "en-US",
+    }]),
+    json!({ "field": "/price", "reason": "no_time_zone", "text": "Feb 1, 2026, 3:05 PM" }),
+)]
+fn failed_value_transforms_preserve_ordered_steps_and_reasons(
+    #[case] declared: Value,
+    #[case] found: Option<FieldElement>,
+    #[case] expected_transforms: Value,
+    #[case] expected_unread: Value,
+) {
+    let (value, steps, unread_field) = read_one("price", declared, found);
+
+    assert_eq!(value, Value::Null);
+    assert_eq!(steps, transforms(expected_transforms));
+    assert_eq!(unread_field, unread(expected_unread));
 }
 
 /// A field name is written into its JSON Pointer escaped, `~` and `/` as
@@ -434,6 +547,8 @@ fn a_list_or_rows_finding_nothing_is_empty(#[case] declared: Value, #[case] foun
     let read = read(&[("items", declared)], vec![found]);
 
     assert_eq!(read.values["items"], json!([]));
+    assert_eq!(read.transforms, Vec::new());
+    assert_eq!(read.unread, Vec::new());
 }
 
 /// A field the engine could never read is refused at the start, its
@@ -498,4 +613,221 @@ fn a_locales_forms_are_built_once_for_the_engine() {
     );
 
     assert_eq!((once, work.read(Row::PageLocaleFormBuilds)), (1, 2));
+}
+
+/// Observation context on localized vs invariant fields (#4900):
+/// - An invariant machine value (`<data value>`, `<time datetime>`) overrides
+///   conflicting printed text and leaves `anchor` absent even when an
+///   observation time is known.
+/// - Localized printed `date` and `date_time` fields carry the supplied
+///   `observed_at` as `anchor` on both success and failure (`not_parsed` and
+///   `no_time_zone`), and leave `anchor` absent when `observed_at` is `None`.
+/// - Localized printed `number` fields carry `locale` with exact precision
+///   and leave `anchor` absent.
+#[test]
+fn observation_anchor_distinguishes_invariant_printed_and_unknown_times() {
+    let observed = UNIX_EPOCH + Duration::from_secs(1_772_000_000); // 2026-02-25T06:13:20Z
+    let observed_iso = goodfetch_protocol::point_in_time::to_rfc3339(observed).unwrap();
+
+    let read_at = |declared: Value, elem: FieldElement, at: Option<SystemTime>| {
+        let map = BTreeMap::from([("v".to_owned(), field(declared))]);
+        let mut out = Fields::of(&map, &CountedWork::default()).read_at(
+            vec![Found::One(Some(elem))],
+            BASE,
+            at,
+        );
+        (out.values.remove("v").unwrap(), out.transforms, out.unread)
+    };
+
+    // 1. Invariant <data value> overrides conflicting printed text (exact precision, no anchor).
+    let (val, steps, unread_list) = read_at(
+        json!({ "locator": { "kind": "css", "selector": "data" }, "transform": { "kind": "number", "locale": "de-DE" } }),
+        element("data", "9.999,99 €", &[("value", "42.125")]),
+        Some(observed),
+    );
+    assert_eq!(val, json!(42.125));
+    assert_eq!(unread_list, Vec::new());
+    assert_eq!(
+        steps,
+        transforms(json!([{
+            "field": "/v",
+            "text": "42.125",
+            "transform": "number",
+            "locale": "de-DE",
+        }]))
+    );
+    assert_eq!(steps[0].anchor, None);
+
+    // 2. Invariant <time datetime> overrides conflicting printed date and leaves anchor absent.
+    let (val, steps, unread_list) = read_at(
+        json!({ "locator": { "kind": "css", "selector": "time" }, "transform": { "kind": "date", "locale": "de-DE" } }),
+        element("time", "15. März 2020", &[("datetime", "2026-02-01")]),
+        Some(observed),
+    );
+    assert_eq!(val, json!("2026-02-01"));
+    assert_eq!(unread_list, Vec::new());
+    assert_eq!(steps[0].text, "2026-02-01");
+    assert_eq!(steps[0].anchor, None);
+
+    // 2b. Explicit machine-readable attributes match case-insensitively and stay invariant.
+    let (val, steps, unread_list) = read_at(
+        json!({ "locator": { "kind": "css", "selector": "time" }, "attribute": "DATETIME", "transform": { "kind": "date", "locale": "de-DE" } }),
+        element("time", "15. März 2020", &[("datetime", "2026-02-01")]),
+        Some(observed),
+    );
+    assert_eq!(val, json!("2026-02-01"));
+    assert_eq!(unread_list, Vec::new());
+    assert_eq!(steps[0].anchor, None);
+
+    let (val, steps, unread_list) = read_at(
+        json!({ "locator": { "kind": "css", "selector": "meta" }, "attribute": "CONTENT", "transform": { "kind": "date", "locale": "de-DE" } }),
+        element("META", "", &[("content", "2026-02-01")]),
+        Some(observed),
+    );
+    assert_eq!(val, json!("2026-02-01"));
+    assert_eq!(unread_list, Vec::new());
+    assert_eq!(steps[0].anchor, None);
+
+    let (val, _, unread_list) = read_at(
+        json!({ "locator": { "kind": "css", "selector": "a" }, "attribute": "HREF" }),
+        element("a", "Buy", &[("href", "/item/42")]),
+        Some(observed),
+    );
+    assert_eq!(val, json!("http://shop.test/item/42"));
+    assert_eq!(unread_list, Vec::new());
+
+    // 3. Invariant <time datetime> overrides conflicting printed date_time and leaves anchor absent.
+    let (val, steps, unread_list) = read_at(
+        json!({ "locator": { "kind": "css", "selector": "time" }, "transform": { "kind": "date_time", "locale": "de-DE", "time_zone": "Europe/Berlin" } }),
+        element(
+            "time",
+            "15. März 2020, 08:00",
+            &[("datetime", "2026-02-01T10:00")],
+        ),
+        Some(observed),
+    );
+    assert_eq!(val, json!("2026-02-01T10:00:00+01:00"));
+    assert_eq!(unread_list, Vec::new());
+    assert_eq!(steps[0].time_zone.as_deref(), Some("Europe/Berlin"));
+    assert_eq!(steps[0].anchor, None);
+
+    // 4. Printed date without machine value carries original observation anchor.
+    let (val, steps, unread_list) = read_at(
+        json!({ "locator": { "kind": "css", "selector": "p" }, "transform": { "kind": "date", "locale": "de-DE" } }),
+        element("p", "1. Februar 2026", &[]),
+        Some(observed),
+    );
+    assert_eq!(val, json!("2026-02-01"));
+    assert_eq!(unread_list, Vec::new());
+    assert_eq!(
+        steps,
+        transforms(json!([{
+            "field": "/v",
+            "text": "1. Februar 2026",
+            "transform": "date",
+            "locale": "de-DE",
+            "anchor": observed_iso,
+        }]))
+    );
+
+    // 5. Printed date_time without machine value carries locale, time_zone, and anchor.
+    let (val, steps, unread_list) = read_at(
+        json!({ "locator": { "kind": "css", "selector": "p" }, "transform": { "kind": "date_time", "locale": "en-US", "time_zone": "America/New_York" } }),
+        element("p", "Feb 1, 2026, 3:05 PM", &[]),
+        Some(observed),
+    );
+    assert_eq!(val, json!("2026-02-01T15:05:00-05:00"));
+    assert_eq!(unread_list, Vec::new());
+    assert_eq!(
+        steps,
+        transforms(json!([{
+            "field": "/v",
+            "text": "Feb 1, 2026, 3:05 PM",
+            "transform": "date_time",
+            "locale": "en-US",
+            "time_zone": "America/New_York",
+            "anchor": observed_iso,
+        }]))
+    );
+
+    // 6. Failed printed date and date_time (not_parsed & no_time_zone) still keep anchor.
+    let (val, steps, unread_list) = read_at(
+        json!({ "locator": { "kind": "css", "selector": "p" }, "transform": { "kind": "date", "locale": "de-DE" } }),
+        element("p", "demnächst", &[]),
+        Some(observed),
+    );
+    assert_eq!(val, Value::Null);
+    assert_eq!(unread_list.len(), 1);
+    assert_eq!(
+        steps,
+        transforms(json!([{
+            "field": "/v",
+            "text": "demnächst",
+            "transform": "date",
+            "outcome": "failed",
+            "reason": "not_parsed",
+            "locale": "de-DE",
+            "anchor": observed_iso,
+        }]))
+    );
+
+    let (val, steps, unread_list) = read_at(
+        json!({ "locator": { "kind": "css", "selector": "p" }, "transform": { "kind": "date_time", "locale": "en-US" } }),
+        element("p", "Feb 1, 2026, 3:05 PM", &[]),
+        Some(observed),
+    );
+    assert_eq!(val, Value::Null);
+    assert_eq!(unread_list.len(), 1);
+    assert_eq!(
+        steps,
+        transforms(json!([{
+            "field": "/v",
+            "text": "Feb 1, 2026, 3:05 PM",
+            "transform": "date_time",
+            "outcome": "failed",
+            "reason": "no_time_zone",
+            "locale": "en-US",
+            "anchor": observed_iso,
+        }]))
+    );
+
+    // 7. Unknown observation time (None) keeps anchor absent on printed date/date_time.
+    let (val, steps, unread_list) = read_at(
+        json!({ "locator": { "kind": "css", "selector": "p" }, "transform": { "kind": "date", "locale": "de-DE" } }),
+        element("p", "1. Februar 2026", &[]),
+        None,
+    );
+    assert_eq!(val, json!("2026-02-01"));
+    assert_eq!(unread_list, Vec::new());
+    assert_eq!(steps[0].anchor, None);
+
+    // 8. Printed number leaves anchor absent even when observation time is known.
+    let (val, steps, unread_list) = read_at(
+        json!({ "locator": { "kind": "css", "selector": "span" }, "transform": { "kind": "number", "locale": "de-DE" } }),
+        element("span", "1.099,98 €", &[]),
+        Some(observed),
+    );
+    assert_eq!(val, json!(1099.98));
+    assert_eq!(unread_list, Vec::new());
+    assert_eq!(steps[0].anchor, None);
+
+    // 9. Uppercase XML/XHTML `<TIME datetime="...">` with implicit machine-readable
+    //    lookup (`attribute: None`) resolves as Form::Invariant (overrides printed
+    //    text and omits locale/anchor).
+    let (val, steps, unread_list) = read_at(
+        json!({ "locator": { "kind": "css", "selector": "TIME" }, "transform": { "kind": "date", "locale": "de-DE" } }),
+        element("TIME", "15. März 2020", &[("datetime", "2026-02-01")]),
+        Some(observed),
+    );
+    assert_eq!(val, json!("2026-02-01"));
+    assert_eq!(unread_list, Vec::new());
+    assert_eq!(
+        steps,
+        transforms(json!([{
+            "field": "/v",
+            "text": "2026-02-01",
+            "transform": "date",
+            "locale": "de-DE",
+        }]))
+    );
 }

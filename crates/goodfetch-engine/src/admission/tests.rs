@@ -1772,13 +1772,18 @@ fn own_politeness_release_lead_permit_same_domain_done_wakes_waiter_immediately(
         // Hop 0 redirect releases a1's lead permit.
         admission.release_lead_permit(&a1.id, "a.test").await;
         // Hop 1 acquires a direct permit on a.test (simulating ChainGate taking
-        // the same-domain hop permit while a1 is still in flight).
+        // the same-domain hop permit while a1 is still in flight), while the
+        // driver serves `OwnPoliteness` beside it.
         let hop_rule = SharedRule::new(ConfigurableRule(Some(1)));
-        let Taken::Granted(hop_permit) = politeness
-            .take("a.test", &holder, hop_rule.clone(), SystemTime::UNIX_EPOCH)
-            .await
-            .unwrap()
-        else {
+        let take_hop = politeness.take("a.test", &holder, hop_rule.clone(), SystemTime::UNIX_EPOCH);
+        tokio::pin!(take_hop);
+        let taken = loop {
+            tokio::select! {
+                res = &mut take_hop => break res.unwrap(),
+                () = admission.serve_politeness() => {}
+            }
+        };
+        let Taken::Granted(hop_permit) = taken else {
             panic!("hop 1 must take a.test permit after lead permit release");
         };
         // While hop 1 holds the permit, a2 tries to admit and gets parked in
@@ -1792,10 +1797,15 @@ fn own_politeness_release_lead_permit_same_domain_done_wakes_waiter_immediately(
             "a2 must be parked past now while hop 1 holds the permit"
         );
         // Hop 1 finishes and returns its permit (OwnPoliteness emits no wake).
-        let _ = politeness
-            .give_back(hop_permit, hop_rule, Ending::Done, SystemTime::UNIX_EPOCH)
-            .await
-            .unwrap();
+        let give_back_hop =
+            politeness.give_back(hop_permit, hop_rule, Ending::Done, SystemTime::UNIX_EPOCH);
+        tokio::pin!(give_back_hop);
+        let _ = loop {
+            tokio::select! {
+                res = &mut give_back_hop => break res.unwrap(),
+                () = admission.serve_politeness() => {}
+            }
+        };
         // a1 settles Ended::Done (with lead permit already released): Admission
         // must wake a.test so a2 becomes ready immediately at `now`.
         admission

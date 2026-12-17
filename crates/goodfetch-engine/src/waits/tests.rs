@@ -10,11 +10,13 @@ use super::{
     WaitInputs, Waits, audit_prune_every, browser_cache_clean_up_cadence, wal_switch_pause,
 };
 
-/// Non-waited domain, cache-TTL, cryptography, and fixed-unit accounting-window
-/// `Duration` constants allowed in production `goodfetch-engine` modules. None
-/// is an arbitrary wait timeout; `endpoint.rs::REFUSALS_MINUTE` is the fixed
-/// 1-minute accounting unit of `audit.refusals_per_minute` (passed to
-/// `sleep_until` only to roll that per-minute window).
+/// Non-waited domain, cache-TTL, cryptography, arithmetic-ceiling, and
+/// fixed-unit accounting-window `Duration` constants allowed in production
+/// `goodfetch-engine` modules. None is an arbitrary wait timeout;
+/// `endpoint.rs::REFUSALS_MINUTE` is the fixed 1-minute accounting unit of
+/// `audit.refusals_per_minute` (passed to `sleep_until` only to roll that
+/// per-minute window), and `retry_after.rs::MAX_WAIT` is the ~1,000-year
+/// overflow-clamp ceiling for `Retry-After` clock arithmetic.
 const ALLOWED_NON_WAITED_CONSTS: &[(&str, &str)] = &[
     ("daemon/setup.rs", "SETUP_EXPIRY"),
     ("endpoint.rs", "REFUSALS_MINUTE"),
@@ -28,6 +30,7 @@ const ALLOWED_NON_WAITED_CONSTS: &[(&str, &str)] = &[
     ("plugin_host/lifecycle.rs", "QUARANTINE_WINDOW"),
     ("politeness/store_backend.rs", "STATE_TTL"),
     ("request_signing.rs", "VALID_FOR"),
+    ("retry_after.rs", "MAX_WAIT"),
 ];
 
 #[test]

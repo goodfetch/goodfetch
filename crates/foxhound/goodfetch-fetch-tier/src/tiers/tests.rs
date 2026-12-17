@@ -4304,7 +4304,7 @@ async fn run_level_http_tier_with_fetch_backend_withholds_proxied_hops_unsent() 
     live.finish().await;
 }
 
-struct CountingDocumentRequestPages(Arc<crate::sync::atomic::AtomicUsize>);
+struct CountingDocumentRequestPages(Arc<crate::sync::AtomicU64>);
 
 impl goodfetch_page::page_value::BrowserPages for CountingDocumentRequestPages {
     fn open<'a>(
@@ -4341,7 +4341,7 @@ impl goodfetch_page::page_value::BrowserPages for CountingDocumentRequestPages {
             goodfetch_page::document_request::Unread,
         >,
     > {
-        self.0.fetch_add(1, crate::sync::atomic::Ordering::SeqCst);
+        self.0.fetch_add(1, crate::sync::Ordering::SeqCst);
         Box::pin(std::future::ready(Ok(None)))
     }
     fn certificate_exception<'a>(
@@ -4611,7 +4611,7 @@ fn strict_http_rejects_label_conflicts_and_accepts_cookie_header_source() {
 fn strict_http_skips_browser_version_discovery_while_forced_http_keeps_it() {
     use serde_json::json;
 
-    use crate::sync::atomic::{AtomicUsize, Ordering};
+    use crate::sync::{AtomicU64, Ordering};
 
     let rt = goodfetch_test_support::runtime();
     rt.block_on(async {
@@ -4621,7 +4621,7 @@ fn strict_http_skips_browser_version_discovery_while_forced_http_keeps_it() {
             "consent": { "handling": "off" }
         }));
 
-        let strict_calls = Arc::new(AtomicUsize::new(0));
+        let strict_calls = Arc::new(AtomicU64::new(0));
         let strict_pages: Arc<dyn goodfetch_page::page_value::BrowserPages> =
             Arc::new(CountingDocumentRequestPages(Arc::clone(&strict_calls)));
         let _strict_tier = super::HttpTier::build(
@@ -4644,7 +4644,7 @@ fn strict_http_skips_browser_version_discovery_while_forced_http_keeps_it() {
             "fetch": { "tier": "http" },
             "consent": { "handling": "off" }
         }));
-        let control_calls = Arc::new(AtomicUsize::new(0));
+        let control_calls = Arc::new(AtomicU64::new(0));
         let control_pages: Arc<dyn goodfetch_page::page_value::BrowserPages> =
             Arc::new(CountingDocumentRequestPages(Arc::clone(&control_calls)));
         let _control_tier = super::HttpTier::build(

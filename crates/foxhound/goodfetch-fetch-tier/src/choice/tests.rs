@@ -508,9 +508,9 @@ fn strict_http_forces_http_across_scopes_and_names_fetch_strict_http_on_refusal(
     );
     // Defense in depth: even if a Label forced a non-HTTP tier (e.g. from a
     // persisted run file), `RunTier::StrictHttp` must never return non-HTTP.
-    let browser_tiers = LabelSettings::of(&BTreeMap::from([(
-        "browser_label".to_owned(),
-        label(json!({ "fetch": { "tier": "browser" } })),
+    let browser_tiers = LabelSettings::of(&declared(&[(
+        "browser_label",
+        json!({ "fetch": { "tier": "browser" } }),
     )]))
     .unwrap();
     assert_eq!(

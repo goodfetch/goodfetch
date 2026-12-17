@@ -829,9 +829,12 @@ fn strict_http_rejects_conflicts_on_run_resume_and_run_retry_failed() {
                 },
             },
             "settings": {
-                "egress": { "allowed_domains": ["strict.example.test"] },
+                "network": { "resolve": { "strict.example.test": ["127.0.0.1"] } },
+                "egress": { "private_ranges": ["strict.example.test", "127.0.0.1/32"] },
+                "site_preferences": { "respect_robots_txt": false },
                 "fetch": { "tier": "http" },
                 "consent": { "handling": "off" },
+                "crawl": { "retry": { "max": 0 } },
                 "politeness": { "domain": { "delay": 60000, "concurrency": 1 } },
             },
         }),
@@ -867,7 +870,9 @@ fn strict_http_rejects_conflicts_on_run_resume_and_run_retry_failed() {
         &json!({
             "run_id": "strict-resume-conflict",
             "settings": {
-                "egress": { "allowed_domains": ["strict.example.test"] },
+                "network": { "resolve": { "strict.example.test": ["127.0.0.1"] } },
+                "egress": { "private_ranges": ["strict.example.test", "127.0.0.1/32"] },
+                "site_preferences": { "respect_robots_txt": false },
                 "fetch": { "strict_http": true },
             },
         }),
@@ -895,7 +900,9 @@ fn strict_http_rejects_conflicts_on_run_resume_and_run_retry_failed() {
         &json!({
             "run_id": "strict-resume-conflict",
             "settings": {
-                "egress": { "allowed_domains": ["strict.example.test"] },
+                "network": { "resolve": { "strict.example.test": ["127.0.0.1"] } },
+                "egress": { "private_ranges": ["strict.example.test", "127.0.0.1/32"] },
+                "site_preferences": { "respect_robots_txt": false },
                 "fetch": { "strict_http": true },
                 "consent": { "handling": "off" },
             },
@@ -934,9 +941,15 @@ fn strict_http_rejects_conflicts_on_run_resume_and_run_retry_failed() {
                     "settings": { "fetch": { "tier": "browser" } }
                 },
             },
-            "extraction": { "formats": ["markdown"] },
+            "datasets": [],
+            "extraction": {
+                "formats": { "markdown": true },
+                "follow": "none",
+            },
             "settings": {
-                "egress": { "allowed_domains": ["strict.example.test"] },
+                "network": { "resolve": { "strict.example.test": ["127.0.0.1"] } },
+                "egress": { "private_ranges": ["strict.example.test", "127.0.0.1/32"] },
+                "site_preferences": { "respect_robots_txt": false },
                 "fetch": { "tier": "http" },
                 "consent": { "handling": "off" },
                 "crawl": { "retry": { "max": 0 } },
@@ -964,7 +977,9 @@ fn strict_http_rejects_conflicts_on_run_resume_and_run_retry_failed() {
         &json!({
             "run_id": "strict-retry-conflict",
             "settings": {
-                "egress": { "allowed_domains": ["strict.example.test"] },
+                "network": { "resolve": { "strict.example.test": ["127.0.0.1"] } },
+                "egress": { "private_ranges": ["strict.example.test", "127.0.0.1/32"] },
+                "site_preferences": { "respect_robots_txt": false },
                 "fetch": { "strict_http": true },
             },
         }),
@@ -990,7 +1005,9 @@ fn strict_http_rejects_conflicts_on_run_resume_and_run_retry_failed() {
         &json!({
             "run_id": "strict-retry-conflict",
             "settings": {
-                "egress": { "allowed_domains": ["strict.example.test"] },
+                "network": { "resolve": { "strict.example.test": ["127.0.0.1"] } },
+                "egress": { "private_ranges": ["strict.example.test", "127.0.0.1/32"] },
+                "site_preferences": { "respect_robots_txt": false },
                 "fetch": { "strict_http": true },
                 "consent": { "handling": "off" },
             },

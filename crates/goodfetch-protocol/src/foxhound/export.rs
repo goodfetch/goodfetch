@@ -19,7 +19,9 @@
 //! carries its marker in every format, and an Export can take only those
 //! Records or only the others (ADR 0052). An XLSX Export whose one sheet
 //! would pass what Excel opens, in rows, columns or one cell's length,
-//! fails with `sheet_capacity_exceeded` before any byte is written.
+//! fails with `sheet_capacity_exceeded` before any byte is written, and a
+//! flattened CSV Export where two distinct source paths produce the same
+//! header fails with `csv_header_collision` before any byte is written.
 //! Foxhound's own; the two Error codes of a failed write are Collie's (ADR
 //! 0095).
 
@@ -104,10 +106,12 @@ pub enum ExportFormat {
     /// as `item` elements, and `null` an empty element with
     /// `xsi:nil="true"`.
     Xml,
-    /// One Apache Parquet file of one column per field seen, typed: a
-    /// column whose values are all `true` or `false` is boolean, all whole
-    /// numbers a 64-bit integer, all numbers a 64-bit float, and any other
-    /// a string holding each cell's text, every column nullable.
+    /// One Apache Parquet file of one nullable column per field seen: all
+    /// `true`/`false` is boolean, all signed 64-bit integers a 64-bit
+    /// integer, mixed numbers a 64-bit float only when every committed
+    /// integer is exact in IEEE 754 float64, and otherwise a UTF-8 string
+    /// holding each cell's exact committed text (precision already lost
+    /// before commit cannot be recovered).
     Parquet,
     /// One Apache Avro object container file of one record per Record,
     /// with one field per field seen, typed as Parquet's columns are, each
@@ -285,10 +289,78 @@ pub const SHEET_CAPACITY_EXCEEDED: ErrorCodeDefinition = ErrorCodeDefinition {
     arrived_in: ARRIVED_IN,
 };
 
+/// Why a Dataset Export's selection could not be read consistently (ADR 0103).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportSelectionChangeReason {
+    /// One or more selected Records expired or were erased during the Export.
+    RecordsRemoved,
+    /// The Run's source history changed or was replaced during the Export.
+    HistoryReplaced,
+}
+
+/// What `export_selection_changed` details.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ExportSelectionChangedDetails {
+    /// The crawl's Run.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub run_id: RunId,
+    /// The Dataset's name.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub dataset: String,
+    /// Why the selection captured when the Export started could not be verified.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub reason: ExportSelectionChangeReason,
+    /// The upper Record number bound captured when the Export began.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub through: u64,
+    /// What to do instead.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub fix: String,
+}
+
+/// A Dataset Export whose selection changed before publication (ADR 0103).
+pub const EXPORT_SELECTION_CHANGED: ErrorCodeDefinition = ErrorCodeDefinition {
+    name: "export_selection_changed",
+    description: "The authorized retained selection captured when `run.export` started changed before the Export completed, because selected Records expired or were erased (`records_removed`) or the Run's source history changed or was replaced (`history_replaced`). No file or handle was published from this attempt, and any previous file was left intact. Request a fresh Export of the currently retained Records.",
+    group: ErrorGroup::Unavailable,
+    retryable: false,
+    exit_code: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// What `csv_header_collision` details.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CsvHeaderCollisionDetails {
+    /// The Dataset's name.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub dataset: String,
+    /// The flattened CSV header that two distinct source paths produced.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub header: String,
+    /// The distinct source paths, each as its ordered field segments, that
+    /// collided on `header` (without cell values).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub paths: Vec<Vec<String>>,
+    /// What to do instead.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub fix: String,
+}
+
+/// A flattened CSV Export whose source paths collide on one header (ADR 0103).
+pub const CSV_HEADER_COLLISION: ErrorCodeDefinition = ErrorCodeDefinition {
+    name: "csv_header_collision",
+    description: "A CSV Export under `export.csv.nested: flatten` encountered two distinct source field paths that flatten to the same column header. Nothing was written, and any previous file was left intact. The details name the Dataset, the colliding header and the two source paths as segment lists without cell values. Export with the default `export.csv.nested: json` so nested objects stay in their own column as JSON text.",
+    group: ErrorGroup::Program,
+    retryable: false,
+    exit_code: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// `run.export`.
 pub const RUN_EXPORT: Operation = Operation {
     name: "run.export",
-    description: "Writes a Dataset Export of committed Records in number order to the Run's folder (`export.save_as` / `export.stream` read it). Supports table, JSON/XML/feed, and typed formats, `gzip`/`zstd` compression, and `wall` filtering. Fails with `dataset_unknown`, `setting_invalid`, `file_write_failed`, or `sheet_capacity_exceeded`.",
+    description: "Writes a Dataset Export of committed Records in number order to the Run's folder (`export.save_as` / `export.stream` read it). Supports table, JSON/XML/feed, and typed formats, `gzip`/`zstd` compression, and `wall` filtering. Fails with `dataset_unknown`, `setting_invalid`, `file_write_failed`, `sheet_capacity_exceeded`, `export_selection_changed`, or `csv_header_collision`.",
     class: OperationClass::IdempotentWrite,
     kind: OperationKind::RoundTrip,
     reach: Reach::AllSurfaces,
@@ -432,7 +504,7 @@ pub const CSV_NESTED_VALUES: &[&str] = &["json", "flatten"];
 /// `export.csv.nested` (spec #582, shape).
 pub const EXPORT_CSV_NESTED: Setting = Setting {
     name: "export.csv.nested",
-    description: "How a CSV Export writes a field whose value is an object: `json`, the default, its JSON text in the field's column; `flatten`, each of its fields in a column of its own named by its dotted path, such as `author.name`, at any depth. An array, and an empty object, is its JSON text either way. Set for the connection or the Run.",
+    description: "How a CSV Export writes a field whose value is an object: `json`, the default, its JSON text in the field's column; `flatten`, each of its fields in a column of its own named by its dotted path, such as `author.name`, at any depth, refusing distinct source paths that collide on one header with `csv_header_collision`. An array, and an empty object, is its JSON text either way. Set for the connection or the Run.",
     kind: ValueKind::Choice(CSV_NESTED_VALUES),
     default: json_text,
     clearable: false,
@@ -639,7 +711,11 @@ pub const ENTRIES: Entries = Entries {
     operations: &[RUN_EXPORT, EXPORT_SAVE_AS, EXPORT_STREAM],
     events: &[],
     handler_requests: &[],
-    error_codes: &[SHEET_CAPACITY_EXCEEDED],
+    error_codes: &[
+        SHEET_CAPACITY_EXCEEDED,
+        EXPORT_SELECTION_CHANGED,
+        CSV_HEADER_COLLISION,
+    ],
     plugin_kinds: &[],
     metrics: &[],
     settings: &[

@@ -580,7 +580,8 @@ class AsyncCrawlRun(AsyncRun):
         Run's folder (`export.save_as` / `export.stream` read it). Supports
         table, JSON/XML/feed, and typed formats, `gzip`/`zstd` compression, and
         `wall` filtering. Fails with `dataset_unknown`, `setting_invalid`,
-        `file_write_failed`, or `sheet_capacity_exceeded`.
+        `file_write_failed`, `sheet_capacity_exceeded`,
+        `export_selection_changed`, or `csv_header_collision`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
 
@@ -589,6 +590,10 @@ class AsyncCrawlRun(AsyncRun):
             SettingInvalidError: A setting is not valid for the chosen format.
             SheetCapacityExceededError: An `xlsx` sheet passes Excel's limits.
             FileWriteFailedError: The engine's storage refused the write.
+            ExportSelectionChangedError: The Run's selected Records changed
+                while the Export was being built.
+            CsvHeaderCollisionError: Two flattened CSV paths collided on one
+                column header.
             ClosedError: The Run is closed; nothing is sent.
         """
         warn_entry("run.export", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
@@ -1688,7 +1693,8 @@ class CrawlRun(Run):
         Run's folder (`export.save_as` / `export.stream` read it). Supports
         table, JSON/XML/feed, and typed formats, `gzip`/`zstd` compression, and
         `wall` filtering. Fails with `dataset_unknown`, `setting_invalid`,
-        `file_write_failed`, or `sheet_capacity_exceeded`.
+        `file_write_failed`, `sheet_capacity_exceeded`,
+        `export_selection_changed`, or `csv_header_collision`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
 
@@ -1697,6 +1703,10 @@ class CrawlRun(Run):
             SettingInvalidError: A setting is not valid for the chosen format.
             SheetCapacityExceededError: An `xlsx` sheet passes Excel's limits.
             FileWriteFailedError: The engine's storage refused the write.
+            ExportSelectionChangedError: The Run's selected Records changed
+                while the Export was being built.
+            CsvHeaderCollisionError: Two flattened CSV paths collided on one
+                column header.
             ClosedError: The Run or its Connection is closed; nothing is sent.
         """
         run = self._crawl_run

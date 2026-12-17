@@ -821,6 +821,23 @@ class CrawlRequestPushed(BaseModel):
     )
 
 
+class CsvHeaderCollisionDetails(BaseModel):
+    """What `csv_header_collision` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    dataset: str
+    """The Dataset's name."""
+    header: str
+    """The flattened CSV header that two distinct source paths produced."""
+    paths: list[list[str]]
+    """
+    The distinct source paths, each as its ordered field segments, that
+    collided on `header` (without cell values).
+    """
+
+
 class CursorInvalidDetails(BaseModel):
     """Details carried by `cursor_invalid`."""
 
@@ -1428,10 +1445,12 @@ class ExportFormat(StrEnum):
     """
     parquet = "parquet"
     """
-    One Apache Parquet file of one column per field seen, typed: a
-    column whose values are all `true` or `false` is boolean, all whole
-    numbers a 64-bit integer, all numbers a 64-bit float, and any other
-    a string holding each cell's text, every column nullable.
+    One Apache Parquet file of one nullable column per field seen: all
+    `true`/`false` is boolean, all signed 64-bit integers a 64-bit
+    integer, mixed numbers a 64-bit float only when every committed
+    integer is exact in IEEE 754 float64, and otherwise a UTF-8 string
+    holding each cell's exact committed text (precision already lost
+    before commit cannot be recovered).
     """
     avro = "avro"
     """
@@ -1516,6 +1535,29 @@ class ExportSaved(BaseModel):
     `$/chunk` notifications before this answer carried every byte, and
     the SDK writes the path.
     """
+
+
+class ExportSelectionChangeReason(StrEnum):
+    """Why a Dataset Export's selection could not be read consistently (ADR 0103)."""
+
+    records_removed = "records_removed"
+    """One or more selected Records expired or were erased during the Export."""
+    history_replaced = "history_replaced"
+    """The Run's source history changed or was replaced during the Export."""
+
+
+class ExportSelectionChangedDetails(BaseModel):
+    """What `export_selection_changed` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    dataset: str
+    """The Dataset's name."""
+    reason: ExportSelectionChangeReason
+    """Why the selection captured when the Export started could not be verified."""
+    through: Annotated[int, Field(ge=0)]
+    """The upper Record number bound captured when the Export began."""
 
 
 class ExportStreamParams(BaseModel):

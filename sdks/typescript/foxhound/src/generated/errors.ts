@@ -3,7 +3,7 @@
 import { PageError, ProgramError, RefusedError, UnavailableError, detailsOf, isCollieError, isGoodfetchError, retryAfterOf } from "@goodfetch/collie-client/generated";
 import type { CollieError, ErrorClass, ErrorFields } from "@goodfetch/collie-client/generated";
 import type { RunDetails } from "@goodfetch/collie-client/generated/types";
-import type { AttemptEndedDetails, BrowserRequiredDetails, CrawlNotImportableDetails, CursorInvalidDetails, DatasetDuplicateDetails, DatasetGapDetails, DatasetKeyInvalidDetails, DatasetPositionExpiredDetails, DatasetUnknownDetails, FetchBackendUnavailableDetails, FetchHandlerFailedDetails, HandlerFailedDetails, HookIneffectiveDetails, HookUndeclaredDetails, HookUnknownDetails, LabelUnknownDetails, PayloadInvalidDetails, PayloadSchemaChangedDetails, QueryInvalidDetails, QueryMemoryExceededDetails, RecordInvalidDetails, ResponseNotDocumentDetails, ResponseUnavailableDetails, ResponsesNotKeptDetails, SheetCapacityExceededDetails, SinkGuaranteeUnmetDetails, StagingFullDetails } from "./types.ts";
+import type { AttemptEndedDetails, BrowserRequiredDetails, CrawlNotImportableDetails, CsvHeaderCollisionDetails, CursorInvalidDetails, DatasetDuplicateDetails, DatasetGapDetails, DatasetKeyInvalidDetails, DatasetPositionExpiredDetails, DatasetUnknownDetails, ExportSelectionChangedDetails, FetchBackendUnavailableDetails, FetchHandlerFailedDetails, HandlerFailedDetails, HookIneffectiveDetails, HookUndeclaredDetails, HookUnknownDetails, LabelUnknownDetails, PayloadInvalidDetails, PayloadSchemaChangedDetails, QueryInvalidDetails, QueryMemoryExceededDetails, RecordInvalidDetails, ResponseNotDocumentDetails, ResponseUnavailableDetails, ResponsesNotKeptDetails, SheetCapacityExceededDetails, SinkGuaranteeUnmetDetails, StagingFullDetails } from "./types.ts";
 import { foxhoundWire } from "./wire.ts";
 
 /**
@@ -64,6 +64,22 @@ export class CrawlNotImportableError extends ProgramError<"crawl_not_importable"
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "CrawlNotImportableError", code: "crawl_not_importable", group: "program", retryable: false });
     this.typedDetails = detailsOf<CrawlNotImportableDetails>(fields.details, []);
+  }
+}
+
+/**
+ * A CSV Export under `export.csv.nested: flatten` encountered two distinct source field paths that flatten to the same column header. Nothing was written, and any previous file was left intact. The details name the Dataset, the colliding header and the two source paths as segment lists without cell values. Export with the default `export.csv.nested: json` so nested objects stay in their own column as JSON text.
+ */
+export class CsvHeaderCollisionError extends ProgramError<"csv_header_collision"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<CsvHeaderCollisionDetails> | undefined;
+
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "CsvHeaderCollisionError", code: "csv_header_collision", group: "program", retryable: false });
+    this.typedDetails = detailsOf<CsvHeaderCollisionDetails>(fields.details, ["dataset", "header", "paths"]);
   }
 }
 
@@ -177,6 +193,22 @@ export class DatasetUnknownError extends ProgramError<"dataset_unknown"> {
 export class EffectStagingRefusedError extends ProgramError<"effect_staging_refused"> {
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "EffectStagingRefusedError", code: "effect_staging_refused", group: "program", retryable: false });
+  }
+}
+
+/**
+ * The authorized retained selection captured when `run.export` started changed before the Export completed, because selected Records expired or were erased (`records_removed`) or the Run's source history changed or was replaced (`history_replaced`). No file or handle was published from this attempt, and any previous file was left intact. Request a fresh Export of the currently retained Records.
+ */
+export class ExportSelectionChangedError extends UnavailableError<"export_selection_changed"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<ExportSelectionChangedDetails> | undefined;
+
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "ExportSelectionChangedError", code: "export_selection_changed", group: "unavailable", retryable: false });
+    this.typedDetails = detailsOf<ExportSelectionChangedDetails>(fields.details, ["dataset", "reason", "through"]);
   }
 }
 
@@ -648,6 +680,7 @@ export const foxhoundErrorClasses: Readonly<Record<string, ErrorClass>> = {
   browser_required: BrowserRequiredError,
   client_gone: ClientGoneError,
   crawl_not_importable: CrawlNotImportableError,
+  csv_header_collision: CsvHeaderCollisionError,
   cursor_invalid: CursorInvalidError,
   dataset_duplicate: DatasetDuplicateError,
   dataset_gap: DatasetGapError,
@@ -655,6 +688,7 @@ export const foxhoundErrorClasses: Readonly<Record<string, ErrorClass>> = {
   dataset_position_expired: DatasetPositionExpiredError,
   dataset_unknown: DatasetUnknownError,
   effect_staging_refused: EffectStagingRefusedError,
+  export_selection_changed: ExportSelectionChangedError,
   fetch_backend_unavailable: FetchBackendUnavailableError,
   fetch_handler_failed: FetchHandlerFailedError,
   handler_failed: HandlerFailedError,
@@ -696,6 +730,7 @@ export type FoxhoundErrorCode =
   | "browser_required"
   | "client_gone"
   | "crawl_not_importable"
+  | "csv_header_collision"
   | "cursor_invalid"
   | "dataset_duplicate"
   | "dataset_gap"
@@ -703,6 +738,7 @@ export type FoxhoundErrorCode =
   | "dataset_position_expired"
   | "dataset_unknown"
   | "effect_staging_refused"
+  | "export_selection_changed"
   | "fetch_backend_unavailable"
   | "fetch_handler_failed"
   | "handler_failed"
@@ -746,6 +782,7 @@ export type FoxhoundError =
   | BrowserRequiredError
   | ClientGoneError
   | CrawlNotImportableError
+  | CsvHeaderCollisionError
   | CursorInvalidError
   | DatasetDuplicateError
   | DatasetGapError
@@ -753,6 +790,7 @@ export type FoxhoundError =
   | DatasetPositionExpiredError
   | DatasetUnknownError
   | EffectStagingRefusedError
+  | ExportSelectionChangedError
   | FetchBackendUnavailableError
   | FetchHandlerFailedError
   | HandlerFailedError

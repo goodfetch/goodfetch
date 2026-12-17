@@ -20,6 +20,11 @@ pub const CLIENT_GONE: ErrorCode = ErrorCode::from_static("client_gone");
 /// A crawl started with `workers > 1` cannot be imported by an extra worker process: it was defined inside a function rather than at module level, no module was named, or the named module or export does not yield a `Crawl`. Nothing was started. Define the `Crawl` at module level or name `module`.
 pub const CRAWL_NOT_IMPORTABLE: ErrorCode = ErrorCode::from_static("crawl_not_importable");
 
+/// `csv_header_collision`, in the `program` group, not retryable.
+///
+/// A CSV Export under `export.csv.nested: flatten` encountered two distinct source field paths that flatten to the same column header. Nothing was written, and any previous file was left intact. The details name the Dataset, the colliding header and the two source paths as segment lists without cell values. Export with the default `export.csv.nested: json` so nested objects stay in their own column as JSON text.
+pub const CSV_HEADER_COLLISION: ErrorCode = ErrorCode::from_static("csv_header_collision");
+
 /// `cursor_invalid`, in the `program` group, not retryable.
 ///
 /// The delivery cursor is malformed, belongs to a different Run, or no longer matches the Run's committed delivery history (for example after a Checkpoint rollback replaced a committed delivery).
@@ -54,6 +59,11 @@ pub const DATASET_UNKNOWN: ErrorCode = ErrorCode::from_static("dataset_unknown")
 ///
 /// The call would stage an output with its attempt (an enqueue, a seed added through `ctx.run`, a Record or a Key-value store write through `ctx.run`) while a declared Effect's body runs in that attempt. A re-run that finds the Effect in the Effect journal does not run the body again, so the output would be lost for good; nothing was staged. The details' `fix` says to stage it after the declaration, from the output the body returned.
 pub const EFFECT_STAGING_REFUSED: ErrorCode = ErrorCode::from_static("effect_staging_refused");
+
+/// `export_selection_changed`, in the `unavailable` group, not retryable.
+///
+/// The authorized retained selection captured when `run.export` started changed before the Export completed, because selected Records expired or were erased (`records_removed`) or the Run's source history changed or was replaced (`history_replaced`). No file or handle was published from this attempt, and any previous file was left intact. Request a fresh Export of the currently retained Records.
+pub const EXPORT_SELECTION_CHANGED: ErrorCode = ErrorCode::from_static("export_selection_changed");
 
 /// `fetch_backend_unavailable`, in the `unavailable` group, retryable.
 ///
@@ -229,6 +239,7 @@ pub const ALL: &[ErrorCode] = &[
     BROWSER_REQUIRED,
     CLIENT_GONE,
     CRAWL_NOT_IMPORTABLE,
+    CSV_HEADER_COLLISION,
     CURSOR_INVALID,
     DATASET_DUPLICATE,
     DATASET_GAP,
@@ -236,6 +247,7 @@ pub const ALL: &[ErrorCode] = &[
     DATASET_POSITION_EXPIRED,
     DATASET_UNKNOWN,
     EFFECT_STAGING_REFUSED,
+    EXPORT_SELECTION_CHANGED,
     FETCH_BACKEND_UNAVAILABLE,
     FETCH_HANDLER_FAILED,
     HANDLER_FAILED,

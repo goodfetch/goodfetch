@@ -36,7 +36,7 @@ mod sequences;
 mod sync;
 
 pub use declaration::{Datasets, Declarations, Refused, counted_validator, required_fields};
-pub use encoding::{EncodingError, ExportOptions};
+pub use encoding::{CsvHeaderCollision, EncodingError, ExportOptions};
 pub use handlers::contribution;
 pub use open::{open_dataset, open_run};
 pub use pipeline::{PartColumns, PartEncoder, PartRecord, WriteExportError, write_export};

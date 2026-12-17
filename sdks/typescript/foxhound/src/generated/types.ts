@@ -1225,6 +1225,13 @@ export type ExportFormat =
   | "rss"
   | "atom";
 /**
+ * Why a Dataset Export's selection could not be read consistently (ADR 0103).
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "ExportSelectionChangeReason".
+ */
+export type ExportSelectionChangeReason = "records_removed" | "history_replaced";
+/**
  * The bytes of a `net.fetch` body, in Base64 (RFC 4648, with padding).
  *
  * @experimental
@@ -5369,6 +5376,27 @@ export interface StartedPartition {
   runId: RunId;
 }
 /**
+ * What `csv_header_collision` details.
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "CsvHeaderCollisionDetails".
+ */
+export interface CsvHeaderCollisionDetails {
+  /**
+   * The Dataset's name.
+   */
+  dataset: string;
+  /**
+   * The flattened CSV header that two distinct source paths produced.
+   */
+  header: string;
+  /**
+   * The distinct source paths, each as its ordered field segments, that
+   * collided on `header` (without cell values).
+   */
+  paths: string[][];
+}
+/**
  * Details carried by `cursor_invalid`.
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
@@ -6085,6 +6113,26 @@ export interface ExportSaved {
    * the SDK writes the path.
    */
   written: boolean;
+}
+/**
+ * What `export_selection_changed` details.
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "ExportSelectionChangedDetails".
+ */
+export interface ExportSelectionChangedDetails {
+  /**
+   * The Dataset's name.
+   */
+  dataset: string;
+  /**
+   * Why the selection captured when the Export started could not be verified.
+   */
+  reason: ExportSelectionChangeReason;
+  /**
+   * The upper Record number bound captured when the Export began.
+   */
+  through: number;
 }
 /**
  * What `export.stream` takes.

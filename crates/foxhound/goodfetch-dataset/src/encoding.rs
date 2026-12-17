@@ -40,6 +40,7 @@ use serde_json::Value;
 use self::avro::Avro;
 use self::columnar::Columnar;
 pub(crate) use self::columnar::ParquetCodec;
+pub use self::columns::CsvHeaderCollision;
 pub(crate) use self::columns::{Columns, Nested};
 pub(crate) use self::compression::Compressor;
 use self::csv::Csv;
@@ -73,6 +74,15 @@ pub enum EncodingError {
     /// A parsed JSON value could not be formatted as indented JSON.
     #[error("a committed Record could not be formatted as JSON: {0}")]
     FormatJson(#[source] serde_json::Error),
+    /// A flattened CSV Export encountered two distinct source paths producing
+    /// the same column header.
+    #[error("{0}")]
+    CsvHeaderCollision(#[source] CsvHeaderCollision),
+    /// A typed column encountered a cell whose value no longer matches the
+    /// column type discovered in Pass 1 (for example when source Record content
+    /// changed between passes).
+    #[error("a committed Record value no longer matches the discovered column type")]
+    ColumnKindMismatch,
 }
 
 /// One committed Record as an Export writes it.
@@ -185,6 +195,14 @@ impl ExportOptions {
             ),
             ..Self::of(dataset)
         }
+    }
+
+    /// Enables opt-in dotted-path flattening for CSV Exports
+    /// (`export.csv.nested: flatten`).
+    #[must_use]
+    pub fn with_csv_flatten(mut self) -> Self {
+        self.csv_nested = Nested::Flatten;
+        self
     }
 
     /// How a table Export in `format` writes an object: as
@@ -457,8 +475,8 @@ impl ExportEncoder {
             Writer::Xlsx(xlsx) => xlsx.row(&self.columns.row(json)?, out),
             Writer::HtmlTable(_) => HtmlTable::row(&self.columns.row(json)?, out),
             Writer::Markdown => Markdown::row(&self.columns.row(json)?, out),
-            Writer::Columnar(columnar) => columnar.row(self.columns.row(json)?, out),
-            Writer::Avro(avro) => avro.row(&self.columns.row(json)?, out),
+            Writer::Columnar(columnar) => columnar.row(self.columns.row(json)?, out)?,
+            Writer::Avro(avro) => avro.row(&self.columns.row(json)?, out)?,
             Writer::Xml(xml) => xml.value(&parsed(json)?, out),
             Writer::Feed(feed) => {
                 feed.value(record.number, &parsed(json)?, record.committed_at, out);
@@ -469,7 +487,12 @@ impl ExportEncoder {
     }
 
     /// Writes what comes after the last value into `out`.
-    pub(crate) fn end(&mut self, out: &mut Vec<u8>) {
+    ///
+    /// # Errors
+    ///
+    /// [`EncodingError::ColumnKindMismatch`] when a buffered typed column
+    /// flushed at end holds a cell that does not match its discovered type.
+    pub(crate) fn end(&mut self, out: &mut Vec<u8>) -> Result<(), EncodingError> {
         match &mut self.writer {
             Writer::Json(indent) => {
                 if *indent > 0 && self.values > 0 {
@@ -481,10 +504,11 @@ impl ExportEncoder {
             Writer::Xlsx(xlsx) => xlsx.end(out),
             Writer::HtmlTable(_) => HtmlTable::end(out),
             Writer::Xml(xml) => xml.end(out),
-            Writer::Columnar(columnar) => columnar.end(out),
+            Writer::Columnar(columnar) => columnar.end(out)?,
             Writer::Avro(avro) => avro.end(out),
             Writer::Feed(feed) => feed.end(out),
         }
+        Ok(())
     }
 
     /// How many values it wrote.

@@ -2621,6 +2621,16 @@
       ]
     },
     {
+      "id": "error:csv_header_collision",
+      "kind": "error",
+      "area": 6,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
       "id": "error:cursor_invalid",
       "kind": "error",
       "area": 6,
@@ -2918,6 +2928,16 @@
       "status": "active",
       "products": [
         "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "error:export_selection_changed",
+      "kind": "error",
+      "area": 6,
+      "milestone": null,
+      "status": "active",
+      "products": [
         "foxhound"
       ]
     },

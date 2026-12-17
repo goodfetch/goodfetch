@@ -9367,6 +9367,44 @@
       ],
       "type": "object"
     },
+    "CsvHeaderCollisionDetails": {
+      "description": "What `csv_header_collision` details.",
+      "properties": {
+        "dataset": {
+          "arrived_in": "0.1",
+          "description": "The Dataset's name.",
+          "type": "string"
+        },
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "What to do instead.",
+          "type": "string"
+        },
+        "header": {
+          "arrived_in": "0.1",
+          "description": "The flattened CSV header that two distinct source paths produced.",
+          "type": "string"
+        },
+        "paths": {
+          "arrived_in": "0.1",
+          "description": "The distinct source paths, each as its ordered field segments, that\ncollided on `header` (without cell values).",
+          "items": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "dataset",
+        "header",
+        "paths",
+        "fix"
+      ],
+      "type": "object"
+    },
     "CursorInvalidDetails": {
       "description": "Details carried by `cursor_invalid`.",
       "properties": {
@@ -12731,7 +12769,7 @@
         },
         {
           "const": "parquet",
-          "description": "One Apache Parquet file of one column per field seen, typed: a\ncolumn whose values are all `true` or `false` is boolean, all whole\nnumbers a 64-bit integer, all numbers a 64-bit float, and any other\na string holding each cell's text, every column nullable.",
+          "description": "One Apache Parquet file of one nullable column per field seen: all\n`true`/`false` is boolean, all signed 64-bit integers a 64-bit\ninteger, mixed numbers a 64-bit float only when every committed\ninteger is exact in IEEE 754 float64, and otherwise a UTF-8 string\nholding each cell's exact committed text (precision already lost\nbefore commit cannot be recovered).",
           "type": "string"
         },
         {
@@ -12820,6 +12858,61 @@
         "sha256",
         "written",
         "run_epoch"
+      ],
+      "type": "object"
+    },
+    "ExportSelectionChangeReason": {
+      "description": "Why a Dataset Export's selection could not be read consistently (ADR 0103).",
+      "oneOf": [
+        {
+          "const": "records_removed",
+          "description": "One or more selected Records expired or were erased during the Export.",
+          "type": "string"
+        },
+        {
+          "const": "history_replaced",
+          "description": "The Run's source history changed or was replaced during the Export.",
+          "type": "string"
+        }
+      ]
+    },
+    "ExportSelectionChangedDetails": {
+      "description": "What `export_selection_changed` details.",
+      "properties": {
+        "dataset": {
+          "arrived_in": "0.1",
+          "description": "The Dataset's name.",
+          "type": "string"
+        },
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "What to do instead.",
+          "type": "string"
+        },
+        "reason": {
+          "$ref": "#/$defs/ExportSelectionChangeReason",
+          "arrived_in": "0.1",
+          "description": "Why the selection captured when the Export started could not be verified."
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The crawl's Run."
+        },
+        "through": {
+          "arrived_in": "0.1",
+          "description": "The upper Record number bound captured when the Export began.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "run_id",
+        "dataset",
+        "reason",
+        "through",
+        "fix"
       ],
       "type": "object"
     },
@@ -42235,6 +42328,19 @@
       },
       {
         "arrived_in": "0.1",
+        "description": "A CSV Export under `export.csv.nested: flatten` encountered two distinct source field paths that flatten to the same column header. Nothing was written, and any previous file was left intact. The details name the Dataset, the colliding header and the two source paths as segment lists without cell values. Export with the default `export.csv.nested: json` so nested objects stay in their own column as JSON text.",
+        "details": {
+          "$ref": "#/$defs/CsvHeaderCollisionDetails"
+        },
+        "exit_code": null,
+        "group": "program",
+        "json_rpc_class": -32001,
+        "name": "csv_header_collision",
+        "product": "foxhound",
+        "retryable": false
+      },
+      {
+        "arrived_in": "0.1",
         "description": "The delivery cursor is malformed, belongs to a different Run, or no longer matches the Run's committed delivery history (for example after a Checkpoint rollback replaced a committed delivery).",
         "details": {
           "$ref": "#/$defs/CursorInvalidDetails"
@@ -42574,6 +42680,19 @@
         "json_rpc_class": -32002,
         "name": "executable_blocked_by_smart_app_control",
         "product": "collie",
+        "retryable": false
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "The authorized retained selection captured when `run.export` started changed before the Export completed, because selected Records expired or were erased (`records_removed`) or the Run's source history changed or was replaced (`history_replaced`). No file or handle was published from this attempt, and any previous file was left intact. Request a fresh Export of the currently retained Records.",
+        "details": {
+          "$ref": "#/$defs/ExportSelectionChangedDetails"
+        },
+        "exit_code": null,
+        "group": "unavailable",
+        "json_rpc_class": -32006,
+        "name": "export_selection_changed",
+        "product": "foxhound",
         "retryable": false
       },
       {
@@ -49476,7 +49595,7 @@
         "cancellable": true,
         "class": "idempotent_write",
         "deprecated": null,
-        "description": "Writes a Dataset Export of committed Records in number order to the Run's folder (`export.save_as` / `export.stream` read it). Supports table, JSON/XML/feed, and typed formats, `gzip`/`zstd` compression, and `wall` filtering. Fails with `dataset_unknown`, `setting_invalid`, `file_write_failed`, or `sheet_capacity_exceeded`.",
+        "description": "Writes a Dataset Export of committed Records in number order to the Run's folder (`export.save_as` / `export.stream` read it). Supports table, JSON/XML/feed, and typed formats, `gzip`/`zstd` compression, and `wall` filtering. Fails with `dataset_unknown`, `setting_invalid`, `file_write_failed`, `sheet_capacity_exceeded`, `export_selection_changed`, or `csv_header_collision`.",
         "events": [],
         "kind": "round_trip",
         "name": "run.export",
@@ -55653,7 +55772,7 @@
         "clearable": false,
         "default": "json",
         "deprecated": null,
-        "description": "How a CSV Export writes a field whose value is an object: `json`, the default, its JSON text in the field's column; `flatten`, each of its fields in a column of its own named by its dotted path, such as `author.name`, at any depth. An array, and an empty object, is its JSON text either way. Set for the connection or the Run.",
+        "description": "How a CSV Export writes a field whose value is an object: `json`, the default, its JSON text in the field's column; `flatten`, each of its fields in a column of its own named by its dotted path, such as `author.name`, at any depth, refusing distinct source paths that collide on one header with `csv_header_collision`. An array, and an empty object, is its JSON text either way. Set for the connection or the Run.",
         "fixed_for_run": false,
         "name": "export.csv.nested",
         "product": "foxhound",
@@ -63522,7 +63641,7 @@
                           },
                           {
                             "const": "parquet",
-                            "description": "One Apache Parquet file of one column per field seen, typed: a\ncolumn whose values are all `true` or `false` is boolean, all whole\nnumbers a 64-bit integer, all numbers a 64-bit float, and any other\na string holding each cell's text, every column nullable.",
+                            "description": "One Apache Parquet file of one nullable column per field seen: all\n`true`/`false` is boolean, all signed 64-bit integers a 64-bit\ninteger, mixed numbers a 64-bit float only when every committed\ninteger is exact in IEEE 754 float64, and otherwise a UTF-8 string\nholding each cell's exact committed text (precision already lost\nbefore commit cannot be recovered).",
                             "type": "string"
                           },
                           {

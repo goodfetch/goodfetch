@@ -16,6 +16,7 @@ use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
 
+use super::EncodingError;
 use super::columns::{Cell, Columns, Kind};
 use super::written::Written;
 
@@ -114,15 +115,16 @@ impl Columnar {
         self.written.take(out);
     }
 
-    pub(super) fn row(&mut self, cells: Vec<Cell>, out: &mut Vec<u8>) {
+    pub(super) fn row(&mut self, cells: Vec<Cell>, out: &mut Vec<u8>) -> Result<(), EncodingError> {
         self.rows.push(cells);
         if self.rows.len() == BATCH {
-            self.flush(out);
+            self.flush(out)?;
         }
+        Ok(())
     }
 
-    pub(super) fn end(&mut self, out: &mut Vec<u8>) {
-        self.flush(out);
+    pub(super) fn end(&mut self, out: &mut Vec<u8>) -> Result<(), EncodingError> {
+        self.flush(out)?;
         match self
             .sink
             .take()
@@ -138,12 +140,13 @@ impl Columnar {
             }
         }
         self.written.take(out);
+        Ok(())
     }
 
     /// Writes the rows gathered as one batch.
-    fn flush(&mut self, out: &mut Vec<u8>) {
+    fn flush(&mut self, out: &mut Vec<u8>) -> Result<(), EncodingError> {
         if self.rows.is_empty() {
-            return;
+            return Ok(());
         }
         let rows = std::mem::take(&mut self.rows);
         let columns: Vec<ArrayRef> = self
@@ -151,7 +154,7 @@ impl Columnar {
             .iter()
             .enumerate()
             .map(|(column, kind)| array(*kind, rows.iter().map(|row| &row[column])))
-            .collect();
+            .collect::<Result<_, _>>()?;
         let batch = RecordBatch::try_new_with_options(
             Arc::clone(&self.schema),
             columns,
@@ -172,56 +175,64 @@ impl Columnar {
                 .expect("invariant: a Parquet row group writes in memory"),
         }
         self.written.take(out);
+        Ok(())
     }
 }
 
 fn data_type(kind: Kind) -> DataType {
     match kind {
         Kind::Boolean => DataType::Boolean,
-        Kind::Integer => DataType::Int64,
+        Kind::ExactFloatInteger | Kind::LossyFloatInteger => DataType::Int64,
         Kind::Float => DataType::Float64,
         Kind::Unseen | Kind::Text => DataType::Utf8,
     }
 }
 
 /// One column of `cells`, of `kind`.
-fn array<'a>(kind: Kind, cells: impl Iterator<Item = &'a Cell>) -> ArrayRef {
+fn array<'a>(kind: Kind, cells: impl Iterator<Item = &'a Cell>) -> Result<ArrayRef, EncodingError> {
     match kind {
         Kind::Boolean => {
             let mut builder = BooleanBuilder::new();
             for cell in cells {
-                builder.append_option(match cell {
-                    Cell::Boolean(boolean) => Some(*boolean),
-                    _ => None,
-                });
+                match cell {
+                    Cell::Empty => builder.append_null(),
+                    Cell::Boolean(boolean) => builder.append_value(*boolean),
+                    _ => return Err(EncodingError::ColumnKindMismatch),
+                }
             }
-            Arc::new(builder.finish())
+            Ok(Arc::new(builder.finish()))
         }
-        Kind::Integer => {
+        Kind::ExactFloatInteger | Kind::LossyFloatInteger => {
             let mut builder = Int64Builder::new();
             for cell in cells {
-                builder.append_option(match cell {
-                    Cell::Number(text) => Some(
-                        text.parse()
-                            .expect("invariant: an integer column holds 64-bit integers"),
-                    ),
-                    _ => None,
-                });
+                match cell {
+                    Cell::Empty => builder.append_null(),
+                    Cell::Number(text) => {
+                        let integer = text
+                            .parse()
+                            .map_err(|_| EncodingError::ColumnKindMismatch)?;
+                        builder.append_value(integer);
+                    }
+                    _ => return Err(EncodingError::ColumnKindMismatch),
+                }
             }
-            Arc::new(builder.finish())
+            Ok(Arc::new(builder.finish()))
         }
         Kind::Float => {
             let mut builder = Float64Builder::new();
             for cell in cells {
-                builder.append_option(match cell {
-                    Cell::Number(text) => Some(
-                        text.parse()
-                            .expect("invariant: a float column holds numbers"),
-                    ),
-                    _ => None,
-                });
+                match cell {
+                    Cell::Empty => builder.append_null(),
+                    Cell::Number(text) => {
+                        let float = text
+                            .parse::<f64>()
+                            .map_err(|_| EncodingError::ColumnKindMismatch)?;
+                        builder.append_value(float);
+                    }
+                    _ => return Err(EncodingError::ColumnKindMismatch),
+                }
             }
-            Arc::new(builder.finish())
+            Ok(Arc::new(builder.finish()))
         }
         Kind::Unseen | Kind::Text => {
             let mut builder = StringBuilder::new();
@@ -231,7 +242,7 @@ fn array<'a>(kind: Kind, cells: impl Iterator<Item = &'a Cell>) -> ArrayRef {
                     other => builder.append_value(other.text()),
                 }
             }
-            Arc::new(builder.finish())
+            Ok(Arc::new(builder.finish()))
         }
     }
 }

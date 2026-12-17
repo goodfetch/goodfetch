@@ -4,8 +4,9 @@ use goodfetch_protocol::foxhound::export::{
 use rstest::rstest;
 
 use super::{
-    Columns, Compressor, EncodingError, ExportEncoder, ExportOptions, Exported, FeedFields, Nested,
-    OptionRefused, ParquetCodec, csv_delimiter, feed_field, json_indent, sheet_name, xml_name,
+    Columns, Compressor, CsvHeaderCollision, EncodingError, ExportEncoder, ExportOptions, Exported,
+    FeedFields, Nested, OptionRefused, ParquetCodec, csv_delimiter, feed_field, json_indent,
+    sheet_name, xml_name,
 };
 
 /// When the test's Records were committed: ADR 0059's test `Clock` start.
@@ -41,7 +42,7 @@ fn bytes_of(
     for record in &records {
         encoder.value(record, &mut out).unwrap();
     }
-    encoder.end(&mut out);
+    encoder.end(&mut out).unwrap();
     out
 }
 
@@ -655,4 +656,220 @@ fn columns_see_returns_typed_error_on_malformed_json(#[case] json: &str) {
 
     assert!(matches!(result, Err(EncodingError::InvalidRecordJson(_))));
     assert_eq!(columns.records(), 0);
+}
+
+/// Flattening refuses a literal dotted field colliding with a nested path in
+/// one Record, across Records, in reverse order, and at deeper nesting,
+/// reporting distinguishable segment paths without leaking cell values and
+/// leaving `Columns` unmutated on error.
+///
+/// Covers: `error:csv_header_collision`, `setting:export.csv.nested`
+#[rstest]
+#[case::same_record(
+    &[r#"{"a.b":"SECRET_LITERAL","a":{"b":"SECRET_NESTED"}}"#],
+    "a.b",
+    &["a.b"],
+    &["a", "b"],
+)]
+#[case::across_records(
+    &[r#"{"a.b":"SECRET_LITERAL"}"#, r#"{"a":{"b":"SECRET_NESTED"}}"#],
+    "a.b",
+    &["a.b"],
+    &["a", "b"],
+)]
+#[case::reverse_order(
+    &[r#"{"a":{"b":"SECRET_NESTED"}}"#, r#"{"a.b":"SECRET_LITERAL"}"#],
+    "a.b",
+    &["a", "b"],
+    &["a.b"],
+)]
+#[case::deep_collision(
+    &[r#"{"a.b":{"c":"SECRET_LITERAL"}}"#, r#"{"a":{"b.c":"SECRET_NESTED"}}"#],
+    "a.b.c",
+    &["a.b", "c"],
+    &["a", "b.c"],
+)]
+fn flattened_csv_refuses_colliding_paths_without_leaking_values(
+    #[case] records: &[&str],
+    #[case] expected_header: &str,
+    #[case] expected_first: &[&str],
+    #[case] expected_second: &[&str],
+) {
+    let mut columns = Columns::new(Nested::Flatten);
+    let mut err = None;
+    let mut accepted = 0_u64;
+    for record in records {
+        match columns.see(record) {
+            Ok(()) => accepted += 1,
+            Err(error) => {
+                err = Some(error);
+                break;
+            }
+        }
+    }
+    let Some(EncodingError::CsvHeaderCollision(collision)) = err else {
+        panic!("expected CsvHeaderCollision, got {err:?}");
+    };
+    assert_eq!(
+        collision,
+        CsvHeaderCollision {
+            header: expected_header.to_owned(),
+            first: expected_first.iter().map(|s| (*s).to_owned()).collect(),
+            second: expected_second.iter().map(|s| (*s).to_owned()).collect(),
+        }
+    );
+    let rendered = collision.to_string();
+    assert!(!rendered.contains("SECRET_LITERAL"), "{rendered}");
+    assert!(!rendered.contains("SECRET_NESTED"), "{rendered}");
+    assert_eq!(columns.records(), accepted);
+}
+
+/// Flattening allows an unambiguous dotted field, repeats of the same path,
+/// late columns in first-seen order, JSON arrays, and empty objects; default
+/// JSON nesting decodes both colliding values without error; and leading
+/// whitespace before a JSON object is still parsed for flattening collisions.
+///
+/// Covers: `setting:export.csv.nested`
+#[test]
+fn flattened_csv_allows_unambiguous_paths_and_default_preserves_both_values() {
+    let flatten = ExportOptions::of("books").with_csv_flatten();
+    let unambiguous = [
+        r#"{"a.b":"first","tags":["x","y"]}"#,
+        r#"{"a.b":"second","author":{"name":"Zoé"},"empty":{}}"#,
+        r#"{"author":{"name":"Ada"},"late":42}"#,
+    ];
+    let csv = encoded_with(ExportFormat::Csv, &flatten, &unambiguous);
+    assert_eq!(
+        csv,
+        concat!(
+            "a.b,tags,author.name,empty,late\r\n",
+            "first,\"[\"\"x\"\",\"\"y\"\"]\",,,\r\n",
+            "second,,Zoé,{},\r\n",
+            ",,Ada,,42\r\n",
+        )
+    );
+
+    // Default nesting keeps both colliding fields distinct and decodable.
+    let colliding = [r#"{"a.b":"lit","a":{"b":"nested"}}"#];
+    let default_csv = encoded(ExportFormat::Csv, &colliding);
+    assert_eq!(
+        default_csv,
+        "a.b,a\r\nlit,\"{\"\"b\"\":\"\"nested\"\"}\"\r\n"
+    );
+
+    // Leading whitespace before an object still detects flattened collisions.
+    let mut spaced = Columns::new(Nested::Flatten);
+    let err = spaced
+        .see(r#"  {"a":{"b":"SECRET1"},"a.b":"SECRET2"}"#)
+        .unwrap_err();
+    assert!(
+        matches!(err, EncodingError::CsvHeaderCollision(_)),
+        "{err:?}"
+    );
+}
+
+/// Unrelated Export formats ignore `export.csv.nested: flatten` even when a
+/// Record has both a dotted field and a nested object of the same dotted name.
+///
+/// Covers: `setting:export.csv.nested`
+#[rstest]
+#[case::json(ExportFormat::Json)]
+#[case::jsonl(ExportFormat::Jsonl)]
+#[case::xlsx(ExportFormat::Xlsx)]
+#[case::html_table(ExportFormat::HtmlTable)]
+#[case::markdown(ExportFormat::Markdown)]
+#[case::parquet(ExportFormat::Parquet)]
+#[case::avro(ExportFormat::Avro)]
+#[case::arrow_ipc(ExportFormat::ArrowIpc)]
+fn unrelated_formats_ignore_csv_flatten(#[case] format: ExportFormat) {
+    let flatten = ExportOptions::of("books").with_csv_flatten();
+    let colliding_rows = [(r#"{"a.b":"lit","a":{"b":"nested"}}"#, None)];
+    let out = bytes_of(format, &flatten, &colliding_rows);
+    assert!(!out.is_empty(), "{format:?} must ignore CSV flatten");
+}
+
+/// Exact-in-`f64` check matches IEEE 754 binary64 integer precision boundaries,
+/// including powers of two, `2^53`, `2^53 + 1`, `2^53 + 2`, `i64::MIN`, and `i64::MAX`.
+#[test]
+fn exact_f64_i64_boundaries() {
+    use super::columns::is_exact_f64_i64;
+
+    assert!(is_exact_f64_i64(0));
+    assert!(is_exact_f64_i64(1));
+    assert!(is_exact_f64_i64(-1));
+    assert!(is_exact_f64_i64(9_007_199_254_740_992)); // 2^53
+    assert!(is_exact_f64_i64(-9_007_199_254_740_992)); // -2^53
+    assert!(!is_exact_f64_i64(9_007_199_254_740_993)); // 2^53 + 1
+    assert!(!is_exact_f64_i64(-9_007_199_254_740_993)); // -(2^53 + 1)
+    assert!(is_exact_f64_i64(9_007_199_254_740_994)); // 2^53 + 2 (even -> 53 bits)
+    assert!(is_exact_f64_i64(i64::MIN)); // -2^63
+    assert!(!is_exact_f64_i64(i64::MAX)); // 2^63 - 1
+}
+
+/// Column kind discovery keeps integer-only columns integral (`LossyFloatInteger` /
+/// `ExactFloatInteger`), promotes exact mixed integers + floats to `Float`, demotes
+/// lossy mixed integers + floats to `Text` in either encounter order (even when an
+/// exact integer intervenes before the first fraction), and represents non-`i64`
+/// integer literals as `Text` without rounding.
+#[test]
+fn columns_kind_preserves_exact_integers_in_mixed_numeric_columns() {
+    use super::columns::Kind;
+
+    let mut cols = Columns::new(Nested::Json);
+    let records = [
+        r#"{"lossy_first":9007199254740993,"float_first":0.5,"neg_lossy":-9007199254740993,"exact_mix":9007199254740992,"int_only":9007199254740993,"u64_big":18446744073709551615,"neg_big":-9223372036854775809}"#,
+        r#"{"lossy_first":42,"float_first":null,"neg_lossy":null,"exact_mix":-9007199254740992,"int_only":-9007199254740993}"#,
+        r#"{"lossy_first":0.5,"float_first":9007199254740993,"neg_lossy":0.5,"exact_mix":0.5,"int_only":42}"#,
+        r#"{"lossy_first":null,"float_first":42,"neg_lossy":-1,"exact_mix":null,"int_only":null}"#,
+    ];
+    for record in records {
+        cols.see(record).unwrap();
+    }
+    let schema: Vec<(&str, Kind)> = cols.schema().collect();
+    assert_eq!(
+        schema,
+        vec![
+            ("lossy_first", Kind::Text),
+            ("float_first", Kind::Text),
+            ("neg_lossy", Kind::Text),
+            ("exact_mix", Kind::Float),
+            ("int_only", Kind::LossyFloatInteger),
+            ("u64_big", Kind::Text),
+            ("neg_big", Kind::Text),
+        ]
+    );
+    // Verify negative integer below i64::MIN preserved exact digits in its cell.
+    let row0 = cols.row(records[0]).unwrap();
+    assert_eq!(row0[5].text(), "18446744073709551615");
+    assert_eq!(row0[6].text(), "-9223372036854775809");
+}
+
+/// JSON `-0` stays numeric (`Kind::Float`, exact IEEE 754 `-0.0`) alone, with
+/// exact integers, and with floats, while still demoting to `Kind::Text` when
+/// mixed with a lossy integer (`2^53 + 1`).
+#[test]
+fn json_negative_zero_stays_numeric_and_demotes_only_with_lossy_integers() {
+    use super::columns::Kind;
+
+    let mut cols = Columns::new(Nested::Json);
+    let records = [
+        r#"{"neg_zero_only":-0,"neg_zero_with_int":-0,"neg_zero_with_float":-0,"neg_zero_with_lossy":-0}"#,
+        r#"{"neg_zero_only":-0,"neg_zero_with_int":1,"neg_zero_with_float":0.5,"neg_zero_with_lossy":9007199254740993}"#,
+    ];
+    for record in records {
+        cols.see(record).unwrap();
+    }
+    let schema: Vec<(&str, Kind)> = cols.schema().collect();
+    assert_eq!(
+        schema,
+        vec![
+            ("neg_zero_only", Kind::Float),
+            ("neg_zero_with_int", Kind::Float),
+            ("neg_zero_with_float", Kind::Float),
+            ("neg_zero_with_lossy", Kind::Text),
+        ]
+    );
+    let row0 = cols.row(records[0]).unwrap();
+    assert_eq!(row0[0].text(), "-0.0");
+    assert!(row0[0].text().parse::<f64>().unwrap().is_sign_negative());
 }

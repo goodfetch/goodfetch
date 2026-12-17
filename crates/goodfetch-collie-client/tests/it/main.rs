@@ -31,6 +31,7 @@ mod limits;
 mod logging;
 mod navigations;
 mod partial_results;
+mod passages;
 mod plugin_handler_streams;
 mod points_in_time;
 mod product_and_provisioning;

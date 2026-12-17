@@ -1688,6 +1688,19 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "The passage citation cannot be resolved against the observed document and extraction (changed source, mismatched extraction rules or version, invalid UTF-8 byte range, unavailable content, or excerpt mismatch).",
+      "details": {
+        "$ref": "#/$defs/PassageInvalidDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "passage_invalid",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
       "description": "The path the program chose cannot be written for a reason the path causes: permission denied, a read-only filesystem, a folder at the path, a file where a parent folder should be, a name the filesystem refuses, a file too large for that filesystem, or a path not found once its parents are made. No partial file is left. Change the path.",
       "details": {
         "$ref": "#/$defs/PathNotWritableDetails"
@@ -6638,7 +6651,7 @@
       "cancellable": true,
       "class": "read",
       "deprecated": null,
-      "description": "Reads the formats a request names from the page's current document, each read from one serialization of it, and answers only those, with the document's URL, its base URL and, when a format it names is read from the main content (`markdown` of the main content or fit, `html` of the main content, `text`), whether the document has main content. A document with no main content answers those formats empty and `main_content: \"none\"`, a value. It needs neither layout nor pixels, so every tier serves it.",
+      "description": "Reads requested formats and optional cited passages from one serialization of the page's document, returning `url`, `base_url`, and `main_content` (`found`|`none`) when main content is read. Optionally resolves a passage citation. Works on every tier.",
       "events": [],
       "kind": "round_trip",
       "name": "page.formats",

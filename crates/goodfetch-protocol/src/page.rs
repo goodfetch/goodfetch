@@ -69,6 +69,7 @@ pub mod identity;
 pub mod input;
 pub mod lend;
 mod locator;
+pub mod passages;
 pub mod pause;
 pub mod proxy;
 pub mod read;
@@ -94,6 +95,12 @@ use self::events::{
 use self::functions::{
     LOCATOR_EVALUATE_ALL, LOCATOR_SCROLL_COLLECT, PAGE_ADD_INIT_SCRIPT, PAGE_EVALUATE,
     PAGE_FUNCTION_FAILED, PAGE_VALUE_INVALID,
+};
+pub use self::passages::{
+    BudgetReport, ExtractionIdentity, MainContentSource, OversizedUnit, PASSAGE_INVALID, Passage,
+    PassageChunk, PassageInvalidDetails, PassageKind, PassageRankMode, PassageRef,
+    PassageRejectionReason, PassageSelection, Passages, RangeUnit, ResolvedPassage, TokenCount,
+    TokenCountMode, UnavailableRange,
 };
 use self::route::{
     PAGE_HANDLER_FAILED, PAGE_ROUTE, ROUTE_ABORT, ROUTE_ALREADY_HANDLED, ROUTE_CONTINUE,
@@ -1738,7 +1745,7 @@ impl JsonSchema for Asked {
 }
 
 /// How much of the page a Markdown format holds.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MarkdownContent {
     /// The main content the extractor finds, the default.
@@ -1759,6 +1766,10 @@ pub struct MarkdownOptions {
     /// How much of the page it holds.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub content: MarkdownContent,
+    /// Render stable numbered reference links and a reference list.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub numbered_links: bool,
 }
 
 /// The `markdown` format of a request: `true`, or its options.
@@ -1777,6 +1788,14 @@ impl MarkdownFormat {
         match self {
             Self::Asked(Asked) => MarkdownContent::default(),
             Self::Options(options) => options.content,
+        }
+    }
+
+    /// Whether links are rendered as stable numbered references with a reference list.
+    pub fn numbered_links(self) -> bool {
+        match self {
+            Self::Asked(Asked) => false,
+            Self::Options(options) => options.numbered_links,
         }
     }
 }
@@ -1869,22 +1888,39 @@ pub struct FormatsRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub contacts: Option<Asked>,
+    /// Cited passages with source and extraction identity and UTF-8 byte ranges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Asked", extend("arrived_in" = "0.1"))]
+    pub passages: Option<Asked>,
 }
 
 impl FormatsRequest {
+    /// Which Markdown content slice `passages` reads when requested: matches
+    /// `markdown`'s content mode when also requested, else `Main`.
+    pub fn passages_content(&self) -> MarkdownContent {
+        self.markdown
+            .map_or(MarkdownContent::Main, MarkdownFormat::content)
+    }
+
     /// Whether it names a format read from the page's main content: the
-    /// Markdown of the main content or "fit", the main content's HTML, or
-    /// `text`. Only then does its result say whether the page has main
-    /// content, so a call that asks for none costs no main-content step.
+    /// Markdown of the main content or "fit", the main content's HTML,
+    /// `text`, or `passages` read from the main content or "fit". Only then
+    /// does its result say whether the page has main content, so a call that
+    /// asks for none costs no main-content step.
     pub fn reads_main_content(&self) -> bool {
         self.markdown.is_some_and(|format| {
             matches!(
                 format.content(),
                 MarkdownContent::Main | MarkdownContent::Fit
             )
-        }) || self
-            .html
-            .is_some_and(|format| format.kind() == HtmlKind::Main)
+        }) || self.passages.is_some()
+            && matches!(
+                self.passages_content(),
+                MarkdownContent::Main | MarkdownContent::Fit
+            )
+            || self
+                .html
+                .is_some_and(|format| format.kind() == HtmlKind::Main)
             || self.text.is_some()
     }
 }
@@ -2142,7 +2178,8 @@ pub struct Contacts {
     pub social: Vec<SocialProfile>,
 }
 
-/// What `page.formats` takes: the page, and the formats it asks for.
+/// What `page.formats` takes: the page, formats, optional citation to resolve,
+/// and optional passage selection/budget.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FormatsParams {
@@ -2152,6 +2189,14 @@ pub struct FormatsParams {
     /// The formats.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub formats: FormatsRequest,
+    /// Resolve a passage citation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PassageRef", extend("arrived_in" = "0.1"))]
+    pub resolve: Option<PassageRef>,
+    /// Select and budget passages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PassageSelection", extend("arrived_in" = "0.1"))]
+    pub selection: Option<PassageSelection>,
 }
 
 /// Whether the extractor found the document's main content.
@@ -2219,6 +2264,14 @@ pub struct PageFormats {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Contacts", extend("arrived_in" = "0.1"))]
     pub contacts: Option<Contacts>,
+    /// Cited passages of the extraction, when requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Passages", extend("arrived_in" = "0.1"))]
+    pub passages: Option<Passages>,
+    /// Resolved passage when `resolve` was supplied on `page.formats`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "ResolvedPassage", extend("arrived_in" = "0.1"))]
+    pub resolved: Option<ResolvedPassage>,
 }
 
 /// The JSON Schema of what `page.formats` answers to `request`: the
@@ -2293,7 +2346,7 @@ pub const PAGE_CONTENT: Operation = Operation {
 /// `page.formats`.
 pub const PAGE_FORMATS: Operation = Operation {
     name: "page.formats",
-    description: "Reads the formats a request names from the page's current document, each read from one serialization of it, and answers only those, with the document's URL, its base URL and, when a format it names is read from the main content (`markdown` of the main content or fit, `html` of the main content, `text`), whether the document has main content. A document with no main content answers those formats empty and `main_content: \"none\"`, a value. It needs neither layout nor pixels, so every tier serves it.",
+    description: "Reads requested formats and optional cited passages from one serialization of the page's document, returning `url`, `base_url`, and `main_content` (`found`|`none`) when main content is read. Optionally resolves a passage citation. Works on every tier.",
     class: OperationClass::Read,
     kind: OperationKind::RoundTrip,
     reach: Reach::AllSurfaces,
@@ -2455,6 +2508,7 @@ pub const ENTRIES: Entries = Entries {
         DIALOG_ALREADY_HANDLED,
         PAGE_FUNCTION_FAILED,
         PAGE_VALUE_INVALID,
+        PASSAGE_INVALID,
         NOT_VERIFIED,
         PAGE_NAVIGATED_DURING_CALL,
         pause::HUMAN_PAUSE_DECLINED,

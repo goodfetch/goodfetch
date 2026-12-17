@@ -15,7 +15,9 @@ use crate::catalog::{
 use crate::foxhound::declaration::ExtractionFields;
 use crate::foxhound::frontier::Enqueued;
 use crate::foxhound::outcomes::CrawlRequestOutcome;
-use crate::page::{Contacts, FormatsRequest, Image, Link, MainContent, Media, Metadata, Table};
+use crate::page::{
+    Contacts, FormatsRequest, Image, Link, MainContent, Media, Metadata, Passages, Table,
+};
 use crate::point_in_time::PointInTime;
 use crate::run::{RUN_ID_PATTERN, Recording, RunId, RunLimit, Tags};
 use crate::settings::ProjectSettings;
@@ -166,6 +168,10 @@ pub struct CrawlReadResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Contacts", extend("arrived_in" = "0.1"))]
     pub contacts: Option<Contacts>,
+    /// Cited passages of the extraction, when requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Passages", extend("arrived_in" = "0.1"))]
+    pub passages: Option<Passages>,
     /// The named fields evaluated on the page, null where absent.
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     #[schemars(extend("arrived_in" = "0.1"))]

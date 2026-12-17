@@ -1817,6 +1817,8 @@ fn mcp_page_formats_reads_markdown_and_other_formats_on_held_page() {
             .expect("page_formats input schema must declare properties");
         assert!(props.contains_key("page_id"), "{props:?}");
         assert!(props.contains_key("formats"), "{props:?}");
+        assert!(props.contains_key("resolve"), "{props:?}");
+        assert!(props.contains_key("selection"), "{props:?}");
         let formats_props = props
             .get("formats")
             .and_then(|schema| schema.get("properties"))
@@ -1834,9 +1836,9 @@ fn mcp_page_formats_reads_markdown_and_other_formats_on_held_page() {
             schema_formats,
             BTreeSet::from([
                 "markdown", "html", "text", "links", "images", "media", "tables", "metadata",
-                "contacts",
+                "contacts", "passages",
             ]),
-            "page_formats schema must expose all nine FormatsRequest formats: {formats_props:?}"
+            "page_formats schema must expose all ten FormatsRequest formats: {formats_props:?}"
         );
 
         let call_ok = |result: rmcp::model::CallToolResult, label: &str| -> Value {

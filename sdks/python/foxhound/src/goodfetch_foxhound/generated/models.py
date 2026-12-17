@@ -32,6 +32,7 @@ from goodfetch_collie_client.generated.models import (
     PageField,
     PageId,
     PageResponse,
+    Passages,
     PlanReport,
     PluginRun,
     Product,
@@ -7174,6 +7175,8 @@ class CrawlReadResult(BaseModel):
 
     Experimental: outside semver until it is promoted (ADR 0030).
     """
+    passages: Passages | None = None
+    """Cited passages of the extraction, when requested."""
     run_id: RunId
     """
     The Run's ID, whose `pages` Dataset holds the committed Record when one

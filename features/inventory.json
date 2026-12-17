@@ -3527,6 +3527,17 @@
       ]
     },
     {
+      "id": "error:passage_invalid",
+      "kind": "error",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "error:path_not_writable",
       "kind": "error",
       "area": 3,

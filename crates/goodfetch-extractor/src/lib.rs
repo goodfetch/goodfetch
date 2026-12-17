@@ -21,6 +21,7 @@ mod main_content;
 mod markdown;
 #[cfg(test)]
 mod metamorphic;
+pub mod passages;
 mod plan;
 mod references;
 mod shadow;
@@ -33,12 +34,24 @@ mod tables;
 mod whitespace;
 
 pub use canonical::{canonical_url, is_canonical_link};
-pub use extractor::{Attempts, BuiltIn, Chosen, Extractor, Found, MainText};
+pub use extractor::{
+    Attempts, BuiltIn, Chosen, DOM_SMOOTHIE_EXTRACTOR_VERSION, Extractor, ExtractorIdentity, Found,
+    MainText, TRAFILATURA_EXTRACTOR_VERSION,
+};
 pub use formats::{
     CleanUp, Context, Document, Measured, Serialization, formats, fuzz_formats,
     main_content_length, main_content_length_of, measured_formats, measured_formats_of,
+    measured_formats_of_with_options, measured_formats_with_options, resolve_passage,
 };
 pub use main_content::compile_selectors;
+pub use passages::{
+    CanonicalExtraction, DocumentPage, PASSAGE_RULES_VERSION, PageByteSpan, canonical_from_pages,
+    extract_passages, extract_passages_with_selection, extraction_identity,
+    links::number_markdown_links,
+    resolve_in_canonical,
+    selection::{ESTIMATE_TOKEN_COUNTER, EXACT_TOKEN_COUNTER, count_tokens},
+    source_sha256,
+};
 pub use plan::{Demand, Plan, Product, Reader};
 pub use signature::{page_signature, page_signature_of};
 pub use social::SOCIAL_NETWORKS_VERSION;

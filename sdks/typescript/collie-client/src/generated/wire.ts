@@ -21,6 +21,7 @@ export type CollieWireType =
   | "BrowserLaunchParams"
   | "BrowserLaunchResult"
   | "BrowserNotInstalledDetails"
+  | "BudgetReport"
   | "CacheClearParams"
   | "CacheDamage"
   | "CacheStats"
@@ -94,11 +95,13 @@ export type CollieWireType =
   | "ExportedAuditEntry"
   | "Exposure"
   | "ExtractHandlerFailedDetails"
+  | "ExtractionIdentity"
   | "FieldTransform"
   | "FileWriteFailedDetails"
   | "FillParams"
   | "ForceLocatorParams"
   | "FormatsParams"
+  | "FormatsRequest"
   | "FullNotification"
   | "GotoParams"
   | "GroupFormed"
@@ -156,6 +159,8 @@ export type CollieWireType =
   | "LocatorWaitForFunctionParams"
   | "LocatorWaitForParams"
   | "LoggedOutDetails"
+  | "MarkdownFormat"
+  | "MarkdownOptions"
   | "MemoryReading"
   | "Metadata"
   | "MissingBrowser"
@@ -187,6 +192,7 @@ export type CollieWireType =
   | "NotificationHandlerFailedDetails"
   | "NotificationPayload"
   | "NotificationSendParams"
+  | "OversizedUnit"
   | "PageAriaSnapshotParams"
   | "PageAttempt"
   | "PageBodyParams"
@@ -216,6 +222,11 @@ export type CollieWireType =
   | "PageRouteParams"
   | "PageStorageParams"
   | "PageWebSocket"
+  | "Passage"
+  | "PassageChunk"
+  | "PassageRef"
+  | "PassageSelection"
+  | "Passages"
   | "PathNotWritableDetails"
   | "PaymentMark"
   | "Period"
@@ -258,6 +269,7 @@ export type CollieWireType =
   | "RedoneReport"
   | "RequestFailure"
   | "RequestSeed"
+  | "ResolvedPassage"
   | "ResourcesExhaustedDetails"
   | "ResponseBodyParams"
   | "ResponseOrigin"
@@ -393,6 +405,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "BrowserLaunchParams": f("session_id"),
     "BrowserLaunchResult": f("cdp_url"),
     "BrowserNotInstalledDetails": f(["missing", t("MissingBrowser")]),
+    "BudgetReport": f("max_tokens", "omitted_passages", ["oversized_units", i(t("OversizedUnit"))]),
     "CacheClearParams": f("run_id"),
     "CacheDamage": f("body_sha256", "run_id"),
     "CacheStats": f("body_bytes", "held_bytes"),
@@ -466,11 +479,13 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "ExportedAuditEntry": f("group_member", "run_id", ["time", "time"]),
     "Exposure": f("one_of"),
     "ExtractHandlerFailedDetails": f("exception_message", "exception_stack", "exception_type"),
+    "ExtractionIdentity": f("clean_up_version", "extractor_version", "main_content_source", "rules_version"),
     "FieldTransform": f("time_zone"),
     "FileWriteFailedDetails": f("os_code"),
     "FillParams": f(["locator", t("Locator")]),
     "ForceLocatorParams": f(["locator", t("Locator")]),
-    "FormatsParams": f("page_id"),
+    "FormatsParams": f(["formats", t("FormatsRequest")], "page_id", ["resolve", t("PassageRef")], ["selection", t("PassageSelection")]),
+    "FormatsRequest": f(["markdown", t("MarkdownFormat")]),
     "FullNotification": f("event_id", "run_id", "schedule_id"),
     "GotoParams": f("page_id", "wait_until"),
     "GroupFormed": f("authority_key", "lead_epoch", "peer_address"),
@@ -528,6 +543,8 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "LocatorWaitForFunctionParams": f(["locator", t("Locator")], "polling_interval"),
     "LocatorWaitForParams": f(["locator", t("Locator")]),
     "LoggedOutDetails": f("judged_by", "login_error"),
+    "MarkdownFormat": t("MarkdownOptions"),
+    "MarkdownOptions": f("numbered_links"),
     "MemoryReading": f("allowance_source"),
     "Metadata": f("json_ld", "open_graph"),
     "MissingBrowser": f("looked_in", "pinned_by"),
@@ -559,6 +576,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "NotificationHandlerFailedDetails": f("event_id", "exception_message", "exception_stack", "exception_type"),
     "NotificationPayload": f(["data", t("NotificationData")], ["timestamp", "time"]),
     "NotificationSendParams": f("event_id"),
+    "OversizedUnit": f(["citation", t("PassageRef")], "max_tokens"),
     "PageAriaSnapshotParams": f("page_id"),
     "PageAttempt": f("crawl_request_id", "lease_epoch"),
     "PageBodyParams": f("run_id"),
@@ -569,7 +587,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "PageExchange": f(["request", t("PageRequest")], ["response", t("PageResponse")]),
     "PageField": f(["fields", v(t("ValueField"))], ["list", t("ValueField")], ["transform", t("FieldTransform")]),
     "PageFired": f("page_id"),
-    "PageFormats": f("base_url", "main_content", ["metadata", t("Metadata")], ["tables", i(t("Table"))]),
+    "PageFormats": f("base_url", "main_content", ["metadata", t("Metadata")], ["passages", t("Passages")], ["resolved", t("ResolvedPassage")], ["tables", i(t("Table"))]),
     "PageLendParams": f("page_id"),
     "PageMemoryExceededDetails": f("page_id"),
     "PageNavigatedDuringCallDetails": f("navigated_to"),
@@ -588,6 +606,11 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "PageRouteParams": f("page_id"),
     "PageStorageParams": f("page_id"),
     "PageWebSocket": f("page_id", "web_socket_id"),
+    "Passage": f(["citation", t("PassageRef")], "heading_path"),
+    "PassageChunk": f(["citations", i(t("PassageRef"))], "token_count"),
+    "PassageRef": f("source_sha256"),
+    "PassageSelection": f("max_tokens", "numbered_links", "token_count"),
+    "Passages": f(["budget", t("BudgetReport")], ["chunks", i(t("PassageChunk"))], ["extraction", t("ExtractionIdentity")], ["passages", i(t("Passage"))], "source_sha256", "unavailable_ranges"),
     "PathNotWritableDetails": f("os_code"),
     "PaymentMark": f("payee_domain"),
     "Period": f("time_zone"),
@@ -630,6 +653,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "RedoneReport": f("batch_writes"),
     "RequestFailure": f("error_text"),
     "RequestSeed": f("secret_headers"),
+    "ResolvedPassage": f(["extraction", t("ExtractionIdentity")], "heading_path", "source_sha256"),
     "ResourcesExhaustedDetails": f("free_bytes"),
     "ResponseBodyParams": f("page_id", "request_id"),
     "ResponseOrigin": f(["fetched_at", "time"], ["recorded_at", "time"], "run_id"),

@@ -111,9 +111,13 @@ impl Demand<'_> {
             Product::CleanedHtml => formats
                 .html
                 .is_some_and(|format| format.kind() == HtmlKind::Cleaned),
-            Product::FullMarkdown => formats
-                .markdown
-                .is_some_and(|format| format.content() == MarkdownContent::Full),
+            Product::FullMarkdown => {
+                formats
+                    .markdown
+                    .is_some_and(|format| format.content() == MarkdownContent::Full)
+                    || (formats.passages.is_some()
+                        && formats.passages_content() == MarkdownContent::Full)
+            }
             Product::Images => formats.images.is_some(),
             Product::Media => formats.media.is_some(),
             Product::Tables => formats.tables.is_some(),
@@ -146,6 +150,16 @@ impl Plan {
             }
         }
         plan
+    }
+
+    /// Ensures the readers needed to produce the requested Markdown `slice`
+    /// (`Full` -> [`Reader::CleanUp`], `Main` / `Fit` -> [`Reader::MainContent`])
+    /// are scheduled in this plan.
+    pub(crate) fn require_markdown(&mut self, slice: MarkdownContent) {
+        match slice {
+            MarkdownContent::Full => self.add(Reader::CleanUp),
+            MarkdownContent::Main | MarkdownContent::Fit => self.add(Reader::MainContent),
+        }
     }
 
     fn add(&mut self, reader: Reader) {

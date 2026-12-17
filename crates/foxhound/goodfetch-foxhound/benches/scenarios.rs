@@ -961,6 +961,8 @@ impl BrowserPages for ScriptedBrowser {
                 tables: None,
                 metadata: None,
                 contacts: None,
+                passages: None,
+                resolved: None,
             })
         })
     }

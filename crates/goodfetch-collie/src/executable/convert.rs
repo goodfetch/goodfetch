@@ -2,10 +2,6 @@
 //! file or stdin offline through `document.convert` on the selected engine,
 //! explicitly naming the selected engine and any remote byte transfer on
 //! stderr before sending bytes.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "the CLI reads the caller's input file or stdin before starting the engine call (ADR 0060)"
-)]
 
 use std::collections::BTreeMap;
 use std::io::Read as _;
@@ -125,15 +121,11 @@ pub(super) fn run(
 
     if args.json {
         output::json(&answer);
-        return ExitCode::from(exit_codes::SUCCESS);
-    }
-
-    if let Some(markdown) = answer.get("markdown").and_then(Value::as_str) {
-        output::raw(markdown.as_bytes());
-    } else if let Some(text) = answer.get("text").and_then(Value::as_str) {
-        output::raw(text.as_bytes());
-    } else if let Some(html) = answer.get("html").and_then(Value::as_str) {
-        output::raw(html.as_bytes());
+    } else if let Some(rendered) = ["markdown", "text", "html"]
+        .into_iter()
+        .find_map(|key| answer.get(key).and_then(Value::as_str))
+    {
+        output::raw(rendered.as_bytes());
     } else if let Some(fields) = answer.get("fields").and_then(Value::as_object)
         && !fields.is_empty()
     {
@@ -169,6 +161,10 @@ fn announce_engine_and_transfer(choice: Choice, machine: &Machine<'_>, byte_len:
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the CLI reads the caller's input file or stdin before starting the engine call (ADR 0060)"
+)]
 fn read_input(file: Option<&PathBuf>) -> Result<(Vec<u8>, Option<String>), String> {
     let from_stdin = file.is_none_or(|path| path.as_os_str() == "-");
     if from_stdin {
@@ -178,7 +174,7 @@ fn read_input(file: Option<&PathBuf>) -> Result<(Vec<u8>, Option<String>), Strin
             .map_err(|err| format!("failed to read stdin: {err}"))?;
         return Ok((buf, None));
     }
-    let path = file.expect("checked non-stdin file path");
+    let path = file.expect("invariant: checked non-stdin file path");
     let bytes =
         std::fs::read(path).map_err(|err| format!("failed to read `{}`: {err}", path.display()))?;
     let filename = path

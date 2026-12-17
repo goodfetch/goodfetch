@@ -48,7 +48,6 @@ use crate::catalog::{
     OperationClass, OperationKind, ProtocolVersion, Reach, Setting, Stability, ValueKind,
     ValueShape, schema_of,
 };
-use crate::convert::{DocumentOmission, DocumentPage, DocumentTextStatus};
 use crate::jsonrpc::{ErrorData, RequestId};
 use crate::run::RunId;
 use crate::settings::SettingLimit;
@@ -63,6 +62,11 @@ pub mod cdp_session;
 pub mod cdp_url;
 pub mod challenge;
 pub mod dialog;
+pub mod document;
+pub use document::{
+    DocumentOmission, DocumentOmissionReason, DocumentPage, DocumentPageStatus, DocumentTextStatus,
+    LayoutBlock, LayoutBlockKind,
+};
 pub mod emulation;
 pub mod events;
 pub mod functions;

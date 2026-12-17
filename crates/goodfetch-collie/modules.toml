@@ -28,6 +28,7 @@ catalog_commands = ["daemon", "engine_choice", "exit_codes", "limit_flags", "ope
 certs = ["catalog_commands", "daemon", "engine_choice", "exit_codes", "operation", "output", "prompts"]
 command_line = ["catalog_commands", "output"]
 config = ["daemon", "engine_choice", "exit_codes", "operation", "output"]
+convert = ["daemon", "engine_choice", "exit_codes", "operation", "output"]
 daemon = ["exit_codes", "link", "metrics", "otlp", "output"]
 daemon_command = ["daemon", "output", "service"]
 doctor = ["daemon", "output"]

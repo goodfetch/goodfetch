@@ -62,6 +62,7 @@ fn run_collie_convert(
     child.wait_with_output().expect("wait for convert")
 }
 
+/// Covers: `command:convert`, `operation:document.convert`, `error:convert_encoding_unresolved`, `error:convert_input_invalid`
 #[test]
 fn cli_convert_file_and_stdin_offline_no_persistence_and_remote_notice() {
     let env = TestEnv::new();
@@ -473,6 +474,7 @@ fn build_multi_status_pdf() -> Vec<u8> {
     out
 }
 
+/// Covers: `command:convert`, `command:document.convert`, `operation:document.convert`, `error:convert_format_unsupported`, `error:convert_input_invalid`
 #[test]
 fn pdf_convert_end_to_end_across_cli_sdk_http_rpc_and_mcp() {
     let env = TestEnv::new();

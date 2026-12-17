@@ -7,7 +7,7 @@ use lopdf::content::Content;
 use lopdf::{Dictionary, Document, Encoding, Object, ObjectId};
 
 use super::{ParseBudget, is_limit_error};
-use crate::convert::ConvertError;
+use crate::convert_error::ConvertError;
 
 /// Maximum Form XObject nesting depth while walking a page content stream.
 const MAX_XOBJECT_DEPTH: usize = 8;
@@ -245,14 +245,18 @@ fn load_page_font_encodings<'a>(
             Ok(encoding) => {
                 out.insert(name, encoding);
             }
-            Err(err) if is_limit_error(&err) => {
-                return Err(ConvertError::Invalid {
-                    reason: ConvertInvalidReason::LimitExceeded,
-                    detail: format!("PDF font encoding stream exceeded limit: {err}"),
-                    fix: "Supply a smaller PDF within the decompression safety budget.".to_owned(),
-                });
+            Err(err) => {
+                if is_limit_error(&err) {
+                    return Err(ConvertError::Invalid {
+                        reason: ConvertInvalidReason::LimitExceeded,
+                        detail: format!("PDF font encoding stream exceeded limit: {err}"),
+                        fix: "Supply a smaller PDF within the decompression safety budget."
+                            .to_owned(),
+                    });
+                }
+                // Non-limit font encoding parse failures fall back to the default PDF encoding.
+                continue;
             }
-            Err(_) => {}
         }
     }
     Ok(out)
@@ -278,14 +282,18 @@ fn load_dict_font_encodings<'a>(
             Ok(encoding) => {
                 out.insert(name.clone(), encoding);
             }
-            Err(err) if is_limit_error(&err) => {
-                return Err(ConvertError::Invalid {
-                    reason: ConvertInvalidReason::LimitExceeded,
-                    detail: format!("PDF XObject font encoding exceeded limit: {err}"),
-                    fix: "Supply a smaller PDF within the decompression safety budget.".to_owned(),
-                });
+            Err(err) => {
+                if is_limit_error(&err) {
+                    return Err(ConvertError::Invalid {
+                        reason: ConvertInvalidReason::LimitExceeded,
+                        detail: format!("PDF XObject font encoding exceeded limit: {err}"),
+                        fix: "Supply a smaller PDF within the decompression safety budget."
+                            .to_owned(),
+                    });
+                }
+                // Non-limit font encoding parse failures fall back to the default PDF encoding.
+                continue;
             }
-            Err(_) => {}
         }
     }
     Ok(out)

@@ -14,6 +14,7 @@ mod canonical;
 mod character_references;
 mod contacts;
 pub mod convert;
+mod convert_error;
 mod extractor;
 pub mod fields;
 mod formats;

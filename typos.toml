@@ -59,6 +59,8 @@ extend-ignore-re = [
   "\\bndJson",
   "(?i)\\bcaf(\\\\u|%C3)",
   "\\bCaf&eacute;",
+  "\\bCaf(&#233;|\\\\xe9)",
+  "(?i)flate",
   "für alle",
   "ses raisons",
   "\\bgrant_univeral_access\\b",

@@ -28,7 +28,7 @@ use self::layout::{
 use self::stream::{
     RawPageOutcome, decode_pdf_string_fallback, extract_raw_page, resolve_dictionary,
 };
-use crate::convert::ConvertError;
+use crate::convert_error::ConvertError;
 
 /// Maximum number of pages accepted in one PDF document.
 pub const MAX_PDF_PAGES: usize = 2_000;

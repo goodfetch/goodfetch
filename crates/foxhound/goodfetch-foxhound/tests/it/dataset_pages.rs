@@ -6,6 +6,11 @@
 //! engine, a page never repeating or skipping a Record while the crawl
 //! commits more.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "integration tests directly edit run-state SQLite rows"
+)]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -592,7 +597,7 @@ impl goodfetch_engine::daemon::Succession for PageDaemonAlwaysPick {
 /// Covers: `operation:dataset.page`, `error:token_not_authorized`, `error:call_cancelled`
 #[test]
 fn revoked_reader_refuses_dataset_page_before_position_and_cancel_works() {
-    assert!(DATASET_PAGE.cancellable, "dataset.page must be cancellable");
+    const _: () = assert!(DATASET_PAGE.cancellable, "dataset.page must be cancellable");
 
     const DAEMON_TOKEN: &str = "page-auth-daemon-token";
     const READER_TOKEN: &str = "page-auth-reader-token";

@@ -11,6 +11,11 @@
 //! Each crawl's handler answers with one Record of `pages` per request,
 //! so no call of its own interleaves with the reader's notifications.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "integration tests directly edit run-state SQLite rows"
+)]
+
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::sync::Arc;

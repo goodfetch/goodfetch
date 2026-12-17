@@ -923,6 +923,7 @@ mod tests {
                     "record.search",
                     "dataset.erase",
                     "run.erase",
+                    "run.compare_quality",
                 ],
             ]
             .concat()

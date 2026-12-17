@@ -210,6 +210,14 @@ impl MapSession {
                     evaluated.decision = AdmissionDecision::Unknown;
                     evaluated.detail = Some(format!("{}: {}", error.0.code(), error.0.message()));
                 }
+                NotAllowed::NotRecorded(missing) => {
+                    evaluated.decision = AdmissionDecision::Unknown;
+                    evaluated.detail = Some(format!(
+                        "{}: {}",
+                        goodfetch_protocol::run::RESPONSE_NOT_RECORDED.name,
+                        missing.message
+                    ));
+                }
             }
         }
         Ok(evaluated)
@@ -700,6 +708,14 @@ async fn sitemap_source_allowed(
                     error.0.message().to_owned(),
                 );
             }
+            NotAllowed::NotRecorded(missing) => {
+                collector.record_source_failed(
+                    MapSourceKind::Sitemap,
+                    sitemap_url.as_str(),
+                    depth,
+                    missing.message,
+                );
+            }
         }
         return false;
     }
@@ -899,6 +915,14 @@ async fn seed_source_allowed(
                     seed_url.as_str(),
                     0,
                     error.0.message().to_owned(),
+                );
+            }
+            NotAllowed::NotRecorded(missing) => {
+                collector.record_source_failed(
+                    MapSourceKind::SeedHtml,
+                    seed_url.as_str(),
+                    0,
+                    missing.message,
                 );
             }
         }

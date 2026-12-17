@@ -967,7 +967,9 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       },
       "input_schema_keys": [
         "formats",
-        "page_id"
+        "page_id",
+        "resolve",
+        "selection"
       ],
       "name": "page_formats",
       "operation": "page.formats"
@@ -1375,6 +1377,23 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       ],
       "name": "run_export",
       "operation": "run.export"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "include_assets",
+        "max_bytes",
+        "max_pages",
+        "path",
+        "run_id"
+      ],
+      "name": "run_export_static",
+      "operation": "run.export_static"
     },
     {
       "annotations": {
@@ -1912,5 +1931,5 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       "operation": "usage.set"
     }
   ],
-  "tools_list_bytes": 240200
+  "tools_list_bytes": 242120
 }

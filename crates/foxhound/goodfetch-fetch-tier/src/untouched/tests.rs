@@ -86,7 +86,8 @@ fn one_tree_reads_what_each_reader_read_of_its_own_parse(#[case] html: &str) {
     let tree = work.parse_html(Row::PageParses, html);
     let base = readers.base_href(&tree);
     let refreshed = readers.refresh(&url, &tree);
-    let (read, _) = readers.read(tree, (URL, URL), (|_| [7; 32], &work));
+    let parsed = goodfetch_engine::ParsedUrl::from_url(url.clone());
+    let (read, _) = readers.read(tree, (&parsed, &parsed), (|_| [7; 32], &work));
     assert_eq!(
         (
             work.read(Row::PageParses),
@@ -155,9 +156,10 @@ fn what_the_run_did_not_ask_for_is_not_read() {
         signed = true;
         [0; 32]
     };
+    let parsed = goodfetch_engine::ParsedUrl::parse(URL).unwrap();
     let (read, _) = readers.read(
         work.parse_html(Row::PageParses, PAGE),
-        (URL, URL),
+        (&parsed, &parsed),
         (signing, &work),
     );
     assert!(!signed);
@@ -296,8 +298,9 @@ fn the_stream_reads_what_the_tree_reads_on_the_corpus() {
             readers.refresh(&url, &tree),
             "{html}"
         );
-        let (on_tree, _) = readers.read(tree, (URL, URL), (|_| [0; 32], &work));
-        let on_stream = readers.read_streamed(streamed, URL, URL);
+        let parsed = goodfetch_engine::ParsedUrl::from_url(url.clone());
+        let (on_tree, _) = readers.read(tree, (&parsed, &parsed), (|_| [0; 32], &work));
+        let on_stream = readers.read_streamed(streamed, &parsed, &parsed);
         for selector in &demand.links {
             assert_eq!(
                 on_stream.links(selector),
@@ -552,7 +555,8 @@ fn a_handlers_page_keeps_its_untouched_tree_and_signs_a_copy() {
         [7; 32]
     };
 
-    let (read, kept) = readers.read(tree, (URL, URL), (stripping, &work));
+    let parsed = goodfetch_engine::ParsedUrl::parse(URL).unwrap();
+    let (read, kept) = readers.read(tree, (&parsed, &parsed), (stripping, &work));
 
     assert_eq!(
         (
@@ -583,8 +587,8 @@ fn feed_discovery_runs_as_page_analysis_stage_and_costs_zero_when_off() {
     let readers_off = UntouchedReaders::of(UntouchedDemand::default(), &work_off);
     let compiles_off = work_off.read(Row::PageSelectorCompilations);
     let streamed_off = readers_off.stream(html).expect("streams when off");
-    let read_off =
-        readers_off.read_streamed(streamed_off, "https://news.test/", "https://news.test/");
+    let news = goodfetch_engine::ParsedUrl::parse("https://news.test/").unwrap();
+    let read_off = readers_off.read_streamed(streamed_off, &news, &news);
     assert_eq!(read_off.discovered_feeds(), []);
     assert_eq!(work_off.read(Row::PageParses), 0);
 
@@ -604,7 +608,7 @@ fn feed_discovery_runs_as_page_analysis_stage_and_costs_zero_when_off() {
     let streamed_on = readers_on
         .stream(html)
         .expect("streams with discover_feeds");
-    let read_on = readers_on.read_streamed(streamed_on, "https://news.test/", "https://news.test/");
+    let read_on = readers_on.read_streamed(streamed_on, &news, &news);
     let expected = vec![
         url::Url::parse("https://news.test/rss.xml").unwrap(),
         url::Url::parse("https://news.test/atom.xml").unwrap(),
@@ -623,11 +627,7 @@ fn feed_discovery_runs_as_page_analysis_stage_and_costs_zero_when_off() {
         &work_tree,
     );
     let tree = work_tree.parse_html(Row::PageParses, html);
-    let (read_tree, _) = readers_tree.read(
-        tree,
-        ("https://news.test/", "https://news.test/"),
-        (|_| [1; 32], &work_tree),
-    );
+    let (read_tree, _) = readers_tree.read(tree, (&news, &news), (|_| [1; 32], &work_tree));
     assert_eq!(read_tree.discovered_feeds(), expected.as_slice());
     assert_eq!(work_tree.read(Row::PageParses), 1);
 }

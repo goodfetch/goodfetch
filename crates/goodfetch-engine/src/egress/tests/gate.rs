@@ -291,3 +291,115 @@ fn a_resolver_that_finds_nothing_stops_the_connection_with_its_failure() {
         "{stopped:?}"
     );
 }
+
+#[rstest::rstest]
+#[case::allowed_https("https://scope.test/page")]
+#[case::non_canonical_case_and_default_port("https://WWW.Scope.TEST:443/path?a=1#frag")]
+#[case::trailing_dot("https://www.scope.test./path")]
+#[case::double_trailing_dot("https://shop.scope.test../")]
+#[case::blocked_subdomain("https://shop.scope.test/cart")]
+#[case::unlisted_host("https://elsewhere.test/offsite")]
+#[case::ipv4_decimal("http://2130706433/")]
+#[case::ipv4_hex("http://0x7f000001/")]
+#[case::ipv4_octal("http://0177.0.0.01/")]
+#[case::ipv4_short("http://127.1/")]
+#[case::ipv6_mapped("http://[::ffff:127.0.0.1]/")]
+#[case::punycode_idna("https://bücher.scope.test/page")]
+#[case::percent_encoded_userinfo_and_path(
+    "https://user%40evil.test:p%3Ass@scope.test/a%20b/%2e%2e/c"
+)]
+#[case::websocket_allowed("wss://scope.test/socket")]
+#[case::unsupported_ftp("ftp://scope.test/file")]
+#[case::javascript_scheme("javascript:alert(1)")]
+#[case::data_scheme("data:text/html,hi")]
+#[case::file_scheme("file:///tmp/page.html")]
+#[case::file_localhost("file://localhost/tmp/page.html")]
+#[case::about_blank("about:blank")]
+#[case::blob_scheme("blob:https://scope.test/id")]
+fn judge_url_matches_judge_across_all_gate_variants(#[case] raw: &str) {
+    let session_policy = policy(&["scope.test"], &["shop.scope.test"]);
+    let parsed = url::Url::parse(raw).unwrap();
+    let probe_addresses = [
+        sockets(&["93.184.215.14"]),
+        sockets(&["127.0.0.1"]),
+        sockets(&["10.0.0.1"]),
+        sockets(&["169.254.169.254"]),
+        vec![SocketAddr::V6(std::net::SocketAddrV6::new(
+            "fe80::1".parse().unwrap(),
+            80,
+            0,
+            2,
+        ))],
+    ];
+
+    let gates = [
+        Gate::Session {
+            policy: &session_policy,
+            kind: RequestKind::Fetch,
+        },
+        Gate::Session {
+            policy: &session_policy,
+            kind: RequestKind::Navigation(crate::egress::Navigator::default()),
+        },
+        Gate::Session {
+            policy: &session_policy,
+            kind: RequestKind::Unseen,
+        },
+        Gate::Endpoint(EndpointPolicy::new(false)),
+        Gate::Endpoint(EndpointPolicy::new(true)),
+        Gate::PluginEndpoint(EndpointPolicy::new(false)),
+        Gate::PluginEndpoint(EndpointPolicy::new(true)),
+    ];
+
+    for gate in gates {
+        let by_str = gate.judge(parsed.as_str());
+        let by_url = gate.judge_url(&parsed);
+        match (by_str, by_url) {
+            (Ok(expected), Ok(actual)) => {
+                assert_eq!(actual.host(), expected.host(), "{raw} under {gate:?}");
+                assert_eq!(
+                    actual.lookup_name(),
+                    expected.lookup_name(),
+                    "{raw} under {gate:?}"
+                );
+                assert_eq!(actual.port(), expected.port(), "{raw} under {gate:?}");
+                assert_eq!(actual.url(), expected.url(), "{raw} under {gate:?}");
+                for addrs in &probe_addresses {
+                    assert_eq!(
+                        actual.addresses(addrs),
+                        expected.addresses(addrs),
+                        "{raw} addrs={addrs:?} under {gate:?}"
+                    );
+                }
+            }
+            (Err(expected), Err(actual)) => {
+                assert_eq!(actual, expected, "{raw} under {gate:?}");
+            }
+            (expected, actual) => {
+                panic!(
+                    "Gate::judge_url diverged from Gate::judge for {raw} under {gate:?}: expected {:?}, got {:?}",
+                    expected.map(|_| ()),
+                    actual.map(|_| ())
+                );
+            }
+        }
+    }
+}
+
+#[rstest::rstest]
+#[case::http_zone_id("http://[fe80::1%25eth0]/")]
+#[case::https_zone_id_port("https://[fe80::1%251]:8443/path")]
+#[case::ws_zone_id("ws://[fe80::1%25lo0]/sock")]
+#[case::wss_zone_id("wss://[fe80::1%25eth0]/sock")]
+#[case::non_special_zone_id("foo://[fe80::1%25eth0]/")]
+fn ipv6_zone_id_urls_cannot_construct_url_and_remain_refused_by_gate_judge(#[case] raw: &str) {
+    assert!(
+        url::Url::parse(raw).is_err(),
+        "WHATWG Url::parse must reject IPv6 zone-ID {raw}"
+    );
+    let session_policy = policy(&["*"], &[]);
+    let err = session(&session_policy).judge(raw).unwrap_err();
+    assert_eq!(err.rule, EgressRule::PrivateAddress);
+    assert_eq!(err.setting, None);
+    assert_eq!(err.address, Some("fe80::1".parse().unwrap()));
+}

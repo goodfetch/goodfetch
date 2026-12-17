@@ -279,7 +279,7 @@ const LARGE: &str = "large_params";
 
 /// Every row with a counter. Adding one here, with its counter and its
 /// plant in the family's benchmark, is what gives a row its command.
-static ROWS: [Row; 196] = [
+static ROWS: [Row; 197] = [
     Row {
         name: "F1.parses",
         family: "B1",
@@ -359,6 +359,8 @@ static ROWS: [Row; 196] = [
     // A handler's own reads of its page's tree, counted apart from the
     // page's hand-off (#2189): B1's default cell runs no handler.
     b1("F1.analysis_handoffs.handler", "pages", false),
+    // Redundant URL parses per page beyond initial link/seed/redirect parse (#5017).
+    b1("F1.url_parses", "pages", false),
     // A code-free crawl that asks for a format reads it in its page's one
     // hand-off, on a copy of the tree its untouched readers parsed (#2189).
     b4("F1.parses", "pages", true),

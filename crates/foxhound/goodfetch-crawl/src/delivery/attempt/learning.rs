@@ -12,7 +12,7 @@ use std::sync::Arc;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::settings::{RunSettings, get_or_default};
 use goodfetch_fetch_tier::{FetchTiers, Redirected};
-use goodfetch_frontier::{PageSeen, Redirect, Url};
+use goodfetch_frontier::{PageSeen, Redirect};
 use goodfetch_protocol::foxhound::crawl::CrawlRequest;
 use goodfetch_protocol::foxhound::frontier::{FRONTIER_LEARNING, HttpBody, HttpMethod};
 use goodfetch_protocol::page::PageId;
@@ -46,12 +46,10 @@ impl Lessons {
         self.0.as_ref()?;
         let lesson = tiers.lesson(page_id).await?;
         let mut noted = lesson_of(&lesson.redirects);
-        if let Some(signed) = lesson.signed
-            && let Ok(url) = Url::parse(&signed.url)
-        {
+        if let Some(signed) = lesson.signed {
             noted.page(PageSeen {
                 crawl_request: &request.id,
-                url: &url,
+                url: signed.url.as_url(),
                 method: &request.method,
                 body: request.body.as_ref().map(HttpBody::bytes),
                 signature: signed.signature,

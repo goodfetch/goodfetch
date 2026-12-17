@@ -20,7 +20,7 @@ use goodfetch_engine::CallError;
 use goodfetch_engine::egress::Policy;
 use goodfetch_frontier::payload::Payload;
 use goodfetch_frontier::trap_links::{Mark, Trap};
-use goodfetch_frontier::{Candidate, Declared, Entering, Keyed, Narrowing, Url, document_base};
+use goodfetch_frontier::{Candidate, Declared, Entering, Keyed, Narrowing, ParsedUrl};
 use goodfetch_protocol::foxhound::crawl::Seed;
 use goodfetch_protocol::foxhound::frontier::{
     CrawlRequestEnqueueLinksParams, CrawlRequestEnqueueParams, Enqueued, EnqueuedLink,
@@ -37,7 +37,8 @@ use crate::work_items::{self, Adding, AttemptKey, CheckedSeed, Positions, TrapJu
 pub(crate) struct Enqueue {
     pub(crate) request: CrawlRequestEnqueueParams,
     pub(crate) payload: Option<Arc<Payload>>,
-    pub(crate) document: Option<Url>,
+    pub(crate) document: Option<ParsedUrl>,
+    pub(crate) from: Option<ParsedUrl>,
 }
 
 /// Adds `params`'s request, carrying `payload`, through the Frontier, at
@@ -52,7 +53,7 @@ pub(crate) fn enqueue(
     positions: &mut Positions,
     (egress, invariants): (&Policy, &Invariants),
     (params, payload): (&CrawlRequestEnqueueParams, Option<&Arc<Payload>>),
-    document: Option<&Url>,
+    (document, known_from): (Option<&ParsedUrl>, Option<&ParsedUrl>),
     work: &CountedWork,
 ) -> Answered<Enqueued> {
     let Some((url, depth)) = work_items::attempt(
@@ -62,18 +63,26 @@ pub(crate) fn enqueue(
     else {
         return Ok(None);
     };
-    let Some(from) = document_base(&url, None) else {
-        return Ok(None);
+    let fallback_from;
+    let from = match known_from {
+        Some(parsed) if parsed.as_str() == url => parsed.as_url(),
+        _ => {
+            let Ok(parsed) = ParsedUrl::parse_counted(work, &url) else {
+                return Ok(None);
+            };
+            fallback_from = parsed;
+            fallback_from.as_url()
+        }
     };
     let checked = payload.map(|payload| &**payload);
     if let Err(refused) = invariants.payloads().check(&params.label, checked, work) {
         return Ok(Some(Err(refused)));
     }
-    let base = document.cloned().unwrap_or_else(|| from.clone());
+    let base = document.map_or(from, ParsedUrl::as_url);
     let candidate = Candidate::Enqueue {
         url: &params.url,
-        base: &base,
-        from: &from,
+        base,
+        from,
         declared: Declared {
             method: &params.method,
             body: params.body.as_ref().map(HttpBody::bytes),
@@ -242,6 +251,11 @@ pub(crate) struct LinksBatch {
     /// The refusal of the first of its Payloads that does not fit the
     /// Label's schema or the cap.
     pub(crate) refused_payload: Option<CallError>,
+    /// Validated, parsed URL of the attempt that emitted this batch, carried
+    /// from staging so admission avoids re-parsing (#5017).
+    pub(crate) from: Option<ParsedUrl>,
+    /// Run work counters for counting any fallback URL parse (#5017).
+    pub(crate) work: CountedWork,
 }
 
 impl LinksBatch {
@@ -345,7 +359,7 @@ pub(crate) fn links(
     else {
         return Ok(None);
     };
-    let Some(from) = document_base(&url, None) else {
+    let Some(from) = resolve_batch_from(batch.from.as_ref(), &url, &batch.work) else {
         return Ok(None);
     };
     if let Some(refused) = &batch.refused_payload {
@@ -406,7 +420,7 @@ pub(crate) fn links(
                     &batch.invariants,
                     (href, keyed),
                     Entering {
-                        from: Some(&from),
+                        from: Some(from.as_url()),
                         depth: depth + 1,
                     },
                     (adding, trap_judgement),
@@ -431,4 +445,20 @@ pub(crate) fn links(
         links: EnqueuedLinks { links: answers },
         suspected,
     })))
+}
+
+/// Reuses the batch's pre-parsed referring URL when it matches the stored
+/// attempt URL, falling back to a counted parse only when absent or changed
+/// (#5017).
+fn resolve_batch_from(
+    cached: Option<&ParsedUrl>,
+    url: &str,
+    work: &goodfetch_counted_work::CountedWork,
+) -> Option<ParsedUrl> {
+    if let Some(parsed) = cached
+        && parsed.as_str() == url
+    {
+        return Some(parsed.clone());
+    }
+    ParsedUrl::parse_counted(work, url).ok()
 }

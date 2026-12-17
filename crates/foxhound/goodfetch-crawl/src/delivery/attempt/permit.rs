@@ -61,9 +61,10 @@ impl On<'_> {
             .await
             .as_ref()
             .and_then(|changes| changes.url.clone());
-        let effective_url = rewritten_url
-            .as_deref()
-            .unwrap_or(&leased.crawl_request.url);
+        let effective_url = rewritten_url.as_ref().map_or(
+            leased.crawl_request.url.as_str(),
+            goodfetch_frontier::ParsedUrl::as_str,
+        );
         let effective_key = if rewritten_url.is_some() {
             self.hand_over.of_run.keys.key(effective_url)
         } else {

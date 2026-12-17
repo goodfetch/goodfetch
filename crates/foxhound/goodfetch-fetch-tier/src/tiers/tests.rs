@@ -1764,10 +1764,11 @@ mod replayed_tests {
         let run = BrowserRun::of(&live.parts, &live.engine);
         let hand_over = build_test_hand_over(live, &run, &http, &resolved, kept_config);
         let page_id = PageId("document-1".to_owned());
+        let feed_url = goodfetch_engine::ParsedUrl::parse("http://127.0.0.1/feed").unwrap();
         let document = Arc::new(ServedDocument {
             run,
-            url: "http://127.0.0.1/feed".to_owned(),
-            base_url: "http://127.0.0.1/feed".to_owned(),
+            url: feed_url.clone(),
+            base_url: feed_url,
             html: bytestring::ByteString::from_static("<html></html>"),
             extractor: None,
             tree: None,
@@ -3098,7 +3099,10 @@ impl ServeFixture {
             .serve(
                 &self.http,
                 &self.live.browser,
-                &request,
+                super::ServeRequest {
+                    request: &request,
+                    parsed_url: None,
+                },
                 &requester,
                 &self.choice,
                 &ho,

@@ -49,7 +49,7 @@
 use std::sync::LazyLock;
 
 use encoding_rs::Encoding;
-use goodfetch_engine::egress::{Judgment, Policy, Request, RequestKind, judge};
+use goodfetch_engine::egress::{Policy, RequestKind, judge_url};
 use goodfetch_protocol::foxhound::frontier::{Enqueued, HttpMethod, NotAddedReason};
 use rusqlite::Connection;
 use url::Url;
@@ -331,11 +331,7 @@ fn key(
         },
         None => None,
     };
-    let request = Request {
-        url: url.as_str(),
-        kind: RequestKind::Fetch,
-    };
-    if let Judgment::Refused(_) = judge(&request, policy) {
+    if judge_url(&url, RequestKind::Fetch, policy).is_err() {
         return Keyed(Err(Unkeyed::Policed { url, asked }));
     }
     let fixed = Fixed::of(&url, declared);

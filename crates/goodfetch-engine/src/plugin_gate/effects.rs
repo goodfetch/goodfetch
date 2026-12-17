@@ -21,7 +21,7 @@ use super::{permission_denied, refused};
 use crate::audit::{AuditLog, Origin};
 use crate::call_error::CallError;
 use crate::clock::Clock;
-use crate::egress::{self, EgressClass, Judgment, Policy, Request, RequestKind};
+use crate::egress::{self, EgressClass, Policy, RequestKind};
 
 /// One in-flight Plugin Effect recorded in the Run's Effect journal.
 pub trait PluginEffectEntry: Send + Sync {
@@ -168,11 +168,9 @@ impl EffectsGate {
         };
         let effective_url = match (action, target_url) {
             (PluginAction::PageNavigate, Some(target)) => {
-                let request = Request {
-                    url: target.as_str(),
-                    kind: RequestKind::Fetch,
-                };
-                if let Judgment::Refused(failure) = egress::judge(&request, &self.page_policy) {
+                if let Err(failure) =
+                    egress::judge_url(target, RequestKind::Fetch, &self.page_policy)
+                {
                     return Err(failure.error());
                 }
                 target

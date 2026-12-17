@@ -82,7 +82,11 @@ pub use rules::{TABLES as RULES_TABLES, learned_rules, learned_rules_with_totals
 pub use scope::{Narrowing, Patterns, Scope, Strategy as ScopeStrategy, TABLES as SCOPE_TABLES};
 pub use staged::{Admitting, Refused, Staged};
 pub use unwritten::{Lookup, SharedBudget, UnwrittenVisits, hash_table_bytes};
-pub use url::{document_base, resolve_link};
+pub use url::{document_base, document_base_url, resolve_link};
+
+/// A validated, shared WHATWG URL carried across internal boundaries without
+/// re-parsing (#5017).
+pub use goodfetch_engine::ParsedUrl;
 
 /// A URL as the WHATWG URL Standard parsed it.
 pub use ::url::Url;

@@ -44,7 +44,7 @@ use goodfetch_engine::{CallContext, CallError, Handler};
 use goodfetch_fetch_tier::{FetchTiers, LinksUnread, LocatorRef, ServedLinks, render_locator};
 use goodfetch_frontier::payload::Payload;
 use goodfetch_frontier::trap_links::{self, Mark, Sight, Trap, Verdict};
-use goodfetch_frontier::{Narrowing, Patterns, Url, document_base, key_link, resolve_link};
+use goodfetch_frontier::{Narrowing, ParsedUrl, Patterns, Url, key_link, resolve_link};
 use goodfetch_protocol::connection::{CLOSED, Form};
 use goodfetch_protocol::foxhound::crawl::ATTEMPT_ENDED;
 use goodfetch_protocol::foxhound::frontier::{
@@ -140,7 +140,7 @@ async fn served(
     locator: &Locator,
     operation: &'static str,
     work: &CountedWork,
-) -> Result<(ServedLinks, Url), CallError> {
+) -> Result<(ServedLinks, ParsedUrl), CallError> {
     let served = tiers
         .links(locator, operation, work)
         .await
@@ -160,15 +160,18 @@ async fn served(
             }
             LinksUnread::Page(error) => error,
         })?;
-    let base = document_base(&served.base_url, None).ok_or_else(|| {
-        CallError::protocol(
-            ProtocolFailure::InvalidParams,
-            format!(
-                "The page's base URL `{}` is no absolute URL.",
-                served.base_url
-            ),
-        )
-    })?;
+    let base = match served.parsed_base_url.clone() {
+        Some(base) => base,
+        None => ParsedUrl::parse_counted(work, &served.base_url).map_err(|_| {
+            CallError::protocol(
+                ProtocolFailure::InvalidParams,
+                format!(
+                    "The page's base URL `{}` is no absolute URL.",
+                    served.base_url
+                ),
+            )
+        })?,
+    };
     Ok((served, base))
 }
 
@@ -324,11 +327,14 @@ async fn enqueue_links_by_clicking_elements(
         }),
         &mut refused_payload,
     );
+    let from = staging.url(&params.crawl_request_id, params.lease_epoch);
     let batch = LinksBatch {
         request: LinksRequest::of_clicking(&params),
         invariants,
         links,
         refused_payload,
+        from,
+        work,
     };
     let enqueued = match asking.links(batch).await {
         Ok(Some(answered)) => answered?,
@@ -480,11 +486,14 @@ async fn prepared(
             }),
         &mut refused_payload,
     );
+    let from = staging.url(&params.crawl_request_id, params.lease_epoch);
     let batch = LinksBatch {
         request: LinksRequest::of(params),
         invariants,
         links,
         refused_payload,
+        from,
+        work,
     };
     Ok((asking, staging, batch))
 }

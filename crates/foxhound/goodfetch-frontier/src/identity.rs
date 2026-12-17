@@ -14,7 +14,7 @@
 
 use std::borrow::Cow;
 
-use goodfetch_engine::egress::{Judgment, Policy, Request, RequestKind, judge};
+use goodfetch_engine::egress::{Policy, RequestKind, judge_url};
 use goodfetch_engine::run_state::RunStateTables;
 use goodfetch_protocol::foxhound::frontier::{HttpMethod, NotAddedReason};
 use goodfetch_protocol::foxhound::outcomes::SkipReason;
@@ -545,11 +545,8 @@ impl<'a> VisitedStore<'a> {
         if !scope.admits(self.connection, url, Narrowing::none())? {
             return Ok(Some(SkipReason::OutOfScope));
         }
-        let request = Request {
-            url: url.as_str(),
-            kind: RequestKind::Fetch,
-        };
-        Ok(matches!(judge(&request, policy), Judgment::Refused(_))
+        Ok(judge_url(url, RequestKind::Fetch, policy)
+            .is_err()
             .then_some(SkipReason::DomainPolicy))
     }
 

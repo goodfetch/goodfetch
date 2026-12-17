@@ -1,4 +1,4 @@
-//! Forward-only bounded PDF `/ToUnicode` CMap parser and incremental decoder
+//! Forward-only bounded PDF `/ToUnicode` `CMap` parser and incremental decoder
 //! (spec #4755 / #4853).
 //!
 //! Replaces `lopdf::ToUnicodeCMap` on the extraction path to eliminate:
@@ -13,16 +13,16 @@ use goodfetch_protocol::convert::ConvertInvalidReason;
 
 use crate::convert_error::ConvertError;
 
-/// Maximum decompressed `/ToUnicode` CMap stream size (1 MiB).
+/// Maximum decompressed `/ToUnicode` `CMap` stream size (1 MiB).
 pub(super) const MAX_PDF_CMAP_BYTES: usize = 1024 * 1024;
 
-/// Maximum number of `codespace_ranges` entries accepted in one CMap.
+/// Maximum number of `codespace_ranges` entries accepted in one `CMap`.
 const MAX_CMAP_CODESPACE_RANGES: usize = 256;
 
-/// Maximum total `bfchar` + `bfrange` mappings accepted in one CMap.
+/// Maximum total `bfchar` + `bfrange` mappings accepted in one `CMap`.
 const MAX_CMAP_MAPPINGS: usize = 65_536;
 
-/// Maximum UTF-16 code units permitted for a single CMap target mapping.
+/// Maximum UTF-16 code units permitted for a single `CMap` target mapping.
 const MAX_CMAP_UTF16_UNITS_PER_MAPPING: usize = 64;
 
 #[derive(Clone, Copy, Debug)]
@@ -32,7 +32,7 @@ struct CodespaceRange {
 }
 
 impl CodespaceRange {
-    fn matches(&self, bytes: &[u8]) -> bool {
+    fn matches(self, bytes: &[u8]) -> bool {
         bytes
             .iter()
             .enumerate()
@@ -49,7 +49,7 @@ struct BfRange {
     dst_units: Vec<u16>,
 }
 
-/// Compact, decode-only `/ToUnicode` CMap partitioned by code byte length (`1..=4`).
+/// Compact, decode-only `/ToUnicode` `CMap` partitioned by code byte length (`1..=4`).
 #[derive(Clone, Debug, Default)]
 pub(super) struct PdfToUnicodeCMap {
     /// Codespace ranges partitioned by byte length (`index = len - 1`, `len in 1..=4`).
@@ -62,12 +62,12 @@ pub(super) struct PdfToUnicodeCMap {
 }
 
 impl PdfToUnicodeCMap {
-    /// Parses a decompressed `/ToUnicode` CMap byte slice with strict caps.
+    /// Parses a decompressed `/ToUnicode` `CMap` byte slice with strict caps.
     ///
     /// # Errors
     ///
     /// Returns [`ConvertError::Invalid`] with [`ConvertInvalidReason::LimitExceeded`]
-    /// if the CMap exceeds codespace, mapping-count, or UTF-16 target-length caps.
+    /// if the `CMap` exceeds codespace, mapping-count, or UTF-16 target-length caps.
     pub(super) fn parse(bytes: &[u8]) -> Result<Self, ConvertError> {
         let mut cmap = Self::default();
         let mut codespace_count = 0usize;
@@ -77,154 +77,13 @@ impl PdfToUnicodeCMap {
         while let Some(tok) = cursor.next_token() {
             match tok {
                 CMapToken::Keyword(b"begincodespacerange") => {
-                    while let Some(next) = cursor.next_token() {
-                        match next {
-                            CMapToken::Keyword(b"endcodespacerange") => break,
-                            CMapToken::Hex(lo_hex) => {
-                                let Some(CMapToken::Hex(hi_hex)) = cursor.next_token() else {
-                                    break;
-                                };
-                                let Some((lo_bytes, lo_len)) = decode_code_hex(lo_hex) else {
-                                    continue;
-                                };
-                                let Some((hi_bytes, hi_len)) = decode_code_hex(hi_hex) else {
-                                    continue;
-                                };
-                                if lo_len != hi_len || lo_len == 0 || lo_len > 4 {
-                                    continue;
-                                }
-                                codespace_count += 1;
-                                if codespace_count > MAX_CMAP_CODESPACE_RANGES {
-                                    return Err(cmap_limit_error(format!(
-                                        "PDF ToUnicode CMap exceeded {MAX_CMAP_CODESPACE_RANGES} codespace ranges"
-                                    )));
-                                }
-                                cmap.codespaces[lo_len - 1].push(CodespaceRange {
-                                    low: lo_bytes,
-                                    high: hi_bytes,
-                                });
-                                cmap.has_codespaces = true;
-                            }
-                            _ => {}
-                        }
-                    }
+                    cmap.parse_codespace_ranges(&mut cursor, &mut codespace_count)?;
                 }
                 CMapToken::Keyword(b"beginbfchar") => {
-                    while let Some(next) = cursor.next_token() {
-                        match next {
-                            CMapToken::Keyword(b"endbfchar") => break,
-                            CMapToken::Hex(src_hex) => {
-                                let Some(CMapToken::Hex(dst_hex)) = cursor.next_token() else {
-                                    break;
-                                };
-                                let Some((code, code_len)) = decode_code_u32(src_hex) else {
-                                    continue;
-                                };
-                                let units = decode_utf16_target(dst_hex)?;
-                                if units.is_empty() {
-                                    continue;
-                                }
-                                mapping_count += 1;
-                                if mapping_count > MAX_CMAP_MAPPINGS {
-                                    return Err(cmap_limit_error(format!(
-                                        "PDF ToUnicode CMap exceeded {MAX_CMAP_MAPPINGS} mappings"
-                                    )));
-                                }
-                                cmap.bfchars[code_len - 1]
-                                    .insert(code, decode_utf16_slice_to_string(&units));
-                            }
-                            _ => {}
-                        }
-                    }
+                    cmap.parse_bfchar_section(&mut cursor, &mut mapping_count)?;
                 }
                 CMapToken::Keyword(b"beginbfrange") => {
-                    while let Some(next) = cursor.next_token() {
-                        match next {
-                            CMapToken::Keyword(b"endbfrange") => break,
-                            CMapToken::Hex(start_hex) => {
-                                let Some(CMapToken::Hex(end_hex)) = cursor.next_token() else {
-                                    break;
-                                };
-                                let Some((start_code, start_len)) = decode_code_u32(start_hex)
-                                else {
-                                    continue;
-                                };
-                                let Some((end_code, end_len)) = decode_code_u32(end_hex) else {
-                                    continue;
-                                };
-                                if start_len != end_len || start_code > end_code {
-                                    // Consume target token/array to stay in sync.
-                                    skip_bfrange_target(&mut cursor);
-                                    continue;
-                                }
-                                match cursor.next_token() {
-                                    Some(CMapToken::Hex(dst_hex)) => {
-                                        let units = decode_utf16_target(dst_hex)?;
-                                        if units.is_empty() {
-                                            continue;
-                                        }
-                                        mapping_count += 1;
-                                        if mapping_count > MAX_CMAP_MAPPINGS {
-                                            return Err(cmap_limit_error(format!(
-                                                "PDF ToUnicode CMap exceeded {MAX_CMAP_MAPPINGS} mappings"
-                                            )));
-                                        }
-                                        cmap.bfranges[start_len - 1].push(BfRange {
-                                            start: start_code,
-                                            end: end_code,
-                                            dst_units: units,
-                                        });
-                                    }
-                                    Some(CMapToken::ArrayStart) => {
-                                        // Clamp iteration strictly to the array's actual
-                                        // elements and `start..=end` (never looping past
-                                        // `arr.len()` on `<00000000> <FFFFFFFF> [...]`).
-                                        let span_minus_one = end_code - start_code;
-                                        let mut idx = 0u32;
-                                        let mut reached_end = false;
-                                        while let Some(elem) = cursor.next_token() {
-                                            match elem {
-                                                CMapToken::ArrayEnd => break,
-                                                CMapToken::Hex(dst_hex) => {
-                                                    if reached_end {
-                                                        continue;
-                                                    }
-                                                    let units = decode_utf16_target(dst_hex)?;
-                                                    if !units.is_empty() {
-                                                        mapping_count += 1;
-                                                        if mapping_count > MAX_CMAP_MAPPINGS {
-                                                            return Err(cmap_limit_error(format!(
-                                                                "PDF ToUnicode CMap exceeded {MAX_CMAP_MAPPINGS} mappings"
-                                                            )));
-                                                        }
-                                                        if let Some(code) =
-                                                            start_code.checked_add(idx)
-                                                        {
-                                                            cmap.bfchars[start_len - 1].insert(
-                                                                code,
-                                                                decode_utf16_slice_to_string(
-                                                                    &units,
-                                                                ),
-                                                            );
-                                                        }
-                                                    }
-                                                    if idx == span_minus_one {
-                                                        reached_end = true;
-                                                    } else {
-                                                        idx += 1;
-                                                    }
-                                                }
-                                                CMapToken::Keyword(b"endbfrange") => break,
-                                                _ => {}
-                                            }
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
+                    cmap.parse_bfrange_section(&mut cursor, &mut mapping_count)?;
                 }
                 _ => {}
             }
@@ -235,6 +94,183 @@ impl PdfToUnicodeCMap {
         }
 
         Ok(cmap)
+    }
+
+    fn parse_codespace_ranges(
+        &mut self,
+        cursor: &mut CMapCursor<'_>,
+        codespace_count: &mut usize,
+    ) -> Result<(), ConvertError> {
+        while let Some(next) = cursor.next_token() {
+            match next {
+                CMapToken::Keyword(b"endcodespacerange") => break,
+                CMapToken::Hex(lo_hex) => {
+                    let Some(CMapToken::Hex(hi_hex)) = cursor.next_token() else {
+                        break;
+                    };
+                    let Some((lo_bytes, lo_len)) = decode_code_hex(lo_hex) else {
+                        continue;
+                    };
+                    let Some((hi_bytes, hi_len)) = decode_code_hex(hi_hex) else {
+                        continue;
+                    };
+                    if lo_len != hi_len || lo_len == 0 || lo_len > 4 {
+                        continue;
+                    }
+                    *codespace_count += 1;
+                    if *codespace_count > MAX_CMAP_CODESPACE_RANGES {
+                        return Err(cmap_limit_error(format!(
+                            "PDF ToUnicode CMap exceeded {MAX_CMAP_CODESPACE_RANGES} codespace ranges"
+                        )));
+                    }
+                    self.codespaces[lo_len - 1].push(CodespaceRange {
+                        low: lo_bytes,
+                        high: hi_bytes,
+                    });
+                    self.has_codespaces = true;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_bfchar_section(
+        &mut self,
+        cursor: &mut CMapCursor<'_>,
+        mapping_count: &mut usize,
+    ) -> Result<(), ConvertError> {
+        while let Some(next) = cursor.next_token() {
+            match next {
+                CMapToken::Keyword(b"endbfchar") => break,
+                CMapToken::Hex(src_hex) => {
+                    let Some(CMapToken::Hex(dst_hex)) = cursor.next_token() else {
+                        break;
+                    };
+                    let Some((code, code_len)) = decode_code_u32(src_hex) else {
+                        continue;
+                    };
+                    let units = decode_utf16_target(dst_hex)?;
+                    if units.is_empty() {
+                        continue;
+                    }
+                    *mapping_count += 1;
+                    if *mapping_count > MAX_CMAP_MAPPINGS {
+                        return Err(cmap_limit_error(format!(
+                            "PDF ToUnicode CMap exceeded {MAX_CMAP_MAPPINGS} mappings"
+                        )));
+                    }
+                    self.bfchars[code_len - 1].insert(code, decode_utf16_slice_to_string(&units));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_bfrange_section(
+        &mut self,
+        cursor: &mut CMapCursor<'_>,
+        mapping_count: &mut usize,
+    ) -> Result<(), ConvertError> {
+        while let Some(next) = cursor.next_token() {
+            match next {
+                CMapToken::Keyword(b"endbfrange") => break,
+                CMapToken::Hex(start_hex) => {
+                    let Some(CMapToken::Hex(end_hex)) = cursor.next_token() else {
+                        break;
+                    };
+                    let Some((start_code, start_len)) = decode_code_u32(start_hex) else {
+                        continue;
+                    };
+                    let Some((end_code, end_len)) = decode_code_u32(end_hex) else {
+                        continue;
+                    };
+                    if start_len != end_len || start_code > end_code {
+                        // Consume target token/array to stay in sync.
+                        skip_bfrange_target(cursor);
+                        continue;
+                    }
+                    match cursor.next_token() {
+                        Some(CMapToken::Hex(dst_hex)) => {
+                            let units = decode_utf16_target(dst_hex)?;
+                            if units.is_empty() {
+                                continue;
+                            }
+                            *mapping_count += 1;
+                            if *mapping_count > MAX_CMAP_MAPPINGS {
+                                return Err(cmap_limit_error(format!(
+                                    "PDF ToUnicode CMap exceeded {MAX_CMAP_MAPPINGS} mappings"
+                                )));
+                            }
+                            self.bfranges[start_len - 1].push(BfRange {
+                                start: start_code,
+                                end: end_code,
+                                dst_units: units,
+                            });
+                        }
+                        Some(CMapToken::ArrayStart) => {
+                            self.parse_bfrange_array(
+                                cursor,
+                                start_code,
+                                end_code,
+                                start_len,
+                                mapping_count,
+                            )?;
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_bfrange_array(
+        &mut self,
+        cursor: &mut CMapCursor<'_>,
+        start_code: u32,
+        end_code: u32,
+        code_len: usize,
+        mapping_count: &mut usize,
+    ) -> Result<(), ConvertError> {
+        // Clamp iteration strictly to the array's actual elements and
+        // `start..=end` (never looping past `arr.len()` on
+        // `<00000000> <FFFFFFFF> [...]`).
+        let span_minus_one = end_code - start_code;
+        let mut idx = 0u32;
+        let mut reached_end = false;
+        while let Some(elem) = cursor.next_token() {
+            match elem {
+                CMapToken::ArrayEnd | CMapToken::Keyword(b"endbfrange") => break,
+                CMapToken::Hex(dst_hex) => {
+                    if reached_end {
+                        continue;
+                    }
+                    let units = decode_utf16_target(dst_hex)?;
+                    if !units.is_empty() {
+                        *mapping_count += 1;
+                        if *mapping_count > MAX_CMAP_MAPPINGS {
+                            return Err(cmap_limit_error(format!(
+                                "PDF ToUnicode CMap exceeded {MAX_CMAP_MAPPINGS} mappings"
+                            )));
+                        }
+                        if let Some(code) = start_code.checked_add(idx) {
+                            self.bfchars[code_len - 1]
+                                .insert(code, decode_utf16_slice_to_string(&units));
+                        }
+                    }
+                    if idx == span_minus_one {
+                        reached_end = true;
+                    } else {
+                        idx += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// Incrementally decodes `bytes` directly into `out`, returning
@@ -400,8 +436,10 @@ fn decode_utf16_target(hex: &[u8]) -> Result<Vec<u16>, ConvertError> {
         raw_bytes.push(0);
     }
     let units: Vec<u16> = raw_bytes
-        .chunks_exact(2)
-        .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| u16::from_be_bytes(pair))
         .collect();
     if units.len() > MAX_CMAP_UTF16_UNITS_PER_MAPPING {
         return Err(cmap_limit_error(format!(
@@ -464,15 +502,12 @@ fn hex_nibble(b: u8) -> Option<u8> {
 }
 
 fn skip_bfrange_target(cursor: &mut CMapCursor<'_>) {
-    match cursor.next_token() {
-        Some(CMapToken::ArrayStart) => {
-            while let Some(tok) = cursor.next_token() {
-                if matches!(tok, CMapToken::ArrayEnd | CMapToken::Keyword(b"endbfrange")) {
-                    break;
-                }
+    if let Some(CMapToken::ArrayStart) = cursor.next_token() {
+        while let Some(tok) = cursor.next_token() {
+            if matches!(tok, CMapToken::ArrayEnd | CMapToken::Keyword(b"endbfrange")) {
+                break;
             }
         }
-        _ => {}
     }
 }
 

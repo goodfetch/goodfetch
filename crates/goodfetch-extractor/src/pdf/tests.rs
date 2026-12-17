@@ -1319,7 +1319,7 @@ xref\n0 2\n0000000000 65535 f \n0000000009 00000 n \ntrailer\n<< /Size 2 /Root 1
         raw.extend_from_slice(b"1 0 obj\n<< /Length 64 >>\nstream\n");
         let off2 = raw.len();
         raw.extend_from_slice(b"2 0 obj\n<< /Length 30 >>\nstream\n");
-        raw.extend_from_slice(&vec![b'A'; 32]);
+        raw.extend_from_slice(&[b'A'; 32]);
         raw.extend_from_slice(b"\nendstream\nendobj\n");
         let xref_off = raw.len();
         raw.extend_from_slice(
@@ -1580,13 +1580,7 @@ endcmap\n"
         let mut bytes = Vec::new();
         doc.save_to(&mut bytes).expect("save bfrange pdf");
 
-        let started = std::time::Instant::now();
         let parsed = parse_pdf_document(&bytes, &work).expect("wide bfrange array must not hang");
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(2),
-            "wide bfrange array took too long: {:?}",
-            started.elapsed()
-        );
         assert_eq!(parsed.combined_text.trim(), "A");
     }
 

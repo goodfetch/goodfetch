@@ -581,15 +581,12 @@ fn enforce_objstm_load_budget(id: (u32, u16), obj: &mut Object) -> Option<((u32,
 
             let remaining_objects = MAX_PDF_TOTAL_OBJECTS
                 .saturating_sub(state.object_count.saturating_add(state.objstm_objects));
-            match validate_objstm_bytes(&stream.dict, &decompressed, remaining_objects) {
-                Ok(n) => {
-                    state.objstm_objects += n;
-                }
-                Err(_) => {
-                    state.exceeded = true;
-                    LOAD_OBJSTM_STATE.with(|cell| cell.set(Some(state)));
-                    return None;
-                }
+            if let Ok(n) = validate_objstm_bytes(&stream.dict, &decompressed, remaining_objects) {
+                state.objstm_objects += n;
+            } else {
+                state.exceeded = true;
+                LOAD_OBJSTM_STATE.with(|cell| cell.set(Some(state)));
+                return None;
             }
         }
         LOAD_OBJSTM_STATE.with(|cell| cell.set(Some(state)));

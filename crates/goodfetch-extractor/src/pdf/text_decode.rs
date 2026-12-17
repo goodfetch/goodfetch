@@ -14,7 +14,7 @@ use crate::convert_error::ConvertError;
 /// abort promptly against `ParseBudget`.
 const DECODE_CHUNK_BYTES: usize = 4_096;
 
-/// Resolved font decoder: either our bounded forward-only `/ToUnicode` CMap or
+/// Resolved font decoder: either our bounded forward-only `/ToUnicode` `CMap` or
 /// a `lopdf` built-in/Differences encoding (used only when `/ToUnicode` is absent).
 pub(super) enum PdfFontEncoding<'a> {
     ToUnicode(Rc<PdfToUnicodeCMap>),
@@ -132,8 +132,10 @@ fn decode_utf16be_bounded(
     max_bytes: usize,
 ) -> Result<(), ConvertError> {
     let units = bytes
-        .chunks_exact(2)
-        .map(|pair| u16::from_be_bytes([pair[0], pair[1]]));
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| u16::from_be_bytes(pair));
     for decoded in char::decode_utf16(units) {
         let ch = decoded.unwrap_or('\u{FFFD}');
         if out.len().saturating_add(ch.len_utf8()) > max_bytes {
@@ -175,8 +177,10 @@ pub(super) fn decode_pdf_string_fallback_truncated(bytes: &[u8], max_bytes: usiz
     let mut out = String::new();
     if bytes.starts_with(&[0xFE, 0xFF]) {
         let units = bytes[2..]
-            .chunks_exact(2)
-            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]));
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u16::from_be_bytes(pair));
         for decoded in char::decode_utf16(units) {
             let ch = decoded.unwrap_or('\u{FFFD}');
             if out.len().saturating_add(ch.len_utf8()) > max_bytes {

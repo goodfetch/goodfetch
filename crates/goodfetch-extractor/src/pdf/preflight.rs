@@ -10,7 +10,7 @@
 //! - Overlapping `N G obj ... endobj` ranges in `/Encrypt` documents
 //! - Single-`ObjStm` duplicate/non-increasing offsets or dense token array bombs
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use goodfetch_protocol::convert::ConvertInvalidReason;
 use lopdf::{Dictionary, Object};
@@ -23,7 +23,7 @@ pub(super) const MAX_PDF_INDIRECT_OBJECTS: usize = 65_536;
 /// Maximum top-level `stream` sections scanned in one PDF.
 pub(super) const MAX_PDF_STREAMS: usize = 16_384;
 
-/// Maximum XRef / incremental sections (`/Prev`, `/XRefStm`, `xref`, `/XRef`) in one PDF.
+/// Maximum `XRef` / incremental sections (`/Prev`, `/XRefStm`, `xref`, `/XRef`) in one PDF.
 pub(super) const MAX_PDF_XREF_SECTIONS: usize = 16;
 
 /// Maximum total objects allowed across top-level + `ObjStm` containers.
@@ -41,6 +41,15 @@ enum ParsedLength {
     DirectInt(usize),
     IndirectRef((u32, u16)),
     Invalid,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum PendingLength {
+    #[default]
+    None,
+    ExpectValue,
+    OneInt(u64),
+    TwoInts(u64, u64),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -67,461 +76,483 @@ struct ObjRange {
 ///
 /// Returns [`ConvertError::Invalid`] with [`ConvertInvalidReason::LimitExceeded`]
 /// when the input violates structural safety bounds (excessive objects/streams/
-/// XRef chains, overlapping streams or encrypted object definitions, or
+/// `XRef` chains, overlapping streams or encrypted object definitions, or
 /// non-integer / compressed indirect stream `/Length`).
 pub(super) fn preflight_pdf_bytes(bytes: &[u8]) -> Result<(), ConvertError> {
-    let mut pos = 0usize;
-    let len = bytes.len();
+    let mut state = PreflightState::default();
+    state.scan(bytes)?;
+    state.verify_collected(bytes.len())
+}
 
-    let mut indirect_objects = 0usize;
-    let mut stream_count = 0usize;
-    let mut xref_sections = 0usize;
-    let mut prev_links = 0usize;
-    let mut xrefstm_links = 0usize;
+#[derive(Default)]
+struct PreflightState {
+    indirect_objects: usize,
+    stream_count: usize,
+    xref_sections: usize,
+    prev_links: usize,
+    xrefstm_links: usize,
 
-    let mut has_encrypt = false;
-    let mut has_overlapping_objs = false;
+    has_encrypt: bool,
+    has_overlapping_objs: bool,
 
-    let mut in_obj: Option<((u32, u16), usize)> = None;
-    let mut obj_token_count = 0usize;
-    let mut obj_single_int: Option<usize> = None;
+    in_obj: Option<((u32, u16), usize)>,
+    obj_token_count: usize,
+    obj_single_int: Option<usize>,
 
-    let mut direct_int_objects: HashMap<(u32, u16), usize> = HashMap::new();
-    let mut stream_intervals: Vec<StreamInterval> = Vec::new();
-    let mut pending_indirect_streams: Vec<PendingIndirectStream> = Vec::new();
-    let mut obj_ranges: Vec<ObjRange> = Vec::new();
-    let mut xref_normal_offsets: HashMap<u32, usize> = HashMap::new();
+    direct_int_objects: HashMap<(u32, u16), usize>,
+    stream_intervals: Vec<StreamInterval>,
+    pending_indirect_streams: Vec<PendingIndirectStream>,
+    obj_ranges: Vec<ObjRange>,
+    xref_normal_offsets: BTreeMap<u32, usize>,
 
     // Small sliding window of recent numeric tokens for recognizing `N G obj`
     // and `/Length N G R`.
-    let mut prev2_int: Option<(u64, usize)> = None;
-    let mut prev1_int: Option<(u64, usize)> = None;
+    prev2_int: Option<(u64, usize)>,
+    prev1_int: Option<(u64, usize)>,
 
     // Dict nesting depth and last top-level dict's `/Length` value.
-    let mut dict_depth = 0usize;
-    let mut last_dict_length: Option<ParsedLength> = None;
-    let mut expect_length_value = false;
-    let mut pending_length_int1: Option<u64> = None;
-    let mut pending_length_int2: Option<u64> = None;
-    let mut expect_type_name = false;
+    dict_depth: usize,
+    last_dict_length: Option<ParsedLength>,
+    pending_length: PendingLength,
+    expect_type_name: bool,
+}
 
-    while pos < len {
-        pos = skip_ws_and_comments(bytes, pos);
-        if pos >= len {
-            break;
-        }
+impl PreflightState {
+    fn scan(&mut self, bytes: &[u8]) -> Result<(), ConvertError> {
+        let mut pos = 0usize;
+        let len = bytes.len();
 
-        let b = bytes[pos];
-
-        // Literal string `(...)`
-        if b == b'(' {
-            pos = skip_literal_string(bytes, pos);
-            clear_int_window(&mut prev2_int, &mut prev1_int);
-            if expect_length_value {
-                last_dict_length = Some(ParsedLength::Invalid);
-                expect_length_value = false;
-                pending_length_int1 = None;
-                pending_length_int2 = None;
+        while pos < len {
+            pos = skip_ws_and_comments(bytes, pos);
+            if pos >= len {
+                break;
             }
-            expect_type_name = false;
-            if in_obj.is_some() {
-                obj_token_count = obj_token_count.saturating_add(1);
-                obj_single_int = None;
-            }
-            continue;
-        }
 
-        // Dictionary start `<<` or hex string `<...>`
-        if b == b'<' {
-            if pos + 1 < len && bytes[pos + 1] == b'<' {
-                pos += 2;
-                if dict_depth == 0 {
-                    last_dict_length = None;
-                }
-                dict_depth = dict_depth.saturating_add(1);
-                clear_int_window(&mut prev2_int, &mut prev1_int);
-                expect_length_value = false;
-                pending_length_int1 = None;
-                pending_length_int2 = None;
-                expect_type_name = false;
-                if in_obj.is_some() {
-                    obj_token_count = obj_token_count.saturating_add(1);
-                    obj_single_int = None;
-                }
+            let b = bytes[pos];
+            if let Some(next_pos) = self.scan_delimited(bytes, pos, b)? {
+                pos = next_pos;
                 continue;
             }
-            pos = skip_hex_string(bytes, pos);
-            clear_int_window(&mut prev2_int, &mut prev1_int);
-            if expect_length_value {
-                last_dict_length = Some(ParsedLength::Invalid);
-                expect_length_value = false;
-                pending_length_int1 = None;
-                pending_length_int2 = None;
-            }
-            expect_type_name = false;
-            if in_obj.is_some() {
-                obj_token_count = obj_token_count.saturating_add(1);
-                obj_single_int = None;
-            }
-            continue;
-        }
 
-        // Dictionary end `>>`
-        if b == b'>' && pos + 1 < len && bytes[pos + 1] == b'>' {
-            pos += 2;
-            finalize_pending_length(
-                &mut expect_length_value,
-                &mut pending_length_int1,
-                &mut pending_length_int2,
-                &mut last_dict_length,
-            );
-            dict_depth = dict_depth.saturating_sub(1);
-            clear_int_window(&mut prev2_int, &mut prev1_int);
-            expect_type_name = false;
-            if in_obj.is_some() {
-                obj_token_count = obj_token_count.saturating_add(1);
-                obj_single_int = None;
-            }
-            continue;
-        }
+            // Regular token (number or keyword)
+            let tok_start = pos;
+            pos = scan_regular_token_end(bytes, pos);
+            let token = &bytes[tok_start..pos];
+            self.expect_type_name = false;
 
-        // Array or stray delimiter `[` `]` `>`
-        if matches!(b, b'[' | b']' | b'>') {
-            pos += 1;
-            finalize_pending_length(
-                &mut expect_length_value,
-                &mut pending_length_int1,
-                &mut pending_length_int2,
-                &mut last_dict_length,
-            );
-            clear_int_window(&mut prev2_int, &mut prev1_int);
-            expect_type_name = false;
-            if in_obj.is_some() {
-                obj_token_count = obj_token_count.saturating_add(1);
-                obj_single_int = None;
-            }
-            continue;
-        }
-
-        // Name `/...`
-        if b == b'/' {
-            let start = pos + 1;
-            pos = scan_regular_token_end(bytes, start);
-            let name = &bytes[start..pos];
-
-            finalize_pending_length(
-                &mut expect_length_value,
-                &mut pending_length_int1,
-                &mut pending_length_int2,
-                &mut last_dict_length,
-            );
-
-            if expect_type_name {
-                expect_type_name = false;
-                if name == b"XRef" {
-                    xref_sections += 1;
-                    if xref_sections > MAX_PDF_XREF_SECTIONS {
-                        return Err(preflight_limit(format!(
-                            "PDF XRef sections exceeded {MAX_PDF_XREF_SECTIONS} limit"
-                        )));
-                    }
-                }
-            } else if name == b"Type" {
-                expect_type_name = true;
-            } else if name == b"Length" && dict_depth == 1 {
-                expect_length_value = true;
-                pending_length_int1 = None;
-                pending_length_int2 = None;
-            } else if name == b"Prev" {
-                prev_links += 1;
-                if prev_links > MAX_PDF_XREF_SECTIONS {
-                    return Err(preflight_limit(format!(
-                        "PDF XRef /Prev chain exceeded {MAX_PDF_XREF_SECTIONS} sections"
-                    )));
-                }
-            } else if name == b"XRefStm" {
-                xrefstm_links += 1;
-                if xrefstm_links > MAX_PDF_XREF_SECTIONS {
-                    return Err(preflight_limit(format!(
-                        "PDF /XRefStm chain exceeded {MAX_PDF_XREF_SECTIONS} sections"
-                    )));
-                }
-            } else if name == b"Encrypt" {
-                has_encrypt = true;
-            }
-
-            clear_int_window(&mut prev2_int, &mut prev1_int);
-            if in_obj.is_some() {
-                obj_token_count = obj_token_count.saturating_add(1);
-                obj_single_int = None;
-            }
-            continue;
-        }
-
-        // Regular token (number or keyword)
-        let tok_start = pos;
-        pos = scan_regular_token_end(bytes, pos);
-        let token = &bytes[tok_start..pos];
-        expect_type_name = false;
-
-        // Handle `/Length` value tracking when inside a depth-1 dictionary.
-        if expect_length_value {
-            if let Some(val) = parse_nonneg_u64(token) {
-                if pending_length_int1.is_none() {
-                    pending_length_int1 = Some(val);
-                } else if pending_length_int2.is_none() {
-                    pending_length_int2 = Some(val);
-                } else {
-                    last_dict_length = Some(ParsedLength::Invalid);
-                    expect_length_value = false;
-                    pending_length_int1 = None;
-                    pending_length_int2 = None;
-                }
-                shift_int_window(&mut prev2_int, &mut prev1_int, (val, tok_start));
-                if in_obj.is_some() {
-                    obj_token_count = obj_token_count.saturating_add(1);
-                    obj_single_int = None;
-                }
-                continue;
-            } else if token == b"R"
-                && let (Some(obj_num), Some(gen_num)) = (pending_length_int1, pending_length_int2)
+            // Handle `/Length` value tracking when inside a depth-1 dictionary.
+            if self.pending_length != PendingLength::None
+                && self.handle_length_token(token, tok_start)
             {
-                let parsed = match (u32::try_from(obj_num), u16::try_from(gen_num)) {
-                    (Ok(o), Ok(g)) => ParsedLength::IndirectRef((o, g)),
-                    _ => ParsedLength::Invalid,
-                };
-                last_dict_length = Some(parsed);
-                expect_length_value = false;
-                pending_length_int1 = None;
-                pending_length_int2 = None;
-                clear_int_window(&mut prev2_int, &mut prev1_int);
-                if in_obj.is_some() {
-                    obj_token_count = obj_token_count.saturating_add(1);
-                    obj_single_int = None;
-                }
                 continue;
-            } else {
-                // Non-integer value (including `Object::Real` like `100.0`, negative
-                // integers, booleans, or malformed values) is disallowed as `/Length`.
-                if pending_length_int1.is_some() && pending_length_int2.is_none() {
-                    // Single integer was already parsed; this token starts the next entry.
-                    finalize_pending_length(
-                        &mut expect_length_value,
-                        &mut pending_length_int1,
-                        &mut pending_length_int2,
-                        &mut last_dict_length,
-                    );
-                } else {
-                    last_dict_length = Some(ParsedLength::Invalid);
-                    expect_length_value = false;
-                    pending_length_int1 = None;
-                    pending_length_int2 = None;
-                }
             }
+
+            if let Some(val) = parse_nonneg_u64(token) {
+                if self.in_obj.is_some() {
+                    self.obj_token_count = self.obj_token_count.saturating_add(1);
+                    self.obj_single_int = if self.obj_token_count == 1 {
+                        usize::try_from(val).ok()
+                    } else {
+                        None
+                    };
+                }
+                self.shift_int_window((val, tok_start));
+                continue;
+            }
+
+            pos = self.handle_keyword(bytes, token, pos)?;
+            self.clear_int_window();
         }
 
-        if let Some(val) = parse_nonneg_u64(token) {
-            if in_obj.is_some() {
-                obj_token_count = obj_token_count.saturating_add(1);
-                if obj_token_count == 1 {
-                    obj_single_int = usize::try_from(val).ok();
-                } else {
-                    obj_single_int = None;
+        Ok(())
+    }
+
+    fn scan_delimited(
+        &mut self,
+        bytes: &[u8],
+        pos: usize,
+        b: u8,
+    ) -> Result<Option<usize>, ConvertError> {
+        let len = bytes.len();
+        match b {
+            // Literal string `(...)`
+            b'(' => {
+                let next_pos = skip_literal_string(bytes, pos);
+                self.clear_int_window();
+                if self.pending_length != PendingLength::None {
+                    self.invalidate_length_value();
                 }
+                self.expect_type_name = false;
+                self.record_obj_non_int_token();
+                Ok(Some(next_pos))
             }
-            shift_int_window(&mut prev2_int, &mut prev1_int, (val, tok_start));
-            continue;
+            // Dictionary start `<<` or hex string `<...>`
+            b'<' if pos + 1 < len && bytes[pos + 1] == b'<' => {
+                if self.dict_depth == 0 {
+                    self.last_dict_length = None;
+                }
+                self.dict_depth = self.dict_depth.saturating_add(1);
+                self.clear_int_window();
+                self.pending_length = PendingLength::None;
+                self.expect_type_name = false;
+                self.record_obj_non_int_token();
+                Ok(Some(pos + 2))
+            }
+            b'<' => {
+                let next_pos = skip_hex_string(bytes, pos);
+                self.clear_int_window();
+                if self.pending_length != PendingLength::None {
+                    self.invalidate_length_value();
+                }
+                self.expect_type_name = false;
+                self.record_obj_non_int_token();
+                Ok(Some(next_pos))
+            }
+            // Dictionary end `>>`
+            b'>' if pos + 1 < len && bytes[pos + 1] == b'>' => {
+                self.finalize_pending_length();
+                self.dict_depth = self.dict_depth.saturating_sub(1);
+                self.clear_int_window();
+                self.expect_type_name = false;
+                self.record_obj_non_int_token();
+                Ok(Some(pos + 2))
+            }
+            // Array or stray delimiter `[` `]` `>`
+            b'[' | b']' | b'>' => {
+                self.finalize_pending_length();
+                self.clear_int_window();
+                self.expect_type_name = false;
+                self.record_obj_non_int_token();
+                Ok(Some(pos + 1))
+            }
+            // Name `/...`
+            b'/' => {
+                let start = pos + 1;
+                let next_pos = scan_regular_token_end(bytes, start);
+                self.handle_name(&bytes[start..next_pos])?;
+                Ok(Some(next_pos))
+            }
+            _ => Ok(None),
         }
+    }
 
-        match token {
-            b"obj" => {
-                if let (Some((obj_num, obj_start)), Some((gen_num, _))) = (prev2_int, prev1_int)
-                    && let (Ok(o), Ok(g)) = (u32::try_from(obj_num), u16::try_from(gen_num))
-                {
-                    indirect_objects += 1;
-                    if indirect_objects > MAX_PDF_INDIRECT_OBJECTS {
-                        return Err(preflight_limit(format!(
-                            "PDF indirect objects exceeded {MAX_PDF_INDIRECT_OBJECTS} limit"
-                        )));
-                    }
-                    if in_obj.is_some() {
-                        has_overlapping_objs = true;
-                    }
-                    in_obj = Some(((o, g), obj_start));
-                    obj_token_count = 0;
-                    obj_single_int = None;
-                    dict_depth = 0;
-                    last_dict_length = None;
-                }
-            }
-            b"endobj" => {
-                if let Some((obj_id, obj_start)) = in_obj.take() {
-                    obj_ranges.push(ObjRange {
-                        start: obj_start,
-                        end: pos,
-                    });
-                    if obj_token_count == 1
-                        && let Some(val) = obj_single_int
-                    {
-                        direct_int_objects.insert(obj_id, val);
-                    }
-                }
-                obj_token_count = 0;
-                obj_single_int = None;
-                dict_depth = 0;
-                last_dict_length = None;
-            }
-            b"stream" => {
-                stream_count += 1;
-                if stream_count > MAX_PDF_STREAMS {
-                    return Err(preflight_limit(format!(
-                        "PDF top-level streams exceeded {MAX_PDF_STREAMS} limit"
-                    )));
-                }
-                if in_obj.is_some() {
-                    obj_token_count = obj_token_count.saturating_add(1);
-                    obj_single_int = None;
-                }
+    fn handle_name(&mut self, name: &[u8]) -> Result<(), ConvertError> {
+        self.finalize_pending_length();
 
-                // Per PDF 1.7 §7.3.8.1, `stream` is followed by CRLF or LF
-                // (ignoring optional horizontal spaces before EOL, matching lopdf).
-                let data_start = skip_stream_eol(bytes, pos);
-                match last_dict_length {
-                    Some(ParsedLength::DirectInt(stream_len)) => {
-                        let Some(data_end) = data_start.checked_add(stream_len) else {
-                            return Err(preflight_limit(
-                                "PDF stream /Length overflows document bounds".to_owned(),
-                            ));
-                        };
-                        if data_end > len {
-                            return Err(preflight_limit(
-                                "PDF stream /Length extends past end of document".to_owned(),
-                            ));
-                        }
-                        if let Some(after_endstream) = match_endstream_at(bytes, data_end) {
-                            stream_intervals.push(StreamInterval {
-                                start: data_start,
-                                end: data_end,
-                            });
-                            pos = after_endstream;
-                        } else if let Some((found_end, after_endstream)) =
-                            find_next_endstream(bytes, data_start)
-                        {
-                            // Record the declared range if valid, or the scanned range.
-                            stream_intervals.push(StreamInterval {
-                                start: data_start,
-                                end: found_end,
-                            });
-                            pos = after_endstream;
-                        } else {
-                            pos = data_end;
-                        }
-                    }
-                    Some(ParsedLength::IndirectRef(ref_id)) => {
-                        pending_indirect_streams.push(PendingIndirectStream { ref_id, data_start });
-                        if let Some((_, after_endstream)) = find_next_endstream(bytes, data_start) {
-                            pos = after_endstream;
-                        } else {
-                            pos = len;
-                        }
-                    }
-                    Some(ParsedLength::Invalid) | None => {
-                        return Err(preflight_limit(
-                            "PDF stream has a missing or non-integer /Length entry".to_owned(),
-                        ));
-                    }
-                }
-                last_dict_length = None;
-            }
-            b"xref" => {
-                xref_sections += 1;
-                if xref_sections > MAX_PDF_XREF_SECTIONS {
+        if self.expect_type_name {
+            self.expect_type_name = false;
+            if name == b"XRef" {
+                self.xref_sections += 1;
+                if self.xref_sections > MAX_PDF_XREF_SECTIONS {
                     return Err(preflight_limit(format!(
                         "PDF XRef sections exceeded {MAX_PDF_XREF_SECTIONS} limit"
                     )));
                 }
-                pos = parse_xref_table_offsets(bytes, pos, &mut xref_normal_offsets)?;
             }
-            _ => {
-                if in_obj.is_some() {
-                    obj_token_count = obj_token_count.saturating_add(1);
-                    obj_single_int = None;
+        } else if name == b"Type" {
+            self.expect_type_name = true;
+        } else if name == b"Length" && self.dict_depth == 1 {
+            self.pending_length = PendingLength::ExpectValue;
+        } else if name == b"Prev" {
+            self.prev_links += 1;
+            if self.prev_links > MAX_PDF_XREF_SECTIONS {
+                return Err(preflight_limit(format!(
+                    "PDF XRef /Prev chain exceeded {MAX_PDF_XREF_SECTIONS} sections"
+                )));
+            }
+        } else if name == b"XRefStm" {
+            self.xrefstm_links += 1;
+            if self.xrefstm_links > MAX_PDF_XREF_SECTIONS {
+                return Err(preflight_limit(format!(
+                    "PDF /XRefStm chain exceeded {MAX_PDF_XREF_SECTIONS} sections"
+                )));
+            }
+        } else if name == b"Encrypt" {
+            self.has_encrypt = true;
+        }
+
+        self.clear_int_window();
+        self.record_obj_non_int_token();
+        Ok(())
+    }
+
+    fn handle_length_token(&mut self, token: &[u8], tok_start: usize) -> bool {
+        if let Some(val) = parse_nonneg_u64(token) {
+            match self.pending_length {
+                PendingLength::ExpectValue => self.pending_length = PendingLength::OneInt(val),
+                PendingLength::OneInt(first) => {
+                    self.pending_length = PendingLength::TwoInts(first, val);
+                }
+                PendingLength::TwoInts(_, _) => self.invalidate_length_value(),
+                PendingLength::None => {}
+            }
+            self.shift_int_window((val, tok_start));
+            self.record_obj_non_int_token();
+            return true;
+        }
+        if token == b"R"
+            && let PendingLength::TwoInts(obj_num, gen_num) = self.pending_length
+        {
+            let parsed = match (u32::try_from(obj_num), u16::try_from(gen_num)) {
+                (Ok(o), Ok(g)) => ParsedLength::IndirectRef((o, g)),
+                _ => ParsedLength::Invalid,
+            };
+            self.last_dict_length = Some(parsed);
+            self.pending_length = PendingLength::None;
+            self.clear_int_window();
+            self.record_obj_non_int_token();
+            return true;
+        }
+        // Non-integer value (including `Object::Real` like `100.0`, negative
+        // integers, booleans, or malformed values) is disallowed as `/Length`.
+        if matches!(self.pending_length, PendingLength::OneInt(_)) {
+            // Single integer was already parsed; this token starts the next entry.
+            self.finalize_pending_length();
+        } else {
+            self.invalidate_length_value();
+        }
+        false
+    }
+
+    fn handle_keyword(
+        &mut self,
+        bytes: &[u8],
+        token: &[u8],
+        mut pos: usize,
+    ) -> Result<usize, ConvertError> {
+        match token {
+            b"obj" => {
+                if let (Some((obj_num, obj_start)), Some((gen_num, _))) =
+                    (self.prev2_int, self.prev1_int)
+                    && let (Ok(o), Ok(g)) = (u32::try_from(obj_num), u16::try_from(gen_num))
+                {
+                    self.indirect_objects += 1;
+                    if self.indirect_objects > MAX_PDF_INDIRECT_OBJECTS {
+                        return Err(preflight_limit(format!(
+                            "PDF indirect objects exceeded {MAX_PDF_INDIRECT_OBJECTS} limit"
+                        )));
+                    }
+                    if self.in_obj.is_some() {
+                        self.has_overlapping_objs = true;
+                    }
+                    self.in_obj = Some(((o, g), obj_start));
+                    self.obj_token_count = 0;
+                    self.obj_single_int = None;
+                    self.dict_depth = 0;
+                    self.last_dict_length = None;
                 }
             }
+            b"endobj" => {
+                if let Some((obj_id, obj_start)) = self.in_obj.take() {
+                    self.obj_ranges.push(ObjRange {
+                        start: obj_start,
+                        end: pos,
+                    });
+                    if self.obj_token_count == 1
+                        && let Some(val) = self.obj_single_int
+                    {
+                        self.direct_int_objects.insert(obj_id, val);
+                    }
+                }
+                self.obj_token_count = 0;
+                self.obj_single_int = None;
+                self.dict_depth = 0;
+                self.last_dict_length = None;
+            }
+            b"stream" => {
+                pos = self.handle_stream_keyword(bytes, pos)?;
+            }
+            b"xref" => {
+                self.xref_sections += 1;
+                if self.xref_sections > MAX_PDF_XREF_SECTIONS {
+                    return Err(preflight_limit(format!(
+                        "PDF XRef sections exceeded {MAX_PDF_XREF_SECTIONS} limit"
+                    )));
+                }
+                pos = parse_xref_table_offsets(bytes, pos, &mut self.xref_normal_offsets)?;
+            }
+            _ => self.record_obj_non_int_token(),
         }
-        clear_int_window(&mut prev2_int, &mut prev1_int);
+        Ok(pos)
     }
 
-    // Resolve indirect `/Length` references against top-level direct non-negative
-    // integer objects only (rejecting `Object::Real` or objects compressed inside
-    // an `ObjStm`).
-    for pending in pending_indirect_streams {
-        let Some(&resolved_len) = direct_int_objects.get(&pending.ref_id) else {
+    fn handle_stream_keyword(&mut self, bytes: &[u8], pos: usize) -> Result<usize, ConvertError> {
+        let len = bytes.len();
+        self.stream_count += 1;
+        if self.stream_count > MAX_PDF_STREAMS {
             return Err(preflight_limit(format!(
-                "PDF stream indirect /Length {} {} R does not resolve to a top-level integer object",
-                pending.ref_id.0, pending.ref_id.1
+                "PDF top-level streams exceeded {MAX_PDF_STREAMS} limit"
             )));
+        }
+        self.record_obj_non_int_token();
+
+        // Per PDF 1.7 §7.3.8.1, `stream` is followed by CRLF or LF
+        // (ignoring optional horizontal spaces before EOL, matching lopdf).
+        let data_start = skip_stream_eol(bytes, pos);
+        let next_pos = match self.last_dict_length {
+            Some(ParsedLength::DirectInt(stream_len)) => {
+                let Some(data_end) = data_start.checked_add(stream_len) else {
+                    return Err(preflight_limit(
+                        "PDF stream /Length overflows document bounds".to_owned(),
+                    ));
+                };
+                if data_end > len {
+                    return Err(preflight_limit(
+                        "PDF stream /Length extends past end of document".to_owned(),
+                    ));
+                }
+                if let Some(after_endstream) = match_endstream_at(bytes, data_end) {
+                    self.stream_intervals.push(StreamInterval {
+                        start: data_start,
+                        end: data_end,
+                    });
+                    after_endstream
+                } else if let Some((found_end, after_endstream)) =
+                    find_next_endstream(bytes, data_start)
+                {
+                    // Record the declared range if valid, or the scanned range.
+                    self.stream_intervals.push(StreamInterval {
+                        start: data_start,
+                        end: found_end,
+                    });
+                    after_endstream
+                } else {
+                    data_end
+                }
+            }
+            Some(ParsedLength::IndirectRef(ref_id)) => {
+                self.pending_indirect_streams
+                    .push(PendingIndirectStream { ref_id, data_start });
+                if let Some((_, after_endstream)) = find_next_endstream(bytes, data_start) {
+                    after_endstream
+                } else {
+                    len
+                }
+            }
+            Some(ParsedLength::Invalid) | None => {
+                return Err(preflight_limit(
+                    "PDF stream has a missing or non-integer /Length entry".to_owned(),
+                ));
+            }
         };
-        let Some(data_end) = pending.data_start.checked_add(resolved_len) else {
-            return Err(preflight_limit(
-                "PDF indirect stream /Length overflows document bounds".to_owned(),
-            ));
-        };
-        if data_end > len {
-            return Err(preflight_limit(
-                "PDF indirect stream /Length extends past end of document".to_owned(),
-            ));
-        }
-        stream_intervals.push(StreamInterval {
-            start: pending.data_start,
-            end: data_end,
-        });
+        self.last_dict_length = None;
+        Ok(next_pos)
     }
 
-    // Verify all top-level stream intervals are strictly non-overlapping.
-    stream_intervals.sort_unstable_by_key(|interval| (interval.start, interval.end));
-    for pair in stream_intervals.windows(2) {
-        if pair[0].end > pair[1].start {
-            return Err(preflight_limit(
-                "PDF contains overlapping top-level stream byte ranges".to_owned(),
-            ));
-        }
-    }
-
-    // Verify uncompressed XRef offsets are unique across live object numbers
-    // and never point inside a stream payload.
-    if !xref_normal_offsets.is_empty() {
-        let mut seen_offsets: HashSet<usize> = HashSet::with_capacity(xref_normal_offsets.len());
-        let mut sorted_xref_offsets: Vec<usize> = Vec::with_capacity(xref_normal_offsets.len());
-        for &offset in xref_normal_offsets.values() {
-            if !seen_offsets.insert(offset) {
+    fn verify_collected(mut self, len: usize) -> Result<(), ConvertError> {
+        // Resolve indirect `/Length` references against top-level direct non-negative
+        // integer objects only (rejecting `Object::Real` or objects compressed inside
+        // an `ObjStm`).
+        for pending in self.pending_indirect_streams {
+            let Some(&resolved_len) = self.direct_int_objects.get(&pending.ref_id) else {
+                return Err(preflight_limit(format!(
+                    "PDF stream indirect /Length {} {} R does not resolve to a top-level integer object",
+                    pending.ref_id.0, pending.ref_id.1
+                )));
+            };
+            let Some(data_end) = pending.data_start.checked_add(resolved_len) else {
                 return Err(preflight_limit(
-                    "PDF XRef table contains duplicate offsets for distinct objects".to_owned(),
+                    "PDF indirect stream /Length overflows document bounds".to_owned(),
+                ));
+            };
+            if data_end > len {
+                return Err(preflight_limit(
+                    "PDF indirect stream /Length extends past end of document".to_owned(),
                 ));
             }
-            if offset_inside_any_stream(offset, &stream_intervals) {
-                return Err(preflight_limit(
-                    "PDF XRef entry points inside another stream payload".to_owned(),
-                ));
-            }
-            sorted_xref_offsets.push(offset);
+            self.stream_intervals.push(StreamInterval {
+                start: pending.data_start,
+                end: data_end,
+            });
         }
 
-        if has_encrypt {
-            sorted_xref_offsets.sort_unstable();
-            if has_overlapping_objs || xref_overlaps_obj_ranges(&sorted_xref_offsets, &obj_ranges) {
+        // Verify all top-level stream intervals are strictly non-overlapping.
+        self.stream_intervals
+            .sort_unstable_by_key(|interval| (interval.start, interval.end));
+        for pair in self.stream_intervals.windows(2) {
+            if pair[0].end > pair[1].start {
                 return Err(preflight_limit(
-                    "Encrypted PDF contains overlapping indirect object definitions".to_owned(),
+                    "PDF contains overlapping top-level stream byte ranges".to_owned(),
                 ));
             }
         }
-    } else if has_encrypt && has_overlapping_objs {
-        return Err(preflight_limit(
-            "Encrypted PDF contains overlapping indirect object definitions".to_owned(),
-        ));
+
+        // Verify uncompressed XRef offsets are unique across live object numbers
+        // and never point inside a stream payload.
+        if !self.xref_normal_offsets.is_empty() {
+            let mut seen_offsets: HashSet<usize> =
+                HashSet::with_capacity(self.xref_normal_offsets.len());
+            let mut sorted_xref_offsets: Vec<usize> =
+                Vec::with_capacity(self.xref_normal_offsets.len());
+            for &offset in self.xref_normal_offsets.values() {
+                if !seen_offsets.insert(offset) {
+                    return Err(preflight_limit(
+                        "PDF XRef table contains duplicate offsets for distinct objects".to_owned(),
+                    ));
+                }
+                if offset_inside_any_stream(offset, &self.stream_intervals) {
+                    return Err(preflight_limit(
+                        "PDF XRef entry points inside another stream payload".to_owned(),
+                    ));
+                }
+                sorted_xref_offsets.push(offset);
+            }
+
+            if self.has_encrypt {
+                sorted_xref_offsets.sort_unstable();
+                if self.has_overlapping_objs
+                    || xref_overlaps_obj_ranges(&sorted_xref_offsets, &self.obj_ranges)
+                {
+                    return Err(preflight_limit(
+                        "Encrypted PDF contains overlapping indirect object definitions".to_owned(),
+                    ));
+                }
+            }
+        } else if self.has_encrypt && self.has_overlapping_objs {
+            return Err(preflight_limit(
+                "Encrypted PDF contains overlapping indirect object definitions".to_owned(),
+            ));
+        }
+
+        Ok(())
     }
 
-    Ok(())
+    fn record_obj_non_int_token(&mut self) {
+        if self.in_obj.is_some() {
+            self.obj_token_count = self.obj_token_count.saturating_add(1);
+            self.obj_single_int = None;
+        }
+    }
+
+    fn invalidate_length_value(&mut self) {
+        self.last_dict_length = Some(ParsedLength::Invalid);
+        self.pending_length = PendingLength::None;
+    }
+
+    fn finalize_pending_length(&mut self) {
+        match self.pending_length {
+            PendingLength::None => return,
+            PendingLength::OneInt(val) => {
+                self.last_dict_length = Some(
+                    usize::try_from(val).map_or(ParsedLength::Invalid, ParsedLength::DirectInt),
+                );
+            }
+            PendingLength::ExpectValue | PendingLength::TwoInts(_, _) => {
+                self.last_dict_length = Some(ParsedLength::Invalid);
+            }
+        }
+        self.pending_length = PendingLength::None;
+    }
+
+    fn shift_int_window(&mut self, val: (u64, usize)) {
+        self.prev2_int = self.prev1_int;
+        self.prev1_int = Some(val);
+    }
+
+    fn clear_int_window(&mut self) {
+        self.prev2_int = None;
+        self.prev1_int = None;
+    }
 }
 
 /// Validates a decompressed `ObjStm` header and body BEFORE `lopdf` invokes
@@ -648,40 +679,6 @@ fn count_objstm_body_tokens(body: &[u8], max_tokens: usize) -> Option<usize> {
         }
     }
     Some(count)
-}
-
-fn finalize_pending_length(
-    expect_length_value: &mut bool,
-    pending_int1: &mut Option<u64>,
-    pending_int2: &mut Option<u64>,
-    last_dict_length: &mut Option<ParsedLength>,
-) {
-    if !*expect_length_value {
-        return;
-    }
-    if let (Some(val), None) = (*pending_int1, *pending_int2) {
-        *last_dict_length =
-            Some(usize::try_from(val).map_or(ParsedLength::Invalid, ParsedLength::DirectInt));
-    } else {
-        *last_dict_length = Some(ParsedLength::Invalid);
-    }
-    *expect_length_value = false;
-    *pending_int1 = None;
-    *pending_int2 = None;
-}
-
-fn shift_int_window(
-    prev2: &mut Option<(u64, usize)>,
-    prev1: &mut Option<(u64, usize)>,
-    val: (u64, usize),
-) {
-    *prev2 = *prev1;
-    *prev1 = Some(val);
-}
-
-fn clear_int_window(prev2: &mut Option<(u64, usize)>, prev1: &mut Option<(u64, usize)>) {
-    *prev2 = None;
-    *prev1 = None;
 }
 
 pub(super) fn is_pdf_ws(b: u8) -> bool {
@@ -828,7 +825,7 @@ fn parse_nonneg_u64(token: &[u8]) -> Option<u64> {
 fn parse_xref_table_offsets(
     bytes: &[u8],
     mut pos: usize,
-    offsets: &mut HashMap<u32, usize>,
+    offsets: &mut BTreeMap<u32, usize>,
 ) -> Result<usize, ConvertError> {
     let len = bytes.len();
     loop {

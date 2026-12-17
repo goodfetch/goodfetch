@@ -16,7 +16,7 @@ use crate::convert_error::ConvertError;
 /// Maximum distinct indirect/inline fonts resolved across one PDF document.
 const MAX_PDF_FONTS: usize = 4_096;
 
-/// Maximum distinct `/ToUnicode` CMaps parsed across one PDF document.
+/// Maximum distinct `/ToUnicode` `CMaps` parsed across one PDF document.
 const MAX_PDF_CMAPS: usize = 512;
 
 /// Maximum entries read from a single `/Font` or `/XObject` resource dictionary.
@@ -31,7 +31,7 @@ pub(super) struct CachedFormResources<'a> {
     pub(super) xobjects: Rc<XObjectMap>,
 }
 
-/// Per-document caches so shared `/ToUnicode` CMaps, font encodings, Form
+/// Per-document caches so shared `/ToUnicode` `CMaps`, font encodings, Form
 /// `XObject` streams, and Form `/Resources` overlays are decompressed and
 /// parsed at most once across pages and nested invocations.
 #[derive(Default)]

@@ -384,108 +384,108 @@ impl<'a> StreamInterpreter<'a, '_, '_> {
                 break;
             }
 
-            let b = bytes[pos];
-            match b {
-                b'(' => {
-                    self.budget.charge_tokens(1)?;
-                    let (raw, next_pos) = parse_literal_string(bytes, pos);
-                    pos = next_pos;
-                    push_operand(
-                        &mut operands,
-                        &mut op_operand_count,
-                        ContentOperand::String(raw),
-                    )?;
-                }
-                b'<' if pos + 1 < len && bytes[pos + 1] == b'<' => {
-                    pos = skip_inline_dict(bytes, pos, self.budget)?;
-                    push_operand(&mut operands, &mut op_operand_count, ContentOperand::Other)?;
-                }
-                b'<' => {
-                    self.budget.charge_tokens(1)?;
-                    let (raw, next_pos) = parse_hex_string(bytes, pos);
-                    pos = next_pos;
-                    push_operand(
-                        &mut operands,
-                        &mut op_operand_count,
-                        ContentOperand::String(raw),
-                    )?;
-                }
-                b'[' => {
-                    self.budget.charge_tokens(1)?;
-                    let (arr, next_pos) =
-                        parse_array(bytes, pos, 1, self.budget, &mut op_operand_count)?;
-                    pos = next_pos;
-                    push_operand(
-                        &mut operands,
-                        &mut op_operand_count,
-                        ContentOperand::Array(arr),
-                    )?;
-                }
-                b'/' => {
-                    self.budget.charge_tokens(1)?;
-                    let (name, next_pos) = parse_name(bytes, pos);
-                    pos = next_pos;
-                    push_operand(
-                        &mut operands,
-                        &mut op_operand_count,
-                        ContentOperand::Name(name),
-                    )?;
-                }
-                b']' | b'>' | b')' | b'{' | b'}' => {
-                    self.budget.charge_tokens(1)?;
-                    pos += 1;
-                }
-                _ => {
-                    self.budget.charge_tokens(1)?;
-                    let start = pos;
-                    pos = scan_regular_token_end(bytes, pos);
-                    let token = &bytes[start..pos];
-
-                    if let Some(num) = parse_pdf_number(token) {
-                        let opnd = if num.is_finite() {
-                            ContentOperand::Number(num)
-                        } else {
-                            ContentOperand::Other
-                        };
-                        push_operand(&mut operands, &mut op_operand_count, opnd)?;
-                        continue;
-                    }
-                    if matches!(token, b"true" | b"false" | b"null") {
-                        push_operand(&mut operands, &mut op_operand_count, ContentOperand::Other)?;
-                        continue;
-                    }
-
-                    // Keyword operator: charge operation BEFORE executing.
-                    self.budget.charge_operations(1)?;
-
-                    if token == b"BI" {
-                        self.has_visual_content = true;
-                        operands.clear();
-                        op_operand_count = 0;
-                        pos = skip_inline_image_without_decompression(bytes, pos, self.budget)?;
-                        continue;
-                    }
-
-                    if let Err(detail) = self.execute_operator(
-                        token,
-                        &operands,
-                        &mut stack,
-                        &mut gs,
-                        &mut tm,
-                        &mut tlm,
-                        font_stack,
-                        xobject_stack,
-                    )? {
-                        return Ok(Err(detail));
-                    }
-
-                    operands.clear();
-                    op_operand_count = 0;
-                }
+            if let Some(next_pos) =
+                self.read_delimited_token(bytes, pos, &mut operands, &mut op_operand_count)?
+            {
+                pos = next_pos;
+                continue;
             }
+
+            self.budget.charge_tokens(1)?;
+            let start = pos;
+            pos = scan_regular_token_end(bytes, pos);
+            let token = &bytes[start..pos];
+
+            if let Some(num) = parse_pdf_number(token) {
+                let opnd = if num.is_finite() {
+                    ContentOperand::Number(num)
+                } else {
+                    ContentOperand::Other
+                };
+                push_operand(&mut operands, &mut op_operand_count, opnd)?;
+                continue;
+            }
+            if matches!(token, b"true" | b"false" | b"null") {
+                push_operand(&mut operands, &mut op_operand_count, ContentOperand::Other)?;
+                continue;
+            }
+
+            // Keyword operator: charge operation BEFORE executing.
+            self.budget.charge_operations(1)?;
+
+            if token == b"BI" {
+                self.has_visual_content = true;
+                operands.clear();
+                op_operand_count = 0;
+                pos = skip_inline_image_without_decompression(bytes, pos, self.budget)?;
+                continue;
+            }
+
+            if let Err(detail) = self.execute_operator(
+                token,
+                &operands,
+                &mut stack,
+                &mut gs,
+                &mut tm,
+                &mut tlm,
+                font_stack,
+                xobject_stack,
+            )? {
+                return Ok(Err(detail));
+            }
+
+            operands.clear();
+            op_operand_count = 0;
         }
 
         Ok(Ok(()))
+    }
+
+    fn read_delimited_token(
+        &mut self,
+        bytes: &[u8],
+        pos: usize,
+        operands: &mut Vec<ContentOperand>,
+        op_operand_count: &mut usize,
+    ) -> Result<Option<usize>, ConvertError> {
+        let len = bytes.len();
+        let next_pos = match bytes[pos] {
+            b'(' => {
+                self.budget.charge_tokens(1)?;
+                let (raw, next_pos) = parse_literal_string(bytes, pos);
+                push_operand(operands, op_operand_count, ContentOperand::String(raw))?;
+                next_pos
+            }
+            b'<' if pos + 1 < len && bytes[pos + 1] == b'<' => {
+                let next_pos = skip_inline_dict(bytes, pos, self.budget)?;
+                push_operand(operands, op_operand_count, ContentOperand::Other)?;
+                next_pos
+            }
+            b'<' => {
+                self.budget.charge_tokens(1)?;
+                let (raw, next_pos) = parse_hex_string(bytes, pos);
+                push_operand(operands, op_operand_count, ContentOperand::String(raw))?;
+                next_pos
+            }
+            b'[' => {
+                self.budget.charge_tokens(1)?;
+                let (arr, next_pos) = parse_array(bytes, pos, 1, self.budget, op_operand_count)?;
+                push_operand(operands, op_operand_count, ContentOperand::Array(arr))?;
+                next_pos
+            }
+            b'/' => {
+                self.budget.charge_tokens(1)?;
+                let (name, next_pos) = parse_name(bytes, pos);
+                push_operand(operands, op_operand_count, ContentOperand::Name(name))?;
+                next_pos
+            }
+            b']' | b'>' | b')' | b'{' | b'}' => {
+                self.budget.charge_tokens(1)?;
+                pos + 1
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(next_pos))
     }
 
     #[expect(

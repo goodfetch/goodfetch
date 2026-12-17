@@ -278,9 +278,15 @@ mod tests {
     #[test]
     fn read_input_caps_file_reads_at_limit_plus_one_byte() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("big.bin");
-        let mut file = std::fs::File::create(&path).expect("create file");
-        file.write_all(&vec![b'x'; 1_024]).expect("write bytes");
+        let mut file = tempfile::Builder::new()
+            .prefix("big")
+            .suffix(".bin")
+            .rand_bytes(0)
+            .tempfile_in(dir.path())
+            .expect("create file");
+        file.write_all(&[b'x'; 1_024]).expect("write bytes");
+        file.flush().expect("flush bytes");
+        let path = file.path().to_path_buf();
 
         let (bytes, filename) = read_input(Some(&path), 64).expect("bounded read");
         assert_eq!(bytes.len(), 65, "read must stop at read_limit + 1 bytes");

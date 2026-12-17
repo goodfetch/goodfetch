@@ -4444,6 +4444,7 @@ fn untyped_pdf_with_fetch_refresh_records_zero_page_parses_and_ignores_meta_refr
                     pass: None,
                     certificate_exception: None,
                     origin: None,
+                    observed_at: None,
                     forwarded: false,
                 })
             },
@@ -4497,6 +4498,7 @@ fn untyped_pdf_with_fetch_refresh_records_zero_page_parses_and_ignores_meta_refr
                     pass: None,
                     certificate_exception: None,
                     origin: None,
+                    observed_at: None,
                     forwarded: false,
                 })
             },

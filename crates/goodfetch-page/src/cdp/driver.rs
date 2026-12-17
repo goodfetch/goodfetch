@@ -4064,11 +4064,15 @@ impl RemainingDeadline {
     }
 }
 
-/// Watches the originating navigation on a [`PageDriver`], resolving once a
-/// waiting navigation call ends (cancelled or timed out) or a superseding
-/// navigation starts (#4914).
+/// Watches the originating navigation on a [`PageDriver`], resolving once its
+/// specific waiting navigation call ends (cancelled, timed out, or dropped) or
+/// a superseding navigation starts (#4914).
+#[derive(Clone)]
 pub(crate) struct NavigationGuard {
-    was_waiting: bool,
+    /// Token and deadline snapshot of the `NavigationCall` active when this
+    /// guard was captured (`None` for non-`page.goto` navigations such as
+    /// clicks or script-initiated loads).
+    captured: Option<(u64, ActiveNavigation)>,
     started_at: u64,
     navigating: watch::Receiver<WaitingNavigations>,
     started: watch::Receiver<u64>,
@@ -4077,25 +4081,39 @@ pub(crate) struct NavigationGuard {
 impl NavigationGuard {
     /// Whether a navigation call was waiting when this guard was created.
     pub(crate) fn was_waiting(&self) -> bool {
-        self.was_waiting
+        self.captured.is_some()
     }
 
     /// Whether the originating navigation has already ended or been superseded.
     pub(crate) fn has_ended(&self) -> bool {
-        (self.was_waiting && self.navigating.borrow().count == 0)
-            || *self.started.borrow() > self.started_at
+        let call_ended = self.captured.as_ref().is_some_and(|(token, _)| {
+            !self
+                .navigating
+                .borrow()
+                .stack
+                .iter()
+                .any(|(id, _)| *id == *token)
+        });
+        call_ended || *self.started.borrow() > self.started_at
     }
 
     /// Resolves once the originating navigation ends or is superseded.
     pub(crate) async fn ended(&mut self) {
+        let watch_call = self.captured.is_some();
         loop {
-            if (self.was_waiting && self.navigating.borrow_and_update().count == 0)
-                || *self.started.borrow_and_update() > self.started_at
-            {
+            let call_ended = self.captured.as_ref().is_some_and(|(token, _)| {
+                !self
+                    .navigating
+                    .borrow_and_update()
+                    .stack
+                    .iter()
+                    .any(|(id, _)| *id == *token)
+            });
+            if call_ended || *self.started.borrow_and_update() > self.started_at {
                 return;
             }
             tokio::select! {
-                changed = self.navigating.changed(), if self.was_waiting => {
+                changed = self.navigating.changed(), if watch_call => {
                     if changed.is_err() {
                         return;
                     }
@@ -4766,23 +4784,25 @@ impl PageDriver {
     pub(crate) fn watch_navigation(&self) -> NavigationGuard {
         let mut navigating = self.navigating.subscribe();
         let mut started = self.started.subscribe();
-        let was_waiting = navigating.borrow_and_update().count > 0;
+        let captured = navigating.borrow_and_update().stack.last().cloned();
         let started_at = *started.borrow_and_update();
         NavigationGuard {
-            was_waiting,
+            captured,
             started_at,
             navigating,
             started,
         }
     }
 
-    /// Remaining deadline of the active navigation call on this page (or `None`
-    /// when the active call explicitly set `timeout: null`), falling back to
-    /// the Run's default `timeout.navigation` when no navigation call waits
-    /// (#4914).
-    pub(crate) fn remaining_navigation_deadline(&self) -> Option<RemainingDeadline> {
-        let state = self.navigating.borrow();
-        let Some((_, active)) = state.stack.last() else {
+    /// Remaining deadline of the navigation captured by `nav` (or `None` when
+    /// that call explicitly set `timeout: null`), falling back to the Run's
+    /// default `timeout.navigation` only when `nav` originated outside a
+    /// waiting navigation call (#4914).
+    pub(crate) fn remaining_navigation_deadline(
+        &self,
+        nav: &NavigationGuard,
+    ) -> Option<RemainingDeadline> {
+        let Some((_, active)) = nav.captured.as_ref() else {
             return Some(RemainingDeadline {
                 deadline: self.browser.deadlines.navigation.clone(),
                 spent: self.spent,

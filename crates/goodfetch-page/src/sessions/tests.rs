@@ -6102,8 +6102,9 @@ async fn charset_refetcher_cancel_and_refusals(
     );
     let dl = Deadline::argument(&TIMEOUT_NAVIGATION, 5_000).expect("deadline");
     let waiting = open_page.driver.navigation_waiting(Some(&dl));
+    let cancel_nav = open_page.driver.watch_navigation();
     let cancel_outcome = {
-        let mut verify_fut = Box::pin(refetcher.verify(expected, &steps));
+        let mut verify_fut = Box::pin(refetcher.verify(expected, &steps, cancel_nav));
         tokio::select! {
             _ = &mut verify_fut => panic!("verify must wait on BlockingGate"),
             () = entered.notified() => {}
@@ -6118,7 +6119,8 @@ async fn charset_refetcher_cancel_and_refusals(
     open_page
         .driver
         .replace_value(PageValue::gate_only(DenyGate));
-    let deny_code = match refetcher.verify(expected, &steps).await {
+    let deny_nav = open_page.driver.watch_navigation();
+    let deny_code = match refetcher.verify(expected, &steps, deny_nav).await {
         CharsetVerification::Failed(error) => error.code().to_owned(),
         _ => "unexpected".to_owned(),
     };
@@ -6128,11 +6130,25 @@ async fn charset_refetcher_cancel_and_refusals(
     let short_dl = Deadline::argument(&TIMEOUT_NAVIGATION, 25).expect("short deadline");
     let spent_driver = open_page.driver.having_spent(Duration::from_millis(25));
     let expired_waiting = spent_driver.navigation_waiting(Some(&short_dl));
-    let deadline_code = match refetcher.verify(expected, &steps).await {
+    let expired_nav = open_page.driver.watch_navigation();
+    let deadline_code = match refetcher.verify(expected, &steps, expired_nav).await {
         CharsetVerification::Failed(error) => error.code().to_owned(),
         _ => "unexpected".to_owned(),
     };
     drop(expired_waiting);
+
+    // 3b. Pre-abandoned Request-stage guard (even after a NEW `page.goto` started) ->
+    //     `Abandoned` immediately with 0 sends, 0 Usage, 0 C5.charset_refetches.
+    let stale_waiting = open_page.driver.navigation_waiting(Some(&dl));
+    let stale_nav = open_page.driver.watch_navigation();
+    drop(stale_waiting);
+    let _superseding = open_page.driver.navigation_started();
+    let _new_waiting = open_page.driver.navigation_waiting(Some(&dl));
+    let stale_abandoned = matches!(
+        refetcher.verify(expected, &steps, stale_nav).await,
+        CharsetVerification::Abandoned
+    );
+    drop(_new_waiting);
 
     // 4. Broken proxy store (`run_state_unavailable`) through Refetcher -> 0 sends, 0 Usage, 0 C5.charset_refetches.
     let proxy_opened = sessions
@@ -6176,7 +6192,11 @@ async fn charset_refetcher_cancel_and_refusals(
         &proxy_page.driver,
         &browser,
     );
-    let proxy_code = match proxy_refetcher.verify(expected, &proxy_steps).await {
+    let proxy_nav = proxy_page.driver.watch_navigation();
+    let proxy_code = match proxy_refetcher
+        .verify(expected, &proxy_steps, proxy_nav)
+        .await
+    {
         CharsetVerification::Failed(error) => error.code().to_owned(),
         _ => "unexpected".to_owned(),
     };
@@ -6199,6 +6219,7 @@ async fn charset_refetcher_cancel_and_refusals(
 
     Ok(json!({
         "cancel_abandoned": cancel_abandoned,
+        "stale_abandoned": stale_abandoned,
         "deny_code": deny_code,
         "deadline_code": deadline_code,
         "proxy_code": proxy_code,
@@ -6248,6 +6269,7 @@ fn charset_refetcher_cancels_before_send_and_settles_zero_usage_on_refusals() {
 
     let r = &checked["result"];
     assert_eq!(r["cancel_abandoned"], json!(true), "{checked}");
+    assert_eq!(r["stale_abandoned"], json!(true), "{checked}");
     assert_eq!(
         r["deny_code"],
         json!("site_preferences_refused"),

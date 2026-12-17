@@ -149,7 +149,7 @@ impl Refetcher {
         nav: &mut NavigationGuard,
     ) -> SendOutcome {
         let open_started = self.run.identity.clock().now();
-        let open_remaining = self.driver.remaining_navigation_deadline();
+        let open_remaining = self.driver.remaining_navigation_deadline(nav);
         let mut engine_page = tokio::select! {
             biased;
             () = self.run.identity.owner().cancelled() => {
@@ -173,7 +173,7 @@ impl Refetcher {
         drop(open);
         engine_page.share_waits_of(&self.driver);
         let remaining = if nav.was_waiting() {
-            self.driver.remaining_navigation_deadline()
+            self.driver.remaining_navigation_deadline(nav)
         } else {
             let open_elapsed = self
                 .run
@@ -237,8 +237,8 @@ impl Refetcher {
         &self,
         expected: CharsetExpected<'_>,
         steps: &EngineRequests,
+        mut nav: NavigationGuard,
     ) -> CharsetVerification {
-        let mut nav = self.driver.watch_navigation();
         if self.run.identity.owner().is_cancelled() {
             return CharsetVerification::Failed(run_stopped(&self.run.identity));
         }
@@ -256,7 +256,7 @@ impl Refetcher {
         if let Err(error) = super::lease_holds(&value) {
             return CharsetVerification::Failed(error);
         }
-        if let Some(remaining) = self.driver.remaining_navigation_deadline()
+        if let Some(remaining) = self.driver.remaining_navigation_deadline(&nav)
             && remaining.left().is_zero()
         {
             return CharsetVerification::Failed(
@@ -268,26 +268,33 @@ impl Refetcher {
         let Some(open) = self.open.upgrade() else {
             return CharsetVerification::Failed(Session::closed_error(&self.session));
         };
-        let reservation = tokio::select! {
-            biased;
-            () = self.run.identity.owner().cancelled() => {
-                return CharsetVerification::Failed(run_stopped(&self.run.identity));
-            }
-            lost = self.driver.lost() => {
-                return CharsetVerification::Failed(lost_error(
-                    lost,
-                    &self.page_id.borrow(),
-                    &self.session,
-                ));
-            }
-            () = nav.ended() => {
-                return CharsetVerification::Abandoned;
-            }
-            reserved = self.reserve_request() => match reserved {
-                Ok(reservation) => reservation,
-                Err(error) => return CharsetVerification::Failed(error),
-            },
+        // Await `reserve_request` to completion rather than cancelling it via
+        // `select!`, then settle to 0 if cancellation/loss/abandonment raced,
+        // so the ledger never leaks an unsettled request reservation (#4914).
+        let reservation = match self.reserve_request().await {
+            Ok(reservation) => reservation,
+            Err(error) => return CharsetVerification::Failed(error),
         };
+        if self.run.identity.owner().is_cancelled() {
+            let _ = self.run.charging.settle(reservation, 0).await;
+            return CharsetVerification::Failed(run_stopped(&self.run.identity));
+        }
+        if self.driver.is_lost() {
+            let _ = self.run.charging.settle(reservation, 0).await;
+            return CharsetVerification::Failed(lost_error(
+                self.driver.lost().await,
+                &self.page_id.borrow(),
+                &self.session,
+            ));
+        }
+        if nav.has_ended() {
+            let _ = self.run.charging.settle(reservation, 0).await;
+            return CharsetVerification::Abandoned;
+        }
+        if let Err(error) = super::lease_holds(&value) {
+            let _ = self.run.charging.settle(reservation, 0).await;
+            return CharsetVerification::Failed(error);
+        }
         let sent_any_hop = AtomicBool::new(false);
         let outcome = self
             .send_verification(open, &value, expected, steps, &sent_any_hop, &mut nav)
@@ -319,8 +326,9 @@ impl CharsetRefetch for Refetcher {
         &'a self,
         expected: CharsetExpected<'a>,
         steps: &'a EngineRequests,
+        nav: NavigationGuard,
     ) -> Pin<Box<dyn Future<Output = CharsetVerification> + Send + 'a>> {
-        Box::pin(self.run_verify(expected, steps))
+        Box::pin(self.run_verify(expected, steps, nav))
     }
 }
 

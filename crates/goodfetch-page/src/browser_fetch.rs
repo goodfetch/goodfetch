@@ -76,7 +76,7 @@ use crate::cdp::{
     AuthChallenge, CdpPage, ContinueRequest, Header, HopEvent, HopEvents, NetworkId, NotTaken,
     PausedId, PausedRequest, ResponseBody, durable_body_cap,
 };
-use crate::errors::{gate_refused, network_error};
+use crate::errors::{Call, gate_refused, network_error};
 use crate::interception::{EngineRequest, EngineRequests, Overrides, authentication};
 use crate::page_value::{Navigation, NavigationKind, Permit};
 use crate::paused_body::{declared_within_limits, streamed};
@@ -1462,6 +1462,18 @@ impl<'a> Load<'a> {
         if let Err(failure) = self.page.continue_request(command).await {
             self.permit = None;
             self.proxy_permit = None;
+            if failure.is_withheld() {
+                let error = self
+                    .page
+                    .raised(
+                        &Call::Navigation {
+                            url: navigation.url,
+                        },
+                        &failure,
+                    )
+                    .await;
+                return Some(Err(error));
+            }
             went(Err(failure));
             return None;
         }
@@ -4665,6 +4677,151 @@ mod tests {
                     .and_then(|l| l.get("value"))
                     .and_then(Value::as_u64),
                 Some(50)
+            );
+
+            // 4. Lease ends in the synchronous window between `admit_hop`'s final
+            //    `check_lease` and `continue_request`: `NotTaken(Failure::Withheld)`
+            //    must surface `call_cancelled` immediately instead of hanging until deadline.
+            #[derive(Debug)]
+            struct CountdownLease {
+                armed: Arc<AtomicBool>,
+                remaining_after_admit: AtomicUsize,
+            }
+
+            impl LeaseCheck for CountdownLease {
+                fn check(&self) -> Result<(), LeaseEnded> {
+                    if !self.armed.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    if self
+                        .remaining_after_admit
+                        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                        .is_ok()
+                    {
+                        Ok(())
+                    } else {
+                        Err(LeaseEnded::Released)
+                    }
+                }
+
+                fn withheld(&self, _ended: LeaseEnded, _method: &str) -> CallError {
+                    crate::errors::cancelled(CancelledBy::Client, ClosedValue::Page)
+                }
+            }
+
+            #[derive(Debug)]
+            struct ArmCountdownOnAdmit(Arc<AtomicBool>);
+
+            impl NavigationGate for ArmCountdownOnAdmit {
+                fn admit<'a>(&'a self, _navigation: &'a Navigation) -> Admission<'a> {
+                    self.0.store(true, Ordering::Release);
+                    Box::pin(async { Ok(Permit::unlimited()) })
+                }
+
+                fn sending<'a>(&'a self, _url: &'a str) -> Sending<'a> {
+                    Box::pin(async {})
+                }
+
+                fn judge_document<'a>(
+                    &'a self,
+                    _response: &'a DocumentResponse<'a>,
+                ) -> DocumentJudgment<'a> {
+                    Box::pin(std::future::ready(Ok(())))
+                }
+
+                fn reads_document_body(&self) -> bool {
+                    false
+                }
+            }
+
+            // After `admit` arms the countdown, the 2 remaining `admit_hop` `check_lease`
+            // calls pass; the next check inside `Fetch.continueRequest` withholds the
+            // CDP command unsent (`NotTaken(Failure::Withheld)`).
+            let armed = Arc::new(AtomicBool::new(false));
+            let ((connection, conn_driver), mut played) = replay::connected();
+            let driver = PageDriver::played(connection).with_value(
+                PageValue::new(
+                    ArmCountdownOnAdmit(Arc::clone(&armed)),
+                    CountdownLease {
+                        armed,
+                        remaining_after_admit: AtomicUsize::new(2),
+                    },
+                ),
+                Clock::system(),
+            );
+            let held = hold_page(&PageId("page-withheld-continue".to_owned()), &session);
+            let sender = held.engine_requests().expect("engine requests");
+            let reading = driver.reading(None);
+            let sent_any_hop = AtomicBool::new(false);
+            let mut document_continued = false;
+            let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
+            let (res, (), ()) = tokio::join!(
+                async {
+                    let out = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        send_tracking(
+                            &driver,
+                            &mut document_continued,
+                            &sender,
+                            &request,
+                            &sent_any_hop,
+                            Some(driver.default_navigation_deadline()),
+                        ),
+                    )
+                    .await
+                    .expect("withheld continue_request must not hang until deadline");
+                    let _ = done_tx.send(());
+                    drop(driver);
+                    out
+                },
+                async {
+                    loop {
+                        let cmd = tokio::select! {
+                            biased;
+                            _ = &mut done_rx => break,
+                            cmd = played.command() => cmd,
+                        };
+                        match cmd["method"].as_str().unwrap_or_default() {
+                            "Page.navigate" => {
+                                played
+                                    .send(&[
+                                        replay::answer(
+                                            &cmd,
+                                            json!({
+                                                "frameId": replay::FRAME,
+                                                "loaderId": "l-withheld",
+                                            }),
+                                        ),
+                                        request_paused_event("p-withheld", "n-withheld", request.url),
+                                    ])
+                                    .await;
+                            }
+                            "Fetch.continueRequest" => {
+                                panic!("withheld continue_request must never leave for CDP: {cmd}");
+                            }
+                            _ => {
+                                played.send(&[replay::answer(&cmd, json!({}))]).await;
+                            }
+                        }
+                    }
+                    played.hold().await;
+                },
+                async {
+                    let _ = tokio::join!(
+                        async move {
+                            let _ = conn_driver.run().await;
+                        },
+                        reading
+                    );
+                },
+            );
+            assert_eq!(
+                res.err().expect("withheld continue_request must fail").code(),
+                goodfetch_protocol::connection::CALL_CANCELLED.name
+            );
+            assert!(
+                !sent_any_hop.load(Ordering::Acquire),
+                "withheld continue_request must leave sent_any_hop == false"
             );
         });
     }

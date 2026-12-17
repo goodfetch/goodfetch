@@ -63,7 +63,7 @@ use super::steps::{self, Blocking, Overrides, Stopped, entries};
 use super::{CharsetVerification, PageState, RunPowers, is_safe_discovery_method, lock};
 use crate::approvals::{ApprovalAction, ApprovalWait, Approvals, SourceDomains};
 use crate::browser_run::BrowserRun;
-use crate::cdp::driver::{PageDriver, cdp_response};
+use crate::cdp::driver::{NavigationGuard, PageDriver, cdp_response};
 use crate::cdp::{
     AuthChallenge, CdpPage, ContinueRequest, Fulfill, Header, InterceptionEvent,
     InterceptionEvents, LoadingFailed, NetworkId, PausedId, PausedRequest, RedirectHop,
@@ -196,6 +196,10 @@ pub(super) struct PageContext {
     /// by interception ID, so [`Self::responded`] measures send-to-response
     /// latency for `NavigationGate::answered` (#1621). Bounded to 64 entries.
     sent_at: Mutex<BTreeMap<PausedId, (Option<NetworkId>, tokio::time::Instant)>>,
+    /// Request-stage [`NavigationGuard`] snapshots for in-flight main-frame
+    /// document requests, keyed by [`NetworkId`] (falling back to [`PausedId`])
+    /// and preserved across redirects of the same [`NetworkId`] (#4914).
+    navigation_guards: Mutex<NavigationGuards>,
     /// The Run trace's request log, where a refusal no page's event
     /// reports is recorded.
     log: Arc<RequestLog>,
@@ -223,6 +227,100 @@ const IN_FLIGHT_LIMIT: usize = 512;
 /// Maximum number of carried Service Worker redirect trackers retained on one
 /// worker pipeline (STYLE.md: every buffer is bounded).
 const CARRIED_REDIRECT_LIMIT: usize = 64;
+
+/// Maximum number of in-flight main-frame navigation guards retained per page
+/// (STYLE.md: every buffer is bounded).
+const NAVIGATION_GUARD_LIMIT: usize = 64;
+
+/// Key for per-navigation [`NavigationGuard`] entries captured at Request
+/// stage: prefers [`NetworkId`] so redirect hops preserve the originating
+/// navigation's guard, falling back to [`PausedId`] when absent (#4914).
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum NavigationGuardKey {
+    Network(NetworkId),
+    Paused(PausedId),
+}
+
+/// Bounded map of Request-stage [`NavigationGuard`] snapshots for in-flight
+/// main-frame document requests (#4914).
+#[derive(Default)]
+struct NavigationGuards {
+    seq: u64,
+    entries: BTreeMap<NavigationGuardKey, (u64, NavigationGuard)>,
+}
+
+impl NavigationGuards {
+    fn key_of(paused: &PausedRequest) -> NavigationGuardKey {
+        match paused.network_id() {
+            Some(net_id) => NavigationGuardKey::Network(net_id.clone()),
+            None => NavigationGuardKey::Paused(paused.id().clone()),
+        }
+    }
+
+    fn record(&mut self, paused: &PausedRequest, make: impl FnOnce() -> NavigationGuard) {
+        let key = Self::key_of(paused);
+        if self.entries.contains_key(&key) {
+            return;
+        }
+        if paused.network_id().is_none()
+            && let Some(prev) = paused.redirected_from()
+            && let Some(carried) = self
+                .entries
+                .remove(&NavigationGuardKey::Paused(PausedId::new(prev.to_owned())))
+        {
+            self.entries.insert(key, carried);
+            return;
+        }
+        self.evict_if_full();
+        self.seq = self.seq.wrapping_add(1);
+        self.entries.insert(key, (self.seq, make()));
+    }
+
+    fn restore(&mut self, paused: &PausedRequest, nav: NavigationGuard) {
+        let key = Self::key_of(paused);
+        if !self.entries.contains_key(&key) {
+            self.evict_if_full();
+        }
+        self.seq = self.seq.wrapping_add(1);
+        self.entries.insert(key, (self.seq, nav));
+    }
+
+    fn take(&mut self, paused: &PausedRequest) -> Option<NavigationGuard> {
+        let primary = Self::key_of(paused);
+        self.entries
+            .remove(&primary)
+            .or_else(|| {
+                paused.network_id().and_then(|_| {
+                    self.entries
+                        .remove(&NavigationGuardKey::Paused(paused.id().clone()))
+                })
+            })
+            .map(|(_, nav)| nav)
+    }
+
+    fn remove_network(&mut self, network_id: &str) {
+        self.entries.retain(|key, _| match key {
+            NavigationGuardKey::Network(id) => id.as_str() != network_id,
+            NavigationGuardKey::Paused(_) => true,
+        });
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn evict_if_full(&mut self) {
+        if self.entries.len() >= NAVIGATION_GUARD_LIMIT
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (seq, _))| *seq)
+                .map(|(key, _)| key.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+    }
+}
 
 /// `(header_name, bound_domains)` pairs tracked per `NetworkId` for redirect
 /// stripping (ADR 0092, ticket #733).
@@ -316,6 +414,7 @@ impl PageContext {
             approvals: None,
             on_source_changed: None,
             sent_at: Mutex::owned(BTreeMap::new(), owner.clone()),
+            navigation_guards: Mutex::owned(NavigationGuards::default(), owner.clone()),
             log: Arc::new(RequestLog::new(&run.lists.trace)),
             response_limits,
             in_flight_requests: Mutex::owned(BTreeMap::new(), owner),
@@ -443,6 +542,9 @@ impl PageContext {
     /// through the pipeline.
     fn dispatch_paused(self: &Arc<Self>, paused: PausedRequest, answering: &mut Answering) {
         let at_response = paused.at_response();
+        if !at_response && self.main_document(&paused) {
+            self.record_navigation_guard(&paused);
+        }
         self.received(&paused);
         if at_response && let Some(waiting) = lock(&self.responses).remove(paused.id()) {
             let _ = waiting.response.send(paused);
@@ -831,15 +933,22 @@ impl PageContext {
     /// Runs one paused request through the pipeline.
     async fn intercept(&self, paused: PausedRequest) {
         let navigation = self.main_document(&paused);
+        if navigation {
+            self.record_navigation_guard(&paused);
+        }
         if let Some(slot) = self.state.discovery_slot() {
             let method = paused.method();
             let url = paused.url();
             if !is_safe_discovery_method(method) {
+                if navigation {
+                    self.drop_navigation_guard(&paused);
+                }
                 slot.capture.record_aborted(method, url, slot.is_popup);
                 let _ = self.cdp.fail(paused.id(), AbortReason::Aborted).await;
                 return;
             }
             if navigation {
+                self.drop_navigation_guard(&paused);
                 slot.capture.record_url(url, slot.is_popup);
                 let _ = self.cdp.fail(paused.id(), AbortReason::Aborted).await;
                 return;
@@ -976,6 +1085,7 @@ impl PageContext {
             }
             (Answer::Fulfill(fulfillment), _) => {
                 if held.navigation {
+                    self.drop_navigation_guard(&held.paused);
                     *lock(&self.document) = Arc::from(held.url());
                 }
                 self.arm_fulfilled_carried_redirect(held, stage, &fulfillment);
@@ -984,6 +1094,9 @@ impl PageContext {
                 (Ok(Reply::Answered), Some(Routed::Ended))
             }
             (Answer::Abort(reason), _) => {
+                if held.navigation {
+                    self.drop_navigation_guard(&held.paused);
+                }
                 if let Stage::Fetched {
                     carried: Some(page),
                     ..
@@ -1010,6 +1123,9 @@ impl PageContext {
         overrides: Overrides,
     ) -> (Result<Reply, CallError>, Option<Routed>) {
         let id = held.paused.id().clone();
+        if held.navigation {
+            self.drop_navigation_guard(&held.paused);
+        }
         held.apply(overrides);
         if self.state.closed.is_cancelled() {
             return (Err(gone(held.url())), Some(Routed::Ended));
@@ -1408,6 +1524,14 @@ impl PageContext {
     }
 
     async fn send_on(&self, held: &Held, fetch: bool) -> Result<(), CallError> {
+        let outcome = self.send_on_inner(held, fetch).await;
+        if outcome.is_err() && held.navigation {
+            self.drop_navigation_guard(&held.paused);
+        }
+        outcome
+    }
+
+    async fn send_on_inner(&self, held: &Held, fetch: bool) -> Result<(), CallError> {
         if !held.navigation && self.state.blocked_by_hook(held.url()) {
             return Err(self.blocked(held).await);
         }
@@ -1455,6 +1579,9 @@ impl PageContext {
                     && own_secrets.is_none()
                     && self.served_from_cache(held, &mut command).await?
                 {
+                    if held.navigation {
+                        self.drop_navigation_guard(&held.paused);
+                    }
                     return Ok(());
                 }
                 // Step 6: the page's navigation gate; its lease check is
@@ -1475,6 +1602,9 @@ impl PageContext {
                 (command, gated)
             }
             Ok(steps::Sent::StandIn(stand_in)) => {
+                if held.navigation {
+                    self.drop_navigation_guard(&held.paused);
+                }
                 self.state.blocked_by_lists();
                 self.trace_service_worker(held, None);
                 if let Err(failure) = self.cdp.fulfill(stand_in).await {
@@ -1981,6 +2111,9 @@ impl PageContext {
             self.record_sent_at(held.paused.id(), held.paused.network_id().cloned());
         }
         if let Err(failure) = self.cdp.continue_request(command).await {
+            if held.navigation {
+                self.drop_navigation_guard(&held.paused);
+            }
             if track_latency {
                 lock(&self.sent_at).remove(held.paused.id());
             }
@@ -2183,6 +2316,7 @@ impl PageContext {
         lock(&self.responses).clear();
         lock(&self.storing).clear();
         lock(&self.sent_at).clear();
+        lock(&self.navigation_guards).clear();
         lock(&self.in_flight_requests).clear();
         self.clear_recorded_responses();
     }
@@ -2197,6 +2331,7 @@ impl PageContext {
         });
         lock(&self.storing).retain(|_, storing| !storing.sent_as(failed.network_id()));
         lock(&self.sent_at).retain(|_, (id, _)| id.as_ref().map(NetworkId::as_str) != network_id);
+        lock(&self.navigation_guards).remove_network(failed.network_id());
         if let Some(sequence) = lock(&self.recorded_responses).remove(failed.network_id())
             && crate::cdp::driver::cdp_response::cut_after_sent_on(&failed.error())
             && let Some(caching) = self.state.caching.as_ref()
@@ -2722,6 +2857,9 @@ impl PageContext {
                 carried.navigation.release_hop();
             }
         }
+        if document && !paused.responded() {
+            self.drop_navigation_guard(paused);
+        }
         if document
             && paused.responded()
             && self.state.is_own_fetch()
@@ -2738,6 +2876,9 @@ impl PageContext {
             paused.response_header("location"),
             &self.policy,
         ) {
+            if document {
+                self.drop_navigation_guard(paused);
+            }
             self.refuse_redirect(paused, &refused).await;
             return;
         }
@@ -2749,14 +2890,13 @@ impl PageContext {
         }
         // A handler's page reads its main frame's documents through its
         // document reader (ADR 0119), a redirect's excepted.
-        if document
-            && paused.responded()
-            && !cdp_response::redirects(status)
-            && let Some(reader) = self.driver.reader()
-        {
-            self.read_document(&reader, paused, status, false, storing)
-                .await;
-            return;
+        if document && paused.responded() && !cdp_response::redirects(status) {
+            let nav = self.take_navigation_guard(paused);
+            if let Some(reader) = self.driver.reader() {
+                self.read_document(&reader, paused, status, false, storing, nav)
+                    .await;
+                return;
+            }
         }
         // A response that never came (an error-stage pause) has no document
         // to judge.
@@ -2795,8 +2935,9 @@ impl PageContext {
                 self.stored_or_sent_on(paused, storing, None).await;
             }
             RedirectAction::Handle => {
+                let nav = self.take_navigation_guard(paused);
                 if let Some(reader) = self.driver.reader() {
-                    self.read_document(&reader, paused, status, true, storing)
+                    self.read_document(&reader, paused, status, true, storing, nav)
                         .await;
                 } else {
                     let read = self.read_paused_body(paused.id()).await;
@@ -2814,6 +2955,7 @@ impl PageContext {
                 }
             }
             RedirectAction::Abort(message) => {
+                self.drop_navigation_guard(paused);
                 self.fail_navigation(
                     paused,
                     gate_refused(paused.url(), &Refusal::Aborted { message }),
@@ -2821,6 +2963,22 @@ impl PageContext {
                 .await;
             }
         }
+    }
+
+    fn record_navigation_guard(&self, paused: &PausedRequest) {
+        lock(&self.navigation_guards).record(paused, || self.driver.watch_navigation());
+    }
+
+    fn restore_navigation_guard(&self, paused: &PausedRequest, nav: NavigationGuard) {
+        lock(&self.navigation_guards).restore(paused, nav);
+    }
+
+    fn take_navigation_guard(&self, paused: &PausedRequest) -> Option<NavigationGuard> {
+        lock(&self.navigation_guards).take(paused)
+    }
+
+    fn drop_navigation_guard(&self, paused: &PausedRequest) {
+        drop(lock(&self.navigation_guards).take(paused));
     }
 
     /// Reads the main frame's document whose response is paused at
@@ -2837,6 +2995,7 @@ impl PageContext {
         status: u16,
         strip_location: bool,
         storing: Option<cached::Storing>,
+        nav: Option<NavigationGuard>,
     ) {
         let Some(page_id) = self.sender.page_id() else {
             return;
@@ -2863,6 +3022,9 @@ impl PageContext {
         }
         match reading {
             Reading::Redirect(target) => {
+                if let Some(nav) = nav {
+                    self.restore_navigation_guard(paused, nav);
+                }
                 if let Some(storing) = storing
                     && let Some(read) = body.as_ref()
                 {
@@ -2909,6 +3071,7 @@ impl PageContext {
             reading,
             strip_location,
             storing,
+            nav,
         )
         .await;
     }
@@ -2928,6 +3091,7 @@ impl PageContext {
         reading: Reading,
         strip_location: bool,
         storing: Option<cached::Storing>,
+        nav: Option<NavigationGuard>,
     ) {
         let site = |stopped| SiteResponse {
             headers: headers.iter().cloned().collect(),
@@ -2969,6 +3133,7 @@ impl PageContext {
                     &charset,
                     strip_location,
                     storing,
+                    nav,
                 )
                 .await;
             }
@@ -3020,6 +3185,7 @@ impl PageContext {
         charset: &str,
         strip_location: bool,
         storing: Option<cached::Storing>,
+        nav: Option<NavigationGuard>,
     ) {
         let owned;
         let read_body = if let Some(read) = body {
@@ -3030,7 +3196,7 @@ impl PageContext {
         };
         let judged = read_body.as_slice();
         match self
-            .verify_charset_body(paused, status, headers, judged)
+            .verify_charset_body(paused, status, headers, judged, nav)
             .await
         {
             CharsetBodyCheck::Whole => {
@@ -3095,10 +3261,15 @@ impl PageContext {
         status: u16,
         headers: &[(String, String)],
         body: &[u8],
+        nav: Option<NavigationGuard>,
     ) -> CharsetBodyCheck {
         match charset_completeness(paused.method(), status, headers, body.len()) {
             CharsetCompleteness::Whole => CharsetBodyCheck::Whole,
             CharsetCompleteness::Cut { received, expected } => {
+                if nav.as_ref().is_some_and(NavigationGuard::has_ended) {
+                    self.fail(paused.id(), AbortReason::Aborted).await;
+                    return CharsetBodyCheck::Failed;
+                }
                 self.fail_navigation(
                     paused,
                     crate::errors::truncated(paused.url(), received, Some(expected)),
@@ -3113,20 +3284,34 @@ impl PageContext {
                 let Some(refetch) = &self.state.charset_refetch else {
                     return CharsetBodyCheck::Whole;
                 };
+                let nav = nav.unwrap_or_else(|| self.driver.watch_navigation());
+                if nav.has_ended() {
+                    self.fail(paused.id(), AbortReason::Aborted).await;
+                    return CharsetBodyCheck::Failed;
+                }
                 let expected = super::CharsetExpected {
                     url: paused.url(),
                     status,
                     body,
                 };
-                let was_waiting = self.driver.navigation_waits();
-                match refetch.verify(expected, &self.state.engine_requests).await {
-                    CharsetVerification::Whole => CharsetBodyCheck::Whole,
+                let nav_check = nav.clone();
+                match refetch
+                    .verify(expected, &self.state.engine_requests, nav)
+                    .await
+                {
+                    CharsetVerification::Whole => {
+                        if nav_check.has_ended() {
+                            self.fail(paused.id(), AbortReason::Aborted).await;
+                            return CharsetBodyCheck::Failed;
+                        }
+                        CharsetBodyCheck::Whole
+                    }
                     CharsetVerification::Abandoned => {
                         self.fail(paused.id(), AbortReason::Aborted).await;
                         CharsetBodyCheck::Failed
                     }
                     CharsetVerification::Cut { received, expected } => {
-                        if was_waiting && !self.driver.navigation_waits() {
+                        if nav_check.has_ended() {
                             self.fail(paused.id(), AbortReason::Aborted).await;
                         } else {
                             self.fail_navigation(
@@ -3138,7 +3323,7 @@ impl PageContext {
                         CharsetBodyCheck::Cut
                     }
                     CharsetVerification::Failed(error) => {
-                        if was_waiting && !self.driver.navigation_waits() {
+                        if nav_check.has_ended() {
                             self.fail(paused.id(), AbortReason::Aborted).await;
                         } else {
                             self.fail_navigation(paused, error).await;

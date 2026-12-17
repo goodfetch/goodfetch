@@ -144,7 +144,7 @@ use self::routes::{Route, RouteTable};
 use crate::approvals::{Approvals, SourceDomains};
 use crate::blocks::{BlockClassifier, NoBlocks};
 use crate::browser_run::BrowserRun;
-use crate::cdp::driver::{AttachedTarget, OnWorker, PageDriver, ServiceWorkers};
+use crate::cdp::driver::{AttachedTarget, NavigationGuard, OnWorker, PageDriver, ServiceWorkers};
 use crate::cdp::{
     CdpPage, ContinueRequest, Fulfill, Header, InitScriptId, PausedId, RequestHeaders,
 };
@@ -1533,11 +1533,13 @@ pub(crate) struct CharsetExpected<'a> {
 /// Sends a single verification GET for a chunked or content-coded document
 /// whose charset the document reader supplies (ADR 0118, D13, #1783, #4914).
 pub(crate) trait CharsetRefetch: Send + Sync {
-    /// Verifies `expected` with a single GET using `steps`.
+    /// Verifies `expected` with a single GET using `steps`, bound to the
+    /// originating navigation's `nav` guard captured at Request stage.
     fn verify<'a>(
         &'a self,
         expected: CharsetExpected<'a>,
         steps: &'a EngineRequests,
+        nav: NavigationGuard,
     ) -> Pin<Box<dyn Future<Output = CharsetVerification> + Send + 'a>>;
 }
 

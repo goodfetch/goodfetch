@@ -1290,6 +1290,14 @@ enum CharsetReply {
         body: Vec<u8>,
     },
     Stall(Duration),
+    /// Sleeps `delay` before sending a chunked `text/html` document with no
+    /// `charset=` parameter, so GET #1 finishes after a short `page.goto`
+    /// timeout has already expired (#4914).
+    DelayedChunked {
+        delay: Duration,
+        status: u16,
+        body: Vec<u8>,
+    },
 }
 
 fn write_charset_reply(stream: &mut TcpStream, reply: &CharsetReply, stop: &AtomicBool) {
@@ -1346,6 +1354,33 @@ fn write_charset_reply(stream: &mut TcpStream, reply: &CharsetReply, stop: &Atom
                 waited += poll_interval;
             }
             return;
+        }
+        CharsetReply::DelayedChunked {
+            delay,
+            status,
+            body,
+        } => {
+            let mut waited = Duration::ZERO;
+            let poll_interval = Duration::from_millis(25);
+            while waited < *delay && !stop.load(Ordering::Acquire) {
+                thread::sleep(poll_interval);
+                waited += poll_interval;
+            }
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            let reason = match status {
+                200 => "OK",
+                _ => "Status",
+            };
+            let head = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let chunk_head = format!("{:x}\r\n", body.len());
+            let _ = stream.write_all(chunk_head.as_bytes());
+            let _ = stream.write_all(body);
+            let _ = stream.write_all(b"\r\n0\r\n\r\n");
         }
     }
     let _ = stream.flush();
@@ -2389,5 +2424,127 @@ fn charset_verification_client_goto_timeout_and_replay_restrictions() {
         json!("response_not_recorded"),
         "verification redirect to unrecorded host must fail response_not_recorded: {:?}",
         outcomes_replay[&url_replay]
+    );
+}
+
+/// Real-Chromium verification of `#4914` late-arriving first response after
+/// `page.goto` timeout: when GET #1 finishes after `page.goto(..., { timeout })`
+/// has already returned `deadline_exceeded`, the Request-stage `NavigationGuard`
+/// detects abandonment before verification starts, so zero verification GET #2
+/// leaves the browser (`hits == 1`), zero extra Usage is charged, and a
+/// subsequent `page.goto` on the same page succeeds cleanly without stale
+/// refusal poisoning.
+#[test]
+fn charset_verification_aborts_late_response_after_goto_timeout() {
+    let env = TestEnv::new();
+    let mut routes = BTreeMap::new();
+    routes.insert(
+        "/seed".to_owned(),
+        vec![CharsetReply::PlainUtf8 {
+            body: b"<html><body>seed-ok</body></html>".to_vec(),
+        }],
+    );
+    routes.insert(
+        "/slow-first".to_owned(),
+        vec![
+            CharsetReply::DelayedChunked {
+                delay: Duration::from_millis(650),
+                status: 200,
+                body: "<html><body>café-slow-1</body></html>".as_bytes().to_vec(),
+            },
+            CharsetReply::Chunked {
+                status: 200,
+                body: "<html><body>café-slow-2</body></html>".as_bytes().to_vec(),
+                cut: false,
+            },
+        ],
+    );
+    routes.insert(
+        "/after-slow".to_owned(),
+        vec![CharsetReply::PlainUtf8 {
+            body: b"<html><body>after-slow-ok</body></html>".to_vec(),
+        }],
+    );
+    let site = CharsetVerifySite::start(routes);
+
+    let mut engine = engine_silent_for(&env, Duration::from_secs(120));
+    let url_seed = site.url("/seed");
+    let url_slow = site.url("/slow-first");
+    let url_after = site.url("/after-slow");
+    let mut goto_slow = Value::Null;
+    let mut goto_after = Value::Null;
+    let mut hits_after_wait = 0;
+
+    let finished = crawl_from(
+        &mut engine,
+        &json!({
+            "run_id": "charset-verify-late-first-response",
+            "seeds": [{ "url": url_seed, "label": "page" }],
+            "labels": { "page": {} },
+            "settings": {
+                "egress": { "private_ranges": ["127.0.0.1/32"] },
+                "fetch": { "tier": "browser" },
+                "session": { "pool": { "max_size": 1 } },
+                "site_preferences": { "respect_robots_txt": false },
+                "crawl": { "retry": { "max": 0 } },
+                "politeness": { "domain": { "delay": 0 } },
+            },
+        }),
+        &mut |inside, handle| {
+            let page_id = handle["page_id"].as_str().expect("browser page_id");
+            goto_slow = inside.call(
+                "page.goto",
+                &json!({ "page_id": page_id, "url": url_slow, "timeout": 250 }),
+            );
+            // Wait long enough for Chromium's in-flight GET #1 (650ms delay) to finish
+            // and hit Response-stage interception before issuing the next navigation.
+            thread::sleep(Duration::from_millis(900));
+            hits_after_wait = site.hits("/slow-first");
+            goto_after = inside.call(
+                "page.goto",
+                &json!({ "page_id": page_id, "url": url_after }),
+            );
+            json!({ "result": {} })
+        },
+    );
+    assert_eq!(finished["result"]["lifecycle"], "finished", "{finished}");
+    assert!(engine.finished());
+
+    assert_eq!(
+        goto_slow["error"]["data"]["code"],
+        json!("deadline_exceeded"),
+        "slow GET #1 must time out page.goto with deadline_exceeded: {goto_slow}"
+    );
+    assert_eq!(
+        goto_slow["error"]["data"]["limit"]["value"],
+        json!(250),
+        "deadline_exceeded must report the 250ms per-call timeout: {goto_slow}"
+    );
+    assert_eq!(
+        hits_after_wait, 1,
+        "late GET #1 after page.goto timeout must never trigger verification GET #2"
+    );
+    assert_eq!(
+        site.hits("/slow-first"),
+        1,
+        "total hits to /slow-first must remain 1 through run finish"
+    );
+    assert_eq!(
+        goto_after["error"],
+        Value::Null,
+        "subsequent page.goto on the same page must succeed without stale refusal poisoning: {goto_after}"
+    );
+    assert_eq!(
+        goto_after["result"]["response"]["status"],
+        json!(200),
+        "subsequent page.goto must deliver 200 OK: {goto_after}"
+    );
+    assert_eq!(site.hits("/after-slow"), 1);
+    // Exact Usage: `/seed` (1) + `/slow-first` GET #1 (1) + `/after-slow` (1) = 3.
+    // Zero unauthorized verification GET Usage charged.
+    assert_eq!(
+        finished["result"]["usage"]["requests"],
+        json!(3),
+        "abandoned late GET #1 must charge zero verification Usage: {finished}"
     );
 }

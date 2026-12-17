@@ -140,10 +140,12 @@ async fn export(params: RunExportParams, context: CallContext) -> Result<Export,
         encode(
             &mut reader,
             &context,
-            &params.run_id,
-            &params.dataset,
-            snapshot,
-            pass1_digest,
+            EncodeTarget {
+                run_id: &params.run_id,
+                dataset: &params.dataset,
+                snapshot,
+                pass1_digest,
+            },
             pages,
             encoding,
             send,
@@ -373,26 +375,34 @@ async fn encoding_error(
     }
 }
 
+/// Target selection and optional Pass-1 consistency digest for [`encode`].
+#[derive(Clone, Copy, Debug)]
+struct EncodeTarget<'a> {
+    run_id: &'a RunId,
+    dataset: &'a str,
+    snapshot: SelectionSnapshot,
+    pass1_digest: Option<[u8; 32]>,
+}
+
 /// Reads the Records `pages` takes, a page at a time, and sends their
 /// compressed bytes as `encoding` writes them to `send`, then the end;
 /// answers how many it encoded and the last one's number. It stops,
 /// sending no end, when selection consistency fails, authority is revoked,
 /// the call is cancelled, or the file's writer stops taking bytes.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "export streaming ties reader, call context, selection snapshot, pass digest, pages, encoder and channel together"
-)]
 async fn encode(
     reader: &mut RunReader,
     context: &CallContext,
-    run_id: &RunId,
-    dataset: &str,
-    snapshot: SelectionSnapshot,
-    pass1_digest: Option<[u8; 32]>,
+    target: EncodeTarget<'_>,
     mut pages: Pages,
     mut encoding: Encoding,
     send: mpsc::Sender<Part>,
 ) -> Result<(u64, u64), EncodeFailure> {
+    let EncodeTarget {
+        run_id,
+        dataset,
+        snapshot,
+        pass1_digest,
+    } = target;
     let mut pass2_hasher = pass1_digest.map(|_| Sha256::new());
     loop {
         if let Err(error) = context.check_authority() {
@@ -430,7 +440,20 @@ async fn encode(
         if let Some(hasher) = &mut pass2_hasher {
             hash_page(hasher, &page);
         }
-        encoding.write(&page).map_err(EncodeFailure::Encode)?;
+        if let Err(error) = encoding.write(&page) {
+            if matches!(error, EncodingError::ColumnKindMismatch) && pass1_digest.is_some() {
+                if let Err(auth_error) = context.check_authority() {
+                    return Err(EncodeFailure::Call(auth_error));
+                }
+                return Err(EncodeFailure::Call(selection_changed(
+                    run_id,
+                    dataset,
+                    ExportSelectionChangeReason::HistoryReplaced,
+                    snapshot.through,
+                )));
+            }
+            return Err(EncodeFailure::Encode(error));
+        }
         if !full {
             break;
         }
@@ -464,7 +487,22 @@ async fn encode(
             )));
         }
     }
-    if send.send(Part::Bytes(encoding.finish())).await.is_ok() {
+    let final_bytes = match encoding.finish() {
+        Ok(bytes) => bytes,
+        Err(EncodingError::ColumnKindMismatch) if pass1_digest.is_some() => {
+            if let Err(auth_error) = context.check_authority() {
+                return Err(EncodeFailure::Call(auth_error));
+            }
+            return Err(EncodeFailure::Call(selection_changed(
+                run_id,
+                dataset,
+                ExportSelectionChangeReason::HistoryReplaced,
+                snapshot.through,
+            )));
+        }
+        Err(error) => return Err(EncodeFailure::Encode(error)),
+    };
+    if send.send(Part::Bytes(final_bytes)).await.is_ok() {
         let _ = send.send(Part::End).await;
     }
     Ok(encoded)

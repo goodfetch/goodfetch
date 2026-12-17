@@ -297,7 +297,7 @@ impl PartBuffer {
                     else {
                         unreachable!("checked StreamingPart::Open above");
                     };
-                    let tail = encoder.finish();
+                    let tail = encoder.finish()?;
                     if !tail.is_empty() {
                         chunks.push(Bytes::from(tail));
                     }
@@ -332,7 +332,7 @@ impl PartBuffer {
                         out.push(Bytes::from(chunk));
                     }
                 }
-                let tail = enc.finish();
+                let tail = enc.finish()?;
                 if !tail.is_empty() {
                     out.push(Bytes::from(tail));
                 }

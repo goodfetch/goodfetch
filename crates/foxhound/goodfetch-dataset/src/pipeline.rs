@@ -127,9 +127,13 @@ impl Encoding {
 
     /// Writes the Export's end, and answers the file's last bytes: what it
     /// encoded since it last answered, the end, and the compression's end.
-    pub(crate) fn finish(mut self) -> Vec<u8> {
-        self.encoder.end(self.compressor.input());
-        self.compressor.finish()
+    ///
+    /// # Errors
+    ///
+    /// [`EncodingError`] when flushing buffered typed columns at the end fails.
+    pub(crate) fn finish(mut self) -> Result<Vec<u8>, EncodingError> {
+        self.encoder.end(self.compressor.input())?;
+        Ok(self.compressor.finish())
     }
 }
 
@@ -252,7 +256,7 @@ pub fn write_export(
         }
         encoding.compress();
     }
-    Ok(encoding.finish())
+    Ok(encoding.finish()?)
 }
 
 /// One Record handed to [`PartColumns::encode`] for a Files-mode Sink Export
@@ -315,10 +319,13 @@ impl PartEncoder {
     }
 
     /// Writes the format trailer and flushes the final compressed bytes.
-    #[must_use]
-    pub fn finish(mut self) -> Vec<u8> {
-        self.encoder.end(self.compressor.input());
-        self.compressor.finish()
+    ///
+    /// # Errors
+    ///
+    /// [`EncodingError`] when flushing buffered typed columns fails.
+    pub fn finish(mut self) -> Result<Vec<u8>, EncodingError> {
+        self.encoder.end(self.compressor.input())?;
+        Ok(self.compressor.finish())
     }
 }
 
@@ -331,12 +338,19 @@ impl PartColumns {
         }
     }
 
-    /// Incorporates every Record's fields from `records` into the union.
+    /// Incorporates every Record's fields from `records` into the union
+    /// atomically: on any error, the previously accepted column state is
+    /// left unchanged.
     ///
     /// # Errors
     ///
-    /// [`EncodingError`] when any Record's value is not valid JSON.
+    /// [`EncodingError`] when any Record's value is not valid JSON or two
+    /// flattened CSV paths collide on one header.
     pub fn see(&mut self, records: &[PartRecord<'_>]) -> Result<(), EncodingError> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let mut staged = self.columns.clone();
         for record in records {
             let exported = Exported {
                 number: record.number,
@@ -345,8 +359,9 @@ impl PartColumns {
                 committed_at: record.committed_at,
             };
             let marked = exported.marked()?;
-            self.columns.see(&marked)?;
+            staged.see(&marked)?;
         }
+        self.columns = staged;
         Ok(())
     }
 
@@ -397,7 +412,7 @@ impl PartColumns {
                 part.compressor.compress();
             }
         }
-        Ok(part.finish())
+        Ok(part.finish()?)
     }
 }
 

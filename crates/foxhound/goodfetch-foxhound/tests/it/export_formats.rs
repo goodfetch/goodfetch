@@ -23,6 +23,7 @@ use goodfetch_test_support::TestEnv;
 use quick_xml::Reader;
 use quick_xml::escape::resolve_predefined_entity;
 use quick_xml::events::Event;
+use rstest::rstest;
 use serde_json::{Map, Value, json};
 
 use crate::exports::{
@@ -1056,8 +1057,19 @@ fn exact_integers_in_mixed_numeric_columns_across_parquet_arrow_and_avro() {
         assert_eq!(rows[259]["lossy_id"], Value::Null);
     }
     assert!(engine.finished());
+}
 
-    // Exercise the shared encoder (`PartColumns`) as Files-mode parts in all three typed formats.
+/// Shared encoder (`PartColumns`) preserves exact integers in mixed numeric
+/// columns across Parquet, Arrow IPC, and Avro Files-mode parts.
+///
+/// Covers: `operation:run.export`
+#[rstest]
+#[case::parquet(goodfetch_protocol::foxhound::export::ExportFormat::Parquet)]
+#[case::arrow_ipc(goodfetch_protocol::foxhound::export::ExportFormat::ArrowIpc)]
+#[case::avro(goodfetch_protocol::foxhound::export::ExportFormat::Avro)]
+fn part_columns_preserve_exact_integers_in_mixed_numeric_columns(
+    #[case] format: goodfetch_protocol::foxhound::export::ExportFormat,
+) {
     let part_values = [
         r#"{"lossy_id":9007199254740993,"exact_mix":9007199254740992,"int_only":9007199254740993}"#,
         r#"{"lossy_id":0.5,"exact_mix":0.5,"int_only":-9007199254740993}"#,
@@ -1073,62 +1085,56 @@ fn exact_integers_in_mixed_numeric_columns_across_parquet_arrow_and_avro() {
         })
         .collect();
     let part_opts = goodfetch_dataset::ExportOptions::of("books");
-    for format in [
-        goodfetch_protocol::foxhound::export::ExportFormat::Parquet,
-        goodfetch_protocol::foxhound::export::ExportFormat::ArrowIpc,
-        goodfetch_protocol::foxhound::export::ExportFormat::Avro,
-    ] {
-        let mut cols = goodfetch_dataset::PartColumns::new(format, &part_opts);
-        cols.see(&part_records).unwrap();
-        let compressed = cols
-            .encode(
-                "books",
-                format,
-                &part_opts,
-                goodfetch_protocol::foxhound::export::ExportCompression::Zstd,
-                &part_records,
-            )
-            .unwrap();
-        let decoded_bytes = plain(&compressed, "zstd");
-        match format {
-            goodfetch_protocol::foxhound::export::ExportFormat::Parquet => {
-                let (schema, rows) = read_parquet_full(decoded_bytes);
-                assert_eq!(
-                    schema,
-                    vec![
-                        ("lossy_id".to_owned(), DataType::Utf8, true),
-                        ("exact_mix".to_owned(), DataType::Float64, true),
-                        ("int_only".to_owned(), DataType::Int64, true),
-                    ]
-                );
-                assert_eq!(rows[0]["lossy_id"], json!("9007199254740993"));
-                assert_eq!(rows[1]["lossy_id"], json!("0.5"));
-                assert_eq!(rows[2]["lossy_id"], Value::Null);
-            }
-            goodfetch_protocol::foxhound::export::ExportFormat::ArrowIpc => {
-                let (schema, rows) = read_arrow_full(decoded_bytes);
-                assert_eq!(schema[0], ("lossy_id".to_owned(), DataType::Utf8, true));
-                assert_eq!(schema[1], ("exact_mix".to_owned(), DataType::Float64, true));
-                assert_eq!(schema[2], ("int_only".to_owned(), DataType::Int64, true));
-                assert_eq!(rows[0]["lossy_id"], json!("9007199254740993"));
-                assert_eq!(rows[1]["lossy_id"], json!("0.5"));
-                assert_eq!(rows[2]["lossy_id"], Value::Null);
-            }
-            goodfetch_protocol::foxhound::export::ExportFormat::Avro => {
-                let (schema, rows) = avro_schema_and_rows(&decoded_bytes);
-                assert_eq!(
-                    schema,
-                    vec![
-                        ("lossy_id".to_owned(), "string".to_owned()),
-                        ("exact_mix".to_owned(), "double".to_owned()),
-                        ("int_only".to_owned(), "long".to_owned()),
-                    ]
-                );
-                assert_eq!(rows[0]["lossy_id"], json!("9007199254740993"));
-                assert_eq!(rows[1]["lossy_id"], json!("0.5"));
-                assert_eq!(rows[2]["lossy_id"], Value::Null);
-            }
-            _ => unreachable!(),
+    let mut cols = goodfetch_dataset::PartColumns::new(format, &part_opts);
+    cols.see(&part_records).unwrap();
+    let compressed = cols
+        .encode(
+            "books",
+            format,
+            &part_opts,
+            goodfetch_protocol::foxhound::export::ExportCompression::Zstd,
+            &part_records,
+        )
+        .unwrap();
+    let decoded_bytes = plain(&compressed, "zstd");
+    match format {
+        goodfetch_protocol::foxhound::export::ExportFormat::Parquet => {
+            let (schema, rows) = read_parquet_full(decoded_bytes);
+            assert_eq!(
+                schema,
+                vec![
+                    ("lossy_id".to_owned(), DataType::Utf8, true),
+                    ("exact_mix".to_owned(), DataType::Float64, true),
+                    ("int_only".to_owned(), DataType::Int64, true),
+                ]
+            );
+            assert_eq!(rows[0]["lossy_id"], json!("9007199254740993"));
+            assert_eq!(rows[1]["lossy_id"], json!("0.5"));
+            assert_eq!(rows[2]["lossy_id"], Value::Null);
         }
+        goodfetch_protocol::foxhound::export::ExportFormat::ArrowIpc => {
+            let (schema, rows) = read_arrow_full(decoded_bytes);
+            assert_eq!(schema[0], ("lossy_id".to_owned(), DataType::Utf8, true));
+            assert_eq!(schema[1], ("exact_mix".to_owned(), DataType::Float64, true));
+            assert_eq!(schema[2], ("int_only".to_owned(), DataType::Int64, true));
+            assert_eq!(rows[0]["lossy_id"], json!("9007199254740993"));
+            assert_eq!(rows[1]["lossy_id"], json!("0.5"));
+            assert_eq!(rows[2]["lossy_id"], Value::Null);
+        }
+        goodfetch_protocol::foxhound::export::ExportFormat::Avro => {
+            let (schema, rows) = avro_schema_and_rows(&decoded_bytes);
+            assert_eq!(
+                schema,
+                vec![
+                    ("lossy_id".to_owned(), "string".to_owned()),
+                    ("exact_mix".to_owned(), "double".to_owned()),
+                    ("int_only".to_owned(), "long".to_owned()),
+                ]
+            );
+            assert_eq!(rows[0]["lossy_id"], json!("9007199254740993"));
+            assert_eq!(rows[1]["lossy_id"], json!("0.5"));
+            assert_eq!(rows[2]["lossy_id"], Value::Null);
+        }
+        _ => unreachable!(),
     }
 }

@@ -311,3 +311,47 @@ fn write_export_refuses_cross_page_flattened_csv_collision(
     let ok = export_of(&connection, ExportFormat::Csv);
     assert!(ok.is_ok(), "{:?}", ok.err());
 }
+
+/// `PartColumns::see` leaves previously accepted column state intact when a
+/// later record in the same slice triggers a flattened CSV header collision.
+#[test]
+fn part_columns_see_is_atomic_on_collision_error() {
+    let opts = ExportOptions::of("pages").with_csv_flatten();
+    let mut cols = PartColumns::new(ExportFormat::Csv, &opts);
+    let initial = [PartRecord {
+        number: 1,
+        value: r#"{"id":1}"#,
+        committed_at: "2026-01-05T09:00:00Z",
+    }];
+    cols.see(&initial).unwrap();
+
+    let failing_slice = [
+        PartRecord {
+            number: 2,
+            value: r#"{"id":2,"added_before_collision":"nope","a.b":"v1"}"#,
+            committed_at: "2026-01-05T09:00:01Z",
+        },
+        PartRecord {
+            number: 3,
+            value: r#"{"id":3,"a":{"b":"v2"}}"#,
+            committed_at: "2026-01-05T09:00:02Z",
+        },
+    ];
+    let err = cols.see(&failing_slice).unwrap_err();
+    assert!(
+        matches!(err, EncodingError::CsvHeaderCollision(_)),
+        "{err:?}"
+    );
+
+    let encoded = cols
+        .encode(
+            "pages",
+            ExportFormat::Csv,
+            &opts,
+            ExportCompression::None,
+            &initial,
+        )
+        .unwrap();
+    let text = String::from_utf8(encoded).unwrap();
+    assert_eq!(text, "id\r\n1\r\n");
+}

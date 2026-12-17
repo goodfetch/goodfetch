@@ -115,3 +115,86 @@ if error.code() == ErrorCode::SESSION_PERSISTENCE_FAILED {
 }
 # }
 ```
+
+{/* products: foxhound */}
+## Exporting Datasets
+
+`run.export` writes a Dataset Export of committed Records in number order to the Run's folder (outside `run.checkpoint`), then `export.save_as` or `export.stream` delivers that kept file (ADRs 0103, 0116).
+
+- **Consistent bounded selection and authority:** At start, `run.export` fixes the Run's epoch and instance identity, the Dataset, any `wall` filter, and the upper Record number (`through`) atomically. Appends committed above `through` are excluded without failing, and an empty selection reports `records: 0` and `last_number: 0`. If selected Records expire or are erased before completion (`reason: "records_removed"`) or the Run's source history changes or is replaced (`reason: "history_replaced"`), the Export fails with `export_selection_changed` (`unavailable`, `retryable: false`), publishes no file or Export handle, and leaves any prior file intact; request a fresh Export of the currently retained Records instead of auto-retrying. Authority is rechecked before publication and during `export.save_as` and credited `export.stream` chunks (`token_not_authorized` if revoked). Post-replacement durability uncertainty on `export.save_as` remains distinct (`file_write_failed` with `replaced: true` and `durability: "uncertain"`).
+- **Flattened CSV header collisions:** By default (`export.csv.nested: json`), nested objects stay in their own column as JSON text so fields such as literal `"a.b"` and nested `{"a": {"b": ...}}` remain distinct and decodable. Under opt-in `export.csv.nested: flatten`, the engine compares ordered source path segments across the full bounded selection (and across Files-mode Sink parts). If two distinct paths flatten to one column header, it refuses the Export with `csv_header_collision` (`program`, `retryable: false`), writes nothing (leaving any prior destination intact and acknowledging no refused Files-mode part), and reports only the Dataset name, colliding header, and segment lists with zero cell values. Export with default `export.csv.nested: json` when source fields can collide.
+- **Exact integers in mixed numeric columns:** In typed formats (`parquet`, `arrow_ipc`, `avro`), a column stays integral (`Int64` / `long`) when every non-null value is a signed 64-bit integer, and promotes to `Float64` / `double` when floats mix only with integers representable exactly in IEEE 754 binary64 (such as `9007199254740992`). When a column mixes floats with an integer that `f64` would round (such as `9007199254740993`), or holds an integer outside signed 64-bit range, the column is written as nullable text (`Utf8` / `string`) preserving exact committed numeric digits and actual `null` values. Export can only preserve exact digits that were committed to the Dataset: a client whose number type rounded an integer before pushing (such as JavaScript `Number` above `2^53`) cannot recover lost digits at Export time.
+
+### Handling CSV collisions and Export selection changes
+
+```ts no_run
+import type { CrawlRun, Dataset } from "{{npm}}";
+declare const run: CrawlRun;
+declare const books: Dataset<Record<string, unknown>, Record<string, unknown>>;
+// ---cut---
+import { CsvHeaderCollisionError, ExportSelectionChangedError } from "{{npm}}";
+
+try {
+  const exported = await run.export(books, {
+    format: "csv",
+    settings: { export: { csv: { nested: "flatten" } } },
+  });
+  await exported.saveAs("out/books.csv");
+} catch (error) {
+  if (error instanceof CsvHeaderCollisionError) {
+    // Fall back to default `export.csv.nested: json` so colliding paths stay distinct.
+    const exported = await run.export(books, { format: "csv" });
+    await exported.saveAs("out/books.csv");
+  } else if (error instanceof ExportSelectionChangedError) {
+    // Non-retryable: inspect `error.typedDetails?.reason` and request a fresh Export.
+    throw error;
+  } else {
+    throw error;
+  }
+}
+```
+
+```python no_run
+from goodfetch_foxhound import AsyncCrawlRun, Dataset, ExportFormat
+from goodfetch_foxhound.generated.errors import (
+    CsvHeaderCollisionError,
+    ExportSelectionChangedError,
+)
+
+
+async def export_books(run: AsyncCrawlRun, books: Dataset[object]) -> None:
+    try:
+        exported = await run.export(
+            books,
+            format=ExportFormat.csv,
+            settings={"export": {"csv": {"nested": "flatten"}}},
+        )
+    except CsvHeaderCollisionError:
+        # Fall back to default `export.csv.nested: json` for colliding paths.
+        exported = await run.export(books, format=ExportFormat.csv)
+    except ExportSelectionChangedError:
+        # Non-retryable: inspect retained Records before requesting a fresh Export.
+        raise
+    await exported.save_as("out/books.csv")
+```
+
+```rust no_run
+# use goodfetch_foxhound::Error;
+use goodfetch_foxhound::error_code;
+use goodfetch_protocol::foxhound::export::{
+    CsvHeaderCollisionDetails, ExportSelectionChangedDetails,
+};
+
+# fn handle(error: &Error) {
+if error.code() == error_code::CSV_HEADER_COLLISION {
+    if let Some(_details) = error.details::<CsvHeaderCollisionDetails>() {
+        // Export with default `export.csv.nested: json` instead of `flatten`.
+    }
+} else if error.code() == error_code::EXPORT_SELECTION_CHANGED {
+    if let Some(_details) = error.details::<ExportSelectionChangedDetails>() {
+        // Non-retryable: request a fresh Export of the currently retained Records.
+    }
+}
+# }
+```
+{/* end products */}

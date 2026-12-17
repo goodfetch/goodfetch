@@ -12,6 +12,7 @@
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
+use super::EncodingError;
 use super::columns::{Cell, Columns, Kind};
 
 /// The most records one block holds.
@@ -74,7 +75,7 @@ impl Avro {
         out.append(&mut self.header);
     }
 
-    pub(super) fn row(&mut self, cells: &[Cell], out: &mut Vec<u8>) {
+    pub(super) fn row(&mut self, cells: &[Cell], out: &mut Vec<u8>) -> Result<(), EncodingError> {
         for (cell, kind) in cells.iter().zip(&self.kinds) {
             if *cell == Cell::Empty {
                 long(0, &mut self.block);
@@ -83,24 +84,31 @@ impl Avro {
             long(1, &mut self.block);
             match (kind, cell) {
                 (Kind::Boolean, Cell::Boolean(boolean)) => self.block.push(u8::from(*boolean)),
-                (Kind::ExactFloatInteger | Kind::LossyFloatInteger, Cell::Number(text)) => long(
-                    text.parse()
-                        .expect("invariant: an integer column holds 64-bit integers"),
-                    &mut self.block,
-                ),
-                (Kind::Float, Cell::Number(text)) => self.block.extend_from_slice(
-                    &text
+                (Kind::Boolean, _) => return Err(EncodingError::ColumnKindMismatch),
+                (Kind::ExactFloatInteger | Kind::LossyFloatInteger, Cell::Number(text)) => {
+                    let integer = text
+                        .parse()
+                        .map_err(|_| EncodingError::ColumnKindMismatch)?;
+                    long(integer, &mut self.block);
+                }
+                (Kind::ExactFloatInteger | Kind::LossyFloatInteger, _) => {
+                    return Err(EncodingError::ColumnKindMismatch);
+                }
+                (Kind::Float, Cell::Number(text)) => {
+                    let float = text
                         .parse::<f64>()
-                        .expect("invariant: a float column holds numbers")
-                        .to_le_bytes(),
-                ),
-                _ => bytes(cell.text().as_bytes(), &mut self.block),
+                        .map_err(|_| EncodingError::ColumnKindMismatch)?;
+                    self.block.extend_from_slice(&float.to_le_bytes());
+                }
+                (Kind::Float, _) => return Err(EncodingError::ColumnKindMismatch),
+                (Kind::Unseen | Kind::Text, _) => bytes(cell.text().as_bytes(), &mut self.block),
             }
         }
         self.count += 1;
         if self.count == BLOCK {
             self.flush(out);
         }
+        Ok(())
     }
 
     pub(super) fn end(&mut self, out: &mut Vec<u8>) {

@@ -610,7 +610,7 @@ async fn written(
 /// # Errors
 ///
 /// `file_write_failed` with side `engine` when the kept file could not be
-/// read.
+/// read, or `token_not_authorized` when the caller's authority is revoked.
 ///
 /// # Cancel safety
 ///

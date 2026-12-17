@@ -42,7 +42,7 @@ fn bytes_of(
     for record in &records {
         encoder.value(record, &mut out).unwrap();
     }
-    encoder.end(&mut out);
+    encoder.end(&mut out).unwrap();
     out
 }
 
@@ -726,8 +726,8 @@ fn flattened_csv_refuses_colliding_paths_without_leaking_values(
 
 /// Flattening allows an unambiguous dotted field, repeats of the same path,
 /// late columns in first-seen order, JSON arrays, and empty objects; default
-/// JSON nesting decodes both colliding values without error; unrelated formats
-/// ignore CSV flattening; and tracked path evidence stays bounded per column.
+/// JSON nesting decodes both colliding values without error; and leading
+/// whitespace before a JSON object is still parsed for flattening collisions.
 ///
 /// Covers: `setting:export.csv.nested`
 #[test]
@@ -757,21 +757,35 @@ fn flattened_csv_allows_unambiguous_paths_and_default_preserves_both_values() {
         "a.b,a\r\nlit,\"{\"\"b\"\":\"\"nested\"\"}\"\r\n"
     );
 
-    // Unrelated formats ignore `export.csv.nested: flatten`.
-    let colliding_rows = [(colliding[0], None)];
-    for format in [
-        ExportFormat::Json,
-        ExportFormat::Jsonl,
-        ExportFormat::Xlsx,
-        ExportFormat::HtmlTable,
-        ExportFormat::Markdown,
-        ExportFormat::Parquet,
-        ExportFormat::Avro,
-        ExportFormat::ArrowIpc,
-    ] {
-        let out = bytes_of(format, &flatten, &colliding_rows);
-        assert!(!out.is_empty(), "{format:?} must ignore CSV flatten");
-    }
+    // Leading whitespace before an object still detects flattened collisions.
+    let mut spaced = Columns::new(Nested::Flatten);
+    let err = spaced
+        .see(r#"  {"a":{"b":"SECRET1"},"a.b":"SECRET2"}"#)
+        .unwrap_err();
+    assert!(
+        matches!(err, EncodingError::CsvHeaderCollision(_)),
+        "{err:?}"
+    );
+}
+
+/// Unrelated Export formats ignore `export.csv.nested: flatten` even when a
+/// Record has both a dotted field and a nested object of the same dotted name.
+///
+/// Covers: `setting:export.csv.nested`
+#[rstest]
+#[case::json(ExportFormat::Json)]
+#[case::jsonl(ExportFormat::Jsonl)]
+#[case::xlsx(ExportFormat::Xlsx)]
+#[case::html_table(ExportFormat::HtmlTable)]
+#[case::markdown(ExportFormat::Markdown)]
+#[case::parquet(ExportFormat::Parquet)]
+#[case::avro(ExportFormat::Avro)]
+#[case::arrow_ipc(ExportFormat::ArrowIpc)]
+fn unrelated_formats_ignore_csv_flatten(#[case] format: ExportFormat) {
+    let flatten = ExportOptions::of("books").with_csv_flatten();
+    let colliding_rows = [(r#"{"a.b":"lit","a":{"b":"nested"}}"#, None)];
+    let out = bytes_of(format, &flatten, &colliding_rows);
+    assert!(!out.is_empty(), "{format:?} must ignore CSV flatten");
 }
 
 /// Exact-in-`f64` check matches IEEE 754 binary64 integer precision boundaries,
@@ -828,4 +842,37 @@ fn columns_kind_preserves_exact_integers_in_mixed_numeric_columns() {
     let row0 = cols.row(records[0]).unwrap();
     assert_eq!(row0[5].text(), "18446744073709551615");
     assert_eq!(row0[6].text(), "-9223372036854775809");
+}
+
+/// JSON `-0` stays numeric (`Kind::Float`, exact IEEE 754 `-0.0`) alone, with
+/// exact integers, and with floats, while still demoting to `Kind::Text` when
+/// mixed with a lossy integer (`2^53 + 1`).
+#[test]
+fn json_negative_zero_stays_numeric_and_demotes_only_with_lossy_integers() {
+    use super::columns::Kind;
+
+    let mut cols = Columns::new(Nested::Json);
+    let records = [
+        r#"{"neg_zero_only":-0,"neg_zero_with_int":-0,"neg_zero_with_float":-0,"neg_zero_with_lossy":-0}"#,
+        r#"{"neg_zero_only":-0,"neg_zero_with_int":1,"neg_zero_with_float":0.5,"neg_zero_with_lossy":9007199254740993}"#,
+    ];
+    for record in records {
+        cols.see(record).unwrap();
+    }
+    let schema: Vec<(&str, Kind)> = cols.schema().collect();
+    assert_eq!(
+        schema,
+        vec![
+            ("neg_zero_only", Kind::Float),
+            ("neg_zero_with_int", Kind::Float),
+            ("neg_zero_with_float", Kind::Float),
+            ("neg_zero_with_lossy", Kind::Text),
+        ]
+    );
+    let row0 = cols.row(records[0]).unwrap();
+    assert_eq!(row0[0].text(), "-0.0");
+    assert_eq!(
+        row0[0].text().parse::<f64>().unwrap().is_sign_negative(),
+        true
+    );
 }

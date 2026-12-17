@@ -355,6 +355,7 @@ fn collect_flattened<'a>(
 /// it, in the order the text holds them, each with its value's text; none
 /// when it is valid JSON other than an object.
 fn members(json: &str) -> Result<Option<Vec<(String, &RawValue)>>, EncodingError> {
+    let json = json.trim_start();
     if !json.starts_with('{') {
         serde_json::from_str::<IgnoredAny>(json).map_err(EncodingError::InvalidRecordJson)?;
         return Ok(None);
@@ -394,7 +395,7 @@ impl<'de> Visitor<'de> for MembersVisitor {
 /// A field's cell, from its value's committed text, and the kind of
 /// column its value alone makes: [`Kind::Unseen`] for `null`.
 fn read(value: &RawValue) -> Result<(Cell, Kind), EncodingError> {
-    let text = value.get();
+    let text = value.get().trim();
     if text.starts_with(['{', '[']) {
         return Ok((Cell::Json(text.to_owned()), Kind::Text));
     }
@@ -413,14 +414,16 @@ fn read(value: &RawValue) -> Result<(Cell, Kind), EncodingError> {
                 (Cell::Number(number.to_string()), kind)
             } else if number.is_u64() {
                 (Cell::Number(number.to_string()), Kind::Text)
-            } else if !text.contains(['.', 'e', 'E']) {
-                // Integer literal outside signed 64-bit range (e.g. below `i64::MIN`):
-                // preserve the committed JSON digits as text rather than rounding via `f64`.
-                (Cell::Number(text.trim().to_owned()), Kind::Text)
+            } else if text != "-0" && !text.contains(['.', 'e', 'E']) {
+                // Integer literal outside signed 64-bit range (e.g. below `i64::MIN`
+                // or above `u64::MAX`): preserve the committed JSON digits as text
+                // rather than rounding via `f64`. JSON `-0` is exact as IEEE 754 `-0.0`
+                // and falls through to `Kind::Float`.
+                (Cell::Number(text.to_owned()), Kind::Text)
             } else if number.is_f64() {
                 (Cell::Number(number.to_string()), Kind::Float)
             } else {
-                (Cell::Number(text.trim().to_owned()), Kind::Text)
+                (Cell::Number(text.to_owned()), Kind::Text)
             }
         }
         Value::Array(_) | Value::Object(_) => (Cell::Json(text.to_owned()), Kind::Text),

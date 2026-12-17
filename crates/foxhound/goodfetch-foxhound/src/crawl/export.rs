@@ -104,6 +104,8 @@ impl Export {
     ///
     /// ```no_run
     /// use std::path::Path;
+    /// use goodfetch_foxhound::error_code;
+    /// use goodfetch_foxhound::settings::{self, Settings};
     /// use goodfetch_foxhound::{ConnectOptions, Crawl, ExportFormat, Foxhound, Seed};
     ///
     /// # async fn export_books() -> Result<(), goodfetch_foxhound::Error> {
@@ -116,7 +118,23 @@ impl Export {
     ///     .start_crawl(&crawl, [Seed::new("https://shop.test/", &page, ())])
     ///     .await?;
     /// crawl.serve(&run).await?;
-    /// let export = run.export(&books, ExportFormat::Csv).await?;
+    /// // Opt-in CSV flattening refuses colliding paths (`csv_header_collision`)
+    /// // without writing anything; fall back to default `export.csv.nested: json`.
+    /// let flatten = Settings::new().set(
+    ///     settings::export::csv::NESTED,
+    ///     settings::export::csv::Nested::Flatten,
+    /// );
+    /// let export = match run.export(&books, ExportFormat::Csv).settings(flatten).await {
+    ///     Ok(export) => export,
+    ///     Err(err) if err.code() == error_code::CSV_HEADER_COLLISION => {
+    ///         run.export(&books, ExportFormat::Csv).await?
+    ///     }
+    ///     Err(err) if err.code() == error_code::EXPORT_SELECTION_CHANGED => {
+    ///         // Non-retryable: inspect retained state before requesting a fresh Export.
+    ///         return Err(err);
+    ///     }
+    ///     Err(err) => return Err(err),
+    /// };
     /// export.save_as(Path::new("out/books.csv")).await?;
     /// # Ok(())
     /// # }

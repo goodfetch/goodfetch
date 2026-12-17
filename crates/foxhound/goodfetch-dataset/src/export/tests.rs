@@ -31,12 +31,13 @@ use goodfetch_protocol::foxhound::export::{
     RunExportParams,
 };
 use goodfetch_test_support::{TestEnv, real_time_runtime};
+use rstest::rstest;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::sync::mpsc;
 
-use super::{EncodeFailure, Part, capture_selection, discover_columns, encode};
+use super::{EncodeFailure, EncodeTarget, Part, capture_selection, discover_columns, encode};
 use crate::encoding::ExportOptions;
 use crate::pipeline::Pipeline;
 use crate::records::Pages;
@@ -97,19 +98,19 @@ async fn create_run_file(
                 [],
             )?;
             let mut max_num = 0_i64;
+            let mut insert = conn.prepare_cached(
+                "INSERT INTO records VALUES (
+                    'books', ?1, ?1, 'https://shop.test/',
+                    '2026-01-05T09:00:00Z', ?2, NULL, ?3
+                 )",
+            )?;
             for (number, data, wall) in &rows_owned {
                 max_num = max_num.max(*number);
                 let provenance = match wall {
                     Some(marker) => format!(r#"{{"wall":{marker}}}"#),
                     None => "{}".to_owned(),
                 };
-                conn.execute(
-                    "INSERT INTO records VALUES (
-                        'books', ?1, ?1, 'https://shop.test/',
-                        '2026-01-05T09:00:00Z', ?2, NULL, ?3
-                     )",
-                    rusqlite::params![number, data, provenance],
-                )?;
+                insert.execute(rusqlite::params![number, data, provenance])?;
             }
             conn.execute(
                 "INSERT INTO dataset_sequences (dataset, last_record_number, last_rejected_number)
@@ -169,6 +170,13 @@ async fn run_export_client(
     .await;
     let reply: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
     assert!(reply.get("result").is_some(), "{reply}");
+    send_json(
+        &mut writer,
+        json!({ "jsonrpc": "2.0", "id": "s", "method": "daemon.stop", "params": {} }),
+    )
+    .await;
+    let stopped: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert!(stopped.get("error").is_none(), "{stopped}");
     drop(lines);
     drop(writer);
 }
@@ -193,33 +201,35 @@ fn with_export_context<F, Fut>(
         let slot = Arc::new(Mutex::new(Some(body)));
         let run_file_for_handler = run_file.clone();
 
-        let composition = Composition::default().with(
-            Contribution::new("export-unit-test")
-                .with_run_state_tables(crate::TABLES)
-                .with_handler(Handler::new(
-                    &RUN_EXPORT,
-                    move |params: RunExportParams, context: CallContext| {
-                        let body = slot.lock().take().expect("test handler invoked once");
-                        let run_file = run_file_for_handler.clone();
-                        async move {
-                            let run_id = params.run_id.clone();
-                            let fmt = params.format;
-                            body(params, context, run_file).await;
-                            Ok(Export {
-                                export_id: ExportId::of(&run_id, 1, &"0".repeat(64)),
-                                format: fmt,
-                                compression: ExportCompression::None,
-                                records: 0,
-                                last_number: 0,
-                                size: 0,
-                                sha256: "0".repeat(64),
-                                run_epoch: 1,
-                                personal_columns: Vec::new(),
-                            })
-                        }
-                    },
-                )),
-        );
+        let composition = Composition::default()
+            .with(goodfetch_engine::contribution())
+            .with(
+                Contribution::new("export-unit-test")
+                    .with_run_state_tables(crate::TABLES)
+                    .with_handler(Handler::new(
+                        &RUN_EXPORT,
+                        move |params: RunExportParams, context: CallContext| {
+                            let body = slot.lock().take().expect("test handler invoked once");
+                            let run_file = run_file_for_handler.clone();
+                            async move {
+                                let run_id = params.run_id.clone();
+                                let fmt = params.format;
+                                body(params, context, run_file).await;
+                                Ok(Export {
+                                    export_id: ExportId::of(&run_id, 1, &"0".repeat(64)),
+                                    format: fmt,
+                                    compression: ExportCompression::None,
+                                    records: 0,
+                                    last_number: 0,
+                                    size: 0,
+                                    sha256: "0".repeat(64),
+                                    run_epoch: 1,
+                                    personal_columns: Vec::new(),
+                                })
+                            }
+                        },
+                    )),
+            );
         let identity = Identity {
             product: Product::Foxhound,
             product_version: ProductVersion::parse(PRODUCT_VERSION).unwrap(),
@@ -245,8 +255,8 @@ fn with_export_context<F, Fut>(
             token: TEST_TOKEN.to_owned(),
             endpoint: DaemonEndpoint::Unix("export-unit-test.sock".into()),
             pid: 4246,
-            idle_timeout: Duration::from_millis(20),
-            keep_alive: false,
+            idle_timeout: Duration::from_secs(600),
+            keep_alive: true,
             holds: Holds::new(),
             succession: Arc::new(AlwaysPick),
             drain: Drain {
@@ -265,7 +275,7 @@ fn with_export_context<F, Fut>(
             engine.run_daemon(listener, dependencies, daemon_options),
             run_export_client(&dialer, &run_id_owned, format, wall)
         );
-        assert!(matches!(served, DaemonEnd::Idle), "{served:?}");
+        assert!(matches!(served, DaemonEnd::Stopped), "{served:?}");
     });
 }
 
@@ -290,82 +300,88 @@ fn assert_selection_changed(
     assert_eq!(details["dataset"], json!("books"), "{details}");
 }
 
+#[derive(Clone, Copy)]
+enum HistoryMutation {
+    AdvanceEpoch,
+    SwapInstance,
+    DeleteRunFile,
+    MutateRecordContent,
+}
+
 /// Removing a selected Record mid-export during a single-pass JSONL Export
 /// (whether an already-read row from Page 1 or an unread row in Page 4) fails
 /// with `export_selection_changed` (`records_removed`) and never sends
 /// `Part::End`.
 ///
 /// Covers: `operation:run.export`, `error:export_selection_changed`
-#[test]
-fn single_pass_export_fails_when_selected_row_removed_mid_export() {
-    for delete_number in [10_i64, 990_i64] {
-        with_export_context(
-            &format!("single-pass-del-{delete_number}"),
-            ExportFormat::Jsonl,
-            None,
-            numbered_rows(1000),
-            move |params, context, run_file| async move {
-                let mut reader = context.runs().reader(params.run_id.clone()).await.unwrap();
-                let (snapshot, _) = capture_selection(&mut reader, &params, &context)
-                    .await
-                    .unwrap();
-                assert_eq!(snapshot.through, 1000);
-                assert_eq!(snapshot.bounds.count, 1000);
+#[rstest]
+#[case::already_read_page1(10)]
+#[case::unread_page4(990)]
+fn single_pass_export_fails_when_selected_row_removed_mid_export(#[case] delete_number: i64) {
+    with_export_context(
+        &format!("single-pass-del-{delete_number}"),
+        ExportFormat::Jsonl,
+        None,
+        numbered_rows(1000),
+        move |params, context, run_file| async move {
+            let mut reader = context.runs().reader(params.run_id.clone()).await.unwrap();
+            let (snapshot, _) = capture_selection(&mut reader, &params, &context)
+                .await
+                .unwrap();
+            assert_eq!(snapshot.through, 1000);
+            assert_eq!(snapshot.bounds.count, 1000);
 
-                let pipeline = Pipeline::new(
-                    ExportFormat::Jsonl,
-                    ExportOptions::of("books"),
-                    ExportCompression::None,
-                );
-                let encoding = pipeline.encoding("books").unwrap();
-                let pages = Pages::new("books", 0, Some(snapshot.through), None);
-                // Capacity 1 ensures after receiving Page 1, `encode` can at most
-                // buffer Page 2 and block on Page 3 — it cannot read Page 4 yet.
-                let (send, mut receiver) = mpsc::channel(1);
+            let pipeline = Pipeline::new(
+                ExportFormat::Jsonl,
+                ExportOptions::of("books"),
+                ExportCompression::None,
+            );
+            let encoding = pipeline.encoding("books").unwrap();
+            let pages = Pages::new("books", 0, Some(snapshot.through), None);
+            // Capacity 1 ensures after receiving Page 1, `encode` can at most
+            // buffer Page 2 and block on Page 3 — it cannot read Page 4 yet.
+            let (send, mut receiver) = mpsc::channel(1);
 
-                let run_id = params.run_id.clone();
-                let encode_fut = encode(
-                    &mut reader,
-                    &context,
-                    &run_id,
-                    "books",
+            let run_id = params.run_id.clone();
+            let encode_fut = encode(
+                &mut reader,
+                &context,
+                EncodeTarget {
+                    run_id: &run_id,
+                    dataset: "books",
                     snapshot,
-                    None,
-                    pages,
-                    encoding,
-                    send,
-                );
-                let driver = async {
-                    let first = receiver.recv().await.expect("page 1 bytes");
-                    assert!(matches!(first, Part::Bytes(_)));
-                    let conn = Connection::open(&run_file).unwrap();
-                    let deleted = conn
-                        .execute(
-                            "DELETE FROM records WHERE dataset = 'books' AND number = ?1",
-                            [delete_number],
-                        )
-                        .unwrap();
-                    assert_eq!(deleted, 1);
-                    drop(conn);
+                    pass1_digest: None,
+                },
+                pages,
+                encoding,
+                send,
+            );
+            let driver = async {
+                let first = receiver.recv().await.expect("page 1 bytes");
+                assert!(matches!(first, Part::Bytes(_)));
+                let conn = Connection::open(&run_file).unwrap();
+                let deleted = conn
+                    .execute(
+                        "DELETE FROM records WHERE dataset = 'books' AND number = ?1",
+                        [delete_number],
+                    )
+                    .unwrap();
+                assert_eq!(deleted, 1);
+                drop(conn);
 
-                    let mut saw_end = false;
-                    while let Some(part) = receiver.recv().await {
-                        if matches!(part, Part::End) {
-                            saw_end = true;
-                        }
+                let mut saw_end = false;
+                while let Some(part) = receiver.recv().await {
+                    if matches!(part, Part::End) {
+                        saw_end = true;
                     }
-                    assert!(!saw_end, "must never publish Part::End on selection change");
-                };
+                }
+                assert!(!saw_end, "must never publish Part::End on selection change");
+            };
 
-                let (outcome, ()) = tokio::join!(encode_fut, driver);
-                assert_selection_changed(
-                    outcome,
-                    ExportSelectionChangeReason::RecordsRemoved,
-                    1000,
-                );
-            },
-        );
-    }
+            let (outcome, ()) = tokio::join!(encode_fut, driver);
+            assert_selection_changed(outcome, ExportSelectionChangeReason::RecordsRemoved, 1000);
+        },
+    );
 }
 
 /// Removing a selected Record between Pass 1 (column discovery) and Pass 2
@@ -408,10 +424,12 @@ fn two_pass_export_fails_when_selected_row_removed_between_discovery_and_encodin
             let outcome = encode(
                 &mut reader,
                 &context,
-                &params.run_id,
-                "books",
-                snapshot,
-                Some(digest),
+                EncodeTarget {
+                    run_id: &params.run_id,
+                    dataset: "books",
+                    snapshot,
+                    pass1_digest: Some(digest),
+                },
                 pages,
                 encoding,
                 send,
@@ -432,88 +450,159 @@ fn two_pass_export_fails_when_selected_row_removed_between_discovery_and_encodin
 /// `Part::End`.
 ///
 /// Covers: `operation:run.export`, `error:export_selection_changed`
-#[test]
-fn export_fails_with_history_replaced_when_source_history_changes() {
-    #[derive(Clone, Copy)]
-    enum Mutation {
-        AdvanceEpoch,
-        SwapInstance,
-        DeleteRunFile,
-        MutateRecordContent,
-    }
+#[rstest]
+#[case::epoch("epoch", HistoryMutation::AdvanceEpoch)]
+#[case::instance("instance", HistoryMutation::SwapInstance)]
+#[case::deleted("deleted", HistoryMutation::DeleteRunFile)]
+#[case::content("content", HistoryMutation::MutateRecordContent)]
+fn export_fails_with_history_replaced_when_source_history_changes(
+    #[case] name: &str,
+    #[case] mutation: HistoryMutation,
+) {
+    with_export_context(
+        &format!("history-{name}"),
+        ExportFormat::Csv,
+        None,
+        numbered_rows(5),
+        move |params, context, run_file| async move {
+            let mut reader = context.runs().reader(params.run_id.clone()).await.unwrap();
+            let (snapshot, _) = capture_selection(&mut reader, &params, &context)
+                .await
+                .unwrap();
+            let mut pipeline = Pipeline::new(
+                ExportFormat::Csv,
+                ExportOptions::of("books"),
+                ExportCompression::None,
+            );
+            let digest = discover_columns(&mut reader, &params, &context, snapshot, &mut pipeline)
+                .await
+                .unwrap();
 
-    for (name, mutation) in [
-        ("epoch", Mutation::AdvanceEpoch),
-        ("instance", Mutation::SwapInstance),
-        ("deleted", Mutation::DeleteRunFile),
-        ("content", Mutation::MutateRecordContent),
-    ] {
-        with_export_context(
-            &format!("history-{name}"),
-            ExportFormat::Csv,
-            None,
-            numbered_rows(5),
-            move |params, context, run_file| async move {
-                let mut reader = context.runs().reader(params.run_id.clone()).await.unwrap();
-                let (snapshot, _) = capture_selection(&mut reader, &params, &context)
-                    .await
+            match mutation {
+                HistoryMutation::AdvanceEpoch => {
+                    let conn = Connection::open(&run_file).unwrap();
+                    conn.execute("UPDATE run SET epoch = 2", []).unwrap();
+                }
+                HistoryMutation::SwapInstance => {
+                    let conn = Connection::open(&run_file).unwrap();
+                    conn.execute("UPDATE run SET instance_id = ?1", [[9_u8; 16].as_slice()])
+                        .unwrap();
+                }
+                HistoryMutation::DeleteRunFile => {
+                    std::fs::remove_file(&run_file).unwrap();
+                }
+                HistoryMutation::MutateRecordContent => {
+                    let conn = Connection::open(&run_file).unwrap();
+                    conn.execute(
+                        "UPDATE records SET data = '{\"page\":2,\"title\":\"Tampered\"}' WHERE dataset = 'books' AND number = 2",
+                        [],
+                    )
                     .unwrap();
-                let mut pipeline = Pipeline::new(
-                    ExportFormat::Csv,
-                    ExportOptions::of("books"),
-                    ExportCompression::None,
-                );
-                let digest =
-                    discover_columns(&mut reader, &params, &context, snapshot, &mut pipeline)
-                        .await
-                        .unwrap();
-
-                match mutation {
-                    Mutation::AdvanceEpoch => {
-                        let conn = Connection::open(&run_file).unwrap();
-                        conn.execute("UPDATE run SET epoch = 2", []).unwrap();
-                    }
-                    Mutation::SwapInstance => {
-                        let conn = Connection::open(&run_file).unwrap();
-                        conn.execute("UPDATE run SET instance_id = ?1", [[9_u8; 16].as_slice()])
-                            .unwrap();
-                    }
-                    Mutation::DeleteRunFile => {
-                        std::fs::remove_file(&run_file).unwrap();
-                    }
-                    Mutation::MutateRecordContent => {
-                        let conn = Connection::open(&run_file).unwrap();
-                        conn.execute(
-                            "UPDATE records SET data = '{\"page\":2,\"title\":\"Tampered\"}' WHERE dataset = 'books' AND number = 2",
-                            [],
-                        )
-                        .unwrap();
-                    }
                 }
+            }
 
-                let encoding = pipeline.encoding("books").unwrap();
-                let pages = Pages::new("books", 0, Some(snapshot.through), None);
-                let (send, mut receiver) = mpsc::channel(4);
-                let outcome = encode(
-                    &mut reader,
-                    &context,
-                    &params.run_id,
-                    "books",
+            let encoding = pipeline.encoding("books").unwrap();
+            let pages = Pages::new("books", 0, Some(snapshot.through), None);
+            let (send, mut receiver) = mpsc::channel(4);
+            let outcome = encode(
+                &mut reader,
+                &context,
+                EncodeTarget {
+                    run_id: &params.run_id,
+                    dataset: "books",
                     snapshot,
-                    Some(digest),
-                    pages,
-                    encoding,
-                    send,
-                )
-                .await;
+                    pass1_digest: Some(digest),
+                },
+                pages,
+                encoding,
+                send,
+            )
+            .await;
 
-                assert_selection_changed(outcome, ExportSelectionChangeReason::HistoryReplaced, 5);
+            assert_selection_changed(outcome, ExportSelectionChangeReason::HistoryReplaced, 5);
+            while let Some(part) = receiver.recv().await {
+                assert!(!matches!(part, Part::End));
+            }
+        },
+    );
+}
+
+/// Mutating an integer field to a float between Pass 1 (column discovery) and
+/// Pass 2 (encoding) in typed Exports (Avro of any size, and Parquet / Arrow IPC
+/// across the 8,192-row batch flush boundary) fails cleanly with
+/// `export_selection_changed` (`history_replaced`) instead of panicking.
+///
+/// Covers: `operation:run.export`, `error:export_selection_changed`
+#[rstest]
+#[case::avro("avro", ExportFormat::Avro, 5)]
+#[case::parquet_over_batch("parquet", ExportFormat::Parquet, 8193)]
+#[case::arrow_ipc_over_batch("arrow", ExportFormat::ArrowIpc, 8193)]
+fn typed_export_pass2_content_type_drift_returns_history_replaced_without_panicking(
+    #[case] tag: &str,
+    #[case] format: ExportFormat,
+    #[case] row_count: i64,
+) {
+    let expected_through = u64::try_from(row_count).unwrap();
+    with_export_context(
+        &format!("typed-drift-{tag}"),
+        format,
+        None,
+        numbered_rows(row_count),
+        move |params, context, run_file| async move {
+            let mut reader = context.runs().reader(params.run_id.clone()).await.unwrap();
+            let (snapshot, _) = capture_selection(&mut reader, &params, &context)
+                .await
+                .unwrap();
+            let mut pipeline =
+                Pipeline::new(format, ExportOptions::of("books"), ExportCompression::None);
+            let digest = discover_columns(&mut reader, &params, &context, snapshot, &mut pipeline)
+                .await
+                .unwrap();
+
+            let conn = Connection::open(&run_file).unwrap();
+            conn.execute(
+                "UPDATE records SET data = '{\"page\":2.5,\"title\":\"Drifted\"}' WHERE dataset = 'books' AND number = 2",
+                [],
+            )
+            .unwrap();
+            drop(conn);
+
+            let encoding = pipeline.encoding("books").unwrap();
+            let pages = Pages::new("books", 0, Some(snapshot.through), None);
+            let (send, mut receiver) = mpsc::channel(4);
+            let run_id = params.run_id.clone();
+            let encode_fut = encode(
+                &mut reader,
+                &context,
+                EncodeTarget {
+                    run_id: &run_id,
+                    dataset: "books",
+                    snapshot,
+                    pass1_digest: Some(digest),
+                },
+                pages,
+                encoding,
+                send,
+            );
+            let drain = async {
+                let mut saw_end = false;
                 while let Some(part) = receiver.recv().await {
-                    assert!(!matches!(part, Part::End));
+                    if matches!(part, Part::End) {
+                        saw_end = true;
+                    }
                 }
-            },
-        );
-    }
+                saw_end
+            };
+
+            let (outcome, saw_end) = tokio::join!(encode_fut, drain);
+            assert!(!saw_end, "must never publish Part::End on pass-2 drift");
+            assert_selection_changed(
+                outcome,
+                ExportSelectionChangeReason::HistoryReplaced,
+                expected_through,
+            );
+        },
+    );
 }
 
 /// Appending a new Record strictly above the start upper bound (`through`) is
@@ -569,10 +658,12 @@ fn harmless_append_above_bound_succeeds_and_excludes_later_record() {
             let encode_fut = encode(
                 &mut reader,
                 &context,
-                &run_id,
-                "books",
-                snapshot,
-                Some(digest),
+                EncodeTarget {
+                    run_id: &run_id,
+                    dataset: "books",
+                    snapshot,
+                    pass1_digest: Some(digest),
+                },
                 pages,
                 encoding,
                 send,
@@ -638,10 +729,12 @@ fn wall_selection_of_record_3_of_5_reports_count_1_and_last_number_3() {
             let (records, last_number) = encode(
                 &mut reader,
                 &context,
-                &params.run_id,
-                "books",
-                snapshot,
-                None,
+                EncodeTarget {
+                    run_id: &params.run_id,
+                    dataset: "books",
+                    snapshot,
+                    pass1_digest: None,
+                },
                 pages,
                 encoding,
                 send,
@@ -695,10 +788,12 @@ fn empty_wall_selection_reports_count_0_and_last_number_0() {
             let (records, last_number) = encode(
                 &mut reader,
                 &context,
-                &params.run_id,
-                "books",
-                snapshot,
-                None,
+                EncodeTarget {
+                    run_id: &params.run_id,
+                    dataset: "books",
+                    snapshot,
+                    pass1_digest: None,
+                },
                 pages,
                 encoding,
                 send,

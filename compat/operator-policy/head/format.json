@@ -4930,7 +4930,7 @@
                     "type": "string"
                   },
                   "nested": {
-                    "description": "How a CSV Export writes a field whose value is an object: `json`, the default, its JSON text in the field's column; `flatten`, each of its fields in a column of its own named by its dotted path, such as `author.name`, at any depth. An array, and an empty object, is its JSON text either way. Set for the connection or the Run.",
+                    "description": "How a CSV Export writes a field whose value is an object: `json`, the default, its JSON text in the field's column; `flatten`, each of its fields in a column of its own named by its dotted path, such as `author.name`, at any depth, refusing distinct source paths that collide on one header with `csv_header_collision`. An array, and an empty object, is its JSON text either way. Set for the connection or the Run.",
                     "enum": [
                       "json",
                       "flatten"
@@ -9527,7 +9527,7 @@
                             },
                             {
                               "const": "parquet",
-                              "description": "One Apache Parquet file of one column per field seen, typed: a\ncolumn whose values are all `true` or `false` is boolean, all whole\nnumbers a 64-bit integer, all numbers a 64-bit float, and any other\na string holding each cell's text, every column nullable.",
+                              "description": "One Apache Parquet file of one nullable column per field seen: all\n`true`/`false` is boolean, all signed 64-bit integers a 64-bit\ninteger, mixed numbers a 64-bit float only when every committed\ninteger is exact in IEEE 754 float64, and otherwise a UTF-8 string\nholding each cell's exact committed text (precision already lost\nbefore commit cannot be recovered).",
                               "type": "string"
                             },
                             {
@@ -13026,7 +13026,7 @@
                     "type": "string"
                   },
                   "nested": {
-                    "description": "How a CSV Export writes a field whose value is an object: `json`, the default, its JSON text in the field's column; `flatten`, each of its fields in a column of its own named by its dotted path, such as `author.name`, at any depth. An array, and an empty object, is its JSON text either way. Set for the connection or the Run.",
+                    "description": "How a CSV Export writes a field whose value is an object: `json`, the default, its JSON text in the field's column; `flatten`, each of its fields in a column of its own named by its dotted path, such as `author.name`, at any depth, refusing distinct source paths that collide on one header with `csv_header_collision`. An array, and an empty object, is its JSON text either way. Set for the connection or the Run.",
                     "enum": [
                       "json",
                       "flatten"
@@ -17623,7 +17623,7 @@
                             },
                             {
                               "const": "parquet",
-                              "description": "One Apache Parquet file of one column per field seen, typed: a\ncolumn whose values are all `true` or `false` is boolean, all whole\nnumbers a 64-bit integer, all numbers a 64-bit float, and any other\na string holding each cell's text, every column nullable.",
+                              "description": "One Apache Parquet file of one nullable column per field seen: all\n`true`/`false` is boolean, all signed 64-bit integers a 64-bit\ninteger, mixed numbers a 64-bit float only when every committed\ninteger is exact in IEEE 754 float64, and otherwise a UTF-8 string\nholding each cell's exact committed text (precision already lost\nbefore commit cannot be recovered).",
                               "type": "string"
                             },
                             {

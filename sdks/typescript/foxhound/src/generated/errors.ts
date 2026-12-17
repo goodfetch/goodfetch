@@ -3,7 +3,7 @@
 import { PageError, ProgramError, RefusedError, UnavailableError, detailsOf, isCollieError, isGoodfetchError, retryAfterOf } from "@goodfetch/collie-client/generated";
 import type { CollieError, ErrorClass, ErrorFields } from "@goodfetch/collie-client/generated";
 import type { RunDetails } from "@goodfetch/collie-client/generated/types";
-import type { AttemptEndedDetails, BrowserRequiredDetails, CrawlNotImportableDetails, CursorInvalidDetails, DatasetDuplicateDetails, DatasetGapDetails, DatasetKeyInvalidDetails, DatasetPositionExpiredDetails, DatasetUnknownDetails, ExportSelectionChangedDetails, FetchBackendUnavailableDetails, FetchHandlerFailedDetails, HandlerFailedDetails, HookIneffectiveDetails, HookUndeclaredDetails, HookUnknownDetails, LabelUnknownDetails, PayloadInvalidDetails, PayloadSchemaChangedDetails, QueryInvalidDetails, QueryMemoryExceededDetails, RecordInvalidDetails, ResponseNotDocumentDetails, ResponseUnavailableDetails, ResponsesNotKeptDetails, SheetCapacityExceededDetails, SinkGuaranteeUnmetDetails, StagingFullDetails } from "./types.ts";
+import type { AttemptEndedDetails, BrowserRequiredDetails, CrawlNotImportableDetails, CsvHeaderCollisionDetails, CursorInvalidDetails, DatasetDuplicateDetails, DatasetGapDetails, DatasetKeyInvalidDetails, DatasetPositionExpiredDetails, DatasetUnknownDetails, ExportSelectionChangedDetails, FetchBackendUnavailableDetails, FetchHandlerFailedDetails, HandlerFailedDetails, HookIneffectiveDetails, HookUndeclaredDetails, HookUnknownDetails, LabelUnknownDetails, PayloadInvalidDetails, PayloadSchemaChangedDetails, QueryInvalidDetails, QueryMemoryExceededDetails, RecordInvalidDetails, ResponseNotDocumentDetails, ResponseUnavailableDetails, ResponsesNotKeptDetails, SheetCapacityExceededDetails, SinkGuaranteeUnmetDetails, StagingFullDetails } from "./types.ts";
 import { foxhoundWire } from "./wire.ts";
 
 /**
@@ -71,8 +71,15 @@ export class CrawlNotImportableError extends ProgramError<"crawl_not_importable"
  * A CSV Export under `export.csv.nested: flatten` encountered two distinct source field paths that flatten to the same column header. Nothing was written, and any previous file was left intact. The details name the Dataset, the colliding header and the two source paths as segment lists without cell values. Export with the default `export.csv.nested: json` so nested objects stay in their own column as JSON text.
  */
 export class CsvHeaderCollisionError extends ProgramError<"csv_header_collision"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<CsvHeaderCollisionDetails> | undefined;
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "CsvHeaderCollisionError", code: "csv_header_collision", group: "program", retryable: false });
+    this.typedDetails = detailsOf<CsvHeaderCollisionDetails>(fields.details, ["dataset", "header", "paths"]);
   }
 }
 

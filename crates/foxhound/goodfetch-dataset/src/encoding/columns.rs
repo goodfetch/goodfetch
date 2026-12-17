@@ -282,13 +282,6 @@ impl Columns {
         &self.names
     }
 
-    /// Number of tracked source paths (0 under [`Nested::Json`], `names.len()`
-    /// under [`Nested::Flatten`]).
-    #[cfg(test)]
-    pub(crate) fn tracked_paths_len(&self) -> usize {
-        self.paths.len()
-    }
-
     /// The cells of the Record whose committed JSON text is `json`, one per
     /// column; a field no column names, which [`Columns::see`] never saw,
     /// is left out.
@@ -432,4 +425,23 @@ fn read(value: &RawValue) -> Result<(Cell, Kind), EncodingError> {
         }
         Value::Array(_) | Value::Object(_) => (Cell::Json(text.to_owned()), Kind::Text),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Columns, Nested};
+
+    #[test]
+    fn path_tracking_is_bounded_per_column() {
+        let mut json_cols = Columns::new(Nested::Json);
+        let mut flat_cols = Columns::new(Nested::Flatten);
+        for i in 0..100 {
+            let rec = format!(r#"{{"a.b":{i},"nested":{{"k":{i}}}}}"#);
+            json_cols.see(&rec).expect("json see");
+            flat_cols.see(&rec).expect("flatten see");
+        }
+        assert_eq!(json_cols.paths.len(), 0);
+        assert_eq!(flat_cols.paths.len(), flat_cols.names().len());
+        assert_eq!(flat_cols.names(), &["a.b", "nested.k"]);
+    }
 }

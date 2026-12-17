@@ -15,7 +15,7 @@ from goodfetch_collie_client.caller import details_of
 
 if TYPE_CHECKING:
     from goodfetch_collie_client.generated.models import RunDetails
-    from .models import AttemptEndedDetails, BrowserRequiredDetails, CrawlNotImportableDetails, CursorInvalidDetails, DatasetDuplicateDetails, DatasetGapDetails, DatasetKeyInvalidDetails, DatasetPositionExpiredDetails, DatasetUnknownDetails, ExportSelectionChangedDetails, FetchBackendUnavailableDetails, FetchHandlerFailedDetails, HandlerFailedDetails, HookIneffectiveDetails, HookUndeclaredDetails, HookUnknownDetails, LabelUnknownDetails, PayloadInvalidDetails, PayloadSchemaChangedDetails, QueryInvalidDetails, QueryMemoryExceededDetails, RecordInvalidDetails, ResponseNotDocumentDetails, ResponseUnavailableDetails, ResponsesNotKeptDetails, SheetCapacityExceededDetails, SinkGuaranteeUnmetDetails, StagingFullDetails
+    from .models import AttemptEndedDetails, BrowserRequiredDetails, CrawlNotImportableDetails, CsvHeaderCollisionDetails, CursorInvalidDetails, DatasetDuplicateDetails, DatasetGapDetails, DatasetKeyInvalidDetails, DatasetPositionExpiredDetails, DatasetUnknownDetails, ExportSelectionChangedDetails, FetchBackendUnavailableDetails, FetchHandlerFailedDetails, HandlerFailedDetails, HookIneffectiveDetails, HookUndeclaredDetails, HookUnknownDetails, LabelUnknownDetails, PayloadInvalidDetails, PayloadSchemaChangedDetails, QueryInvalidDetails, QueryMemoryExceededDetails, RecordInvalidDetails, ResponseNotDocumentDetails, ResponseUnavailableDetails, ResponsesNotKeptDetails, SheetCapacityExceededDetails, SinkGuaranteeUnmetDetails, StagingFullDetails
 
 
 class AttemptEndedError(BaseGoodfetchError):
@@ -71,9 +71,14 @@ class CrawlNotImportableError(ProgramError):
 class CsvHeaderCollisionError(ProgramError):
     """A CSV Export under `export.csv.nested: flatten` encountered two distinct source field paths that flatten to the same column header. Nothing was written, and any previous file was left intact. The details name the Dataset, the colliding header and the two source paths as segment lists without cell values. Export with the default `export.csv.nested: json` so nested objects stay in their own column as JSON text."""
 
+    typed_details: CsvHeaderCollisionDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="csv_header_collision", group="program", retryable=False, **fields)
+        from .models import CsvHeaderCollisionDetails
+        self.typed_details = details_of(CsvHeaderCollisionDetails, self.details)
 
 
 class CursorInvalidError(ProgramError):

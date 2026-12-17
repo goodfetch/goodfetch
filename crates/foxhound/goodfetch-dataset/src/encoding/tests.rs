@@ -772,18 +772,6 @@ fn flattened_csv_allows_unambiguous_paths_and_default_preserves_both_values() {
         let out = bytes_of(format, &flatten, &colliding_rows);
         assert!(!out.is_empty(), "{format:?} must ignore CSV flatten");
     }
-
-    // Path evidence is bounded per column (0 under Json, == names.len() under Flatten).
-    let mut json_cols = Columns::new(Nested::Json);
-    let mut flat_cols = Columns::new(Nested::Flatten);
-    for i in 0..100 {
-        let rec = format!(r#"{{"a.b":{i},"nested":{{"k":{i}}}}}"#);
-        json_cols.see(&rec).unwrap();
-        flat_cols.see(&rec).unwrap();
-    }
-    assert_eq!(json_cols.tracked_paths_len(), 0);
-    assert_eq!(flat_cols.tracked_paths_len(), flat_cols.names().len());
-    assert_eq!(flat_cols.names(), &["a.b", "nested.k"]);
 }
 
 /// Exact-in-`f64` check matches IEEE 754 binary64 integer precision boundaries,

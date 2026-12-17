@@ -603,6 +603,9 @@
     {
       "arrived_in": "0.1",
       "description": "A CSV Export under `export.csv.nested: flatten` encountered two distinct source field paths that flatten to the same column header. Nothing was written, and any previous file was left intact. The details name the Dataset, the colliding header and the two source paths as segment lists without cell values. Export with the default `export.csv.nested: json` so nested objects stay in their own column as JSON text.",
+      "details": {
+        "$ref": "#/$defs/CsvHeaderCollisionDetails"
+      },
       "exit_code": null,
       "group": "program",
       "json_rpc_class": -32001,
@@ -21721,7 +21724,7 @@
                         },
                         {
                           "const": "parquet",
-                          "description": "One Apache Parquet file of one column per field seen, typed: a\ncolumn whose values are all `true` or `false` is boolean, all whole\nnumbers a 64-bit integer, all numbers a 64-bit float, and any other\na string holding each cell's text, every column nullable.",
+                          "description": "One Apache Parquet file of one nullable column per field seen: all\n`true`/`false` is boolean, all signed 64-bit integers a 64-bit\ninteger, mixed numbers a 64-bit float only when every committed\ninteger is exact in IEEE 754 float64, and otherwise a UTF-8 string\nholding each cell's exact committed text (precision already lost\nbefore commit cannot be recovered).",
                           "type": "string"
                         },
                         {

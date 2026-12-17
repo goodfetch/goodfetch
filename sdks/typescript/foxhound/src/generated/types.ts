@@ -5181,6 +5181,27 @@ export interface StartedPartition {
   runId: RunId;
 }
 /**
+ * What `csv_header_collision` details.
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "CsvHeaderCollisionDetails".
+ */
+export interface CsvHeaderCollisionDetails {
+  /**
+   * The Dataset's name.
+   */
+  dataset: string;
+  /**
+   * The flattened CSV header that two distinct source paths produced.
+   */
+  header: string;
+  /**
+   * The distinct source paths, each as its ordered field segments, that
+   * collided on `header` (without cell values).
+   */
+  paths: string[][];
+}
+/**
  * Details carried by `cursor_invalid`.
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema

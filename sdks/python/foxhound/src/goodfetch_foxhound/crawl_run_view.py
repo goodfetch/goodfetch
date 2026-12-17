@@ -245,7 +245,8 @@ class AsyncCrawlRunView(AsyncRunView):
         Run's folder (`export.save_as` / `export.stream` read it). Supports
         table, JSON/XML/feed, and typed formats, `gzip`/`zstd` compression, and
         `wall` filtering. Fails with `dataset_unknown`, `setting_invalid`,
-        `file_write_failed`, or `sheet_capacity_exceeded`.
+        `file_write_failed`, `sheet_capacity_exceeded`,
+        `export_selection_changed`, or `csv_header_collision`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
@@ -485,7 +486,8 @@ class CrawlRunView(RunView):
         Run's folder (`export.save_as` / `export.stream` read it). Supports
         table, JSON/XML/feed, and typed formats, `gzip`/`zstd` compression, and
         `wall` filtering. Fails with `dataset_unknown`, `setting_invalid`,
-        `file_write_failed`, or `sheet_capacity_exceeded`.
+        `file_write_failed`, `sheet_capacity_exceeded`,
+        `export_selection_changed`, or `csv_header_collision`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """

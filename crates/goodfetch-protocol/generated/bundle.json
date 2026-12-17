@@ -9584,6 +9584,44 @@
       ],
       "type": "object"
     },
+    "CsvHeaderCollisionDetails": {
+      "description": "What `csv_header_collision` details.",
+      "properties": {
+        "dataset": {
+          "arrived_in": "0.1",
+          "description": "The Dataset's name.",
+          "type": "string"
+        },
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "What to do instead.",
+          "type": "string"
+        },
+        "header": {
+          "arrived_in": "0.1",
+          "description": "The flattened CSV header that two distinct source paths produced.",
+          "type": "string"
+        },
+        "paths": {
+          "arrived_in": "0.1",
+          "description": "The distinct source paths, each as its ordered field segments, that\ncollided on `header` (without cell values).",
+          "items": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "dataset",
+        "header",
+        "paths",
+        "fix"
+      ],
+      "type": "object"
+    },
     "CursorInvalidDetails": {
       "description": "Details carried by `cursor_invalid`.",
       "properties": {
@@ -13150,7 +13188,7 @@
         },
         {
           "const": "parquet",
-          "description": "One Apache Parquet file of one column per field seen, typed: a\ncolumn whose values are all `true` or `false` is boolean, all whole\nnumbers a 64-bit integer, all numbers a 64-bit float, and any other\na string holding each cell's text, every column nullable.",
+          "description": "One Apache Parquet file of one nullable column per field seen: all\n`true`/`false` is boolean, all signed 64-bit integers a 64-bit\ninteger, mixed numbers a 64-bit float only when every committed\ninteger is exact in IEEE 754 float64, and otherwise a UTF-8 string\nholding each cell's exact committed text (precision already lost\nbefore commit cannot be recovered).",
           "type": "string"
         },
         {
@@ -54906,7 +54944,7 @@
                                 },
                                 {
                                   "const": "parquet",
-                                  "description": "One Apache Parquet file of one column per field seen, typed: a\ncolumn whose values are all `true` or `false` is boolean, all whole\nnumbers a 64-bit integer, all numbers a 64-bit float, and any other\na string holding each cell's text, every column nullable.",
+                                  "description": "One Apache Parquet file of one nullable column per field seen: all\n`true`/`false` is boolean, all signed 64-bit integers a 64-bit\ninteger, mixed numbers a 64-bit float only when every committed\ninteger is exact in IEEE 754 float64, and otherwise a UTF-8 string\nholding each cell's exact committed text (precision already lost\nbefore commit cannot be recovered).",
                                   "type": "string"
                                 },
                                 {
@@ -63002,7 +63040,7 @@
                                 },
                                 {
                                   "const": "parquet",
-                                  "description": "One Apache Parquet file of one column per field seen, typed: a\ncolumn whose values are all `true` or `false` is boolean, all whole\nnumbers a 64-bit integer, all numbers a 64-bit float, and any other\na string holding each cell's text, every column nullable.",
+                                  "description": "One Apache Parquet file of one nullable column per field seen: all\n`true`/`false` is boolean, all signed 64-bit integers a 64-bit\ninteger, mixed numbers a 64-bit float only when every committed\ninteger is exact in IEEE 754 float64, and otherwise a UTF-8 string\nholding each cell's exact committed text (precision already lost\nbefore commit cannot be recovered).",
                                   "type": "string"
                                 },
                                 {
@@ -72111,7 +72149,7 @@
                                 },
                                 {
                                   "const": "parquet",
-                                  "description": "One Apache Parquet file of one column per field seen, typed: a\ncolumn whose values are all `true` or `false` is boolean, all whole\nnumbers a 64-bit integer, all numbers a 64-bit float, and any other\na string holding each cell's text, every column nullable.",
+                                  "description": "One Apache Parquet file of one nullable column per field seen: all\n`true`/`false` is boolean, all signed 64-bit integers a 64-bit\ninteger, mixed numbers a 64-bit float only when every committed\ninteger is exact in IEEE 754 float64, and otherwise a UTF-8 string\nholding each cell's exact committed text (precision already lost\nbefore commit cannot be recovered).",
                                   "type": "string"
                                 },
                                 {

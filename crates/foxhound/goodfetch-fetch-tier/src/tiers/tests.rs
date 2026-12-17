@@ -4416,7 +4416,7 @@ impl goodfetch_page::page_value::BrowserPages for CountingDocumentRequestPages {
     }
 }
 
-fn resolve_foxhound_run(run_json: serde_json::Value) -> goodfetch_engine::settings::Resolved {
+fn resolve_foxhound_run(run_json: &serde_json::Value) -> goodfetch_engine::settings::Resolved {
     use goodfetch_engine::settings::{Layers, Values, resolve};
     use goodfetch_protocol::catalog::Product;
     use goodfetch_protocol::settings::SettingsLayer;
@@ -4437,60 +4437,60 @@ fn resolve_foxhound_run(run_json: serde_json::Value) -> goodfetch_engine::settin
 /// setting under `fetch.strict_http: true` before dispatch (Spec #4754 / #4850).
 #[rstest::rstest]
 #[case::default_consent_answer(
-    serde_json::json!({ "fetch": { "strict_http": true } }),
+    &serde_json::json!({ "fetch": { "strict_http": true } }),
     "consent.handling"
 )]
 #[case::consent_detect(
-    serde_json::json!({
+    &serde_json::json!({
         "fetch": { "strict_http": true },
         "consent": { "handling": "detect" }
     }),
     "consent.handling"
 )]
 #[case::consent_on_wall_ask(
-    serde_json::json!({
+    &serde_json::json!({
         "fetch": { "strict_http": true },
         "consent": { "handling": "off", "on_wall": "ask" }
     }),
     "consent.on_wall"
 )]
 #[case::tier_race(
-    serde_json::json!({
+    &serde_json::json!({
         "fetch": { "strict_http": true, "tier_race": true },
         "consent": { "handling": "off" }
     }),
     "fetch.tier_race"
 )]
 #[case::light_browser(
-    serde_json::json!({
+    &serde_json::json!({
         "fetch": { "strict_http": true, "light_browser": true },
         "consent": { "handling": "off" }
     }),
     "fetch.light_browser"
 )]
 #[case::run_tier_browser(
-    serde_json::json!({
+    &serde_json::json!({
         "fetch": { "strict_http": true, "tier": "browser" },
         "consent": { "handling": "off" }
     }),
     "fetch.tier"
 )]
 #[case::run_tier_discovered_api(
-    serde_json::json!({
+    &serde_json::json!({
         "fetch": { "strict_http": true, "tier": "discovered_api" },
         "consent": { "handling": "off" }
     }),
     "fetch.tier"
 )]
 #[case::run_http_from_browser(
-    serde_json::json!({
+    &serde_json::json!({
         "fetch": { "strict_http": true, "http_from": "browser" },
         "consent": { "handling": "off" }
     }),
     "fetch.http_from"
 )]
 #[case::run_session_source_cdp(
-    serde_json::json!({
+    &serde_json::json!({
         "fetch": { "strict_http": true },
         "consent": { "handling": "off" },
         "session": {
@@ -4503,7 +4503,7 @@ fn resolve_foxhound_run(run_json: serde_json::Value) -> goodfetch_engine::settin
     "session.source"
 )]
 #[case::run_pool_sources_installed(
-    serde_json::json!({
+    &serde_json::json!({
         "fetch": { "strict_http": true },
         "consent": { "handling": "off" },
         "session": {
@@ -4519,7 +4519,7 @@ fn resolve_foxhound_run(run_json: serde_json::Value) -> goodfetch_engine::settin
     "session.pool.sources"
 )]
 fn strict_http_rejects_early_run_conflicts(
-    #[case] run_json: serde_json::Value,
+    #[case] run_json: &serde_json::Value,
     #[case] expected_key: &str,
 ) {
     use std::collections::BTreeMap;
@@ -4552,7 +4552,7 @@ fn strict_http_rejects_label_conflicts_and_accepts_cookie_header_source() {
     rt.block_on(async {
         let live = LiveRun::start().await;
         let empty_labels = crate::choice::LabelSettings::of(&BTreeMap::new()).unwrap();
-        let valid_strict = resolve_foxhound_run(json!({
+        let valid_strict = resolve_foxhound_run(&json!({
             "fetch": { "strict_http": true },
             "consent": { "handling": "off" }
         }));
@@ -4586,7 +4586,7 @@ fn strict_http_rejects_label_conflicts_and_accepts_cookie_header_source() {
             .expect_err("label setting fetch.http_from: browser must be refused");
         assert_eq!(err.code(), "setting_not_applicable");
 
-        let with_cookies = resolve_foxhound_run(json!({
+        let with_cookies = resolve_foxhound_run(&json!({
             "fetch": { "strict_http": true, "tier": "http" },
             "consent": { "handling": "off" },
             "session": {
@@ -4616,7 +4616,7 @@ fn strict_http_skips_browser_version_discovery_while_forced_http_keeps_it() {
     let rt = goodfetch_test_support::runtime();
     rt.block_on(async {
         let live = LiveRun::start().await;
-        let valid_strict = resolve_foxhound_run(json!({
+        let valid_strict = resolve_foxhound_run(&json!({
             "fetch": { "strict_http": true },
             "consent": { "handling": "off" }
         }));
@@ -4640,7 +4640,7 @@ fn strict_http_skips_browser_version_discovery_while_forced_http_keeps_it() {
             "fetch.strict_http: true must never invoke BrowserPages::document_request"
         );
 
-        let control_forced_http = resolve_foxhound_run(json!({
+        let control_forced_http = resolve_foxhound_run(&json!({
             "fetch": { "tier": "http" },
             "consent": { "handling": "off" }
         }));

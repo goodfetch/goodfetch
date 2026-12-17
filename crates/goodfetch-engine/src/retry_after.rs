@@ -15,7 +15,7 @@ use tokio::time::Instant;
 /// above any real crawl bound, safely representable in `SystemTime`,
 /// `Instant`, and RFC 3339 (`jiff::Timestamp::MAX`), and immune to overflow
 /// across subsequent clock arithmetic (ADR 0118).
-const MAX_WAIT: Duration = Duration::from_secs(1_000 * 365 * 86_400);
+const MAX_WAIT: Duration = Duration::from_hours(1_000 * 365 * 24);
 
 /// What a `Retry-After` asks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

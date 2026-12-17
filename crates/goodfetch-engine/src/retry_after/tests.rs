@@ -145,7 +145,7 @@ fn huge_retry_after_values_never_overflow_wall_or_instant_arithmetic(
     };
     assert!(until > received + Duration::from_hours(876_000));
     let wait = until.duration_since(received).unwrap();
-    let instant_now = tokio::time::Instant::now();
+    let instant_now = crate::clock::Clock::system().now();
     let _ = super::saturating_add_instant(instant_now, wait);
     let _ = super::saturating_add_wall(received + Duration::from_secs(60), wait);
     let _ = super::saturating_add_instant(instant_now, Duration::MAX);

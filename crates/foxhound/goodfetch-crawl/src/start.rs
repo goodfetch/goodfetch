@@ -1148,16 +1148,13 @@ fn reopen_check(
         return Ok(Err(error));
     }
     if let Some(settings) = settings {
-        if !redeclared {
-            let declared = labels::read(connection)?;
-            if let Err(error) = servable::check_reopen_settings(settings, &declared, None) {
-                return Ok(Err(error));
-            }
+        let declared = if redeclared {
+            BTreeMap::new()
         } else {
-            let empty = BTreeMap::new();
-            if let Err(error) = servable::check_reopen_settings(settings, &empty, None) {
-                return Ok(Err(error));
-            }
+            labels::read(connection)?
+        };
+        if let Err(error) = servable::check_reopen_settings(settings, &declared, None) {
+            return Ok(Err(error));
         }
     }
     Ok(Ok(()))

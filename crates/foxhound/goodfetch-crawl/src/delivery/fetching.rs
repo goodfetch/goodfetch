@@ -95,7 +95,7 @@ pub(super) async fn forced_wall_test(
     run: &CrawlRun,
     context: &CallContext,
 ) -> ForcedWallTest {
-    if settings.get::<&str>(&CONSENT_HANDLING) == "off" {
+    if FetchTiers::strict_http(settings) || settings.get::<&str>(&CONSENT_HANDLING) == "off" {
         ForcedWallTest::Off
     } else if run.browser_available(tiers, context).await {
         ForcedWallTest::Probe

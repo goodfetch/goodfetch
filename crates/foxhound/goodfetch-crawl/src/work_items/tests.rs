@@ -159,6 +159,7 @@ impl Subject {
                 },
                 vec![
                     TABLES,
+                    goodfetch_engine::effect::TABLES,
                     goodfetch_dataset::TABLES,
                     VISITED_TABLES,
                     SCOPE_TABLES,
@@ -1877,6 +1878,309 @@ fn leasable_counts_sqlite_fallback_parse_while_leasable_added_reuses_known_url_a
         assert_eq!(leased.len(), 1);
         assert_eq!(leased[0].url, None);
         assert_eq!(work.read(Row::PageUrlParses), 1);
+
+        Ok(())
+    });
+}
+
+/// `end_rate_limit_retry` consumes the one-time recovery allowance per
+/// `retried_from`, rejects a second 429 and any item with a declared/uncertain
+/// Effect, and keeps manual `readmit` (`retry_failed`) distinct (#4851).
+#[test]
+fn rate_limit_retry_consumes_once_and_rejects_second_429_and_effect() {
+    let subject = Subject::open();
+    subject.write(|connection| {
+        let invariants =
+            goodfetch_frontier::Invariants::new(Scope::default(), Bounds::read(connection)?)
+                .unwrap();
+        let policy = Policy::new(&["*"], &[] as &[&str]).unwrap();
+        let keys = Keys::new(|_| "shop.test".to_owned());
+        let mut positions = super::Positions::keying(connection, keys)?;
+        let get = HttpMethod::default();
+        let mut add_one = |url: &str| -> rusqlite::Result<String> {
+            let declared = Declared {
+                method: &get,
+                body: None,
+                key: None,
+                keeps_fragment: false,
+            };
+            let Enqueued::Added { id, .. } = admit(
+                connection,
+                &invariants,
+                &policy,
+                Candidate::Seed { url, declared },
+                |request| {
+                    super::add(
+                        connection,
+                        &mut positions,
+                        request,
+                        Adding {
+                            method: &get,
+                            body: None,
+                            headers: None,
+                            secret_headers: None,
+                            label: "page",
+                            payload: None,
+                            priority: 0,
+                            forefront: false,
+                            depth: 0,
+                            initial_interval_ms: None,
+                        },
+                    )
+                },
+            )?
+            else {
+                panic!("candidate {url} must be added");
+            };
+            Ok(id)
+        };
+
+        let id_normal = add_one("https://shop.test/rl-1")?;
+        let id_effect = add_one("https://shop.test/rl-effect")?;
+        let mut changed = Changed::default();
+        let now = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000);
+        let failure = Failure::new("blocked", "site returned 429");
+
+        // Attempt 1 qualifies and stages consumption in `rate_limit_retries`.
+        let leased1 = super::lease(connection, std::slice::from_ref(&id_normal))?;
+        let staged = super::end_rate_limit_retry(
+            connection,
+            &id_normal,
+            leased1[0].lease_epoch,
+            &failure,
+            now,
+            &mut changed,
+        )?;
+        assert_eq!(staged, Some(true));
+        let status: String = connection.query_row(
+            "SELECT status FROM work_items WHERE id = ?1",
+            [&id_normal],
+            |r| r.get(0),
+        )?;
+        assert_eq!(status, "pending");
+
+        // Attempt 2 hitting a second 429 gets NO replacement and ends blocked.
+        let leased2 = super::lease(connection, std::slice::from_ref(&id_normal))?;
+        let second = super::end_rate_limit_retry(
+            connection,
+            &id_normal,
+            leased2[0].lease_epoch,
+            &failure,
+            now,
+            &mut changed,
+        )?;
+        assert_eq!(second, Some(false));
+        let status2: String = connection.query_row(
+            "SELECT status FROM work_items WHERE id = ?1",
+            [&id_normal],
+            |r| r.get(0),
+        )?;
+        assert_eq!(status2, "blocked");
+
+        // Manual readmission (`readmit_ids` with `blocked = true`) advances `retried_from`,
+        // keeping manual `retry_failed` distinct from automatic recovery.
+        let readmitted = super::readmit_ids(
+            connection,
+            std::slice::from_ref(&id_normal),
+            true,
+            &mut changed,
+        )?;
+        assert_eq!(readmitted, vec![id_normal.clone()]);
+        let leased3 = super::lease(connection, std::slice::from_ref(&id_normal))?;
+        let after_manual = super::end_rate_limit_retry(
+            connection,
+            &id_normal,
+            leased3[0].lease_epoch,
+            &failure,
+            now,
+            &mut changed,
+        )?;
+        assert_eq!(after_manual, Some(true));
+
+        // Work item with a declared/uncertain Effect in `effect_journal` is rejected.
+        connection.execute(
+            "INSERT INTO effect_journal (namespace, request_url, request_label, key, repeatable, state, since)
+             VALUES (?1, 'https://example.test/effect', 'page', 'k1', 0, 'sent', '2026-01-05T09:00:00Z')",
+            [&id_effect],
+        )?;
+        let leased_eff = super::lease(connection, std::slice::from_ref(&id_effect))?;
+        let eff_res = super::end_rate_limit_retry(
+            connection,
+            &id_effect,
+            leased_eff[0].lease_epoch,
+            &failure,
+            now,
+            &mut changed,
+        )?;
+        assert_eq!(eff_res, Some(false));
+        let eff_status: String = connection.query_row(
+            "SELECT status FROM work_items WHERE id = ?1",
+            [&id_effect],
+            |r| r.get(0),
+        )?;
+        assert_eq!(eff_status, "blocked");
+
+        Ok(())
+    });
+}
+
+/// `finalize_unproved_rate_limit_block` restores terminal `blocked` (`rate_limit`)
+/// and clears staging when durable batch proof did not complete in time, and
+/// `recover_leases` grants no replacement on crash before or after sending while
+/// leaving later ordinary retries intact (#4851).
+#[test]
+fn finalize_unproved_and_recover_leases_grant_no_replacement_on_crash() {
+    let subject = Subject::open();
+    subject.write(|connection| {
+        let invariants =
+            goodfetch_frontier::Invariants::new(Scope::default(), Bounds::read(connection)?)
+                .unwrap();
+        let policy = Policy::new(&["*"], &[] as &[&str]).unwrap();
+        let keys = Keys::new(|_| "shop.test".to_owned());
+        let mut positions = super::Positions::keying(connection, keys)?;
+        let get = HttpMethod::default();
+        let mut add_one = |url: &str| -> rusqlite::Result<String> {
+            let declared = Declared {
+                method: &get,
+                body: None,
+                key: None,
+                keeps_fragment: false,
+            };
+            let Enqueued::Added { id, .. } = admit(
+                connection,
+                &invariants,
+                &policy,
+                Candidate::Seed { url, declared },
+                |request| {
+                    super::add(
+                        connection,
+                        &mut positions,
+                        request,
+                        Adding {
+                            method: &get,
+                            body: None,
+                            headers: None,
+                            secret_headers: None,
+                            label: "page",
+                            payload: None,
+                            priority: 0,
+                            forefront: false,
+                            depth: 0,
+                            initial_interval_ms: None,
+                        },
+                    )
+                },
+            )?
+            else {
+                panic!("candidate {url} must be added");
+            };
+            Ok(id)
+        };
+
+        let id_unproved = add_one("https://shop.test/unproved")?;
+        let id_before_send = add_one("https://shop.test/crash-before")?;
+        let id_after_send = add_one("https://shop.test/crash-after")?;
+        let id_later_503 = add_one("https://shop.test/later-503")?;
+        let mut changed = Changed::default();
+        let now = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(2_000);
+        let block_fail = Failure::new("blocked", "site returned 429");
+        let lost_fail = Failure::new("handler_lost", "engine stopped");
+        let err_503 = Failure::new("response_unavailable", "503");
+
+        // 1. Unproved batch proof finalizes back to terminal `blocked` and clears staging.
+        let l_unp = super::lease(connection, std::slice::from_ref(&id_unproved))?;
+        assert_eq!(
+            super::end_rate_limit_retry(
+                connection,
+                &id_unproved,
+                l_unp[0].lease_epoch,
+                &block_fail,
+                now,
+                &mut changed,
+            )?,
+            Some(true)
+        );
+        assert!(super::finalize_unproved_rate_limit_block(
+            connection,
+            &id_unproved,
+            now,
+            &mut changed,
+        )?);
+        let (st_unp, staged_rows): (String, i64) = connection.query_row(
+            "SELECT w.status, (SELECT COUNT(*) FROM rate_limit_retries WHERE work_item = w.id)
+             FROM work_items w WHERE w.id = ?1",
+            [&id_unproved],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!((st_unp.as_str(), staged_rows), ("blocked", 0));
+
+        // 2. Crash BEFORE sending (pending with attempts=1 < recovery_attempt=2).
+        let l_before = super::lease(connection, std::slice::from_ref(&id_before_send))?;
+        assert_eq!(
+            super::end_rate_limit_retry(
+                connection,
+                &id_before_send,
+                l_before[0].lease_epoch,
+                &block_fail,
+                now,
+                &mut changed,
+            )?,
+            Some(true)
+        );
+
+        // 3. Crash AFTER sending (leased with attempts=2 == recovery_attempt=2).
+        let l_after1 = super::lease(connection, std::slice::from_ref(&id_after_send))?;
+        assert_eq!(
+            super::end_rate_limit_retry(
+                connection,
+                &id_after_send,
+                l_after1[0].lease_epoch,
+                &block_fail,
+                now,
+                &mut changed,
+            )?,
+            Some(true)
+        );
+        let _l_after2 = super::lease(connection, std::slice::from_ref(&id_after_send))?;
+
+        // 4. Recovery attempt ran (attempts=2) and ended with an ordinary retryable 503.
+        let l_503_1 = super::lease(connection, std::slice::from_ref(&id_later_503))?;
+        assert_eq!(
+            super::end_rate_limit_retry(
+                connection,
+                &id_later_503,
+                l_503_1[0].lease_epoch,
+                &block_fail,
+                now,
+                &mut changed,
+            )?,
+            Some(true)
+        );
+        let l_503_2 = super::lease(connection, std::slice::from_ref(&id_later_503))?;
+        super::end(
+            connection,
+            &id_later_503,
+            l_503_2[0].lease_epoch,
+            Unsuccessful::Retried(err_503),
+            now,
+            &mut changed,
+        )?;
+
+        // Resume recovery with generous retry_max=3 must NOT grant any replacement for #2 or #3,
+        // while keeping #4's ordinary 503 retry pending.
+        let recovered = super::recover_leases(connection, &lost_fail, 3, now, &mut changed)?;
+        assert_eq!(recovered, 2);
+
+        let status_of = |id: &str| -> String {
+            connection
+                .query_row("SELECT status FROM work_items WHERE id = ?1", [id], |r| {
+                    r.get(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(status_of(&id_before_send), "blocked");
+        assert_eq!(status_of(&id_after_send), "failed");
+        assert_eq!(status_of(&id_later_503), "pending");
 
         Ok(())
     });

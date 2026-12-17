@@ -18,7 +18,7 @@ use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::home::{Home, RunStateLocation};
 use goodfetch_engine::metrics::{METER, Metrics};
 use goodfetch_engine::politeness::store::{
-    HeartbeatParams, Lease, Pace, PolitenessStore, StoreError, TakeShared,
+    HeartbeatParams, LAYOUT_MAJOR, Lease, Pace, PolitenessStore, StoreError, TakeShared,
 };
 use goodfetch_engine::politeness::{
     Ending, Holder, KeyState, MemoryTables, PermitRule, Politeness, PolitenessOptions,
@@ -83,6 +83,23 @@ async fn require_password(valkey: &Valkey, password: &str) {
         .exec_async(&mut connection)
         .await
         .unwrap();
+}
+
+/// Deletes a key's shared state hash in `valkey` to simulate remote TTL expiry.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test deletes the key's remote state hash through a client of its own to simulate TTL expiry, outside the Simulation (ADR 0060)"
+)]
+async fn delete_remote_state(valkey: &Valkey, namespace: &str, key: &str) {
+    let client = redis::Client::open(valkey.url()).unwrap();
+    let mut connection = client.get_multiplexed_async_connection().await.unwrap();
+    let state_key = format!("{namespace}:politeness:{LAYOUT_MAJOR}:{{{key}}}:state");
+    let deleted: i64 = redis::cmd("DEL")
+        .arg(&state_key)
+        .query_async(&mut connection)
+        .await
+        .unwrap();
+    assert_eq!(deleted, 1, "expected remote state hash key {state_key}");
 }
 
 /// A store that asks for a password is reached with the password its
@@ -3587,5 +3604,234 @@ fn cluster_store_recovers_across_all_primaries_after_script_flush() {
             sends_after_recovery,
             "post-recovery EVALSHA calls must hit cached scripts on every primary with zero extra sends"
         );
+    });
+}
+
+/// Non-delegated `Politeness::record_ending` hydrates pre-existing remote store
+/// state before applying `ended_store` and saving, so an engine without a
+/// Delegation for a redirected/rewritten answering domain never clobbers a
+/// longer remote `ready_at` or lowered `ceiling` (Spec #4754 / #4851).
+#[test]
+fn non_delegated_record_ending_preserves_preexisting_remote_ready_at_and_ceiling() {
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    struct ReadyCeiling {
+        ready_at_ms: Option<u64>,
+        ceiling: Option<u64>,
+    }
+
+    #[derive(Default)]
+    struct ReadyCeilingMap(std::collections::HashMap<String, ReadyCeiling>);
+
+    impl KeyState for ReadyCeiling {
+        type Key = str;
+        type Reads = ();
+        type Writes = ();
+        const DELEGATES: bool = true;
+        const STORE_PART: Option<&'static str> = Some("ready_ceiling");
+
+        fn load(_: &rusqlite::Connection, _: &str, (): ()) -> rusqlite::Result<Self> {
+            Ok(Self::default())
+        }
+        fn save(&self, _: &rusqlite::Connection, _: &str, (): &()) -> rusqlite::Result<()> {
+            Ok(())
+        }
+        fn load_from(tables: &MemoryTables, key: &str, (): ()) -> Self {
+            tables
+                .get::<ReadyCeilingMap>()
+                .and_then(|map| map.0.get(key))
+                .copied()
+                .unwrap_or_default()
+        }
+        fn save_to(&self, tables: &mut MemoryTables, key: &str, (): &()) {
+            tables
+                .get_mut::<ReadyCeilingMap>()
+                .0
+                .insert(key.to_owned(), *self);
+        }
+        fn forget(tables: &mut MemoryTables, key: &str) {
+            tables.get_mut::<ReadyCeilingMap>().0.remove(key);
+        }
+        fn store_key(key: &str) -> Option<&str> {
+            Some(key)
+        }
+        fn encode_store(&self) -> Option<Vec<u8>> {
+            serde_json::to_vec(self).ok()
+        }
+        fn load_store(bytes: Option<&[u8]>, (): ()) -> Option<Self> {
+            Some(
+                bytes
+                    .and_then(|bytes| serde_json::from_slice(bytes).ok())
+                    .unwrap_or_default(),
+            )
+        }
+        fn encode_store_from(tables: &MemoryTables, key: &str) -> Option<Vec<u8>> {
+            tables
+                .get::<ReadyCeilingMap>()
+                .and_then(|map| map.0.get(key))
+                .and_then(|state| serde_json::to_vec(state).ok())
+        }
+        fn decode_store_into(tables: &mut MemoryTables, key: &str, bytes: &[u8]) {
+            if let Ok(state) = serde_json::from_slice::<Self>(bytes) {
+                tables
+                    .get_mut::<ReadyCeilingMap>()
+                    .0
+                    .insert(key.to_owned(), state);
+            }
+        }
+    }
+
+    struct ReadyCeilingRule;
+    impl PermitRule for ReadyCeilingRule {
+        type State = ReadyCeiling;
+        fn concurrency(&self) -> Option<u64> {
+            Some(8)
+        }
+        fn effective_cap(&self, state: &ReadyCeiling) -> Option<u64> {
+            Some(state.ceiling.map_or(8, |c| 8_u64.min(c)))
+        }
+        fn reads(&self, _: Step) {}
+        fn admit(&self, _: &ReadyCeiling, _: u64, _: SystemTime) -> Verdict {
+            Verdict::Go
+        }
+        fn started(&self, _: &mut ReadyCeiling, _: SystemTime) {}
+        fn ended(
+            &self,
+            state: &mut ReadyCeiling,
+            _: u64,
+            ending: Ending,
+            _: SystemTime,
+        ) -> (Option<SystemTime>, ()) {
+            if let Ending::TooManyRequests(asked) = ending {
+                let asked_ms = asked
+                    .and_then(|at| at.duration_since(SystemTime::UNIX_EPOCH).ok())
+                    .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+                state.ready_at_ms = match (state.ready_at_ms, asked_ms) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+                let base = state.ceiling.unwrap_or(8);
+                state.ceiling = Some((base / 2).max(1));
+            }
+            let ready = state
+                .ready_at_ms
+                .map(|ms| SystemTime::UNIX_EPOCH + Duration::from_millis(ms));
+            (ready, ())
+        }
+    }
+
+    let env = TestEnv::new();
+    let valkey = Valkey::start(&env);
+    goodfetch_test_support::real_time_runtime().block_on(async {
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let cfg = server(&valkey, "record-ending-hydrate");
+        let store_b = PolitenessStore::connect(&cfg, None).await.unwrap();
+        let store_a = PolitenessStore::connect(&cfg, None).await.unwrap();
+        let politeness_a = Politeness::open_store(
+            store_a,
+            &PolitenessOptions::default(),
+            "engine-a".to_owned(),
+            Clock::system(),
+            &owner,
+        )
+        .await
+        .unwrap();
+
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let remote_hold = now + Duration::from_mins(20);
+        let remote_hold_ms = u64::try_from(
+            remote_hold
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap();
+        let pre_existing = ReadyCeiling {
+            ready_at_ms: Some(remote_hold_ms),
+            ceiling: Some(2),
+        };
+        store_b
+            .save_state(
+                "answering.test",
+                Duration::from_secs(600),
+                "ready_ceiling",
+                &serde_json::to_vec(&pre_existing).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        // Engine A holds no Delegation for `answering.test` and records a much
+        // shorter 2s Retry-After: it must hydrate remote state first, preserving
+        // the 20m `ready_at` and lowering ceiling from 2 -> 1 (not resetting to 4).
+        let rule = SharedRule::new(ReadyCeilingRule);
+        let returned = politeness_a
+            .record_ending(
+                "answering.test",
+                rule.clone(),
+                Ending::TooManyRequests(Some(now + Duration::from_secs(2))),
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(returned, Some(remote_hold));
+
+        let saved_bytes = store_b
+            .load_state("answering.test", "ready_ceiling")
+            .await
+            .unwrap()
+            .expect("merged state must be saved in store");
+        let saved: ReadyCeiling = serde_json::from_slice(&saved_bytes).unwrap();
+        assert_eq!(saved.ready_at_ms, Some(remote_hold_ms));
+        assert_eq!(saved.ceiling, Some(1));
+
+        // Now expire/delete the remote state in Valkey while Engine A still has
+        // stale `ready_at = 20m, ceiling = 1` cached in `self.tables`. Recording
+        // a fresh 5s Retry-After must clear the stale local entry on `Ok(None)`
+        // rather than reusing the expired 20m hold and ceiling 1 (F6, #4851).
+        delete_remote_state(&valkey, "record-ending-hydrate", "answering.test").await;
+        assert!(
+            store_b
+                .load_state("answering.test", "ready_ceiling")
+                .await
+                .unwrap()
+                .is_none(),
+            "remote state must be absent after expiry/deletion"
+        );
+
+        let short_hold = now + Duration::from_secs(5);
+        let short_hold_ms = u64::try_from(
+            short_hold
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap();
+        let returned_after_expiry = politeness_a
+            .record_ending(
+                "answering.test",
+                rule,
+                Ending::TooManyRequests(Some(short_hold)),
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            returned_after_expiry,
+            Some(short_hold),
+            "expired remote state must clear stale local 20m hold"
+        );
+        let saved_after_expiry = store_b
+            .load_state("answering.test", "ready_ceiling")
+            .await
+            .unwrap()
+            .expect("fresh state must be saved after expiry");
+        let saved_fresh: ReadyCeiling = serde_json::from_slice(&saved_after_expiry).unwrap();
+        assert_eq!(saved_fresh.ready_at_ms, Some(short_hold_ms));
+        assert_eq!(
+            saved_fresh.ceiling,
+            Some(4),
+            "expired remote state must reset ceiling from default 8 -> 4 instead of keeping stale 1"
+        );
+
+        owner.stop().await;
     });
 }

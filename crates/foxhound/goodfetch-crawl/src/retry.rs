@@ -170,6 +170,15 @@ where
     // most one concurrent reopen can authorize them (#3542). If reopening
     // fails before a driver starts, restore the claim for a subsequent retry.
     let claim = redeclared.claim(&run_id);
+    if let Some(labels) = claim.as_ref().and_then(crate::redeclare::Claim::labels)
+        && let Err(error) =
+            crate::servable::check_reopen_settings(settings.resolved(), labels, Some(&context))
+    {
+        if let Some(claim) = claim {
+            claim.restore();
+        }
+        return Err(error);
+    }
     let resumed = match context
         .runs()
         .resume(Resume {
@@ -179,7 +188,7 @@ where
             timeout: settings.resolved().get(&TIMEOUT_RUN),
             settings: Some(settings.clone()),
             retry_failed: true,
-            redeclared: claim.is_some(),
+            redeclared: goodfetch_engine::runs::ReopenRedeclared::all(claim.is_some()),
             detached: false,
             accept_plugin_change: Vec::new(),
             accepted_by: None,

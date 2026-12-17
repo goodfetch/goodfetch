@@ -344,6 +344,42 @@ impl FileBackend {
         Ok((ready_at, released.pop()))
     }
 
+    /// Applies `ending` to `key`'s rule state without returning a Permit or
+    /// decrementing `in_flight` (ADR 0053; #4851): updates delegated memory
+    /// and writes back non-`Done` endings so every sharing Run observes them.
+    pub(super) fn record_ending(
+        &mut self,
+        context: &Context,
+        key: &str,
+        rule: &SharedRule,
+        ending: Ending,
+        now: SystemTime,
+    ) -> Result<Option<SystemTime>, PolitenessError> {
+        if self.delegations.contains_key(key) {
+            let ready_at =
+                rule.0
+                    .recorded_ending_in_memory(&self.store, &mut self.tables, key, ending, now);
+            if ending != Ending::Done {
+                let tables = &self.tables;
+                transaction(
+                    &self.connection,
+                    &self.commits,
+                    Row::PolitenessOriginTransactions,
+                    |transaction| rule.0.write_back(tables, key, transaction),
+                )
+                .map_err(|error| sqlite_error(&context.path, &error))?;
+            }
+            return Ok(ready_at);
+        }
+        transaction(
+            &self.connection,
+            &self.commits,
+            Row::PolitenessOriginTransactions,
+            |transaction| rule.0.recorded_ending(transaction, key, ending, now),
+        )
+        .map_err(|error| sqlite_error(&context.path, &error))
+    }
+
     /// Changes the state `S` keeps under `key` as
     /// [`Politeness::change`](super::Politeness::change) does: in memory
     /// while the engine holds the Delegation it is kept under, a site's

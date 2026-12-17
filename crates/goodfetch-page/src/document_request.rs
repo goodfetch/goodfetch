@@ -185,6 +185,9 @@ impl DocumentRequest {
         pins: &[PinnedArtifact],
         run: &RunIdentity,
     ) -> Result<Option<Self>, Unread> {
+        if run.is_strict_http() {
+            return Ok(None);
+        }
         let source = browser_source(
             Platform::current(),
             &BrowserChoice::Default,

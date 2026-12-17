@@ -22,10 +22,10 @@ use goodfetch_engine::CallError;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::run_state::RunStateTables;
 use goodfetch_engine::settings::Resolved;
-use goodfetch_fetch_tier::{Choosing, LabelSettings, RunTier};
+use goodfetch_fetch_tier::{Choosing, FetchTiers, LabelSettings, RunTier};
 use goodfetch_protocol::foxhound::crawl::{LABEL_UNKNOWN, LabelDeclaration, LabelUnknownDetails};
 use goodfetch_protocol::foxhound::dataset::{DATASET_UNKNOWN, DatasetUnknownDetails};
-use goodfetch_protocol::foxhound::fetch::{FETCH_TIER, FetchTier};
+use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::hook::{
     CrawlHookDeclaration, CrawlHookStage, HOOK_DUPLICATE, HOOK_INEFFECTIVE, HOOK_UNDECLARED,
     HookDuplicateDetails, HookIneffectiveDetails, HookUndeclaredDetails,
@@ -76,11 +76,7 @@ pub(crate) fn validate(
         .iter()
         .map(|d| d.name.clone())
         .collect();
-    let run_tier = match resolved.value(&FETCH_TIER).as_str() {
-        None | Some("auto") => RunTier::Auto,
-        Some(_) => serde_json::from_value::<FetchTier>(resolved.value(&FETCH_TIER).clone())
-            .map_or(RunTier::Auto, RunTier::Forced),
-    };
+    let run_tier = FetchTiers::run_tier(resolved);
     for hook in declared {
         let stage = hook.stage.as_str();
         if !seen_names.insert(hook.name.as_str()) {

@@ -2,17 +2,23 @@
 //! including WARC rollback and lost-outcome recovery (ADRs 0093, 0122 and 0138).
 
 use goodfetch_engine::runs::outcome::record_outcome;
+use goodfetch_frontier::backoff_classes::Class;
 use goodfetch_frontier::revisit::RevisitRow;
+use goodfetch_protocol::foxhound::block::BlockCause;
 use goodfetch_protocol::foxhound::crawl::{
     CLIENT_GONE, CrawlRequestHandled, HANDLER_LOST, LEASE_LOST,
 };
+use goodfetch_protocol::foxhound::frontier::HttpMethod;
 use goodfetch_protocol::foxhound::outcomes::{OutcomeKind, SkipReason};
+use goodfetch_protocol::foxhound::report::RATE_LIMIT_RETRY_UNPROVED;
 use goodfetch_protocol::governor::WorkKind;
-use goodfetch_protocol::page::SITE_PREFERENCES_REFUSED;
+use goodfetch_protocol::page::{BLOCKED, SITE_PREFERENCES_REFUSED};
+use goodfetch_protocol::run::RunWarning;
 use goodfetch_session_pool::Changes;
 use serde_json::Value;
 
 use super::attempt::{Answer, Attempt};
+use super::document_answer;
 use super::failure::{AttemptFailure, RETRY_AFTER_FIX, Why, kept_failure, retried_or_failed};
 use crate::attempt_outcome::{self, Outcome};
 use crate::crawl_run::CrawlRun;
@@ -158,12 +164,42 @@ pub(super) async fn queue_outcome(args: QueueOutcomeArgs<'_>) -> QueuedOutcome {
         leased,
         lease,
         answer,
+        document,
         refused: transport_refused,
+        response_origin,
+        rate_limit,
         discovered_feeds,
         warc_exchanges,
         waiting_for_admission,
         ..
     } = attempt;
+    let rate_limit_qualified = policy.retry_rate_limit
+        && !held
+        && policy.may_retry(leased.tries)
+        && !leased.is_source()
+        && leased.crawl_request.method == HttpMethod::get()
+        && leased.crawl_request.body.is_none()
+        && !run.is_replaying()
+        && response_origin.is_none()
+        && rate_limit.permits_rate_limit_retry()
+        && !lease.declares_effect()
+        && matches!(
+            &answer,
+            Answer::Failed(failed)
+                if failed.code == BLOCKED.name
+                    && failed.why() == &Why::Blocked(BlockCause::RateLimit)
+        )
+        && document.as_ref().is_some_and(|doc| {
+            doc.response.status == 429
+                && document_answer::asked(
+                    &doc.response,
+                    doc.forwarded,
+                    run.identity().clock().wall(),
+                )
+                .class
+                    == Class::TooManyRequests
+        });
+    let mut withheld_unprovable_rate_limit = false;
     let (work_item, lease_epoch) = (leased.crawl_request.id.clone(), leased.lease_epoch);
     let masks = run.keys().secrets().mask().masks().clone();
     let tries = leased.tries;
@@ -301,16 +337,40 @@ pub(super) async fn queue_outcome(args: QueueOutcomeArgs<'_>) -> QueuedOutcome {
             HANDLER_LOST.retryable,
         ),
         Answer::Released => Unsuccessful::Released,
-        Answer::Failed(failed) => unsuccessful_from_failed(
-            &masks,
-            policy,
-            tries,
-            held,
-            transport_refused,
-            &scored,
-            *failed,
-        ),
+        Answer::Failed(failed) => {
+            let can_prove = rate_limit_qualified && file.can_prove_durable_batch();
+            let outcome = unsuccessful_from_failed(
+                &masks,
+                policy,
+                tries,
+                held,
+                transport_refused,
+                &scored,
+                can_prove,
+                *failed,
+            );
+            if rate_limit_qualified
+                && !can_prove
+                && matches!(outcome, Unsuccessful::Blocked(BlockCause::RateLimit))
+            {
+                withheld_unprovable_rate_limit = true;
+            }
+            outcome
+        }
     };
+    if withheld_unprovable_rate_limit {
+        let _ = run
+            .warnings()
+            .warn_once_deferred(RunWarning {
+                code: RATE_LIMIT_RETRY_UNPROVED.to_owned(),
+                message: "Withheld `crawl.retry.rate_limit` retry and retained `blocked` (`rate_limit`) because the Run's `run_state.batch.sync` policy cannot prove durable batch consumption before dispatch.".to_owned(),
+                sessions: Vec::new(),
+                folder: None,
+                path: None,
+                details: None,
+            })
+            .await;
+    }
     let revisit = revisit.zip(unsuccessful_revisit_outcome(&unsuccessful));
     let ending = attempt_outcome::Ending::End {
         work_item,
@@ -366,6 +426,10 @@ async fn release_after_warc_failure(
     .await
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single pure classification step for failed attempts"
+)]
 fn unsuccessful_from_failed(
     masks: &goodfetch_engine::mask::Masks,
     policy: CrawlPolicy,
@@ -373,6 +437,7 @@ fn unsuccessful_from_failed(
     held: bool,
     transport_refused: bool,
     scored: &Scored,
+    allow_rate_limit_retry: bool,
     failed: AttemptFailure,
 ) -> Unsuccessful {
     let (why, retryable) = (failed.why().clone(), failed.retryable);
@@ -386,6 +451,9 @@ fn unsuccessful_from_failed(
         // the replacement Session without spending `crawl.retry.max`
         // (ADR 0021; ADR 0093; spec #600).
         Why::Blocked(_) if scored.escalate_retry => Unsuccessful::Released,
+        Why::Blocked(BlockCause::RateLimit) if allow_rate_limit_retry => {
+            Unsuccessful::RateLimitRetry(kept)
+        }
         Why::Blocked(cause) => Unsuccessful::Blocked(cause),
         _ if held => Unsuccessful::Failed(kept.with_fix(RETRY_AFTER_FIX)),
         why => retried_or_failed(policy, tries, kept, &why, retryable),
@@ -409,6 +477,10 @@ fn unsuccessful_revisit_outcome(
             };
             Some((OutcomeKind::Skipped, name))
         }
+        Unsuccessful::RateLimitRetry(_) => Some((
+            OutcomeKind::Blocked,
+            BlockCause::RateLimit.as_str().to_owned(),
+        )),
         Unsuccessful::Retried(_) | Unsuccessful::Released => None,
     }
 }
@@ -577,7 +649,9 @@ impl QueuedOutcome {
                         record_outcome(run.identity(), &code);
                     }
                     finished.again = again;
-                    finished.revisit = revisit;
+                    if matches!(again, Again::Not) {
+                        finished.revisit = revisit;
+                    }
                 } else {
                     tracing::debug!(run_id = %run.identity().id(), work_item = %leased.crawl_request.id, "an attempt past its lease commits nothing");
                 }

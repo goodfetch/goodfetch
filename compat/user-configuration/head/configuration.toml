@@ -512,6 +512,7 @@ domain_share = 0.5
 max = 4
 handler_failed = true
 engine_panicked = true
+rate_limit = true
 
 [settings.crawl.handler]
 concurrency = 4
@@ -571,6 +572,7 @@ rotate_after = 30000
 
 [settings.fetch]
 tier = "auto"
+strict_http = true
 tier_race = true
 light_browser = true
 http_from = "browser"

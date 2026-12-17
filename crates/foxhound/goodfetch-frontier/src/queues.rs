@@ -476,7 +476,10 @@ impl DomainQueues {
     fn wall(&mut self, at: Instant) -> SystemTime {
         let (wall, read) = *self.anchor.get_or_insert((UNIX_EPOCH, at));
         if at >= read {
-            wall + (at - read)
+            goodfetch_engine::retry_after::saturating_add_wall(
+                wall,
+                at.saturating_duration_since(read),
+            )
         } else {
             wall.checked_sub(read - at).unwrap_or(wall)
         }
@@ -614,7 +617,7 @@ impl DomainQueues {
                     .limits
                     .as_deref()
                     .and_then(|limits| limits.wait_duration(wall_now))
-                    .map(|wait| now + wait)
+                    .map(|wait| goodfetch_engine::retry_after::saturating_add_instant(now, wait))
             }
         };
         domain.backoffs = match ended {
@@ -910,10 +913,16 @@ impl Gate for DomainQueues {
             .into_iter()
             .map(|key| {
                 let row = self.domains.get_mut(&key).and_then(|domain| {
-                    let ready_at = domain
-                        .ready_at
-                        .filter(|ready_at| *ready_at > now)
-                        .map(|ready_at| milliseconds(wall + (ready_at - now)));
+                    let ready_at =
+                        domain
+                            .ready_at
+                            .filter(|ready_at| *ready_at > now)
+                            .map(|ready_at| {
+                                milliseconds(goodfetch_engine::retry_after::saturating_add_wall(
+                                    wall,
+                                    ready_at.saturating_duration_since(now),
+                                ))
+                            });
                     domain.journaled = ready_at.is_some() || domain.backoffs > 0;
                     domain.journaled.then_some((ready_at, domain.backoffs))
                 });

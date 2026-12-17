@@ -903,6 +903,49 @@ impl Stored {
         self.writer.per_attempt()
     }
 
+    /// Highest commit counter durably synced to disk (`synced == true`).
+    pub(super) fn synced_commits(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.writer.synced_commits()
+    }
+
+    /// Whether the writer's `run_state.batch.sync` policy produces synced
+    /// batches that can prove durable consumption without forcing a flush.
+    pub(super) fn can_prove_durable_batch(&self) -> bool {
+        self.writer.can_prove_durable_batch()
+    }
+
+    /// How long to wait for natural durable batch proof before withholding a
+    /// staged `crawl.retry.rate_limit` recovery.
+    pub(super) fn durable_proof_wait(&self) -> std::time::Duration {
+        self.writer.durable_proof_wait()
+    }
+
+    /// Finalizes a staged `crawl.retry.rate_limit` retry back to terminal
+    /// `Blocked(RateLimit)` when durable batch proof did not arrive in time.
+    pub(super) async fn finalize_unproved_rate_limit_block(
+        &self,
+        id: String,
+        ended_at: SystemTime,
+    ) -> Result<Ran<Changed>, StateError> {
+        let batch_enabled = self.batch_enabled.load(Ordering::Relaxed);
+        Ok(self
+            .writer
+            .write_deferred(self.ran(move |connection| {
+                let mut changed = Changed::default();
+                if work_items::finalize_unproved_rate_limit_block(
+                    connection,
+                    &id,
+                    ended_at,
+                    &mut changed,
+                )? && batch_enabled
+                {
+                    batch::record_work_item_outcome(connection, &id)?;
+                }
+                changed.with_sitemaps(connection)
+            }))
+            .await?)
+    }
+
     /// Whether at least one batch threshold (`pages`, `interval`, `bytes`) is
     /// active on the batched path.
     pub(super) fn has_batch_threshold(&self) -> bool {
@@ -1424,7 +1467,7 @@ impl Stored {
                 // one whose attempt ended with its outcome unwritten. It
                 // is retried or fails before the crawl may finish.
                 let mut changed = Changed::default();
-                let recovered = work_items::recover_leases(
+                let recovered = work_items::recover_drained_leases(
                     connection,
                     &unwritten,
                     retry_max,

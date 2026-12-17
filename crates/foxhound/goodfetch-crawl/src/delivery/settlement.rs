@@ -10,7 +10,7 @@ use futures_util::future::join_all;
 use futures_util::stream::FuturesUnordered;
 use goodfetch_engine::admission::{Admission, Ended, Waiting};
 use goodfetch_protocol::foxhound::crawl::CrawlRequestHandled;
-use goodfetch_protocol::foxhound::report::LASTMOD_GENERATED;
+use goodfetch_protocol::foxhound::report::{LASTMOD_GENERATED, RATE_LIMIT_RETRY_UNPROVED};
 use goodfetch_protocol::run::RunWarning;
 use goodfetch_session_pool::Effect;
 
@@ -25,7 +25,20 @@ use crate::crawl_run::CrawlRun;
 use crate::policy::CrawlPolicy;
 use crate::run_state::{AttemptSessions, RunState};
 use crate::tier_choice::Unit;
-use crate::work_items::Again;
+use crate::work_items::{Again, Leased};
+use tokio::sync::watch;
+use tokio::time::Instant;
+
+/// A staged `crawl.retry.rate_limit` recovery held out of admission until its
+/// existing attempt batch syncs durably to disk (`synced_commits > written_commits`),
+/// or until proof times out / the Run stops, in which case the original
+/// `Blocked(RateLimit)` is retained without forcing a flush (ADR 0118; #4851).
+pub(super) struct PendingRateLimitRetry {
+    pub(super) leased: Leased,
+    pub(super) waiting: Waiting,
+    pub(super) written_commits: u64,
+    pub(super) deadline: Instant,
+}
 
 /// Records the tier-choice update for a settled `attempt` (sample
 /// classification, forced wall-probe outcome, or invalidation on transport
@@ -301,6 +314,8 @@ pub(super) struct CompletedArgs<'a> {
     pub(super) state: &'a mut RunState,
     pub(super) fetching: &'a Fetching<'a>,
     pub(super) websub: Option<&'a mut websub::WebSubManager>,
+    pub(super) pending_rate_limit: &'a mut Vec<PendingRateLimitRetry>,
+    pub(super) synced_commits: &'a watch::Receiver<u64>,
     pub(super) written: CompletedSettlement,
 }
 
@@ -322,6 +337,8 @@ pub(super) async fn completed(args: CompletedArgs<'_>) {
         state,
         fetching,
         websub,
+        pending_rate_limit,
+        synced_commits,
         written: CompletedSettlement {
             settlings,
             finished,
@@ -331,6 +348,7 @@ pub(super) async fn completed(args: CompletedArgs<'_>) {
     let mut keyed = Vec::new();
     let mut lastmod_generated = false;
     let mut discovered_hubs = Vec::new();
+    let synced_now = *synced_commits.borrow();
     for (outcome, settling) in finished.into_iter().zip(&settlings) {
         servers[settling.server].in_flight -= 1;
         if let Some((revisit_row, outcome_kind)) = outcome.revisit {
@@ -355,9 +373,18 @@ pub(super) async fn completed(args: CompletedArgs<'_>) {
             ));
         }
         lastmod_generated |= outcome.lastmod_generated;
-        state.settled(outcome.leased, outcome.again, outcome.commits);
+        let next_again = settle_outcome_again(SettleOutcomeAgainArgs {
+            run,
+            state,
+            pending_rate_limit,
+            synced_now,
+            settling,
+            leased: outcome.leased,
+            again: outcome.again,
+            commits: outcome.commits,
+        });
+        again.push(next_again);
         keyed.extend(state.added(outcome.keyed, outcome.commits));
-        again.push(outcome.again);
         state.changed(outcome.changed);
     }
     if let Some(router) = state.partition_router() {
@@ -397,6 +424,48 @@ pub(super) async fn completed(args: CompletedArgs<'_>) {
     journal(run, state, admission).await;
 }
 
+struct SettleOutcomeAgainArgs<'a> {
+    run: &'a CrawlRun,
+    state: &'a mut RunState,
+    pending_rate_limit: &'a mut Vec<PendingRateLimitRetry>,
+    synced_now: u64,
+    settling: &'a Settling,
+    leased: Leased,
+    again: Again,
+    commits: u64,
+}
+
+fn settle_outcome_again(args: SettleOutcomeAgainArgs<'_>) -> Again {
+    let SettleOutcomeAgainArgs {
+        run,
+        state,
+        pending_rate_limit,
+        synced_now,
+        settling,
+        leased,
+        again,
+        commits,
+    } = args;
+    if again != Again::RateLimitRetried {
+        state.settled(leased, again, commits);
+        return again;
+    }
+    if synced_now > commits {
+        state.settled(leased, Again::Retried, commits);
+        return Again::Retried;
+    }
+    // Hold out of `admission` and `Kept::Pending` until the
+    // existing batch syncs durably (never forcing a flush).
+    let deadline = run.identity().clock().now() + state.durable_proof_wait();
+    pending_rate_limit.push(PendingRateLimitRetry {
+        leased,
+        waiting: settling.waiting.clone(),
+        written_commits: commits,
+        deadline,
+    });
+    Again::Not
+}
+
 /// Waits for every settlement in `settling`, finishing none: the crawl was
 /// cancelled, and its leases are released next.
 pub(super) async fn abandoned(settling: &mut Settlements) {
@@ -432,11 +501,14 @@ fn scored(
         let domain = if replaying {
             goodfetch_engine::admission::Ended::Done
         } else {
+            let wall = run.identity().clock().wall();
+            let asked = attempt.handed_at.unwrap_or(wall);
             domain_ending(
                 &attempt.answer,
                 attempt.document.as_ref(),
                 run.identity().clock().now(),
-                run.identity().clock().wall(),
+                wall,
+                asked,
             )
         };
         if attempt.moved {
@@ -527,7 +599,11 @@ async fn returned(
         if let Some(asked) = held {
             let clock = run.identity().clock();
             if let Ok(wait) = asked.duration_since(clock.wall()) {
-                admission.refuse(effective_key, clock.now() + wait, asked);
+                admission.refuse(
+                    effective_key,
+                    goodfetch_engine::retry_after::saturating_add_instant(clock.now(), wait),
+                    asked,
+                );
             }
         }
         admission
@@ -539,11 +615,97 @@ async fn returned(
                 domain,
             )
             .await;
-        if again == Again::Retried {
+        if again == Again::Retried || again == Again::RateLimitRetried {
             count_retry(run.identity());
         }
         if !matches!(again, Again::Not) {
             admission.enqueue(waiting);
         }
+    }
+}
+
+/// Arguments for [`resolve_pending_rate_limit`].
+pub(super) struct ResolvePendingRateLimitArgs<'a> {
+    pub(super) run: &'a CrawlRun,
+    pub(super) admission: &'a mut Admission,
+    pub(super) state: &'a mut RunState,
+    pub(super) in_flight: &'a crate::progress::SharedInFlight,
+    pub(super) pending: &'a mut Vec<PendingRateLimitRetry>,
+    pub(super) synced_commits: &'a mut watch::Receiver<u64>,
+    pub(super) halting: bool,
+    pub(super) writer_closed: bool,
+}
+
+/// Releases any pending `crawl.retry.rate_limit` items whose durable batch has
+/// synced (`synced_commits > written_commits`), or withholds and restores
+/// `Blocked(RateLimit)` when timely proof fails (deadline, stop, storage fault,
+/// or closed writer) without forcing a flush (ADR 0118; #4851).
+pub(super) async fn resolve_pending_rate_limit(args: ResolvePendingRateLimitArgs<'_>) {
+    let ResolvePendingRateLimitArgs {
+        run,
+        admission,
+        state,
+        in_flight,
+        pending,
+        synced_commits,
+        halting,
+        writer_closed,
+    } = args;
+    if pending.is_empty() {
+        return;
+    }
+    let synced = *synced_commits.borrow_and_update();
+    let now = run.identity().clock().now();
+    let storage_failed = run.state().storage_failures().borrow().is_some();
+    let mut remaining = Vec::new();
+    let mut withheld = false;
+    for item in std::mem::take(pending) {
+        if synced > item.written_commits {
+            state.settled(item.leased, Again::Retried, item.written_commits);
+            if !halting {
+                count_retry(run.identity());
+                admission.enqueue(item.waiting);
+            }
+            continue;
+        }
+        if halting || storage_failed || writer_closed || now >= item.deadline {
+            withheld = true;
+            let ended_at = run.identity().point_in_time();
+            match state
+                .finalize_unproved_rate_limit_block(item.leased.crawl_request.id.clone(), ended_at)
+                .await
+            {
+                Ok(ran) => {
+                    state.settled(item.leased, Again::Not, ran.commits);
+                    state.changed(ran.answer);
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        run_id = %run.identity().id(),
+                        work_item = %item.leased.crawl_request.id,
+                        "unproved rate_limit retry could not finalize terminal block"
+                    );
+                    state.settled(item.leased, Again::Not, item.written_commits);
+                }
+            }
+            continue;
+        }
+        remaining.push(item);
+    }
+    *pending = remaining;
+    if withheld {
+        let _ = run
+            .warnings()
+            .warn_once_deferred(RunWarning {
+                code: RATE_LIMIT_RETRY_UNPROVED.to_owned(),
+                message: "Withheld `crawl.retry.rate_limit` retry and retained `blocked` (`rate_limit`) because durable batch proof did not complete in time.".to_owned(),
+                sessions: Vec::new(),
+                folder: None,
+                path: None,
+                details: None,
+            })
+            .await;
+        show_counted(run, state, in_flight, []).await;
     }
 }

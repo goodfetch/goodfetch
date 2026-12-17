@@ -6,9 +6,10 @@
 use std::time::{Duration, SystemTime};
 
 use goodfetch_engine::admission::{Admission, Admitted, Ended};
-use goodfetch_engine::retry_after::RetryAfter;
+use goodfetch_engine::retry_after::{self, RetryAfter};
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::runs::outcome::record_outcome;
+use goodfetch_fetch_tier::CutResponseHead;
 use goodfetch_frontier::backoff_classes::{Class, Met, class};
 use goodfetch_protocol::foxhound::block::BlockCause;
 use goodfetch_protocol::foxhound::crawl::RESPONSE_UNAVAILABLE;
@@ -37,8 +38,9 @@ pub(super) fn domain_ending(
     document: Option<&Document>,
     now: Instant,
     wall: SystemTime,
+    asked: SystemTime,
 ) -> Ended {
-    match failure_ending(answer, now, wall) {
+    match failure_ending(answer, now, wall, asked) {
         Ended::Done => {
             document.map_or(Ended::Done, |document| document_ending(document, now, wall))
         }
@@ -58,7 +60,7 @@ pub(super) fn domain_ending(
 /// 504) backs it off (ADR 0086). The time a failure's `retry_after` names
 /// holds the domain until then (ADR 0118). A proxy's own refusal backs no
 /// domain off.
-fn failure_ending(answer: &Answer, now: Instant, wall: SystemTime) -> Ended {
+fn failure_ending(answer: &Answer, now: Instant, wall: SystemTime, asked_at: SystemTime) -> Ended {
     let failure = match answer {
         Answer::Failed(failure) => failure,
         // robots.txt is the whole origin's file: one that answers 429 or
@@ -74,6 +76,9 @@ fn failure_ending(answer: &Answer, now: Instant, wall: SystemTime) -> Ended {
             Ended::BackOff(asked())
         }
         Why::Unreachable | Why::TimedOut => Ended::BackOff(None),
+        Why::Other => failure.cut_head().map_or(Ended::Done, |head| {
+            cut_head_ending(head, now, wall, asked_at)
+        }),
         Why::Blocked(_)
         | Why::Unavailable(_)
         | Why::PageCheckFailed { .. }
@@ -82,8 +87,36 @@ fn failure_ending(answer: &Answer, now: Instant, wall: SystemTime) -> Ended {
         | Why::Handler
         | Why::Hook
         | Why::OutcomeNotWritten
-        | Why::Panicked
-        | Why::Other => Ended::Done,
+        | Why::Panicked => Ended::Done,
+    }
+}
+
+/// What a cut 429/502/503/504 response head asks of its answering domain,
+/// keeping trusted site backoff and `Retry-After` while ignoring proxy
+/// refusals (ADR 0118; #4851).
+fn cut_head_ending(
+    head: &CutResponseHead,
+    now: Instant,
+    wall: SystemTime,
+    asked: SystemTime,
+) -> Ended {
+    let met_class = class(Met::Response {
+        status: head.status,
+        proxy_status: head.proxy_status.as_deref(),
+        forwarded: head.forwarded,
+    });
+    let until = || {
+        head.retry_after.as_deref().and_then(|value| {
+            match retry_after::read(value, head.date.as_deref(), asked) {
+                RetryAfter::Until(until) => Some(at(until, now, wall)),
+                RetryAfter::NoWait | RetryAfter::Unparsable => None,
+            }
+        })
+    };
+    match met_class {
+        Class::TooManyRequests => Ended::TooManyRequests(until()),
+        Class::BackOff => Ended::BackOff(until()),
+        Class::Done | Class::ProxyRefusal => Ended::Done,
     }
 }
 
@@ -115,15 +148,18 @@ fn document_ending(document: &Document, now: Instant, wall: SystemTime) -> Ended
 /// The monotonic moment of the wall time `until`, the monotonic clock
 /// reading `now` at the wall time `wall`.
 fn at(until: SystemTime, now: Instant, wall: SystemTime) -> Instant {
-    now + until.duration_since(wall).unwrap_or_default()
+    retry_after::saturating_add_instant(now, until.duration_since(wall).unwrap_or_default())
 }
 
 /// The time the `retry_after` of the handler's failure `answer` names when
 /// it is further away than the Run waits, `longest_wait`, from `asked`, the
 /// moment the site asked: when its handler request went out, never when
 /// the failure arrived, so the time the handler and the engine took to
-/// report it never shortens the site's wait (ADR 0118). `None` for any
-/// other answer, and when the Run waits for nothing.
+/// report it never shortens the site's wait (ADR 0118). Only domain-wide
+/// backoff classes (`rate_limit` 429 and 502/503/504 `response_unavailable`)
+/// hold the domain; a redirect chain's long 3xx wait stays local to that
+/// chain (ADR 0118; Spec #4754). `None` for any other answer, and when the
+/// Run waits for nothing.
 pub(super) fn held_past_bound(
     answer: &Answer,
     asked: SystemTime,
@@ -133,6 +169,31 @@ pub(super) fn held_past_bound(
     let Answer::Failed(failure) = answer else {
         return None;
     };
+    if let Some(head) = failure.cut_head() {
+        let met_class = class(Met::Response {
+            status: head.status,
+            proxy_status: head.proxy_status.as_deref(),
+            forwarded: head.forwarded,
+        });
+        if matches!(met_class, Class::TooManyRequests | Class::BackOff)
+            && let Some(value) = head.retry_after.as_deref()
+            && let RetryAfter::Until(until) = retry_after::read(value, head.date.as_deref(), asked)
+            && until
+                .duration_since(asked)
+                .is_ok_and(|wait| wait > longest_wait)
+        {
+            return Some(until);
+        }
+        return None;
+    }
+    let holds_domain = match failure.why() {
+        Why::Blocked(BlockCause::RateLimit) => true,
+        Why::Unavailable(Some(status)) => class(site_response(*status)) == Class::BackOff,
+        _ => false,
+    };
+    if !holds_domain {
+        return None;
+    }
     failure.retry_after().filter(|until| {
         until
             .duration_since(asked)

@@ -2,7 +2,7 @@
 [modules]
 accounts = ["home", "settings", "sqlite_store", "sync", "waits"]
 active_effects = ["sync"]
-admission = ["clock", "entropy", "politeness", "run_state", "settings", "sync"]
+admission = ["clock", "entropy", "politeness", "retry_after", "run_state", "settings", "sync"]
 age_notice = ["home", "product", "settings"]
 attached = ["children", "endpoint", "framing", "transport"]
 audit = ["clock", "durable", "home", "settings", "sqlite_store", "sync", "tasks", "waits"]

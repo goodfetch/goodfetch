@@ -9,6 +9,15 @@
 
 use std::time::{Duration, SystemTime};
 
+use tokio::time::Instant;
+
+/// Upper bound applied to parsed `Retry-After` waits (~200 years): well
+/// above any real crawl bound, safely representable in `SystemTime`,
+/// `Instant` (including `i64`-ns and macOS `x86_64` `u64`-ns platforms), and
+/// RFC 3339 (`jiff::Timestamp::MAX`), and immune to overflow across subsequent
+/// clock arithmetic (ADR 0118).
+const MAX_WAIT: Duration = Duration::from_hours(200 * 365 * 24);
+
 /// What a `Retry-After` asks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RetryAfter {
@@ -38,11 +47,8 @@ pub fn read(value: &str, date: Option<&str>, received: SystemTime) -> RetryAfter
     if wait.is_zero() {
         return RetryAfter::NoWait;
     }
-    RetryAfter::Until(
-        received
-            .checked_add(wait)
-            .unwrap_or_else(|| far_future(received)),
-    )
+    let wait = wait.min(MAX_WAIT);
+    RetryAfter::Until(saturating_add_wall(received, wait))
 }
 
 /// The wait the `Retry-After` of an answer with `headers`, received at
@@ -73,9 +79,36 @@ pub fn of_detail(detail: &serde_json::Value) -> Option<SystemTime> {
     Some(SystemTime::from(at))
 }
 
+/// Adds `wait` to `from` without panicking on overflow, clamping to the
+/// latest representable wall moment if `from + wait` overflows.
+#[must_use]
+pub fn saturating_add_wall(from: SystemTime, wait: Duration) -> SystemTime {
+    from.checked_add(wait).unwrap_or_else(|| far_future(from))
+}
+
+/// Adds `wait` to `from` without panicking on overflow, clamping to the
+/// latest representable monotonic instant if `from + wait` overflows.
+#[must_use]
+pub fn saturating_add_instant(from: Instant, wait: Duration) -> Instant {
+    from.checked_add(wait)
+        .unwrap_or_else(|| far_future_instant(from))
+}
+
 /// The latest moment after `from` the platform's clock holds, for a wait
 /// too long to add.
 fn far_future(from: SystemTime) -> SystemTime {
+    let mut wait = Duration::from_secs(u64::MAX);
+    loop {
+        if let Some(moment) = from.checked_add(wait) {
+            return moment;
+        }
+        wait /= 2;
+    }
+}
+
+/// The latest monotonic instant after `from` the platform's clock holds, for
+/// a wait too long to add.
+fn far_future_instant(from: Instant) -> Instant {
     let mut wait = Duration::from_secs(u64::MAX);
     loop {
         if let Some(moment) = from.checked_add(wait) {

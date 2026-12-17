@@ -778,6 +778,10 @@ fn read_sitemap(connection: &rusqlite::Connection) -> rusqlite::Result<()> {
         "UPDATE work_items SET initial_interval_ms = 3600000 WHERE id = ?1",
         [&id],
     )?;
+    connection.execute(
+        "INSERT OR REPLACE INTO rate_limit_retries (work_item, retried_from, recovery_attempt) VALUES (?1, 0, 2)",
+        [&id],
+    )?;
     goodfetch_dataset::acknowledge_sink(connection, "books", "warehouse", 1)?;
     goodfetch_frontier::VisitedStore::new(connection).stamp_unseen(1_767_603_600_000)?;
     let missing = SitemapSeed {

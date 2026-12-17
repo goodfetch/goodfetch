@@ -78,8 +78,8 @@ pub use document::{
     Matched, SelectorInvalid, check_fields, check_selector, check_xpath, value_locators,
 };
 pub use driver::{
-    Body, CallFailure, FetchBounds, FetchFailure, Fetched, Finishing, Hop, ObservationTime, Reuse,
-    Sending, Sent, Transport, TransportFailure, fetch,
+    Body, CallFailure, CutResponseHead, FetchBounds, FetchFailure, Fetched, Finishing, Hop,
+    ObservationTime, Reuse, Sending, Sent, Transport, TransportFailure, fetch,
 };
 pub use gate::{
     BrowserChain, BrowserStop, ChainHop, ConditionalRevisit, FetchAdmission, HandOver, HopAnswer,
@@ -119,7 +119,7 @@ pub use tiers::{
     AttemptPages, BuiltError, Chosen, FetchTiers, FieldsFound, HandOverScope, HttpTier, Judged,
     Lesson, LinksUnread, PAGE_CHECK_CALL, PageFacts, Race, RaceEnd, ServeRequest, ServedLinks,
     Signed, SourceHeaders, SyndicationFetched, TableCounts, WebSubSubscribeError, record_race,
-    record_tier, tier_provenance,
+    record_tier, source_requires_browser, tier_provenance,
 };
 pub use transports::{
     AddressCheck, LocalSource, Reqwest, TransportConfig, TransportUnavailable, Wreq,

@@ -87,7 +87,7 @@ kept as received (ADR 0079).
 - `sink_recovered`: A Sink recovered.
 """
 
-RunWarningCode: TypeAlias = CollieRunWarningCode | Literal["browser_version_unread", "continuous_no_sink", "lastmod_generated", "learning_off", "local_address_rotated_within_block", "provenance_off", "records_off", "revisit_browser_signature", "revisit_domain_behind", "trap_links_off", "websub_bad_signature", "websub_lease_lapsed", "websub_listener_unavailable", "websub_private_hub"]
+RunWarningCode: TypeAlias = CollieRunWarningCode | Literal["browser_version_unread", "continuous_no_sink", "lastmod_generated", "learning_off", "local_address_rotated_within_block", "provenance_off", "rate_limit_retry_unproved", "records_off", "revisit_browser_signature", "revisit_domain_behind", "trap_links_off", "websub_bad_signature", "websub_lease_lapsed", "websub_listener_unavailable", "websub_private_hub"]
 """A `run_warning_code`, a type both Products share (ADR 0095).
 
 Collie's values and Foxhound's own below; a value this package does not know is
@@ -99,6 +99,7 @@ kept as received (ADR 0079).
 - `learning_off`: The crawl ran with `frontier.learning` off: its Frontier learned no URL rule, so `learned_rules` is empty by the setting, not for want of evidence.
 - `local_address_rotated_within_block`: A Session replacing one a block retired found every block of `egress.local_addresses` blocked on its domain, so it took an address within a blocked block; `sessions` names it.
 - `provenance_off`: The crawl ran with `provenance.log` off: its Run trace holds no Provenance log, while each Record still carries its own Provenance.
+- `rate_limit_retry_unproved`: Withheld `crawl.retry.rate_limit` retry and retained `blocked` (`rate_limit`) because durable batch consumption could not be proved before dispatch.
 - `records_off`: The crawl ran with `dataset.records` off: it kept no Record, so its Datasets are empty by the setting, not for want of pages.
 - `revisit_browser_signature`: A Continuous crawl revisited a URL last served by a browser tier using `signature` instead of the configured `revisit.change_check`.
 - `revisit_domain_behind`: A domain in a Continuous crawl fell behind its revisit schedule because Politeness limits hold its requests.

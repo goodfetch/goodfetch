@@ -27,7 +27,9 @@ use goodfetch_frontier::{Scope, Url};
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::effect::EffectAttempt;
 use goodfetch_protocol::foxhound::crawl::{ATTEMPT_ENDED, CRAWL_CONTENT_TYPES, Seed};
-use goodfetch_protocol::foxhound::fetch::{FETCH_ENCODING, FETCH_TIER, FetchTier};
+use goodfetch_protocol::foxhound::fetch::{
+    FETCH_ENCODING, FETCH_STRICT_HTTP, FETCH_TIER, FetchTier,
+};
 use goodfetch_protocol::foxhound::frontier::{
     Enqueued, EnqueuedLink, PAYLOAD_INVALID, PayloadInvalidDetails,
 };
@@ -103,6 +105,32 @@ fn resolve_tier(
             if let Some(requested) = requested
                 && requested != &forced_choice.tier
             {
+                if forced_choice
+                    .forced
+                    .as_ref()
+                    .is_some_and(|forced| forced.strict_http)
+                {
+                    return Err(CallError::new(
+                        &SETTING_INVALID,
+                        format!(
+                            "`fetch.strict_http` prohibits browser work, so `tier: {}` cannot be used.",
+                            requested.as_str()
+                        ),
+                        &SettingInvalidDetails {
+                            key: FETCH_STRICT_HTTP.name.to_owned(),
+                            layer: Some(SettingsLayer::Run),
+                            reason: format!(
+                                "tier `{}` conflicts with `fetch.strict_http: true`",
+                                requested.as_str()
+                            ),
+                            limit: None,
+                            fix: Some(
+                                "Omit `tier`, pass `tier: http`, or disable `fetch.strict_http`."
+                                    .to_owned(),
+                            ),
+                        },
+                    ));
+                }
                 return Err(CallError::new(
                     &SETTING_INVALID,
                     format!(
@@ -202,6 +230,11 @@ pub(crate) async fn prepare_ephemeral_setup(
 
     let work = context.runs().counted_work();
     let label_settings = LabelSettings::of(labels)?;
+    let label_pools = goodfetch_session_pool::LabelPools::of(labels)?;
+    if FetchTiers::strict_http(settings.resolved()) {
+        crate::servable::check(settings.resolved(), &label_settings)?;
+        crate::servable::check_strict_http_label_sources(settings.resolved(), &label_pools)?;
+    }
     FetchTiers::check(settings.resolved(), &label_settings, context)?;
     let dataset_list: Vec<_> = datasets_map.values().cloned().collect();
     let datasets = Datasets::declare(&dataset_list)?;
@@ -673,6 +706,10 @@ pub(crate) async fn handle_ask(
                     }
                 }
             }
+            return;
+        }
+        Message::ReleaseLeadPermit { answer, .. } => {
+            let _ = answer.send(());
             return;
         }
         Message::Question(Question::Escalated { .. })

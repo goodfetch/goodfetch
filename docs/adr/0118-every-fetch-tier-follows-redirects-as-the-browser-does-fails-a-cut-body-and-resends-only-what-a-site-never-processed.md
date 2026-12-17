@@ -257,4 +257,6 @@ The observing Run judges the delay when requested, using dispatch time for a han
 
 Before retrying the original Crawl request, prove consumption of the allowance through the existing durable batch. If that cannot happen in time, keep the block with its reason. Never force a flush or replace an uncertain send after interruption. Recheck cancellation, deadline, retry budget, Limits and ordinary admission at every applicable hop. No redirect renews the allowance.
 
+> Note (2026-12-17, [#4851](https://github.com/goodfetch/goodfetch/issues/4851)): the opt-in setting is `crawl.retry.rate_limit` (Boolean, default `false`, tightened downward under Operator policy). When durable batch proof is unavailable (e.g., `run_state.batch.sync` is `never` or `off`, or the batch does not sync in time), the retry is withheld, the `blocked` (`rate_limit`) outcome is retained, and the Run records the `rate_limit_retry_unproved` warning.
+
 > Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

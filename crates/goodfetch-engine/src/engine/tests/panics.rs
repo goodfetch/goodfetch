@@ -996,7 +996,7 @@ async fn start_or_resume_panicking_crawl(
                     timeout: None,
                     settings: Some(settings.clone()),
                     retry_failed: false,
-                    redeclared: true,
+                    redeclared: crate::runs::ReopenRedeclared::ALL,
                     detached: false,
                     accept_plugin_change: Vec::new(),
                     accepted_by: None,

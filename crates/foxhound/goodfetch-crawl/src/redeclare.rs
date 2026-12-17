@@ -83,6 +83,11 @@ pub(crate) struct Claim {
 }
 
 impl Claim {
+    /// The Labels kept in this claimed declaration, if not yet delivered or restored.
+    pub(crate) fn labels(&self) -> Option<&BTreeMap<String, LabelDeclaration>> {
+        self.declared.as_ref().map(|declared| &declared.labels)
+    }
+
     /// Hands the claimed declarations to the driver about to be spawned for
     /// this Run.
     pub(crate) fn deliver(mut self) {

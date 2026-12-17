@@ -490,6 +490,14 @@ impl Resolved {
             .map_or_else(|| keys::default_of(setting), |effective| &effective.value)
     }
 
+    /// Whether `fetch.strict_http` is enabled for this Run (Spec #4754 /
+    /// #4850; ADR 0048). Always `false` on plain `Product::Collie` Runs via
+    /// catalog default.
+    #[must_use]
+    pub fn is_strict_http(&self) -> bool {
+        self.get::<bool>(goodfetch_protocol::entries::STRICT_HTTP_RULE.setting)
+    }
+
     /// `setting`'s value as `T`, its catalog default where the Run's
     /// Product does not honour it: `T` is the Rust type of its kind, such
     /// as `u64` for a count, and an `Option` of it exactly when the setting

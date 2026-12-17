@@ -3783,195 +3783,155 @@ async fn handle_records(
         ));
     }
     let peer = require_peer(context)?;
-    let stream = context.stream();
-    let snapshot = stream.is_snapshot();
     let after = params.after.unwrap_or_default();
-    let mut read = RecordsRead {
-        count: 0,
-        last: after,
+    let mut cursor = RecordsCursor {
+        params: &params,
+        context,
+        after,
+        union_number: 0,
+        read: RecordsRead {
+            count: 0,
+            last: after,
+        },
     };
-    let mut union_number = 0_u64;
-
-    // 1. Stream departed-Partition archive records one credit at a time so
-    //    nothing is buffered upfront and revocation stops delivery immediately.
-    for archived in &record.departed {
-        let Some(archived_records) = archived.records.get(&params.dataset) else {
-            continue;
-        };
-        for archived_rec in archived_records {
-            if let Some(want_wall) = params.wall
-                && archived_rec.provenance.wall.is_some() != want_wall
-            {
-                continue;
-            }
-            union_number += 1;
-            if union_number <= after {
-                continue;
-            }
-            if let Some(through) = params.through
-                && union_number > through
-            {
-                return Ok(read);
-            }
-            if !snapshot {
-                let spent = stream.spend(1).await;
-                if spent == 0 {
-                    return Ok(read);
-                }
-                if let Err(error) = context.check_authority() {
-                    stream.refund(spent);
-                    return Err(error);
-                }
-            }
-            let mut rec = archived_rec.clone();
-            rec.number = union_number;
-            let sent = stream.notify_record(RECORD, union_number, &rec).await;
-            if !sent {
-                if !snapshot {
-                    stream.refund(1);
-                }
-                return Ok(read);
-            }
-            read.count += 1;
-            read.last = union_number;
+    if !cursor.stream_departed(&record.departed).await? {
+        return Ok(cursor.read);
+    }
+    for slot in &record.map.slots {
+        if !cursor.stream_active_slot(&peer, slot).await? {
+            return Ok(cursor.read);
         }
     }
+    Ok(cursor.read)
+}
 
-    // 2. Stream active Partitions one credit-bounded page at a time, fetching
-    //    from members only once credits are held and reauthorizing after every
-    //    credit pause and member RPC.
-    for slot in &record.map.slots {
+struct RecordsCursor<'a> {
+    params: &'a RunRecordsParams,
+    context: &'a CallContext,
+    after: u64,
+    union_number: u64,
+    read: RecordsRead,
+}
+
+enum SlotCredits {
+    Credits(usize),
+    SlotDone,
+    Closed,
+}
+
+impl RecordsCursor<'_> {
+    /// Streams departed-Partition archive records one credit at a time so
+    /// nothing is buffered upfront and revocation stops delivery immediately.
+    async fn stream_departed(
+        &mut self,
+        departed: &[crate::store::ArchivedPartition],
+    ) -> Result<bool, CallError> {
+        let stream = self.context.stream();
+        let snapshot = stream.is_snapshot();
+        for archived in departed {
+            let Some(archived_records) = archived.records.get(&self.params.dataset) else {
+                continue;
+            };
+            for archived_rec in archived_records {
+                if let Some(want_wall) = self.params.wall
+                    && archived_rec.provenance.wall.is_some() != want_wall
+                {
+                    continue;
+                }
+                self.union_number += 1;
+                if self.union_number <= self.after {
+                    continue;
+                }
+                if let Some(through) = self.params.through
+                    && self.union_number > through
+                {
+                    return Ok(false);
+                }
+                if !snapshot {
+                    let spent = stream.spend(1).await;
+                    if spent == 0 {
+                        return Ok(false);
+                    }
+                    if let Err(error) = self.context.check_authority() {
+                        stream.refund(spent);
+                        return Err(error);
+                    }
+                }
+                let mut rec = archived_rec.clone();
+                rec.number = self.union_number;
+                let sent = stream.notify_record(RECORD, self.union_number, &rec).await;
+                if !sent {
+                    if !snapshot {
+                        stream.refund(1);
+                    }
+                    return Ok(false);
+                }
+                self.read.count += 1;
+                self.read.last = self.union_number;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Streams one active Partition credit-bounded page by page, fetching from
+    /// members only once credits are held and reauthorizing after every pause
+    /// and member RPC.
+    async fn stream_active_slot(
+        &mut self,
+        peer: &Arc<dyn GroupPeer>,
+        slot: &PartitionSlot,
+    ) -> Result<bool, CallError> {
+        let stream = self.context.stream();
+        let snapshot = stream.is_snapshot();
         let mut slot_after = 0_u64;
         let mut slot_known_non_empty = false;
         loop {
-            if union_number < after {
-                context.check_authority()?;
-                let to_skip = usize::try_from(after - union_number)
-                    .unwrap_or(PARTITION_RECORDS_PAGE)
-                    .min(PARTITION_RECORDS_PAGE);
-                let resp = call_member_read_records(
-                    &peer,
-                    slot,
-                    &ReadRecordsRequest {
-                        run_id: slot.run_id.clone(),
-                        dataset: params.dataset.clone(),
-                        after: slot_after,
-                        through: None,
-                        wall: params.wall,
-                        limit: Some(to_skip),
-                    },
-                )
-                .await?;
-                if let Some(last) = resp.records.last() {
-                    slot_after = last.number;
-                }
-                union_number = union_number
-                    .saturating_add(u64::try_from(resp.records.len()).unwrap_or(u64::MAX));
-                if !resp.has_more {
+            if self.union_number < self.after {
+                let Some(next_after) = self.skip_slot_page(peer, slot, slot_after).await? else {
                     break;
-                }
+                };
+                slot_after = next_after;
                 slot_known_non_empty = true;
                 continue;
             }
-
-            if let Some(through) = params.through
-                && union_number >= through
+            if let Some(through) = self.params.through
+                && self.union_number >= through
             {
-                return Ok(read);
+                return Ok(false);
             }
-
-            let want = params.through.map_or(PARTITION_RECORDS_PAGE, |through| {
-                usize::try_from(through - union_number)
-                    .unwrap_or(PARTITION_RECORDS_PAGE)
-                    .min(PARTITION_RECORDS_PAGE)
-            });
-
-            let credits = if snapshot {
-                want
-            } else {
-                let immediate = stream.try_spend(want);
-                if immediate > 0 {
-                    immediate
-                } else {
-                    if !slot_known_non_empty {
-                        // Probe with `limit: Some(0)` (0 records returned) so an
-                        // empty trailing Partition does not stall an exact-credit
-                        // reader at 0 credits.
-                        context.check_authority()?;
-                        let probe = call_member_read_records(
-                            &peer,
-                            slot,
-                            &ReadRecordsRequest {
-                                run_id: slot.run_id.clone(),
-                                dataset: params.dataset.clone(),
-                                after: slot_after,
-                                through: None,
-                                wall: params.wall,
-                                limit: Some(0),
-                            },
-                        )
-                        .await?;
-                        if !probe.has_more {
-                            break;
-                        }
-                    }
-                    stream.spend(want).await
-                }
-            };
-            if credits == 0 {
-                return Ok(read);
-            }
-            if let Err(error) = context.check_authority() {
-                if !snapshot {
-                    stream.refund(credits);
-                }
-                return Err(error);
-            }
-
-            let resp = match call_member_read_records(
-                &peer,
-                slot,
-                &ReadRecordsRequest {
-                    run_id: slot.run_id.clone(),
-                    dataset: params.dataset.clone(),
-                    after: slot_after,
-                    through: None,
-                    wall: params.wall,
-                    limit: Some(credits),
-                },
-            )
-            .await
+            let want = self
+                .params
+                .through
+                .map_or(PARTITION_RECORDS_PAGE, |through| {
+                    usize::try_from(through - self.union_number)
+                        .unwrap_or(PARTITION_RECORDS_PAGE)
+                        .min(PARTITION_RECORDS_PAGE)
+                });
+            let credits = match self
+                .acquire_slot_credits(peer, slot, slot_after, slot_known_non_empty, want)
+                .await?
             {
-                Ok(resp) => resp,
-                Err(error) => {
-                    if !snapshot {
-                        stream.refund(credits);
-                    }
-                    return Err(error);
-                }
+                SlotCredits::Credits(credits) => credits,
+                SlotCredits::SlotDone => break,
+                SlotCredits::Closed => return Ok(false),
             };
-            if let Err(error) = context.check_authority() {
-                if !snapshot {
-                    stream.refund(credits);
-                }
-                return Err(error);
-            }
-
+            let resp = self
+                .fetch_slot_page(peer, slot, slot_after, credits)
+                .await?;
             let mut sent_count = 0_usize;
             for mut rec in resp.records {
                 slot_after = rec.number;
-                union_number += 1;
-                rec.number = union_number;
-                let sent = stream.notify_record(RECORD, union_number, &rec).await;
-                if !sent {
+                self.union_number += 1;
+                rec.number = self.union_number;
+                if !stream.notify_record(RECORD, self.union_number, &rec).await {
                     if !snapshot {
                         stream.refund(credits.saturating_sub(sent_count));
                     }
-                    return Ok(read);
+                    return Ok(false);
                 }
                 sent_count += 1;
-                read.count += 1;
-                read.last = union_number;
+                self.read.count += 1;
+                self.read.last = self.union_number;
             }
             if !snapshot {
                 stream.refund(credits.saturating_sub(sent_count));
@@ -3981,8 +3941,132 @@ async fn handle_records(
             }
             slot_known_non_empty = true;
         }
+        Ok(true)
     }
-    Ok(read)
+
+    async fn skip_slot_page(
+        &mut self,
+        peer: &Arc<dyn GroupPeer>,
+        slot: &PartitionSlot,
+        slot_after: u64,
+    ) -> Result<Option<u64>, CallError> {
+        self.context.check_authority()?;
+        let to_skip = usize::try_from(self.after - self.union_number)
+            .unwrap_or(PARTITION_RECORDS_PAGE)
+            .min(PARTITION_RECORDS_PAGE);
+        let resp = call_member_read_records(
+            peer,
+            slot,
+            &ReadRecordsRequest {
+                run_id: slot.run_id.clone(),
+                dataset: self.params.dataset.clone(),
+                after: slot_after,
+                through: None,
+                wall: self.params.wall,
+                limit: Some(to_skip),
+            },
+        )
+        .await?;
+        let next_after = resp.records.last().map_or(slot_after, |last| last.number);
+        self.union_number = self
+            .union_number
+            .saturating_add(u64::try_from(resp.records.len()).unwrap_or(u64::MAX));
+        Ok(resp.has_more.then_some(next_after))
+    }
+
+    async fn acquire_slot_credits(
+        &self,
+        peer: &Arc<dyn GroupPeer>,
+        slot: &PartitionSlot,
+        slot_after: u64,
+        slot_known_non_empty: bool,
+        want: usize,
+    ) -> Result<SlotCredits, CallError> {
+        let stream = self.context.stream();
+        let snapshot = stream.is_snapshot();
+        let credits = if snapshot {
+            want
+        } else {
+            let immediate = stream.try_spend(want);
+            if immediate > 0 {
+                immediate
+            } else {
+                if !slot_known_non_empty {
+                    // Probe with `limit: Some(0)` (0 records returned) so an
+                    // empty trailing Partition does not stall an exact-credit
+                    // reader at 0 credits.
+                    self.context.check_authority()?;
+                    let probe = call_member_read_records(
+                        peer,
+                        slot,
+                        &ReadRecordsRequest {
+                            run_id: slot.run_id.clone(),
+                            dataset: self.params.dataset.clone(),
+                            after: slot_after,
+                            through: None,
+                            wall: self.params.wall,
+                            limit: Some(0),
+                        },
+                    )
+                    .await?;
+                    if !probe.has_more {
+                        return Ok(SlotCredits::SlotDone);
+                    }
+                }
+                stream.spend(want).await
+            }
+        };
+        if credits == 0 {
+            return Ok(SlotCredits::Closed);
+        }
+        if let Err(error) = self.context.check_authority() {
+            if !snapshot {
+                stream.refund(credits);
+            }
+            return Err(error);
+        }
+        Ok(SlotCredits::Credits(credits))
+    }
+
+    async fn fetch_slot_page(
+        &self,
+        peer: &Arc<dyn GroupPeer>,
+        slot: &PartitionSlot,
+        slot_after: u64,
+        credits: usize,
+    ) -> Result<ReadRecordsResponse, CallError> {
+        let stream = self.context.stream();
+        let snapshot = stream.is_snapshot();
+        let resp = match call_member_read_records(
+            peer,
+            slot,
+            &ReadRecordsRequest {
+                run_id: slot.run_id.clone(),
+                dataset: self.params.dataset.clone(),
+                after: slot_after,
+                through: None,
+                wall: self.params.wall,
+                limit: Some(credits),
+            },
+        )
+        .await
+        {
+            Ok(resp) => resp,
+            Err(error) => {
+                if !snapshot {
+                    stream.refund(credits);
+                }
+                return Err(error);
+            }
+        };
+        if let Err(error) = self.context.check_authority() {
+            if !snapshot {
+                stream.refund(credits);
+            }
+            return Err(error);
+        }
+        Ok(resp)
+    }
 }
 
 fn require_peer(context: &CallContext) -> Result<Arc<dyn GroupPeer>, CallError> {

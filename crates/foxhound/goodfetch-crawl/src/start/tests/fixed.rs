@@ -33,6 +33,10 @@ fn the_cases_are_every_key_the_settings_schema_fixes_for_a_runs_life() {
             "crawl.scope.exclude",
             "crawl.scope.include",
             "crawl.scope.strategy",
+            "crawl.yield.eligibility",
+            "crawl.yield.min_documents",
+            "crawl.yield.normalize_url",
+            "crawl.yield.output",
             "plugins",
             "warc.compression",
             "warc.enabled",
@@ -61,7 +65,7 @@ fn outcome(answer: &Value) -> Value {
 /// default and the start sets it, or began with another value and the
 /// start leaves it out.
 ///
-/// Covers: `story:3-172`, `error:setting_not_applicable`, `operation:crawl.start`, `setting:crawl.continuous.enabled`, `setting:crawl.scope.strategy`, `setting:crawl.scope.include`, `setting:crawl.scope.exclude`, `setting:crawl.keep_url_fragment`, `setting:plugins`, `setting:warc.enabled`, `setting:warc.compression`
+/// Covers: `story:3-172`, `error:setting_not_applicable`, `operation:crawl.start`, `setting:crawl.continuous.enabled`, `setting:crawl.scope.strategy`, `setting:crawl.scope.include`, `setting:crawl.scope.exclude`, `setting:crawl.keep_url_fragment`, `setting:crawl.yield.eligibility`, `setting:crawl.yield.min_documents`, `setting:crawl.yield.normalize_url`, `setting:crawl.yield.output`, `setting:plugins`, `setting:warc.enabled`, `setting:warc.compression`
 #[rstest::rstest]
 #[case::continuous("crawl.continuous.enabled", json!({ "crawl": { "continuous": { "enabled": true } } }))]
 #[case::strategy("crawl.scope.strategy", json!({ "crawl": { "scope": { "strategy": "same_domain" } } }))]
@@ -72,6 +76,10 @@ fn outcome(answer: &Value) -> Value {
     // Fragments are kept only on a tier that serves them (ADR 0120).
     json!({ "crawl": { "keep_url_fragment": true }, "fetch": { "tier": "auto" } })
 )]
+#[case::yield_eligibility("crawl.yield.eligibility", json!({ "crawl": { "yield": { "eligibility": "non_empty" } } }))]
+#[case::yield_min_documents("crawl.yield.min_documents", json!({ "crawl": { "yield": { "min_documents": 1 } } }))]
+#[case::yield_normalize_url("crawl.yield.normalize_url", json!({ "crawl": { "yield": { "normalize_url": "strip_query" } } }))]
+#[case::yield_output("crawl.yield.output", json!({ "crawl": { "yield": { "output": "documents" } } }))]
 #[case::plugins("plugins", json!({ "plugins": { "kettle": { "settings": { "depth": 1 } } } }))]
 #[case::warc_enabled("warc.enabled", json!({ "warc": { "enabled": true } }))]
 #[case::warc_compression("warc.compression", json!({ "warc": { "compression": "none" } }))]
@@ -115,7 +123,7 @@ fn a_start_under_a_runs_id_that_changes_a_key_fixed_for_its_life_is_refused(
 /// refused, and one that gives none of them resumes it: a key a resume
 /// leaves out is no change.
 ///
-/// Covers: `story:3-172`, `error:setting_not_applicable`, `operation:run.resume`, `setting:crawl.continuous.enabled`, `setting:crawl.scope.strategy`, `setting:crawl.scope.include`, `setting:crawl.scope.exclude`, `setting:crawl.keep_url_fragment`, `setting:plugins`, `setting:warc.enabled`, `setting:warc.compression`
+/// Covers: `story:3-172`, `error:setting_not_applicable`, `operation:run.resume`, `setting:crawl.continuous.enabled`, `setting:crawl.scope.strategy`, `setting:crawl.scope.include`, `setting:crawl.scope.exclude`, `setting:crawl.keep_url_fragment`, `setting:crawl.yield.eligibility`, `setting:crawl.yield.min_documents`, `setting:crawl.yield.normalize_url`, `setting:crawl.yield.output`, `setting:plugins`, `setting:warc.enabled`, `setting:warc.compression`
 #[rstest::rstest]
 #[case::continuous("crawl.continuous.enabled", json!({ "crawl": { "continuous": { "enabled": true } } }))]
 #[case::strategy("crawl.scope.strategy", json!({ "crawl": { "scope": { "strategy": "same_domain" } } }))]
@@ -125,6 +133,10 @@ fn a_start_under_a_runs_id_that_changes_a_key_fixed_for_its_life_is_refused(
     "crawl.keep_url_fragment",
     json!({ "crawl": { "keep_url_fragment": true }, "fetch": { "tier": "auto" } })
 )]
+#[case::yield_eligibility("crawl.yield.eligibility", json!({ "crawl": { "yield": { "eligibility": "non_empty" } } }))]
+#[case::yield_min_documents("crawl.yield.min_documents", json!({ "crawl": { "yield": { "min_documents": 1 } } }))]
+#[case::yield_normalize_url("crawl.yield.normalize_url", json!({ "crawl": { "yield": { "normalize_url": "strip_query" } } }))]
+#[case::yield_output("crawl.yield.output", json!({ "crawl": { "yield": { "output": "documents" } } }))]
 #[case::plugins("plugins", json!({ "plugins": { "kettle": { "settings": { "depth": 1 } } } }))]
 #[case::warc_enabled("warc.enabled", json!({ "warc": { "enabled": true } }))]
 #[case::warc_compression("warc.compression", json!({ "warc": { "compression": "none" } }))]

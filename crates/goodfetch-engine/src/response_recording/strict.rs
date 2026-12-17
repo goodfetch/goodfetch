@@ -35,7 +35,6 @@ use goodfetch_protocol::page::access_mode::IDENTIFIED_SIGNING_KEY;
 use goodfetch_protocol::page::browser_host::BROWSER_HOST;
 use goodfetch_protocol::page::proxy::{PROXY_PROVIDER, PROXY_PROVIDERS, PROXY_SERVER};
 use goodfetch_protocol::plugin::hook::HOOKS;
-use goodfetch_protocol::plugin::index::PLUGIN_INDEX_URL;
 use goodfetch_protocol::plugin::kinds::{BROWSER_BACKEND, CHALLENGE_SOLVER, SEARCH_PROVIDER};
 use goodfetch_protocol::plugin::settings::PLUGINS;
 use goodfetch_protocol::plugin::{Grant, NetworkLevel, PluginKindName};
@@ -80,6 +79,10 @@ const CRAWL_SYNDICATION_WEBSUB_MODE_NAME: &str = "crawl.syndication.websub.mode"
 const FETCH_BACKEND_NAME: &str = "fetch.backend";
 const PAID_FETCH_CHAIN_RPC_ENDPOINTS_NAME: &str = "paid_fetch.chain_rpc_endpoints";
 const PAID_FETCH_DOMAINS_NAME: &str = "paid_fetch.domains";
+/// Checked by name so `strict_replay` guards `plugin.index.url` without
+/// counting as a product reader while `plugin_index_refresh` is marked unbuilt
+/// (ADR 0083).
+const PLUGIN_INDEX_URL_NAME: &str = "plugin.index.url";
 const SESSION_POOL_SOURCES_NAME: &str = "session.pool.sources";
 const SINKS_NAME: &str = "sinks";
 
@@ -583,7 +586,6 @@ const FINGERPRINT_SETTINGS: &[&Setting] = &[
     &BROWSER_MIRROR,
     &BROWSER_HOST,
     &BROWSER_BACKEND,
-    &PLUGIN_INDEX_URL,
     &PROXY_SERVER,
     &PROXY_PROVIDER,
     &PROXY_PROVIDERS,
@@ -619,12 +621,13 @@ const FINGERPRINT_SETTINGS: &[&Setting] = &[
     &CHECKPOINT_OBJECT_STORAGE_AZ_SAS_TOKEN,
 ];
 
-/// Foxhound setting names hashed into [`restrictions_fingerprint`].
+/// Foxhound and unbuilt setting names hashed into [`restrictions_fingerprint`].
 const FINGERPRINT_NAMED_SETTINGS: &[&str] = &[
     SINKS_NAME,
     SESSION_POOL_SOURCES_NAME,
     PAID_FETCH_DOMAINS_NAME,
     PAID_FETCH_CHAIN_RPC_ENDPOINTS_NAME,
+    PLUGIN_INDEX_URL_NAME,
     FETCH_BACKEND_NAME,
     CRAWL_SYNDICATION_WEBSUB_MODE_NAME,
 ];
@@ -779,11 +782,21 @@ fn reject_non_default_configured(
     fix: &str,
     message: impl Into<String>,
 ) -> Result<(), CallError> {
+    reject_non_default_configured_named(resolved, setting.name, service, fix, message)
+}
+
+fn reject_non_default_configured_named(
+    resolved: &Resolved,
+    name: &str,
+    service: &str,
+    fix: &str,
+    message: impl Into<String>,
+) -> Result<(), CallError> {
     if resolved
-        .effective(setting)
+        .effective_named(name)
         .is_some_and(|effective| effective.layer != SettingsLayer::Default)
     {
-        return Err(refuse_setting(resolved, setting, service, fix, message));
+        return Err(refuse_setting_named(resolved, name, service, fix, message));
     }
     Ok(())
 }

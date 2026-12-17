@@ -175,3 +175,20 @@ fn a_retry_after_detail_names_the_time_the_site_asked_for() {
         ("2026-10-21T07:27:30Z".to_owned(), Some(asked), None)
     );
 }
+
+/// `MAX_WAIT` stays safely below `i64::MAX` nanoseconds (~292 years), so it
+/// fits without overflow on both `i64`-ns and macOS x86_64 `u64`-ns `Instant`
+/// representations while staying strictly above 100 years (ADR 0118; #4851).
+#[test]
+fn max_wait_fits_safely_in_signed_and_unsigned_64bit_nanoseconds() {
+    assert!(
+        super::MAX_WAIT.as_nanos() < u128::from(i64::MAX as u64),
+        "MAX_WAIT ({:?}) must stay below i64::MAX ns",
+        super::MAX_WAIT
+    );
+    assert!(
+        super::MAX_WAIT > Duration::from_hours(876_000),
+        "MAX_WAIT ({:?}) must remain above 100 years",
+        super::MAX_WAIT
+    );
+}

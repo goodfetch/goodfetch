@@ -1857,3 +1857,267 @@ fn ended_saturates_extreme_retry_after_without_panicking() {
         admission.close().await;
     });
 }
+
+/// Under `politeness.sharing: "run"` (`OwnPoliteness`, `concurrency: 1`), when
+/// `a1` on `a.test` redirects to `b.test` (`release_lead_permit("a1", "a.test")`),
+/// queued `b1` on `b.test` hits `Taken::Wait(None)` (parked in `shared.waiting`
+/// + `Held::Concurrency`), and `a1` later settles `Ended::Done` on `b.test`,
+/// `b1` wakes immediately at `now` without waiting for `reclaim_check`
+/// (Spec #4754 / #4851).
+#[test]
+fn own_politeness_release_lead_permit_cross_domain_done_wakes_target_waiter_immediately() {
+    use std::collections::{BTreeMap, VecDeque};
+
+    use goodfetch_protocol::settings::SettingsLayer;
+    use serde_json::json;
+
+    use crate::politeness::PolitenessOptions;
+    use crate::settings::Values;
+
+    let read = |value: serde_json::Value| {
+        let map = value.as_object().unwrap().clone();
+        Values::read(SettingsLayer::Run, &map, Product::Collie).unwrap()
+    };
+    let cap_one = resolve(
+        &Layers {
+            run: read(json!({ "politeness": { "proxy": { "concurrency": 1 } } })),
+            ..Layers::default()
+        },
+        Product::Collie,
+        Product::Collie,
+    )
+    .unwrap();
+
+    on_the_runtime(async |_owner| {
+        let (politeness, own) = Politeness::own(&PolitenessOptions::default());
+        let holder = Holder {
+            run_id: "run-own-cross".to_owned(),
+            epoch: 1,
+            run_folder: std::path::PathBuf::new(),
+            delegates: false,
+        };
+        let gate = DynamicGate {
+            waiting: VecDeque::from([("a1", "a.test"), ("b1", "b.test")]),
+            held: BTreeMap::new(),
+        };
+        let mut admission = Admission::new(Box::new(gate), &cap_one).sharing(
+            (politeness.clone(), Some(own)),
+            holder.clone(),
+            Clock::system(),
+            &cap_one,
+        );
+        let now = Instant::now();
+        // a1 takes the sole lead permit on a.test.
+        let a1 = admission.admit(now).await.expect("a1 admits");
+        // Redirect from a.test -> b.test releases a1's lead permit on a.test.
+        admission.release_lead_permit(&a1.id, "a.test").await;
+        // Hop 1 acquires a direct permit on b.test while a1 is still in flight.
+        let hop_rule = SharedRule::new(ConfigurableRule(Some(1)));
+        let take_hop = politeness.take("b.test", &holder, hop_rule.clone(), SystemTime::UNIX_EPOCH);
+        tokio::pin!(take_hop);
+        let taken = loop {
+            tokio::select! {
+                res = &mut take_hop => break res.unwrap(),
+                () = admission.serve_politeness() => {}
+            }
+        };
+        let Taken::Granted(hop_permit) = taken else {
+            panic!("hop 1 must take b.test permit");
+        };
+        // While hop 1 holds b.test's sole permit, b1 tries to admit and gets
+        // parked in `shared.waiting` + `Held::Concurrency`.
+        assert!(
+            admission.admit(now).await.is_none(),
+            "b1 must be held while hop 1 holds b.test permit"
+        );
+        assert!(
+            admission.ready_at(now).is_some_and(|at| at > now),
+            "b1 must be parked past now while hop 1 holds b.test permit"
+        );
+        // Hop 1 finishes and returns its b.test permit (OwnPoliteness emits no wake).
+        let give_back_hop =
+            politeness.give_back(hop_permit, hop_rule, Ending::Done, SystemTime::UNIX_EPOCH);
+        tokio::pin!(give_back_hop);
+        let _ = loop {
+            tokio::select! {
+                res = &mut give_back_hop => break res.unwrap(),
+                () = admission.serve_politeness() => {}
+            }
+        };
+        // a1 settles Ended::Done with effective_key = Some("b.test"): Admission
+        // must wake b.test immediately at `now`.
+        admission
+            .ended(&a1.id, "a.test", Some("b.test"), now, Ended::Done)
+            .await;
+        assert_eq!(
+            admission.ready_at(now),
+            Some(now),
+            "b1 must wake immediately at now after cross-domain Ended::Done"
+        );
+        let b1 = admission
+            .admit(now)
+            .await
+            .expect("b1 must admit immediately at now");
+        assert_eq!(b1.id, "b1");
+        admission.close().await;
+    });
+}
+
+/// Far-future `Taken::Wait(Some((until, Hold::BackOff)))` returned by shared
+/// Politeness saturates cleanly in `Admission::admit`, `Admission::permit`,
+/// and `SecondCopies::take` without panicking on `Instant` overflow (#4851).
+#[test]
+fn far_future_taken_wait_saturates_in_admit_permit_and_second_copies() {
+    use std::collections::{BTreeMap, VecDeque};
+
+    struct FarFutureRule(SystemTime);
+    impl PermitRule for FarFutureRule {
+        type State = Stateless;
+        fn reads(&self, _: Step) {}
+        fn concurrency(&self) -> Option<u64> {
+            Some(1)
+        }
+        fn admit(&self, _: &Stateless, _: u64, _: SystemTime) -> Verdict {
+            Verdict::Until(self.0, Hold::BackOff)
+        }
+        fn started(&self, _: &mut Stateless, _: SystemTime) {}
+        fn ended(
+            &self,
+            _: &mut Stateless,
+            _: u64,
+            _: Ending,
+            _: SystemTime,
+        ) -> (Option<SystemTime>, ()) {
+            (None, ())
+        }
+    }
+    struct FixedRuleGate {
+        waiting: VecDeque<(&'static str, &'static str)>,
+        held: BTreeMap<String, Instant>,
+        rule: SharedRule,
+    }
+    impl Gate for FixedRuleGate {
+        fn key(&self, url: &str) -> String {
+            url.to_owned()
+        }
+        fn keys(&self) -> Keys {
+            Keys::new(ToOwned::to_owned)
+        }
+        fn bound(&self) -> usize {
+            4
+        }
+        fn enqueue(&mut self, _: Waiting) -> bool {
+            false
+        }
+        fn ready_at(&self, now: Instant) -> Option<Instant> {
+            let (_, key) = self.waiting.front()?;
+            Some(self.held.get(*key).copied().map_or(now, |at| at.max(now)))
+        }
+        fn admit(&mut self, now: Instant) -> Option<Admitted> {
+            let &(id, key) = self.waiting.front()?;
+            if self.held.get(key).is_some_and(|&at| at > now) {
+                return None;
+            }
+            self.waiting.pop_front();
+            Some(Admitted {
+                id: id.to_owned(),
+                key: key.to_owned(),
+                drained: self.waiting.is_empty(),
+                refused_until: None,
+            })
+        }
+        fn next_key(&self, now: Instant) -> Option<String> {
+            let (_, key) = self.waiting.front()?;
+            if self.held.get(*key).is_some_and(|&at| at > now) {
+                return None;
+            }
+            Some((*key).to_owned())
+        }
+        fn waiting_under(&self, key: &str) -> usize {
+            self.waiting.iter().filter(|(_, k)| *k == key).count()
+        }
+        fn hold(&mut self, key: &str, until: Instant, _: Held) {
+            self.held.insert(key.to_owned(), until);
+        }
+        fn wake(&mut self, key: &str) {
+            self.held.remove(key);
+        }
+        fn rule(&self, _: &Resolved) -> Option<SharedRule> {
+            Some(self.rule.clone())
+        }
+        fn ended(&mut self, _: &str, _: Instant, _: Ended) {}
+        fn journal(&mut self, _: SystemTime, _: Instant) -> Option<Journal> {
+            None
+        }
+    }
+
+    let far_wall = SystemTime::UNIX_EPOCH + Duration::from_secs(u64::MAX / 2);
+    let rule = SharedRule::new(FarFutureRule(far_wall));
+
+    on_the_runtime(async |owner| {
+        let politeness = Politeness::in_memory(&PolitenessOptions::default(), owner).unwrap();
+        let settings = resolve(&Layers::default(), Product::Foxhound, Product::Foxhound).unwrap();
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_hours(500_000);
+        let clock = Clock::paused(wall);
+        let holder = Holder {
+            run_id: "run-far-wait".to_owned(),
+            epoch: 1,
+            run_folder: "run-far-wait".into(),
+            delegates: false,
+        };
+        let now = Instant::now();
+
+        // 1. Admission::admit saturates without panicking.
+        let gate_admit = FixedRuleGate {
+            waiting: VecDeque::from([("r1", "far.test")]),
+            held: BTreeMap::new(),
+            rule: rule.clone(),
+        };
+        let mut admit_run = Admission::new(Box::new(gate_admit), &settings).sharing(
+            (politeness.clone(), None),
+            holder.clone(),
+            clock,
+            &settings,
+        );
+        assert!(admit_run.admit(now).await.is_none());
+        assert!(admit_run.ready_at(now).is_some_and(|at| at > now));
+        admit_run.close().await;
+
+        // 2. Admission::permit saturates without panicking.
+        let gate_permit = FixedRuleGate {
+            waiting: VecDeque::from([("r2", "far.test")]),
+            held: BTreeMap::new(),
+            rule: rule.clone(),
+        };
+        let mut permit_run = Admission::new(Box::new(gate_permit), &settings).sharing(
+            (politeness.clone(), None),
+            holder.clone(),
+            clock,
+            &settings,
+        );
+        permit_run.permit_after_hooks();
+        let admitted = permit_run.admit(now).await.expect("r2 admits before hooks");
+        let answer = permit_run.permit(&admitted.id, &admitted.key, now).await;
+        assert!(
+            matches!(answer, PermitAnswer::Wait { until, wakes: None } if until > now),
+            "expected saturated PermitAnswer::Wait, got {answer:?}"
+        );
+        permit_run.close().await;
+
+        // 3. SecondCopies::take saturates without panicking.
+        let second = SecondCopies {
+            shared: Some(BesideShared {
+                politeness,
+                holder,
+                rule,
+                clock,
+            }),
+            rate: Arc::new(Mutex::new(None)),
+        };
+        let room = second.take("far.test", now).await;
+        assert!(
+            matches!(room, Room::Until(until) if until > now),
+            "expected saturated Room::Until, got {room:?}"
+        );
+    });
+}

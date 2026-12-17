@@ -33,9 +33,10 @@ use super::lifecycle::{self, RunEvent};
 use super::slices::Limits;
 use super::writer::{retried, try_lock};
 use super::{
-    Behind, ConnectionId, EndedBy, FromCheckpoint, Gone, Keys, ReopenCheck, Resume, Resumed,
-    RunError, RunParts, Start, StartError, Started, StorageExhausted, UncleanDiscard, Unlocked,
-    applied, critical_among, discard, durability_of, ledger_read_interval, usage_thresholds,
+    Behind, ConnectionId, EndedBy, FromCheckpoint, Gone, Keys, ReopenCheck, ReopenRedeclared,
+    Resume, Resumed, RunError, RunParts, Start, StartError, Started, StorageExhausted,
+    UncleanDiscard, Unlocked, applied, critical_among, discard, durability_of,
+    ledger_read_interval, usage_thresholds,
 };
 use crate::audit::{AuditLog, Origin};
 use crate::checkpoint;
@@ -613,7 +614,7 @@ impl Disk {
         check: ReopenCheck,
         checkpoint: Option<&Path>,
         settings: Option<crate::settings::Resolved>,
-        redeclared: bool,
+        redeclared: ReopenRedeclared,
     ) -> Result<(), RunError> {
         let (run_id, folder) = (&self.run_id, &self.folder);
         let (path, vfs) = match checkpoint {
@@ -1057,7 +1058,7 @@ impl Opening {
         held: &checkpoint::Held,
         checkpoint: Option<FromCheckpoint>,
         settings: Option<crate::settings::Resolved>,
-        redeclared: bool,
+        redeclared: ReopenRedeclared,
     ) -> Result<(File, RunState), RunError> {
         let run_id = self.run_id.clone();
         let lock = self
@@ -1331,7 +1332,7 @@ impl Opening {
         held: &checkpoint::Held,
         checkpoint: Option<FromCheckpoint>,
         settings: Option<crate::settings::Resolved>,
-        redeclared: bool,
+        redeclared: ReopenRedeclared,
         (accept_plugin_change, accepted_by): (&[String], Option<&super::RollbackBy>),
     ) -> Result<(File, RunState), RunError> {
         let accepted = self

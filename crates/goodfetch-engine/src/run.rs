@@ -27,7 +27,9 @@ use goodfetch_protocol::checkpoint::{
     RunResumeParams, SESSION_BOUND_TO_MACHINE, SessionBoundToMachineDetails, WriteSide,
 };
 use goodfetch_protocol::connection::{StoppedBy, WaitedFor};
-use goodfetch_protocol::entries::operations_of;
+use goodfetch_protocol::entries::{
+    STRICT_HTTP_RULE, operations_of, strict_http_browser_required_details,
+};
 use goodfetch_protocol::formats::{Compatibility, Format};
 use goodfetch_protocol::group::{ErasureTarget, LEAD_UNREACHABLE};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
@@ -62,11 +64,12 @@ use goodfetch_protocol::plugin::{PLUGIN_CHANGED, PluginChangedDetails};
 use goodfetch_protocol::secrets::{
     RUN_KEY_MISMATCH, RUN_STATE_KEY_REFERENCE, RunKeyMismatchDetails,
 };
+use goodfetch_protocol::settings::session_source::SessionSource;
 use goodfetch_protocol::settings::{
-    CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, RunOrigin, SETTING_INVALID,
-    SETTING_LOCKED, SETTING_NOT_APPLICABLE, SETTING_UNKNOWN, SettingInvalidDetails,
-    SettingLockedDetails, SettingNotApplicableDetails, SettingUnknownDetails, SettingsLayer,
-    TIMEOUT_CLOSE, TIMEOUT_RUN,
+    CAPABILITY_UNAVAILABLE, CONSENT_HANDLING, CONSENT_ON_WALL, CapabilityUnavailableDetails,
+    RunOrigin, SESSION_SOURCE, SETTING_INVALID, SETTING_LOCKED, SETTING_NOT_APPLICABLE,
+    SETTING_UNKNOWN, SettingInvalidDetails, SettingLockedDetails, SettingNotApplicableDetails,
+    SettingUnknownDetails, SettingsLayer, TIMEOUT_CLOSE, TIMEOUT_RUN,
 };
 
 use crate::call_error::{CallError, named};
@@ -76,9 +79,9 @@ use crate::product::{Identity, Requested};
 use crate::run_identity::RunIdentity;
 use crate::run_state::RunStateError;
 use crate::runs::{
-    Aborter, Behind, EndedBy, FixedSettingChanged, Forwarded, FromCheckpoint, ListError, Resume,
-    Resumed, RollbackBy, RunError, SafeStop, Start, StartError, Started, StopTimeout,
-    StorageExhausted, UnsupportedFolder,
+    Aborter, Behind, EndedBy, FixedSettingChanged, Forwarded, FromCheckpoint, ListError,
+    ReopenRedeclared, Resume, Resumed, RollbackBy, RunError, SafeStop, Start, StartError, Started,
+    StopTimeout, StorageExhausted, UnsupportedFolder,
 };
 use crate::secrets::secret_error;
 use crate::settings::{
@@ -1436,7 +1439,164 @@ async fn open_collie_run_settings(
     let settings = settings.with_unapplied(inherited_unapplied);
     check_run_plugins_in_product(settings.resolved(), run_recipe.as_ref(), context).await?;
     check_run_extractor_known(settings.resolved(), context).await?;
+    refuse_strict_http_run_conflicts(settings.resolved())?;
     Ok(settings)
+}
+
+/// Builds a `browser_required` [`CallError`] for a browser operation refused
+/// because `fetch.strict_http` is enabled on the Run (Spec #4754 / #4850;
+/// ADR 0087).
+#[must_use]
+pub fn strict_http_browser_required(call: &str) -> CallError {
+    let (message, details) = strict_http_browser_required_details(call);
+    CallError::new(STRICT_HTTP_RULE.browser_required, message, &details)
+}
+
+/// Whether `source` requires launching or attaching to a browser.
+#[must_use]
+pub fn source_requires_browser(source: &SessionSource) -> bool {
+    match source {
+        SessionSource::ProfileDirectory { .. }
+        | SessionSource::InstalledBrowser { .. }
+        | SessionSource::RunningBrowser { .. }
+        | SessionSource::CdpUrl { .. } => true,
+        SessionSource::SavedIdentity { .. }
+        | SessionSource::StateFile { .. }
+        | SessionSource::CookieHeader { .. } => false,
+    }
+}
+
+fn strict_http_conflict(
+    key: &str,
+    layer: SettingsLayer,
+    message: String,
+    fix: String,
+) -> CallError {
+    CallError::new(
+        &SETTING_NOT_APPLICABLE,
+        message,
+        &SettingNotApplicableDetails {
+            key: key.to_owned(),
+            layer,
+            fix,
+        },
+    )
+}
+
+/// Rejects any Run-level resolved setting that requires a browser when
+/// `fetch.strict_http` is enabled (Spec #4754 / #4850; ADR 0048). No-op when
+/// `fetch.strict_http` is off (including plain `Product::Collie` Runs).
+///
+/// # Errors
+///
+/// `setting_not_applicable` naming the conflicting setting key.
+pub fn refuse_strict_http_run_conflicts(settings: &Resolved) -> Result<(), CallError> {
+    if !settings.is_strict_http() {
+        return Ok(());
+    }
+    let strict_layer = settings
+        .effective(STRICT_HTTP_RULE.setting)
+        .map_or(SettingsLayer::Run, |effective| effective.layer);
+    let consent = settings.get::<&str>(&CONSENT_HANDLING);
+    if consent != "off" {
+        let layer = settings
+            .effective(&CONSENT_HANDLING)
+            .map_or(strict_layer, |effective| effective.layer);
+        return Err(strict_http_conflict(
+            CONSENT_HANDLING.name,
+            layer,
+            format!(
+                "`fetch.strict_http` prohibits browser work, which conflicts with `consent.handling: {consent}` (the consent prompt runner and wall test require a browser, and strict HTTP never weakens consent policy): set `consent.handling: off` where authorized, or disable `fetch.strict_http`."
+            ),
+            "`consent.handling: off` or `fetch.strict_http: false`".to_owned(),
+        ));
+    }
+    let on_wall = settings.get::<&str>(&CONSENT_ON_WALL);
+    if on_wall != "report" {
+        let layer = settings
+            .effective(&CONSENT_ON_WALL)
+            .map_or(strict_layer, |effective| effective.layer);
+        return Err(strict_http_conflict(
+            CONSENT_ON_WALL.name,
+            layer,
+            format!(
+                "`fetch.strict_http` prohibits browser work, which conflicts with `consent.on_wall: {on_wall}`: set `consent.on_wall: report` or disable `fetch.strict_http`."
+            ),
+            "`consent.on_wall: report` or `fetch.strict_http: false`".to_owned(),
+        ));
+    }
+    if settings.get::<bool>(STRICT_HTTP_RULE.tier_race) {
+        let layer = settings
+            .effective(STRICT_HTTP_RULE.tier_race)
+            .map_or(strict_layer, |effective| effective.layer);
+        return Err(strict_http_conflict(
+            STRICT_HTTP_RULE.tier_race.name,
+            layer,
+            "`fetch.strict_http` prohibits browser work, which conflicts with `fetch.tier_race: true`: switch `fetch.tier_race` off or disable `fetch.strict_http`.".to_owned(),
+            "`fetch.tier_race: false` or `fetch.strict_http: false`".to_owned(),
+        ));
+    }
+    if settings.get::<bool>(STRICT_HTTP_RULE.light_browser) {
+        let layer = settings
+            .effective(STRICT_HTTP_RULE.light_browser)
+            .map_or(strict_layer, |effective| effective.layer);
+        return Err(strict_http_conflict(
+            STRICT_HTTP_RULE.light_browser.name,
+            layer,
+            "`fetch.strict_http` prohibits browser work, which conflicts with `fetch.light_browser: true`: switch `fetch.light_browser` off or disable `fetch.strict_http`.".to_owned(),
+            "`fetch.light_browser: false` or `fetch.strict_http: false`".to_owned(),
+        ));
+    }
+    if let Some(effective) = settings.effective(STRICT_HTTP_RULE.tier)
+        && let Some(tier) = effective.value.as_str()
+        && tier != "auto"
+        && tier != "http"
+    {
+        return Err(strict_http_conflict(
+            STRICT_HTTP_RULE.tier.name,
+            effective.layer,
+            format!(
+                "`fetch.strict_http` prohibits browser work, which conflicts with the Run's `fetch.tier: {tier}`: set `fetch.tier` to `http` or `auto`, or disable `fetch.strict_http`."
+            ),
+            "`fetch.tier: http` or `fetch.strict_http: false`".to_owned(),
+        ));
+    }
+    if settings.get::<&str>(STRICT_HTTP_RULE.http_from) == "browser" {
+        let layer = settings
+            .effective(STRICT_HTTP_RULE.http_from)
+            .map_or(strict_layer, |effective| effective.layer);
+        return Err(strict_http_conflict(
+            STRICT_HTTP_RULE.http_from.name,
+            layer,
+            "`fetch.strict_http` prohibits browser work, which conflicts with `fetch.http_from: browser`: leave `fetch.http_from` at `learned`/`transport` or disable `fetch.strict_http`.".to_owned(),
+            "`fetch.http_from: learned` or `fetch.strict_http: false`".to_owned(),
+        ));
+    }
+    if let Some(effective) = settings.effective(&SESSION_SOURCE)
+        && let Ok(Some(source)) =
+            serde_json::from_value::<Option<SessionSource>>(effective.value.clone())
+        && source_requires_browser(&source)
+    {
+        return Err(strict_http_conflict(
+            SESSION_SOURCE.name,
+            effective.layer,
+            "`fetch.strict_http` prohibits browser work, which conflicts with a browser-backed `session.source`: unset `session.source` or disable `fetch.strict_http`.".to_owned(),
+            "`fetch.strict_http: false` or remove the browser `session.source`".to_owned(),
+        ));
+    }
+    if let Some(effective) = settings.effective(STRICT_HTTP_RULE.pool_sources)
+        && let Ok(sources) = serde_json::from_value::<Vec<SessionSource>>(effective.value.clone())
+        && sources.iter().any(source_requires_browser)
+    {
+        return Err(strict_http_conflict(
+            STRICT_HTTP_RULE.pool_sources.name,
+            effective.layer,
+            "`fetch.strict_http` prohibits browser work, which conflicts with a browser-backed entry in `session.pool.sources`: remove browser sources or disable `fetch.strict_http`.".to_owned(),
+            "`fetch.strict_http: false` or remove the browser `session.pool.sources` entry"
+                .to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarted, CallError> {
@@ -1520,7 +1680,7 @@ async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarte
                 settings,
                 timeout,
                 ResumeSource::Start {
-                    redeclared: true,
+                    redeclared: ReopenRedeclared::ALL,
                     detached: false,
                 },
                 params.accept_plugin_change,
@@ -2220,6 +2380,7 @@ async fn resume_with_recipe(
     let settings = settings.with_unapplied(inherited_unapplied);
     check_run_plugins_in_product(settings.resolved(), recorded_recipe.as_ref(), &context).await?;
     crate::response_limits::check_analysis_budget(settings.resolved())?;
+    refuse_strict_http_run_conflicts(settings.resolved())?;
     let preverified_recording = match recorded_recording.as_ref() {
         Some(recording_val) => {
             verify_strict_replay_resume(
@@ -2264,12 +2425,12 @@ async fn resume_with_recipe(
 pub enum ResumeSource {
     /// `run.resume`: runs `reopen_check` and restores any persisted recording.
     Resume,
-    /// `run.start` or `crawl.start`: owns its own recording; skips
-    /// `reopen_check` only when `redeclared` is `true`, and detaches the
-    /// resumed Run from its Connection when `detached` is `true`.
+    /// `run.start` or `crawl.start`: owns its own recording; skips individual
+    /// persisted checks in `reopen_check` according to `redeclared`, and
+    /// detaches the resumed Run from its Connection when `detached` is `true`.
     Start {
-        /// Whether this start redeclared what `reopen_check` guards.
-        redeclared: bool,
+        /// Which persisted declarations this start redeclared.
+        redeclared: ReopenRedeclared,
         /// Whether the resumed Run outlives the Connection that started it.
         detached: bool,
     },
@@ -2325,7 +2486,7 @@ async fn resume_run_with_recording(
     preverified_recording: Option<crate::response_recording::Replayed>,
 ) -> Result<RunStarted, CallError> {
     let (redeclared, detached) = match source {
-        ResumeSource::Resume => (false, false),
+        ResumeSource::Resume => (ReopenRedeclared::NONE, false),
         ResumeSource::Start {
             redeclared,
             detached,

@@ -499,13 +499,51 @@ pub struct Driving {
     pub reopen_check: Option<ReopenCheck>,
 }
 
+/// Which persisted Run declarations a start under the Run's ID redeclared
+/// before reopening (ADR 0104's notes of #2912 and #3541; Spec #4754 / #4850).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReopenRedeclared {
+    /// Whether the start redeclared Hooks (skips `hooks::undeclared`).
+    pub hooks: bool,
+    /// Whether the start redeclared Labels (skips persisted-Label checks in
+    /// `reopen_check`; the start already validated its new Labels).
+    pub labels: bool,
+}
+
+impl ReopenRedeclared {
+    /// Neither Hooks nor Labels were redeclared (e.g. `run.resume`).
+    pub const NONE: Self = Self {
+        hooks: false,
+        labels: false,
+    };
+
+    /// Both Hooks and Labels were redeclared.
+    pub const ALL: Self = Self {
+        hooks: true,
+        labels: true,
+    };
+
+    /// Sets both `hooks` and `labels` to `redeclared`.
+    #[must_use]
+    pub const fn all(redeclared: bool) -> Self {
+        Self {
+            hooks: redeclared,
+            labels: redeclared,
+        }
+    }
+}
+
 /// A kind's check of a reopen on the run file or Checkpoint the Run `RunId`
 /// would reopen from, given the resumed Run's resolved `settings` (if any) and
-/// whether a start under its ID `redeclared` what its program holds: the error
-/// it answers refuses the reopen, before anything is done (ADR 0104's note of
-/// #2912; Spec #4754 / #4850).
-pub type ReopenCheck =
-    fn(&Connection, &RunId, Option<&Resolved>, bool) -> rusqlite::Result<Result<(), CallError>>;
+/// which declarations a start under its ID `redeclared`: the error it answers
+/// refuses the reopen, before anything is done (ADR 0104's note of #2912;
+/// Spec #4754 / #4850).
+pub type ReopenCheck = fn(
+    &Connection,
+    &RunId,
+    Option<&Resolved>,
+    ReopenRedeclared,
+) -> rusqlite::Result<Result<(), CallError>>;
 
 impl Default for Driving {
     fn default() -> Self {
@@ -577,10 +615,9 @@ pub struct Resume {
     /// `RetryFailed`, which also returns a `finished` Run to `running`,
     /// rather than a resume (ADR 0102).
     pub retry_failed: bool,
-    /// Whether a start under its ID declared again what its program holds,
-    /// so its kind's [`Driving::reopen_check`] is not run: a start's
-    /// resume, or `run.retry_failed` after one.
-    pub redeclared: bool,
+    /// Which persisted Run declarations a start under its ID declared again
+    /// before reopening: a start's resume, or `run.retry_failed` after one.
+    pub redeclared: ReopenRedeclared,
     /// Whether the resumed Run outlives the Connection that resumed it
     /// (ADR 0102): its start checked that nothing in the program serves it.
     pub detached: bool,

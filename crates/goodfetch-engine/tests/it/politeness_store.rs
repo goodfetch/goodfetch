@@ -3749,7 +3749,7 @@ fn non_delegated_record_ending_preserves_preexisting_remote_ready_at_and_ceiling
         let returned = politeness_a
             .record_ending(
                 "answering.test",
-                rule,
+                rule.clone(),
                 Ending::TooManyRequests(Some(now + Duration::from_secs(2))),
                 now,
             )
@@ -3765,6 +3765,67 @@ fn non_delegated_record_ending_preserves_preexisting_remote_ready_at_and_ceiling
         let saved: ReadyCeiling = serde_json::from_slice(&saved_bytes).unwrap();
         assert_eq!(saved.ready_at_ms, Some(remote_hold_ms));
         assert_eq!(saved.ceiling, Some(1));
+
+        // Now expire/delete the remote state in Valkey while Engine A still has
+        // stale `ready_at = 20m, ceiling = 1` cached in `self.tables`. Recording
+        // a fresh 5s Retry-After must clear the stale local entry on `Ok(None)`
+        // rather than reusing the expired 20m hold and ceiling 1 (F6, #4851).
+        let client = redis::Client::open(valkey.url()).unwrap();
+        let mut conn = client.get_multiplexed_async_connection().await.unwrap();
+        let keys: Vec<String> = redis::cmd("KEYS")
+            .arg("*ready_ceiling*")
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        assert!(!keys.is_empty(), "expected remote ready_ceiling key");
+        let _: i64 = redis::cmd("DEL")
+            .arg(&keys)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        assert!(
+            store_b
+                .load_state("answering.test", "ready_ceiling")
+                .await
+                .unwrap()
+                .is_none(),
+            "remote state must be absent after expiry/deletion"
+        );
+
+        let short_hold = now + Duration::from_secs(5);
+        let short_hold_ms = u64::try_from(
+            short_hold
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap();
+        let returned_after_expiry = politeness_a
+            .record_ending(
+                "answering.test",
+                rule,
+                Ending::TooManyRequests(Some(short_hold)),
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            returned_after_expiry,
+            Some(short_hold),
+            "expired remote state must clear stale local 20m hold"
+        );
+        let saved_after_expiry = store_b
+            .load_state("answering.test", "ready_ceiling")
+            .await
+            .unwrap()
+            .expect("fresh state must be saved after expiry");
+        let saved_fresh: ReadyCeiling = serde_json::from_slice(&saved_after_expiry).unwrap();
+        assert_eq!(saved_fresh.ready_at_ms, Some(short_hold_ms));
+        assert_eq!(
+            saved_fresh.ceiling,
+            Some(4),
+            "expired remote state must reset ceiling from default 8 -> 4 instead of keeping stale 1"
+        );
 
         owner.stop().await;
     });

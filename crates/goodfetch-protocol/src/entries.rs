@@ -253,6 +253,60 @@ pub const ANALYSIS_BUDGET_RULE: AnalysisBudgetRule = AnalysisBudgetRule {
     max_body_size: &response_limits::NETWORK_MAX_BODY_SIZE,
 };
 
+/// Settings and error definition governing `fetch.strict_http` (Spec #4754 /
+/// #4850; ADR 0048), exposed here so core engine and page crates enforce
+/// strict HTTP without naming the `foxhound` module (ADR 0087).
+#[derive(Clone, Copy)]
+pub struct StrictHttpRule {
+    /// `fetch.strict_http`.
+    pub setting: &'static Setting,
+    /// `fetch.tier`.
+    pub tier: &'static Setting,
+    /// `fetch.tier_race`.
+    pub tier_race: &'static Setting,
+    /// `fetch.light_browser`.
+    pub light_browser: &'static Setting,
+    /// `fetch.http_from`.
+    pub http_from: &'static Setting,
+    /// `session.pool.sources`.
+    pub pool_sources: &'static Setting,
+    /// `browser_required`.
+    pub browser_required: &'static ErrorCodeDefinition,
+}
+
+/// The strict HTTP rule shared between core engine/page crates and Foxhound.
+pub const STRICT_HTTP_RULE: StrictHttpRule = StrictHttpRule {
+    setting: &foxhound::fetch::FETCH_STRICT_HTTP,
+    tier: &foxhound::fetch::FETCH_TIER,
+    tier_race: &foxhound::fetch::FETCH_TIER_RACE,
+    light_browser: &foxhound::fetch::FETCH_LIGHT_BROWSER,
+    http_from: &foxhound::fetch::FETCH_HTTP_FROM,
+    pool_sources: &foxhound::session_pool::SESSION_POOL_SOURCES,
+    browser_required: &foxhound::fetch::BROWSER_REQUIRED,
+};
+
+/// Message and serialized [`foxhound::fetch::BrowserRequiredDetails`] for a
+/// browser call refused by `fetch.strict_http` (Spec #4754 / #4850; ADR 0087).
+///
+/// Built inside `goodfetch-protocol` so schema derivation stays compile-time
+/// checked without core crates naming `goodfetch_protocol::foxhound`.
+#[must_use]
+pub fn strict_http_browser_required_details(call: &str) -> (String, Value) {
+    let details = foxhound::fetch::BrowserRequiredDetails {
+        key: foxhound::fetch::FETCH_STRICT_HTTP.name.to_owned(),
+        tier: foxhound::fetch::FetchTier::Http,
+        label: None,
+        call: call.to_owned(),
+        fix: "`fetch.strict_http: false` with `fetch.tier: auto` or `fetch.tier: browser`"
+            .to_owned(),
+    };
+    let message = format!(
+        "`fetch.strict_http` prohibits browser work for `{call}`; disable `fetch.strict_http` to allow browser sessions and pages."
+    );
+    let value = serde_json::to_value(details).unwrap_or_else(|_| json!({}));
+    (message, value)
+}
+
 /// The operations of `product`'s catalog: Collie's own for Collie, every
 /// operation for Foxhound, which contains Collie.
 pub fn operations_of(product: Product) -> impl Iterator<Item = &'static Operation> {

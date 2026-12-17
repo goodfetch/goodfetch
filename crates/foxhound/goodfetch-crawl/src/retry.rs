@@ -188,7 +188,7 @@ where
             timeout: settings.resolved().get(&TIMEOUT_RUN),
             settings: Some(settings.clone()),
             retry_failed: true,
-            redeclared: claim.is_some(),
+            redeclared: goodfetch_engine::runs::ReopenRedeclared::all(claim.is_some()),
             detached: false,
             accept_plugin_change: Vec::new(),
             accepted_by: None,

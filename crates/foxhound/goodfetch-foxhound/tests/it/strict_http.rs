@@ -1030,3 +1030,432 @@ fn strict_http_rejects_conflicts_on_run_resume_and_run_retry_failed() {
 
     let _ = engine.finish();
 }
+
+fn assert_strict_http_browser_required(reply: &Value, expected_call: &str) {
+    assert_eq!(
+        reply["error"]["data"]["code"], "browser_required",
+        "{expected_call}: {reply}"
+    );
+    assert_eq!(
+        reply["error"]["data"]["key"], "fetch.strict_http",
+        "{expected_call}: {reply}"
+    );
+    assert_eq!(
+        reply["error"]["data"]["tier"], "http",
+        "{expected_call}: {reply}"
+    );
+    assert_eq!(
+        reply["error"]["data"]["call"], expected_call,
+        "{expected_call}: {reply}"
+    );
+}
+
+/// On a live `fetch.strict_http: true` crawl Run — both inside a crawl handler
+/// and from an external call holding `run_id`, with empty
+/// `GOODFETCH_BROWSERS_PATH` and with `browser.host` configured — `run.new_page`,
+/// `run.new_session`, and `run.borrow` all fail closed with `browser_required`
+/// naming `fetch.strict_http` and make zero browser downloads, probes,
+/// launches, or `browser.host` dials (Spec #4754 / #4850; F2).
+#[test]
+fn strict_http_refuses_browser_run_operations_inside_handler_and_externally_and_with_browser_host()
+{
+    let fixture = StrictHttpFixture::start();
+    let env = TestEnv::new();
+    let empty_browsers = env.folder().join("empty-browsers");
+    std::fs::create_dir(&empty_browsers).unwrap();
+    let token_file = env.folder().join("browser-host.token");
+    std::fs::write(&token_file, "test-secret-token").unwrap();
+
+    // Sentinel TCP listener configured as `browser.host`: any dial increments
+    // `host_dials` and fails the assertion.
+    let host_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    host_listener.set_nonblocking(true).unwrap();
+    let host_addr = host_listener.local_addr().unwrap().to_string();
+    let host_dials = Arc::new(AtomicUsize::new(0));
+    let host_stop = Arc::new(AtomicBool::new(false));
+    let dials_bg = Arc::clone(&host_dials);
+    let stop_bg = Arc::clone(&host_stop);
+    let host_thread = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Acquire) {
+            if let Ok((_stream, _)) = host_listener.accept() {
+                dials_bg.fetch_add(1, Ordering::AcqRel);
+            } else {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    });
+
+    let mut engine = attached_with(&env, Some(Duration::from_secs(30)), |cmd| {
+        cmd.env(BROWSERS_PATH_VARIABLE, &empty_browsers);
+    });
+    let settings = base_strict_settings(json!({
+        "browser": {
+            "host": {
+                "address": host_addr,
+                "token_file": token_file.display().to_string(),
+                "mode": "hosted",
+            }
+        }
+    }));
+
+    let run_id = "strict-browser-ops-crawl";
+    let started = engine.call(
+        "start",
+        "crawl.start",
+        &json!({
+            "run_id": run_id,
+            "seeds": [{ "url": fixture.url("/ops-1"), "label": "page" }],
+            "labels": { "page": {} },
+            "settings": settings,
+        }),
+        &mut |_| None,
+    );
+    assert!(started.get("result").is_some(), "{started}");
+
+    // 1. Inside the crawl handler (`crawl_request.handle`), every browser
+    //    Run operation must fail closed with `browser_required`.
+    let request = loop {
+        let msg = engine.next().expect("expected crawl_request.handle");
+        if msg.get("method").and_then(Value::as_str) == Some("crawl_request.handle") {
+            break msg;
+        }
+    };
+    let in_handler_new_page = engine.call(
+        "in-handler-new-page",
+        "run.new_page",
+        &json!({ "run_id": run_id }),
+        &mut |_| None,
+    );
+    assert_strict_http_browser_required(&in_handler_new_page, "run.new_page");
+
+    let in_handler_new_session = engine.call(
+        "in-handler-new-session",
+        "run.new_session",
+        &json!({ "run_id": run_id }),
+        &mut |_| None,
+    );
+    assert_strict_http_browser_required(&in_handler_new_session, "run.new_session");
+
+    let in_handler_borrow = engine.call(
+        "in-handler-borrow",
+        "run.borrow",
+        &json!({ "run_id": run_id, "browser": "chromium" }),
+        &mut |_| None,
+    );
+    assert_strict_http_browser_required(&in_handler_borrow, "run.borrow");
+
+    // Reply to the handler cleanly, then verify external calls while the Run
+    // is still live (or paused/resumed) also fail closed.
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": request["id"],
+        "result": {},
+    }));
+    let finished = engine.call(
+        "finish",
+        "run.finish",
+        &json!({ "run_id": run_id }),
+        &mut |_| None,
+    );
+    assert_eq!(finished["result"]["lifecycle"], "finished", "{finished}");
+
+    // 2. External client holding `run_id` of a live `fetch.strict_http: true`
+    //    Run (no handler in flight) with `browser.host` configured.
+    let ext_run_id = "strict-browser-ops-external";
+    let ext_started = engine.call(
+        "start-ext",
+        "run.start",
+        &json!({
+            "run_id": ext_run_id,
+            "recipe": {
+                "version": "0.1",
+                "name": "strict-ext-recipe",
+                "product": "foxhound",
+                "entry": { "program": "main.ts" },
+                "runtime": "node",
+            },
+            "settings": settings,
+        }),
+        &mut |_| None,
+    );
+    assert!(ext_started.get("result").is_some(), "{ext_started}");
+
+    let ext_new_page = engine.call(
+        "ext-new-page",
+        "run.new_page",
+        &json!({ "run_id": ext_run_id }),
+        &mut |_| None,
+    );
+    assert_strict_http_browser_required(&ext_new_page, "run.new_page");
+
+    let ext_new_session = engine.call(
+        "ext-new-session",
+        "run.new_session",
+        &json!({ "run_id": ext_run_id }),
+        &mut |_| None,
+    );
+    assert_strict_http_browser_required(&ext_new_session, "run.new_session");
+
+    let ext_borrow = engine.call(
+        "ext-borrow",
+        "run.borrow",
+        &json!({ "run_id": ext_run_id, "browser": "chromium" }),
+        &mut |_| None,
+    );
+    assert_strict_http_browser_required(&ext_borrow, "run.borrow");
+
+    let ext_finished = engine.call(
+        "finish-ext",
+        "run.finish",
+        &json!({ "run_id": ext_run_id }),
+        &mut |_| None,
+    );
+    assert_eq!(
+        ext_finished["result"]["lifecycle"], "finished",
+        "{ext_finished}"
+    );
+
+    host_stop.store(true, Ordering::Release);
+    let _ = host_thread.join();
+    assert_eq!(
+        host_dials.load(Ordering::Acquire),
+        0,
+        "fetch.strict_http must never dial browser.host"
+    );
+    assert!(
+        std::fs::read_dir(&empty_browsers).unwrap().next().is_none(),
+        "fetch.strict_http must leave GOODFETCH_BROWSERS_PATH untouched"
+    );
+
+    let _ = engine.finish();
+}
+
+/// Foxhound-recipe `run.start` and `run.resume` validate `fetch.strict_http`
+/// conflicts (`consent.handling`) before opening, and once started with
+/// `consent.handling: "off"`, refuse `run.new_page`, `run.new_session`, and
+/// `run.borrow` with `browser_required` naming `fetch.strict_http`
+/// (Spec #4754 / #4850; F3).
+#[test]
+fn strict_http_foxhound_recipe_run_start_and_resume_enforce_conflicts_and_refuse_browser_ops() {
+    let env = TestEnv::new();
+    let empty_browsers = env.folder().join("empty-browsers");
+    std::fs::create_dir(&empty_browsers).unwrap();
+    let mut engine = attached_with(&env, Some(Duration::from_secs(30)), |cmd| {
+        cmd.env(BROWSERS_PATH_VARIABLE, &empty_browsers);
+    });
+
+    let recipe = json!({
+        "version": "0.1",
+        "name": "foxhound-strict-recipe",
+        "product": "foxhound",
+        "entry": { "program": "main.ts" },
+        "runtime": "node",
+    });
+
+    // 1. Conflicting default `consent.handling` is rejected at `run.start`.
+    let start_conflict = engine.call(
+        "recipe-start-conflict",
+        "run.start",
+        &json!({
+            "run_id": "strict-recipe-conflict",
+            "recipe": recipe,
+            "settings": {
+                "fetch": { "strict_http": true },
+            },
+        }),
+        &mut |_| None,
+    );
+    assert_eq!(
+        start_conflict["error"]["data"]["code"], "setting_not_applicable",
+        "{start_conflict}"
+    );
+    assert_eq!(
+        start_conflict["error"]["data"]["key"], "consent.handling",
+        "{start_conflict}"
+    );
+
+    // 2. With `consent.handling: "off"`, `run.start` succeeds and browser
+    //    operations on that `run_id` fail closed with `browser_required`.
+    let run_id = "strict-recipe-ok";
+    let started = engine.call(
+        "recipe-start-ok",
+        "run.start",
+        &json!({
+            "run_id": run_id,
+            "recipe": recipe,
+            "settings": {
+                "fetch": { "strict_http": true },
+                "consent": { "handling": "off" },
+            },
+        }),
+        &mut |_| None,
+    );
+    assert!(started.get("result").is_some(), "{started}");
+
+    for (id, op, params) in [
+        ("r-new-page", "run.new_page", json!({ "run_id": run_id })),
+        (
+            "r-new-session",
+            "run.new_session",
+            json!({ "run_id": run_id }),
+        ),
+        (
+            "r-borrow",
+            "run.borrow",
+            json!({ "run_id": run_id, "browser": "chromium" }),
+        ),
+    ] {
+        let reply = engine.call(id, op, &params, &mut |_| None);
+        assert_strict_http_browser_required(&reply, op);
+    }
+
+    // 3. Pause and verify `run.resume` with conflicting `consent.handling`
+    //    is rejected before reopening.
+    let paused = engine.call(
+        "recipe-pause",
+        "run.pause",
+        &json!({ "run_id": run_id }),
+        &mut |_| None,
+    );
+    assert_eq!(paused["result"]["lifecycle"], "stopped", "{paused}");
+
+    let resume_conflict = engine.call(
+        "recipe-resume-conflict",
+        "run.resume",
+        &json!({
+            "run_id": run_id,
+            "settings": {
+                "fetch": { "strict_http": true },
+            },
+        }),
+        &mut |_| None,
+    );
+    assert_eq!(
+        resume_conflict["error"]["data"]["code"], "setting_not_applicable",
+        "{resume_conflict}"
+    );
+    assert_eq!(
+        resume_conflict["error"]["data"]["key"], "consent.handling",
+        "{resume_conflict}"
+    );
+
+    let resumed = engine.call(
+        "recipe-resume-ok",
+        "run.resume",
+        &json!({
+            "run_id": run_id,
+            "settings": {
+                "fetch": { "strict_http": true },
+                "consent": { "handling": "off" },
+            },
+        }),
+        &mut |_| None,
+    );
+    assert!(resumed.get("result").is_some(), "{resumed}");
+    let finished = engine.call(
+        "recipe-finish",
+        "run.finish",
+        &json!({ "run_id": run_id }),
+        &mut |_| None,
+    );
+    assert_eq!(finished["result"]["lifecycle"], "finished", "{finished}");
+
+    assert!(
+        std::fs::read_dir(&empty_browsers).unwrap().next().is_none(),
+        "Foxhound recipe strict_http Run must never touch GOODFETCH_BROWSERS_PATH"
+    );
+    let _ = engine.finish();
+}
+
+/// Hook-free Checkpoint resume in `crawl.start` validates the newly redeclared
+/// Labels rather than over-refusing stale persisted browser Labels under
+/// `fetch.strict_http: true` (Spec #4754 / #4850; F8).
+#[test]
+fn strict_http_hook_free_checkpoint_resume_validates_new_labels_not_stale_browser_labels() {
+    let fixture = StrictHttpFixture::start();
+    let env = TestEnv::new();
+    let empty_browsers = env.folder().join("empty-browsers");
+    std::fs::create_dir(&empty_browsers).unwrap();
+    let mut engine = attached_with(&env, Some(Duration::from_secs(30)), |cmd| {
+        cmd.env(BROWSERS_PATH_VARIABLE, &empty_browsers);
+    });
+
+    let run_id = "strict-checkpoint-redeclare";
+    let seed_url = fixture.url("/ckpt-1");
+    let started = engine.call(
+        "start-initial",
+        "crawl.start",
+        &json!({
+            "run_id": run_id,
+            "seeds": [{ "url": seed_url, "label": "http_page" }],
+            "labels": {
+                "http_page": { "settings": { "fetch": { "tier": "http" } } },
+                "stale_browser": { "settings": { "fetch": { "tier": "browser" } } },
+            },
+            "settings": {
+                "network": { "resolve": { "strict.example.test": ["127.0.0.1"] } },
+                "egress": { "private_ranges": ["strict.example.test", "127.0.0.1/32"] },
+                "site_preferences": { "respect_robots_txt": false },
+                "fetch": { "tier": "http" },
+                "consent": { "handling": "off" },
+                "crawl": { "retry": { "max": 0 } },
+                "politeness": { "domain": { "delay": 0, "concurrency": 1 } },
+            },
+        }),
+        &mut |_| None,
+    );
+    assert!(started.get("result").is_some(), "{started}");
+    let request = loop {
+        let msg = engine.next().expect("expected crawl_request.handle");
+        if msg.get("method").and_then(Value::as_str) == Some("crawl_request.handle") {
+            break msg;
+        }
+    };
+    let paused = engine.call(
+        "pause-initial",
+        "run.pause",
+        &json!({ "run_id": run_id }),
+        &mut |_| None,
+    );
+    assert_eq!(paused["result"]["lifecycle"], "stopped", "{paused}");
+    let checkpoint_path = paused["result"]["checkpoint"]["path"]
+        .as_str()
+        .expect("run.pause returns checkpoint path")
+        .to_owned();
+    // Reply to the paused handler request if still pending.
+    let _ = request;
+
+    // Resume from the Checkpoint via `crawl.start` (no Hooks) with
+    // `fetch.strict_http: true` and newly redeclared HTTP-only Labels.
+    let resumed = engine.call(
+        "resume-from-ckpt",
+        "crawl.start",
+        &json!({
+            "run_id": run_id,
+            "checkpoint": checkpoint_path,
+            "seeds": [{ "url": seed_url, "label": "http_page" }],
+            "labels": {
+                "http_page": { "settings": { "fetch": { "tier": "http" } } },
+            },
+            "datasets": [],
+            "extraction": {
+                "formats": { "markdown": true },
+                "follow": "none",
+            },
+            "settings": base_strict_settings(json!({})),
+        }),
+        &mut |_| None,
+    );
+    assert!(
+        resumed.get("result").is_some(),
+        "hook-free Checkpoint resume with redeclared HTTP Labels must succeed under strict_http: {resumed}"
+    );
+    let finished = engine.call(
+        "finish-resumed",
+        "run.finish",
+        &json!({ "run_id": run_id }),
+        &mut |_| None,
+    );
+    assert_eq!(finished["result"]["lifecycle"], "finished", "{finished}");
+    let _ = engine.finish();
+}

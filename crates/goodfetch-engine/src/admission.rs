@@ -1039,7 +1039,10 @@ impl Admission {
                     return Some(admitted);
                 }
                 Ok(Taken::Wait(Some((until, hold)))) => {
-                    let until = now + until.duration_since(wall).unwrap_or_default();
+                    let until = crate::retry_after::saturating_add_instant(
+                        now,
+                        until.duration_since(wall).unwrap_or_default(),
+                    );
                     self.gate.hold(&key, until, hold.into());
                 }
                 Ok(Taken::Refused(until)) => {
@@ -1108,7 +1111,10 @@ impl Admission {
                 PermitAnswer::Granted(send_at)
             }
             Ok(Taken::Wait(Some((until, _)))) => PermitAnswer::Wait {
-                until: now + until.duration_since(wall).unwrap_or_default(),
+                until: crate::retry_after::saturating_add_instant(
+                    now,
+                    until.duration_since(wall).unwrap_or_default(),
+                ),
                 wakes: None,
             },
             Ok(Taken::Wait(None)) => PermitAnswer::Wait {
@@ -1267,7 +1273,7 @@ impl Admission {
                 if self.shared.is_some() || unpermitted {
                     self.wake(Some(key));
                 }
-                if unpermitted || !matches!(local, Ended::Done) {
+                if self.shared.is_some() || unpermitted || !matches!(local, Ended::Done) {
                     self.wake(Some(target_key));
                 }
             }
@@ -1484,7 +1490,10 @@ impl SecondCopies {
                 match taken {
                     Ok(Taken::Granted(permit)) => Some(permit),
                     Ok(Taken::Wait(Some((until, _)))) => {
-                        return Room::Until(now + until.duration_since(wall).unwrap_or_default());
+                        return Room::Until(crate::retry_after::saturating_add_instant(
+                            now,
+                            until.duration_since(wall).unwrap_or_default(),
+                        ));
                     }
                     Ok(Taken::Wait(None) | Taken::Refused(_)) => return Room::Full,
                     Err(error) => {

@@ -53,8 +53,8 @@ use goodfetch_engine::run::{
 };
 use goodfetch_engine::run_state::run_row;
 use goodfetch_engine::runs::{
-    CheckpointRead, Driving, EndedBy, FromCheckpoint, Initialize, RunError, Start, StartError,
-    Started,
+    CheckpointRead, Driving, EndedBy, FromCheckpoint, Initialize, ReopenRedeclared, RunError,
+    Start, StartError, Started,
 };
 use goodfetch_engine::settings::{Opening, Resolved, RunSettings};
 use goodfetch_engine::{CallContext, CallError, Contribution, Handler};
@@ -1142,13 +1142,15 @@ fn reopen_check(
     connection: &rusqlite::Connection,
     run_id: &RunId,
     settings: Option<&Resolved>,
-    redeclared: bool,
+    redeclared: ReopenRedeclared,
 ) -> rusqlite::Result<Result<(), CallError>> {
-    if !redeclared && let Err(error) = hooks::undeclared(connection, run_id)? {
+    if !redeclared.hooks
+        && let Err(error) = hooks::undeclared(connection, run_id)?
+    {
         return Ok(Err(error));
     }
     if let Some(settings) = settings {
-        let declared = if redeclared {
+        let declared = if redeclared.labels {
             BTreeMap::new()
         } else {
             labels::read(connection)?
@@ -2759,12 +2761,17 @@ async fn resume_started(args: ResumeStartedArgs<'_>) -> Result<CrawlStarted, Cal
     let pending = redeclared
         .keep_for_resume(&run_id, kept.into_tuple(), hooks, crawls)
         .await;
-    // When resuming from a Checkpoint, skip `Driving::reopen_check` only when
-    // the start kept its declarations AND declared Hooks in code (ADR 0104's
-    // note of #3541): a Checkpoint of a crawl with no Hooks still passes
+    // When resuming from a Checkpoint, skip `hooks::undeclared` only when the
+    // start kept its declarations AND declared Hooks in code (ADR 0104's note
+    // of #3541): a Checkpoint of a crawl with no Hooks still passes
     // `hooks::undeclared`, while a start that declares no Hooks (such as the
-    // CLI) cannot silently bypass a Checkpoint's recorded Hooks.
-    let redeclared_hooks = pending.is_some() && (checkpoint.is_none() || has_hooks);
+    // CLI) cannot silently bypass a Checkpoint's recorded Hooks. Redeclared
+    // Labels were already validated in `build_start_setup`, so skip checking
+    // stale persisted Labels whenever `pending.is_some()` (Spec #4754 / #4850).
+    let redeclared = ReopenRedeclared {
+        hooks: pending.is_some() && (checkpoint.is_none() || has_hooks),
+        labels: pending.is_some(),
+    };
     let from_checkpoint = checkpoint.map(|path| FromCheckpoint {
         path,
         rollback: None,
@@ -2777,7 +2784,7 @@ async fn resume_started(args: ResumeStartedArgs<'_>) -> Result<CrawlStarted, Cal
         settings,
         timeout,
         ResumeSource::Start {
-            redeclared: redeclared_hooks,
+            redeclared,
             detached,
         },
         Vec::new(),

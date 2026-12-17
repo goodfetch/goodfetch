@@ -173,6 +173,14 @@ impl RunIdentity {
         self.0.strict_replay
     }
 
+    /// Whether `fetch.strict_http` is enabled for this Run (Spec #4754 /
+    /// #4850; ADR 0048).
+    #[must_use]
+    pub fn is_strict_http(&self) -> bool {
+        self.settings()
+            .is_some_and(|settings| settings.resolved().is_strict_http())
+    }
+
     /// The runtime's metrics, which what the Run runs records in (ADR
     /// 0050).
     pub fn metrics(&self) -> &Metrics {

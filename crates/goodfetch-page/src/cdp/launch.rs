@@ -248,6 +248,9 @@ pub(crate) async fn is_installed(
     on: &RunIdentity,
     (launcher, home, pins): (&Launcher, &Home, &Pins),
 ) -> bool {
+    if on.is_strict_http() {
+        return false;
+    }
     match launcher {
         Launcher::CdpEndpoint(endpoint) => {
             super::borrowed::validate_loopback_ws(endpoint.url()).is_ok()
@@ -555,6 +558,11 @@ pub(crate) async fn launch(
     ),
     stopping: CancellationToken,
 ) -> Result<Launched, CallError> {
+    if on.is_strict_http() || run.identity.is_strict_http() {
+        return Err(goodfetch_engine::run::strict_http_browser_required(
+            "browser.launch",
+        ));
+    }
     if let Launcher::CdpEndpoint(endpoint) = launcher {
         return launch_cdp_endpoint((run, on), (endpoint, home, pins), window, stopping).await;
     }

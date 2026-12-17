@@ -38,8 +38,9 @@ pub(super) fn domain_ending(
     document: Option<&Document>,
     now: Instant,
     wall: SystemTime,
+    asked: SystemTime,
 ) -> Ended {
-    match failure_ending(answer, now, wall) {
+    match failure_ending(answer, now, wall, asked) {
         Ended::Done => {
             document.map_or(Ended::Done, |document| document_ending(document, now, wall))
         }
@@ -59,7 +60,7 @@ pub(super) fn domain_ending(
 /// 504) backs it off (ADR 0086). The time a failure's `retry_after` names
 /// holds the domain until then (ADR 0118). A proxy's own refusal backs no
 /// domain off.
-fn failure_ending(answer: &Answer, now: Instant, wall: SystemTime) -> Ended {
+fn failure_ending(answer: &Answer, now: Instant, wall: SystemTime, asked_at: SystemTime) -> Ended {
     let failure = match answer {
         Answer::Failed(failure) => failure,
         // robots.txt is the whole origin's file: one that answers 429 or
@@ -75,9 +76,9 @@ fn failure_ending(answer: &Answer, now: Instant, wall: SystemTime) -> Ended {
             Ended::BackOff(asked())
         }
         Why::Unreachable | Why::TimedOut => Ended::BackOff(None),
-        Why::Other => failure
-            .cut_head()
-            .map_or(Ended::Done, |head| cut_head_ending(head, now, wall)),
+        Why::Other => failure.cut_head().map_or(Ended::Done, |head| {
+            cut_head_ending(head, now, wall, asked_at)
+        }),
         Why::Blocked(_)
         | Why::Unavailable(_)
         | Why::PageCheckFailed { .. }
@@ -93,7 +94,12 @@ fn failure_ending(answer: &Answer, now: Instant, wall: SystemTime) -> Ended {
 /// What a cut 429/502/503/504 response head asks of its answering domain,
 /// keeping trusted site backoff and `Retry-After` while ignoring proxy
 /// refusals (ADR 0118; #4851).
-fn cut_head_ending(head: &CutResponseHead, now: Instant, wall: SystemTime) -> Ended {
+fn cut_head_ending(
+    head: &CutResponseHead,
+    now: Instant,
+    wall: SystemTime,
+    asked: SystemTime,
+) -> Ended {
     let met_class = class(Met::Response {
         status: head.status,
         proxy_status: head.proxy_status.as_deref(),
@@ -101,7 +107,7 @@ fn cut_head_ending(head: &CutResponseHead, now: Instant, wall: SystemTime) -> En
     });
     let until = || {
         head.retry_after.as_deref().and_then(|value| {
-            match retry_after::read(value, head.date.as_deref(), wall) {
+            match retry_after::read(value, head.date.as_deref(), asked) {
                 RetryAfter::Until(until) => Some(at(until, now, wall)),
                 RetryAfter::NoWait | RetryAfter::Unparsable => None,
             }

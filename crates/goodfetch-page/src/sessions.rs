@@ -73,7 +73,9 @@ use goodfetch_engine::lease::LeaseCheck;
 use goodfetch_engine::local_addresses::Unavailable;
 use goodfetch_engine::request_signing::{KeyError, RequestSigner};
 use goodfetch_engine::response_cache::Caching;
-use goodfetch_engine::run::{settings_error, settings_error_for_recipe};
+use goodfetch_engine::run::{
+    settings_error, settings_error_for_recipe, strict_http_browser_required,
+};
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_key::Sealed;
 use goodfetch_engine::run_state::{RunStateError, RunStateTables, SecretColumn, run_row};
@@ -97,14 +99,16 @@ use goodfetch_protocol::egress::{EGRESS_LOCAL_ADDRESSES, LocalAddressFailure};
 use goodfetch_protocol::governor::WorkKind;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::access_mode::{IDENTIFIED_SIGNATURE_AGENT, IDENTIFIED_SIGNING_KEY};
+use goodfetch_protocol::page::borrow::RUN_BORROW;
 use goodfetch_protocol::page::proxy::PROXY_PROVIDER;
 use goodfetch_protocol::page::session::{
-    NewSessionParams, SessionOpened, SessionPersistenceStage, SessionRecoveryReport,
-    SessionStateSummary,
+    NewSessionParams, RUN_NEW_SESSION, SESSION_NEW_PAGE, SessionOpened, SessionPersistenceStage,
+    SessionRecoveryReport, SessionStateSummary,
 };
 use goodfetch_protocol::page::{
     ACTION_FORCE, BROWSER_HEADLESS, CONTENT_EXTRACTOR, CONTENT_EXTRACTORS,
-    DEFAULT_TEST_ID_ATTRIBUTE, LOCATOR_TEST_ID_ATTRIBUTE, PageId, PageOpened, SessionId,
+    DEFAULT_TEST_ID_ATTRIBUTE, LOCATOR_TEST_ID_ATTRIBUTE, PageId, PageOpened, RUN_NEW_PAGE,
+    SessionId,
 };
 use goodfetch_protocol::run::{Lifecycle, RUN_ENDED, RUN_NOT_FOUND, RunDetails, RunId};
 use goodfetch_protocol::setting_scopes;
@@ -1916,6 +1920,9 @@ impl Sessions {
     /// Whether a browser can be started for `run` without downloading a
     /// missing build into the Browser cache (ADR 0048; issue 1638).
     pub(crate) async fn browser_available(&self, run: &BrowserRun, context: &CallContext) -> bool {
+        if run.identity.is_strict_http() {
+            return false;
+        }
         let pins = Pins {
             pinned_by: PinnedBy {
                 product: context.identity().product,
@@ -1944,6 +1951,9 @@ impl Sessions {
     ) -> Result<SessionOpened, CallError> {
         self.owner.bind(context.engine().owner().state_owner());
         let run = live(&params.run_id, context).await?;
+        if run.identity.is_strict_http() {
+            return Err(strict_http_browser_required(RUN_NEW_SESSION.name));
+        }
         let own_source = params
             .source
             .as_ref()
@@ -2346,6 +2356,9 @@ impl Sessions {
         context: &CallContext,
     ) -> Result<PageOpened, CallError> {
         let run = live(run_id, context).await?;
+        if run.identity.is_strict_http() {
+            return Err(strict_http_browser_required(RUN_NEW_PAGE.name));
+        }
         let page_own = page_settings(settings, &run, context)?;
         validate_strict_replay_override(&run, &[&page_own], None, context).await?;
         let named = named_source(&run, None, None, context);
@@ -2728,6 +2741,9 @@ impl Sessions {
         context: &CallContext,
     ) -> Result<PageOpened, CallError> {
         let open = self.session(session, context).await?;
+        if open.run.identity.is_strict_http() {
+            return Err(strict_http_browser_required(SESSION_NEW_PAGE.name));
+        }
         if let Some(failed) = open.reopen_failed.get() {
             return Err(failed.clone());
         }
@@ -2862,6 +2878,9 @@ impl Sessions {
         context: &CallContext,
     ) -> Result<SessionId, CallError> {
         let run = live(run_id, context).await?;
+        if run.identity.is_strict_http() {
+            return Err(strict_http_browser_required(RUN_BORROW.name));
+        }
         self.reach(&run, context).await?;
 
         let existing = {
@@ -3374,6 +3393,11 @@ impl Sessions {
         context: &CallContext,
     ) -> Result<Vec<goodfetch_protocol::page::storage::Cookie>, CallError> {
         let open = self.session(session_id, context).await?;
+        if open.run.identity.is_strict_http() {
+            return Err(strict_http_browser_required(
+                goodfetch_protocol::page::storage::SESSION_COOKIES.name,
+            ));
+        }
         open.lend_teardown.wait().await;
         open.life.call().await?;
         if let Some(failed) = open.reopen_failed.get() {
@@ -3392,6 +3416,11 @@ impl Sessions {
         context: &CallContext,
     ) -> Result<(), CallError> {
         let open = self.session(session_id, context).await?;
+        if open.run.identity.is_strict_http() {
+            return Err(strict_http_browser_required(
+                goodfetch_protocol::page::storage::SESSION_ADD_COOKIES.name,
+            ));
+        }
         open.lend_teardown.wait().await;
         open.life.call().await?;
         if let Some(failed) = open.reopen_failed.get() {
@@ -3418,6 +3447,11 @@ impl Sessions {
         F: Fn(&goodfetch_protocol::page::storage::Cookie) -> bool + Sync,
     {
         let open = self.session(session_id, context).await?;
+        if open.run.identity.is_strict_http() {
+            return Err(strict_http_browser_required(
+                goodfetch_protocol::page::storage::SESSION_CLEAR_COOKIES.name,
+            ));
+        }
         open.lend_teardown.wait().await;
         open.life.call().await?;
         if let Some(failed) = open.reopen_failed.get() {
@@ -3451,6 +3485,9 @@ impl Sessions {
         context: &CallContext,
     ) -> Result<bool, CallError> {
         let open = self.session(session_id, context).await?;
+        if open.run.identity.is_strict_http() {
+            return Err(strict_http_browser_required("session.reimport_source"));
+        }
         open.lend_teardown.wait().await;
         open.life.call().await?;
         if let Some(failed) = open.reopen_failed.get() {
@@ -4137,6 +4174,9 @@ impl Sessions {
         context: &CallContext,
     ) -> Result<SessionId, CallError> {
         let run = live(run_id, context).await?;
+        if run.identity.is_strict_http() {
+            return Err(strict_http_browser_required("browser.open_session"));
+        }
         self.reach(&run, context).await?;
         let cell = Arc::clone(
             reached(&mut *self.state.lock().await, &run.identity)?
@@ -6641,16 +6681,26 @@ async fn reopened_session(
         opened_state(state, position, run, context).await?
     };
     let owner = run.identity.owner().child();
-    let (proxy, relay, reopen_failed) = reopened_egress(
-        (run, &owner),
-        &settings,
-        pool,
-        borrowed.as_ref().map(|target| target.source_kind),
-        position,
-        context,
-    )
-    .await;
-    let (reopened_profile, reopen_failed) = if reopened_source.is_profile_directory {
+    let strict_http = run.identity.is_strict_http();
+    let (proxy, relay, reopen_failed) = if strict_http {
+        (
+            None,
+            None,
+            Some(strict_http_browser_required("session.reopen")),
+        )
+    } else {
+        reopened_egress(
+            (run, &owner),
+            &settings,
+            pool,
+            borrowed.as_ref().map(|target| target.source_kind),
+            position,
+            context,
+        )
+        .await
+    };
+    let (reopened_profile, reopen_failed) = if !strict_http && reopened_source.is_profile_directory
+    {
         if let Some(rec) = &reopened_source.profile_directory {
             let path = rec.path.clone();
             let browser = rec.browser;
@@ -6725,18 +6775,22 @@ async fn reopened_session(
         None
     };
     let browser_family = BrowserFamily::of(reopened_named.as_ref().map(|named| &named.source));
-    let (reopened, reopen_failed) = match reopened_identity(
-        (run, human_cell),
-        &settings,
-        borrowed.is_some(),
-        reopened_named.as_ref(),
-        seed,
-        context,
-    )
-    .await
-    {
-        Ok(identity) => (identity, reopen_failed),
-        Err(error) => (ReopenedIdentity::default(), reopen_failed.or(Some(error))),
+    let (reopened, reopen_failed) = if strict_http {
+        (ReopenedIdentity::default(), reopen_failed)
+    } else {
+        match reopened_identity(
+            (run, human_cell),
+            &settings,
+            borrowed.is_some(),
+            reopened_named.as_ref(),
+            seed,
+            context,
+        )
+        .await
+        {
+            Ok(identity) => (identity, reopen_failed),
+            Err(error) => (ReopenedIdentity::default(), reopen_failed.or(Some(error))),
+        }
     };
     let ReopenedIdentity {
         signing,

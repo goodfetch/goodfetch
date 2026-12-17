@@ -501,11 +501,14 @@ fn scored(
         let domain = if replaying {
             goodfetch_engine::admission::Ended::Done
         } else {
+            let wall = run.identity().clock().wall();
+            let asked = attempt.handed_at.unwrap_or(wall);
             domain_ending(
                 &attempt.answer,
                 attempt.document.as_ref(),
                 run.identity().clock().now(),
-                run.identity().clock().wall(),
+                wall,
+                asked,
             )
         };
         if attempt.moved {

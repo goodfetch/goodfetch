@@ -235,6 +235,12 @@ const REIMPORT_SOURCE_ADDITIVE_MERGE: Operation = Operation {
     ..STOPPED_OPEN
 };
 
+const STRICT_HTTP_REOPEN_PERSISTED_SESSION: Operation = Operation {
+    name: "test.strict_http_reopen_persisted_session",
+    description: "Verifies a persisted Session reopened under fetch.strict_http refuses browser operations without launching a browser while session.close still succeeds.",
+    ..STOPPED_OPEN
+};
+
 /// The Run `run_id`, started for the test's own operation.
 async fn started(run_id: &RunId, context: &CallContext) -> Result<RunParts, CallError> {
     started_under(run_id, context, None).await
@@ -5880,4 +5886,319 @@ fn reimport_source_merges_off_origin_storage_additively_by_key() {
         "{reply}"
     );
     assert_eq!(r["durable_other"], json!([["other_k", "stay"]]), "{reply}");
+}
+
+async fn strict_http_reopen_persisted_session(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    use goodfetch_protocol::page::session::NewSessionParams;
+    use goodfetch_protocol::page::storage::NewCookie;
+    use goodfetch_protocol::run::StopReason;
+
+    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+
+    // 1. Start a Foxhound Run with strict_http disabled, open a browser Session
+    //    backed by CertifiedFakeCdp, and persist it before pausing.
+    let (open_settings, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Foxhound),
+            settings: serde_json::from_value(json!({ "browser": { "headless": false } })).unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let started = context
+        .runs()
+        .start(Start {
+            run_id: Some(run_id.clone()),
+            tags: Tags::default(),
+            kind: RunKind::Collie,
+            needs: Product::Foxhound,
+            inputs: BTreeMap::new(),
+            ended_by: EndedBy::Driver,
+            initialize: None,
+            policy_version: None,
+            weakened: Vec::new(),
+            binding: None,
+            clean_up_digest: None,
+            checkpoint_interval: None,
+            timeout: None,
+            settings: Some(open_settings),
+            detached: false,
+        })
+        .await
+        .map_err(goodfetch_engine::run::start_error)?;
+    let Started::New(run1) = started else {
+        panic!("expected Started::New");
+    };
+    let browser1 = browser_run(&run1, &context);
+    let fake = start_fake_storage_cdp("https://strict.example");
+    let launcher = Launcher::cdp_endpoint(fake.url(), None);
+    let sessions1 = Sessions::new(
+        (Vec::new(), launcher.clone()),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    sessions1.reach(&browser1, &context).await?;
+    let opened = sessions1
+        .new_session(
+            NewSessionParams {
+                run_id: run_id.clone(),
+                source: None,
+                settings: Map::new(),
+            },
+            &context,
+        )
+        .await?;
+    drop(sessions1);
+    run1.end.end(runs::Ending::Stopped(StopReason::Pause)).await;
+    let _ = context.runs().ended(run_id.clone()).await;
+    fake.shutdown();
+
+    // 2. Resume the Run under `fetch.strict_http: true` and verify every
+    //    reopened browser/session operation fails closed with `browser_required`
+    //    naming `fetch.strict_http`, zero browser probes/launches run, and
+    //    `session.close` still succeeds.
+    let (strict_settings, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Foxhound),
+            settings: serde_json::from_value(json!({
+                "fetch": { "strict_http": true },
+                "consent": { "handling": "off" },
+            }))
+            .unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let resumed = context
+        .runs()
+        .resume(runs::Resume {
+            run_id: run_id.clone(),
+            checkpoint: None,
+            checkpoint_interval: None,
+            timeout: None,
+            settings: Some(strict_settings),
+            retry_failed: false,
+            redeclared: runs::ReopenRedeclared::ALL,
+            detached: false,
+            accept_plugin_change: Vec::new(),
+            accepted_by: None,
+        })
+        .await
+        .map_err(|error| goodfetch_engine::run::run_error(error, &context))?;
+    let runs::Resumed::New { run: run2, .. } = resumed else {
+        panic!("expected Resumed::New");
+    };
+    let browser2 = browser_run(&run2, &context);
+    let sessions2 = Sessions::new(
+        (Vec::new(), launcher),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+
+    let err_shape = |error: CallError| {
+        let details = error.details();
+        json!({
+            "code": error.code(),
+            "key": details.and_then(|d| d.get("key")),
+            "tier": details.and_then(|d| d.get("tier")),
+            "call": details.and_then(|d| d.get("call")),
+        })
+    };
+
+    let available = sessions2.browser_available(&browser2, &context).await;
+    let doc_req = sessions2
+        .document_request(&run2.identity)
+        .await
+        .expect("document_request under strict_http returns Ok(None)");
+
+    let new_page_err = sessions2
+        .new_page(
+            &opened.session_id,
+            &Map::new(),
+            &HeldPlace::default(),
+            super::PageOpening::own(None),
+            &context,
+        )
+        .await
+        .expect_err("session.new_page must refuse under strict_http");
+    let get_cookies_err = sessions2
+        .get_cookies(&opened.session_id, &context)
+        .await
+        .expect_err("session.cookies must refuse under strict_http");
+    let add_cookies_err = sessions2
+        .add_cookies(
+            &opened.session_id,
+            vec![NewCookie {
+                name: "k".to_owned(),
+                value: "v".to_owned(),
+                url: Some("https://strict.example/".to_owned()),
+                domain: None,
+                path: None,
+                expires: None,
+                http_only: None,
+                secure: None,
+                same_site: None,
+            }],
+            &context,
+        )
+        .await
+        .expect_err("session.add_cookies must refuse under strict_http");
+    let clear_cookies_err = sessions2
+        .clear_cookies(&opened.session_id, true, |_| true, &context)
+        .await
+        .expect_err("session.clear_cookies must refuse under strict_http");
+    let reimport_err = sessions2
+        .reimport_source(&opened.session_id, &context)
+        .await
+        .expect_err("session.reimport_source must refuse under strict_http");
+    let pins = goodfetch_engine::browser_cache::Pins {
+        pinned_by: goodfetch_protocol::browser_cache::PinnedBy {
+            product: context.identity().product,
+            product_version: context.identity().product_version.clone(),
+        },
+        artifacts: Vec::new(),
+    };
+    let launch_err = crate::cdp::launch::launch(
+        (&browser2, &run2.identity),
+        (&Launcher::Executable, context.engine().home(), &pins),
+        (
+            1,
+            crate::cdp::launch::Window::Headless,
+            crate::cdp::launch::LaunchMode::Standard,
+            None,
+            false,
+            None,
+            None,
+        ),
+        run2.identity.owner().child_token(),
+    )
+    .await
+    .err()
+    .expect("cdp::launch::launch must refuse under strict_http");
+
+    // `session.close` still succeeds on a strict_http reopened Session.
+    sessions2.close(&opened.session_id, &context).await?;
+
+    drop(sessions2);
+    let_go(&run2).await;
+
+    Ok(json!({
+        "browser_available": available,
+        "document_request_none": doc_req.is_none(),
+        "new_page": err_shape(new_page_err),
+        "get_cookies": err_shape(get_cookies_err),
+        "add_cookies": err_shape(add_cookies_err),
+        "clear_cookies": err_shape(clear_cookies_err),
+        "reimport": err_shape(reimport_err),
+        "launch": err_shape(launch_err),
+        "closed": true,
+    }))
+}
+
+#[test]
+fn strict_http_reopened_persisted_session_fails_closed_without_browser_launch() {
+    let env = TestEnv::new();
+    let identity = Identity {
+        product: Product::Foxhound,
+        product_version: ProductVersion::parse("1.4.0").unwrap(),
+        channel: Channel::CratesIo,
+    };
+    let composition = Composition::default()
+        .with(goodfetch_engine::contribution())
+        .with(crate::contribution(Vec::new()))
+        .with(Contribution::new("test").with_handler(Handler::new(
+            &STRICT_HTTP_REOPEN_PERSISTED_SESSION,
+            strict_http_reopen_persisted_session,
+        )));
+    let engine = Engine::new(identity, &composition).unwrap();
+    let rt = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("invariant: runtime starts");
+    let reply = rt.block_on(async {
+        let deps = dependencies(&env, false);
+        let (network, dialer) = transport::in_memory();
+        let client = async {
+            let (reader, mut writer) = dialer.connect().await.unwrap().split();
+            let mut lines = BufReader::new(reader).lines();
+            let mut call_rpc = async |id: i64, method: &str, params: Value| {
+                let mut line = serde_json::to_vec(
+                    &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
+                )
+                .unwrap();
+                line.push(b'\n');
+                writer.write_all(&line).await.unwrap();
+                loop {
+                    let line = lines.next_line().await.unwrap().unwrap();
+                    let message: Value = serde_json::from_str(&line).unwrap();
+                    if message["id"] == json!(id) {
+                        return message;
+                    }
+                }
+            };
+            let hello = call_rpc(
+                0,
+                "hello",
+                json!({
+                    "protocol_version": "0.1",
+                    "surface": "rust",
+                    "needs": "foxhound",
+                    "product_version": "1.4.0",
+                }),
+            )
+            .await;
+            assert_eq!(hello["result"]["product"], "foxhound");
+            let answer = call_rpc(
+                1,
+                "test.strict_http_reopen_persisted_session",
+                json!({ "run_id": "strict-reopen-session" }),
+            )
+            .await;
+            drop(call_rpc);
+            writer.shutdown().await.unwrap();
+            answer
+        };
+        let (served, answer) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), deps),
+            client
+        );
+        served.unwrap();
+        answer
+    });
+    let r = &reply["result"];
+    assert_eq!(r["browser_available"], json!(false), "{reply}");
+    assert_eq!(r["document_request_none"], json!(true), "{reply}");
+    assert_eq!(r["closed"], json!(true), "{reply}");
+    for (field, expected_call) in [
+        ("new_page", "session.new_page"),
+        ("get_cookies", "session.cookies"),
+        ("add_cookies", "session.add_cookies"),
+        ("clear_cookies", "session.clear_cookies"),
+        ("reimport", "session.reimport_source"),
+        ("launch", "browser.launch"),
+    ] {
+        assert_eq!(
+            r[field]["code"],
+            json!("browser_required"),
+            "{field}: {reply}"
+        );
+        assert_eq!(
+            r[field]["key"],
+            json!("fetch.strict_http"),
+            "{field}: {reply}"
+        );
+        assert_eq!(r[field]["tier"], json!("http"), "{field}: {reply}");
+        assert_eq!(r[field]["call"], json!(expected_call), "{field}: {reply}");
+    }
 }

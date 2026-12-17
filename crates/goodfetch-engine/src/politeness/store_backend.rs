@@ -1427,7 +1427,7 @@ impl StoreActor {
                     Ok(Some(bytes)) => {
                         rule.0.decode_store_into(&mut self.tables, key, &bytes);
                     }
-                    Ok(None) => {}
+                    Ok(None) => rule.0.forget(&mut self.tables, key),
                     Err(error) if matches!(error, StoreError::Unreachable(_)) => {
                         self.enter_degraded(error.to_string());
                     }

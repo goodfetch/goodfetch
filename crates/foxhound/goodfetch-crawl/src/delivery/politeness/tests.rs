@@ -51,7 +51,7 @@ fn a_blocked_rate_limit_holds_its_domain_until_the_time_its_details_name() {
     ));
 
     assert_eq!(
-        domain_ending(&answer, None, now, wall()),
+        domain_ending(&answer, None, now, wall(), wall()),
         Ended::TooManyRequests(Some(now + Duration::from_secs(60)))
     );
 }
@@ -122,7 +122,7 @@ fn the_sites_answer_to_the_document_backs_its_domain_off(
     #[case] expected: Ended,
 ) {
     assert_eq!(
-        domain_ending(&handled(), Some(&document), Instant::now(), wall()),
+        domain_ending(&handled(), Some(&document), Instant::now(), wall(), wall()),
         expected
     );
 }
@@ -150,7 +150,7 @@ fn the_sites_retry_after_holds_its_domain_until_the_time_it_names(
     let until = Some(now + Duration::from_secs(60));
 
     assert_eq!(
-        domain_ending(&handled(), Some(&document), now, wall()),
+        domain_ending(&handled(), Some(&document), now, wall(), wall()),
         ended(until)
     );
 }
@@ -171,7 +171,7 @@ fn a_forward_proxy_s_own_answer_backs_no_domain_off(#[case] status: u16) {
     );
 
     assert_eq!(
-        domain_ending(&handled(), Some(&document), Instant::now(), wall()),
+        domain_ending(&handled(), Some(&document), Instant::now(), wall(), wall()),
         Ended::Done
     );
 }
@@ -214,7 +214,13 @@ fn a_failed_fetch_backs_its_domain_off_by_its_network_error(
     #[case] expected: Ended,
 ) {
     assert_eq!(
-        domain_ending(&navigation_failed(error), None, Instant::now(), wall()),
+        domain_ending(
+            &navigation_failed(error),
+            None,
+            Instant::now(),
+            wall(),
+            wall()
+        ),
         expected
     );
 }
@@ -237,11 +243,11 @@ fn a_withheld_local_failure_ends_done_unlike_unreachable_robots_txt(#[case] code
     let unreachable = Answer::RobotsTxtUnreachable("connection refused".to_owned());
 
     assert_eq!(
-        domain_ending(&withheld, None, Instant::now(), wall()),
+        domain_ending(&withheld, None, Instant::now(), wall(), wall()),
         Ended::Done
     );
     assert_eq!(
-        domain_ending(&unreachable, None, Instant::now(), wall()),
+        domain_ending(&unreachable, None, Instant::now(), wall(), wall()),
         Ended::BackOff(None)
     );
 }
@@ -274,12 +280,34 @@ fn cut_429_retains_trusted_site_wait_and_ignores_proxy_cut_429() {
     let answer = Answer::failed(AttemptFailure::of_fetch(&site_cut));
 
     assert_eq!(
-        domain_ending(&answer, None, now, wall()),
+        domain_ending(&answer, None, now, wall(), wall()),
         Ended::TooManyRequests(Some(now + Duration::from_mins(20)))
     );
     assert_eq!(
         held_past_bound(&answer, wall(), Some(Duration::from_mins(15))),
         Some(wall() + Duration::from_mins(20))
+    );
+
+    // Cut 429 with `Retry-After: 60` measured from `asked = wall - 10s`
+    // produces `now + 50s`, not `now + 60s` (ADR 0118; #4851).
+    let delayed_cut = FetchFailure::from(CallError::new(
+        &RESPONSE_TRUNCATED,
+        "cut 429".to_owned(),
+        &json!({ "url": "https://site.test/429-short", "received": 8, "expected": 200 }),
+    ))
+    .with_cut_head(CutResponseHead {
+        url: "https://site.test/429-short".to_owned(),
+        status: 429,
+        retry_after: Some("60".to_owned()),
+        date: None,
+        proxy_status: None,
+        forwarded: false,
+    });
+    let delayed_answer = Answer::failed(AttemptFailure::of_fetch(&delayed_cut));
+    let asked = wall() - Duration::from_secs(10);
+    assert_eq!(
+        domain_ending(&delayed_answer, None, now, wall(), asked),
+        Ended::TooManyRequests(Some(now + Duration::from_secs(50)))
     );
 
     // Forwarded proxy's own cut 429 backs off no site domain.
@@ -297,7 +325,10 @@ fn cut_429_retains_trusted_site_wait_and_ignores_proxy_cut_429() {
         forwarded: true,
     });
     let proxy_answer = Answer::failed(AttemptFailure::of_fetch(&proxy_cut));
-    assert_eq!(domain_ending(&proxy_answer, None, now, wall()), Ended::Done);
+    assert_eq!(
+        domain_ending(&proxy_answer, None, now, wall(), wall()),
+        Ended::Done
+    );
     assert_eq!(
         held_past_bound(&proxy_answer, wall(), Some(Duration::from_mins(15))),
         None

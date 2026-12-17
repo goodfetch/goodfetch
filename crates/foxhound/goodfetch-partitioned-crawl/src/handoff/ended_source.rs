@@ -1000,24 +1000,6 @@ pub(crate) fn read_partition_records_offline(
     .unwrap_or_default()
 }
 
-/// Reads committed Dataset records for a single `dataset` query offline from
-/// `run_file`, supporting WAL-without-`-shm` recovery and `per_install` VFS
-/// via [`with_offline_read`] (#4504).
-#[cfg(test)]
-pub(crate) fn read_partition_dataset_records_offline(
-    run_file: &Path,
-    per_major: Option<&Path>,
-    dataset: &str,
-    after: u64,
-    through: Option<u64>,
-    wall: Option<bool>,
-) -> rusqlite::Result<Vec<DatasetRecord>> {
-    read_partition_dataset_records_page_offline(
-        run_file, per_major, dataset, after, through, wall, None,
-    )
-    .map(|(records, _)| records)
-}
-
 /// Reads at most `limit` committed Dataset records (or all when `limit` is
 /// `None`) for a single `dataset` query offline from `run_file`, returning
 /// `(records, has_more)`.

@@ -18,7 +18,10 @@ fn run_file() -> Connection {
 }
 
 fn insert_record(connection: &Connection, dataset: &str, wall: bool) -> u64 {
-    let number = sequences::next_record_number(connection, dataset).unwrap();
+    let number = sequences::prepare_next_record(connection)
+        .unwrap()
+        .next(dataset)
+        .unwrap();
     let provenance = if wall {
         r#"{"request_id":"1","wall":{"kind":"paywall"}}"#
     } else {
@@ -708,7 +711,13 @@ fn legacy_db_without_dataset_sequences_honors_sink_acknowledgements_for_gaps() {
     .unwrap();
 
     assert_eq!(sequences::last_record_number(&conn, "pages").unwrap(), 3);
-    assert_eq!(sequences::next_record_number(&conn, "pages").unwrap(), 4);
+    assert_eq!(
+        sequences::prepare_next_record(&conn)
+            .unwrap()
+            .next("pages")
+            .unwrap(),
+        4
+    );
 
     let (page, _, _) = read_through_checked(
         &conn,

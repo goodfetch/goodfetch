@@ -132,19 +132,6 @@ pub(crate) fn prepare_next_rejected(
     Ok(SequenceAllocator { statement })
 }
 
-/// Atomically allocates and returns the next committed Record number for
-/// `dataset` inside the active commit transaction, advancing past any
-/// surviving `records` row, `sink_acknowledgements` watermark, or prior
-/// `dataset_sequences` high-water mark.
-///
-/// # Errors
-///
-/// The run file's, when the sequence row cannot be updated.
-#[cfg(test)]
-pub(crate) fn next_record_number(connection: &Connection, dataset: &str) -> rusqlite::Result<i64> {
-    prepare_next_record(connection)?.next(dataset)
-}
-
 /// The highest committed Record number assigned to `dataset`, surviving expiry
 /// and erasure; 0 when no Record has ever committed.
 ///

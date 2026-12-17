@@ -12,7 +12,8 @@ use rstest::rstest;
 use serde_json::{Value, json};
 
 use super::{
-    InvalidEntry, Judgment, Policy, Refused, Request, RequestKind, judge, judge_addresses,
+    InvalidEntry, Judgment, Navigator, Policy, Refused, Request, RequestKind, judge,
+    judge_addresses, judge_url,
 };
 use crate::settings::{Layers, Values, resolve};
 
@@ -575,4 +576,45 @@ fn with_the_resolved_address_check_off_private_answers_are_reached(#[case] addre
         ),
         (Ok(()), Err(private(url, address, PRIVATE_RANGES)))
     );
+}
+
+#[rstest]
+#[case::allowed_https("https://scope.test/page", RequestKind::Fetch)]
+#[case::allowed_subdomain("https://www.scope.test/news", RequestKind::Fetch)]
+#[case::blocked_subdomain("https://shop.scope.test/cart", RequestKind::Fetch)]
+#[case::unlisted_host("https://elsewhere.test/offsite", RequestKind::Fetch)]
+#[case::unsupported_scheme("ftp://scope.test/file", RequestKind::Fetch)]
+#[case::javascript_scheme("javascript:alert(1)", RequestKind::Fetch)]
+#[case::data_scheme("data:text/html,hi", RequestKind::Fetch)]
+#[case::file_fetch_refused("file:///tmp/page.html", RequestKind::Fetch)]
+#[case::file_navigation_allowed(
+    "file:///tmp/page.html",
+    RequestKind::Navigation(Navigator::default())
+)]
+#[case::file_navigation_refused_for_model(
+    "file:///tmp/page.html",
+    RequestKind::Navigation(Navigator {
+        acting_for_model: true,
+        ..Navigator::default()
+    })
+)]
+#[case::unseen_kind("https://scope.test/page", RequestKind::Unseen)]
+#[case::ipv4_host("http://93.184.216.34/page", RequestKind::Fetch)]
+#[case::ipv6_host("http://[2001:db8::1]/page", RequestKind::Fetch)]
+#[case::websocket_allowed("wss://scope.test/socket", RequestKind::Fetch)]
+fn judge_url_matches_judge_for_all_parsed_urls(#[case] raw: &str, #[case] kind: RequestKind) {
+    let session = policy(&["scope.test"], &["shop.scope.test"]);
+    let parsed = url::Url::parse(raw).unwrap();
+    let expected = match judge(
+        &Request {
+            url: parsed.as_str(),
+            kind,
+        },
+        &session,
+    ) {
+        Judgment::Allowed(_) => Ok(()),
+        Judgment::Refused(refused) => Err(refused),
+    };
+
+    assert_eq!(judge_url(&parsed, kind, &session), expected);
 }

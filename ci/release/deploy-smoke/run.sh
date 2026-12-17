@@ -74,6 +74,38 @@ start_proving_ground() {
   fi
 }
 
+# Strips non-deployment `GOODFETCH_*` variables (such as workflow env vars like
+# `GOODFETCH_FETCH_CLAUDE_CODE` and `GOODFETCH_TEST_DNS_NAMESPACE`) and empty
+# deployment variables (except `GOODFETCH_EKS_FARGATE_PROFILE`) before execing
+# a Product executable, matching ADR 0083's closed `DEPLOYMENT_VARIABLES` list.
+exec_clean_goodfetch_env() {
+  local -a unset_args=()
+  local var
+  while IFS= read -r var; do
+    case "$var" in
+      GOODFETCH_EKS_FARGATE_PROFILE)
+        ;;
+      GOODFETCH_BROWSERS_PATH|\
+      GOODFETCH_CHANNEL|\
+      GOODFETCH_COLLIE_ENGINE_PATH|\
+      GOODFETCH_DAEMON_ADDRESS|\
+      GOODFETCH_DAEMON_DRAIN_GRACE|\
+      GOODFETCH_FOXHOUND_ENGINE_PATH|\
+      GOODFETCH_HOME|\
+      GOODFETCH_OPS_ADDRESS|\
+      GOODFETCH_TEST_SEED|\
+      GOODFETCH_TOKEN|\
+      GOODFETCH_URL)
+        [[ -n "${!var:-}" ]] || unset_args+=(-u "$var")
+        ;;
+      GOODFETCH_*)
+        unset_args+=(-u "$var")
+        ;;
+    esac
+  done < <(compgen -e)
+  exec env ${unset_args[@]+"${unset_args[@]}"} "$@"
+}
+
 IFS=',' read -r -a products <<<"$products_csv"
 IFS=',' read -r -a targets <<<"$targets_csv"
 
@@ -99,8 +131,6 @@ services:
     image: ${image}
     network_mode: host
     ports: !reset []
-    environment:
-      GOODFETCH_PROVING_GROUND_URL: "${pg_url}"
     command: ["--version"]
 EOF
   docker compose -f "$deploy_dir/compose.yaml" -f "$override_file" run --rm daemon
@@ -168,7 +198,7 @@ KillSignal=SIGTERM
 TimeoutStopSec=10
 EOF
   systemd-analyze verify "$unit"
-  "$exe" --version >/dev/null
+  ( exec_clean_goodfetch_env "$exe" --version ) >/dev/null
 }
 
 run_lambda() {
@@ -181,7 +211,6 @@ run_lambda() {
   start_proving_ground
   local cid
   cid=$(docker run -d --entrypoint "$rie" -v "${rie}:${rie}:ro" \
-    -e "GOODFETCH_PROVING_GROUND_URL=${pg_url}" \
     "$image" "/usr/local/bin/goodfetch-${product}" --version)
   trap 'docker rm -f "'"$cid"'" >/dev/null 2>&1 || true' EXIT
   local invoked=0
@@ -279,7 +308,6 @@ EOF
     -e "K_REVISION=${k_revision}" \
     -e "GOODFETCH_DAEMON_ADDRESS=0.0.0.0:8080" \
     -e "GOODFETCH_OPS_ADDRESS=0.0.0.0:8081" \
-    -e "GOODFETCH_PROVING_GROUND_URL=${pg_url}" \
     "$image" daemon run)
   trap 'docker rm -f "'"$cid"'" >/dev/null 2>&1 || true' EXIT
   local ready=0
@@ -338,7 +366,7 @@ run_browser_host() {
   chmod 600 "$token_file"
   local ready_json="$scratch/browser-host-${product}.json"
   local bh_log="$scratch/browser-host-${product}.log"
-  "$exe" browser-host --listen ws://127.0.0.1:0 --token-file "$token_file" \
+  ( exec_clean_goodfetch_env "$exe" browser-host --listen ws://127.0.0.1:0 --token-file "$token_file" ) \
     >"$ready_json" 2>"$bh_log" &
   local bh_pid=$!
   bh_cleanup_pid=$bh_pid

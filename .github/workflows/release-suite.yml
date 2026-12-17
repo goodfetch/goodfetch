@@ -977,12 +977,63 @@ jobs:
       # skip, naming why (issue 3224). It stays set until a hosted run shows
       # a GUI session and a login keychain, recorded on #3373.
       GOODFETCH_TEST_NO_GUI_SESSION: "1"
+      # xtask's own `dev` build with line tables only, as on Linux and Windows.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - name: Check out the commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.plan.outputs.commit }}
           persist-credentials: false
+      # Reclaim disk headroom on `macos-15` by pruning large preinstalled SDKs
+      # and inactive Xcode bundles that the macOS Release cells never use
+      # (matching Linux's `ci/host/free-disk.sh` and `windows-x64`), preventing
+      # ENOSPC while linking `ci-test` + `ci` builds (#412).
+      - name: Free the runner's disk
+        run: |
+          echo "Before:"
+          df -h /
+          active_dev=$(xcode-select -p 2>/dev/null || true)
+          active_app=""
+          if [[ -n "$active_dev" ]]; then
+            active_app="${active_dev%%/Contents/Developer*}"
+            if [[ -d "$active_app" ]]; then
+              active_app=$(cd "$active_app" && pwd -P)
+            fi
+          fi
+          if [[ -n "$active_app" ]]; then
+            for xcode_app in /Applications/Xcode*.app; do
+              [[ -e "$xcode_app" ]] || continue
+              real_app=$(cd "$xcode_app" 2>/dev/null && pwd -P || true)
+              if [[ "$real_app" == "$active_app" ]]; then
+                continue
+              fi
+              echo "Removing inactive Xcode $xcode_app"
+              sudo rm -rf "$xcode_app"
+            done
+          fi
+          tools="${AGENT_TOOLSDIRECTORY:-/Users/runner/hostedtoolcache}"
+          for path in \
+            "$HOME/Library/Android" \
+            /usr/local/lib/android \
+            /usr/local/share/dotnet \
+            "$HOME/.dotnet" \
+            "$HOME/.ghcup" \
+            "$HOME/.cabal" \
+            "$HOME/Library/Caches/Homebrew" \
+            "$tools/CodeQL" \
+            "$tools/Boost" \
+            "$tools/go" \
+            "$tools/PyPy" \
+            "$tools/Ruby"
+          do
+            if [[ -e "$path" ]]; then
+              echo "Removing $path"
+              sudo rm -rf "$path"
+            fi
+          done
+          echo "After:"
+          df -h /
       - name: Install the toolchains, tools and runtimes
         uses: ./.github/actions/host-tools
         with:
@@ -1064,12 +1115,61 @@ jobs:
       SHARD: 1/1
       # As in the macos-arm64 cell (issue 3224).
       GOODFETCH_TEST_NO_GUI_SESSION: "1"
+      # xtask's own `dev` build with line tables only, as on Linux and Windows.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - name: Check out the commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.plan.outputs.commit }}
           persist-credentials: false
+      # Reclaim disk headroom on `macos-15-intel` (matching `macos-arm64`,
+      # Linux's `ci/host/free-disk.sh`, and `windows-x64`; #412).
+      - name: Free the runner's disk
+        run: |
+          echo "Before:"
+          df -h /
+          active_dev=$(xcode-select -p 2>/dev/null || true)
+          active_app=""
+          if [[ -n "$active_dev" ]]; then
+            active_app="${active_dev%%/Contents/Developer*}"
+            if [[ -d "$active_app" ]]; then
+              active_app=$(cd "$active_app" && pwd -P)
+            fi
+          fi
+          if [[ -n "$active_app" ]]; then
+            for xcode_app in /Applications/Xcode*.app; do
+              [[ -e "$xcode_app" ]] || continue
+              real_app=$(cd "$xcode_app" 2>/dev/null && pwd -P || true)
+              if [[ "$real_app" == "$active_app" ]]; then
+                continue
+              fi
+              echo "Removing inactive Xcode $xcode_app"
+              sudo rm -rf "$xcode_app"
+            done
+          fi
+          tools="${AGENT_TOOLSDIRECTORY:-/Users/runner/hostedtoolcache}"
+          for path in \
+            "$HOME/Library/Android" \
+            /usr/local/lib/android \
+            /usr/local/share/dotnet \
+            "$HOME/.dotnet" \
+            "$HOME/.ghcup" \
+            "$HOME/.cabal" \
+            "$HOME/Library/Caches/Homebrew" \
+            "$tools/CodeQL" \
+            "$tools/Boost" \
+            "$tools/go" \
+            "$tools/PyPy" \
+            "$tools/Ruby"
+          do
+            if [[ -e "$path" ]]; then
+              echo "Removing $path"
+              sudo rm -rf "$path"
+            fi
+          done
+          echo "After:"
+          df -h /
       - name: Cache uv downloads
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

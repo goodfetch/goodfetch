@@ -70,6 +70,7 @@ async def collie_on(way: Way, script: str) -> tuple[AsyncCollie, PlayedScript]:
             {
                 "call",
                 "close",
+                "convert",
                 "engine",
                 "explain_settings",
                 "identities",
@@ -89,6 +90,7 @@ async def collie_on(way: Way, script: str) -> tuple[AsyncCollie, PlayedScript]:
             {
                 "call",
                 "close",
+                "convert",
                 "engine",
                 "explain_settings",
                 "identities",

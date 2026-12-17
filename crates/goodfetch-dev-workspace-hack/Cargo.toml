@@ -57,7 +57,6 @@ derive_more = { version = "2", features = ["add", "add_assign", "as_ref"] }
 digest-93f6ce9d446188ac = { package = "digest", version = "0.10", features = ["mac", "std"] }
 digest-a6292c17cd707f01 = { package = "digest", version = "0.11", features = ["alloc", "mac", "oid", "rand_core", "zeroize"] }
 dom_query = { version = "0.28", features = ["atomic", "mini_selector"] }
-duckdb = { version = "1", default-features = false, features = ["json", "vtab"] }
 ecdsa = { version = "0.17", features = ["algorithm", "getrandom", "pem", "std"] }
 ed25519-7b89eefb6aaa9bf3 = { package = "ed25519", version = "3", default-features = false, features = ["alloc", "pkcs8"] }
 ed25519-dalek-7b89eefb6aaa9bf3 = { package = "ed25519-dalek", version = "3", features = ["alloc", "pkcs8", "rand_core"] }
@@ -102,7 +101,6 @@ insta = { version = "1", default-features = false, features = ["filters"] }
 jiff-6f8ce4dd05d13bba = { package = "jiff", version = "0.2", default-features = false, features = ["serde", "tz-system", "tzdb-bundle-platform", "tzdb-zoneinfo"] }
 jiff-dff4ba8e3ae991db = { package = "jiff", version = "1", default-features = false, features = ["js", "std"] }
 libc = { version = "0.2" }
-libduckdb-sys = { version = "1", default-features = false, features = ["capi-v1", "json"] }
 litemap = { version = "0.8", default-features = false, features = ["alloc"] }
 log = { version = "0.4", default-features = false, features = ["std"] }
 macro_magic = { version = "0.5" }

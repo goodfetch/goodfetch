@@ -93,6 +93,33 @@ if [[ "${1:-}" == "write-zig-cc-wrapper" ]]; then
   exit 0
 fi
 
+# Exports the Zig C/C++/linker wrapper environment for `*-linux-musl` targets so
+# `trybuild` compile-fail builds compile and link without host `*-linux-musl-gcc`.
+export_musl_trybuild_env() {
+  # shellcheck source=ci/musl/toolchain.sh
+  source "$root/ci/musl/toolchain.sh"
+  local musl_wrappers="$root/target/release-suite/musl-wrappers"
+  mkdir -p "$musl_wrappers"
+  local zig_target="${target/-unknown-/-}"
+  local zig_bin="${musl_toolchain:?ci/musl/toolchain.sh sets musl_toolchain}/zig/zig"
+  write_zig_cc_wrapper "$musl_wrappers/zig-cc" "$zig_bin" cc "$zig_target"
+  write_zig_cc_wrapper "$musl_wrappers/zig-cxx" "$zig_bin" c++ "$zig_target"
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf 'exec %s ar "$@"\n' "$(printf '%q' "$zig_bin")"
+  } >"$musl_wrappers/zig-ar"
+  chmod +x "$musl_wrappers/zig-cc" "$musl_wrappers/zig-cxx" "$musl_wrappers/zig-ar"
+  local target_snake="${target//-/_}"
+  local target_upper
+  target_upper=$(tr 'a-z-' 'A-Z_' <<<"$target")
+  export CARGO_ZIGBUILD_ZIG_PATH="$zig_bin"
+  export GOODFETCH_MUSL_LINK_TARGET="$target"
+  export "CARGO_TARGET_${target_upper}_LINKER=$root/ci/musl/link-cc"
+  export "CC_${target_snake}=$musl_wrappers/zig-cc"
+  export "CXX_${target_snake}=$musl_wrappers/zig-cxx"
+  export "AR_${target_snake}=$musl_wrappers/zig-ar"
+}
+
 part=${1:?usage: ci/release/cell.sh build|tools|size|rust|lazyfs|typescript|python|adapters-fetch|adapters|rss}
 cell=${CELL:?the job sets CELL}
 target=${TARGET:?the job sets TARGET}
@@ -163,6 +190,19 @@ case "$part" in
       "${cell_cargo[@]}" build --locked --profile ci-test --target "$target" -p goodfetch-mcp-fixture-server
     fi
     cargo run --quiet --locked --bin xtask -- quarantine exclude >"$exclusions"
+    # Pre-warm `goodfetch-foxhound-compile-fail`'s `target/tests/trybuild`
+    # project once before the deny without nextest's 300s per-test kill, so
+    # `libduckdb-sys` compiles once during `build` and all 4 compile-fail tests
+    # run cleanly from the warm trybuild cache under `rust` (#412).
+    (
+      if [[ "$target" == *-linux-musl ]]; then
+        export_musl_trybuild_env
+        export CARGO="$root/ci/musl/cargo"
+      fi
+      "${cell_cargo[@]}" test --locked --target "$target" --profile ci-test \
+        -p goodfetch-foxhound-compile-fail --test it -- \
+        --exact compile_fail::crawl::a_non_send_handler_and_a_misspelled_label_do_not_compile
+    )
     # Every test executable is now inside `tests.tar.zst`, and the top-level
     # test tools live in `target/$target/ci-test/`; drop duplicate executables
     # in `deps/` before building the `ci` profile while keeping `.rlib`/`.rmeta`
@@ -176,16 +216,47 @@ case "$part" in
     fi
     rm -rf "target/$target/ci-test/examples" "target/$target/ci-test/incremental" \
       "target/ci-test/incremental"
-    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo run --quiet --locked --bin xtask -- test-tools build \
+    ci_build_jobs="${CARGO_BUILD_JOBS:-}"
+    if [[ -z "$ci_build_jobs" ]]; then
+      cpus=2
+      if command -v nproc >/dev/null 2>&1; then
+        cpus=$(nproc 2>/dev/null || echo 2)
+      elif command -v sysctl >/dev/null 2>&1; then
+        cpus=$(sysctl -n hw.ncpu 2>/dev/null || echo 2)
+      elif [[ -n "${NUMBER_OF_PROCESSORS:-}" ]]; then
+        cpus=$NUMBER_OF_PROCESSORS
+      fi
+      if [[ "$target" == *-linux-musl ]] || ((cpus <= 2)); then
+        ci_build_jobs=2
+      else
+        ci_build_jobs=3
+      fi
+    fi
+    CARGO_BUILD_JOBS="$ci_build_jobs" cargo run --quiet --locked --bin xtask -- test-tools build \
       --cargo-profile ci --target "$target" \
       --tool collie --tool foxhound --tool proving_ground --out "$rss_tools"
     # Only the top-level `ci` executables in `target/$target/ci/` are read by
-    # `size` and `rss`; reclaim `ci` intermediate objects so `perf.sh` and
-    # `nextest` archive extraction have headroom on hosted runners.
-    rm -rf "target/$target/ci/deps" "target/$target/ci/build" \
-      "target/$target/ci/examples" "target/$target/ci/incremental" \
-      "target/$target/ci/.fingerprint" \
-      "target/ci/deps" "target/ci/build" "target/ci/incremental" "target/ci/.fingerprint"
+    # `size` and `rss`. Preserve `target/$target/ci/deps` `.rlib`s (plus
+    # `build` and `.fingerprint`) for `Swatinem/rust-cache` whenever at least
+    # 20 GiB remain free, stripping only duplicate executables and `.dSYM`
+    # bundles; fall back to full `ci` cleanup when disk headroom is tight.
+    free_gib=$(df -Pk "$root/target" 2>/dev/null | awk 'NR == 2 { printf "%d", int($4 / 1048576) }')
+    if [[ -n "$free_gib" ]] && ((free_gib >= 20)); then
+      if [[ -d "target/$target/ci/deps" ]]; then
+        find "target/$target/ci/deps" -maxdepth 1 -type f \
+          ! -name '*.rlib' ! -name '*.rmeta' ! -name '*.a' ! -name '*.so' \
+          ! -name '*.dylib' ! -name '*.dll' ! -name '*.lib' ! -name '*.d' \
+          -delete
+        find "target/$target/ci/deps" -maxdepth 1 -type d -name '*.dSYM' -exec rm -rf {} +
+      fi
+      rm -rf "target/$target/ci/examples" "target/$target/ci/incremental" \
+        "target/ci/incremental"
+    else
+      rm -rf "target/$target/ci/deps" "target/$target/ci/build" \
+        "target/$target/ci/examples" "target/$target/ci/incremental" \
+        "target/$target/ci/.fingerprint" \
+        "target/ci/deps" "target/ci/build" "target/ci/incremental" "target/ci/.fingerprint"
+    fi
     ;;
   tools)
     cargo run --quiet --locked --bin xtask -- test-tools build --cargo-profile ci-test \
@@ -334,27 +405,7 @@ case "$part" in
     # tests compile and link without host `*-linux-musl-gcc`.
     nextest=(cargo nextest)
     if [[ "$target" == *-linux-musl ]]; then
-      # shellcheck source=ci/musl/toolchain.sh
-      source "$root/ci/musl/toolchain.sh"
-      musl_wrappers="$root/target/release-suite/musl-wrappers"
-      mkdir -p "$musl_wrappers"
-      zig_target="${target/-unknown-/-}"
-      zig_bin="${musl_toolchain:?ci/musl/toolchain.sh sets musl_toolchain}/zig/zig"
-      write_zig_cc_wrapper "$musl_wrappers/zig-cc" "$zig_bin" cc "$zig_target"
-      write_zig_cc_wrapper "$musl_wrappers/zig-cxx" "$zig_bin" c++ "$zig_target"
-      {
-        printf '#!/usr/bin/env bash\n'
-        printf 'exec %s ar "$@"\n' "$(printf '%q' "$zig_bin")"
-      } >"$musl_wrappers/zig-ar"
-      chmod +x "$musl_wrappers/zig-cc" "$musl_wrappers/zig-cxx" "$musl_wrappers/zig-ar"
-      target_snake="${target//-/_}"
-      target_upper=$(tr 'a-z-' 'A-Z_' <<<"$target")
-      export CARGO_ZIGBUILD_ZIG_PATH="$zig_bin"
-      export GOODFETCH_MUSL_LINK_TARGET="$target"
-      export "CARGO_TARGET_${target_upper}_LINKER=$root/ci/musl/link-cc"
-      export "CC_${target_snake}=$musl_wrappers/zig-cc"
-      export "CXX_${target_snake}=$musl_wrappers/zig-cxx"
-      export "AR_${target_snake}=$musl_wrappers/zig-ar"
+      export_musl_trybuild_env
       nextest=(env CARGO="$root/ci/musl/cargo" cargo-nextest nextest)
     fi
     "${nextest[@]}" run --archive-file "$archive" --workspace-remap . \

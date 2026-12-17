@@ -159,9 +159,10 @@ jobs:
       # The image's kernel (7.0) has Landlock ABI 6, which confines a
       # Plugin alone (issue 813); declared, a fallback fails.
       GOODFETCH_TEST_CONFINEMENT: landlock
-      # xtask's own `dev` build with line tables only, as the `ci-test`
-      # profile's: a third less of the runner's disk (3.0 to 2.1 GB).
+      # xtask's own `dev` build and ASan's `test` profile with line tables only,
+      # as the `ci-test` profile's: a third less of the runner's disk (3.0 to 2.1 GB).
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - name: Check out the commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -348,7 +349,7 @@ jobs:
           retention-days: 90
 
   # The counted performance gates for linux-x64-gnu (ADR 0071), sharded by
-  # crate across 3 parallel jobs so each shard stays well inside hosted runner
+  # crate across 5 parallel jobs so each shard stays well inside hosted runner
   # memory and wall-clock caps while `resolve_base_targets` never splits one
   # crate across shards. Named under `linux-x64-gnu ` so `xtask release-suite
   # verdict` counts every shard in that cell.
@@ -367,8 +368,8 @@ jobs:
       fail-fast: false
       matrix:
         cell: [linux-x64-gnu]
-        shard: [1, 2, 3]
-        shards: [3]
+        shard: [1, 2, 3, 4, 5]
+        shards: [5]
     env:
       CELL: ${{ matrix.cell }}
       TARGET: x86_64-unknown-linux-gnu
@@ -439,9 +440,9 @@ jobs:
           name: junit-release-dispatch-${{ matrix.cell }}-perf-${{ matrix.shard }}
           path: target/junit/
           if-no-files-found: ignore
-      - name: Remove transient perf base worktree before rust-cache saves
+      - name: Remove transient perf base and reference artifacts before rust-cache saves
         if: always()
-        run: rm -rf target/perf-base-tree target/perf/reference
+        run: rm -rf target/perf-base-tree target/perf-base target/perf-reference target/perf-reference-tree
 
   # The skew jobs the tested commit's ci/release/skew-jobs.json lists, which
   # `xtask compat jobs` writes (ADR 0066). Each is named as a job of
@@ -556,9 +557,10 @@ jobs:
       # The image's kernel (6.14) has Landlock ABI 6, which confines a
       # Plugin alone (issue 813); declared, a fallback fails.
       GOODFETCH_TEST_CONFINEMENT: landlock
-      # xtask's own `dev` build with line tables only, as the `ci-test`
-      # profile's: a third less of the runner's disk (3.0 to 2.1 GB).
+      # xtask's own `dev` build and ASan's `test` profile with line tables only,
+      # as the `ci-test` profile's: a third less of the runner's disk (3.0 to 2.1 GB).
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - name: Check out the commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -654,7 +656,7 @@ jobs:
           retention-days: 90
 
   # The counted performance gates for linux-arm64-gnu (ADR 0071), sharded by
-  # crate across 3 parallel jobs beside the linux-arm64 cell.
+  # crate across 5 parallel jobs beside the linux-arm64 cell.
   linux-arm64-perf:
     name: ${{ matrix.cell }} perf ${{ matrix.shard }}/${{ matrix.shards }}
     needs: plan
@@ -670,8 +672,8 @@ jobs:
       fail-fast: false
       matrix:
         cell: [linux-arm64-gnu]
-        shard: [1, 2, 3]
-        shards: [3]
+        shard: [1, 2, 3, 4, 5]
+        shards: [5]
     env:
       CELL: ${{ matrix.cell }}
       TARGET: aarch64-unknown-linux-gnu
@@ -742,9 +744,9 @@ jobs:
           name: junit-release-dispatch-${{ matrix.cell }}-perf-${{ matrix.shard }}
           path: target/junit/
           if-no-files-found: ignore
-      - name: Remove transient perf base worktree before rust-cache saves
+      - name: Remove transient perf base and reference artifacts before rust-cache saves
         if: always()
-        run: rm -rf target/perf-base-tree target/perf/reference
+        run: rm -rf target/perf-base-tree target/perf-base target/perf-reference target/perf-reference-tree
 
   # The Plugin confinement probes on Ubuntu 22.04's kernel, which lacks
   # Landlock ABI 6 (ADR 0067; issue 813): goodfetch-confinement's own tests

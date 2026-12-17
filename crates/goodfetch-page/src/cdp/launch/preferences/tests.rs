@@ -11,7 +11,18 @@ fn parsed(text: &str) -> Value {
 fn a_new_profile_starts_with_pdfs_downloaded() {
     assert_eq!(
         parsed(&starting_preferences(None)),
-        json!({ "plugins": { "always_open_pdf_externally": true } })
+        json!({
+            "plugins": { "always_open_pdf_externally": true },
+            "net": { "network_prediction_options": 2 },
+        })
+    );
+}
+
+#[test]
+fn a_new_profile_disables_speculative_network_prediction() {
+    assert_eq!(
+        parsed(&starting_preferences(None))["net"]["network_prediction_options"],
+        json!(2)
     );
 }
 
@@ -20,6 +31,7 @@ fn a_profile_keeps_the_preferences_it_already_has() {
     let existing = json!({
         "proxy": { "mode": "fixed_servers", "server": "http://127.0.0.1:9" },
         "plugins": { "always_open_pdf_externally": false, "plugins_list": [] },
+        "net": { "network_prediction_options": 0, "http_server_properties": {} },
     })
     .to_string();
 
@@ -28,21 +40,26 @@ fn a_profile_keeps_the_preferences_it_already_has() {
         json!({
             "proxy": { "mode": "fixed_servers", "server": "http://127.0.0.1:9" },
             "plugins": { "always_open_pdf_externally": true, "plugins_list": [] },
+            "net": { "network_prediction_options": 2, "http_server_properties": {} },
         })
     );
 }
 
-/// Preferences that are no JSON object, or whose `plugins` is none, start
-/// again.
+/// Preferences that are no JSON object, or whose `plugins` or `net` is none,
+/// start again.
 #[rstest]
 #[case::empty("")]
 #[case::cut_short("{")]
 #[case::an_array("[]")]
 #[case::a_boolean("true")]
 #[case::plugins_no_object(r#"{"plugins":3}"#)]
+#[case::net_no_object(r#"{"net":3}"#)]
 fn preferences_that_do_not_read_start_again(#[case] existing: &str) {
     assert_eq!(
         parsed(&starting_preferences(Some(existing))),
-        json!({ "plugins": { "always_open_pdf_externally": true } })
+        json!({
+            "plugins": { "always_open_pdf_externally": true },
+            "net": { "network_prediction_options": 2 },
+        })
     );
 }

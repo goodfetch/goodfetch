@@ -84,9 +84,21 @@ target_dir="$root/target/asan"
 # Only the sanitized build takes these flags: xtask, which lists the
 # quarantined tests, builds with the workspace's own toolchain.
 sanitized() {
-  RUSTFLAGS="-Zsanitizer=address" RUSTDOCFLAGS="-Zsanitizer=address" CARGO_UNSTABLE_BUILD_STD=std \
+  local rustflags="-Zsanitizer=address"
+  local build_jobs=()
+  if [[ "$(uname -s)" == Linux ]] && command -v mold >/dev/null 2>&1; then
+    rustflags+=" -Clink-arg=-fuse-ld=mold"
+  fi
+  if [[ -n "${CI:-}" ]]; then
+    build_jobs=(CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}")
+  fi
+  env ${build_jobs[@]+"${build_jobs[@]}"} \
+    RUSTFLAGS="$rustflags" RUSTDOCFLAGS="-Zsanitizer=address" CARGO_UNSTABLE_BUILD_STD=std \
+    CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-line-tables-only}" \
+    CARGO_PROFILE_TEST_SPLIT_DEBUGINFO="off" \
     CARGO_TARGET_DIR="$target_dir" ASAN_OPTIONS="detect_leaks=0:abort_on_error=1" \
-    cargo "+$toolchain" nextest run --locked --profile ci --target "$host" "${arguments[@]}" "$@"
+    cargo "+$toolchain" nextest run --locked --profile ci --target "$host" \
+    --lib --bins --tests "${arguments[@]}" "$@"
 }
 case "${1:-}" in
   build)

@@ -52,7 +52,7 @@ select_shard_targets() {
       def target_weight:
         if endswith("/heap") then 20 else 10 end;
       def crate_weight($crate; $ts):
-        if $crate == "goodfetch-foxhound" then 130
+        if $crate == "goodfetch-foxhound" then 400
         elif $crate == "goodfetch-frontier" then 101
         elif $crate == "goodfetch-collie" then 100
         else ($ts | map(target_weight) | add // 0)

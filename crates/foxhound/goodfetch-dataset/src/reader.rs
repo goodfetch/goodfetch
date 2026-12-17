@@ -40,6 +40,8 @@ async fn read_records(
     let mut reader = open_dataset(&context, params.run_id.clone(), &params.dataset).await?;
     let stream = context.stream();
     let snapshot = stream.is_snapshot();
+    let bounded = params.through.is_some();
+    let mut confirmed_dead = false;
     let after = params.after.unwrap_or_default();
     let mut read = RecordsRead {
         count: 0,
@@ -56,7 +58,20 @@ async fn read_records(
             refund_if_stream(stream, snapshot, credits);
             return Err(error);
         }
-        let live = reader.is_live().await;
+        // Probe writer liveness before reading when following (unbounded,
+        // non-snapshot) so confirmed absence drains any final committed batch,
+        // while bounded/snapshot reads avoid probing unless `!committed`.
+        let live = if snapshot || bounded {
+            false
+        } else {
+            match reader.probe_live().await.map_err(failed) {
+                Ok(live) => live,
+                Err(error) => {
+                    refund_if_stream(stream, snapshot, credits);
+                    return Err(error);
+                }
+            }
+        };
         let outcome = match pages
             .next_records_through_capped(&mut reader, credits)
             .await
@@ -98,7 +113,21 @@ async fn read_records(
         if full {
             continue;
         }
-        if committed || !live || snapshot {
+        if committed || snapshot {
+            return Ok(read);
+        }
+        if bounded {
+            if confirmed_dead {
+                return Ok(read);
+            }
+            let still_live = reader.probe_live().await.map_err(failed)?;
+            if !still_live {
+                // Drain one final read in case the writer committed its last
+                // batch between our read above and `probe_live`.
+                confirmed_dead = true;
+                continue;
+            }
+        } else if !live {
             return Ok(read);
         }
         reader.changed().await;

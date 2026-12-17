@@ -3974,25 +3974,22 @@ mod tests {
                         async {
                             loop {
                                 let cmd = played.command().await;
-                                match cmd["method"].as_str().unwrap_or_default() {
-                                    "Page.navigate" => {
-                                        played
-                                            .send(&[
-                                                replay::answer(
-                                                    &cmd,
-                                                    json!({ "frameId": replay::FRAME, "loaderId": "l-rec" }),
-                                                ),
-                                                request_paused_event("pause-rec", "net-rec", url),
-                                            ])
-                                            .await;
-                                    }
-                                    "Fetch.failRequest" => {
-                                        played.send(&[replay::answer(&cmd, json!({}))]).await;
-                                        break;
-                                    }
-                                    _ => {
-                                        played.send(&[replay::answer(&cmd, json!({}))]).await;
-                                    }
+                                let method = cmd["method"].as_str().unwrap_or_default();
+                                if method == "Page.navigate" {
+                                    played
+                                        .send(&[
+                                            replay::answer(
+                                                &cmd,
+                                                json!({ "frameId": replay::FRAME, "loaderId": "l-rec" }),
+                                            ),
+                                            request_paused_event("pause-rec", "net-rec", url),
+                                        ])
+                                        .await;
+                                    continue;
+                                }
+                                played.send(&[replay::answer(&cmd, json!({}))]).await;
+                                if method == "Fetch.failRequest" {
+                                    break;
                                 }
                             }
                             played.hold().await;

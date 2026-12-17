@@ -341,17 +341,7 @@ impl Decoded {
             untouched,
         } = self;
         let url = ParsedUrl::from_url(fetched.url.clone());
-        let base_href = match &untouched {
-            Untouched::Tree(tree) => readers.base_href(tree),
-            Untouched::Streamed(streamed) => streamed.base_href(),
-        };
-        let base_url = match base_href.as_deref() {
-            Some(href) => ParsedUrl::from_url(goodfetch_frontier::document_base_url(
-                url.as_url(),
-                Some(href),
-            )),
-            None => url.clone(),
-        };
+        let base_url = resolved_base_url(&url, &untouched, readers);
         let signals = UseSignals::of(&fetched.headers);
         let work = run.identity.metrics().counted_work();
         // What the hand-off reads ahead, of a crawl request's own document.
@@ -439,6 +429,26 @@ impl Decoded {
             classified,
             response,
         }
+    }
+}
+
+/// Resolves the document's `<base href>` against `url` without re-parsing `url`
+/// when no `<base>` element is present (#5017).
+fn resolved_base_url(
+    url: &ParsedUrl,
+    untouched: &Untouched,
+    readers: &UntouchedReaders,
+) -> ParsedUrl {
+    let base_href = match untouched {
+        Untouched::Tree(tree) => readers.base_href(tree),
+        Untouched::Streamed(streamed) => streamed.base_href(),
+    };
+    match base_href.as_deref() {
+        Some(href) => ParsedUrl::from_url(goodfetch_frontier::document_base_url(
+            url.as_url(),
+            Some(href),
+        )),
+        None => url.clone(),
     }
 }
 

@@ -196,17 +196,6 @@ impl Leases {
         self
     }
 
-    /// Grants the lease of epoch `lease_epoch` on `request`, which the
-    /// run file already holds, for `length` from now.
-    pub(crate) fn grant(
-        &self,
-        request: CrawlRequestRef,
-        lease_epoch: u64,
-        length: Duration,
-    ) -> WorkItemLease {
-        self.grant_with_url(request, None, lease_epoch, length)
-    }
-
     /// Grants the lease of epoch `lease_epoch` on `request`, keeping its
     /// already-parsed `url` in staging for the attempt (#5017).
     pub(crate) fn grant_with_url(

@@ -60,11 +60,9 @@ impl Transport for BrowserFetch {
                 .engine()
                 .recordings()
                 .is_replaying(&self.run_id)
+                && let Err(refused) = egress::judge_url(&hop.url, RequestKind::Fetch, &self.egress)
             {
-                if let Err(refused) = egress::judge_url(&hop.url, RequestKind::Fetch, &self.egress)
-                {
-                    return Err(TransportFailure::Egress(refused));
-                }
+                return Err(TransportFailure::Egress(refused));
             }
             let request = EngineFetch {
                 url: hop.url.to_string(),

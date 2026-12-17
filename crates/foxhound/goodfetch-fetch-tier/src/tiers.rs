@@ -208,6 +208,14 @@ fn light_unavailable(settings: &Resolved, layer: SettingsLayer, label: Option<&s
     )
 }
 
+/// A crawl request together with its already-parsed URL, carried across the
+/// crawl/fetch-tier boundary without re-parsing (#5017).
+#[derive(Clone, Copy)]
+pub struct ServeRequest<'a> {
+    pub request: &'a CrawlRequest,
+    pub parsed_url: Option<&'a ParsedUrl>,
+}
+
 impl FetchTiers {
     /// No tier serving any page yet.
     pub fn new() -> Self {
@@ -480,19 +488,14 @@ impl FetchTiers {
         &self,
         tier: &HttpTier,
         run: &Arc<BrowserRun>,
-        request: &CrawlRequest,
-        parsed_url: Option<&ParsedUrl>,
+        request: ServeRequest<'_>,
         requester: &Requester<'_>,
         choice: &TierChoice,
         hand_over: &Arc<HandOver>,
     ) -> Result<PageId, Unfollowed> {
-        let (hop, following) = prepare_serve_hop(
-            tier,
-            request,
-            parsed_url,
-            hand_over,
-            run.identity.metrics().counted_work(),
-        )?;
+        let work = run.identity.metrics().counted_work();
+        let (hop, following) =
+            prepare_serve_hop(tier, request.request, request.parsed_url, hand_over, work)?;
         let gate = ChainGate {
             hand_over: Arc::clone(hand_over),
         };
@@ -794,13 +797,12 @@ impl FetchTiers {
         &self,
         tier: &HttpTier,
         run: &Arc<BrowserRun>,
-        request: &CrawlRequest,
-        parsed_url: Option<&ParsedUrl>,
+        request: ServeRequest<'_>,
         requester: &Requester<'_>,
         choice: &TierChoice,
         hand_over: &Arc<HandOver>,
     ) -> Result<PageId, Unfollowed> {
-        self.serve(tier, run, request, parsed_url, requester, choice, hand_over)
+        self.serve(tier, run, request, requester, choice, hand_over)
             .await
     }
 

@@ -359,16 +359,8 @@ pub(crate) fn links(
     else {
         return Ok(None);
     };
-    let fallback_from;
-    let from = match &batch.from {
-        Some(parsed) if parsed.as_str() == url => parsed.as_url(),
-        _ => {
-            let Ok(parsed) = ParsedUrl::parse_counted(&batch.work, &url) else {
-                return Ok(None);
-            };
-            fallback_from = parsed;
-            fallback_from.as_url()
-        }
+    let Some(from) = resolve_batch_from(batch.from.as_ref(), &url, &batch.work) else {
+        return Ok(None);
     };
     if let Some(refused) = &batch.refused_payload {
         return Ok(Some(Err(refused.clone())));
@@ -428,7 +420,7 @@ pub(crate) fn links(
                     &batch.invariants,
                     (href, keyed),
                     Entering {
-                        from: Some(&from),
+                        from: Some(from.as_url()),
                         depth: depth + 1,
                     },
                     (adding, trap_judgement),
@@ -453,4 +445,20 @@ pub(crate) fn links(
         links: EnqueuedLinks { links: answers },
         suspected,
     })))
+}
+
+/// Reuses the batch's pre-parsed referring URL when it matches the stored
+/// attempt URL, falling back to a counted parse only when absent or changed
+/// (#5017).
+fn resolve_batch_from(
+    cached: Option<&ParsedUrl>,
+    url: &str,
+    work: &goodfetch_counted_work::CountedWork,
+) -> Option<ParsedUrl> {
+    if let Some(parsed) = cached
+        && parsed.as_str() == url
+    {
+        return Some(parsed.clone());
+    }
+    ParsedUrl::parse_counted(work, url).ok()
 }

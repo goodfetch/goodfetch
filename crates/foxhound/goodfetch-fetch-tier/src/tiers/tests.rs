@@ -3099,8 +3099,10 @@ impl ServeFixture {
             .serve(
                 &self.http,
                 &self.live.browser,
-                &request,
-                None,
+                super::ServeRequest {
+                    request: &request,
+                    parsed_url: None,
+                },
                 &requester,
                 &self.choice,
                 &ho,

@@ -1528,7 +1528,7 @@ impl On<'_> {
         };
         let mut request = self.leased.crawl_request.clone();
         let parsed_url = if let Some(url) = &changes.url {
-            request.url = url.as_str().to_owned();
+            url.as_str().clone_into(&mut request.url);
             Some(url.clone())
         } else {
             self.leased.url.clone()
@@ -2520,24 +2520,23 @@ impl On<'_> {
         {
             return outcome;
         }
-        let (page_id, navigated) = match self
+        let (page_id, navigated) = self
             .open_light_page(
                 tiers,
                 http,
-                &request,
-                parsed_url.as_ref(),
+                goodfetch_fetch_tier::ServeRequest {
+                    request: &request,
+                    parsed_url: parsed_url.as_ref(),
+                },
                 choice,
                 &hand_over,
             )
             .await
-        {
-            Ok(opened) => opened,
-            Err(Unserved { answer, redirects }) => {
+            .map_err(|Unserved { answer, redirects }| {
                 hand_over.fetch_admission.give_back();
                 self.note_redirects(&redirects, how);
-                return Err(answer);
-            }
-        };
+                answer
+            })?;
         hand_over.fetch_admission.give_back();
         let light_page_id = page_id.clone();
         let served = ServedLight::new(tiers, page_id);
@@ -2560,11 +2559,10 @@ impl On<'_> {
             return Err(ended);
         }
         let encoding = served.read_encoding(navigated.response.as_ref());
-        let document = navigated.response.clone().map(|response| Document {
+        *self.document.lock().await = navigated.response.clone().map(|response| Document {
             response,
             forwarded: false,
         });
-        *self.document.lock().await = document;
         let certificate_exception = navigated
             .response
             .as_ref()
@@ -2587,16 +2585,35 @@ impl On<'_> {
             served.close().await;
             return Err(ended);
         }
+        self.finish_light_page(
+            served,
+            navigated.response,
+            &hand_over,
+            how,
+            encoding.map(|encoding| encoding.encoding),
+        )
+        .await
+    }
+
+    async fn finish_light_page(
+        &self,
+        served: ServedLight<'_>,
+        response: Option<goodfetch_protocol::page::PageResponse>,
+        hand_over: &Arc<HandOver>,
+        how: Chosen,
+        encoding: Option<String>,
+    ) -> Result<HttpRun, Answer> {
+        let (run, leased) = (self.run, self.leased);
         self.in_flight
             .lock()
             .await
             .went_on(run, &leased.crawl_request.id, InFlightPhase::Handling);
-        let url = navigated.response.as_ref().map(|r| r.url.clone());
-        let params = served.handle_params(run, leased, self.session, navigated.response);
+        let url = response.as_ref().map(|r| r.url.clone());
+        let params = served.handle_params(run, leased, self.session, response);
         let answer = self.page_ready(&params).await;
         let (escalated, ended_at) = (served.escalated(), served.ended_at());
         let sample_facts = served.sample_facts().await;
-        let lesson = self.light_redirects_lesson(&answer, &hand_over, how);
+        let lesson = self.light_redirects_lesson(&answer, hand_over, how);
         served.close().await;
         let final_url = ended_at.or(url);
         if let Some(ref final_url) = final_url {
@@ -2606,7 +2623,7 @@ impl On<'_> {
             answer,
             escalated,
             document: true,
-            encoding: encoding.map(|encoding| encoding.encoding),
+            encoding,
             url: final_url,
             removed_fields: sample_facts.removed_fields,
             lesson,
@@ -2903,12 +2920,15 @@ impl On<'_> {
                     self.site_preferences_judged(Request::CrawlRequest, url.as_url())
                         .await?;
                 }
+                let serve_request = goodfetch_fetch_tier::ServeRequest {
+                    request: &request,
+                    parsed_url: parsed.as_ref(),
+                };
                 let served: Result<PageId, Unfollowed> = if choice.tier == FetchTier::LightBrowser {
                     run.light_in_memory(
                         tiers,
                         http,
-                        &request,
-                        parsed.as_ref(),
+                        serve_request,
                         &requester,
                         choice,
                         &hand_over,
@@ -2918,8 +2938,7 @@ impl On<'_> {
                     run.serve(
                         tiers,
                         http,
-                        &request,
-                        parsed.as_ref(),
+                        serve_request,
                         &requester,
                         choice,
                         &hand_over,
@@ -3148,25 +3167,27 @@ impl On<'_> {
         &self,
         tiers: &FetchTiers,
         http: &HttpTier,
-        request: &goodfetch_protocol::foxhound::crawl::CrawlRequest,
-        parsed_url: Option<&goodfetch_frontier::ParsedUrl>,
+        serve_request: goodfetch_fetch_tier::ServeRequest<'_>,
         choice: &TierChoice,
         hand_over: &Arc<HandOver>,
     ) -> Result<(PageId, goodfetch_protocol::page::Navigated), Unserved> {
+        let goodfetch_fetch_tier::ServeRequest {
+            request,
+            parsed_url,
+        } = serve_request;
         tokio::select! {
             biased;
             checked = async {
                 let fallback;
-                let parsed = match parsed_url {
-                    Some(url) => Some(url),
-                    None => {
-                        fallback = goodfetch_frontier::ParsedUrl::parse_counted(
-                            self.run.identity().metrics().counted_work(),
-                            &request.url,
-                        )
-                        .ok();
-                        fallback.as_ref()
-                    }
+                let parsed = if let Some(url) = parsed_url {
+                    Some(url)
+                } else {
+                    fallback = goodfetch_frontier::ParsedUrl::parse_counted(
+                        self.run.identity().metrics().counted_work(),
+                        &request.url,
+                    )
+                    .ok();
+                    fallback.as_ref()
                 };
                 address_check(self.run.identity(), http, self.leased, &request.url, parsed).await?;
                 if let Some(url) = parsed {
@@ -4108,18 +4129,17 @@ async fn address_check(
         return Ok(());
     }
     let fallback;
-    let url = match parsed {
-        Some(url) => url.as_url(),
-        None => {
-            let Ok(url) = goodfetch_frontier::ParsedUrl::parse_counted(
-                run.metrics().counted_work(),
-                effective_url,
-            ) else {
-                return Ok(());
-            };
-            fallback = url;
-            fallback.as_url()
-        }
+    let url = if let Some(url) = parsed {
+        url.as_url()
+    } else {
+        let Ok(url) = goodfetch_frontier::ParsedUrl::parse_counted(
+            run.metrics().counted_work(),
+            effective_url,
+        ) else {
+            return Ok(());
+        };
+        fallback = url;
+        fallback.as_url()
     };
     http.address_check().check(url).await.map_err(|refused| {
         tracing::debug!(run_id = %run.id(), work_item = %leased.crawl_request.id, %refused, "the address check refused a crawl request before anything was sent");

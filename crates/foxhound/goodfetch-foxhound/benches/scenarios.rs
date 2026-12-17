@@ -938,9 +938,12 @@ impl BrowserPages for ScriptedBrowser {
                     .map(|page| (page.url.clone(), page.url.clone()))
             }
             .or_else(|| {
-                self.tiers
-                    .document(&page_id)
-                    .map(|document| (document.url.clone(), document.base_url.clone()))
+                self.tiers.document(&page_id).map(|document| {
+                    (
+                        document.url.as_str().to_owned(),
+                        document.base_url.as_str().to_owned(),
+                    )
+                })
             });
             let Some((url, base_url)) = urls else {
                 return Err(CallError::protocol(

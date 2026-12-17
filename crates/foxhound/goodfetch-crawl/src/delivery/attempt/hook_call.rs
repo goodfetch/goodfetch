@@ -301,7 +301,7 @@ pub(super) async fn before_request(
         }
         if let Some(new_url) = handled.url.as_deref() {
             let checked = check_rewritten_url(target, hook, label, &request, new_url).await?;
-            request.url = checked.as_str().to_owned();
+            checked.as_str().clone_into(&mut request.url);
             rewritten_url = Some(checked);
         }
         apply_before_request_headers(
@@ -744,7 +744,7 @@ fn effective_hook_request(
         Some(changes) => {
             let mut request = target.leased.crawl_request.clone();
             if let Some(url) = changes.url {
-                request.url = url.as_str().to_owned();
+                url.as_str().clone_into(&mut request.url);
             }
             request.headers = changes.headers;
             (request, changes.secret_headers)

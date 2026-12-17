@@ -258,6 +258,23 @@ impl Store {
         (ready_at, turn)
     }
 
+    /// Applies `ending` to `key`'s rule state in memory without returning a
+    /// Permit or decrementing `in_flight` (ADR 0053; #4851).
+    pub(super) fn record_ending<R: PermitRule>(
+        &self,
+        tables: &mut MemoryTables,
+        key: &str,
+        rule: &R,
+        ending: Ending,
+        now: SystemTime,
+    ) -> Option<SystemTime> {
+        let others = self.in_flight(key);
+        let mut state = R::State::load_from(tables, key, rule.reads(Step::GiveBack));
+        let (ready_at, writes) = rule.ended(&mut state, others, ending, now);
+        state.save_to(tables, key, &writes);
+        ready_at
+    }
+
     /// Drops what it keeps of `key`'s Permits and waiters, once a
     /// Delegation of it, with none left, was given back.
     pub(super) fn forget(&mut self, key: &str) {

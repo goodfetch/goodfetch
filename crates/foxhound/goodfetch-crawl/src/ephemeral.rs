@@ -675,6 +675,10 @@ pub(crate) async fn handle_ask(
             }
             return;
         }
+        Message::ReleaseLeadPermit { answer, .. } => {
+            let _ = answer.send(());
+            return;
+        }
         Message::Question(Question::Escalated { .. })
         | Message::Permit(_)
         | Message::Partition(_) => return,

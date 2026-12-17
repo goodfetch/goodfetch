@@ -335,6 +335,17 @@ pub trait HopChecks: Send + Sync {
     /// `Duplicate` when another request holds the key by now, else
     /// `Follow`.
     fn reached(&self, hop: ChainHop) -> HopAnswer<'_>;
+
+    /// Releases the crawl request's lead Permit (`Ending::Done`) on hop 0
+    /// redirect before admitting hop 1, keeping the request's lease intact
+    /// (ADR 0118; #4851).
+    fn release_lead_permit<'a>(
+        &'a self,
+        _crawl_request: &'a str,
+        _domain_key: &'a str,
+    ) -> Gating<'a, ()> {
+        Box::pin(std::future::ready(()))
+    }
 }
 
 /// What every attempt of a Run hands over alike with its pages: the Run,
@@ -1449,7 +1460,17 @@ impl Gate {
     /// Admits a request to `url`, or refuses it by the site's preferences
     /// ([`SitePreferences::judged`]).
     pub(crate) async fn admitted(&self, url: &Url) -> Result<Permit, site_preferences::NotAllowed> {
-        self.admitted_for(url, false).await
+        self.admitted_inner(url, false, true).await
+    }
+
+    /// Admits a redirect hop after hop 0 released the crawl request's lead
+    /// Permit, acquiring a fresh Permit even when redirecting onto the
+    /// request's original domain key (ADR 0118; #4851).
+    pub(crate) async fn admitted_redirect(
+        &self,
+        url: &Url,
+    ) -> Result<Permit, site_preferences::NotAllowed> {
+        self.admitted_inner(url, false, false).await
     }
 
     /// Admits a request to `url`, skipping a fresh own-key start/token when
@@ -1460,11 +1481,20 @@ impl Gate {
         url: &Url,
         own_document: bool,
     ) -> Result<Permit, site_preferences::NotAllowed> {
+        self.admitted_inner(url, own_document, true).await
+    }
+
+    async fn admitted_inner(
+        &self,
+        url: &Url,
+        own_document: bool,
+        holds_own_permit: bool,
+    ) -> Result<Permit, site_preferences::NotAllowed> {
         let hand_over = &self.0.of_run;
         let run = &hand_over.run.identity;
         let preferences = &hand_over.site_preferences;
         let key = hand_over.keys.key(url.as_str());
-        let own = key == self.0.domain_key;
+        let own = holds_own_permit && key == self.0.domain_key;
         let replaying = hand_over.replaying();
         // Only another key's start runs from this last start: the attempt's
         // own key takes its start after the file's last one at once. Under
@@ -1770,7 +1800,7 @@ impl HopGate for ChainGate {
             }
             let _waiting = self.hand_over.lease.permit_wait(hop.url.as_str());
             match Gate::new(Arc::clone(&self.hand_over))
-                .admitted(&hop.url)
+                .admitted_redirect(&hop.url)
                 .await
             {
                 Ok(permit) => Ok(permit),
@@ -1886,6 +1916,16 @@ impl HopGate for ChainGate {
                 .admit(WorkKind::Http)
                 .await;
             self.hand_over.fetch_admission.replace(permit);
+        })
+    }
+
+    fn release_lead_permit<'a>(&'a self) -> Gating<'a, ()> {
+        Box::pin(async move {
+            self.hand_over
+                .of_run
+                .hops
+                .release_lead_permit(&self.hand_over.crawl_request, &self.hand_over.domain_key)
+                .await;
         })
     }
 }

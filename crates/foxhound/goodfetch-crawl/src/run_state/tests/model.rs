@@ -126,6 +126,7 @@ const POLICY: CrawlPolicy = CrawlPolicy {
     retry_max: 1,
     retry_handler_failed: false,
     retry_engine_panicked: true,
+    retry_rate_limit: false,
     handler_concurrency: 16,
 };
 

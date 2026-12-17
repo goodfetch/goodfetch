@@ -786,7 +786,7 @@ impl HttpTier {
     }
 
     /// Whether a Fetch backend is configured on this tier.
-    pub(super) fn has_backend(&self) -> bool {
+    pub fn has_backend(&self) -> bool {
         self.backend.is_some()
     }
 

@@ -136,6 +136,11 @@ pub(super) async fn answered(
             let _ = answer.send(permit);
             return false;
         }
+        Message::ReleaseLeadPermit { id, key, answer } => {
+            admission.release_lead_permit(&id, &key).await;
+            let _ = answer.send(());
+            return false;
+        }
         Message::Partition(command) => {
             return handle_partition_command(
                 run,

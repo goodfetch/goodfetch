@@ -636,9 +636,21 @@ pub(super) struct Attempt {
     /// sent on the tier its Label's comparison chose, which drops that
     /// choice and retries the request as a sample (`escalation`, #2419).
     pub(super) refused: bool,
-    /// The effective domain key when a `before_request` Hook rewrote the
-    /// request's URL (ADR 0104); `None` when the URL was not rewritten.
+    /// The effective domain key when the answering URL differed from the
+    /// original request's domain (via redirect, cut 429/5xx response, or
+    /// `before_request` URL rewrite; ADRs 0053 and 0104).
     pub(super) domain_key: Option<String>,
+    /// Where the attempt's document came from when not fetched live from the
+    /// origin (`ResponseCache` or `ResponseRecording`; `None` for a live fetch).
+    pub(super) response_origin: Option<goodfetch_protocol::foxhound::provenance::ResponseOrigin>,
+    /// Whether the crawl's handler (or code-free handler) ran during this
+    /// attempt.
+    pub(super) handler_ran: bool,
+    /// Whether `crawl.handle_statuses` accepts status 429 for this request.
+    pub(super) handles_429: bool,
+    /// Whether this attempt's HTTP tier sent through a configured Fetch
+    /// backend provider rather than direct/Session HTTP.
+    pub(super) from_backend: bool,
     /// Validators, Page signature, and tier captured for a Continuous crawl
     /// revisit (ADR 0139).
     pub(super) revisit_meta: Option<RevisitMeta>,
@@ -708,14 +720,26 @@ pub(super) async fn attempt(args: AttemptArgs<'_>) -> Attempt {
         code_free,
         hooks,
     } = args.handling;
-    let (document, sent_at, revisit_meta, discovered_feeds) = (
+    let (document, response_origin, sent_at, revisit_meta, discovered_feeds) = (
+        Mutex::new(None),
         Mutex::new(None),
         Mutex::new(None),
         Mutex::new(None),
         Mutex::new(Vec::new()),
     );
     let before_request = Mutex::new(None);
-    let (moved, refused, escalated) = (OnceLock::new(), OnceLock::new(), OnceLock::new());
+    let (moved, refused, escalated, handler_ran) = (
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+    );
+    let handles_429 = hand_over.handle_statuses.contains(&429);
+    let from_backend = args
+        .tiering
+        .http
+        .as_ref()
+        .is_some_and(goodfetch_fetch_tier::HttpTier::has_backend);
     let attempt_pages = args.tiering.tiers.attempt_pages(Arc::clone(&hand_over));
     let on = On {
         permit: args.tiering.permit.as_ref(),
@@ -723,9 +747,11 @@ pub(super) async fn attempt(args: AttemptArgs<'_>) -> Attempt {
         revisit_meta: &revisit_meta,
         discovered_feeds: &discovered_feeds,
         document: &document,
+        response_origin: &response_origin,
         before_request: &before_request,
         escalated_to: &escalated,
         sent_at: &sent_at,
+        handler_ran: &handler_ran,
         moved: &moved,
         refused: &refused,
         run: &args.run,
@@ -763,22 +789,39 @@ pub(super) async fn attempt(args: AttemptArgs<'_>) -> Attempt {
         ),
     };
     let document = document.into_inner().filter(|_| ran);
-    note_unparsable_retry_after(args.run.identity(), &hand_over, document.as_ref()).await;
+    let cut_head = match &answer {
+        Answer::Failed(failure) if ran => failure.cut_head(),
+        _ => None,
+    };
+    note_unparsable_retry_after(args.run.identity(), &hand_over, document.as_ref(), cut_head).await;
     let waiting_for_admission = args
         .in_flight
         .lock()
         .await
         .take_admission_wait_loss(&args.leased.crawl_request.id);
-    let domain_key = before_request
-        .into_inner()
-        .and_then(|changes| changes.url)
-        .map(|url| hand_over.of_run.keys.key(url.as_str()));
+    let rewritten_url = before_request.into_inner().and_then(|changes| changes.url);
+    let answering_url = document
+        .as_ref()
+        .map(|doc| doc.response.url.as_str())
+        .or_else(|| cut_head.map(|head| head.url.as_str()))
+        .or_else(|| {
+            rewritten_url
+                .as_ref()
+                .map(goodfetch_frontier::ParsedUrl::as_str)
+        });
+    let domain_key = answering_url
+        .map(|url| hand_over.of_run.keys.key(url))
+        .filter(|key| key != &args.leased.waiting.key);
     Attempt {
         document,
         handed_at: sent_at.into_inner().filter(|_| ran),
         moved: ran && moved.into_inner().is_some(),
         refused: ran && refused.into_inner().is_some(),
         domain_key,
+        response_origin: response_origin.into_inner().filter(|_| ran),
+        handler_ran: ran && handler_ran.into_inner().is_some(),
+        handles_429,
+        from_backend,
         revisit_meta: revisit_meta.into_inner().filter(|_| ran),
         discovered_feeds: if ran {
             discovered_feeds.into_inner()
@@ -825,16 +868,43 @@ async fn note_unparsable_retry_after(
     run: &RunIdentity,
     hand_over: &HandOver,
     document: Option<&Document>,
+    cut_head: Option<&goodfetch_fetch_tier::CutResponseHead>,
 ) {
-    let Some(document) =
+    if let Some(document) =
         document.filter(|document| document.response.headers.contains_key("retry-after"))
-    else {
+    {
+        let asked =
+            document_answer::asked(&document.response, document.forwarded, run.clock().wall());
+        if let Some((value, RetryAfter::Unparsable)) = asked.retry_after {
+            hand_over
+                .unparsable_retry_after(&document.response.url, document.response.status, value)
+                .await;
+        }
+        return;
+    }
+    let Some(head) = cut_head else {
         return;
     };
-    let asked = document_answer::asked(&document.response, document.forwarded, run.clock().wall());
-    if let Some((value, RetryAfter::Unparsable)) = asked.retry_after {
+    let Some(value) = head.retry_after.as_deref() else {
+        return;
+    };
+    let met = goodfetch_frontier::backoff_classes::class(
+        goodfetch_frontier::backoff_classes::Met::Response {
+            status: head.status,
+            proxy_status: head.proxy_status.as_deref(),
+            forwarded: head.forwarded,
+        },
+    );
+    if matches!(
+        met,
+        goodfetch_frontier::backoff_classes::Class::TooManyRequests
+            | goodfetch_frontier::backoff_classes::Class::BackOff
+    ) && matches!(
+        goodfetch_engine::retry_after::read(value, head.date.as_deref(), run.clock().wall()),
+        RetryAfter::Unparsable
+    ) {
         hand_over
-            .unparsable_retry_after(&document.response.url, document.response.status, value)
+            .unparsable_retry_after(&head.url, head.status, value)
             .await;
     }
 }
@@ -1135,11 +1205,15 @@ struct On<'a> {
     /// that fetched it met it, which its domain's Politeness reads (the
     /// `backoff_classes` rule).
     document: &'a Mutex<Option<Document>>,
+    /// Where the request's own document came from when not fetched live.
+    response_origin: &'a Mutex<Option<goodfetch_protocol::foxhound::provenance::ResponseOrigin>>,
     /// Plain headers and Secret placeholder headers accumulated by the
     /// attempt's `before_request` Hooks (ADRs 0092 and 0104).
     before_request: &'a Mutex<Option<hook_call::BeforeRequestChanges>>,
     /// When its handler request last went out ([`Attempt::handed_at`]).
     sent_at: &'a Mutex<Option<SystemTime>>,
+    /// Whether the crawl's handler (or code-free handler) ran during this attempt.
+    handler_ran: &'a OnceLock<()>,
     /// Whether a Challenge met on a tier short of the browser moved the
     /// request to the browser, set once it did.
     moved: &'a OnceLock<()>,
@@ -1583,6 +1657,7 @@ impl On<'_> {
             keeps_responses,
         );
         let _active = ActiveGuard(self.lease);
+        let _ = self.handler_ran.set(());
         handled(
             self.run,
             self.context,
@@ -2413,6 +2488,7 @@ impl On<'_> {
             response,
             forwarded: facts.forwarded,
         });
+        *self.response_origin.lock().await = facts.origin.clone();
         // Its after-response Hooks see the response before anything judges
         // it; an attempt they end closes its page as `served` drops.
         let after = after_fetch(facts.response.is_some(), navigates);
@@ -2688,6 +2764,7 @@ impl On<'_> {
                 return Some(Ok(escalated_unhandled(ATTEMPT_ENDED.name, message, call)));
             }
             Found::Blocked(cause, error) => {
+                *self.sent_at.lock().await = Some(run.identity().clock().wall());
                 tiers.close(page_id);
                 record_tier(RecordTierArgs {
                     trace: run.trace(),
@@ -3000,7 +3077,14 @@ impl On<'_> {
     fn unfollowed_to_unserved(&self, unfollowed: Unfollowed, tier: FetchTier) -> Unserved {
         let Unfollowed { stop, redirects } = unfollowed;
         match stop {
-            Stop::Failed(failure) => fetch_failed(&failure).into(),
+            Stop::Failed(failure) => {
+                if failure.cut_head().is_some()
+                    && let Some(mut guard) = self.sent_at.try_lock()
+                {
+                    *guard = Some(self.run.identity().clock().wall());
+                }
+                fetch_failed(&failure).into()
+            }
             Stop::RobotsTxtUnreachable {
                 message,
                 on_own_domain: true,

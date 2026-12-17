@@ -513,6 +513,12 @@ impl OutcomeWriter {
     pub(crate) fn commits(&self) -> u64 {
         self.0.commits()
     }
+
+    /// Whether the run-state writer's sync policy can prove durable batch
+    /// consumption without forcing a flush.
+    pub(crate) fn can_prove_durable_batch(&self) -> bool {
+        self.0.can_prove_durable_batch()
+    }
 }
 
 /// A claim queued with the run-state writer: answers the IDs it did not
@@ -1069,6 +1075,29 @@ impl RunState {
     /// Whether each attempt commits in a batch of its own (`per_attempt`).
     pub(crate) fn per_attempt(&self) -> bool {
         self.stored.per_attempt()
+    }
+
+    /// Highest commit counter durably synced to disk (`synced == true`).
+    pub(crate) fn synced_commits(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.stored.synced_commits()
+    }
+
+    /// How long to wait for natural durable batch proof before withholding a
+    /// staged `crawl.retry.rate_limit` recovery.
+    pub(crate) fn durable_proof_wait(&self) -> Duration {
+        self.stored.durable_proof_wait()
+    }
+
+    /// Finalizes a staged `crawl.retry.rate_limit` retry back to terminal
+    /// `Blocked(RateLimit)` when durable batch proof did not arrive in time.
+    pub(crate) async fn finalize_unproved_rate_limit_block(
+        &self,
+        id: String,
+        ended_at: SystemTime,
+    ) -> Result<Ran<Changed>, StateError> {
+        self.stored
+            .finalize_unproved_rate_limit_block(id, ended_at)
+            .await
     }
 
     /// Responds to a Resource governor memory-pressure transition (ADR 0142,

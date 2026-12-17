@@ -12,7 +12,7 @@ use std::time::SystemTime;
 
 use goodfetch_engine::mask::{Masks, Scope};
 use goodfetch_engine::{CallError, retry_after};
-use goodfetch_fetch_tier::{FetchFailure, TransportFailure};
+use goodfetch_fetch_tier::{CutResponseHead, FetchFailure, TransportFailure};
 use goodfetch_frontier::backoff_classes::{Class, Met, class};
 use goodfetch_protocol::connection::{DEADLINE_EXCEEDED, ENGINE_PANICKED};
 use goodfetch_protocol::foxhound::block::BlockCause;
@@ -102,6 +102,7 @@ pub(crate) enum Why {
 pub(crate) struct AttemptFailure {
     why: Why,
     retry_after: Option<SystemTime>,
+    cut_head: Option<Box<CutResponseHead>>,
     pub(crate) code: String,
     pub(crate) retryable: bool,
     pub(crate) message: String,
@@ -122,6 +123,7 @@ impl AttemptFailure {
         Self {
             why,
             retry_after,
+            cut_head: None,
             code,
             retryable,
             message,
@@ -140,6 +142,7 @@ impl AttemptFailure {
         Self {
             why: Why::OutcomeNotWritten,
             retry_after: None,
+            cut_head: None,
             code: RUN_STATE_UNAVAILABLE.name.to_owned(),
             retryable: true,
             message: format!("The attempt's outcome was not written: {cause}."),
@@ -153,6 +156,7 @@ impl AttemptFailure {
         Self {
             why: Why::Panicked,
             retry_after: None,
+            cut_head: None,
             code: error.code().to_owned(),
             retryable: error.retryable(),
             message: error.message().to_owned(),
@@ -165,12 +169,13 @@ impl AttemptFailure {
     /// and any other are the error the fetch tier ended with.
     pub(crate) fn of_fetch(failure: &FetchFailure) -> Self {
         let error = failure.error();
-        let entered = Self::entered(
+        let mut entered = Self::entered(
             error.code().to_owned(),
             error.retryable(),
             error.message().to_owned(),
             error.details().cloned().unwrap_or_default(),
         );
+        entered.cut_head = failure.cut_head().cloned().map(Box::new);
         let transport = match failure.transport() {
             // The browser's and Fetch backend's own errors are error objects
             // entering the crawl, classed as one: their transport failure names
@@ -209,6 +214,12 @@ impl AttemptFailure {
     /// The time its site asked for no request before, when it named one.
     pub(crate) fn retry_after(&self) -> Option<SystemTime> {
         self.retry_after
+    }
+
+    /// Trusted head metadata of a cut 429/502/503/504 response, if this
+    /// failure truncated one.
+    pub(crate) fn cut_head(&self) -> Option<&CutResponseHead> {
+        self.cut_head.as_deref()
     }
 
     /// The cause its site blocked the request for, when it did.

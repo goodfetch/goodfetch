@@ -427,6 +427,33 @@ pub(crate) fn end(
     attempt: AttemptKey<&str>,
     unsuccessful: Unsuccessful,
 ) -> rusqlite::Result<Ended> {
+    if let Unsuccessful::RateLimitRetry(failure) = unsuccessful {
+        let staged = work_items::end_rate_limit_retry(
+            write.connection,
+            attempt.work_item,
+            attempt.lease_epoch,
+            &failure,
+            write.ended_at,
+            write.changed,
+        )?;
+        return Ok(match staged {
+            None => Ended::Unsuccessful {
+                ended: false,
+                recorded: None,
+                again: Again::Not,
+            },
+            Some(true) => Ended::Unsuccessful {
+                ended: true,
+                recorded: Some(failure.code),
+                again: Again::RateLimitRetried,
+            },
+            Some(false) => Ended::Unsuccessful {
+                ended: true,
+                recorded: None,
+                again: Again::Not,
+            },
+        });
+    }
     let (recorded, again) = match &unsuccessful {
         Unsuccessful::Retried(failure) => (Some(failure.code.clone()), Again::Retried),
         Unsuccessful::Failed(failure) => (Some(failure.code.clone()), Again::Not),
@@ -435,6 +462,7 @@ pub(crate) fn end(
         | Unsuccessful::Unchanged
         | Unsuccessful::Gone => (None, Again::Not),
         Unsuccessful::Released => (None, Again::Released),
+        Unsuccessful::RateLimitRetry(_) => unreachable!("handled above"),
     };
     let ended = work_items::end(
         write.connection,

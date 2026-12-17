@@ -1007,7 +1007,24 @@ async fn fetch_on(
             keep,
         };
         let mut own_read = own.zip(declared.as_deref()).and_then(OwnRead::of);
-        let read = read_body(&mut *sent.body, hop, answered, (reading, own_read.as_mut())).await?;
+        let read = read_body(&mut *sent.body, hop, answered, (reading, own_read.as_mut()))
+            .await
+            .map_err(|error| {
+                let mut failure = FetchFailure::from(error);
+                if failure.error().code() == RESPONSE_TRUNCATED.name
+                    && matches!(sent.status, 429 | 502 | 503 | 504)
+                {
+                    failure.cut_head = Some(Box::new(CutResponseHead {
+                        url: hop.url.to_string(),
+                        status: sent.status,
+                        retry_after: sent.headers.get("retry-after").map(str::to_owned),
+                        date: sent.headers.get("date").map(str::to_owned),
+                        proxy_status: sent.headers.get("proxy-status").map(str::to_owned),
+                        forwarded: sent.forwarded,
+                    }));
+                }
+                failure
+            })?;
         let body = match read {
             Read::Whole(body) => body,
             Read::Refused(refused) => {
@@ -1188,6 +1205,20 @@ fn truncated(url: &str, received: usize, expected: Option<u64>) -> CallError {
     )
 }
 
+/// Trusted response head metadata attached to a `response_truncated`
+/// [`FetchFailure`] when a 429/502/503/504 body broke off, so Politeness
+/// retains any trusted backoff and `Retry-After` on the answering domain while
+/// the attempt still fails as a cut (ADR 0118; #4851).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CutResponseHead {
+    pub url: String,
+    pub status: u16,
+    pub retry_after: Option<String>,
+    pub date: Option<String>,
+    pub proxy_status: Option<String>,
+    pub forwarded: bool,
+}
+
 /// A fetch that failed: the error its attempt ends with, written once
 /// here, and the transport's failure when one made it, which says what
 /// the hop met to whoever retries or paces on it, so no one reads the
@@ -1196,6 +1227,7 @@ fn truncated(url: &str, received: usize, expected: Option<u64>) -> CallError {
 pub struct FetchFailure {
     error: CallError,
     transport: Option<TransportFailure>,
+    cut_head: Option<Box<CutResponseHead>>,
 }
 
 impl FetchFailure {
@@ -1206,6 +1238,7 @@ impl FetchFailure {
         Self {
             error: transport.error_through(url, proxy),
             transport: Some(transport),
+            cut_head: None,
         }
     }
 
@@ -1227,6 +1260,13 @@ impl FetchFailure {
     pub fn transport(&self) -> Option<&TransportFailure> {
         self.transport.as_ref()
     }
+
+    /// Trusted head metadata of a cut 429/502/503/504 response, if this
+    /// failure truncated one.
+    #[must_use]
+    pub fn cut_head(&self) -> Option<&CutResponseHead> {
+        self.cut_head.as_deref()
+    }
 }
 
 impl From<CallError> for FetchFailure {
@@ -1234,6 +1274,7 @@ impl From<CallError> for FetchFailure {
         Self {
             error,
             transport: None,
+            cut_head: None,
         }
     }
 }

@@ -161,6 +161,27 @@ impl StoreBackend {
         self.await_answer(answered).await
     }
 
+    pub(super) async fn record_ending(
+        &self,
+        key: String,
+        rule: SharedRule,
+        ending: Ending,
+        now: SystemTime,
+    ) -> Result<Option<SystemTime>, PolitenessError> {
+        let (answer, answered) = oneshot::channel();
+        self.mailbox
+            .send(StoreCommand::RecordEnding {
+                key,
+                rule,
+                ending,
+                now,
+                answer,
+            })
+            .await
+            .map_err(|_| PolitenessError::Closed)?;
+        self.await_answer(answered).await
+    }
+
     pub(super) async fn stop_waiting(
         &self,
         run_id: String,
@@ -219,6 +240,13 @@ enum StoreCommand {
     },
     GiveBack {
         permit: Permit,
+        rule: SharedRule,
+        ending: Ending,
+        now: SystemTime,
+        answer: oneshot::Sender<Result<Option<SystemTime>, PolitenessError>>,
+    },
+    RecordEnding {
+        key: String,
         rule: SharedRule,
         ending: Ending,
         now: SystemTime,
@@ -653,6 +681,20 @@ impl StoreActor {
                             .await;
                     }
                     let result = self.handle_give_back(&permit, &rule, ending, now).await;
+                    let _ = answer.send(result);
+                }
+                StoreCommand::RecordEnding {
+                    key,
+                    rule,
+                    ending,
+                    now,
+                    answer,
+                } => {
+                    if !asked.is_empty() {
+                        self.take_asked_delegations(std::mem::take(&mut asked))
+                            .await;
+                    }
+                    let result = self.handle_record_ending(&key, &rule, ending, now).await;
                     let _ = answer.send(result);
                 }
                 StoreCommand::StopWaiting {
@@ -1356,6 +1398,43 @@ impl StoreActor {
                 return Ok(ready_at);
             }
             return Err(error);
+        }
+        Ok(ready_at)
+    }
+
+    async fn handle_record_ending(
+        &mut self,
+        key: &str,
+        rule: &SharedRule,
+        ending: Ending,
+        now: SystemTime,
+    ) -> Result<Option<SystemTime>, PolitenessError> {
+        let (ready_at, updated_bytes) = if self.has_live_delegation(key) {
+            let ready_at =
+                rule.0
+                    .recorded_ending_in_memory(&self.memory, &mut self.tables, key, ending, now);
+            let bytes = (ending != Ending::Done)
+                .then(|| rule.0.encode_store_from(&self.tables, key))
+                .flatten();
+            (ready_at, bytes)
+        } else {
+            let in_flight = self.memory.in_flight(key);
+            rule.0
+                .ended_store(&mut self.tables, key, in_flight, ending, now)
+        };
+        if ending != Ending::Done
+            && !self.is_degraded()
+            && let Some(part) = rule.0.store_part()
+            && let Some(bytes) = updated_bytes.as_deref()
+        {
+            self.work.count(Row::PolitenessOriginTransactions);
+            if let Err(error) = self.store.save_state(key, STATE_TTL, part, bytes).await {
+                if matches!(error, StoreError::Unreachable(_)) {
+                    self.enter_degraded(error.to_string());
+                } else {
+                    return Err(store_error(&error));
+                }
+            }
         }
         Ok(ready_at)
     }

@@ -298,6 +298,9 @@ async fn deliver(args: DeliverArgs<'_>) {
     let lessons = Lessons::of(run.identity(), state.frontier());
     let mut pages = Pages::new(run, in_flight, lessons);
     let (taught, mut settling) = (state.taught(), Settlements::new());
+    let mut pending_rate_limit: Vec<settlement::PendingRateLimitRetry> = Vec::new();
+    let mut synced_commits = state.synced_commits();
+    let mut synced_writer_closed = false;
     // Opened with the Run's resolved settings; tightened Operator policy caps
     // reach the loop through the engine's settings snapshot with zero file
     // reads per admission (ADRs 0031 and 0140). Initialize `seen_snapshot` from
@@ -338,6 +341,19 @@ async fn deliver(args: DeliverArgs<'_>) {
             let http = fetching.http.cloned().map(std::sync::Arc::new);
             ws.renew_expiring(run, http.as_ref(), now_ms_of(run)).await;
         }
+        if !pending_rate_limit.is_empty() {
+            settlement::resolve_pending_rate_limit(
+                run,
+                &mut admission,
+                &mut state,
+                in_flight,
+                &mut pending_rate_limit,
+                &mut synced_commits,
+                halt.is_some(),
+                synced_writer_closed,
+            )
+            .await;
+        }
         if !prepare_and_lease(PrepareAndLeaseArgs {
             run,
             read: &read,
@@ -362,7 +378,11 @@ async fn deliver(args: DeliverArgs<'_>) {
         // crawl from idling, unless it stops: then it goes back to pending
         // uncounted, as the program's own stop counts nothing (#2178).
         let undrawn = state.undrawn() > 0;
-        if pages.idle() && settling.is_empty() && (halt.is_some() || !undrawn) {
+        if pages.idle()
+            && settling.is_empty()
+            && pending_rate_limit.is_empty()
+            && (halt.is_some() || !undrawn)
+        {
             if undrawn {
                 release(run, &state).await;
             }
@@ -421,7 +441,7 @@ async fn deliver(args: DeliverArgs<'_>) {
         {
             held_since = Some(now);
         }
-        let wake = wake_with_websub(
+        let mut wake = wake_with_websub(
             run,
             next_wake_at(
                 run,
@@ -432,6 +452,12 @@ async fn deliver(args: DeliverArgs<'_>) {
             ),
             websub.as_deref(),
         );
+        let has_pending_rate_limit = !pending_rate_limit.is_empty();
+        if has_pending_rate_limit
+            && let Some(proof_wake) = pending_rate_limit.iter().map(|p| p.deadline).min()
+        {
+            wake = Some(wake.map_or(proof_wake, |existing| existing.min(proof_wake)));
+        }
         let handlers = if halt.is_some() {
             progress::HandlerRoom::Held
         } else if free {
@@ -502,11 +528,18 @@ async fn deliver(args: DeliverArgs<'_>) {
                     state: &mut state,
                     fetching,
                     websub: websub.as_deref_mut(),
+                    pending_rate_limit: &mut pending_rate_limit,
+                    synced_commits: &synced_commits,
                     written,
                 })
                 .await;
                 enforce_memory_budget(run, &mut state).await;
                 handoffs.resolve_ready_drains(run, &mut admission, &mut state, in_flight).await;
+            }
+            changed = synced_commits.changed(), if has_pending_rate_limit && !synced_writer_closed => {
+                if changed.is_err() {
+                    synced_writer_closed = true;
+                }
             }
             Ok(()) = pressure.changed(), if !state.per_attempt() => {
                 let (level, source) = *pressure.borrow_and_update();

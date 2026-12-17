@@ -6,9 +6,10 @@
 use std::time::{Duration, SystemTime};
 
 use goodfetch_engine::admission::{Admission, Admitted, Ended};
-use goodfetch_engine::retry_after::RetryAfter;
+use goodfetch_engine::retry_after::{self, RetryAfter};
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::runs::outcome::record_outcome;
+use goodfetch_fetch_tier::CutResponseHead;
 use goodfetch_frontier::backoff_classes::{Class, Met, class};
 use goodfetch_protocol::foxhound::block::BlockCause;
 use goodfetch_protocol::foxhound::crawl::RESPONSE_UNAVAILABLE;
@@ -74,6 +75,9 @@ fn failure_ending(answer: &Answer, now: Instant, wall: SystemTime) -> Ended {
             Ended::BackOff(asked())
         }
         Why::Unreachable | Why::TimedOut => Ended::BackOff(None),
+        Why::Other => failure
+            .cut_head()
+            .map_or(Ended::Done, |head| cut_head_ending(head, now, wall)),
         Why::Blocked(_)
         | Why::Unavailable(_)
         | Why::PageCheckFailed { .. }
@@ -82,8 +86,31 @@ fn failure_ending(answer: &Answer, now: Instant, wall: SystemTime) -> Ended {
         | Why::Handler
         | Why::Hook
         | Why::OutcomeNotWritten
-        | Why::Panicked
-        | Why::Other => Ended::Done,
+        | Why::Panicked => Ended::Done,
+    }
+}
+
+/// What a cut 429/502/503/504 response head asks of its answering domain,
+/// keeping trusted site backoff and `Retry-After` while ignoring proxy
+/// refusals (ADR 0118; #4851).
+fn cut_head_ending(head: &CutResponseHead, now: Instant, wall: SystemTime) -> Ended {
+    let met_class = class(Met::Response {
+        status: head.status,
+        proxy_status: head.proxy_status.as_deref(),
+        forwarded: head.forwarded,
+    });
+    let until = || {
+        head.retry_after.as_deref().and_then(|value| {
+            match retry_after::read(value, head.date.as_deref(), wall) {
+                RetryAfter::Until(until) => Some(at(until, now, wall)),
+                RetryAfter::NoWait | RetryAfter::Unparsable => None,
+            }
+        })
+    };
+    match met_class {
+        Class::TooManyRequests => Ended::TooManyRequests(until()),
+        Class::BackOff => Ended::BackOff(until()),
+        Class::Done | Class::ProxyRefusal => Ended::Done,
     }
 }
 
@@ -136,6 +163,23 @@ pub(super) fn held_past_bound(
     let Answer::Failed(failure) = answer else {
         return None;
     };
+    if let Some(head) = failure.cut_head() {
+        let met_class = class(Met::Response {
+            status: head.status,
+            proxy_status: head.proxy_status.as_deref(),
+            forwarded: head.forwarded,
+        });
+        if matches!(met_class, Class::TooManyRequests | Class::BackOff)
+            && let Some(value) = head.retry_after.as_deref()
+            && let RetryAfter::Until(until) = retry_after::read(value, head.date.as_deref(), asked)
+            && until
+                .duration_since(asked)
+                .is_ok_and(|wait| wait > longest_wait)
+        {
+            return Some(until);
+        }
+        return None;
+    }
     let holds_domain = match failure.why() {
         Why::Blocked(BlockCause::RateLimit) => true,
         Why::Unavailable(Some(status)) => class(site_response(*status)) == Class::BackOff,

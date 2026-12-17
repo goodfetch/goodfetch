@@ -108,6 +108,13 @@ pub(crate) enum Message {
     /// The Permit of a request admitted with none, asked for once its
     /// before-request Hooks returned (#2905).
     Permit(PermitAsk),
+    /// Releases the lead Permit of a request on hop 0 redirect before hop 1
+    /// acquires its own Permit (ADR 0118; #4851).
+    ReleaseLeadPermit {
+        id: String,
+        key: String,
+        answer: oneshot::Sender<()>,
+    },
     /// A Partition handoff command (fence/drain, hold incoming, install, or
     /// unfence domains, ADR 0054).
     Partition(PartitionCommand),
@@ -752,5 +759,25 @@ impl HopChecks for Asking {
 
     fn reached(&self, hop: ChainHop) -> HopAnswer<'_> {
         Box::pin(self.hop(hop, HopAsk::Reached))
+    }
+
+    fn release_lead_permit<'a>(
+        &'a self,
+        crawl_request: &'a str,
+        domain_key: &'a str,
+    ) -> Gating<'a, ()> {
+        let id = crawl_request.to_owned();
+        let key = domain_key.to_owned();
+        Box::pin(async move {
+            let (answer, answered) = oneshot::channel();
+            if self
+                .mailbox
+                .send(Message::ReleaseLeadPermit { id, key, answer })
+                .await
+                .is_ok()
+            {
+                let _ = answered.await;
+            }
+        })
     }
 }

@@ -79,7 +79,7 @@ use goodfetch_protocol::page::events::{
 use goodfetch_protocol::page::read::{PAGE_READ, PageRead, PageReadParams};
 use goodfetch_protocol::page::request::{MAX_REDIRECTS, PAGE_REQUEST, PageRequestParams};
 use goodfetch_protocol::page::route::UrlMatcher;
-use goodfetch_protocol::page::session_pages::PAGE_CLOSE;
+use goodfetch_protocol::page::session_pages::{PAGE_CLOSE, PageCloseParams};
 use goodfetch_protocol::page::waits::{
     Count, Counted, ElementState, LOCATOR_WAIT_FOR, LOCATOR_WAIT_FOR_COUNT, LocatorWaitForParams,
     PAGE_WAIT_FOR_LOAD_STATE, PAGE_WAIT_FOR_REQUEST, PAGE_WAIT_FOR_RESPONSE, PAGE_WAIT_FOR_URL,
@@ -129,6 +129,9 @@ pub(super) fn answer(
     if operation == PAGE_FORMATS.name
         && let Some(pdf) = page.selected_pdf()
     {
+        if let Some(call) = page.escalated() {
+            return Some(ready(Err(tiers.unserved(page_id, call, false))));
+        }
         let params: &FormatsParams = read(params)?;
         return Some(pdf_formats_call(pdf.clone(), params));
     }
@@ -362,6 +365,18 @@ pub(super) fn on_browser(
         replaced_body,
         kept_responses,
     } = tiers.browser_page_state(page_id)?;
+    if operation == PAGE_CLOSE.name
+        && let Some(close) = read::<PageCloseParams>(params)
+    {
+        // Detach held response / PDF state so follow-up `page.formats` or
+        // `response.body` calls cannot serve a closed browser page (#4865).
+        // Preserve state when `run_before_unload` is requested on a real
+        // document page; a `not_document` page has no DOM or `beforeunload`.
+        if held_not_document.is_some() || !close.run_before_unload.unwrap_or(false) {
+            tiers.detach_browser_page(page_id);
+        }
+        return None;
+    }
     if let Some(held) = held_not_document {
         if operation == PAGE_FORMATS.name
             && let Some(pdf) = held.selected_pdf()

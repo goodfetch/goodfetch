@@ -673,3 +673,225 @@ fn pdf_heading_only_cover_page_and_scanned_only_pdf_and_incompatible_formats() {
         ConvertUnsupportedReason::IncompatibleFormats,
     );
 }
+
+#[test]
+fn pdf_passages_unavailable_resolve_code_fence_boundaries_and_trailing_newline() {
+    let work = CountedWork::default();
+
+    // 1. Scanned-only PDF: resolve with cited unavailable page OR page: None returns UnavailableContent.
+    let scanned_pdf = build_pdf(&[PageSpec::Scanned, PageSpec::Blank], None, None);
+    let parsed_scanned = parse_pdf_document(&scanned_pdf, &work).expect("parse scanned PDF");
+    let scanned_sha = source_sha256(&scanned_pdf);
+    let pdf_id = pdf_extraction_identity().id;
+    for page in [Some(1), None] {
+        let err = resolve_pdf_passage(
+            &parsed_scanned,
+            Some(&scanned_pdf),
+            &PassageRef {
+                source_sha256: scanned_sha.clone(),
+                extraction: pdf_id.clone(),
+                start: 0,
+                end: 10,
+                unit: RangeUnit::Utf8Bytes,
+                page,
+                excerpt: None,
+            },
+        )
+        .expect_err("scanned-only PDF resolve must fail");
+        assert!(
+            matches!(
+                err,
+                ConvertError::PassageInvalid(ref d)
+                    if d.reason == PassageRejectionReason::UnavailableContent
+            ),
+            "expected UnavailableContent for scanned-only page={page:?}, got {err:?}"
+        );
+    }
+
+    // 2. Multi-page PDF with scanned page 3 and unreadable page 4: explicitly citing page 3 or 4 returns UnavailableContent.
+    let mixed_pdf = build_pdf(
+        &[
+            PageSpec::Text("BT /F1 12 Tf 72 720 Td (Page one available text.) Tj ET"),
+            PageSpec::Blank,
+            PageSpec::Scanned,
+            PageSpec::CorruptStream,
+            PageSpec::Text("BT /F1 12 Tf 72 720 Td (Page five available text.) Tj ET"),
+        ],
+        None,
+        None,
+    );
+    let parsed_mixed = parse_pdf_document(&mixed_pdf, &work).expect("parse mixed PDF");
+    let mixed_sha = source_sha256(&mixed_pdf);
+    for unavail_page in [3_u32, 4_u32] {
+        let err = resolve_pdf_passage(
+            &parsed_mixed,
+            Some(&mixed_pdf),
+            &PassageRef {
+                source_sha256: mixed_sha.clone(),
+                extraction: pdf_id.clone(),
+                start: 0,
+                end: 5,
+                unit: RangeUnit::Utf8Bytes,
+                page: Some(unavail_page),
+                excerpt: None,
+            },
+        )
+        .expect_err("explicitly citing unavailable page must fail");
+        assert!(
+            matches!(
+                err,
+                ConvertError::PassageInvalid(ref d)
+                    if d.reason == PassageRejectionReason::UnavailableContent
+            ),
+            "expected UnavailableContent for cited page {unavail_page}, got {err:?}"
+        );
+    }
+
+    // 3. Unclosed Markdown code fence on page 2 followed by Scanned page 3 and headed page 4
+    //    must terminate at page 2 without dropping page 2 or page 4, and must reset heading_path_at fence state.
+    let fence_unavail_pdf = build_pdf(
+        &[
+            PageSpec::Text("BT /F1 12 Tf 72 720 Td (Intro page 1.) Tj ET"),
+            PageSpec::Text("BT /F1 12 Tf 72 720 Td (```rust) Tj 0 -30 Td (let x = 1;) Tj ET"),
+            PageSpec::Scanned,
+            PageSpec::Text(
+                "BT /F1 20 Tf 72 720 Td (Chapter Four) Tj /F1 12 Tf 0 -40 Td (Page 4 important text.) Tj ET",
+            ),
+        ],
+        None,
+        None,
+    );
+    let parsed_fence = parse_pdf_document(&fence_unavail_pdf, &work).expect("parse fence PDF");
+    let fence_res = pdf_page_formats_with_options(
+        &parsed_fence,
+        Some(&fence_unavail_pdf),
+        &FormatsRequest {
+            markdown: Some(MarkdownFormat::Asked(Asked)),
+            passages: Some(Asked),
+            ..FormatsRequest::default()
+        },
+        None,
+        None,
+        "https://example.test/fence.pdf",
+    )
+    .expect("fence PDF passages");
+    let fence_passages = fence_res.passages.as_ref().expect("passages");
+    let p1 = fence_passages
+        .passages
+        .iter()
+        .find(|p| p.page == Some(1))
+        .expect("page 1 survives");
+    let p2 = fence_passages
+        .passages
+        .iter()
+        .find(|p| p.page == Some(2))
+        .expect("page 2 unclosed fence survives");
+    let p4 = fence_passages
+        .passages
+        .iter()
+        .find(|p| p.page == Some(4))
+        .expect("page 4 after scanned page survives");
+    assert_eq!(p1.excerpt, "Intro page 1.");
+    assert_eq!(p2.kind, PassageKind::CodeBlock);
+    assert!(p2.excerpt.starts_with("```rust"), "{p2:?}");
+    assert_eq!(p4.excerpt, "Page 4 important text.");
+    assert_eq!(p4.heading_path, vec!["Chapter Four"]);
+    let resolved_p4 = resolve_pdf_passage(&parsed_fence, Some(&fence_unavail_pdf), &p4.citation)
+        .expect("page 4 resolves");
+    assert_eq!(resolved_p4.page, Some(4));
+    assert_eq!(resolved_p4.heading_path, vec!["Chapter Four"]);
+
+    // 4. Unclosed fence on page 1 followed directly by page 2 text never merges across pages.
+    let adjacent_fence_pdf = build_pdf(
+        &[
+            PageSpec::Text("BT /F1 12 Tf 72 720 Td (```) Tj ET"),
+            PageSpec::Text("BT /F1 12 Tf 72 720 Td (Page 2 normal paragraph.) Tj ET"),
+        ],
+        None,
+        None,
+    );
+    let parsed_adj = parse_pdf_document(&adjacent_fence_pdf, &work).expect("parse adj fence PDF");
+    let adj_res = pdf_page_formats_with_options(
+        &parsed_adj,
+        Some(&adjacent_fence_pdf),
+        &FormatsRequest {
+            markdown: Some(MarkdownFormat::Asked(Asked)),
+            passages: Some(Asked),
+            ..FormatsRequest::default()
+        },
+        None,
+        None,
+        "https://example.test/adj-fence.pdf",
+    )
+    .expect("adjacent fence passages");
+    let adj_passages = adj_res.passages.as_ref().expect("passages");
+    assert_eq!(adj_passages.passages.len(), 2, "{adj_passages:#?}");
+    assert_eq!(adj_passages.passages[0].page, Some(1));
+    assert_eq!(adj_passages.passages[0].excerpt, "```");
+    assert_eq!(adj_passages.passages[1].page, Some(2));
+    assert_eq!(adj_passages.passages[1].excerpt, "Page 2 normal paragraph.");
+
+    // 5. Canonical length matches combined_markdown exactly (no 1-byte trailing newline divergence).
+    let adj_md = adj_res.markdown.as_deref().expect("markdown");
+    assert_eq!(parsed_adj.canonical_extraction().markdown, adj_md);
+    let past_end_err = resolve_pdf_passage(
+        &parsed_adj,
+        Some(&adjacent_fence_pdf),
+        &PassageRef {
+            source_sha256: source_sha256(&adjacent_fence_pdf),
+            extraction: pdf_id.clone(),
+            start: 0,
+            end: (adj_md.len() + 1) as u64,
+            unit: RangeUnit::Utf8Bytes,
+            page: None,
+            excerpt: None,
+        },
+    )
+    .expect_err("1 byte past combined_markdown.len() must fail");
+    assert!(
+        matches!(
+            past_end_err,
+            ConvertError::PassageInvalid(ref d)
+                if d.reason == PassageRejectionReason::InvalidRange
+        ),
+        "got {past_end_err:?}"
+    );
+
+    // 6. Invalid resolve fails fast even when passages + selection are requested together.
+    let bad_resolve = PassageRef {
+        source_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+            .to_owned(),
+        extraction: pdf_id,
+        start: 0,
+        end: 3,
+        unit: RangeUnit::Utf8Bytes,
+        page: Some(1),
+        excerpt: None,
+    };
+    let fast_fail = pdf_page_formats_with_options(
+        &parsed_adj,
+        Some(&adjacent_fence_pdf),
+        &FormatsRequest {
+            passages: Some(Asked),
+            ..FormatsRequest::default()
+        },
+        Some(&bad_resolve),
+        Some(&PassageSelection {
+            query: Some("normal".to_owned()),
+            rank: Some(PassageRankMode::Keyword),
+            max_tokens: Some(32),
+            token_count: Some(TokenCountMode::Exact),
+            numbered_links: false,
+        }),
+        "https://example.test/adj-fence.pdf",
+    )
+    .expect_err("invalid resolve must reject combined request");
+    assert!(
+        matches!(
+            fast_fail,
+            ConvertError::PassageInvalid(ref d)
+                if d.reason == PassageRejectionReason::SourceChanged
+        ),
+        "got {fast_fail:?}"
+    );
+}

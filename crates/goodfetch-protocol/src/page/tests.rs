@@ -358,6 +358,113 @@ fn metadata_and_contacts_are_asked_for_with_true_alone(#[case] value: Value) {
     }),
     true
 )]
+#[case::pdf_passages_only(
+    json!({ "passages": true }),
+    json!({
+        "url": "https://a.test/report.pdf",
+        "base_url": "https://a.test/report.pdf",
+        "passages": {
+            "source_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "extraction": {
+                "id": "pdf_reader@1|full|full|rules:1|clean:none",
+                "extractor": "pdf_reader",
+                "extractor_version": "1",
+                "content": "full",
+                "readability": "none",
+                "rules_version": "1",
+                "main_content_source": "full",
+            },
+            "passages": [],
+            "unavailable_ranges": [],
+            "chunks": [],
+        },
+        "text_status": "present",
+        "pages": [{ "page": 1, "status": "text", "text": "Report" }],
+    }),
+    true
+)]
+#[case::pdf_markdown_and_passages_with_omissions(
+    json!({ "markdown": true, "passages": true }),
+    json!({
+        "url": "https://a.test/report.pdf",
+        "base_url": "https://a.test/report.pdf",
+        "markdown": "# Report",
+        "passages": {
+            "source_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "extraction": {
+                "id": "pdf_reader@1|full|full|rules:1|clean:none",
+                "extractor": "pdf_reader",
+                "extractor_version": "1",
+                "content": "full",
+                "readability": "none",
+                "rules_version": "1",
+                "main_content_source": "full",
+            },
+            "passages": [],
+            "unavailable_ranges": [
+                { "start": 8, "end": 8, "unit": "utf8_bytes", "page": 2, "reason": "scanned_no_selectable_text" }
+            ],
+            "chunks": [],
+        },
+        "text_status": "present",
+        "pages": [
+            { "page": 1, "status": "text", "text": "Report" },
+            { "page": 2, "status": "scanned", "omission_reason": "scanned_no_selectable_text" },
+        ],
+        "omissions": [{ "page": 2, "reason": "scanned_no_selectable_text" }],
+    }),
+    true
+)]
+#[case::pdf_passages_rejects_fabricated_main_content(
+    json!({ "passages": true }),
+    json!({
+        "url": "https://a.test/report.pdf",
+        "base_url": "https://a.test/report.pdf",
+        "main_content": "found",
+        "passages": {
+            "source_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "extraction": {
+                "id": "pdf_reader@1|full|full|rules:1|clean:none",
+                "extractor": "pdf_reader",
+                "extractor_version": "1",
+                "content": "full",
+                "readability": "none",
+                "rules_version": "1",
+                "main_content_source": "full",
+            },
+            "passages": [],
+            "unavailable_ranges": [],
+            "chunks": [],
+        },
+        "text_status": "present",
+        "pages": [{ "page": 1, "status": "text", "text": "Report" }],
+    }),
+    false
+)]
+#[case::html_passages_with_main_content(
+    json!({ "passages": true }),
+    json!({
+        "url": "https://a.test/article",
+        "base_url": "https://a.test/article",
+        "main_content": "found",
+        "passages": {
+            "source_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "extraction": {
+                "id": "dom_smoothie@1|main|main|rules:1|clean:none",
+                "extractor": "dom_smoothie",
+                "extractor_version": "1",
+                "content": "main",
+                "readability": "retry",
+                "rules_version": "1",
+                "main_content_source": "extractor",
+            },
+            "passages": [],
+            "unavailable_ranges": [],
+            "chunks": [],
+        },
+    }),
+    true
+)]
 fn the_schema_of_pdf_compatible_requests_accepts_pdf_records_without_fabricating_main_content(
     #[case] req: Value,
     #[case] result: Value,

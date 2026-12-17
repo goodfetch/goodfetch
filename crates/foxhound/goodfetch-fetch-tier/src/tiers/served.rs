@@ -38,8 +38,8 @@ use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::provenance::{CertificateExceptionMark, EncodingProvenance};
 use goodfetch_protocol::page::passages::{PassageRef, PassageSelection};
 use goodfetch_protocol::page::{
-    BodyHandle, FormatsRequest, PageAttempt, PageFormats, PageId, PageResponse, ResponseRedirect,
-    SessionId,
+    BodyHandle, FormatsRequest, MarkdownFormat, PageAttempt, PageFormats, PageId, PageResponse,
+    ResponseRedirect, SessionId,
 };
 use goodfetch_protocol::run::RunId;
 use tokio::sync::oneshot;
@@ -201,7 +201,7 @@ pub(in crate::tiers) struct SelectedPdf {
     url: String,
     body: Bytes,
     run: Arc<BrowserRun>,
-    parsed: Arc<OnceLock<Result<ParsedPdf, ConvertError>>>,
+    parsed: Arc<OnceLock<Result<Arc<ParsedPdf>, ConvertError>>>,
 }
 
 impl SelectedPdf {
@@ -239,33 +239,71 @@ impl SelectedPdf {
         if let Err(err) = validate_pdf_page_formats(&request) {
             return Err(map_convert_error(err, Some(&self.url)));
         }
-        let parsed = if let Some(cached) = self.parsed.get() {
-            cached.clone()
-        } else {
-            let body = self.body.clone();
-            let cache = Arc::clone(&self.parsed);
-            let work = self.run.identity.metrics().counted_work().clone();
-            let work_for_task = work.clone();
-            self.run
-                .identity
-                .owner()
-                .analysis(&work, move || {
-                    cache
-                        .get_or_init(|| parse_pdf_document(&body, &work_for_task))
-                        .clone()
-                })
-                .await
-        };
-        let parsed = parsed.map_err(|err| map_convert_error(err, Some(&self.url)))?;
-        pdf_page_formats_with_options(
-            &parsed,
-            Some(self.body.as_ref()),
-            &request,
-            resolve.as_ref(),
-            selection.as_ref(),
-            &self.url,
-        )
-        .map_err(|err| map_convert_error(err, Some(&self.url)))
+        if let Some(cached) = self.parsed.get() {
+            let parsed = match cached {
+                Ok(parsed) => Arc::clone(parsed),
+                Err(err) => return Err(map_convert_error(err.clone(), Some(&self.url))),
+            };
+            let needs_cpu_pool = request.passages.is_some()
+                || selection.is_some()
+                || resolve.is_some()
+                || request.markdown.is_some_and(MarkdownFormat::numbered_links);
+            if needs_cpu_pool {
+                let body = self.body;
+                let url = self.url;
+                let work = self.run.identity.metrics().counted_work().clone();
+                return self
+                    .run
+                    .identity
+                    .owner()
+                    .handler_analysis(&work, move || {
+                        pdf_page_formats_with_options(
+                            parsed.as_ref(),
+                            Some(body.as_ref()),
+                            &request,
+                            resolve.as_ref(),
+                            selection.as_ref(),
+                            &url,
+                        )
+                        .map_err(|err| map_convert_error(err, Some(&url)))
+                    })
+                    .await;
+            }
+            return pdf_page_formats_with_options(
+                parsed.as_ref(),
+                Some(self.body.as_ref()),
+                &request,
+                resolve.as_ref(),
+                selection.as_ref(),
+                &self.url,
+            )
+            .map_err(|err| map_convert_error(err, Some(&self.url)));
+        }
+
+        let body = self.body;
+        let url = self.url;
+        let cache = self.parsed;
+        let work = self.run.identity.metrics().counted_work().clone();
+        let work_for_task = work.clone();
+        self.run
+            .identity
+            .owner()
+            .analysis(&work, move || {
+                let parsed = cache
+                    .get_or_init(|| parse_pdf_document(&body, &work_for_task).map(Arc::new))
+                    .as_ref()
+                    .map_err(|err| map_convert_error(err.clone(), Some(&url)))?;
+                pdf_page_formats_with_options(
+                    parsed.as_ref(),
+                    Some(body.as_ref()),
+                    &request,
+                    resolve.as_ref(),
+                    selection.as_ref(),
+                    &url,
+                )
+                .map_err(|err| map_convert_error(err, Some(&url)))
+            })
+            .await
     }
 }
 

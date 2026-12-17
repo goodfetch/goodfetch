@@ -307,6 +307,15 @@ fn an_accepted_pdf_reaches_its_handler_with_its_bytes_and_no_document(#[case] ti
                 "locator.wait_for",
                 &json!({ "locator": { "page_id": handle["page_id"], "selector": "body" } }),
             );
+            let closed = inside.call("page.close", &json!({ "page_id": handle["page_id"] }));
+            let after_close = inside.call(
+                "page.formats",
+                &json!({
+                    "page_id": handle["page_id"],
+                    "formats": {},
+                    "resolve": citation
+                }),
+            );
             seen.push((
                 handle["tier"].clone(),
                 response,
@@ -318,6 +327,8 @@ fn an_accepted_pdf_reaches_its_handler_with_its_bytes_and_no_document(#[case] ti
                 ocr,
                 content,
                 waited,
+                closed,
+                after_close,
             ));
             json!({ "result": {} })
         },
@@ -342,6 +353,8 @@ fn an_accepted_pdf_reaches_its_handler_with_its_bytes_and_no_document(#[case] ti
             ocr,
             content,
             waited,
+            closed,
+            after_close,
         ),
     ] = seen.as_slice()
     else {
@@ -451,6 +464,11 @@ fn an_accepted_pdf_reaches_its_handler_with_its_bytes_and_no_document(#[case] ti
             "{answered}"
         );
     }
+    assert!(closed.get("result").is_some(), "{closed}");
+    assert_eq!(
+        after_close["error"]["data"]["code"], "closed",
+        "page.close must invalidate PDF page.formats on tier `{tier}`: {after_close}"
+    );
     let escalated: Vec<Value> = provenance(&env, &run_id, "fetch_tier")
         .into_iter()
         .filter(|entry| entry["tier"] == "browser" && entry["chosen"] != "forced")
@@ -1373,4 +1391,53 @@ fn pdf_passages_distinguish_repeated_pages_reject_mutations_and_never_fetch() {
     assert_eq!(site.v1_hits.load(Ordering::Acquire), 1);
     assert_eq!(site.v2_hits.load(Ordering::Acquire), 1);
     assert_eq!(site.protected_hits.load(Ordering::Acquire), 1);
+}
+
+/// Code-free `crawl.read` with `formats: { passages: true }` against an
+/// explicitly selected `application/pdf` passes `pages` Dataset schema
+/// validation without fabricating `main_content` (`#4865`).
+#[test]
+fn code_free_crawl_read_extracts_pdf_passages_against_pages_schema() {
+    let env = TestEnv::new();
+    let v1_bytes = seven_page_pdf_fixture("Code-free passages");
+    let v1_sha = sha256_hex(&v1_bytes);
+    let site = PdfFixtureSite::start(v1_bytes.clone(), v1_bytes);
+    let mut engine = crate::attached(&env);
+
+    let reply = engine.call(
+        "read-pdf-passages",
+        "crawl.read",
+        &json!({
+            "run_id": "pdf-read-passages-4865",
+            "url": site.url("/v1.pdf"),
+            "formats": { "passages": true },
+            "settings": {
+                "fetch": { "tier": "http" },
+                "crawl": { "content_types": ["application/pdf"] },
+                "network": { "resolve": { "pdf-passages.test": ["127.0.0.1"] } },
+                "egress": { "private_ranges": ["pdf-passages.test"] },
+                "politeness": { "domain": { "delay": 0 } },
+                "site_preferences": { "respect_robots_txt": false },
+            }
+        }),
+        &mut |handle| panic!("crawl.read must not dispatch handler calls: {handle}"),
+    );
+    assert!(reply.get("error").is_none(), "{reply}");
+    let passages = &reply["result"]["passages"];
+    assert_eq!(passages["source_sha256"], v1_sha, "{reply}");
+    assert_eq!(passages["extraction"]["extractor"], "pdf_reader", "{reply}");
+    let items = passages["passages"].as_array().expect("passages array");
+    assert!(
+        items
+            .iter()
+            .any(|p| p["page"] == 2 && p["excerpt"] == "Repeated résumé observation holds steady."),
+        "{reply}"
+    );
+    assert!(
+        items
+            .iter()
+            .any(|p| p["page"] == 7 && p["excerpt"] == "Repeated résumé observation holds steady."),
+        "{reply}"
+    );
+    assert_eq!(site.v1_hits.load(Ordering::Acquire), 1);
 }

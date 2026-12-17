@@ -111,21 +111,16 @@ pub fn pdf_page_formats_with_options(
         let canonical = parsed.canonical_extraction();
         let source_digest = source_sha256(bytes);
         let extraction = pdf_extraction_identity();
-        let passages_out = wants_passages.then(|| {
-            extract_passages_with_selection(
-                &canonical,
-                source_digest.clone(),
-                extraction.clone(),
-                selection,
-            )
-        });
         let resolved_out = match resolve {
             Some(citation) => Some(
-                resolve_in_canonical(citation, &canonical, &source_digest, extraction)
+                resolve_in_canonical(citation, &canonical, &source_digest, extraction.clone())
                     .map_err(ConvertError::PassageInvalid)?,
             ),
             None => None,
         };
+        let passages_out = wants_passages.then(|| {
+            extract_passages_with_selection(&canonical, source_digest, extraction, selection)
+        });
         (passages_out, resolved_out)
     } else {
         (None, None)

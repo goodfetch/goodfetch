@@ -11,7 +11,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _};
 pub(crate) const HEAD_LIMIT: usize = 16 * 1024;
 
 /// The most header fields a head may carry.
-const FIELD_LIMIT: usize = 128;
+pub(crate) const FIELD_LIMIT: usize = 128;
 
 /// The header fields that concern only the connection to the relay, never
 /// sent on (RFC 9110, sections 6.5 and 7.6.1; `"trailers"` kept for RFC 2616
@@ -411,6 +411,11 @@ pub(crate) struct Answered {
 /// its coding and its connection closed after it, as an intermediary must
 /// (RFC 9112, section 6.1).
 ///
+/// Header parsing matches the HTTP transports (ADRs 0067 and 0118): bare CR,
+/// NUL, and lines without a colon are refused as [`Unread::Malformed`] before
+/// any byte reaches Chromium, while lone LF line endings and obsolete
+/// multiline folding (`obs-fold`) are accepted.
+///
 /// # Errors
 ///
 /// [`Unread::Malformed`] for a head longer than [`HEAD_LIMIT`], not HTTP,
@@ -418,7 +423,10 @@ pub(crate) struct Answered {
 pub(crate) fn answered(buffer: &[u8], to_head: bool) -> Result<Option<Answered>, Unread> {
     let mut fields = [httparse::EMPTY_HEADER; FIELD_LIMIT];
     let mut response = httparse::Response::new(&mut fields);
-    let length = match response.parse(buffer) {
+    let length = match httparse::ParserConfig::default()
+        .allow_obsolete_multiline_headers_in_responses(true)
+        .parse_response(&mut response, buffer)
+    {
         Ok(httparse::Status::Complete(length)) if length <= HEAD_LIMIT => length,
         Ok(httparse::Status::Complete(_)) | Err(_) => return Err(Unread::Malformed),
         Ok(httparse::Status::Partial) => return Ok(None),

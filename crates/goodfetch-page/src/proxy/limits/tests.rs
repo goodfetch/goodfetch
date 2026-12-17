@@ -27,7 +27,7 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use super::{ProxyRule, TABLES, taken};
+use super::{Account, ProxyLimits, ProxyLimitsOpenError, ProxyRule, TABLES, TakenPermit, taken};
 
 /// A rule's steps on a Politeness file's connection, each loading the
 /// key's state and saving it as a Permit's take and give-back do.
@@ -385,5 +385,255 @@ async fn a_wait_for_room_through_a_proxy_ends_once_its_run_is_cancelled() {
         },
     );
 
-    assert_eq!((held.is_some(), waited.ok()), (true, Some(None)));
+    assert!(matches!(held, TakenPermit::Granted(_)));
+    assert!(matches!(waited, Ok(TakenPermit::Cancelled)));
+}
+
+/// `taken` distinguishes a granted Permit, cancellation, an explicit refusal,
+/// and a local Politeness store failure instead of collapsing failure into
+/// `None` ("goes unlimited") (#4904).
+#[tokio::test(start_paused = true)]
+async fn taken_distinguishes_store_failure_refusal_and_cancellation() {
+    struct AlwaysRefuse;
+    impl goodfetch_engine::politeness::PermitRule for AlwaysRefuse {
+        type State = super::Limits;
+        fn reads(&self, _: goodfetch_engine::politeness::Step) {}
+        fn admit(&self, _: &super::Limits, _: u64, now: SystemTime) -> Verdict {
+            Verdict::Refused(now + Duration::from_secs(60))
+        }
+        fn started(&self, _: &mut super::Limits, _: SystemTime) {}
+        fn ended(
+            &self,
+            _: &mut super::Limits,
+            _: u64,
+            _: Ending,
+            _: SystemTime,
+        ) -> (Option<SystemTime>, ()) {
+            (None, ())
+        }
+    }
+
+    let owner = TaskOwner::root(BlockingPolicy::Inline);
+    let politeness = Politeness::in_memory(&PolitenessOptions::default(), &owner).unwrap();
+    let clock = Clock::paused(at(0));
+    let holder = Holder {
+        run_id: "distinguish".to_owned(),
+        epoch: 1,
+        run_folder: PathBuf::from("distinguish"),
+        delegates: true,
+    };
+    let ending = CancellationToken::new();
+    let reclaim_check = goodfetch_engine::waits::Waits::catalog_defaults().politeness_reclaim_check;
+
+    // 1. Explicit refusal is returned as `TakenPermit::Refused`, not `Cancelled` or `Granted`.
+    let refused = taken(
+        &politeness,
+        KEY,
+        &holder,
+        &SharedRule::new(AlwaysRefuse),
+        &clock,
+        &ending,
+        reclaim_check,
+    )
+    .await;
+    assert!(matches!(refused, TakenPermit::Refused(_)));
+
+    // 2. Stopping the Politeness actor causes `TakenPermit::Unavailable(Closed)` while
+    //    `ending` is still uncancelled — never silent grant or cancellation.
+    owner.stop().await;
+    let unavailable = taken(
+        &politeness,
+        KEY,
+        &holder,
+        &SharedRule::new(concurrency(1)),
+        &clock,
+        &ending,
+        reclaim_check,
+    )
+    .await;
+    assert!(matches!(
+        unavailable,
+        TakenPermit::Unavailable(goodfetch_engine::politeness::PolitenessError::Closed)
+    ));
+
+    // 3. Pre-cancelled token returns `TakenPermit::Cancelled` without touching the store.
+    ending.cancel();
+    let cancelled = taken(
+        &politeness,
+        KEY,
+        &holder,
+        &SharedRule::new(concurrency(1)),
+        &clock,
+        &ending,
+        reclaim_check,
+    )
+    .await;
+    assert!(matches!(cancelled, TakenPermit::Cancelled));
+}
+
+/// Opening mandatory proxy limits when the Politeness file cannot open fails
+/// with `ProxyLimitsOpenError::Politeness` (never silent `Ok(None)`), and
+/// `SessionProxy` withholds proxied hops unsent with `run_state_unavailable`
+/// while still allowing `proxy.bypass` direct routes; an unproxied Session
+/// performs zero Politeness opens (#4904).
+#[test]
+fn store_open_failure_withholds_proxied_hops_while_bypass_and_unproxied_stay_clean() {
+    use std::sync::Arc;
+
+    use goodfetch_counted_work::{CountedWork, Row};
+    use goodfetch_engine::politeness::{
+        RunPoliteness, RunPolitenessParts, SharedPoliteness, SharedPolitenessParts,
+    };
+    use goodfetch_protocol::page::SessionId;
+    use goodfetch_protocol::page::proxy::ProxyServer;
+    use goodfetch_protocol::run::RUN_STATE_UNAVAILABLE;
+    use goodfetch_test_support::{TestEnv, runtime};
+
+    use crate::live_run::LiveRun;
+    use crate::proxy::{Opening, RunPowers, SessionProxy};
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start(&env).await;
+
+        let run_case = async {
+            // Point SharedPoliteness at a directory so SQLite open fails deterministically.
+            let broken_path = env.home().join("not-a-politeness-file");
+            std::fs::create_dir_all(&broken_path).unwrap();
+            let store_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+            let session_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+            let home = goodfetch_engine::home::Home::new(env.home().to_path_buf());
+            let secrets = goodfetch_engine::secrets::Secrets::new(
+                goodfetch_engine::secrets::Carried {
+                    environment: std::collections::BTreeMap::new(),
+                    keychain: goodfetch_engine::secrets::Keychain::absent(),
+                    home: home.clone(),
+                    entropy: goodfetch_engine::entropy::Entropy::seeded(env.seed()),
+                },
+                Arc::new(goodfetch_engine::audit::AuditLog::of(
+                    &home,
+                    None,
+                    Arc::clone(&store_owner),
+                )),
+                Arc::clone(&store_owner),
+                live.run.identity.clock(),
+            );
+            let work = CountedWork::default();
+            let options = PolitenessOptions {
+                work: work.clone(),
+                ..PolitenessOptions::default()
+            };
+            let shared = Arc::new(SharedPoliteness::new(SharedPolitenessParts {
+                path: broken_path,
+                options,
+                tables: vec![TABLES],
+                holder_gone: |_, _| false,
+                engine: "test".to_owned(),
+                clock: live.run.identity.clock(),
+                secrets,
+                owner: store_owner.part("Politeness store"),
+            }));
+            let broken_politeness = RunPoliteness::new(RunPolitenessParts {
+                shared,
+                run_id: live.run.identity.id().to_string(),
+                epoch: 1,
+                folder: live.run.identity.folder().to_owned(),
+                admits: false,
+                on_storage_failures: Box::new(|_, _| {}),
+                on_store_degraded: None,
+                owner: live.run.identity.owner().state_owner(),
+            });
+            let powers = RunPowers {
+                identity: live.run.identity.starting_on(&session_owner),
+                secrets: live.run.keys.secrets().clone(),
+                politeness: broken_politeness,
+                charging: live.run.charging.clone(),
+                refusals: live.run.engine.refusals(),
+                plugins: Arc::clone(&live.run.plugins),
+            };
+            let opening = Opening {
+                session: &SessionId("session-broken".to_owned()),
+                ordinal: 1,
+                currencies: &[],
+                proxy_kind: None,
+            };
+
+            // 1. Disabled path: unproxied Session does zero Politeness work.
+            let unproxied_settings =
+                resolve(&Layers::default(), Product::Collie, Product::Collie).unwrap();
+            let unproxied = SessionProxy::open(&unproxied_settings, &powers, &opening)
+                .await
+                .unwrap();
+            assert!(unproxied.is_none());
+            assert_eq!(work.read(Row::PolitenessOpens), 0);
+            assert_eq!(work.read(Row::PolitenessTransactions), 0);
+
+            // 2. Direct ProxyLimits::open returns typed Politeness error, never silent None.
+            let Value::Object(proxied_map) = json!({
+                "proxy": { "server": "http://127.0.0.1:3128", "bypass": "direct.test" },
+                "politeness": { "proxy": { "concurrency": 1 } },
+            }) else {
+                unreachable!()
+            };
+            let proxied_layers = Layers {
+                run: Values::read(SettingsLayer::Run, &proxied_map, Product::Collie).unwrap(),
+                ..Layers::default()
+            };
+            let proxied_settings =
+                resolve(&proxied_layers, Product::Collie, Product::Collie).unwrap();
+            let server = ProxyServer::parse("http://127.0.0.1:3128").unwrap();
+            let open_err = ProxyLimits::open(
+                &proxied_settings,
+                &powers,
+                Account::Proxy {
+                    server: &server,
+                    username: None,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(open_err, ProxyLimitsOpenError::Politeness(_)));
+
+            // 3. SessionProxy opens with OpenFailed: bypass route is still allowed,
+            //    while every proxied hop fails closed with `run_state_unavailable` ("withheld unsent").
+            let proxy = SessionProxy::open(&proxied_settings, &powers, &opening)
+                .await
+                .unwrap()
+                .expect("proxied settings open a SessionProxy");
+            assert!(proxy.bypasses("http://direct.test/ok"));
+            assert!(!proxy.bypasses("http://proxied.test/start"));
+            let withheld = proxy.permit().await.unwrap_err();
+            assert_eq!(withheld.code(), RUN_STATE_UNAVAILABLE.name);
+            assert!(
+                withheld.message().contains("withheld unsent"),
+                "expected 'withheld unsent' in message: {}",
+                withheld.message()
+            );
+
+            // 4. Cancellation takes precedence over cached OpenFailed, distinguishing
+            //    Session close (`closed: "session"`) from Run stop.
+            session_owner.cancel();
+            let cancelled = proxy.permit().await.unwrap_err();
+            assert_eq!(
+                cancelled.code(),
+                goodfetch_protocol::connection::CALL_CANCELLED.name
+            );
+            assert_eq!(
+                cancelled.details().and_then(|d| d.get("closed")),
+                Some(&json!("session")),
+                "{cancelled:?}"
+            );
+
+            store_owner.stop().await;
+            session_owner.stop().await;
+        };
+
+        tokio::select! {
+            biased;
+            () = run_case => {}
+            () = &mut engine => panic!("engine ended before test finished"),
+        }
+        drop(live);
+        engine.await;
+    });
 }

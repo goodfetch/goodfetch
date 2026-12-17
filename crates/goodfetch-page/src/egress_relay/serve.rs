@@ -166,6 +166,10 @@ pub(crate) trait Observe: Sync {
     /// The browser opened TLS with `hello` on a tunnel to `authority` that
     /// the relay passes as it is.
     fn client_hello(&self, authority: &str, hello: ClientHello);
+    /// The relay rejected a malformed HTTP/1.x response head to `url` (asked
+    /// for with `method`) before any byte of it reached the browser (ADRs 0067
+    /// and 0118).
+    fn invalid_response(&self, _url: &str, _method: &str) {}
 }
 
 /// How the relay judges and routes a Session's connections.
@@ -757,7 +761,20 @@ where
     };
     let passed = |used: Option<&ExceptionUsed>| observe.terminated(host, used);
     let stopped = |stop: &Stop| observe.stopped(&head.target.url(), &head.method, stop);
-    match terminate::terminate(browser, site, (rest, host), terminating, passed, stopped).await {
+    let invalid_response = || observe.invalid_response(&head.target.url(), &head.method);
+    match terminate::terminate(
+        browser,
+        site,
+        terminate::TerminatedPeer { rest, host },
+        terminating,
+        terminate::TerminateEvents {
+            passed,
+            stopped,
+            invalid_response,
+        },
+    )
+    .await
+    {
         Terminated::Relayed { up, down } => Served::Relayed { up, down },
         Terminated::Stopped => Served::Refused,
         Terminated::Failed => Served::Failed,
@@ -804,7 +821,7 @@ impl<S> Onward<S> {
 
 /// How a plain request's exchange ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum End {
+pub(crate) enum End {
     /// Its answer ended where its framing says, and the browser's
     /// connection carries the next request.
     Kept,
@@ -815,8 +832,26 @@ enum End {
     /// The site switched protocols (`101`): the bytes pass both ways from
     /// now on.
     Switched,
+    /// The site's response head was malformed (e.g. bare CR, NUL, missing
+    /// colon) and rejected before any byte reached the browser.
+    InvalidResponse,
     /// Either end failed before the exchange ended.
     Failed,
+}
+
+/// Why [`answer`] did not finish passing a site's response.
+pub(crate) enum AnswerError {
+    /// The site's response head failed [`head::answered`] validation before
+    /// any byte of that head was written to the browser.
+    Malformed,
+    /// Either stream failed or closed before the exchange completed.
+    Io,
+}
+
+impl From<io::Error> for AnswerError {
+    fn from(_: io::Error) -> Self {
+        Self::Io
+    }
 }
 
 /// Relays the plain requests a browser's connection carries, `first` the
@@ -902,39 +937,26 @@ where
                 let browser = from_browser.into_parts();
                 return hand_over(browser, to_browser, current, (up, down)).await;
             }
+            End::InvalidResponse => {
+                observe.invalid_response(&head.target.url(), &head.method);
+                return Served::Refused;
+            }
             End::Failed => return Served::Failed,
         }
         onward = Some(current);
-        // A request the browser already sent goes before the site's close.
-        let next = within_or_none(&relaying.clock, IDLE_DEADLINE, async {
-            tokio::select! {
-                biased;
-                next = from_browser.request() => Some(next),
-                () = closed(&mut onward) => None,
-            }
-        });
-        head = match next.await.flatten() {
-            Some(Ok(next)) => next,
-            Some(Err(Unread::Malformed)) => {
-                let _ = to_browser
-                    .write_all(&failed("400 Bad Request", "http_request_error"))
-                    .await;
-                return Served::Failed;
-            }
-            Some(Err(Unread::Closed)) | None => {
-                let _ = to_browser.shutdown().await;
-                return Served::Relayed { up, down };
-            }
+        head = match next_plain_head(
+            &mut from_browser,
+            &mut to_browser,
+            &mut onward,
+            relaying,
+            observe,
+            (up, down),
+        )
+        .await
+        {
+            Ok(next) => next,
+            Err(served) => return served,
         };
-        let other = head
-            .authorization
-            .as_deref()
-            .is_some_and(|given| !same_token(given, &relaying.authorization));
-        if other {
-            observe.unauthenticated(true).await;
-            let _ = to_browser.write_all(AUTHENTICATE).await;
-            return Served::Unauthenticated;
-        }
         if let Target::Tunnel { .. } = head.target {
             drop(onward);
             let (from_browser, rest) = from_browser.into_parts();
@@ -942,6 +964,55 @@ where
             return tunnel(browser, &head, rest, (relaying, network), observe).await;
         }
     }
+}
+
+/// Reads and authenticates the next request head on a kept-alive plain HTTP
+/// proxy connection, closing cleanly on idle timeout or peer close.
+async fn next_plain_head<R, W, S, O>(
+    from_browser: &mut Incoming<R>,
+    to_browser: &mut W,
+    onward: &mut Option<Onward<S>>,
+    relaying: &Relaying,
+    observe: &O,
+    (up, down): (u64, u64),
+) -> Result<Head, Served>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+    S: AsyncRead + Unpin,
+    O: Observe,
+{
+    // A request the browser already sent goes before the site's close.
+    let next = within_or_none(&relaying.clock, IDLE_DEADLINE, async {
+        tokio::select! {
+            biased;
+            next = from_browser.request() => Some(next),
+            () = closed(onward) => None,
+        }
+    });
+    let head = match next.await.flatten() {
+        Some(Ok(next)) => next,
+        Some(Err(Unread::Malformed)) => {
+            let _ = to_browser
+                .write_all(&failed("400 Bad Request", "http_request_error"))
+                .await;
+            return Err(Served::Failed);
+        }
+        Some(Err(Unread::Closed)) | None => {
+            let _ = to_browser.shutdown().await;
+            return Err(Served::Relayed { up, down });
+        }
+    };
+    let other = head
+        .authorization
+        .as_deref()
+        .is_some_and(|given| !same_token(given, &relaying.authorization));
+    if other {
+        observe.unauthenticated(true).await;
+        let _ = to_browser.write_all(AUTHENTICATE).await;
+        return Err(Served::Unauthenticated);
+    }
+    Ok(head)
 }
 
 /// Opens the connection `head` goes on to `upstream`: to the first of
@@ -1025,6 +1096,7 @@ where
                 Ok((down, End::Kept | End::Closing | End::Switched)) => {
                     (widened(sent.len()), down, End::Closing)
                 }
+                Err(AnswerError::Malformed) => (widened(sent.len()), 0, End::InvalidResponse),
                 _ => (widened(sent.len()), 0, End::Failed),
             };
         }
@@ -1033,6 +1105,7 @@ where
     match (sent_first, answered) {
         (Some(Ok(body)), Ok((down, end))) => (widened(sent.len()).saturating_add(body), down, end),
         (_, Ok((down, End::Kept | End::Closing))) => (widened(sent.len()), down, End::Closing),
+        (_, Err(AnswerError::Malformed)) => (widened(sent.len()), 0, End::InvalidResponse),
         _ => (widened(sent.len()), 0, End::Failed),
     }
 }
@@ -1049,25 +1122,28 @@ const COALESCE_BODY_LIMIT: u64 = 16 * 1024;
 ///
 /// # Errors
 ///
-/// Either connection's, and `InvalidData` or `UnexpectedEof` for an
-/// answer the relay cannot read whole.
-async fn answer<R, W>(
+/// [`AnswerError::Malformed`] when the site's response head fails validation
+/// before any byte of it is written to the browser, or [`AnswerError::Io`] on
+/// stream I/O failure or premature EOF.
+pub(crate) async fn answer<R, W>(
     from_site: &mut Incoming<R>,
     to_browser: &mut W,
     to_head: bool,
-) -> io::Result<(u64, End)>
+) -> Result<(u64, End), AnswerError>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
     let mut down = 0_u64;
     loop {
-        let (mut bytes, answered) = from_site.answer(to_head).await.map_err(|unread| {
-            io::Error::from(match unread {
-                Unread::Closed => io::ErrorKind::UnexpectedEof,
-                Unread::Malformed => io::ErrorKind::InvalidData,
-            })
-        })?;
+        let (mut bytes, answered) =
+            from_site
+                .answer(to_head)
+                .await
+                .map_err(|unread| match unread {
+                    Unread::Closed => AnswerError::Io,
+                    Unread::Malformed => AnswerError::Malformed,
+                })?;
         let head_len = widened(bytes.len());
         if answered.status == 101 {
             to_browser.write_all(&bytes).await?;

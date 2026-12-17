@@ -19,6 +19,7 @@ use crate::catalog::{
     Entries, ErrorCodeDefinition, ErrorGroup, Operation, OperationClass, OperationKind,
     ProtocolVersion, Reach, SharedType, SharedTypeValue, Stability, schema_of,
 };
+use crate::settings::SettingsLayer;
 
 const ARRIVED_IN: ProtocolVersion = ProtocolVersion { major: 0, minor: 1 };
 
@@ -134,16 +135,37 @@ pub struct SettingDiff {
     pub after: Value,
 }
 
-/// What `config.policy_write` answers.
+/// Confirmation state of a settings edit and its Audit log entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsEditConfirmation {
+    /// The settings file was replaced and its Audit log entry is confirmed.
+    Confirmed,
+}
+
+impl SettingsEditConfirmation {
+    /// Default confirmation state for successful settings edit results.
+    #[must_use]
+    pub const fn confirmed() -> Self {
+        Self::Confirmed
+    }
+}
+
+/// What `config.policy_write` answers once the change and its Audit log entry
+/// are confirmed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PolicyWritten {
     /// The file's digest after the write, the version new Runs name.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub digest: String,
-    /// Each key the write changed, with its values before and after, as the
-    /// Audit log records them.
+    /// Each key the write changed, with its protected values before and after,
+    /// as the Audit log records them.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub diff: Vec<SettingDiff>,
+    /// Confirmation state of the write and its Audit log record (`confirmed`).
+    #[serde(default = "SettingsEditConfirmation::confirmed")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub confirmation: SettingsEditConfirmation,
 }
 
 /// One user-level value `config.user_write` writes.
@@ -167,12 +189,17 @@ pub struct UserWriteParams {
     pub changes: Vec<UserChange>,
 }
 
-/// What `config.user_write` answers.
+/// What `config.user_write` answers once the change and its Audit log entry
+/// are confirmed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct UserConfigurationWritten {
-    /// Each key the write changed, with its values before and after.
+    /// Each key the write changed, with its protected values before and after.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub diff: Vec<SettingDiff>,
+    /// Confirmation state of the write and its Audit log record (`confirmed`).
+    #[serde(default = "SettingsEditConfirmation::confirmed")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub confirmation: SettingsEditConfirmation,
 }
 
 /// `config.policy_read`.
@@ -196,14 +223,14 @@ pub const CONFIG_POLICY_READ: Operation = Operation {
 /// `config.policy_write`.
 pub const CONFIG_POLICY_WRITE: Operation = Operation {
     name: "config.policy_write",
-    description: "Writes changes to the Operator policy in one atomic write, only if its digest is still the one `config.policy_read` gave, every other byte of the file kept, and records the values before and after in the Audit log; a changed digest answers `policy_conflict` and writes nothing. Every change, a tightened cap included, applies to new Runs: a Run resolves its settings once, as it opens. A person's entry: no agent surface offers it.",
+    description: "Writes changes to the Operator policy in one atomic write, only if its digest is still the one `config.policy_read` gave, every other byte of the file kept, after persisting recoverable Audit attribution evidence before replacement. Returns `PolicyWritten` with `confirmation: \"confirmed\"` only once both replacement and Audit recording are confirmed. Cancellation before replacement raises `call_cancelled` and writes nothing; failure before replacement (including unavailable recovery evidence) raises `file_write_failed` with `replaced: false` and writes nothing; failure after replacement while confirming the Audit entry raises `settings_audit_unconfirmed` with `applied: true` so the Client knows the policy is effective while one original Audit entry is recovered on restart or the next edit; a changed digest without confirmed prior publication raises `policy_conflict` and writes nothing. Every change, a tightened cap included, applies to new Runs: a Run resolves its settings once, as it opens. A person's entry: no agent surface offers it.",
     class: OperationClass::IdempotentWrite,
     kind: OperationKind::RoundTrip,
     reach: Reach::PersonOnly,
     params: schema_of::<PolicyWriteParams>,
     result: schema_of::<PolicyWritten>,
     events: &[],
-    cancellable: false,
+    cancellable: true,
     input: None,
     bound: None,
     stability: Stability::Experimental,
@@ -214,14 +241,14 @@ pub const CONFIG_POLICY_WRITE: Operation = Operation {
 /// `config.user_write`.
 pub const CONFIG_USER_WRITE: Operation = Operation {
     name: "config.user_write",
-    description: "Writes user-level values to user configuration in one atomic write, every other byte of the file kept, once the resolver accepts them under the Operator policy, and records the values before and after in the Audit log; they apply to new Runs. A person's entry: no agent surface offers it.",
+    description: "Writes user-level values to user configuration in one atomic write, every other byte of the file kept, once the resolver accepts them under the Operator policy and recoverable Audit attribution evidence is saved before replacement. Returns `UserConfigurationWritten` with `confirmation: \"confirmed\"` only once both replacement and Audit recording are confirmed. Cancellation before replacement raises `call_cancelled` and writes nothing; failure before replacement (including unavailable recovery evidence) raises `file_write_failed` with `replaced: false` and writes nothing; failure after replacement while confirming the Audit entry raises `settings_audit_unconfirmed` with `applied: true` so the Client knows the change is effective while one original Audit entry is recovered on restart or the next edit. Changes apply to new Runs. A person's entry: no agent surface offers it.",
     class: OperationClass::IdempotentWrite,
     kind: OperationKind::RoundTrip,
     reach: Reach::PersonOnly,
     params: schema_of::<UserWriteParams>,
     result: schema_of::<UserConfigurationWritten>,
     events: &[],
-    cancellable: false,
+    cancellable: true,
     input: None,
     bound: None,
     stability: Stability::Experimental,
@@ -232,12 +259,44 @@ pub const CONFIG_USER_WRITE: Operation = Operation {
 /// `policy_conflict`.
 pub const POLICY_CONFLICT: ErrorCodeDefinition = ErrorCodeDefinition {
     name: "policy_conflict",
-    description: "The Operator policy's digest changed since it was read, as by a hand edit, so nothing was written; `fix` says to read it again.",
+    description: "The Operator policy's digest changed since it was read without confirmed prior publication evidence for this write (such as another writer's change or an external hand edit), so nothing was written; `fix` says to read it again.",
     group: ErrorGroup::Refused,
     retryable: false,
     exit_code: None,
     arrived_in: ARRIVED_IN,
 };
+
+/// `settings_audit_unconfirmed`.
+pub const SETTINGS_AUDIT_UNCONFIRMED: ErrorCodeDefinition = ErrorCodeDefinition {
+    name: "settings_audit_unconfirmed",
+    description: "The settings change was applied to the file and is effective for new Runs, but its Audit log entry could not be confirmed before answering. Recoverable attribution evidence was saved before replacement, so the engine recovers one original Audit entry on restart or the next settings edit without rewriting the file. Inspect effective settings or the Audit log after storage recovers rather than assuming nothing changed.",
+    group: ErrorGroup::Unavailable,
+    retryable: false,
+    exit_code: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// What `settings_audit_unconfirmed` details.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SettingsAuditUnconfirmedDetails {
+    /// Always `true`: the settings file was replaced and the change took effect.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub applied: bool,
+    /// Which machine settings layer was updated.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub layer: SettingsLayer,
+    /// The Operator policy's digest after replacement, when the Operator policy changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub digest: Option<String>,
+    /// Each key the write changed, with protected values before and after.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub diff: Vec<SettingDiff>,
+    /// What to do next.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub fix: String,
+}
 
 /// What `policy_conflict` details.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -281,7 +340,7 @@ pub const ENTRIES: Entries = Entries {
     operations: &[CONFIG_POLICY_READ, CONFIG_POLICY_WRITE, CONFIG_USER_WRITE],
     events: &[],
     handler_requests: &[],
-    error_codes: &[POLICY_CONFLICT],
+    error_codes: &[POLICY_CONFLICT, SETTINGS_AUDIT_UNCONFIRMED],
     plugin_kinds: &[],
     metrics: &[],
     settings: &[],

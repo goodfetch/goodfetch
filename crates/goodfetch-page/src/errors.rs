@@ -110,6 +110,7 @@ pub(crate) fn gate_refused(url: &str, refusal: &GateRefusal) -> CallError {
                 error: Some("net::ERR_ABORTED".to_owned()),
             },
         ),
+        GateRefusal::Withheld(error) => error.0.clone(),
     }
 }
 

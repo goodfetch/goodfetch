@@ -664,6 +664,13 @@ impl RunShare {
     pub fn weight(&self) -> Weight {
         self.shares.browser_weight(self.run)
     }
+
+    /// Subscribes to changes in whether any governed browser holds a
+    /// `PageHold::Person` page, so safe-point stops can wait for handback
+    /// without polling (ADRs 0040 and 0122).
+    pub fn person_hold_changes(&self) -> watch::Receiver<u64> {
+        self.shares.browsers.subscribe_person_holds()
+    }
 }
 
 impl Drop for RunShare {

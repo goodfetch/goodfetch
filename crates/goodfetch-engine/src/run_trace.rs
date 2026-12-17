@@ -54,24 +54,22 @@
 //! buffered handle per file, its folder created and the file opened at that
 //! file's first entry, the Run's work too, counted on `E5.run_file_opens`: an
 //! entry creates no folder, opens no file and spawns no task, unless it
-//! creates again a folder whose creation failed, opens again a file that
-//! failed at its open or a write, or starts again a writer whose start
-//! failed, each counted on `E5.file_opens` or `E5.spawns`. It writes what
-//! its mailbox held at once, each file's lines in one `write` with no sync,
-//! and its buffer past 64 KiB; an awaited entry returns once its line is
-//! written, so a read straight after the Call that wrote it sees it and a
-//! process killed then has written it. The Run's end stops the writer once
-//! it wrote what its mailbox held.
-#![expect(
-    clippy::disallowed_types,
-    reason = "`tried` is a flag set and read only inside `get_or_try_init`'s one start at a time, never across an `.await` or a lock, so there is no interleaving for loom to test (ADR 0060)"
-)]
+//! starts again a writer whose start failed (`E5.spawns`). On a diagnostic
+//! open, write, or flush failure, the failed handle is discarded without
+//! flushing, diagnostic tracing stops permanently with `"no_trace"`
+//! (`reason: "write_failed"`), and subsequent diagnostic entries neither
+//! reopen nor format (`E5.file_opens == 0`, `E5.spawns == 0`,
+//! `E5.formatting_off == 0`), while essential WARC output on the same actor
+//! continues unaffected. It writes what its mailbox held at once, each file's
+//! lines in one `write` with no sync, and its buffer past 64 KiB; an awaited
+//! entry returns once its line is written, so a read straight after the Call
+//! that wrote it sees it and a process killed then has written it. The Run's
+//! end stops the writer once it wrote what its mailbox held.
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
@@ -90,9 +88,11 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{OnceCell, mpsc, oneshot};
 
+use crate::clock::Clock;
 use crate::durable;
 use crate::mask::{Mask, Scope};
 use crate::response_recording::SanitizedExchange;
+use crate::sync::{Arc as SyncArc, AtomicBool, Ordering};
 use crate::tasks::{TaskOwner, TaskStarter};
 use crate::wire;
 
@@ -189,20 +189,40 @@ pub struct RunTrace(Arc<Trace>);
 
 /// What a stopped Run trace records in `trace/stopped.json` (and as a final
 /// line in each already-opened trace log file) when its filesystem reaches the
-/// `critical` storage level (ADRs 0031 and 0122).
+/// `critical` storage level or a diagnostic trace write fails (ADRs 0031 and 0122).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TraceStopped {
     /// ADR 0031's "no trace" mark (`"no_trace"`).
     pub mark: String,
-    /// Why the trace stopped (`"storage_critical"`).
+    /// Why the trace stopped (`"storage_critical"` or `"write_failed"`).
     pub reason: String,
-    /// The trace folder whose filesystem reached `critical`.
+    /// The trace folder where diagnostic tracing stopped.
     pub folder: String,
     /// When the trace stopped, as RFC 3339 UTC.
     pub stopped_at: String,
     /// Lines written to each trace file before stopping, keyed by relative
     /// trace path (e.g. `trace/requests.jsonl`).
     pub files: BTreeMap<String, u64>,
+}
+
+impl TraceStopped {
+    /// Constructs a `"storage_critical"` stop record for `folder` at
+    /// `stopped_at` with no flushed files yet.
+    pub(crate) fn storage_critical(folder: &Path, stopped_at: String) -> Self {
+        Self {
+            mark: "no_trace".to_owned(),
+            reason: "storage_critical".to_owned(),
+            folder: folder.display().to_string(),
+            stopped_at,
+            files: BTreeMap::new(),
+        }
+    }
+
+    /// Fallback `"storage_critical"` stop record when a concurrent reader
+    /// observes `is_stopped()` before `stop_for_storage` populates `stop_info`.
+    pub(crate) fn storage_critical_fallback(folder: &Path) -> Self {
+        Self::storage_critical(folder, String::new())
+    }
 }
 
 /// One failed Notification delivery attempt recorded in the Run trace
@@ -233,8 +253,33 @@ pub struct NotificationFailure {
     pub occurred_at: SystemTime,
 }
 
+/// Callback invoked once when diagnostic tracing stops due to a write failure.
+#[derive(Clone)]
+pub(crate) struct OnTraceStopped(Arc<dyn Fn(TraceStopped) + Send + Sync>);
+
+impl OnTraceStopped {
+    pub(crate) fn new(f: impl Fn(TraceStopped) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+
+    fn call(&self, info: TraceStopped) {
+        (self.0)(info);
+    }
+}
+
+/// Construction arguments for [`RunTrace::new_for_run`].
+pub(crate) struct RunTraceParts<'a> {
+    pub(crate) owner: Arc<TaskOwner>,
+    pub(crate) run_folder: &'a Path,
+    pub(crate) mask: Mask,
+    pub(crate) work: CountedWork,
+    pub(crate) logs_provenance: bool,
+    pub(crate) mirror: Option<TraceMirror>,
+    pub(crate) clock: Clock,
+    pub(crate) on_stopped: Option<OnTraceStopped>,
+}
+
 /// What every handle of a Run's Run trace shares.
-#[derive(Debug)]
 struct Trace {
     /// The Run's folder, which the trace's folder is in.
     folder: PathBuf,
@@ -253,10 +298,25 @@ struct Trace {
     tried: AtomicBool,
     /// Optional Browser-host mirror forwarding Run trace lines to the engine.
     mirror: Option<TraceMirror>,
-    /// Whether the trace has stopped for `critical` storage (ADR 0122).
-    stopped: AtomicBool,
-    /// Details of why and where the trace stopped, once stopped.
-    stop_info: OnceLock<TraceStopped>,
+    /// Clock used to timestamp a diagnostic stop triggered by a write failure.
+    clock: Clock,
+    /// Optional hook fired once when diagnostic tracing stops on write failure.
+    on_stopped: Option<OnTraceStopped>,
+    /// Whether diagnostic tracing has stopped (critical storage or write failure;
+    /// ADRs 0031 and 0122).
+    stopped: SyncArc<AtomicBool>,
+    /// Details of why and where diagnostic tracing stopped, once stopped.
+    stop_info: Arc<OnceLock<TraceStopped>>,
+}
+
+impl std::fmt::Debug for Trace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Trace")
+            .field("folder", &self.folder)
+            .field("logs_provenance", &self.logs_provenance)
+            .field("stopped", &self.stopped.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
 }
 
 /// One message to the Run trace's writer actor.
@@ -392,30 +452,35 @@ impl RunTrace {
         work: CountedWork,
         logs_provenance: bool,
     ) -> Self {
-        Self::new_with_mirror(owner, run_folder, mask, work, logs_provenance, None)
-    }
-
-    /// As [`Self::new`], optionally mirroring written lines over a Browser
-    /// host's connection.
-    pub(crate) fn new_with_mirror(
-        owner: Arc<TaskOwner>,
-        run_folder: &Path,
-        mask: Mask,
-        work: CountedWork,
-        logs_provenance: bool,
-        mirror: Option<TraceMirror>,
-    ) -> Self {
-        Self(Arc::new(Trace {
-            folder: run_folder.to_owned(),
+        Self::new_for_run(RunTraceParts {
             owner,
+            run_folder,
             mask,
             work,
             logs_provenance,
+            mirror: None,
+            clock: Clock::system(),
+            on_stopped: None,
+        })
+    }
+
+    /// As [`Self::new`], wiring Browser-host mirroring, the engine's `clock`,
+    /// and an `on_stopped` hook fired once if diagnostic trace output stops due
+    /// to a write failure (#4902; ADRs 0031 and 0122).
+    pub(crate) fn new_for_run(parts: RunTraceParts<'_>) -> Self {
+        Self(Arc::new(Trace {
+            folder: parts.run_folder.to_owned(),
+            owner: parts.owner,
+            mask: parts.mask,
+            work: parts.work,
+            logs_provenance: parts.logs_provenance,
             writer: OnceCell::new(),
             tried: AtomicBool::new(false),
-            mirror,
-            stopped: AtomicBool::new(false),
-            stop_info: OnceLock::new(),
+            mirror: parts.mirror,
+            clock: parts.clock,
+            on_stopped: parts.on_stopped,
+            stopped: SyncArc::new(AtomicBool::new(false)),
+            stop_info: Arc::new(OnceLock::new()),
         }))
     }
 
@@ -426,6 +491,9 @@ impl RunTrace {
     ///
     /// When the writer cannot start or the file cannot be written.
     pub async fn append_mirrored(&self, file: &str, mut line: Vec<u8>) -> io::Result<()> {
+        if self.is_stopped() {
+            return Ok(());
+        }
         let Some(log) = Log::from_file(file) else {
             return Ok(());
         };
@@ -438,14 +506,14 @@ impl RunTrace {
         self.written(log, line).await
     }
 
-    /// Whether the Run trace has stopped at the `critical` storage level
-    /// (ADRs 0031 and 0122).
+    /// Whether diagnostic tracing has stopped (at the `critical` storage level
+    /// or after a diagnostic write failure; ADRs 0031 and 0122).
     #[must_use]
     pub fn is_stopped(&self) -> bool {
         self.0.stopped.load(Ordering::Acquire)
     }
 
-    /// Details of where the Run trace stopped, once stopped for storage.
+    /// Details of why and where diagnostic tracing stopped, once stopped.
     #[must_use]
     pub fn stopped_info(&self) -> Option<&TraceStopped> {
         self.0.stop_info.get()
@@ -485,13 +553,7 @@ impl RunTrace {
         // Writer was never started (no trace file opened yet) or already closed:
         // still write `trace/stopped.json` so a later read of the trace sees
         // where it stopped.
-        let info = TraceStopped {
-            mark: "no_trace".to_owned(),
-            reason: "storage_critical".to_owned(),
-            folder: folder.display().to_string(),
-            stopped_at,
-            files: BTreeMap::new(),
-        };
+        let info = TraceStopped::storage_critical(&folder, stopped_at);
         let run_folder = self.0.folder.clone();
         let written = info.clone();
         self.0
@@ -549,7 +611,15 @@ impl RunTrace {
             .writer
             .get_or_try_init(|| async {
                 let (entries, mailbox) = mpsc::channel(QUEUE);
-                let mut files = Files::new(&self.0.folder, self.0.work.clone());
+                let mut files = Files::new_shared(
+                    &self.0.folder,
+                    self.0.work.clone(),
+                    SyncArc::clone(&self.0.stopped),
+                    Arc::clone(&self.0.stop_info),
+                    self.0.clock,
+                    self.0.on_stopped.clone(),
+                    tokio::runtime::Handle::try_current().ok(),
+                );
                 // `get_or_try_init` runs one start at a time.
                 let again = self.0.tried.swap(true, Ordering::Relaxed);
                 self.0.work.count(if again {
@@ -565,18 +635,12 @@ impl RunTrace {
             .await
     }
 
-    /// Whether the Run writes its Provenance log (`provenance.log`): callers
-    /// check this before building an entry so `E5.formatting_off` stays zero
-    /// when off (ADR 0140).
-    pub fn logs_provenance(&self) -> bool {
-        self.0.logs_provenance
-    }
-
     /// Whether this Run trace will format and write a Provenance entry right
-    /// now (`provenance.log` is on and storage-critical stop has not halted
-    /// tracing).
+    /// now (`provenance.log` is on and diagnostic tracing has not stopped):
+    /// callers check this before building an entry so `E5.formatting_off` stays
+    /// zero when off or once diagnostic tracing has stopped (ADRs 0122 and 0140).
     #[must_use]
-    pub fn accepts_provenance(&self) -> bool {
+    pub fn logs_provenance(&self) -> bool {
         self.0.logs_provenance && !self.is_stopped()
     }
 
@@ -588,7 +652,8 @@ impl RunTrace {
     /// # Errors
     ///
     /// When the writer cannot start, or the file cannot be opened or written;
-    /// the next entry opens it again.
+    /// a diagnostic open, write, or flush failure stops diagnostic tracing
+    /// permanently with `"no_trace"` and later entries never reopen the file.
     ///
     /// # Cancel safety
     ///
@@ -598,7 +663,7 @@ impl RunTrace {
         &self,
         build: impl FnOnce() -> serde_json::Value,
     ) -> io::Result<()> {
-        if !self.accepts_provenance() {
+        if !self.logs_provenance() {
             return Ok(());
         }
         let mut entry = build();
@@ -607,19 +672,20 @@ impl RunTrace {
 
     /// Appends `entry`, one Provenance entry, as a line of the log, masked
     /// by the Run's `Mask`, and returns once it is written. With the Run's
-    /// `provenance.log` off, the entry is neither masked, encoded nor written.
+    /// `provenance.log` off or diagnostic tracing stopped, the entry is
+    /// neither masked, encoded nor written.
     ///
     /// # Errors
     ///
-    /// When the writer cannot start, or the file cannot be opened or
-    /// written; the next entry opens it again.
+    /// When the writer cannot start, or the file cannot be opened or written;
+    /// a diagnostic failure stops diagnostic tracing with `"no_trace"`.
     ///
     /// # Cancel safety
     ///
     /// Dropping the future never stops a line being written once it was
     /// sent to the writer.
     pub async fn provenance(&self, mut entry: serde_json::Value) -> io::Result<()> {
-        if !self.accepts_provenance() {
+        if !self.logs_provenance() {
             return Ok(());
         }
         self.written_masked(Log::Provenance, &mut entry).await
@@ -631,8 +697,8 @@ impl RunTrace {
     ///
     /// # Errors
     ///
-    /// When the writer cannot start, or the file cannot be opened or
-    /// written; the next entry opens it again.
+    /// When the writer cannot start, or the file cannot be opened or written;
+    /// a diagnostic failure stops diagnostic tracing with `"no_trace"`.
     ///
     /// # Cancel safety
     ///
@@ -649,13 +715,17 @@ impl RunTrace {
     /// # Errors
     ///
     /// When the line cannot be encoded, the writer cannot start, or the
-    /// file cannot be opened or written; the next entry opens it again.
+    /// file cannot be opened or written; a diagnostic failure stops diagnostic
+    /// tracing with `"no_trace"`.
     ///
     /// # Cancel safety
     ///
     /// Dropping the future never stops a line being written once it was
     /// sent to the writer.
     pub async fn setting_changed(&self, change: &impl Serialize) -> io::Result<()> {
+        if self.is_stopped() {
+            return Ok(());
+        }
         let mut entry = serde_json::to_value(change)?;
         self.written_masked(Log::Settings, &mut entry).await
     }
@@ -667,13 +737,17 @@ impl RunTrace {
     /// # Errors
     ///
     /// When the line cannot be encoded, the writer cannot start, or the
-    /// file cannot be opened or written; the next entry opens it again.
+    /// file cannot be opened or written; a diagnostic failure stops diagnostic
+    /// tracing with `"no_trace"`.
     ///
     /// # Cancel safety
     ///
     /// Dropping the future never stops a line being written once it was
     /// sent to the writer.
     pub async fn plugin_call(&self, call: &impl Serialize) -> io::Result<()> {
+        if self.is_stopped() {
+            return Ok(());
+        }
         let mut entry = serde_json::to_value(call)?;
         self.written_masked(Log::PluginCalls, &mut entry).await
     }
@@ -686,13 +760,17 @@ impl RunTrace {
     /// # Errors
     ///
     /// When the line cannot be encoded, the writer cannot start, or the
-    /// file cannot be opened or written; the next entry opens it again.
+    /// file cannot be opened or written; a diagnostic failure stops diagnostic
+    /// tracing with `"no_trace"`.
     ///
     /// # Cancel safety
     ///
     /// Dropping the future never stops a line being written once it was
     /// sent to the writer.
     pub async fn plugin_stream(&self, stream: &impl Serialize) -> io::Result<()> {
+        if self.is_stopped() {
+            return Ok(());
+        }
         let mut entry = serde_json::to_value(stream)?;
         self.written_masked(Log::PluginStreams, &mut entry).await
     }
@@ -704,13 +782,17 @@ impl RunTrace {
     /// # Errors
     ///
     /// When the line cannot be encoded, the writer cannot start, or the
-    /// file cannot be opened or written; the next entry opens it again.
+    /// file cannot be opened or written; a diagnostic failure stops diagnostic
+    /// tracing with `"no_trace"`.
     ///
     /// # Cancel safety
     ///
     /// Dropping the future never stops a line being written once it was
     /// sent to the writer.
     pub async fn notification_failure(&self, failure: &NotificationFailure) -> io::Result<()> {
+        if self.is_stopped() {
+            return Ok(());
+        }
         let mut entry = serde_json::to_value(failure)?;
         self.written_masked(Log::Notifications, &mut entry).await
     }
@@ -779,7 +861,12 @@ impl RunTrace {
     ///
     /// Cancel safe: a writer it started stays the Run's, for the next call.
     pub async fn calls(&self) -> io::Result<CallLog> {
-        self.writer().await.map(|writer| CallLog(writer.clone()))
+        if self.is_stopped() {
+            return Ok(CallLog(None));
+        }
+        self.writer()
+            .await
+            .map(|writer| CallLog(Some(writer.clone())))
     }
 
     /// Configures WARC 1.1 output on this Run's trace writer actor, cutting
@@ -889,9 +976,9 @@ impl RunTrace {
 }
 
 /// The Run trace's raw call log (ADR 0099, G8), through the Run's started
-/// writer.
+/// writer (or a no-op handle once diagnostic tracing has stopped).
 #[derive(Debug)]
-pub struct CallLog(mpsc::Sender<Entry>);
+pub struct CallLog(Option<mpsc::Sender<Entry>>);
 
 /// Encodes one JSONL line for the Run trace's raw call log (`trace/calls.jsonl`).
 fn encode_raw_call_line(
@@ -980,6 +1067,9 @@ impl CallLog {
         ended: Result<(), &str>,
         written: Option<oneshot::Sender<io::Result<()>>>,
     ) -> bool {
+        let Some(sender) = &self.0 else {
+            return false;
+        };
         let line = match encode_raw_call_line(operation, arrived_at, ended) {
             Ok(line) => line,
             Err(error) => {
@@ -987,7 +1077,7 @@ impl CallLog {
                 return false;
             }
         };
-        let sent = self.0.try_send(Entry::Append {
+        let sent = sender.try_send(Entry::Append {
             log: Log::Calls,
             line,
             written,
@@ -1076,8 +1166,51 @@ fn ended() -> io::Error {
     io::Error::other("the Run trace's writer has ended with its Run")
 }
 
+/// Name of the Run trace request-log note recording a transport-level resend
+/// of a hop the site never processed (ADR 0118).
+pub const TRANSPORT_RESEND: &str = "fetch.transport_resend";
+
+/// Closed reason enum for [`TransportResend`] (ADR 0118).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportResendReason {
+    /// Remote graceful HTTP/2 `GOAWAY(NO_ERROR)` whose `last_stream_id`
+    /// sits below the request's stream.
+    GoawayUnprocessed,
+    /// HTTP/2 `RST_STREAM(REFUSED_STREAM)`.
+    RefusedStream,
+    /// HTTP/2 `HTTP_1_1_REQUIRED`, retried over HTTP/1.1.
+    #[serde(rename = "http_1_1_required")]
+    Http11Required,
+    /// HTTP `421 Misdirected Request`, retried on a dedicated origin connection.
+    #[serde(rename = "misdirected_request_421")]
+    MisdirectedRequest421,
+    /// Positively proven idle reused HTTP/1.1 connection closed or reset before
+    /// any response byte on an eligible read.
+    ReusedConnectionClosed,
+    /// HTTP/1.1 `408 Request Timeout` on a positively proven idle reused
+    /// connection for an eligible read.
+    #[serde(rename = "reused_http1_408")]
+    ReusedHttp1408,
+}
+
+/// Payload of a `fetch.transport_resend` line in `trace/requests.jsonl` (ADR 0118).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransportResend {
+    /// The hop's URL.
+    pub url: String,
+    /// Positive non-processing evidence that justified the resend.
+    pub reason: TransportResendReason,
+    /// Wire bytes attributed to the resend (request + any discarded response head).
+    pub bytes: u64,
+    /// The protocol observed on the failed initial attempt (`"h2"`, `"http/1.1"`, or `"http"`).
+    pub protocol: String,
+    /// Whether the failed initial attempt reused a positively proven idle connection.
+    pub reused: bool,
+}
+
 /// The Run trace's request log, through the Run's writer.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct RequestLog {
     trace: RunTrace,
 }
@@ -1088,6 +1221,20 @@ impl RequestLog {
         Self {
             trace: trace.clone(),
         }
+    }
+
+    /// Whether the Run trace has stopped writing (e.g. tracing off or critical
+    /// storage), so callers can skip payload formatting before logging (`E5`).
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
+        self.trace.is_stopped()
+    }
+
+    /// Records a transport-level resend of an unprocessed hop (`fetch.transport_resend`,
+    /// ADR 0118) without waiting, obeying `E5` (zero formatting, file opens, or
+    /// spawns when stopped).
+    pub fn transport_resend(&self, resend: &TransportResend) {
+        self.line_now(TRANSPORT_RESEND, resend);
     }
 
     /// Records that a request no call waited for failed, without waiting,
@@ -1196,6 +1343,9 @@ impl RequestLog {
     /// Writes the line `name` with its `data` and waits until it is
     /// written.
     async fn record_line(&self, name: &str, data: &impl Serialize) -> io::Result<()> {
+        if self.trace.is_stopped() {
+            return Ok(());
+        }
         let line = self.line(name, data)?;
         self.trace.written(Log::Requests, line).await
     }
@@ -1232,17 +1382,73 @@ struct Files {
     /// Whether each file's open was tried.
     file_tried: [bool; Log::COUNT],
     held: [Option<BufWriter<File>>; Log::COUNT],
-    /// How many lines were written to each log file.
+    /// How many flushed lines were written to each log file.
     lines: [u64; Log::COUNT],
-    /// Whether tracing stopped for `critical` storage (ADR 0122).
-    stopped: bool,
+    /// Shared flag indicating diagnostic tracing has stopped (critical storage
+    /// or write failure; ADRs 0031 and 0122).
+    stopped: SyncArc<AtomicBool>,
+    /// Shared stop details populated when diagnostic tracing stops.
+    stop_info: Arc<OnceLock<TraceStopped>>,
+    /// Clock used to timestamp write-failure stops.
+    clock: Clock,
+    /// Optional hook invoked once when diagnostic tracing stops on write failure.
+    on_stopped: Option<OnTraceStopped>,
+    /// Tokio runtime entered before invoking `on_stopped` on a dedicated actor
+    /// thread (`BlockingPolicy::Threads`).
+    runtime: Option<tokio::runtime::Handle>,
+    /// Whether this actor has already closed diagnostic logs and written markers.
+    stopped_local: bool,
     /// WARC 1.1 output writer when `warc.enabled` is true for this Run
     /// (ADRs 0105, 0122 and 0140 D9).
     warc: Option<warc::WarcOutput>,
 }
 
+/// Per-batch state accumulated while [`Files::write`] processes a drained
+/// mailbox group.
+struct WriteBatch {
+    failed: [Option<io::ErrorKind>; Log::COUNT],
+    touched: [bool; Log::COUNT],
+    pending_lines: [u64; Log::COUNT],
+    waiting: Vec<(usize, oneshot::Sender<io::Result<()>>)>,
+}
+
+impl WriteBatch {
+    fn new() -> Self {
+        Self {
+            failed: [None; Log::COUNT],
+            touched: [false; Log::COUNT],
+            pending_lines: [0_u64; Log::COUNT],
+            waiting: Vec::new(),
+        }
+    }
+
+    fn any_failed(&self) -> bool {
+        self.failed.iter().any(Option::is_some)
+    }
+}
+
 impl Files {
     fn new(run_folder: &Path, work: CountedWork) -> Self {
+        Self::new_shared(
+            run_folder,
+            work,
+            SyncArc::new(AtomicBool::new(false)),
+            Arc::new(OnceLock::new()),
+            Clock::system(),
+            None,
+            None,
+        )
+    }
+
+    fn new_shared(
+        run_folder: &Path,
+        work: CountedWork,
+        stopped: SyncArc<AtomicBool>,
+        stop_info: Arc<OnceLock<TraceStopped>>,
+        clock: Clock,
+        on_stopped: Option<OnTraceStopped>,
+        runtime: Option<tokio::runtime::Handle>,
+    ) -> Self {
         Self {
             folder: run_folder.to_owned(),
             work,
@@ -1251,51 +1457,35 @@ impl Files {
             file_tried: [false; Log::COUNT],
             held: [const { None }; Log::COUNT],
             lines: [0; Log::COUNT],
-            stopped: false,
+            stopped,
+            stop_info,
+            clock,
+            on_stopped,
+            runtime,
+            stopped_local: false,
             warc: None,
         }
     }
 
     /// Writes `group`, what the mailbox held, in order: each line into its
     /// file's buffer, then each file it touched in one `write`, then tells
-    /// each waiting sender how its line went. A file that failed is closed,
-    /// and the next entry opens it again.
+    /// each waiting sender how its line went. A diagnostic log open, write, or
+    /// flush failure discards the failed handle without flushing, stops
+    /// diagnostic tracing permanently with `"no_trace"` (`"write_failed"`),
+    /// and leaves essential WARC output unaffected (#4902; ADRs 0031 and 0122).
     fn write(&mut self, group: Vec<Entry>) {
-        let mut failed: [Option<io::ErrorKind>; Log::COUNT] = [None; Log::COUNT];
-        let mut touched = [false; Log::COUNT];
-        let mut waiting = Vec::new();
+        let mut batch = WriteBatch::new();
         for entry in group {
             match entry {
                 Entry::Append { log, line, written } => {
-                    if self.stopped {
-                        if let Some(written) = written {
-                            let _ = written.send(Ok(()));
-                        }
-                        continue;
-                    }
-                    let at = log.at();
-                    touched[at] = true;
-                    match self.append(log, &line) {
-                        Ok(()) => {
-                            self.lines[at] = self.lines[at].saturating_add(1);
-                        }
-                        Err(error) => {
-                            tracing::warn!(%error, file = log.file(), "the Run trace cannot be written");
-                            failed[at].get_or_insert(error.kind());
-                        }
-                    }
-                    if let Some(written) = written {
-                        waiting.push((at, written));
-                    }
+                    self.append_entry(&mut batch, log, &line, written);
                 }
                 Entry::Stop {
                     folder,
                     stopped_at,
                     done,
                 } => {
-                    self.flush_touched(touched, &mut failed);
-                    touched = [false; Log::COUNT];
-                    let info = self.stop_now(&folder, stopped_at);
+                    let info = self.stop_entry(&mut batch, &folder, stopped_at);
                     let _ = done.send(info);
                 }
                 Entry::WarcConfigure { config, done } => {
@@ -1306,46 +1496,125 @@ impl Files {
                     let _ = done.send(result);
                 }
                 Entry::WarcAppend { exchanges, done } => {
-                    let result = match self.warc.as_mut() {
-                        Some(warc) => warc.append(&exchanges),
-                        None => Err(io::Error::other(
-                            "WARC output is not configured for this Run",
-                        )),
-                    };
-                    let _ = done.send(result);
+                    let _ = done.send(self.warc_mut().and_then(|warc| warc.append(&exchanges)));
                 }
                 Entry::WarcRollback { done } => {
-                    let result = match self.warc.as_mut() {
-                        Some(warc) => warc.rollback(),
-                        None => Err(io::Error::other(
-                            "WARC output is not configured for this Run",
-                        )),
-                    };
-                    let _ = done.send(result);
+                    let _ = done.send(self.warc_mut().and_then(warc::WarcOutput::rollback));
                 }
             }
         }
-        self.flush_touched(touched, &mut failed);
+        self.flush_touched(batch.touched, &mut batch.pending_lines, &mut batch.failed);
+        self.discard_failed(&batch.failed);
+        if batch.any_failed() && !self.stopped_local {
+            let stopped_at = Timestamp::try_from(self.clock.point_in_time())
+                .map_or_else(|_| "1970-01-01T00:00:00Z".to_owned(), |ts| ts.to_string());
+            let _ = self.stop_on_write_failure(stopped_at);
+        }
+        for (at, written) in batch.waiting {
+            let _ = written.send(batch.failed[at].map_or(Ok(()), |kind| {
+                Err(io::Error::new(kind, "the Run trace cannot be written"))
+            }));
+        }
+    }
+
+    fn append_entry(
+        &mut self,
+        batch: &mut WriteBatch,
+        log: Log,
+        line: &[u8],
+        written: Option<oneshot::Sender<io::Result<()>>>,
+    ) {
+        if self.stopped_local || self.stopped.load(Ordering::Acquire) {
+            if let Some(written) = written {
+                let _ = written.send(Ok(()));
+            }
+            return;
+        }
+        let at = log.at();
+        if batch.failed[at].is_some() {
+            if let Some(written) = written {
+                batch.waiting.push((at, written));
+            }
+            return;
+        }
+        if batch.any_failed() {
+            if let Some(written) = written {
+                let _ = written.send(Ok(()));
+            }
+            return;
+        }
+        batch.touched[at] = true;
+        match self.append(log, line) {
+            Ok(()) => {
+                batch.pending_lines[at] = batch.pending_lines[at].saturating_add(1);
+            }
+            Err(error) => {
+                tracing::warn!(%error, file = log.file(), "the Run trace cannot be written");
+                batch.failed[at].get_or_insert(error.kind());
+            }
+        }
+        if let Some(written) = written {
+            batch.waiting.push((at, written));
+        }
+    }
+
+    fn stop_entry(
+        &mut self,
+        batch: &mut WriteBatch,
+        folder: &Path,
+        stopped_at: String,
+    ) -> TraceStopped {
+        self.flush_touched(batch.touched, &mut batch.pending_lines, &mut batch.failed);
+        batch.touched = [false; Log::COUNT];
+        self.discard_failed(&batch.failed);
+        if self.stopped_local {
+            self.stop_info
+                .get()
+                .cloned()
+                .unwrap_or_else(|| TraceStopped::storage_critical(folder, stopped_at))
+        } else if batch.any_failed() {
+            self.stop_on_write_failure(stopped_at)
+        } else {
+            self.stop_now(folder, "storage_critical", stopped_at)
+        }
+    }
+
+    fn stop_on_write_failure(&mut self, stopped_at: String) -> TraceStopped {
+        let trace_folder = self.folder.join("trace");
+        let info = self.stop_now(&trace_folder, "write_failed", stopped_at);
+        self.notify_stopped(info.clone());
+        info
+    }
+
+    fn warc_mut(&mut self) -> io::Result<&mut warc::WarcOutput> {
+        self.warc
+            .as_mut()
+            .ok_or_else(|| io::Error::other("WARC output is not configured for this Run"))
+    }
+
+    fn discard_failed(&mut self, failed: &[Option<io::ErrorKind>; Log::COUNT]) {
         for (at, kind) in failed.iter().enumerate() {
             if kind.is_some()
                 && let Some(file) = self.held[at].take()
             {
                 // Closed with what its buffer holds unwritten, so a line
-                // reported failed is never written later and the next
-                // entry opens the file again.
+                // reported failed is never written later.
                 drop(file.into_parts());
             }
         }
-        for (at, written) in waiting {
-            let _ = written.send(failed[at].map_or(Ok(()), |kind| {
-                Err(io::Error::new(kind, "the Run trace cannot be written"))
-            }));
+    }
+
+    fn notify_stopped(&self, info: TraceStopped) {
+        if let Some(on_stopped) = &self.on_stopped {
+            let _entered = self.runtime.as_ref().map(tokio::runtime::Handle::enter);
+            on_stopped.call(info);
         }
     }
 
     fn flush_touched(
         &mut self,
         touched: [bool; Log::COUNT],
+        pending_lines: &mut [u64; Log::COUNT],
         failed: &mut [Option<io::ErrorKind>; Log::COUNT],
     ) {
         for log in Log::ALL {
@@ -1353,20 +1622,27 @@ impl Files {
             if !touched[at] {
                 continue;
             }
-            if let Some(file) = &mut self.held[at]
+            if failed[at].is_none()
+                && let Some(file) = &mut self.held[at]
                 && let Err(error) = file.flush()
             {
                 tracing::warn!(%error, file = log.file(), "the Run trace cannot be written");
                 failed[at].get_or_insert(error.kind());
             }
+            if failed[at].is_none() {
+                self.lines[at] = self.lines[at].saturating_add(pending_lines[at]);
+            }
+            pending_lines[at] = 0;
         }
     }
 
-    /// Marks the trace stopped at `critical` storage, appends a final stop-mark
-    /// line to each open log file, writes `trace/stopped.json`, and closes all
-    /// file handles so no later entry is written (ADRs 0031 and 0122).
-    fn stop_now(&mut self, folder: &Path, stopped_at: String) -> TraceStopped {
-        self.stopped = true;
+    /// Marks diagnostic tracing stopped, records `stop_info` before releasing
+    /// `stopped`, appends a final stop-mark line to each still-open healthy
+    /// diagnostic log file, writes `trace/stopped.json`, and closes all
+    /// diagnostic file handles so no later diagnostic entry is written
+    /// (ADRs 0031 and 0122). Essential WARC output is unaffected.
+    fn stop_now(&mut self, folder: &Path, reason: &str, stopped_at: String) -> TraceStopped {
+        self.stopped_local = true;
         let mut files = BTreeMap::new();
         for log in Log::ALL {
             let at = log.at();
@@ -1376,11 +1652,12 @@ impl Files {
         }
         let info = TraceStopped {
             mark: "no_trace".to_owned(),
-            reason: "storage_critical".to_owned(),
+            reason: reason.to_owned(),
             folder: folder.display().to_string(),
             stopped_at,
             files,
         };
+        let _ = self.stop_info.set(info.clone());
         let marker_line = serde_json::json!({
             "event": "run_trace.stopped",
             "mark": &info.mark,
@@ -1403,13 +1680,13 @@ impl Files {
             }
         }
         write_stopped_marker(&self.folder, &info);
+        self.stopped.store(true, Ordering::Release);
         info
     }
 
     /// Appends `line` to `log`'s buffer, opening its file and creating the
     /// trace's folder first when no entry has: the Run's work, once each,
-    /// counted on `E5.run_file_opens`, and the entry's on `E5.file_opens`
-    /// when it tries again what failed.
+    /// counted on `E5.run_file_opens`.
     fn append(&mut self, log: Log, line: &[u8]) -> io::Result<()> {
         let at = log.at();
         if let Some(file) = &mut self.held[at] {
@@ -1442,9 +1719,8 @@ impl Files {
 }
 
 /// The row an open or a folder's creation counts on: its first try is the
-/// Run's, on `E5.run_file_opens`, and one after the file or folder failed,
-/// at its open or a write, is the entry's that tries again, on
-/// `E5.file_opens`.
+/// Run's, on `E5.run_file_opens`, and any later attempt (which diagnostic
+/// stop-on-failure prevents for normal trace logs) counts on `E5.file_opens`.
 fn opening(tried: &mut bool) -> Row {
     if std::mem::replace(tried, true) {
         Row::RunTraceFileOpens

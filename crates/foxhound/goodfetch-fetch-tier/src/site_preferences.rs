@@ -41,7 +41,7 @@ use goodfetch_engine::clock::Clock;
 use goodfetch_engine::politeness::Politeness;
 use goodfetch_engine::response_limits::{LimitExceeded, Limits};
 use goodfetch_engine::robots_txt::{
-    self, Answer, ContentSignalValue, Copies, Fetch, Fetched, Judgment, OwnCopies, Rule,
+    self, Answer, ContentSignalValue, Copies, Fetch, Fetched, Judgment, OwnCopies, Rule, Withheld,
 };
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_trace::RunTrace;
@@ -141,6 +141,10 @@ pub enum NotAllowed {
     Refused(Refusal),
     /// A file of its preferences passed a limit: `response_limit_exceeded`.
     PastALimit(LimitExceeded),
+    /// A local failure (such as a withheld mandatory proxy Permit or Run
+    /// cancellation) stopped a prerequisite fetch before it left: never
+    /// recorded as site refusal or domain backoff.
+    Withheld(Withheld),
 }
 
 impl From<Refusal> for NotAllowed {
@@ -709,7 +713,7 @@ impl SitePreferences {
         request: Request,
         url: &Url,
         copy: &Fetched,
-    ) -> Result<Allowed, Refusal> {
+    ) -> Result<Allowed, NotAllowed> {
         let applying = applying(copy, self.operator.as_ref(), url);
         self.by_robots_txt(request, url, &applying)
     }
@@ -721,24 +725,28 @@ impl SitePreferences {
         request: Request,
         url: &Url,
         applying: &Applying,
-    ) -> Result<Allowed, Refusal> {
-        if !self.respect_robots_txt {
-            let ignored = request == Request::CrawlRequest
-                && self.mark_robots_txt_ignored
-                && matches!(applying.disallowed, Some(Disallowed::Rule(_)));
-            return Ok(Allowed {
-                crawl_delay: None,
-                ignored,
-            });
-        }
+    ) -> Result<Allowed, NotAllowed> {
         match &applying.disallowed {
+            Some(Disallowed::Withheld(error)) => {
+                return Err(NotAllowed::Withheld(error.clone()));
+            }
+            _ if !self.respect_robots_txt => {
+                let ignored = request == Request::CrawlRequest
+                    && self.mark_robots_txt_ignored
+                    && matches!(applying.disallowed, Some(Disallowed::Rule(_)));
+                return Ok(Allowed {
+                    crawl_delay: None,
+                    ignored,
+                });
+            }
             Some(Disallowed::Unreachable(reason)) => {
                 return Err(Refusal {
                     by: RefusedBy::UnreachableRobotsTxt,
                     message: format!(
                         "The site's robots.txt could not be read ({reason}), and no earlier copy applies, so the request to `{url}` was not sent."
                     ),
-                });
+                }
+                .into());
             }
             Some(Disallowed::Rule(rule)) => {
                 return Err(Refusal {
@@ -746,7 +754,8 @@ impl SitePreferences {
                     message: format!(
                         "The site's robots.txt disallows `{url}` to the crawl ({rule}), so the request never left."
                     ),
-                });
+                }
+                .into());
             }
             None => {}
         }
@@ -759,7 +768,8 @@ impl SitePreferences {
                     asked.as_secs_f64(),
                     self.max_crawl_delay.as_secs_f64()
                 ),
-            });
+            }
+            .into());
         }
         Ok(Allowed {
             crawl_delay,
@@ -880,6 +890,8 @@ enum Disallowed {
     Rule(String),
     /// It could not be read, for this reason.
     Unreachable(String),
+    /// Its fetch was withheld unsent by a local failure.
+    Withheld(Withheld),
 }
 
 /// What applies of a host's robots.txt to a URL.
@@ -911,8 +923,11 @@ fn applying(fetched: &Fetched, operator: Option<&ProductToken>, url: &Url) -> Ap
         Fetched::NotFound(_) | Fetched::Unavailable(_) => Applying::nothing(),
         Fetched::Unreachable(reason) => Applying {
             disallowed: Some(Disallowed::Unreachable(reason.clone())),
-            crawl_delay: None,
-            content_signals: Vec::new(),
+            ..Applying::nothing()
+        },
+        Fetched::Withheld(error) => Applying {
+            disallowed: Some(Disallowed::Withheld(error.clone())),
+            ..Applying::nothing()
         },
         Fetched::File(file) => {
             let applying = applying_groups(file, operator);

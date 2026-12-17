@@ -44,7 +44,7 @@ def _cookie_header(observations: Mapping[str, object], target: str) -> str | Non
 
 
 @pytest.mark.covers("story:11-92")
-@journey("J-130", "sdk-python")
+@journey("J-130", "sdk-python", browser=True)
 async def test_j130(run: JourneyRun) -> None:
     """Open a Session from a Saved identity, stay isolated, and close with pages."""
     proving_ground = run.proving_ground

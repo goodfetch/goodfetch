@@ -104,10 +104,11 @@ pub(super) struct EndFacts {
     /// Why a `finished` Run's driver found its results short of its scope,
     /// if it did (ADRs 0093, 0118 and 0120).
     pub(super) finished: Vec<CompletenessReason>,
-    /// The trace folder if the Run's trace stopped for `critical` storage
-    /// (ADRs 0031 and 0122), guaranteeing the `"no_trace"` warning is present
-    /// even if the background warning task raced with the Run's end.
-    pub(super) no_trace_folder: Option<String>,
+    /// Diagnostic trace stop details if the Run's trace stopped for `critical`
+    /// storage or a diagnostic write failure (ADRs 0031 and 0122), guaranteeing
+    /// the `"no_trace"` warning is present even if the background warning task
+    /// raced with the Run's end or snapshot.
+    pub(super) no_trace: Option<crate::run_trace::TraceStopped>,
     /// Set to `Some("replay")` when the Run used `cache.mode: replay`
     /// (ADR 0046); `None` otherwise.
     pub(super) cache_mode: Option<String>,
@@ -133,6 +134,34 @@ pub(super) fn unwritten(facts: &EndFacts, parts: &[Arc<dyn ReportPart>]) -> RunR
     report
 }
 
+/// The `"no_trace"` warning emitted when a Run's diagnostic trace stops
+/// (critical trace storage or a diagnostic write failure; ADRs 0031 and 0122).
+pub(super) fn no_trace_warning(info: &crate::run_trace::TraceStopped) -> RunWarning {
+    let message = match info.reason.as_str() {
+        "write_failed" => format!(
+            "The Run trace in `{}` stopped after a diagnostic write failed (no trace).",
+            info.folder
+        ),
+        _ => format!(
+            "The Run trace in `{}` stopped at the `critical` storage level (no trace).",
+            info.folder
+        ),
+    };
+    let mut details = serde_json::Map::new();
+    details.insert(
+        "reason".to_owned(),
+        serde_json::Value::String(info.reason.clone()),
+    );
+    RunWarning {
+        code: NO_TRACE.to_owned(),
+        message,
+        sessions: Vec::new(),
+        folder: Some(info.folder.clone()),
+        path: None,
+        details: Some(details),
+    }
+}
+
 /// The report of a Run that ended as `ended` says, from its state on
 /// `connection` and each of `parts`.
 ///
@@ -148,21 +177,12 @@ pub(super) fn assemble(
     let mut report = facts.bare();
     report.usage = usage;
     report.warnings = warnings(connection)?;
-    if let Some(folder) = &facts.no_trace_folder
+    if let Some(info) = &facts.no_trace
         && !report.warnings.iter().any(|warning| {
-            warning.code == NO_TRACE && warning.folder.as_deref() == Some(folder.as_str())
+            warning.code == NO_TRACE && warning.folder.as_deref() == Some(info.folder.as_str())
         })
     {
-        report.warnings.push(RunWarning {
-            code: NO_TRACE.to_owned(),
-            message: format!(
-                "The Run trace in `{folder}` stopped at the `critical` storage level (no trace)."
-            ),
-            sessions: Vec::new(),
-            folder: Some(folder.clone()),
-            path: None,
-            details: None,
-        });
+        report.warnings.push(no_trace_warning(info));
     }
     report.nothing_done = nothing_done(connection)?;
     report.redone = redone(connection)?;
@@ -202,6 +222,15 @@ pub(super) fn assemble(
     Ok(report)
 }
 
+/// Inputs for assembling a live report snapshot without ending the Run.
+pub(super) struct SnapshotParams {
+    pub(super) run_id: RunId,
+    pub(super) now: SystemTime,
+    pub(super) checkpoint: Option<Checkpoint>,
+    pub(super) limits: Vec<AppliedLimit>,
+    pub(super) no_trace: Option<crate::run_trace::TraceStopped>,
+}
+
 /// Reads a snapshot of a Run's report from its committed state without ending
 /// it, or returns its stored report if it already ended (ADR 0139).
 ///
@@ -210,13 +239,17 @@ pub(super) fn assemble(
 /// When the Run's state cannot be read or decoded.
 pub(super) fn snapshot(
     connection: &Connection,
-    run_id: RunId,
-    now: SystemTime,
-    checkpoint: Option<Checkpoint>,
-    limits: Vec<AppliedLimit>,
+    params: SnapshotParams,
     parts: &[Arc<dyn ReportPart>],
     masks: &Masks,
 ) -> rusqlite::Result<Option<RunReport>> {
+    let SnapshotParams {
+        run_id,
+        now,
+        checkpoint,
+        limits,
+        no_trace,
+    } = params;
     let row = connection
         .prepare_cached(
             "SELECT kind, lifecycle, stop_reason, started_at, policy_version, weakened, report FROM run",
@@ -294,7 +327,7 @@ pub(super) fn snapshot(
         limits,
         error: None,
         finished: Vec::new(),
-        no_trace_folder: None,
+        no_trace,
         cache_mode: None,
     };
     let report = assemble(connection, &facts, parts)?;

@@ -357,7 +357,10 @@ fn a_zstd_frame_whose_window_is_past_eight_mebibytes_fails_to_decode(
 
     let read = read(&["zstd"], &received, limits).map(|body| body.len());
 
-    assert!(matches!(read, Err(BodyFailure::Corrupt)), "{read:?}");
+    assert!(
+        matches!(read, Err(BodyFailure::ZstdWindowTooBig)),
+        "{read:?}"
+    );
 }
 
 #[test]

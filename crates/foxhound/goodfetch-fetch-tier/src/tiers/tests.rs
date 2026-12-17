@@ -345,7 +345,7 @@ struct LiveRun {
     engine: goodfetch_engine::EngineContext,
     context: goodfetch_engine::CallContext,
     second_copies: goodfetch_engine::admission::SecondCopies,
-    _env: goodfetch_test_support::TestEnv,
+    env: goodfetch_test_support::TestEnv,
     writer: goodfetch_engine::transport::ConnectionWriter,
     lines: tokio::io::Lines<tokio::io::BufReader<goodfetch_engine::transport::ConnectionReader>>,
     server: tokio::task::JoinHandle<()>,
@@ -513,7 +513,7 @@ impl LiveRun {
             engine,
             context,
             second_copies,
-            _env: env,
+            env,
             writer,
             lines,
             server,
@@ -3310,4 +3310,888 @@ async fn fetch_tiers_open_served_preserves_non_document_redirects_and_saved_resp
     );
 
     fx.live.finish().await;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CookieEchoRecord {
+    path: String,
+    cookie: Option<String>,
+    accept_language: Option<String>,
+}
+
+struct CookieEchoTransport {
+    seen: Arc<crate::sync::Mutex<Vec<CookieEchoRecord>>>,
+}
+
+impl crate::driver::Transport for CookieEchoTransport {
+    fn tier(&self) -> goodfetch_protocol::foxhound::fetch::FetchTier {
+        goodfetch_protocol::foxhound::fetch::FetchTier::Http
+    }
+
+    fn send<'a>(
+        &'a self,
+        hop: &'a crate::driver::Hop,
+        _reuse: crate::driver::Reuse,
+    ) -> crate::driver::Sending<'a, crate::driver::Sent> {
+        let path = hop.url.path().to_owned();
+        let cookie = hop.headers.get("cookie").map(str::to_owned);
+        let accept_language = hop.headers.get("accept-language").map(str::to_owned);
+        self.seen.lock().push(CookieEchoRecord {
+            path: path.clone(),
+            cookie,
+            accept_language,
+        });
+        let mut headers = crate::headers::Headers::new();
+        headers.push("content-type", "text/plain");
+        if path == "/login" {
+            headers.push("set-cookie", "sid=alpha; Path=/");
+        }
+        Box::pin(async move {
+            Ok(crate::driver::Sent {
+                status: 200,
+                headers,
+                body: Box::new(TestBody(Some(bytes::Bytes::from_static(b"ok")))),
+                reused: false,
+                decoded: false,
+                certificate_exception: None,
+                custom_tls: false,
+                origin: None,
+                forwarded: false,
+            })
+        })
+    }
+
+    fn presents(&self, _url: &url::Url) -> crate::headers::Headers {
+        let mut headers = crate::headers::Headers::new();
+        headers.push("accept-language", "en-US");
+        headers
+    }
+}
+
+/// [`HttpTier::keeping_cookies_of`] caches each Session's [`WithJar`] wrapper
+/// (and [`HttpTier::deferred_transport`] reuses it when Response caching is
+/// off), isolates cookies across distinct Sessions (ADR 0021), rebuilds the
+/// wrapper while preserving the Session's jar when the underlying transport
+/// changes, and drops both jar and cached wrapper on
+/// [`HttpTier::forget_session`] (issue #5016).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test drives async fetch_hop and forget_session over an in-memory transport"
+)]
+#[tokio::test]
+async fn keeping_cookies_of_reuses_cached_with_jar_isolates_sessions_and_rebuilds_on_transport_change()
+ {
+    use goodfetch_engine::settings::{Layers, resolve};
+    use goodfetch_protocol::catalog::Product;
+    use url::Url;
+
+    use crate::driver::Hop;
+    use crate::sync::Mutex;
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let resolved = resolve(&Layers::default(), Product::Foxhound, Product::Foxhound).unwrap();
+    let (mut run_tier, _bounds) = loopback_browser_run_tier(&resolved);
+    run_tier.with_test_transport(Arc::new(CookieEchoTransport {
+        seen: Arc::clone(&seen),
+    }));
+
+    let s1 = session("s-cache-1");
+    let s2 = session("s-cache-2");
+    let clock = Clock::system();
+    let login = Hop::get(Url::parse("http://127.0.0.1/login").unwrap());
+    let next = Hop::get(Url::parse("http://127.0.0.1/next").unwrap());
+
+    // Repeated calls for the same Session reuse the cached WithJar across both
+    // `keeping_cookies_of` and `deferred_transport`, and every clone/derived
+    // tier shares the same `Arc<HttpTierConfig>`.
+    let cloned = run_tier.clone();
+    assert!(std::ptr::eq(run_tier.following(), cloned.following()));
+    let s1_first = run_tier.keeping_cookies_of(&s1);
+    let s1_second = run_tier.keeping_cookies_of(&s1);
+    let s1_nested = s1_first.keeping_cookies_of(&s1);
+    assert!(std::ptr::eq(run_tier.following(), s1_first.following()));
+    assert!(std::ptr::eq(run_tier.following(), s1_nested.following()));
+    let s1_first_transport = s1_first.deferred_transport().0;
+    assert!(Arc::ptr_eq(
+        &s1_first_transport,
+        &s1_second.deferred_transport().0
+    ));
+    assert!(Arc::ptr_eq(
+        &s1_first_transport,
+        &s1_nested.deferred_transport().0
+    ));
+
+    // A distinct Session gets its own WithJar and never sees s1's cookies.
+    let s2_tier = run_tier.keeping_cookies_of(&s2);
+    assert!(!Arc::ptr_eq(
+        &s1_first_transport,
+        &s2_tier.deferred_transport().0
+    ));
+
+    s1_first.fetch_hop(&login, &clock).await.unwrap();
+    s1_second.fetch_hop(&next, &clock).await.unwrap();
+    s2_tier.fetch_hop(&next, &clock).await.unwrap();
+
+    // Changing the underlying transport (locale override) rebuilds WithJar over
+    // the new transport while preserving the Session's existing cookies and
+    // sharing the run-level config Arc.
+    let s1_locale = run_tier
+        .of_session(&s1, None, None, Some("fr-FR"))
+        .unwrap()
+        .keeping_cookies_of(&s1);
+    assert!(std::ptr::eq(run_tier.following(), s1_locale.following()));
+    assert!(!Arc::ptr_eq(
+        &s1_first_transport,
+        &s1_locale.deferred_transport().0
+    ));
+    s1_locale.fetch_hop(&next, &clock).await.unwrap();
+
+    // Retiring the Session drops both its cached WithJar and its cookie jar.
+    run_tier.forget_session(&s1).await;
+    let s1_after = run_tier.keeping_cookies_of(&s1);
+    assert!(!Arc::ptr_eq(
+        &s1_first_transport,
+        &s1_after.deferred_transport().0
+    ));
+    s1_after.fetch_hop(&next, &clock).await.unwrap();
+
+    let rec = |path: &str, cookie: Option<&str>, lang: &str| CookieEchoRecord {
+        path: path.to_owned(),
+        cookie: cookie.map(str::to_owned),
+        accept_language: Some(lang.to_owned()),
+    };
+    assert_eq!(
+        *seen.lock(),
+        vec![
+            rec("/login", None, "en-US"),
+            rec("/next", Some("sid=alpha"), "en-US"),
+            rec("/next", None, "en-US"),
+            rec("/next", Some("sid=alpha"), "fr-FR"),
+            rec("/next", None, "en-US"),
+        ]
+    );
+}
+
+/// With Response caching active, [`HttpTier::keeping_cookies_of`] reuses the
+/// cached per-Session [`WithJar`] and Session cache partition across repeated
+/// calls (including re-wrapping a Session-scoped tier), isolates distinct
+/// Sessions, and drops the cached entry on [`HttpTier::forget_session`]
+/// (ADR 0046; issue #5016).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test runs LiveRun and async forget_session for cached WithJar reuse"
+)]
+#[tokio::test]
+async fn keeping_cookies_of_with_response_cache_reuses_cached_with_jar_per_session() {
+    let fx = ServeFixture::start(false).await;
+    let s1 = session("s-cached-1");
+    let s2 = session("s-cached-2");
+
+    let s1_a = fx.http.keeping_cookies_of(&s1);
+    let s1_b = fx.http.keeping_cookies_of(&s1);
+    let s1_re = s1_a.keeping_cookies_of(&s1);
+    let s2_a = fx.http.keeping_cookies_of(&s2);
+    assert!(std::ptr::eq(fx.http.following(), s1_a.following()));
+    assert!(std::ptr::eq(fx.http.following(), s2_a.following()));
+
+    let t1_a = s1_a.engine_transport();
+    assert!(Arc::ptr_eq(&t1_a, &s1_b.engine_transport()));
+    assert!(Arc::ptr_eq(&t1_a, &s1_re.engine_transport()));
+    assert!(!Arc::ptr_eq(&t1_a, &s2_a.engine_transport()));
+
+    fx.http.forget_session(&s1).await;
+    let s1_after = fx.http.keeping_cookies_of(&s1);
+    assert!(!Arc::ptr_eq(&t1_a, &s1_after.engine_transport()));
+
+    fx.live.finish().await;
+}
+
+/// [`HttpTier::with_warc_capture`] and [`HttpTier::deferred_transport`] share
+/// the run-level `Arc<HttpTierConfig>`, preserve cached `WithJar` reuse when
+/// WARC captures documents only, and never double-wrap `WarcTap` when
+/// `warc.content` is `all` or replaced (ADRs 0105 and 0122; issue #5016).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test drives async fetch over an in-memory transport"
+)]
+#[tokio::test]
+async fn with_warc_capture_and_deferred_transport_avoid_double_wrapping() {
+    use bytes::Bytes;
+    use goodfetch_engine::mask::{Masks, Redaction};
+    use goodfetch_engine::settings::{Layers, resolve};
+    use goodfetch_engine::sync::StateOwner;
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::foxhound::fetch::FetchTier;
+    use goodfetch_protocol::foxhound::warc::WarcContent;
+    use url::Url;
+
+    use crate::driver::{Hop, Reuse, Sending, Sent, Transport, fetch};
+    use crate::headers::Headers;
+    use crate::warc::WarcCapture;
+
+    struct OkTransport;
+
+    impl Transport for OkTransport {
+        fn tier(&self) -> FetchTier {
+            FetchTier::Http
+        }
+
+        fn send<'a>(&'a self, _hop: &'a Hop, _reuse: Reuse) -> Sending<'a, Sent> {
+            let mut headers = Headers::new();
+            headers.push("content-type", "text/plain");
+            Box::pin(async move {
+                Ok(Sent {
+                    status: 200,
+                    headers,
+                    body: Box::new(TestBody(Some(Bytes::from_static(b"ok")))),
+                    reused: false,
+                    decoded: false,
+                    certificate_exception: None,
+                    custom_tls: false,
+                    origin: None,
+                    forwarded: false,
+                })
+            })
+        }
+    }
+
+    let resolved = resolve(&Layers::default(), Product::Foxhound, Product::Foxhound).unwrap();
+    let (mut run_tier, bounds) = loopback_browser_run_tier(&resolved);
+    run_tier.with_test_transport(Arc::new(OkTransport));
+
+    let s1 = session("s-warc-1");
+    let clock = Clock::system();
+    let masks = Masks::new();
+    let hop = Hop::get(Url::parse("http://127.0.0.1/doc").unwrap());
+    let session_tier = run_tier.keeping_cookies_of(&s1);
+    let cached_with_jar = session_tier.deferred_transport().0;
+
+    // `WarcContent::Documents`: non-document `engine_transport` reuses the
+    // cached `WithJar` directly; `deferred_transport` wraps it once.
+    let docs_capture = WarcCapture::new(
+        WarcContent::Documents,
+        masks.for_run(Redaction::On),
+        clock,
+        StateOwner::new(|| {}),
+    );
+    let docs_tier = session_tier.with_warc_capture(docs_capture.clone());
+    assert!(std::ptr::eq(run_tier.following(), docs_tier.following()));
+    assert!(Arc::ptr_eq(&cached_with_jar, &docs_tier.engine_transport()));
+    docs_tier.fetch_hop(&hop, &clock).await.unwrap();
+    assert_eq!(docs_capture.take().len(), 0);
+    let (docs_deferred, _) = docs_tier.deferred_transport();
+    fetch(docs_deferred.as_ref(), &hop, &bounds, &clock)
+        .await
+        .unwrap();
+    assert_eq!(docs_capture.take().len(), 1);
+
+    // `WarcContent::All`: `transport` is already wrapped once, so
+    // `deferred_transport` reuses it without double-capturing.
+    let all_capture = WarcCapture::new(
+        WarcContent::All,
+        masks.for_run(Redaction::On),
+        clock,
+        StateOwner::new(|| {}),
+    );
+    let all_tier = session_tier.with_warc_capture(all_capture.clone());
+    assert!(std::ptr::eq(run_tier.following(), all_tier.following()));
+    let (all_deferred, _) = all_tier.deferred_transport();
+    assert!(Arc::ptr_eq(&all_tier.engine_transport(), &all_deferred));
+    fetch(all_deferred.as_ref(), &hop, &bounds, &clock)
+        .await
+        .unwrap();
+    assert_eq!(all_capture.take().len(), 1);
+
+    // Replacing an existing `All` capture unwraps the previous `WarcTap` so the
+    // old capture records nothing and the replacement records exactly once.
+    let replacement = WarcCapture::new(
+        WarcContent::All,
+        masks.for_run(Redaction::On),
+        clock,
+        StateOwner::new(|| {}),
+    );
+    let replaced_tier = all_tier.with_warc_capture(replacement.clone());
+    replaced_tier.fetch_hop(&hop, &clock).await.unwrap();
+    assert_eq!(all_capture.take().len(), 0);
+    assert_eq!(replacement.take().len(), 1);
+}
+
+/// Answers TCP DNS `A` queries over `listener` with `127.0.0.1` and empty
+/// `NOERROR` for other record types so loopback `AddressCheck` tests stay offline.
+#[expect(
+    clippy::disallowed_types,
+    reason = "loopback test fixture TCP DNS stub verifying SessionUpstream isolation (ADR 0060)"
+)]
+async fn serve_loopback_dns(listener: tokio::net::TcpListener) -> ! {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    loop {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            std::future::pending::<()>().await;
+            unreachable!();
+        };
+        let mut len_buf = [0u8; 2];
+        if stream.read_exact(&mut len_buf).await.is_err() {
+            continue;
+        }
+        let len = usize::from(u16::from_be_bytes(len_buf));
+        let mut buf = vec![0u8; len];
+        if stream.read_exact(&mut buf).await.is_err() || len < 12 {
+            continue;
+        }
+        let mut offset = 12;
+        while offset < len && buf[offset] != 0 {
+            offset += 1 + usize::from(buf[offset]);
+        }
+        if offset + 5 > len {
+            continue;
+        }
+        let qtype = u16::from_be_bytes([buf[offset + 1], buf[offset + 2]]);
+        let qend = offset + 5;
+        let mut reply = Vec::with_capacity(qend + 16);
+        reply.extend_from_slice(&buf[..2]);
+        reply.extend_from_slice(&[0x81, 0x80, 0x00, 0x01]);
+        if qtype == 1 {
+            reply.extend_from_slice(&[0x00, 0x01, 0x00, 0x00, 0x00, 0x00]);
+            reply.extend_from_slice(&buf[12..qend]);
+            reply.extend_from_slice(&[
+                0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04, 127, 0, 0,
+                1,
+            ]);
+        } else {
+            reply.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+            reply.extend_from_slice(&buf[12..qend]);
+        }
+        if let Ok(reply_len) = u16::try_from(reply.len()) {
+            let _ = stream.write_all(&reply_len.to_be_bytes()).await;
+            let _ = stream.write_all(&reply).await;
+        }
+    }
+}
+
+/// A Session bound to its own [`LocalSource`] overrides [`HttpTier::address_check`]
+/// and [`HttpTier::bridge_upstream`] via `SessionUpstream` without mutating
+/// `HttpTierConfig`'s default seen by the Run tier or sibling Sessions (ADR 0044;
+/// issue #5016).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test drives async loopback DNS/TCP isolation assertions"
+)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "loopback test fixture listeners verifying SessionUpstream isolation (ADR 0060)"
+)]
+#[tokio::test]
+async fn session_local_source_upstream_overrides_are_isolated_from_sibling_and_run_defaults() {
+    use std::net::{IpAddr, Ipv6Addr};
+    use std::time::Duration;
+
+    use goodfetch_engine::settings::{Layers, resolve};
+    use goodfetch_protocol::catalog::Product;
+    use tokio::net::TcpListener;
+    use url::Url;
+
+    use super::HttpTier;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp_port = listener.local_addr().unwrap().port();
+    let dns_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dns_addr = dns_listener.local_addr().unwrap();
+
+    let resolved = resolve(&Layers::default(), Product::Foxhound, Product::Foxhound).unwrap();
+    let mut cfg = config();
+    cfg.egress = Policy::new(&["*"], &[] as &[&str])
+        .unwrap()
+        .with_private_ranges(&["127.0.0.1"])
+        .unwrap();
+    cfg.resolver = ResolverConfiguration::name_servers([dns_addr]).into();
+    // IPv4-only Run default keeps Route::LocalAddress active on every OS.
+    cfg.local = Some(LocalSource {
+        ipv4: Some(Ipv4Addr::LOCALHOST),
+        ipv6: None,
+        interface: None,
+    });
+    let (run_tier, _bounds) = HttpTier::with_config(&resolved, cfg, None);
+
+    let s_override_id = session("s-upstream-override");
+    let s_default_id = session("s-upstream-default");
+    let ipv6_only = LocalSource {
+        ipv4: None,
+        ipv6: Some(Ipv6Addr::LOCALHOST),
+        interface: None,
+    };
+
+    let s_override = run_tier
+        .of_session(&s_override_id, None, Some(&ipv6_only), None)
+        .unwrap();
+    let s_default = run_tier
+        .of_session(&s_default_id, None, None, None)
+        .unwrap();
+    assert!(std::ptr::eq(run_tier.following(), s_override.following()));
+    assert!(std::ptr::eq(run_tier.following(), s_default.following()));
+
+    let clock = Clock::system();
+    let url = Url::parse("http://isolated.test/").unwrap();
+    let deadline = Duration::from_secs(1);
+    let ipv4_target = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    let expected_v4 = Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+
+    let assertions = async {
+        // `s_override` (IPv6-only `LocalSource`) drops the IPv4 name server and
+        // skips IPv4 TCP targets, while `s_default` and `run_tier` continue
+        // using `HttpTierConfig`'s IPv4 default (including after `keeping_cookies_of`).
+        let s_override_cookies = s_override.keeping_cookies_of(&s_override_id);
+        let s_default_cookies = s_default.keeping_cookies_of(&s_default_id);
+        for tier in [&s_override, &s_override_cookies] {
+            assert_eq!(tier.address_check().connectable(&url).await, Err(None));
+            assert!(
+                tier.bridge_upstream()
+                    .connect_tcp(&ipv4_target, tcp_port, &clock, deadline)
+                    .await
+                    .is_none()
+            );
+        }
+        for tier in [&s_default, &s_default_cookies, &run_tier] {
+            assert_eq!(tier.address_check().connectable(&url).await, expected_v4);
+            assert!(
+                tier.bridge_upstream()
+                    .connect_tcp(&ipv4_target, tcp_port, &clock, deadline)
+                    .await
+                    .is_some()
+            );
+        }
+        run_tier.forget_session(&s_override_id).await;
+        run_tier.forget_session(&s_default_id).await;
+    };
+
+    tokio::select! {
+        biased;
+        () = assertions => {}
+        _ = serve_loopback_dns(dns_listener) => {}
+    }
+    drop(listener);
+}
+
+/// When a mandatory proxy Permit cannot be acquired during `HttpTier::robots_txt`,
+/// `HttpTier::robots_txt` returns `Answer::Withheld` (zero proxy hits, never
+/// `Answer::Unreachable`), `SitePreferences` returns `NotAllowed::Withheld`
+/// (never `RefusedBy::UnreachableRobotsTxt` / `SkipReason::RobotsTxt`), and
+/// `RobotsTxtCopies` never caches the transient local withholding (#4904).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test drives in-memory HttpTier + SitePreferences with loopback proxy listener"
+)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "loopback TcpListener asserts zero connections reached the proxy (ADR 0060)"
+)]
+#[tokio::test]
+async fn http_tier_robots_txt_withheld_proxy_permit_preserves_local_failure_without_caching() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use goodfetch_engine::entropy::Entropy;
+    use goodfetch_engine::home::Home;
+    use goodfetch_engine::politeness::{
+        PolitenessOptions, PolitenessTables, RunPoliteness, RunPolitenessParts, SharedPoliteness,
+        SharedPolitenessParts,
+    };
+    use goodfetch_engine::robots_txt::Answer;
+    use goodfetch_engine::settings::{Layers, Values, resolve};
+    use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::run::RUN_STATE_UNAVAILABLE;
+    use goodfetch_protocol::settings::SettingsLayer;
+    use serde_json::{Value, json};
+    use tokio::net::TcpListener;
+    use url::Url;
+
+    use super::HttpTier;
+    use crate::site_preferences::{NotAllowed, Request, RobotsTxtCopies, SitePreferences};
+
+    let live = LiveRun::start().await;
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_hits = Arc::new(AtomicUsize::new(0));
+    let hits_c = Arc::clone(&proxy_hits);
+    let proxy_task = tokio::spawn(async move {
+        while proxy_listener.accept().await.is_ok() {
+            hits_c.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    // Broken Politeness store path -> SessionProxy opens in `OpenFailed`.
+    let broken_dir = live.env.home().join("robots-txt-broken-store");
+    std::fs::create_dir_all(&broken_dir).unwrap();
+    let store_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let tables = PolitenessTables {
+        name: "goodfetch-page",
+        statements: &["CREATE TABLE IF NOT EXISTS proxy_limits (
+            key TEXT NOT NULL PRIMARY KEY,
+            ready_at INTEGER,
+            backoff INTEGER,
+            ceiling INTEGER,
+            ceiling_changed_at INTEGER,
+            last_start INTEGER
+        ) STRICT"],
+        prepared: &[],
+    };
+    let home = Home::new(live.env.home().to_path_buf());
+    let secrets = goodfetch_engine::secrets::Secrets::new(
+        goodfetch_engine::secrets::Carried {
+            environment: std::collections::BTreeMap::new(),
+            keychain: goodfetch_engine::secrets::Keychain::absent(),
+            home: home.clone(),
+            entropy: Entropy::seeded(1),
+        },
+        Arc::new(goodfetch_engine::audit::AuditLog::of(
+            &home,
+            None,
+            Arc::clone(&store_owner),
+        )),
+        Arc::clone(&store_owner),
+        live.parts.identity.clock(),
+    );
+    let shared = Arc::new(SharedPoliteness::new(SharedPolitenessParts {
+        path: broken_dir,
+        options: PolitenessOptions::default(),
+        tables: vec![tables],
+        holder_gone: |_, _| false,
+        engine: "test-robots-txt".to_owned(),
+        clock: live.parts.identity.clock(),
+        secrets,
+        owner: store_owner.part("Politeness store"),
+    }));
+    let politeness = RunPoliteness::new(RunPolitenessParts {
+        shared,
+        run_id: live.parts.identity.id().to_string(),
+        epoch: 1,
+        folder: live.parts.identity.folder().to_owned(),
+        admits: false,
+        on_storage_failures: Box::new(|_, _| {}),
+        on_store_degraded: None,
+        owner: live.parts.identity.owner().state_owner(),
+    });
+    let mut parts = live.parts.clone();
+    parts.politeness = politeness;
+    let browser_run = goodfetch_page::BrowserRun::of(&parts, &live.engine);
+
+    let Value::Object(run_map) = json!({
+        "proxy": { "server": format!("http://{proxy_addr}") },
+        "politeness": { "proxy": { "concurrency": 1 } },
+        "network": { "resolve": { "proxied.test": ["127.0.0.1"] } },
+        "egress": { "private_ranges": ["127.0.0.0/8"] },
+    }) else {
+        unreachable!()
+    };
+    let settings = resolve(
+        &Layers {
+            run: Values::read(SettingsLayer::Run, &run_map, Product::Foxhound).unwrap(),
+            ..Layers::default()
+        },
+        Product::Foxhound,
+        Product::Foxhound,
+    )
+    .unwrap();
+    let http_tier = HttpTier::build(None, None, &browser_run, &live.context, &settings, None)
+        .await
+        .expect("HttpTier builds with OpenFailed SessionProxy");
+
+    let robots_url = Url::parse("http://proxied.test/robots.txt").unwrap();
+    let answer = http_tier
+        .robots_txt(&browser_run.identity, &robots_url)
+        .await;
+    match &answer {
+        Answer::Withheld(withheld) => {
+            assert_eq!(withheld.0.code(), RUN_STATE_UNAVAILABLE.name);
+            assert!(!withheld.0.retryable());
+        }
+        other => panic!("expected Answer::Withheld, got {other:?}"),
+    }
+    assert_eq!(
+        proxy_hits.load(Ordering::SeqCst),
+        0,
+        "withheld robots.txt must send zero bytes to proxy"
+    );
+
+    // SitePreferences propagates `NotAllowed::Withheld` (never `UnreachableRobotsTxt`)
+    // and never caches the withheld result in `RobotsTxtCopies`.
+    let preferences = SitePreferences::of(&settings);
+    let copies = RobotsTxtCopies::of(&browser_run.identity, &live.parts.own_robots_txt);
+    let page_url = Url::parse("http://proxied.test/articles/1").unwrap();
+    let fetch_calls = Arc::new(AtomicUsize::new(0));
+    let check_withheld_uncached = |expected_calls: usize| {
+        let calls = Arc::clone(&fetch_calls);
+        let observed = Arc::clone(&fetch_calls);
+        let tier = http_tier.clone();
+        let identity = browser_run.identity.clone();
+        let preferences = &preferences;
+        let copies = &copies;
+        let trace = &live.parts.trace;
+        let page_url = &page_url;
+        async move {
+            let reading = preferences
+                .read_robots_txt(copies, trace, page_url, |loc| async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    tier.robots_txt(&identity, &loc).await
+                })
+                .await;
+            let err = preferences
+                .judged(
+                    Request::CrawlRequest,
+                    page_url,
+                    reading.as_ref(),
+                    |_| async { unreachable!("judged must stop at Withheld robots.txt") },
+                )
+                .await
+                .expect_err("withheld robots.txt must fail judged with NotAllowed::Withheld");
+            match err {
+                NotAllowed::Withheld(withheld) => {
+                    assert_eq!(withheld.0.code(), RUN_STATE_UNAVAILABLE.name);
+                }
+                other => panic!("expected NotAllowed::Withheld, got {other:?}"),
+            }
+            assert_eq!(
+                observed.load(Ordering::SeqCst),
+                expected_calls,
+                "withheld robots.txt must never be cached"
+            );
+        }
+    };
+    check_withheld_uncached(1).await;
+    check_withheld_uncached(2).await;
+    assert_eq!(proxy_hits.load(Ordering::SeqCst), 0);
+
+    proxy_task.abort();
+    store_owner.stop().await;
+    drop((http_tier, browser_run, parts));
+    live.finish().await;
+}
+
+/// Run-level `HttpTier::build` (without `of_session`) wires the Run's
+/// `SessionProxies::of_run()` into `FetchBackendTransport`, so Run-level
+/// `fetch_hop` and `websub_subscribe` withhold proxied hops unsent under both
+/// Politeness store-open failure and permit-take failure (`IoFault::Full`)
+/// while `proxy.bypass` still reaches the Fetch backend (#4904, B1 + S1).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test drives in-memory HttpTier with loopback proxy listener and CrashVfs"
+)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "loopback TcpListener asserts zero connections reached the proxy (ADR 0060)"
+)]
+#[tokio::test]
+async fn run_level_http_tier_with_fetch_backend_withholds_proxied_hops_unsent() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use goodfetch_engine::entropy::Entropy;
+    use goodfetch_engine::home::Home;
+    use goodfetch_engine::politeness::{
+        PolitenessOptions, PolitenessTables, RunPoliteness, RunPolitenessParts, SharedPoliteness,
+        SharedPolitenessParts,
+    };
+    use goodfetch_engine::settings::{Layers, Values, resolve};
+    use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::run::RUN_STATE_UNAVAILABLE;
+    use goodfetch_protocol::settings::SettingsLayer;
+    use goodfetch_test_support::{CrashVfs, IoFault};
+    use serde_json::{Value, json};
+    use tokio::net::TcpListener;
+    use url::Url;
+
+    use super::{HttpTier, WebSubSubscribeError};
+    use crate::driver::Hop;
+
+    let live = LiveRun::start().await;
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_hits = Arc::new(AtomicUsize::new(0));
+    let hits_c = Arc::clone(&proxy_hits);
+    let proxy_task = tokio::spawn(async move {
+        while proxy_listener.accept().await.is_ok() {
+            hits_c.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let make_politeness =
+        |path: std::path::PathBuf, owner: &Arc<TaskOwner>, vfs: Option<String>| {
+            let tables = PolitenessTables {
+                name: "goodfetch-page",
+                statements: &["CREATE TABLE IF NOT EXISTS proxy_limits (
+                    key TEXT NOT NULL PRIMARY KEY,
+                    ready_at INTEGER,
+                    backoff INTEGER,
+                    ceiling INTEGER,
+                    ceiling_changed_at INTEGER,
+                    last_start INTEGER
+                ) STRICT"],
+                prepared: &[],
+            };
+            let home = Home::new(live.env.home().to_path_buf());
+            let secrets = goodfetch_engine::secrets::Secrets::new(
+                goodfetch_engine::secrets::Carried {
+                    environment: std::collections::BTreeMap::new(),
+                    keychain: goodfetch_engine::secrets::Keychain::absent(),
+                    home: home.clone(),
+                    entropy: Entropy::seeded(1),
+                },
+                Arc::new(goodfetch_engine::audit::AuditLog::of(
+                    &home,
+                    None,
+                    Arc::clone(owner),
+                )),
+                Arc::clone(owner),
+                live.parts.identity.clock(),
+            );
+            let shared = Arc::new(SharedPoliteness::new(SharedPolitenessParts {
+                path,
+                options: PolitenessOptions {
+                    vfs,
+                    ..PolitenessOptions::default()
+                },
+                tables: vec![tables],
+                holder_gone: |_, _| false,
+                engine: "test-run-level-backend".to_owned(),
+                clock: live.parts.identity.clock(),
+                secrets,
+                owner: owner.part("Politeness store"),
+            }));
+            RunPoliteness::new(RunPolitenessParts {
+                shared,
+                run_id: live.parts.identity.id().to_string(),
+                epoch: 1,
+                folder: live.parts.identity.folder().to_owned(),
+                admits: false,
+                on_storage_failures: Box::new(|_, _| {}),
+                on_store_degraded: None,
+                owner: live.parts.identity.owner().state_owner(),
+            })
+        };
+
+    let Value::Object(run_map) = json!({
+        "proxy": {
+            "server": format!("http://{proxy_addr}"),
+            "bypass": "direct.test",
+        },
+        "fetch": { "backend": "nonexistent-backend" },
+        "politeness": { "delegation": false, "proxy": { "concurrency": 1 } },
+        "network": { "resolve": { "proxied.test": ["127.0.0.1"], "direct.test": ["127.0.0.1"] } },
+        "egress": { "private_ranges": ["127.0.0.0/8"] },
+    }) else {
+        unreachable!()
+    };
+    let settings = resolve(
+        &Layers {
+            run: Values::read(SettingsLayer::Run, &run_map, Product::Foxhound).unwrap(),
+            ..Layers::default()
+        },
+        Product::Foxhound,
+        Product::Foxhound,
+    )
+    .unwrap();
+    let clock = live.parts.identity.clock();
+    let proxied_url = Url::parse("http://proxied.test/websub").unwrap();
+    let bypass_url = Url::parse("http://direct.test/websub").unwrap();
+
+    // 1. Store-open failure on Run-level HttpTier (no `of_session`) withholds
+    //    `fetch_hop` and `websub_subscribe` unsent before invoking the backend,
+    //    while `proxy.bypass` still reaches the Fetch backend.
+    let store_owner_open = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let broken_dir = live.env.home().join("run-backend-broken-store");
+    std::fs::create_dir_all(&broken_dir).unwrap();
+    let mut open_parts = live.parts.clone();
+    open_parts.politeness = make_politeness(broken_dir, &store_owner_open, None);
+    let open_run = goodfetch_page::BrowserRun::of(&open_parts, &live.engine);
+    let open_tier = HttpTier::build(None, None, &open_run, &live.context, &settings, None)
+        .await
+        .expect("Run-level HttpTier builds under OpenFailed");
+
+    let hop_err = open_tier
+        .fetch_hop(&Hop::get(proxied_url.clone()), &clock)
+        .await
+        .expect_err("Run-level fetch_hop must withhold proxied hop under OpenFailed");
+    assert_eq!(hop_err.error().code(), RUN_STATE_UNAVAILABLE.name);
+    assert!(!hop_err.error().retryable());
+
+    let sub_err = open_tier
+        .websub_subscribe(&proxied_url, b"hub.mode=subscribe".to_vec(), &clock)
+        .await
+        .expect_err("Run-level websub_subscribe must withhold proxied hop under OpenFailed");
+    match sub_err {
+        WebSubSubscribeError::Transport { code, .. } => {
+            assert_eq!(code, RUN_STATE_UNAVAILABLE.name);
+        }
+        other @ WebSubSubscribeError::UnexpectedStatus { .. } => {
+            panic!("expected WebSubSubscribeError::Transport, got {other:?}");
+        }
+    }
+
+    let bypass_err = open_tier
+        .fetch_hop(&Hop::get(bypass_url), &clock)
+        .await
+        .expect_err("proxy.bypass hop reaches nonexistent backend instead of withholding");
+    assert_ne!(
+        bypass_err.error().code(),
+        RUN_STATE_UNAVAILABLE.name,
+        "proxy.bypass must not be withheld by proxy Permit"
+    );
+    assert_eq!(proxy_hits.load(Ordering::SeqCst), 0);
+
+    // 2. Permit-take failure (`IoFault::Full`) on Run-level HttpTier (no `of_session`)
+    //    also withholds `fetch_hop` and `websub_subscribe` unsent.
+    let store_owner_take = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let vfs = CrashVfs::register(
+        &live.env.unique_name("run-level-backend-take"),
+        live.env.seed(),
+    )
+    .unwrap();
+    let mut take_parts = live.parts.clone();
+    take_parts.politeness = make_politeness(
+        live.env.home().join("run-backend-take.sqlite"),
+        &store_owner_take,
+        Some(vfs.name().to_owned()),
+    );
+    let take_run = goodfetch_page::BrowserRun::of(&take_parts, &live.engine);
+    let take_tier = HttpTier::build(None, None, &take_run, &live.context, &settings, None)
+        .await
+        .expect("Run-level HttpTier builds with CrashVfs");
+
+    // Warm the store open (first hop grants Permit, then fails on missing backend).
+    let warmup_err = take_tier
+        .fetch_hop(&Hop::get(proxied_url.clone()), &clock)
+        .await
+        .expect_err("warmup hop reaches nonexistent backend after acquiring Permit");
+    assert_ne!(warmup_err.error().code(), RUN_STATE_UNAVAILABLE.name);
+
+    // Inject IoFault::Full -> Run-level `fetch_hop` and `websub_subscribe` withhold unsent.
+    vfs.fail_at(vfs.operations(), IoFault::Full);
+    let take_err = take_tier
+        .fetch_hop(&Hop::get(proxied_url.clone()), &clock)
+        .await
+        .expect_err("Run-level fetch_hop must withhold on IoFault::Full");
+    assert_eq!(take_err.error().code(), RUN_STATE_UNAVAILABLE.name);
+    assert!(!take_err.error().retryable());
+
+    let take_sub_err = take_tier
+        .websub_subscribe(&proxied_url, b"hub.mode=subscribe".to_vec(), &clock)
+        .await
+        .expect_err("Run-level websub_subscribe must withhold on IoFault::Full");
+    match take_sub_err {
+        WebSubSubscribeError::Transport { code, .. } => {
+            assert_eq!(code, RUN_STATE_UNAVAILABLE.name);
+        }
+        other @ WebSubSubscribeError::UnexpectedStatus { .. } => {
+            panic!("expected WebSubSubscribeError::Transport, got {other:?}");
+        }
+    }
+    assert_eq!(proxy_hits.load(Ordering::SeqCst), 0);
+
+    proxy_task.abort();
+    store_owner_open.stop().await;
+    store_owner_take.stop().await;
+    drop((
+        open_tier, open_run, open_parts, take_tier, take_run, take_parts,
+    ));
+    live.finish().await;
 }

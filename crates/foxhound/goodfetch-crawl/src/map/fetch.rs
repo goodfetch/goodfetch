@@ -15,7 +15,7 @@ use goodfetch_engine::robots_txt::{
 use goodfetch_engine::{CallContext, CallError};
 use goodfetch_extractor::{Context as ExtractorContext, Document, Serialization, formats};
 use goodfetch_fetch_tier::{
-    FetchBounds, FollowRuntime, Following, Gating, Hop, HopGate, Permit, RefusedBy,
+    FetchBounds, FollowRuntime, Following, Gating, Hop, HopGate, NotAllowed, Permit, RefusedBy,
     Request as SiteRequest, SitePreferences, Skip, Stop, Transport, fetch, follow,
 };
 use goodfetch_frontier::map::{
@@ -178,26 +178,37 @@ impl MapSession {
             return Ok(evaluated);
         };
         if let Some((_, copy)) = self.read_robots_for(&parsed).await
-            && let Err(refusal) =
+            && let Err(not_allowed) =
                 self.site_preferences
                     .judge_fetched(SiteRequest::CrawlRequest, &parsed, &copy)
         {
-            match refusal.by {
-                RefusedBy::UnreachableRobotsTxt => {
+            match not_allowed {
+                NotAllowed::Refused(refusal) => match refusal.by {
+                    RefusedBy::UnreachableRobotsTxt => {
+                        evaluated.decision = AdmissionDecision::Unknown;
+                        evaluated.detail =
+                            Some(format!("robots_txt_unreachable: {}", refusal.message));
+                    }
+                    RefusedBy::RobotsTxt => {
+                        evaluated.decision = AdmissionDecision::Denied;
+                        evaluated.detail = Some("robots_txt".to_owned());
+                    }
+                    RefusedBy::CrawlDelay => {
+                        evaluated.decision = AdmissionDecision::Denied;
+                        evaluated.detail = Some("crawl_delay".to_owned());
+                    }
+                    RefusedBy::UseSignals => {
+                        evaluated.decision = AdmissionDecision::Denied;
+                        evaluated.detail = Some("use_signals".to_owned());
+                    }
+                },
+                NotAllowed::PastALimit(limit) => {
                     evaluated.decision = AdmissionDecision::Unknown;
-                    evaluated.detail = Some(format!("robots_txt_unreachable: {}", refusal.message));
+                    evaluated.detail = Some(limit.error().message().to_owned());
                 }
-                RefusedBy::RobotsTxt => {
-                    evaluated.decision = AdmissionDecision::Denied;
-                    evaluated.detail = Some("robots_txt".to_owned());
-                }
-                RefusedBy::CrawlDelay => {
-                    evaluated.decision = AdmissionDecision::Denied;
-                    evaluated.detail = Some("crawl_delay".to_owned());
-                }
-                RefusedBy::UseSignals => {
-                    evaluated.decision = AdmissionDecision::Denied;
-                    evaluated.detail = Some("use_signals".to_owned());
+                NotAllowed::Withheld(error) => {
+                    evaluated.decision = AdmissionDecision::Unknown;
+                    evaluated.detail = Some(format!("{}: {}", error.0.code(), error.0.message()));
                 }
             }
         }
@@ -224,7 +235,7 @@ async fn fetch_robots_answer(
         }
         let fetched = match fetch(transport.as_ref(), &Hop::get(url.clone()), bounds, clock).await {
             Ok(fetched) => fetched,
-            Err(failure) => return Answer::Unreachable(failure.error().message().to_owned()),
+            Err(failure) => return Answer::from_fetch_error(failure.into_error()),
         };
         let next = (300..400)
             .contains(&fetched.status)
@@ -306,20 +317,24 @@ impl HopGate for MapHopGate {
             }
             if self.session.site_preferences.respects_robots_txt()
                 && let Some((_, copy)) = self.session.read_robots_for(&hop.url).await
-                && let Err(refusal) =
+                && let Err(not_allowed) =
                     self.session
                         .site_preferences
                         .judge_fetched(self.request_kind, &hop.url, &copy)
             {
-                return match refusal.by {
-                    RefusedBy::UnreachableRobotsTxt => Err(Stop::RobotsTxtUnreachable {
-                        message: refusal.message,
-                        on_own_domain: false,
-                    }),
-                    by => Err(Stop::Skipped(Skip {
-                        reason: by.skip_reason(),
-                        message: refusal.message,
-                    })),
+                return match not_allowed {
+                    NotAllowed::Refused(refusal) => match refusal.by {
+                        RefusedBy::UnreachableRobotsTxt => Err(Stop::RobotsTxtUnreachable {
+                            message: refusal.message,
+                            on_own_domain: false,
+                        }),
+                        by => Err(Stop::Skipped(Skip {
+                            reason: by.skip_reason(),
+                            message: refusal.message,
+                        })),
+                    },
+                    NotAllowed::PastALimit(limit) => Err(Stop::failed(limit.error())),
+                    NotAllowed::Withheld(error) => Err(Stop::failed(error.0)),
                 };
             }
             Ok(Permit::unlimited())
@@ -438,6 +453,14 @@ async fn seed_sitemap_queue(
                         loc.as_str(),
                         0,
                         reason.clone(),
+                    );
+                }
+                RobotsFetched::Withheld(error) => {
+                    collector.record_source_failed(
+                        MapSourceKind::RobotsTxt,
+                        loc.as_str(),
+                        0,
+                        error.0.message().to_owned(),
                     );
                 }
             }
@@ -628,26 +651,44 @@ async fn sitemap_source_allowed(
     }
     if session.site_preferences.respects_robots_txt()
         && let Some((_, copy)) = session.read_robots_for(sitemap_url).await
-        && let Err(refusal) =
+        && let Err(not_allowed) =
             session
                 .site_preferences
                 .judge_fetched(SiteRequest::Sitemap, sitemap_url, &copy)
     {
-        match refusal.by {
-            RefusedBy::UnreachableRobotsTxt => {
+        match not_allowed {
+            NotAllowed::Refused(refusal) => match refusal.by {
+                RefusedBy::UnreachableRobotsTxt => {
+                    collector.record_source_failed(
+                        MapSourceKind::Sitemap,
+                        sitemap_url.as_str(),
+                        depth,
+                        refusal.message,
+                    );
+                }
+                _ => {
+                    collector.record_source_policy_excluded(
+                        MapSourceKind::Sitemap,
+                        sitemap_url.as_str(),
+                        depth,
+                        refusal.message,
+                    );
+                }
+            },
+            NotAllowed::PastALimit(limit) => {
                 collector.record_source_failed(
                     MapSourceKind::Sitemap,
                     sitemap_url.as_str(),
                     depth,
-                    refusal.message,
+                    limit.error().message().to_owned(),
                 );
             }
-            _ => {
-                collector.record_source_policy_excluded(
+            NotAllowed::Withheld(error) => {
+                collector.record_source_failed(
                     MapSourceKind::Sitemap,
                     sitemap_url.as_str(),
                     depth,
-                    refusal.message,
+                    error.0.message().to_owned(),
                 );
             }
         }
@@ -811,26 +852,44 @@ async fn seed_source_allowed(
     }
     if session.site_preferences.respects_robots_txt()
         && let Some((_, copy)) = session.read_robots_for(seed_url).await
-        && let Err(refusal) =
+        && let Err(not_allowed) =
             session
                 .site_preferences
                 .judge_fetched(SiteRequest::CrawlRequest, seed_url, &copy)
     {
-        match refusal.by {
-            RefusedBy::UnreachableRobotsTxt => {
+        match not_allowed {
+            NotAllowed::Refused(refusal) => match refusal.by {
+                RefusedBy::UnreachableRobotsTxt => {
+                    collector.record_source_failed(
+                        MapSourceKind::SeedHtml,
+                        seed_url.as_str(),
+                        0,
+                        refusal.message,
+                    );
+                }
+                _ => {
+                    collector.record_source_policy_excluded(
+                        MapSourceKind::SeedHtml,
+                        seed_url.as_str(),
+                        0,
+                        refusal.message,
+                    );
+                }
+            },
+            NotAllowed::PastALimit(limit) => {
                 collector.record_source_failed(
                     MapSourceKind::SeedHtml,
                     seed_url.as_str(),
                     0,
-                    refusal.message,
+                    limit.error().message().to_owned(),
                 );
             }
-            _ => {
-                collector.record_source_policy_excluded(
+            NotAllowed::Withheld(error) => {
+                collector.record_source_failed(
                     MapSourceKind::SeedHtml,
                     seed_url.as_str(),
                     0,
-                    refusal.message,
+                    error.0.message().to_owned(),
                 );
             }
         }

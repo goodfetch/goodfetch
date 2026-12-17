@@ -40,6 +40,7 @@ use rusqlite::OptionalExtension as _;
 use tokio::sync::OnceCell;
 use url::Url;
 
+use crate::CallError;
 use crate::run_state::{RunState, RunStateTables};
 
 mod signals;
@@ -352,6 +353,20 @@ pub fn location(url: &Url) -> Option<Url> {
     Some(location)
 }
 
+/// A local failure (such as a withheld mandatory proxy Permit or Run/Session
+/// cancellation) that stopped a robots.txt fetch before it reached the site.
+/// Never cached in robots.txt copies and never treated as site unreachability.
+#[derive(Clone, Debug)]
+pub struct Withheld(pub CallError);
+
+impl PartialEq for Withheld {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_error_object() == other.0.to_error_object()
+    }
+}
+
+impl Eq for Withheld {}
+
 /// What one fetch of an origin's robots.txt gave.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Fetched {
@@ -366,6 +381,9 @@ pub enum Fetched {
     /// A `429`, a `5xx`, no answer or no file: RFC 9309 §2.3.1.4 has a
     /// crawler assume complete disallow.
     Unreachable(String),
+    /// Withheld unsent by a local failure (e.g. unavailable mandatory proxy
+    /// Permit or cancellation): never cached and never blamed on the site.
+    Withheld(Withheld),
 }
 
 impl Fetched {
@@ -399,14 +417,30 @@ pub enum Answer {
     },
     /// No response, or a body cut short, for the reason given.
     Unreachable(String),
+    /// Withheld unsent by a local failure before reaching the site.
+    Withheld(Withheld),
 }
 
 impl Answer {
+    /// Classifies a fetch `error` for `robots.txt`: local withholding,
+    /// cancellation, or Limit exhaustion stays [`Answer::Withheld`]; every
+    /// other failure is [`Answer::Unreachable`].
+    pub fn from_fetch_error(error: CallError) -> Self {
+        if error.code() == goodfetch_protocol::run::RUN_STATE_UNAVAILABLE.name
+            || error.code() == goodfetch_protocol::connection::CALL_CANCELLED.name
+            || error.code() == goodfetch_protocol::usage::LIMIT_REACHED.name
+        {
+            return Self::Withheld(Withheld(error));
+        }
+        Self::Unreachable(error.message().to_owned())
+    }
+
     /// What it gives (RFC 9309 §2.3.1).
     pub fn fetched(&self) -> Fetched {
         match self {
             Self::Response { status, body } => Fetched::of_response(*status, body),
             Self::Unreachable(reason) => Fetched::Unreachable(reason.clone()),
+            Self::Withheld(error) => Fetched::Withheld(error.clone()),
         }
     }
 
@@ -637,13 +671,17 @@ impl RunCopies {
                     return Ok(Arc::new(answer.fetched()));
                 }
                 let answer = fetch.await?;
-                keep(state, key, &answer).await;
+                if !matches!(answer, Answer::Withheld(_)) {
+                    keep(state, key, &answer).await;
+                }
                 Ok(Arc::new(answer.fetched()))
             })
             .await?;
         // Cached while the hold lasts, so a later reader finds it in memory
         // or in the run state.
-        lock(&self.memory).cache(key, &copy);
+        if !matches!(*copy, Fetched::Withheld(_)) {
+            lock(&self.memory).cache(key, &copy);
+        }
         drop(held);
         Ok(copy)
     }
@@ -685,6 +723,7 @@ async fn keep(state: &RunState, location: &str, answer: &Answer) {
     let (status, body, unreachable) = match answer {
         Answer::Response { status, body } => (Some(*status), Some(body.clone()), None),
         Answer::Unreachable(reason) => (None, None, Some(reason.clone())),
+        Answer::Withheld(_) => return,
     };
     if let Err(error) = state
         .write(move |connection| {

@@ -3910,6 +3910,43 @@ fn waits_scale_from_machine_settings_with_zero_extra_config_reads() {
 }
 
 #[test]
+fn audit_prune_every_stays_daily_with_seven_day_retention_and_sixty_day_cache_age() {
+    use goodfetch_counted_work::{CountedWork, Row};
+
+    use crate::settings::{HostDefaults, HostSearch, Settings, SettingsFiles};
+    use crate::tasks::{BlockingPolicy, TaskOwner};
+
+    let env = goodfetch_test_support::TestEnv::new();
+    let files = SettingsFiles::of(&crate::home::Home::new(env.home().to_owned()), &engine());
+    write_test_file(
+        files.user_configuration(),
+        &format!(
+            "version = \"0.1\"\n\n\
+             [settings.audit]\n\
+             retention = {}\n\n\
+             [settings.browser_cache]\n\
+             max_unused_age = {}\n",
+            Duration::from_hours(7 * 24).as_millis(),
+            Duration::from_hours(60 * 24).as_millis(),
+        ),
+    );
+    let work = CountedWork::default();
+    goodfetch_test_support::runtime().block_on(async {
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let settings = Settings::with_host(
+            files,
+            Product::Collie,
+            owner,
+            work.clone(),
+            HostSearch::opening(|| Box::pin(std::future::ready(HostDefaults::default()))),
+        );
+        let waits = settings.waits().await;
+        assert_eq!(work.read(Row::ConfigurationReads), 1);
+        assert_eq!(waits.audit_prune_every, Duration::from_hours(24));
+    });
+}
+
+#[test]
 fn collie_recipe_on_foxhound_engine_refuses_foxhound_plugin_kind_and_hook_stage_with_not_in_product()
  {
     let manifest = RecipeManifest {

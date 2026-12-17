@@ -168,14 +168,23 @@ pub(crate) struct RelayTls {
     pub(crate) application_settings: Arc<ApplicationSettings>,
 }
 
+/// Chromium's network error name for a malformed HTTP response head
+/// (ADRs 0067 and 0118).
+pub(crate) const INVALID_HTTP_RESPONSE: &str = "net::ERR_INVALID_HTTP_RESPONSE";
+
 /// A connection the relay refused or stopped before any byte of the
-/// browser's left for its site, kept for the call whose load it failed.
+/// browser's left for its site, or whose malformed response head was rejected
+/// before any byte reached the browser, kept for the call whose load it failed.
 #[derive(Clone, Debug)]
 pub(crate) enum Refusal {
     /// The egress policy refused it.
     Egress(Refused),
     /// The terminating mode stopped it on its certificate.
     Certificate(Stop),
+    /// The site's HTTP/1.x response head was malformed (e.g. bare CR, NUL,
+    /// missing colon, or conflicting `Content-Length`) and was rejected before
+    /// any byte reached the browser (ADRs 0067 and 0118).
+    InvalidResponse { url: String },
 }
 
 impl Refusal {
@@ -186,6 +195,14 @@ impl Refusal {
             Self::Certificate(Stop::Changed(changed)) => changed.error(),
             Self::Certificate(Stop::Invalid(invalid)) => invalid.error(),
             Self::Certificate(Stop::ClientCertificate(error)) => error.clone(),
+            Self::InvalidResponse { url } => CallError::new(
+                &goodfetch_protocol::page::NAVIGATION_FAILED,
+                format!("the navigation to {url} failed: {INVALID_HTTP_RESPONSE}"),
+                &goodfetch_protocol::page::NavigationFailedDetails {
+                    url: Some(url.clone()),
+                    error: Some(INVALID_HTTP_RESPONSE.to_owned()),
+                },
+            ),
         }
     }
 
@@ -193,7 +210,7 @@ impl Refusal {
     fn failure(&self) -> ErrorData {
         match self {
             Self::Egress(refused) => refused.failure(),
-            Self::Certificate(_) => {
+            Self::Certificate(_) | Self::InvalidResponse { .. } => {
                 let error = self.error();
                 ErrorData {
                     code: error.code().to_owned(),
@@ -572,6 +589,17 @@ impl EgressRelay {
                 ..refused
             }),
             certificate @ Refusal::Certificate(_) => certificate,
+            Refusal::InvalidResponse { url: refused_url } => {
+                let resolved_url = if authority_of(&refused_url) == authority
+                    && refused_url.ends_with('/')
+                    && url.len() > refused_url.len()
+                {
+                    url.to_owned()
+                } else {
+                    refused_url
+                };
+                Refusal::InvalidResponse { url: resolved_url }
+            }
         })
     }
 
@@ -807,6 +835,21 @@ impl Observe for Record {
     fn stopped(&self, url: &str, method: &str, stop: &Stop) {
         tracing::debug!(?stop, "the egress relay stopped a terminated connection");
         self.keep(url, method, Refusal::Certificate(stop.clone()));
+    }
+
+    fn invalid_response(&self, url: &str, method: &str) {
+        tracing::debug!(
+            url.origin = goodfetch_engine::log::origin(url),
+            method,
+            "the egress relay rejected a malformed HTTP response head before forwarding it"
+        );
+        self.keep(
+            url,
+            method,
+            Refusal::InvalidResponse {
+                url: url.to_owned(),
+            },
+        );
     }
 
     fn upstream(&self, authority: &str, met: Met) {

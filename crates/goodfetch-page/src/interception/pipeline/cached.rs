@@ -425,12 +425,15 @@ impl PageContext {
                     headers: map,
                     body: body_base64.clone(),
                 });
-                *stage = Stage::Fetched(Taken::Body {
-                    status,
-                    headers,
-                    body: decoded,
-                    body_base64,
-                });
+                *stage = Stage::Fetched {
+                    taken: Taken::Body {
+                        status,
+                        headers,
+                        body: decoded,
+                        body_base64,
+                    },
+                    carried: None,
+                };
                 (Ok(reply), None)
             }
             Source::RecordedCut(served) => {

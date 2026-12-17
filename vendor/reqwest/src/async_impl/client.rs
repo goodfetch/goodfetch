@@ -1,31 +1,38 @@
 // Modified by Goodfetch (2026-11-14): `ClientBuilder::tcp_connector`, the
 // service the client opens its TCP connections through, in place of its own.
+// Modified by Goodfetch (2026-12-16): `ClientBuilder::read_observer`, counting
+// post-TLS decrypted bytes read on each established `Conn` per destination URI.
 #[cfg(any(feature = "__native-tls", feature = "__rustls",))]
 use std::any::Any;
 use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{ready, Context, Poll};
+use std::sync::atomic::AtomicU64;
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 use std::{collections::HashMap, convert::TryInto, net::SocketAddr};
 use std::{fmt, str};
 
+use super::Body;
 use super::request::{Request, RequestBuilder};
 use super::response::Response;
-use super::Body;
-#[cfg(feature = "http3")]
-use crate::async_impl::h3_client::connect::{H3ClientConfig, H3Connector};
+#[cfg(feature = "__tls")]
+use crate::Certificate;
+#[cfg(any(feature = "__native-tls", feature = "__rustls"))]
+use crate::Identity;
 #[cfg(feature = "http3")]
 use crate::async_impl::h3_client::H3Client;
+#[cfg(feature = "http3")]
+use crate::async_impl::h3_client::connect::{H3ClientConfig, H3Connector};
 use crate::config::{RequestConfig, TotalTimeout};
 #[cfg(unix)]
 use crate::connect::uds::UnixSocketProvider;
 #[cfg(target_os = "windows")]
 use crate::connect::windows_named_pipe::WindowsNamedPipeProvider;
 use crate::connect::{
-    sealed::{Conn, Unnameable},
     BoxedConnectorLayer, BoxedConnectorService, Connector, ConnectorBuilder,
+    sealed::{Conn, Unnameable},
 };
 #[cfg(feature = "cookies")]
 use crate::cookie;
@@ -33,7 +40,7 @@ use crate::cookie;
 use crate::cookie::service::CookieService;
 #[cfg(feature = "hickory-dns")]
 use crate::dns::hickory::HickoryDnsResolver;
-use crate::dns::{gai::GaiResolver, DnsResolverWithOverrides, DynResolver, Resolve};
+use crate::dns::{DnsResolverWithOverrides, DynResolver, Resolve, gai::GaiResolver};
 use crate::error::{self, BoxError};
 use crate::into_url::try_uri;
 use crate::proxy::Matcher as ProxyMatcher;
@@ -42,16 +49,12 @@ use crate::redirect::{self, TowerRedirectPolicy};
 use crate::tls::CertificateRevocationList;
 #[cfg(feature = "__tls")]
 use crate::tls::{self, TlsBackend};
-#[cfg(feature = "__tls")]
-use crate::Certificate;
-#[cfg(any(feature = "__native-tls", feature = "__rustls"))]
-use crate::Identity;
 use crate::{IntoUrl, Method, Proxy, Url};
 
-use http::header::{Entry, HeaderMap, HeaderValue, ACCEPT, PROXY_AUTHORIZATION, USER_AGENT};
-use http::uri::Scheme;
+use crate::connect::{HttpConnector, ReadObserver, TcpConnector};
 use http::Uri;
-use crate::connect::{HttpConnector, TcpConnector};
+use http::header::{ACCEPT, Entry, HeaderMap, HeaderValue, PROXY_AUTHORIZATION, USER_AGENT};
+use http::uri::Scheme;
 #[cfg(feature = "__native-tls")]
 use native_tls_crate::TlsConnector;
 use pin_project_lite::pin_project;
@@ -205,6 +208,7 @@ struct Config {
     tls: TlsBackend,
     connector_layers: Vec<BoxedConnectorLayer>,
     tcp_connector: Option<TcpConnector>,
+    read_observer: Option<ReadObserver>,
     http_version_pref: HttpVersionPref,
     http09_responses: bool,
     http1_title_case_headers: bool,
@@ -334,6 +338,7 @@ impl ClientBuilder {
                 tls: TlsBackend::default(),
                 connector_layers: Vec::new(),
                 tcp_connector: None,
+                read_observer: None,
                 http_version_pref: HttpVersionPref::All,
                 http09_responses: false,
                 http1_title_case_headers: false,
@@ -744,7 +749,7 @@ impl ClientBuilder {
                         if !config.tls_certs_only {
                             // Should this just warn? Error for now...
                             return Err(crate::error::builder(
-                                    "disabling rustls hostname verification only allowed with tls_certs_only()"
+                                "disabling rustls hostname verification only allowed with tls_certs_only()",
                             ));
                         }
 
@@ -928,6 +933,7 @@ impl ClientBuilder {
 
         connector_builder.set_timeout(config.connect_timeout);
         connector_builder.set_verbose(config.connection_verbose);
+        connector_builder.set_read_observer(config.read_observer);
         connector_builder.set_keepalive(config.tcp_keepalive);
         connector_builder.set_keepalive_interval(config.tcp_keepalive_interval);
         connector_builder.set_keepalive_retries(config.tcp_keepalive_retries);
@@ -2512,9 +2518,17 @@ impl ClientBuilder {
     {
         use tower::ServiceExt;
 
-        self.config.tcp_connector = Some(BoxCloneSyncService::new(
-            connector.map_err(Into::into),
-        ));
+        self.config.tcp_connector = Some(BoxCloneSyncService::new(connector.map_err(Into::into)));
+        self
+    }
+
+    /// Observes decrypted bytes read from each established connection for a
+    /// destination URI.
+    pub fn read_observer<F>(mut self, observer: F) -> ClientBuilder
+    where
+        F: Fn(&Uri) -> Arc<AtomicU64> + Send + Sync + 'static,
+    {
+        self.config.read_observer = Some(Arc::new(observer));
         self
     }
 }

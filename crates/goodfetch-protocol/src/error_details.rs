@@ -293,6 +293,7 @@ details! {
     crate::settings::SettingNotApplicableDetails => ErrorCode::SETTING_NOT_APPLICABLE,
     crate::settings::SettingUnknownDetails => ErrorCode::SETTING_UNKNOWN,
     crate::settings::edit::PolicyConflictDetails => ErrorCode::POLICY_CONFLICT,
+    crate::settings::edit::SettingsAuditUnconfirmedDetails => ErrorCode::SETTINGS_AUDIT_UNCONFIRMED,
     crate::tls::CertificateChangedDetails => ErrorCode::CERTIFICATE_CHANGED,
     crate::tls::CertificateExceptionUnsupportedDetails => ErrorCode::CERTIFICATE_EXCEPTION_UNSUPPORTED,
     crate::tls::CertificateInvalidDetails => ErrorCode::CERTIFICATE_INVALID,

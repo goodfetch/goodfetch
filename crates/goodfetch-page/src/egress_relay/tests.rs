@@ -265,6 +265,7 @@ struct Told {
     unauthenticated: Mutex<Vec<bool>>,
     unreached: Mutex<Vec<(String, Unreached)>>,
     client_hellos: Mutex<Vec<(String, ClientHello)>>,
+    invalid_responses: Mutex<Vec<(String, String)>>,
 }
 
 impl Observe for Told {
@@ -311,6 +312,13 @@ impl Observe for Told {
             .lock()
             .unwrap()
             .push((authority.to_owned(), hello));
+    }
+
+    fn invalid_response(&self, url: &str, method: &str) {
+        self.invalid_responses
+            .lock()
+            .unwrap()
+            .push((url.to_owned(), method.to_owned()));
     }
 }
 
@@ -2117,6 +2125,51 @@ fn a_request_whose_body_s_end_is_in_doubt_is_refused(
     false,
     None
 )]
+#[case::repeated_identical_length(
+    "HTTP/1.1 200 OK\r\ncontent-length: 5\r\ncontent-length: 5\r\n\r\n",
+    false,
+    Some((Body::Length(5), false))
+)]
+#[case::bare_cr_cookie_injection(
+    "HTTP/1.1 200 OK\r\nX-Note: one\rSet-Cookie: injected=1\r\nContent-Length: 2\r\n\r\n",
+    false,
+    None
+)]
+#[case::bare_cr_inside_folded_header(
+    "HTTP/1.1 200 OK\r\nX-Note: one\r\n two\rSet-Cookie: injected=1\r\nContent-Length: 2\r\n\r\n",
+    false,
+    None
+)]
+#[case::bare_cr_redirect_injection(
+    "HTTP/1.1 302 Found\r\nX-Note: one\rLocation: /evil\r\nContent-Length: 0\r\n\r\n",
+    false,
+    None
+)]
+#[case::nul_in_header_value(
+    "HTTP/1.1 200 OK\r\nX-Note: one\0two\r\nContent-Length: 2\r\n\r\n",
+    false,
+    None
+)]
+#[case::line_without_colon(
+    "HTTP/1.1 200 OK\r\nX-Note one two\r\nContent-Length: 2\r\n\r\n",
+    false,
+    None
+)]
+#[case::folded_header_space(
+    "HTTP/1.1 200 OK\r\nX-Note: one\r\n two\r\nContent-Length: 5\r\n\r\n",
+    false,
+    Some((Body::Length(5), false))
+)]
+#[case::folded_header_tab(
+    "HTTP/1.1 200 OK\r\nX-Note: one\r\n\ttwo\r\nContent-Length: 5\r\n\r\n",
+    false,
+    Some((Body::Length(5), false))
+)]
+#[case::lone_lf_line_endings(
+    "HTTP/1.1 200 OK\nX-Note: one\nContent-Length: 5\n\n",
+    false,
+    Some((Body::Length(5), false))
+)]
 fn an_answer_s_body_ends_as_its_head_says(
     #[case] head: &str,
     #[case] to_head: bool,
@@ -2923,4 +2976,127 @@ fn split_small_fixed_length_response_forwards_headers_before_body_arrives() {
             down: (head.len() + body.len()) as u64,
         }
     );
+}
+
+/// A fake site network returning fixed raw response bytes per accepted
+/// connection.
+struct RawResponseNetwork {
+    responses: Mutex<std::collections::VecDeque<Vec<u8>>>,
+}
+
+impl Network for RawResponseNetwork {
+    type Stream = DuplexStream;
+
+    async fn resolve(&self, host: &str, port: u16) -> Option<Resolved> {
+        let ip = host.parse::<IpAddr>().ok()?;
+        Some(Resolved {
+            addresses: vec![SocketAddr::new(ip, port)],
+        })
+    }
+
+    async fn connect(&self, _: SocketAddr) -> io::Result<DuplexStream> {
+        let (near, mut far) = duplex(1 << 16);
+        let reply = self
+            .responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_default();
+        drop(tokio::task::spawn_local(async move {
+            let _ = read_head(&mut far).await;
+            let _ = far.write_all(&reply).await;
+            let _ = far.shutdown().await;
+        }));
+        Ok(near)
+    }
+
+    async fn connect_upstream(&self) -> io::Result<DuplexStream> {
+        Err(io::ErrorKind::NotConnected.into())
+    }
+}
+
+/// Plain HTTP through the egress relay rejects bare CR (including `Set-Cookie`
+/// and `Location` injection), NUL, and missing-colon response heads before
+/// writing a single byte to the browser, records `invalid_response` for
+/// `navigation_failed` (`net::ERR_INVALID_HTTP_RESPONSE`), and keeps folded
+/// headers and lone LF line endings intact (ADRs 0067 and 0118, #4911).
+#[rstest::rstest]
+#[case::bare_cr_cookie(
+    b"HTTP/1.1 200 OK\r\nX-Note: one\rSet-Cookie: injected=1\r\nContent-Length: 4\r\nConnection: close\r\n\r\nevil".as_slice(),
+    true
+)]
+#[case::bare_cr_redirect(
+    b"HTTP/1.1 302 Found\r\nX-Note: one\rLocation: /evil\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice(),
+    true
+)]
+#[case::nul(
+    b"HTTP/1.1 200 OK\r\nX-Note: one\0two\r\nContent-Length: 4\r\nConnection: close\r\n\r\nevil".as_slice(),
+    true
+)]
+#[case::no_colon(
+    b"HTTP/1.1 200 OK\r\nX-Note one two\r\nContent-Length: 4\r\nConnection: close\r\n\r\nevil".as_slice(),
+    true
+)]
+#[case::folded(
+    b"HTTP/1.1 200 OK\r\nX-Note: one\r\n two\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".as_slice(),
+    false
+)]
+#[case::lone_lf(
+    b"HTTP/1.1 200 OK\nX-Note: one\nContent-Length: 2\nConnection: close\n\nok".as_slice(),
+    false
+)]
+fn plain_relay_refuses_malformed_heads_before_browser_and_keeps_folded_and_lone_lf(
+    #[case] reply: &[u8],
+    #[case] refused: bool,
+) {
+    let network = RawResponseNetwork {
+        responses: Mutex::new(std::collections::VecDeque::from([reply.to_vec()])),
+    };
+    let told = Told::default();
+    let relaying = relaying(every_host(), Upstream::Direct);
+    let request = format!(
+        "GET http://192.31.196.1/target HTTP/1.1\r\nHost: 192.31.196.1\r\nProxy-Authorization: {}\r\nConnection: close\r\n\r\n",
+        authorization()
+    );
+    let (answer, served) = goodfetch_test_support::runtime().block_on(through(
+        &request,
+        &[],
+        &relaying,
+        &network,
+        &told,
+    ));
+    let recorded = told.invalid_responses.into_inner().unwrap();
+
+    if refused {
+        assert_eq!(served, Served::Refused);
+        assert!(
+            answer.is_empty(),
+            "zero bytes may reach the browser on malformed head, got: {answer:?}"
+        );
+        assert_eq!(
+            recorded,
+            vec![("http://192.31.196.1/target".to_owned(), "GET".to_owned())]
+        );
+    } else {
+        assert!(matches!(served, Served::Relayed { .. }));
+        assert_eq!(answer.as_bytes(), reply);
+        assert_eq!(recorded, Vec::<(String, String)>::new());
+    }
+}
+
+/// `Refusal::InvalidResponse` projects to `navigation_failed` carrying
+/// `net::ERR_INVALID_HTTP_RESPONSE` (ADRs 0067 and 0118, #4911).
+#[test]
+fn refusal_invalid_response_projects_navigation_failed() {
+    let url = "http://headers.test/bare-cr";
+    let error = super::Refusal::InvalidResponse {
+        url: url.to_owned(),
+    }
+    .error();
+    assert_eq!(error.code(), "navigation_failed");
+    assert_eq!(
+        error.details().unwrap()["error"],
+        serde_json::json!("net::ERR_INVALID_HTTP_RESPONSE")
+    );
+    assert_eq!(error.details().unwrap()["url"], serde_json::json!(url));
 }

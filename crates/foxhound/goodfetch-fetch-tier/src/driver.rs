@@ -43,8 +43,10 @@ use goodfetch_engine::clock::Clock;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::egress::Refused;
 use goodfetch_engine::happy_eyeballs::FamilyUnavailable;
+use goodfetch_engine::ledger::RunCharging;
 use goodfetch_engine::request_signing::SignedHeaders;
 use goodfetch_engine::response_limits::{BodyFailure, Decoding, Limits};
+use goodfetch_engine::run_trace::{RequestLog, TransportResend, TransportResendReason};
 use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::tls::{CertificateChanged, CertificateInvalid, ExceptionUsed};
 use goodfetch_frontier::backoff_classes::Met;
@@ -59,6 +61,7 @@ use goodfetch_protocol::page::{
 };
 use goodfetch_protocol::settings::{TIMEOUT_FIRST_BYTE, TIMEOUT_NAVIGATION};
 use goodfetch_protocol::tls::CertificateFailure;
+use goodfetch_protocol::usage::PROXY_BYTES;
 use url::Url;
 
 use crate::charset::{Stream, Streamed};
@@ -145,6 +148,12 @@ pub trait Body: Send {
     fn abort(&mut self) -> Finishing<'_> {
         Box::pin(async {})
     }
+
+    /// The HTTP protocol the response arrived on (`"http/1.1"`, `"h2"`, etc.),
+    /// when reported by the transport (default: `None`).
+    fn protocol(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// A hop's answer, its head read and its body still arriving.
@@ -208,6 +217,10 @@ pub enum Reuse {
     /// On a new connection, never one an earlier hop used: a resend's (ADR
     /// 0118).
     Never,
+    /// On a dedicated, non-coalesced connection of the origin's own, never
+    /// shared with another origin or pooled request: a `421` resend (ADR
+    /// 0118; RFC 9110 §15.5.20).
+    DedicatedOrigin,
 }
 
 /// The primitive a tier that sends HTTP itself fills (ADR 0129): it sends
@@ -250,7 +263,59 @@ pub trait Transport: Send + Sync {
     fn tier(&self) -> FetchTier {
         FetchTier::Http
     }
+
+    /// Run trace request log for recording transport-level resends
+    /// (`fetch.transport_resend`, ADR 0118).
+    fn resend_trace(&self) -> Option<&RequestLog> {
+        None
+    }
+
+    /// Usage charging and optional proxy kind for charging transport-level
+    /// resend wire bytes (`PROXY_BYTES`, ADR 0118). Returns `None` for direct
+    /// or proxy-bypassed hops so unproxied traffic never charges `PROXY_BYTES`.
+    fn resend_charging(&self, url: &Url) -> Option<(&RunCharging, Option<&str>)> {
+        let _ = url;
+        None
+    }
 }
+
+/// Forwards the non-`send` metadata and resend hooks of [`Transport`] to an
+/// inner transport field (`self.<field>`), avoiding duplicate forwarding
+/// boilerplate across wrapper transports (`Cached`, `WarcTap`, `WithJar`).
+macro_rules! delegate_transport_meta {
+    ($field:ident) => {
+        fn tier(&self) -> goodfetch_protocol::foxhound::fetch::FetchTier {
+            self.$field.tier()
+        }
+
+        fn proxy(&self) -> Option<url::Url> {
+            self.$field.proxy()
+        }
+
+        fn sign(&self, url: &url::Url) -> Option<goodfetch_engine::request_signing::SignedHeaders> {
+            self.$field.sign(url)
+        }
+
+        fn resend_trace(&self) -> Option<&goodfetch_engine::run_trace::RequestLog> {
+            self.$field.resend_trace()
+        }
+
+        fn resend_charging(
+            &self,
+            url: &url::Url,
+        ) -> Option<(&goodfetch_engine::ledger::RunCharging, Option<&str>)> {
+            self.$field.resend_charging(url)
+        }
+    };
+    ($field:ident, presents) => {
+        $crate::driver::delegate_transport_meta!($field);
+
+        fn presents(&self, url: &url::Url) -> $crate::headers::Headers {
+            self.$field.presents(url)
+        }
+    };
+}
+pub(crate) use delegate_transport_meta;
 
 /// Why a hop got no whole answer: each transport's library, TLS and HTTP
 /// failures, translated where the transport meets its library (ADR 0127),
@@ -285,9 +350,12 @@ pub enum TransportFailure {
     /// any byte of the answer: the site never processed the request
     /// (`net::ERR_EMPTY_RESPONSE`), which only a read is sent again for.
     ClosedAtReuse,
-    /// The site refused the HTTP/2 stream unprocessed: `REFUSED_STREAM`, or
-    /// a `GOAWAY` whose last stream is below it
-    /// (`net::ERR_HTTP2_SERVER_REFUSED_STREAM`).
+    /// The site sent a remote graceful HTTP/2 `GOAWAY(NO_ERROR)` whose last
+    /// stream ID sits below this request's stream, proving the site never
+    /// processed it (`net::ERR_HTTP2_SERVER_REFUSED_STREAM`, RFC 9113 §6.8).
+    GoAwayUnprocessed,
+    /// The site refused the HTTP/2 stream unprocessed with `REFUSED_STREAM`
+    /// (`net::ERR_HTTP2_SERVER_REFUSED_STREAM`, RFC 9113 §8.7).
     RefusedStream,
     /// The site asked over HTTP/2 for HTTP/1.1 (`HTTP_1_1_REQUIRED`), having
     /// processed nothing (`net::ERR_HTTP_1_1_REQUIRED`).
@@ -336,6 +404,9 @@ pub enum TransportFailure {
     /// A content coding the body is labelled with did not decode
     /// (`net::ERR_CONTENT_DECODING_FAILED`, ADR 0119).
     ContentDecodingFailed,
+    /// A zstd body asked for a window past RFC 9659's 8 MiB
+    /// (`net::ERR_ZSTD_WINDOW_SIZE_TOO_BIG`, ADRs 0067 and 0119).
+    ZstdWindowSizeTooBig,
     /// The browser of the browser-fetch tier ended the hop with this
     /// error of its own, its network error named as the browser names it
     /// (ADR 0020): the browser resends and decodes itself, so it is never
@@ -409,7 +480,7 @@ impl TransportFailure {
             Self::ConnectionReset => "net::ERR_CONNECTION_RESET",
             Self::ConnectionClosed => "net::ERR_CONNECTION_CLOSED",
             Self::ClosedAtReuse => "net::ERR_EMPTY_RESPONSE",
-            Self::RefusedStream => "net::ERR_HTTP2_SERVER_REFUSED_STREAM",
+            Self::GoAwayUnprocessed | Self::RefusedStream => "net::ERR_HTTP2_SERVER_REFUSED_STREAM",
             Self::Http11Required => "net::ERR_HTTP_1_1_REQUIRED",
             Self::EnhanceYourCalm => "net::ERR_HTTP2_PROTOCOL_ERROR",
             Self::CertificateInvalid(_) => "net::ERR_CERT_AUTHORITY_INVALID",
@@ -421,6 +492,7 @@ impl TransportFailure {
             Self::ProxyAuthenticationRequired => "net::ERR_PROXY_AUTH_REQUESTED",
             Self::ProxyUnreachable | Self::Proxy(_) => "net::ERR_PROXY_CONNECTION_FAILED",
             Self::ContentDecodingFailed => "net::ERR_CONTENT_DECODING_FAILED",
+            Self::ZstdWindowSizeTooBig => "net::ERR_ZSTD_WINDOW_SIZE_TOO_BIG",
             Self::Browser(_) | Self::Backend(_) | Self::Other => "net::ERR_FAILED",
         }
     }
@@ -475,35 +547,172 @@ impl TransportFailure {
     }
 
     /// Whether the site never processed a hop that failed so, which is
-    /// then sent once more on a new connection (ADR 0118): a refused
-    /// HTTP/2 stream and `HTTP_1_1_REQUIRED` whatever the hop, and a reused
-    /// connection's close only for a [read](Hop::read) (RFC 9110, section
-    /// 9.2.2).
-    fn unprocessed(&self, hop: &Hop) -> bool {
+    /// then sent once more on a new connection (ADR 0118): a remote graceful
+    /// `GOAWAY(NO_ERROR)` above `last_stream_id`, `REFUSED_STREAM`, and
+    /// `HTTP_1_1_REQUIRED` whatever the hop, and a positively proven reused
+    /// idle connection's close only for a [read](Hop::read) (RFC 9110 §9.2.2).
+    fn resend_reason(&self, hop: &Hop, reuse: Reuse) -> Option<TransportResendReason> {
         match self {
-            Self::RefusedStream | Self::Http11Required => true,
-            Self::ClosedAtReuse => hop.read,
-            _ => false,
+            Self::GoAwayUnprocessed => Some(TransportResendReason::GoawayUnprocessed),
+            Self::RefusedStream => Some(TransportResendReason::RefusedStream),
+            Self::Http11Required => Some(TransportResendReason::Http11Required),
+            Self::ClosedAtReuse if reuse == Reuse::Allowed && hop.read => {
+                Some(TransportResendReason::ReusedConnectionClosed)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// What a single transport-level resend of an unprocessed hop needs (ADR 0118).
+struct ResendPlan {
+    reason: TransportResendReason,
+    next_reuse: Reuse,
+    protocol: &'static str,
+    reused: bool,
+    discarded_head_bytes: u64,
+}
+
+/// Wire bytes of `hop` as sent on the connection (request line, headers, and
+/// body).
+fn hop_wire_bytes(hop: &Hop) -> u64 {
+    let target = hop.url.path().len() + hop.url.query().map_or(0, |query| 1 + query.len());
+    // `<METHOD> <path[?query]> HTTP/1.1\r\n` + host header + terminating `\r\n`
+    let mut bytes = (hop.method.as_str().len() + 1 + target + 11 + 2) as u64;
+    if let Some(host) = hop.url.host_str() {
+        bytes = bytes.saturating_add((6 + host.len() + 2) as u64);
+    }
+    for (name, value) in &hop.headers {
+        bytes = bytes.saturating_add((name.len() + 2 + value.len() + 2) as u64);
+    }
+    if let Some(body) = &hop.body {
+        bytes = bytes.saturating_add(body.len() as u64);
+    }
+    bytes
+}
+
+/// Wire bytes of a discarded response head (`421` / `408`), before aborting its
+/// body.
+fn response_head_wire_bytes(status: u16, headers: &Headers) -> u64 {
+    let _ = status;
+    // `HTTP/1.1 <code>\r\n` + terminating `\r\n`
+    let mut bytes: u64 = 16;
+    for (name, value) in headers {
+        bytes = bytes.saturating_add((name.len() + 2 + value.len() + 2) as u64);
+    }
+    bytes
+}
+
+/// Records `plan` on the Run trace (`fetch.transport_resend`, obeying `E5`
+/// zero-work when off/stopped) and charges its wire bytes to Usage
+/// (`PROXY_BYTES`, zero `REQUESTS`, zero Politeness start).
+async fn account_resend(
+    hop: &Hop,
+    plan: &ResendPlan,
+    trace: Option<&RequestLog>,
+    charging: Option<(&RunCharging, Option<&str>)>,
+) {
+    let wire_bytes = hop_wire_bytes(hop).saturating_add(plan.discarded_head_bytes);
+    if let Some(log) = trace
+        && !log.is_stopped()
+    {
+        let record = TransportResend {
+            url: hop.url.to_string(),
+            reason: plan.reason,
+            bytes: wire_bytes,
+            protocol: plan.protocol.to_owned(),
+            reused: plan.reused,
+        };
+        log.transport_resend(&record);
+    }
+    if let Some((charging, proxy_kind)) = charging
+        && wire_bytes > 0
+    {
+        let outcome = match proxy_kind {
+            Some(kind) => {
+                charging
+                    .charge_part(PROXY_BYTES, kind, wire_bytes, None)
+                    .await
+            }
+            None => charging.charge(PROXY_BYTES, wire_bytes).await,
+        };
+        if let Err(error) = outcome {
+            tracing::debug!(%error, bytes = wire_bytes, "transport resend wire bytes were not charged");
         }
     }
 }
 
 /// The head of `hop`'s answer through `transport`, sent once more on a new
-/// connection when the site never processed it (ADR 0118): a failure
-/// [`TransportFailure::unprocessed`] names, a 421, or a 408 a reused
-/// connection gave a read. The resend's answer or failure is the hop's.
+/// connection when the site positively proved it never processed it (ADR 0118):
+/// `GoAwayUnprocessed`, `RefusedStream`, `Http11Required`, a `421` on a
+/// dedicated non-coalesced origin connection, or a positively proven idle
+/// reused HTTP/1.1 connection's close/reset or `408` for an eligible read.
+/// The resend's answer or failure is the hop's, never sent again.
 async fn answer(
     transport: &dyn Transport,
     hop: &Hop,
     reuse: Reuse,
 ) -> Result<Sent, TransportFailure> {
-    match transport.send(hop, reuse).await {
-        Err(failure) if !failure.unprocessed(hop) => Err(failure),
-        Ok(sent) if sent.status != 421 && !(sent.status == 408 && sent.reused && hop.read) => {
-            Ok(sent)
+    let plan = match transport.send(hop, reuse).await {
+        Err(failure) => {
+            let Some(reason) = failure.resend_reason(hop, reuse) else {
+                return Err(failure);
+            };
+            let (protocol, reused) = match reason {
+                TransportResendReason::ReusedConnectionClosed => ("http/1.1", true),
+                _ => ("h2", false),
+            };
+            ResendPlan {
+                reason,
+                next_reuse: Reuse::Never,
+                protocol,
+                reused,
+                discarded_head_bytes: 0,
+            }
         }
-        Err(_) | Ok(_) => transport.send(hop, Reuse::Never).await,
-    }
+        Ok(mut sent) if sent.status == 421 => {
+            let protocol =
+                sent.body
+                    .protocol()
+                    .unwrap_or(if sent.reused { "http/1.1" } else { "http" });
+            let discarded_head_bytes = response_head_wire_bytes(sent.status, &sent.headers);
+            let reused = sent.reused;
+            sent.body.abort().await;
+            ResendPlan {
+                reason: TransportResendReason::MisdirectedRequest421,
+                next_reuse: Reuse::DedicatedOrigin,
+                protocol,
+                reused,
+                discarded_head_bytes,
+            }
+        }
+        Ok(mut sent)
+            if sent.status == 408
+                && reuse == Reuse::Allowed
+                && sent.reused
+                && hop.read
+                && sent.body.protocol() != Some("h2") =>
+        {
+            let discarded_head_bytes = response_head_wire_bytes(sent.status, &sent.headers);
+            sent.body.abort().await;
+            ResendPlan {
+                reason: TransportResendReason::ReusedHttp1408,
+                next_reuse: Reuse::Never,
+                protocol: "http/1.1",
+                reused: true,
+                discarded_head_bytes,
+            }
+        }
+        Ok(sent) => return Ok(sent),
+    };
+    Box::pin(account_resend(
+        hop,
+        &plan,
+        transport.resend_trace(),
+        transport.resend_charging(&hop.url),
+    ))
+    .await;
+    transport.send(hop, plan.next_reuse).await
 }
 
 /// A fetched document: where it ended, its status and headers, and its body
@@ -904,6 +1113,7 @@ async fn read_body(
     let failed = |failure, received| match failure {
         BodyFailure::Cut => truncated(url, received, expected),
         BodyFailure::Corrupt => TransportFailure::ContentDecodingFailed.error(url),
+        BodyFailure::ZstdWindowTooBig => TransportFailure::ZstdWindowSizeTooBig.error(url),
         BodyFailure::Limit(exceeded) => exceeded.error(),
     };
     // Any transport failure once the head arrived cuts the body (ADR 0118),
@@ -911,7 +1121,9 @@ async fn read_body(
     // reported while reading a paused browser-fetch body (issue 1632).
     while let Some(chunk) = body.chunk().await.map_err(|failure| match failure {
         TransportFailure::Browser(browser) => browser.0,
-        TransportFailure::ContentDecodingFailed => failure.error(url),
+        TransportFailure::ContentDecodingFailed | TransportFailure::ZstdWindowSizeTooBig => {
+            failure.error(url)
+        }
         _ => truncated(url, received, expected),
     })? {
         received += chunk.len();

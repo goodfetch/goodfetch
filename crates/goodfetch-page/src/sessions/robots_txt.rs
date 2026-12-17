@@ -221,6 +221,13 @@ impl Reader {
                     body: Vec::new(),
                 });
             }
+            Err(error)
+                if error.code() == goodfetch_protocol::run::RUN_STATE_UNAVAILABLE.name
+                    || error.code() == goodfetch_protocol::connection::CALL_CANCELLED.name
+                    || error.code() == goodfetch_protocol::usage::LIMIT_REACHED.name =>
+            {
+                return Err(NotRead(error.message().to_owned()));
+            }
             Err(error) => error.message().to_owned(),
         };
         // A fetch the Session's end, its lease's or its browser's cut short
@@ -299,6 +306,10 @@ impl Reading<'_> {
                 entry["file"] = json!("unreachable");
                 entry["reason"] = json!(reason);
                 entry["allowed"] = json!(false);
+            }
+            Ok(Fetched::Withheld(error)) => {
+                entry["file"] = json!("not_read");
+                entry["reason"] = json!(error.0.message());
             }
             Err(NotRead(reason)) => {
                 entry["file"] = json!("not_read");

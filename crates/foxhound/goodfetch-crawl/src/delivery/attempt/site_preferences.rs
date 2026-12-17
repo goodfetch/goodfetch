@@ -110,6 +110,7 @@ impl On<'_> {
                     answer(run.identity(), leased.crawl_request.id.as_str(), refusal)
                 }
                 NotAllowed::PastALimit(limit) => failed(&limit.error()),
+                NotAllowed::Withheld(error) => failed(&error.0),
             })?;
         if allowed.ignored {
             self.lease.robots_txt_ignored();
@@ -164,6 +165,7 @@ impl On<'_> {
                     answer(run.identity(), leased.crawl_request.id.as_str(), refusal)
                 }
                 NotAllowed::PastALimit(limit) => failed(&limit.error()),
+                NotAllowed::Withheld(error) => failed(&error.0),
             })
     }
 }

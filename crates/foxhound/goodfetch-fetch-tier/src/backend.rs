@@ -48,7 +48,7 @@ use goodfetch_protocol::settings::{
 use crate::driver::{
     Body, CallFailure as DriverCallFailure, Hop, Reuse, Sending, Sent, Transport, TransportFailure,
 };
-use crate::proxied::{BackendProxy, Proxied};
+use crate::proxied::{BackendProxyPermit, Proxied};
 use crate::transports::AddressCheck;
 
 /// A boxed future returned by [`FetchBackendPrimitives`].
@@ -703,6 +703,7 @@ impl FetchBackendTransport {
         addresses: AddressCheck,
         timeout: Deadline,
         fallback: Arc<dyn Transport>,
+        session_proxy: Option<Arc<Proxied>>,
     ) -> Self {
         let authenticated_session = resolved_carries_session_credentials(&settings);
         Self {
@@ -712,7 +713,7 @@ impl FetchBackendTransport {
             addresses,
             timeout,
             fallback,
-            session_proxy: None,
+            session_proxy,
             lease: None,
             authenticated_session,
         }
@@ -788,13 +789,19 @@ impl Transport for FetchBackendTransport {
                 return self.fallback.send(hop, reuse).await;
             }
 
-            let proxy = match &self.session_proxy {
+            let (proxy, proxy_permit, forwarded) = match &self.session_proxy {
                 Some(proxied) => match proxied.proxy_for_backend(&hop.url).await? {
-                    BackendProxy::None => None,
-                    BackendProxy::Plain(url) => Some(url),
-                    BackendProxy::Credentialed => return self.fallback.send(hop, reuse).await,
+                    BackendProxyPermit::None => (None, None, false),
+                    BackendProxyPermit::Plain {
+                        url,
+                        permit,
+                        forwarded,
+                    } => (Some(url), Some(permit), forwarded),
+                    BackendProxyPermit::Credentialed => {
+                        return self.fallback.send(hop, reuse).await;
+                    }
                 },
-                None => None,
+                None => (None, None, false),
             };
 
             let resolved = self
@@ -845,11 +852,16 @@ impl Transport for FetchBackendTransport {
                     TransportFailure::Backend(DriverCallFailure(failure.into_error()))
                 })?;
 
-            let headers = result
+            let headers: crate::headers::Headers = result
                 .headers
                 .into_iter()
                 .map(|header| (header.name.to_ascii_lowercase(), header.value))
                 .collect();
+            if let (Some(proxied), Some(permit)) = (&self.session_proxy, proxy_permit) {
+                proxied
+                    .classify_backend_response(hop.url.as_str(), result.status, &headers, permit)
+                    .await?;
+            }
             Ok(Sent {
                 status: result.status,
                 headers,
@@ -859,7 +871,7 @@ impl Transport for FetchBackendTransport {
                 certificate_exception: None,
                 custom_tls: false,
                 origin: None,
-                forwarded: false,
+                forwarded,
             })
         })
     }
@@ -868,8 +880,23 @@ impl Transport for FetchBackendTransport {
         self.fallback.presents(url)
     }
 
+    fn sign(&self, url: &url::Url) -> Option<goodfetch_engine::request_signing::SignedHeaders> {
+        self.fallback.sign(url)
+    }
+
     fn proxy(&self) -> Option<url::Url> {
         self.fallback.proxy()
+    }
+
+    fn resend_trace(&self) -> Option<&goodfetch_engine::run_trace::RequestLog> {
+        self.fallback.resend_trace()
+    }
+
+    fn resend_charging(
+        &self,
+        url: &url::Url,
+    ) -> Option<(&goodfetch_engine::ledger::RunCharging, Option<&str>)> {
+        self.fallback.resend_charging(url)
     }
 }
 
@@ -1538,22 +1565,63 @@ mod tests {
         server: tokio::task::JoinHandle<()>,
     }
 
+    async fn spawn_in_memory_engine(
+        env: &goodfetch_test_support::TestEnv,
+        clock: Clock,
+        contribution: goodfetch_engine::Contribution,
+    ) -> (
+        goodfetch_engine::transport::ConnectionWriter,
+        tokio::io::Lines<tokio::io::BufReader<goodfetch_engine::transport::ConnectionReader>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use goodfetch_engine::entropy::Entropy;
+        use goodfetch_engine::home::{Home, RunStateLocation};
+        use goodfetch_engine::politeness::PolitenessOptions;
+        use goodfetch_engine::run_state::RunStateOptions;
+        use goodfetch_engine::secrets::Keychain;
+        use goodfetch_engine::tasks::BlockingPolicy;
+        use goodfetch_engine::transport::{self, Network};
+        use goodfetch_engine::{Channel, Composition, Dependencies, Engine, Identity};
+        use goodfetch_protocol::catalog::Product;
+        use goodfetch_protocol::connection::ProductVersion;
+        use tokio::io::AsyncBufReadExt as _;
+
+        let engine = Engine::new(
+            Identity {
+                product: Product::Foxhound,
+                product_version: ProductVersion::parse("1.4.0").unwrap(),
+                channel: Channel::CratesIo,
+            },
+            &Composition::default()
+                .with(goodfetch_engine::contribution())
+                .with(contribution),
+        )
+        .unwrap();
+        let dependencies = Dependencies {
+            environment: std::collections::BTreeMap::new(),
+            keychain: Keychain::absent(),
+            home: Home::new(env.home().to_path_buf()),
+            clock,
+            entropy: Entropy::seeded(1),
+            blocking: BlockingPolicy::Inline,
+            run_state_location: RunStateLocation::PerMajor,
+            run_state: RunStateOptions::default(),
+            politeness: PolitenessOptions::default(),
+        };
+        let (network, dialer) = transport::in_memory();
+        let server = tokio::spawn(async move {
+            engine
+                .run_attached(Network::InMemory(network), dependencies)
+                .await
+                .unwrap();
+        });
+        let (reader, writer) = dialer.connect().await.unwrap().split();
+        (writer, tokio::io::BufReader::new(reader).lines(), server)
+    }
+
     impl SdkTestPeer {
         async fn start(clock: Clock) -> Self {
-            use goodfetch_engine::entropy::Entropy;
-            use goodfetch_engine::home::{Home, RunStateLocation};
-            use goodfetch_engine::politeness::PolitenessOptions;
-            use goodfetch_engine::run_state::RunStateOptions;
-            use goodfetch_engine::secrets::Keychain;
-            use goodfetch_engine::tasks::BlockingPolicy;
-            use goodfetch_engine::transport::{self, Network};
-            use goodfetch_engine::{
-                CallContext, Channel, Composition, Contribution, Dependencies, Engine, Handler,
-                Identity,
-            };
-            use goodfetch_protocol::catalog::Product;
-            use goodfetch_protocol::connection::ProductVersion;
-            use tokio::io::AsyncBufReadExt as _;
+            use goodfetch_engine::{CallContext, Contribution, Handler};
 
             let env = goodfetch_test_support::TestEnv::new();
             let (client_tx, client_rx) = tokio::sync::oneshot::channel();
@@ -1570,36 +1638,8 @@ mod tests {
                     }
                 },
             ));
-            let identity = Identity {
-                product: Product::Foxhound,
-                product_version: ProductVersion::parse("1.4.0").unwrap(),
-                channel: Channel::CratesIo,
-            };
-            let composition = Composition::default()
-                .with(goodfetch_engine::contribution())
-                .with(capture);
-            let engine = Engine::new(identity, &composition).unwrap();
-            let dependencies = Dependencies {
-                environment: std::collections::BTreeMap::new(),
-                keychain: Keychain::absent(),
-                home: Home::new(env.home().to_path_buf()),
-                clock,
-                entropy: Entropy::seeded(1),
-                blocking: BlockingPolicy::Inline,
-                run_state_location: RunStateLocation::PerMajor,
-                run_state: RunStateOptions::default(),
-                politeness: PolitenessOptions::default(),
-            };
-            let (network, dialer) = transport::in_memory();
-            let server = tokio::spawn(async move {
-                engine
-                    .run_attached(Network::InMemory(network), dependencies)
-                    .await
-                    .unwrap();
-            });
-
-            let (reader, mut writer) = dialer.connect().await.unwrap().split();
-            let mut lines = tokio::io::BufReader::new(reader).lines();
+            let (mut writer, mut lines, server) =
+                spawn_in_memory_engine(&env, clock, capture).await;
 
             write_sdk_line(
                 &mut writer,
@@ -2025,5 +2065,388 @@ mod tests {
                 "empty/null session.pool.sources must not flag resolved credentials: {empty}"
             );
         }
+    }
+
+    /// `FetchBackendTransport::send` enforces mandatory proxy Permits on plain
+    /// unauthenticated proxies before invoking the Fetch backend or falling
+    /// back: both store-open failure and permit-take failure (`IoFault::Full`)
+    /// withhold the hop unsent with `TransportFailure::Proxy` carrying
+    /// `run_state_unavailable` (`retryable: false`) and zero fallback sends,
+    /// while a granted `Plain` Permit holds the proxy slot until dropped
+    /// (#4904).
+    #[tokio::test]
+    async fn fetch_backend_transport_withholds_plain_proxy_when_permit_unavailable() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use goodfetch_engine::dns::{HostMapping, ResolverSource};
+        use goodfetch_engine::egress::Policy;
+        use goodfetch_engine::entropy::Entropy;
+        use goodfetch_engine::happy_eyeballs::Delays;
+        use goodfetch_engine::home::Home;
+        use goodfetch_engine::politeness::{
+            PolitenessOptions, PolitenessTables, RunPoliteness, RunPolitenessParts,
+            SharedPoliteness, SharedPolitenessParts,
+        };
+        use goodfetch_engine::secrets::Keychain;
+        use goodfetch_engine::settings::{Layers, Values, resolve};
+        use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+        use goodfetch_engine::tls::{CertificateExceptions, Trust};
+        use goodfetch_engine::{CallContext, Contribution, Handler};
+        use goodfetch_page::BrowserRun;
+        use goodfetch_protocol::catalog::{
+            Operation, OperationClass, OperationKind, PROTOCOL_VERSION, Product, Reach, Stability,
+            schema_of,
+        };
+        use goodfetch_protocol::page::SessionId;
+        use goodfetch_protocol::run::{RUN_STATE_UNAVAILABLE, RunId};
+        use goodfetch_test_support::{CrashVfs, IoFault, TestEnv};
+        use url::Url;
+
+        use crate::driver::{Hop, Reuse, Sending, Sent, Transport, TransportFailure};
+        use crate::proxied::{BackendProxyPermit, SessionProxies};
+        use crate::transports::{Reqwest, TransportConfig};
+
+        static CAPTURE_BACKEND_RUN: Operation = Operation {
+            name: "test.capture_backend_run",
+            description: "Test-only run capture for FetchBackendTransport",
+            class: OperationClass::Read,
+            kind: OperationKind::RoundTrip,
+            reach: Reach::AllSurfaces,
+            params: schema_of::<Value>,
+            result: schema_of::<Value>,
+            events: &[],
+            cancellable: true,
+            input: None,
+            bound: None,
+            stability: Stability::Experimental,
+            deprecated: None,
+            arrived_in: PROTOCOL_VERSION,
+        };
+
+        struct CountingFallback {
+            calls: AtomicUsize,
+        }
+
+        impl Transport for CountingFallback {
+            fn send<'a>(&'a self, _hop: &'a Hop, _reuse: Reuse) -> Sending<'a, Sent> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { unreachable!("withheld hop must never fall back to direct") })
+            }
+
+            fn presents(&self, _url: &Url) -> crate::headers::Headers {
+                crate::headers::Headers::new()
+            }
+        }
+
+        let env = TestEnv::new();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let slot = Arc::new(Mutex::new(Some(tx)));
+        let capture = Contribution::new("test").with_handler(Handler::new(
+            &CAPTURE_BACKEND_RUN,
+            move |_: Value, context: CallContext| {
+                let slot = Arc::clone(&slot);
+                async move {
+                    let parts = context
+                        .runs()
+                        .live(RunId::parse("backend-proxy-test").unwrap())
+                        .await
+                        .expect("live run");
+                    if let Some(tx) = slot.lock().unwrap().take() {
+                        let _ = tx.send((parts, context.engine().clone()));
+                    }
+                    Ok::<Value, CallError>(json!({ "ok": true }))
+                }
+            },
+        ));
+        let (mut writer, mut lines, server) =
+            spawn_in_memory_engine(&env, Clock::system(), capture).await;
+        for msg in [
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "hello",
+                "params": {
+                    "protocol_version": "0.1", "surface": "rust",
+                    "needs": "foxhound", "product_version": "1.4.0",
+                },
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "run.start",
+                "params": { "run_id": "backend-proxy-test" },
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": CAPTURE_BACKEND_RUN.name,
+                "params": {},
+            }),
+        ] {
+            write_sdk_line(&mut writer, &msg).await;
+            let reply = read_sdk_line(&mut lines).await;
+            assert!(reply.get("result").is_some(), "{reply}");
+        }
+        let (parts, engine_ctx) = rx.await.unwrap();
+
+        let make_politeness =
+            |path: std::path::PathBuf, store_owner: &Arc<TaskOwner>, vfs: Option<String>| {
+                let tables = PolitenessTables {
+                    name: "goodfetch-page",
+                    statements: &["CREATE TABLE IF NOT EXISTS proxy_limits (
+                        key TEXT NOT NULL PRIMARY KEY,
+                        ready_at INTEGER,
+                        backoff INTEGER,
+                        ceiling INTEGER,
+                        ceiling_changed_at INTEGER,
+                        last_start INTEGER
+                    ) STRICT"],
+                    prepared: &[],
+                };
+                let home = Home::new(env.home().to_path_buf());
+                let secrets = goodfetch_engine::secrets::Secrets::new(
+                    goodfetch_engine::secrets::Carried {
+                        environment: std::collections::BTreeMap::new(),
+                        keychain: Keychain::absent(),
+                        home: home.clone(),
+                        entropy: Entropy::seeded(1),
+                    },
+                    Arc::new(goodfetch_engine::audit::AuditLog::of(
+                        &home,
+                        None,
+                        Arc::clone(store_owner),
+                    )),
+                    Arc::clone(store_owner),
+                    parts.identity.clock(),
+                );
+                let shared = Arc::new(SharedPoliteness::new(SharedPolitenessParts {
+                    path,
+                    options: PolitenessOptions {
+                        vfs,
+                        ..PolitenessOptions::default()
+                    },
+                    tables: vec![tables],
+                    holder_gone: |_, _| false,
+                    engine: "test-backend".to_owned(),
+                    clock: parts.identity.clock(),
+                    secrets,
+                    owner: store_owner.part("Politeness store"),
+                }));
+                RunPoliteness::new(RunPolitenessParts {
+                    shared,
+                    run_id: parts.identity.id().to_string(),
+                    epoch: 1,
+                    folder: parts.identity.folder().to_owned(),
+                    admits: false,
+                    on_storage_failures: Box::new(|_, _| {}),
+                    on_store_degraded: None,
+                    owner: parts.identity.owner().state_owner(),
+                })
+            };
+
+        let Value::Object(run_map) = json!({
+            "proxy": {
+                "server": "http://127.0.0.1:3128",
+                "bypass": "direct.test",
+            },
+            "politeness": { "delegation": false, "proxy": { "concurrency": 1 } },
+            "network": {
+                "resolve": {
+                    "proxied.test": ["127.0.0.1"],
+                    "direct.test": ["127.0.0.1"],
+                },
+            },
+        }) else {
+            unreachable!()
+        };
+        let settings = resolve(
+            &Layers {
+                run: Values::read(SettingsLayer::Run, &run_map, Product::Foxhound).unwrap(),
+                ..Layers::default()
+            },
+            Product::Foxhound,
+            Product::Foxhound,
+        )
+        .unwrap();
+        let egress = Policy::new(&["*"], &[] as &[&str])
+            .unwrap()
+            .with_private_ranges(&["127.0.0.0/8".to_owned()])
+            .unwrap();
+        let config = TransportConfig {
+            trust: Trust::default_roots(),
+            exceptions: CertificateExceptions::default(),
+            client_certificates: None,
+            proxy: None,
+            resolve: HostMapping::of(&settings),
+            egress: egress.clone(),
+            clock: parts.identity.clock(),
+            resolver: ResolverSource::system(),
+            local: None,
+            delays: Delays::default(),
+        };
+        let addresses = Reqwest::new(config.clone()).unwrap().address_check();
+        let deadline = Deadline::given(&TIMEOUT_NAVIGATION, 5_000, SettingsLayer::Run);
+        let fallback = Arc::new(CountingFallback {
+            calls: AtomicUsize::new(0),
+        });
+
+        // 1. Store-open failure on Plain proxy -> withheld before invoking backend or fallback.
+        let store_owner_open = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let broken_dir = env.home().join("backend-broken-store");
+        std::fs::create_dir_all(&broken_dir).unwrap();
+        let mut broken_parts = parts.clone();
+        broken_parts.politeness = make_politeness(broken_dir, &store_owner_open, None);
+        let broken_run = BrowserRun::of(&broken_parts, &engine_ctx);
+        let broken_proxies = SessionProxies::new(
+            &broken_run,
+            &settings,
+            config.clone(),
+            None,
+            Arc::clone(&fallback) as Arc<dyn Transport>,
+        );
+        let broken_session = broken_proxies.of(&SessionId("s-open".to_owned()), None, None, None);
+        let broken_transport = super::FetchBackendTransport::new(
+            "nonexistent-backend".to_owned(),
+            Arc::clone(&broken_run),
+            settings.clone(),
+            addresses.clone(),
+            deadline.clone(),
+            Arc::clone(&fallback) as Arc<dyn Transport>,
+            None,
+        )
+        .for_session(
+            addresses.clone(),
+            Some(Arc::clone(&broken_session)),
+            Arc::clone(&fallback) as Arc<dyn Transport>,
+        );
+        let proxied_hop = Hop::get(Url::parse("http://proxied.test/item").unwrap());
+        let open_err = broken_transport
+            .send(&proxied_hop, Reuse::Never)
+            .await
+            .expect_err("store-open failure must withhold plain proxy backend hop");
+        let TransportFailure::Proxy(open_failure) = open_err else {
+            panic!("expected TransportFailure::Proxy, got {open_err:?}");
+        };
+        assert_eq!(open_failure.0.code(), RUN_STATE_UNAVAILABLE.name);
+        assert!(!open_failure.0.retryable());
+        assert_eq!(fallback.calls.load(Ordering::SeqCst), 0);
+        // Policy-authorized bypass route still returns `BackendProxyPermit::None`.
+        let bypass_url = Url::parse("http://direct.test/ok").unwrap();
+        assert!(matches!(
+            broken_session.proxy_for_backend(&bypass_url).await,
+            Ok(BackendProxyPermit::None)
+        ));
+
+        // 2. Active Plain proxy holds Permit, then permit-take failure (`IoFault::Full`)
+        //    withholds `FetchBackendTransport::send` with `run_state_unavailable`.
+        let store_owner_take = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let vfs = CrashVfs::register(&env.unique_name("backend-take-fail"), env.seed()).unwrap();
+        let mut take_parts = parts.clone();
+        take_parts.politeness = make_politeness(
+            env.home().join("backend-take.sqlite"),
+            &store_owner_take,
+            Some(vfs.name().to_owned()),
+        );
+        let take_run = BrowserRun::of(&take_parts, &engine_ctx);
+        let take_proxies = SessionProxies::new(
+            &take_run,
+            &settings,
+            config,
+            None,
+            Arc::clone(&fallback) as Arc<dyn Transport>,
+        );
+        let take_session = take_proxies.of(&SessionId("s-take".to_owned()), None, None, None);
+        let granted = take_session
+            .proxy_for_backend(&proxied_hop.url)
+            .await
+            .expect("active plain proxy grants Permit");
+        let BackendProxyPermit::Plain {
+            permit: granted_permit,
+            forwarded,
+            ..
+        } = granted
+        else {
+            panic!("expected BackendProxyPermit::Plain for http: URL");
+        };
+        assert!(
+            forwarded,
+            "http: hop through plain HTTP proxy must mark forwarded = true"
+        );
+        // Proxy 429 with `Proxy-Status` reports refusal via `classify_backend_response`.
+        let proxy_429_headers: crate::headers::Headers =
+            [("proxy-status", "goodfetch; error=proxy_internal_error")]
+                .into_iter()
+                .collect();
+        let refusal = take_session
+            .classify_backend_response(
+                proxied_hop.url.as_str(),
+                429,
+                &proxy_429_headers,
+                granted_permit,
+            )
+            .await
+            .expect_err("proxy 429 with Proxy-Status must fail as TransportFailure::Proxy");
+        assert!(
+            matches!(refusal, TransportFailure::Proxy(_)),
+            "expected TransportFailure::Proxy, got {refusal:?}"
+        );
+        // An https: hop tunnels through the plain HTTP proxy (`forwarded == false`).
+        let https_url = Url::parse("https://proxied.test/item").unwrap();
+        let granted_https = take_session
+            .proxy_for_backend(&https_url)
+            .await
+            .expect("active plain proxy grants Permit for https:");
+        let BackendProxyPermit::Plain {
+            forwarded: https_forwarded,
+            ..
+        } = granted_https
+        else {
+            panic!("expected BackendProxyPermit::Plain for https: URL");
+        };
+        assert!(!https_forwarded);
+        drop(granted_https);
+
+        vfs.fail_at(vfs.operations(), IoFault::Full);
+        let take_transport = super::FetchBackendTransport::new(
+            "nonexistent-backend".to_owned(),
+            Arc::clone(&take_run),
+            settings,
+            addresses.clone(),
+            deadline,
+            Arc::clone(&fallback) as Arc<dyn Transport>,
+            None,
+        )
+        .for_session(
+            addresses,
+            Some(take_session),
+            Arc::clone(&fallback) as Arc<dyn Transport>,
+        );
+        let take_err = take_transport
+            .send(&proxied_hop, Reuse::Never)
+            .await
+            .expect_err("permit-take failure must withhold plain proxy backend hop");
+        let TransportFailure::Proxy(take_failure) = take_err else {
+            panic!("expected TransportFailure::Proxy, got {take_err:?}");
+        };
+        assert_eq!(take_failure.0.code(), RUN_STATE_UNAVAILABLE.name);
+        assert!(!take_failure.0.retryable());
+        assert_eq!(fallback.calls.load(Ordering::SeqCst), 0);
+
+        store_owner_open.stop().await;
+        store_owner_take.stop().await;
+        drop((
+            broken_run,
+            take_run,
+            broken_parts,
+            take_parts,
+            parts,
+            engine_ctx,
+        ));
+        write_sdk_line(
+            &mut writer,
+            &json!({
+                "jsonrpc": "2.0", "id": 4, "method": "run.finish",
+                "params": { "run_id": "backend-proxy-test" },
+            }),
+        )
+        .await;
+        let _ = read_sdk_line(&mut lines).await;
+        drop((writer, lines));
+        server.await.unwrap();
     }
 }

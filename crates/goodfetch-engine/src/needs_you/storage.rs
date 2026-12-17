@@ -7,6 +7,7 @@
 //! only its level does. Both read again at each storage sample, when a level changes
 //! and when a Run stops at its next safe point, or runs again.
 
+use futures_util::StreamExt as _;
 use goodfetch_protocol::needs_you::{NeedsYouItem, RUN_STOPPED_BY_STORAGE, STORAGE_LEVEL};
 use goodfetch_protocol::run::{Resource, RunIndexRow, StopReason};
 use goodfetch_protocol::storage::StorageLevel;
@@ -53,7 +54,7 @@ impl Primitives for Levels {
                     let level = filesystem.level.as_str();
                     let summary = match filesystem.level {
                         StorageLevel::Critical => format!(
-                            "The filesystem holding {folder} is at the critical storage level: the Runs writing there stopped. Free space on it, then start each again with its Run ID."
+                            "The filesystem holding {folder} is at the critical storage level. Free space on it; check each Run's state separately for any recorded stop."
                         ),
                         StorageLevel::Low | StorageLevel::Normal => format!(
                             "The filesystem holding {folder} is at the low storage level: its Runs go on but shed what they can. Free space on it."
@@ -101,7 +102,42 @@ impl Primitives for RunsStopped {
     }
 
     fn changes(&self, context: &SourceContext) -> Changes {
-        each_sample(context)
+        let storage = Some(context.storage());
+        let run_index_writes = context.run_index.subscribe_writes();
+        Changes(
+            futures_util::stream::unfold(
+                (storage, run_index_writes),
+                |(mut storage, mut run_index_writes)| async move {
+                    loop {
+                        tokio::select! {
+                            changed = async {
+                                storage
+                                    .as_mut()
+                                    .expect("invariant: guarded by `if storage.is_some()`")
+                                    .changed()
+                                    .await
+                            }, if storage.is_some() => {
+                                if changed.is_ok() {
+                                    return Some(((), (storage, run_index_writes)));
+                                }
+                                storage = None;
+                            }
+                            changed = run_index_writes.recv() => {
+                                match changed {
+                                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                        return Some(((), (storage, run_index_writes)));
+                                    }
+                                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                        return None;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+            )
+            .boxed(),
+        )
     }
 }
 

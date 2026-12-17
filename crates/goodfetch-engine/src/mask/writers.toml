@@ -237,6 +237,10 @@ path = "crates/goodfetch-engine/src/audit.rs"
 how = "holds no value: `entries` names each entry's Secret reference and placeholder (never a value, ADR 0016), and `member_progress` holds only Group member names and integer sequence numbers for peer-link deduplication (ADR 0055)"
 
 [[writer]]
+path = "crates/goodfetch-engine/src/audit/settings_journal.rs"
+how = "holds no value: holds only `operator-policy.lock` and `settings-audit-journal.json` recovery metadata (journal ID, digests, actor/surface/time, and settings diffs already redacted by `config::protect_setting_value` before persisting, ADRs 0056 and 0092)"
+
+[[writer]]
 path = "crates/goodfetch-engine/src/body.rs"
 how = "masked: stores page response bodies under `bodies/` via `durable::replace`; `RunFiles::store_body` masks response bytes through `Masks` at `Scope::Returned` before writing to disk"
 

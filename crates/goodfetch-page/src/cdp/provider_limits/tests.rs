@@ -21,7 +21,8 @@ use rusqlite::Connection;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    PermitOutcome, ProviderRule, ProviderState, TABLES, provider_key, take_outcome, taken,
+    PermitOutcome, ProviderRule, ProviderState, TABLES, TakenPermit, provider_key, take_outcome,
+    taken,
 };
 
 const KEY: &str = "cdp_provider cloud.example:443";
@@ -141,7 +142,7 @@ async fn second_run_waits_for_permit_until_first_run_releases() {
     let ending = CancellationToken::new();
 
     // Run 1 takes the first Permit.
-    let permit1 = taken(
+    let TakenPermit::Granted(permit1) = taken(
         &politeness,
         KEY,
         &run1,
@@ -151,9 +152,11 @@ async fn second_run_waits_for_permit_until_first_run_releases() {
         reclaim_check,
     )
     .await
-    .expect("run 1 gets first Permit");
+    else {
+        panic!("run 1 gets first Permit");
+    };
     // Run 2 tries a second Permit and hits provider 429 -> ceiling halves to 1.
-    let permit2_refused = taken(
+    let TakenPermit::Granted(permit2_refused) = taken(
         &politeness,
         KEY,
         &run2,
@@ -163,7 +166,9 @@ async fn second_run_waits_for_permit_until_first_run_releases() {
         reclaim_check,
     )
     .await
-    .expect("run 2 initially admitted before ceiling learned");
+    else {
+        panic!("run 2 initially admitted before ceiling learned");
+    };
     politeness
         .give_back(
             permit2_refused,
@@ -199,7 +204,7 @@ async fn second_run_waits_for_permit_until_first_run_releases() {
     });
 
     assert!(
-        permit2.is_some(),
+        matches!(permit2, TakenPermit::Granted(_)),
         "run 2 wakes once run 1 releases its Permit"
     );
     assert!(
@@ -235,7 +240,7 @@ async fn cancelled_take_returns_cancelled_outcome() {
     let run1_ending = CancellationToken::new();
     let run2_ending = CancellationToken::new();
 
-    let _permit1 = taken(
+    let TakenPermit::Granted(_permit1) = taken(
         &politeness,
         KEY,
         &run1,
@@ -245,8 +250,10 @@ async fn cancelled_take_returns_cancelled_outcome() {
         reclaim_check,
     )
     .await
-    .expect("run 1 gets first Permit");
-    let permit2_refused = taken(
+    else {
+        panic!("run 1 gets first Permit");
+    };
+    let TakenPermit::Granted(permit2_refused) = taken(
         &politeness,
         KEY,
         &run2,
@@ -256,7 +263,9 @@ async fn cancelled_take_returns_cancelled_outcome() {
         reclaim_check,
     )
     .await
-    .expect("run 2 initially admitted before ceiling learned");
+    else {
+        panic!("run 2 initially admitted before ceiling learned");
+    };
     politeness
         .give_back(
             permit2_refused,
@@ -286,5 +295,44 @@ async fn cancelled_take_returns_cancelled_outcome() {
     assert!(
         matches!(outcome, PermitOutcome::Cancelled),
         "cancelled wait must return PermitOutcome::Cancelled, never Unlimited"
+    );
+}
+
+/// Cloud-browser `cdp_url` provider limits retain contracted degradation to
+/// `PermitOutcome::Unlimited` when Politeness fails locally, contrasting with
+/// mandatory proxy Permits that fail closed unsent (#4904).
+///
+/// Covers: story:5-71
+#[tokio::test(start_paused = true)]
+async fn provider_limit_failure_still_degrades_to_unlimited_when_not_cancelled() {
+    let owner = TaskOwner::root(BlockingPolicy::Inline);
+    let politeness = Politeness::in_memory(&PolitenessOptions::default(), &owner).unwrap();
+    owner.stop().await;
+
+    let clock = Clock::paused(at(0));
+    let holder = Holder {
+        run_id: "run-degraded".to_owned(),
+        epoch: 1,
+        run_folder: PathBuf::from("run-degraded"),
+        delegates: true,
+    };
+    let rule = SharedRule::new(ProviderRule::default());
+    let reclaim_check = goodfetch_engine::waits::Waits::default().politeness_reclaim_check;
+    let ending = CancellationToken::new();
+
+    let outcome = take_outcome(
+        &politeness,
+        KEY,
+        &holder,
+        &rule,
+        &clock,
+        &ending,
+        reclaim_check,
+    )
+    .await;
+
+    assert!(
+        matches!(outcome, PermitOutcome::Unlimited),
+        "cloud-browser provider limits keep allowed degradation on local Politeness failure"
     );
 }

@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use goodfetch_protocol::home::{
     RUN_TRACE_CDP_COMMANDS, RUN_TRACE_NOTIFICATIONS, RUN_TRACE_PROVENANCE, RUN_TRACE_REQUESTS,
+    RUN_TRACE_STOPPED,
 };
 use goodfetch_protocol::page::events::PAGE_REQUEST_FAILED;
 use goodfetch_test_support::TestEnv;
@@ -350,7 +351,7 @@ fn provenance_with_skips_formatting_when_trace_is_inactive() {
     let mut off_formatted = 0u64;
 
     goodfetch_test_support::runtime().block_on(async {
-        assert!(!off_trace.accepts_provenance());
+        assert!(!off_trace.logs_provenance());
         off_trace
             .provenance_with(|| {
                 off_formatted += 1;
@@ -382,7 +383,7 @@ fn provenance_with_skips_formatting_when_trace_is_inactive() {
     let mut on_formatted = 0u64;
 
     goodfetch_test_support::runtime().block_on(async {
-        assert!(on_trace.accepts_provenance());
+        assert!(on_trace.logs_provenance());
         on_trace
             .provenance_with(|| {
                 on_formatted += 1;
@@ -396,7 +397,7 @@ fn provenance_with_skips_formatting_when_trace_is_inactive() {
                 std::time::SystemTime::UNIX_EPOCH,
             )
             .await;
-        assert!(!on_trace.accepts_provenance());
+        assert!(!on_trace.logs_provenance());
         on_trace
             .provenance_with(|| {
                 on_formatted += 1;
@@ -422,38 +423,243 @@ fn provenance_with_skips_formatting_when_trace_is_inactive() {
     assert!(!written.contains("after_stop"), "{written}");
 }
 
-/// A file the writer cannot write is closed: the entry that failed reports
-/// it, and the next entry opens the file again and is on file. That open is
-/// the entry's work, on `E5.file_opens`, beside the Run's first one.
+/// A failed diagnostic write discards the failed buffered handle, stops
+/// diagnostic tracing with ADR 0031's `"no_trace"` mark (`reason: "write_failed"`),
+/// preserves only flushed line counts in `trace/stopped.json`, writes a
+/// best-effort stop marker to other open diagnostic logs, never reopens the
+/// file or formats subsequent entries (`E5.file_opens == 0`, `E5.spawns == 0`),
+/// and leaves essential WARC output unaffected (#4902; ADRs 0031 and 0122).
+///
+/// Covers: `row:RT-03`
 #[cfg(target_os = "linux")]
 #[test]
-fn a_file_that_failed_a_write_is_opened_again_by_the_next_entry() {
+fn a_failed_diagnostic_write_stops_trace_with_no_trace_mark_and_never_reopens() {
     let env = TestEnv::new();
     let owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
     let work = CountedWork::default();
     let trace = trace(&owner, &env, Redaction::On, &work);
     let runtime = goodfetch_test_support::runtime();
-    let path = env.folder().join(RUN_TRACE_PROVENANCE);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::os::unix::fs::symlink("/dev/full", &path).unwrap();
 
+    let provenance_path = env.folder().join(RUN_TRACE_PROVENANCE);
+    std::fs::create_dir_all(provenance_path.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink("/dev/full", &provenance_path).unwrap();
+
+    // Write one healthy request-log entry first so it is open and flushed.
+    runtime
+        .block_on(RequestLog::new(&trace).record(&PAGE_REQUEST_FAILED, &json!({ "step": 1 })))
+        .unwrap();
+
+    // Now fail a diagnostic write to `provenance.jsonl` (`/dev/full`).
     let failed = runtime
         .block_on(trace.provenance(json!({ "action": "step", "step": 1 })))
         .is_err();
-    std::fs::remove_file(&path).unwrap();
-    runtime
-        .block_on(trace.provenance(json!({ "action": "step", "step": 2 })))
-        .unwrap();
-
-    assert_eq!(
-        (
-            failed,
-            std::fs::read_to_string(&path).unwrap(),
-            work.read(Row::RunTraceRunFileOpens),
-            work.read(Row::RunTraceFileOpens),
-        ),
-        (true, "{\"action\":\"step\",\"step\":2}\n".to_owned(), 2, 1)
+    assert!(failed, "write to /dev/full must fail");
+    assert!(
+        trace.is_stopped(),
+        "diagnostic write failure must stop trace"
     );
+    assert!(
+        !trace.logs_provenance(),
+        "logs_provenance must become false once diagnostic trace stops"
+    );
+
+    let info = trace
+        .stopped_info()
+        .expect("stopped_info must be populated after diagnostic write failure");
+    assert_eq!(info.mark, "no_trace");
+    assert_eq!(info.reason, "write_failed");
+    assert_eq!(info.files.get(RUN_TRACE_REQUESTS), Some(&1));
+    assert!(
+        !info.files.contains_key(RUN_TRACE_PROVENANCE),
+        "failed flushed provenance line must not be counted: {:?}",
+        info.files
+    );
+
+    let stopped_json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(env.folder().join(RUN_TRACE_STOPPED)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stopped_json["mark"], json!("no_trace"));
+    assert_eq!(stopped_json["reason"], json!("write_failed"));
+    assert_eq!(stopped_json["files"][RUN_TRACE_REQUESTS], json!(1));
+    assert!(stopped_json["files"].get(RUN_TRACE_PROVENANCE).is_none());
+
+    let request_lines: Vec<serde_json::Value> =
+        std::fs::read_to_string(env.folder().join(RUN_TRACE_REQUESTS))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+    assert_eq!(
+        request_lines.len(),
+        2,
+        "1 entry + 1 stop mark: {request_lines:?}"
+    );
+    assert_eq!(request_lines[1]["event"], json!("run_trace.stopped"));
+    assert_eq!(request_lines[1]["mark"], json!("no_trace"));
+    assert_eq!(request_lines[1]["reason"], json!("write_failed"));
+
+    // Even after removing `/dev/full`, later diagnostic entries never reopen or format.
+    std::fs::remove_file(&provenance_path).unwrap();
+    runtime
+        .block_on(trace.provenance_with(|| panic!("must not format provenance after stop")))
+        .unwrap();
+    assert!(!provenance_path.exists());
+    assert_eq!(work.read(Row::RunTraceFileOpens), 0);
+    assert_eq!(work.read(Row::RunTraceSpawns), 0);
+
+    // Essential WARC output on the same actor remains unaffected.
+    let warc_dir = env.folder().join("warc");
+    let run_id = goodfetch_protocol::run::RunId::parse("warc-after-trace-loss").unwrap();
+    runtime
+        .block_on(trace.warc_configure(test_warc_config(&warc_dir, &run_id, Vec::new())))
+        .unwrap();
+    let committed = runtime
+        .block_on(trace.warc_append(vec![test_warc_exchange("/after-trace-loss")]))
+        .unwrap();
+    assert_eq!(committed.len(), 1);
+    assert!(committed[0].committed_length > 0);
+}
+
+/// Under `BlockingPolicy::Threads`, invoking `on_stopped` on a diagnostic
+/// write failure enters the captured Tokio runtime so spawning a task on the
+/// Run's owner never panics, keeps the actor alive for WARC writes, preserves
+/// `write_failed` even if `stop_for_storage` races afterwards, and skips
+/// post-stop serialization/counting and actor spawns.
+#[cfg(target_os = "linux")]
+#[test]
+fn write_failure_on_threads_actor_spawns_on_stopped_safely_and_never_retries_or_overwrites() {
+    let env = TestEnv::new();
+    let run_owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+    let trace_owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+    let work = CountedWork::default();
+    let (hook_tx, hook_rx) = tokio::sync::oneshot::channel();
+    let hook_tx = Arc::new(crate::sync::Mutex::new(Some(hook_tx)));
+    let spawn_owner = Arc::clone(&run_owner);
+    let on_stopped = super::OnTraceStopped::new(move |info| {
+        let tx = hook_tx.lock().take();
+        spawn_owner.spawn(async move {
+            if let Some(tx) = tx {
+                let _ = tx.send(info);
+            }
+        });
+    });
+    let trace = RunTrace::new_for_run(super::RunTraceParts {
+        owner: Arc::clone(&trace_owner),
+        run_folder: env.folder(),
+        mask: joined(Redaction::On),
+        work: work.clone(),
+        logs_provenance: true,
+        mirror: None,
+        clock: crate::clock::Clock::system(),
+        on_stopped: Some(on_stopped),
+    });
+    let runtime = goodfetch_test_support::runtime();
+
+    // Make `provenance.jsonl` a directory so `open_file` fails immediately and
+    // verify two concurrent appends never retry `open_file` (`E5.file_opens == 0`).
+    let provenance_path = env.folder().join(RUN_TRACE_PROVENANCE);
+    std::fs::create_dir_all(&provenance_path).unwrap();
+
+    let (r1, r2, hook_info, committed, intercepted_after) = runtime.block_on(async {
+        let (r1, r2) = tokio::join!(
+            trace.provenance(json!({ "step": 1 })),
+            trace.provenance(json!({ "step": 2 })),
+        );
+        let hook_info = tokio::time::timeout(std::time::Duration::from_secs(5), hook_rx)
+            .await
+            .expect("on_stopped must complete without Tokio runtime panic")
+            .unwrap();
+
+        // A racing `stop_for_storage` must not overwrite `trace/stopped.json`.
+        trace
+            .stop_for_storage(
+                env.folder().join("trace"),
+                std::time::SystemTime::UNIX_EPOCH,
+            )
+            .await;
+
+        // Post-stop diagnostic helpers skip formatting, counting, and actor work.
+        let before = work.read(Row::InterceptedEntries);
+        RequestLog::new(&trace)
+            .record(&PAGE_REQUEST_FAILED, &json!({ "step": 3 }))
+            .await
+            .unwrap();
+        trace.setting_changed(&json!({ "key": "k" })).await.unwrap();
+        trace.plugin_call(&json!({ "method": "m" })).await.unwrap();
+        trace.plugin_stream(&json!({ "kind": "s" })).await.unwrap();
+        trace
+            .notification_failure(&NotificationFailure {
+                channel: "c".to_owned(),
+                failure: "timeout".to_owned(),
+                event_id: "e1".to_owned(),
+                event: "run_failed".to_owned(),
+                attempt: 0,
+                transient: true,
+                occurred_at: std::time::SystemTime::UNIX_EPOCH,
+            })
+            .await
+            .unwrap();
+        let calls = trace.calls().await.unwrap();
+        calls
+            .write_flushed("page.open", jiff::Timestamp::UNIX_EPOCH, Ok(()))
+            .await;
+        let intercepted_after = work.read(Row::InterceptedEntries) - before;
+
+        // WARC writes on the same actor still succeed (proving actor did not panic).
+        let warc_dir = env.folder().join("warc");
+        let run_id = goodfetch_protocol::run::RunId::parse("threads-warc").unwrap();
+        trace
+            .warc_configure(test_warc_config(&warc_dir, &run_id, Vec::new()))
+            .await
+            .unwrap();
+        let committed = trace
+            .warc_append(vec![test_warc_exchange("/threads-ok")])
+            .await
+            .unwrap();
+        trace_owner.stop().await;
+        run_owner.stop().await;
+        (r1, r2, hook_info, committed, intercepted_after)
+    });
+
+    assert!(r1.is_err() || r2.is_err(), "at least one write must fail");
+    assert_eq!(hook_info.reason, "write_failed");
+    assert_eq!(work.read(Row::RunTraceFileOpens), 0);
+    assert_eq!(intercepted_after, 0);
+    assert_eq!(committed.len(), 1);
+    assert!(committed[0].committed_length > 0);
+    let stopped_json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(env.folder().join(RUN_TRACE_STOPPED)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stopped_json["reason"], json!("write_failed"));
+}
+
+/// Calling `RunTrace::calls()` when diagnostic tracing is already stopped
+/// returns a no-op `CallLog` without spawning the writer actor.
+#[test]
+fn calls_on_stopped_trace_does_not_spawn_writer() {
+    let env = TestEnv::new();
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+    let work = CountedWork::default();
+    let trace = trace(&owner, &env, Redaction::On, &work);
+
+    goodfetch_test_support::runtime().block_on(async {
+        trace
+            .stop_for_storage(
+                env.folder().join("trace"),
+                std::time::SystemTime::UNIX_EPOCH,
+            )
+            .await;
+        let calls = trace.calls().await.unwrap();
+        calls
+            .write_flushed("run.start", jiff::Timestamp::UNIX_EPOCH, Ok(()))
+            .await;
+        owner.stop().await;
+    });
+
+    assert_eq!(work.read(Row::RunTraceRunSpawns), 0);
+    assert_eq!(work.read(Row::RunTraceSpawns), 0);
 }
 
 fn test_warc_exchange(path: &str) -> crate::response_recording::SanitizedExchange {
@@ -781,4 +987,105 @@ fn warc_rollback_removes_uncommitted_tail_and_failed_append_latches() {
             owner_f.stop().await;
         });
     }
+}
+
+/// `fetch.transport_resend` serializes all six closed reason values and obeys
+/// `E5`: when the Run trace is stopped, zero lines are written, zero files are
+/// opened, zero tasks are spawned, and zero entries are counted (ADR 0118).
+#[test]
+fn transport_resend_logs_closed_reasons_and_does_zero_work_when_stopped() {
+    use crate::run_trace::{TRANSPORT_RESEND, TransportResend, TransportResendReason};
+
+    let env = TestEnv::new();
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+    let work = CountedWork::default();
+    let active = trace(&owner, &env, Redaction::On, &work);
+    let requests = RequestLog::new(&active);
+    let reasons = [
+        (
+            TransportResendReason::GoawayUnprocessed,
+            "goaway_unprocessed",
+        ),
+        (TransportResendReason::RefusedStream, "refused_stream"),
+        (TransportResendReason::Http11Required, "http_1_1_required"),
+        (
+            TransportResendReason::MisdirectedRequest421,
+            "misdirected_request_421",
+        ),
+        (
+            TransportResendReason::ReusedConnectionClosed,
+            "reused_connection_closed",
+        ),
+        (TransportResendReason::ReusedHttp1408, "reused_http1_408"),
+    ];
+
+    goodfetch_test_support::runtime().block_on(async {
+        for (reason, _) in reasons {
+            requests.transport_resend(&TransportResend {
+                url: "https://site.test/page".to_owned(),
+                reason,
+                bytes: 128,
+                protocol: "h2".to_owned(),
+                reused: false,
+            });
+        }
+        owner.stop().await;
+    });
+
+    let written: Vec<serde_json::Value> =
+        std::fs::read_to_string(env.folder().join(RUN_TRACE_REQUESTS))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+    assert_eq!(written.len(), reasons.len());
+    let mut seen_reasons = std::collections::BTreeSet::new();
+    for entry in &written {
+        assert_eq!(entry["event"], TRANSPORT_RESEND);
+        assert_eq!(entry["data"]["bytes"], 128);
+        seen_reasons.insert(entry["data"]["reason"].as_str().unwrap().to_owned());
+    }
+    let expected_reasons: std::collections::BTreeSet<String> = reasons
+        .iter()
+        .map(|(_, expected)| (*expected).to_owned())
+        .collect();
+    assert_eq!(seen_reasons, expected_reasons);
+
+    // Stopped trace: zero file opens, zero spawns, zero entries (`E5`).
+    let stopped_env = TestEnv::new();
+    let stopped_owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+    let stopped_work = CountedWork::default();
+    let stopped_trace = trace(&stopped_owner, &stopped_env, Redaction::On, &stopped_work);
+    let stopped_log = RequestLog::new(&stopped_trace);
+    goodfetch_test_support::runtime().block_on(async {
+        stopped_trace
+            .stop_for_storage(
+                stopped_env.folder().to_path_buf(),
+                std::time::SystemTime::UNIX_EPOCH,
+            )
+            .await;
+        assert!(stopped_log.is_stopped());
+        let sample = TransportResend {
+            url: "https://site.test/off".to_owned(),
+            reason: TransportResendReason::RefusedStream,
+            bytes: 64,
+            protocol: "h2".to_owned(),
+            reused: false,
+        };
+        stopped_log.transport_resend(&sample);
+        stopped_owner.stop().await;
+    });
+
+    assert_eq!(
+        [
+            Row::RunTraceRunFileOpens,
+            Row::RunTraceRunSpawns,
+            Row::RunTraceFileOpens,
+            Row::RunTraceSpawns,
+            Row::InterceptedEntries,
+        ]
+        .map(|row| stopped_work.read(row)),
+        [0, 0, 0, 0, 0]
+    );
+    assert!(!stopped_env.folder().join(RUN_TRACE_REQUESTS).exists());
 }

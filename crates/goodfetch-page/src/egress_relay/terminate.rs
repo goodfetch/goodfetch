@@ -54,7 +54,7 @@ use tokio_btls::SslStream;
 use super::application_settings::{self, ApplicationSettings};
 use super::authority::Authority;
 use super::client_hello::{self, ClientHello};
-use super::cookies::{self, Guarded, HTTP_1_1};
+use super::cookies::{self, Answers, Guarded, HTTP_1_1};
 
 /// What a Session's relay terminates, and how it decides upstream.
 pub(crate) struct Terminating {
@@ -169,30 +169,53 @@ pub(crate) fn failure_of(
     CertificateFailure::Unrecognized(reason.unwrap_or_else(|| "handshake_failed".to_owned()))
 }
 
+/// The client-side bytes already read and target host for [`terminate`].
+pub(crate) struct TerminatedPeer<'a> {
+    pub(crate) rest: Vec<u8>,
+    pub(crate) host: &'a str,
+}
+
+/// Lifecycle callbacks invoked by [`terminate`] before the browser leg ends.
+pub(crate) struct TerminateEvents<P, S, I> {
+    pub(crate) passed: P,
+    pub(crate) stopped: S,
+    pub(crate) invalid_response: I,
+}
+
 /// Terminates the browser's TLS connection to `host` over `site`, a
 /// connection already open to it, `rest` the browser's bytes read past its
 /// head, as [`Terminating`] says; `passed` learns, before any byte of the
 /// browser's goes up, that the site's certificate passed, and through which
-/// exception, and `stopped` why the relay stopped the connection, before the
-/// browser's end of it closes: the browser fails its load only once the
-/// Session keeps the refusal, so the call waiting on that load finds it.
+/// exception, `stopped` why the relay stopped the connection before the
+/// browser's end of it closes, and `invalid_response` when an HTTP/1.x
+/// response head failed validation before any byte reached the browser: the
+/// browser fails its load only once the Session keeps the refusal, so the call
+/// waiting on that load finds it.
 ///
 /// # Cancel safety
 ///
 /// Dropping the future closes both connections; a pin it was writing may
 /// lose its Audit log entry.
-pub(crate) async fn terminate<B, S>(
+pub(crate) async fn terminate<B, S, P, St, I>(
     browser: B,
     site: S,
-    (rest, host): (Vec<u8>, &str),
+    peer: TerminatedPeer<'_>,
     terminating: &Terminating,
-    passed: impl FnOnce(Option<&ExceptionUsed>),
-    stopped: impl FnOnce(&Stop),
+    events: TerminateEvents<P, St, I>,
 ) -> Terminated
 where
     B: AsyncRead + AsyncWrite + Unpin + Send,
     S: AsyncRead + AsyncWrite + Unpin + Send,
+    P: FnOnce(Option<&ExceptionUsed>),
+    St: FnOnce(&Stop),
+    I: FnOnce(),
 {
+    let TerminatedPeer { rest, host } = peer;
+    let TerminateEvents {
+        passed,
+        stopped,
+        invalid_response,
+    } = events;
     let examiner = &terminating.examiner;
     let mut browser = Replayed::new(browser);
     browser.replay(rest);
@@ -250,21 +273,82 @@ where
     };
     passed(used.as_ref());
     let chosen = up.stream.ssl().selected_alpn_protocol().map(<[u8]>::to_vec);
+    let is_h2 = chosen.as_deref() == Some(b"h2");
     let Ok(mut browser) = accept(browser, host, &terminating.authority, chosen).await else {
         return Terminated::Failed;
     };
-    if !guarded {
+    if !guarded && is_h2 {
         let (up, down) = both_ways(&mut browser, &mut up.stream).await;
         return Terminated::Relayed { up, down };
     }
-    let Some((up, down)) = without_cookies(&mut browser, &mut up.stream).await else {
-        tracing::warn!(
-            host,
-            "the egress relay ended a connection whose request carried a Session cookie to a host reached through an invalid-certificate exception (ADR 0042)"
-        );
-        return Terminated::Stopped;
+    match http1_relay(&mut browser, &mut up.stream, guarded).await {
+        Http1Relay::Relayed { up, down } => Terminated::Relayed { up, down },
+        Http1Relay::CookieWithheld => {
+            tracing::warn!(
+                host,
+                "the egress relay ended a connection whose request carried a Session cookie to a host reached through an invalid-certificate exception (ADR 0042)"
+            );
+            Terminated::Stopped
+        }
+        Http1Relay::InvalidResponse => {
+            invalid_response();
+            Terminated::Stopped
+        }
+    }
+}
+
+/// How an HTTP/1.1 terminated connection ended.
+enum Http1Relay {
+    Relayed { up: u64, down: u64 },
+    CookieWithheld,
+    InvalidResponse,
+}
+
+/// Relays decrypted HTTP/1.1 bytes both ways while validating each HTTP/1.x
+/// response head before any byte reaches the browser (ADRs 0067 and 0118), and
+/// enforcing no-`Cookie` on requests when `forbid_cookies` is set (ADR 0042).
+async fn http1_relay<B, S>(browser: &mut B, site: &mut S, forbid_cookies: bool) -> Http1Relay
+where
+    B: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut browser_reads, mut browser_writes) = tokio::io::split(browser);
+    let (mut site_reads, mut site_writes) = tokio::io::split(site);
+    let (heads_tx, heads_rx) = tokio::sync::mpsc::channel(64);
+    let up = cookies::requests_with_tracking(
+        &mut browser_reads,
+        &mut site_writes,
+        forbid_cookies,
+        Some(heads_tx),
+    );
+    let down = cookies::responses(&mut site_reads, &mut browser_writes, heads_rx);
+    tokio::pin!(up, down);
+    let mut copied = None;
+    let guarded = loop {
+        tokio::select! {
+            guarded = &mut up => break guarded,
+            down = &mut down, if copied.is_none() => match down {
+                Answers::InvalidResponse => return Http1Relay::InvalidResponse,
+                Answers::Ended(bytes) => copied = Some(bytes),
+            },
+        }
     };
-    Terminated::Relayed { up, down }
+    match guarded {
+        Guarded::Withheld => Http1Relay::CookieWithheld,
+        Guarded::Ended(sent) => {
+            let down_bytes = match copied {
+                Some(bytes) => bytes,
+                None => match down.await {
+                    Answers::InvalidResponse => return Http1Relay::InvalidResponse,
+                    Answers::Ended(bytes) => bytes,
+                },
+            };
+            Http1Relay::Relayed {
+                up: sent,
+                down: down_bytes,
+            }
+        }
+    }
 }
 
 /// `hello`, offering HTTP/1.1 alone, as the relay offers a host an
@@ -279,39 +363,6 @@ fn http_1_1_only(hello: &ClientHello) -> ClientHello {
             .collect(),
         alps: Vec::new(),
         ..hello.clone()
-    }
-}
-
-/// Copies the decrypted bytes both ways as [`both_ways`] does, each of the
-/// browser's request heads read before it goes up ([`cookies`]): the bytes
-/// copied from `browser` and to it; none when a request carried a Session
-/// cookie, and the connection ends there.
-async fn without_cookies<B, S>(browser: &mut B, site: &mut S) -> Option<(u64, u64)>
-where
-    B: AsyncRead + AsyncWrite + Unpin,
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let (mut browser_reads, mut browser_writes) = tokio::io::split(browser);
-    let (mut site_reads, mut site_writes) = tokio::io::split(site);
-    let up = cookies::requests_without_cookies(&mut browser_reads, &mut site_writes);
-    let down = one_way(&mut site_reads, &mut browser_writes);
-    tokio::pin!(up, down);
-    let mut copied = None;
-    let guarded = loop {
-        tokio::select! {
-            guarded = &mut up => break guarded,
-            down = &mut down, if copied.is_none() => copied = Some(down),
-        }
-    };
-    match guarded {
-        Guarded::Withheld => None,
-        Guarded::Ended(sent) => Some((
-            sent,
-            match copied {
-                Some(copied) => copied,
-                None => down.await,
-            },
-        )),
     }
 }
 

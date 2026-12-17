@@ -79,6 +79,7 @@ use crate::interception::{EngineRequest, EngineRequests, Overrides, authenticati
 use crate::page_value::{Navigation, NavigationKind, Permit};
 use crate::paused_body::{declared_within_limits, streamed};
 use crate::placeholders::Placeholders;
+use crate::proxy::{self, PROXY_STATUS, ProxyPermit};
 
 /// Next step after a 3xx redirect during recording replay.
 enum ReplayStep {
@@ -588,6 +589,7 @@ pub(crate) struct PendingBody {
     received_decoded: u64,
     recording_request: Option<CacheRequest>,
     caching: Option<Arc<Caching>>,
+    proxy_permit: Option<ProxyPermit>,
 }
 
 impl PendingBody {
@@ -745,6 +747,7 @@ impl PendingBody {
         network_id: &str,
         encoded: f64,
     ) -> Result<Body, CallError> {
+        self.proxy_permit = None;
         let raw_headers = std::mem::take(&mut self.raw_headers);
         let is_cut = cut_though_finished(
             self.method.as_deref(),
@@ -808,6 +811,7 @@ impl PendingBody {
         network_id: &str,
         error: &NetError,
     ) -> Result<Body, CallError> {
+        self.proxy_permit = None;
         let raw_headers = std::mem::take(&mut self.raw_headers);
         if *error == NetError::Aborted && bodiless(self.method.as_deref(), self.response.status) {
             record_hop(
@@ -855,6 +859,7 @@ impl PendingBody {
 
     /// Fails the paused response unread on `driver`.
     pub(crate) async fn abort(mut self, driver: &PageDriver) {
+        self.proxy_permit = None;
         if let Some(paused) = self.paused.take() {
             went(
                 CdpPage::of(driver)
@@ -910,6 +915,7 @@ pub(crate) async fn open(
                 from_the_network,
                 header_encoded,
                 recording_request,
+                proxy_permit,
             } = *head;
             let forwarded = is_forwarded(driver, &response);
             let pending = Box::new(PendingBody {
@@ -928,6 +934,7 @@ pub(crate) async fn open(
                 received_decoded: 0,
                 recording_request,
                 caching: sender.caching().cloned(),
+                proxy_permit,
             });
             Ok(Opened::Paused {
                 response,
@@ -1010,6 +1017,7 @@ struct PausedHead {
     from_the_network: bool,
     header_encoded: Option<u64>,
     recording_request: Option<CacheRequest>,
+    proxy_permit: Option<ProxyPermit>,
 }
 
 /// What [`Load::follow`] yields when it ends.
@@ -1064,6 +1072,9 @@ struct Load<'a> {
     /// The permit the page's navigation gate gave the hop under way, held
     /// until its response arrives.
     permit: Option<Permit>,
+    /// The mandatory Permit of the Session's proxy for the hop under way,
+    /// held until the hop's response ends, redirects, or fails.
+    proxy_permit: Option<ProxyPermit>,
     /// The outgoing hop request being sent, kept for `mode: "record"` capture.
     recording_request: Option<CacheRequest>,
     /// Raw response header list of `answered`, for `mode: "record"` capture.
@@ -1120,6 +1131,7 @@ impl<'a> Load<'a> {
             header_encoded: None,
             received_decoded: 0,
             permit: None,
+            proxy_permit: None,
             recording_request: None,
             recording_headers: Vec::new(),
             sent_at: None,
@@ -1147,9 +1159,18 @@ impl<'a> Load<'a> {
                     navigating = false;
                     match navigated {
                         // A load that never reached the network, such as
-                        // one to a URL the browser refuses, pauses nothing.
+                        // one to a URL the browser refuses, pauses nothing;
+                        // still consult the relay so a malformed head rejected
+                        // before bytes reached Chromium surfaces
+                        // `net::ERR_INVALID_HTTP_RESPONSE`.
                         Ok(Some(error)) if self.network_id.is_none() => {
-                            return Err(network_error(self.request.url, error.name()));
+                            return Err(translate_network_failure(
+                                self.driver,
+                                &self.chain,
+                                self.request.url,
+                                self.relay_mark,
+                                &error,
+                            ));
                         }
                         Ok(_) => {}
                         Err(failure) => return Err(network_error(self.request.url, &failure.to_string())),
@@ -1248,6 +1269,7 @@ impl<'a> Load<'a> {
         response: PageResponse,
         encoded: f64,
     ) -> Result<FollowOutcome, CallError> {
+        self.proxy_permit = None;
         let raw_headers = std::mem::take(&mut self.recording_headers);
         let is_cut = cut_though_finished(
             self.request.method,
@@ -1371,27 +1393,11 @@ impl<'a> Load<'a> {
                 NavigationKind::Redirect
             },
         };
-        match self.driver.admit(&navigation).await {
-            Ok(permit) => self.permit = permit,
-            Err(refusal) => {
-                self.fail(paused.id(), AbortReason::Aborted).await;
-                return Some(Err(gate_refused(&navigation.url, &refusal)));
-            }
-        }
-        // Step 7: the Secret placeholders' values, at a hop admitted above.
-        if let Some(placeholders) = self.request.placeholders
-            && let Err(refused) = placeholders
-                .fill(
-                    &navigation.url,
-                    carries_body,
-                    paused.headers(),
-                    &mut command,
-                )
-                .await
+        if let Err(error) = self
+            .admit_hop(&paused, &navigation, carries_body, &mut command)
+            .await
         {
-            self.permit = None;
-            self.fail(paused.id(), AbortReason::BlockedByClient).await;
-            return Some(Err(refused));
+            return Some(Err(error));
         }
         self.capture_outgoing_request(&paused, &navigation, &command);
         self.sent_at = self
@@ -1400,10 +1406,54 @@ impl<'a> Load<'a> {
             .gate()
             .and_then(|_| self.driver.clock())
             .map(|clock| clock.now());
-        went(self.page.continue_request(command).await);
+        if let Err(failure) = self.page.continue_request(command).await {
+            self.permit = None;
+            self.proxy_permit = None;
+            went(Err(failure));
+            return None;
+        }
         // The gate that admitted it hears it leave (ADR 0086).
         self.driver.sent(&navigation.url).await;
         None
+    }
+
+    /// Admits a live outgoing hop through the page's navigation gate, the
+    /// Session's mandatory proxy permit, and Secret placeholder filling.
+    async fn admit_hop(
+        &mut self,
+        paused: &PausedRequest,
+        navigation: &Navigation,
+        carries_body: bool,
+        command: &mut ContinueRequest,
+    ) -> Result<(), CallError> {
+        match self.driver.admit(navigation).await {
+            Ok(permit) => self.permit = permit,
+            Err(refusal) => {
+                self.fail(paused.id(), AbortReason::Aborted).await;
+                return Err(gate_refused(&navigation.url, &refusal));
+            }
+        }
+        self.proxy_permit = None;
+        match self.driver.proxy_permit(&navigation.url).await {
+            Ok(permit) => self.proxy_permit = permit,
+            Err(error) => {
+                self.permit = None;
+                self.fail(paused.id(), AbortReason::Failed).await;
+                return Err(error);
+            }
+        }
+        // Step 7: the Secret placeholders' values, at a hop admitted above.
+        if let Some(placeholders) = self.request.placeholders
+            && let Err(refused) = placeholders
+                .fill(&navigation.url, carries_body, paused.headers(), command)
+                .await
+        {
+            self.permit = None;
+            self.proxy_permit = None;
+            self.fail(paused.id(), AbortReason::BlockedByClient).await;
+            return Err(refused);
+        }
+        Ok(())
     }
 
     /// If the Run replays a Response recording, fills Secret placeholders
@@ -1608,6 +1658,10 @@ impl<'a> Load<'a> {
                 &response.url,
                 "net::ERR_CONTENT_DECODING_FAILED",
             )),
+            Err(BodyFailure::ZstdWindowTooBig) => Err(network_error(
+                &response.url,
+                "net::ERR_ZSTD_WINDOW_SIZE_TOO_BIG",
+            )),
             Err(BodyFailure::Cut) => Ok(cut(response, raw)),
         }
     }
@@ -1708,6 +1762,15 @@ impl<'a> Load<'a> {
             return None;
         }
         let response = self.response_of(&paused);
+        if let Some(proxy) = self.driver.proxy() {
+            let proxy_status = paused.response_header(PROXY_STATUS);
+            let answer = proxy.response(&response.url, proxy_status);
+            if proxy.refusal(&response.url, answer, Some(response.status))
+                && let Some(permit) = self.proxy_permit.take()
+            {
+                permit.refused().await;
+            }
+        }
         if let (Some(sent), Some(clock)) = (self.sent_at.take(), self.driver.clock()) {
             self.driver
                 .answered(&response.url, clock.now().duration_since(sent))
@@ -1716,6 +1779,7 @@ impl<'a> Load<'a> {
         let raw_headers = paused.response_header_list();
         let redirect = redirects(response.status) && response.headers.contains_key("location");
         if redirect {
+            self.proxy_permit = None;
             self.record_hop(response.status, raw_headers, &[], false)
                 .await;
             let followed = u32::try_from(self.chain.len().saturating_sub(1)).unwrap_or(u32::MAX);
@@ -1751,6 +1815,7 @@ impl<'a> Load<'a> {
                 from_the_network: self.from_the_network,
                 header_encoded: self.header_encoded,
                 recording_request: self.recording_request.take(),
+                proxy_permit: self.proxy_permit.take(),
             }))));
         }
         if self.request.read == BodyRead::Streamed {
@@ -1764,6 +1829,7 @@ impl<'a> Load<'a> {
             .await;
             // Its body taken, the request cannot go on to the page: the
             // load ends here.
+            self.proxy_permit = None;
             self.fail(paused.id(), AbortReason::Aborted).await;
             let fetched = match read {
                 Ok(bytes) => {
@@ -1821,6 +1887,15 @@ impl<'a> Load<'a> {
     /// body that broke off after its response arrived is cut; one whose content
     /// coding failed to decode, or a request with no response, fails.
     async fn failed(&mut self, network_id: &str, error: &NetError) -> Result<Fetched, CallError> {
+        if let Some(permit) = self.proxy_permit.take()
+            && self.answered.is_none()
+            && let Some(proxy) = self.driver.proxy()
+        {
+            let url = self.chain.last().map_or(self.request.url, String::as_str);
+            if proxy.refusal(url, proxy::Answer::Failure { error }, None) {
+                permit.refused().await;
+            }
+        }
         let raw_headers = std::mem::take(&mut self.recording_headers);
         match self.answered.take() {
             Some(response)
@@ -2448,6 +2523,7 @@ mod tests {
         hops: Vec<ScriptedHop>,
         response_received_encoded: f64,
         loading_finished_encoded: f64,
+        loading_failed: Option<&'static str>,
     }
 
     fn request_paused_event(pause_id: &str, network_id: &str, url: &str) -> Value {
@@ -2551,6 +2627,18 @@ mod tests {
         )
     }
 
+    fn loading_failed_event(network_id: &str, error_text: &str) -> Value {
+        replay::event(
+            "Network.loadingFailed",
+            json!({
+                "requestId": network_id,
+                "timestamp": 2.0,
+                "type": "Document",
+                "errorText": error_text
+            }),
+        )
+    }
+
     fn not_found_error(command: &Value) -> Value {
         json!({
             "id": command["id"],
@@ -2623,6 +2711,10 @@ mod tests {
                 }
                 "Fetch.continueResponse" => {
                     let final_hop = &script.hops[hop_index];
+                    let end = match script.loading_failed {
+                        Some(error_text) => loading_failed_event(network_id, error_text),
+                        None => loading_finished_event(network_id, script.loading_finished_encoded),
+                    };
                     played
                         .send(&[
                             replay::answer(&command, json!({})),
@@ -2631,9 +2723,14 @@ mod tests {
                                 final_hop,
                                 script.response_received_encoded,
                             ),
-                            loading_finished_event(network_id, script.loading_finished_encoded),
+                            end,
                         ])
                         .await;
+                    if script.loading_failed.is_some_and(|error| {
+                        goodfetch_engine::net_error::NetError::of(error).fails_to_decode()
+                    }) {
+                        return;
+                    }
                 }
                 "Network.getResponseBody" => {
                     played.send(&[not_found_error(&command)]).await;
@@ -2652,14 +2749,19 @@ mod tests {
         OpenAndRead,
     }
 
-    fn run_scripted(
+    fn run_played<Play, Fut>(
         entry: ScriptedEntry,
+        url: &str,
         limits: Limits,
         max_redirects: u32,
-        script: &ScriptedFetch,
-    ) -> Result<Body, goodfetch_engine::CallError> {
+        play: Play,
+    ) -> Result<Body, goodfetch_engine::CallError>
+    where
+        Play: FnOnce(Played) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
         runtime().block_on(async {
-            let ((connection, conn_driver), mut played) = replay::connected();
+            let ((connection, conn_driver), played) = replay::connected();
             let driver = PageDriver::played(connection);
             let reading = driver.reading(None);
             let session = session_side();
@@ -2667,9 +2769,8 @@ mod tests {
             let sender = held
                 .engine_requests()
                 .expect("held page provides engine requests");
-            let url = script.hops[0].url.clone();
             let request = Request {
-                url: &url,
+                url,
                 method: None,
                 headers: None,
                 post_data: None,
@@ -2711,16 +2812,31 @@ mod tests {
                     drop(driver);
                     body
                 },
-                async {
-                    play_scripted_fetch(&mut played, script).await;
-                    played.hold().await;
-                },
+                play(played),
                 async {
                     let _ = tokio::join!(conn_driver.run(), reading);
                 },
             );
             result
         })
+    }
+
+    fn run_scripted(
+        entry: ScriptedEntry,
+        limits: Limits,
+        max_redirects: u32,
+        script: &ScriptedFetch,
+    ) -> Result<Body, goodfetch_engine::CallError> {
+        run_played(
+            entry,
+            &script.hops[0].url,
+            limits,
+            max_redirects,
+            |mut played| async move {
+                play_scripted_fetch(&mut played, script).await;
+                played.hold().await;
+            },
+        )
     }
 
     #[test]
@@ -2754,6 +2870,7 @@ mod tests {
                 reason = "small test header byte count is exact in f64"
             )]
             loading_finished_encoded: (wire_len + 5) as f64,
+            loading_failed: None,
         };
 
         for entry in [ScriptedEntry::Send, ScriptedEntry::OpenAndRead] {
@@ -2790,6 +2907,7 @@ mod tests {
             response_received_encoded: 120.0,
             // 71 B wire headers + 46 B chunked gzip bomb + 5 B terminator = 122 B.
             loading_finished_encoded: 122.0,
+            loading_failed: None,
         };
 
         for entry in [ScriptedEntry::Send, ScriptedEntry::OpenAndRead] {
@@ -2827,6 +2945,7 @@ mod tests {
                     }],
                     response_received_encoded: 200.0,
                     loading_finished_encoded: 205.0,
+                    loading_failed: None,
                 },
             )
             .expect("missing/empty extraInfo headersText must fall back to ResponseReceived");
@@ -2877,6 +2996,7 @@ mod tests {
                 ],
                 response_received_encoded: 90.0,
                 loading_finished_encoded: 150.0,
+                loading_failed: None,
             },
         )
         .err()
@@ -2917,10 +3037,698 @@ mod tests {
                 ],
                 response_received_encoded: 120.0,
                 loading_finished_encoded: 122.0,
+                loading_failed: None,
             },
         )
         .err()
         .expect("hop 2 headersText must override both hop 1 and rewritten ResponseReceived");
         assert_eq!(err.code(), RESPONSE_LIMIT_EXCEEDED.name);
+    }
+
+    /// Both early refusal (`Send`) and already-returned status followed by a
+    /// failed body read (`OpenAndRead`) distinguish coding diagnostics
+    /// (`ERR_ZSTD_WINDOW_SIZE_TOO_BIG`, `ERR_CONTENT_DECODING_FAILED`) from
+    /// an interrupted stream (`Body::Cut` -> `response_truncated`) (#4913).
+    #[rstest::rstest]
+    #[case::send_zstd_window(ScriptedEntry::Send, "net::ERR_ZSTD_WINDOW_SIZE_TOO_BIG")]
+    #[case::send_content_decoding(ScriptedEntry::Send, "net::ERR_CONTENT_DECODING_FAILED")]
+    #[case::open_zstd_window(ScriptedEntry::OpenAndRead, "net::ERR_ZSTD_WINDOW_SIZE_TOO_BIG")]
+    #[case::open_content_decoding(ScriptedEntry::OpenAndRead, "net::ERR_CONTENT_DECODING_FAILED")]
+    fn browser_fetch_distinguishes_coding_diagnostics_from_cut_on_early_and_late_reads(
+        #[case] entry: ScriptedEntry,
+        #[case] net_error: &'static str,
+    ) {
+        let err = run_scripted(
+            entry,
+            Limits::default(),
+            5,
+            &ScriptedFetch {
+                hops: vec![ScriptedHop {
+                    url: "http://coding.test/page".to_owned(),
+                    status: 200,
+                    status_text: "OK",
+                    response_headers: vec![("Content-Encoding", "zstd".to_owned())],
+                    extra_info: ExtraInfo::Absent,
+                }],
+                response_received_encoded: 120.0,
+                loading_finished_encoded: 0.0,
+                loading_failed: Some(net_error),
+            },
+        )
+        .err()
+        .expect("coding failure must fail with navigation_failed, never Body::Cut");
+        assert_eq!(err.code(), goodfetch_protocol::page::NAVIGATION_FAILED.name);
+        assert_eq!(
+            err.details()
+                .and_then(|details| details.get("error"))
+                .and_then(Value::as_str),
+            Some(net_error)
+        );
+
+        let cut = run_scripted(
+            entry,
+            Limits::default(),
+            5,
+            &ScriptedFetch {
+                hops: vec![ScriptedHop {
+                    url: "http://coding.test/cut".to_owned(),
+                    status: 200,
+                    status_text: "OK",
+                    response_headers: vec![("Transfer-Encoding", "chunked".to_owned())],
+                    extra_info: ExtraInfo::Absent,
+                }],
+                response_received_encoded: 120.0,
+                loading_finished_encoded: 0.0,
+                loading_failed: Some("net::ERR_INCOMPLETE_CHUNKED_ENCODING"),
+            },
+        )
+        .expect("interrupted stream must surface Body::Cut");
+        assert!(
+            matches!(cut, Body::Cut { .. }),
+            "expected Body::Cut for interrupted stream"
+        );
+    }
+
+    /// When the egress relay rejects a malformed bare-CR response head before
+    /// any byte reaches Chromium, `browser_fetch` (`Send` and `OpenAndRead`)
+    /// fails with `navigation_failed` carrying `net::ERR_INVALID_HTTP_RESPONSE`,
+    /// delivers zero response-stage headers/cookies/redirects to the handler,
+    /// and a subsequent control fetch succeeds cleanly (ADRs 0067 and 0118,
+    /// #4911 spec-B4/disp-B7).
+    #[rstest::rstest]
+    #[case::send(ScriptedEntry::Send)]
+    #[case::open_and_read(ScriptedEntry::OpenAndRead)]
+    fn browser_fetch_rejects_bare_cr_before_response_delivery_and_keeps_control_clean(
+        #[case] entry: ScriptedEntry,
+    ) {
+        let run_early_fail = |url: &str| {
+            run_played(entry, url, Limits::default(), 5, |mut played| async move {
+                // Drive Navigate -> requestPaused -> continueRequest -> immediate
+                // loadingFailed(ERR_INVALID_HTTP_RESPONSE) with ZERO responsePaused
+                // or responseReceived delivery.
+                let mut saw_navigate = false;
+                loop {
+                    let command = played.command().await;
+                    match command["method"].as_str().unwrap_or_default() {
+                        "Page.navigate" => {
+                            saw_navigate = true;
+                            played
+                                .send(&[
+                                    replay::answer(
+                                        &command,
+                                        json!({
+                                            "frameId": replay::FRAME,
+                                            "loaderId": "loader-1"
+                                        }),
+                                    ),
+                                    request_paused_event("pause-req-0", "req-bare-cr", url),
+                                ])
+                                .await;
+                        }
+                        "Fetch.continueRequest" => {
+                            played
+                                .send(&[
+                                    replay::answer(&command, json!({})),
+                                    loading_failed_event(
+                                        "req-bare-cr",
+                                        "net::ERR_INVALID_HTTP_RESPONSE",
+                                    ),
+                                ])
+                                .await;
+                            break;
+                        }
+                        "Fetch.continueResponse" | "Network.getResponseBody" => {
+                            panic!("unexpected response-stage CDP command: {command}");
+                        }
+                        _ => {
+                            played.send(&[replay::answer(&command, json!({}))]).await;
+                        }
+                    }
+                }
+                assert!(saw_navigate, "expected Page.navigate");
+                played.hold().await;
+            })
+        };
+
+        for hostile_url in [
+            "http://barecr.test/bare-cr-cookie",
+            "http://barecr.test/bare-cr-redirect",
+        ] {
+            let err = run_early_fail(hostile_url)
+                .err()
+                .expect("bare-CR refusal must fail browser_fetch before response delivery");
+            assert_eq!(err.code(), goodfetch_protocol::page::NAVIGATION_FAILED.name);
+            assert_eq!(
+                err.details()
+                    .and_then(|d| d.get("error"))
+                    .and_then(Value::as_str),
+                Some("net::ERR_INVALID_HTTP_RESPONSE")
+            );
+        }
+
+        // Control request succeeds cleanly with zero side effects.
+        let control = run_scripted(
+            entry,
+            Limits::default(),
+            5,
+            &ScriptedFetch {
+                hops: vec![ScriptedHop {
+                    url: "http://barecr.test/control".to_owned(),
+                    status: 200,
+                    status_text: "OK",
+                    response_headers: vec![("Content-Length", "0".to_owned())],
+                    extra_info: ExtraInfo::Absent,
+                }],
+                response_received_encoded: 40.0,
+                loading_finished_encoded: 40.0,
+                loading_failed: None,
+            },
+        )
+        .expect("control browser_fetch must succeed cleanly");
+        assert!(matches!(control, Body::Whole(_)));
+    }
+
+    async fn open_test_proxy(
+        env: &goodfetch_test_support::TestEnv,
+        live: &crate::live_run::LiveRun,
+        politeness_path: std::path::PathBuf,
+        store_owner: &std::sync::Arc<goodfetch_engine::tasks::TaskOwner>,
+        vfs: Option<String>,
+        run_settings: Value,
+    ) -> std::sync::Arc<crate::proxy::SessionProxy> {
+        use std::sync::Arc;
+
+        use goodfetch_engine::politeness::{
+            PolitenessOptions, RunPoliteness, RunPolitenessParts, SharedPoliteness,
+            SharedPolitenessParts,
+        };
+        use goodfetch_engine::settings::{Layers, Values, resolve};
+        use goodfetch_protocol::catalog::Product;
+        use goodfetch_protocol::page::SessionId;
+        use goodfetch_protocol::settings::SettingsLayer;
+
+        use crate::proxy::{Opening, RunPowers, SessionProxy, TABLES};
+
+        let home = goodfetch_engine::home::Home::new(env.home().to_path_buf());
+        let secrets = goodfetch_engine::secrets::Secrets::new(
+            goodfetch_engine::secrets::Carried {
+                environment: std::collections::BTreeMap::new(),
+                keychain: goodfetch_engine::secrets::Keychain::absent(),
+                home: home.clone(),
+                entropy: live.run.entropy.fork().await,
+            },
+            Arc::new(goodfetch_engine::audit::AuditLog::of(
+                &home,
+                None,
+                Arc::clone(store_owner),
+            )),
+            Arc::clone(store_owner),
+            live.run.identity.clock(),
+        );
+        let shared = Arc::new(SharedPoliteness::new(SharedPolitenessParts {
+            path: politeness_path,
+            options: PolitenessOptions {
+                vfs,
+                ..PolitenessOptions::default()
+            },
+            tables: vec![TABLES],
+            holder_gone: |_, _| false,
+            engine: "test-browser-fetch".to_owned(),
+            clock: live.run.identity.clock(),
+            secrets,
+            owner: store_owner.part("Politeness store"),
+        }));
+        let politeness = RunPoliteness::new(RunPolitenessParts {
+            shared,
+            run_id: live.run.identity.id().to_string(),
+            epoch: 1,
+            folder: live.run.identity.folder().to_owned(),
+            admits: false,
+            on_storage_failures: Box::new(|_, _| {}),
+            on_store_degraded: None,
+            owner: live.run.identity.owner().state_owner(),
+        });
+        let powers = RunPowers {
+            identity: live.run.identity.clone(),
+            secrets: live.run.keys.secrets().clone(),
+            politeness,
+            charging: live.run.charging.clone(),
+            refusals: live.run.engine.refusals(),
+            plugins: Arc::clone(&live.run.plugins),
+        };
+        let Value::Object(map) = run_settings else {
+            unreachable!("settings object");
+        };
+        let layers = Layers {
+            run: Values::read(SettingsLayer::Run, &map, Product::Collie).unwrap(),
+            ..Layers::default()
+        };
+        let settings = resolve(&layers, Product::Collie, Product::Collie).unwrap();
+        Arc::new(
+            SessionProxy::open(
+                &settings,
+                &powers,
+                &Opening {
+                    session: &SessionId("s-browser-fetch".to_owned()),
+                    ordinal: 1,
+                    currencies: &[],
+                    proxy_kind: None,
+                },
+            )
+            .await
+            .unwrap()
+            .expect("SessionProxy opens"),
+        )
+    }
+
+    async fn play_redirect_to_withheld_hop(
+        mut played: Played,
+        net_id: &str,
+        loader_id: &str,
+        hop1: &ScriptedHop,
+        hop2_url: &str,
+        before_hop2: impl FnOnce(),
+    ) -> Vec<String> {
+        let mut ids = Vec::new();
+        let mut before_hop2 = Some(before_hop2);
+        loop {
+            let cmd = played.command().await;
+            match cmd["method"].as_str().unwrap_or_default() {
+                "Page.navigate" => {
+                    played
+                        .send(&[
+                            replay::answer(
+                                &cmd,
+                                json!({ "frameId": replay::FRAME, "loaderId": loader_id }),
+                            ),
+                            request_paused_event("pause-req-0", net_id, &hop1.url),
+                        ])
+                        .await;
+                }
+                "Fetch.continueRequest" => {
+                    let id = cmd["params"]["requestId"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    ids.push(id.clone());
+                    if id == "pause-req-0" {
+                        played
+                            .send(&[
+                                replay::answer(&cmd, json!({})),
+                                response_paused_event("pause-resp-0", net_id, hop1),
+                            ])
+                            .await;
+                    } else {
+                        if let Some(hook) = before_hop2.take() {
+                            hook();
+                        }
+                        played
+                            .send(&[
+                                replay::answer(&cmd, json!({})),
+                                request_paused_event("pause-req-1", net_id, hop2_url),
+                            ])
+                            .await;
+                    }
+                }
+                "Fetch.failRequest" => {
+                    assert_eq!(cmd["params"]["requestId"], "pause-req-1", "{cmd}");
+                    assert_eq!(cmd["params"]["errorReason"], "Failed", "{cmd}");
+                    played.send(&[replay::answer(&cmd, json!({}))]).await;
+                    break;
+                }
+                _ => {
+                    played.send(&[replay::answer(&cmd, json!({}))]).await;
+                }
+            }
+        }
+        played.hold().await;
+        ids
+    }
+
+    /// `browser_fetch::send` withholds proxied hops unsent on Politeness
+    /// store-open failure — both on an initial proxied hop and on a redirect
+    /// from a `proxy.bypass` direct hop — while continuing the bypassed direct
+    /// hop and sending zero `Fetch.continueRequest` commands for withheld hops
+    /// (#4904).
+    #[test]
+    fn browser_fetch_withholds_proxied_hops_on_store_open_failure_and_allows_bypass() {
+        use std::sync::Arc;
+
+        use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+        use goodfetch_protocol::run::RUN_STATE_UNAVAILABLE;
+        use goodfetch_test_support::TestEnv;
+
+        runtime().block_on(async {
+            let env = TestEnv::new();
+            let (live, mut engine) = crate::live_run::LiveRun::start(&env).await;
+            let store_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+            let proxy = open_test_proxy(
+                &env,
+                &live,
+                env.home().to_path_buf(),
+                &store_owner,
+                None,
+                json!({
+                    "proxy": { "server": "http://127.0.0.1:3128", "bypass": "direct.test" },
+                    "politeness": { "proxy": { "concurrency": 1 } },
+                }),
+            )
+            .await;
+
+            let run_case = async {
+                // 1. Initial proxied hop -> withheld unsent with Fetch.failRequest(Failed).
+                let ((connection, conn_driver), mut played) = replay::connected();
+                let driver = PageDriver::played(connection).with_proxy(Arc::clone(&proxy));
+                let reading = driver.reading(None);
+                let session = session_side();
+                let held = hold_page(&PageId("page-bf-1".to_owned()), &session);
+                let sender = held.engine_requests().expect("engine requests");
+                let request = Request {
+                    url: "http://proxied.test/start",
+                    method: None,
+                    headers: None,
+                    post_data: None,
+                    max_redirects: 5,
+                    option: "fetch.redirect.max",
+                    limits: Limits::default(),
+                    read: BodyRead::Whole,
+                    placeholders: None,
+                    observer: None,
+                };
+                let mut document_continued = false;
+                let (initial_res, initial_continues, ()) = tokio::join!(
+                    async {
+                        let res = send(&driver, &mut document_continued, &sender, &request).await;
+                        drop(driver);
+                        res
+                    },
+                    async {
+                        let mut continues = 0usize;
+                        loop {
+                            let cmd = played.command().await;
+                            match cmd["method"].as_str().unwrap_or_default() {
+                                "Page.navigate" => {
+                                    played
+                                        .send(&[
+                                            replay::answer(
+                                                &cmd,
+                                                json!({ "frameId": replay::FRAME, "loaderId": "l1" }),
+                                            ),
+                                            request_paused_event(
+                                                "pause-init",
+                                                "net-init",
+                                                "http://proxied.test/start",
+                                            ),
+                                        ])
+                                        .await;
+                                }
+                                "Fetch.continueRequest" => {
+                                    continues += 1;
+                                    played.send(&[replay::answer(&cmd, json!({}))]).await;
+                                }
+                                "Fetch.failRequest" => {
+                                    assert_eq!(cmd["params"]["errorReason"], "Failed", "{cmd}");
+                                    played.send(&[replay::answer(&cmd, json!({}))]).await;
+                                    break;
+                                }
+                                _ => {
+                                    played.send(&[replay::answer(&cmd, json!({}))]).await;
+                                }
+                            }
+                        }
+                        played.hold().await;
+                        continues
+                    },
+                    async {
+                        let _ = tokio::join!(conn_driver.run(), reading);
+                    },
+                );
+                let err = initial_res
+                    .err()
+                    .expect("initial proxied hop must be withheld");
+                assert_eq!(err.code(), RUN_STATE_UNAVAILABLE.name);
+                assert!(!err.retryable());
+                assert_eq!(initial_continues, 0);
+
+                // 2. Bypassed direct hop -> continued, redirects 302 to proxied host ->
+                //    redirect hop is withheld unsent with Fetch.failRequest(Failed).
+                let ((connection, conn_driver), played) = replay::connected();
+                let driver = PageDriver::played(connection).with_proxy(Arc::clone(&proxy));
+                let reading = driver.reading(None);
+                let session = session_side();
+                let held = hold_page(&PageId("page-bf-2".to_owned()), &session);
+                let sender = held.engine_requests().expect("engine requests");
+                let request = Request {
+                    url: "http://direct.test/start",
+                    method: None,
+                    headers: None,
+                    post_data: None,
+                    max_redirects: 5,
+                    option: "fetch.redirect.max",
+                    limits: Limits::default(),
+                    read: BodyRead::Whole,
+                    placeholders: None,
+                    observer: None,
+                };
+                let mut document_continued = false;
+                let hop1 = ScriptedHop {
+                    url: "http://direct.test/start".to_owned(),
+                    status: 302,
+                    status_text: "Found",
+                    response_headers: vec![("Location", "http://proxied.test/after".to_owned())],
+                    extra_info: ExtraInfo::Absent,
+                };
+                let (redir_res, continued_ids, ()) = tokio::join!(
+                    async {
+                        let res = send(&driver, &mut document_continued, &sender, &request).await;
+                        drop(driver);
+                        res
+                    },
+                    async {
+                        play_redirect_to_withheld_hop(
+                            played,
+                            "net-redir",
+                            "l2",
+                            &hop1,
+                            "http://proxied.test/after",
+                            || {},
+                        )
+                        .await
+                    },
+                    async {
+                        let _ = tokio::join!(conn_driver.run(), reading);
+                    },
+                );
+                let err = redir_res
+                    .err()
+                    .expect("proxied redirect hop must be withheld");
+                assert_eq!(err.code(), RUN_STATE_UNAVAILABLE.name);
+                assert!(!err.retryable());
+                assert_eq!(continued_ids, vec!["pause-req-0", "pause-resp-0"]);
+            };
+
+            tokio::select! {
+                biased;
+                () = run_case => {}
+                () = &mut engine => panic!("engine ended before test"),
+            }
+            store_owner.stop().await;
+            drop(live);
+            engine.await;
+        });
+    }
+
+    /// `browser_fetch` releases a held proxy Permit on `PendingBody::abort` and
+    /// withholds a redirected proxied hop unsent when Politeness permit-take
+    /// fails mid-load (`IoFault::Full`) (#4904).
+    #[test]
+    fn browser_fetch_releases_permit_on_abort_and_withholds_on_take_failure() {
+        use std::sync::Arc;
+
+        use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+        use goodfetch_protocol::run::RUN_STATE_UNAVAILABLE;
+        use goodfetch_test_support::{CrashVfs, IoFault, TestEnv};
+
+        runtime().block_on(async {
+            let env = TestEnv::new();
+            let (live, mut engine) = crate::live_run::LiveRun::start(&env).await;
+            let vfs = CrashVfs::register(&env.unique_name("bf-take-fail"), env.seed()).unwrap();
+            let store_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+            let proxy = open_test_proxy(
+                &env,
+                &live,
+                env.home().join("politeness-bf-take.sqlite"),
+                &store_owner,
+                Some(vfs.name().to_owned()),
+                json!({
+                    "proxy": { "server": "http://127.0.0.1:3128", "username": "bf-acct" },
+                    "politeness": { "delegation": false, "proxy": { "concurrency": 1 } },
+                }),
+            )
+            .await;
+
+            let run_case = async {
+                // 1. `open()` holds proxy_permit into `PendingBody`; `abort()` releases the
+                //    `concurrency: 1` slot immediately.
+                let ((connection, conn_driver), mut played) = replay::connected();
+                let driver = PageDriver::played(connection).with_proxy(Arc::clone(&proxy));
+                let reading = driver.reading(None);
+                let session = session_side();
+                let held = hold_page(&PageId("page-bf-open".to_owned()), &session);
+                let sender = held.engine_requests().expect("engine requests");
+                let request = Request {
+                    url: "http://proxied.test/head",
+                    method: None,
+                    headers: None,
+                    post_data: None,
+                    max_redirects: 5,
+                    option: "fetch.redirect.max",
+                    limits: Limits::default(),
+                    read: BodyRead::Whole,
+                    placeholders: None,
+                    observer: None,
+                };
+                let ok_hop = ScriptedHop {
+                    url: "http://proxied.test/head".to_owned(),
+                    status: 200,
+                    status_text: "OK",
+                    response_headers: vec![("Content-Type", "text/html".to_owned())],
+                    extra_info: ExtraInfo::Absent,
+                };
+                let mut document_continued = false;
+                let mut isolated = false;
+                let ((), (), ()) = tokio::join!(
+                    async {
+                        let opened = open(
+                            &driver,
+                            &mut document_continued,
+                            &mut isolated,
+                            &sender,
+                            &request,
+                        )
+                        .await
+                        .expect("open must pause at head");
+                        let Opened::Paused { pending, .. } = opened else {
+                            panic!("expected Opened::Paused");
+                        };
+                        pending.abort(&driver).await;
+                        drop(driver);
+                    },
+                    async {
+                        loop {
+                            let cmd = played.command().await;
+                            match cmd["method"].as_str().unwrap_or_default() {
+                                "Page.navigate" => {
+                                    played
+                                        .send(&[
+                                            replay::answer(
+                                                &cmd,
+                                                json!({ "frameId": replay::FRAME, "loaderId": "l3" }),
+                                            ),
+                                            request_paused_event(
+                                                "pause-head-req",
+                                                "net-head",
+                                                "http://proxied.test/head",
+                                            ),
+                                        ])
+                                        .await;
+                                }
+                                "Fetch.continueRequest" => {
+                                    played
+                                        .send(&[
+                                            replay::answer(&cmd, json!({})),
+                                            response_paused_event("pause-head-resp", "net-head", &ok_hop),
+                                        ])
+                                        .await;
+                                }
+                                "Fetch.failRequest" => {
+                                    played.send(&[replay::answer(&cmd, json!({}))]).await;
+                                    break;
+                                }
+                                _ => {
+                                    played.send(&[replay::answer(&cmd, json!({}))]).await;
+                                }
+                            }
+                        }
+                        played.hold().await;
+                    },
+                    async {
+                        let _ = tokio::join!(conn_driver.run(), reading);
+                    },
+                );
+                let slot = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    proxy.permit(),
+                )
+                .await
+                .expect("PendingBody::abort must release concurrency: 1 proxy slot")
+                .expect("proxy permit must succeed");
+                drop(slot);
+
+                // 2. Ordinary grant on hop 1 -> 302 redirect -> inject IoFault::Full before
+                //    hop 2 -> hop 2 withheld unsent with `run_state_unavailable`.
+                let ((connection, conn_driver), played) = replay::connected();
+                let driver = PageDriver::played(connection).with_proxy(Arc::clone(&proxy));
+                let reading = driver.reading(None);
+                let session = session_side();
+                let held = hold_page(&PageId("page-bf-take".to_owned()), &session);
+                let sender = held.engine_requests().expect("engine requests");
+                let request = Request {
+                    url: "http://proxied.test/hop1",
+                    method: None,
+                    headers: None,
+                    post_data: None,
+                    max_redirects: 5,
+                    option: "fetch.redirect.max",
+                    limits: Limits::default(),
+                    read: BodyRead::Whole,
+                    placeholders: None,
+                    observer: None,
+                };
+                let hop1 = ScriptedHop {
+                    url: "http://proxied.test/hop1".to_owned(),
+                    status: 302,
+                    status_text: "Found",
+                    response_headers: vec![("Location", "http://proxied.test/hop2".to_owned())],
+                    extra_info: ExtraInfo::Absent,
+                };
+                let mut document_continued = false;
+                let (take_res, (), ()) = tokio::join!(
+                    async {
+                        let res = send(&driver, &mut document_continued, &sender, &request).await;
+                        drop(driver);
+                        res
+                    },
+                    async {
+                        let _ = play_redirect_to_withheld_hop(
+                            played,
+                            "net-take",
+                            "l4",
+                            &hop1,
+                            "http://proxied.test/hop2",
+                            || vfs.fail_at(vfs.operations(), IoFault::Full),
+                        )
+                        .await;
+                    },
+                    async {
+                        let _ = tokio::join!(conn_driver.run(), reading);
+                    },
+                );
+                let err = take_res
+                    .err()
+                    .expect("hop 2 must be withheld on permit-take failure");
+                assert_eq!(err.code(), RUN_STATE_UNAVAILABLE.name);
+                assert!(!err.retryable());
+            };
+
+            tokio::select! {
+                biased;
+                () = run_case => {}
+                () = &mut engine => panic!("engine ended before test"),
+            }
+            store_owner.stop().await;
+            drop(live);
+            engine.await;
+        });
     }
 }

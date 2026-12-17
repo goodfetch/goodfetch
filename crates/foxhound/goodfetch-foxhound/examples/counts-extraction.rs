@@ -118,7 +118,8 @@ use goodfetch_engine::transport::{self, ConnectionWriter, Network};
 use goodfetch_engine::{Channel, Dependencies, Engine, Identity};
 use goodfetch_fetch_tier::{Body, FetchTiers, Hop, Reuse, Sending, Sent, Transport};
 use goodfetch_protocol::catalog::Product;
-use goodfetch_protocol::connection::ProductVersion;
+use goodfetch_protocol::connection::{ProductVersion, Surface};
+use goodfetch_test_client::Hello;
 use goodfetch_test_support::callgrind;
 use scenarios::{AfterStart, Driven, Navigation, Plant, drive};
 use serde_json::{Map, Value, json};
@@ -546,17 +547,7 @@ fn crawl_pdf_documents(planted: Option<&str>) -> CountedWork {
     let engine = Engine::new(identity, &composition)
         .expect("invariant: one handler each")
         .with_metrics(metrics);
-    let deps = Dependencies {
-        environment: std::collections::BTreeMap::new(),
-        keychain: goodfetch_engine::secrets::Keychain::absent(),
-        home: Home::new(home.path().to_owned()),
-        clock: Clock::paused(std::time::UNIX_EPOCH),
-        entropy: Entropy::seeded(0),
-        blocking: BlockingPolicy::Inline,
-        run_state_location: RunStateLocation::PerMajor,
-        run_state: RunStateOptions::default(),
-        politeness: PolitenessOptions::default(),
-    };
+    let home_path = home.path().to_owned();
     let mut seeds: Vec<Value> = (1..=PDF_DOCUMENT_COUNT)
         .map(|idx| json!({ "url": format!("http://{HOST}/pdfs/doc-{idx}.pdf"), "label": "pdf" }))
         .collect();
@@ -578,8 +569,10 @@ fn crawl_pdf_documents(planted: Option<&str>) -> CountedWork {
             },
             "datasets": [],
             "settings": {
+                "crawl": { "handler": { "concurrency": 1 } },
                 "fetch": { "tier": "http" },
                 "politeness": { "domain": { "delay": 0 } },
+                "site_preferences": { "respect_robots_txt": false },
                 "network": { "resolve": { HOST: ["127.0.0.1"] } },
                 "egress": { "private_ranges": [HOST] }
             }
@@ -587,6 +580,17 @@ fn crawl_pdf_documents(planted: Option<&str>) -> CountedWork {
     });
 
     let handled = goodfetch_test_support::runtime().block_on(async move {
+        let deps = Dependencies {
+            environment: std::collections::BTreeMap::new(),
+            keychain: goodfetch_engine::secrets::Keychain::absent(),
+            home: Home::new(home_path),
+            clock: Clock::paused(std::time::UNIX_EPOCH),
+            entropy: Entropy::seeded(0),
+            blocking: BlockingPolicy::Inline,
+            run_state_location: RunStateLocation::PerMajor,
+            run_state: RunStateOptions::default(),
+            politeness: PolitenessOptions::default(),
+        };
         let (network, dialer) = transport::in_memory();
         let client = async move {
             let (reader, mut writer) = dialer
@@ -604,19 +608,15 @@ fn crawl_pdf_documents(planted: Option<&str>) -> CountedWork {
                     .expect("invariant: in-memory stream");
                 writer.flush().await.expect("invariant: in-memory stream");
             }
-            send_json(
-                &mut writer,
-                &json!({
-                    "jsonrpc": "2.0",
-                    "id": "hello",
-                    "method": "hello",
-                    "params": {
-                        "protocol_version": { "major": 0, "minor": 1 },
-                        "client": { "name": "counts-extraction", "version": "0.0.0" }
-                    }
-                }),
-            )
-            .await;
+            let hello = Hello::needing(Product::Foxhound)
+                .id("hello")
+                .surface(Surface::Rust)
+                .with(|params| {
+                    params.product_version =
+                        ProductVersion::parse("1.4.0").expect("invariant: 1.4.0 is valid");
+                })
+                .message();
+            send_json(&mut writer, &hello).await;
             send_json(&mut writer, &start_call).await;
             let mut next_call_id = 1_u64;
             let mut handled_pdfs = 0_usize;
@@ -746,6 +746,10 @@ fn crawl_pdf_documents(planted: Option<&str>) -> CountedWork {
                             .await;
                         }
                     }
+                    continue;
+                }
+                if msg["id"] == "hello" {
+                    assert!(msg.get("result").is_some(), "hello failed: {msg}");
                     continue;
                 }
                 if msg["id"] == "start" {

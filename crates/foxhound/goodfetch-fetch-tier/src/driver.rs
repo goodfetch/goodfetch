@@ -992,6 +992,25 @@ fn unaccepted_fetched(
     }
 }
 
+/// Attaches [`CutResponseHead`] metadata when a retryable status (`429`,
+/// `502`, `503`, `504`) terminates with `response_truncated`.
+fn attach_cut_response_head(error: CallError, hop: &Hop, sent: &Sent) -> FetchFailure {
+    let mut failure = FetchFailure::from(error);
+    if failure.error().code() == RESPONSE_TRUNCATED.name
+        && matches!(sent.status, 429 | 502 | 503 | 504)
+    {
+        failure = failure.with_cut_head(CutResponseHead {
+            url: hop.url.to_string(),
+            status: sent.status,
+            retry_after: sent.headers.get("retry-after").map(str::to_owned),
+            date: sent.headers.get("date").map(str::to_owned),
+            proxy_status: sent.headers.get("proxy-status").map(str::to_owned),
+            forwarded: sent.forwarded,
+        });
+    }
+    failure
+}
+
 /// [`fetch`] under `options`: connection reuse, an `own` document, and a
 /// `keep` cap as [`fetch_with`] says.
 async fn fetch_on(
@@ -1052,22 +1071,7 @@ async fn fetch_on(
         let mut own_read = own.zip(declared.as_deref()).and_then(OwnRead::of);
         let read = read_body(&mut *sent.body, hop, answered, (reading, own_read.as_mut()))
             .await
-            .map_err(|error| {
-                let mut failure = FetchFailure::from(error);
-                if failure.error().code() == RESPONSE_TRUNCATED.name
-                    && matches!(sent.status, 429 | 502 | 503 | 504)
-                {
-                    failure = failure.with_cut_head(CutResponseHead {
-                        url: hop.url.to_string(),
-                        status: sent.status,
-                        retry_after: sent.headers.get("retry-after").map(str::to_owned),
-                        date: sent.headers.get("date").map(str::to_owned),
-                        proxy_status: sent.headers.get("proxy-status").map(str::to_owned),
-                        forwarded: sent.forwarded,
-                    });
-                }
-                failure
-            })?;
+            .map_err(|error| attach_cut_response_head(error, hop, &sent))?;
         let body = match read {
             Read::Whole(body) => body,
             Read::Refused(refused) => {

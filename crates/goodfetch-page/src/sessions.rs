@@ -1740,6 +1740,13 @@ impl EnginePage {
         (&self.driver, &mut self.document_continued)
     }
 
+    /// Shares `other`'s permit-wait tracker with this engine page's driver so
+    /// verification permit waits also suspend `other`'s navigation deadline
+    /// (ADR 0093, #4914).
+    pub(crate) fn share_waits_of(&mut self, other: &PageDriver) {
+        self.driver.share_waits_of(other);
+    }
+
     /// Its driver, document-continued flag, and whether `isolate_opening` has
     /// already run on this kept hop page (ADR 0143; #3266).
     pub(crate) fn hop_fetch_parts(&mut self) -> (&PageDriver, &mut bool, &mut bool) {

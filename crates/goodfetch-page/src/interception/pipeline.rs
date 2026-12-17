@@ -3118,18 +3118,31 @@ impl PageContext {
                     status,
                     body,
                 };
+                let was_waiting = self.driver.navigation_waits();
                 match refetch.verify(expected, &self.state.engine_requests).await {
                     CharsetVerification::Whole => CharsetBodyCheck::Whole,
+                    CharsetVerification::Abandoned => {
+                        self.fail(paused.id(), AbortReason::Aborted).await;
+                        CharsetBodyCheck::Failed
+                    }
                     CharsetVerification::Cut { received, expected } => {
-                        self.fail_navigation(
-                            paused,
-                            crate::errors::truncated(paused.url(), received, expected),
-                        )
-                        .await;
+                        if was_waiting && !self.driver.navigation_waits() {
+                            self.fail(paused.id(), AbortReason::Aborted).await;
+                        } else {
+                            self.fail_navigation(
+                                paused,
+                                crate::errors::truncated(paused.url(), received, expected),
+                            )
+                            .await;
+                        }
                         CharsetBodyCheck::Cut
                     }
                     CharsetVerification::Failed(error) => {
-                        self.fail_navigation(paused, error).await;
+                        if was_waiting && !self.driver.navigation_waits() {
+                            self.fail(paused.id(), AbortReason::Aborted).await;
+                        } else {
+                            self.fail_navigation(paused, error).await;
+                        }
                         CharsetBodyCheck::Failed
                     }
                 }

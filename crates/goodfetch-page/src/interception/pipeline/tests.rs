@@ -2864,7 +2864,7 @@ fn verify_charset_body_passes_expected_and_withholds_fulfill_cache_and_recording
         };
 
         let run_case = async {
-            let _waiting = driver.navigation_waiting();
+            let _waiting = driver.navigation_waiting(None);
             let paused = send_paused(
                 &cdp,
                 &mut played,
@@ -3478,7 +3478,7 @@ fn proxy_permit_take_failure_and_cancellation_contrast_ordinary_grant() {
     });
 }
 
-/// When a navigation call is waiting (`driver.navigation_waiting()`, as in
+/// When a navigation call is waiting (`driver.navigation_waiting(None)`, as in
 /// `page.goto`), a withheld mandatory proxy Permit leaves `run_state_unavailable`
 /// on the page's failure slot (for `PageInterception::take_failure`) without
 /// emitting a duplicate Run outcome on `Network.loadingFailed`, and cancelling
@@ -3567,7 +3567,7 @@ fn proxy_permit_waiting_navigation_leaves_failure_and_cancellation_through_inter
                 // 1. Active navigation call (`waiting == true`): withheld hop leaves
                 //    `run_state_unavailable` on `state.failure` (read by `take_failure`)
                 //    and does not record a separate non-reply Run outcome.
-                let _waiting = driver.navigation_waiting();
+                let _waiting = driver.navigation_waiting(None);
                 let req1 = send_paused(
                     &cdp,
                     &mut played,
@@ -3774,7 +3774,7 @@ fn proxy_permit_service_worker_carried_navigation_withholds_without_gate() {
         let sw_cdp = CdpPage::of(&sw_driver);
 
         let run_case = async {
-            let _waiting = page_driver.navigation_waiting();
+            let _waiting = page_driver.navigation_waiting(None);
             page_state.navigation.started("http://proxied.test/sw-nav");
             let paused = send_paused(
                 &sw_cdp,
@@ -4163,7 +4163,7 @@ fn proxy_permit_sw_carried_redirects_withhold_and_release() {
         let (mut fx_open, mut page_conn_1, mut sw_conn_1) =
             build_sw_carried_fixture(&live, &open_proxy, "page-sw-open", "s-sw-open");
         let case_open = async {
-            let _waiting = fx_open.page_driver.navigation_waiting();
+            let _waiting = fx_open.page_driver.navigation_waiting(None);
             fx_open
                 .page_state
                 .navigation
@@ -4268,7 +4268,7 @@ fn proxy_permit_sw_carried_redirects_withhold_and_release() {
         let (mut fx_take, mut page_conn_2, mut sw_conn_2) =
             build_sw_carried_fixture(&live, &take_proxy, "page-sw-take", "s-sw-take");
         let case_take = async {
-            let _waiting = fx_take.page_driver.navigation_waiting();
+            let _waiting = fx_take.page_driver.navigation_waiting(None);
             fx_take
                 .page_state
                 .navigation
@@ -4498,7 +4498,7 @@ fn proxy_permit_sw_carried_error_close_and_route_fetch_release() {
             let (mut fx, mut page_conn, mut sw_conn) =
                 build_sw_carried_fixture(&live, &proxy, "page-sw-rel", "s-sw-rel");
             let case_sw = async {
-                let _waiting = fx.page_driver.navigation_waiting();
+                let _waiting = fx.page_driver.navigation_waiting(None);
 
                 // 1. NIT 1: `!paused.responded()` (responseErrorReason) releases permit immediately.
                 fx.page_state.navigation.started("http://proxied.test/err");
@@ -4638,7 +4638,7 @@ fn proxy_permit_sw_carried_error_close_and_route_fetch_release() {
                 let p_ctx = page_context(&live, &p_driver, &p_events, p_cell.subscribe(), None);
                 let p_cdp = CdpPage::of(&p_driver);
                 let nit4_case = async {
-                    let _w = p_driver.navigation_waiting();
+                    let _w = p_driver.navigation_waiting(None);
                     let no_net = send_paused(
                         &p_cdp,
                         &mut p_played,
@@ -4808,7 +4808,7 @@ fn proxy_permit_sw_carried_route_override_fulfill_and_abort() {
         let (mut fx_open, mut page_conn_open, mut sw_conn_open) =
             build_sw_carried_fixture(&live, &open_proxy, "page-sw-r3-open", "s-sw-r3-open");
         let case_open = async {
-            let _waiting = fx_open.page_driver.navigation_waiting();
+            let _waiting = fx_open.page_driver.navigation_waiting(None);
             let route_id = RouteId("route-sw-r3".to_owned());
 
             // 1. B1: `route.continue({ url })` rewriting direct -> proxied still matches
@@ -5040,7 +5040,7 @@ fn proxy_permit_sw_carried_route_override_fulfill_and_abort() {
         let (mut fx_vfs, mut page_conn_vfs, mut sw_conn_vfs) =
             build_sw_carried_fixture(&live, &vfs_proxy, "page-sw-r3-vfs", "s-sw-r3-vfs");
         let case_vfs = async {
-            let _waiting = fx_vfs.page_driver.navigation_waiting();
+            let _waiting = fx_vfs.page_driver.navigation_waiting(None);
             let route_id = RouteId("route-sw-r3-vfs".to_owned());
 
             // 3a. NIT 2: `route.fetch(200)` -> `route.abort()` releases concurrency: 1 permit.

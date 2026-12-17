@@ -1514,6 +1514,10 @@ pub(crate) enum CharsetVerification {
     /// The second GET failed before finishing (lease ended, limit reached, or
     /// network failure).
     Failed(CallError),
+    /// The originating navigation was cancelled, timed out, or superseded
+    /// before verification finished; withhold the paused response without
+    /// storing a stale refusal for a later call (#4914).
+    Abandoned,
 }
 
 /// What the first intercepted response delivered on the charset path, which
@@ -1602,12 +1606,19 @@ impl EngineRequests {
         self.caching.as_ref()
     }
 
-    /// The same steps with Response cache and recording detached, so a charset
-    /// verification GET checks the live wire without double-storing (#1783).
+    /// The same steps with Response cache and `mode: "record"` capture
+    /// detached while preserving strict `mode: "replay"` recording
+    /// restrictions, so a charset verification GET checks loopback-mapped
+    /// hosts live without double-storing and refuses any redirect hop to a
+    /// replay-restricted URL unsent (#1783, #4914).
     #[must_use]
-    pub(crate) fn without_caching(&self) -> Self {
+    pub(crate) fn without_cache_and_capture(&self) -> Self {
         let mut copy = self.clone();
-        copy.caching = None;
+        copy.caching = self
+            .caching
+            .as_ref()
+            .filter(|caching| caching.replaying() && !caching.recording())
+            .cloned();
         copy
     }
 

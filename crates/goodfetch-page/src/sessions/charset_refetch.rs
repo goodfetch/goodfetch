@@ -26,7 +26,7 @@ use goodfetch_engine::response_limits::Limits;
 use goodfetch_engine::retry_after::{self, RetryAfter};
 use goodfetch_engine::run::{limit_not_understood, limit_reached, state_unavailable};
 use goodfetch_protocol::block::BlockCause;
-use goodfetch_protocol::connection::{CancelledBy, ClosedValue};
+use goodfetch_protocol::connection::{CancelledBy, ClosedValue, WaitedFor};
 use goodfetch_protocol::page::{
     BLOCKED, BlockedDetails, NAVIGATION_FAILED, NavigationFailedDetails, PageId, PageResponse,
     SessionId,
@@ -37,10 +37,8 @@ use tokio::sync::watch;
 use super::{EngineWork, Session};
 use crate::browser_fetch::{self, Body, Fetched};
 use crate::browser_run::BrowserRun;
-use crate::cdp::driver::{Lost, PageDriver};
-use crate::errors::{
-    browser_crashed, cancelled, events_lost, page_closed, renderer_crashed, run_stopped,
-};
+use crate::cdp::driver::{Lost, NavigationGuard, PageDriver};
+use crate::errors::{browser_crashed, cancelled, events_lost, renderer_crashed, run_stopped};
 use crate::interception::{CharsetExpected, CharsetRefetch, CharsetVerification, EngineRequests};
 use crate::proxy::{PROXY_STATUS, Party, SessionProxy, party, proxy_error};
 
@@ -68,6 +66,14 @@ pub(super) struct Refetcher {
     session: SessionId,
     driver: PageDriver,
     run: Arc<BrowserRun>,
+}
+
+/// Outcome of [`Refetcher::send_verification`], distinguishing an abandoned
+/// originating navigation from a verification failure that still belongs to
+/// the active call.
+enum SendOutcome {
+    Finished(Result<Fetched, CallError>),
+    Abandoned,
 }
 
 impl Refetcher {
@@ -116,18 +122,64 @@ impl Refetcher {
         expected: CharsetExpected<'_>,
         steps: &EngineRequests,
         sent_any_hop: &AtomicBool,
-    ) -> Result<Fetched, CallError> {
+        nav: &mut NavigationGuard,
+    ) -> SendOutcome {
+        let open_started = self.run.identity.clock().now();
+        let open_remaining = self.driver.remaining_navigation_deadline();
+        let open_page = async {
+            match open_remaining.as_ref() {
+                Some(rem) => self
+                    .driver
+                    .having_spent(rem.spent)
+                    .within(
+                        Some(&rem.deadline),
+                        WaitedFor::BROWSER_ANSWER,
+                        open.open_engine_page(value, EngineWork::ArrivingDocument),
+                    )
+                    .await
+                    .and_then(|res| res),
+                None => {
+                    open.open_engine_page(value, EngineWork::ArrivingDocument)
+                        .await
+                }
+            }
+        };
         let mut engine_page = tokio::select! {
             biased;
             () = self.run.identity.owner().cancelled() => {
-                return Err(run_stopped(&self.run.identity));
+                return SendOutcome::Finished(Err(run_stopped(&self.run.identity)));
             }
             lost = self.driver.lost() => {
-                return Err(lost_error(lost, &self.page_id.borrow(), &self.session));
+                return SendOutcome::Finished(Err(lost_error(
+                    lost,
+                    &self.page_id.borrow(),
+                    &self.session,
+                )));
             }
-            page = open.open_engine_page(value, EngineWork::ArrivingDocument) => page?,
+            () = nav.ended() => {
+                return SendOutcome::Abandoned;
+            }
+            page = open_page => match page {
+                Ok(page) => page,
+                Err(error) => return SendOutcome::Finished(Err(error)),
+            },
         };
         drop(open);
+        engine_page.share_waits_of(&self.driver);
+        let remaining = if nav.was_waiting() {
+            self.driver.remaining_navigation_deadline()
+        } else {
+            let open_elapsed = self
+                .run
+                .identity
+                .clock()
+                .now()
+                .saturating_duration_since(open_started);
+            open_remaining.map(|mut rem| {
+                rem.spent = rem.spent.saturating_add(open_elapsed);
+                rem
+            })
+        };
         let request = browser_fetch::Request {
             url: expected.url,
             method: None,
@@ -140,23 +192,36 @@ impl Refetcher {
             placeholders: None,
             observer: None,
         };
-        let without_cache = steps.without_caching();
+        let without_cache = steps.without_cache_and_capture();
         let (driver, document_continued) = engine_page.fetch_parts();
+        let (spent, deadline) = match remaining.as_ref() {
+            Some(rem) => (rem.spent, Some(&rem.deadline)),
+            None => (std::time::Duration::ZERO, None),
+        };
+        let bounded_driver = driver.having_spent(spent);
         let fetched = tokio::select! {
             biased;
             () = self.run.identity.owner().cancelled() => {
-                Err(run_stopped(&self.run.identity))
+                SendOutcome::Finished(Err(run_stopped(&self.run.identity)))
             }
             lost = self.driver.lost() => {
-                Err(lost_error(lost, &self.page_id.borrow(), &self.session))
+                SendOutcome::Finished(Err(lost_error(
+                    lost,
+                    &self.page_id.borrow(),
+                    &self.session,
+                )))
+            }
+            () = nav.ended() => {
+                SendOutcome::Abandoned
             }
             outcome = browser_fetch::send_tracking(
-                driver,
+                &bounded_driver,
                 document_continued,
                 &without_cache,
                 &request,
                 sent_any_hop,
-            ) => outcome,
+                deadline,
+            ) => SendOutcome::Finished(outcome),
         };
         engine_page.close().await;
         fetched
@@ -167,26 +232,59 @@ impl Refetcher {
         expected: CharsetExpected<'_>,
         steps: &EngineRequests,
     ) -> CharsetVerification {
+        let mut nav = self.driver.watch_navigation();
         if self.run.identity.owner().is_cancelled() {
             return CharsetVerification::Failed(run_stopped(&self.run.identity));
         }
         if self.driver.is_lost() {
-            return CharsetVerification::Failed(page_closed(&self.page_id.borrow()));
+            return CharsetVerification::Failed(lost_error(
+                self.driver.lost().await,
+                &self.page_id.borrow(),
+                &self.session,
+            ));
+        }
+        if nav.has_ended() {
+            return CharsetVerification::Abandoned;
         }
         let value = self.driver.value();
         if let Err(error) = super::lease_holds(&value) {
             return CharsetVerification::Failed(error);
         }
+        if let Some(remaining) = self.driver.remaining_navigation_deadline()
+            && remaining.left().is_zero()
+        {
+            return CharsetVerification::Failed(
+                remaining
+                    .deadline
+                    .exceeded(WaitedFor::RESPONSE, remaining.deadline.duration()),
+            );
+        }
         let Some(open) = self.open.upgrade() else {
             return CharsetVerification::Failed(Session::closed_error(&self.session));
         };
-        let reservation = match self.reserve_request().await {
-            Ok(reservation) => reservation,
-            Err(error) => return CharsetVerification::Failed(error),
+        let reservation = tokio::select! {
+            biased;
+            () = self.run.identity.owner().cancelled() => {
+                return CharsetVerification::Failed(run_stopped(&self.run.identity));
+            }
+            lost = self.driver.lost() => {
+                return CharsetVerification::Failed(lost_error(
+                    lost,
+                    &self.page_id.borrow(),
+                    &self.session,
+                ));
+            }
+            () = nav.ended() => {
+                return CharsetVerification::Abandoned;
+            }
+            reserved = self.reserve_request() => match reserved {
+                Ok(reservation) => reservation,
+                Err(error) => return CharsetVerification::Failed(error),
+            },
         };
         let sent_any_hop = AtomicBool::new(false);
-        let fetched = self
-            .send_verification(open, &value, expected, steps, &sent_any_hop)
+        let outcome = self
+            .send_verification(open, &value, expected, steps, &sent_any_hop, &mut nav)
             .await;
         let sent = sent_any_hop.load(Ordering::Acquire);
         if sent {
@@ -197,14 +295,15 @@ impl Refetcher {
                 .count(Row::CharsetRefetches);
         }
         let _ = self.run.charging.settle(reservation, u64::from(sent)).await;
-        match fetched {
-            Ok(fetched) => judge_verification(
+        match outcome {
+            SendOutcome::Abandoned => CharsetVerification::Abandoned,
+            SendOutcome::Finished(Ok(fetched)) => judge_verification(
                 self.driver.proxy(),
                 self.run.identity.clock().wall(),
                 expected,
                 fetched,
             ),
-            Err(error) => CharsetVerification::Failed(error),
+            SendOutcome::Finished(Err(error)) => CharsetVerification::Failed(error),
         }
     }
 }
@@ -239,6 +338,15 @@ fn judge_verification(
     match fetched.body {
         Body::Cut { received, expected } => CharsetVerification::Cut { received, expected },
         Body::Whole(bytes) => {
+            if fetched.response.url == expected.url
+                && fetched.response.status == expected.status
+                && bytes.as_slice() == expected.body
+            {
+                return CharsetVerification::Whole;
+            }
+            if fetched.response.status == 429 {
+                return CharsetVerification::Failed(rate_limited(&fetched.response, received));
+            }
             if fetched.response.url != expected.url {
                 return CharsetVerification::Failed(mismatch_error(
                     expected.url,
@@ -259,19 +367,16 @@ fn judge_verification(
                     ),
                 ));
             }
-            if bytes.as_slice() != expected.body {
-                return CharsetVerification::Failed(mismatch_error(
+            CharsetVerification::Failed(mismatch_error(
+                expected.url,
+                BODY_MISMATCH,
+                format!(
+                    "charset verification for {} returned different decoded bytes ({} bytes vs original {} bytes)",
                     expected.url,
-                    BODY_MISMATCH,
-                    format!(
-                        "charset verification for {} returned different decoded bytes ({} bytes vs original {} bytes)",
-                        expected.url,
-                        bytes.len(),
-                        expected.body.len()
-                    ),
-                ));
-            }
-            CharsetVerification::Whole
+                    bytes.len(),
+                    expected.body.len()
+                ),
+            ))
         }
     }
 }
@@ -535,5 +640,59 @@ mod tests {
                 expected: None
             }
         ));
+    }
+
+    #[test]
+    fn judge_verification_preserves_429_when_expected_is_429() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let expected = CharsetExpected {
+            url: "https://site.test/doc",
+            status: 429,
+            body: b"rate limited req-a",
+        };
+        let same = judge_verification(
+            None,
+            now,
+            expected,
+            fetched_response(
+                "https://site.test/doc",
+                429,
+                &[("retry-after", "45")],
+                Body::Whole(b"rate limited req-a".to_vec()),
+            ),
+        );
+        assert!(matches!(same, CharsetVerification::Whole));
+
+        let dynamic = judge_verification(
+            None,
+            now,
+            expected,
+            fetched_response(
+                "https://site.test/doc",
+                429,
+                &[("retry-after", "45")],
+                Body::Whole(b"rate limited req-b".to_vec()),
+            ),
+        );
+        let CharsetVerification::Failed(error) = dynamic else {
+            panic!("429 verifier with dynamic body must fail with blocked rate_limit");
+        };
+        assert_eq!(error.code(), BLOCKED.name);
+        let details = error.details().expect("blocked details");
+        assert_eq!(
+            details.get("cause").and_then(serde_json::Value::as_str),
+            Some("rate_limit")
+        );
+        assert_eq!(
+            details.get("status").and_then(serde_json::Value::as_u64),
+            Some(429)
+        );
+        assert!(
+            details
+                .get("retry_after")
+                .and_then(serde_json::Value::as_str)
+                .is_some(),
+            "dynamic 429 verifier must keep Retry-After: {details:?}"
+        );
     }
 }

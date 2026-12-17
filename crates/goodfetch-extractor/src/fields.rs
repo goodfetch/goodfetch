@@ -495,7 +495,11 @@ fn read_one(
         anchor: None,
     };
     let mut text = match (&field.attribute, form) {
-        (Some(attribute), _) if URL_ATTRIBUTES.contains(&attribute.as_str()) => {
+        (Some(attribute), _)
+            if URL_ATTRIBUTES
+                .iter()
+                .any(|url_attr| url_attr.eq_ignore_ascii_case(attribute)) =>
+        {
             resolved(&raw, base_url)
         }
         (None, Form::Printed) => collapsed(&raw),
@@ -641,9 +645,10 @@ fn text_of(field: &ValueField, element: &FieldElement) -> Option<(String, Form)>
             .map(|(_, value)| value.clone())
     };
     let machine_readable = |name: &str| {
-        MACHINE_READABLE
-            .iter()
-            .any(|(tag, readable)| *readable == name && tag.is_none_or(|tag| tag == element.tag))
+        MACHINE_READABLE.iter().any(|(tag, readable)| {
+            readable.eq_ignore_ascii_case(name)
+                && tag.is_none_or(|tag| tag.eq_ignore_ascii_case(&element.tag))
+        })
     };
     if let Some(name) = &field.attribute {
         let form = if machine_readable(name) {

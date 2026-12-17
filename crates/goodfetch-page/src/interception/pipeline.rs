@@ -979,7 +979,12 @@ impl PageContext {
                     *lock(&self.document) = Arc::from(held.url());
                 }
                 self.arm_fulfilled_carried_redirect(held, stage, &fulfillment);
-                self.note_routed_document_date(held, &fulfillment).await;
+                self.note_routed_document_date(
+                    held,
+                    &fulfillment,
+                    matches!(stage, Stage::Fetched { .. }),
+                )
+                .await;
                 self.fulfill(&id, fulfillment).await;
                 (Ok(Reply::Answered), Some(Routed::Ended))
             }
@@ -1450,7 +1455,13 @@ impl PageContext {
                 // Step 5: the Response cache and a replaying Run's Response
                 // recording, before the gate and the proxy, since a response
                 // served here sends no request. Secret-bearing requests bypass
-                // the Response cache.
+                // the Response cache. Reset any observation left by a prior
+                // cached/recorded redirect hop before this hop goes live or
+                // consults the cache.
+                if held.navigation {
+                    self.state
+                        .note_navigation_observation(super::NavigationObservation::Live);
+                }
                 if !fetch
                     && own_secrets.is_none()
                     && self.served_from_cache(held, &mut command).await?

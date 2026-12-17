@@ -584,6 +584,10 @@ pub trait BrowserPages: Send + Sync {
     /// The original observation time of `page_id`'s current document, if
     /// known (for localized date/date-time field evidence; ADR 0123); `None`
     /// when unavailable or once the page closed.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future loses only what it reads.
     fn observed_at<'a>(
         &'a self,
         _page_id: &'a PageId,

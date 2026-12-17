@@ -69,7 +69,7 @@ test("starts an offline test engine", async () => {
 
 ### Replaying localized fields
 
-When replaying a recorded page under any wall clock, `page.read` and committed Record `provenance.value_transforms` keep the entry's original observation timestamp (`WARC-Date` or HTTP `Date`) as `anchor` on localized `date` and `date_time` transforms instead of the replay wall clock, and omit `anchor` for invariant machine values (`<time datetime>`, `<data value>`, `content`) or recordings without a timestamp; commit time and Response cache origin never fabricate missing observation evidence:
+When replaying a recorded page under any wall clock, `page.read` (and, in Foxhound, committed Record `provenance.value_transforms`) keeps the entry's original observation timestamp (`WARC-Date` or HTTP `Date`) as `anchor` on localized `date` and `date_time` Value transforms instead of the replay wall clock, and omits `anchor` for invariant machine values (`<time datetime>`, `<data value>`, `content`) or recordings without a timestamp; commit time and Response cache origin never fabricate missing observation evidence:
 
 ```ts no_run
 import { TestEngine } from "@goodfetch/collie/testing";

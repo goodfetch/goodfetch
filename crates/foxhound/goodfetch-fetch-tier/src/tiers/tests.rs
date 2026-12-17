@@ -3411,6 +3411,49 @@ async fn fetch_tiers_open_served_preserves_non_document_redirects_and_saved_resp
         resp_saved.headers.get("x-dup").map(String::as_str),
         Some("v1, v2")
     );
+    assert_eq!(
+        fx.tiers.served.open_for_fields(&page_saved).unwrap().2,
+        None,
+        "undated inline SavedResponse must leave observed_at None"
+    );
+
+    // 4. Inline SavedResponse with HTTP Date header keeps observed_at on HTTP tier (browser parity).
+    let expected_date = goodfetch_engine::response_recording::http_date_from_headers(&[(
+        "Date".to_owned(),
+        "Sat, 10 Jan 2026 08:30:00 GMT".to_owned(),
+    )])
+    .expect("valid HTTP Date");
+    let ho_dated = fx.hand_over("req-saved-dated", true, ContentTypes::default());
+    let _g_dated = fx.tiers.attempt_pages(Arc::clone(&ho_dated));
+    let page_dated = fx
+        .tiers
+        .serve_saved(
+            &fx.http,
+            &fx.live.browser,
+            &fx.choice,
+            &ho_dated,
+            Url::parse("http://shop.test/saved-dated").unwrap(),
+            200,
+            vec![
+                (
+                    "Content-Type".to_owned(),
+                    "text/html; charset=utf-8".to_owned(),
+                ),
+                (
+                    "Date".to_owned(),
+                    "Sat, 10 Jan 2026 08:30:00 GMT".to_owned(),
+                ),
+            ],
+            Bytes::from_static(b"<html><body><main>Dated body</main></body></html>"),
+            None,
+        )
+        .await
+        .expect("serve_saved dated");
+    assert_eq!(
+        fx.tiers.served.open_for_fields(&page_dated).unwrap().2,
+        Some(expected_date),
+        "inline SavedResponse with HTTP Date header must set observed_at on HTTP tier"
+    );
 
     fx.live.finish().await;
 }

@@ -621,7 +621,7 @@ impl FetchTiers {
                 fetched_at,
                 ..
             }) => Some(fetched_at),
-            None => None,
+            None => goodfetch_engine::response_recording::http_date_from_headers(&headers),
         };
         let fetched = crate::driver::Fetched {
             url,

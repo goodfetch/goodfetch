@@ -159,6 +159,7 @@ impl Pages {
             Destination::Reload | Destination::Back | Destination::Forward => Destination::Reload,
         };
         let lists_off = page.owner.interception().lists_off();
+        page.owner.interception().clear_navigation_observation();
         let navigated = page
             .life
             .call(
@@ -277,6 +278,7 @@ impl Pages {
         else {
             return Ok(None);
         };
+        super::record_navigation_observation(page);
         self.events(page_id)?.judged(&response.request_id);
         let judging_ctx = judging(page, page_id, again, self.blocks.as_ref());
         let DetectedNavigation {
@@ -323,6 +325,7 @@ impl Pages {
         };
         let deadline = page.driver.navigation_deadline(first.timeout)?;
         let lists_off = page.owner.interception().lists_off();
+        page.owner.interception().clear_navigation_observation();
         let navigated = page
             .life
             .call(

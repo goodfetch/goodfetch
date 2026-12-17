@@ -550,6 +550,7 @@ impl Pages {
                         .await);
                     };
                     *seen_loader = new_loader;
+                    super::record_navigation_observation(page);
                     page_events.judged(&new_response.request_id);
                     if let Some(passed) = self
                         .judge_timed_wait_document(
@@ -815,6 +816,7 @@ impl Pages {
                         Destination::Reload
                     }
                 };
+                page.owner.interception().clear_navigation_observation();
                 let arrived = page
                     .life
                     .call(
@@ -885,6 +887,7 @@ impl Pages {
                 (response, loader, received, read_encoding)
             };
 
+        super::record_navigation_observation(page);
         let judging = arrival::judging(page, page_id, destination, self.blocks.as_ref());
         let DetectedNavigation {
             block,

@@ -700,6 +700,7 @@ impl Pages {
                 .await;
         }
         let reload_target = destination;
+        page.owner.interception().clear_navigation_observation();
         let page_navigation::NavigationArrived {
             arrived,
             read_encoding,
@@ -756,6 +757,7 @@ impl Pages {
         loader: Option<String>,
         read_encoding: bool,
     ) -> Result<Navigated, RejudgeError> {
+        super::record_navigation_observation(page);
         let judging = arrival::judging(page, page_id, destination, self.blocks.as_ref());
         let super::DetectedNavigation {
             block,

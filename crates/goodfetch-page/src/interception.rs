@@ -2518,13 +2518,11 @@ impl PageInterception {
     }
 
     /// Returns the original observation time recorded by interception for the
-    /// last main-frame navigation, resetting it to [`NavigationObservation::Live`].
-    pub(crate) fn take_navigation_observation(&self) -> NavigationObservation {
+    /// current main-frame navigation without clearing it, so post-arrival
+    /// checks and reloads can re-read or replace it consistently (ADR 0123).
+    pub(crate) fn navigation_observation(&self) -> NavigationObservation {
         self.held().map_or(NavigationObservation::Live, |state| {
-            std::mem::replace(
-                &mut *lock(&state.navigation_observation),
-                NavigationObservation::Live,
-            )
+            *lock(&state.navigation_observation)
         })
     }
 

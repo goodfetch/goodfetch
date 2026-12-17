@@ -911,6 +911,139 @@ fn run_direct_page_read_and_caller_push(
     )
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "in-memory integration test runs on deterministic test Clock and Entropy (ADR 0059)"
+)]
+fn run_cancelled_attempt_commits_no_evidence(secret: &str) -> TestEnv {
+    let env = TestEnv::new();
+    env.user_configuration(&format!(
+        "run_state.key_reference = \"env:{KEY_VARIABLE}\"\n"
+    ));
+    let html = transform_failure_html(secret);
+    let tiers = MemorySite::new(move |_| Page::html(html.clone())).tiers();
+    let version = ProductVersion::parse(env!("CARGO_PKG_VERSION")).unwrap();
+    let identity = Identity {
+        product: Product::Foxhound,
+        product_version: version.clone(),
+        channel: Channel::CratesIo,
+    };
+    let composition = goodfetch_foxhound::composition_with(tiers);
+    let engine = Engine::new(identity, &composition).unwrap();
+    let mut environment = BTreeMap::new();
+    environment.insert(
+        std::ffi::OsString::from(KEY_VARIABLE),
+        std::ffi::OsString::from(secret),
+    );
+
+    goodfetch_test_support::runtime().block_on(async {
+        let dependencies = Dependencies {
+            environment,
+            keychain: goodfetch_engine::secrets::Keychain::absent(),
+            home: Home::new(env.home().to_owned()),
+            clock: Clock::paused(env.start_time()),
+            entropy: Entropy::seeded(env.seed()),
+            blocking: BlockingPolicy::Inline,
+            run_state_location: RunStateLocation::PerMajor,
+            run_state: RunStateOptions::default(),
+            politeness: goodfetch_engine::politeness::PolitenessOptions::default(),
+        };
+        let (network, dialer) = transport::in_memory();
+        let (served, ()) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), dependencies),
+            async {
+                let mut client = RpcClient::connect(dialer, version).await;
+                let started = client
+                    .call(
+                        "crawl.start",
+                        &json!({
+                            "run_id": "cancel-4899",
+                            "seeds": [{ "url": "https://shop.test/cancel-me", "label": "item" }],
+                            "datasets": [{ "name": "manual" }],
+                            "labels": { "item": {} },
+                            "settings": {
+                                "fetch": { "tier": "http" },
+                                "politeness": { "domain": { "delay": 0 } },
+                                "crawl": { "handler": { "concurrency": 1 } },
+                                "frontier": { "learning": false },
+                            },
+                        }),
+                    )
+                    .await;
+                assert!(
+                    started.get("result").is_some(),
+                    "crawl.start failed: {started}"
+                );
+                loop {
+                    let line = client.lines.next_line().await.unwrap().unwrap();
+                    let msg: Value = serde_json::from_str(&line).unwrap();
+                    if msg["method"] != "crawl_request.handle" {
+                        continue;
+                    }
+                    let params = &msg["params"];
+                    let pushed = client
+                        .call(
+                            "crawl_request.push",
+                            &json!({
+                                "run_id": "cancel-4899",
+                                "crawl_request_id": params["crawl_request"]["id"],
+                                "lease_epoch": params["lease_epoch"],
+                                "dataset": "manual",
+                                "records": [{ "staged_secret": format!("bad-{secret}") }],
+                            }),
+                        )
+                        .await;
+                    assert!(pushed.get("result").is_some(), "push failed: {pushed}");
+                    break;
+                }
+                client
+                    .send(&json!({
+                        "jsonrpc": "2.0",
+                        "id": "finish-cancel",
+                        "method": "run.finish",
+                        "params": { "run_id": "cancel-4899" },
+                    }))
+                    .await;
+                client
+                    .send(&json!({
+                        "jsonrpc": "2.0",
+                        "method": "$/cancel",
+                        "params": { "id": "finish-cancel" },
+                    }))
+                    .await;
+                let cancelled = loop {
+                    let line = client.lines.next_line().await.unwrap().unwrap();
+                    let msg: Value = serde_json::from_str(&line).unwrap();
+                    if msg["id"].as_str() == Some("finish-cancel") {
+                        break msg;
+                    }
+                };
+                assert_eq!(
+                    cancelled["error"]["data"]["code"],
+                    json!("call_cancelled"),
+                    "explicit $/cancel must answer call_cancelled: {cancelled}"
+                );
+                let aborted = client
+                    .call("run.abort", &json!({ "run_id": "cancel-4899" }))
+                    .await;
+                assert_eq!(
+                    aborted["result"]["lifecycle"],
+                    json!("stopped"),
+                    "run.abort must stop the cancelled crawl: {aborted}"
+                );
+                client.finish_and_close().await;
+            }
+        );
+        served.unwrap();
+    });
+
+    assert!(
+        read_sqlite_rows(&env, "cancel-4899").is_empty(),
+        "cancelled attempt must commit 0 rows"
+    );
+    env
+}
+
 /// Failed Value transforms record ordered attempted steps and reasons without
 /// running steps on absence or conversions after a failed match, mask
 /// sensitive failed inputs before release (`page.read`) and retention
@@ -1009,15 +1142,17 @@ fn failed_value_transforms_preserve_ordered_steps_masking_and_page_read_parity()
         served.unwrap();
         by_ds
     });
+    let cancel_env = run_cancelled_attempt_commits_no_evidence(&secret);
     assert_eq!(
         canaries
             .leaks(&[
                 Output::Path(&HomeLayout::of(env.home()).runs()),
                 Output::Path(&HomeLayout::of(direct_env.home()).runs()),
+                Output::Path(&HomeLayout::of(cancel_env.home()).runs()),
             ])
             .unwrap(),
         Vec::new(),
-        "raw secret must never land anywhere in either Run folder"
+        "raw secret must never land anywhere in any Run folder"
     );
 
     let [rec] = committed_records["items"].as_slice() else {

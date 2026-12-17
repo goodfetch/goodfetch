@@ -5046,3 +5046,384 @@ fn proxy_permit_sw_carried_route_override_fulfill_and_abort() {
         engine.await;
     });
 }
+
+/// Regression for #4900 (B1): during browser-tier WARC replay, routed
+/// `route.fetch()` (`fetch_from_recording`) and `route.fulfill()`
+/// (`note_routed_document_date`) must record the WARC/HTTP observation
+/// timestamp or `Unknown`, never leaving `NavigationObservation::Live` to leak
+/// the replay wall clock.
+#[test]
+fn routed_replay_navigation_preserves_recorded_and_fulfilled_observation_time() {
+    use std::collections::BTreeMap;
+
+    use goodfetch_engine::mask::Masks;
+    use goodfetch_engine::response_cache::ResponseSource;
+    use goodfetch_engine::response_recording::{Replayed, http_date_from_headers};
+
+    use crate::interception::NavigationObservation;
+
+    let dated_str = "Sat, 10 Jan 2026 08:30:00 GMT";
+    let fulfilled_str = "Sun, 11 Jan 2026 09:00:00 GMT";
+    let expected_dated =
+        http_date_from_headers(&[("Date".to_owned(), dated_str.to_owned())]).unwrap();
+    let expected_fulfilled =
+        http_date_from_headers(&[("Date".to_owned(), fulfilled_str.to_owned())]).unwrap();
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start_with_settings(&env, Map::new()).await;
+        let (driver, mut played, mut connection) = played_page();
+        let page_id = PageId("page-replay-obs".to_owned());
+        let cell = watch::Sender::new(page_id.clone());
+        let events = crate::page_events::tests::started(cell.subscribe(), &driver, &live);
+        let cdp = CdpPage::of(&driver);
+
+        let replayed = Arc::new(
+            Replayed::empty(Masks::new())
+                .with_saved_document(
+                    &url::Url::parse("https://site.test/dated").unwrap(),
+                    200,
+                    vec![
+                        ("content-type".to_owned(), "text/html".to_owned()),
+                        ("date".to_owned(), dated_str.to_owned()),
+                    ],
+                    Bytes::from_static(b"<p>1. Februar 2026</p>"),
+                )
+                .with_saved_document(
+                    &url::Url::parse("https://site.test/undated").unwrap(),
+                    200,
+                    vec![("content-type".to_owned(), "text/html".to_owned())],
+                    Bytes::from_static(b"<p>1. Februar 2026</p>"),
+                ),
+        );
+        let caching = Caching::of(
+            ResponseSource::default().recording(replayed),
+            "test",
+            live.run.identity.id().clone(),
+            live.run.identity.clock(),
+        );
+        let ctx = page_context(&live, &driver, &events, cell.subscribe(), caching);
+        let live_ctx = page_context(&live, &driver, &events, cell.subscribe(), None);
+
+        let run_case = async {
+            // 1. `route.fetch()` on dated WARC entry sets `At(recorded_at)`.
+            let held_dated = Held {
+                paused: send_paused(
+                    &cdp,
+                    &mut played,
+                    paused_request_params("r-dated", "n-dated", "https://site.test/dated"),
+                )
+                .await,
+                overrides: Overrides::default(),
+                navigation: true,
+                own_fetch: false,
+            };
+            let mut stage_dated = Stage::Unanswered;
+            let (reply, routed) = ctx
+                .fetch_from_recording(&held_dated, &mut stage_dated)
+                .await;
+            assert!(
+                reply.is_ok(),
+                "dated fetch_from_recording failed: {reply:?}"
+            );
+            assert!(routed.is_none());
+            assert_eq!(
+                *lock(&ctx.state.navigation_observation),
+                NavigationObservation::At(expected_dated),
+                "dated WARC route.fetch() must record recorded_at instead of Live"
+            );
+
+            // 2. Post-fetch `route.fulfill()` without HTTP `Date` preserves `At(recorded_at)`.
+            let undated_fulfill = super::Fulfillment {
+                status: 200,
+                headers: BTreeMap::new(),
+                body: String::new(),
+            };
+            ctx.note_routed_document_date(&held_dated, &undated_fulfill, true)
+                .await;
+            assert_eq!(
+                *lock(&ctx.state.navigation_observation),
+                NavigationObservation::At(expected_dated),
+                "post-fetch route.fulfill() without Date must keep WARC recorded_at"
+            );
+
+            // 3. `route.fetch()` on undated WARC entry sets `Unknown` (never `Live`).
+            let held_undated = Held {
+                paused: send_paused(
+                    &cdp,
+                    &mut played,
+                    paused_request_params("r-undated", "n-undated", "https://site.test/undated"),
+                )
+                .await,
+                overrides: Overrides::default(),
+                navigation: true,
+                own_fetch: false,
+            };
+            let mut stage_undated = Stage::Unanswered;
+            let (reply, _) = ctx
+                .fetch_from_recording(&held_undated, &mut stage_undated)
+                .await;
+            assert!(
+                reply.is_ok(),
+                "undated fetch_from_recording failed: {reply:?}"
+            );
+            assert_eq!(
+                *lock(&ctx.state.navigation_observation),
+                NavigationObservation::Unknown,
+                "undated WARC route.fetch() must set Unknown, not Live"
+            );
+
+            // 4. Direct `route.fulfill()` during replay with HTTP `Date` sets `At(http_date)`.
+            ctx.state
+                .note_navigation_observation(NavigationObservation::Live);
+            let mut dated_headers = BTreeMap::new();
+            dated_headers.insert("Date".to_owned(), fulfilled_str.to_owned());
+            let dated_fulfill = super::Fulfillment {
+                status: 200,
+                headers: dated_headers,
+                body: String::new(),
+            };
+            tokio::join!(
+                ctx.note_routed_document_date(&held_dated, &dated_fulfill, false),
+                ack_command(&mut played, "Page.addScriptToEvaluateOnNewDocument"),
+            );
+            assert_eq!(
+                *lock(&ctx.state.navigation_observation),
+                NavigationObservation::At(expected_fulfilled),
+                "direct replayed route.fulfill() with Date must set At(http_date)"
+            );
+
+            // 5. Direct `route.fulfill()` during replay without HTTP `Date` sets `Unknown`
+            //    (neither leaking wall clock nor inheriting prior observation).
+            ctx.note_routed_document_date(&held_undated, &undated_fulfill, false)
+                .await;
+            assert_eq!(
+                *lock(&ctx.state.navigation_observation),
+                NavigationObservation::Unknown,
+                "direct replayed route.fulfill() without Date must set Unknown"
+            );
+
+            // 6. Live (non-replaying) `route.fulfill()` resets prior cached `At(t)` to `Live`.
+            live_ctx
+                .state
+                .note_navigation_observation(NavigationObservation::At(expected_dated));
+            live_ctx
+                .note_routed_document_date(&held_dated, &undated_fulfill, false)
+                .await;
+            assert_eq!(
+                *lock(&live_ctx.state.navigation_observation),
+                NavigationObservation::Live,
+                "live route.fulfill() after cached hop must reset observation to Live"
+            );
+        };
+        let timed = Box::pin(tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            async {
+                tokio::select! {
+                    biased;
+                    () = run_case => {}
+                    () = &mut engine => panic!("the engine ended before the test"),
+                    () = &mut connection => panic!("the page's connection ended before the test"),
+                }
+            },
+        ))
+        .await;
+        assert!(timed.is_ok(), "routed replay observation test timed out");
+        drop((ctx, live_ctx, cdp, events, driver, played, live));
+        tokio::join!(engine, connection);
+    });
+}
+
+/// Regression for #4900 (B2a): after a main-frame 3xx redirect hop served from
+/// Response cache sets `NavigationObservation::At(T1)`, a subsequent live hop
+/// (`Source::Network`, `Source::Stale` before 304, or a cache-bypassed hop)
+/// must reset `navigation_observation` to `NavigationObservation::Live`.
+#[test]
+fn served_from_cache_resets_observation_on_live_hop_after_cached_redirect() {
+    use goodfetch_engine::response_cache::CacheRequest;
+
+    use crate::cdp::ContinueRequest;
+    use crate::interception::NavigationObservation;
+
+    let plain_continue = |id| ContinueRequest {
+        id,
+        url: None,
+        method: None,
+        post_data: None,
+        headers: None,
+        intercept_response: false,
+    };
+
+    let mut settings = Map::new();
+    settings.insert("cache".to_owned(), json!({ "mode": "revalidate" }));
+
+    with_harness(settings, false, true, |mut h| async move {
+        async fn answer_cookies(played: &mut Played) {
+            let cmd = played.command().await;
+            assert_eq!(cmd["method"], "Network.getCookies");
+            assert!(played.send(&[answer(&cmd, json!({ "cookies": [] }))]).await);
+        }
+
+        let caching = h
+            .context
+            .state
+            .caching
+            .clone()
+            .expect("caching enabled under cache.mode=revalidate");
+
+        let redir_url = url::Url::parse("https://site.test/redir").unwrap();
+        let redir_req = CacheRequest::new("GET", &redir_url, &[], Bytes::new());
+        caching
+            .store(
+                &redir_req,
+                &ResponseHead {
+                    status: 302,
+                    headers: vec![
+                        ("location".to_owned(), "https://site.test/live".to_owned()),
+                        (
+                            "cache-control".to_owned(),
+                            "public, max-age=3600".to_owned(),
+                        ),
+                    ],
+                },
+                Bytes::new(),
+            )
+            .await;
+
+        let stale_url = url::Url::parse("https://site.test/stale").unwrap();
+        let stale_req = CacheRequest::new("GET", &stale_url, &[], Bytes::new());
+        caching
+            .store(
+                &stale_req,
+                &ResponseHead {
+                    status: 200,
+                    headers: vec![
+                        ("content-type".to_owned(), "text/html".to_owned()),
+                        ("cache-control".to_owned(), "public, max-age=0".to_owned()),
+                        ("etag".to_owned(), "\"v1\"".to_owned()),
+                    ],
+                },
+                Bytes::from_static(b"<p>stale</p>"),
+            )
+            .await;
+
+        // 1. Hop 1: cached 302 redirect sets `NavigationObservation::At(T1)`.
+        let held_redir = Held {
+            paused: send_paused(
+                &h.cdp,
+                &mut h.played,
+                paused_request_params("r-redir-1", "n-redir", "https://site.test/redir"),
+            )
+            .await,
+            overrides: Overrides::default(),
+            navigation: true,
+            own_fetch: false,
+        };
+        let mut cmd_redir = plain_continue(held_redir.paused.id().clone());
+        let (served, ()) = tokio::join!(
+            h.context.served_from_cache(&held_redir, &mut cmd_redir),
+            async {
+                answer_cookies(&mut h.played).await;
+                ack_command(&mut h.played, "Fetch.fulfillRequest").await;
+            }
+        );
+        assert!(served.unwrap(), "cached 302 must be served from cache");
+        assert!(
+            matches!(
+                *lock(&h.context.state.navigation_observation),
+                NavigationObservation::At(_)
+            ),
+            "cached 302 hop must set NavigationObservation::At(T1)"
+        );
+
+        // 2. Hop 2: `Source::Network` miss must reset to `NavigationObservation::Live`.
+        let held_live = Held {
+            paused: send_paused(
+                &h.cdp,
+                &mut h.played,
+                paused_request_params("r-live-2", "n-redir", "https://site.test/live"),
+            )
+            .await,
+            overrides: Overrides::default(),
+            navigation: true,
+            own_fetch: false,
+        };
+        let mut cmd_live = plain_continue(held_live.paused.id().clone());
+        let (served, ()) = tokio::join!(
+            h.context.served_from_cache(&held_live, &mut cmd_live),
+            answer_cookies(&mut h.played),
+        );
+        assert!(!served.unwrap(), "uncached live hop must go to network");
+        assert_eq!(
+            *lock(&h.context.state.navigation_observation),
+            NavigationObservation::Live,
+            "live hop after cached 302 must reset observation to Live"
+        );
+
+        // 3. Re-arm cached `At(T1)` then hit `Source::Stale`: must reset to `Live` until 304.
+        let t1 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_772_000_000);
+        h.context
+            .state
+            .note_navigation_observation(NavigationObservation::At(t1));
+        let held_stale = Held {
+            paused: send_paused(
+                &h.cdp,
+                &mut h.played,
+                paused_request_params("r-stale-3", "n-stale", "https://site.test/stale"),
+            )
+            .await,
+            overrides: Overrides::default(),
+            navigation: true,
+            own_fetch: false,
+        };
+        let mut cmd_stale = plain_continue(held_stale.paused.id().clone());
+        let (served, ()) = tokio::join!(
+            h.context.served_from_cache(&held_stale, &mut cmd_stale),
+            answer_cookies(&mut h.played),
+        );
+        assert!(!served.unwrap(), "stale hop must send conditional request");
+        assert_eq!(
+            *lock(&h.context.state.navigation_observation),
+            NavigationObservation::Live,
+            "stale hop before 304 must reset prior cached observation to Live"
+        );
+
+        // 4. Bypassed cache (`caching == None`) after prior `At(T1)` must reset to `Live`.
+        let cell = watch::Sender::new(PageId("page-uncached-obs".to_owned()));
+        let uncached_ctx = page_context(
+            &h.live,
+            &h.context.driver,
+            &h.events,
+            cell.subscribe(),
+            None,
+        );
+        uncached_ctx
+            .state
+            .note_navigation_observation(NavigationObservation::At(t1));
+        let held_uncached = Held {
+            paused: send_paused(
+                &h.cdp,
+                &mut h.played,
+                paused_request_params("r-uncached-4", "n-uncached", "https://site.test/uncached"),
+            )
+            .await,
+            overrides: Overrides::default(),
+            navigation: true,
+            own_fetch: false,
+        };
+        let mut cmd_uncached = plain_continue(held_uncached.paused.id().clone());
+        assert!(
+            !uncached_ctx
+                .served_from_cache(&held_uncached, &mut cmd_uncached)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            *lock(&uncached_ctx.state.navigation_observation),
+            NavigationObservation::Live,
+            "cache-bypassed hop after prior cached hop must reset observation to Live"
+        );
+
+        (h, ())
+    });
+}

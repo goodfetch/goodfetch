@@ -271,15 +271,22 @@ impl PageContext {
         crate::trace::provenance(&self.run.lists.trace, entry).await;
     }
 
-    /// When a fulfilling route answers a main-frame navigation on a replaying
-    /// Run with an HTTP `Date` header, registers that timestamp so the
-    /// document's `Date` starts from it (ADR 0105, issue 801).
+    /// Records the observation timestamp for a route-fulfilled main-frame
+    /// navigation (ADR 0123) and, on a replaying Run with an HTTP `Date`
+    /// header, registers that timestamp so the document's JS `Date` starts
+    /// from it (ADR 0105, issue 801).
     pub(super) async fn note_routed_document_date(
         &self,
         held: &Held,
         fulfillment: &super::Fulfillment,
+        already_fetched: bool,
     ) {
-        if !held.navigation || !self.replays_url(held.url()) {
+        if !held.navigation {
+            return;
+        }
+        if !self.replays_url(held.url()) {
+            self.state
+                .note_navigation_observation(super::super::NavigationObservation::Live);
             return;
         }
         let headers: Vec<(String, String)> = fulfillment
@@ -287,8 +294,16 @@ impl PageContext {
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        let Some(millis) = goodfetch_engine::response_recording::http_date_from_headers(&headers)
-            .and_then(goodfetch_engine::response_recording::system_time_millis)
+        let http_date = goodfetch_engine::response_recording::http_date_from_headers(&headers);
+        if let Some(at) = http_date {
+            self.state
+                .note_navigation_observation(super::super::NavigationObservation::At(at));
+        } else if !already_fetched {
+            self.state
+                .note_navigation_observation(super::super::NavigationObservation::Unknown);
+        }
+        let Some(millis) =
+            http_date.and_then(goodfetch_engine::response_recording::system_time_millis)
         else {
             return;
         };
@@ -314,6 +329,10 @@ impl PageContext {
         held: &Held,
         command: &mut ContinueRequest,
     ) -> Result<bool, CallError> {
+        if held.navigation {
+            self.state
+                .note_navigation_observation(super::super::NavigationObservation::Live);
+        }
         let Some(caching) = self.state.caching.clone() else {
             return Ok(false);
         };
@@ -437,6 +456,12 @@ impl PageContext {
                         Some(Routed::Ended),
                     );
                 };
+                if held.navigation {
+                    self.state.note_navigation_observation(recorded_at.map_or(
+                        super::super::NavigationObservation::Unknown,
+                        super::super::NavigationObservation::At,
+                    ));
+                }
                 let map = header_map(&headers);
                 let decoded = Bytes::from(decoded);
                 let body_base64 = BASE64.encode(&decoded);

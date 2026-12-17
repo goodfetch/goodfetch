@@ -2227,7 +2227,7 @@ async fn run_navigation(
 }
 
 fn record_navigation_observation(page: &OpenPage) {
-    let observed_at = match page.owner.interception().take_navigation_observation() {
+    let observed_at = match page.owner.interception().navigation_observation() {
         crate::interception::NavigationObservation::Live => Some(page.clock.wall()),
         crate::interception::NavigationObservation::At(at) => Some(at),
         crate::interception::NavigationObservation::Unknown => None,
@@ -2629,6 +2629,7 @@ impl Pages {
             .reclassify_replaced_document(page, page_events, response, received, read.markers())
             .await;
         if response.request_id != initial_request_id {
+            record_navigation_observation(page);
             let replacement_loader = PageEvents::loader_of(&response.request_id).to_owned();
             read.set_loader(replacement_loader.clone());
             if let ConsentObserved::Detected { loader } = consent_observed {

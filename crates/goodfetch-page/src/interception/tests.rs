@@ -453,3 +453,47 @@ fn header_only_gpc_adds_sec_gpc_in_place_of_any_carried_one() {
         ]
     );
 }
+
+/// Regression for #4900 (B2b): reading `navigation_observation()` is
+/// non-destructive so repeated post-arrival reads keep a recorded/cached
+/// timestamp intact, while clearing or noting a replacement load updates it
+/// for retries and reloads inside `finish_navigation`.
+#[test]
+fn navigation_observation_stays_readable_until_cleared_or_replaced_by_reload() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use super::NavigationObservation;
+
+    let (page_id, session) = page_and_session();
+    let state = Arc::new(state_of(&session, Some(LeftFailure::default())));
+    let page = PageInterception::joined(
+        &watch::Sender::new(page_id).subscribe(),
+        &session.pending,
+        &state,
+    );
+    let t1 = UNIX_EPOCH + Duration::from_secs(1_772_000_000);
+    let t2 = t1 + Duration::from_secs(3_600);
+
+    // Default before any cached/recorded response is Live.
+    assert_eq!(page.navigation_observation(), NavigationObservation::Live);
+
+    // Recording a cached/recorded timestamp stays readable across repeated
+    // `record_navigation_observation` calls (e.g. initial arrival + post-check).
+    state.note_navigation_observation(NavigationObservation::At(t1));
+    assert_eq!(page.navigation_observation(), NavigationObservation::At(t1));
+    assert_eq!(page.navigation_observation(), NavigationObservation::At(t1));
+
+    // A retry/reload clears back to Live before navigating, and a new cached
+    // or undated load replaces it cleanly.
+    page.clear_navigation_observation();
+    assert_eq!(page.navigation_observation(), NavigationObservation::Live);
+
+    state.note_navigation_observation(NavigationObservation::At(t2));
+    assert_eq!(page.navigation_observation(), NavigationObservation::At(t2));
+
+    state.note_navigation_observation(NavigationObservation::Unknown);
+    assert_eq!(
+        page.navigation_observation(),
+        NavigationObservation::Unknown
+    );
+}

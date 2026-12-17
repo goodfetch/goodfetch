@@ -669,6 +669,33 @@ fn observation_anchor_distinguishes_invariant_printed_and_unknown_times() {
     assert_eq!(steps[0].text, "2026-02-01");
     assert_eq!(steps[0].anchor, None);
 
+    // 2b. Explicit machine-readable attributes match case-insensitively and stay invariant.
+    let (val, steps, unread_list) = read_at(
+        json!({ "locator": { "kind": "css", "selector": "time" }, "attribute": "DATETIME", "transform": { "kind": "date", "locale": "de-DE" } }),
+        element("time", "15. März 2020", &[("datetime", "2026-02-01")]),
+        Some(observed),
+    );
+    assert_eq!(val, json!("2026-02-01"));
+    assert_eq!(unread_list, Vec::new());
+    assert_eq!(steps[0].anchor, None);
+
+    let (val, steps, unread_list) = read_at(
+        json!({ "locator": { "kind": "css", "selector": "meta" }, "attribute": "CONTENT", "transform": { "kind": "date", "locale": "de-DE" } }),
+        element("META", "", &[("content", "2026-02-01")]),
+        Some(observed),
+    );
+    assert_eq!(val, json!("2026-02-01"));
+    assert_eq!(unread_list, Vec::new());
+    assert_eq!(steps[0].anchor, None);
+
+    let (val, _, unread_list) = read_at(
+        json!({ "locator": { "kind": "css", "selector": "a" }, "attribute": "HREF" }),
+        element("a", "Buy", &[("href", "/item/42")]),
+        Some(observed),
+    );
+    assert_eq!(val, json!("http://shop.test/item/42"));
+    assert_eq!(unread_list, Vec::new());
+
     // 3. Invariant <time datetime> overrides conflicting printed date_time and leaves anchor absent.
     let (val, steps, unread_list) = read_at(
         json!({ "locator": { "kind": "css", "selector": "time" }, "transform": { "kind": "date_time", "locale": "de-DE", "time_zone": "Europe/Berlin" } }),

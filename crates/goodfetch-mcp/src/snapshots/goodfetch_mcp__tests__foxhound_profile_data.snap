@@ -130,6 +130,7 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       "input_schema_keys": [
         "after",
         "dataset",
+        "fresh",
         "run_id",
         "through",
         "wall"
@@ -163,5 +164,5 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       "operation": "run.report"
     }
   ],
-  "tools_list_bytes": 15877
+  "tools_list_bytes": 15687
 }

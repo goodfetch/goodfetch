@@ -174,7 +174,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "session_new_page",
                     "session_pages",
                 ],
-                "wire_bytes": 165819,
+                "wire_bytes": 165926,
             },
             "data": {
                 "count": 10,
@@ -190,7 +190,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "run_rejected_records",
                     "run_report",
                 ],
-                "wire_bytes": 16276,
+                "wire_bytes": 16086,
             },
             "browser": {
                 "count": 54,
@@ -478,7 +478,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "usage_list",
                     "usage_set",
                 ],
-                "wire_bytes": 250984,
+                "wire_bytes": 250794,
             },
         }
     )

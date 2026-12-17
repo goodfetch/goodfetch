@@ -384,6 +384,31 @@ struct EncodeTarget<'a> {
     pass1_digest: Option<[u8; 32]>,
 }
 
+impl EncodeTarget<'_> {
+    fn selection_changed(
+        &self,
+        context: &CallContext,
+        reason: ExportSelectionChangeReason,
+    ) -> EncodeFailure {
+        if let Err(error) = context.check_authority() {
+            return EncodeFailure::Call(error);
+        }
+        EncodeFailure::Call(selection_changed(
+            self.run_id,
+            self.dataset,
+            reason,
+            self.snapshot.through,
+        ))
+    }
+
+    fn map_encode_error(&self, context: &CallContext, error: EncodingError) -> EncodeFailure {
+        if matches!(error, EncodingError::ColumnKindMismatch) && self.pass1_digest.is_some() {
+            return self.selection_changed(context, ExportSelectionChangeReason::HistoryReplaced);
+        }
+        EncodeFailure::Encode(error)
+    }
+}
+
 /// Reads the Records `pages` takes, a page at a time, and sends their
 /// compressed bytes as `encoding` writes them to `send`, then the end;
 /// answers how many it encoded and the last one's number. It stops,
@@ -397,13 +422,7 @@ async fn encode(
     mut encoding: Encoding,
     send: mpsc::Sender<Part>,
 ) -> Result<(u64, u64), EncodeFailure> {
-    let EncodeTarget {
-        run_id,
-        dataset,
-        snapshot,
-        pass1_digest,
-    } = target;
-    let mut pass2_hasher = pass1_digest.map(|_| Sha256::new());
+    let mut pass2_hasher = target.pass1_digest.map(|_| Sha256::new());
     loop {
         if let Err(error) = context.check_authority() {
             return Err(EncodeFailure::Call(error));
@@ -411,49 +430,27 @@ async fn encode(
         if context.is_cancelled() {
             return Err(EncodeFailure::Call(call_cancelled()));
         }
-        let (page, full) = match pages.next_values_checked(reader, snapshot, true).await {
+        let (page, full) = match pages
+            .next_values_checked(reader, target.snapshot, true)
+            .await
+        {
             Ok(ExportPage::Page { records, full }) => (records, full),
             Ok(ExportPage::Changed(reason)) => {
-                if let Err(error) = context.check_authority() {
-                    return Err(EncodeFailure::Call(error));
-                }
-                return Err(EncodeFailure::Call(selection_changed(
-                    run_id,
-                    dataset,
-                    reason,
-                    snapshot.through,
-                )));
+                return Err(target.selection_changed(context, reason));
             }
             Err(RunError::NotFound(_)) => {
-                if let Err(error) = context.check_authority() {
-                    return Err(EncodeFailure::Call(error));
-                }
-                return Err(EncodeFailure::Call(selection_changed(
-                    run_id,
-                    dataset,
-                    ExportSelectionChangeReason::HistoryReplaced,
-                    snapshot.through,
-                )));
+                return Err(
+                    target.selection_changed(context, ExportSelectionChangeReason::HistoryReplaced)
+                );
             }
             Err(error) => return Err(EncodeFailure::Read(error)),
         };
         if let Some(hasher) = &mut pass2_hasher {
             hash_page(hasher, &page);
         }
-        if let Err(error) = encoding.write(&page) {
-            if matches!(error, EncodingError::ColumnKindMismatch) && pass1_digest.is_some() {
-                if let Err(auth_error) = context.check_authority() {
-                    return Err(EncodeFailure::Call(auth_error));
-                }
-                return Err(EncodeFailure::Call(selection_changed(
-                    run_id,
-                    dataset,
-                    ExportSelectionChangeReason::HistoryReplaced,
-                    snapshot.through,
-                )));
-            }
-            return Err(EncodeFailure::Encode(error));
-        }
+        encoding
+            .write(&page)
+            .map_err(|error| target.map_encode_error(context, error))?;
         if !full {
             break;
         }
@@ -468,40 +465,29 @@ async fn encode(
         return Err(EncodeFailure::Call(call_cancelled()));
     }
     let encoded = (encoding.records(), pages.after());
-    if encoded.0 != snapshot.bounds.count || encoded.1 != snapshot.bounds.last_number {
+    if encoded.0 != target.snapshot.bounds.count || encoded.1 != target.snapshot.bounds.last_number
+    {
         return Err(EncodeFailure::Call(selection_changed(
-            run_id,
-            dataset,
+            target.run_id,
+            target.dataset,
             ExportSelectionChangeReason::RecordsRemoved,
-            snapshot.through,
+            target.snapshot.through,
         )));
     }
-    if let (Some(expected_digest), Some(hasher)) = (pass1_digest, pass2_hasher) {
+    if let (Some(expected_digest), Some(hasher)) = (target.pass1_digest, pass2_hasher) {
         let actual: [u8; 32] = hasher.finalize().into();
         if actual != expected_digest {
             return Err(EncodeFailure::Call(selection_changed(
-                run_id,
-                dataset,
+                target.run_id,
+                target.dataset,
                 ExportSelectionChangeReason::HistoryReplaced,
-                snapshot.through,
+                target.snapshot.through,
             )));
         }
     }
-    let final_bytes = match encoding.finish() {
-        Ok(bytes) => bytes,
-        Err(EncodingError::ColumnKindMismatch) if pass1_digest.is_some() => {
-            if let Err(auth_error) = context.check_authority() {
-                return Err(EncodeFailure::Call(auth_error));
-            }
-            return Err(EncodeFailure::Call(selection_changed(
-                run_id,
-                dataset,
-                ExportSelectionChangeReason::HistoryReplaced,
-                snapshot.through,
-            )));
-        }
-        Err(error) => return Err(EncodeFailure::Encode(error)),
-    };
+    let final_bytes = encoding
+        .finish()
+        .map_err(|error| target.map_encode_error(context, error))?;
     if send.send(Part::Bytes(final_bytes)).await.is_ok() {
         let _ = send.send(Part::End).await;
     }

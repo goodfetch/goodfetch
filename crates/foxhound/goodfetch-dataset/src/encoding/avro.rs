@@ -84,15 +84,11 @@ impl Avro {
             long(1, &mut self.block);
             match (kind, cell) {
                 (Kind::Boolean, Cell::Boolean(boolean)) => self.block.push(u8::from(*boolean)),
-                (Kind::Boolean, _) => return Err(EncodingError::ColumnKindMismatch),
                 (Kind::ExactFloatInteger | Kind::LossyFloatInteger, Cell::Number(text)) => {
                     let integer = text
                         .parse()
                         .map_err(|_| EncodingError::ColumnKindMismatch)?;
                     long(integer, &mut self.block);
-                }
-                (Kind::ExactFloatInteger | Kind::LossyFloatInteger, _) => {
-                    return Err(EncodingError::ColumnKindMismatch);
                 }
                 (Kind::Float, Cell::Number(text)) => {
                     let float = text
@@ -100,8 +96,11 @@ impl Avro {
                         .map_err(|_| EncodingError::ColumnKindMismatch)?;
                     self.block.extend_from_slice(&float.to_le_bytes());
                 }
-                (Kind::Float, _) => return Err(EncodingError::ColumnKindMismatch),
                 (Kind::Unseen | Kind::Text, _) => bytes(cell.text().as_bytes(), &mut self.block),
+                (
+                    Kind::Boolean | Kind::ExactFloatInteger | Kind::LossyFloatInteger | Kind::Float,
+                    _,
+                ) => return Err(EncodingError::ColumnKindMismatch),
             }
         }
         self.count += 1;

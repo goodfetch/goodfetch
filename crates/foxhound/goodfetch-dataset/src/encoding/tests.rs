@@ -871,8 +871,5 @@ fn json_negative_zero_stays_numeric_and_demotes_only_with_lossy_integers() {
     );
     let row0 = cols.row(records[0]).unwrap();
     assert_eq!(row0[0].text(), "-0.0");
-    assert_eq!(
-        row0[0].text().parse::<f64>().unwrap().is_sign_negative(),
-        true
-    );
+    assert!(row0[0].text().parse::<f64>().unwrap().is_sign_negative());
 }

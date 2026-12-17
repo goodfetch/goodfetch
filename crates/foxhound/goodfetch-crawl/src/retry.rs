@@ -172,7 +172,7 @@ where
     let claim = redeclared.claim(&run_id);
     if let Some(labels) = claim.as_ref().and_then(crate::redeclare::Claim::labels)
         && let Err(error) =
-            crate::start::check_reopen_settings(settings.resolved(), labels, Some(&context))
+            crate::servable::check_reopen_settings(settings.resolved(), labels, Some(&context))
     {
         if let Some(claim) = claim {
             claim.restore();

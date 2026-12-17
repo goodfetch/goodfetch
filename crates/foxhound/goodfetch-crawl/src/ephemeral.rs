@@ -233,7 +233,7 @@ pub(crate) async fn prepare_ephemeral_setup(
     let label_pools = goodfetch_session_pool::LabelPools::of(labels)?;
     if FetchTiers::strict_http(settings.resolved()) {
         crate::servable::check(settings.resolved(), &label_settings)?;
-        crate::start::check_strict_http_label_sources(settings.resolved(), &label_pools)?;
+        crate::servable::check_strict_http_label_sources(settings.resolved(), &label_pools)?;
     }
     FetchTiers::check(settings.resolved(), &label_settings, context)?;
     let dataset_list: Vec<_> = datasets_map.values().cloned().collect();

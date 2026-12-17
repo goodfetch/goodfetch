@@ -8,8 +8,10 @@
 //! `setting_not_applicable`, before the Run begins and ahead of the tier's
 //! own refusal.
 
-use goodfetch_engine::CallError;
+use std::collections::BTreeMap;
+
 use goodfetch_engine::settings::Resolved;
+use goodfetch_engine::{CallContext, CallError};
 use goodfetch_fetch_tier::{FetchTiers, KeptResponsesConfig, LabelSettings, RunTier, SetTier};
 use goodfetch_protocol::catalog::Setting;
 use goodfetch_protocol::foxhound::fetch::{
@@ -180,4 +182,74 @@ fn capitalized(text: &str) -> String {
     characters.next().map_or_else(String::new, |first| {
         first.to_uppercase().chain(characters).collect()
     })
+}
+
+/// Validates `fetch.strict_http`, tier rules, servability, and Label browser
+/// session sources for a resumed or retried crawl before opening delivery
+/// (Spec #4754 / #4850).
+pub(crate) fn check_reopen_settings(
+    settings: &Resolved,
+    declared: &BTreeMap<String, goodfetch_protocol::foxhound::crawl::LabelDeclaration>,
+    context: Option<&CallContext>,
+) -> Result<(), CallError> {
+    let label_settings = LabelSettings::of(declared)?;
+    let label_pools = goodfetch_session_pool::LabelPools::of(declared)?;
+    check(settings, &label_settings)?;
+    check_strict_http_label_sources(settings, &label_pools)?;
+    match context {
+        Some(context) => FetchTiers::check(settings, &label_settings, context),
+        None => FetchTiers::check_without_context(settings, &label_settings),
+    }
+}
+
+/// Refuses Label-scoped browser-backed `session.source` or
+/// `session.pool.sources` when `fetch.strict_http` is enabled (Spec #4754 / #4850).
+pub(crate) fn check_strict_http_label_sources(
+    settings: &Resolved,
+    label_pools: &goodfetch_session_pool::LabelPools,
+) -> Result<(), CallError> {
+    if !FetchTiers::strict_http(settings) {
+        return Ok(());
+    }
+    for entry in label_pools.own_source_entries() {
+        if entry
+            .source
+            .is_some_and(goodfetch_fetch_tier::source_requires_browser)
+        {
+            return Err(CallError::new(
+                &SETTING_NOT_APPLICABLE,
+                format!(
+                    "`fetch.strict_http` prohibits browser work, which conflicts with Label `{}` setting a browser-backed `session.source`: remove the browser source or disable `fetch.strict_http`.",
+                    entry.label
+                ),
+                &SettingNotApplicableDetails {
+                    key: goodfetch_protocol::settings::SESSION_SOURCE.name.to_owned(),
+                    layer: SettingsLayer::Run,
+                    fix: "`fetch.strict_http: false` or remove the browser `session.source`"
+                        .to_owned(),
+                },
+            ));
+        }
+        if entry
+            .sources
+            .iter()
+            .any(goodfetch_fetch_tier::source_requires_browser)
+        {
+            return Err(CallError::new(
+                &SETTING_NOT_APPLICABLE,
+                format!(
+                    "`fetch.strict_http` prohibits browser work, which conflicts with Label `{}` setting a browser-backed entry in `session.pool.sources`: remove browser sources or disable `fetch.strict_http`.",
+                    entry.label
+                ),
+                &SettingNotApplicableDetails {
+                    key: goodfetch_protocol::foxhound::session_pool::SESSION_POOL_SOURCES
+                        .name
+                        .to_owned(),
+                    layer: SettingsLayer::Run,
+                    fix: "`fetch.strict_http: false` or remove the browser `session.pool.sources` entry".to_owned(),
+                },
+            ));
+        }
+    }
+    Ok(())
 }

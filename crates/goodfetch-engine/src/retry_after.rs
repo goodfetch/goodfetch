@@ -13,7 +13,7 @@ use tokio::time::Instant;
 
 /// Upper bound applied to parsed `Retry-After` waits (~200 years): well
 /// above any real crawl bound, safely representable in `SystemTime`,
-/// `Instant` (including `i64`-ns and macOS x86_64 `u64`-ns platforms), and
+/// `Instant` (including `i64`-ns and macOS `x86_64` `u64`-ns platforms), and
 /// RFC 3339 (`jiff::Timestamp::MAX`), and immune to overflow across subsequent
 /// clock arithmetic (ADR 0118).
 const MAX_WAIT: Duration = Duration::from_hours(200 * 365 * 24);

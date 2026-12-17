@@ -1572,6 +1572,10 @@ pub fn refuse_strict_http_run_conflicts(settings: &Resolved) -> Result<(), CallE
             "`fetch.http_from: learned` or `fetch.strict_http: false`".to_owned(),
         ));
     }
+    refuse_strict_http_session_sources(settings)
+}
+
+fn refuse_strict_http_session_sources(settings: &Resolved) -> Result<(), CallError> {
     if let Some(effective) = settings.effective(&SESSION_SOURCE)
         && let Ok(Some(source)) =
             serde_json::from_value::<Option<SessionSource>>(effective.value.clone())

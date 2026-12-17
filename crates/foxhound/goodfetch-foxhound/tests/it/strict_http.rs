@@ -793,3 +793,223 @@ fn strict_http_private_cache_revalidation_isolates_two_accounts_and_cache_off_st
         "cache.mode=off must leave response cache storage empty, found: {cache_files:?}"
     );
 }
+
+/// `run.resume` and `run.retry_failed` enforce `fetch.strict_http` preflight
+/// conflict checks (default/locked consent and persisted browser Labels) before
+/// reopening or dispatching any origin request (Spec #4754 / #4850).
+#[test]
+fn strict_http_rejects_conflicts_on_run_resume_and_run_retry_failed() {
+    let fixture = StrictHttpFixture::start();
+    let page1 = fixture.url("/page/1");
+    let page2 = fixture.url("/page/2");
+    let cut_url = fixture.url("/cut");
+
+    let env = TestEnv::new();
+    let mut engine = attached(&env);
+
+    // 1. Start a handler crawl with a persisted browser Label (non-strict),
+    //    pause it via `run.stop`, then verify `run.resume` with
+    //    `fetch.strict_http: true` refuses both consent and persisted browser
+    //    Label conflicts with zero origin requests.
+    let started = engine.call(
+        "start-resumable",
+        "crawl.start",
+        &json!({
+            "run_id": "strict-resume-conflict",
+            "seeds": [
+                { "url": page1, "label": "http_page" },
+                { "url": page2, "label": "http_page" },
+            ],
+            "labels": {
+                "http_page": {
+                    "settings": { "fetch": { "tier": "http" } }
+                },
+                "browser_label": {
+                    "settings": { "fetch": { "tier": "browser" } }
+                },
+            },
+            "settings": {
+                "egress": { "allowed_domains": ["strict.example.test"] },
+                "fetch": { "tier": "http" },
+                "consent": { "handling": "off" },
+                "politeness": { "domain": { "delay": 60000, "concurrency": 1 } },
+            },
+        }),
+        &mut |_| None,
+    );
+    assert!(started.get("result").is_some(), "{started}");
+
+    let first_req = loop {
+        let msg = engine.next().expect("expected crawl_request.handle");
+        if msg.get("method").and_then(Value::as_str) == Some("crawl_request.handle") {
+            break msg;
+        }
+    };
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": first_req["id"],
+        "result": {},
+    }));
+    let stopped = engine.call(
+        "stop-resumable",
+        "run.stop",
+        &json!({ "run_id": "strict-resume-conflict" }),
+        &mut |_| None,
+    );
+    assert_eq!(stopped["result"]["lifecycle"], "stopped", "{stopped}");
+    let count_before_resume = fixture.snapshot().len();
+
+    // `run.resume` with `fetch.strict_http: true` and default consent (`answer`)
+    // must be refused before reopening.
+    let resume_consent_err = engine.call(
+        "resume-consent-conflict",
+        "run.resume",
+        &json!({
+            "run_id": "strict-resume-conflict",
+            "settings": {
+                "egress": { "allowed_domains": ["strict.example.test"] },
+                "fetch": { "strict_http": true },
+            },
+        }),
+        &mut |_| None,
+    );
+    assert_eq!(
+        resume_consent_err["error"]["data"]["code"], "setting_not_applicable",
+        "{resume_consent_err}"
+    );
+    assert_eq!(
+        resume_consent_err["error"]["data"]["key"], "consent.handling",
+        "{resume_consent_err}"
+    );
+    assert_eq!(
+        fixture.snapshot().len(),
+        count_before_resume,
+        "refused run.resume must send zero origin requests"
+    );
+
+    // `run.resume` with `consent.handling: off` still hits the persisted
+    // `browser_label` (`fetch.tier: browser`) conflict before reopening.
+    let resume_label_err = engine.call(
+        "resume-label-conflict",
+        "run.resume",
+        &json!({
+            "run_id": "strict-resume-conflict",
+            "settings": {
+                "egress": { "allowed_domains": ["strict.example.test"] },
+                "fetch": { "strict_http": true },
+                "consent": { "handling": "off" },
+            },
+        }),
+        &mut |_| None,
+    );
+    assert_eq!(
+        resume_label_err["error"]["data"]["code"], "setting_not_applicable",
+        "{resume_label_err}"
+    );
+    assert_eq!(
+        resume_label_err["error"]["data"]["key"], "fetch.tier",
+        "{resume_label_err}"
+    );
+    assert_eq!(
+        fixture.snapshot().len(),
+        count_before_resume,
+        "refused run.resume on persisted browser Label must send zero origin requests"
+    );
+
+    // 2. Start a code-free crawl that ends with one failed request (`/cut`) and
+    //    a persisted browser Label, then verify `run.retry_failed` with
+    //    `fetch.strict_http: true` refuses both consent and browser Label
+    //    conflicts with zero origin requests.
+    let started_failed = engine.call(
+        "start-failed",
+        "crawl.start",
+        &json!({
+            "run_id": "strict-retry-conflict",
+            "seeds": [{ "url": cut_url, "label": "http_page" }],
+            "labels": {
+                "http_page": {
+                    "settings": { "fetch": { "tier": "http" } }
+                },
+                "browser_label": {
+                    "settings": { "fetch": { "tier": "browser" } }
+                },
+            },
+            "extraction": { "formats": ["markdown"] },
+            "settings": {
+                "egress": { "allowed_domains": ["strict.example.test"] },
+                "fetch": { "tier": "http" },
+                "consent": { "handling": "off" },
+                "crawl": { "retry": { "max": 0 } },
+                "politeness": { "domain": { "delay": 0, "concurrency": 1 } },
+            },
+        }),
+        &mut |_| None,
+    );
+    assert!(started_failed.get("result").is_some(), "{started_failed}");
+    let finished_failed = engine.call(
+        "finish-failed",
+        "run.finish",
+        &json!({ "run_id": "strict-retry-conflict" }),
+        &mut |_| None,
+    );
+    assert_eq!(
+        finished_failed["result"]["lifecycle"], "finished",
+        "{finished_failed}"
+    );
+    let count_before_retry = fixture.snapshot().len();
+
+    let retry_consent_err = engine.call(
+        "retry-consent-conflict",
+        "run.retry_failed",
+        &json!({
+            "run_id": "strict-retry-conflict",
+            "settings": {
+                "egress": { "allowed_domains": ["strict.example.test"] },
+                "fetch": { "strict_http": true },
+            },
+        }),
+        &mut |_| None,
+    );
+    assert_eq!(
+        retry_consent_err["error"]["data"]["code"], "setting_not_applicable",
+        "{retry_consent_err}"
+    );
+    assert_eq!(
+        retry_consent_err["error"]["data"]["key"], "consent.handling",
+        "{retry_consent_err}"
+    );
+    assert_eq!(
+        fixture.snapshot().len(),
+        count_before_retry,
+        "refused run.retry_failed must send zero origin requests"
+    );
+
+    let retry_label_err = engine.call(
+        "retry-label-conflict",
+        "run.retry_failed",
+        &json!({
+            "run_id": "strict-retry-conflict",
+            "settings": {
+                "egress": { "allowed_domains": ["strict.example.test"] },
+                "fetch": { "strict_http": true },
+                "consent": { "handling": "off" },
+            },
+        }),
+        &mut |_| None,
+    );
+    assert_eq!(
+        retry_label_err["error"]["data"]["code"], "setting_not_applicable",
+        "{retry_label_err}"
+    );
+    assert_eq!(
+        retry_label_err["error"]["data"]["key"], "fetch.tier",
+        "{retry_label_err}"
+    );
+    assert_eq!(
+        fixture.snapshot().len(),
+        count_before_retry,
+        "refused run.retry_failed on persisted browser Label must send zero origin requests"
+    );
+
+    let _ = engine.finish();
+}

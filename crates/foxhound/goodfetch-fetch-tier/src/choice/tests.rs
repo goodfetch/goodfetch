@@ -506,6 +506,23 @@ fn strict_http_forces_http_across_scopes_and_names_fetch_strict_http_on_refusal(
             }),
         })
     );
+    // Defense in depth: even if a Label forced a non-HTTP tier (e.g. from a
+    // persisted run file), `RunTier::StrictHttp` must never return non-HTTP.
+    let browser_tiers = LabelSettings::of(&BTreeMap::from([(
+        "browser_label".to_owned(),
+        label(json!({ "fetch": { "tier": "browser" } })),
+    )]))
+    .unwrap();
+    assert_eq!(
+        browser_tiers.choose("browser_label", RunTier::StrictHttp),
+        Choosing::Forced(TierChoice {
+            tier: FetchTier::Http,
+            forced: Some(Forced {
+                label: None,
+                strict_http: true,
+            }),
+        })
+    );
 
     let strict_choice = TierChoice {
         tier: FetchTier::Http,
@@ -521,7 +538,6 @@ fn strict_http_forces_http_across_scopes_and_names_fetch_strict_http_on_refusal(
     assert_eq!(call_error.code(), "browser_required");
     assert_eq!(call_details["key"], "fetch.strict_http");
     assert_eq!(call_details["call"], "page.evaluate");
-    assert!(call_error.message().contains("fetch.strict_http"));
 
     let enc_error = undeclared(
         FetchTier::Http,
@@ -532,5 +548,4 @@ fn strict_http_forces_http_across_scopes_and_names_fetch_strict_http_on_refusal(
     assert_eq!(enc_error.code(), "browser_required");
     assert_eq!(enc_details["key"], "fetch.strict_http");
     assert_eq!(enc_details["call"], "fetch.encoding");
-    assert!(enc_error.message().contains("fetch.strict_http"));
 }

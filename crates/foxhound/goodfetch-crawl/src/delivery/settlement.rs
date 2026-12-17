@@ -10,7 +10,7 @@ use futures_util::future::join_all;
 use futures_util::stream::FuturesUnordered;
 use goodfetch_engine::admission::{Admission, Ended, Waiting};
 use goodfetch_protocol::foxhound::crawl::CrawlRequestHandled;
-use goodfetch_protocol::foxhound::report::LASTMOD_GENERATED;
+use goodfetch_protocol::foxhound::report::{LASTMOD_GENERATED, RATE_LIMIT_RETRY_UNPROVED};
 use goodfetch_protocol::run::RunWarning;
 use goodfetch_session_pool::Effect;
 
@@ -596,7 +596,11 @@ async fn returned(
         if let Some(asked) = held {
             let clock = run.identity().clock();
             if let Ok(wait) = asked.duration_since(clock.wall()) {
-                admission.refuse(effective_key, clock.now() + wait, asked);
+                admission.refuse(
+                    effective_key,
+                    goodfetch_engine::retry_after::saturating_add_instant(clock.now(), wait),
+                    asked,
+                );
             }
         }
         admission
@@ -691,7 +695,7 @@ pub(super) async fn resolve_pending_rate_limit(args: ResolvePendingRateLimitArgs
         let _ = run
             .warnings()
             .warn_once_deferred(RunWarning {
-                code: "rate_limit_retry_unproved".to_owned(),
+                code: RATE_LIMIT_RETRY_UNPROVED.to_owned(),
                 message: "Withheld `crawl.retry.rate_limit` retry and retained `blocked` (`rate_limit`) because durable batch proof did not complete in time.".to_owned(),
                 sessions: Vec::new(),
                 folder: None,

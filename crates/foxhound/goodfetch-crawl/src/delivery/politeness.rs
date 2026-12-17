@@ -142,7 +142,7 @@ fn document_ending(document: &Document, now: Instant, wall: SystemTime) -> Ended
 /// The monotonic moment of the wall time `until`, the monotonic clock
 /// reading `now` at the wall time `wall`.
 fn at(until: SystemTime, now: Instant, wall: SystemTime) -> Instant {
-    now + until.duration_since(wall).unwrap_or_default()
+    retry_after::saturating_add_instant(now, until.duration_since(wall).unwrap_or_default())
 }
 
 /// The time the `retry_after` of the handler's failure `answer` names when

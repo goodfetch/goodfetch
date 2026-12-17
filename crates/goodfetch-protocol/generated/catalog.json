@@ -24854,6 +24854,13 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "Withheld `crawl.retry.rate_limit` retry and retained `blocked` (`rate_limit`) because durable batch consumption could not be proved before dispatch.",
+      "name": "rate_limit_retry_unproved",
+      "product": "foxhound",
+      "type": "run_warning_code"
+    },
+    {
+      "arrived_in": "0.1",
       "description": "A raw CDP client attached to a Session's browser.",
       "name": "raw_cdp_attached",
       "product": "collie",

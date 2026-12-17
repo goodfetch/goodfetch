@@ -350,6 +350,7 @@ pub const SHARED_TYPE_VALUES: &[&str] = &[
     "partitioned_crawl",
     "payment_required",
     "provenance_off",
+    "rate_limit_retry_unproved",
     "records_changed",
     "records_off",
     "response_unavailable",

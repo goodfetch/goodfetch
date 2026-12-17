@@ -10,6 +10,7 @@ use goodfetch_protocol::foxhound::crawl::{
 };
 use goodfetch_protocol::foxhound::frontier::HttpMethod;
 use goodfetch_protocol::foxhound::outcomes::{OutcomeKind, SkipReason};
+use goodfetch_protocol::foxhound::report::RATE_LIMIT_RETRY_UNPROVED;
 use goodfetch_protocol::governor::WorkKind;
 use goodfetch_protocol::page::{BLOCKED, SITE_PREFERENCES_REFUSED};
 use goodfetch_protocol::run::RunWarning;
@@ -361,7 +362,7 @@ pub(super) async fn queue_outcome(args: QueueOutcomeArgs<'_>) -> QueuedOutcome {
         let _ = run
             .warnings()
             .warn_once_deferred(RunWarning {
-                code: "rate_limit_retry_unproved".to_owned(),
+                code: RATE_LIMIT_RETRY_UNPROVED.to_owned(),
                 message: "Withheld `crawl.retry.rate_limit` retry and retained `blocked` (`rate_limit`) because the Run's `run_state.batch.sync` policy cannot prove durable batch consumption before dispatch.".to_owned(),
                 sessions: Vec::new(),
                 folder: None,
@@ -476,7 +477,11 @@ fn unsuccessful_revisit_outcome(
             };
             Some((OutcomeKind::Skipped, name))
         }
-        Unsuccessful::Retried(_) | Unsuccessful::RateLimitRetry(_) | Unsuccessful::Released => None,
+        Unsuccessful::RateLimitRetry(_) => Some((
+            OutcomeKind::Blocked,
+            BlockCause::RateLimit.as_str().to_owned(),
+        )),
+        Unsuccessful::Retried(_) | Unsuccessful::Released => None,
     }
 }
 
@@ -644,7 +649,9 @@ impl QueuedOutcome {
                         record_outcome(run.identity(), &code);
                     }
                     finished.again = again;
-                    finished.revisit = revisit;
+                    if matches!(again, Again::Not) {
+                        finished.revisit = revisit;
+                    }
                 } else {
                     tracing::debug!(run_id = %run.identity().id(), work_item = %leased.crawl_request.id, "an attempt past its lease commits nothing");
                 }

@@ -1418,6 +1418,22 @@ impl StoreActor {
                 .flatten();
             (ready_at, bytes)
         } else {
+            if ending != Ending::Done
+                && !self.is_degraded()
+                && let Some(part) = rule.0.store_part()
+            {
+                self.work.count(Row::PolitenessOriginTransactions);
+                match self.store.load_state(key, part).await {
+                    Ok(Some(bytes)) => {
+                        rule.0.decode_store_into(&mut self.tables, key, &bytes);
+                    }
+                    Ok(None) => {}
+                    Err(error) if matches!(error, StoreError::Unreachable(_)) => {
+                        self.enter_degraded(error.to_string());
+                    }
+                    Err(error) => return Err(store_error(&error)),
+                }
+            }
             let in_flight = self.memory.in_flight(key);
             rule.0
                 .ended_store(&mut self.tables, key, in_flight, ending, now)

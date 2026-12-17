@@ -1217,13 +1217,16 @@ impl Admission {
         let wall = self.wall();
         let ending = match ended {
             Ended::Done => Ending::Done,
-            Ended::BackOff(until) => {
-                Ending::BackOff(until.map(|until| wall + until.saturating_duration_since(now)))
-            }
-            Ended::Until(until) => Ending::Until(wall + until.saturating_duration_since(now)),
-            Ended::TooManyRequests(until) => Ending::TooManyRequests(
-                until.map(|until| wall + until.saturating_duration_since(now)),
-            ),
+            Ended::BackOff(until) => Ending::BackOff(until.map(|until| {
+                crate::retry_after::saturating_add_wall(wall, until.saturating_duration_since(now))
+            })),
+            Ended::Until(until) => Ending::Until(crate::retry_after::saturating_add_wall(
+                wall,
+                until.saturating_duration_since(now),
+            )),
+            Ended::TooManyRequests(until) => Ending::TooManyRequests(until.map(|until| {
+                crate::retry_after::saturating_add_wall(wall, until.saturating_duration_since(now))
+            })),
         };
         let permit = self
             .shared
@@ -1241,7 +1244,9 @@ impl Admission {
             let local = if !matches!(ended, Ended::Done) && self.shared.is_some() {
                 let ready_at = self.record_ending(target_key, ending).await;
                 match ready_at.map(|ready_at| ready_at.duration_since(wall)) {
-                    Some(Ok(wait)) if !wait.is_zero() && !refused => Ended::Until(now + wait),
+                    Some(Ok(wait)) if !wait.is_zero() && !refused => {
+                        Ended::Until(crate::retry_after::saturating_add_instant(now, wait))
+                    }
                     _ => Ended::Done,
                 }
             } else if refused {
@@ -1251,7 +1256,7 @@ impl Admission {
             };
             if target_key == key {
                 self.gate.ended(key, now, local);
-                if unpermitted || !matches!(local, Ended::Done) {
+                if self.shared.is_some() || unpermitted || !matches!(local, Ended::Done) {
                     self.wake(Some(key));
                 }
             } else {
@@ -1259,7 +1264,7 @@ impl Admission {
                 if !matches!(local, Ended::Done) {
                     self.gate.record_ending(target_key, now, local);
                 }
-                if unpermitted {
+                if self.shared.is_some() || unpermitted {
                     self.wake(Some(key));
                 }
                 if unpermitted || !matches!(local, Ended::Done) {
@@ -1282,7 +1287,9 @@ impl Admission {
             }
         };
         let local = match ready_at.map(|ready_at| ready_at.duration_since(wall)) {
-            Some(Ok(wait)) if !wait.is_zero() && !refused => Ended::Until(now + wait),
+            Some(Ok(wait)) if !wait.is_zero() && !refused => {
+                Ended::Until(crate::retry_after::saturating_add_instant(now, wait))
+            }
             _ => Ended::Done,
         };
         if target_key == key {

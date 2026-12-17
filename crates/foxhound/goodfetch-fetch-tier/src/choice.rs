@@ -696,20 +696,24 @@ impl LabelSettings {
             self.tiers.get(label).cloned().unwrap_or(SetTier::Unset),
             run,
         ) {
-            (SetTier::Forced(tier), RunTier::StrictHttp) => Choosing::Forced(TierChoice {
-                tier,
-                forced: Some(Forced {
-                    label: Some(label.to_owned()),
-                    strict_http: true,
-                }),
-            }),
-            (SetTier::Auto | SetTier::Unset, RunTier::StrictHttp) => Choosing::Forced(TierChoice {
-                tier: FetchTier::Http,
-                forced: Some(Forced {
-                    label: None,
-                    strict_http: true,
-                }),
-            }),
+            (SetTier::Forced(FetchTier::Http), RunTier::StrictHttp) => {
+                Choosing::Forced(TierChoice {
+                    tier: FetchTier::Http,
+                    forced: Some(Forced {
+                        label: Some(label.to_owned()),
+                        strict_http: true,
+                    }),
+                })
+            }
+            (SetTier::Forced(_) | SetTier::Auto | SetTier::Unset, RunTier::StrictHttp) => {
+                Choosing::Forced(TierChoice {
+                    tier: FetchTier::Http,
+                    forced: Some(Forced {
+                        label: None,
+                        strict_http: true,
+                    }),
+                })
+            }
             (SetTier::Forced(tier), _) => Choosing::Forced(TierChoice {
                 tier,
                 forced: Some(Forced {

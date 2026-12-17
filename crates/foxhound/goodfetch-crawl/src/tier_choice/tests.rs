@@ -1319,8 +1319,10 @@ fn strict_http_plan_and_early_servable_and_hook_conflicts() {
     }));
     let err = crate::servable::check(&kept_resolved, &label_settings)
         .expect_err("kept_responses.urls must be refused under fetch.strict_http");
+    let kept_details = err.details().cloned().unwrap_or_default();
     assert_eq!(err.code(), "setting_not_applicable");
-    assert!(err.message().contains("fetch.strict_http"));
+    assert_eq!(kept_details["key"], "fetch.kept_responses.urls");
+    assert_eq!(kept_details["fix"], "`fetch.strict_http: false`");
 
     // `crawl.keep_url_fragment` under `fetch.strict_http: true` is refused.
     let frag_resolved = resolve_run(json!({
@@ -1330,8 +1332,10 @@ fn strict_http_plan_and_early_servable_and_hook_conflicts() {
     }));
     let err = crate::servable::check(&frag_resolved, &label_settings)
         .expect_err("keep_url_fragment must be refused under fetch.strict_http");
+    let frag_details = err.details().cloned().unwrap_or_default();
     assert_eq!(err.code(), "setting_not_applicable");
-    assert!(err.message().contains("fetch.strict_http"));
+    assert_eq!(frag_details["key"], "crawl.keep_url_fragment");
+    assert_eq!(frag_details["fix"], "`fetch.strict_http: false`");
 
     // Navigation hooks (`before_navigation`) under `fetch.strict_http: true` are refused.
     let strict_resolved = resolve_run(json!({

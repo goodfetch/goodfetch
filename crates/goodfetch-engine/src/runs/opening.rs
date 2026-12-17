@@ -607,11 +607,13 @@ impl Disk {
     /// Runs `check`, the check of a reopen of the Run its kind gives, on
     /// the Checkpoint `checkpoint`, or else its run file here: the reopen
     /// it refuses is refused before anything is done (ADR 0104's note of
-    /// #2912).
+    /// #2912; Spec #4754 / #4850).
     async fn may_reopen(
         &self,
         check: ReopenCheck,
         checkpoint: Option<&Path>,
+        settings: Option<crate::settings::Resolved>,
+        redeclared: bool,
     ) -> Result<(), RunError> {
         let (run_id, folder) = (&self.run_id, &self.folder);
         let (path, vfs) = match checkpoint {
@@ -622,9 +624,11 @@ impl Disk {
         self.owner
             .blocking(move || {
                 let connection = run_state::open_reader(&path, vfs.as_deref())?;
-                check(&connection, &checked_id).map_err(|error| RunStateError::Sqlite {
-                    path,
-                    message: error.to_string(),
+                check(&connection, &checked_id, settings.as_ref(), redeclared).map_err(|error| {
+                    RunStateError::Sqlite {
+                        path,
+                        message: error.to_string(),
+                    }
                 })
             })
             .await
@@ -1052,6 +1056,7 @@ impl Opening {
         &mut self,
         held: &checkpoint::Held,
         checkpoint: Option<FromCheckpoint>,
+        settings: Option<crate::settings::Resolved>,
         redeclared: bool,
     ) -> Result<(File, RunState), RunError> {
         let run_id = self.run_id.clone();
@@ -1061,9 +1066,14 @@ impl Opening {
             .await
             .map_err(|error| writer_found(&run_id, error, held.lifecycle))?;
         let check = self.host.reopen_check(held.kind).await?;
-        if let Some(check) = check.filter(|_| !redeclared) {
+        if let Some(check) = check {
             self.disk
-                .may_reopen(check, checkpoint.as_ref().map(|from| from.path.as_path()))
+                .may_reopen(
+                    check,
+                    checkpoint.as_ref().map(|from| from.path.as_path()),
+                    settings,
+                    redeclared,
+                )
                 .await?;
         }
         let after = match checkpoint {
@@ -1188,7 +1198,13 @@ impl Opening {
         };
         let acceptance = (&accept_plugin_change[..], accepted_by.as_ref());
         let (lock, state) = self
-            .reopen_checked(&held, checkpoint, redeclared, acceptance)
+            .reopen_checked(
+                &held,
+                checkpoint,
+                settings.as_ref().map(|s| s.resolved().clone()),
+                redeclared,
+                acceptance,
+            )
             .await?;
         let recorded = self.disk.recorded().await?;
         let folder = self.folder.clone();
@@ -1314,6 +1330,7 @@ impl Opening {
         &mut self,
         held: &checkpoint::Held,
         checkpoint: Option<FromCheckpoint>,
+        settings: Option<crate::settings::Resolved>,
         redeclared: bool,
         (accept_plugin_change, accepted_by): (&[String], Option<&super::RollbackBy>),
     ) -> Result<(File, RunState), RunError> {
@@ -1323,7 +1340,7 @@ impl Opening {
                 accept_plugin_change,
             )
             .await?;
-        let (lock, state) = self.reopen(held, checkpoint, redeclared).await?;
+        let (lock, state) = self.reopen(held, checkpoint, settings, redeclared).await?;
         self.record_accepted_plugin_changes(&state, &accepted, accepted_by)
             .await?;
         Ok((lock, state))

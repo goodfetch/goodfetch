@@ -293,8 +293,14 @@ impl Outcome {
                 {
                     crate::batch_ledger::record_work_item_outcome(connection, &work_item)?;
                 }
-                if matches!(ended, Ended::Unsuccessful { ended: true, .. })
-                    && let Some(row) = revisit
+                if matches!(
+                    ended,
+                    Ended::Unsuccessful {
+                        ended: true,
+                        again: Again::Not,
+                        ..
+                    }
+                ) && let Some(row) = revisit
                 {
                     write_revisit_and_claim(connection, &row, touch_visited, claim_judgement)?;
                 }

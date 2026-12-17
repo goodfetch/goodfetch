@@ -159,6 +159,7 @@ impl Subject {
                 },
                 vec![
                     TABLES,
+                    goodfetch_engine::effect::TABLES,
                     goodfetch_dataset::TABLES,
                     VISITED_TABLES,
                     SCOPE_TABLES,
@@ -1996,13 +1997,9 @@ fn rate_limit_retry_consumes_once_and_rejects_second_429_and_effect() {
         assert_eq!(after_manual, Some(true));
 
         // Work item with a declared/uncertain Effect in `effect_journal` is rejected.
-        connection.execute_batch(
-            "CREATE TABLE IF NOT EXISTS effect_journal (
-                 namespace TEXT NOT NULL
-             ) STRICT;",
-        )?;
         connection.execute(
-            "INSERT INTO effect_journal (namespace) VALUES (?1)",
+            "INSERT INTO effect_journal (namespace, request_url, request_label, key, repeatable, state, since)
+             VALUES (?1, 'https://example.test/effect', 'page', 'k1', 0, 'sent', '2026-01-05T09:00:00Z')",
             [&id_effect],
         )?;
         let leased_eff = super::lease(connection, std::slice::from_ref(&id_effect))?;

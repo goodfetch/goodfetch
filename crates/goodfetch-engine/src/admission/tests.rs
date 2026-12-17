@@ -1719,3 +1719,131 @@ fn answering_domain_429_and_retry_after_shared_across_runs_without_double_releas
         run_2.close().await;
     });
 }
+
+/// Under `politeness.sharing: "run"` (`OwnPoliteness`, `concurrency: 1`), when
+/// a redirected request releases its lead Permit and later settles `Ended::Done`
+/// on the same domain, a waiter parked in `Held::Concurrency` wakes immediately
+/// at `now` instead of stalling for `reclaim_check` (Spec #4754 / #4851).
+#[test]
+fn own_politeness_release_lead_permit_same_domain_done_wakes_waiter_immediately() {
+    use std::collections::{BTreeMap, VecDeque};
+
+    use goodfetch_protocol::settings::SettingsLayer;
+    use serde_json::json;
+
+    use crate::politeness::PolitenessOptions;
+    use crate::settings::Values;
+
+    let read = |value: serde_json::Value| {
+        let map = value.as_object().unwrap().clone();
+        Values::read(SettingsLayer::Run, &map, Product::Collie).unwrap()
+    };
+    let cap_one = resolve(
+        &Layers {
+            run: read(json!({ "politeness": { "proxy": { "concurrency": 1 } } })),
+            ..Layers::default()
+        },
+        Product::Collie,
+        Product::Collie,
+    )
+    .unwrap();
+
+    on_the_runtime(async |_owner| {
+        let (politeness, own) = Politeness::own(&PolitenessOptions::default());
+        let holder = Holder {
+            run_id: "run-own".to_owned(),
+            epoch: 1,
+            run_folder: std::path::PathBuf::new(),
+            delegates: false,
+        };
+        let gate = DynamicGate {
+            waiting: VecDeque::from([("a1", "a.test"), ("a2", "a.test")]),
+            held: BTreeMap::new(),
+        };
+        let mut admission = Admission::new(Box::new(gate), &cap_one).sharing(
+            (politeness.clone(), Some(own)),
+            holder.clone(),
+            Clock::system(),
+            &cap_one,
+        );
+        let now = Instant::now();
+        // a1 takes the sole lead permit on a.test.
+        let a1 = admission.admit(now).await.expect("a1 admits");
+        // Hop 0 redirect releases a1's lead permit.
+        admission.release_lead_permit(&a1.id, "a.test").await;
+        // Hop 1 acquires a direct permit on a.test (simulating ChainGate taking
+        // the same-domain hop permit while a1 is still in flight).
+        let hop_rule = SharedRule::new(ConfigurableRule(Some(1)));
+        let Taken::Granted(hop_permit) = politeness
+            .take("a.test", &holder, hop_rule.clone(), SystemTime::UNIX_EPOCH)
+            .await
+            .unwrap()
+        else {
+            panic!("hop 1 must take a.test permit after lead permit release");
+        };
+        // While hop 1 holds the permit, a2 tries to admit and gets parked in
+        // `self.gate.hold("a.test", now + reclaim_check, Held::Concurrency)`.
+        assert!(
+            admission.admit(now).await.is_none(),
+            "a2 must be held while hop 1 holds the permit"
+        );
+        assert!(
+            admission.ready_at(now).is_some_and(|at| at > now),
+            "a2 must be parked past now while hop 1 holds the permit"
+        );
+        // Hop 1 finishes and returns its permit (OwnPoliteness emits no wake).
+        let _ = politeness
+            .give_back(hop_permit, hop_rule, Ending::Done, SystemTime::UNIX_EPOCH)
+            .await
+            .unwrap();
+        // a1 settles Ended::Done (with lead permit already released): Admission
+        // must wake a.test so a2 becomes ready immediately at `now`.
+        admission
+            .ended(&a1.id, "a.test", Some("a.test"), now, Ended::Done)
+            .await;
+        assert_eq!(
+            admission.ready_at(now),
+            Some(now),
+            "a2 must wake immediately at now after same-domain Ended::Done"
+        );
+        let a2 = admission
+            .admit(now)
+            .await
+            .expect("a2 must admit immediately at now");
+        assert_eq!(a2.id, "a2");
+        admission.close().await;
+    });
+}
+
+/// Extreme `Retry-After` deadlines passed to `Admission::ended` saturate rather
+/// than panicking on `SystemTime + Duration` or `Instant + Duration` overflow.
+#[test]
+fn ended_saturates_extreme_retry_after_without_panicking() {
+    on_the_runtime(async |owner| {
+        let politeness = Politeness::in_memory(&PolitenessOptions::default(), owner).unwrap();
+        let settings = resolve(&Layers::default(), Product::Foxhound, Product::Foxhound).unwrap();
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_hours(500_000);
+        let clock = Clock::paused(wall);
+        let gate = DynamicGate {
+            waiting: [("r1", "a.test")].into_iter().collect(),
+            held: std::collections::BTreeMap::new(),
+        };
+        let mut admission = Admission::new(Box::new(gate), &settings).sharing(
+            (politeness, None),
+            Holder {
+                run_id: "run-extreme".to_owned(),
+                epoch: 1,
+                run_folder: "run-extreme".into(),
+                delegates: false,
+            },
+            clock,
+            &settings,
+        );
+        let now = Instant::now();
+        let far = crate::retry_after::saturating_add_instant(now, Duration::MAX);
+        admission
+            .ended("r1", "a.test", None, now, Ended::TooManyRequests(Some(far)))
+            .await;
+        admission.close().await;
+    });
+}

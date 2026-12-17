@@ -471,6 +471,25 @@ impl FetchTiers {
         refuse_strict_http_conflicts(settings, labels)?;
         let pool_sources = run_pool_sources(settings);
         goodfetch_page::run_signing_plan_for_sources(settings, &pool_sources, context)?;
+        Self::check_tier_rules(settings, labels)
+    }
+
+    /// Runs every tier and `fetch.strict_http` compatibility check that does
+    /// not require a [`CallContext`] (for reopen validation on `run.resume`
+    /// and `run.retry_failed`, Spec #4754 / #4850).
+    ///
+    /// # Errors
+    ///
+    /// As [`FetchTiers::check`], excluding signing-plan checks.
+    pub fn check_without_context(
+        settings: &Resolved,
+        labels: &LabelSettings,
+    ) -> Result<(), CallError> {
+        refuse_strict_http_conflicts(settings, labels)?;
+        Self::check_tier_rules(settings, labels)
+    }
+
+    fn check_tier_rules(settings: &Resolved, labels: &LabelSettings) -> Result<(), CallError> {
         goodfetch_frontier::refuse_second_copies(settings, &FETCH_HEDGE_ENABLED)?;
         goodfetch_frontier::refuse_second_copies(settings, &FETCH_TIER_RACE)?;
         refuse_redirect_max(settings)?;

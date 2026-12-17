@@ -499,11 +499,13 @@ pub struct Driving {
     pub reopen_check: Option<ReopenCheck>,
 }
 
-/// A kind's check of a reopen no start under the Run's ID declared again,
-/// run on the run file or Checkpoint the Run `RunId` would reopen from:
-/// the error it answers refuses the reopen, before anything is done (ADR
-/// 0104's note of #2912).
-pub type ReopenCheck = fn(&Connection, &RunId) -> rusqlite::Result<Result<(), CallError>>;
+/// A kind's check of a reopen on the run file or Checkpoint the Run `RunId`
+/// would reopen from, given the resumed Run's resolved `settings` (if any) and
+/// whether a start under its ID `redeclared` what its program holds: the error
+/// it answers refuses the reopen, before anything is done (ADR 0104's note of
+/// #2912; Spec #4754 / #4850).
+pub type ReopenCheck =
+    fn(&Connection, &RunId, Option<&Resolved>, bool) -> rusqlite::Result<Result<(), CallError>>;
 
 impl Default for Driving {
     fn default() -> Self {

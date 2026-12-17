@@ -101,6 +101,11 @@ pub const WEBSUB_BAD_SIGNATURE: &str = "websub_bad_signature";
 /// verified, restoring normal syndication polling (ADR 0139, issue 1880).
 pub const WEBSUB_LEASE_LAPSED: &str = "websub_lease_lapsed";
 
+/// The warning that `crawl.retry.rate_limit` withheld its retry and retained
+/// terminal `blocked` (`rate_limit`) because durable batch consumption could
+/// not be proved before dispatch (ADR 0118, issue 4851).
+pub const RATE_LIMIT_RETRY_UNPROVED: &str = "rate_limit_retry_unproved";
+
 /// The Completeness reason of the URLs learned traps refused (ADR 0005).
 pub const TRAP_PATH: &str = "trap_path";
 /// The Completeness reason of listings paged only by an offset (ADR 0005).
@@ -811,6 +816,12 @@ pub const ENTRIES: Entries = Entries {
             shared_type: SharedType::RunWarningCode,
             name: WEBSUB_LEASE_LAPSED,
             description: "A verified WebSub lease expired before renewal was verified, restoring normal syndication polling.",
+            arrived_in: ARRIVED_IN,
+        },
+        SharedTypeValue {
+            shared_type: SharedType::RunWarningCode,
+            name: RATE_LIMIT_RETRY_UNPROVED,
+            description: "Withheld `crawl.retry.rate_limit` retry and retained `blocked` (`rate_limit`) because durable batch consumption could not be proved before dispatch.",
             arrived_in: ARRIVED_IN,
         },
         reason(

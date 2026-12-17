@@ -1307,18 +1307,11 @@ pub(crate) fn end(
 }
 
 /// Checks whether `effect_journal` holds any declared or uncertain Effect for
-/// `work_item`. Returns `false` in standalone `work_items` test databases that
-/// do not create `effect_journal`.
+/// `work_item`.
 fn has_declared_or_uncertain_effect(connection: &Connection, id: &str) -> rusqlite::Result<bool> {
-    match connection.prepare_cached("SELECT 1 FROM effect_journal WHERE namespace = ?1 LIMIT 1") {
-        Ok(mut statement) => Ok(statement.query_row([id], |_| Ok(())).optional()?.is_some()),
-        Err(rusqlite::Error::SqliteFailure(_, Some(message)))
-            if message.contains("no such table") =>
-        {
-            Ok(false)
-        }
-        Err(error) => Err(error),
-    }
+    let mut statement =
+        connection.prepare_cached("SELECT 1 FROM effect_journal WHERE namespace = ?1 LIMIT 1")?;
+    Ok(statement.query_row([id], |_| Ok(())).optional()?.is_some())
 }
 
 /// Records one-time consumption of `crawl.retry.rate_limit` in the existing

@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::catalog::{
-    Entries, Operation, OperationClass, OperationKind, ProtocolVersion, Reach, Stability, schema_of,
+    Entries, ErrorCodeDefinition, ErrorGroup, Operation, OperationClass, OperationKind,
+    ProtocolVersion, Reach, Stability, schema_of,
 };
 use crate::foxhound::record::DatasetRecord;
 use crate::run::RunId;
@@ -225,14 +226,14 @@ pub struct DatasetPage {
 /// `dataset.page`.
 pub const DATASET_PAGE: Operation = Operation {
     name: "dataset.page",
-    description: "Reads one page of a Dataset's committed Records, paged by key: the Records that meet `filter` (conditions on top-level fields, and the `wall` marker a Record's Provenance carries or not), in the order of `sort` (one top-level field, Records that lack it last, then by number), each value keeping only the fields `columns` names, at most `limit`. Filtering, sorting and column selection run in the engine. A page starts after the Record `after` names, the previous page's `next`, and reads only the Records committed through `through`, the number the first page answered, so Records committed meanwhile never make a page repeat or skip one. A Dataset the crawl does not declare fails with `dataset_unknown`; a field name holding `\"`, or a `limit` outside 1 to 1000, with `invalid_params`.",
+    description: "Reads one page of a Dataset's committed Records through `through`, after `after` (previous `next`), filtered by `filter` (field conditions and `wall`), sorted by `sort` (one top-level field, missing/null last, then by number), narrowed to `columns`, at most `limit`. Filtering, sorting, and projection run in the engine. Fails with `dataset_unknown`, `dataset_position_expired` (start a fresh first page without `after`), or `invalid_params` (`\"` in field name or `limit` outside 1..=1000).",
     class: OperationClass::Read,
     kind: OperationKind::RoundTrip,
     reach: Reach::AllSurfaces,
     params: schema_of::<DatasetPageParams>,
     result: schema_of::<DatasetPage>,
     events: &[],
-    cancellable: false,
+    cancellable: true,
     input: None,
     bound: None,
     stability: Stability::Experimental,
@@ -240,13 +241,38 @@ pub const DATASET_PAGE: Operation = Operation {
     arrived_in: ARRIVED_IN,
 };
 
+/// The Record `after` names for a field-sorted `dataset.page` is no longer present in the same authorized view (ADR 0103).
+pub const DATASET_POSITION_EXPIRED: ErrorCodeDefinition = ErrorCodeDefinition {
+    name: "dataset_position_expired",
+    description: "The Record `after` names for a field-sorted `dataset.page` is no longer present in the same authorized view (expired, erased, or excluded), so its sort key cannot be recovered to order the next page. The details name the Dataset and `after`. Start a fresh first page without `after`.",
+    group: ErrorGroup::Unavailable,
+    retryable: false,
+    exit_code: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// What `dataset_position_expired` details.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DatasetPositionExpiredDetails {
+    /// The Dataset's name.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub dataset: String,
+    /// The `after` Record number whose sort position could not be recovered.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub after: u64,
+    /// Concrete recovery guidance for starting a fresh first page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub fix: Option<String>,
+}
+
 /// Every entry this module defines.
 pub const ENTRIES: Entries = Entries {
     defined_in: module_path!(),
     operations: &[DATASET_LIST, DATASET_PAGE],
     events: &[],
     handler_requests: &[],
-    error_codes: &[],
+    error_codes: &[DATASET_POSITION_EXPIRED],
     plugin_kinds: &[],
     metrics: &[],
     settings: &[],

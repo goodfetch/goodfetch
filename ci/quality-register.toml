@@ -371,6 +371,20 @@ tolerance = 0
 checked_by = "`just counts --fast`"
 
 [[row]]
+id = "F1.url_parses"
+path = "F1"
+family = "B1"
+unit = "pages"
+metric = "redundant URL parses per page beyond the initial link, seed, or redirect parse (#5017)"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "≤ 1 per page beyond initial link/redirect parse (#5017)" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
 id = "F2.transactions"
 path = "F2"
 family = "B1"

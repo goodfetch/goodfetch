@@ -109,7 +109,7 @@ fn an_enqueue_is_measured_against_the_scope_the_run_recorded() {
             &mut work_items::Positions::of(&connection).unwrap(),
             (&every_host(), &invariants),
             (&params, None),
-            None,
+            (None, None),
             &CountedWork::default(),
         )
         .unwrap()
@@ -188,7 +188,7 @@ fn a_staged_enqueue_is_checked_once_and_its_commit_adds_it_with_its_payload() {
                 positions,
                 (&every_host(), &invariants),
                 (&params, Some(&payload)),
-                None,
+                (None, None),
                 &work,
             )
         })

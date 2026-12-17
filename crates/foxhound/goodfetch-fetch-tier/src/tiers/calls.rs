@@ -268,7 +268,7 @@ fn url_waited(
     };
     match pattern {
         Err(unsupported) => Err(unsupported.into()),
-        Ok(pattern) if pattern.matches(&page.document().url) => Ok(encoded(&Reached {})),
+        Ok(pattern) if pattern.matches(page.document().url.as_str()) => Ok(encoded(&Reached {})),
         Ok(_) => Err(tiers.unserved(page_id, operation, true)),
     }
 }
@@ -489,7 +489,7 @@ fn fields_read(page: Arc<ServedPage>, params: &PageReadParams) -> Served {
         let base_url = document.base_url.clone();
         let read = on_tree(&document, move |tree| {
             let found = crate::document::found_in(tree, &findings);
-            Fields::of(&fields, &work).read(found, &base_url)
+            Fields::of(&fields, &work).read(found, base_url.as_str())
         })
         .await
         .ok_or_else(|| {

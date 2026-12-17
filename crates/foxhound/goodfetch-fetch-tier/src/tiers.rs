@@ -41,7 +41,7 @@ use goodfetch_engine::home::Home;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::{
-    Answered, CallContext, CallError, GuardAnswer, ReadParams, RunOfCall, named,
+    Answered, CallContext, CallError, GuardAnswer, ParsedUrl, ReadParams, RunOfCall, named,
 };
 use goodfetch_extractor::fields::Found;
 use goodfetch_page::BrowserRun;
@@ -206,6 +206,16 @@ fn light_unavailable(settings: &Resolved, layer: SettingsLayer, label: Option<&s
             fix: fix.to_owned(),
         },
     )
+}
+
+/// A crawl request together with its already-parsed URL, carried across the
+/// crawl/fetch-tier boundary without re-parsing (#5017).
+#[derive(Clone, Copy, Debug)]
+pub struct ServeRequest<'a> {
+    /// The crawl request being served.
+    pub request: &'a CrawlRequest,
+    /// Pre-parsed URL for [`Self::request`], avoiding redundant parses when present.
+    pub parsed_url: Option<&'a ParsedUrl>,
 }
 
 impl FetchTiers {
@@ -480,12 +490,14 @@ impl FetchTiers {
         &self,
         tier: &HttpTier,
         run: &Arc<BrowserRun>,
-        request: &CrawlRequest,
+        request: ServeRequest<'_>,
         requester: &Requester<'_>,
         choice: &TierChoice,
         hand_over: &Arc<HandOver>,
     ) -> Result<PageId, Unfollowed> {
-        let (hop, following) = prepare_serve_hop(tier, request, hand_over)?;
+        let work = run.identity.metrics().counted_work();
+        let (hop, following) =
+            prepare_serve_hop(tier, request.request, request.parsed_url, hand_over, work)?;
         let gate = ChainGate {
             hand_over: Arc::clone(hand_over),
         };
@@ -787,7 +799,7 @@ impl FetchTiers {
         &self,
         tier: &HttpTier,
         run: &Arc<BrowserRun>,
-        request: &CrawlRequest,
+        request: ServeRequest<'_>,
         requester: &Requester<'_>,
         choice: &TierChoice,
         hand_over: &Arc<HandOver>,
@@ -1029,21 +1041,22 @@ impl FetchTiers {
     ) -> Option<PageFacts> {
         let hand_over = page.hand_over();
         let (url, status, headers) = if let Some(response) = page.own_response() {
-            let url = Url::parse(&response.url)
-                .or_else(|_| Url::parse(&page.document().url))
-                .unwrap_or_else(|_| {
-                    Url::parse("http://localhost/").expect("invariant: valid fallback URL")
-                });
+            let url = if response.url == page.document().url.as_str() {
+                page.document().url.to_url()
+            } else {
+                Url::parse(&response.url).unwrap_or_else(|_| page.document().url.to_url())
+            };
             let mut hdrs = crate::headers::Headers::new();
             for (name, value) in &response.headers {
                 hdrs.push(name.clone(), value.clone());
             }
             (url, response.status, hdrs)
         } else {
-            let url = Url::parse(&page.document().url).unwrap_or_else(|_| {
-                Url::parse("http://localhost/").expect("invariant: valid fallback URL")
-            });
-            (url, page.status(), crate::headers::Headers::new())
+            (
+                page.document().url.to_url(),
+                page.status(),
+                crate::headers::Headers::new(),
+            )
         };
         let mut fetched = crate::driver::Fetched {
             url,
@@ -1119,11 +1132,9 @@ impl FetchTiers {
         let links = self.served.page_links(page_id);
         // The readers of its untouched page signed it as they read it.
         if let Some((signature, in_head)) = page.untouched().signed() {
-            let canonical = in_head.cloned().or_else(|| {
-                Url::parse(&served.url)
-                    .ok()
-                    .and_then(|url| crate::canonical::in_headers(&links, &url))
-            });
+            let canonical = in_head
+                .cloned()
+                .or_else(|| crate::canonical::in_headers(&links, served.url.as_url()));
             return Some(Signed {
                 url: served.url.clone(),
                 signature,
@@ -1139,17 +1150,20 @@ impl FetchTiers {
                 let signature = goodfetch_extractor::page_signature(
                     &goodfetch_extractor::Document {
                         html: &served.html,
-                        url: &served.url,
-                        base_url: &served.base_url,
+                        url: served.url.as_str(),
+                        base_url: served.base_url.as_str(),
                         serialization: goodfetch_extractor::Serialization::Served,
                     },
                     extractor.extractor(),
                     &work,
                 );
-                let canonical = match (Url::parse(&served.base_url), Url::parse(&served.url)) {
-                    (Ok(base), Ok(url)) => canonical(&served.html, &links, &base, &url, &work),
-                    _ => None,
-                };
+                let canonical = canonical(
+                    &served.html,
+                    &links,
+                    served.base_url.as_url(),
+                    served.url.as_url(),
+                    &work,
+                );
                 Signed {
                     url: served.url.clone(),
                     signature,
@@ -1205,8 +1219,9 @@ impl FetchTiers {
         if let Some(read) = untouched.links(&locator.selector) {
             return Some(
                 read.map(|elements| ServedLinks {
-                    url: served.url.clone(),
-                    base_url: served.base_url.clone(),
+                    url: served.url.as_str().to_owned(),
+                    base_url: served.base_url.as_str().to_owned(),
+                    parsed_base_url: Some(served.base_url.clone()),
                     encoding,
                     elements,
                 })
@@ -1220,8 +1235,9 @@ impl FetchTiers {
         let document = Arc::clone(&served);
         let read = calls::on_tree(&served, move |tree| {
             matched(tree, &selector, &work).map(|elements| ServedLinks {
-                url: document.url.clone(),
-                base_url: document.base_url.clone(),
+                url: document.url.as_str().to_owned(),
+                base_url: document.base_url.as_str().to_owned(),
+                parsed_base_url: Some(document.base_url.clone()),
                 encoding,
                 elements,
             })
@@ -1247,7 +1263,7 @@ impl FetchTiers {
         &self,
         page_id: &PageId,
         work: &CountedWork,
-    ) -> Option<Result<String, CallError>> {
+    ) -> Option<Result<ParsedUrl, CallError>> {
         if let Some(page) = self.served_page(page_id) {
             return Some(Ok(page.document().base_url.clone()));
         }
@@ -1260,14 +1276,27 @@ impl FetchTiers {
             )
             .await?;
         Some(
-            read.map(|read| read.base_url)
-                .map_err(|unread| match unread {
-                    LinksUnread::Page(error) => error,
-                    LinksUnread::Selector(invalid) => CallError::protocol(
-                        ProtocolFailure::InternalError,
-                        format!("the engine's own selector of no element did not parse: {invalid}"),
-                    ),
-                }),
+            read.map_err(|unread| match unread {
+                LinksUnread::Page(error) => error,
+                LinksUnread::Selector(invalid) => CallError::protocol(
+                    ProtocolFailure::InternalError,
+                    format!("the engine's own selector of no element did not parse: {invalid}"),
+                ),
+            })
+            .and_then(|read| {
+                if let Some(parsed) = read.parsed_base_url {
+                    return Ok(parsed);
+                }
+                ParsedUrl::parse_counted(work, &read.base_url).map_err(|_| {
+                    CallError::protocol(
+                        ProtocolFailure::InvalidParams,
+                        format!(
+                            "The page's base URL `{}` is no absolute URL.",
+                            read.base_url
+                        ),
+                    )
+                })
+            }),
         )
     }
 
@@ -1303,7 +1332,7 @@ impl FetchTiers {
         {
             return Some(
                 read.map(|elements| FieldsFound {
-                    base_url: served.base_url.clone(),
+                    base_url: served.base_url.as_str().to_owned(),
                     found: elements.into_iter().map(Found::One).collect(),
                 })
                 .map_err(|refused| invalid(refused.to_string())),
@@ -1311,7 +1340,7 @@ impl FetchTiers {
         }
         let fields = fields.clone();
         let work = served.run.identity.metrics().counted_work().clone();
-        let base_url = served.base_url.clone();
+        let base_url = served.base_url.as_str().to_owned();
         let read = calls::on_tree(&served, move |tree| {
             document::found(tree, &fields, &work).map(|found| FieldsFound { base_url, found })
         })
@@ -1419,6 +1448,7 @@ impl FetchTiers {
         Some(Ok(ServedLinks {
             url,
             base_url,
+            parsed_base_url: None,
             encoding: Encoding::for_label(encoding.as_bytes()).unwrap_or(encoding_rs::UTF_8),
             elements,
         }))
@@ -1462,7 +1492,13 @@ impl FetchTiers {
             identity
                 .owner()
                 .analysis(identity.metrics().counted_work(), move || {
-                    expected_page::judge(&check, &document.url, &document.html, &headers, &work)
+                    expected_page::judge(
+                        &check,
+                        document.url.as_str(),
+                        &document.html,
+                        &headers,
+                        &work,
+                    )
                 })
                 .await
         };
@@ -1471,11 +1507,13 @@ impl FetchTiers {
         }
         Some(match verdict {
             Verdict::Expected => Judged::Passed,
-            Verdict::LoginPage => Judged::Failed(expected_page::logged_out(&url, status)),
+            Verdict::LoginPage => Judged::Failed(expected_page::logged_out(url.as_str(), status)),
             Verdict::NotExpected | Verdict::Unjudged if choice.forced.is_none() => {
                 Judged::Escalated
             }
-            Verdict::NotExpected => Judged::Failed(expected_page::failed(&url, status, noindex)),
+            Verdict::NotExpected => {
+                Judged::Failed(expected_page::failed(url.as_str(), status, noindex))
+            }
             Verdict::Unjudged => match unserved(choice, PAGE_CHECK_CALL, false) {
                 Unserved::Escalated(_) => Judged::Escalated,
                 Unserved::Refused(error) => Judged::Failed(error),
@@ -1502,7 +1540,11 @@ impl FetchTiers {
         identity
             .owner()
             .analysis(identity.metrics().counted_work(), move || {
-                expected_page::has_login_password_input(&document.url, &document.html, &work)
+                expected_page::has_login_password_input(
+                    document.url.as_str(),
+                    &document.html,
+                    &work,
+                )
             })
             .await
     }

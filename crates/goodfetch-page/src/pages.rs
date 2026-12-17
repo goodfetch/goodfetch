@@ -3926,8 +3926,8 @@ impl Pages {
         }
         let document = SerializedDocument {
             html: served.html.clone(),
-            url: served.url.clone(),
-            base_url: served.base_url.clone(),
+            url: served.url.as_str().to_owned(),
+            base_url: served.base_url.as_str().to_owned(),
         };
         let resolved = identity.settings().map(RunSettings::resolved);
         let extractor = extractor::served(resolved, served.extractor);

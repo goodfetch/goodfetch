@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 
 use super::{
     EndedSourceError, install_ended_domain_snapshot, lookup_run_folder_in_index,
-    read_ended_domain_snapshots, read_partition_dataset_records_offline,
+    read_ended_domain_snapshots, read_partition_dataset_records_page_offline,
     read_partition_records_offline, remove_ended_domain_state,
 };
 use crate::handoff::{
@@ -1722,9 +1722,17 @@ fn per_install_live_vfs_supports_offline_reads_writes_and_dataset_records() {
         read_partition_records_offline(&run_file, Some(&per_major), &["pages".to_owned()]);
     assert_eq!(by_name.get("pages").map(Vec::len), Some(1));
 
-    let recs =
-        read_partition_dataset_records_offline(&run_file, Some(&per_major), "pages", 0, None, None)
-            .expect("live per_install VFS must read dataset records");
+    let (recs, has_more) = read_partition_dataset_records_page_offline(
+        &run_file,
+        Some(&per_major),
+        "pages",
+        0,
+        None,
+        None,
+        None,
+    )
+    .expect("live per_install VFS must read dataset records");
+    assert!(!has_more);
     assert_eq!(recs.len(), 1);
     assert_eq!(recs[0].url, "https://alpha.test/1");
 

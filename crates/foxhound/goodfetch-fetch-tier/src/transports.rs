@@ -1410,7 +1410,7 @@ pub(crate) fn judged(url: &Url, egress: &Policy) -> Result<(), Refused> {
         policy: egress,
         kind: RequestKind::Fetch,
     }
-    .judge(url.as_str())?;
+    .judge_url(url)?;
     let address = match url.host() {
         Some(url::Host::Ipv4(address)) => IpAddr::V4(address),
         Some(url::Host::Ipv6(address)) => IpAddr::V6(address),

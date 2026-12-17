@@ -1397,6 +1397,14 @@ fn closed_ticket_rows_checked(cell: &Counted, planted: Option<&str>) {
             session.fetch_body_reads,
             cell.recorded_responses
         );
+    } else if cell.name == CHARSET_REFETCH {
+        assert!(
+            session.fetch_body_reads > 0 && session.fetch_body_reads <= cell.session.documents,
+            "C5.body_reads out of contract on {}: {} Fetch.getResponseBody reads over {} documents",
+            cell.name,
+            session.fetch_body_reads,
+            cell.session.documents
+        );
     } else if cell.name != CACHE_REVALIDATE {
         assert_eq!(
             session.fetch_body_reads, 0,

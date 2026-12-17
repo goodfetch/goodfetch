@@ -7,7 +7,7 @@
 use goodfetch_engine::response_limits::Limits;
 use goodfetch_engine::robots_txt::Fetched;
 use goodfetch_fetch_tier::{ConditionalRevisit, HttpTier, Reading, Request, SyndicationFetched};
-use goodfetch_frontier::{sitemap, syndication};
+use goodfetch_frontier::{ParsedUrl, sitemap, syndication};
 use goodfetch_protocol::foxhound::crawl::RESPONSE_NOT_OK;
 use serde_json::{Map, Value};
 
@@ -44,20 +44,32 @@ impl On<'_> {
                 // #565): a refused address ends it `skipped` with
                 // `domain_policy`, never retried and never backing its
                 // domain off.
+                let url = match leased.url.clone() {
+                    Some(url) => url,
+                    None => match ParsedUrl::parse_counted(
+                        run.identity().metrics().counted_work(),
+                        &leased.crawl_request.url,
+                    ) {
+                        Ok(url) => url,
+                        Err(_) => {
+                            return unreadable(&leased.crawl_request.url, "its URL does not parse");
+                        }
+                    },
+                };
                 if let Err(refused) =
-                    address_check(run.identity(), http, leased, &leased.crawl_request.url).await
+                    address_check(run.identity(), http, leased, url.as_url()).await
                 {
                     return refused;
                 }
                 let hand_over = self.hand_over;
-                let Ok(url) = goodfetch_frontier::Url::parse(&leased.crawl_request.url) else {
-                    return unreadable(&leased.crawl_request.url, "its URL does not parse");
-                };
-                let read = match self.site_preferences_judged(Request::Sitemap, &url).await {
+                let read = match self
+                    .site_preferences_judged(Request::Sitemap, url.as_url())
+                    .await
+                {
                     Ok(read) => read,
                     Err(refused) => return refused,
                 };
-                if sitemap::is_robots_txt(&url) {
+                if sitemap::is_robots_txt(url.as_url()) {
                     hand_over.fetch_admission.give_back();
                     return match read.as_ref().map(Reading::copy) {
                         Some(Fetched::File(file)) => Answer::SourceRead(Box::new(
@@ -124,15 +136,31 @@ impl On<'_> {
         tokio::select! {
             biased;
             answer = async {
+                let url = match leased.url.clone() {
+                    Some(url) => url,
+                    None => match ParsedUrl::parse_counted(
+                        run.identity().metrics().counted_work(),
+                        &leased.crawl_request.url,
+                    ) {
+                        Ok(url) => url,
+                        Err(_) => {
+                            return unreadable_source(
+                                "syndication feed",
+                                &leased.crawl_request.url,
+                                "its URL does not parse",
+                            );
+                        }
+                    },
+                };
                 if let Err(refused) =
-                    address_check(run.identity(), http, leased, &leased.crawl_request.url).await
+                    address_check(run.identity(), http, leased, url.as_url()).await
                 {
                     return refused;
                 }
-                let Ok(url) = goodfetch_frontier::Url::parse(&leased.crawl_request.url) else {
-                    return unreadable_source("syndication feed", &leased.crawl_request.url, "its URL does not parse");
-                };
-                if let Err(refused) = self.site_preferences_judged(Request::Sitemap, &url).await {
+                if let Err(refused) = self
+                    .site_preferences_judged(Request::Sitemap, url.as_url())
+                    .await
+                {
                     return refused;
                 }
                 let limits = Limits::of_run(run.identity().settings());

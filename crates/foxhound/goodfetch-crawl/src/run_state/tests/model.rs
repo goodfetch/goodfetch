@@ -1419,6 +1419,7 @@ impl Subject {
             },
             payload: None,
             document: None,
+            from: leased.url.clone(),
         };
         let asking = crawl.asking.clone();
         self.runtime
@@ -1478,6 +1479,8 @@ impl Subject {
             invariants: crawl.invariants.clone(),
             links,
             refused_payload: None,
+            from: None,
+            work: goodfetch_counted_work::CountedWork::default(),
         };
         let (answer, answered) = tokio::sync::oneshot::channel();
         let ask = Question::Stored(Box::new(Ask::Links {

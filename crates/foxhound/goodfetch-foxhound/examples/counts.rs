@@ -338,6 +338,11 @@ fn plant(name: &str, work: &CountedWork, vfs: &str) -> Plant {
             let _ = work.parse_html(Row::PageParses, head);
         });
     }
+    if name == "F1.url_parses" {
+        return Arc::new(move |_: &str| {
+            let _ = goodfetch_engine::ParsedUrl::parse_counted(&work, "https://planted.test/");
+        });
+    }
     if name == "F4.validator_builds" {
         return Arc::new(move |_: &str| {
             let _ = goodfetch_dataset::counted_validator(&work, &json!({}));

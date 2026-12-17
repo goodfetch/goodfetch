@@ -132,6 +132,7 @@ impl Teacher {
             ended_at: self.clock.point_in_time(),
             moved: Vec::new(),
             changed: Changed::default(),
+            work: &self.work,
         };
         self.invariants
             .teach_behind(connection, &mut merged, &self.work)?;
@@ -186,13 +187,14 @@ impl BatchEnd for Teacher {
 /// The crawl's side of a rule taught: the pending requests it merged,
 /// ended at `ended_at`, and those its stop made pending again, and what
 /// both changed of the crawl's requests by state.
-struct Merged {
+struct Merged<'a> {
     ended_at: SystemTime,
     moved: Vec<Move>,
     changed: Changed,
+    work: &'a CountedWork,
 }
 
-impl EndMerged for Merged {
+impl EndMerged for Merged<'_> {
     fn end_merged(
         &mut self,
         connection: &Connection,
@@ -227,7 +229,7 @@ impl EndMerged for Merged {
     ) -> rusqlite::Result<Vec<String>> {
         let given = work_items::give_back(connection, crawl_requests, &mut self.changed)?;
         self.moved.extend(
-            work_items::leasable(connection, &given)?
+            work_items::leasable(connection, &given, self.work)?
                 .into_iter()
                 .map(|leased| Move::Given(Box::new(leased))),
         );

@@ -83,6 +83,11 @@ CREATE TABLE code_free_extraction (
             extraction TEXT NOT NULL
         ) STRICT;
 INSERT INTO "code_free_extraction" VALUES(1,'{"formats":{"markdown":true},"follow":"none"}');
+CREATE TABLE dataset_sequences (
+            dataset TEXT NOT NULL PRIMARY KEY,
+            last_record_number INTEGER NOT NULL DEFAULT 0,
+            last_rejected_number INTEGER NOT NULL DEFAULT 0
+        ) STRICT, WITHOUT ROWID;
 CREATE TABLE datasets (
             name TEXT NOT NULL PRIMARY KEY,
             position INTEGER NOT NULL,

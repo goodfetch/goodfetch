@@ -1003,26 +1003,48 @@ pub(crate) fn read_partition_records_offline(
     .unwrap_or_default()
 }
 
-/// Reads committed Dataset records for a single `dataset` query offline from
-/// `run_file`, supporting WAL-without-`-shm` recovery and `per_install` VFS
-/// via [`with_offline_read`] (#4504).
-pub(crate) fn read_partition_dataset_records_offline(
+/// Reads at most `limit` committed Dataset records (or all when `limit` is
+/// `None`) for a single `dataset` query offline from `run_file`, returning
+/// `(records, has_more)`.
+pub(crate) fn read_partition_dataset_records_page_offline(
     run_file: &Path,
     per_major: Option<&Path>,
     dataset: &str,
     after: u64,
     through: Option<u64>,
     wall: Option<bool>,
-) -> rusqlite::Result<Vec<DatasetRecord>> {
+    limit: Option<usize>,
+) -> rusqlite::Result<(Vec<DatasetRecord>, bool)> {
     with_offline_read(
         run_file,
         per_major,
         |conn| {
             in_cached_txn(conn, "BEGIN DEFERRED", |conn| {
                 if !has_sqlite_table(conn, "records")? {
-                    return Ok(Vec::new());
+                    return Ok((Vec::new(), false));
                 }
-                read_dataset_pages_on_conn(conn, dataset, after, through, wall)
+                match limit {
+                    Some(max) => {
+                        let fetch = max.saturating_add(1);
+                        let mut page = goodfetch_dataset::read(
+                            conn,
+                            Query {
+                                dataset,
+                                after,
+                                through,
+                                wall,
+                            },
+                            fetch,
+                        )?;
+                        let has_more = page.len() > max;
+                        page.truncate(max);
+                        Ok((page, has_more))
+                    }
+                    None => Ok((
+                        read_dataset_pages_on_conn(conn, dataset, after, through, wall)?,
+                        false,
+                    )),
+                }
             })
         },
         is_readonly_recovery,

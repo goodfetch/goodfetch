@@ -706,6 +706,19 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "One or more unread committed Records in the continuing `run.records` range are no longer retained (expired or erased), so the read stopped before skipping past them or claiming completion. The details name the Dataset, the `after` position, and the first remaining retained Record number (`next_retained`) if any. Request a fresh read (`fresh: true` without `after`) to read the currently retained Records without retrying crawl work.",
+      "details": {
+        "$ref": "#/$defs/DatasetGapDetails"
+      },
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "dataset_gap",
+      "product": "foxhound",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
       "description": "A Dataset's key names a field that is no top-level field its JSON Schema requires, so a Record could lack it and the crawl was not started (`reason` `not_required`, naming the field); or a start under the ID of a Run changes the key of a Dataset that holds Records, so the Run did no work and a Sink's upsert never mixes two identities (`reason` `changed`, naming both keys). The details name the Dataset. Key a Dataset only by fields its schema requires, and keep its key for the Run's life or start a new Run.",
       "details": {
         "$ref": "#/$defs/DatasetKeyInvalidDetails"
@@ -714,6 +727,19 @@
       "group": "program",
       "json_rpc_class": -32001,
       "name": "dataset_key_invalid",
+      "product": "foxhound",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The Record `after` names for a field-sorted `dataset.page` is no longer present in the same authorized view (expired, erased, or excluded), so its sort key cannot be recovered to order the next page. The details name the Dataset and `after`. Start a fresh first page without `after`.",
+      "details": {
+        "$ref": "#/$defs/DatasetPositionExpiredDetails"
+      },
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "dataset_position_expired",
       "product": "foxhound",
       "retryable": false
     },
@@ -4124,6 +4150,7 @@
             "syncs",
             "transactions",
             "tree_copies",
+            "url_parses",
             "validations",
             "validator_builds",
             "world_creations",
@@ -5344,10 +5371,10 @@
     },
     {
       "arrived_in": "0.1",
-      "cancellable": false,
+      "cancellable": true,
       "class": "read",
       "deprecated": null,
-      "description": "Reads one page of a Dataset's committed Records, paged by key: the Records that meet `filter` (conditions on top-level fields, and the `wall` marker a Record's Provenance carries or not), in the order of `sort` (one top-level field, Records that lack it last, then by number), each value keeping only the fields `columns` names, at most `limit`. Filtering, sorting and column selection run in the engine. A page starts after the Record `after` names, the previous page's `next`, and reads only the Records committed through `through`, the number the first page answered, so Records committed meanwhile never make a page repeat or skip one. A Dataset the crawl does not declare fails with `dataset_unknown`; a field name holding `\"`, or a `limit` outside 1 to 1000, with `invalid_params`.",
+      "description": "Reads one page of a Dataset's committed Records through `through`, after `after` (previous `next`), filtered by `filter` (field conditions and `wall`), sorted by `sort` (one top-level field, missing/null last, then by number), narrowed to `columns`, at most `limit`. Filtering, sorting, and projection run in the engine. Fails with `dataset_unknown`, `dataset_position_expired` (start a fresh first page without `after`), or `invalid_params` (`\"` in field name or `limit` outside 1..=1000).",
       "events": [],
       "kind": "round_trip",
       "name": "dataset.page",
@@ -8071,7 +8098,7 @@
       "cancellable": true,
       "class": "read",
       "deprecated": null,
-      "description": "Streams committed Records of a crawl Dataset in number order from the start or after `after` via `$/record` notifications paced by `$/credit`. Follows a live Run unless bounded by `through`, supports `wall` filtering, never slows the crawl, and fails with `dataset_unknown`.",
+      "description": "Streams committed Records of a Dataset in number order from the start or after `after` via `$/record` paced by `$/credit`. Follows a live Run unless bounded by `through`, supports `wall` and `fresh` reads, never slows the crawl, and fails with `dataset_unknown` or `dataset_gap`.",
       "events": [],
       "kind": "sequence",
       "name": "run.records",

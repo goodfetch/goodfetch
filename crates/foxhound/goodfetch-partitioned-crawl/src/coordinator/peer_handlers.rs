@@ -18,7 +18,7 @@ use super::{
 use crate::forwarding::{
     ForwardLinksRequest, ForwardLinksResponse, ForwardedLink, PEER_FORWARD_LINKS, classify_incoming,
 };
-use crate::handoff::{read_partition_dataset_records_offline, trace_reroute_forward};
+use crate::handoff::{read_partition_dataset_records_page_offline, trace_reroute_forward};
 use crate::store::{FailedStartGuard, PartitionedCrawlRecord};
 
 pub(super) struct RegisterHandler(pub(super) Arc<State>);
@@ -340,30 +340,34 @@ impl PeerExtensionHandler for ReadRecordsHandler {
                 }
                 return Ok(serde_json::to_value(ReadRecordsResponse {
                     records: Vec::new(),
+                    has_more: false,
                 })
                 .expect("invariant: ReadRecordsResponse encodes"));
             };
             let db_path = folder.join(RUN_FILE);
             let per_major = state.per_major();
             let read_work = move || {
-                read_partition_dataset_records_offline(
+                read_partition_dataset_records_page_offline(
                     &db_path,
                     per_major.as_deref(),
                     &req.dataset,
                     req.after,
                     req.through,
                     req.wall,
+                    req.limit,
                 )
             };
             let result = state.run_blocking(read_work).await;
-            let records = result.map_err(|error| {
+            let (records, has_more) = result.map_err(|error| {
                 CallError::protocol(
                     ProtocolFailure::InternalError,
                     format!("reading Partition records failed: {error}"),
                 )
             })?;
-            Ok(serde_json::to_value(ReadRecordsResponse { records })
-                .expect("invariant: ReadRecordsResponse encodes"))
+            Ok(
+                serde_json::to_value(ReadRecordsResponse { records, has_more })
+                    .expect("invariant: ReadRecordsResponse encodes"),
+            )
         })
     }
 }

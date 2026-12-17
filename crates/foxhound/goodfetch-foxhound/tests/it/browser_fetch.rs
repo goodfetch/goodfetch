@@ -1267,3 +1267,1284 @@ fn browser_fetch_reports_cut_received_bytes_and_records_partial_body() {
     );
     assert_truncated_warc(&crawl_warc, expected_partial, "browser_fetch crawl");
 }
+
+/// Scripted HTTP/1.1 response for real-Chromium charset verification tests
+/// (#4914).
+#[derive(Clone)]
+enum CharsetReply {
+    Chunked {
+        status: u16,
+        body: Vec<u8>,
+        cut: bool,
+    },
+    PlainUtf8 {
+        body: Vec<u8>,
+    },
+    Redirect {
+        location: String,
+    },
+    RateLimit {
+        retry_after: String,
+    },
+    RobotsTxt {
+        body: Vec<u8>,
+    },
+    Stall(Duration),
+    /// Sleeps `delay` before sending a chunked `text/html` document with no
+    /// `charset=` parameter, so GET #1 finishes after a short `page.goto`
+    /// timeout has already expired (#4914).
+    DelayedChunked {
+        delay: Duration,
+        status: u16,
+        body: Vec<u8>,
+    },
+}
+
+fn write_charset_reply(stream: &mut TcpStream, reply: &CharsetReply, stop: &AtomicBool) {
+    match reply {
+        CharsetReply::Chunked { status, body, cut } => {
+            let reason = if *status == 200 { "OK" } else { "Created" };
+            let head = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let chunk_head = format!("{:x}\r\n", body.len());
+            let _ = stream.write_all(chunk_head.as_bytes());
+            let _ = stream.write_all(body);
+            if !*cut {
+                let _ = stream.write_all(b"\r\n0\r\n\r\n");
+            }
+        }
+        CharsetReply::PlainUtf8 { body } => {
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body);
+        }
+        CharsetReply::Redirect { location } => {
+            let head = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(head.as_bytes());
+        }
+        CharsetReply::RateLimit { retry_after } => {
+            let body = b"slow down";
+            let head = format!(
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/plain\r\nRetry-After: {retry_after}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body);
+        }
+        CharsetReply::RobotsTxt { body } => {
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body);
+        }
+        CharsetReply::Stall(duration) => {
+            let mut waited = Duration::ZERO;
+            let poll_interval = Duration::from_millis(50);
+            while waited < *duration && !stop.load(Ordering::Acquire) {
+                thread::sleep(poll_interval);
+                waited += poll_interval;
+            }
+            return;
+        }
+        CharsetReply::DelayedChunked {
+            delay,
+            status,
+            body,
+        } => {
+            let mut waited = Duration::ZERO;
+            let poll_interval = Duration::from_millis(25);
+            while waited < *delay && !stop.load(Ordering::Acquire) {
+                thread::sleep(poll_interval);
+                waited += poll_interval;
+            }
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            let reason = match status {
+                200 => "OK",
+                _ => "Status",
+            };
+            let head = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let chunk_head = format!("{:x}\r\n", body.len());
+            let _ = stream.write_all(chunk_head.as_bytes());
+            let _ = stream.write_all(body);
+            let _ = stream.write_all(b"\r\n0\r\n\r\n");
+        }
+    }
+    let _ = stream.flush();
+}
+
+/// Loopback HTTP/1.1 fixture serving per-path response sequences and counting
+/// exact GETs received per path (#4914).
+struct CharsetVerifySite {
+    addr: SocketAddr,
+    counts: Arc<std::sync::Mutex<BTreeMap<String, usize>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl CharsetVerifySite {
+    fn start(routes: BTreeMap<String, Vec<CharsetReply>>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let counts = Arc::new(std::sync::Mutex::new(BTreeMap::<String, usize>::new()));
+        let counts_loop = Arc::clone(&counts);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_loop = Arc::clone(&stop);
+        let routes = Arc::new(routes);
+        let thread = thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                if stop_loop.load(Ordering::Acquire) {
+                    break;
+                }
+                let counts = Arc::clone(&counts_loop);
+                let routes = Arc::clone(&routes);
+                let stop_conn = Arc::clone(&stop_loop);
+                thread::spawn(move || {
+                    let mut buf = [0_u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .to_owned();
+                    let hit = {
+                        let mut guard = counts.lock().expect("counts lock");
+                        let entry = guard.entry(path.clone()).or_insert(0);
+                        let current = *entry;
+                        *entry += 1;
+                        current
+                    };
+                    if let Some(seq) = routes.get(&path) {
+                        let reply = seq
+                            .get(hit)
+                            .or_else(|| seq.last())
+                            .expect("non-empty route replies");
+                        write_charset_reply(&mut stream, reply, &stop_conn);
+                    } else {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        let _ = stream.flush();
+                    }
+                });
+            }
+        });
+        Self {
+            addr,
+            counts,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.addr)
+    }
+
+    fn url_for_host(&self, host: &str, path: &str) -> String {
+        format!("http://{host}:{}{path}", self.addr.port())
+    }
+
+    fn hits(&self, path: &str) -> usize {
+        self.counts
+            .lock()
+            .expect("counts lock")
+            .get(path)
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+impl Drop for CharsetVerifySite {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Minimal loopback HTTP forward proxy counting forwarded requests and
+/// optionally answering a given request ordinal directly with `Proxy-Status`
+/// (#4914).
+struct CharsetVerifyProxy {
+    addr: SocketAddr,
+    forwarded: Arc<std::sync::atomic::AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl CharsetVerifyProxy {
+    fn start(origin: SocketAddr, answer_proxy_error_on_hit: Option<usize>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind proxy");
+        let addr = listener.local_addr().expect("proxy addr");
+        let forwarded = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let forwarded_loop = Arc::clone(&forwarded);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_loop = Arc::clone(&stop);
+        let thread = thread::spawn(move || {
+            while let Ok((mut client, _)) = listener.accept() {
+                if stop_loop.load(Ordering::Acquire) {
+                    break;
+                }
+                let forwarded = Arc::clone(&forwarded_loop);
+                thread::spawn(move || {
+                    let mut buf = [0_u8; 8192];
+                    let n = client.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("GET");
+                    let target = parts.next().unwrap_or("/");
+                    let path = target
+                        .strip_prefix("http://")
+                        .and_then(|rest| rest.find('/').map(|idx| &rest[idx..]))
+                        .unwrap_or(target);
+                    let hit = forwarded.fetch_add(1, Ordering::SeqCst);
+                    if answer_proxy_error_on_hit == Some(hit) {
+                        let _ = client.write_all(
+                            b"HTTP/1.1 502 Bad Gateway\r\nProxy-Status: test-proxy; error=connection_refused\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        let _ = client.flush();
+                        return;
+                    }
+                    if let Ok(mut upstream) = TcpStream::connect(origin) {
+                        let forward_req = format!(
+                            "{method} {path} HTTP/1.1\r\nHost: {origin}\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = upstream.write_all(forward_req.as_bytes());
+                        let _ = upstream.flush();
+                        let mut resp = Vec::new();
+                        let _ = upstream.read_to_end(&mut resp);
+                        let _ = client.write_all(&resp);
+                        let _ = client.flush();
+                    }
+                });
+            }
+        });
+        Self {
+            addr,
+            forwarded,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn server(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    fn count(&self) -> usize {
+        self.forwarded.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for CharsetVerifyProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn outcome_map(engine: &mut Attached, run_id: &str) -> BTreeMap<String, Value> {
+    let outcomes = engine.call(
+        "outcomes",
+        "run.outcomes",
+        &json!({ "run_id": run_id }),
+        &mut |_| None,
+    );
+    outcomes["result"]["outcomes"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no outcomes: {outcomes}"))
+        .iter()
+        .map(|outcome| {
+            (
+                outcome["request"]["url"].as_str().unwrap().to_owned(),
+                outcome.clone(),
+            )
+        })
+        .collect()
+}
+
+/// Real-Chromium verification of `#4914`: on the charset path, the single
+/// verification GET accepts the original document only on a complete final URL,
+/// status, and decoded-byte match; rejects equal-length changed 200 bodies,
+/// status mismatches, final-URL mismatches, and non-HTTP(S) redirects without
+/// substituting the verifier, calling a change alone a cut, or making a third
+/// verification GET; follows permitted redirects under the same checks; keeps
+/// the 429 refusal + `Retry-After` wait and the cut result; and leaves ordinary
+/// pages free of verification traffic.
+#[test]
+fn charset_verification_matches_and_rejects_url_status_body_429_and_cut() {
+    let env = TestEnv::new();
+    let mut routes = BTreeMap::new();
+    routes.insert(
+        "/match".to_owned(),
+        vec![
+            CharsetReply::Chunked {
+                status: 200,
+                body: "<html><body>café-same</body></html>".as_bytes().to_vec(),
+                cut: false,
+            },
+            CharsetReply::Chunked {
+                status: 200,
+                body: "<html><body>café-same</body></html>".as_bytes().to_vec(),
+                cut: false,
+            },
+        ],
+    );
+    routes.insert(
+        "/equal-len-changed".to_owned(),
+        vec![
+            CharsetReply::Chunked {
+                status: 200,
+                body: "<html><body>café-AAAA</body></html>".as_bytes().to_vec(),
+                cut: false,
+            },
+            CharsetReply::Chunked {
+                status: 200,
+                body: "<html><body>café-BBBB</body></html>".as_bytes().to_vec(),
+                cut: false,
+            },
+        ],
+    );
+    routes.insert(
+        "/status-mismatch".to_owned(),
+        vec![
+            CharsetReply::Chunked {
+                status: 200,
+                body: "<html><body>café-s200</body></html>".as_bytes().to_vec(),
+                cut: false,
+            },
+            CharsetReply::Chunked {
+                status: 201,
+                body: "<html><body>café-s200</body></html>".as_bytes().to_vec(),
+                cut: false,
+            },
+        ],
+    );
+    routes.insert(
+        "/url-mismatch".to_owned(),
+        vec![
+            CharsetReply::Chunked {
+                status: 200,
+                body: "<html><body>café-url1</body></html>".as_bytes().to_vec(),
+                cut: false,
+            },
+            CharsetReply::Redirect {
+                location: "/url-mismatch-other".to_owned(),
+            },
+        ],
+    );
+    routes.insert(
+        "/url-mismatch-other".to_owned(),
+        vec![CharsetReply::Chunked {
+            status: 200,
+            body: "<html><body>café-url1</body></html>".as_bytes().to_vec(),
+            cut: false,
+        }],
+    );
+    routes.insert(
+        "/redirect-match".to_owned(),
+        vec![
+            CharsetReply::Chunked {
+                status: 200,
+                body: "<html><body>café-loop</body></html>".as_bytes().to_vec(),
+                cut: false,
+            },
+            CharsetReply::Redirect {
+                location: "/redirect-bounce".to_owned(),
+            },
+            CharsetReply::Chunked {
+                status: 200,
+                body: "<html><body>café-loop</body></html>".as_bytes().to_vec(),
+                cut: false,
+            },
+        ],
+    );
+    routes.insert(
+        "/redirect-bounce".to_owned(),
+        vec![CharsetReply::Redirect {
+            location: "/redirect-match".to_owned(),
+        }],
+    );
+    routes.insert(
+        "/redirect-file".to_owned(),
+        vec![
+            CharsetReply::Chunked {
+                status: 200,
+                body: "<html><body>café-file</body></html>".as_bytes().to_vec(),
+                cut: false,
+            },
+            CharsetReply::Redirect {
+                location: "file:///etc/passwd".to_owned(),
+            },
+        ],
+    );
+    routes.insert(
+        "/verify-cut".to_owned(),
+        vec![
+            CharsetReply::Chunked {
+                status: 200,
+                body: "<html><body>café-vcut</body></html>".as_bytes().to_vec(),
+                cut: false,
+            },
+            CharsetReply::Chunked {
+                status: 200,
+                body: "<html><body>café-vcut".as_bytes().to_vec(),
+                cut: true,
+            },
+        ],
+    );
+    routes.insert(
+        "/ordinary".to_owned(),
+        vec![CharsetReply::PlainUtf8 {
+            body: b"<html><body>ordinary-utf8</body></html>".to_vec(),
+        }],
+    );
+    let site = CharsetVerifySite::start(routes);
+
+    let mut routes_429 = BTreeMap::new();
+    routes_429.insert(
+        "/verify-429".to_owned(),
+        vec![
+            CharsetReply::Chunked {
+                status: 200,
+                body: "<html><body>café-429</body></html>".as_bytes().to_vec(),
+                cut: false,
+            },
+            CharsetReply::RateLimit {
+                retry_after: "120".to_owned(),
+            },
+        ],
+    );
+    routes_429.insert(
+        "/after-429".to_owned(),
+        vec![CharsetReply::PlainUtf8 {
+            body: b"<html><body>after-429</body></html>".to_vec(),
+        }],
+    );
+    let site_429 = CharsetVerifySite::start(routes_429);
+
+    let mut engine = engine_silent_for(&env, Duration::from_secs(120));
+    let warc_path = env.folder().join("charset-verify.warc");
+    let crawl_settings = json!({
+        "egress": { "private_ranges": ["127.0.0.1/32"] },
+        "fetch": { "tier": "browser" },
+        "session": { "pool": { "max_size": 1 } },
+        "site_preferences": { "respect_robots_txt": false },
+        "crawl": { "retry": { "max": 0 } },
+        "politeness": { "domain": { "delay": 0 } },
+    });
+
+    let url_match = site.url("/match");
+    let url_equal_len = site.url("/equal-len-changed");
+    let url_status = site.url("/status-mismatch");
+    let url_mismatch = site.url("/url-mismatch");
+    let url_redirect_match = site.url("/redirect-match");
+    let url_redirect_file = site.url("/redirect-file");
+    let url_cut = site.url("/verify-cut");
+    let url_ordinary = site.url("/ordinary");
+
+    let mut texts = BTreeMap::new();
+    let finished = crawl_from(
+        &mut engine,
+        &json!({
+            "run_id": "charset-verify-main",
+            "seeds": [
+                { "url": url_match, "label": "page" },
+                { "url": url_equal_len, "label": "page" },
+                { "url": url_status, "label": "page" },
+                { "url": url_mismatch, "label": "page" },
+                { "url": url_redirect_match, "label": "page" },
+                { "url": url_redirect_file, "label": "page" },
+                { "url": url_cut, "label": "page" },
+                { "url": url_ordinary, "label": "page" },
+            ],
+            "labels": { "page": {} },
+            "recording": { "mode": "record", "path": warc_path.to_string_lossy() },
+            "settings": crawl_settings,
+        }),
+        &mut |inside, handle| {
+            let url = handle["crawl_request"]["url"].as_str().unwrap().to_owned();
+            let read = inside.call(
+                "page.formats",
+                &json!({ "page_id": handle["page_id"], "formats": { "markdown": true } }),
+            );
+            texts.insert(
+                url,
+                read["result"]["markdown"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            );
+            json!({ "result": {} })
+        },
+    );
+    assert_eq!(finished["result"]["lifecycle"], "finished", "{finished}");
+    let outcomes = outcome_map(&mut engine, "charset-verify-main");
+
+    // 2. Separate crawl proving 429 refusal + Retry-After wait enforced by Politeness.
+    let url_429 = site_429.url("/verify-429");
+    let url_after_429 = site_429.url("/after-429");
+    let mut handled_429 = Vec::new();
+    let finished_429 = crawl_declaring(
+        &mut engine,
+        "charset-verify-429",
+        &[
+            json!({ "url": url_429, "label": "page" }),
+            json!({ "url": url_after_429, "label": "page" }),
+        ],
+        &json!({ "page": {} }),
+        &json!({
+            "egress": { "private_ranges": ["127.0.0.1/32"] },
+            "fetch": { "tier": "browser" },
+            "session": { "pool": { "max_size": 1 } },
+            "site_preferences": { "respect_robots_txt": false },
+            "crawl": { "retry": { "max": 0 } },
+            "politeness": {
+                "domain": { "delay": 0, "concurrency": 1 },
+                "retry_after": { "max": 5_000 },
+            },
+        }),
+        &mut |_, handle| {
+            handled_429.push(handle["crawl_request"]["url"].as_str().unwrap().to_owned());
+            json!({ "result": {} })
+        },
+    );
+    assert_eq!(
+        finished_429["result"]["lifecycle"], "finished",
+        "{finished_429}"
+    );
+    let outcomes_429 = outcome_map(&mut engine, "charset-verify-429");
+    assert!(engine.finished());
+
+    // Match & redirect-match & ordinary succeed with original content.
+    assert_eq!(outcomes[&url_match]["kind"], json!("succeeded"));
+    assert!(texts[&url_match].contains("café-same"));
+    assert_eq!(site.hits("/match"), 2);
+
+    assert_eq!(outcomes[&url_redirect_match]["kind"], json!("succeeded"));
+    assert!(texts[&url_redirect_match].contains("café-loop"));
+    assert_eq!(site.hits("/redirect-match"), 3);
+    assert_eq!(site.hits("/redirect-bounce"), 1);
+
+    assert_eq!(outcomes[&url_ordinary]["kind"], json!("succeeded"));
+    assert!(texts[&url_ordinary].contains("ordinary-utf8"));
+    assert_eq!(site.hits("/ordinary"), 1);
+
+    // Mismatches fail `navigation_failed` (never `response_truncated`), 0 handler calls, no 3rd GET.
+    assert_eq!(outcomes[&url_equal_len]["kind"], json!("failed"));
+    assert_eq!(
+        outcomes[&url_equal_len]["error"]["code"],
+        json!("navigation_failed")
+    );
+    assert_eq!(
+        outcomes[&url_equal_len]["error"]["details"]["error"],
+        json!("charset_verification_body_mismatch")
+    );
+    assert!(!texts.contains_key(&url_equal_len));
+    assert_eq!(site.hits("/equal-len-changed"), 2);
+
+    assert_eq!(outcomes[&url_status]["kind"], json!("failed"));
+    assert_eq!(
+        outcomes[&url_status]["error"]["code"],
+        json!("navigation_failed")
+    );
+    assert_eq!(
+        outcomes[&url_status]["error"]["details"]["error"],
+        json!("charset_verification_status_mismatch")
+    );
+    assert!(!texts.contains_key(&url_status));
+    assert_eq!(site.hits("/status-mismatch"), 2);
+
+    assert_eq!(outcomes[&url_mismatch]["kind"], json!("failed"));
+    assert_eq!(
+        outcomes[&url_mismatch]["error"]["code"],
+        json!("navigation_failed")
+    );
+    assert_eq!(
+        outcomes[&url_mismatch]["error"]["details"]["error"],
+        json!("charset_verification_url_mismatch")
+    );
+    assert!(!texts.contains_key(&url_mismatch));
+    assert_eq!(site.hits("/url-mismatch"), 2);
+    assert_eq!(site.hits("/url-mismatch-other"), 1);
+
+    // Non-HTTP(S) redirect refused unsent with `egress_refused` -> crawl skips as `domain_policy`.
+    assert_eq!(outcomes[&url_redirect_file]["kind"], json!("skipped"));
+    assert_eq!(
+        outcomes[&url_redirect_file]["reason"],
+        json!("domain_policy")
+    );
+    assert!(!texts.contains_key(&url_redirect_file));
+    assert_eq!(site.hits("/redirect-file"), 2);
+
+    // Cut verifier keeps `response_truncated`.
+    assert_eq!(outcomes[&url_cut]["kind"], json!("failed"));
+    assert_eq!(
+        outcomes[&url_cut]["error"]["code"],
+        json!("response_truncated")
+    );
+    assert!(!texts.contains_key(&url_cut));
+    assert_eq!(site.hits("/verify-cut"), 2);
+
+    // Usage: 8 crawl navigations + 7 charset verifications (ordinary had 0) = 15.
+    assert_eq!(
+        finished["result"]["usage"]["requests"],
+        json!(15),
+        "expected exact 15 charged requests: {finished}"
+    );
+
+    // Recording restriction: failed mismatches wrote 0 WARC records, matching page wrote 1 (no duplicate).
+    let warc_text =
+        String::from_utf8_lossy(&std::fs::read(&warc_path).expect("read WARC")).into_owned();
+    assert!(
+        !warc_text.contains("café-AAAA") && !warc_text.contains("café-BBBB"),
+        "mismatch must not write original or verifier into WARC"
+    );
+    assert_eq!(
+        warc_text.matches("café-same").count(),
+        1,
+        "verification GET must not duplicate recorded WARC response"
+    );
+
+    // 429 verification keeps refusal + Retry-After and holds subsequent seed unsent.
+    assert!(handled_429.is_empty(), "429 must not reach handler");
+    assert_eq!(site_429.hits("/verify-429"), 2);
+    assert_eq!(
+        outcomes_429[&url_429]["kind"],
+        json!("blocked"),
+        "429 verification must keep blocked outcome: {:?}",
+        outcomes_429[&url_429]
+    );
+    assert_eq!(
+        outcomes_429[&url_429]["cause"],
+        json!("rate_limit"),
+        "429 verification must preserve rate_limit cause: {:?}",
+        outcomes_429[&url_429]
+    );
+    assert_eq!(
+        site_429.hits("/after-429"),
+        0,
+        "Politeness must hold /after-429 unsent after verification 429 Retry-After"
+    );
+    assert_eq!(
+        outcomes_429[&url_after_429]["error"]["code"],
+        json!("response_unavailable"),
+        "held seed after 429 Retry-After must end unsent with response_unavailable: {:?}",
+        outcomes_429[&url_after_429]
+    );
+}
+
+/// Real-Chromium verification of `#4914` policy enforcement:
+/// - `robots.txt` is reapplied on verification redirect hops (`site_preferences_refused`, 0 hits on disallowed URL);
+/// - `limits.requests: 1` denies verification before sending (0 unauthorized origin hits, Usage = 1);
+/// - proxied verification succeeds with exact origin + proxy counts, and a proxy-answered `Proxy-Status` error surfaces as `proxy_unavailable`.
+#[test]
+fn charset_verification_enforces_robots_limits_and_proxy() {
+    let env = TestEnv::new();
+
+    let mut policy_routes = BTreeMap::new();
+    policy_routes.insert(
+        "/robots.txt".to_owned(),
+        vec![CharsetReply::RobotsTxt {
+            body: b"User-agent: *\nDisallow: /secret\n".to_vec(),
+        }],
+    );
+    policy_routes.insert(
+        "/robots-hop".to_owned(),
+        vec![
+            CharsetReply::Chunked {
+                status: 200,
+                body: "<html><body>café-rob</body></html>".as_bytes().to_vec(),
+                cut: false,
+            },
+            CharsetReply::Redirect {
+                location: "/secret".to_owned(),
+            },
+        ],
+    );
+    policy_routes.insert(
+        "/secret".to_owned(),
+        vec![CharsetReply::Chunked {
+            status: 200,
+            body: "<html><body>café-rob</body></html>".as_bytes().to_vec(),
+            cut: false,
+        }],
+    );
+    policy_routes.insert(
+        "/limit-hit".to_owned(),
+        vec![
+            CharsetReply::Chunked {
+                status: 200,
+                body: "<html><body>café-lim</body></html>".as_bytes().to_vec(),
+                cut: false,
+            },
+            CharsetReply::Chunked {
+                status: 200,
+                body: "<html><body>café-lim</body></html>".as_bytes().to_vec(),
+                cut: false,
+            },
+        ],
+    );
+    let policy_site = CharsetVerifySite::start(policy_routes);
+
+    let mut proxy_ok_routes = BTreeMap::new();
+    proxy_ok_routes.insert(
+        "/proxied-match".to_owned(),
+        vec![
+            CharsetReply::Chunked {
+                status: 200,
+                body: "<html><body>café-pxy</body></html>".as_bytes().to_vec(),
+                cut: false,
+            },
+            CharsetReply::Chunked {
+                status: 200,
+                body: "<html><body>café-pxy</body></html>".as_bytes().to_vec(),
+                cut: false,
+            },
+        ],
+    );
+    let proxy_ok_site = CharsetVerifySite::start(proxy_ok_routes);
+    let proxy_ok = CharsetVerifyProxy::start(proxy_ok_site.addr, None);
+
+    let mut proxy_err_routes = BTreeMap::new();
+    proxy_err_routes.insert(
+        "/proxied-fail".to_owned(),
+        vec![CharsetReply::Chunked {
+            status: 200,
+            body: "<html><body>café-perr</body></html>".as_bytes().to_vec(),
+            cut: false,
+        }],
+    );
+    let proxy_err_site = CharsetVerifySite::start(proxy_err_routes);
+    // Hit 0 forwards the original document; hit 1 (verification GET) returns a proxy-answered 502 with Proxy-Status.
+    let proxy_err = CharsetVerifyProxy::start(proxy_err_site.addr, Some(1));
+
+    let mut engine = engine_silent_for(&env, Duration::from_secs(120));
+
+    // 1. Robots.txt disallows verification redirect target `/secret` -> 0 hits on `/secret`.
+    let url_robots = policy_site.url("/robots-hop");
+    let finished_robots = crawl_declaring(
+        &mut engine,
+        "charset-verify-robots",
+        &[json!({ "url": url_robots, "label": "page" })],
+        &json!({ "page": {} }),
+        &json!({
+            "egress": { "private_ranges": ["127.0.0.1/32"] },
+            "fetch": { "tier": "browser" },
+            "session": { "pool": { "max_size": 1 } },
+            "site_preferences": { "respect_robots_txt": true },
+            "crawl": { "retry": { "max": 0 } },
+            "politeness": { "domain": { "delay": 0 } },
+        }),
+        &mut |_, _| json!({ "result": {} }),
+    );
+    assert_eq!(
+        finished_robots["result"]["lifecycle"], "finished",
+        "{finished_robots}"
+    );
+    let outcomes_robots = outcome_map(&mut engine, "charset-verify-robots");
+
+    // 2. Request limit (`limits: [{ usage_kind: "requests", amount: 1 }]`) refuses verification BEFORE sending -> 1 hit total.
+    let url_limit = policy_site.url("/limit-hit");
+    let finished_limit = crawl_from(
+        &mut engine,
+        &json!({
+            "run_id": "charset-verify-limit",
+            "seeds": [{ "url": url_limit, "label": "page" }],
+            "labels": { "page": {} },
+            "limits": [{ "usage_kind": "requests", "amount": 1 }],
+            "settings": {
+                "egress": { "private_ranges": ["127.0.0.1/32"] },
+                "fetch": { "tier": "browser" },
+                "session": { "pool": { "max_size": 1 } },
+                "site_preferences": { "respect_robots_txt": false },
+                "crawl": { "retry": { "max": 0 } },
+                "politeness": { "domain": { "delay": 0 } },
+            },
+        }),
+        &mut |_, _| json!({ "result": {} }),
+    );
+    let outcomes_limit = outcome_map(&mut engine, "charset-verify-limit");
+
+    // 3. Proxied verification match -> 2 proxy requests, 2 origin hits, Usage = 2.
+    let url_proxied_ok = proxy_ok_site.url("/proxied-match");
+    let mut proxied_text = String::new();
+    let finished_proxy_ok = crawl_declaring(
+        &mut engine,
+        "charset-verify-proxy-ok",
+        &[json!({ "url": url_proxied_ok, "label": "page" })],
+        &json!({ "page": {} }),
+        &json!({
+            "egress": {
+                "private_ranges": ["127.0.0.1/32"],
+            },
+            "proxy": { "server": proxy_ok.server() },
+            "fetch": { "tier": "browser" },
+            "session": { "pool": { "max_size": 1 } },
+            "site_preferences": { "respect_robots_txt": false },
+            "crawl": { "retry": { "max": 0 } },
+            "politeness": { "domain": { "delay": 0 } },
+        }),
+        &mut |inside, handle| {
+            let read = inside.call(
+                "page.formats",
+                &json!({ "page_id": handle["page_id"], "formats": { "markdown": true } }),
+            );
+            proxied_text = read["result"]["markdown"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            json!({ "result": {} })
+        },
+    );
+    assert_eq!(
+        finished_proxy_ok["result"]["lifecycle"], "finished",
+        "{finished_proxy_ok}"
+    );
+    let outcomes_proxy_ok = outcome_map(&mut engine, "charset-verify-proxy-ok");
+
+    // 4. Proxy-answered verification failure -> `proxy_unavailable`.
+    let url_proxied_err = proxy_err_site.url("/proxied-fail");
+    let finished_proxy_err = crawl_declaring(
+        &mut engine,
+        "charset-verify-proxy-err",
+        &[json!({ "url": url_proxied_err, "label": "page" })],
+        &json!({ "page": {} }),
+        &json!({
+            "egress": {
+                "private_ranges": ["127.0.0.1/32"],
+            },
+            "proxy": { "server": proxy_err.server() },
+            "fetch": { "tier": "browser" },
+            "session": { "pool": { "max_size": 1 } },
+            "site_preferences": { "respect_robots_txt": false },
+            "crawl": { "retry": { "max": 0 } },
+            "politeness": { "domain": { "delay": 0 } },
+        }),
+        &mut |_, _| json!({ "result": {} }),
+    );
+    assert_eq!(
+        finished_proxy_err["result"]["lifecycle"], "finished",
+        "{finished_proxy_err}"
+    );
+    let outcomes_proxy_err = outcome_map(&mut engine, "charset-verify-proxy-err");
+    assert!(engine.finished());
+
+    // Robots assertions
+    assert_eq!(
+        policy_site.hits("/secret"),
+        0,
+        "robots-disallowed verification redirect must never reach origin"
+    );
+    assert_eq!(policy_site.hits("/robots-hop"), 2);
+    assert_eq!(outcomes_robots[&url_robots]["kind"], json!("skipped"));
+    assert_eq!(outcomes_robots[&url_robots]["reason"], json!("robots_txt"));
+
+    // Limit assertions
+    assert_eq!(
+        policy_site.hits("/limit-hit"),
+        1,
+        "limits.requests: 1 must stop verification GET before sending"
+    );
+    assert_eq!(finished_limit["result"]["usage"]["requests"], json!(1));
+    assert_eq!(
+        outcomes_limit[&url_limit]["error"]["code"],
+        json!("limit_reached"),
+        "denied request limit must surface as limit_reached: {:?}",
+        outcomes_limit[&url_limit]
+    );
+
+    // Proxied match assertions
+    assert_eq!(
+        outcomes_proxy_ok[&url_proxied_ok]["kind"],
+        json!("succeeded")
+    );
+    assert!(proxied_text.contains("café-pxy"));
+    assert_eq!(proxy_ok_site.hits("/proxied-match"), 2);
+    assert_eq!(proxy_ok.count(), 2);
+    assert_eq!(finished_proxy_ok["result"]["usage"]["requests"], json!(2));
+
+    // Proxy-answered failure assertions
+    assert_eq!(
+        outcomes_proxy_err[&url_proxied_err]["kind"],
+        json!("failed")
+    );
+    assert_eq!(
+        outcomes_proxy_err[&url_proxied_err]["error"]["code"],
+        json!("proxy_unavailable"),
+        "proxy-answered verification must fail proxy_unavailable: {:?}",
+        outcomes_proxy_err[&url_proxied_err]
+    );
+    assert_eq!(proxy_err_site.hits("/proxied-fail"), 1);
+    assert_eq!(proxy_err.count(), 2);
+}
+
+/// Real-Chromium verification of `#4914` Client `page.goto` error surface,
+/// per-call navigation `timeout` on a stalled verifying read, and strict
+/// `recording.mode: "replay"` enforcement across verification redirect hops:
+/// - direct Client `page.goto` surfaces typed `navigation_failed`
+///   (`charset_verification_body_mismatch`) and `response_truncated` errors;
+/// - per-call `page.goto` `timeout` expires a stalled verifying read with
+///   `deadline_exceeded` naming the call's timeout;
+/// - under `recording.mode: "replay"` with loopback `network.resolve`, a
+///   verifying read that redirects to an unrecorded non-loopback host fails
+///   unsent with `response_not_recorded`.
+#[test]
+fn charset_verification_client_goto_timeout_and_replay_restrictions() {
+    let env = TestEnv::new();
+    let mut routes = BTreeMap::new();
+    routes.insert(
+        "/seed".to_owned(),
+        vec![CharsetReply::PlainUtf8 {
+            body: b"<html><body>seed-ok</body></html>".to_vec(),
+        }],
+    );
+    routes.insert(
+        "/goto-mismatch".to_owned(),
+        vec![
+            CharsetReply::Chunked {
+                status: 200,
+                body: "<html><body>café-G111</body></html>".as_bytes().to_vec(),
+                cut: false,
+            },
+            CharsetReply::Chunked {
+                status: 200,
+                body: "<html><body>café-G222</body></html>".as_bytes().to_vec(),
+                cut: false,
+            },
+        ],
+    );
+    routes.insert(
+        "/goto-cut".to_owned(),
+        vec![
+            CharsetReply::Chunked {
+                status: 200,
+                body: "<html><body>café-Gcut</body></html>".as_bytes().to_vec(),
+                cut: false,
+            },
+            CharsetReply::Chunked {
+                status: 200,
+                body: "<html><body>café-Gcut".as_bytes().to_vec(),
+                cut: true,
+            },
+        ],
+    );
+    routes.insert(
+        "/goto-stall".to_owned(),
+        vec![
+            CharsetReply::Chunked {
+                status: 200,
+                body: "<html><body>café-Gstl</body></html>".as_bytes().to_vec(),
+                cut: false,
+            },
+            CharsetReply::Stall(Duration::from_secs(10)),
+        ],
+    );
+    routes.insert(
+        "/replay-redirect".to_owned(),
+        vec![
+            CharsetReply::Chunked {
+                status: 200,
+                body: "<html><body>café-rply</body></html>".as_bytes().to_vec(),
+                cut: false,
+            },
+            CharsetReply::Redirect {
+                location: "https://unrecorded-charset.example/target".to_owned(),
+            },
+        ],
+    );
+    let site = CharsetVerifySite::start(routes);
+
+    let mut engine = engine_silent_for(&env, Duration::from_secs(120));
+    let warc_path = env.folder().join("charset-replay-seed.warc");
+
+    // 1. Direct Client `page.goto` calls on a crawl page surface typed
+    //    `navigation_failed`, `response_truncated`, and `deadline_exceeded`
+    //    errors; recording the `/seed` crawl also produces a valid WARC for
+    //    the replay run below.
+    let url_seed = site.url("/seed");
+    let url_goto_mismatch = site.url("/goto-mismatch");
+    let url_goto_cut = site.url("/goto-cut");
+    let url_goto_stall = site.url("/goto-stall");
+    let mut goto_mismatch = Value::Null;
+    let mut goto_cut = Value::Null;
+    let mut goto_stall = Value::Null;
+    let mut stall_elapsed = Duration::ZERO;
+
+    let finished_goto = crawl_from(
+        &mut engine,
+        &json!({
+            "run_id": "charset-verify-client-goto",
+            "seeds": [{ "url": url_seed, "label": "page" }],
+            "labels": { "page": {} },
+            "recording": { "mode": "record", "path": warc_path.to_string_lossy() },
+            "settings": {
+                "egress": { "private_ranges": ["127.0.0.1/32"] },
+                "fetch": { "tier": "browser" },
+                "session": { "pool": { "max_size": 1 } },
+                "site_preferences": { "respect_robots_txt": false },
+                "crawl": { "retry": { "max": 0 } },
+                "politeness": { "domain": { "delay": 0 } },
+            },
+        }),
+        &mut |inside, handle| {
+            let page_id = handle["page_id"].as_str().expect("browser page_id");
+            goto_mismatch = inside.call(
+                "page.goto",
+                &json!({ "page_id": page_id, "url": url_goto_mismatch }),
+            );
+            goto_cut = inside.call(
+                "page.goto",
+                &json!({ "page_id": page_id, "url": url_goto_cut }),
+            );
+            let started = std::time::Instant::now();
+            goto_stall = inside.call(
+                "page.goto",
+                &json!({ "page_id": page_id, "url": url_goto_stall, "timeout": 1_500 }),
+            );
+            stall_elapsed = started.elapsed();
+            json!({ "result": {} })
+        },
+    );
+    assert_eq!(
+        finished_goto["result"]["lifecycle"], "finished",
+        "{finished_goto}"
+    );
+
+    // 2. Strict `recording.mode: "replay"` with loopback `network.resolve`
+    //    reaches `live-charset.test` live, triggers charset verification, and
+    //    refuses the 302 redirect to unrecorded `unrecorded-charset.example`
+    //    unsent with `response_not_recorded`.
+    let url_replay = site.url_for_host("live-charset.test", "/replay-redirect");
+    let mut handled_replay = Vec::new();
+    let finished_replay = crawl_from(
+        &mut engine,
+        &json!({
+            "run_id": "charset-verify-replay-redirect",
+            "seeds": [{ "url": url_replay, "label": "page" }],
+            "labels": { "page": {} },
+            "recording": { "mode": "replay", "path": warc_path.to_string_lossy() },
+            "settings": {
+                "network": { "resolve": { "live-charset.test": ["127.0.0.1"] } },
+                "egress": { "private_ranges": ["live-charset.test", "127.0.0.1/32"] },
+                "fetch": { "tier": "browser" },
+                "session": { "pool": { "max_size": 1 } },
+                "site_preferences": { "respect_robots_txt": false },
+                "crawl": { "retry": { "max": 0 } },
+                "politeness": { "domain": { "delay": 0 } },
+            },
+        }),
+        &mut |_, handle| {
+            handled_replay.push(handle["crawl_request"]["url"].as_str().unwrap().to_owned());
+            json!({ "result": {} })
+        },
+    );
+    assert_eq!(
+        finished_replay["result"]["lifecycle"], "finished",
+        "{finished_replay}"
+    );
+    let outcomes_replay = outcome_map(&mut engine, "charset-verify-replay-redirect");
+    assert!(engine.finished());
+
+    // Direct Client `page.goto` assertions.
+    assert_eq!(
+        goto_mismatch["error"]["data"]["code"],
+        json!("navigation_failed"),
+        "direct page.goto mismatch must surface navigation_failed: {goto_mismatch}"
+    );
+    assert_eq!(
+        goto_mismatch["error"]["data"]["error"],
+        json!("charset_verification_body_mismatch"),
+        "direct page.goto mismatch must carry body mismatch detail: {goto_mismatch}"
+    );
+    assert_eq!(site.hits("/goto-mismatch"), 2);
+
+    assert_eq!(
+        goto_cut["error"]["data"]["code"],
+        json!("response_truncated"),
+        "direct page.goto cut verifier must surface response_truncated: {goto_cut}"
+    );
+    assert_eq!(site.hits("/goto-cut"), 2);
+
+    assert_eq!(
+        goto_stall["error"]["data"]["code"],
+        json!("deadline_exceeded"),
+        "per-call page.goto timeout on stalled verifying read must fail deadline_exceeded: {goto_stall}"
+    );
+    assert_eq!(
+        goto_stall["error"]["data"]["limit"]["value"],
+        json!(1_500),
+        "deadline_exceeded must report the per-call 1500ms timeout: {goto_stall}"
+    );
+    assert!(
+        stall_elapsed < Duration::from_secs(9),
+        "per-call 1500ms timeout must abort well before the 10s stall / 30s default (took {stall_elapsed:?})"
+    );
+    assert_eq!(site.hits("/goto-stall"), 2);
+
+    // Replay redirect restriction assertions.
+    assert!(
+        handled_replay.is_empty(),
+        "replay-refused redirect hop must not deliver original document to handler"
+    );
+    assert_eq!(site.hits("/replay-redirect"), 2);
+    assert_eq!(
+        outcomes_replay[&url_replay]["kind"],
+        json!("failed"),
+        "{:?}",
+        outcomes_replay[&url_replay]
+    );
+    assert_eq!(
+        outcomes_replay[&url_replay]["error"]["code"],
+        json!("response_not_recorded"),
+        "verification redirect to unrecorded host must fail response_not_recorded: {:?}",
+        outcomes_replay[&url_replay]
+    );
+}
+
+/// Real-Chromium verification of `#4914` late-arriving first response after
+/// `page.goto` timeout: when GET #1 finishes after `page.goto(..., { timeout })`
+/// has already returned `deadline_exceeded`, the Request-stage `NavigationGuard`
+/// detects abandonment before verification starts, so zero verification GET #2
+/// leaves the browser (`hits == 1`), zero extra Usage is charged, and a
+/// subsequent `page.goto` on the same page succeeds cleanly without stale
+/// refusal poisoning.
+#[test]
+fn charset_verification_aborts_late_response_after_goto_timeout() {
+    let env = TestEnv::new();
+    let mut routes = BTreeMap::new();
+    routes.insert(
+        "/seed".to_owned(),
+        vec![CharsetReply::PlainUtf8 {
+            body: b"<html><body>seed-ok</body></html>".to_vec(),
+        }],
+    );
+    routes.insert(
+        "/slow-first".to_owned(),
+        vec![
+            CharsetReply::DelayedChunked {
+                delay: Duration::from_millis(650),
+                status: 200,
+                body: "<html><body>café-slow-1</body></html>".as_bytes().to_vec(),
+            },
+            CharsetReply::Chunked {
+                status: 200,
+                body: "<html><body>café-slow-2</body></html>".as_bytes().to_vec(),
+                cut: false,
+            },
+        ],
+    );
+    routes.insert(
+        "/after-slow".to_owned(),
+        vec![CharsetReply::PlainUtf8 {
+            body: b"<html><body>after-slow-ok</body></html>".to_vec(),
+        }],
+    );
+    let site = CharsetVerifySite::start(routes);
+
+    let mut engine = engine_silent_for(&env, Duration::from_secs(120));
+    let url_seed = site.url("/seed");
+    let url_slow = site.url("/slow-first");
+    let url_after = site.url("/after-slow");
+    let mut goto_slow = Value::Null;
+    let mut goto_after = Value::Null;
+    let mut hits_after_wait = 0;
+
+    let finished = crawl_from(
+        &mut engine,
+        &json!({
+            "run_id": "charset-verify-late-first-response",
+            "seeds": [{ "url": url_seed, "label": "page" }],
+            "labels": { "page": {} },
+            "settings": {
+                "egress": { "private_ranges": ["127.0.0.1/32"] },
+                "fetch": { "tier": "browser" },
+                "session": { "pool": { "max_size": 1 } },
+                "site_preferences": { "respect_robots_txt": false },
+                "crawl": { "retry": { "max": 0 } },
+                "politeness": { "domain": { "delay": 0 } },
+            },
+        }),
+        &mut |inside, handle| {
+            let page_id = handle["page_id"].as_str().expect("browser page_id");
+            goto_slow = inside.call(
+                "page.goto",
+                &json!({ "page_id": page_id, "url": url_slow, "timeout": 250 }),
+            );
+            // Wait long enough for Chromium's in-flight GET #1 (650ms delay) to finish
+            // and hit Response-stage interception before issuing the next navigation.
+            thread::sleep(Duration::from_millis(900));
+            hits_after_wait = site.hits("/slow-first");
+            goto_after = inside.call(
+                "page.goto",
+                &json!({ "page_id": page_id, "url": url_after }),
+            );
+            json!({ "result": {} })
+        },
+    );
+    assert_eq!(finished["result"]["lifecycle"], "finished", "{finished}");
+    assert!(engine.finished());
+
+    assert_eq!(
+        goto_slow["error"]["data"]["code"],
+        json!("deadline_exceeded"),
+        "slow GET #1 must time out page.goto with deadline_exceeded: {goto_slow}"
+    );
+    assert_eq!(
+        goto_slow["error"]["data"]["limit"]["value"],
+        json!(250),
+        "deadline_exceeded must report the 250ms per-call timeout: {goto_slow}"
+    );
+    assert_eq!(
+        hits_after_wait, 1,
+        "late GET #1 after page.goto timeout must never trigger verification GET #2"
+    );
+    assert_eq!(
+        site.hits("/slow-first"),
+        1,
+        "total hits to /slow-first must remain 1 through run finish"
+    );
+    assert_eq!(
+        goto_after["error"],
+        Value::Null,
+        "subsequent page.goto on the same page must succeed without stale refusal poisoning: {goto_after}"
+    );
+    assert_eq!(
+        goto_after["result"]["response"]["status"],
+        json!(200),
+        "subsequent page.goto must deliver 200 OK: {goto_after}"
+    );
+    assert_eq!(site.hits("/after-slow"), 1);
+    // Exact Usage: `/seed` (1) + `/slow-first` GET #1 (1) + `/after-slow` (1) = 3.
+    // Zero unauthorized verification GET Usage charged.
+    assert_eq!(
+        finished["result"]["usage"]["requests"],
+        json!(3),
+        "abandoned late GET #1 must charge zero verification Usage: {finished}"
+    );
+}

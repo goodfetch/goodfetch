@@ -170,6 +170,9 @@ rows! {
     /// `F1.host_cache_bytes`: a heap byte a Run's host cache holds as the
     /// Run ends.
     PageHostCacheBytes => "F1.host_cache_bytes", "page_analysis", "host_cache_bytes";
+    /// `F1.url_parses`: a redundant URL parse on a page's crawl or fetch-tier
+    /// path beyond the initial link, seed, or redirect parse (#5017).
+    PageUrlParses => "F1.url_parses", "page_analysis", "url_parses";
     /// `E1.deep_copies`: a whole copy of what a Client's message carries.
     MessageDeepCopies => "E1.deep_copies", "json_rpc_message", "deep_copies";
     /// `E1.encodes`: an encode of what the engine sends, into bytes or into

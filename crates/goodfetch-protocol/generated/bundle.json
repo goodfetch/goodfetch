@@ -10657,6 +10657,46 @@
       ],
       "type": "object"
     },
+    "DatasetGapDetails": {
+      "description": "What `dataset_gap` details.",
+      "properties": {
+        "after": {
+          "arrived_in": "0.1",
+          "description": "The number the continuing read resumed after.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "dataset": {
+          "arrived_in": "0.1",
+          "description": "The Dataset's name.",
+          "type": "string"
+        },
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "Concrete recovery guidance for starting a fresh read without retrying crawl work.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "next_retained": {
+          "arrived_in": "0.1",
+          "description": "The first retained Record number still present after `after`, if any.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "dataset",
+        "after"
+      ],
+      "type": "object"
+    },
     "DatasetKeyInvalidDetails": {
       "description": "What `dataset_key_invalid` details.",
       "oneOf": [
@@ -10881,6 +10921,36 @@
       "required": [
         "run_id",
         "dataset"
+      ],
+      "type": "object"
+    },
+    "DatasetPositionExpiredDetails": {
+      "description": "What `dataset_position_expired` details.",
+      "properties": {
+        "after": {
+          "arrived_in": "0.1",
+          "description": "The `after` Record number whose sort position could not be recovered.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "dataset": {
+          "arrived_in": "0.1",
+          "description": "The Dataset's name.",
+          "type": "string"
+        },
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "Concrete recovery guidance for starting a fresh first page.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "dataset",
+        "after"
       ],
       "type": "object"
     },
@@ -37018,6 +37088,11 @@
           "arrived_in": "0.1",
           "description": "The Dataset's name.",
           "type": "string"
+        },
+        "fresh": {
+          "arrived_in": "0.1",
+          "description": "`true` reads retained Records fresh; refused with `after`.",
+          "type": "boolean"
         },
         "run_id": {
           "$ref": "#/$defs/RunId",

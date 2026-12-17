@@ -3917,9 +3917,10 @@ pub(crate) struct PageShared {
     /// or `Page.navigateToHistoryEntry`), excluding same-document `#hash`,
     /// `javascript:`, and refused `page.goto` calls (#4783).
     cross_document_started: Arc<watch::Sender<u64>>,
-    /// How many navigation calls wait on the page now: a request the
-    /// navigation gate refuses raises from them, or else is recorded.
-    navigating: Arc<watch::Sender<u32>>,
+    /// Active navigation calls waiting on the page now, together with the
+    /// newest call's deadline budget so verification inherits per-call
+    /// deadlines and observes cancellation (#4914).
+    navigating: Arc<watch::Sender<WaitingNavigations>>,
     /// How many external holders currently have read access to this page
     /// (an open CDP session from `page.newCDPSession`, or a library holding a
     /// Lent page via `page.lend`): while non-zero, Secrets and HTTP
@@ -3990,7 +3991,7 @@ impl PageDriver {
                 frame,
                 started: Arc::new(watch::Sender::new(0)),
                 cross_document_started: Arc::new(watch::Sender::new(0)),
-                navigating: Arc::new(watch::Sender::new(0)),
+                navigating: Arc::new(watch::Sender::new(WaitingNavigations::default())),
                 other_code: Arc::new(watch::Sender::new(0)),
                 value: RequestValue::new(PageValue::empty()),
                 waits: None,
@@ -4029,8 +4030,109 @@ impl RequestValue {
     }
 }
 
+/// Active navigation call's deadline budget on a [`PageDriver`], held until
+/// its [`NavigationCall`] drops (#4914).
+#[derive(Clone)]
+struct ActiveNavigation {
+    deadline: Option<Deadline>,
+    started_at: tokio::time::Instant,
+    prior_spent: Duration,
+    excluded_at_start: Duration,
+}
+
+/// Active navigation calls waiting on a [`PageDriver`]: their count and
+/// deadline stack (#4914).
+#[derive(Clone, Default)]
+struct WaitingNavigations {
+    count: u32,
+    next_token: u64,
+    stack: Vec<(u64, ActiveNavigation)>,
+}
+
+/// A navigation's deadline and the active (non-excluded) time already spent
+/// against it (#4914).
+#[derive(Clone)]
+pub(crate) struct RemainingDeadline {
+    pub(crate) deadline: Deadline,
+    pub(crate) spent: Duration,
+}
+
+impl RemainingDeadline {
+    /// Time left before the deadline expires.
+    pub(crate) fn left(&self) -> Duration {
+        self.deadline.duration().saturating_sub(self.spent)
+    }
+}
+
+/// Watches the originating navigation on a [`PageDriver`], resolving once its
+/// specific waiting navigation call ends (cancelled, timed out, or dropped) or
+/// a superseding navigation starts (#4914).
+#[derive(Clone)]
+pub(crate) struct NavigationGuard {
+    /// Token and deadline snapshot of the `NavigationCall` active when this
+    /// guard was captured (`None` for non-`page.goto` navigations such as
+    /// clicks or script-initiated loads).
+    captured: Option<(u64, ActiveNavigation)>,
+    started_at: u64,
+    navigating: watch::Receiver<WaitingNavigations>,
+    started: watch::Receiver<u64>,
+}
+
+impl NavigationGuard {
+    /// Whether a navigation call was waiting when this guard was created.
+    pub(crate) fn was_waiting(&self) -> bool {
+        self.captured.is_some()
+    }
+
+    /// Whether the originating navigation has already ended or been superseded.
+    pub(crate) fn has_ended(&self) -> bool {
+        let call_ended = self.captured.as_ref().is_some_and(|(token, _)| {
+            !self
+                .navigating
+                .borrow()
+                .stack
+                .iter()
+                .any(|(id, _)| *id == *token)
+        });
+        call_ended || *self.started.borrow() > self.started_at
+    }
+
+    /// Resolves once the originating navigation ends or is superseded.
+    pub(crate) async fn ended(&mut self) {
+        let watch_call = self.captured.is_some();
+        loop {
+            let call_ended = self.captured.as_ref().is_some_and(|(token, _)| {
+                !self
+                    .navigating
+                    .borrow_and_update()
+                    .stack
+                    .iter()
+                    .any(|(id, _)| *id == *token)
+            });
+            if call_ended || *self.started.borrow_and_update() > self.started_at {
+                return;
+            }
+            tokio::select! {
+                changed = self.navigating.changed(), if watch_call => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+                changed = self.started.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A navigation call waiting on its page, counted until dropped.
-pub(crate) struct NavigationCall<'page>(&'page watch::Sender<u32>);
+pub(crate) struct NavigationCall<'page> {
+    navigating: &'page watch::Sender<WaitingNavigations>,
+    token: u64,
+}
 
 /// Marks a page as readable by external code (an open CDP session or a Lent
 /// page) until dropped (ADR 0092, ticket #733).
@@ -4045,16 +4147,30 @@ impl Drop for OtherCodeGuard {
 }
 
 impl<'page> NavigationCall<'page> {
-    fn start(navigating: &'page watch::Sender<u32>) -> Self {
-        navigating.send_modify(|navigating| *navigating += 1);
-        Self(navigating)
+    fn start(
+        navigating: &'page watch::Sender<WaitingNavigations>,
+        active: ActiveNavigation,
+    ) -> Self {
+        let mut token = 0;
+        navigating.send_modify(|state| {
+            state.count += 1;
+            token = state.next_token;
+            state.next_token = state.next_token.wrapping_add(1);
+            state.stack.push((token, active));
+        });
+        Self { navigating, token }
     }
 }
 
 impl Drop for NavigationCall<'_> {
     fn drop(&mut self) {
-        self.0
-            .send_modify(|navigating| *navigating = navigating.saturating_sub(1));
+        let token = self.token;
+        self.navigating.send_modify(|state| {
+            state.count = state.count.saturating_sub(1);
+            if let Some(pos) = state.stack.iter().rposition(|(t, _)| *t == token) {
+                state.stack.remove(pos);
+            }
+        });
     }
 }
 
@@ -4481,6 +4597,24 @@ impl PageDriver {
         self
     }
 
+    /// Shares `other`'s [`PermitWaits`] so permit waits on a hidden verification
+    /// page also suspend the originating page's navigation deadline (ADR 0093,
+    /// #4914).
+    pub(crate) fn share_waits_of(&mut self, other: &Self) {
+        if let Some(waits) = &other.waits {
+            Arc::make_mut(&mut self.shared).waits = Some(Arc::clone(waits));
+        }
+    }
+
+    /// Refuses an operation whose page value's lease has ended, before any
+    /// further command leaves for it (ADR 0087, #4914).
+    pub(crate) fn check_lease(&self, method: &str) -> Result<(), CallError> {
+        match self.value().lease() {
+            Some(lease) => lease.check().map_err(|ended| lease.withheld(ended, method)),
+            None => Ok(()),
+        }
+    }
+
     /// What the page carries for Foxhound for the request it serves now.
     pub(crate) fn value(&self) -> Arc<PageValue> {
         self.value.now()
@@ -4642,7 +4776,58 @@ impl PageDriver {
 
     /// Whether a navigation call waits on the page now.
     pub(crate) fn navigation_waits(&self) -> bool {
-        *self.navigating.borrow() > 0
+        self.navigating.borrow().count > 0
+    }
+
+    /// Watches the originating navigation on this page for cancellation,
+    /// timeout, or superseding navigation (#4914).
+    pub(crate) fn watch_navigation(&self) -> NavigationGuard {
+        let mut navigating = self.navigating.subscribe();
+        let mut started = self.started.subscribe();
+        let captured = navigating.borrow_and_update().stack.last().cloned();
+        let started_at = *started.borrow_and_update();
+        NavigationGuard {
+            captured,
+            started_at,
+            navigating,
+            started,
+        }
+    }
+
+    /// Remaining deadline of the navigation captured by `nav` (or `None` when
+    /// that call explicitly set `timeout: null`), falling back to the Run's
+    /// default `timeout.navigation` only when `nav` originated outside a
+    /// waiting navigation call (#4914).
+    pub(crate) fn remaining_navigation_deadline(
+        &self,
+        nav: &NavigationGuard,
+    ) -> Option<RemainingDeadline> {
+        let Some((_, active)) = nav.captured.as_ref() else {
+            return Some(RemainingDeadline {
+                deadline: self.browser.deadlines.navigation.clone(),
+                spent: self.spent,
+            });
+        };
+        let deadline = active.deadline.as_ref()?.clone();
+        let total_elapsed = self
+            .run_clock()
+            .now()
+            .saturating_duration_since(active.started_at);
+        let excluded_now = self
+            .waits
+            .as_ref()
+            .map_or(Duration::ZERO, |waits| waits.excluded_elapsed());
+        let excluded_delta = excluded_now.saturating_sub(active.excluded_at_start);
+        let active_elapsed = total_elapsed.saturating_sub(excluded_delta);
+        Some(RemainingDeadline {
+            deadline,
+            spent: active.prior_spent.saturating_add(active_elapsed),
+        })
+    }
+
+    /// The Run's default `timeout.navigation` deadline for this page.
+    pub(crate) fn default_navigation_deadline(&self) -> &Deadline {
+        &self.browser.deadlines.navigation
     }
 
     /// Suspends the page's navigation deadline and holds its crawl-handler
@@ -4734,6 +4919,7 @@ impl PageDriver {
         let left = limit.saturating_sub(self.spent);
         let done = match &self.waits {
             Some(waits) => waits.within(left, future).await.ok(),
+            None if left.is_zero() => None,
             None => tokio::time::timeout(left, future).await.ok(),
         };
         done.ok_or_else(|| deadline.exceeded(waited_for, limit))
@@ -5033,9 +5219,19 @@ impl PageDriver {
     }
 
     /// A navigation call waiting on the page from now until it is dropped:
-    /// a request the navigation gate refuses meanwhile raises from it.
-    pub(crate) fn navigation_waiting(&self) -> NavigationCall<'_> {
-        NavigationCall::start(&self.navigating)
+    /// a request the navigation gate refuses meanwhile raises from it, and
+    /// sub-operations inherit its remaining `deadline` (#4914).
+    pub(crate) fn navigation_waiting(&self, deadline: Option<&Deadline>) -> NavigationCall<'_> {
+        let active = ActiveNavigation {
+            deadline: deadline.cloned(),
+            started_at: self.run_clock().now(),
+            prior_spent: self.spent,
+            excluded_at_start: self
+                .waits
+                .as_ref()
+                .map_or(Duration::ZERO, |waits| waits.excluded_elapsed()),
+        };
+        NavigationCall::start(&self.navigating, active)
     }
 
     /// Runs `command`, a command the page's target answers, and answers

@@ -99,6 +99,19 @@ fn encoded(text: &str, encoding: &'static Encoding) -> Vec<u8> {
     }
 }
 
+/// The base URL of a document already parsed at `document`, whose first
+/// `<base>` element has the `href` `base_href`, as HTML sets it: the `href`
+/// resolved against `document`, or `document` itself when there is none,
+/// when it does not parse, or when it is a `data:` or `javascript:` URL
+/// (#5017).
+#[must_use]
+pub fn document_base_url(document: &Url, base_href: Option<&str>) -> Url {
+    base_href
+        .and_then(|href| document.join(href).ok())
+        .filter(|base| !["data", "javascript"].contains(&base.scheme()))
+        .unwrap_or_else(|| document.clone())
+}
+
 /// The base URL of a document reached at `document`, whose first `<base>`
 /// element has the `href` `base_href`, as HTML sets it: the `href` resolved
 /// against the document's URL, or the document's URL itself when there is
@@ -106,12 +119,7 @@ fn encoded(text: &str, encoding: &'static Encoding) -> Vec<u8> {
 /// URL; `None` when the document's own URL does not parse.
 pub fn document_base(document: &str, base_href: Option<&str>) -> Option<Url> {
     let document = Url::parse(document).ok()?;
-    Some(
-        base_href
-            .and_then(|href| document.join(href).ok())
-            .filter(|base| !["data", "javascript"].contains(&base.scheme()))
-            .unwrap_or(document),
-    )
+    Some(document_base_url(&document, base_href))
 }
 
 #[cfg(test)]

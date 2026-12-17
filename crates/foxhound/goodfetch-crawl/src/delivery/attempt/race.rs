@@ -68,7 +68,7 @@ impl On<'_> {
             Err(answer) => return (answer, (None, false)),
         };
         let started = run.identity().clock().now();
-        let (request, hand_over) = self.effective_request(self.hand_over).await;
+        let (request, _, hand_over) = self.effective_request(self.hand_over).await;
         let fetching = first.client(tiers, http);
         // Provenance names the tier that sent the first request (#2421).
         let sent_on = fetching.sent_on(FetchTier::Http);

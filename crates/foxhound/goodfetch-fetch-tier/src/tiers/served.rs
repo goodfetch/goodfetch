@@ -20,7 +20,7 @@ use goodfetch_engine::deadline::Enclosing;
 use goodfetch_engine::home::Home;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::settings::Resolved;
-use goodfetch_engine::{CallContext, CallError};
+use goodfetch_engine::{CallContext, CallError, ParsedUrl};
 use goodfetch_extractor::{
     ConvertError, PDF_CONTENT_TYPE, ParsedPdf, parse_pdf_document, pdf_page_formats,
     validate_pdf_page_formats,
@@ -660,7 +660,7 @@ impl Served {
             && hand_over.content_types.selects_exact(PDF_CONTENT_TYPE))
         .then(|| {
             SelectedPdf::new(
-                document.url.clone(),
+                document.url.as_str().to_owned(),
                 body.clone(),
                 Arc::clone(&document.run),
             )
@@ -668,7 +668,7 @@ impl Served {
         pages.open.insert(
             page_id.clone(),
             Arc::new(ServedPage {
-                history: vec![document.url.clone()],
+                history: vec![document.url.as_str().to_owned()],
                 at: 0,
                 document,
                 status,
@@ -850,9 +850,7 @@ impl Served {
             kept.bind_page(page_id);
             kept
         });
-        let initial = Url::parse(&page.document.url)
-            .ok()
-            .map(|document| plan.replay(&document));
+        let initial = Some(plan.replay(page.document.url.as_url()));
         let cursor = Arc::new(AsyncMutex::owned(
             ReplayCursor::new(initial),
             page.hand_over.run().identity.owner().state_owner(),
@@ -1307,13 +1305,14 @@ impl Served {
         match at {
             History::Pushed => {
                 page.history.truncate(page.at + 1);
-                page.history.push(document.url.clone());
+                page.history.push(document.url.as_str().to_owned());
                 page.at = page.history.len() - 1;
             }
             History::At(entry) => {
                 page.at = entry;
                 if let Some(url) = page.history.get_mut(entry) {
-                    url.clone_from(&document.url);
+                    url.clear();
+                    url.push_str(document.url.as_str());
                 }
             }
         }
@@ -1352,7 +1351,7 @@ impl Served {
             && page.hand_over.content_types.selects_exact(PDF_CONTENT_TYPE))
         .then(|| {
             SelectedPdf::new(
-                document.url.clone(),
+                document.url.as_str().to_owned(),
                 body.clone(),
                 Arc::clone(&document.run),
             )
@@ -2125,6 +2124,9 @@ pub struct ServedLinks {
     pub url: String,
     /// The document's base URL.
     pub base_url: String,
+    /// The already-parsed document base URL, always `Some` for served
+    /// documents so link admission skips re-parsing (#5017).
+    pub parsed_base_url: Option<ParsedUrl>,
     /// The encoding it was decoded in.
     pub encoding: &'static Encoding,
     /// Each element matched, in document order.

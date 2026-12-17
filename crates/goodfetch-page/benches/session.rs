@@ -1684,10 +1684,14 @@ fn benchmark_answered(
             json!({ "body": SERIALIZED, "base64Encoded": false }),
             Vec::new(),
         ),
-        "Fetch.getResponseBody" => (
-            json!({ "body": "/* cached */", "base64Encoded": false }),
-            Vec::new(),
-        ),
+        "Fetch.getResponseBody" => {
+            let body = if armed == Armed::CharsetRefetch {
+                SERIALIZED
+            } else {
+                "/* cached */"
+            };
+            (json!({ "body": body, "base64Encoded": false }), Vec::new())
+        }
         "Runtime.releaseObjectGroup"
         | "Runtime.releaseObject"
         | "Fetch.continueRequest"
@@ -4073,13 +4077,16 @@ fn pooled(name: &str) -> PooledSession {
 struct CharsetDocReader;
 
 impl DocumentReader for CharsetDocReader {
-    fn read(&self, document: &ReadDocument<'_>, _body: Option<&[u8]>) -> DocumentReading {
+    fn read(&self, document: &ReadDocument<'_>, body: Option<&[u8]>) -> DocumentReading {
         let is_chunked = document.status == 200
             && document.headers.iter().any(|(name, value)| {
                 name.eq_ignore_ascii_case("transfer-encoding")
                     && value.to_ascii_lowercase().contains("chunked")
             });
         if is_chunked {
+            if body.is_none() {
+                return DocumentReading::Body;
+            }
             let charset = if document.url == SHIFT_JIS_PAGE {
                 "shift_jis"
             } else {

@@ -203,7 +203,7 @@ class AsyncFoxhoundOperations:
         return result_of(DatasetList, await self._caller.call("dataset.list", params))
 
     async def dataset_page(self, params: DatasetPageParams) -> DatasetPage:
-        """Reads one page of a Dataset's committed Records, paged by key: the Records that meet `filter` (conditions on top-level fields, and the `wall` marker a Record's Provenance carries or not), in the order of `sort` (one top-level field, Records that lack it last, then by number), each value keeping only the fields `columns` names, at most `limit`. Filtering, sorting and column selection run in the engine. A page starts after the Record `after` names, the previous page's `next`, and reads only the Records committed through `through`, the number the first page answered, so Records committed meanwhile never make a page repeat or skip one. A Dataset the crawl does not declare fails with `dataset_unknown`; a field name holding `"`, or a `limit` outside 1 to 1000, with `invalid_params`.
+        """Reads one page of a Dataset's committed Records through `through`, after `after` (previous `next`), filtered by `filter` (field conditions and `wall`), sorted by `sort` (one top-level field, missing/null last, then by number), narrowed to `columns`, at most `limit`. Filtering, sorting, and projection run in the engine. Fails with `dataset_unknown`, `dataset_position_expired` (start a fresh first page without `after`), or `invalid_params` (`"` in field name or `limit` outside 1..=1000).
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
@@ -321,7 +321,7 @@ class AsyncFoxhoundOperations:
         return result_of(CrawlRequestOutcomes, await self._caller.call("run.outcomes", params))
 
     async def run_records(self, params: RunRecordsParams) -> RecordsRead:
-        """Streams committed Records of a crawl Dataset in number order from the start or after `after` via `$/record` notifications paced by `$/credit`. Follows a live Run unless bounded by `through`, supports `wall` filtering, never slows the crawl, and fails with `dataset_unknown`.
+        """Streams committed Records of a Dataset in number order from the start or after `after` via `$/record` paced by `$/credit`. Follows a live Run unless bounded by `through`, supports `wall` and `fresh` reads, never slows the crawl, and fails with `dataset_unknown` or `dataset_gap`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
@@ -597,7 +597,7 @@ class FoxhoundOperations:
         return result_of(DatasetList, self._caller.call("dataset.list", params))
 
     def dataset_page(self, params: DatasetPageParams) -> DatasetPage:
-        """Reads one page of a Dataset's committed Records, paged by key: the Records that meet `filter` (conditions on top-level fields, and the `wall` marker a Record's Provenance carries or not), in the order of `sort` (one top-level field, Records that lack it last, then by number), each value keeping only the fields `columns` names, at most `limit`. Filtering, sorting and column selection run in the engine. A page starts after the Record `after` names, the previous page's `next`, and reads only the Records committed through `through`, the number the first page answered, so Records committed meanwhile never make a page repeat or skip one. A Dataset the crawl does not declare fails with `dataset_unknown`; a field name holding `"`, or a `limit` outside 1 to 1000, with `invalid_params`.
+        """Reads one page of a Dataset's committed Records through `through`, after `after` (previous `next`), filtered by `filter` (field conditions and `wall`), sorted by `sort` (one top-level field, missing/null last, then by number), narrowed to `columns`, at most `limit`. Filtering, sorting, and projection run in the engine. Fails with `dataset_unknown`, `dataset_position_expired` (start a fresh first page without `after`), or `invalid_params` (`"` in field name or `limit` outside 1..=1000).
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
@@ -715,7 +715,7 @@ class FoxhoundOperations:
         return result_of(CrawlRequestOutcomes, self._caller.call("run.outcomes", params))
 
     def run_records(self, params: RunRecordsParams) -> RecordsRead:
-        """Streams committed Records of a crawl Dataset in number order from the start or after `after` via `$/record` notifications paced by `$/credit`. Follows a live Run unless bounded by `through`, supports `wall` filtering, never slows the crawl, and fails with `dataset_unknown`.
+        """Streams committed Records of a Dataset in number order from the start or after `after` via `$/record` paced by `$/credit`. Follows a live Run unless bounded by `through`, supports `wall` and `fresh` reads, never slows the crawl, and fails with `dataset_unknown` or `dataset_gap`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """

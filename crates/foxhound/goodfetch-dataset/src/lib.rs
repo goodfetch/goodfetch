@@ -32,6 +32,7 @@ mod rejections;
 mod resume;
 mod retention;
 mod run_tables;
+mod sequences;
 mod sync;
 
 pub use declaration::{Datasets, Declarations, Refused, counted_validator, required_fields};

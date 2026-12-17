@@ -667,7 +667,7 @@ impl CodeFree {
         &self,
         params: &CrawlRequestHandleParams,
         fetched_at: SystemTime,
-    ) -> Result<(CrawlRequestHandled, FieldsRead), CallError> {
+    ) -> Result<CrawlRequestHandled, CallError> {
         let page_id = &params.page_id;
         match &self.handles {
             Handles::Extraction(handling) => {
@@ -675,7 +675,7 @@ impl CodeFree {
             }
             Handles::Declaration(handlings) => match handlings.get(&params.crawl_request.label) {
                 Some(handling) => self.as_declared(handling, params, page_id).await,
-                None => Ok(nothing()),
+                None => Ok(CrawlRequestHandled::default()),
             },
         }
     }
@@ -688,7 +688,7 @@ impl CodeFree {
         params: &CrawlRequestHandleParams,
         page_id: &PageId,
         fetched_at: SystemTime,
-    ) -> Result<(CrawlRequestHandled, FieldsRead), CallError> {
+    ) -> Result<CrawlRequestHandled, CallError> {
         let extraction = &handling.extraction;
         let request_id = &params.crawl_request.id;
         let read = if self.keeps_records {
@@ -722,7 +722,7 @@ impl CodeFree {
         }
         let status = params.response.as_ref().map(|response| response.status);
         let Some((formats, values, read)) = read else {
-            return Ok(nothing());
+            return Ok(CrawlRequestHandled::default());
         };
         let data = record_of(
             &formats,
@@ -731,28 +731,30 @@ impl CodeFree {
             extraction.fields.declared(),
             &values,
         );
-        crate::push::stage(
+        crate::push::stage_with_fields(
             &params.run_id,
             request_id,
             params.lease_epoch,
             CODE_FREE_DATASET.to_owned(),
             vec![data],
+            Some(read),
             &self.crawls,
         )
         .await?;
-        Ok((CrawlRequestHandled::default(), read))
+        Ok(CrawlRequestHandled::default())
     }
 
     /// The attempt `params` of the page `page_id`, handled as `handling`,
     /// its Label's, declares: its fields read once, each of its follow
     /// rules' links staged with the attempt, then one Record pushed per
-    /// extract, unless the crawl keeps no Record.
+    /// extract with field evidence scoped to that extract, unless the crawl
+    /// keeps no Record.
     async fn as_declared(
         &self,
         handling: &declared::LabelHandling,
         params: &CrawlRequestHandleParams,
         page_id: &PageId,
-    ) -> Result<(CrawlRequestHandled, FieldsRead), CallError> {
+    ) -> Result<CrawlRequestHandled, CallError> {
         let read = if self.keeps_records {
             Some(
                 self.fields(
@@ -770,7 +772,7 @@ impl CodeFree {
             self.follow(params, page_id, rule).await?;
         }
         let Some((values, read)) = read else {
-            return Ok(nothing());
+            return Ok(CrawlRequestHandled::default());
         };
         for (dataset, declared) in &handling.extracts {
             let data = RecordData::of(&DeclaredValues {
@@ -778,17 +780,19 @@ impl CodeFree {
                 values: &values,
             })
             .expect("invariant: a page's fields encode as JSON");
-            crate::push::stage(
+            let scoped = read.scoped_to(declared);
+            crate::push::stage_with_fields(
                 &params.run_id,
                 &params.crawl_request.id,
                 params.lease_epoch,
                 dataset.clone(),
                 vec![data],
+                Some(scoped),
                 &self.crawls,
             )
             .await?;
         }
-        Ok((CrawlRequestHandled::default(), read))
+        Ok(CrawlRequestHandled::default())
     }
 
     /// Stages with the attempt `params` the links of its page `page_id`
@@ -854,11 +858,6 @@ impl CodeFree {
             },
         ))
     }
-}
-
-/// An attempt's answer pushing no Record and reading no field.
-fn nothing() -> (CrawlRequestHandled, FieldsRead) {
-    (CrawlRequestHandled::default(), FieldsRead::default())
 }
 
 /// The locators of `fields`, in order, when every one is a value field;

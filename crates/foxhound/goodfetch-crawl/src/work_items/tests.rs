@@ -326,14 +326,15 @@ impl Subject {
                     &mut Changed::default(),
                 )
             } else {
+                let mut records = goodfetch_dataset::Checked::default();
                 super::commit_counting(
                     connection,
                     &id,
                     lease_epoch,
                     super::Committed {
-                        records: &goodfetch_dataset::Checked::default(),
+                        records: &mut records,
                         fetched: &super::Fetched::default(),
-                        fields: &super::FieldsRead::default(),
+                        record_fields: &[],
                         masks: &goodfetch_engine::mask::Masks::new(),
                         ended_at,
                         not_added: &[],

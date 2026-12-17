@@ -97,11 +97,14 @@ fn refused(message: String) -> CallError {
     CallError::protocol(ProtocolFailure::InvalidParams, message)
 }
 
-/// Keeps only `columns` of `record`'s value, when it is a JSON object.
+/// Keeps only `columns` of `record`'s value, when it is a JSON object, and
+/// scopes `record`'s field-level Provenance to those same columns so a
+/// projection never discloses unselected fields (ADR 0123, #4898).
 fn keep_columns(record: &mut DatasetRecord, columns: &[String]) {
     if let Value::Object(fields) = &mut record.value {
         fields.retain(|field, _| columns.iter().any(|column| column == field));
     }
+    record.provenance.scope_fields(columns);
 }
 
 /// One page of a Dataset's committed Records: those numbered through

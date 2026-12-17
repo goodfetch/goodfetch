@@ -71,13 +71,14 @@ pub struct RecordProvenance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub robots_txt: Option<RobotsTxtMark>,
-    /// Each field whose value an engine Value transform gave, in the
-    /// order read; empty where the program parsed its own values.
+    /// Each Value transform attempted for the fields of this Record's
+    /// extract, in the order read; empty where the program parsed its own
+    /// values.
     #[serde(default)]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub value_transforms: Vec<TransformProvenance>,
-    /// Each field of a code-free crawl the page did not give, null in the
-    /// Record, with why; absent where every field was read.
+    /// Each field of this Record's extract that the page did not give, null
+    /// in the Record, with why; absent where every field was read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub unread_fields: Vec<UnreadField>,
@@ -265,7 +266,37 @@ pub struct CleanUpRulesCrossing {
     pub to_version: Option<String>,
 }
 
+/// Whether the RFC 6901 JSON Pointer `pointer` addresses one of the top-level
+/// field names in `declared` (either `/name` or `/name/...`, with `~` and `/`
+/// escaped as `~0` and `~1`).
+#[must_use]
+pub fn pointer_matches_any_field(pointer: &str, declared: &[String]) -> bool {
+    let Some(rest) = pointer.strip_prefix('/') else {
+        return false;
+    };
+    let top = rest.split('/').next().unwrap_or("");
+    declared.iter().any(|name| {
+        if !name.contains('~') && !name.contains('/') {
+            top == name
+        } else {
+            let escaped = name.replace('~', "~0").replace('/', "~1");
+            top == escaped
+        }
+    })
+}
+
 impl RecordProvenance {
+    /// Retains only field-level evidence (`value_transforms` and
+    /// `unread_fields`) whose JSON Pointer belongs to one of the top-level
+    /// field names in `declared`, leaving shared request facts intact
+    /// (ADR 0123, #4879).
+    pub fn scope_fields(&mut self, declared: &[String]) {
+        self.value_transforms
+            .retain(|entry| pointer_matches_any_field(&entry.field, declared));
+        self.unread_fields
+            .retain(|entry| pointer_matches_any_field(&entry.field, declared));
+    }
+
     /// Returns [`Some`] when comparing an earlier Record (`self`) with a
     /// later Record (`later`) crosses a Clean-up rules version change (ADRs
     /// 0036, 0047 and 0139), or [`None`] when both Records used the same
@@ -315,5 +346,80 @@ mod tests {
             })
         );
         assert_eq!(before.clean_up_rules_crossing(&before), None);
+    }
+
+    #[test]
+    fn scope_fields_matches_exact_and_indexed_pointers_without_prefix_leak() {
+        use crate::page::read::{TransformProvenance, UnreadField, UnreadReason, ValueTransform};
+
+        let mut prov = provenance(Some("sha256:1111"));
+        prov.value_transforms = vec![
+            TransformProvenance {
+                field: "/price".to_owned(),
+                text: "10".to_owned(),
+                transform: ValueTransform::Number,
+                locale: Some("en-US".to_owned()),
+                time_zone: None,
+                pattern: None,
+                anchor: None,
+            },
+            TransformProvenance {
+                field: "/price_usd".to_owned(),
+                text: "12".to_owned(),
+                transform: ValueTransform::Number,
+                locale: Some("en-US".to_owned()),
+                time_zone: None,
+                pattern: None,
+                anchor: None,
+            },
+            TransformProvenance {
+                field: "/offers/0/price".to_owned(),
+                text: "9".to_owned(),
+                transform: ValueTransform::Number,
+                locale: Some("en-US".to_owned()),
+                time_zone: None,
+                pattern: None,
+                anchor: None,
+            },
+            TransformProvenance {
+                field: "/a~1b~0c".to_owned(),
+                text: "escaped".to_owned(),
+                transform: ValueTransform::Text,
+                locale: None,
+                time_zone: None,
+                pattern: None,
+                anchor: None,
+            },
+        ];
+        prov.unread_fields = vec![
+            UnreadField {
+                field: "/contact".to_owned(),
+                reason: UnreadReason::NoElement,
+                text: None,
+            },
+            UnreadField {
+                field: "/offers/1/price".to_owned(),
+                reason: UnreadReason::NotParsed,
+                text: Some("bad".to_owned()),
+            },
+        ];
+
+        prov.scope_fields(&["price".to_owned(), "offers".to_owned(), "a/b~c".to_owned()]);
+
+        let transform_fields: Vec<&str> = prov
+            .value_transforms
+            .iter()
+            .map(|entry| entry.field.as_str())
+            .collect();
+        let unread_fields: Vec<&str> = prov
+            .unread_fields
+            .iter()
+            .map(|entry| entry.field.as_str())
+            .collect();
+        assert_eq!(
+            transform_fields,
+            vec!["/price", "/offers/0/price", "/a~1b~0c"]
+        );
+        assert_eq!(unread_fields, vec!["/offers/1/price"]);
     }
 }

@@ -4182,10 +4182,7 @@ async fn handled(
         return tokio::select! {
             biased;
             handled = code_free.handled(params, run.identity().point_in_time()) => match handled {
-                Ok((handled, fields)) => {
-                    lease.fields_read(fields);
-                    Answer::Handled(handled)
-                }
+                Ok(handled) => Answer::Handled(handled),
                 Err(error) => failed(&error),
             },
             _ = lease.ended() => Answer::LeaseEnded,

@@ -1,9 +1,11 @@
 //! Lossless Draft 2020-12 nullable `anyOf` compaction for MCP `inputSchema`s.
 //!
 //! Collapses `"anyOf": [T, {"type": "null"}]` into `"type": [T, "null"]` when
-//! `T` carries only type-scoped validation keywords (plus optional `"enum"`,
-//! appending `null`), both for inline schemas and for `$defs` entries used
-//! exclusively in nullable `anyOf` positions.
+//! `T` carries only type-scoped validation keywords (plus optional `"enum"` or
+//! `"const"`, folding into `"enum": [..., null]`), or appends
+//! `{"type": "null"}` to `oneOf` branches that exclude `null`, both for inline
+//! schemas and for `$defs` entries used exclusively in nullable `anyOf`
+//! positions.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -59,7 +61,7 @@ const NULL_SAFE_BRANCH_KEYWORDS: &[&str] = &[
     "$comment",
 ];
 
-fn is_annotation_only_key(key: &str) -> bool {
+pub(super) fn is_annotation_only_key(key: &str) -> bool {
     matches!(
         key,
         "title"
@@ -124,13 +126,22 @@ fn is_nullable_collapsible_branch(obj: &Map<String, Value>) -> bool {
         Some(Value::Array(types)) => {
             !types.is_empty() && types.iter().all(|t| t.as_str().is_some())
         }
-        _ => false,
+        None => false,
+        Some(_) => return false,
     };
-    has_valid_type
-        && obj.keys().all(|k| {
-            NULL_SAFE_BRANCH_KEYWORDS.contains(&k.as_str())
-                || (k == "enum" && obj.get("enum").is_some_and(Value::is_array))
-        })
+    let has_const = obj.contains_key("const");
+    let has_enum = obj.contains_key("enum");
+    if has_const && has_enum {
+        return false;
+    }
+    if !has_valid_type && !has_const {
+        return false;
+    }
+    obj.keys().all(|k| {
+        NULL_SAFE_BRANCH_KEYWORDS.contains(&k.as_str())
+            || (k == "enum" && obj.get("enum").is_some_and(Value::is_array))
+            || k == "const"
+    })
 }
 
 fn make_nullable_in_place(target: &mut Map<String, Value>) {
@@ -161,7 +172,13 @@ fn make_nullable_in_place(target: &mut Map<String, Value>) {
         _ => {}
     }
 
-    if let Some(Value::Array(variants)) = target.get_mut("enum")
+    if let Some(const_val) = target.remove("const") {
+        let mut variants = vec![const_val];
+        if variants[0] != Value::Null {
+            variants.push(Value::Null);
+        }
+        target.insert("enum".to_owned(), Value::Array(variants));
+    } else if let Some(Value::Array(variants)) = target.get_mut("enum")
         && !variants.contains(&Value::Null)
     {
         variants.push(Value::Null);
@@ -246,10 +263,10 @@ struct NullableRefUsage {
 
 /// Collapses `"anyOf": [{"$ref": "#/$defs/X"}, {"type": "null"}]` when `X` is
 /// nullable-collapsible and referenced exclusively in nullable `anyOf` sites:
-/// - single-use `X` is inlined directly as `"type": [T, "null"]` (saving both
-///   the `$defs` entry and the `anyOf` wrapper),
-/// - multi-use `X` is widened to `"type": [T, "null"]` in `$defs` and each
-///   `anyOf` site becomes `{"$ref": "#/$defs/X"}`.
+/// - single-use `X` is inlined directly in nullable form (saving both the
+///   `$defs` entry and the `anyOf` wrapper),
+/// - multi-use `X` (including null-excluding `oneOf` defs) is widened in place
+///   in `$defs` and each `anyOf` site becomes `{"$ref": "#/$defs/X"}`.
 pub(super) fn collapse_nullable_ref_any_of(schema: &mut Map<String, Value>) {
     for _ in 0..8 {
         if !collapse_nullable_ref_any_of_once(schema) {
@@ -294,7 +311,7 @@ fn collapse_nullable_ref_any_of_once(schema: &mut Map<String, Value>) -> bool {
             let mut inlined = def_obj.clone();
             make_nullable_in_place(&mut inlined);
             inline_defs.insert(name.clone(), inlined);
-        } else if !is_nullable_collapsible_one_of(def_obj) {
+        } else {
             widen_defs.insert(name.clone());
         }
     }

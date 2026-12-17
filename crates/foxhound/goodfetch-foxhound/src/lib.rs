@@ -168,6 +168,11 @@ pub use goodfetch_protocol::foxhound::outcomes::{
 };
 pub use goodfetch_protocol::foxhound::progress::{CrawlRunProgress, RequestProgress};
 pub use goodfetch_protocol::foxhound::provenance::RecordProvenance;
+pub use goodfetch_protocol::foxhound::quality_compare::{
+    FieldCoverage, QualityErrorBreakdown, QualityFinding, QualityFindingSeverity,
+    QualityPopulation, QualityStatus, QualityThresholds, RunCompareQualityParams,
+    RunCompareQualityResult, RunQualityEntry,
+};
 pub use goodfetch_protocol::foxhound::read::{CrawlReadParams, CrawlReadResult};
 pub use goodfetch_protocol::foxhound::rejections::RejectedRecord;
 pub use goodfetch_protocol::foxhound::report::{
@@ -177,6 +182,9 @@ pub use goodfetch_protocol::foxhound::sink::{
     DeliveredAs, GuaranteeClass, OnSinkFailure, SchemaContract, SinkBatch, SinkEmbedding,
     SinkFilePart, SinkFiles, SinkRate, SinkSchema, SinkSettings, SinkStatus, SinkType, SinkWebhook,
     WebhookPayload, WriteMode,
+};
+pub use goodfetch_protocol::foxhound::yield_check::{
+    YieldComparisonInput, YieldEndingSnapshot, YieldReport, YieldStatus,
 };
 pub use goodfetch_protocol::notifications::{
     FullNotification, NotificationData, NotificationEvent, NotificationPayload, ThinNotification,

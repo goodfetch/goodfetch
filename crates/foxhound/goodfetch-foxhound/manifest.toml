@@ -71,6 +71,14 @@ form = "opener"
 
 [[member]]
 crate = "goodfetch-foxhound"
+receiver = "Foxhound"
+member = "compare_quality"
+entry = "run.compare_quality"
+words = ["compare", "quality"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
 receiver = "BatchRun"
 member = "append"
 entry = "batch.append"
@@ -438,6 +446,14 @@ member = "start_batch"
 entry = "batch.start"
 words = ["start", "batch"]
 form = "opener"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::Foxhound"
+member = "compare_quality"
+entry = "run.compare_quality"
+words = ["compare", "quality"]
+form = "round_trip"
 
 [[member]]
 crate = "goodfetch-foxhound"

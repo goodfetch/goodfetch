@@ -978,7 +978,8 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
         .with_handler(read_failed_requests)
         .with_handler(retry::handler(crawls.clone(), redeclared_retry))
         .with_handler(crate::dataset_list::handler())
-        .with_handler(crate::report::handler());
+        .with_handler(crate::report::handler())
+        .with_handler(crate::quality_compare::handler());
     attach_tables_and_driver(contribution, runtime)
 }
 
@@ -1336,6 +1337,7 @@ async fn validate_crawl_config(
     let labels = labels::Declared::of(&params.labels, fragments.clone(), settings.resolved())?;
     labels.sends_from_login_pools(settings.resolved())?;
     let datasets = pages.map_or_else(|| Datasets::declare(&params.datasets), Ok)?;
+    crate::yield_check::validate(settings.resolved(), &params.labels, &datasets)?;
     hooks::validate(
         &params.hooks,
         &params.labels,
@@ -2291,6 +2293,7 @@ async fn start_new(args: StartNewArgs<'_>) -> Result<CrawlStarted, CallError> {
     let seeds = new_answers.get().cloned().unwrap_or_default();
     mark_initial_idle(&run, &settings, &seeds);
     let code_free = CodeFree::of(crawl, &crawls, &tiers, run.identity());
+    let yield_policy = crate::yield_check::YieldPolicy::from_resolved(Some(settings.resolved()));
     run.identity().spawn(delivery::drive(delivery::DriveArgs {
         run: Arc::clone(&run),
         context: context.clone(),
@@ -2304,6 +2307,7 @@ async fn start_new(args: StartNewArgs<'_>) -> Result<CrawlStarted, CallError> {
         choices: TierChoices::default(),
         code_free,
         hooks,
+        yield_policy,
     }));
     Ok(CrawlStarted {
         started,

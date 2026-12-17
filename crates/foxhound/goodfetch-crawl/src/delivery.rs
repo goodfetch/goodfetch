@@ -248,6 +248,7 @@ struct DeliverArgs<'a> {
     choices: TierChoices,
     fetching: &'a Fetching<'a>,
     handing: &'a std::sync::Arc<RunHandOver>,
+    yield_policy: Option<crate::yield_check::YieldPolicy>,
 }
 
 /// (ADR 0142).
@@ -264,6 +265,7 @@ async fn deliver(args: DeliverArgs<'_>) {
         choices,
         fetching,
         handing,
+        yield_policy,
     } = args;
     let Some((mut admission, mut state)) =
         opened(run, settings, choices, arrivals, &fetching.labels).await
@@ -290,7 +292,7 @@ async fn deliver(args: DeliverArgs<'_>) {
             .or_else(|| run.sink_failure_reason().map(Halt::SinkFailed)),
     );
     show_counted(run, &state, in_flight, []).await;
-    let run_leases = leases_of(run, arrivals, &admission);
+    let run_leases = leases_of(run, arrivals, &admission, yield_policy);
     let mut wakes = admission.wakes();
     let mut queued = run.identity().metrics().level(&WORK_ITEM_QUEUED);
     let lessons = Lessons::of(run.identity(), state.frontier());

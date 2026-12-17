@@ -2018,6 +2018,7 @@ fn spawn_handoff_sender_host(sim: &mut Simulation, spec: HandoffSenderSpec) {
                     pending: Vec::new(),
                     seen_fingerprints: vec![format!("https://{moving_domain}/page-1")],
                     domain_state: BTreeMap::new(),
+                    useful_identities: Vec::new(),
                 },
                 refetch_stops: vec![TransferredRefetchStop {
                     domain: moving_domain,
@@ -2507,6 +2508,7 @@ fn build_single_item_handoff_request(
             }],
             seen_fingerprints: vec![format!("https://{domain}/already-seen")],
             domain_state,
+            useful_identities: Vec::new(),
         },
         refetch_stops: vec![TransferredRefetchStop {
             domain: domain.to_owned(),

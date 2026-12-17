@@ -505,12 +505,15 @@ fn export_domains_in_txn(
                 })?;
                 domain_state.insert(area, value);
             }
+            let useful_identities =
+                goodfetch_crawl::partition::read_useful_identities_for_domain(conn, domain_key)?;
 
             snapshots.push(DomainHandoffSnapshot {
                 domain_key: domain_key.clone(),
                 pending: Vec::new(),
                 seen_fingerprints: seen.into_iter().collect(),
                 domain_state,
+                useful_identities,
             });
         }
         Ok(EndedSourceExport {
@@ -1165,6 +1168,15 @@ pub(crate) fn install_ended_domain_snapshot(
                 let encoded = serde_json::to_string(val)
                     .expect("invariant: domain state value encodes as JSON");
                 stmt.execute((snapshot.domain_key.as_str(), area.as_str(), encoded))?;
+            }
+        }
+        if !snapshot.useful_identities.is_empty() && has_sqlite_table(conn, "useful_documents")? {
+            let mut stmt = conn.prepare_cached(
+                "INSERT OR IGNORE INTO useful_documents (identity, recorded_at, domain_key)
+                 VALUES (?1, 0, ?2)",
+            )?;
+            for identity in &snapshot.useful_identities {
+                stmt.execute((identity.as_str(), snapshot.domain_key.as_str()))?;
             }
         }
         Ok(())

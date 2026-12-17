@@ -520,6 +520,25 @@ pub struct DomainHandoffSnapshot {
     /// persisted in `partition_domain_state`.
     #[serde(default)]
     pub domain_state: BTreeMap<String, Value>,
+    /// Minimal hashed identities of qualifying documents committed so far when
+    /// `crawl.yield.min_documents` is enabled (spec #4752, #4847). Empty when
+    /// yield tracking is disabled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub useful_identities: Vec<String>,
+}
+
+/// Reads recorded minimal qualifying-document identity digests scoped to
+/// `domain_key` from `useful_documents` if the table exists (returns empty
+/// when disabled).
+///
+/// # Errors
+///
+/// Returns a database error if SQLite cannot query `useful_documents`.
+pub fn read_useful_identities_for_domain(
+    connection: &Connection,
+    domain_key: &str,
+) -> rusqlite::Result<Vec<String>> {
+    crate::yield_check::read_domain_identities(connection, domain_key)
 }
 
 struct PendingHandoffRow {
@@ -615,12 +634,14 @@ pub fn read_domain_handoff_snapshot(
 
     let seen = collect_domain_seen_fingerprints(connection, domain_key)?;
     let domain_state = read_domain_attached_state(connection, domain_key)?;
+    let useful_identities = read_useful_identities_for_domain(connection, domain_key)?;
 
     Ok(DomainHandoffSnapshot {
         domain_key: domain_key.to_owned(),
         pending,
         seen_fingerprints: seen.into_iter().collect(),
         domain_state,
+        useful_identities,
     })
 }
 

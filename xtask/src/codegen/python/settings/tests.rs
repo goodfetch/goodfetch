@@ -338,7 +338,7 @@ fn a_value_schema_keyword_without_a_python_form_is_refused() {
 #[test]
 fn a_segment_a_typed_dict_cannot_declare_is_refused() {
     let settings = [setting(
-        "proxy.from",
+        "proxy.bad-key",
         json!({ "type": "string" }),
         false,
         &["run"],
@@ -346,7 +346,10 @@ fn a_segment_a_typed_dict_cannot_declare_is_refused() {
 
     let error = settings_module(&settings).unwrap_err();
 
-    assert!(format!("{error:#}").contains("`proxy.from`"), "{error:#}");
+    assert!(
+        format!("{error:#}").contains("`proxy.bad-key`"),
+        "{error:#}"
+    );
 }
 
 #[test]
@@ -486,6 +489,57 @@ fn settings_module_accepts_personal_data_keyword() {
     let module = settings_module(&settings).unwrap();
     assert!(
         class(&module, "RunUserSettings").contains("\n    email: NotRequired[str]\n"),
+        "{module}"
+    );
+}
+
+#[test]
+fn an_area_with_a_python_keyword_segment_uses_functional_typed_dict() {
+    let settings = [setting(
+        "crawl.yield.min_documents",
+        json!({ "type": "integer", "minimum": 1 }),
+        true,
+        &["connection", "run"],
+    )];
+    let module = foxhound_settings_module(&settings).unwrap();
+    assert!(
+        module.contains("RunCrawlSettings = TypedDict(\n    \"RunCrawlSettings\",\n    {\n        \"yield\": NotRequired[RunCrawlYieldSettings],\n    },\n)"),
+        "{module}"
+    );
+    assert!(
+        class(&module, "RunCrawlYieldSettings")
+            .contains("\n    min_documents: NotRequired[int | None]\n"),
+        "{module}"
+    );
+}
+
+#[test]
+fn an_area_with_mixed_keyword_and_regular_segments_preserves_class_docstrings() {
+    let settings = [
+        setting(
+            "crawl.max_depth",
+            json!({ "type": "integer", "minimum": 0 }),
+            false,
+            &["run"],
+        ),
+        setting(
+            "crawl.yield.min_documents",
+            json!({ "type": "integer", "minimum": 1 }),
+            true,
+            &["run"],
+        ),
+    ];
+    let module = foxhound_settings_module(&settings).unwrap();
+    assert!(
+        module.contains("_RunCrawlSettingsKeywords = TypedDict(\n    \"_RunCrawlSettingsKeywords\",\n    {\n        \"yield\": NotRequired[RunCrawlYieldSettings],\n    },\n)"),
+        "{module}"
+    );
+    assert!(
+        module.contains("class RunCrawlSettings(_RunCrawlSettingsKeywords):\n    \"\"\"The `crawl` settings of `CrawlSettings`.\"\"\""),
+        "{module}"
+    );
+    assert!(
+        module.contains("\n    max_depth: NotRequired[int]\n    \"\"\"What `crawl.max_depth` shapes.\n\n    `crawl.max_depth`.\n    \"\"\""),
         "{module}"
     );
 }

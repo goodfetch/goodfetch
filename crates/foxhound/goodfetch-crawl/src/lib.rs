@@ -43,6 +43,7 @@ pub mod partition;
 mod policy;
 mod progress;
 mod push;
+mod quality_compare;
 mod redeclare;
 mod report;
 mod retry;
@@ -59,6 +60,7 @@ mod tier_choice;
 mod tier_race;
 mod warc;
 mod work_items;
+mod yield_check;
 
 pub use dataset_list::read_dataset_summaries;
 pub use delivery::count_hook_wire_message;

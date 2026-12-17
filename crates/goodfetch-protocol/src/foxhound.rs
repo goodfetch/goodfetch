@@ -105,6 +105,7 @@ pub mod notifications;
 pub mod outcomes;
 pub mod progress;
 pub mod provenance;
+pub mod quality_compare;
 pub mod read;
 pub mod record;
 pub mod rejections;
@@ -118,6 +119,7 @@ pub mod sink;
 pub mod sql_tab;
 pub mod usage;
 pub mod warc;
+pub mod yield_check;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

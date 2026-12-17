@@ -3,7 +3,7 @@
 import type { CallOptions, Caller } from "@goodfetch/collie-client/generated";
 import { type EntryMarkers, warnExperimental } from "@goodfetch/collie-client/runtime";
 import type { PageResponse, RunParams } from "@goodfetch/collie-client/generated/types";
-import type { BatchAppendParams, BatchAppended, BatchDeliverParams, BatchDeliveriesPage, BatchRetried, BatchRetryParams, BatchSnapshotPage, BatchSnapshotParams, BatchStartParams, BatchStarted, CrawlMapParams, CrawlMapResult, CrawlReadParams, CrawlReadResult, CrawlRequestEnqueueLinksByClickingElementsParams, CrawlRequestEnqueueLinksParams, CrawlRequestEnqueueParams, CrawlRequestKeptResponseParams, CrawlRequestKeptResponses, CrawlRequestKeptResponsesParams, CrawlRequestLinks, CrawlRequestLinksParams, CrawlRequestOutcomes, CrawlRequestPushParams, CrawlRequestPushed, CrawlRunHandlerParams, CrawlRunHandlerResult, CrawlRunHookParams, CrawlRunHookResult, CrawlRunReport, CrawlStartParams, CrawlStarted, DatasetList, DatasetListParams, DatasetPage, DatasetPageParams, DatasetQueryParams, DatasetQueryResult, DatasetSearchPage, DatasetSearchParams, Enqueued, EnqueuedLinks, EnqueuedLinksByClickingElements, Export, ExportSaveAsParams, ExportSaved, ExportStreamParams, ExportStreamed, FailedRequests, RecordSearchParams, RecordSearchResult, RecordsRead, RejectedRecords, RetriedFailed, RunAddSeedParams, RunAddSeedsParams, RunExportParams, RunFailedRequestsParams, RunOutcomesParams, RunRecordsParams, RunRejectedRecordsParams, RunReportSoFar, RunRetryFailedParams, RunSeeds, RunSeedsAdded, RunSeedsParams, SampleCrawlParams, SampleCrawlResult, SinkDeliver, SinkDeliverParams, SinkList, SinkListParams, SinkProbe, SinkProbeParams } from "./types.ts";
+import type { BatchAppendParams, BatchAppended, BatchDeliverParams, BatchDeliveriesPage, BatchRetried, BatchRetryParams, BatchSnapshotPage, BatchSnapshotParams, BatchStartParams, BatchStarted, CrawlMapParams, CrawlMapResult, CrawlReadParams, CrawlReadResult, CrawlRequestEnqueueLinksByClickingElementsParams, CrawlRequestEnqueueLinksParams, CrawlRequestEnqueueParams, CrawlRequestKeptResponseParams, CrawlRequestKeptResponses, CrawlRequestKeptResponsesParams, CrawlRequestLinks, CrawlRequestLinksParams, CrawlRequestOutcomes, CrawlRequestPushParams, CrawlRequestPushed, CrawlRunHandlerParams, CrawlRunHandlerResult, CrawlRunHookParams, CrawlRunHookResult, CrawlRunReport, CrawlStartParams, CrawlStarted, DatasetList, DatasetListParams, DatasetPage, DatasetPageParams, DatasetQueryParams, DatasetQueryResult, DatasetSearchPage, DatasetSearchParams, Enqueued, EnqueuedLinks, EnqueuedLinksByClickingElements, Export, ExportSaveAsParams, ExportSaved, ExportStreamParams, ExportStreamed, FailedRequests, RecordSearchParams, RecordSearchResult, RecordsRead, RejectedRecords, RetriedFailed, RunAddSeedParams, RunAddSeedsParams, RunCompareQualityParams, RunCompareQualityResult, RunExportParams, RunFailedRequestsParams, RunOutcomesParams, RunRecordsParams, RunRejectedRecordsParams, RunReportSoFar, RunRetryFailedParams, RunSeeds, RunSeedsAdded, RunSeedsParams, SampleCrawlParams, SampleCrawlResult, SinkDeliver, SinkDeliverParams, SinkList, SinkListParams, SinkProbe, SinkProbeParams } from "./types.ts";
 import { warnDeprecatedSettings } from "./settings.ts";
 
 /** The params and result of each of Foxhound's operations. */
@@ -171,6 +171,12 @@ export interface FoxhoundOperationTypes {
    */
   "run.add_seeds": { params: RunAddSeedsParams; result: RunSeedsAdded };
   /**
+   * Compares field presence coverage, Record volume, blocked responses, unavailable responses, and page failures across a bounded history window of crawl Runs.
+   *
+   * @experimental
+   */
+  "run.compare_quality": { params: RunCompareQualityParams; result: RunCompareQualityResult };
+  /**
    * Writes a Dataset Export of committed Records in number order to the Run's folder (`export.save_as` / `export.stream` read it). Supports table, JSON/XML/feed, and typed formats, `gzip`/`zstd` compression, and `wall` filtering. Fails with `dataset_unknown`, `setting_invalid`, `file_write_failed`, or `sheet_capacity_exceeded`.
    *
    * @experimental
@@ -274,6 +280,7 @@ export const foxhoundOperations: Readonly<Record<keyof FoxhoundOperationTypes, E
   "record.search": EXPERIMENTAL,
   "run.add_seed": EXPERIMENTAL,
   "run.add_seeds": EXPERIMENTAL,
+  "run.compare_quality": EXPERIMENTAL,
   "run.export": EXPERIMENTAL,
   "run.failed_requests": EXPERIMENTAL,
   "run.outcomes": EXPERIMENTAL,
@@ -317,6 +324,7 @@ export const foxhoundOperationNames: Readonly<Record<keyof FoxhoundOperationType
   "record.search": "record.search",
   "run.add_seed": "run.addSeed",
   "run.add_seeds": "run.addSeeds",
+  "run.compare_quality": "run.compareQuality",
   "run.export": "run.export",
   "run.failed_requests": "run.failedRequests",
   "run.outcomes": "run.outcomes",
@@ -360,6 +368,7 @@ export const foxhoundOperationClasses: Readonly<Record<keyof FoxhoundOperationTy
   "record.search": "read",
   "run.add_seed": "idempotent_write",
   "run.add_seeds": "idempotent_write",
+  "run.compare_quality": "read",
   "run.export": "idempotent_write",
   "run.failed_requests": "read",
   "run.outcomes": "read",
@@ -657,6 +666,16 @@ export class FoxhoundOperations {
   runAddSeeds(params: RunAddSeedsParams, options: CallOptions = {}): Promise<RunSeedsAdded> {
     warnExperimental("run.add_seeds");
     return this.#caller.call("run.add_seeds", params, options);
+  }
+
+  /**
+   * Compares field presence coverage, Record volume, blocked responses, unavailable responses, and page failures across a bounded history window of crawl Runs.
+   *
+   * @experimental
+   */
+  runCompareQuality(params: RunCompareQualityParams, options: CallOptions = {}): Promise<RunCompareQualityResult> {
+    warnExperimental("run.compare_quality");
+    return this.#caller.call("run.compare_quality", params, options);
   }
 
   /**

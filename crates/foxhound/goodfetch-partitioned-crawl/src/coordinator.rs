@@ -86,7 +86,10 @@ use self::registry::{
     CrawlRegistry, ForwardingUpdate, MemberStart, OpeningPartition, OpeningState, StartPhase,
     UnregisterOutcome, store_error,
 };
-use crate::aggregation::{aggregate_lifecycle, aggregate_reports, running_placeholder, sum_usage};
+use crate::aggregation::{
+    aggregate_lifecycle, aggregate_reports_with_availability, refresh_yield_comparison,
+    running_placeholder, sum_usage,
+};
 use crate::forwarding::PEER_FORWARD_LINKS;
 use crate::handoff::{
     ForwardStatusRequest, ForwardStatusResponse, PEER_ACTIVATE_DOMAIN, PEER_ARCHIVE_PARTITION,
@@ -3252,6 +3255,26 @@ async fn wait_for_partitions(
     }
 }
 
+fn append_departed_reports(record: &PartitionedCrawlRecord, reports: &mut Vec<RunReport>) -> bool {
+    let mut member_report_unavailable = false;
+    for archived in &record.departed {
+        if let Some(report) = &archived.report {
+            reports.push(report.clone());
+        } else {
+            member_report_unavailable = true;
+            let mut placeholder = running_placeholder(
+                &archived.run_id,
+                SystemTime::UNIX_EPOCH
+                    + Duration::from_millis(u64::try_from(record.created_at).unwrap_or(0)),
+                archived.usage.clone(),
+            );
+            placeholder.lifecycle = Lifecycle::Finished;
+            reports.push(placeholder);
+        }
+    }
+    member_report_unavailable
+}
+
 async fn handle_report(
     state: &Arc<State>,
     record: &PartitionedCrawlRecord,
@@ -3260,20 +3283,7 @@ async fn handle_report(
     let peer = require_peer(context)?;
     let (current, unavailable) = wait_for_partitions(state, record, context, &peer).await?;
     let mut reports = Vec::with_capacity(current.map.slots.len() + current.departed.len());
-    for archived in &current.departed {
-        if let Some(report) = &archived.report {
-            reports.push(report.clone());
-        } else {
-            let mut placeholder = running_placeholder(
-                &archived.run_id,
-                SystemTime::UNIX_EPOCH
-                    + Duration::from_millis(u64::try_from(current.created_at).unwrap_or(0)),
-                archived.usage.clone(),
-            );
-            placeholder.lifecycle = Lifecycle::Finished;
-            reports.push(placeholder);
-        }
-    }
+    let mut member_report_unavailable = append_departed_reports(&current, &mut reports);
     for slot in &current.map.slots {
         let res = peer
             .call_member_rpc(
@@ -3292,6 +3302,7 @@ async fn handle_report(
             })?;
             reports.push(report);
         } else {
+            member_report_unavailable = true;
             let usage = fetch_partition_usage(&peer, slot).await.unwrap_or_default();
             reports.push(running_placeholder(
                 &slot.run_id,
@@ -3301,7 +3312,11 @@ async fn handle_report(
             ));
         }
     }
-    let mut aggregated = aggregate_reports(&record.crawl_id, &reports);
+    let mut aggregated = aggregate_reports_with_availability(
+        &record.crawl_id,
+        &reports,
+        unavailable || member_report_unavailable,
+    );
     if unavailable && aggregated.completeness == Completeness::Complete {
         aggregated.completeness = Completeness::Unverified;
         aggregated.completeness_reasons.push(AxisReason {
@@ -3316,6 +3331,7 @@ async fn handle_report(
         current.report_domain_bytes = Some(limit);
     }
     apply_incomplete_forwards_to_report(&mut aggregated, &current);
+    refresh_yield_comparison(&mut aggregated);
     Ok(aggregated)
 }
 
@@ -3409,7 +3425,8 @@ async fn handle_stop(
     context: &CallContext,
 ) -> Result<RunReport, CallError> {
     let peer = require_peer(context)?;
-    let mut reports = Vec::with_capacity(record.map.slots.len());
+    let mut reports = Vec::with_capacity(record.map.slots.len() + record.departed.len());
+    let member_report_unavailable = append_departed_reports(record, &mut reports);
     for slot in &record.map.slots {
         let mut p = params.clone();
         p.run_id = slot.run_id.clone();
@@ -3429,7 +3446,11 @@ async fn handle_stop(
         })?;
         reports.push(report);
     }
-    Ok(aggregate_reports(&record.crawl_id, &reports))
+    Ok(aggregate_reports_with_availability(
+        &record.crawl_id,
+        &reports,
+        member_report_unavailable,
+    ))
 }
 
 async fn handle_fanout_report(
@@ -3438,7 +3459,8 @@ async fn handle_fanout_report(
     context: &CallContext,
 ) -> Result<RunReport, CallError> {
     let peer = require_peer(context)?;
-    let mut reports = Vec::with_capacity(record.map.slots.len());
+    let mut reports = Vec::with_capacity(record.map.slots.len() + record.departed.len());
+    let member_report_unavailable = append_departed_reports(record, &mut reports);
     for slot in &record.map.slots {
         let val = peer
             .call_member_rpc(
@@ -3456,7 +3478,11 @@ async fn handle_fanout_report(
         })?;
         reports.push(report);
     }
-    Ok(aggregate_reports(&record.crawl_id, &reports))
+    Ok(aggregate_reports_with_availability(
+        &record.crawl_id,
+        &reports,
+        member_report_unavailable,
+    ))
 }
 
 async fn handle_abort(
@@ -3465,7 +3491,8 @@ async fn handle_abort(
     context: &CallContext,
 ) -> Result<RunReport, CallError> {
     let peer = require_peer(context)?;
-    let mut reports = Vec::with_capacity(record.map.slots.len());
+    let mut reports = Vec::with_capacity(record.map.slots.len() + record.departed.len());
+    let member_report_unavailable = append_departed_reports(record, &mut reports);
     for slot in &record.map.slots {
         let mut p = params.clone();
         p.run_id = slot.run_id.clone();
@@ -3485,7 +3512,11 @@ async fn handle_abort(
         })?;
         reports.push(report);
     }
-    Ok(aggregate_reports(&record.crawl_id, &reports))
+    Ok(aggregate_reports_with_availability(
+        &record.crawl_id,
+        &reports,
+        member_report_unavailable,
+    ))
 }
 
 async fn handle_checkpoint(

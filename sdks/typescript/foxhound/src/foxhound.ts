@@ -54,6 +54,8 @@ import {
   type CrawlRunHookResult,
   type CrawlStartParams,
   type FoxhoundOperationTypes,
+  type RunCompareQualityParams,
+  type RunCompareQualityResult,
   type Seed,
 } from "./generated/index.ts";
 import {
@@ -326,6 +328,26 @@ export class Foxhound extends BaseConnection<
     return this.#connection.openRunWith(
       "openBatch",
       (host) => new BatchView(host, runId, this.#crawlHost),
+    );
+  }
+
+  /**
+   * Compares field presence coverage, Record volume, blocked responses,
+   * unavailable responses, and page failures across a bounded history window of
+   * crawl Runs.
+   *
+   * @experimental
+   */
+  async compareQuality(
+    params: RunCompareQualityParams,
+    options: { readonly signal?: AbortSignal | undefined } = {},
+  ): Promise<RunCompareQualityResult> {
+    warnEntry(foxhoundOperations, "run.compare_quality");
+    options.signal?.throwIfAborted();
+    return this.#crawlHost.calls.call(
+      "run.compare_quality",
+      params,
+      options.signal === undefined ? {} : { signal: options.signal },
     );
   }
 

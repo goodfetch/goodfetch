@@ -35,9 +35,10 @@ export type BlockCause = CollieBlockCause | "decoy";
  * - `offset_pagination`: Listings were paged only by an offset parameter, counted: `unverified`.
  * - `payment_required`: Pages in the crawl's scope were left `blocked` with `payment_required`, counted: `unverified`.
  * - `response_unavailable`: Requests failed with `response_unavailable`, a site asking to wait longer than `politeness.retry_after.max`, counted: `incomplete`.
+ * - `source_failed`: One or more admitted discovery sources (sitemap, nested sitemap, or syndication feed) definitively failed to fetch or parse, counted once per affected source: `incomplete`.
  * - `trap_path`: Learned traps refused URLs the crawl would otherwise have admitted, counted: `unverified`.
  */
-export type CompletenessReasonCode = CollieCompletenessReasonCode | "consent_required" | "crawl.max_depth" | "crawl.max_path_segments" | "crawl.max_requests" | "crawl.max_segment_repeats" | "crawl.max_sitemap_nesting" | "crawl.max_url_length" | "crawl.path_budgets" | "cursor_pagination" | "failed_requests" | "learned_rule_stopped" | "model_allowance" | "offset_pagination" | "payment_required" | "response_unavailable" | "trap_path";
+export type CompletenessReasonCode = CollieCompletenessReasonCode | "consent_required" | "crawl.max_depth" | "crawl.max_path_segments" | "crawl.max_requests" | "crawl.max_segment_repeats" | "crawl.max_sitemap_nesting" | "crawl.max_url_length" | "crawl.path_budgets" | "cursor_pagination" | "failed_requests" | "learned_rule_stopped" | "model_allowance" | "offset_pagination" | "payment_required" | "response_unavailable" | "source_failed" | "trap_path";
 
 /**
  * A `limit_scope`, a type both Products share (ADR 0095): Collie's values and Foxhound's own below; a value this package does not know is kept as received (ADR 0079).

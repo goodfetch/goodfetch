@@ -40,6 +40,7 @@ mod politeness;
 mod progress;
 mod protocol_counts;
 mod public_items;
+mod quality_compare;
 mod resume;
 mod seeds;
 pub(crate) mod service_crawl;

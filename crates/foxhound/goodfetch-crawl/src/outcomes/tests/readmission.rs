@@ -143,6 +143,7 @@ fn end_each(connection: &Connection, end: impl Fn(usize) -> First) {
                         keeps_records: true,
                         indexes_records: true,
                         clean_up_rules: &work_items::CleanUpRules::default(),
+                        yield_policy: None,
                     },
                     &mut Changed::default(),
                 )

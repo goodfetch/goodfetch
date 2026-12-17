@@ -306,6 +306,7 @@ fn hash_page(hasher: &mut Sha256, page: &[CommittedText]) {
 }
 
 /// Failure while reading or encoding Records during `run.export`.
+#[derive(Debug)]
 enum EncodeFailure {
     Call(CallError),
     Read(RunError),
@@ -637,3 +638,6 @@ async fn stream(
         run_epoch: kept.run_epoch,
     })
 }
+
+#[cfg(test)]
+mod tests;

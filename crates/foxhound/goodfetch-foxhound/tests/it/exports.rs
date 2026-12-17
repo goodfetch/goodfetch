@@ -1132,3 +1132,638 @@ fn export_save_as_refuses_hostile_names_from_the_path_table_with_path_not_writab
     let records: Value = serde_json::from_slice(&std::fs::read(&ok_path).unwrap()).unwrap();
     assert_eq!(records, json!([book(1)]));
 }
+
+/// Selecting only Record 3 of 5 by Wall reports count 1 and `last_number` 3,
+/// carries Run ID, epoch, SHA-256, size, format, compression, personal columns
+/// and Wall marker, matches independently enumerated Records via both
+/// `export.save_as` and `export.stream`, includes a late column in first-seen
+/// order, reports 0/0 on an empty selection, and keeps Export files outside
+/// Checkpoints (ADR 0103, #4895).
+///
+/// Covers: `operation:run.export`, `operation:export.save_as`, `operation:export.stream`, `operation:run.checkpoint`
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end integration scenario exercising wall selection, save_as, stream, late column, empty selection and checkpoint exclusion on one crawl"
+)]
+fn wall_selection_counts_independently_includes_late_column_and_keeps_export_outside_checkpoint() {
+    let env = TestEnv::new();
+    let site = Site::start(&env);
+    let mut engine = site.engine(&env);
+
+    let seeds: Vec<Value> = (1..=5)
+        .map(|page| json!({ "url": site.page(&format!("/{page}")), "label": "page" }))
+        .collect();
+    let started = engine.call(
+        "start-wall-sel",
+        "crawl.start",
+        &json!({
+            "run_id": "wall-sel",
+            "seeds": seeds,
+            "datasets": [{
+                "name": "books",
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "page": { "type": "integer" },
+                        "title": { "type": "string" },
+                        "email": { "type": "string", "x-goodfetch-personal": true },
+                        "late_note": { "type": "string" }
+                    }
+                }
+            }],
+            "settings": {
+                "crawl": { "handler": { "concurrency": 1 } },
+                "politeness": { "domain": { "delay": 0 } }
+            },
+            "labels": { "page": {} },
+        }),
+        &mut |_| None,
+    );
+    assert_eq!(started["result"]["run_id"], json!("wall-sel"), "{started}");
+    finish(&mut engine, "wall-sel", |page| {
+        if page == 5 {
+            json!({ "page": page, "title": format!("Café {page}"), "email": "u5@shop.test", "late_note": "on-five" })
+        } else {
+            json!({ "page": page, "title": format!("Café {page}"), "email": format!("u{page}@shop.test") })
+        }
+    });
+
+    // Mark only Record 3 as read past a Wall.
+    {
+        let conn =
+            rusqlite::Connection::open(HomeLayout::of(env.home()).run_file("wall-sel")).unwrap();
+        let updated = conn
+            .execute(
+                "UPDATE records SET provenance = json_set(provenance, '$.wall', json(?1))
+                 WHERE dataset = 'books' AND number = 3",
+                [r#"{"kind":"paywall","vendor":"v"}"#],
+            )
+            .unwrap();
+        assert_eq!(updated, 1);
+    }
+
+    // Independently enumerate `wall: true` via `run.records`.
+    engine.send(&json!({
+        "jsonrpc": "2.0", "id": "enum-wall", "method": "run.records",
+        "params": { "run_id": "wall-sel", "dataset": "books", "wall": true },
+    }));
+    engine.send(&json!({
+        "jsonrpc": "2.0", "method": "$/credit",
+        "params": { "id": "enum-wall", "credits": 100 },
+    }));
+    let mut enumerated = Vec::new();
+    loop {
+        let msg = engine.next().expect("engine closed");
+        if msg["method"] == "$/record" {
+            enumerated.push(msg["params"]["record"].clone());
+        } else if msg["id"] == "enum-wall" {
+            break;
+        }
+    }
+    assert_eq!(enumerated.len(), 1);
+    assert_eq!(enumerated[0]["number"], json!(3));
+
+    // Export only Record 3 of 5 as gzipped JSONL and verify both save_as and stream.
+    let wall_jsonl = engine.call(
+        "exp-wall-jsonl",
+        "run.export",
+        &json!({
+            "run_id": "wall-sel",
+            "dataset": "books",
+            "format": "jsonl",
+            "compression": "gzip",
+            "wall": true,
+        }),
+        &mut |_| None,
+    );
+    let res = &wall_jsonl["result"];
+    assert_eq!(res["records"], json!(1), "{wall_jsonl}");
+    assert_eq!(res["last_number"], json!(3), "{wall_jsonl}");
+    assert_eq!(res["run_epoch"], json!(1), "{wall_jsonl}");
+    assert_eq!(res["format"], json!("jsonl"), "{wall_jsonl}");
+    assert_eq!(res["compression"], json!("gzip"), "{wall_jsonl}");
+    assert_eq!(res["personal_columns"], json!(["email"]), "{wall_jsonl}");
+
+    let saved_path = env.home().join("saved").join("wall-3.jsonl.gz");
+    let save_reply = save_as(&mut engine, &res["export_id"], &saved_path);
+    assert_eq!(save_reply["result"]["written"], json!(true), "{save_reply}");
+    let saved_bytes = std::fs::read(&saved_path).unwrap();
+    let (stream_bytes, stream_reply) = streamed(&mut engine, &res["export_id"]);
+    assert_eq!(saved_bytes, stream_bytes);
+    let digest = sha256(&saved_bytes);
+    assert_eq!(res["sha256"], json!(digest));
+    assert_eq!(
+        res["size"],
+        json!(u64::try_from(saved_bytes.len()).unwrap())
+    );
+    assert_eq!(
+        res["export_id"],
+        json!(format!("wall-sel.export-1-{digest}"))
+    );
+    assert_eq!(save_reply["result"]["sha256"], json!(digest));
+    assert_eq!(stream_reply["result"]["sha256"], json!(digest));
+
+    let mut plain = Vec::new();
+    std::io::Read::read_to_end(
+        &mut flate2::read::GzDecoder::new(&saved_bytes[..]),
+        &mut plain,
+    )
+    .unwrap();
+    let decoded_rows = lines_of(&plain);
+    assert_eq!(decoded_rows.len(), 1);
+    assert_eq!(decoded_rows[0]["page"], enumerated[0]["value"]["page"]);
+    assert_eq!(decoded_rows[0]["title"], enumerated[0]["value"]["title"]);
+    assert_eq!(decoded_rows[0]["email"], enumerated[0]["value"]["email"]);
+    assert_eq!(
+        decoded_rows[0]["#wall"],
+        enumerated[0]["provenance"]["wall"]
+    );
+
+    // Late column on Record 5 is included in first-seen order in full CSV export.
+    let full_csv = export(&mut engine, "wall-sel", "csv");
+    assert_eq!(full_csv["result"]["records"], json!(5));
+    assert_eq!(full_csv["result"]["last_number"], json!(5));
+    let csv_bytes = saved(&mut engine, &env, &full_csv, "wall-sel-all.csv");
+    let rows = csv_rows(&csv_bytes, b',');
+    assert_eq!(rows.len(), 6);
+    assert_eq!(
+        rows[0],
+        vec!["email", "page", "title", "#wall", "late_note"]
+    );
+    assert_eq!(rows[5][4], "on-five");
+
+    // Empty selection (no walled records in a fresh crawl) gives 0 records and 0 last_number.
+    crawl((&mut engine, &site), "wall-empty", 3);
+    finish(&mut engine, "wall-empty", book);
+    let empty_wall = engine.call(
+        "exp-empty",
+        "run.export",
+        &json!({
+            "run_id": "wall-empty",
+            "dataset": "books",
+            "format": "jsonl",
+            "wall": true,
+        }),
+        &mut |_| None,
+    );
+    assert_eq!(empty_wall["result"]["records"], json!(0), "{empty_wall}");
+    assert_eq!(
+        empty_wall["result"]["last_number"],
+        json!(0),
+        "{empty_wall}"
+    );
+    let (empty_bytes, _) = streamed(&mut engine, &empty_wall["result"]["export_id"]);
+    assert_eq!(empty_bytes, [] as [u8; 0]);
+
+    // Checkpoint does not absorb Export files: Export remains in `exports/1/<sha256>` outside Checkpoint.
+    let ckpt = engine.call(
+        "ckpt-wall-sel",
+        "run.checkpoint",
+        &json!({ "run_id": "wall-sel" }),
+        &mut |_| None,
+    );
+    assert!(ckpt.get("result").is_some(), "{ckpt}");
+    let ckpt_path = PathBuf::from(ckpt["result"]["location"].as_str().unwrap());
+    assert!(ckpt_path.exists());
+    let ckpt_conn = rusqlite::Connection::open(&ckpt_path).unwrap();
+    let has_exports_table: bool = ckpt_conn
+        .query_row(
+            "SELECT exists(SELECT 1 FROM sqlite_master WHERE name LIKE '%export%')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        !has_exports_table,
+        "Checkpoint must not contain Export tables"
+    );
+    assert!(
+        run_folder(&env, "wall-sel")
+            .join("exports")
+            .join("1")
+            .join(&digest)
+            .exists(),
+        "Export file must stay outside the Checkpoint in the Run's exports folder"
+    );
+
+    assert!(engine.finished());
+}
+
+/// Authority is rechecked on `run.export`, `export.save_as`, and mid-stream
+/// `export.stream`; cancellation stops `export.stream` with `call_cancelled`;
+/// pre-publication failures leave any prior destination file untouched; and a
+/// fresh Export succeeds after Record erasure with only the retained Records
+/// (#4895).
+///
+/// Covers: `operation:run.export`, `operation:export.save_as`, `operation:export.stream`, `error:token_not_authorized`, `error:call_cancelled`
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end daemon integration test covering revocation, cancellation, chunked save_as, prior-file preservation and fresh export after erasure"
+)]
+fn export_rechecks_authority_handles_cancel_preserves_prior_file_and_allows_fresh_export_after_erasure()
+ {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use goodfetch_engine::accounts::{AccountsStore, TokenScope};
+    use goodfetch_engine::clock::Clock;
+    use goodfetch_engine::daemon::{DaemonEnd, DaemonOptions, Drain, Holds, Succession};
+    use goodfetch_engine::entropy::Entropy;
+    use goodfetch_engine::home::{Home, RunStateLocation};
+    use goodfetch_engine::ops::Ops;
+    use goodfetch_engine::run_state::RunStateOptions;
+    use goodfetch_engine::tasks::BlockingPolicy;
+    use goodfetch_engine::transport::{
+        self, ConnectionReader, ConnectionWriter, InMemoryDialer, Network,
+    };
+    use goodfetch_engine::{Channel, Dependencies, Engine, Identity};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::{HELLO, ProductVersion, Surface};
+    use goodfetch_protocol::daemon::DaemonEndpoint;
+    use goodfetch_test_client::Hello;
+    use jiff::Timestamp;
+    use rusqlite::Connection;
+    use secrecy::SecretString;
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    const DAEMON_TOKEN: &str = "export-auth-daemon-token";
+    const ACTIVE_TOKEN: &str = "export-auth-active-token";
+    const REVOKED_TOKEN: &str = "export-auth-revoked-token";
+    const PRODUCT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+    struct AlwaysPick;
+    impl Succession for AlwaysPick {
+        fn is_pick(&self) -> bool {
+            true
+        }
+
+        fn begin_handover(&self) -> Box<dyn Send> {
+            Box::new(())
+        }
+    }
+
+    struct LineClient {
+        lines: tokio::io::Lines<BufReader<ConnectionReader>>,
+        writer: ConnectionWriter,
+    }
+    impl LineClient {
+        async fn connect(dialer: &InMemoryDialer, token: &str) -> Self {
+            let (reader, writer) = dialer.connect().await.unwrap().split();
+            let mut client = Self {
+                lines: BufReader::new(reader).lines(),
+                writer,
+            };
+            let hello = Hello::needing(Product::Foxhound)
+                .surface(Surface::Rust)
+                .with(|params| {
+                    params.product_version = ProductVersion::parse(PRODUCT_VERSION).unwrap();
+                    params.token = Some(token.to_owned());
+                })
+                .params();
+            let greeted = client.call("hello", HELLO, hello).await;
+            assert!(greeted.get("result").is_some(), "hello failed: {greeted}");
+            client
+        }
+        async fn send_raw(&mut self, value: Value) {
+            let line = format!("{value}\n");
+            self.writer.write_all(line.as_bytes()).await.unwrap();
+            self.writer.flush().await.unwrap();
+        }
+        async fn next_json(&mut self) -> Value {
+            let line = self
+                .lines
+                .next_line()
+                .await
+                .unwrap()
+                .expect("daemon connection remained open");
+            serde_json::from_str(&line).unwrap()
+        }
+        async fn call(&mut self, id: &str, method: &str, params: Value) -> Value {
+            self.send_raw(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            }))
+            .await;
+            self.next_json().await
+        }
+    }
+
+    let env = TestEnv::new();
+    let site = Site::start(&env);
+    let big_body = "x".repeat(48 * 1024);
+    {
+        let mut engine = site.engine(&env);
+        crawl((&mut engine, &site), "export-auth", 3);
+        finish(
+            &mut engine,
+            "export-auth",
+            |page| json!({ "page": page, "body": big_body }),
+        );
+        // Verify pre-publication refusal leaves a pre-existing destination file untouched.
+        let prior_path = env.home().join("saved").join("prior.jsonl");
+        std::fs::create_dir_all(prior_path.parent().unwrap()).unwrap();
+        std::fs::write(&prior_path, b"PRIOR-BYTES").unwrap();
+        let bad_id = format!("export-auth.export-1-{}", "a".repeat(64));
+        let failed_save = save_as(&mut engine, &json!(bad_id), &prior_path);
+        assert!(failed_save.get("error").is_some(), "{failed_save}");
+        assert_eq!(std::fs::read(&prior_path).unwrap(), b"PRIOR-BYTES");
+        assert!(engine.finished());
+    }
+    let run_file = HomeLayout::of(env.home()).run_file("export-auth");
+
+    let accounts_path = env.home().join("0.0").join("accounts-store.sqlite");
+    let accounts = AccountsStore::open(&accounts_path, None).unwrap();
+    let now: Timestamp = "2026-01-05T09:00:00Z".parse().unwrap();
+    accounts
+        .add_scoped_named_token(
+            "active-exporter",
+            &SecretString::from(ACTIVE_TOKEN),
+            TokenScope::Full,
+            now,
+        )
+        .unwrap();
+    accounts
+        .add_scoped_named_token(
+            "revoked-exporter",
+            &SecretString::from(REVOKED_TOKEN),
+            TokenScope::Full,
+            now,
+        )
+        .unwrap();
+    let revocations = accounts.revocations();
+
+    let identity = Identity {
+        product: Product::Foxhound,
+        product_version: ProductVersion::parse(PRODUCT_VERSION).unwrap(),
+        channel: Channel::CratesIo,
+    };
+    let composition = goodfetch_foxhound::composition();
+    let engine = Engine::new(identity, &composition).unwrap();
+
+    let runtime = goodfetch_test_support::real_time_runtime();
+    runtime.block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let (listener, _) = Network::InMemory(network)
+            .listen(Path::new("export-auth-daemon.sock"))
+            .unwrap();
+        let dependencies = Dependencies {
+            environment: BTreeMap::new(),
+            keychain: goodfetch_engine::secrets::Keychain::absent(),
+            home: Home::new(env.home().to_owned()),
+            clock: Clock::system(),
+            entropy: Entropy::from_os().unwrap(),
+            blocking: BlockingPolicy::Threads,
+            run_state_location: RunStateLocation::PerMajor,
+            run_state: RunStateOptions::default(),
+            politeness: goodfetch_engine::politeness::PolitenessOptions::default(),
+        };
+        let daemon_options = DaemonOptions {
+            token: DAEMON_TOKEN.to_owned(),
+            endpoint: DaemonEndpoint::Unix("export-auth-daemon.sock".into()),
+            pid: 4247,
+            idle_timeout: Duration::from_secs(600),
+            keep_alive: false,
+            holds: Holds::new(),
+            succession: Arc::new(AlwaysPick),
+            drain: Drain {
+                asked: None,
+                grace: Duration::from_secs(30),
+            },
+            install: None,
+            ops: Ops::default(),
+            websocket: None,
+            live_view: None,
+            accounts: Some(accounts),
+            http_listener: None,
+        };
+
+        let scenario = async {
+            let mut active = LineClient::connect(&dialer, ACTIVE_TOKEN).await;
+            let mut revoked = LineClient::connect(&dialer, REVOKED_TOKEN).await;
+
+            // Both create an Export (> 128 KiB => >= 3 chunks of 64 KiB).
+            let exp = revoked
+                .call(
+                    "rev-exp-1",
+                    "run.export",
+                    json!({ "run_id": "export-auth", "dataset": "books", "format": "jsonl" }),
+                )
+                .await;
+            let export_id = exp["result"]["export_id"].clone();
+            assert_eq!(exp["result"]["records"], json!(3), "{exp}");
+
+            // Start streaming with 1 credit so it pauses after Chunk 1.
+            revoked
+                .send_raw(json!({
+                    "jsonrpc": "2.0",
+                    "id": "rev-stream",
+                    "method": "export.stream",
+                    "params": { "export_id": export_id },
+                }))
+                .await;
+            revoked
+                .send_raw(json!({
+                    "jsonrpc": "2.0",
+                    "method": "$/credit",
+                    "params": { "id": "rev-stream", "credits": 1 },
+                }))
+                .await;
+            let chunk1 = revoked.next_json().await;
+            assert_eq!(chunk1["method"], json!("$/chunk"), "{chunk1}");
+            assert_eq!(chunk1["params"]["offset"], json!(0));
+
+            // Revoke `revoked-exporter` while paused mid-stream.
+            revocations.mark_revoked("revoked-exporter");
+
+            // Granting more credits must fail with `token_not_authorized` (`revoked`).
+            revoked
+                .send_raw(json!({
+                    "jsonrpc": "2.0",
+                    "method": "$/credit",
+                    "params": { "id": "rev-stream", "credits": 10 },
+                }))
+                .await;
+            let stream_refused = revoked.next_json().await;
+            assert_eq!(
+                stream_refused["error"]["data"]["code"],
+                json!("token_not_authorized"),
+                "{stream_refused}"
+            );
+            assert_eq!(stream_refused["error"]["data"]["reason"], json!("revoked"));
+
+            // `export.save_as` on the existing export_id must also fail `token_not_authorized`.
+            let save_refused = revoked
+                .call(
+                    "rev-save",
+                    "export.save_as",
+                    json!({ "export_id": export_id }),
+                )
+                .await;
+            assert_eq!(
+                save_refused["error"]["data"]["code"],
+                json!("token_not_authorized"),
+                "{save_refused}"
+            );
+            assert_eq!(save_refused["error"]["data"]["reason"], json!("revoked"));
+
+            // `run.export` must fail `token_not_authorized` even before invalid setting checks.
+            let exp_refused = revoked
+                .call(
+                    "rev-exp-2",
+                    "run.export",
+                    json!({
+                        "run_id": "export-auth",
+                        "dataset": "books",
+                        "format": "csv",
+                        "settings": { "export": { "csv": { "delimiter": ";;" } } },
+                    }),
+                )
+                .await;
+            assert_eq!(
+                exp_refused["error"]["data"]["code"],
+                json!("token_not_authorized"),
+                "{exp_refused}"
+            );
+            assert_eq!(exp_refused["error"]["data"]["reason"], json!("revoked"));
+
+            // Active client pauses mid-stream and cancels with `$/cancel` -> `call_cancelled`.
+            active
+                .send_raw(json!({
+                    "jsonrpc": "2.0",
+                    "id": "act-stream",
+                    "method": "export.stream",
+                    "params": { "export_id": export_id },
+                }))
+                .await;
+            active
+                .send_raw(json!({
+                    "jsonrpc": "2.0",
+                    "method": "$/credit",
+                    "params": { "id": "act-stream", "credits": 1 },
+                }))
+                .await;
+            let act_chunk = active.next_json().await;
+            assert_eq!(act_chunk["method"], json!("$/chunk"), "{act_chunk}");
+            active
+                .send_raw(json!({
+                    "jsonrpc": "2.0",
+                    "method": "$/cancel",
+                    "params": { "id": "act-stream" },
+                }))
+                .await;
+            let cancelled = active.next_json().await;
+            assert_eq!(
+                cancelled["error"]["data"]["code"],
+                json!("call_cancelled"),
+                "{cancelled}"
+            );
+
+            // Daemon `export.save_as` streams chunks (`written: false`) for active caller.
+            active
+                .send_raw(json!({
+                    "jsonrpc": "2.0",
+                    "id": "act-save",
+                    "method": "export.save_as",
+                    "params": { "export_id": export_id },
+                }))
+                .await;
+            active
+                .send_raw(json!({
+                    "jsonrpc": "2.0",
+                    "method": "$/credit",
+                    "params": { "id": "act-save", "credits": 100 },
+                }))
+                .await;
+            let mut daemon_bytes = Vec::new();
+            let save_done = loop {
+                let msg = active.next_json().await;
+                if msg["method"] == "$/chunk" {
+                    daemon_bytes.extend(
+                        data_encoding::BASE64
+                            .decode(msg["params"]["data"].as_str().unwrap().as_bytes())
+                            .unwrap(),
+                    );
+                } else if msg["id"] == "act-save" {
+                    break msg;
+                }
+            };
+            assert_eq!(save_done["result"]["written"], json!(false), "{save_done}");
+            assert_eq!(save_done["result"]["sha256"], json!(sha256(&daemon_bytes)));
+
+            // Erase Record 2 and request a fresh Export: succeeds with only retained Records 1 and 3.
+            {
+                let conn = Connection::open(&run_file).unwrap();
+                let removed = conn
+                    .execute(
+                        "DELETE FROM records WHERE dataset = 'books' AND number = 2",
+                        [],
+                    )
+                    .unwrap();
+                assert_eq!(removed, 1);
+            }
+            let fresh = active
+                .call(
+                    "fresh-exp",
+                    "run.export",
+                    json!({ "run_id": "export-auth", "dataset": "books", "format": "jsonl" }),
+                )
+                .await;
+            assert_eq!(fresh["result"]["records"], json!(2), "{fresh}");
+            assert_eq!(fresh["result"]["last_number"], json!(3), "{fresh}");
+            active
+                .send_raw(json!({
+                    "jsonrpc": "2.0",
+                    "id": "fresh-stream",
+                    "method": "export.stream",
+                    "params": { "export_id": fresh["result"]["export_id"] },
+                }))
+                .await;
+            active
+                .send_raw(json!({
+                    "jsonrpc": "2.0",
+                    "method": "$/credit",
+                    "params": { "id": "fresh-stream", "credits": 100 },
+                }))
+                .await;
+            let mut fresh_bytes = Vec::new();
+            loop {
+                let msg = active.next_json().await;
+                if msg["method"] == "$/chunk" {
+                    fresh_bytes.extend(
+                        data_encoding::BASE64
+                            .decode(msg["params"]["data"].as_str().unwrap().as_bytes())
+                            .unwrap(),
+                    );
+                } else if msg["id"] == "fresh-stream" {
+                    assert_eq!(msg["result"]["sha256"], json!(sha256(&fresh_bytes)));
+                    break;
+                }
+            }
+            let pages: Vec<u64> = lines_of(&fresh_bytes)
+                .iter()
+                .map(|r| r["page"].as_u64().unwrap())
+                .collect();
+            assert_eq!(pages, vec![1, 3]);
+
+            drop(active);
+            drop(revoked);
+            let mut admin = LineClient::connect(&dialer, DAEMON_TOKEN).await;
+            let stopped = admin.call("stop-daemon", "daemon.stop", json!({})).await;
+            assert!(stopped.get("error").is_none(), "{stopped}");
+        };
+
+        let (served, ()) = tokio::join!(
+            engine.run_daemon(listener, dependencies, daemon_options),
+            scenario
+        );
+        assert!(
+            matches!(served, DaemonEnd::Stopped),
+            "daemon did not stop cleanly: {served:?}"
+        );
+    });
+}

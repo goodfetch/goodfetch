@@ -20,7 +20,7 @@ use super::raw_lex::{
     ByteInterval, TailXrefMarkers, contains_line_start_obj_header, decode_pdf_name,
     find_next_endstream, find_tail_xref_markers, is_pdf_ws, match_endstream_at,
     offset_inside_any_interval, parse_nonneg_u64, scan_regular_token_end, skip_hex_string,
-    skip_literal_string, skip_stream_eol,
+    skip_literal_string, skip_stream_eol, skip_ws_and_comments,
 };
 use super::xref::{
     HiddenIntervals, ObjRange, XRefDecompressBudget, XrefCollector, XrefIdStatus,
@@ -107,6 +107,8 @@ struct TopDictState {
     kind: TopDictKind,
     xref_keys: XRefDictKeys,
     has_encrypt: bool,
+    prev_links: usize,
+    xrefstm_links: usize,
 }
 
 impl TopDictState {
@@ -114,12 +116,12 @@ impl TopDictState {
         matches!(self.kind, TopDictKind::TypedXRef) || matches!(self.xref_keys, XRefDictKeys::Both)
     }
 
-    const fn is_typeless_xref(self) -> bool {
-        !matches!(self.kind, TopDictKind::TypedXRef) && matches!(self.xref_keys, XRefDictKeys::Both)
+    const fn is_trailer_or_xref(self) -> bool {
+        matches!(self.kind, TopDictKind::Trailer) || self.is_xref_candidate()
     }
 
-    const fn is_trailer_or_xref_encrypted(self) -> bool {
-        self.has_encrypt && (matches!(self.kind, TopDictKind::Trailer) || self.is_xref_candidate())
+    const fn is_typeless_xref(self) -> bool {
+        !matches!(self.kind, TopDictKind::TypedXRef) && matches!(self.xref_keys, XRefDictKeys::Both)
     }
 }
 
@@ -287,12 +289,14 @@ impl PreflightState {
             self.clear_int_window();
         }
 
-        if let Some((unclosed_id, _)) = self.in_obj.take() {
+        if let Some((unclosed_id, obj_start)) = self.in_obj.take() {
+            self.obj_ranges.push(ObjRange {
+                start: obj_start,
+                end: bytes.len(),
+            });
             self.direct_int_objects.insert(unclosed_id, None);
         }
-        if self.cur_dict.is_trailer_or_xref_encrypted() {
-            self.encrypt_status.mark_trailer();
-        }
+        self.commit_top_dict()?;
 
         Ok(())
     }
@@ -333,7 +337,7 @@ impl PreflightState {
             }
             b'<' => self.scan_string_token(bytes, pos, false).map(Some),
             b'>' if pos + 1 < len && bytes[pos + 1] == b'>' => {
-                self.exit_dict(pos + 2);
+                self.exit_dict(pos + 2)?;
                 Ok(Some(pos + 2))
             }
             // Array, PostScript procedure, or stray delimiter `[` `]` `>` `)` `{` `}`
@@ -403,8 +407,7 @@ impl PreflightState {
             self.cur_dict = TopDictState {
                 start: Some(pos),
                 kind,
-                xref_keys: XRefDictKeys::None,
-                has_encrypt: false,
+                ..TopDictState::default()
             };
         } else if self.pending_length != PendingLength::None {
             self.invalidate_length_value();
@@ -416,12 +419,10 @@ impl PreflightState {
         self.record_obj_non_int_token();
     }
 
-    fn exit_dict(&mut self, end_pos: usize) {
+    fn exit_dict(&mut self, end_pos: usize) -> Result<(), ConvertError> {
         self.finalize_pending_length();
         if self.dict_depth == 1 {
-            if self.cur_dict.is_trailer_or_xref_encrypted() {
-                self.encrypt_status.mark_trailer();
-            }
+            self.commit_top_dict()?;
             self.last_dict_xref_span = if self.cur_dict.is_xref_candidate() {
                 self.cur_dict
                     .start
@@ -435,6 +436,31 @@ impl PreflightState {
         self.clear_int_window();
         self.expect_next = ExpectNext::None;
         self.record_obj_non_int_token();
+        Ok(())
+    }
+
+    fn commit_top_dict(&mut self) -> Result<(), ConvertError> {
+        if !self.cur_dict.is_trailer_or_xref() {
+            return Ok(());
+        }
+        if self.cur_dict.has_encrypt {
+            self.encrypt_status.mark_trailer();
+        }
+        self.prev_links = self.prev_links.saturating_add(self.cur_dict.prev_links);
+        if self.prev_links > MAX_PDF_XREF_SECTIONS {
+            return Err(preflight_limit(format!(
+                "PDF XRef /Prev chain exceeded {MAX_PDF_XREF_SECTIONS} sections"
+            )));
+        }
+        self.xrefstm_links = self
+            .xrefstm_links
+            .saturating_add(self.cur_dict.xrefstm_links);
+        if self.xrefstm_links > MAX_PDF_XREF_SECTIONS {
+            return Err(preflight_limit(format!(
+                "PDF /XRefStm chain exceeded {MAX_PDF_XREF_SECTIONS} sections"
+            )));
+        }
+        Ok(())
     }
 
     fn handle_name(&mut self, raw_name: &[u8]) -> Result<(), ConvertError> {
@@ -463,20 +489,10 @@ impl PreflightState {
             self.cur_dict.xref_keys.mark_size();
         } else if name == b"W" && self.dict_depth == 1 {
             self.cur_dict.xref_keys.mark_w();
-        } else if name == b"Prev" {
-            self.prev_links += 1;
-            if self.prev_links > MAX_PDF_XREF_SECTIONS {
-                return Err(preflight_limit(format!(
-                    "PDF XRef /Prev chain exceeded {MAX_PDF_XREF_SECTIONS} sections"
-                )));
-            }
-        } else if name == b"XRefStm" {
-            self.xrefstm_links += 1;
-            if self.xrefstm_links > MAX_PDF_XREF_SECTIONS {
-                return Err(preflight_limit(format!(
-                    "PDF /XRefStm chain exceeded {MAX_PDF_XREF_SECTIONS} sections"
-                )));
-            }
+        } else if name == b"Prev" && self.dict_depth == 1 {
+            self.cur_dict.prev_links = self.cur_dict.prev_links.saturating_add(1);
+        } else if name == b"XRefStm" && self.dict_depth == 1 {
+            self.cur_dict.xrefstm_links = self.cur_dict.xrefstm_links.saturating_add(1);
         } else if name == b"Encrypt" {
             self.encrypt_status.mark_name_seen();
             if self.dict_depth == 1 {
@@ -569,6 +585,7 @@ impl PreflightState {
                     self.dict_depth = 0;
                     self.last_dict_length = None;
                     self.last_dict_xref_span = None;
+                    self.commit_top_dict()?;
                     self.cur_dict = TopDictState::default();
                 }
             }
@@ -767,7 +784,7 @@ impl PreflightState {
 
         self.resolve_indirect_streams(slice)?;
         self.verify_stream_intervals(&chain.visited_targets)?;
-        let sorted_xref_offsets = self.verify_xref_normal_offsets()?;
+        let sorted_xref_offsets = self.verify_xref_normal_offsets(slice)?;
 
         if self.has_overlapping_objs
             || xref_overlaps_obj_ranges(&sorted_xref_offsets, &self.obj_ranges)
@@ -864,36 +881,33 @@ impl PreflightState {
         Ok(())
     }
 
-    fn verify_xref_normal_offsets(&self) -> Result<Vec<usize>, ConvertError> {
-        let mut sorted_xref_offsets = Vec::with_capacity(self.xref.normal_entries.len());
+    fn verify_xref_normal_offsets(&self, slice: &[u8]) -> Result<Vec<usize>, ConvertError> {
+        let mut sorted_xref_offsets = Vec::with_capacity(self.xref.normal_entries.len() * 2);
         let mut offset_owner: HashMap<usize, u32> =
             HashMap::with_capacity(self.xref.normal_entries.len());
+        let hidden = HiddenIntervals {
+            streams: &self.stream_intervals,
+            strings: &self.string_intervals,
+            comments: &self.comment_intervals,
+        };
         for &(obj_id, offset) in &self.xref.normal_entries {
-            if let Some(&prev_id) = offset_owner.get(&offset) {
-                if prev_id != obj_id {
-                    return Err(preflight_limit(
-                        "PDF XRef table contains duplicate offsets for distinct objects".to_owned(),
-                    ));
+            let canonical = skip_ws_and_comments(slice, offset);
+            if *offset_owner.entry(canonical).or_insert(obj_id) != obj_id {
+                return Err(preflight_limit(
+                    "PDF XRef table contains duplicate offsets for distinct objects".to_owned(),
+                ));
+            }
+            for probe in [offset, canonical] {
+                if let Some(kind) = hidden.contains(probe) {
+                    return Err(preflight_limit(format!(
+                        "PDF XRef entry points inside a {kind}"
+                    )));
                 }
-            } else {
-                offset_owner.insert(offset, obj_id);
-            }
-            if offset_inside_any_interval(offset, &self.stream_intervals) {
-                return Err(preflight_limit(
-                    "PDF XRef entry points inside another stream payload".to_owned(),
-                ));
-            }
-            if offset_inside_any_interval(offset, &self.string_intervals) {
-                return Err(preflight_limit(
-                    "PDF XRef entry points inside a string literal".to_owned(),
-                ));
-            }
-            if offset_inside_any_interval(offset, &self.comment_intervals) {
-                return Err(preflight_limit(
-                    "PDF XRef entry points inside a comment".to_owned(),
-                ));
             }
             sorted_xref_offsets.push(offset);
+            if canonical != offset {
+                sorted_xref_offsets.push(canonical);
+            }
         }
         sorted_xref_offsets.sort_unstable();
         sorted_xref_offsets.dedup();

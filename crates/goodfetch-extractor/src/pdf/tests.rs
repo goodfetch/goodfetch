@@ -3406,3 +3406,199 @@ trailer\n<< /Size 9 /Root 1 0 R /Prev {xref1} >>\nstartxref\n{xref2}\n%%EOF\n"
         assert_eq!(parsed.combined_text.trim(), "IncrementalPrevOk");
     }
 }
+
+#[test]
+fn r5_disp_b1_whitespace_and_comment_shifted_xref_offsets_are_rejected() {
+    use std::fmt::Write as _;
+
+    // Space-shifted XRef offsets targeting the same `2 0 obj` via distinct byte offsets.
+    let mut ws_pdf = b"%PDF-1.4\n".to_vec();
+    let off1 = ws_pdf.len();
+    ws_pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog >>\nendobj\n");
+    let pad_start = ws_pdf.len();
+    let shifts = 64usize;
+    ws_pdf.extend(std::iter::repeat_n(b' ', shifts));
+    ws_pdf.extend_from_slice(b"2 0 obj\n[0 0 0 0]\nendobj\n");
+    let xref_off = ws_pdf.len();
+    let mut xref = format!(
+        "xref\n0 {}\n0000000000 65535 f \n{off1:010} 00000 n \n",
+        shifts + 2
+    );
+    for shift in 0..shifts {
+        let _ = writeln!(xref, "{:010} 00000 n ", pad_start + shift);
+    }
+    let _ = write!(
+        xref,
+        "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n",
+        shifts + 2
+    );
+    ws_pdf.extend_from_slice(xref.as_bytes());
+    let ws_err = super::preflight_pdf_bytes(&ws_pdf)
+        .expect_err("whitespace-shifted XRef offsets must be rejected");
+    assert!(
+        matches!(
+            ws_err,
+            ConvertError::Invalid {
+                reason: ConvertInvalidReason::LimitExceeded,
+                ..
+            }
+        ),
+        "expected LimitExceeded for whitespace-shifted XRef offsets, got {ws_err:?}"
+    );
+
+    // Comment-newline-shifted XRef offsets (`%\n` runs pointing at each `\n`).
+    let mut cmt_pdf = b"%PDF-1.4\n".to_vec();
+    let off1 = cmt_pdf.len();
+    cmt_pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog >>\nendobj\n");
+    let mut nl_offsets = Vec::with_capacity(shifts);
+    for _ in 0..shifts {
+        cmt_pdf.push(b'%');
+        nl_offsets.push(cmt_pdf.len());
+        cmt_pdf.push(b'\n');
+    }
+    cmt_pdf.extend_from_slice(b"2 0 obj\n[0 0 0 0]\nendobj\n");
+    let xref_off = cmt_pdf.len();
+    let mut cmt_xref = format!(
+        "xref\n0 {}\n0000000000 65535 f \n{off1:010} 00000 n \n",
+        shifts + 2
+    );
+    for off in nl_offsets {
+        let _ = writeln!(cmt_xref, "{off:010} 00000 n ");
+    }
+    let _ = write!(
+        cmt_xref,
+        "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n",
+        shifts + 2
+    );
+    cmt_pdf.extend_from_slice(cmt_xref.as_bytes());
+    let cmt_err = super::preflight_pdf_bytes(&cmt_pdf)
+        .expect_err("comment-newline-shifted XRef offsets must be rejected");
+    assert!(
+        matches!(
+            cmt_err,
+            ConvertError::Invalid {
+                reason: ConvertInvalidReason::LimitExceeded,
+                ..
+            }
+        ),
+        "expected LimitExceeded for comment-newline-shifted XRef offsets, got {cmt_err:?}"
+    );
+}
+
+#[test]
+fn r5_disp_b2_unclosed_obj_with_xref_before_stream_data_is_rejected() {
+    let payload = b"2 0 obj\n<< /Type /Catalog /Secret (HIDDEN_IN_STREAM) >>\nendobj\n ";
+    let mut raw = b"%PDF-1.4\n".to_vec();
+    let off1 = raw.len();
+    raw.extend_from_slice(format!("1 0 obj\n<< /Length {} >>\nstream\n", payload.len()).as_bytes());
+    let data_start = raw.len();
+    raw.extend_from_slice(payload);
+    // Intentionally omit `endobj` on object 1 so `in_obj` stays open until EOF.
+    raw.extend_from_slice(b"\nendstream\n");
+    let xref_off = raw.len();
+    let shifted_off = data_start - 1;
+    raw.extend_from_slice(
+        format!(
+            "xref\n0 3\n0000000000 65535 f \n{off1:010} 00000 n \n{shifted_off:010} 00000 n \n\
+trailer\n<< /Size 3 /Root 2 0 R >>\nstartxref\n{xref_off}\n%%EOF\n"
+        )
+        .as_bytes(),
+    );
+    let err = super::preflight_pdf_bytes(&raw)
+        .expect_err("unclosed obj + XRef at data_start - 1 must be rejected");
+    assert!(
+        matches!(
+            err,
+            ConvertError::Invalid {
+                reason: ConvertInvalidReason::LimitExceeded,
+                ..
+            }
+        ),
+        "expected LimitExceeded for unclosed obj + shifted stream XRef, got {err:?}"
+    );
+}
+
+#[test]
+fn r5_disp_b3_conforming_twenty_bookmark_outline_pdf_parses_cleanly() {
+    use std::fmt::Write as _;
+
+    let work = CountedWork::default();
+    let content = b"BT /F1 12 Tf 72 700 Td (OutlineBookmarksOk) Tj ET";
+    let bookmark_count = 20usize;
+    let first_item_id = 6usize;
+    let last_item_id = first_item_id + bookmark_count - 1;
+
+    let mut raw = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::with_capacity(last_item_id);
+
+    offsets.push(raw.len());
+    raw.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R >>\nendobj\n");
+    offsets.push(raw.len());
+    raw.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+    offsets.push(raw.len());
+    raw.extend_from_slice(
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>\nendobj\n",
+    );
+    offsets.push(raw.len());
+    raw.extend_from_slice(format!("4 0 obj\n<< /Length {} >>\nstream\n", content.len()).as_bytes());
+    raw.extend_from_slice(content);
+    raw.extend_from_slice(b"\nendstream\nendobj\n");
+    offsets.push(raw.len());
+    raw.extend_from_slice(
+        format!(
+            "5 0 obj\n<< /Type /Outlines /First {first_item_id} 0 R /Last {last_item_id} 0 R /Count {bookmark_count} >>\nendobj\n"
+        )
+        .as_bytes(),
+    );
+    for idx in 0..bookmark_count {
+        let id = first_item_id + idx;
+        offsets.push(raw.len());
+        let mut entry = format!("{id} 0 obj\n<< /Title (Section {idx}) /Parent 5 0 R");
+        if idx > 0 {
+            let _ = write!(entry, " /Prev {} 0 R", id - 1);
+        }
+        if idx + 1 < bookmark_count {
+            let _ = write!(entry, " /Next {} 0 R", id + 1);
+        }
+        entry.push_str(" >>\nendobj\n");
+        raw.extend_from_slice(entry.as_bytes());
+    }
+
+    let xref_off = raw.len();
+    let total_objs = offsets.len() + 1;
+    let mut xref = format!("xref\n0 {total_objs}\n0000000000 65535 f \n");
+    for off in offsets {
+        let _ = writeln!(xref, "{off:010} 00000 n ");
+    }
+    let _ = write!(
+        xref,
+        "trailer\n<< /Size {total_objs} /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n"
+    );
+    raw.extend_from_slice(xref.as_bytes());
+
+    let parsed = parse_pdf_document(&raw, &work)
+        .expect("conforming 20-bookmark PDF with 19 outline /Prev refs must parse cleanly");
+    assert_eq!(parsed.combined_text.trim(), "OutlineBookmarksOk");
+
+    // Trailer/XRef dicts exceeding MAX_PDF_XREF_SECTIONS `/Prev` keys still fail closed,
+    // even when `/Prev` precedes `/Type /XRef` in an XRef stream dictionary.
+    let mut excess_prev = b"%PDF-1.5\n1 0 obj\n<< ".to_vec();
+    for _ in 0..17 {
+        excess_prev.extend_from_slice(b"/Prev 10 ");
+    }
+    excess_prev.extend_from_slice(
+        b"/Type /XRef /Size 2 /W [1 4 1] /Length 0 >>\nstream\n\nendstream\nendobj\n",
+    );
+    let err = super::preflight_pdf_bytes(&excess_prev)
+        .expect_err("excessive /Prev keys in XRef stream dict must still be rejected");
+    assert!(
+        matches!(
+            err,
+            ConvertError::Invalid {
+                reason: ConvertInvalidReason::LimitExceeded,
+                ..
+            }
+        ),
+        "expected LimitExceeded for excessive XRef /Prev keys, got {err:?}"
+    );
+}

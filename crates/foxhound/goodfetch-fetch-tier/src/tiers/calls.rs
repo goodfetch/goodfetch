@@ -417,17 +417,13 @@ pub(super) fn on_browser(
 
 /// Serves `page.formats` on an explicitly selected crawl PDF page.
 fn pdf_formats_call(pdf: SelectedPdf, params: &FormatsParams) -> Served {
-    if params.resolve.is_some() || params.selection.is_some() {
-        let err = goodfetch_extractor::ConvertError::Unsupported {
-            content_type: Some(goodfetch_extractor::PDF_CONTENT_TYPE.to_owned()),
-            reason: goodfetch_protocol::convert::ConvertUnsupportedReason::IncompatibleFormats,
-            fix: "Passage `resolve` and `selection` apply only to HTML documents; omit them when reading a PDF with `page.formats`.".to_owned(),
-        };
-        return ready(Err(goodfetch_page::map_convert_error(err, Some(pdf.url()))));
-    }
     let request = params.formats;
+    let resolve = params.resolve.clone();
+    let selection = params.selection.clone();
     Box::pin(async move {
-        let formats = pdf.formats(request).await?;
+        let formats = pdf
+            .formats_with_options(request, resolve, selection)
+            .await?;
         Ok(encoded(&formats))
     })
 }

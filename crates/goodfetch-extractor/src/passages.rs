@@ -119,6 +119,19 @@ pub fn extraction_identity(
     }
 }
 
+/// Builds the canonical [`ExtractionIdentity`] for a non-HTML file reader
+/// (such as Goodfetch's offline PDF reader, `#4865`) that extracts full
+/// paginated Markdown without HTML readability or cosmetic Clean-up rules.
+#[must_use]
+pub fn reader_extraction_identity(name: &'static str, version: &'static str) -> ExtractionIdentity {
+    extraction_identity(
+        ExtractorIdentity::borrowed(name, version, "none"),
+        MarkdownContent::Full,
+        None,
+        MainContentSource::Full,
+    )
+}
+
 /// Parses the [`MarkdownContent`] slice encoded in an [`ExtractionIdentity::id`].
 #[must_use]
 pub fn content_from_extraction_id(extraction_id: &str) -> Option<MarkdownContent> {

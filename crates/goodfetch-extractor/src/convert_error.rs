@@ -2,6 +2,7 @@
 //! parsers such as `pdf` (spec #4755, #4852, #4853).
 
 use goodfetch_protocol::convert::{ConvertInvalidReason, ConvertUnsupportedReason};
+use goodfetch_protocol::page::PassageInvalidDetails;
 
 /// Typed offline conversion errors mapped to `goodfetch-protocol` error codes
 /// at the engine boundary.
@@ -42,4 +43,7 @@ pub enum ConvertError {
         /// Actionable fix message.
         fix: String,
     },
+    /// A passage citation could not be resolved or source evidence is unavailable.
+    #[error("{}", .0.message)]
+    PassageInvalid(PassageInvalidDetails),
 }

@@ -13,6 +13,7 @@ use goodfetch_protocol::convert::{
     ConvertEncodingUnresolvedDetails, ConvertFormatUnsupportedDetails, ConvertInputInvalidDetails,
     ConvertInvalidReason, ConvertParams, ConvertResult, DOCUMENT_CONVERT,
 };
+use goodfetch_protocol::page::PASSAGE_INVALID;
 use goodfetch_protocol::response_limits::{
     DEFAULT_MAX_BODY_SIZE, LimitSetting, NETWORK_MAX_BODY_SIZE, RESPONSE_LIMIT_EXCEEDED,
     ResponseLimitExceededDetails,
@@ -187,5 +188,8 @@ pub fn map_convert_error(err: ConvertError, base_url: Option<&str>) -> CallError
                 fix,
             },
         ),
+        ConvertError::PassageInvalid(details) => {
+            CallError::new(&PASSAGE_INVALID, details.message.clone(), &details)
+        }
     }
 }

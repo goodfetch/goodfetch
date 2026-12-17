@@ -22,7 +22,7 @@ use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::{CallContext, CallError, ParsedUrl};
 use goodfetch_extractor::{
-    ConvertError, PDF_CONTENT_TYPE, ParsedPdf, parse_pdf_document, pdf_page_formats,
+    ConvertError, PDF_CONTENT_TYPE, ParsedPdf, parse_pdf_document, pdf_page_formats_with_options,
     validate_pdf_page_formats,
 };
 use goodfetch_page::BrowserRun;
@@ -36,6 +36,7 @@ use goodfetch_protocol::foxhound::crawl::{
 };
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::provenance::{CertificateExceptionMark, EncodingProvenance};
+use goodfetch_protocol::page::passages::{PassageRef, PassageSelection};
 use goodfetch_protocol::page::{
     BodyHandle, FormatsRequest, PageAttempt, PageFormats, PageId, PageResponse, ResponseRedirect,
     SessionId,
@@ -213,16 +214,27 @@ impl SelectedPdf {
         }
     }
 
-    pub(in crate::tiers) fn url(&self) -> &str {
-        &self.url
-    }
-
     /// Reads `request` from this selected PDF, validating format compatibility
     /// before parsing and caching the single [`Row::PageDocumentParses`] parse
-    /// across `text`, `per_page_markdown`, `layout`, and repeated reads.
+    /// across `text`, `per_page_markdown`, `layout`, `passages`, and repeated reads.
     pub(in crate::tiers) async fn formats(
         self,
         request: FormatsRequest,
+    ) -> Result<PageFormats, CallError> {
+        self.formats_with_options(request, None, None).await
+    }
+
+    /// Reads `request` with optional passage citation resolution and local
+    /// selection / token budgeting from this selected PDF (#4865).
+    ///
+    /// Borrows `&self.body` on demand for `source_sha256` ONLY when passages,
+    /// selection, or citation resolution are requested; plain output adds zero
+    /// fingerprinting and `ParsedPdf` never clones raw PDF bytes.
+    pub(in crate::tiers) async fn formats_with_options(
+        self,
+        request: FormatsRequest,
+        resolve: Option<PassageRef>,
+        selection: Option<PassageSelection>,
     ) -> Result<PageFormats, CallError> {
         if let Err(err) = validate_pdf_page_formats(&request) {
             return Err(map_convert_error(err, Some(&self.url)));
@@ -245,8 +257,15 @@ impl SelectedPdf {
                 .await
         };
         let parsed = parsed.map_err(|err| map_convert_error(err, Some(&self.url)))?;
-        pdf_page_formats(&parsed, &request, &self.url)
-            .map_err(|err| map_convert_error(err, Some(&self.url)))
+        pdf_page_formats_with_options(
+            &parsed,
+            Some(self.body.as_ref()),
+            &request,
+            resolve.as_ref(),
+            selection.as_ref(),
+            &self.url,
+        )
+        .map_err(|err| map_convert_error(err, Some(&self.url)))
     }
 }
 

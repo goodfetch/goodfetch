@@ -74,6 +74,9 @@ impl On<'_> {
                             "The site's robots.txt could not be read ({reason}), so its sitemaps were not read."
                         )),
                         Some(Fetched::Withheld(error)) => super::failed(&error.0),
+                        Some(Fetched::NotRecorded(missing)) => {
+                            super::failed(&missing.to_call_error())
+                        }
                         Some(Fetched::NotFound(_) | Fetched::Unavailable(_)) | None => {
                             Answer::SourceRead(Box::new(
                                 crate::attempt_outcome::SourceDocument::Sitemap(

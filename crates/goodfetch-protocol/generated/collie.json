@@ -18069,14 +18069,19 @@
       "additionalProperties": false,
       "description": "A Response recording a start names (ADR 0105): an input of the Run,\nnever a setting.",
       "properties": {
+        "allow_remote_transfer": {
+          "arrived_in": "0.1",
+          "description": "Allow transfer to a remote engine in `strict_replay`.",
+          "type": "boolean"
+        },
         "mode": {
           "$ref": "#/$defs/RecordingMode",
           "arrived_in": "0.1",
-          "description": "Whether the Run replays the file or records it."
+          "description": "Recording mode."
         },
         "path": {
           "arrived_in": "0.1",
-          "description": "The WARC 1.1 file, on the program's machine, relative to its working\ndirectory.",
+          "description": "WARC 1.1 file path.",
           "type": "string"
         }
       },
@@ -18111,12 +18116,17 @@
       "oneOf": [
         {
           "const": "replay",
-          "description": "Every request the Run would send to a site is answered from the\nfile, and one it lacks is refused, never sent.",
+          "description": "Answer requests from the file; misses fail without sending.",
+          "type": "string"
+        },
+        {
+          "const": "strict_replay",
+          "description": "Zero-egress local replay; refuses outbound services and missing robots.txt.",
           "type": "string"
         },
         {
           "const": "record",
-          "description": "The Run fetches as usual and, when it ends, replaces the file with\nevery response it received.",
+          "description": "Fetch normally and replace the file with received responses.",
           "type": "string"
         }
       ]
@@ -18548,6 +18558,52 @@
           "type": "string"
         }
       ]
+    },
+    "ReplayNotAllowedDetails": {
+      "description": "What `replay_not_allowed` details (ADRs 0036, 0046 and 0105).",
+      "properties": {
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "What to change before starting or resuming.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "layer": {
+          "arrived_in": "0.1",
+          "description": "The settings layer that supplied the incompatible value, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "arrived_in": "0.1",
+          "description": "Why replay was refused.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "service": {
+          "arrived_in": "0.1",
+          "description": "The incompatible service, resource, or target input.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "setting": {
+          "arrived_in": "0.1",
+          "description": "The incompatible setting key, when a setting caused the refusal.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
     },
     "Reported": {
       "description": "The model's claim and its message, absent from a result when no model\nclaimed anything: the work stopped before a claim, or was replayed whole\n(ADR 0100).",
@@ -29099,7 +29155,10 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "A Schedule's target sets `cache.mode` to `replay`, whose replayed pages would hide a change from the Baseline. Set `revalidate` or `off` for a scheduled target.",
+      "description": "Replay is not allowed for this target or Run setup: a Schedule or Watch target sets `cache.mode: \"replay\"` or a Response recording, or a `strict_replay` Run inherits an incompatible outbound service, loopback mapping, unconfined Plugin, or unapproved remote transfer. Remove the incompatible setting, service, or recording input before starting or resuming.",
+      "details": {
+        "$ref": "#/$defs/ReplayNotAllowedDetails"
+      },
       "exit_code": null,
       "group": "program",
       "json_rpc_class": -32001,

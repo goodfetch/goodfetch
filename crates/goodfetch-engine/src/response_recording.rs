@@ -48,6 +48,7 @@ use crate::warc::{self, HttpRequest, HttpResponse, Record, RecordType};
 
 mod determinism;
 mod record;
+pub mod strict;
 #[cfg(test)]
 mod tests;
 
@@ -57,6 +58,9 @@ pub use determinism::{
 };
 pub use record::{Recorder, RecorderPolicy, SanitizedExchange, TABLES, encode_warc};
 pub(crate) use record::{format_uuid, write_exchange};
+pub use strict::{
+    StrictRecordingInput, StrictReplayContext, restrictions_fingerprint, validate_strict_replay,
+};
 
 /// The most recorded URLs a [`Miss`] names.
 const NEAREST: usize = 5;
@@ -477,11 +481,14 @@ pub fn recording_invalid_error(recording: &str, reason: impl Into<String>) -> Ca
     )
 }
 
-/// A live Run's opened replay recording: its start path and its indexed
-/// WARC responses, shared across every tier and Session of the Run.
+/// A live Run's opened replay recording: its start path, strictness,
+/// canonical archive SHA-256 digest, and indexed WARC responses, shared across
+/// every tier and Session of the Run.
 #[derive(Clone, Debug)]
 pub struct Replayed {
     path: String,
+    strict: bool,
+    archive_sha256: String,
     replay: Arc<Replay>,
 }
 
@@ -492,6 +499,8 @@ impl Replayed {
     pub fn empty(masks: Masks) -> Self {
         Self {
             path: String::new(),
+            strict: false,
+            archive_sha256: strict::sha256_hex(b""),
             replay: Arc::new(Replay {
                 masks,
                 entries: HashMap::new(),
@@ -501,6 +510,28 @@ impl Replayed {
                 used: Mutex::new(Used::default()),
             }),
         }
+    }
+
+    /// Marks whether this replay recording runs in `strict_replay` mode
+    /// (#4868).
+    #[must_use]
+    pub fn with_strict(mut self, strict: bool) -> Self {
+        self.strict = strict;
+        self
+    }
+
+    /// Whether this replay recording runs in `strict_replay` mode (#4868).
+    #[must_use]
+    pub fn is_strict(&self) -> bool {
+        self.strict
+    }
+
+    /// Lowercase hex SHA-256 digest of the opened archive bytes (or sorted
+    /// multi-file WARC directory contents), computed in a single pass while
+    /// opening (#4868).
+    #[must_use]
+    pub fn archive_sha256(&self) -> &str {
+        &self.archive_sha256
     }
 
     /// Looks up `method` + `url` in this recording without sending any network
@@ -614,6 +645,8 @@ impl Replayed {
         };
         Self {
             path: self.path.clone(),
+            strict: self.strict,
+            archive_sha256: self.archive_sha256.clone(),
             replay: Arc::new(Replay {
                 masks: self.replay.masks.clone(),
                 entries,
@@ -645,7 +678,11 @@ impl Replayed {
     pub fn report(&self) -> RecordingReport {
         let report = self.replay.report();
         RecordingReport {
-            mode: "replay".to_owned(),
+            mode: if self.strict {
+                "strict_replay".to_owned()
+            } else {
+                "replay".to_owned()
+            },
             file: self.path.clone(),
             responses_used: report.responses_used,
             recorded_from: report.recorded_from,
@@ -751,29 +788,55 @@ impl Recordings {
                         return Err("directory contains no .warc or .warc.gz files".to_owned());
                     }
                     let mut records = Vec::new();
+                    let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
                     for part in paths {
+                        let name = part
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or_default();
                         let bytes = std::fs::read(&part).map_err(|error| error.to_string())?;
+                        sha2::Digest::update(
+                            &mut hasher,
+                            u64::try_from(name.len()).unwrap_or(u64::MAX).to_le_bytes(),
+                        );
+                        sha2::Digest::update(&mut hasher, name.as_bytes());
+                        sha2::Digest::update(
+                            &mut hasher,
+                            u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes(),
+                        );
+                        sha2::Digest::update(&mut hasher, &bytes);
                         let part_records = warc::read(&Bytes::from(bytes), max_decompression_ratio)
                             .map_err(|error| error.to_string())?;
                         records.extend(part_records);
                     }
+                    let digest = sha2::Digest::finalize(hasher);
+                    let mut archive_sha256 = String::with_capacity(64);
+                    for byte in digest {
+                        use std::fmt::Write as _;
+                        let _ = write!(archive_sha256, "{byte:02x}");
+                    }
                     Replay::from_records(&records, masks, Some(state_owner))
+                        .map(|replay| (replay, archive_sha256))
                         .map_err(|error| error.to_string())
                 } else {
                     let bytes = std::fs::read(&file).map_err(|error| error.to_string())?;
+                    let archive_sha256 = strict::sha256_hex(&bytes);
                     Replay::open_owned(
                         &Bytes::from(bytes),
                         masks,
                         max_decompression_ratio,
                         state_owner,
                     )
+                    .map(|replay| (replay, archive_sha256))
                     .map_err(|error| error.to_string())
                 }
             })
             .await;
         match parsed {
-            Ok(replay) => Ok(Replayed {
+            Ok((replay, archive_sha256)) => Ok(Replayed {
                 path: display,
+                strict: false,
+                archive_sha256,
                 replay: Arc::new(replay),
             }),
             Err(reason) => Err(recording_invalid_error(&display, reason)),
@@ -804,13 +867,17 @@ impl Recordings {
         let display = display.to_owned();
         let parsed = owner
             .blocking(move || {
+                let archive_sha256 = strict::sha256_hex(&bytes);
                 Replay::open(&bytes, masks, max_decompression_ratio)
+                    .map(|replay| (replay, archive_sha256))
                     .map_err(|error| error.to_string())
             })
             .await;
         match parsed {
-            Ok(replay) => Ok(Replayed {
+            Ok((replay, archive_sha256)) => Ok(Replayed {
                 path: display,
+                strict: false,
+                archive_sha256,
                 replay: Arc::new(replay),
             }),
             Err(reason) => Err(recording_invalid_error(&display, reason)),
@@ -857,6 +924,15 @@ impl Recordings {
             .lock()
             .get(run_id)
             .is_some_and(|attached| matches!(attached, Attached::Replay(_)))
+    }
+
+    /// Whether `run_id` replays a Response recording in `strict_replay` mode
+    /// (#4868).
+    pub fn is_strict_replaying(&self, run_id: &RunId) -> bool {
+        self.runs
+            .lock()
+            .get(run_id)
+            .is_some_and(|attached| matches!(attached, Attached::Replay(r) if r.is_strict()))
     }
 
     /// The page init script for `run_id`'s replay recording, or `None` when

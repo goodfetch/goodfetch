@@ -130,6 +130,11 @@ kind = "operation"
 prefix = "batch."
 
 [[area]]
+number = 6
+kind = "operation"
+prefix = "static_export."
+
+[[area]]
 number = 9
 kind = "operation"
 prefix = "page.aria_snapshot"

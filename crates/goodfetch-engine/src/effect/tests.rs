@@ -485,6 +485,7 @@ fn free_key_waits_on_judged_without_holding_book_lock_and_respects_cancel() {
             settings: None,
             recipe_run: false,
             recipe: None,
+            strict_replay: false,
             metrics: Metrics::new(&opentelemetry::global::meter("effect-tests")),
             span: tracing::Span::none(),
             owner: Arc::clone(&task_owner),

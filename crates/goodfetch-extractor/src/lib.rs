@@ -34,6 +34,7 @@ mod tables;
 mod whitespace;
 
 pub use canonical::{canonical_url, is_canonical_link};
+pub use character_references::{decode_attribute_value, decode_text};
 pub use extractor::{
     Attempts, BuiltIn, Chosen, DOM_SMOOTHIE_EXTRACTOR_VERSION, Extractor, ExtractorIdentity, Found,
     MainText, TRAFILATURA_EXTRACTOR_VERSION,

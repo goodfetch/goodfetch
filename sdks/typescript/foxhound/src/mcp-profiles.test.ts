@@ -22,6 +22,7 @@ const FORBIDDEN_TOOLS = [
   "run_add_seeds",
   "export_save_as",
   "export_stream",
+  "static_export_save_as",
   "crawl_serve",
   "crawl_request_push",
   "plugin_add",

@@ -455,6 +455,14 @@ pub(crate) enum GlobalPrivacyControl {
     On,
 }
 
+/// Whether this Chromium launch runs in `strict_replay` mode (#4868), blocking
+/// all host DNS (`MAP * ~NOTFOUND`) and QUIC (`--disable-quic`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StrictReplay {
+    Off,
+    On,
+}
+
 /// Whether Chromium launches on an engine-owned fresh data folder or on a
 /// user's Profile directory in place (ADR 0056; ticket #737).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -554,6 +562,9 @@ pub(crate) struct Launch<'a> {
     /// `standard` (keeps Playwright conformance switches) or `stealth` (omits
     /// the five page-observable automation switches, #4621).
     pub(crate) mode: LaunchMode,
+    /// Whether the Run executes in `strict_replay` mode (#4868): blocks all
+    /// host DNS (`MAP * ~NOTFOUND`) and QUIC (`--disable-quic`).
+    pub(crate) strict_replay: StrictReplay,
 }
 
 /// The command line, the variables the browser starts with beside the
@@ -707,18 +718,23 @@ pub(crate) fn arguments(launch: &Launch<'_>) -> Arguments {
         arguments.push("--disable-dev-shm-usage".to_owned());
         warnings.push(Warning::SmallSharedMemory { bytes });
     }
-    let mut rules: Vec<String> = launch
-        .resolve
-        .iter()
-        .filter_map(|(host, addresses)| {
-            Some(match addresses.first()? {
-                IpAddr::V6(address) => format!("MAP {host} [{address}]"),
-                IpAddr::V4(address) => format!("MAP {host} {address}"),
+    if launch.strict_replay == StrictReplay::On {
+        arguments.push("--disable-quic".to_owned());
+        arguments.push("--host-resolver-rules=MAP * ~NOTFOUND".to_owned());
+    } else {
+        let mut rules: Vec<String> = launch
+            .resolve
+            .iter()
+            .filter_map(|(host, addresses)| {
+                Some(match addresses.first()? {
+                    IpAddr::V6(address) => format!("MAP {host} [{address}]"),
+                    IpAddr::V4(address) => format!("MAP {host} {address}"),
+                })
             })
-        })
-        .collect();
-    rules.push(INVALID_NAMES.to_owned());
-    arguments.push(format!("--host-resolver-rules={}", rules.join(", ")));
+            .collect();
+        rules.push(INVALID_NAMES.to_owned());
+        arguments.push(format!("--host-resolver-rules={}", rules.join(", ")));
+    }
     arguments.push("about:blank".to_owned());
     Arguments {
         command_line: arguments,
@@ -748,6 +764,7 @@ pub(crate) fn wpt_base_arguments() -> Vec<String> {
         gpc: GlobalPrivacyControl::Off,
         profile_mode: ProfileMode::Fresh,
         mode: LaunchMode::Stealth,
+        strict_replay: StrictReplay::Off,
     });
     built
         .command_line

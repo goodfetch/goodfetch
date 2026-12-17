@@ -131,6 +131,11 @@ pub(crate) async fn load(home: &Home, run: &RunIdentity, pinned_by: &PinnedBy) -
         Some(settings) => Fetching::of(settings.resolved(), run.clock(), run.owner(), None).await,
         None => Fetching::new(run.clock()),
     };
+    let fetching = if run.is_strict_replay() {
+        fetching.force_offline()
+    } else {
+        fetching
+    };
     let pin = cursory_pin();
     let prepared = match cache
         .prepare(

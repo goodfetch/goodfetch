@@ -12,8 +12,7 @@ use goodfetch_foxhound::settings::{
 };
 use goodfetch_foxhound::{
     ConnectOptions, Crawl, CrawlContext, Dataset, EngineChoice, FieldLocator, FieldTransform,
-    Foxhound, LabelDeclaration, ListField, PageField, Recording, RecordingMode, RunId, Seed,
-    ValueField,
+    Foxhound, LabelDeclaration, ListField, PageField, Recording, RunId, Seed, ValueField,
 };
 use goodfetch_protocol::result_document::ResultDocument;
 use goodfetch_protocol::run::Lifecycle;
@@ -336,10 +335,7 @@ fn step_replay_crawl<C>(
         Seed::new(&state.static_url, &built.static_label, ()),
         Seed::new(&state.browser_url, &built.browser_label, ()),
     ];
-    let recording = Recording {
-        mode: RecordingMode::Replay,
-        path: state.warc_path.display().to_string(),
-    };
+    let recording = Recording::replay(state.warc_path.display().to_string());
     let (started, lifecycle, committed) = runtime.block_on(run_crawl(
         foxhound,
         built,

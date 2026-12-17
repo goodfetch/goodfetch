@@ -335,6 +335,7 @@ impl HopGate for MapHopGate {
                     },
                     NotAllowed::PastALimit(limit) => Err(Stop::failed(limit.error())),
                     NotAllowed::Withheld(error) => Err(Stop::failed(error.0)),
+                    NotAllowed::NotRecorded(missing) => Err(Stop::failed(missing.to_call_error())),
                 };
             }
             Ok(Permit::unlimited())
@@ -461,6 +462,14 @@ async fn seed_sitemap_queue(
                         loc.as_str(),
                         0,
                         error.0.message().to_owned(),
+                    );
+                }
+                RobotsFetched::NotRecorded(missing) => {
+                    collector.record_source_failed(
+                        MapSourceKind::RobotsTxt,
+                        loc.as_str(),
+                        0,
+                        missing.message.clone(),
                     );
                 }
             }

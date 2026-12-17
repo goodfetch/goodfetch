@@ -68,6 +68,7 @@ const OWN: &[OwnCommand] = &[
     map::COMMAND,
     read::COMMAND,
     run_export::COMMAND,
+    run_export::STATIC_COMMAND,
     dataset_erase::COMMAND,
     run_erase::COMMAND,
     sink_deliver::COMMAND,

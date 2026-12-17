@@ -543,7 +543,7 @@ export type RequestId = number | string;
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RecordingMode".
  */
-export type RecordingMode = "replay" | "record";
+export type RecordingMode = "replay" | "strict_replay" | "record";
 /**
  * An opaque text a Run is tagged with (ADR 0036).
  *
@@ -4372,12 +4372,15 @@ export interface ProjectSettings {
  */
 export interface Recording {
   /**
-   * Whether the Run replays the file or records it.
+   * Allow transfer to a remote engine in `strict_replay`.
+   */
+  allowRemoteTransfer?: boolean;
+  /**
+   * Recording mode.
    */
   mode: RecordingMode;
   /**
-   * The WARC 1.1 file, on the program's machine, relative to its working
-   * directory.
+   * WARC 1.1 file path.
    */
   path: string;
 }
@@ -14427,6 +14430,30 @@ export interface RefetchDomainRemoved {
    * recorded nothing.
    */
   removed: boolean;
+}
+/**
+ * What `replay_not_allowed` details (ADRs 0036, 0046 and 0105).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ReplayNotAllowedDetails".
+ */
+export interface ReplayNotAllowedDetails {
+  /**
+   * The settings layer that supplied the incompatible value, when known.
+   */
+  layer?: string | null;
+  /**
+   * Why replay was refused.
+   */
+  reason?: string | null;
+  /**
+   * The incompatible service, resource, or target input.
+   */
+  service?: string | null;
+  /**
+   * The incompatible setting key, when a setting caused the refusal.
+   */
+  setting?: string | null;
 }
 /**
  * One request a crawl starts from (ADR 0093): a URL, the Label that picks

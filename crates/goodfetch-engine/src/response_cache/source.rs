@@ -166,6 +166,10 @@ impl KeptOut {
 pub struct ResponseSource {
     cache: Keeping,
     recording: Option<Arc<dyn Recording>>,
+    /// Whether `recording` is in `strict_replay` mode (#4868): every URL is
+    /// answered from the recording and never bypasses replay for loopback
+    /// `network.resolve` or falls through to cache/network.
+    strict: bool,
     capture: Option<Arc<dyn Capture>>,
     /// The Session/Run's `network.resolve` mapping, built once so a replaying
     /// Run reaches hosts mapped to loopback live while answering every other
@@ -211,6 +215,7 @@ impl ResponseSource {
                 CacheMode::Replay => Keeping::Replay(cache.clone()),
             },
             recording: None,
+            strict: false,
             capture: None,
             resolve: Arc::new(HostMapping::default()),
             wall_allowance: WallAllowance::default(),
@@ -257,6 +262,14 @@ impl ResponseSource {
         }
     }
 
+    /// Marks this source's replay recording as `strict_replay` (#4868), so no
+    /// URL may bypass replay via loopback `network.resolve` or fall through to
+    /// the Response cache or network.
+    #[must_use]
+    pub fn strict_replay(self, strict: bool) -> Self {
+        Self { strict, ..self }
+    }
+
     /// Attaches `resolve`, the Session or Run's `network.resolve` mapping,
     /// built once so loopback-mapped hosts bypass replay and reach the live
     /// test server (ADR 0105, issue 801).
@@ -287,14 +300,22 @@ impl ResponseSource {
         self.recording.is_some()
     }
 
+    /// Whether the Run replays a Response recording in `strict_replay` mode
+    /// (#4868).
+    #[must_use]
+    pub fn is_strict_replay(&self) -> bool {
+        self.recording.is_some() && self.strict
+    }
+
     /// Whether `url` is answered from the Run's Response recording rather than
-    /// reached live: true when replaying a recording and `url`'s host is not
-    /// mapped to loopback by `network.resolve` (ADR 0105, issue 801).
+    /// reached live: always true when `strict_replay` is active, and under
+    /// ordinary replay true when `url`'s host is not mapped to loopback by
+    /// `network.resolve` (ADR 0105, issue 801, #4868).
     pub fn replays_url(&self, url: &str) -> bool {
         if self.recording.is_none() {
             return false;
         }
-        if self.resolve.is_empty() {
+        if self.strict || self.resolve.is_empty() {
             return true;
         }
         let Some(host) = url::Url::parse(url)

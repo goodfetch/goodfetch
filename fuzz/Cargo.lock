@@ -2887,6 +2887,7 @@ version = "0.0.0"
 dependencies = [
  "goodfetch-workspace-hack",
  "icu_normalizer",
+ "libc",
  "tempfile",
  "windows-sys 0.61.2",
 ]

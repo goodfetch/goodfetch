@@ -133,8 +133,9 @@ pub struct Refusal {
     pub message: String,
 }
 
-/// Why a request is not sent: a preference refused it, or what the site
-/// declares its preferences in could not be read past a limit.
+/// Why a request is not sent: a preference refused it, what the site
+/// declares its preferences in could not be read past a limit, or a required
+/// `robots.txt` was absent from a `strict_replay` recording.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NotAllowed {
     /// A preference refused it.
@@ -145,6 +146,9 @@ pub enum NotAllowed {
     /// cancellation) stopped a prerequisite fetch before it left: never
     /// recorded as site refusal or domain backoff.
     Withheld(Withheld),
+    /// Under `strict_replay`, `robots.txt` was missing from the Response
+    /// recording: `response_not_recorded` (#4868).
+    NotRecorded(Box<robots_txt::MissingRecorded>),
 }
 
 impl From<Refusal> for NotAllowed {
@@ -557,6 +561,11 @@ impl SitePreferences {
         F: FnOnce(Url) -> Fut + Send,
         Fut: Future<Output = Answer> + Send,
     {
+        if let Some(reading) = reading
+            && let Fetched::NotRecorded(missing) = reading.copy()
+        {
+            return Err(NotAllowed::NotRecorded(missing.clone()));
+        }
         let applying = reading.map_or_else(Applying::nothing, |reading| {
             applying(reading.copy(), self.operator.as_ref(), url)
         });
@@ -730,6 +739,9 @@ impl SitePreferences {
             Some(Disallowed::Withheld(error)) => {
                 return Err(NotAllowed::Withheld(error.clone()));
             }
+            Some(Disallowed::NotRecorded(missing)) => {
+                return Err(NotAllowed::NotRecorded(missing.clone()));
+            }
             _ if !self.respect_robots_txt => {
                 let ignored = request == Request::CrawlRequest
                     && self.mark_robots_txt_ignored
@@ -892,6 +904,8 @@ enum Disallowed {
     Unreachable(String),
     /// Its fetch was withheld unsent by a local failure.
     Withheld(Withheld),
+    /// Under `strict_replay`, `robots.txt` was missing from the recording.
+    NotRecorded(Box<robots_txt::MissingRecorded>),
 }
 
 /// What applies of a host's robots.txt to a URL.
@@ -927,6 +941,10 @@ fn applying(fetched: &Fetched, operator: Option<&ProductToken>, url: &Url) -> Ap
         },
         Fetched::Withheld(error) => Applying {
             disallowed: Some(Disallowed::Withheld(error.clone())),
+            ..Applying::nothing()
+        },
+        Fetched::NotRecorded(missing) => Applying {
+            disallowed: Some(Disallowed::NotRecorded(missing.clone())),
             ..Applying::nothing()
         },
         Fetched::File(file) => {

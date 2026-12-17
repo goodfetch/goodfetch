@@ -14,7 +14,7 @@ use goodfetch_protocol::foxhound::report::CrawlRunReport;
 use goodfetch_protocol::run::{RecordingSaved, RunId, RunParams};
 
 use super::crawl::{ReadRecords, ReadRejectedRecords};
-use super::export::ExportDataset;
+use super::export::{ExportDataset, ExportStatic};
 use super::outcomes::{ReadFailedRequests, ReadOutcomes};
 use crate::Dataset;
 
@@ -174,6 +174,34 @@ impl CrawlRunView {
     /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn export<I>(&self, dataset: &Dataset<I>, format: ExportFormat) -> ExportDataset {
         ExportDataset::new(self.inner.export(dataset, format), self.connection.clone())
+    }
+
+    /// Export a crawl Run's captures to a sanitized offline static HTML folder
+    /// with hashes and missing report.
+    ///
+    /// Blocking wrapper around [`crate::CrawlRunView::export_static`].
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// ```no_run
+    /// use std::path::Path;
+    /// use goodfetch_foxhound::blocking::Foxhound;
+    /// use goodfetch_foxhound::{ConnectOptions, RunId};
+    ///
+    /// # fn export_from_view(run_id: &RunId) -> Result<(), goodfetch_foxhound::Error> {
+    /// let foxhound = Foxhound::connect(ConnectOptions::default())?;
+    /// let view = foxhound.open_crawl_run(run_id)?;
+    /// let export = view.export_static().send()?;
+    /// export.save_as(Path::new("out/site")).send()?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Once sent, as [`crate::CrawlRunView::export_static`].
+    pub fn export_static(&self) -> ExportStatic {
+        ExportStatic::new(self.inner.export_static(), self.connection.clone())
     }
 
     /// A log of endings, not current state: a re-admitted request's new

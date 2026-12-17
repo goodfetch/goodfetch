@@ -1383,6 +1383,41 @@ impl CrawlRun {
     pub fn export<I>(&self, dataset: &Dataset<I>, format: ExportFormat) -> super::ExportDataset {
         super::ExportDataset::new(self.inner.export(dataset, format), self.connection.clone())
     }
+
+    /// Export a crawl Run's captures to a sanitized offline static HTML folder
+    /// with hashes and missing report.
+    ///
+    /// Blocking wrapper around [`crate::CrawlRun::export_static`], which
+    /// `send()` sends.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// ```no_run
+    /// use std::path::Path;
+    /// use goodfetch_foxhound::blocking::{Crawl, CrawlContext, Foxhound};
+    /// use goodfetch_foxhound::{ConnectOptions, Seed};
+    ///
+    /// # fn export_site() -> Result<(), goodfetch_foxhound::Error> {
+    /// let foxhound = Foxhound::connect(ConnectOptions::default())?;
+    /// let mut crawl = Crawl::new();
+    /// let page = crawl.label::<()>("page")?;
+    /// crawl.handle(&page, |_ctx: CrawlContext<()>| Ok(()))?;
+    /// let run = foxhound
+    ///     .start_crawl(&crawl, [Seed::new("https://shop.test/", &page, ())])
+    ///     .send()?;
+    /// crawl.serve(&run)?;
+    /// let export = run.export_static().send()?;
+    /// export.save_as(Path::new("out/site")).send()?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Once sent, as [`crate::CrawlRun::export_static`].
+    pub fn export_static(&self) -> super::ExportStatic {
+        super::ExportStatic::new(self.inner.export_static(), self.connection.clone())
+    }
 }
 
 /// The read of one Dataset's Records, as [`crate::ReadRecords`], as an

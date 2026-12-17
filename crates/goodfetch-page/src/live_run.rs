@@ -100,10 +100,23 @@ impl LiveRun {
         env: &TestEnv,
         settings: serde_json::Map<String, Value>,
     ) -> (Self, Served) {
+        Self::start_with_options(env, settings, false).await
+    }
+
+    /// Same as [`Self::start`], marking the Run as `strict_replay` (#4868).
+    pub(crate) async fn start_strict_replay(env: &TestEnv) -> (Self, Served) {
+        Self::start_with_options(env, serde_json::Map::new(), true).await
+    }
+
+    async fn start_with_options(
+        env: &TestEnv,
+        settings: serde_json::Map<String, Value>,
+        strict_replay: bool,
+    ) -> (Self, Served) {
         let (handed, taken) = oneshot::channel();
         let (release, released) = oneshot::channel();
         let holding: Arc<Mutex<Option<Holding>>> = Arc::new(Mutex::new(Some((handed, released))));
-        let engine = engine(holding);
+        let engine = engine(holding, strict_replay);
         let dependencies = dependencies(env);
         let (asking, asked) = mpsc::unbounded_channel();
         let (replies, mut replying) = mpsc::unbounded_channel::<Value>();
@@ -207,6 +220,7 @@ async fn hold_run(
     holding: &Mutex<Option<Holding>>,
     params: Value,
     context: &CallContext,
+    strict_replay: bool,
 ) -> Result<Value, CallError> {
     let (handed, released) = holding
         .lock()
@@ -229,6 +243,16 @@ async fn hold_run(
         }
         _ => None,
     };
+    let mut inputs = BTreeMap::new();
+    if strict_replay {
+        inputs.insert(
+            goodfetch_protocol::run::StartInput::Recording,
+            json!({
+                "mode": "strict_replay",
+                "path": "test.warc",
+            }),
+        );
+    }
     let started = context
         .runs()
         .start(Start {
@@ -236,7 +260,7 @@ async fn hold_run(
             tags: Tags::default(),
             kind: RunKind::Collie,
             needs: Product::Collie,
-            inputs: BTreeMap::new(),
+            inputs,
             ended_by: EndedBy::Driver,
             initialize: None,
             policy_version: None,
@@ -266,7 +290,7 @@ async fn hold_run(
 }
 
 /// The engine's own operations and the test's.
-fn engine(holding: Arc<Mutex<Option<Holding>>>) -> Engine {
+fn engine(holding: Arc<Mutex<Option<Holding>>>, strict_replay: bool) -> Engine {
     let identity = Identity {
         product: Product::Collie,
         product_version: ProductVersion::parse(env!("CARGO_PKG_VERSION")).unwrap(),
@@ -278,7 +302,7 @@ fn engine(holding: Arc<Mutex<Option<Holding>>>) -> Engine {
             &HOLD_RUN,
             move |params: Value, context: CallContext| {
                 let holding = Arc::clone(&holding);
-                async move { hold_run(&holding, params, &context).await }
+                async move { hold_run(&holding, params, &context, strict_replay).await }
             },
         )));
     Engine::new(identity, &composition).unwrap()

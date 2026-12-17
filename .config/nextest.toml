@@ -360,7 +360,7 @@ leak-timeout = { period = "1s", result = "fail" }
 [profile.hermetic.junit]
 path = "junit.xml"
 
-# Cost tier: `browser` (153 modules across 9 integration binaries).
+# Cost tier: `browser` (155 modules across 9 integration binaries).
 [profile.browser]
 default-filter = """
 (binary_id(goodfetch-bench::it) & test(/^(ablation|browser_cdp)::/))
@@ -368,7 +368,7 @@ default-filter = """
 | (binary_id(goodfetch-collie-client::it) & test(/^(browser_setup|complete_error_details|product_and_provisioning)::/))
 | (binary_id(goodfetch-conformance::it) & test(/^(browser_host|cdp_conformance_browser|journey_run|page|protocol|smart_app_control)::/))
 | (binary_id(goodfetch-fetch-tier::it) & test(/^(fingerprint|light_browser)::/))
-| (binary_id(goodfetch-foxhound::it) & test(/^(backoff_classes|browser_fetch|browser_redirects|code_free|decoding|discovered_api|discovery_clicks|escalation|extra_loopback|fetch_backend|fetch_tiers|hooks|http_identity|in_memory_crawl|journeys|kept_responses|label_pools|light_browser|metamorphic_browser|navigation_gate|pacing_browser|pool_proxies|sample_comparison|sdk|served_calls|session_pool|staging|tier_race|trap_links|url_fragments|url_identity|warc)::/))
+| (binary_id(goodfetch-foxhound::it) & test(/^(backoff_classes|browser_fetch|browser_redirects|code_free|decoding|discovered_api|discovery_clicks|escalation|extra_loopback|fetch_backend|fetch_tiers|hooks|http_identity|in_memory_crawl|journeys|kept_responses|label_pools|light_browser|metamorphic_browser|navigation_gate|pacing_browser|pool_proxies|sample_comparison|sdk|served_calls|session_pool|staging|static_export|strict_replay|tier_race|trap_links|url_fragments|url_identity|warc)::/))
 | (binary_id(goodfetch-page::it) & test(/^(borrow|browser_recycle|cdp_session|code_sources|effect_window|gesture_input|gesture_navigation|guard_isolation|guard_listener|handler_page|human_pause|input_no_target|installed_browser|listener_arming|locator_fill|navigation_gate|page_navigation|page_request|page_reuse|profile_directory|proxy_challenge|recovery_consent|run_only_imports|saved_identities|secrets_and_auth|served_calls|turns|version_check|wall_allowance)::/))
 | (binary_id(goodfetch-proving-ground::it) & test(/^(browser|browser_builds|canvas|codecs|consistency|fake_model_vision|fonts|key_events|layout|live_updates|printing|rendered|rungs|sites)::/))
 | (binary_id(goodfetch-test-support::it) & test(/^(browser_cache|chromium_probe_pages|journey_run)::/))

@@ -7,7 +7,7 @@ use goodfetch_engine::pinned_download::{CHROMIUM_BACKGROUND_TRAFFIC_OFF, Chromiu
 use super::shared_memory_of;
 use super::{
     Arguments, Disposition, GlobalPrivacyControl, Launch, LaunchMode, PLAYWRIGHT_SWITCHES,
-    ProfileMode, SwitchKind, Warning, arguments, host_window_user_agent,
+    ProfileMode, StrictReplay, SwitchKind, Warning, arguments, host_window_user_agent,
     host_window_user_agent_for, is_host_window_user_agent,
 };
 
@@ -46,6 +46,7 @@ fn launch(headless: bool, shared_memory: Option<u64>) -> Launch<'static> {
         gpc: GlobalPrivacyControl::Off,
         profile_mode: ProfileMode::Fresh,
         mode: LaunchMode::Standard,
+        strict_replay: StrictReplay::Off,
     }
 }
 
@@ -279,6 +280,40 @@ fn with_no_resolve_mapping_only_invalid_names_are_refused_without_a_query() {
         &arguments(&launch(true, None)),
         "--host-resolver-rules=MAP *.invalid ~NOTFOUND"
     ));
+}
+
+/// Under `strict_replay`, Chromium receives `--host-resolver-rules=MAP * ~NOTFOUND`
+/// (even if `resolve` holds entries) and `--disable-quic` so the browser child
+/// cannot resolve hostnames or open QUIC/UDP sockets outside the recording (#4868).
+#[test]
+fn strict_replay_launch_forces_notfound_host_resolver_and_disables_quic() {
+    let resolve = HostMapping::new([("catalog.test", vec!["127.0.0.1".parse().unwrap()])]);
+    let ordinary = arguments(&Launch {
+        resolve: &resolve,
+        strict_replay: StrictReplay::Off,
+        ..launch(true, None)
+    });
+    let strict = arguments(&Launch {
+        resolve: &resolve,
+        strict_replay: StrictReplay::On,
+        ..launch(true, None)
+    });
+
+    assert!(has(&strict, "--host-resolver-rules=MAP * ~NOTFOUND"));
+    assert!(has(&strict, "--disable-quic"));
+    assert!(
+        !strict
+            .command_line
+            .iter()
+            .any(|arg| arg.contains("catalog.test")),
+        "strict replay must not pass host-resolver mappings: {:?}",
+        strict.command_line
+    );
+    assert!(has(
+        &ordinary,
+        "--host-resolver-rules=MAP catalog.test 127.0.0.1, MAP *.invalid ~NOTFOUND"
+    ));
+    assert!(!has(&ordinary, "--disable-quic"));
 }
 
 #[test]

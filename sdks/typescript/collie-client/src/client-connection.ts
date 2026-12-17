@@ -6,6 +6,7 @@
 // Product's package reaches its own operations, streams and Run type
 // through it, and serves the engine's requests to its program's handlers.
 import { readFile } from "node:fs/promises";
+import { isAbsolute, resolve as resolvePath } from "node:path";
 import { AttachedEngine, type EngineExit } from "./attached-engine.ts";
 import type { CallOptions, Caller, OperationTypes } from "./caller.ts";
 import { errorOfReply, type ErrorClasses } from "./errors.ts";
@@ -29,6 +30,7 @@ import {
   PROTOCOL_VERSION,
   ProtocolVersionUnsupportedError,
   RecordingInvalidError,
+  ReplayNotAllowedError,
   type CollieOperationTypes,
   type DaemonEndpoint,
   type EdgeRuntime,
@@ -599,7 +601,7 @@ export class ClientConnection implements AsyncDisposable {
    * empty replay default.
    */
   prepareRecording(recording: Recording | undefined): Promise<PreparedRecording> {
-    return prepareRecording(recording, this.#defaultEmptyReplay);
+    return prepareRecording(recording, this.#defaultEmptyReplay, this.#info?.kind === "remote");
   }
 
   /** The RunHost underlying this Connection, for Product packages building ephemeral Runs. */
@@ -631,7 +633,11 @@ export class ClientConnection implements AsyncDisposable {
    */
   async start(options: StartOptions = {}): Promise<Run> {
     warnEntry(collieOperations, "run.start");
-    const prepared = await prepareRecording(options.recording, this.#defaultEmptyReplay);
+    const prepared = await prepareRecording(
+      options.recording,
+      this.#defaultEmptyReplay,
+      this.#info?.kind === "remote",
+    );
     const params = startParams(options, this.project(), prepared);
     const callOptions = startCallOptions(options);
     const recordPath = prepared.recording?.mode === "record" ? prepared.recording.path : undefined;
@@ -658,7 +664,11 @@ export class ClientConnection implements AsyncDisposable {
    */
   async startRecipe(recipe: string, options: HandlerlessStartOptions = {}): Promise<Run> {
     warnEntry(collieOperations, "recipe.start");
-    const prepared = await prepareRecording(options.recording, this.#defaultEmptyReplay);
+    const prepared = await prepareRecording(
+      options.recording,
+      this.#defaultEmptyReplay,
+      this.#info?.kind === "remote",
+    );
     const recordPath = prepared.recording?.mode === "record" ? prepared.recording.path : undefined;
     const params: RecipeStartParams = {
       recipe,
@@ -691,7 +701,11 @@ export class ClientConnection implements AsyncDisposable {
     options: HandlerlessStartOptions = {},
   ): Promise<Run> {
     warnEntry(collieOperations, "catalog_run.start");
-    const prepared = await prepareRecording(options.recording, this.#defaultEmptyReplay);
+    const prepared = await prepareRecording(
+      options.recording,
+      this.#defaultEmptyReplay,
+      this.#info?.kind === "remote",
+    );
     const recordPath = prepared.recording?.mode === "record" ? prepared.recording.path : undefined;
     const params: CatalogRunStartParams = {
       target,
@@ -1503,23 +1517,52 @@ export interface PreparedRecording {
 }
 
 /**
- * Prepares the Response recording input for a Run's start (ADR 0105):
- * in `replay` mode reads the WARC file on the program's machine and sends its
- * Base64 bytes over the connection; on a `TestEngine` with no recording named,
- * replays an empty recording.
+ * Prepares the Response recording input for a Run's start (ADR 0105, #4868):
+ * - `replay`: reads the WARC file on the program's machine and sends Base64 bytes.
+ * - `strict_replay`: local engines read the resolved local path directly without
+ *   IPC transfer; remote Daemons refuse with `replay_not_allowed` unless
+ *   `allowRemoteTransfer: true` is explicitly set.
+ * - omitted on a `TestEngine`: replays an empty recording.
  */
 async function prepareRecording(
   recording: Recording | undefined,
   defaultEmptyReplay: boolean,
+  isRemote: boolean,
 ): Promise<PreparedRecording> {
   if (recording === undefined) {
     return defaultEmptyReplay
       ? { recording: { mode: "replay", path: "" }, recordingBytes: "" }
       : {};
   }
+  if (recording.mode === "strict_replay") {
+    if (isRemote) {
+      if (recording.allowRemoteTransfer !== true) {
+        throw new ReplayNotAllowedError(
+          "Strict replay refuses transferring a local Response recording to a remote engine unless `allowRemoteTransfer: true` is explicitly set.",
+          {
+            details: {
+              reason: "remote_transfer_not_allowed",
+              service: "remote_engine",
+              fix: "Run strict replay locally, or set `allowRemoteTransfer: true` on `recording` to explicitly transfer the archive.",
+            },
+          },
+        );
+      }
+      return readRecordingBytes(recording);
+    }
+    const resolved =
+      recording.path.length > 0 && !isAbsolute(recording.path)
+        ? { ...recording, path: resolvePath(recording.path) }
+        : recording;
+    return { recording: resolved };
+  }
   if (recording.mode !== "replay") {
     return { recording };
   }
+  return readRecordingBytes(recording);
+}
+
+async function readRecordingBytes(recording: Recording): Promise<PreparedRecording> {
   try {
     const bytes = await readFile(recording.path);
     return { recording, recordingBytes: bytes.toString("base64") };

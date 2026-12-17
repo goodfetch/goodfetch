@@ -3,7 +3,7 @@ source: crates/foxhound/goodfetch-foxhound/tests/it/mcp.rs
 expression: "serde_json::to_string_pretty(&json!({\n    \"profile\": \"crawl\", \"count\": tools.len(), \"tools\": tool_names,\n})).unwrap()"
 ---
 {
-  "count": 64,
+  "count": 65,
   "profile": "crawl",
   "tools": [
     "crawl_map",
@@ -56,6 +56,7 @@ expression: "serde_json::to_string_pretty(&json!({\n    \"profile\": \"crawl\", 
     "page_touchscreen_tap",
     "run_add_seed",
     "run_export",
+    "run_export_static",
     "run_failed_requests",
     "run_finish",
     "run_new_session",

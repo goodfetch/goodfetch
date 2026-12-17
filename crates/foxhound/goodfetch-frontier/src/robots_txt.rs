@@ -115,7 +115,10 @@ pub(crate) fn kept(copy: Option<Copy>, answer: &Answer, now: i64) -> Option<Copy
             status: *status,
             body: capped(body),
         }),
-        Answer::Response { .. } | Answer::Unreachable(_) | Answer::Withheld(_) => copy,
+        Answer::Response { .. }
+        | Answer::Unreachable(_)
+        | Answer::Withheld(_)
+        | Answer::NotRecorded(_) => copy,
     }
 }
 
@@ -126,6 +129,9 @@ pub(crate) fn kept(copy: Option<Copy>, answer: &Answer, now: i64) -> Option<Copy
 pub(crate) fn applies(copy: Option<&Copy>, answer: &Answer) -> Fetched {
     if let Answer::Withheld(error) = answer {
         return Fetched::Withheld(error.clone());
+    }
+    if matches!(answer, Answer::NotRecorded(_)) {
+        return answer.fetched();
     }
     match copy {
         Some(copy) if !answer.usable() => copy.applies(),

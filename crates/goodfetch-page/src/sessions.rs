@@ -1948,9 +1948,14 @@ impl Sessions {
             .source
             .as_ref()
             .map(|inner| inner.as_ref().map(SessionSource::redacted));
+        let source_override = params
+            .source
+            .as_ref()
+            .and_then(|inner| inner.as_ref())
+            .cloned();
         let named = checked_new_source(&run, &mut params, context)?;
         let settings = self
-            .session_settings_for(&run, &params.settings, context)
+            .session_settings_for(&run, &params.settings, source_override.as_ref(), context)
             .await?;
         let page_check = Declared::of(&run.identity, &settings)?.map(Arc::new);
         let browser_family = BrowserFamily::of(named.as_ref().map(|n| &n.source));
@@ -2317,14 +2322,17 @@ impl Sessions {
         })
     }
 
-    /// Reads a new Run-level Session's own settings and checks its extractor.
+    /// Reads a new Run-level Session's own settings, checks strict-replay
+    /// invariants when applicable, and checks its extractor.
     async fn session_settings_for(
         &self,
         run: &Arc<BrowserRun>,
         raw: &Map<String, Value>,
+        source_override: Option<&SessionSource>,
         context: &CallContext,
     ) -> Result<Values, CallError> {
         let own = own_settings(raw, run, context)?;
+        validate_strict_replay_override(run, &[&own], source_override, context).await?;
         extractor_installed(own, run, context).await
     }
 
@@ -2338,7 +2346,8 @@ impl Sessions {
         context: &CallContext,
     ) -> Result<PageOpened, CallError> {
         let run = live(run_id, context).await?;
-        let _ = page_settings(settings, &run, context)?;
+        let page_own = page_settings(settings, &run, context)?;
+        validate_strict_replay_override(&run, &[&page_own], None, context).await?;
         let named = named_source(&run, None, None, context);
         let (identity, emulation) =
             session_plans(&Values::default(), &run.identity, named.as_ref(), context)?;
@@ -2723,6 +2732,8 @@ impl Sessions {
             return Err(failed.clone());
         }
         let settings = page_settings(settings, &open.run, context)?;
+        validate_strict_replay_override(&open.run, &[&open.settings, &settings], None, context)
+            .await?;
         let settings = extractor_installed(settings, &open.run, context).await?;
         open.lend_teardown.wait().await;
         open.life.call().await?;
@@ -5960,6 +5971,46 @@ pub(super) fn resolve_action_force(
                 .map(|settings| settings.resolved().get::<bool>(&ACTION_FORCE))
         })
         .unwrap_or(false)
+}
+
+/// Validates Session/Page overrides against `strict_replay` zero-egress
+/// invariants before launching or connecting any browser, proxy, or extractor
+/// (#4868).
+async fn validate_strict_replay_override(
+    run: &Arc<BrowserRun>,
+    layers: &[&Values],
+    source_override: Option<&SessionSource>,
+    context: &CallContext,
+) -> Result<(), CallError> {
+    if !run.identity.is_strict_replay() {
+        return Ok(());
+    }
+    let Some(run_settings) = run.identity.settings() else {
+        return Ok(());
+    };
+    let mut layered = run_settings.resolved().clone();
+    for own in layers {
+        if !own.is_empty() {
+            layered = layered
+                .beneath(own)
+                .map_err(|error| settings_error(&error, context))?;
+        }
+    }
+    if let Some(source) = source_override {
+        let mut table = Map::new();
+        table.insert(
+            SESSION_SOURCE.name.to_owned(),
+            serde_json::to_value(source).expect("invariant: SessionSource serializes to JSON"),
+        );
+        let source_values = Values::read(SettingsLayer::Run, &table, context.identity().product)
+            .map_err(|error| settings_error(&error, context))?;
+        layered = layered
+            .beneath(&source_values)
+            .map_err(|error| settings_error(&error, context))?;
+    }
+    goodfetch_engine::run::validate_strict_replay_for_context(&layered, true, None, context)
+        .await?;
+    Ok(())
 }
 
 /// `values`, a Session's or a page's own settings, unless their

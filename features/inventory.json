@@ -1540,6 +1540,16 @@
       ]
     },
     {
+      "id": "command:run.export-static",
+      "kind": "command",
+      "area": 11,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
       "id": "command:run.failed-requests",
       "kind": "command",
       "area": 11,
@@ -7811,6 +7821,16 @@
       ]
     },
     {
+      "id": "operation:run.export_static",
+      "kind": "operation",
+      "area": 3,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
       "id": "operation:run.failed_requests",
       "kind": "operation",
       "area": 3,
@@ -8286,6 +8306,16 @@
     },
     {
       "id": "operation:sink.probe",
+      "kind": "operation",
+      "area": 6,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "operation:static_export.save_as",
       "kind": "operation",
       "area": 6,
       "milestone": null,

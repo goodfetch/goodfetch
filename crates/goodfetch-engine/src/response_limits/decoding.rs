@@ -111,6 +111,34 @@ enum State {
 }
 
 impl Decoding {
+    /// Decodes a complete `Content-Encoding` response body under default
+    /// [`Limits`] when any non-empty `Content-Encoding` header is present.
+    ///
+    /// Returns `Some(decoded)` on success, or `None` when the body is empty,
+    /// has no `Content-Encoding` header, or fails decoding under [`Limits`].
+    #[must_use]
+    pub fn decode_body_from_headers(headers: &[(String, String)], body: &[u8]) -> Option<Vec<u8>> {
+        if body.is_empty() {
+            return None;
+        }
+        let has_encoding = headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("content-encoding") && !value.trim().is_empty()
+        });
+        if !has_encoding {
+            return None;
+        }
+        let mut decoding = Self::new(
+            "",
+            headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
+                .map(|(_, value)| value.as_str()),
+            Limits::default(),
+        );
+        decoding.push(body).ok()?;
+        decoding.finish().ok()
+    }
+
     /// A body of `url` under `codings`, each a `Content-Encoding` field's
     /// value in order, read under `limits`.
     pub fn new<'a>(url: &str, codings: impl Iterator<Item = &'a str>, limits: Limits) -> Self {

@@ -6617,15 +6617,11 @@ class RecordingMode(StrEnum):
     """
 
     replay = "replay"
-    """
-    Every request the Run would send to a site is answered from the
-    file, and one it lacks is refused, never sent.
-    """
+    """Answer requests from the file; misses fail without sending."""
+    strict_replay = "strict_replay"
+    """Zero-egress local replay; refuses outbound services and missing robots.txt."""
     record = "record"
-    """
-    The Run fetches as usual and, when it ends, replaces the file with
-    every response it received.
-    """
+    """Fetch normally and replace the file with received responses."""
 
 
 class RecordingReport(BaseModel):
@@ -6810,6 +6806,22 @@ class Refused(StrEnum):
     """The key."""
     value_ = "value"
     """The value."""
+
+
+class ReplayNotAllowedDetails(BaseModel):
+    """What `replay_not_allowed` details (ADRs 0036, 0046 and 0105)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    layer: str | None = None
+    """The settings layer that supplied the incompatible value, when known."""
+    reason: str | None = None
+    """Why replay was refused."""
+    service: str | None = None
+    """The incompatible service, resource, or target input."""
+    setting: str | None = None
+    """The incompatible setting key, when a setting caused the refusal."""
 
 
 class Reported(BaseModel):
@@ -14658,13 +14670,12 @@ class Recording(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
     )
+    allow_remote_transfer: bool | None = None
+    """Allow transfer to a remote engine in `strict_replay`."""
     mode: RecordingMode
-    """Whether the Run replays the file or records it."""
+    """Recording mode."""
     path: str
-    """
-    The WARC 1.1 file, on the program's machine, relative to its working
-    directory.
-    """
+    """WARC 1.1 file path."""
 
 
 class RecordingReportWriteFailureParams(BaseModel):

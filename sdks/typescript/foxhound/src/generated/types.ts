@@ -1381,6 +1381,26 @@ export type SinkProbeOutcome =
       cause: string;
       status: "failed";
     };
+/**
+ * Kind of dependency listed in a static Export's missing-resource report.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "StaticResourceKind".
+ */
+export type StaticResourceKind =
+  "document" | "stylesheet" | "image" | "script_stripped" | "frame" | "font" | "media" | "other";
+/**
+ * Why a referenced dependency was omitted or neutralized in the static Export.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "StaticMissingReason".
+ */
+export type StaticMissingReason =
+  "not_captured" | "unauthorized" | "active_code_removed" | "external_reference_stripped";
 
 /**
  * The root of the layer's types, which holds no value of its own.
@@ -7136,6 +7156,36 @@ export interface RunExportParams {
   wall?: boolean | null;
 }
 /**
+ * What `run.export_static` takes.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "RunExportStaticParams".
+ */
+export interface RunExportStaticParams {
+  /**
+   * Include assets (default true).
+   */
+  includeAssets?: boolean | null;
+  /**
+   * Max bytes.
+   */
+  maxBytes?: number | null;
+  /**
+   * Max pages.
+   */
+  maxPages?: number | null;
+  /**
+   * Output folder (Attached); omit to stage.
+   */
+  path?: string | null;
+  /**
+   * Run ID.
+   */
+  runId: RunId;
+}
+/**
  * What `run.failed_requests` takes.
  *
  * @experimental
@@ -8009,4 +8059,166 @@ export interface StagingFullDetails {
    * How many admissions it lets one attempt stage.
    */
   max: number;
+}
+/**
+ * What `run.export_static` answers once the static folder or staged bundle is
+ * whole.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "StaticExport".
+ */
+export interface StaticExport {
+  /**
+   * Number of committed capture files read for the snapshot.
+   */
+  capturedFiles: number;
+  /**
+   * Relative path to the entry HTML document inside the folder.
+   */
+  entryPoint: string;
+  /**
+   * Export ID passed to `static_export.save_as`.
+   */
+  exportId: ExportId;
+  /**
+   * Exported pages and assets with distinct source and rewritten hashes.
+   */
+  files?: StaticExportedFile[];
+  /**
+   * Lowercase hex SHA-256 of `manifest.json`.
+   */
+  manifestSha256: string;
+  /**
+   * Missing or stripped dependencies reported without fetching.
+   */
+  missing?: StaticMissingResource[];
+  /**
+   * Run epoch of the state read for this Export (ADR 0003).
+   */
+  runEpoch: number;
+  /**
+   * Highest committed WARC sequence included in the bounded snapshot.
+   */
+  snapshotSequence: number;
+  /**
+   * Total bytes across all files in the static folder.
+   */
+  totalBytes: number;
+  /**
+   * Whether an Attached engine switched `path` directly.
+   */
+  written: boolean;
+}
+/**
+ * One exported file inside a static HTML folder, keeping source and rewritten
+ * hashes separate.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "StaticExportedFile".
+ */
+export interface StaticExportedFile {
+  /**
+   * Media type of the captured response.
+   */
+  contentType: string;
+  /**
+   * Collision-safe relative path inside the static folder.
+   */
+  localPath: string;
+  /**
+   * Captured redirect source URLs resolved to this file.
+   */
+  redirectFrom?: string[];
+  /**
+   * Lowercase hex SHA-256 of the sanitized, rewritten file written to disk.
+   */
+  rewrittenSha256: string;
+  /**
+   * Lowercase hex SHA-256 of the original captured body.
+   */
+  sourceSha256: string;
+  /**
+   * Canonical captured URL.
+   */
+  url: string;
+}
+/**
+ * One missing or neutralized resource referenced by exported documents.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "StaticMissingResource".
+ */
+export interface StaticMissingResource {
+  /**
+   * Resource kind.
+   */
+  kind: StaticResourceKind;
+  /**
+   * Why it was omitted or stripped.
+   */
+  reason: StaticMissingReason;
+  /**
+   * Relative local paths of exported files that referenced it.
+   */
+  referencedBy: string[];
+  /**
+   * Referenced URL or target.
+   */
+  url: string;
+}
+/**
+ * What `static_export.save_as` takes.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "StaticExportSaveAsParams".
+ */
+export interface StaticExportSaveAsParams {
+  /**
+   * The static Export ID returned by `run.export_static`.
+   */
+  exportId: ExportId;
+  /**
+   * Destination directory path, absolute, written directly by an Attached
+   * engine; omit on a Daemon to receive a framed bundle over `$/chunk`.
+   */
+  path?: string | null;
+}
+/**
+ * What `static_export.save_as` answers once the folder is whole.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "StaticExportSaved".
+ */
+export interface StaticExportSaved {
+  /**
+   * Number of files in the published static folder.
+   */
+  files: number;
+  /**
+   * Lowercase hex SHA-256 of `manifest.json`.
+   */
+  manifestSha256: string;
+  /**
+   * Run epoch the static Export was written under (ADR 0003).
+   */
+  runEpoch: number;
+  /**
+   * Total bytes across all published files (or streamed bundle bytes).
+   */
+  size: number;
+  /**
+   * Whether the Attached engine switched `path` directly; when false,
+   * `$/chunk` notifications carried the framed bundle for the SDK to switch.
+   */
+  written: boolean;
 }

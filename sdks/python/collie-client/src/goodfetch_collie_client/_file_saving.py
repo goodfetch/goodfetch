@@ -18,15 +18,19 @@ TypeScript's `file-saving.ts` is its twin.
 from __future__ import annotations
 
 import binascii
+import contextlib
 import errno
 import os
 import re
 import secrets
+import shutil
+import stat
+import struct
 import sys
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, BinaryIO, NoReturn, cast
+from typing import TYPE_CHECKING, BinaryIO, NoReturn, Protocol, cast
 
 import anyio
 import anyio.to_thread
@@ -39,7 +43,7 @@ from goodfetch_collie_client.generated.errors import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterable, Iterator, Mapping
+    from collections.abc import AsyncIterable, Awaitable, Callable, Iterator, Mapping
 
     from goodfetch_collie_client.connection import ClientConnection
     from goodfetch_collie_client.goodfetch_error import GoodfetchError
@@ -223,6 +227,32 @@ def _assert_save_path(given: str, call: str) -> None:
         _raise(_Failure("invalid_filename", None, issue, None), given, call)
 
 
+def _check_relative_path(rel_path: str) -> str | None:
+    """Checks a relative entry path in a `GFSE` bundle (`PathShape::RelativePath`)."""
+    if not rel_path:
+        return "it names no file"
+    if any(unicodedata.category(ch) == "Cc" for ch in rel_path):
+        return "it contains a control character"
+    if _is_separator(rel_path[0]):
+        return "it is an absolute path outside its folder"
+    if (
+        len(rel_path) >= 2
+        and rel_path[0].isascii()
+        and rel_path[0].isalpha()
+        and rel_path[1] == ":"
+    ):
+        return "it names a Windows drive path"
+    if not unicodedata.is_normalized("NFC", rel_path):
+        return "it is not in Unicode composed form (NFC)"
+    if "\\" in rel_path:
+        return "it contains a disallowed path separator"
+    for part in rel_path.split("/"):
+        issue = _segment_issue(part)
+        if issue is not None:
+            return issue
+    return None
+
+
 @dataclass(frozen=True)
 class _Failure:
     """A failure as ADR 0116 tells it: its reason, the OS's name for it, the error."""
@@ -323,6 +353,90 @@ def is_unsupported_dir_sync_errno(errnum: int | None) -> bool:
 
 def _raise(failure: _Failure, path: str, call: str) -> NoReturn:
     raise _error_of(failure, path, call) from failure.cause
+
+
+def _folder_path_fix(call: str, reason: str) -> str:
+    fixes = {
+        "not_a_directory": (
+            f"Give `{call}` a folder path whose target and parent folders are "
+            "folders, not files or links."
+        ),
+        "invalid_filename": f"Give `{call}` a folder name this filesystem accepts.",
+        "file_too_large": (
+            f"Give `{call}` a path on a filesystem that holds a folder this size."
+        ),
+    }
+    return fixes.get(
+        reason, f"Give `{call}` a folder path in a parent folder this user can write."
+    )
+
+
+def _folder_error_of(failure: _Failure, path: str, call: str) -> GoodfetchError:
+    if failure.reason in _PATH_REASONS:
+        return PathNotWritableError(
+            f"The path `{path}` cannot be written ({failure.message}); "
+            "nothing was written there.",
+            fix=_folder_path_fix(call, failure.reason),
+            details={
+                "reason": failure.reason,
+                "os_code": failure.os_code,
+                "path": path,
+            },
+        )
+    return FileWriteFailedError(
+        f"The folder could not be written at `{path}` ({failure.message}); "
+        "the path holds what it held before.",
+        fix=f"Free space where `{path}` is, then call `{call}` again.",
+        details={
+            "reason": failure.reason,
+            "os_code": failure.os_code,
+            "path": path,
+            "side": "program",
+        },
+    )
+
+
+def _folder_replaced_error_of(
+    failure: _Failure, path: str, call: str
+) -> FileWriteFailedError:
+    return FileWriteFailedError(
+        f"The folder replaced `{path}`, but synchronizing its parent folder failed "
+        f"({failure.message}); survival of a power cut is not confirmed, and "
+        "a later writer may have changed that path since.",
+        fix=f"Inspect `{path}` or issue an explicit new `{call}` call.",
+        details={
+            "reason": failure.reason,
+            "os_code": failure.os_code,
+            "path": path,
+            "side": "program",
+            "replaced": True,
+            "durability": "uncertain",
+        },
+    )
+
+
+def _invalid_bundle_error(message: str, path: str, call: str) -> FileWriteFailedError:
+    return FileWriteFailedError(
+        f"The static folder bundle could not be read ({message}); "
+        f"`{path}` holds what it held before.",
+        fix=f"Check the engine's storage, then call `{call}` again.",
+        details={
+            "reason": "other",
+            "os_code": None,
+            "path": None,
+            "side": "engine",
+        },
+    )
+
+
+def _raise_folder(failure: _Failure, path: str, call: str) -> NoReturn:
+    raise _folder_error_of(failure, path, call) from failure.cause
+
+
+def _assert_folder_save_path(given: str, call: str) -> None:
+    issue = _check_save_path(given)
+    if issue is not None:
+        _raise_folder(_Failure("invalid_filename", None, issue, None), given, call)
 
 
 def _unix_code(name: str) -> str | None:
@@ -558,6 +672,391 @@ class FileSaving:
         _remove(self._partial)
 
 
+_FOLDER_BUNDLE_MAGIC = b"GFSE\x00\x01"
+_MAX_ENTRY_PATH_BYTES = 4096
+
+
+def _reject_non_directory_target(target: Path, given: str, call: str) -> bool:
+    """Checks `lstat(target)` without following symlinks; returns if it exists."""
+    try:
+        info = os.lstat(target)
+    except FileNotFoundError:
+        return False
+    except OSError as error:
+        _raise_folder(_failure_of(error, "inspect the target folder"), given, call)
+    if stat.S_ISLNK(info.st_mode):
+        _raise_folder(
+            _Failure(
+                "not_a_directory",
+                _unix_code("ENOTDIR"),
+                f"`{given}` is a symbolic link, not a folder",
+                None,
+            ),
+            given,
+            call,
+        )
+    if not stat.S_ISDIR(info.st_mode):
+        _raise_folder(
+            _Failure(
+                "not_a_directory",
+                _unix_code("ENOTDIR"),
+                f"`{given}` is a file, not a folder",
+                None,
+            ),
+            given,
+            call,
+        )
+    return True
+
+
+class FolderSaving:
+    """A folder being staged from a streamed `GFSE` framed bundle (ADR 0116).
+
+    Files are written and synced inside a hidden sibling
+    `.<name>.<random>.partial/` folder, then switched into place as a unit.
+    """
+
+    def __init__(self, given: str, target: Path, partial: Path, call: str) -> None:
+        """Takes the path as given, its absolute target, staging folder, and call."""
+        self._given = given
+        self._target = target
+        self._partial = partial
+        self._call = call
+        self._installed = False
+        self._staged_dirs: set[Path] = set()
+        self._stage = "magic"
+        self._buf = bytearray()
+        self._need = len(_FOLDER_BUNDLE_MAGIC)
+        self._rel_path = ""
+        self._entry_file: BinaryIO | None = None
+        self._remaining = 0
+
+    @classmethod
+    async def create(cls, path: str | os.PathLike[str], *, call: str) -> FolderSaving:
+        """Validates `path` and creates a hidden sibling staging folder beside it."""
+        given = os.fspath(path)
+        return await anyio.to_thread.run_sync(cls._create, given, call)
+
+    @classmethod
+    def _create(cls, given: str, call: str) -> FolderSaving:
+        _assert_folder_save_path(given, call)
+        target = Path(given).absolute()
+        if not target.name or given.endswith(("/", os.sep)):
+            _raise_folder(
+                _Failure("invalid_filename", None, f"`{given}` names no folder", None),
+                given,
+                call,
+            )
+        _reject_non_directory_target(target, given, call)
+        folder = target.parent
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+        except FileExistsError as error:
+            _raise_folder(
+                _Failure(
+                    "not_a_directory",
+                    _unix_code("ENOTDIR"),
+                    f"a file is where the parent folder `{folder}` should be",
+                    error,
+                ),
+                given,
+                call,
+            )
+        except OSError as error:
+            _raise_folder(_failure_of(error, "make the parent folder"), given, call)
+        partial = folder / f".{target.name}.{secrets.token_hex(6)}.partial"
+        try:
+            partial.mkdir()
+        except OSError as error:
+            _raise_folder(_failure_of(error, "create the staging folder"), given, call)
+        saving = cls(given, target, partial, call)
+        try:
+            _set_hidden(partial, hidden=True)
+        except OSError as error:
+            saving._abort()
+            _raise_folder(_failure_of(error, "hide the staging folder"), given, call)
+        return saving
+
+    async def write(self, data: bytes) -> None:
+        """Consumes raw `GFSE` bundle bytes."""
+        try:
+            await anyio.to_thread.run_sync(self._feed, data)
+        except BaseException:
+            await self.abort()
+            raise
+
+    async def write_base64(self, encoded: str) -> None:
+        """Decodes `encoded` in bounded slices and feeds the `GFSE` decoder."""
+        try:
+            await anyio.to_thread.run_sync(self._write_base64, encoded)
+        except BaseException:
+            await self.abort()
+            raise
+
+    def _write_base64(self, encoded: str) -> None:
+        for decoded in iter_decoded_base64_chunks(encoded):
+            if decoded:
+                self._feed(decoded)
+
+    def _feed(self, data: bytes) -> None:
+        view = memoryview(data)
+        offset = 0
+        total = len(view)
+        while offset < total:
+            if self._stage == "body":
+                take = min(self._remaining, total - offset)
+                entry = self._entry_file
+                if entry is None:
+                    raise _invalid_bundle_error(
+                        "missing staged file handle", self._given, self._call
+                    )
+                try:
+                    entry.write(view[offset : offset + take])
+                    entry.flush()
+                except OSError as error:
+                    _raise_folder(
+                        _failure_of(error, "write a staged file"),
+                        self._given,
+                        self._call,
+                    )
+                offset += take
+                self._remaining -= take
+                if self._remaining == 0:
+                    self._close_entry_file()
+                    self._stage = "path_len"
+                    self._buf.clear()
+                    self._need = 4
+            elif self._stage == "finished":
+                raise _invalid_bundle_error(
+                    "static export bundle has unexpected trailing bytes",
+                    self._given,
+                    self._call,
+                )
+            else:
+                take = min(self._need - len(self._buf), total - offset)
+                self._buf.extend(view[offset : offset + take])
+                offset += take
+                if len(self._buf) == self._need:
+                    self._advance_header()
+
+    def _advance_header(self) -> None:
+        raw = bytes(self._buf)
+        self._buf.clear()
+        if self._stage == "magic":
+            if raw != _FOLDER_BUNDLE_MAGIC:
+                raise _invalid_bundle_error(
+                    "static export bundle has invalid magic header",
+                    self._given,
+                    self._call,
+                )
+            self._stage = "path_len"
+            self._need = 4
+        elif self._stage == "path_len":
+            (path_len,) = struct.unpack(">I", raw)
+            if path_len == 0:
+                self._stage = "finished"
+                self._need = 0
+            elif path_len > _MAX_ENTRY_PATH_BYTES:
+                raise _invalid_bundle_error(
+                    f"static export bundle entry path length {path_len} exceeds limit",
+                    self._given,
+                    self._call,
+                )
+            else:
+                self._stage = "path"
+                self._need = path_len
+        elif self._stage == "path":
+            try:
+                rel_path = raw.decode("utf-8")
+            except UnicodeDecodeError as error:
+                raise _invalid_bundle_error(
+                    "static export bundle entry path is not valid UTF-8",
+                    self._given,
+                    self._call,
+                ) from error
+            issue = _check_relative_path(rel_path)
+            if issue is not None:
+                _raise_folder(
+                    _Failure(
+                        "invalid_filename",
+                        None,
+                        f"`{rel_path}` is not a safe relative path: {issue}",
+                        None,
+                    ),
+                    self._given,
+                    self._call,
+                )
+            self._rel_path = rel_path
+            self._stage = "body_len"
+            self._need = 8
+        elif self._stage == "body_len":
+            (body_len,) = struct.unpack(">Q", raw)
+            self._open_entry_file(self._rel_path)
+            if body_len == 0:
+                self._close_entry_file()
+                self._stage = "path_len"
+                self._need = 4
+            else:
+                self._stage = "body"
+                self._remaining = body_len
+
+    def _open_entry_file(self, rel_path: str) -> None:
+        rel = Path(rel_path)
+        parent = rel.parent
+        if parent != Path():
+            prefix = Path()
+            for part in parent.parts:
+                prefix = prefix / part
+                self._staged_dirs.add(prefix)
+            try:
+                (self._partial / parent).mkdir(parents=True, exist_ok=True)
+            except OSError as error:
+                _raise_folder(
+                    _failure_of(error, "create a staged subfolder"),
+                    self._given,
+                    self._call,
+                )
+        try:
+            self._entry_file = (self._partial / rel).open("xb")
+        except OSError as error:
+            _raise_folder(
+                _failure_of(error, "create a staged file"), self._given, self._call
+            )
+
+    def _close_entry_file(self) -> None:
+        entry = self._entry_file
+        self._entry_file = None
+        if entry is None:
+            return
+        try:
+            entry.flush()
+            os.fsync(entry.fileno())
+        except OSError as error:
+            # Staged file sync already failed; the outer sync error is raised next.
+            with contextlib.suppress(OSError):
+                entry.close()
+            _raise_folder(
+                _failure_of(error, "sync a staged file"), self._given, self._call
+            )
+        try:
+            entry.close()
+        except OSError as error:
+            _raise_folder(
+                _failure_of(error, "close a staged file"), self._given, self._call
+            )
+
+    async def finish(self) -> None:
+        """Verifies terminator, syncs staged folders, switches target, syncs parent."""
+        try:
+            await anyio.to_thread.run_sync(self._finish)
+        except BaseException:
+            if not self._installed:
+                await self.abort()
+            raise
+
+    def _finish(self) -> None:
+        if self._stage != "finished":
+            raise _invalid_bundle_error(
+                "static export bundle ended before its terminator",
+                self._given,
+                self._call,
+            )
+        try:
+            for rel_dir in sorted(
+                self._staged_dirs, key=lambda p: len(p.parts), reverse=True
+            ):
+                sync_folder(self._partial / rel_dir)
+            sync_folder(self._partial)
+            _set_hidden(self._partial, hidden=False)
+        except OSError as error:
+            _raise_folder(
+                _failure_of(error, "sync the staging folder"),
+                self._given,
+                self._call,
+            )
+        target_exists = _reject_non_directory_target(
+            self._target, self._given, self._call
+        )
+        self._switch_into_place(target_exists)
+        try:
+            sync_folder(self._target.parent)
+        except OSError as error:
+            raise _folder_replaced_error_of(
+                _failure_of(error, "sync the parent folder"),
+                self._given,
+                self._call,
+            ) from error
+
+    def _switch_into_place(self, target_exists: bool) -> None:
+        if not target_exists:
+            try:
+                os.rename(self._partial, self._target)
+                self._installed = True
+                return
+            except OSError as error:
+                if error.errno not in {errno.ENOTEMPTY, errno.EEXIST}:
+                    _raise_folder(
+                        _failure_of(error, "switch the staged folder into place"),
+                        self._given,
+                        self._call,
+                    )
+                _reject_non_directory_target(self._target, self._given, self._call)
+
+        old_path = self._partial.with_name(f"{self._partial.name}.old")
+        moved_old = False
+        try:
+            os.rename(self._target, old_path)
+            moved_old = True
+        except FileNotFoundError:
+            moved_old = False
+        except OSError as error:
+            _raise_folder(
+                _failure_of(error, "move the previous folder aside"),
+                self._given,
+                self._call,
+            )
+        try:
+            os.rename(self._partial, self._target)
+        except OSError as error:
+            if moved_old:
+                # Best-effort rollback on switch failure; switch error is raised next.
+                with contextlib.suppress(OSError):
+                    os.rename(old_path, self._target)
+            _raise_folder(
+                _failure_of(error, "switch the staged folder into place"),
+                self._given,
+                self._call,
+            )
+        # Publication succeeded: disarm cleanup immediately before removing old copy.
+        self._installed = True
+        if moved_old:
+            shutil.rmtree(old_path, ignore_errors=True)
+
+    async def abort(self) -> None:
+        """Removes the staging folder before switch; no-op once installed."""
+        if self._installed:
+            return
+        with anyio.CancelScope(shield=True):
+            await anyio.to_thread.run_sync(self._abort)
+
+    def _abort(self) -> None:
+        if self._installed:
+            return
+        entry = self._entry_file
+        self._entry_file = None
+        if entry is not None:
+            # Closing a staged file being removed on abort; its bytes no longer matter.
+            with contextlib.suppress(OSError):
+                entry.close()
+        shutil.rmtree(self._partial, ignore_errors=True)
+
+
+class _SaveSink(Protocol):
+    async def write_base64(self, encoded: str) -> None: ...
+    async def finish(self) -> None: ...
+    async def abort(self) -> None: ...
+
+
 async def write_file_whole(
     path: str | os.PathLike[str],
     content: bytes | AsyncIterable[bytes],
@@ -675,6 +1174,52 @@ async def save_file(
     """
     given = os.fspath(path)
     _assert_save_path(given, call)
+    return await _save_stream(
+        connection,
+        method,
+        params,
+        given,
+        call=call,
+        create_sink=lambda: FileSaving.create(path, call=call),
+    )
+
+
+async def save_folder(
+    connection: ClientConnection,
+    method: str,
+    params: Mapping[str, object],
+    path: str | os.PathLike[str],
+    *,
+    call: str,
+) -> object:
+    """Makes `method`, a static-folder save call such as `static_export.save_as`.
+
+    Places the complete folder at `path` whole or not at all (ADR 0116): an
+    Attached engine switches `path` directly; a Daemon streams a `GFSE` framed
+    bundle in `$/chunk` notifications under `$/credit` for `FolderSaving` to
+    unpack and switch atomically.
+    """
+    given = os.fspath(path)
+    _assert_folder_save_path(given, call)
+    return await _save_stream(
+        connection,
+        method,
+        params,
+        given,
+        call=call,
+        create_sink=lambda: FolderSaving.create(path, call=call),
+    )
+
+
+async def _save_stream(
+    connection: ClientConnection,
+    method: str,
+    params: Mapping[str, object],
+    given: str,
+    *,
+    call: str,
+    create_sink: Callable[[], Awaitable[_SaveSink]],
+) -> object:
     local = connection.engine.kind == "attached"
     sent_params: dict[str, object] = dict(params)
     if local:
@@ -683,7 +1228,7 @@ async def save_file(
     send, receive = anyio.create_memory_object_stream[str](max_buffer_size=CHUNKS_AHEAD)
     call_id: list[int] = []
     call_sent = anyio.Event()
-    saving: FileSaving | None = None
+    saving: _SaveSink | None = None
     overflow_error: EngineOutputInvalidError | None = None
 
     def notified(notification: str, chunk: object) -> None:
@@ -720,7 +1265,7 @@ async def save_file(
             async for encoded in receive:
                 if overflow_error is not None:
                     raise overflow_error
-                saving = saving or await FileSaving.create(path, call=call)
+                saving = saving or await create_sink()
                 await saving.write_base64(encoded)
                 await grant(1)
         if overflow_error is not None:
@@ -748,7 +1293,7 @@ async def save_file(
             if saving is not None:
                 await saving.abort()
             return result
-        saving = saving or await FileSaving.create(path, call=call)
+        saving = saving or await create_sink()
     except BaseException:
         if saving is not None:
             await saving.abort()

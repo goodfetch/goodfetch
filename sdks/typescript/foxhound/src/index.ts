@@ -107,9 +107,12 @@ export type { MapOptions } from "./map.ts";
 export type { ReadOptions } from "./read.ts";
 export {
   Export,
+  StaticExport,
   type ExportOptions,
   type ExportSaveOptions,
   type ExportStreamOptions,
+  type StaticExportOptions,
+  type StaticExportSaveOptions,
 } from "./export.ts";
 export type {
   BackendRequest,
@@ -208,6 +211,11 @@ export type {
   SkipReason,
   SourceFailure,
   SourceReport,
+  StaticExportSaved,
+  StaticExportedFile,
+  StaticMissingReason,
+  StaticMissingResource,
+  StaticResourceKind,
   SyndicationSeed,
   YieldComparisonInput,
   YieldEndingSnapshot,

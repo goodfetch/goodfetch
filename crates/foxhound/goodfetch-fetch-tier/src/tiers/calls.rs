@@ -996,6 +996,7 @@ fn refused(url: &str, refusal: &goodfetch_page::page_value::Refusal) -> CallErro
             },
         ),
         Refusal::PastALimit(limit) => limit.error(),
+        Refusal::NotRecorded(missing) => missing.to_call_error(),
         Refusal::Egress(refused) => refused.error(),
         Refusal::Aborted { message } => CallError::new(
             &goodfetch_protocol::page::NAVIGATION_FAILED,

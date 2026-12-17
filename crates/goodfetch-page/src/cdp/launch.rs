@@ -222,11 +222,16 @@ fn no_shell(layer: SettingsLayer) -> CallError {
 
 /// What a download of a missing build may do under the Run's settings.
 async fn fetching(on: &RunIdentity, secrets: &DriverSlot) -> Fetching {
-    match on.settings() {
+    let fetching = match on.settings() {
         Some(settings) => {
             Fetching::of(settings.resolved(), on.clock(), on.owner(), Some(secrets)).await
         }
         None => Fetching::new(on.clock()),
+    };
+    if on.is_strict_replay() {
+        fetching.force_offline()
+    } else {
+        fetching
     }
 }
 
@@ -875,15 +880,24 @@ async fn command_line(
     relay_authority: Option<&str>,
     profile: Option<&crate::profile_directory::ProfileDirectory>,
 ) -> (Vec<String>, &'static [(&'static str, &'static str)]) {
-    let resolve = settings.map(HostMapping::of).unwrap_or_default();
+    let strict_replay = on.is_strict_replay();
+    let resolve = if strict_replay {
+        HostMapping::default()
+    } else {
+        settings.map(HostMapping::of).unwrap_or_default()
+    };
     // A policy that is no policy opens no page anyway (`setting_invalid`).
     // Behind the egress relay, which every Session's context takes as its
     // proxy, the relay holds what the script would.
     let relayed: bool = get_or_default(settings, &SECURITY_RAW_CDP_EGRESS_PROXY);
-    let proxy_script = settings
-        .filter(|_| !relayed)
-        .and_then(|settings| Policy::of(settings).ok())
-        .and_then(|policy| policy.proxy_script());
+    let proxy_script = if strict_replay && (!relayed || profile.is_some()) {
+        Some("function FindProxyForURL() { return \"PROXY egress-refused.invalid:9\"; }".to_owned())
+    } else {
+        settings
+            .filter(|_| !relayed)
+            .and_then(|settings| Policy::of(settings).ok())
+            .and_then(|policy| policy.proxy_script())
+    };
     let built = arguments::arguments(&arguments::Launch {
         data_folder,
         headless,
@@ -907,6 +921,11 @@ async fn command_line(
             None => arguments::ProfileMode::Fresh,
         },
         mode,
+        strict_replay: if strict_replay {
+            arguments::StrictReplay::On
+        } else {
+            arguments::StrictReplay::Off
+        },
     });
     for warning in &built.warnings {
         tracing::warn!(%warning, "the Run's browser launches degraded");

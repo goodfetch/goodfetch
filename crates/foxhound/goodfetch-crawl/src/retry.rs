@@ -24,7 +24,7 @@
 
 use goodfetch_engine::run::{
     checkpoint_interval, prepare_resumed_driver, run_error, run_layer, settings_error,
-    through_owner,
+    through_owner, verify_strict_replay_resume,
 };
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_state::RunState;
@@ -158,6 +158,14 @@ where
         })
         .await
         .map_err(|error| settings_error(&error, &context))?;
+    let recorded_recording = context.runs().recorded_recording(&run_id, None).await;
+    let preverified_recording = match recorded_recording.as_ref() {
+        Some(recording_val) => {
+            verify_strict_replay_resume(&run_id, recording_val, settings.resolved(), None, &context)
+                .await?
+        }
+        None => None,
+    };
     // Atomically claim any declarations kept by a prior `crawl.start` so at
     // most one concurrent reopen can authorize them (#3542). If reopening
     // fails before a driver starts, restore the claim for a subsequent retry.
@@ -188,6 +196,12 @@ where
     };
     match resumed {
         Resumed::New { run, kind, .. } => {
+            if let Some(replayed) = preverified_recording {
+                context
+                    .engine()
+                    .recordings()
+                    .attach(run.identity.id().clone(), replayed);
+            }
             let identity = &run.identity;
             // Until delivery the claim restores its declarations on drop.
             let driver =

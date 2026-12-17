@@ -43,6 +43,9 @@ struct Identity {
     /// state, restored on resume even when settings were opened without a
     /// manifest (ADR 0096).
     recipe: Option<RunRecipe>,
+    /// Whether this Run runs in strict local zero-egress Response recording
+    /// replay mode (`recording.mode == "strict_replay"`, ADR 0105, #4868).
+    strict_replay: bool,
     /// The reason it was asked to stop at its next safe point, once asked,
     /// or the reason it stopped at once.
     stop: watch::Receiver<Option<StopReason>>,
@@ -59,6 +62,7 @@ pub(crate) struct Parts {
     pub(crate) settings: Option<RunSettings>,
     pub(crate) recipe_run: bool,
     pub(crate) recipe: Option<RunRecipe>,
+    pub(crate) strict_replay: bool,
     pub(crate) metrics: Metrics,
     /// Its `tracing` span, a root of its own (ADR 0132), which each of its
     /// tasks runs in.
@@ -88,6 +92,7 @@ impl RunIdentity {
             settings,
             recipe_run,
             recipe,
+            strict_replay,
             metrics,
             span,
             owner,
@@ -101,6 +106,7 @@ impl RunIdentity {
                 settings,
                 recipe_run,
                 recipe,
+                strict_replay,
                 stop,
                 metrics,
                 span,
@@ -158,6 +164,13 @@ impl RunIdentity {
     pub fn is_collie_recipe_run(&self) -> bool {
         self.recipe()
             .is_some_and(|recipe| !recipe.product.contains(Product::Foxhound))
+    }
+
+    /// Whether this Run runs in strict local zero-egress Response recording
+    /// replay mode (`recording.mode == "strict_replay"`, ADR 0105, #4868).
+    #[must_use]
+    pub fn is_strict_replay(&self) -> bool {
+        self.0.strict_replay
     }
 
     /// The runtime's metrics, which what the Run runs records in (ADR

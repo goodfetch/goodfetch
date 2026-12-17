@@ -257,6 +257,14 @@ form = "round_trip"
 [[member]]
 crate = "goodfetch-foxhound"
 receiver = "CrawlRun"
+member = "export_static"
+entry = "run.export_static"
+words = ["export", "static"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "CrawlRun"
 member = "outcomes"
 entry = "run.outcomes"
 words = ["outcomes"]
@@ -293,6 +301,14 @@ member = "stream"
 entry = "export.stream"
 words = ["stream"]
 form = "opener"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "StaticExport"
+member = "save_as"
+entry = "static_export.save_as"
+words = ["save", "as"]
+form = "round_trip"
 
 [[member]]
 crate = "goodfetch-foxhound"
@@ -643,6 +659,14 @@ form = "round_trip"
 [[member]]
 crate = "goodfetch-foxhound"
 receiver = "blocking::CrawlRun"
+member = "export_static"
+entry = "run.export_static"
+words = ["export", "static"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::CrawlRun"
 member = "outcomes"
 entry = "run.outcomes"
 words = ["outcomes"]
@@ -679,6 +703,14 @@ member = "stream"
 entry = "export.stream"
 words = ["stream"]
 form = "opener"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::StaticExport"
+member = "save_as"
+entry = "static_export.save_as"
+words = ["save", "as"]
+form = "round_trip"
 
 [[member]]
 crate = "goodfetch-foxhound"
@@ -828,6 +860,14 @@ form = "round_trip"
 [[member]]
 crate = "goodfetch-foxhound"
 receiver = "CrawlRunView"
+member = "export_static"
+entry = "run.export_static"
+words = ["export", "static"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "CrawlRunView"
 member = "outcomes"
 entry = "run.outcomes"
 words = ["outcomes"]
@@ -895,6 +935,14 @@ receiver = "blocking::CrawlRunView"
 member = "export"
 entry = "run.export"
 words = ["export"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::CrawlRunView"
+member = "export_static"
+entry = "run.export_static"
+words = ["export", "static"]
 form = "round_trip"
 
 [[member]]

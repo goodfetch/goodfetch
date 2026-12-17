@@ -23,6 +23,7 @@ fn identity() -> (RunIdentity, StopAsker) {
         settings: None,
         recipe_run: false,
         recipe: None,
+        strict_replay: false,
         metrics: Metrics::new(&opentelemetry::global::meter("run-identity-tests")),
         span: tracing::Span::none(),
         owner: Arc::new(TaskOwner::root(BlockingPolicy::Inline)),

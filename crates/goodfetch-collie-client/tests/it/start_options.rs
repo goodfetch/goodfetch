@@ -20,7 +20,7 @@ use goodfetch_collie_client::transport::{Endpoint, Network};
 use goodfetch_collie_client::{ClientConnection, ConnectionRuntime, Error, ErrorCode};
 use goodfetch_conformance::{ClientCaseRun, RustMode};
 use goodfetch_protocol::connection::DaemonEndpoint;
-use goodfetch_protocol::run::{Recording, RecordingMode, RunId, StartedAs};
+use goodfetch_protocol::run::{Recording, RunId, StartedAs};
 use goodfetch_test_support::{TestEnv, case_logs, real_time_runtime};
 use serde_json::json;
 
@@ -61,10 +61,7 @@ async fn play(endpoint: DaemonEndpoint, replay_path: &str) -> Played {
         .settings(Settings::new().set(timeout::WAIT, Duration::from_secs(5)))
         .timeout(Duration::from_secs(3600))
         .plan("plans/nightly.json")
-        .recording(Recording {
-            mode: RecordingMode::Replay,
-            path: replay_path.to_owned(),
-        })
+        .recording(Recording::replay(replay_path))
         .accept_plugin_change("shop-prices")
         .await
         .unwrap();

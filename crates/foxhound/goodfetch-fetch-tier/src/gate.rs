@@ -1421,6 +1421,11 @@ impl Gate {
             site_preferences::NotAllowed::Withheld(error) => {
                 self.0.browser_stop.record(Stop::failed(error.0.clone()));
             }
+            site_preferences::NotAllowed::NotRecorded(missing) => {
+                self.0
+                    .browser_stop
+                    .record(Stop::failed(missing.to_call_error()));
+            }
         }
     }
 }
@@ -1436,6 +1441,7 @@ pub(crate) fn refusal(refused: impl Into<site_preferences::NotAllowed>) -> Refus
         },
         site_preferences::NotAllowed::PastALimit(limit) => Refusal::PastALimit(limit),
         site_preferences::NotAllowed::Withheld(error) => Refusal::Withheld(error),
+        site_preferences::NotAllowed::NotRecorded(missing) => Refusal::NotRecorded(missing),
     }
 }
 
@@ -1772,6 +1778,9 @@ impl HopGate for ChainGate {
                     Err(Stop::failed(limit.error()))
                 }
                 Err(site_preferences::NotAllowed::Withheld(error)) => Err(Stop::failed(error.0)),
+                Err(site_preferences::NotAllowed::NotRecorded(missing)) => {
+                    Err(Stop::failed(missing.to_call_error()))
+                }
                 // A crawl request retries a hop's unreachable robots.txt as
                 // it retries its own (ADR 0086).
                 Err(site_preferences::NotAllowed::Refused(refusal))

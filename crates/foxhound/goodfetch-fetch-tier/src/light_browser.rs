@@ -334,6 +334,11 @@ impl LightBrowser {
                     }
                     None => Fetching::new(run.clock()),
                 };
+                let fetching = if run.is_strict_replay() {
+                    fetching.force_offline()
+                } else {
+                    fetching
+                };
                 let now = run.clock().timestamp();
                 prepare(&cache, &pin, pinned_by, &fetching, now)
                     .await

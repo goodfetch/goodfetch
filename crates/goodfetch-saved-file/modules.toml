@@ -1,5 +1,7 @@
 # Which of goodfetch-saved-file's top-level modules may import which (ADR 0126).
 [modules]
+bundle = ["failure", "folder"]
 failure = []
+folder = ["failure", "partial", "path"]
 partial = []
 path = []

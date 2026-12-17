@@ -36,6 +36,7 @@ FORBIDDEN_TOOLS: tuple[str, ...] = (
     "run_add_seeds",
     "export_save_as",
     "export_stream",
+    "static_export_save_as",
     "crawl_serve",
     "crawl_request_push",
     "plugin_add",
@@ -107,7 +108,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
     assert profile_summary == snapshot(
         {
             "crawl": {
-                "count": 64,
+                "count": 65,
                 "tools": [
                     "crawl_map",
                     "crawl_read",
@@ -159,6 +160,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "page_touchscreen_tap",
                     "run_add_seed",
                     "run_export",
+                    "run_export_static",
                     "run_failed_requests",
                     "run_finish",
                     "run_new_session",
@@ -177,7 +179,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                 "wire_bytes": 166625,
             },
             "data": {
-                "count": 10,
+                "count": 11,
                 "tools": [
                     "dataset_list",
                     "dataset_page",
@@ -185,12 +187,13 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "dataset_search",
                     "record_search",
                     "run_export",
+                    "run_export_static",
                     "run_list",
                     "run_records",
                     "run_rejected_records",
                     "run_report",
                 ],
-                "wire_bytes": 16276,
+                "wire_bytes": 17072,
             },
             "browser": {
                 "count": 54,
@@ -338,11 +341,11 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "usage_list",
                     "usage_set",
                 ],
-                "wire_bytes": 34433,
+                "wire_bytes": 34610,
             },
             "code": {"count": 0, "tools": [], "wire_bytes": 12},
             "full": {
-                "count": 133,
+                "count": 134,
                 "tools": [
                     "audit_export",
                     "audit_verify",
@@ -439,6 +442,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "run_add_seed",
                     "run_checkpoint",
                     "run_export",
+                    "run_export_static",
                     "run_failed_requests",
                     "run_finish",
                     "run_list",

@@ -18,7 +18,7 @@ use crate::{
 };
 
 /// Every module that defines entries.
-pub const MODULES: [&Entries; 98] = [
+pub const MODULES: [&Entries; 99] = [
     &connection::ENTRIES,
     &log::ENTRIES,
     &mcp::ENTRIES,
@@ -99,6 +99,7 @@ pub const MODULES: [&Entries; 98] = [
     &foxhound::dataset::ENTRIES,
     &foxhound::dataset_view::ENTRIES,
     &foxhound::export::ENTRIES,
+    &foxhound::static_export::ENTRIES,
     &foxhound::outcomes::ENTRIES,
     &foxhound::rejections::ENTRIES,
     &foxhound::report::ENTRIES,
@@ -905,6 +906,8 @@ mod tests {
                     "run.export",
                     "export.save_as",
                     "export.stream",
+                    "run.export_static",
+                    "static_export.save_as",
                     "run.outcomes",
                     "run.failed_requests",
                     "run.retry_failed",

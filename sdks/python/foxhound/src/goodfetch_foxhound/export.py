@@ -13,7 +13,7 @@ import base64
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, cast, final
 
-from goodfetch_collie_client._file_saving import save_file
+from goodfetch_collie_client._file_saving import save_file, save_folder
 from goodfetch_collie_client.caller import result_of
 from goodfetch_collie_client.connection import closed_error
 from goodfetch_collie_client.markers import warn_entry
@@ -28,6 +28,12 @@ from goodfetch_foxhound.generated.models import (
     ExportFormat,
     ExportId,
     ExportSaved,
+    StaticExportedFile,
+    StaticExportSaved,
+    StaticMissingResource,
+)
+from goodfetch_foxhound.generated.models import (
+    StaticExport as WireStaticExport,
 )
 from goodfetch_foxhound.generated.operations import (
     DEPRECATED_OPERATIONS,
@@ -42,7 +48,7 @@ if TYPE_CHECKING:
     from goodfetch_collie_client.portal import PrivateLoop
     from goodfetch_collie_client.sequence import AsyncSequence
 
-__all__ = ["AsyncExport", "Export"]
+__all__ = ["AsyncExport", "AsyncStaticExport", "Export", "StaticExport"]
 
 CHUNK = "$/chunk"
 """The notification each byte chunk `export.stream` sends comes in."""
@@ -293,3 +299,177 @@ class Export:
         except LoopStopped:
             raise closed_error("export.stream") from None
         return Sequence(self._loop, sequence, lambda: closed_error("export.stream"))
+
+
+@final
+class AsyncStaticExport:
+    """A completed browsable static HTML folder Export (ADRs 0003, 0103, 0116).
+
+    Returned by `AsyncCrawlRun.export_static` once the static folder or staged
+    bundle is whole, with `save_as(path)`.
+    """
+
+    def __init__(
+        self,
+        connection: ClientConnection,
+        descriptor: WireStaticExport,
+    ) -> None:
+        """Takes the Connection and the wire StaticExport descriptor."""
+        self._connection = connection
+        self._descriptor = descriptor
+
+    @property
+    def id(self) -> ExportId:
+        """The Export's ID."""
+        return self._descriptor.export_id
+
+    @property
+    def run_epoch(self) -> int:
+        """Run epoch of the state read for this Export (ADR 0003)."""
+        return self._descriptor.run_epoch
+
+    @property
+    def snapshot_sequence(self) -> int:
+        """Highest committed WARC sequence included in the bounded snapshot."""
+        return self._descriptor.snapshot_sequence
+
+    @property
+    def captured_files(self) -> int:
+        """Number of committed capture files read for the snapshot."""
+        return self._descriptor.captured_files
+
+    @property
+    def entry_point(self) -> str:
+        """Relative path to the entry HTML document inside the folder."""
+        return self._descriptor.entry_point
+
+    @property
+    def manifest_sha256(self) -> str:
+        """Lowercase hex SHA-256 of `manifest.json`."""
+        return self._descriptor.manifest_sha256
+
+    @property
+    def total_bytes(self) -> int:
+        """Total bytes across all files in the static folder."""
+        return self._descriptor.total_bytes
+
+    @property
+    def files(self) -> list[StaticExportedFile]:
+        """Exported pages and assets with distinct source and rewritten hashes."""
+        return list(self._descriptor.files or [])
+
+    @property
+    def missing(self) -> list[StaticMissingResource]:
+        """Missing or stripped dependencies reported without fetching."""
+        return list(self._descriptor.missing or [])
+
+    @property
+    def written(self) -> bool:
+        """Whether an Attached engine switched `path` directly."""
+        return self._descriptor.written
+
+    async def save_as(self, path: str | os.PathLike[str]) -> StaticExportSaved:
+        """Publishes a staged static HTML Export folder whole or not at all (ADR 0116).
+
+        Publishes a staged static HTML Export folder whole or not at all
+        (ADR 0116). An Attached engine stages a complete sibling folder and
+        switches `path` directly; any other engine streams a framed bundle in
+        `$/chunk` notifications of at most 64 KiB under `$/credit` for the SDK
+        to stage and switch. Before replacement, bad paths raise
+        `path_not_writable` and storage failures `file_write_failed` with prior
+        output intact; a parent-folder sync failure after switch raises
+        `file_write_failed` with `replaced: true` and `durability: "uncertain"`.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_entry(
+            "static_export.save_as", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS
+        )
+        raw = await save_folder(
+            self._connection,
+            "static_export.save_as",
+            {"export_id": self._descriptor.export_id.root},
+            path,
+            call="save_as",
+        )
+        return result_of(StaticExportSaved, raw)
+
+
+@final
+class StaticExport:
+    """A completed browsable static HTML folder Export, sync twin (ADR 0081)."""
+
+    def __init__(self, loop: PrivateLoop, async_export: AsyncStaticExport) -> None:
+        """Takes the Connection's private loop and its async StaticExport twin."""
+        self._loop = loop
+        self._async_export = async_export
+
+    @property
+    def id(self) -> ExportId:
+        """The Export's ID."""
+        return self._async_export.id
+
+    @property
+    def run_epoch(self) -> int:
+        """Run epoch of the state read for this Export (ADR 0003)."""
+        return self._async_export.run_epoch
+
+    @property
+    def snapshot_sequence(self) -> int:
+        """Highest committed WARC sequence included in the bounded snapshot."""
+        return self._async_export.snapshot_sequence
+
+    @property
+    def captured_files(self) -> int:
+        """Number of committed capture files read for the snapshot."""
+        return self._async_export.captured_files
+
+    @property
+    def entry_point(self) -> str:
+        """Relative path to the entry HTML document inside the folder."""
+        return self._async_export.entry_point
+
+    @property
+    def manifest_sha256(self) -> str:
+        """Lowercase hex SHA-256 of `manifest.json`."""
+        return self._async_export.manifest_sha256
+
+    @property
+    def total_bytes(self) -> int:
+        """Total bytes across all files in the static folder."""
+        return self._async_export.total_bytes
+
+    @property
+    def files(self) -> list[StaticExportedFile]:
+        """Exported pages and assets with distinct source and rewritten hashes."""
+        return self._async_export.files
+
+    @property
+    def missing(self) -> list[StaticMissingResource]:
+        """Missing or stripped dependencies reported without fetching."""
+        return self._async_export.missing
+
+    @property
+    def written(self) -> bool:
+        """Whether an Attached engine switched `path` directly."""
+        return self._async_export.written
+
+    def save_as(self, path: str | os.PathLike[str]) -> StaticExportSaved:
+        """Publishes a staged static HTML Export folder whole or not at all (ADR 0116).
+
+        Publishes a staged static HTML Export folder whole or not at all
+        (ADR 0116). An Attached engine stages a complete sibling folder and
+        switches `path` directly; any other engine streams a framed bundle in
+        `$/chunk` notifications of at most 64 KiB under `$/credit` for the SDK
+        to stage and switch. Before replacement, bad paths raise
+        `path_not_writable` and storage failures `file_write_failed` with prior
+        output intact; a parent-folder sync failure after switch raises
+        `file_write_failed` with `replaced: true` and `durability: "uncertain"`.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        async_export = self._async_export
+        try:
+            return self._loop.call(lambda: async_export.save_as(path))
+        except LoopStopped:
+            raise closed_error("static_export.save_as") from None

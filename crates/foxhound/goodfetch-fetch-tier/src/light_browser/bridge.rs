@@ -91,6 +91,7 @@ impl Bridge {
             upstream,
             acceptor,
             expected: authorization(&token),
+            strict_replay: run.is_strict_replay(),
             stop: stop.clone(),
             tls_failure: Arc::clone(&tls_failure),
         };
@@ -157,6 +158,9 @@ struct Accepting {
     acceptor: Arc<ServerConfig>,
     /// The `Proxy-Authorization` value each request must carry.
     expected: String,
+    /// When `true`, refuses every connection with `403 Forbidden` without DNS
+    /// or TCP activity (ADR 0105, #4868).
+    strict_replay: bool,
     stop: CancellationToken,
     tls_failure: Arc<Mutex<Option<BridgeTlsFailure>>>,
 }
@@ -174,10 +178,11 @@ impl Accepting {
             &self.stop,
             &ending,
             |(client, _)| {
-                let (upstream, acceptor, expected, stop, clock, tls_failure) = (
+                let (upstream, acceptor, expected, strict_replay, stop, clock, tls_failure) = (
                     self.upstream.clone(),
                     Arc::clone(&self.acceptor),
                     self.expected.clone(),
+                    self.strict_replay,
                     self.stop.clone(),
                     self.run.clock(),
                     Arc::clone(&self.tls_failure),
@@ -185,7 +190,7 @@ impl Accepting {
                 self.run.spawn(async move {
                     tokio::select! {
                         () = stop.cancelled() => {}
-                        relayed = relay(client, &upstream, &acceptor, &expected, &clock, &tls_failure) => {
+                        relayed = relay(client, &upstream, &acceptor, &expected, strict_replay, &clock, &tls_failure) => {
                             if let Err(error) = relayed {
                                 tracing::debug!(%error, "a light-browser bridge connection ended early");
                             }
@@ -281,6 +286,7 @@ async fn relay(
     upstream: &BridgeUpstream,
     acceptor: &Arc<ServerConfig>,
     expected: &str,
+    strict_replay: bool,
     clock: &Clock,
     tls_failure: &Mutex<Option<BridgeTlsFailure>>,
 ) -> io::Result<()> {
@@ -299,6 +305,10 @@ async fn relay(
     let Some(url) = head.destination() else {
         return answer(&mut client, "400 Bad Request").await;
     };
+    if strict_replay {
+        tracing::debug!("the light-browser bridge refused a connection under strict_replay");
+        return answer(&mut client, "403 Forbidden").await;
+    }
     let addresses = match upstream.addresses.connectable(&url).await {
         Ok(addresses) => addresses,
         Err(Some(refused)) => {

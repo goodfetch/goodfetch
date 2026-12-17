@@ -265,6 +265,7 @@ details! {
     crate::plugin::spend::PluginPriceUnknownDetails => ErrorCode::PLUGIN_PRICE_UNKNOWN,
     crate::plugin::update::PluginSignerChangedDetails => ErrorCode::PLUGIN_SIGNER_CHANGED,
     crate::recipe::RecipeInvalidDetails => ErrorCode::RECIPE_INVALID,
+    crate::response_cache::ReplayNotAllowedDetails => ErrorCode::REPLAY_NOT_ALLOWED,
     crate::response_limits::ResponseLimitExceededDetails => ErrorCode::RESPONSE_LIMIT_EXCEEDED,
     crate::run::DetachUnsupportedDetails => ErrorCode::DETACH_UNSUPPORTED,
     crate::run::RecordingInvalidDetails => ErrorCode::RECORDING_INVALID,

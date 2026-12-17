@@ -869,3 +869,41 @@ fn mobile_touch_contact_geometry_is_bounded_and_varied_for_android_only() {
         .unwrap();
     assert_eq!(first, again);
 }
+
+/// Under `strict_replay`, Cursory mouse-movement recordings force `Fetching`
+/// offline so an absent cache entry falls back cleanly to ghost-cursor with
+/// zero network download of `CURSORY_URL` (#4868).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test drives LiveRun's in-memory engine"
+)]
+#[tokio::test]
+async fn cursory_recordings_load_forces_offline_under_strict_replay() {
+    use goodfetch_engine::home::Home;
+    use goodfetch_protocol::browser_cache::PinnedBy;
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_test_support::TestEnv;
+
+    use crate::live_run::LiveRun;
+
+    let env = TestEnv::new();
+    let (live, served) = LiveRun::start_strict_replay(&env).await;
+    assert!(live.run.identity.is_strict_replay());
+
+    let home = Home::new(env.home().to_path_buf());
+    let pinned_by = PinnedBy {
+        product: Product::Collie,
+        product_version: goodfetch_protocol::connection::ProductVersion::parse(env!(
+            "CARGO_PKG_VERSION"
+        ))
+        .unwrap(),
+    };
+    let loaded = tokio::select! {
+        loaded = super::recordings::load(&home, &live.run.identity, &pinned_by) => loaded,
+        () = served => panic!("engine exited early"),
+    };
+    assert!(
+        loaded.is_none(),
+        "empty cache under strict_replay must return None offline without downloading CURSORY_URL"
+    );
+}

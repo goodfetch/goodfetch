@@ -18,5 +18,5 @@ expression: "serde_json::to_string_pretty(&json!({\n    \"profile\": \"data+code
     "run_rejected_records",
     "run_report"
   ],
-  "wire_bytes": 16597
+  "wire_bytes": 16407
 }

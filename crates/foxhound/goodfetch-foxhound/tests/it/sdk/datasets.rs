@@ -444,21 +444,30 @@ fn blocking_read_records_fresh_recovers_after_dataset_gap() {
     let start = site.start_url(TASK).unwrap();
     let (crawl, listing, products) = kettle_shelf();
 
-    let foxhound = goodfetch_foxhound::blocking::Foxhound::connect(
-        super::options(&env).settings(site_settings(&site)),
-    )
-    .unwrap();
-    let run = foxhound
-        .start_crawl(&crawl, [Seed::new(&start, &listing, ())])
-        .unwrap();
-    let all: Vec<u64> = run
-        .records(&products)
-        .map(|item| item.unwrap().number)
-        .collect();
-    assert_eq!(all, vec![1, 2, 3]);
-    let run_id = run.id().clone();
-    drop(run);
-    drop(foxhound);
+    let run_id = real_time_runtime().block_on(async {
+        let foxhound = Foxhound::connect(super::options(&env).settings(site_settings(&site)))
+            .await
+            .unwrap();
+        let run = foxhound
+            .start_crawl(&crawl, [Seed::new(&start, &listing, ())])
+            .await
+            .unwrap();
+        let (served, read) = tokio::join!(
+            crawl.serve(&run),
+            run.records(&products).try_collect::<Vec<_>>()
+        );
+        served.unwrap();
+        let all: Vec<u64> = read
+            .unwrap()
+            .into_iter()
+            .map(|record| record.number)
+            .collect();
+        assert_eq!(all, vec![1, 2, 3]);
+        let run_id = run.id().clone();
+        drop(run);
+        foxhound.close().await.unwrap();
+        run_id
+    });
 
     // Erase interior Record 2 so `after(1)` fails with `dataset_gap`.
     let run_file = goodfetch_test_client::HomeLayout::of(env.home()).run_file(run_id.as_str());
@@ -475,7 +484,7 @@ fn blocking_read_records_fresh_recovers_after_dataset_gap() {
         super::options(&env).settings(site_settings(&site)),
     )
     .unwrap();
-    let view = foxhound.open_crawl(&run_id).unwrap();
+    let view = foxhound.open_crawl_run(&run_id).unwrap();
     let gap_err = view
         .records(&products)
         .after(1)
@@ -490,4 +499,6 @@ fn blocking_read_records_fresh_recovers_after_dataset_gap() {
         .map(|item| item.unwrap().number)
         .collect();
     assert_eq!(fresh_numbers, vec![1, 3]);
+    view.close();
+    foxhound.close().unwrap();
 }

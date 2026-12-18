@@ -135,10 +135,10 @@ jobs:
     needs: plan
     if: needs.plan.outputs.linux-x64 != '[]'
     runs-on: ubuntu-24.04
-    # The hard cap that stops a hang (ADR 0061, amended 2026-10-23): a
-    # 2-vCPU hosted runner needs past 90 minutes for this cell's steps,
-    # as measured on 2026-10-23's run (TESTING.md, Time budgets).
-    timeout-minutes: ${{ matrix.cell == 'linux-x64-gnu' && 300 || 210 }}
+    # The hard cap that stops a hang (ADR 0061, amended 2026-10-23): hosted
+    # runners need cold-cache headroom past 90 minutes for this cell's steps
+    # (TESTING.md, Time budgets).
+    timeout-minutes: 300
     permissions:
       contents: read
       # ci/release/reuse.sh lists the pull-request workflow's runs on the
@@ -536,10 +536,10 @@ jobs:
     needs: plan
     if: needs.plan.outputs.linux-arm64 != '[]'
     runs-on: ubuntu-24.04-arm
-    # The hard cap that stops a hang (ADR 0061, amended 2026-10-23): a
-    # 2-vCPU hosted runner needs past 90 minutes for this cell's steps,
-    # as measured on 2026-10-23's run (TESTING.md, Time budgets).
-    timeout-minutes: 210
+    # The hard cap that stops a hang (ADR 0061, amended 2026-10-23): hosted
+    # runners need cold-cache headroom past 90 minutes for this cell's steps
+    # (TESTING.md, Time budgets).
+    timeout-minutes: 300
     permissions:
       contents: read
     strategy:
@@ -802,10 +802,10 @@ jobs:
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.cells), 'windows-x64')
     runs-on: windows-2025
-    # The hard cap that stops a hang (ADR 0061, amended 2026-10-23): a
-    # 2-vCPU hosted runner needs past 90 minutes for this cell's steps,
-    # as measured on 2026-10-23's run (TESTING.md, Time budgets).
-    timeout-minutes: 210
+    # The hard cap that stops a hang (ADR 0061, amended 2026-10-23): hosted
+    # runners need cold-cache headroom past 90 minutes for this cell's steps
+    # (TESTING.md, Time budgets).
+    timeout-minutes: 300
     permissions:
       contents: read
     defaults:
@@ -881,6 +881,7 @@ jobs:
         with:
           shared-key: release-suite-windows-x64
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
       # `target` is a junction to the Dev Drive, a VHDX file on D: that
       # host-tools creates; the toolchains and caches sit on C:.
       - name: "Show the free space on C:, D: and the Dev Drive"
@@ -955,7 +956,7 @@ jobs:
       github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
       && contains(fromJSON(needs.plan.outputs.cells), 'macos-arm64')
     runs-on: macos-15
-    timeout-minutes: 240
+    timeout-minutes: 300
     permissions:
       contents: read
     env:

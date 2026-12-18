@@ -303,13 +303,22 @@ fn header_from_map(
         .map(|(_, v)| v.clone())
 }
 
+/// Per-attempt feed staging configuration, present only when `crawl.feed_dataset`
+/// is configured for this attempt's Label or Run (spec #4755, #4857).
+pub(super) struct AttemptFeedStaging {
+    pub(super) target: crate::feed_staging::FeedStagingTarget,
+    pub(super) crawls: crate::serving::Crawls,
+    pub(super) source: crate::feed_staging::FeedRowSource,
+}
+
 /// What an attempt is handled with beside its tier: what it hands over
 /// with its Run's pages, what a code-free crawl handles it with, none when
-/// the program does, and the Run's Hooks in code.
+/// the program does, the Run's Hooks in code, and optional feed staging.
 pub(super) struct Handling {
     pub(super) hand_over: Arc<HandOver>,
     pub(super) code_free: Option<Arc<CodeFree>>,
     pub(super) hooks: Arc<Hooks>,
+    pub(super) feed_staging: Option<AttemptFeedStaging>,
 }
 
 /// The tier an attempt's request takes and what it is fetched with: the
@@ -747,6 +756,7 @@ pub(super) async fn attempt(args: AttemptArgs<'_>) -> Attempt {
         ref hand_over,
         ref code_free,
         ref hooks,
+        ref feed_staging,
     } = args.handling;
     let scratch = AttemptScratch::default();
     let handles_429 = hand_over.handle_statuses.contains(&429);
@@ -783,6 +793,7 @@ pub(super) async fn attempt(args: AttemptArgs<'_>) -> Attempt {
         attempt_pages: &attempt_pages,
         code_free: code_free.as_deref(),
         hooks,
+        feed_staging: feed_staging.as_ref(),
         in_flight: &args.in_flight,
         lessons: args.lessons,
         watch: &args.watch,
@@ -1294,6 +1305,8 @@ struct On<'a> {
     code_free: Option<&'a CodeFree>,
     /// The Run's Hooks in code, each stage's chain.
     hooks: &'a Hooks,
+    /// Optional feed staging target and source when `crawl.feed_dataset` is set.
+    feed_staging: Option<&'a AttemptFeedStaging>,
     in_flight: &'a SharedInFlight,
     /// Where its page notes what it teaches the Frontier.
     lessons: &'a Lessons,
@@ -1757,7 +1770,7 @@ impl On<'_> {
         );
         let _active = ActiveGuard(self.lease);
         let _ = self.handler_ran.set(());
-        handled(
+        let answer = handled(
             self.run,
             self.context,
             self.code_free,
@@ -1765,7 +1778,84 @@ impl On<'_> {
             self.sent_at,
             self.lease,
         )
-        .await
+        .await;
+        self.maybe_stage_feed_rows(params, answer).await
+    }
+
+    /// Stages feed rows into the configured `crawl.feed_dataset` right after
+    /// `handled` succeeds on a feed response, bounded by the attempt's lease.
+    async fn maybe_stage_feed_rows(
+        &self,
+        params: &CrawlRequestHandleParams,
+        answer: Answer,
+    ) -> Answer {
+        let Some(feed_staging) = self.feed_staging else {
+            return answer;
+        };
+        let Answer::Handled(ref handled_answer) = answer else {
+            return answer;
+        };
+        if handled_answer.skipped.is_some() {
+            return answer;
+        }
+        let Some(response) = params.response.as_ref() else {
+            return answer;
+        };
+        let Some(content_type) = response
+            .headers
+            .get("content-type")
+            .or_else(|| {
+                response
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                    .map(|(_, v)| v)
+            })
+            .map(String::as_str)
+        else {
+            return answer;
+        };
+        if !crate::feed_staging::is_feed_content_type(content_type) {
+            return answer;
+        }
+        let parent_url = if response.url.is_empty() {
+            params.crawl_request.url.as_str()
+        } else {
+            response.url.as_str()
+        };
+        let request = crate::feed_staging::FeedStageRequest {
+            run_id: &params.run_id,
+            crawl_request_id: &params.crawl_request.id,
+            lease_epoch: params.lease_epoch,
+            label: &params.crawl_request.label,
+            page_id: &params.page_id,
+            parent_url,
+            content_type,
+            encoding: response.encoding.as_deref(),
+            target: &feed_staging.target,
+        };
+        tokio::select! {
+            biased;
+            _ = self.lease.ended() => Answer::LeaseEnded,
+            staged = crate::feed_staging::stage_feed_rows(
+                &feed_staging.source,
+                &request,
+                |dataset, records| async {
+                    crate::push::stage(
+                        &params.run_id,
+                        &params.crawl_request.id,
+                        params.lease_epoch,
+                        dataset,
+                        records,
+                        &feed_staging.crawls,
+                    )
+                    .await
+                },
+            ) => match staged {
+                Ok(_) => answer,
+                Err(error) => failed(&error),
+            },
+        }
     }
 
     /// The attempt on the `http` tier: its run there ([`On::on_http`]),

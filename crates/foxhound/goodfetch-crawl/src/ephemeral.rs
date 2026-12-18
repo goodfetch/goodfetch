@@ -229,7 +229,9 @@ pub(crate) async fn prepare_ephemeral_setup(
         .map_err(|error| settings_error(&error, context))?;
 
     let work = context.runs().counted_work();
-    let label_settings = LabelSettings::of(labels)?;
+    let feed_staging = crate::feed_staging::FeedStagingConfig::of(labels, settings.resolved())?;
+    let stripped_labels = crate::feed_staging::strip_feed_settings(labels);
+    let label_settings = LabelSettings::of(stripped_labels.as_ref())?;
     let label_pools = goodfetch_session_pool::LabelPools::of(labels)?;
     if FetchTiers::strict_http(settings.resolved()) {
         crate::servable::check(settings.resolved(), &label_settings)?;
@@ -238,6 +240,7 @@ pub(crate) async fn prepare_ephemeral_setup(
     FetchTiers::check(settings.resolved(), &label_settings, context)?;
     let dataset_list: Vec<_> = datasets_map.values().cloned().collect();
     let datasets = Datasets::declare(&dataset_list)?;
+    feed_staging.validate_datasets(&datasets)?;
     let fragments = labels::Fragments::of(settings.resolved(), &label_settings);
     let avoid_trap_links = labels::TrapLinksAvoidance::of(settings.resolved(), &label_settings);
     let invariants =

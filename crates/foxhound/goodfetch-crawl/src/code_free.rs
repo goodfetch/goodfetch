@@ -262,35 +262,52 @@ pub(crate) async fn declare(
     };
     declare_into(
         extraction,
+        &params.settings,
         &mut params.labels,
         &mut params.datasets,
         pages,
         work,
     )
     .await
-    .map(Some)
 }
 
 async fn declare_into(
     extraction: &CrawlExtraction,
+    settings: &Map<String, Value>,
     labels: &mut BTreeMap<String, LabelDeclaration>,
     datasets: &mut Vec<DatasetDeclaration>,
     pages: &Pages,
     work: &CountedWork,
-) -> Result<Datasets, CallError> {
-    if let Some(declared) = datasets.first() {
-        return Err(CallError::protocol(
-            ProtocolFailure::InvalidParams,
-            format!(
-                "A crawl with `extraction` declares its own Dataset, `{CODE_FREE_DATASET}`, so it takes none of the program's, such as `{}`: leave `datasets` out, or handle the requests with a handler.",
-                declared.name
-            ),
-        ));
+) -> Result<Option<Datasets>, CallError> {
+    let allowed_feed_datasets = crate::feed_staging::referenced_feed_datasets(settings, labels);
+    for declared in datasets.iter() {
+        if declared.name == CODE_FREE_DATASET {
+            return Err(CallError::protocol(
+                ProtocolFailure::InvalidParams,
+                format!(
+                    "A crawl with `extraction` declares its own Dataset, `{CODE_FREE_DATASET}`, so the program may not also declare `{CODE_FREE_DATASET}`: leave `{CODE_FREE_DATASET}` out of `datasets`, or handle the requests with a handler."
+                ),
+            ));
+        }
+        if !allowed_feed_datasets.contains(&declared.name) {
+            return Err(CallError::protocol(
+                ProtocolFailure::InvalidParams,
+                format!(
+                    "A crawl with `extraction` declares its own Dataset, `{CODE_FREE_DATASET}`, so it takes none of the program's except those named by `crawl.feed_dataset`, not `{}`: leave `datasets` out, point `crawl.feed_dataset` at it, or handle the requests with a handler.",
+                    declared.name
+                ),
+            ));
+        }
     }
+    let has_feed_datasets = !datasets.is_empty();
     let built = pages.of(extraction, work).await?;
     labels.entry(CODE_FREE_LABEL.to_owned()).or_default();
     datasets.push(built.declaration.clone());
-    Ok(built.datasets.clone())
+    if has_feed_datasets {
+        Ok(None)
+    } else {
+        Ok(Some(built.datasets.clone()))
+    }
 }
 
 /// The Dataset `pages` of a crawl reading `extraction`: keyed by `url`,

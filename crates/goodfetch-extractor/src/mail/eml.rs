@@ -1,6 +1,7 @@
 //! Bounded RFC 5322 / MIME `.eml` parser (`mailparse 0.19.0`; spec #4755,
 //! #4858; ADR 0119).
 
+use encoding_rs::Encoding;
 use goodfetch_encoding::sniff;
 use mailparse::body::Body;
 use mailparse::{DispositionType, MailHeaderMap, ParsedMail, parse_mail as raw_parse_mail};
@@ -23,6 +24,7 @@ pub(super) fn parse_eml_message(
     position: usize,
     message_origin: &str,
     envelope_from: Option<String>,
+    forced_encoding: Option<&'static Encoding>,
     budget: &mut ExpansionBudget,
 ) -> Result<ParsedMessage, ConvertError> {
     if bytes.is_empty() {
@@ -37,6 +39,7 @@ pub(super) fn parse_eml_message(
     let headers = extract_headers(&parsed);
     let mut state = EmlWalkState {
         message_origin,
+        forced_encoding,
         plain_parts: Vec::new(),
         html_parts: Vec::new(),
         attachments: Vec::new(),
@@ -60,6 +63,7 @@ pub(super) fn parse_eml_message(
 
 struct EmlWalkState<'a> {
     message_origin: &'a str,
+    forced_encoding: Option<&'static Encoding>,
     plain_parts: Vec<String>,
     html_parts: Vec<String>,
     attachments: Vec<MailAttachment>,
@@ -81,6 +85,9 @@ fn walk_mime_part(
     }
 
     let mime = part.ctype.mimetype.trim().to_ascii_lowercase();
+    if mime.starts_with("multipart/") {
+        return Ok(());
+    }
     let disposition = part.get_content_disposition();
     let declared_filename = extract_part_filename(part, &disposition.params);
     let is_explicit_attachment = disposition.disposition == DispositionType::Attachment;
@@ -93,7 +100,12 @@ fn walk_mime_part(
     if is_body_part {
         let decoded_bytes = decode_part_transfer_bytes(part, budget)?;
         let declared_charset = part.ctype.params.get("charset").map(String::as_str);
-        let decoded_text = decode_text_bytes_for(&decoded_bytes, &mime, None, declared_charset)?;
+        let decoded_text = decode_text_bytes_for(
+            &decoded_bytes,
+            &mime,
+            state.forced_encoding,
+            declared_charset,
+        )?;
         if mime == "text/plain" {
             state.plain_parts.push(decoded_text.text);
         } else {
@@ -225,6 +237,7 @@ fn decode_part_transfer_bytes_or_refuse(
     budget: &mut ExpansionBudget,
 ) -> Result<Result<Vec<u8>, (AttachmentRefusalReason, String)>, ConvertError> {
     let max_member = budget.limits().max_member_bytes;
+    let max_allowed = max_member.min(budget.remaining_bytes());
     let body = part.get_body_encoded();
 
     let decoded = match body {
@@ -232,10 +245,10 @@ fn decode_part_transfer_bytes_or_refuse(
             let raw_len = b64.get_raw().len();
             // Base64 expands 3 bytes to 4 bytes plus optional CRLF wrapping; cap raw input
             // before decoding so a giant invalid block cannot trigger huge allocation.
-            let max_encoded = max_member.saturating_mul(2).saturating_add(1024);
+            let max_encoded = max_allowed.saturating_mul(2).saturating_add(1024);
             if raw_len > max_encoded {
                 return Err(limit_exceeded_error(format!(
-                    "base64 MIME part ({raw_len} encoded bytes) exceeded per-member limit ({max_member} bytes)"
+                    "base64 MIME part ({raw_len} encoded bytes) exceeded remaining byte cap ({max_allowed} bytes)"
                 )));
             }
             match b64.get_decoded() {
@@ -250,10 +263,10 @@ fn decode_part_transfer_bytes_or_refuse(
         }
         Body::QuotedPrintable(qp) => {
             let raw_len = qp.get_raw().len();
-            let max_encoded = max_member.saturating_mul(3).saturating_add(1024);
+            let max_encoded = max_allowed.saturating_mul(3).saturating_add(1024);
             if raw_len > max_encoded {
                 return Err(limit_exceeded_error(format!(
-                    "quoted-printable MIME part ({raw_len} encoded bytes) exceeded per-member limit ({max_member} bytes)"
+                    "quoted-printable MIME part ({raw_len} encoded bytes) exceeded remaining byte cap ({max_allowed} bytes)"
                 )));
             }
             match qp.get_decoded() {
@@ -268,9 +281,9 @@ fn decode_part_transfer_bytes_or_refuse(
         }
         Body::SevenBit(raw) | Body::EightBit(raw) => {
             let slice = raw.get_raw();
-            if slice.len() > max_member {
+            if slice.len() > max_allowed {
                 return Err(limit_exceeded_error(format!(
-                    "MIME part ({} bytes) exceeded per-member limit ({max_member} bytes)",
+                    "MIME part ({} bytes) exceeded remaining byte cap ({max_allowed} bytes)",
                     slice.len()
                 )));
             }
@@ -278,9 +291,9 @@ fn decode_part_transfer_bytes_or_refuse(
         }
         Body::Binary(raw) => {
             let slice = raw.get_raw();
-            if slice.len() > max_member {
+            if slice.len() > max_allowed {
                 return Err(limit_exceeded_error(format!(
-                    "binary MIME part ({} bytes) exceeded per-member limit ({max_member} bytes)",
+                    "binary MIME part ({} bytes) exceeded remaining byte cap ({max_allowed} bytes)",
                     slice.len()
                 )));
             }

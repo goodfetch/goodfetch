@@ -22,6 +22,7 @@ mod msg;
 
 use std::fmt::Write as _;
 
+use encoding_rs::Encoding;
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_protocol::convert::{DocumentOmission, DocumentOmissionReason};
 
@@ -336,11 +337,19 @@ pub(crate) fn parse_mail(
     bytes: &[u8],
     format: MailFormat,
     origin: &str,
+    forced_encoding: Option<&'static Encoding>,
     budget: &mut ExpansionBudget,
     work: &CountedWork,
 ) -> Result<ParsedMailbox, ConvertError> {
     let mut depth_guard = budget.enter_depth()?;
-    parse_mail_within_depth(bytes, format, origin, &mut depth_guard, work)
+    parse_mail_within_depth(
+        bytes,
+        format,
+        origin,
+        forced_encoding,
+        &mut depth_guard,
+        work,
+    )
 }
 
 /// Parses an email container and invokes `on_attachment` for every attachment
@@ -351,6 +360,7 @@ pub(crate) fn parse_mail_with_dispatch<T, F>(
     bytes: &[u8],
     format: MailFormat,
     origin: &str,
+    forced_encoding: Option<&'static Encoding>,
     budget: &mut ExpansionBudget,
     work: &CountedWork,
     mut on_attachment: F,
@@ -359,7 +369,14 @@ where
     F: FnMut(&MailAttachment, &mut ExpansionBudget) -> Result<T, ConvertError>,
 {
     let mut depth_guard = budget.enter_depth()?;
-    let mailbox = parse_mail_within_depth(bytes, format, origin, &mut depth_guard, work)?;
+    let mailbox = parse_mail_within_depth(
+        bytes,
+        format,
+        origin,
+        forced_encoding,
+        &mut depth_guard,
+        work,
+    )?;
     let total_attachments = mailbox.messages.iter().map(|m| m.attachments.len()).sum();
     let mut dispatched = Vec::with_capacity(total_attachments);
     for message in &mailbox.messages {
@@ -378,16 +395,28 @@ fn parse_mail_within_depth(
     bytes: &[u8],
     format: MailFormat,
     origin: &str,
+    forced_encoding: Option<&'static Encoding>,
     budget: &mut ExpansionBudget,
     work: &CountedWork,
 ) -> Result<ParsedMailbox, ConvertError> {
     work.count(Row::PageDocumentParses);
     let messages = match format {
         MailFormat::Eml => vec![eml::parse_eml_message(
-            bytes, origin, 1, origin, None, budget,
+            bytes,
+            origin,
+            1,
+            origin,
+            None,
+            forced_encoding,
+            budget,
         )?],
-        MailFormat::Mbox => mbox::parse_mbox_messages(bytes, origin, budget)?,
-        MailFormat::Msg => vec![msg::parse_msg_message(bytes, origin, budget)?],
+        MailFormat::Mbox => mbox::parse_mbox_messages(bytes, origin, forced_encoding, budget)?,
+        MailFormat::Msg => vec![msg::parse_msg_message(
+            bytes,
+            origin,
+            forced_encoding,
+            budget,
+        )?],
     };
     Ok(ParsedMailbox {
         format,
@@ -519,5 +548,7 @@ fn write_message_markdown(out: &mut String, msg: &ParsedMessage) {
     }
 }
 
+#[cfg(test)]
+mod msg_tests;
 #[cfg(test)]
 mod tests;

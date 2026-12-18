@@ -92,6 +92,7 @@ fn decompress_outer_stream<R: Read>(
     let mut limited = reader.take(take_limit);
 
     if let Err(err) = limited.read_to_end(&mut out) {
+        budget.reserve_bytes(out.len())?;
         return Err(unreadable_document_error(format!(
             "failed to decompress {label} archive stream: {err}"
         )));
@@ -156,9 +157,10 @@ fn read_tar_entry<R: Read>(
     outer_already_charged: bool,
 ) -> Result<Option<ArchiveMember>, ConvertError> {
     let entry_type = entry.header().entry_type();
-    let declared_size = entry.header().size().map_err(|err| {
-        unreadable_document_error(format!("malformed TAR entry size field: {err}"))
-    })?;
+    if entry_type == EntryType::XGlobalHeader {
+        return Ok(None);
+    }
+    let declared_size = entry.size();
     let raw_path_bytes = entry.path_bytes().into_owned();
     let Ok(raw_name) = String::from_utf8(raw_path_bytes) else {
         *position += 1;

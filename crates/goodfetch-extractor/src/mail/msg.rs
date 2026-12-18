@@ -5,6 +5,7 @@
 use std::io::Cursor;
 
 use cfb::{CompoundFile, OpenOptions};
+use encoding_rs::Encoding;
 use goodfetch_encoding::sniff;
 
 use super::cfb_preflight::preflight_cfb;
@@ -28,11 +29,18 @@ const MAPI_PROP_ENTRY_LEN: usize = 16;
 const PROP_PREFIX: &str = "__substg1.0_";
 const ATTACH_STORAGE_PREFIX: &str = "__attach_version1.0_#";
 
+#[derive(Clone, Copy)]
+struct MsgTextEncoding<'a> {
+    codepage_label: Option<&'a str>,
+    forced: Option<&'static Encoding>,
+}
+
 /// Parses an Outlook `.msg` CFB container into message headers, plain/HTML
 /// bodies, and ordered attachments under `budget`.
 pub(super) fn parse_msg_message(
     bytes: &[u8],
     origin: &str,
+    forced_encoding: Option<&'static Encoding>,
     budget: &mut ExpansionBudget,
 ) -> Result<ParsedMessage, ConvertError> {
     preflight_cfb(bytes, budget.limits().max_entries)?;
@@ -44,27 +52,18 @@ pub(super) fn parse_msg_message(
 
     let (root_streams, attach_storages) = collect_root_mapi_entries(&comp, budget)?;
     let codepage_label = read_message_codepage(&mut comp, &root_streams, budget)?;
-    let headers = read_msg_headers(&mut comp, &root_streams, codepage_label, budget)?;
-    let plain_body = read_string_prop(
-        &mut comp,
-        "/",
-        &root_streams,
-        "1000",
+    let encoding = MsgTextEncoding {
         codepage_label,
-        budget,
-    )?;
-    let html_body = read_html_prop(&mut comp, &root_streams, codepage_label, budget)?;
+        forced: forced_encoding,
+    };
+    let headers = read_msg_headers(&mut comp, &root_streams, encoding, budget)?;
+    let plain_body = read_string_prop(&mut comp, "/", &root_streams, "1000", encoding, budget)?;
+    let html_body = read_html_prop(&mut comp, &root_streams, encoding, budget)?;
 
     let mut attachments = Vec::with_capacity(attach_storages.len());
     for (idx, storage_name) in attach_storages.into_iter().enumerate() {
-        let att = parse_msg_attachment(
-            &mut comp,
-            origin,
-            idx + 1,
-            &storage_name,
-            codepage_label,
-            budget,
-        )?;
+        let att =
+            parse_msg_attachment(&mut comp, origin, idx + 1, &storage_name, encoding, budget)?;
         attachments.push(att);
     }
 
@@ -83,32 +82,23 @@ pub(super) fn parse_msg_message(
 fn read_msg_headers(
     comp: &mut CompoundFile<Cursor<&[u8]>>,
     root_streams: &[String],
-    codepage_label: Option<&str>,
+    encoding: MsgTextEncoding<'_>,
     budget: &mut ExpansionBudget,
 ) -> Result<MessageHeaders, ConvertError> {
-    let subject = read_string_prop(comp, "/", root_streams, "0037", codepage_label, budget)?;
-    let sender_name = read_string_prop(comp, "/", root_streams, "0C1A", codepage_label, budget)?;
-    let sender_email = read_string_prop(comp, "/", root_streams, "0C1F", codepage_label, budget)?
-        .or(read_string_prop(
-            comp,
-            "/",
-            root_streams,
-            "5D01",
-            codepage_label,
-            budget,
-        )?)
-        .or(read_string_prop(
-            comp,
-            "/",
-            root_streams,
-            "0065",
-            codepage_label,
-            budget,
-        )?);
+    let subject = read_string_prop(comp, "/", root_streams, "0037", encoding, budget)?;
+    let sender_name = read_string_prop(comp, "/", root_streams, "0C1A", encoding, budget)?;
+    let sender_email = read_first_string_prop(
+        comp,
+        "/",
+        root_streams,
+        &["0C1F", "5D01", "0065"],
+        encoding,
+        budget,
+    )?;
     let from = format_sender(sender_name, sender_email);
-    let to = read_string_prop(comp, "/", root_streams, "0E04", codepage_label, budget)?;
-    let cc = read_string_prop(comp, "/", root_streams, "0E03", codepage_label, budget)?;
-    let message_id = read_string_prop(comp, "/", root_streams, "1035", codepage_label, budget)?;
+    let to = read_string_prop(comp, "/", root_streams, "0E04", encoding, budget)?;
+    let cc = read_string_prop(comp, "/", root_streams, "0E03", encoding, budget)?;
+    let message_id = read_string_prop(comp, "/", root_streams, "1035", encoding, budget)?;
     Ok(MessageHeaders {
         subject,
         from,
@@ -215,7 +205,7 @@ fn parse_msg_attachment(
     message_origin: &str,
     position: usize,
     storage_name: &str,
-    codepage_label: Option<&str>,
+    encoding: MsgTextEncoding<'_>,
     budget: &mut ExpansionBudget,
 ) -> Result<MailAttachment, ConvertError> {
     let storage_path = format!("/{storage_name}");
@@ -223,16 +213,8 @@ fn parse_msg_attachment(
         collect_attachment_children(comp, &storage_path, storage_name, budget)?;
 
     let prefix = format!("{storage_path}/");
-    let raw_filename =
-        read_attachment_filename(comp, &prefix, &child_streams, codepage_label, budget)?;
-    let mime_tag = read_string_prop(
-        comp,
-        &prefix,
-        &child_streams,
-        "370E",
-        codepage_label,
-        budget,
-    )?;
+    let raw_filename = read_attachment_filename(comp, &prefix, &child_streams, encoding, budget)?;
+    let mime_tag = read_string_prop(comp, &prefix, &child_streams, "370E", encoding, budget)?;
 
     let normalized_filename = match raw_filename.as_deref() {
         Some(raw) => match sanitize_archive_path(raw) {
@@ -328,27 +310,16 @@ fn read_attachment_filename(
     comp: &mut CompoundFile<Cursor<&[u8]>>,
     prefix: &str,
     child_streams: &[String],
-    codepage_label: Option<&str>,
+    encoding: MsgTextEncoding<'_>,
     budget: &mut ExpansionBudget,
 ) -> Result<Option<String>, ConvertError> {
-    Ok(
-        read_string_prop(comp, prefix, child_streams, "3707", codepage_label, budget)?
-            .or(read_string_prop(
-                comp,
-                prefix,
-                child_streams,
-                "3704",
-                codepage_label,
-                budget,
-            )?)
-            .or(read_string_prop(
-                comp,
-                prefix,
-                child_streams,
-                "3001",
-                codepage_label,
-                budget,
-            )?),
+    read_first_string_prop(
+        comp,
+        prefix,
+        child_streams,
+        &["3707", "3704", "3001"],
+        encoding,
+        budget,
     )
 }
 
@@ -380,12 +351,28 @@ fn refused_msg_attachment(
     }
 }
 
+fn read_first_string_prop(
+    comp: &mut CompoundFile<Cursor<&[u8]>>,
+    prefix: &str,
+    streams: &[String],
+    prop_ids: &[&str],
+    encoding: MsgTextEncoding<'_>,
+    budget: &mut ExpansionBudget,
+) -> Result<Option<String>, ConvertError> {
+    for &prop_id in prop_ids {
+        if let Some(value) = read_string_prop(comp, prefix, streams, prop_id, encoding, budget)? {
+            return Ok(Some(value));
+        }
+    }
+    Ok(None)
+}
+
 fn read_string_prop(
     comp: &mut CompoundFile<Cursor<&[u8]>>,
     prefix: &str,
     streams: &[String],
     prop_id_hex: &str,
-    codepage_label: Option<&str>,
+    encoding: MsgTextEncoding<'_>,
     budget: &mut ExpansionBudget,
 ) -> Result<Option<String>, ConvertError> {
     if let Some(unicode_stream) = find_prop_stream(streams, prop_id_hex, "001F") {
@@ -396,7 +383,7 @@ fn read_string_prop(
     if let Some(ansi_stream) = find_prop_stream(streams, prop_id_hex, "001E") {
         let raw = read_cfb_stream_bounded(comp, &format!("{prefix}{ansi_stream}"), budget)?;
         let trimmed = strip_trailing_nul_bytes(&raw);
-        let decoded = decode_text_bytes(trimmed, None, codepage_label)?;
+        let decoded = decode_text_bytes(trimmed, encoding.forced, encoding.codepage_label)?;
         return Ok((!decoded.text.is_empty()).then_some(decoded.text));
     }
     Ok(None)
@@ -405,16 +392,21 @@ fn read_string_prop(
 fn read_html_prop(
     comp: &mut CompoundFile<Cursor<&[u8]>>,
     streams: &[String],
-    codepage_label: Option<&str>,
+    encoding: MsgTextEncoding<'_>,
     budget: &mut ExpansionBudget,
 ) -> Result<Option<String>, ConvertError> {
     if let Some(bin_stream) = find_prop_stream(streams, "1013", "0102") {
         let raw = read_cfb_stream_bounded(comp, &format!("/{bin_stream}"), budget)?;
         let trimmed = strip_trailing_nul_bytes(&raw);
-        let decoded = decode_text_bytes_for(trimmed, "text/html", None, codepage_label)?;
+        let decoded = decode_text_bytes_for(
+            trimmed,
+            "text/html",
+            encoding.forced,
+            encoding.codepage_label,
+        )?;
         return Ok((!decoded.text.is_empty()).then_some(decoded.text));
     }
-    read_string_prop(comp, "/", streams, "1013", codepage_label, budget)
+    read_string_prop(comp, "/", streams, "1013", encoding, budget)
 }
 
 fn find_prop_stream<'a>(

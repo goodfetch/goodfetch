@@ -46,11 +46,17 @@ pub(super) fn preflight_cfb(bytes: &[u8], max_entries: usize) -> Result<(), Conv
     let dir_sectors = walk_validated_chain(header.first_dir_sector, &fat, header.total_sectors)?;
     verify_directory_tree(bytes, &header, &dir_sectors, max_entries)?;
 
-    if header.num_minifat_sectors > 0 && header.first_minifat_sector != END_OF_CHAIN {
+    if header.first_minifat_sector != END_OF_CHAIN {
         let minifat_sectors =
             walk_validated_chain(header.first_minifat_sector, &fat, header.total_sectors)?;
         let minifat = read_fat_table(bytes, &header, &minifat_sectors)?;
         verify_acyclic_table(&minifat, minifat.len(), "MiniFAT")?;
+        if header.num_minifat_sectors == 0 {
+            return Err(unreadable_document_error(
+                "CFB header declares 0 MiniFAT sectors but has a non-empty MiniFAT chain"
+                    .to_owned(),
+            ));
+        }
     }
 
     Ok(())
@@ -109,16 +115,23 @@ fn parse_cfb_header(bytes: &[u8]) -> Result<CfbHeaderInfo, ConvertError> {
 
 fn collect_fat_sectors(bytes: &[u8], header: &CfbHeaderInfo) -> Result<Vec<u32>, ConvertError> {
     let mut fat_sectors = Vec::new();
+    let mut seen_fat = vec![false; header.total_sectors];
     for i in 0..CFB_HEADER_DIFAT_COUNT {
         let sector = read_u32_le(bytes, 76 + i * 4);
         if sector == FREE_SECTOR || sector == END_OF_CHAIN {
             continue;
         }
-        validate_sector_id(sector, header.total_sectors, "header DIFAT")?;
+        let idx = validate_sector_id(sector, header.total_sectors, "header DIFAT")?;
+        if seen_fat[idx] {
+            return Err(unreadable_document_error(format!(
+                "CFB header DIFAT lists duplicate FAT sector {sector}"
+            )));
+        }
+        seen_fat[idx] = true;
         fat_sectors.push(sector);
     }
 
-    if header.num_difat_sectors == 0 || header.first_difat_sector == END_OF_CHAIN {
+    if header.first_difat_sector == END_OF_CHAIN || header.first_difat_sector == FREE_SECTOR {
         return Ok(fat_sectors);
     }
 
@@ -146,7 +159,13 @@ fn collect_fat_sectors(bytes: &[u8], header: &CfbHeaderInfo) -> Result<Vec<u32>,
         for slot in 0..entries_per_difat {
             let fat_sec = read_u32_le(slice, slot * 4);
             if fat_sec != FREE_SECTOR && fat_sec != END_OF_CHAIN {
-                validate_sector_id(fat_sec, header.total_sectors, "DIFAT entry")?;
+                let fat_idx = validate_sector_id(fat_sec, header.total_sectors, "DIFAT entry")?;
+                if seen_fat[fat_idx] {
+                    return Err(unreadable_document_error(format!(
+                        "CFB DIFAT lists duplicate FAT sector {fat_sec}"
+                    )));
+                }
+                seen_fat[fat_idx] = true;
                 fat_sectors.push(fat_sec);
             }
         }

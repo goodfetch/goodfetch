@@ -1,6 +1,8 @@
 //! Bounded `.mbox` mailbox parser with strict `From ` envelope framing
 //! (spec #4755, #4858).
 
+use encoding_rs::Encoding;
+
 use super::ParsedMessage;
 use super::eml::parse_eml_message;
 use crate::bounded_io::{
@@ -14,6 +16,7 @@ use crate::convert_error::ConvertError;
 pub(super) fn parse_mbox_messages(
     bytes: &[u8],
     parent: &str,
+    forced_encoding: Option<&'static Encoding>,
     budget: &mut ExpansionBudget,
 ) -> Result<Vec<ParsedMessage>, ConvertError> {
     let frames = split_mbox_frames(bytes, budget.limits().max_entries)?;
@@ -48,6 +51,7 @@ pub(super) fn parse_mbox_messages(
             position,
             &msg_origin,
             Some(frame.envelope),
+            forced_encoding,
             budget,
         )?;
         messages.push(parsed);

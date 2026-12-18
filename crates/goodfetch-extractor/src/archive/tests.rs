@@ -705,3 +705,80 @@ fn entry_count_and_nested_depth_and_shared_budget_limits_fail_closed() {
     );
     assert_eq!(ok_budget.depth(), 0);
 }
+
+#[test]
+fn tar_supports_pax_size_skips_xglobal_header_and_charges_partial_decompression_error() {
+    let payload = b"pax extended size payload";
+    let pax_record = format!("size={}\n", payload.len());
+    let pax_len = pax_record.len() + format!("{}", pax_record.len() + 2).len() + 1;
+    let pax_body = format!("{pax_len} {pax_record}");
+
+    let tar_bytes = make_tar_bytes(|builder| {
+        let mut global = TarHeader::new_ustar();
+        global.set_entry_type(EntryType::XGlobalHeader);
+        let comment = b"52 comment=git-archive-metadata-0123456789abcdef\n";
+        global.set_size(comment.len() as u64);
+        global.set_mode(0o644);
+        append_tar_raw_entry(builder, global, "pax_global_header", comment);
+
+        let mut xhdr = TarHeader::new_ustar();
+        xhdr.set_entry_type(EntryType::XHeader);
+        xhdr.set_size(pax_body.len() as u64);
+        xhdr.set_mode(0o644);
+        append_tar_raw_entry(builder, xhdr, "PaxHeaders/doc.txt", pax_body.as_bytes());
+
+        // Write raw file header with octal size = 0; `tar::Entry::size()` resolves PAX `size=`.
+        let mut file_hdr = TarHeader::new_ustar();
+        file_hdr.set_entry_type(EntryType::Regular);
+        file_hdr.set_size(0);
+        file_hdr.set_mode(0o644);
+        append_tar_raw_entry(builder, file_hdr, "doc.txt", &[]);
+        // Append the actual file payload + 512-byte padding directly into the tar stream.
+        let inner = builder.get_mut();
+        inner.extend_from_slice(payload);
+        let pad = (512 - (payload.len() % 512)) % 512;
+        inner.extend(std::iter::repeat_n(0u8, pad));
+    });
+
+    let work = CountedWork::default();
+    let mut budget = ExpansionBudget::new(ExpansionLimits::default(), tar_bytes.len());
+    let parsed = parse_archive(
+        &tar_bytes,
+        ArchiveFormat::Tar,
+        "pax.tar",
+        &mut budget,
+        &work,
+    )
+    .expect("PAX size and XGlobalHeader must parse cleanly");
+    assert_eq!(parsed.members.len(), 1);
+    assert_eq!(parsed.members[0].position, 1);
+    assert_eq!(
+        parsed.members[0].extracted_bytes(),
+        Some(payload.as_slice())
+    );
+
+    // Truncated `.tar.gz` stream charges partial decompressed bytes on error.
+    let big_tar = make_tar_bytes(|b| append_tar_file(b, "data.bin", &vec![b'Q'; 4096]));
+    let mut truncated_gz = gzip_compress(&big_tar);
+    truncated_gz.truncate(truncated_gz.len().saturating_sub(4));
+    let mut err_budget = ExpansionBudget::new(ExpansionLimits::default(), truncated_gz.len());
+    let err = parse_archive(
+        &truncated_gz,
+        ArchiveFormat::TarGz,
+        "trunc.tar.gz",
+        &mut err_budget,
+        &work,
+    )
+    .expect_err("truncated tar.gz must fail");
+    assert!(matches!(
+        err,
+        ConvertError::Invalid {
+            reason: ConvertInvalidReason::UnreadableDocument,
+            ..
+        }
+    ));
+    assert!(
+        err_budget.bytes_used() > 0,
+        "partial decompressed bytes must be charged on decompression error"
+    );
+}

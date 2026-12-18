@@ -14,9 +14,10 @@
 #                 compares, writing the table to the job's summary page and
 #                 the figures beside the JUnit files, which the results store
 #                 keeps for the drift check. Keeps the working tree clean during
-#                 `xtask perf run` so commit-cache persistence works, then
-#                 strips duplicate size-limit/protocol entries on `shard > 1`
-#                 so shard 1 remains authoritative.
+#                 `xtask perf run` so commit-cache persistence works. Secondary
+#                 shards (`shard > 1`) set `GOODFETCH_PERF_SKIP_AUX=1` so shard
+#                 1 remains sole owner of `size-limit` (`brotli`) and `protocol`
+#                 (`wire-bytes`) preparation and measurement.
 set -euo pipefail
 
 part=${1:?usage: ci/release/perf.sh build|pull-request|run}
@@ -30,6 +31,12 @@ perf_shards=${PERF_SHARDS:-1}
 if ! [[ "$perf_shard" =~ ^[1-9][0-9]*$ && "$perf_shards" =~ ^[1-9][0-9]*$ ]] || ((perf_shard > perf_shards)); then
   echo "error: invalid PERF_SHARD=$perf_shard PERF_SHARDS=$perf_shards (expected 1 <= PERF_SHARD <= PERF_SHARDS)" >&2
   exit 2
+fi
+
+# Secondary shards measure only their assigned gungraun crates; shard 1 owns
+# size-limit (`brotli`) and protocol (`wire-bytes`) preparation and reporting.
+if ((perf_shard > 1)); then
+  export GOODFETCH_PERF_SKIP_AUX="${GOODFETCH_PERF_SKIP_AUX:-1}"
 fi
 
 empty_shard_marker="target/perf/empty-shard"

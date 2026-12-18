@@ -2904,7 +2904,7 @@ tier = "telemetry"
 runs_at = "perf"
 scaling = "marginal_slope"
 contract = { max = 1.1, text = "≤ 1.10 (re-pinned post-#4662/#4663/#4664 baseline, then each release tag), or a figure's `[[accepted]]` value in `ci/perf-reference.toml` (+5 % `budget::INCREASE_PERCENT` for benchmark figures, exact for non-benchmark entries); follows `budget::GATING` / `--gating` while `drift-reference-not-measured` always fails and `drift-reference-acceptance-unneeded` is informational (ADR 0140, notes of 2026-11-13, 2026-12-09, and #4729)" }
-today = { note = "pinned at `3b5471df0d`, post-#4662/#4663/#4664 baseline (`ci/perf-reference.toml`, #4729)" }
+today = { note = "pinned at `f3b27999de`, post-PR #5080 baseline (`ci/perf-reference.toml`, owner Option A approval 2026-12-18)" }
 tolerance = 0
 benchmark = "xtask perf"
 checked_by = "`just perf`"

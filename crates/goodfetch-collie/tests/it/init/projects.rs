@@ -219,6 +219,7 @@ fn the_python_starter_builds_tests_itself_and_reads_a_page() {
     );
     let cache = the_users("uv", &["cache", "dir"]);
     let pythons = the_users("uv", &["python", "dir"]);
+    let uv_python = std::env::var_os("UV_PYTHON").filter(|value| !value.is_empty());
     let uv = |args: &[&str]| {
         let mut command = project.command("uv");
         command
@@ -226,6 +227,9 @@ fn the_python_starter_builds_tests_itself_and_reads_a_page() {
             .env("UV_CACHE_DIR", &cache)
             .env("UV_PYTHON_INSTALL_DIR", &pythons)
             .env("UV_PYTHON_DOWNLOADS", "never");
+        if let Some(python) = &uv_python {
+            command.env("UV_PYTHON", python);
+        }
         command
     };
 

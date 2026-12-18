@@ -1,5 +1,7 @@
 //! The nftables ruleset a job's VM loads to deny outbound traffic (ADR 0043).
-//! It accepts loopback, replies, the VM's own link upkeep (DHCP, IPv6
+//! It accepts loopback, intra-host ephemeral bench veth links (`gfh-*` into
+//! `10.201.0.0/16`, `goodfetch-bench/src/network/veth_ifb.rs`), replies, the
+//! VM's own link upkeep (DHCP, IPv6
 //! neighbor discovery, and the multicast listener reports the kernel sends
 //! when an interface comes up, which never leave the link) and the job's
 //! allowed endpoints at the addresses resolved before the deny. Anything else
@@ -115,6 +117,7 @@ pub(crate) fn rules(root: &Path, job: &JobKey, resolved: &Path, uid: Uid) -> Res
         "\tchain output {{\n\
          \t\ttype filter hook output priority filter; policy accept;\n\
          \t\toifname \"lo\" accept\n\
+         \t\toifname \"gfh-*\" ip daddr 10.201.0.0/16 accept\n\
          \t\tct state established,related accept\n\
          \t\tudp sport 68 udp dport 67 accept\n\
          \t\ticmpv6 type {{ nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert, mld-listener-report, mld-listener-done, mld2-listener-report }} accept\n\
@@ -139,8 +142,7 @@ pub(crate) fn rules(root: &Path, job: &JobKey, resolved: &Path, uid: Uid) -> Res
 mod tests {
     use super::*;
 
-    #[test]
-    fn output_chain_accepts_link_local_igmpv3_membership_reports_beside_mldv2() {
+    fn render_empty_arm64_rules() -> String {
         let dir = tempfile::tempdir().unwrap();
         let egress_dir = dir.path().join("ci/egress");
         std::fs::create_dir_all(&egress_dir).unwrap();
@@ -152,8 +154,12 @@ mod tests {
         let resolved = dir.path().join("resolved.txt");
         std::fs::write(&resolved, "").unwrap();
         let job = JobKey::try_from("release-suite.yml#linux-arm64".to_owned()).unwrap();
+        rules(dir.path(), &job, &resolved, Uid(1001)).unwrap()
+    }
 
-        let rendered = rules(dir.path(), &job, &resolved, Uid(1001)).unwrap();
+    #[test]
+    fn output_chain_accepts_link_local_igmpv3_membership_reports_beside_mldv2() {
+        let rendered = render_empty_arm64_rules();
 
         let mld = rendered
             .find("mld2-listener-report")
@@ -167,6 +173,25 @@ mod tests {
         assert!(
             mld < igmp && igmp < skuid,
             "IGMPv3 rule must sit beside MLDv2 before meta skuid reject:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn output_chain_accepts_bench_veth_subnet_beside_loopback() {
+        let rendered = render_empty_arm64_rules();
+
+        let lo = rendered
+            .find("oifname \"lo\" accept")
+            .expect("rules include loopback accept");
+        let veth = rendered
+            .find("oifname \"gfh-*\" ip daddr 10.201.0.0/16 accept")
+            .expect("rules include local bench veth accept");
+        let skuid = rendered
+            .find("meta skuid != 1001")
+            .expect("rules include non-job uid reject");
+        assert!(
+            lo < veth && veth < skuid,
+            "bench veth rule must sit beside loopback before meta skuid reject:\n{rendered}"
         );
     }
 }

@@ -24,16 +24,23 @@ const TEST_UNSHARE: &str = "/usr/local/libexec/goodfetch-test-tools/unshare";
 
 /// Mounts the tmpfs over the folder `$1` of `$2` bytes, its files copied in
 /// first, keeping its subfolder `$3`, unless empty, on the folder's own
-/// filesystem through a bind mount moved back over it, then runs the rest of
-/// the arguments.
+/// filesystem through a bind mount re-bound back over it, then runs the rest
+/// of the arguments.
+///
+/// Marks `/` recursively private inside the child mount namespace and uses
+/// `mount --bind` + `umount` rather than `mount --move` so it works inside
+/// `ip netns exec` (where `/` is `MS_SLAVE | MS_REC`, causing `mount --move`
+/// to fail with `EINVAL`).
 const MOUNT: &str = "set -e; folder=\"$1\"; size=\"$2\"; kept=\"$3\"; shift 3; \
+    mount --make-rprivate /; \
     if [ -n \"$kept\" ]; then mkdir -p \"$folder/$kept\" \"$folder.kept\"; \
     mount --bind \"$folder/$kept\" \"$folder.kept\"; fi; \
     cp -a \"$folder\" \"$folder.seed\"; \
     mount -t tmpfs -o \"size=$size\" tmpfs \"$folder\"; \
     cp -a \"$folder.seed/.\" \"$folder\"; rm -rf \"$folder.seed\"; \
     if [ -n \"$kept\" ]; then mkdir -p \"$folder/$kept\"; \
-    mount --move \"$folder.kept\" \"$folder/$kept\"; rmdir \"$folder.kept\"; fi; \
+    mount --bind \"$folder.kept\" \"$folder/$kept\"; umount \"$folder.kept\"; \
+    rmdir \"$folder.kept\"; fi; \
     exec \"$@\"";
 
 /// Mounts an empty read-only tmpfs over the folder `$1`, then runs the rest

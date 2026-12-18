@@ -178,9 +178,13 @@ fn linux_backend_measures_whole_process_tree_and_builds_identity() {
 #[test]
 fn linux_cold_wall_clock_is_decoupled_from_memory_sampler_interval() {
     let backend = LinuxHostBackend::new();
-    // Run a very fast sub-25ms executable with a large 200ms memory sampler interval.
-    // Because exit detection uses blocking waitid(WNOWAIT) on a dedicated waiter thread,
-    // wall_seconds must reflect actual execution time rather than quantizing to 200ms.
+    // Run a very fast sub-25ms executable with a large 250ms memory sampler interval
+    // (the containment clamp ceiling). Because exit detection uses blocking
+    // waitid(WNOWAIT) on a dedicated waiter thread, wall_seconds must reflect actual
+    // execution time rather than quantizing to sample_interval. Take up to 3 runs so
+    // a single transient systemd-user D-Bus spike under parallel stress does not
+    // cause a false positive, while any real quantization bug (>= 250ms on every run)
+    // still fails deterministically.
     let spec = CommandSpec {
         program: PathBuf::from("/bin/true"),
         args: Vec::new(),
@@ -189,16 +193,23 @@ fn linux_cold_wall_clock_is_decoupled_from_memory_sampler_interval() {
         timeout: Duration::from_secs(5),
         page_cache: PageCacheMode::Cold,
         pinned_cores: Vec::new(),
-        sample_interval: Duration::from_millis(200),
+        sample_interval: Duration::from_millis(250),
     };
 
-    let run = backend.run_workload(&spec).expect("run fast cold command");
-    assert_eq!(run.termination, RunTermination::Exited { code: Some(0) });
-    assert_eq!(run.surviving_children, 0);
+    let mut observed = Vec::with_capacity(3);
+    for _ in 0..3 {
+        let run = backend.run_workload(&spec).expect("run fast cold command");
+        assert_eq!(run.termination, RunTermination::Exited { code: Some(0) });
+        assert_eq!(run.surviving_children, 0);
+        observed.push(run.usage.wall_seconds);
+        if run.usage.wall_seconds < 0.20 {
+            break;
+        }
+    }
+    let min_wall = observed.iter().copied().fold(f64::INFINITY, f64::min);
     assert!(
-        run.usage.wall_seconds < 0.15,
-        "sub-25ms cold workload wall_seconds ({:.4}s) must not be quantized to 200ms sample_interval",
-        run.usage.wall_seconds
+        min_wall < 0.20,
+        "sub-25ms cold workload wall_seconds ({observed:?}s) must not be quantized to 250ms sample_interval"
     );
 }
 

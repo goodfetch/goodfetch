@@ -465,6 +465,60 @@ fn metadata_and_contacts_are_asked_for_with_true_alone(#[case] value: Value) {
     }),
     true
 )]
+#[case::non_paginated_document_markdown_and_tables_without_pages(
+    json!({ "markdown": true, "tables": true }),
+    json!({
+        "url": "https://a.test/feed.csv",
+        "base_url": "https://a.test/feed.csv",
+        "markdown": "| id | name |\n| --- | --- |\n| 1 | A |",
+        "tables": [{ "caption": null, "header_rows": [["id", "name"]], "body_rows": [["1", "A"]] }],
+        "text_status": "present",
+    }),
+    true
+)]
+#[case::non_paginated_document_tables_only_without_pages(
+    json!({ "tables": true }),
+    json!({
+        "url": "https://a.test/feed.csv",
+        "base_url": "https://a.test/feed.csv",
+        "tables": [{ "caption": null, "header_rows": [["id"]], "body_rows": [["1"]] }],
+        "text_status": "present",
+    }),
+    true
+)]
+#[case::non_paginated_document_rejects_fabricated_main_content(
+    json!({ "markdown": true, "tables": true }),
+    json!({
+        "url": "https://a.test/feed.csv",
+        "base_url": "https://a.test/feed.csv",
+        "main_content": "found",
+        "markdown": "| id |\n| --- |\n| 1 |",
+        "tables": [{ "caption": null, "header_rows": [["id"]], "body_rows": [["1"]] }],
+        "text_status": "present",
+    }),
+    false
+)]
+#[case::non_paginated_tables_only_rejects_fabricated_main_content(
+    json!({ "tables": true }),
+    json!({
+        "url": "https://a.test/feed.csv",
+        "base_url": "https://a.test/feed.csv",
+        "main_content": "found",
+        "tables": [{ "caption": null, "header_rows": [["id"]], "body_rows": [["1"]] }],
+        "text_status": "present",
+    }),
+    false
+)]
+#[case::per_page_markdown_still_requires_pages(
+    json!({ "markdown": true, "per_page_markdown": true }),
+    json!({
+        "url": "https://a.test/report.pdf",
+        "base_url": "https://a.test/report.pdf",
+        "markdown": "# Report",
+        "text_status": "present",
+    }),
+    false
+)]
 fn the_schema_of_pdf_compatible_requests_accepts_pdf_records_without_fabricating_main_content(
     #[case] req: Value,
     #[case] result: Value,

@@ -853,6 +853,36 @@ pub const CRAWL_CONTENT_TYPES: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
+/// `crawl.feed_dataset` (spec #4755, #4857).
+pub const CRAWL_FEED_DATASET: Setting = Setting {
+    name: "crawl.feed_dataset",
+    description: "The declared Dataset into which a crawl's Label stages one Record per logical CSV/TSV row or selected XML feed node for responses whose media type is a selected feed type: unset (`null`) by default, staging nothing. Never names `pages`, preserving the ordinary URL-keyed `pages` Dataset and parent observation. Each staged Record carries `parent_url`, `source_order`, `occurrence_index`, `fields`, and (for XML) `node_path`, committing atomically with its attempt.",
+    kind: ValueKind::Text,
+    default: null,
+    clearable: true,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `crawl.feed_node_selector` (spec #4755, #4857).
+pub const CRAWL_FEED_NODE_SELECTOR: Setting = Setting {
+    name: "crawl.feed_node_selector",
+    description: "Optional XML element name (such as `item`) or root-to-node path (such as `/catalog/products/product`) selecting which XML nodes stage Records into `crawl.feed_dataset`: unset (`null`) by default for automatic feed-item detection.",
+    kind: ValueKind::Text,
+    default: null,
+    clearable: true,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// `crawl.retry.max` (ADR 0093).
 pub const CRAWL_RETRY_MAX: Setting = Setting {
     name: "crawl.retry.max",
@@ -1160,6 +1190,10 @@ fn yes() -> Value {
     Value::Bool(true)
 }
 
+fn null() -> Value {
+    Value::Null
+}
+
 /// `goodfetch.work_item.leased`: the crawls' work items whose attempt runs
 /// (ADR 0050).
 pub const WORK_ITEM_LEASED: Metric = Metric {
@@ -1319,6 +1353,8 @@ pub const ENTRIES: Entries = Entries {
         TIMEOUT_HANDLER,
         CRAWL_HANDLE_STATUSES,
         CRAWL_CONTENT_TYPES,
+        CRAWL_FEED_DATASET,
+        CRAWL_FEED_NODE_SELECTOR,
         CRAWL_RETRY_MAX,
         CRAWL_RETRY_HANDLER_FAILED,
         CRAWL_RETRY_ENGINE_PANICKED,

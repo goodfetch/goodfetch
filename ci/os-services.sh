@@ -156,7 +156,14 @@ setup_memory_scopes() {
     printf '[Service]\nDelegate=cpu cpuset io memory pids\n' |
       as_root tee /etc/systemd/system/user@.service.d/goodfetch-delegate.conf >/dev/null
     as_root systemctl daemon-reload
-    as_root systemctl restart "user@$uid.service"
+    if ! as_root systemctl restart "user@$uid.service"; then
+      echo "::warning::systemctl restart user@$uid.service failed; continuing without delegated scope limits"
+      if ! as_root systemctl is-active --quiet "user@$uid.service"; then
+        as_root rm -f /etc/systemd/system/user@.service.d/goodfetch-delegate.conf
+        as_root systemctl daemon-reload || true
+        as_root systemctl start "user@$uid.service" || true
+      fi
+    fi
     probe=$(scope_memory_limit)
   fi
   echo "A user scope limited to 64 MiB and CPU 0 reads:"

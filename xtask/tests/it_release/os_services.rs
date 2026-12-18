@@ -361,3 +361,108 @@ esac
         );
     }
 }
+
+/// On GitHub-hosted Ubuntu 22.04 runners, `systemctl restart user@$uid.service`
+/// after writing the `cpuset` delegation drop-in can fail with exit 1.
+/// `setup_memory_scopes` must warn rather than aborting `os-services.sh setup`,
+/// and if the user manager was left inactive it must remove the drop-in and
+/// bring `user@$uid.service` back up so `xtask os-services check` still runs.
+#[cfg(target_os = "linux")]
+#[test]
+fn setup_memory_scopes_tolerates_user_manager_restart_failure_on_hosted_runner() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let workspace = Workspace::from_fixture("empty");
+    let stand_in = workspace.path().join("stand-in");
+    std::fs::create_dir_all(&stand_in).unwrap();
+    let call_log = workspace.path().join("calls.log");
+
+    let systemd_run = stand_in.join("systemd-run");
+    std::fs::write(
+        &systemd_run,
+        "#!/bin/sh\necho 'cgroup /user.slice/user-1001.slice/user@1001.service/app.slice/run-r1.scope'\necho 'memory.max 67108864'\necho 'cpuset.cpus '\necho 'controllers memory pids'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&systemd_run, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let systemctl = stand_in.join("systemctl");
+    std::fs::write(
+        &systemctl,
+        format!(
+            r#"#!/bin/sh
+printf 'systemctl %s\n' "$*" >>"{}"
+case "$1" in
+  restart)
+    echo "Job for user@1001.service failed." >&2
+    exit 1
+    ;;
+  is-active)
+    exit 3
+    ;;
+  daemon-reload|start)
+    exit 0
+    ;;
+  *)
+    echo "unexpected systemctl args: $*" >&2
+    exit 2
+    ;;
+esac
+"#,
+            call_log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let script_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ci/os-services.sh");
+    let script_text = std::fs::read_to_string(&script_path).unwrap();
+    let funcs_end = script_text
+        .find("\nsetup_linux() {")
+        .expect("setup_linux() in ci/os-services.sh");
+    let funcs_only = &script_text[..funcs_end];
+    let harness = workspace.path().join("harness.sh");
+    std::fs::write(
+        &harness,
+        format!(
+            r#"{funcs_only}
+as_root() {{
+  case "$1" in
+    systemctl) "$@" ;;
+    mkdir|rm) printf '%s\n' "$*" >>"{log}" ;;
+    tee) printf '%s\n' "$*" >>"{log}"; cat >/dev/null ;;
+    *) echo "unexpected as_root call: $*" >&2; exit 2 ;;
+  esac
+}}
+setup_memory_scopes
+"#,
+            log = call_log.display()
+        ),
+    )
+    .unwrap();
+
+    let output = workspace
+        .command("bash")
+        .arg(&harness)
+        .env("PATH", format!("{}:/usr/bin:/bin", stand_in.display()))
+        .env("RUNNER_ENVIRONMENT", "github-hosted")
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "setup_memory_scopes must not fail when user manager restart exits 1:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("::warning::"),
+        "expected ::warning:: when restart fails, got:\n{stdout}"
+    );
+    let calls = std::fs::read_to_string(&call_log).unwrap();
+    assert!(
+        calls.contains("systemctl restart user@")
+            && calls.contains("rm -f /etc/systemd/system/user@.service.d/goodfetch-delegate.conf")
+            && calls.contains("systemctl start user@"),
+        "expected rollback of drop-in and restart recovery when manager is inactive, got:\n{calls}"
+    );
+}

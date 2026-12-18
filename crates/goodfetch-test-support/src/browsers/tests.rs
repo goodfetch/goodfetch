@@ -7,6 +7,7 @@ use crate::variables::Variables;
 
 use super::{
     BrowserCacheError, build_copy, chrome_for_testing_at_with, distribution_chromium_executable_in,
+    linux_host_is_glibc_from_ldd, linux_x64_platform_folder,
 };
 
 const PLATFORM: &str = "chrome-linux64";
@@ -144,4 +145,20 @@ fn distribution_chromium_allows_musl_noop_when_playwright_build_is_absent() {
     )
     .expect_err("platforms with CfT and no distro fallback still fail with NotInstalled");
     assert!(matches!(err, BrowserCacheError::NotInstalled(_)), "{err:?}");
+}
+
+#[test]
+fn linux_host_ldd_detection_matches_engine_platform_rules() {
+    let glibc_ldd =
+        b"#!/bin/bash\n# Copyright (C) GNU C Library\nexec /lib64/ld-linux-x86-64.so.2\n";
+    let musl_ldd = b"#!/bin/sh\nexec /lib/ld-musl-x86_64.so.1 --list \"$@\"\n";
+    let gcompat_ldd = b"#!/bin/sh\n# GNU C Library compat over musl\n";
+
+    assert!(linux_host_is_glibc_from_ldd(Some(glibc_ldd)));
+    assert!(!linux_host_is_glibc_from_ldd(Some(musl_ldd)));
+    assert!(!linux_host_is_glibc_from_ldd(Some(gcompat_ldd)));
+    assert!(!linux_host_is_glibc_from_ldd(None));
+
+    assert_eq!(linux_x64_platform_folder(true), Some("chrome-linux64"));
+    assert_eq!(linux_x64_platform_folder(false), None);
 }

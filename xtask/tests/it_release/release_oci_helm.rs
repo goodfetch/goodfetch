@@ -1349,3 +1349,80 @@ fn powershell_installer_exit_check_catches_swallowed_inverted_commented_and_clob
         .expect_err("external-command assignment before guard must fail verification");
     assert!(err.contains("$XzCmd.Source"), "{err}");
 }
+
+/// Collects every `GOODFETCH_*` variable name declared in `ENV` instructions
+/// of a Containerfile, joining `\`-continued lines and handling both
+/// `ENV KEY=VALUE ...` and legacy `ENV KEY VALUE` forms.
+fn containerfile_goodfetch_env_keys(text: &str) -> Vec<String> {
+    use goodfetch_protocol::settings::DEPLOYMENT_PREFIX;
+
+    let mut logical_lines = Vec::new();
+    let mut current = String::new();
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if current.is_empty() && (trimmed.is_empty() || trimmed.starts_with('#')) {
+            continue;
+        }
+        if let Some(continued) = trimmed.strip_suffix('\\') {
+            current.push_str(continued.trim_end());
+            current.push(' ');
+        } else {
+            current.push_str(trimmed);
+            logical_lines.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        logical_lines.push(current);
+    }
+
+    let mut keys = Vec::new();
+    for line in logical_lines {
+        let mut parts = line.split_whitespace();
+        let Some(instruction) = parts.next() else {
+            continue;
+        };
+        if !instruction.eq_ignore_ascii_case("ENV") {
+            continue;
+        }
+        let rest: Vec<&str> = parts.collect();
+        if rest.iter().any(|token| token.contains('=')) {
+            for token in rest {
+                if let Some((key, _)) = token.split_once('=')
+                    && key.starts_with(DEPLOYMENT_PREFIX)
+                {
+                    keys.push(key.to_owned());
+                }
+            }
+        } else if let Some(key) = rest.first()
+            && key.starts_with(DEPLOYMENT_PREFIX)
+        {
+            keys.push((*key).to_owned());
+        }
+    }
+    keys
+}
+
+/// ADR 0083 rejects every unknown `GOODFETCH_*` environment variable with
+/// `setting_unknown` on every real subcommand; `packaging/oci/Containerfile`
+/// must therefore declare only keys in `DEPLOYMENT_VARIABLES`.
+#[test]
+fn containerfile_only_sets_known_goodfetch_deployment_env_vars() {
+    use goodfetch_protocol::settings::DEPLOYMENT_VARIABLES;
+
+    let text = std::fs::read_to_string(root().join("packaging/oci/Containerfile")).unwrap();
+    let keys = containerfile_goodfetch_env_keys(&text);
+    assert!(
+        keys.iter().any(|k| k == "GOODFETCH_HOME")
+            && keys.iter().any(|k| k == "GOODFETCH_BROWSERS_PATH"),
+        "expected Containerfile ENV parser to observe GOODFETCH_HOME and GOODFETCH_BROWSERS_PATH, got: {keys:?}"
+    );
+    let unknown: Vec<&str> = keys
+        .iter()
+        .map(String::as_str)
+        .filter(|key| !DEPLOYMENT_VARIABLES.contains(key))
+        .collect();
+    assert!(
+        unknown.is_empty(),
+        "packaging/oci/Containerfile declares unknown GOODFETCH_* ENV var(s) rejected by ADR 0083: {unknown:?}"
+    );
+}

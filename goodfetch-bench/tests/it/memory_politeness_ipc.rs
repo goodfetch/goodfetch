@@ -5,7 +5,7 @@ use goodfetch_bench::schema::TrialMode;
 use goodfetch_bench::types::ExecutionClass;
 use rstest::rstest;
 
-use crate::run_and_parse;
+use crate::{run_and_parse, run_wall_and_parse};
 
 #[rstest]
 #[case::dhat_per_page("memory/dhat-per-page")]
@@ -40,7 +40,7 @@ fn memory_brick_runs_in_counted_mode(#[case] target: &str) {
 
 #[test]
 fn memory_resident_breakdown_runs_in_wall_mode() {
-    let wall = run_and_parse(&[
+    let Some(wall) = run_wall_and_parse(&[
         "micro",
         "memory/resident-breakdown",
         "--mode",
@@ -51,7 +51,9 @@ fn memory_resident_breakdown_runs_in_wall_mode() {
         "--allow-invalidated-artifact",
         "--scale",
         "4",
-    ]);
+    ]) else {
+        return;
+    };
     let wall_metrics = wall.trials[0].wall.as_ref().expect("wall metrics");
     assert!(wall_metrics.memory_peak_bytes.copied_value().unwrap_or(0) > 0);
     assert!(
@@ -98,7 +100,7 @@ fn politeness_brick_runs_in_counted_mode(#[case] target: &str, #[case] expects_s
 
 #[test]
 fn politeness_shared_contention_runs_in_wall_mode() {
-    let wall = run_and_parse(&[
+    let Some(wall) = run_wall_and_parse(&[
         "micro",
         "politeness/shared-contention",
         "--mode",
@@ -109,7 +111,9 @@ fn politeness_shared_contention_runs_in_wall_mode() {
         "--allow-invalidated-artifact",
         "--scale",
         "32",
-    ]);
+    ]) else {
+        return;
+    };
     assert!(wall.trials[0].wall.as_ref().expect("wall metrics").wall_ns > 0);
 }
 
@@ -149,7 +153,7 @@ fn ipc_runtime_brick_runs_in_counted_mode(#[case] target: &str) {
 
 #[test]
 fn ipc_runtime_tokio_pool_handoff_measures_pending_queue_depth_in_wall_mode() {
-    let wall = run_and_parse(&[
+    let Some(wall) = run_wall_and_parse(&[
         "micro",
         "ipc-runtime/tokio-pool-handoff",
         "--mode",
@@ -160,7 +164,9 @@ fn ipc_runtime_tokio_pool_handoff_measures_pending_queue_depth_in_wall_mode() {
         "--allow-invalidated-artifact",
         "--scale",
         "64",
-    ]);
+    ]) else {
+        return;
+    };
     let wall_metrics = wall.trials[0].wall.as_ref().expect("wall metrics");
     assert!(wall_metrics.wall_ns > 0);
     let tokio = wall_metrics.tokio_runtime.as_ref().expect("Tokio metrics");

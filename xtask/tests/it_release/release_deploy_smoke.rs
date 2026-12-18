@@ -231,3 +231,131 @@ fn release_suite_wires_deploy_smoke_under_deny_and_covers_cloud_run_and_browser_
         );
     }
 }
+
+fn bash_function_body<'a>(script: &'a str, name: &str) -> &'a str {
+    let header = format!("{name}() {{\n");
+    let start = script
+        .find(&header)
+        .unwrap_or_else(|| panic!("missing function `{name}` in deploy-smoke/run.sh"));
+    let rest = &script[start..];
+    let end = rest
+        .find("\n}\n")
+        .map_or(rest.len(), |idx| idx + "\n}\n".len());
+    &rest[..end]
+}
+
+/// Container invocations in `deploy-smoke/run.sh` (`run_compose`, `run_lambda`,
+/// `run_cloud_run`) must never pass non-deployment `GOODFETCH_*` variables such
+/// as `GOODFETCH_PROVING_GROUND_URL`, which ADR 0083 rejects with
+/// `setting_unknown` on real subcommands. `run_edge` keeps it for Vitest.
+#[test]
+fn deploy_smoke_container_targets_only_pass_known_goodfetch_deployment_vars() {
+    use goodfetch_protocol::settings::{DEPLOYMENT_PREFIX, DEPLOYMENT_VARIABLES};
+
+    let script = std::fs::read_to_string(repo_root().join("ci/release/deploy-smoke/run.sh"))
+        .expect("read deploy-smoke/run.sh");
+
+    for func in ["run_compose", "run_lambda", "run_cloud_run"] {
+        let body = bash_function_body(&script, func);
+        assert!(
+            !body.contains("GOODFETCH_PROVING_GROUND_URL"),
+            "{func} must not pass GOODFETCH_PROVING_GROUND_URL to container:\n{body}"
+        );
+        for line in body.lines() {
+            let trimmed = line.trim();
+            if let Some(after_flag) = trimmed.strip_prefix("-e ") {
+                let unquoted = after_flag.trim_matches(|c| c == '"' || c == '\'' || c == '\\');
+                if let Some((key, _)) = unquoted.split_once('=')
+                    && key.starts_with(DEPLOYMENT_PREFIX)
+                {
+                    assert!(
+                        DEPLOYMENT_VARIABLES.contains(&key),
+                        "{func} passes unknown GOODFETCH_* container env var `{key}`"
+                    );
+                }
+            }
+            if let Some((key, _)) = trimmed.split_once(':')
+                && key.starts_with(DEPLOYMENT_PREFIX)
+            {
+                assert!(
+                    DEPLOYMENT_VARIABLES.contains(&key),
+                    "{func} passes unknown GOODFETCH_* compose env var `{key}`"
+                );
+            }
+        }
+    }
+
+    let edge_body = bash_function_body(&script, "run_edge");
+    assert!(
+        edge_body.contains("GOODFETCH_PROVING_GROUND_URL="),
+        "run_edge must keep GOODFETCH_PROVING_GROUND_URL for Vitest:\n{edge_body}"
+    );
+}
+
+/// `run_browser_host` spawns the real Product executable in a workflow that
+/// exports non-deployment `GOODFETCH_*` variables (such as
+/// `GOODFETCH_FETCH_CLAUDE_CODE` and `GOODFETCH_TEST_DNS_NAMESPACE`); it must
+/// strip non-deployment `GOODFETCH_*` vars before exec while preserving valid
+/// deployment variables such as `GOODFETCH_HOME`.
+#[cfg(unix)]
+#[test]
+fn run_browser_host_strips_non_deployment_goodfetch_env_vars() {
+    let workspace = Workspace::from_fixture("empty");
+    let script = repo_root().join("ci/release/deploy-smoke/run.sh");
+    let bin_dir = workspace.path().join("bins");
+    std::fs::create_dir_all(&bin_dir).expect("create stub bin dir");
+    let expected_home = workspace.path().join("goodfetch-home");
+    std::fs::create_dir_all(&expected_home).expect("create home dir");
+
+    let stub_body = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+trap 'exit 0' TERM
+if [[ "${{GOODFETCH_HOME:-}}" != "{home}" ]]; then
+  echo "expected GOODFETCH_HOME={home}, got '${{GOODFETCH_HOME:-}}'" >&2
+  exit 1
+fi
+while IFS= read -r var; do
+  case "$var" in
+    GOODFETCH_BROWSERS_PATH|GOODFETCH_CHANNEL|GOODFETCH_COLLIE_ENGINE_PATH|GOODFETCH_DAEMON_ADDRESS|GOODFETCH_DAEMON_DRAIN_GRACE|GOODFETCH_EKS_FARGATE_PROFILE|GOODFETCH_FOXHOUND_ENGINE_PATH|GOODFETCH_HOME|GOODFETCH_OPS_ADDRESS|GOODFETCH_TEST_SEED|GOODFETCH_TOKEN|GOODFETCH_URL)
+      ;;
+    GOODFETCH_*)
+      echo "setting_unknown: leaked non-deployment env var $var" >&2
+      exit 1
+      ;;
+  esac
+done < <(compgen -e)
+echo '{{"address":"127.0.0.1:4242"}}'
+while true; do sleep 0.1; done
+"#,
+        home = expected_home.display()
+    );
+    write_executable(&bin_dir.join("goodfetch-collie"), &stub_body);
+    let junit = workspace.path().join("bh-env.xml");
+
+    let output = Command::new("bash")
+        .arg(&script)
+        .args([
+            "--junit",
+            &junit.to_string_lossy(),
+            "--products",
+            "collie",
+            "--targets",
+            "browser-host",
+        ])
+        .env("GOODFETCH_DEPLOY_SMOKE_BIN_DIR", &bin_dir)
+        .env("GOODFETCH_HOME", &expected_home)
+        .env("GOODFETCH_FETCH_CLAUDE_CODE", "yes")
+        .env("GOODFETCH_FETCH_LOCAL_MODELS", "yes")
+        .env("GOODFETCH_TEST_DNS_NAMESPACE", "sudo")
+        .output()
+        .expect("run deploy-smoke browser-host with workflow env");
+
+    let xml = std::fs::read_to_string(&junit).expect("read browser-host JUnit XML");
+    assert!(
+        xml.contains(r#"<testcase classname="deploy-smoke.collie" name="browser-host"/>"#),
+        "browser-host failed with leaked GOODFETCH_* env vars:\nstdout:\n{}\nstderr:\n{}\nxml:\n{xml}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

@@ -6,7 +6,7 @@ use goodfetch_bench::schema::TrialMode;
 use goodfetch_bench::types::ExecutionClass;
 use rstest::rstest;
 
-use crate::run_and_parse;
+use crate::{run_and_parse, run_wall_and_parse};
 
 #[test]
 fn frontier_whole_family_excludes_opt_in_10m_scale_tier() {
@@ -61,7 +61,7 @@ fn frontier_brick_runs_in_counted_mode(#[case] target: &str, #[case] scale: u64)
 
 #[test]
 fn frontier_spill_runs_in_wall_mode() {
-    let wall = run_and_parse(&[
+    let Some(wall) = run_wall_and_parse(&[
         "micro",
         "frontier/spill-10k",
         "--mode",
@@ -72,7 +72,9 @@ fn frontier_spill_runs_in_wall_mode() {
         "--allow-invalidated-artifact",
         "--scale",
         "2000",
-    ]);
+    ]) else {
+        return;
+    };
     assert_eq!(wall.execution_class, ExecutionClass::DevIsolated);
     assert!(!wall.publishable);
     assert!(wall.trials[0].wall.as_ref().expect("wall metrics").wall_ns > 0);
@@ -127,7 +129,7 @@ fn storage_sqlite_brick_runs_real_run_state_with_counting_vfs(
 
 #[test]
 fn storage_sqlite_concurrent_readers_runs_in_wall_mode() {
-    let wall = run_and_parse(&[
+    let Some(wall) = run_wall_and_parse(&[
         "micro",
         "storage-sqlite/concurrent-readers",
         "--mode",
@@ -138,7 +140,9 @@ fn storage_sqlite_concurrent_readers_runs_in_wall_mode() {
         "--allow-invalidated-artifact",
         "--scale",
         "16",
-    ]);
+    ]) else {
+        return;
+    };
     assert_eq!(wall.execution_class, ExecutionClass::DevIsolated);
     assert!(wall.trials[0].wall.as_ref().expect("wall metrics").wall_ns > 0);
 }

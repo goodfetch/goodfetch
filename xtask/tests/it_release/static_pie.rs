@@ -241,3 +241,136 @@ fn musl_executable_that_cannot_be_read_is_an_error(#[case] contents: Vec<u8>) {
 
     assert_eq!(outcome.code, 2, "{}", outcome.stdout);
 }
+
+/// Regression test for `ci/release/cell.sh`'s `zig-cc` / `zig-cxx` wrappers:
+/// `aws-lc-sys` passes `--target=x86_64-unknown-linux-musl` (and C/C++ build
+/// scripts may pass any of the four `--target` / `-target` forms), which Zig
+/// rejects with `UnknownOperatingSystem` unless stripped before delegating to
+/// `cargo-zigbuild zig <cmd> -- -g -fno-sanitize=all -target <zig_target>` (so
+/// static-PIE musl links via `ci/musl/link-cc` also pass without duplicate
+/// `_start` symbols).
+#[cfg(unix)]
+#[rstest]
+#[case::cc("cc", "x86_64-linux-musl", "x86_64-unknown-linux-musl")]
+#[case::cxx("c++", "aarch64-linux-musl", "aarch64-unknown-linux-musl")]
+fn musl_zig_cc_wrapper_strips_all_target_flag_forms_and_preserves_other_args(
+    #[case] subcommand: &str,
+    #[case] zig_target: &str,
+    #[case] rust_target: &str,
+) {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::Path;
+    use std::process::Command;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask lives under workspace root");
+    let cell_sh = repo_root.join("ci/release/cell.sh");
+    let temp = tempfile::tempdir().expect("tempdir");
+
+    // Place the stubs under a directory with spaces to verify `printf '%q'`.
+    let zig_dir = temp.path().join("zig toolchain dir");
+    std::fs::create_dir_all(&zig_dir).expect("create zig dir");
+    let stub_cargo_zigbuild = zig_dir.join("cargo-zigbuild");
+    let stub_zig = zig_dir.join("zig");
+    std::fs::write(
+        &stub_cargo_zigbuild,
+        "#!/usr/bin/env bash\nprintf 'ZIG_CMD=%s\\n' \"$CARGO_ZIGBUILD_ZIG_COMMAND\"\nprintf 'ZIG_VER=%s\\n' \"$CARGO_ZIGBUILD_ZIG_VERSION\"\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\"; done\n",
+    )
+    .expect("write stub cargo-zigbuild");
+    std::fs::set_permissions(&stub_cargo_zigbuild, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod stub cargo-zigbuild");
+
+    let wrapper = temp.path().join("zig-wrapper");
+    let generate = Command::new("bash")
+        .arg(&cell_sh)
+        .args(["write-zig-cc-wrapper"])
+        .arg(&wrapper)
+        .arg(&stub_cargo_zigbuild)
+        .arg(&stub_zig)
+        .args(["0.17.1", subcommand, zig_target])
+        .output()
+        .expect("generate zig wrapper");
+    assert!(
+        generate.status.success(),
+        "wrapper generation failed: {}",
+        String::from_utf8_lossy(&generate.stderr),
+    );
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod wrapper");
+
+    let run = Command::new(&wrapper)
+        .args([
+            &format!("--target={rust_target}"),
+            "-O2",
+            &format!("-target={rust_target}"),
+            "-I/tmp/dir with spaces",
+            "--target",
+            rust_target,
+            "-DFOO=bar baz",
+            "-target",
+            rust_target,
+            "-c",
+            "input.c",
+        ])
+        .output()
+        .expect("run generated wrapper");
+    assert!(
+        run.status.success(),
+        "wrapper invocation failed: {}",
+        String::from_utf8_lossy(&run.stderr),
+    );
+    let received: Vec<&str> = std::str::from_utf8(&run.stdout)
+        .expect("utf-8 output")
+        .lines()
+        .collect();
+    let expected_zig_cmd = format!("ZIG_CMD={}", stub_zig.display());
+    assert_eq!(
+        received,
+        vec![
+            expected_zig_cmd.as_str(),
+            "ZIG_VER=0.17.1",
+            "zig",
+            subcommand,
+            "--",
+            "-g",
+            "-fno-sanitize=all",
+            "-target",
+            zig_target,
+            "-O2",
+            "-I/tmp/dir with spaces",
+            "-DFOO=bar baz",
+            "-c",
+            "input.c",
+        ]
+    );
+
+    // Stripping every argument must still succeed cleanly under `set -u`.
+    let empty_run = Command::new(&wrapper)
+        .args([&format!("--target={rust_target}")])
+        .output()
+        .expect("run wrapper with only target flag");
+    assert!(
+        empty_run.status.success(),
+        "wrapper with only target flag failed: {}",
+        String::from_utf8_lossy(&empty_run.stderr),
+    );
+    let empty_received: Vec<&str> = std::str::from_utf8(&empty_run.stdout)
+        .expect("utf-8 output")
+        .lines()
+        .collect();
+    assert_eq!(
+        empty_received,
+        vec![
+            expected_zig_cmd.as_str(),
+            "ZIG_VER=0.17.1",
+            "zig",
+            subcommand,
+            "--",
+            "-g",
+            "-fno-sanitize=all",
+            "-target",
+            zig_target,
+        ]
+    );
+}

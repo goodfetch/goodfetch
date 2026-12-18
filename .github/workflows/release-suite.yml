@@ -159,9 +159,10 @@ jobs:
       # The image's kernel (7.0) has Landlock ABI 6, which confines a
       # Plugin alone (issue 813); declared, a fallback fails.
       GOODFETCH_TEST_CONFINEMENT: landlock
-      # xtask's own `dev` build with line tables only, as the `ci-test`
-      # profile's: a third less of the runner's disk (3.0 to 2.1 GB).
+      # xtask's own `dev` build and ASan's `test` profile with line tables only,
+      # as the `ci-test` profile's: a third less of the runner's disk (3.0 to 2.1 GB).
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - name: Check out the commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -348,7 +349,7 @@ jobs:
           retention-days: 90
 
   # The counted performance gates for linux-x64-gnu (ADR 0071), sharded by
-  # crate across 3 parallel jobs so each shard stays well inside hosted runner
+  # crate across 5 parallel jobs so each shard stays well inside hosted runner
   # memory and wall-clock caps while `resolve_base_targets` never splits one
   # crate across shards. Named under `linux-x64-gnu ` so `xtask release-suite
   # verdict` counts every shard in that cell.
@@ -367,8 +368,8 @@ jobs:
       fail-fast: false
       matrix:
         cell: [linux-x64-gnu]
-        shard: [1, 2, 3]
-        shards: [3]
+        shard: [1, 2, 3, 4, 5]
+        shards: [5]
     env:
       CELL: ${{ matrix.cell }}
       TARGET: x86_64-unknown-linux-gnu
@@ -439,6 +440,9 @@ jobs:
           name: junit-release-dispatch-${{ matrix.cell }}-perf-${{ matrix.shard }}
           path: target/junit/
           if-no-files-found: ignore
+      - name: Remove transient perf base and reference artifacts before rust-cache saves
+        if: always()
+        run: rm -rf target/perf-base-tree target/perf-base target/perf-reference target/perf/reference
 
   # The skew jobs the tested commit's ci/release/skew-jobs.json lists, which
   # `xtask compat jobs` writes (ADR 0066). Each is named as a job of
@@ -535,7 +539,7 @@ jobs:
     # The hard cap that stops a hang (ADR 0061, amended 2026-10-23): a
     # 2-vCPU hosted runner needs past 90 minutes for this cell's steps,
     # as measured on 2026-10-23's run (TESTING.md, Time budgets).
-    timeout-minutes: ${{ matrix.cell == 'linux-arm64-gnu' && 210 || 120 }}
+    timeout-minutes: 210
     permissions:
       contents: read
     strategy:
@@ -553,9 +557,10 @@ jobs:
       # The image's kernel (6.14) has Landlock ABI 6, which confines a
       # Plugin alone (issue 813); declared, a fallback fails.
       GOODFETCH_TEST_CONFINEMENT: landlock
-      # xtask's own `dev` build with line tables only, as the `ci-test`
-      # profile's: a third less of the runner's disk (3.0 to 2.1 GB).
+      # xtask's own `dev` build and ASan's `test` profile with line tables only,
+      # as the `ci-test` profile's: a third less of the runner's disk (3.0 to 2.1 GB).
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - name: Check out the commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -651,7 +656,7 @@ jobs:
           retention-days: 90
 
   # The counted performance gates for linux-arm64-gnu (ADR 0071), sharded by
-  # crate across 3 parallel jobs beside the linux-arm64 cell.
+  # crate across 5 parallel jobs beside the linux-arm64 cell.
   linux-arm64-perf:
     name: ${{ matrix.cell }} perf ${{ matrix.shard }}/${{ matrix.shards }}
     needs: plan
@@ -667,8 +672,8 @@ jobs:
       fail-fast: false
       matrix:
         cell: [linux-arm64-gnu]
-        shard: [1, 2, 3]
-        shards: [3]
+        shard: [1, 2, 3, 4, 5]
+        shards: [5]
     env:
       CELL: ${{ matrix.cell }}
       TARGET: aarch64-unknown-linux-gnu
@@ -739,6 +744,9 @@ jobs:
           name: junit-release-dispatch-${{ matrix.cell }}-perf-${{ matrix.shard }}
           path: target/junit/
           if-no-files-found: ignore
+      - name: Remove transient perf base and reference artifacts before rust-cache saves
+        if: always()
+        run: rm -rf target/perf-base-tree target/perf-base target/perf-reference target/perf/reference
 
   # The Plugin confinement probes on Ubuntu 22.04's kernel, which lacks
   # Landlock ABI 6 (ADR 0067; issue 813): goodfetch-confinement's own tests
@@ -977,12 +985,63 @@ jobs:
       # skip, naming why (issue 3224). It stays set until a hosted run shows
       # a GUI session and a login keychain, recorded on #3373.
       GOODFETCH_TEST_NO_GUI_SESSION: "1"
+      # xtask's own `dev` build with line tables only, as on Linux and Windows.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - name: Check out the commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.plan.outputs.commit }}
           persist-credentials: false
+      # Reclaim disk headroom on `macos-15` by pruning large preinstalled SDKs
+      # and inactive Xcode bundles that the macOS Release cells never use
+      # (matching Linux's `ci/host/free-disk.sh` and `windows-x64`), preventing
+      # ENOSPC while linking `ci-test` + `ci` builds (#412).
+      - name: Free the runner's disk
+        run: |
+          echo "Before:"
+          df -h /
+          active_dev=$(xcode-select -p 2>/dev/null || true)
+          active_app=""
+          if [[ -n "$active_dev" ]]; then
+            active_app="${active_dev%%/Contents/Developer*}"
+            if [[ -d "$active_app" ]]; then
+              active_app=$(cd "$active_app" && pwd -P)
+            fi
+          fi
+          if [[ -n "$active_app" ]]; then
+            for xcode_app in /Applications/Xcode*.app; do
+              [[ -e "$xcode_app" ]] || continue
+              real_app=$(cd "$xcode_app" 2>/dev/null && pwd -P || true)
+              if [[ "$real_app" == "$active_app" ]]; then
+                continue
+              fi
+              echo "Removing inactive Xcode $xcode_app"
+              sudo rm -rf "$xcode_app"
+            done
+          fi
+          tools="${AGENT_TOOLSDIRECTORY:-/Users/runner/hostedtoolcache}"
+          for path in \
+            "$HOME/Library/Android" \
+            /usr/local/lib/android \
+            /usr/local/share/dotnet \
+            "$HOME/.dotnet" \
+            "$HOME/.ghcup" \
+            "$HOME/.cabal" \
+            "$HOME/Library/Caches/Homebrew" \
+            "$tools/CodeQL" \
+            "$tools/Boost" \
+            "$tools/go" \
+            "$tools/PyPy" \
+            "$tools/Ruby"
+          do
+            if [[ -e "$path" ]]; then
+              echo "Removing $path"
+              sudo rm -rf "$path"
+            fi
+          done
+          echo "After:"
+          df -h /
       - name: Install the toolchains, tools and runtimes
         uses: ./.github/actions/host-tools
         with:
@@ -1064,12 +1123,61 @@ jobs:
       SHARD: 1/1
       # As in the macos-arm64 cell (issue 3224).
       GOODFETCH_TEST_NO_GUI_SESSION: "1"
+      # xtask's own `dev` build with line tables only, as on Linux and Windows.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - name: Check out the commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.plan.outputs.commit }}
           persist-credentials: false
+      # Reclaim disk headroom on `macos-15-intel` (matching `macos-arm64`,
+      # Linux's `ci/host/free-disk.sh`, and `windows-x64`; #412).
+      - name: Free the runner's disk
+        run: |
+          echo "Before:"
+          df -h /
+          active_dev=$(xcode-select -p 2>/dev/null || true)
+          active_app=""
+          if [[ -n "$active_dev" ]]; then
+            active_app="${active_dev%%/Contents/Developer*}"
+            if [[ -d "$active_app" ]]; then
+              active_app=$(cd "$active_app" && pwd -P)
+            fi
+          fi
+          if [[ -n "$active_app" ]]; then
+            for xcode_app in /Applications/Xcode*.app; do
+              [[ -e "$xcode_app" ]] || continue
+              real_app=$(cd "$xcode_app" 2>/dev/null && pwd -P || true)
+              if [[ "$real_app" == "$active_app" ]]; then
+                continue
+              fi
+              echo "Removing inactive Xcode $xcode_app"
+              sudo rm -rf "$xcode_app"
+            done
+          fi
+          tools="${AGENT_TOOLSDIRECTORY:-/Users/runner/hostedtoolcache}"
+          for path in \
+            "$HOME/Library/Android" \
+            /usr/local/lib/android \
+            /usr/local/share/dotnet \
+            "$HOME/.dotnet" \
+            "$HOME/.ghcup" \
+            "$HOME/.cabal" \
+            "$HOME/Library/Caches/Homebrew" \
+            "$tools/CodeQL" \
+            "$tools/Boost" \
+            "$tools/go" \
+            "$tools/PyPy" \
+            "$tools/Ruby"
+          do
+            if [[ -e "$path" ]]; then
+              echo "Removing $path"
+              sudo rm -rf "$path"
+            fi
+          done
+          echo "After:"
+          df -h /
       - name: Cache uv downloads
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

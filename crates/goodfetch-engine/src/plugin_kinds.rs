@@ -100,6 +100,7 @@ pub use crate::plugin_host::spend::{
     DeclaredUnit, ReportedSpend, SpendAccountant, SpendTicket, plugin_price_unknown,
 };
 
+pub mod content_type_extractor;
 pub mod extractor;
 pub mod hook;
 pub mod notification;

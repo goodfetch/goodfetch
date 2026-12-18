@@ -2585,6 +2585,7 @@ fn replace_body_updates_live_browser_response_and_skips_document_write_for_non_d
                 bytes::Bytes::from_static(b"orig"),
                 Arc::clone(&live.browser),
                 false,
+                None,
             ),
         );
         let replacement = vec![0xFF, 0x00, 0x42];

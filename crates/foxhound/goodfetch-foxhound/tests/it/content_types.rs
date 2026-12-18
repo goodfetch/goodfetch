@@ -1441,3 +1441,209 @@ fn code_free_crawl_read_extracts_pdf_passages_against_pages_schema() {
     );
     assert_eq!(site.v1_hits.load(Ordering::Acquire), 1);
 }
+
+/// A mixed crawl invokes a content-type Extractor Plugin ONLY for authorized,
+/// exact-selected matching content types (`selects_exact`), leaves HTML and
+/// unmatched types intact, caches the single Plugin invocation across repeated
+/// `page.formats` calls on the same page, and refuses DOM calls with
+/// `response_not_document` (ADRs 0033 and 0119; spec #4755, #4860).
+///
+/// Covers: `story:6-264`, `setting:crawl.content_types`, `operation:page.formats`, `error:response_not_document`
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "integration test installs scripted Plugin bundle and reads trace/plugin-calls.jsonl after engine exit"
+)]
+fn mixed_crawl_invokes_content_type_extractor_plugin_only_once_for_authorized_matching_type() {
+    use goodfetch_protocol::home::RUN_TRACE_PLUGIN_CALLS;
+    use goodfetch_test_client::HomeLayout;
+    use goodfetch_test_support::{Tool, tools};
+
+    let env = TestEnv::new();
+    let policy = HomeLayout::of(env.home()).operator_policy();
+    std::fs::create_dir_all(policy.parent().unwrap()).unwrap();
+    std::fs::write(
+        &policy,
+        "version = \"0.1\"\n\n[settings.plugins.json-ext]\nallow = true\n",
+    )
+    .unwrap();
+    let bundle = env.home().join("plugins").join("json-ext").join("1.0.0");
+    std::fs::create_dir_all(&bundle).unwrap();
+    let scripted = tools()
+        .unwrap()
+        .path(Tool::ScriptedPlugin)
+        .unwrap()
+        .to_owned();
+    std::fs::copy(scripted, bundle.join("plugin")).unwrap();
+    let script = json!({
+        "hello": {
+            "protocol_version": "0.1",
+            "name": "json-ext",
+            "version": "1.0.0",
+            "kinds": [{ "kind": "extract", "capabilities": [] }],
+            "content_types": ["application/json"],
+            "network_level": "none",
+        },
+        "answers": {
+            "extract.content": {
+                "result": {
+                    "title": "JSON Payload",
+                    "text": "Structured JSON text",
+                    "markdown": "# JSON Payload\n\nStructured JSON text",
+                    "metadata": { "reader": "json_ext" }
+                }
+            }
+        }
+    });
+    std::fs::write(bundle.join("script.json"), script.to_string()).unwrap();
+    let manifest = json!({
+        "manifest_version": "0.1",
+        "name": "json-ext",
+        "version": "1.0.0",
+        "kinds": ["extract"],
+        "content_types": ["application/json"],
+        "protocol": { "min": "0.1", "max": "0.1" },
+        "entrypoint": "plugin",
+        "network_level": "none",
+    });
+    std::fs::write(bundle.join("goodfetch-plugin.json"), manifest.to_string()).unwrap();
+
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine(&env);
+    let run_id = "mixed-plugin-crawl";
+    let html_url = proving_ground.url(FILES, "/files");
+    let json_url = proving_ground.url(FILES, "/files/data.json");
+    let zip_url = proving_ground.url(FILES, "/files/archive.zip");
+    let pdf_url = proving_ground.url(FILES, "/files/report.pdf");
+    let label = json!({
+        "settings": {
+            "crawl": {
+                "content_types": ["text/html", "application/json", "application/zip"]
+            }
+        }
+    });
+
+    let mut seen: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    let finished = crawl_declaring(
+        &mut engine,
+        run_id,
+        &[
+            json!({ "url": html_url, "label": "mixed" }),
+            json!({ "url": json_url, "label": "mixed" }),
+            json!({ "url": zip_url, "label": "mixed" }),
+            json!({ "url": pdf_url, "label": "mixed" }),
+        ],
+        &json!({ "mixed": label }),
+        &on(&proving_ground, "http", &json!({})),
+        &mut |inside: &mut Inside<'_>, handle: &Value| {
+            let url = handle["crawl_request"]["url"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            let page_id = handle["page_id"].clone();
+            if url.ends_with("/files/data.json") {
+                // Call `page.formats` twice on the same page to verify single cached Plugin call.
+                let first = inside.call(
+                    "page.formats",
+                    &json!({ "page_id": page_id, "formats": { "markdown": true } }),
+                );
+                let second = inside.call(
+                    "page.formats",
+                    &json!({ "page_id": page_id, "formats": { "text": true, "metadata": true } }),
+                );
+                let dom_call = inside.call("page.content", &json!({ "page_id": page_id }));
+                seen.insert(url, vec![first, second, dom_call]);
+            } else if url.ends_with("/files/archive.zip") {
+                let formats = inside.call(
+                    "page.formats",
+                    &json!({ "page_id": page_id, "formats": { "markdown": true } }),
+                );
+                let dom_call = inside.call("page.content", &json!({ "page_id": page_id }));
+                seen.insert(url, vec![formats, dom_call]);
+            } else {
+                let formats = inside.call(
+                    "page.formats",
+                    &json!({ "page_id": page_id, "formats": { "markdown": true } }),
+                );
+                seen.insert(url, vec![formats]);
+            }
+            json!({ "result": {} })
+        },
+    );
+    let outcomes = ended(&mut engine, run_id);
+    assert!(engine.finished());
+    assert_eq!(finished["result"]["lifecycle"], "finished", "{finished}");
+
+    assert_eq!(outcomes["/files"], json!(["succeeded", null, null, 1]));
+    assert_eq!(
+        outcomes["/files/data.json"],
+        json!(["succeeded", null, null, 1])
+    );
+    assert_eq!(
+        outcomes["/files/archive.zip"],
+        json!(["succeeded", null, null, 1])
+    );
+    assert_eq!(
+        outcomes["/files/report.pdf"],
+        json!(["skipped", "content_type", null, 1])
+    );
+
+    // HTML read by built-in reader.
+    let html_formats = &seen[&html_url][0];
+    assert!(
+        html_formats["result"]["markdown"].is_string(),
+        "{html_formats}"
+    );
+
+    // JSON read by `json-ext` Plugin across two `page.formats` calls, DOM call refused.
+    let json_first = &seen[&json_url][0];
+    let json_second = &seen[&json_url][1];
+    let json_dom = &seen[&json_url][2];
+    assert_eq!(
+        json_first["result"]["markdown"], "# JSON Payload\n\nStructured JSON text",
+        "{json_first}"
+    );
+    assert_eq!(
+        json_second["result"]["text"], "Structured JSON text",
+        "{json_second}"
+    );
+    assert_eq!(
+        json_second["result"]["metadata"]["title"], "JSON Payload",
+        "{json_second}"
+    );
+    assert_eq!(
+        json_second["result"]["metadata"]["meta"]["reader"], "json_ext",
+        "{json_second}"
+    );
+    assert_eq!(
+        json_dom["error"]["data"]["code"], "response_not_document",
+        "{json_dom}"
+    );
+
+    // ZIP has no matching Extractor Plugin -> `response_not_document`.
+    let zip_formats = &seen[&zip_url][0];
+    let zip_dom = &seen[&zip_url][1];
+    assert_eq!(
+        zip_formats["error"]["data"]["code"], "response_not_document",
+        "{zip_formats}"
+    );
+    assert_eq!(
+        zip_dom["error"]["data"]["code"], "response_not_document",
+        "{zip_dom}"
+    );
+
+    // Plugin trace proves `json-ext` was invoked EXACTLY ONCE across the whole mixed crawl.
+    let trace_path = HomeLayout::of(env.home()).run_trace(run_id, RUN_TRACE_PLUGIN_CALLS);
+    let calls: Vec<Value> = std::fs::read_to_string(&trace_path)
+        .unwrap_or_else(|err| panic!("missing {}: {err}", trace_path.display()))
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        calls.len(),
+        1,
+        "Plugin must be invoked exactly once across mixed crawl & repeated page.formats: {calls:?}"
+    );
+    assert_eq!(calls[0]["plugin"], "json-ext");
+    assert_eq!(calls[0]["method"], "extract.content");
+}

@@ -97,6 +97,7 @@ use serde_json::value::RawValue;
 use url::Url;
 
 use super::http_tier::HttpTier;
+use super::plugin_doc;
 use super::provenance::page_response;
 use super::served::{SelectedPdf, Served as ServedState, ServedPage};
 use crate::driver::{FetchFailure, Fetched, Hop};
@@ -127,13 +128,14 @@ pub(super) fn answer(
     }
     let page = tiers.served_page(page_id)?;
     if operation == PAGE_FORMATS.name
-        && let Some(pdf) = page.selected_pdf()
+        && (page.selected_plugin_doc().is_some() || page.selected_pdf().is_some())
     {
         if let Some(call) = page.escalated() {
             return Some(ready(Err(tiers.unserved(page_id, call, false))));
         }
-        let params: &FormatsParams = read(params)?;
-        return Some(pdf_formats_call(pdf.clone(), params));
+        if let Some(served) = answer_document_formats(&page, params) {
+            return Some(served);
+        }
     }
     if let Some(refused) = check_served_gate(tiers, page_id, &page, operation) {
         return Some(refused);
@@ -220,6 +222,23 @@ pub(super) fn answer(
             Some(ready(Err(tiers.unserved(page_id, operation, false))))
         }
     }
+}
+
+/// Serves `page.formats` for a selected Extractor Plugin document or PDF.
+fn answer_document_formats(page: &ServedPage, params: ReadParams<'_>) -> Option<Served> {
+    if let Some(plugin_doc) = page.selected_plugin_doc() {
+        let params: &FormatsParams = read(params)?;
+        return Some(plugin_doc::formats_call(
+            plugin_doc.clone(),
+            page.selected_pdf().cloned(),
+            params,
+        ));
+    }
+    if let Some(pdf) = page.selected_pdf() {
+        let params: &FormatsParams = read(params)?;
+        return Some(pdf_formats_call(pdf.clone(), params));
+    }
+    None
 }
 
 /// Arms a `discovered_api` replayed-call wait (`page.wait_for_request`,
@@ -378,11 +397,19 @@ pub(super) fn on_browser(
         return None;
     }
     if let Some(held) = held_not_document {
-        if operation == PAGE_FORMATS.name
-            && let Some(pdf) = held.selected_pdf()
-        {
-            let params: &FormatsParams = read(params)?;
-            return Some(pdf_formats_call(pdf.clone(), params));
+        if operation == PAGE_FORMATS.name {
+            if let Some(plugin_doc) = held.selected_plugin_doc() {
+                let params: &FormatsParams = read(params)?;
+                return Some(plugin_doc::formats_call(
+                    plugin_doc.clone(),
+                    held.selected_pdf().cloned(),
+                    params,
+                ));
+            }
+            if let Some(pdf) = held.selected_pdf() {
+                let params: &FormatsParams = read(params)?;
+                return Some(pdf_formats_call(pdf.clone(), params));
+            }
         }
         if Row::of(operation).is_some_and(Row::reads_document) {
             return Some(ready(Err(not_document(held.content_type(), operation))));
@@ -445,7 +472,7 @@ fn pdf_formats_call(pdf: SelectedPdf, params: &FormatsParams) -> Served {
 
 /// `response_not_document` for the call `operation` on a page whose
 /// response, of the type `content_type`, holds no document (ADR 0119).
-fn not_document(content_type: &str, operation: &str) -> CallError {
+pub(super) fn not_document(content_type: &str, operation: &str) -> CallError {
     CallError::new(
         &RESPONSE_NOT_DOCUMENT,
         format!(
@@ -480,7 +507,7 @@ fn ready(answer: Result<Box<RawValue>, CallError>) -> Served {
 /// (`--cfg goodfetch_callgrind_names`), so that the run can name it in
 /// `E1.handled_page_wire_share` (ADR 0140).
 #[cfg_attr(goodfetch_callgrind_names, inline(never))]
-fn encoded(value: &impl Serialize) -> Box<RawValue> {
+pub(super) fn encoded(value: &impl Serialize) -> Box<RawValue> {
     serde_json::value::to_raw_value(value).expect("invariant: a protocol type encodes as JSON")
 }
 

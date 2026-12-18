@@ -364,6 +364,15 @@
           },
           "type": "array"
         },
+        "content_types": {
+          "arrived_in": "0.1",
+          "description": "Exact MIME content types (`type/subtype`) an Extractor Plugin handles\n(ADRs 0033 and 0119; spec #4755, #4860). Empty means HTML main-content\nextraction only.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
         "entrypoint": {
           "arrived_in": "0.1",
           "description": "What the engine starts: a script the runtime runs, or an executable\nwithout one, by its path in the bundle.",

@@ -79,6 +79,7 @@ pub mod parsed_url;
 pub mod pinned_download;
 pub mod plugin_add;
 pub mod plugin_bundle;
+pub mod plugin_convert;
 pub mod plugin_gate;
 pub mod plugin_host;
 pub mod plugin_index;

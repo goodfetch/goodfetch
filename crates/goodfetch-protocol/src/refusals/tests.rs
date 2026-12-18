@@ -90,6 +90,7 @@ fn each_generated_refusal_of_the_plugin_protocol_is_settled_at_hello(
             capabilities: Vec::new(),
         }],
         hook_stages: BTreeSet::new(),
+        content_types: BTreeSet::new(),
         network_level: NetworkLevel::None,
     };
     assert_eq!(case.reader, PLUGIN_PROTOCOL.max, "{case:#?}");

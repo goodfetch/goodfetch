@@ -5,13 +5,15 @@
 //! and zero implicit persistence.
 
 use data_encoding::BASE64;
+use goodfetch_engine::plugin_convert::{OfflineConvertRequest, try_convert_with_plugin};
+use goodfetch_engine::plugin_kinds::content_type_extractor::settings_has_configured_plugins;
 use goodfetch_engine::{CallContext, CallError, Contribution, Handler};
 use goodfetch_extractor::{ConvertError, ConvertInput, convert_bytes};
 use goodfetch_protocol::connection::{CancelledBy, cancelled_call};
 use goodfetch_protocol::convert::{
     CONVERT_ENCODING_UNRESOLVED, CONVERT_FORMAT_UNSUPPORTED, CONVERT_INPUT_INVALID,
     ConvertEncodingUnresolvedDetails, ConvertFormatUnsupportedDetails, ConvertInputInvalidDetails,
-    ConvertInvalidReason, ConvertParams, ConvertResult, DOCUMENT_CONVERT,
+    ConvertInvalidReason, ConvertParams, ConvertResult, ConvertUnsupportedReason, DOCUMENT_CONVERT,
 };
 use goodfetch_protocol::page::PASSAGE_INVALID;
 use goodfetch_protocol::response_limits::{
@@ -32,16 +34,110 @@ async fn handle(params: ConvertParams, context: &CallContext) -> Result<ConvertR
         return Err(cancelled());
     }
 
-    let configured_limit = context
-        .engine()
-        .settings()
-        .snapshot()
-        .await
-        .resolved()
-        .map_or(DEFAULT_MAX_BODY_SIZE, |resolved| {
-            resolved.get::<u64>(&NETWORK_MAX_BODY_SIZE)
-        });
+    let snapshot = context.engine().settings().snapshot().await;
+    let resolved = snapshot.resolved().ok();
+    let configured_limit = resolved.map_or(DEFAULT_MAX_BODY_SIZE, |resolved| {
+        resolved.get::<u64>(&NETWORK_MAX_BODY_SIZE)
+    });
+    let (decoded, decoded_len, effective_limit) = decode_bounded_bytes(&params, configured_limit)?;
 
+    if context.is_cancelled() {
+        return Err(cancelled());
+    }
+
+    let plugins_configured = settings_has_configured_plugins(resolved);
+    if params.extractor.is_some() || plugins_configured {
+        let essence = classify_essence(
+            params.content_type.as_deref(),
+            &decoded,
+            params.filename.as_deref(),
+        );
+        if let Some(result) = try_convert_with_plugin(
+            context,
+            resolved,
+            OfflineConvertRequest {
+                essence: &essence,
+                base64_bytes: &params.bytes,
+                raw_bytes_length: decoded_len,
+                params: &params,
+            },
+        )
+        .await?
+        {
+            return Ok(result);
+        }
+    }
+
+    let work = context.engine().counted_work().clone();
+    let work_for_task = work.clone();
+    let base_url_for_err = params.base_url.clone();
+    let content_type_for_task = params.content_type.clone();
+    let filename_for_task = params.filename.clone();
+    let encoding_for_task = params.encoding.clone();
+    let base_url_for_task = params.base_url.clone();
+    let formats_for_task = params.formats;
+    let fields_for_task = params.fields.clone();
+    let outcome = context
+        .engine()
+        .tasks()
+        .analysis(&work, move || {
+            let input = ConvertInput {
+                bytes: &decoded,
+                content_type: content_type_for_task.as_deref(),
+                filename: filename_for_task.as_deref(),
+                encoding: encoding_for_task.as_deref(),
+                base_url: base_url_for_task.as_deref(),
+                formats: formats_for_task,
+                fields: &fields_for_task,
+                max_bytes: effective_limit,
+            };
+            convert_bytes(&input, &work_for_task)
+        })
+        .await;
+
+    if context.is_cancelled() {
+        return Err(cancelled());
+    }
+
+    match outcome {
+        Ok(result) => Ok(result),
+        Err(
+            err @ ConvertError::Unsupported {
+                content_type: Some(_),
+                reason: ConvertUnsupportedReason::UnsupportedContentType,
+                ..
+            },
+        ) if params.extractor.is_none() && !plugins_configured => {
+            if let ConvertError::Unsupported {
+                content_type: Some(ref essence),
+                ..
+            } = err
+                && let Some(result) = try_convert_with_plugin(
+                    context,
+                    resolved,
+                    OfflineConvertRequest {
+                        essence,
+                        base64_bytes: &params.bytes,
+                        raw_bytes_length: decoded_len,
+                        params: &params,
+                    },
+                )
+                .await?
+            {
+                return Ok(result);
+            }
+            Err(map_convert_error(err, base_url_for_err.as_deref()))
+        }
+        Err(err) => Err(map_convert_error(err, base_url_for_err.as_deref())),
+    }
+}
+
+/// Validates `max_bytes` and decodes `params.bytes` without allocating past
+/// the effective byte cap.
+fn decode_bounded_bytes(
+    params: &ConvertParams,
+    configured_limit: u64,
+) -> Result<(Vec<u8>, u64, u64), CallError> {
     let effective_limit = match params.max_bytes {
         Some(0) => {
             return Err(CallError::new(
@@ -93,36 +189,121 @@ async fn handle(params: ConvertParams, context: &CallContext) -> Result<ConvertR
         ));
     }
 
-    if context.is_cancelled() {
-        return Err(cancelled());
-    }
+    Ok((decoded, decoded_len, effective_limit))
+}
 
-    let work = context.engine().counted_work().clone();
-    let work_for_task = work.clone();
-    let base_url_for_err = params.base_url.clone();
-    let outcome = context
-        .engine()
-        .tasks()
-        .analysis(&work, move || {
-            let input = ConvertInput {
-                bytes: &decoded,
-                content_type: params.content_type.as_deref(),
-                filename: params.filename.as_deref(),
-                encoding: params.encoding.as_deref(),
-                base_url: params.base_url.as_deref(),
-                formats: params.formats,
-                fields: &params.fields,
-                max_bytes: effective_limit,
+/// Resolves the lowercased MIME essence (`type/subtype`) from `content_type` or
+/// bounded sniffing when `content_type` is absent or unknown (ADR 0119).
+fn classify_essence(declared: Option<&str>, bytes: &[u8], filename: Option<&str>) -> String {
+    const UNKNOWN: [&str; 3] = ["*/*", "unknown/unknown", "application/unknown"];
+    if let Some(header) = declared {
+        let essence = header
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if essence.contains('/') && !UNKNOWN.contains(&essence.as_str()) {
+            return essence;
+        }
+    }
+    if bytes.is_empty() {
+        return "text/html".to_owned();
+    }
+    sniff_essence(bytes, filename.unwrap_or("")).to_owned()
+}
+
+fn sniff_essence(body: &[u8], path: &str) -> &'static str {
+    let content = &body[..body.len().min(1024)];
+    let html_slice = &content[..content.len().min(512)];
+    let start = html_slice
+        .iter()
+        .position(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\x0B' | b'\x0C' | b'\r'))
+        .unwrap_or(html_slice.len());
+    let trimmed = &html_slice[start..];
+    if trimmed.starts_with(b"<?xml") {
+        return "text/xml";
+    }
+    for prefix in [
+        b"<!DOCTYPE html".as_slice(),
+        b"<script",
+        b"<html",
+        b"<!--",
+        b"<head",
+        b"<iframe",
+        b"<h1",
+        b"<div",
+        b"<font",
+        b"<table",
+        b"<a",
+        b"<style",
+        b"<title",
+        b"<b",
+        b"<body",
+        b"<br",
+        b"<p",
+    ] {
+        if trimmed.len() >= prefix.len() && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            return "text/html";
+        }
+    }
+    let has_bom = content.starts_with(b"\xFE\xFF")
+        || content.starts_with(b"\xFF\xFE")
+        || content.starts_with(b"\xEF\xBB\xBF");
+    let binary = !has_bom
+        && content
+            .iter()
+            .any(|byte| *byte < 0x20 && !matches!(byte, b'\t' | b'\n' | b'\r' | b'\x0C' | b'\x1B'));
+    let fallback = if binary {
+        "application/octet-stream"
+    } else {
+        "text/plain"
+    };
+    let office_prefix = &content[..content.len().min(8)];
+    let cfb = office_prefix.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1");
+    let ooxml = office_prefix.starts_with(b"PK\x03\x04");
+    if cfb || ooxml {
+        let ext = std::path::Path::new(path)
+            .extension()
+            .and_then(std::ffi::OsStr::to_str);
+        if ext.is_some_and(|e| e.eq_ignore_ascii_case("doc") || e.eq_ignore_ascii_case("docx")) {
+            return if cfb {
+                "application/msword"
+            } else {
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
             };
-            convert_bytes(&input, &work_for_task)
-        })
-        .await;
-
-    if context.is_cancelled() {
-        return Err(cancelled());
+        }
+        if ext.is_some_and(|e| e.eq_ignore_ascii_case("xls") || e.eq_ignore_ascii_case("xlsx")) {
+            return if cfb {
+                "application/vnd.ms-excel"
+            } else {
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            };
+        }
+        if ext.is_some_and(|e| e.eq_ignore_ascii_case("ppt") || e.eq_ignore_ascii_case("pptx")) {
+            return if cfb {
+                "application/vnd.ms-powerpoint"
+            } else {
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            };
+        }
     }
-
-    outcome.map_err(|err| map_convert_error(err, base_url_for_err.as_deref()))
+    let magic = &content[..content.len().min(42)];
+    if magic.starts_with(b"%PDF-") {
+        "application/pdf"
+    } else if magic.starts_with(b"PK\x03\x04") {
+        "application/zip"
+    } else if magic.starts_with(b"\x1F\x8B\x08") {
+        "application/x-gzip"
+    } else if magic.starts_with(b"\x89PNG\x0D\x0A\x1A\x0A") {
+        "image/png"
+    } else if magic.starts_with(b"\xFF\xD8\xFF") {
+        "image/jpeg"
+    } else if magic.starts_with(b"GIF87a") || magic.starts_with(b"GIF89a") {
+        "image/gif"
+    } else {
+        fallback
+    }
 }
 
 /// `CallContext::is_cancelled` tracks the client's `$/cancel` token for this call.

@@ -49,6 +49,7 @@ fn matching() -> PluginHelloResult {
             capabilities: Vec::new(),
         }],
         hook_stages: BTreeSet::from([HookStageName::PAGE_READY]),
+        content_types: BTreeSet::new(),
         network_level: NetworkLevel::None,
     }
 }
@@ -85,6 +86,12 @@ fn a_hello_that_matches_the_approved_manifest_is_accepted() {
 #[case::a_stage_left_out(
     |hello: &mut PluginHelloResult| hello.hook_stages.clear(),
     ManifestField::HookStages
+)]
+#[case::unexpected_content_type(
+    |hello: &mut PluginHelloResult| {
+        hello.content_types.insert("application/pdf".to_owned());
+    },
+    ManifestField::ContentTypes
 )]
 #[case::a_version_outside_the_approved_range(
     |hello: &mut PluginHelloResult| hello.protocol_version = version(0, 2),
@@ -232,4 +239,60 @@ fn empty_or_non_snake_case_plugin_kind_and_hook_stage_are_refused(#[case] raw: &
     assert!(serde_json::from_value::<PluginKindName>(json!(raw)).is_err());
     assert_eq!(HookStageName::new(raw), None);
     assert!(serde_json::from_value::<HookStageName>(json!(raw)).is_err());
+}
+
+#[test]
+fn check_hello_verifies_declared_extractor_content_types_against_manifest() {
+    let manifest = PluginManifest::read(
+        json!({
+            "manifest_version": "0.1",
+            "name": "pdf-extractor",
+            "version": "1.0.0",
+            "kinds": ["extract"],
+            "content_types": ["application/pdf"],
+            "protocol": { "min": "0.1", "max": "0.1" },
+            "entrypoint": "pdf-extractor",
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+    let matching_hello = PluginHelloResult {
+        protocol_version: version(0, 1),
+        name: "pdf-extractor".to_owned(),
+        version: "1.0.0".to_owned(),
+        kinds: vec![DeclaredKind {
+            kind: PluginKindName::EXTRACT,
+            capabilities: Vec::new(),
+        }],
+        hook_stages: BTreeSet::new(),
+        content_types: BTreeSet::from(["application/pdf".to_owned()]),
+        network_level: NetworkLevel::None,
+    };
+    assert_eq!(
+        check_hello(PLUGIN_PROTOCOL, &manifest, &matching_hello),
+        Ok(())
+    );
+
+    let missing_types_hello = PluginHelloResult {
+        content_types: BTreeSet::new(),
+        ..matching_hello.clone()
+    };
+    assert_eq!(
+        check_hello(PLUGIN_PROTOCOL, &manifest, &missing_types_hello),
+        Err(HelloRefusal::ManifestMismatch {
+            field: ManifestField::ContentTypes,
+        })
+    );
+
+    let conflicting_types_hello = PluginHelloResult {
+        content_types: BTreeSet::from(["text/html".to_owned()]),
+        ..matching_hello
+    };
+    assert_eq!(
+        check_hello(PLUGIN_PROTOCOL, &manifest, &conflicting_types_hello),
+        Err(HelloRefusal::ManifestMismatch {
+            field: ManifestField::ContentTypes,
+        })
+    );
 }

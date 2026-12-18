@@ -9,16 +9,21 @@
 //! needs. Pure over its input: no I/O, no clock, and no Foxhound type, so a
 //! Collie page and a Foxhound handler's page read alike (ADRs 0087, 0088).
 
+mod archive;
 mod blocks;
+pub mod bounded_io;
 mod canonical;
 mod character_references;
 mod contacts;
 pub mod convert;
 mod convert_error;
+mod ebook;
 mod extractor;
+mod feeds;
 pub mod fields;
 mod formats;
 mod light;
+mod mail;
 mod main_content;
 mod markdown;
 #[cfg(test)]
@@ -30,11 +35,14 @@ mod references;
 mod shadow;
 mod signature;
 mod social;
+mod source;
+mod spreadsheet;
 mod stream;
 mod structured_data;
 mod sync;
 mod tables;
 mod whitespace;
+mod word;
 
 pub use canonical::{canonical_url, is_canonical_link};
 pub use character_references::{decode_attribute_value, decode_text};

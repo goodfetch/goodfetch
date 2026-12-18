@@ -202,6 +202,13 @@ pub trait GroupMembershipHook: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Vec<RunId>> + Send>>;
 }
 
+/// Contribution-registered synchronous predicate reporting whether `run_id` is
+/// coordinated locally on this Group member (such as a Partitioned crawl ID
+/// held in `CrawlRegistry` rather than `run_index`), so Daemon group
+/// single-Run placement and route forwarding skip it (ADRs 0054, 0055 and
+/// 0087).
+pub type LocalRunCoordinator = Arc<dyn Fn(&RunId) -> bool + Send + Sync>;
+
 /// Peer client exposed to [`RunAdoptHook`] during offline `runs adopt`
 /// (ADRs 0054, 0055 and 0087).
 pub trait AdoptPeerClient: Send + Sync {
@@ -714,6 +721,9 @@ pub(crate) struct Host {
     pub(crate) peer_extensions: Arc<BTreeMap<&'static str, Arc<dyn PeerExtensionHandler>>>,
     /// Contribution-registered Daemon group membership hooks (ADR 0087).
     pub(crate) group_membership_hooks: Arc<[Arc<dyn GroupMembershipHook>]>,
+    /// Contribution-registered local-coordinator Run-ID predicates (ADRs 0054,
+    /// 0055 and 0087).
+    pub(crate) local_run_coordinators: Arc<[LocalRunCoordinator]>,
     /// Contribution-registered Notification dispatcher (ADRs 0027 and 0087).
     pub(crate) notifier: Option<Arc<dyn NotificationDispatcher>>,
     /// The engine's Secret-provider driver slot, filled once `Secrets` is built.
@@ -880,6 +890,7 @@ struct Held {
     group_peer: Mutex<Option<Arc<dyn GroupPeer>>>,
     peer_extensions: Arc<BTreeMap<&'static str, Arc<dyn PeerExtensionHandler>>>,
     group_membership_hooks: Arc<[Arc<dyn GroupMembershipHook>]>,
+    local_run_coordinators: Arc<[LocalRunCoordinator]>,
     notifier: Option<Arc<dyn NotificationDispatcher>>,
     notification_turns: OnceLock<Arc<NotificationTurns>>,
     secrets: DriverSlot,
@@ -945,6 +956,7 @@ impl EngineContext {
             sigterm_is_removal,
             peer_extensions,
             group_membership_hooks,
+            local_run_coordinators,
             notifier,
             secrets,
             websub,
@@ -985,6 +997,7 @@ impl EngineContext {
                 group_peer: Mutex::owned(None, engine_owner.clone()),
                 peer_extensions,
                 group_membership_hooks,
+                local_run_coordinators,
                 notifier,
                 notification_turns: OnceLock::new(),
                 secrets,
@@ -1569,6 +1582,18 @@ impl EngineContext {
     /// The contribution-registered Daemon group membership hooks.
     pub(crate) fn group_membership_hooks(&self) -> &Arc<[Arc<dyn GroupMembershipHook>]> {
         &self.held.group_membership_hooks
+    }
+
+    /// Whether any contribution coordinates `run_id` locally on this Group
+    /// member (e.g. a Partitioned crawl ID held in `CrawlRegistry` rather than
+    /// `run_index`), so Daemon group single-Run placement and route caching
+    /// must not forward it (ADRs 0054, 0055 and 0087).
+    #[must_use]
+    pub fn is_coordinated_locally(&self, run_id: &RunId) -> bool {
+        self.held
+            .local_run_coordinators
+            .iter()
+            .any(|predicate| predicate(run_id))
     }
 
     /// Registers the local RPC dispatcher used to execute forwarded unary peer

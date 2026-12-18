@@ -2095,9 +2095,19 @@ impl Session<'_> {
         handler: &Handler,
         params: Option<&str>,
     ) -> Result<(), (RequestId, CallError)> {
-        let placement = match handler.operation().group_routing() {
-            GroupRouting::Local => return self.call(id, handler, params).await,
-            GroupRouting::RunOwner => None,
+        let group_routing = handler.operation().group_routing();
+        if matches!(group_routing, GroupRouting::Local) {
+            return self.call(id, handler, params).await;
+        }
+        let run_id = extract_run_id_fast(params);
+        if run_id
+            .as_ref()
+            .is_some_and(|run_id| self.connection.engine.is_coordinated_locally(run_id))
+        {
+            return self.call(id, handler, params).await;
+        }
+        let placement = match group_routing {
+            GroupRouting::Local | GroupRouting::RunOwner => None,
             GroupRouting::Placement => (!has_partitions_param(params)).then(|| {
                 extract_placement_request(
                     params,
@@ -2110,7 +2120,6 @@ impl Session<'_> {
                 )
             }),
         };
-        let run_id = extract_run_id_fast(params);
         if run_id.is_none() && placement.is_none() {
             return self.call(id, handler, params).await;
         }
@@ -3989,14 +3998,23 @@ mod tests {
         start_session_with(env, identity, Composition::default()).await
     }
 
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "test runs on the paused Clock and seeded Entropy (ADR 0059)"
-    )]
     async fn start_session_with(
         env: &TestEnv,
         identity: &Identity,
         test_contributions: Composition,
+    ) -> SessionParts {
+        start_session_with_governor(env, identity, test_contributions, None).await
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test runs on the paused Clock and seeded Entropy (ADR 0059)"
+    )]
+    async fn start_session_with_governor(
+        env: &TestEnv,
+        identity: &Identity,
+        test_contributions: Composition,
+        governor_system: Option<crate::governor::System>,
     ) -> SessionParts {
         let slot = Arc::new(Mutex::new(None));
         let (tx, rx) = oneshot::channel();
@@ -4021,7 +4039,10 @@ mod tests {
                 },
             )),
         );
-        let engine = Engine::new(identity.clone(), &composition).unwrap();
+        let mut engine = Engine::new(identity.clone(), &composition).unwrap();
+        if let Some(system) = governor_system {
+            engine = engine.with_governor(system);
+        }
         let deps = Dependencies {
             home: Home::new(env.home().to_owned()),
             clock: Clock::paused(env.start_time()),
@@ -4706,5 +4727,184 @@ mod tests {
             accounts_off,
             json!({ "is_daemon": true, "serves_accounts": false, "exposed": false })
         );
+    }
+
+    /// A locally-coordinated Run ID (such as a Partitioned crawl ID held in
+    /// `CrawlRegistry` rather than `run_index`) must short-circuit
+    /// `Session::call_group_routed` locally on `run.resume` and `run.report`
+    /// even when a non-Lead Group member has strictly higher headroom, never
+    /// placing it remotely, never poisoning `route_cache`, and never answering
+    /// `run_moved` (ADRs 0054, 0055 and 0087).
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test writes temporary operator policy file before engine startup"
+    )]
+    fn locally_coordinated_run_resume_and_report_stay_local_when_worker_has_higher_headroom() {
+        let env_lead = TestEnv::new();
+        let env_worker = TestEnv::new();
+        let identity = Identity {
+            product: Product::Foxhound,
+            product_version: ProductVersion::parse("0.1.0").unwrap(),
+            channel: Channel::CratesIo,
+        };
+        for env in [&env_lead, &env_worker] {
+            let files = crate::settings::SettingsFiles::of(
+                &Home::new(env.home().to_owned()),
+                &identity.product_version,
+            );
+            std::fs::create_dir_all(files.operator_policy().parent().unwrap()).unwrap();
+            std::fs::write(
+                files.operator_policy(),
+                "version = \"0.1\"\n\n[settings.politeness]\nsharing = \"per_daemon\"\n",
+            )
+            .unwrap();
+        }
+        goodfetch_test_support::runtime().block_on(async {
+            let make_guard = |member: &'static str| -> crate::composition::Guard {
+                Arc::new(move |op, _params, typed, context| {
+                    let run_id = match op.name {
+                        "run.resume" => typed
+                            .get::<goodfetch_protocol::checkpoint::RunResumeParams>()
+                            .map(|p| p.run_id.as_str().to_owned()),
+                        "run.report" => typed
+                            .get::<goodfetch_protocol::run::RunParams>()
+                            .map(|p| p.run_id.as_str().to_owned()),
+                        _ => None,
+                    }?;
+                    let method = op.name;
+                    let context = context.clone();
+                    Some(Box::pin(async move {
+                        let payload = json!({
+                            "run_id": run_id,
+                            "method": method,
+                            "served_by": member,
+                        });
+                        crate::composition::Answered::encode(&context, &payload)
+                    }))
+                })
+            };
+
+            let lead_composition = Composition::default()
+                .with(crate::group::contribution())
+                .with(
+                    Contribution::new("coordinated-lead")
+                        .with_local_run_coordinator(Arc::new(|run_id| {
+                            run_id.as_str() == "pc-coordinated"
+                        }))
+                        .with_operation_guard(
+                            &["run.resume", "run.report"],
+                            make_guard("a-lead"),
+                            || None::<std::future::Ready<Result<(), crate::call_error::CallError>>>,
+                        ),
+                );
+            let worker_composition = Composition::default()
+                .with(crate::group::contribution())
+                .with(
+                    Contribution::new("coordinated-worker")
+                        .with_local_run_coordinator(Arc::new(|run_id| {
+                            run_id.as_str() == "pc-coordinated"
+                        }))
+                        .with_operation_guard(
+                            &["run.resume", "run.report"],
+                            make_guard("z-worker"),
+                            || None::<std::future::Ready<Result<(), crate::call_error::CallError>>>,
+                        ),
+                );
+
+            let mut lead = start_session_with(&env_lead, &identity, lead_composition).await;
+            let mut worker = start_session_with_governor(
+                &env_worker,
+                &identity,
+                worker_composition,
+                Some(crate::governor::System::os()),
+            )
+            .await;
+
+            // Ensure the worker's governor has sampled positive OS headroom
+            // before joining so its initial push_headroom report gives it
+            // strictly higher headroom than the unsampled Lead (headroom 0).
+            let mut worker_info = worker.engine_ctx.governor().system_info();
+            let _ = worker_info.wait_for(Option::is_some).await;
+
+            let formed = lead
+                .request(
+                    "group.init",
+                    &json!({"name": "a-lead", "peer_address": "127.0.0.1:0"}),
+                )
+                .await;
+            let lead_addr = formed["peer_address"].as_str().unwrap().to_owned();
+            let authority_key = formed["authority_key"].as_str().unwrap().to_owned();
+            let minted = lead.request("group.token", &json!({})).await;
+            let token = minted["token"].as_str().unwrap().to_owned();
+            let _joined = worker
+                .request(
+                    "group.join",
+                    &json!({
+                        "name": "z-worker",
+                        "lead": lead_addr,
+                        "authority_key": authority_key,
+                        "peer_address": "127.0.0.1:0",
+                        "token": token,
+                    }),
+                )
+                .await;
+
+            // Wait until Lead's directory ranks `z-worker` strictly ahead of
+            // `a-lead` (since `"a-lead" < "z-worker"`, this only holds once
+            // `z-worker`'s strictly higher headroom report has landed).
+            let lead_peer = lead.engine_ctx.group_peer().unwrap();
+            let mut worker_leads = false;
+            for _ in 0..100 {
+                let eligible = lead_peer
+                    .eligible_members(goodfetch_protocol::group::PlacementRequest::default())
+                    .await
+                    .unwrap();
+                if eligible.first().map(|m| m.member.as_str()) == Some("z-worker") {
+                    worker_leads = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                worker_leads,
+                "z-worker must rank ahead of a-lead by strictly higher headroom"
+            );
+
+            // Non-coordinated Run ID still places on the higher-headroom worker.
+            let single_resumed = lead
+                .request("run.resume", &json!({"run_id": "single-run"}))
+                .await;
+            assert_eq!(single_resumed["served_by"], "z-worker", "{single_resumed}");
+
+            // Locally-coordinated Run ID must stay local on Lead for both
+            // `run.resume` and `run.report`, never poisoning route_cache or
+            // returning `run_moved`.
+            let resumed = lead
+                .request("run.resume", &json!({"run_id": "pc-coordinated"}))
+                .await;
+            assert_eq!(resumed["served_by"], "a-lead", "{resumed}");
+            let reported = lead
+                .request("run.report", &json!({"run_id": "pc-coordinated"}))
+                .await;
+            assert_eq!(reported["served_by"], "a-lead", "{reported}");
+
+            let drop_session = |session: SessionParts| async move {
+                let SessionParts {
+                    client,
+                    runs,
+                    events,
+                    engine_ctx,
+                    engine_owner,
+                    lines,
+                    writer,
+                } = session;
+                drop((client, runs, events, engine_ctx, lines, writer));
+                engine_owner.wait().await;
+            };
+            drop(lead_peer);
+            drop_session(worker).await;
+            drop_session(lead).await;
+        });
     }
 }

@@ -70,8 +70,9 @@ fn file_system_of(path: &Path) -> String {
 /// The cleared map's variables, in order: those of every OS, and on Windows
 /// those a process needs to start.
 #[cfg(not(windows))]
-const CLEARED_MAP: [&str; 11] = [
+const CLEARED_MAP: [&str; 12] = [
     "BREAKPAD_DUMP_LOCATION",
+    "GOODFETCH_BROWSERS_PATH",
     "GOODFETCH_HOME",
     "HOME",
     "LANG",
@@ -84,9 +85,10 @@ const CLEARED_MAP: [&str; 11] = [
     "XDG_STATE_HOME",
 ];
 #[cfg(windows)]
-const CLEARED_MAP: [&str; 14] = [
+const CLEARED_MAP: [&str; 15] = [
     "BREAKPAD_DUMP_LOCATION",
     "ComSpec",
+    "GOODFETCH_BROWSERS_PATH",
     "GOODFETCH_HOME",
     "HOME",
     "LANG",
@@ -124,6 +126,7 @@ fn every_folder_of_the_map_lies_inside_the_test_folder() {
 
     let outside: Vec<_> = [
         "BREAKPAD_DUMP_LOCATION",
+        "GOODFETCH_BROWSERS_PATH",
         "GOODFETCH_HOME",
         "HOME",
         "USERPROFILE",

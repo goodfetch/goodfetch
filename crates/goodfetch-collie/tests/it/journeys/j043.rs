@@ -10,8 +10,10 @@
 //! the Proving ground's record, which CI's outbound deny refuses and each
 //! test job's `check` step fails on (ADR 0043).
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
+use goodfetch_engine::browser_cache::{BrowserChoice, BrowserSource, Platform, browser_source};
 use goodfetch_protocol::result_document::ResultDocument;
 use goodfetch_test_support::{
     BROWSER_BUILDS_HOST, CHROME_FOR_TESTING_BUILD, JourneyRun, ReceivedRequests,
@@ -209,6 +211,17 @@ fn cli() {
         "The browser build was downloaded as one plain GET of its pinned path, with no cookie, no query and no header but its host and the user agent `goodfetch-download`",
         |_| {
             let downloads = downloads(&observations);
+            if matches!(
+                browser_source(
+                    Platform::current(),
+                    &BrowserChoice::Default,
+                    &BTreeMap::new()
+                ),
+                BrowserSource::Installed { .. }
+            ) {
+                assert_eq!(downloads, Vec::<Value>::new());
+                return;
+            }
             let target = downloads
                 .first()
                 .and_then(|download| download["target"].as_str())

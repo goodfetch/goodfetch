@@ -37,7 +37,7 @@ use goodfetch_counted_work::CountedWork;
 use goodfetch_engine::browser_cache::{
     BrowserCache, BrowserChoice, BrowserSource, BuildPlatform, CHROME_HEADLESS_SHELL,
     CacheLocation, CacheMode, HeldArtifact, Pins, Platform, PlatformNotice, VerifyMode,
-    browser_source, installed_browser,
+    browser_source, installed_browser, installed_browser_candidates,
 };
 use goodfetch_engine::children::Children;
 use goodfetch_engine::clock::Clock;
@@ -235,6 +235,24 @@ async fn fetching(on: &RunIdentity, secrets: &DriverSlot) -> Fetching {
     }
 }
 
+/// Computes the process-level `--accept-lang` value from `host_lang`:
+/// `chrome-headless-shell` always needs it because it ignores `LANG`, and
+/// full Chromium receives it whenever `LANG` selects a non-default locale so
+/// distribution Chromium on hosts without that OS locale pack still matches
+/// the HTTP tier's `Accept-Language` (ADR 0021; issue 2533).
+fn launch_accept_language(headless_shell: bool, host_lang: Option<&str>) -> Option<String> {
+    if headless_shell {
+        return Some(
+            crate::document_request::DocumentRequest::accept_language_list_for_host(host_lang),
+        );
+    }
+    host_lang
+        .map(|lang| {
+            crate::document_request::DocumentRequest::accept_language_list_for_host(Some(lang))
+        })
+        .filter(|list| list != "en-US,en")
+}
+
 /// Whether a browser can be started for `on` without downloading a missing
 /// build into the Browser cache (ADR 0048; issue 1638).
 ///
@@ -288,6 +306,8 @@ pub(crate) async fn is_installed(
                     if shell {
                         return false;
                     }
+                    let candidates =
+                        installed_browser_candidates(&choice, candidates, home.browsers_path());
                     installed_browser(
                         &on.owner().blocking_threads(),
                         &choice,
@@ -395,6 +415,8 @@ async fn executable(
                 return Err(no_shell(layer));
             }
             notice_of(notice);
+            let candidates =
+                installed_browser_candidates(&choice, candidates, home.browsers_path());
             let path = installed_browser(
                 &on.owner().blocking_threads(),
                 &choice,
@@ -587,11 +609,7 @@ pub(crate) async fn launch(
         custom_user_agent,
     )
     .await;
-    let accept_language = shell.is_some().then(|| {
-        crate::document_request::DocumentRequest::accept_language_list_for_host(
-            run.engine.host_lang(),
-        )
-    });
+    let accept_language = launch_accept_language(shell.is_some(), run.engine.host_lang());
     let (arguments, environment) = command_line(
         on,
         settings,
@@ -1407,9 +1425,12 @@ mod tests {
     use tokio::sync::watch;
     use tokio_util::sync::CancellationToken;
 
+    use goodfetch_engine::browser_cache::INSTALLED_BROWSER_LINK;
+
     use super::{
-        CdpEndpoint, Launcher, arguments, is_installed, launch_user_agent, parse_major_version,
-        supervise_cdp_endpoint,
+        BrowserChoice, CdpEndpoint, Launcher, arguments, installed_browser,
+        installed_browser_candidates, is_installed, launch_accept_language, launch_user_agent,
+        parse_major_version, supervise_cdp_endpoint,
     };
     use crate::cdp::borrowed;
     use crate::live_run::LiveRun;
@@ -1631,5 +1652,121 @@ mod tests {
                 )
             );
         });
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "synchronous unit test fixture setup in a temp dir"
+    )]
+    fn installed_candidates_isolates_explicit_browsers_path_and_preserves_unset_probe() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let system_chromium = dir.path().join("usr-bin-chromium");
+        std::fs::write(&system_chromium, "#!/bin/sh\n").expect("write stub chromium");
+        let system_candidates = vec![system_chromium.clone()];
+
+        let empty_cache = dir.path().join("empty-cache");
+        std::fs::create_dir_all(&empty_cache).expect("create empty cache");
+
+        let opt_in_cache = dir.path().join("opt-in-cache");
+        std::fs::create_dir_all(&opt_in_cache).expect("create opt-in cache");
+        let opt_in_link = opt_in_cache.join(INSTALLED_BROWSER_LINK);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&system_chromium, &opt_in_link).expect("symlink chromium");
+        #[cfg(not(unix))]
+        std::fs::copy(&system_chromium, &opt_in_link).expect("copy chromium");
+
+        let rt = goodfetch_runtime::current_thread()
+            .enable_all()
+            .build()
+            .expect("invariant: runtime starts");
+        let owner = goodfetch_engine::tasks::TaskOwner::root(
+            goodfetch_engine::tasks::BlockingPolicy::Inline,
+        );
+        rt.block_on(async {
+            // Empty explicit GOODFETCH_BROWSERS_PATH reports uninstalled even
+            // though system Chromium exists.
+            let isolated = installed_browser_candidates(
+                &BrowserChoice::Default,
+                system_candidates.clone(),
+                Some(&empty_cache),
+            );
+            assert_eq!(isolated, vec![empty_cache.join(INSTALLED_BROWSER_LINK)]);
+            assert!(
+                installed_browser(
+                    &owner.blocking_threads(),
+                    &BrowserChoice::Default,
+                    &isolated,
+                    goodfetch_protocol::catalog::Product::Collie,
+                )
+                .await
+                .is_err(),
+                "empty explicit GOODFETCH_BROWSERS_PATH must report uninstalled"
+            );
+
+            // Opt-in symlink inside explicit GOODFETCH_BROWSERS_PATH resolves.
+            let opted_in = installed_browser_candidates(
+                &BrowserChoice::Default,
+                system_candidates.clone(),
+                Some(&opt_in_cache),
+            );
+            assert_eq!(
+                installed_browser(
+                    &owner.blocking_threads(),
+                    &BrowserChoice::Default,
+                    &opted_in,
+                    goodfetch_protocol::catalog::Product::Collie,
+                )
+                .await
+                .expect("opt-in link resolves"),
+                opt_in_link
+            );
+
+            // Unset GOODFETCH_BROWSERS_PATH keeps probing system candidates.
+            let unset = installed_browser_candidates(
+                &BrowserChoice::Default,
+                system_candidates.clone(),
+                None,
+            );
+            assert_eq!(
+                installed_browser(
+                    &owner.blocking_threads(),
+                    &BrowserChoice::Default,
+                    &unset,
+                    goodfetch_protocol::catalog::Product::Collie,
+                )
+                .await
+                .expect("unset env probes system candidates"),
+                system_chromium
+            );
+
+            // Explicit browser.executable_path is never narrowed by GOODFETCH_BROWSERS_PATH.
+            let explicit_choice = BrowserChoice::Path(system_chromium.clone());
+            let explicit = installed_browser_candidates(
+                &explicit_choice,
+                vec![system_chromium.clone()],
+                Some(&empty_cache),
+            );
+            assert_eq!(explicit, vec![system_chromium]);
+        });
+    }
+
+    #[test]
+    fn launch_accept_language_passes_non_default_host_lang_and_keeps_default_silent() {
+        assert_eq!(
+            launch_accept_language(false, Some("fr_FR.UTF-8")),
+            Some("fr-FR,fr,en-US,en".to_owned())
+        );
+        assert_eq!(launch_accept_language(false, Some("en_US.UTF-8")), None);
+        assert_eq!(launch_accept_language(false, Some("C.UTF-8")), None);
+        assert_eq!(launch_accept_language(false, None), None);
+        assert_eq!(
+            launch_accept_language(true, None),
+            Some("en-US,en".to_owned())
+        );
+        assert_eq!(
+            launch_accept_language(true, Some("fr_FR.UTF-8")),
+            Some("fr-FR,fr,en-US,en".to_owned())
+        );
     }
 }

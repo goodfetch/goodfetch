@@ -11,8 +11,10 @@
     reason = "the person's steps create the empty cache directory, write settings files, and read the result document outside any async worker"
 )]
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
+use goodfetch_engine::browser_cache::{BrowserChoice, BrowserSource, Platform, browser_source};
 use goodfetch_protocol::journey::Journey;
 use goodfetch_protocol::result_document::{
     LoadedDocument, ResultDocument, read, read_journey_document,
@@ -59,6 +61,14 @@ fn cli() {
         let _ = stop.output();
     });
 
+    let installed_browser = matches!(
+        browser_source(
+            Platform::current(),
+            &BrowserChoice::Default,
+            &BTreeMap::new()
+        ),
+        BrowserSource::Installed { .. }
+    );
     let mut downloads_after_install = 0usize;
     let mut downloads_after_offline_crawl = 0usize;
     let mut downloads_after_missing_crawl = 0usize;
@@ -80,10 +90,17 @@ fn cli() {
                     .observations()
                     .unwrap(),
             );
-            assert!(
-                downloads_after_install >= 1,
-                "expected browser install to download from the mirror"
-            );
+            if installed_browser {
+                assert_eq!(
+                    downloads_after_install, 0,
+                    "platforms using distribution Chromium pin no downloadable browser build"
+                );
+            } else {
+                assert!(
+                    downloads_after_install >= 1,
+                    "expected browser install to download from the mirror"
+                );
+            }
         },
     );
     run.step(
@@ -192,16 +209,27 @@ fn cli() {
             let error = &missing_outcome["error"];
             let fix = error["details"]["fix"].as_str().unwrap_or_default();
             let message = error["message"].as_str().unwrap_or_default();
+            let (expected_code, has_expected_fix) = if installed_browser {
+                (
+                    json!("browser_not_installed"),
+                    fix.contains("Chromium") || message.contains("no browser"),
+                )
+            } else {
+                (
+                    json!("artifact_unavailable_offline"),
+                    fix.contains("browser install") || message.contains("browser install"),
+                )
+            };
             assert_eq!(
                 (
                     missing_outcome["kind"].clone(),
                     error["code"].clone(),
-                    fix.contains("browser install") || message.contains("browser install"),
+                    has_expected_fix,
                     downloads_after_missing_crawl,
                 ),
                 (
                     json!("failed"),
-                    json!("artifact_unavailable_offline"),
+                    expected_code,
                     true,
                     downloads_after_offline_crawl,
                 ),

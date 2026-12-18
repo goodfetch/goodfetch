@@ -584,14 +584,24 @@ fn cli_identity_import_supports_chromium_family_warnings_probe_fallback_and_refu
         },
     );
 
-    // 1. CLI `identity import` for Chrome into Saved identities.
+    // 1. CLI `identity import` matching the active running browser family
+    // (`chrome` on pinned Chrome for Testing; `chromium` on distribution
+    // Chromium platforms) into Saved identities.
+    let active_family = match goodfetch_engine::browser_cache::browser_source(
+        goodfetch_engine::browser_cache::Platform::current(),
+        &goodfetch_engine::browser_cache::BrowserChoice::Default,
+        &std::collections::BTreeMap::new(),
+    ) {
+        goodfetch_engine::browser_cache::BrowserSource::Pinned { .. } => "chrome",
+        goodfetch_engine::browser_cache::BrowserSource::Installed { .. } => "chromium",
+    };
     let res = cli(&env, COLLIE)
         .args([
             "identity",
             "import",
             "work-chrome",
             "--browser",
-            "chrome",
+            active_family,
             "--profile-dir",
             profile_root.to_str().unwrap(),
             "--chromium-profile",
@@ -604,11 +614,11 @@ fn cli_identity_import_supports_chromium_family_warnings_probe_fallback_and_refu
         ])
         .run()
         .unwrap();
-    assert_eq!(res.exit, Some(0), "chrome import failed: {res}");
+    assert_eq!(res.exit, Some(0), "{active_family} import failed: {res}");
     let doc: Value = serde_json::from_str(res.stdout.trim()).unwrap();
     assert_eq!(doc["name"], json!("work-chrome"));
     assert_eq!(doc["access_mode"], json!("standard"));
-    assert_eq!(doc["browser_family"], json!("chrome"));
+    assert_eq!(doc["browser_family"], json!(active_family));
     assert_eq!(doc["locale"], json!("fr-FR"));
     assert_eq!(doc["machine_bound"], json!(true));
     assert_eq!(doc["source_kind"], json!("installed_browser"));
@@ -627,7 +637,7 @@ fn cli_identity_import_supports_chromium_family_warnings_probe_fallback_and_refu
             .as_str()
             .unwrap()
             .contains("differs from the source browser")),
-        "Chrome on Chrome must not warn about family mismatch: {warnings:?}"
+        "{active_family} on {active_family} must not warn about family mismatch: {warnings:?}"
     );
 
     let argv: Vec<String> =

@@ -6,8 +6,10 @@ use crate::facts::CHROME_FOR_TESTING_BUILD;
 use crate::variables::Variables;
 
 use super::{
-    BrowserCacheError, build_copy, chrome_for_testing_at_with, distribution_chromium_executable_in,
-    linux_host_is_glibc_from_ldd, linux_x64_platform_folder,
+    BrowserCacheError, INSTALLED_BROWSER_LINK, build_copy, chrome_for_testing,
+    chrome_for_testing_at_with, chrome_headless, distribution_chromium_executable_in,
+    empty_browser_cache, linux_host_is_glibc_from_ldd, linux_x64_platform_folder,
+    resolve_headless_executable,
 };
 
 const PLATFORM: &str = "chrome-linux64";
@@ -81,15 +83,15 @@ fn a_part_left_by_a_killed_layout_goes_with_the_next_layout() {
 }
 
 #[test]
-fn distribution_chromium_allows_empty_cache_noop_when_cft_has_no_build() {
-    let env = TestEnv::create("browsers::tests::distro_noop", &Variables::default()).unwrap();
+fn distribution_chromium_links_opt_in_executable_when_cft_has_no_build() {
+    let env = TestEnv::create("browsers::tests::distro_link", &Variables::default()).unwrap();
     let fake_chromium = env.folder().join("chromium");
     fs::write(&fake_chromium, "#!/bin/sh\n").unwrap();
     let missing = env.folder().join("missing-chromium");
     let found = distribution_chromium_executable_in(&[&missing, &fake_chromium]);
     assert_eq!(found.as_deref(), Some(fake_chromium.as_path()));
 
-    let cache_root = env.folder().join("empty-cache");
+    let cache_root = env.folder().join("distro-cache");
     let laid_out = chrome_for_testing_at_with(
         cache_root.clone(),
         env.folder(),
@@ -97,15 +99,37 @@ fn distribution_chromium_allows_empty_cache_noop_when_cft_has_no_build() {
         None,
         found.as_deref(),
     )
-    .expect("distribution Chromium fallback returns empty cache dir");
+    .expect("distribution Chromium fallback links opt-in executable");
     assert_eq!(laid_out, cache_root);
     assert!(cache_root.is_dir());
-    assert_eq!(names(&cache_root), Vec::<String>::new());
+    let link = cache_root.join(INSTALLED_BROWSER_LINK);
+    assert_eq!(names(&cache_root), vec![INSTALLED_BROWSER_LINK.to_owned()]);
+    assert_eq!(fs::read_link(&link).unwrap(), fake_chromium);
+    assert_eq!(chrome_for_testing(&cache_root), link);
+    assert_eq!(chrome_headless(&cache_root), link);
+    assert_eq!(resolve_headless_executable(&cache_root), Some(link));
+
+    // Calling again on the same cache root is idempotent.
+    let again = chrome_for_testing_at_with(
+        cache_root.clone(),
+        env.folder(),
+        &Variables::default(),
+        None,
+        found.as_deref(),
+    )
+    .expect("second layout is idempotent");
+    assert_eq!(again, cache_root);
+
+    // An empty browser cache has no opt-in link so tests stay isolated.
+    let (_env, empty_root) = empty_browser_cache(env).unwrap();
+    assert!(!empty_root.join(INSTALLED_BROWSER_LINK).exists());
 
     // Without distribution Chromium, a platform with no CfT build still fails with NoBuild.
+    let no_fallback_env =
+        TestEnv::create("browsers::tests::no_fallback", &Variables::default()).unwrap();
     let err = chrome_for_testing_at_with(
-        env.folder().join("no-fallback-cache"),
-        env.folder(),
+        no_fallback_env.folder().join("no-fallback-cache"),
+        no_fallback_env.folder(),
         &Variables::default(),
         None,
         None,
@@ -115,8 +139,8 @@ fn distribution_chromium_allows_empty_cache_noop_when_cft_has_no_build() {
 }
 
 #[test]
-fn distribution_chromium_allows_musl_noop_when_playwright_build_is_absent() {
-    let env = TestEnv::create("browsers::tests::musl_noop", &Variables::default()).unwrap();
+fn distribution_chromium_links_opt_in_executable_when_playwright_build_is_absent() {
+    let env = TestEnv::create("browsers::tests::musl_link", &Variables::default()).unwrap();
     let fake_chromium = env.folder().join("chromium");
     fs::write(&fake_chromium, "#!/bin/sh\n").unwrap();
     let cache_root = env.folder().join("musl-cache");
@@ -131,10 +155,14 @@ fn distribution_chromium_allows_musl_noop_when_playwright_build_is_absent() {
         Some(PLATFORM),
         Some(&fake_chromium),
     )
-    .expect("musl fallback returns empty cache dir when Playwright CfT is absent");
+    .expect("musl fallback links opt-in executable when Playwright CfT is absent");
     assert_eq!(laid_out, cache_root);
     assert!(cache_root.is_dir());
-    assert_eq!(names(&cache_root), Vec::<String>::new());
+    assert_eq!(names(&cache_root), vec![INSTALLED_BROWSER_LINK.to_owned()]);
+    assert_eq!(
+        fs::read_link(cache_root.join(INSTALLED_BROWSER_LINK)).unwrap(),
+        fake_chromium
+    );
 
     let err = chrome_for_testing_at_with(
         env.folder().join("strict-cache"),

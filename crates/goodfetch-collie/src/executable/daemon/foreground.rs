@@ -34,6 +34,7 @@ use std::time::Duration;
 use crate::executable::output;
 use goodfetch_engine::browser_cache::{
     BrowserChoice, BrowserSource, CacheLocation, Pins, Platform, browser_source, entry_present,
+    installed_browser_candidates,
 };
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::daemon::files::DaemonFiles;
@@ -647,11 +648,13 @@ fn parse_ops_address(address: &str, source: &Source) -> Result<SocketAddr, Refus
 struct PinnedBrowser {
     pins: Pins,
     cache: PathBuf,
+    browsers_path: Option<PathBuf>,
     environment: BTreeMap<OsString, OsString>,
 }
 
 impl PinnedBrowser {
     fn of(identity: &Identity, machine: &Machine<'_>) -> Self {
+        let browsers_path = machine.home.browsers_path().map(Path::to_path_buf);
         Self {
             pins: Pins {
                 pinned_by: PinnedBy {
@@ -660,12 +663,10 @@ impl PinnedBrowser {
                 },
                 artifacts: crate::pinned_artifacts(),
             },
-            cache: CacheLocation::new(
-                machine.home.root(),
-                machine.home.browsers_path().map(Path::to_path_buf),
-            )
-            .root()
-            .to_owned(),
+            cache: CacheLocation::new(machine.home.root(), browsers_path.clone())
+                .root()
+                .to_owned(),
+            browsers_path,
             environment: machine.environment.clone(),
         }
     }
@@ -683,6 +684,11 @@ impl ConfiguredBrowsers for PinnedBrowser {
                 .browser(name, platform)
                 .is_some_and(|artifact| entry_present(&self.cache, &artifact.id)),
             BrowserSource::Installed { candidates, .. } => {
+                let candidates = installed_browser_candidates(
+                    &BrowserChoice::Default,
+                    candidates,
+                    self.browsers_path.as_deref(),
+                );
                 candidates.iter().any(|candidate| candidate.is_file())
             }
         }

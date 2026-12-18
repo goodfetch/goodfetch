@@ -20,7 +20,7 @@ use goodfetch_engine::clock::Clock;
 use goodfetch_engine::request_signing::{new_key, public_key};
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 use goodfetch_page::document_request::DocumentRequest;
-use goodfetch_test_support::{ObservedRequest, ProvingGround, TestEnv};
+use goodfetch_test_support::{BROWSERS_PATH_VARIABLE, ObservedRequest, ProvingGround, TestEnv};
 use rstest::rstest;
 use secrecy::ExposeSecret as _;
 use serde_json::{Value, json};
@@ -935,7 +935,9 @@ fn a_standard_sessions_http_tier_sends_the_distribution_chromiums_document_reque
     );
     let mut engine = match default_source {
         BrowserSource::Installed { .. } => {
-            attached_with(&env, Some(Duration::from_secs(60)), |_| {})
+            attached_with(&env, Some(Duration::from_secs(60)), |command| {
+                command.env_remove(BROWSERS_PATH_VARIABLE);
+            })
         }
         BrowserSource::Pinned { .. } => {
             // Static linux-x64-musl on a glibc runner (#2740): still verify

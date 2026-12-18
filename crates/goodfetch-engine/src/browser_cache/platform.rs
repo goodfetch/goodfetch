@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use goodfetch_protocol::browser_cache::ChromeChannel;
@@ -30,6 +30,17 @@ pub const PROVING_GROUND: &str = "proving-ground";
 /// The name the Proving ground's pinned seed artifact is pinned under (ADRs
 /// 0025 and 0033, issue 212).
 pub const PROVING_GROUND_SEED: &str = "proving-ground-seed";
+
+/// Opt-in distribution Chromium executable link inside an explicit
+/// `GOODFETCH_BROWSERS_PATH` directory on [`BrowserSource::Installed`]
+/// platforms (Linux arm64 / musl).
+///
+/// When `GOODFETCH_BROWSERS_PATH` is explicitly set (non-empty), default
+/// browser lookup looks only for `<GOODFETCH_BROWSERS_PATH>/chromium` so
+/// empty test caches remain isolated from a globally installed
+/// `/usr/bin/chromium`, while unset `GOODFETCH_BROWSERS_PATH` keeps probing
+/// the system candidate paths normally.
+pub const INSTALLED_BROWSER_LINK: &str = "chromium";
 
 /// An operating system the engine runs on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -211,6 +222,24 @@ pub fn browser_source(
             notice: None,
         },
     }
+}
+
+/// Narrows default [`BrowserSource::Installed`] `candidates` to an explicit
+/// non-empty `GOODFETCH_BROWSERS_PATH` opt-in link when one is set, leaving
+/// unset environments and explicit [`BrowserChoice::Path`]/[`BrowserChoice::Channel`]
+/// choices untouched.
+#[must_use]
+pub fn installed_browser_candidates(
+    choice: &BrowserChoice,
+    candidates: Vec<PathBuf>,
+    browsers_path: Option<&Path>,
+) -> Vec<PathBuf> {
+    if matches!(choice, BrowserChoice::Default)
+        && let Some(root) = browsers_path.filter(|path| !path.as_os_str().is_empty())
+    {
+        return vec![root.join(INSTALLED_BROWSER_LINK)];
+    }
+    candidates
 }
 
 fn default_source(platform: Platform) -> BrowserSource {

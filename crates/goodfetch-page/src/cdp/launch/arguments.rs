@@ -534,10 +534,13 @@ pub(crate) struct Launch<'a> {
     /// Process-level `--user-agent` passed so shared and service workers read
     /// a consistent `navigator.userAgent` with no `HeadlessChrome` (#4001).
     pub(crate) user_agent: Option<&'a str>,
-    /// Process-level `--accept-lang` passed for `chrome-headless-shell`, which
-    /// ignores `LANG` and otherwise omits `Accept-Language`. Must carry plain
-    /// comma-separated BCP-47 tags with no `;q=` weights (Chromium adds HTTP
-    /// weights itself and splits this switch into `navigator.languages`; #3297).
+    /// Process-level `--accept-lang` passed for `chrome-headless-shell`
+    /// (which ignores `LANG` and otherwise omits `Accept-Language`) and for
+    /// full Chromium whenever `LANG` selects a non-default locale (so hosts
+    /// without that OS locale pack still match the HTTP tier's
+    /// `Accept-Language`; ADR 0021, #2533). Must carry plain comma-separated
+    /// BCP-47 tags with no `;q=` weights (Chromium adds HTTP weights itself
+    /// and splits this switch into `navigator.languages`; #3297).
     pub(crate) accept_language: Option<&'a str>,
     /// `network.resolve`: host names, each with its addresses.
     pub(crate) resolve: &'a HostMapping,

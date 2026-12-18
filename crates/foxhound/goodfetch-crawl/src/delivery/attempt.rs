@@ -1433,7 +1433,7 @@ impl On<'_> {
                 answer
             }
             (AttemptPlan::Race(race), Some(http)) => {
-                let (answer, ran) = self.race(tiering, http, race).await;
+                let (answer, ran) = Box::pin(self.race(tiering, http, race)).await;
                 raced = ran;
                 answer
             }
@@ -1779,7 +1779,11 @@ impl On<'_> {
             self.lease,
         )
         .await;
-        self.maybe_stage_feed_rows(params, answer).await
+        if self.feed_staging.is_some() {
+            Box::pin(self.maybe_stage_feed_rows(params, answer)).await
+        } else {
+            answer
+        }
     }
 
     /// Stages feed rows into the configured `crawl.feed_dataset` right after

@@ -429,6 +429,18 @@ path = "crates/goodfetch-engine/src/upgrade.rs"
 how = "masked: `copy` copies existing per-major data files into the new major's folder via `fs::copy`; every copied run file or store was masked when originally written"
 
 [[writer]]
+path = "crates/goodfetch-extractor/src/mail/msg.rs"
+how = "holds no value: `cfb::OpenOptions::new()` opens an in-memory `Cursor::new(bytes)` read-only with `max_buffer_size` to parse Outlook `.msg` bytes, never opening or writing any file on disk"
+
+[[writer]]
+path = "crates/goodfetch-extractor/src/word/doc.rs"
+how = "holds no value: `cfb::OpenOptions::new()` opens an in-memory `Cursor::new(bytes)` read-only with `max_buffer_size` to parse legacy `.doc` bytes, never opening or writing any file on disk"
+
+[[writer]]
+path = "crates/goodfetch-extractor/src/word/docx_parts.rs"
+how = "holds no value: `cfb::OpenOptions::new()` opens an in-memory `Cursor::new(bytes)` read-only with `max_buffer_size` to inspect CFB-wrapped `.docx` encryption headers, never opening or writing any file on disk"
+
+[[writer]]
 path = "crates/goodfetch-notification/src/ledger.rs"
 how = "holds no value: each delivery's event ID, channel name, state, attempt, run epoch, next time and failure name (a code, never the party's text)"
 

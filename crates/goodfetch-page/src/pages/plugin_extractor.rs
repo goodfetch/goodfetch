@@ -59,25 +59,39 @@ pub(super) fn selection_needs_main(
 /// # Errors
 ///
 /// [`cleaned_request`]'s.
+/// Inputs for choosing an Extractor Plugin on an HTML page without packing
+/// scope tuples into positional parameters (`OD-03`).
+pub(super) struct HtmlPluginChoice<'a> {
+    pub(super) asked: FormatsRequest,
+    pub(super) resolve: Option<&'a PassageRef>,
+    pub(super) selection: Option<&'a PassageSelection>,
+    pub(super) resolved: Option<&'a Resolved>,
+    pub(super) session: &'a Values,
+    pub(super) label: Option<BuiltIn>,
+    pub(super) page: &'a Values,
+}
+
 /// Like [`chosen`], but skips an Extractor Plugin that explicitly declares
 /// non-HTML `content_types` so HTML pages continue using the built-in reader
 /// (#4860).
 pub(super) async fn chosen_for_html(
     run: &BrowserRun,
-    asked: FormatsRequest,
-    resolve: Option<&PassageRef>,
-    selection: Option<&PassageSelection>,
-    resolved: Option<&Resolved>,
-    scopes: (&Values, Option<BuiltIn>),
-    page: &Values,
+    choice: HtmlPluginChoice<'_>,
 ) -> Result<(Option<String>, FormatsRequest, bool), CallError> {
-    let Some(name) = candidate_plugin(asked, resolve, selection, resolved, scopes, page) else {
-        return Ok((None, asked, false));
+    let Some(name) = candidate_plugin(
+        choice.asked,
+        choice.resolve,
+        choice.selection,
+        choice.resolved,
+        (choice.session, choice.label),
+        choice.page,
+    ) else {
+        return Ok((None, choice.asked, false));
     };
     if !run.plugins.extractor_handles_html(&name).await {
-        return Ok((None, asked, false));
+        return Ok((None, choice.asked, false));
     }
-    plan_plugin_read(asked, name)
+    plan_plugin_read(choice.asked, name)
 }
 
 fn candidate_plugin(

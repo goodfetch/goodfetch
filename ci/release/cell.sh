@@ -249,10 +249,12 @@ case "$part" in
     # Only the top-level `ci` executables in `target/$target/ci/` are read by
     # `size` and `rss`. Preserve `target/$target/ci/deps` `.rlib`s (plus
     # `build` and `.fingerprint`) for `Swatinem/rust-cache` whenever at least
-    # 20 GiB remain free, stripping only duplicate executables and `.dSYM`
-    # bundles; fall back to full `ci` cleanup when disk headroom is tight.
+    # 45 GiB remain free (enough headroom for `Test: Rust` to unpack
+    # `tests.tar.zst` into `/tmp` alongside transient test outputs), stripping
+    # only duplicate executables and `.dSYM` bundles; fall back to full `ci`
+    # cleanup when disk headroom is tight.
     free_gib=$(df -Pk "$root/target" 2>/dev/null | awk 'NR == 2 { printf "%d", int($4 / 1048576) }')
-    if [[ -n "$free_gib" ]] && ((free_gib >= 20)); then
+    if [[ -n "$free_gib" ]] && ((free_gib >= 45)); then
       if [[ -d "target/$target/ci/deps" ]]; then
         find "target/$target/ci/deps" -maxdepth 1 -type f \
           ! -name '*.rlib' ! -name '*.rmeta' ! -name '*.a' ! -name '*.so' \

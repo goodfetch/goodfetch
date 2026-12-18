@@ -46,7 +46,7 @@ runs:
       if: runner.os == 'Windows'
       uses: samypr100/setup-dev-drive@562171fe8df7401fdf582d766cd3b6ab80d5b1a0 # v4.1.0
       with:
-        drive-size: 40GB
+        drive-size: 120GB
     - name: Build into the Dev Drive
       if: runner.os == 'Windows'
       shell: pwsh

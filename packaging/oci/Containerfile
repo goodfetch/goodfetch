@@ -20,6 +20,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd --gid 10001 goodfetch \
  && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin goodfetch \
+ && install -d -o 10001 -g 10001 -m 0755 /home/goodfetch/.goodfetch \
  && mkdir -p /usr/local/share/goodfetch/browsers/clean-up-rules
 
 # Full Clean-up rules set shipped read-only inside every tag (ADR 0047).

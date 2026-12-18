@@ -817,6 +817,11 @@ jobs:
       SHARD: 1/1
       # xtask's own `dev` build with line tables only, as on Linux.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      # Disable MSVC `/DEBUG` `.pdb` emission for `ci-test` binaries on Windows
+      # to prevent multi-GB `.pdb` bloat and the 4 GiB PDB cap (`LNK1140` /
+      # `LNK1180`) while keeping debug assertions, overflow checks, and tests
+      # intact.
+      CARGO_PROFILE_CI_TEST_DEBUG: "0"
     steps:
       # The runner's Git converts LF to CRLF on checkout, which the build
       # scripts and tests that read a file's bytes do not expect: the tree
@@ -871,29 +876,6 @@ jobs:
         with:
           target: x86_64-pc-windows-msvc
           runtimes: release-other
-      # `host-tools` junctions `target` to a 40 GB Dev Drive VHDX on D:. When
-      # C: has more free headroom after disk reclaim than the Dev Drive, point
-      # `target` to C:\goodfetch-target so `ci-test` + `ci` + `liblibduckdb_sys`
-      # never hit ENOSPC (mirroring Linux's `ci/host/free-disk.sh`).
-      - name: Ensure build target has enough disk headroom
-        shell: pwsh
-        run: |
-          $cFree = (Get-PSDrive -Name C).Free
-          $devFree = 0
-          if ($env:DEV_DRIVE) {
-            $devName = $env:DEV_DRIVE.TrimEnd(':', '\')
-            $devDrive = Get-PSDrive -Name $devName -ErrorAction SilentlyContinue
-            if ($devDrive) { $devFree = $devDrive.Free }
-          }
-          Write-Output ("Free space: C={0:N1} GiB, DevDrive={1:N1} GiB" -f ($cFree / 1GB), ($devFree / 1GB))
-          if ($cFree -gt $devFree) {
-            $cTarget = New-Item -ItemType Directory -Force -Path 'C:\goodfetch-target'
-            if (Test-Path -LiteralPath 'target') {
-              cmd /c rmdir target
-            }
-            New-Item -ItemType Junction -Path 'target' -Target $cTarget.FullName | Out-Null
-            Write-Output "Repointed target junction to $($cTarget.FullName) for larger disk headroom."
-          }
       - name: Restore the build cache
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:

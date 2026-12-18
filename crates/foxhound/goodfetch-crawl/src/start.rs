@@ -180,6 +180,7 @@ impl CrawlRuntime {
     /// Creates a new crawl runtime bound to `tiers` and `sinks`.
     #[must_use]
     pub fn new(tiers: FetchTiers, sinks: Sinks) -> Self {
+        let feed_row_source = crate::feed_staging::default_feed_row_source(tiers.clone());
         Self {
             crawls: Crawls::default(),
             tiers,
@@ -187,7 +188,7 @@ impl CrawlRuntime {
             redeclared: Redeclared::default(),
             pages: code_free::Pages::default(),
             context_observer: Arc::new(OnceLock::new()),
-            feed_row_source: crate::feed_staging::default_feed_row_source(),
+            feed_row_source,
         }
     }
 
@@ -1422,8 +1423,7 @@ async fn validate_crawl_config(
 ) -> Result<ValidatedCrawlConfig, CallError> {
     check_websub_listener(settings.resolved())?;
     check_analysis_budget(settings.resolved())?;
-    let stripped_labels = crate::feed_staging::strip_feed_settings(&params.labels);
-    let label_settings = goodfetch_fetch_tier::LabelSettings::of(stripped_labels.as_ref())?;
+    let label_settings = goodfetch_fetch_tier::LabelSettings::of(&params.labels)?;
     let label_pools = goodfetch_session_pool::LabelPools::of(&params.labels)?;
     let (label_names, label_resolved) =
         check_label_session_settings(settings, &label_settings, &label_pools, context)?;

@@ -35,8 +35,8 @@ use crate::plugin_host::instance::{self, InstanceHooks, PluginInstance, Scope};
 use crate::plugin_host::settings::{self as plugin_settings, EnvironmentError, PluginSettings};
 use crate::plugin_index::{self, LoadRefusal, PluginIndexStore};
 use crate::plugin_kinds::content_type_extractor::{
-    SelectedExtractor, extractor_unsupported, is_builtin_convert_content_type,
-    select_for_content_type, settings_has_configured_plugins,
+    SelectedExtractor, extractor_unsupported, select_for_content_type,
+    settings_has_configured_plugins,
 };
 use crate::plugin_kinds::extractor::{ExtractorDriver, ProcessExtractor, unavailable};
 use crate::plugin_kinds::run_plugins::{SetUp, StartError, admitted, set_up};
@@ -51,6 +51,11 @@ use crate::tasks::TaskOwner;
 pub struct OfflineConvertRequest<'a> {
     /// Lowercased `type/subtype` MIME essence of the input bytes.
     pub essence: &'a str,
+    /// Whether `essence` has a built-in offline reader (HTML/XHTML or any
+    /// built-in document family in `goodfetch_extractor`), used to preserve
+    /// the zero-scan fast path and enforce `ExtractorConflict` on implicit
+    /// Plugin claims.
+    pub is_builtin: bool,
     /// Validated standard Base64 encoding of the raw input bytes.
     pub base64_bytes: &'a str,
     /// Length of the decoded raw bytes.
@@ -88,8 +93,8 @@ pub async fn try_convert_with_plugin(
     request: OfflineConvertRequest<'_>,
 ) -> Result<Option<ConvertResult>, CallError> {
     let plugins_configured = settings_has_configured_plugins(resolved);
-    let allow_scan = !is_builtin_convert_content_type(request.essence);
-    if request.params.extractor.is_none() && !plugins_configured && !allow_scan {
+    let is_builtin = request.is_builtin;
+    if request.params.extractor.is_none() && !plugins_configured && is_builtin {
         return Ok(None);
     }
 
@@ -107,7 +112,7 @@ pub async fn try_convert_with_plugin(
                 explicit_owned.as_deref(),
                 sdk_extractors.as_ref(),
                 plugins_configured,
-                allow_scan,
+                is_builtin,
             )
         })
         .await?;
@@ -141,6 +146,8 @@ pub async fn try_convert_with_plugin(
     .await?;
 
     if context.is_cancelled() {
+        cleanup_offline_folder(engine, prepared.setup.launch.folder).await;
+        drop(prepared.held_artifacts);
         return Err(cancelled());
     }
 
@@ -167,6 +174,21 @@ struct PreparedOfflinePlugin {
     setup: SetUp,
     fetch: PluginFetch,
     held_artifacts: Vec<HeldArtifact>,
+}
+
+async fn cleanup_offline_folder(engine: &EngineContext, folder: PathBuf) {
+    engine
+        .owner()
+        .blocking(move || remove_offline_folder(&folder))
+        .await;
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "called on the tasks module's blocking policy, never on an async worker"
+)]
+fn remove_offline_folder(folder: &Path) {
+    let _ = std::fs::remove_dir_all(folder);
 }
 
 async fn prepare_offline_plugin(

@@ -500,6 +500,15 @@ fn dispatch_nested_payload(
     work: &CountedWork,
 ) -> Result<NestedDispatchOutcome, ConvertError> {
     let (essence, header_charset) = classify_convert_content_type(declared_ct, bytes, filename);
+    if matches!(essence.as_str(), "text/html" | "application/xhtml+xml") {
+        return Ok(dispatch_nested_html(
+            bytes,
+            essence,
+            header_charset.as_deref(),
+            forced_encoding,
+            work,
+        ));
+    }
     let Some(family) = resolve_document_family(&essence) else {
         return Ok(NestedDispatchOutcome::Skipped {
             detail: format!("unsupported nested content type `{essence}`"),
@@ -535,6 +544,54 @@ const fn is_limit_exceeded(err: &ConvertError) -> bool {
                 ..
             }
     )
+}
+
+fn dispatch_nested_html(
+    bytes: &[u8],
+    essence: String,
+    header_charset: Option<&str>,
+    forced_encoding: Option<&'static Encoding>,
+    work: &CountedWork,
+) -> NestedDispatchOutcome {
+    let Some(resolved) = goodfetch_encoding::resolve_encoding(
+        bytes,
+        goodfetch_encoding::Kind::of(&essence),
+        header_charset,
+        forced_encoding,
+    ) else {
+        return NestedDispatchOutcome::Skipped {
+            detail: format!("unresolved character encoding for nested `{essence}`"),
+        };
+    };
+    let decoded = goodfetch_encoding::decode_with(bytes, resolved);
+    let parsed = crate::formats::parse_html_document(work, &decoded);
+    let request = FormatsRequest {
+        markdown: Some(goodfetch_protocol::page::MarkdownFormat::Asked(
+            goodfetch_protocol::page::Asked,
+        )),
+        text: Some(goodfetch_protocol::page::Asked),
+        tables: Some(goodfetch_protocol::page::Asked),
+        ..FormatsRequest::default()
+    };
+    let document = crate::formats::Document {
+        html: &decoded,
+        url: "",
+        base_url: "",
+        serialization: crate::formats::Serialization::Served,
+    };
+    let context = crate::formats::Context {
+        work: work.clone(),
+        ..crate::formats::Context::default()
+    };
+    let formats =
+        crate::formats::measured_formats_of(&document, &parsed, &request, &context).formats;
+    NestedDispatchOutcome::Parsed(DispatchedContent {
+        content_type: essence,
+        text: formats.text.unwrap_or_default(),
+        markdown: formats.markdown.unwrap_or_default(),
+        tables: formats.tables.unwrap_or_default(),
+        omissions: Vec::new(),
+    })
 }
 
 /// Projects a cached [`ParsedDocument`] into a [`ConvertResult`] without

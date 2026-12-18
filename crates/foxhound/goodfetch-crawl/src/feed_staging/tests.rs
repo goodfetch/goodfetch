@@ -1,6 +1,5 @@
 //! Unit and end-to-end tests for crawl feed Dataset staging (`#4857`).
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,7 +25,6 @@ use serde_json::{Map, Value, json};
 use super::{
     FeedRowInput, FeedRowSource, FeedStageRequest, FeedStagingConfig, FeedStagingTarget,
     build_feed_records, is_feed_content_type, referenced_feed_datasets, stage_feed_rows,
-    strip_feed_settings,
 };
 use crate::start::CrawlRuntime;
 use crate::start::tests::{Reply, crawl_on, dependencies, records, run_file};
@@ -115,53 +113,6 @@ fn feed_row(
 }
 
 #[test]
-fn strip_feed_settings_borrows_when_unset_and_strips_both_flat_and_nested() {
-    let plain = BTreeMap::from([(
-        "page".to_owned(),
-        label_decl(&json!({ "fetch": { "tier": "http" } })),
-    )]);
-    assert!(matches!(strip_feed_settings(&plain), Cow::Borrowed(_)));
-
-    let with_feed = BTreeMap::from([
-        (
-            "nested".to_owned(),
-            label_decl(&json!({
-                "crawl": {
-                    "feed_dataset": "items",
-                    "feed_node_selector": "/catalog/product",
-                    "content_types": ["application/xml"]
-                }
-            })),
-        ),
-        (
-            "flat_only".to_owned(),
-            label_decl(&json!({
-                "crawl.feed_dataset": "rows",
-                "crawl.feed_node_selector": "item"
-            })),
-        ),
-        (
-            "nested_only".to_owned(),
-            label_decl(&json!({
-                "crawl": { "feed_dataset": "rows" }
-            })),
-        ),
-    ]);
-    let stripped = strip_feed_settings(&with_feed);
-    assert!(matches!(stripped, Cow::Owned(_)));
-    let map = stripped.as_ref();
-    assert_eq!(
-        map["nested"].settings,
-        json!({ "crawl": { "content_types": ["application/xml"] } })
-            .as_object()
-            .cloned()
-            .unwrap()
-    );
-    assert!(map["flat_only"].settings.is_empty());
-    assert!(map["nested_only"].settings.is_empty());
-}
-
-#[test]
 fn feed_content_type_matching_accepts_feeds_and_rejects_html() {
     for accepted in [
         "text/csv",
@@ -188,6 +139,7 @@ fn feed_content_type_matching_accepts_feeds_and_rejects_html() {
         "text/html; charset=utf-8",
         "application/xhtml+xml",
         "application/mathml+xml",
+        "application/x-fictionbook+xml",
         "application/json",
         "application/pdf",
         "application/vnd.custom+xml",
@@ -372,7 +324,10 @@ fn config_validates_pages_refusal_unknown_dataset_bad_selector_and_label_clear()
 
 /// End-to-end: CSV identical adjacent rows + XML nested nodes with selector stage
 /// 1 Record per item with `parent_url`, `source_order`, `occurrence_index` (and
-/// `node_path` for XML) while keeping the ordinary URL-keyed `pages` Dataset intact.
+/// `node_path` for XML) through real `default_feed_row_source` (`parse_feed`)
+/// while keeping the ordinary URL-keyed `pages` Dataset intact.
+///
+/// Covers: `setting:crawl.feed_dataset`, `setting:crawl.feed_node_selector`
 #[test]
 fn csv_identical_rows_and_xml_selected_nodes_stage_distinct_records_keeping_pages_intact() {
     let env = TestEnv::new();
@@ -385,35 +340,17 @@ fn csv_identical_rows_and_xml_selected_nodes_stage_distinct_records_keeping_page
         ),
         _ => Page::not_found(),
     });
+    let tiers = site.tiers();
+    let real_source = super::default_feed_row_source(tiers.clone());
     let seen_selectors = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
     let seen_ref = Arc::clone(&seen_selectors);
     let source: FeedRowSource = Arc::new(move |req: &FeedStageRequest<'_>| {
         seen_ref
             .lock()
             .push((req.parent_url.to_owned(), req.target.node_selector.clone()));
-        if req.content_type.starts_with("text/csv") {
-            Ok(vec![
-                feed_row(1, 0, None, &[("sku", json!("A1")), ("price", json!("10"))]),
-                feed_row(2, 1, None, &[("sku", json!("A1")), ("price", json!("10"))]),
-            ])
-        } else {
-            Ok(vec![
-                feed_row(
-                    1,
-                    0,
-                    Some("catalog/products/product"),
-                    &[("sku", json!("X1"))],
-                ),
-                feed_row(
-                    2,
-                    1,
-                    Some("catalog/products/product"),
-                    &[("sku", json!("X1"))],
-                ),
-            ])
-        }
+        real_source(req)
     });
-    let engine = engine_with_feed_source(site.tiers(), source);
+    let engine = engine_with_feed_source(tiers, source);
     let settings = feed_site_settings(&["feeds.test"], &json!({}));
 
     let report = crawl_on(
@@ -687,11 +624,15 @@ fn unset_feed_dataset_and_html_responses_invoke_source_zero_times() {
 
 /// End-to-end: `crawl.start` refuses `crawl.feed_dataset: "pages"`, an undeclared
 /// Dataset, and an invalid `crawl.feed_node_selector`.
+///
+/// Covers: `setting:crawl.feed_dataset`, `setting:crawl.feed_node_selector`
 #[test]
 fn crawl_start_refuses_pages_unknown_dataset_and_invalid_selector() {
     let env = TestEnv::new();
     let site = MemorySite::new(|_| Page::html("<html></html>"));
-    let engine = engine_with_feed_source(site.tiers(), super::default_feed_row_source());
+    let tiers = site.tiers();
+    let source = super::default_feed_row_source(tiers.clone());
+    let engine = engine_with_feed_source(tiers, source);
     let base_settings = feed_site_settings(&["feeds.test"], &json!({}));
 
     let (pages_err, unknown_err, selector_err) = crawl_on(

@@ -16,7 +16,7 @@ use goodfetch_engine::CallError;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::plugin_kinds::Failure;
 use goodfetch_engine::plugin_kinds::content_type_extractor::{
-    PDF_CONTENT_TYPE, extractor_unsupported, settings_has_configured_plugins,
+    extractor_unsupported, is_html_content_type, settings_has_configured_plugins,
 };
 use goodfetch_engine::plugin_kinds::extractor::ExtractorDriver;
 use goodfetch_engine::plugin_kinds::run_plugins::StartError;
@@ -24,19 +24,16 @@ use goodfetch_engine::plugin_store::Installed;
 use goodfetch_engine::run::accounts::RunAccounts;
 use goodfetch_engine::secrets::secret_error;
 use goodfetch_engine::settings::{Resolved, RunSettings};
-use goodfetch_extractor::BuiltIn;
+use goodfetch_extractor::{BuiltIn, is_builtin_document_content_type};
 use goodfetch_page::BrowserRun;
-use goodfetch_protocol::convert::ConvertUnsupportedReason;
-use goodfetch_protocol::page::{
-    CONTENT_EXTRACTOR, FormatsParams, FormatsRequest, Metadata, PAGE_FORMATS, PageFormats,
-};
+use goodfetch_protocol::convert::{ConvertUnsupportedReason, DocumentTextStatus};
+use goodfetch_protocol::page::passages::{PassageRef, PassageSelection};
+use goodfetch_protocol::page::{CONTENT_EXTRACTOR, FormatsRequest, Metadata, PageFormats};
 use goodfetch_protocol::plugin::extractor::{ExtractContentParams, ExtractContentResult};
 use goodfetch_protocol::settings::TIMEOUT_PLUGIN;
 use tokio::sync::OnceCell;
 use url::Url;
 
-use super::calls::{Served, encoded, not_document};
-use super::served::SelectedPdf;
 use crate::content_types::ContentTypes;
 
 /// Cached extraction state for a crawl request's own non-HTML response whose
@@ -54,8 +51,8 @@ impl SelectedPluginDoc {
     /// Creates a [`SelectedPluginDoc`] only when `content_types` explicitly
     /// selects `essence` (`selects_exact`) and Plugin selection may apply.
     ///
-    /// For `application/pdf` with no configured Plugins and a built-in
-    /// `content.extractor`, returns `None` so built-in [`SelectedPdf`] runs
+    /// For any built-in document content type with no configured Plugins and a
+    /// built-in `content.extractor`, returns `None` so the built-in reader runs
     /// with zero Plugin store file opens.
     pub(in crate::tiers) fn maybe_new(
         essence: &str,
@@ -68,7 +65,7 @@ impl SelectedPluginDoc {
             return None;
         }
         let resolved = run.identity.settings().map(RunSettings::resolved);
-        if essence == PDF_CONTENT_TYPE
+        if is_builtin_document_content_type(essence)
             && !settings_has_configured_plugins(resolved)
             && configured_plugin_extractor(resolved).is_none()
         {
@@ -95,19 +92,30 @@ impl SelectedPluginDoc {
         }
     }
 
-    /// Reads `params` from this selected non-HTML response via a confined
+    /// Reads `request` from this selected non-HTML response via a confined
     /// process Extractor Plugin, caching the single Plugin invocation across
     /// repeated `page.formats` calls on the same page.
     ///
     /// Returns `Ok(None)` when no Extractor Plugin is registered for
-    /// `self.essence`, letting the caller fall back to [`SelectedPdf`] or
-    /// `response_not_document`.
-    async fn try_formats(&self, params: &FormatsParams) -> Result<Option<PageFormats>, CallError> {
+    /// `self.essence`, letting the caller fall back to the built-in document
+    /// reader or `response_not_document`.
+    pub(in crate::tiers) async fn try_formats(
+        &self,
+        request: &FormatsRequest,
+        resolve: Option<&PassageRef>,
+        selection: Option<&PassageSelection>,
+    ) -> Result<Option<PageFormats>, CallError> {
+        if let Some(cached) = self.extracted.get() {
+            validate_plugin_page_formats(&self.essence, request, resolve, selection)?;
+            let result = cached.clone()?;
+            return Ok(Some(project_page_formats(&self.url, request, &result)));
+        }
+
         let resolved = self.run.identity.settings().map(RunSettings::resolved);
         let Some(installed) = self.resolve_plugin(resolved).await? else {
             return Ok(None);
         };
-        validate_plugin_page_formats(&self.essence, params)?;
+        validate_plugin_page_formats(&self.essence, request, resolve, selection)?;
 
         let result = self
             .extracted
@@ -115,11 +123,7 @@ impl SelectedPluginDoc {
             .await
             .clone()?;
 
-        Ok(Some(project_page_formats(
-            &self.url,
-            &params.formats,
-            &result,
-        )))
+        Ok(Some(project_page_formats(&self.url, request, &result)))
     }
 
     async fn resolve_plugin(
@@ -127,19 +131,21 @@ impl SelectedPluginDoc {
         resolved: Option<&Resolved>,
     ) -> Result<Option<Installed>, CallError> {
         let configured = configured_plugin_extractor(resolved);
+        let is_builtin =
+            is_html_content_type(&self.essence) || is_builtin_document_content_type(&self.essence);
         let resolved_plugin = self
             .run
             .plugins
-            .resolve_content_type_extractor(&self.essence, configured, resolved)
+            .resolve_content_type_extractor(&self.essence, configured, resolved, is_builtin)
             .await;
         match resolved_plugin {
             Ok(installed) => Ok(installed),
             // On a mixed crawl where `content.extractor` names a Plugin for
-            // another non-HTML type (such as `.docx`), let built-in PDF still
-            // read `application/pdf` unless the Plugin conflicts or is an
-            // unconfined SDK handler.
+            // another non-HTML type (such as `.docx`), let built-in document
+            // readers still read other built-in document families unless the
+            // Plugin conflicts or is an unconfined SDK handler.
             Err(err)
-                if self.essence == PDF_CONTENT_TYPE
+                if is_builtin_document_content_type(&self.essence)
                     && configured.is_some()
                     && err
                         .details()
@@ -220,49 +226,24 @@ impl SelectedPluginDoc {
     }
 }
 
-/// Dispatches `page.formats` on a selected non-HTML crawl page, trying
-/// `plugin_doc` first and falling back to `fallback_pdf` or
-/// `response_not_document` when no Extractor Plugin matches.
-pub(in crate::tiers) fn formats_call(
-    plugin_doc: SelectedPluginDoc,
-    fallback_pdf: Option<SelectedPdf>,
-    params: &FormatsParams,
-) -> Served {
-    let params_owned = params.clone();
-    Box::pin(async move {
-        if let Some(formats) = plugin_doc.try_formats(&params_owned).await? {
-            return Ok(encoded(&formats));
-        }
-        if let Some(pdf) = fallback_pdf {
-            if params_owned.resolve.is_some() || params_owned.selection.is_some() {
-                let err = goodfetch_extractor::ConvertError::Unsupported {
-                    content_type: Some(PDF_CONTENT_TYPE.to_owned()),
-                    reason: ConvertUnsupportedReason::IncompatibleFormats,
-                    fix: "Passage `resolve` and `selection` apply only to HTML documents; omit them when reading a PDF with `page.formats`.".to_owned(),
-                };
-                return Err(goodfetch_page::map_convert_error(err, Some(pdf.url())));
-            }
-            let formats = pdf.formats(params_owned.formats).await?;
-            return Ok(encoded(&formats));
-        }
-        Err(not_document(&plugin_doc.essence, PAGE_FORMATS.name))
-    })
-}
-
 fn configured_plugin_extractor(resolved: Option<&Resolved>) -> Option<&str> {
     let name = resolved?.get::<&str>(&CONTENT_EXTRACTOR);
     BuiltIn::named(name).is_none().then_some(name)
 }
 
-fn validate_plugin_page_formats(essence: &str, params: &FormatsParams) -> Result<(), CallError> {
-    if params.resolve.is_some() || params.selection.is_some() {
+fn validate_plugin_page_formats(
+    essence: &str,
+    req: &FormatsRequest,
+    resolve: Option<&PassageRef>,
+    selection: Option<&PassageSelection>,
+) -> Result<(), CallError> {
+    if resolve.is_some() || selection.is_some() {
         return Err(extractor_unsupported(
             Some(essence),
             ConvertUnsupportedReason::IncompatibleFormats,
             "Passage `resolve` and `selection` apply only to HTML documents; omit them when reading a non-HTML document with an Extractor Plugin.".to_owned(),
         ));
     }
-    let req = params.formats;
     if req.ocr.is_some() {
         return Err(extractor_unsupported(
             Some(essence),
@@ -314,6 +295,11 @@ fn project_page_formats(
         microdata: Vec::new(),
         meta: result.metadata.clone(),
     });
+    let text_status = if result.text.trim().is_empty() && result.markdown.trim().is_empty() {
+        DocumentTextStatus::InsufficientText
+    } else {
+        DocumentTextStatus::Present
+    };
     PageFormats {
         url: url.to_owned(),
         base_url: url.to_owned(),
@@ -329,7 +315,7 @@ fn project_page_formats(
         contacts: None,
         passages: None,
         resolved: None,
-        text_status: None,
+        text_status: Some(text_status),
         pages: None,
         omissions: None,
     }
@@ -339,28 +325,19 @@ fn project_page_formats(
 mod tests {
     use std::collections::BTreeMap;
 
-    use goodfetch_protocol::page::{Asked, HtmlFormat, MarkdownFormat, PageId};
+    use goodfetch_protocol::page::{Asked, HtmlFormat, MarkdownFormat};
 
     use super::*;
 
-    fn formats_params(formats: FormatsRequest) -> FormatsParams {
-        FormatsParams {
-            page_id: PageId("p1".to_owned()),
-            formats,
-            resolve: None,
-            selection: None,
-        }
-    }
-
     #[test]
     fn validate_plugin_page_formats_accepts_markdown_text_metadata_and_refuses_others() {
-        let ok = formats_params(FormatsRequest {
+        let ok = FormatsRequest {
             markdown: Some(MarkdownFormat::Asked(Asked)),
             text: Some(Asked),
             metadata: Some(Asked),
             ..FormatsRequest::default()
-        });
-        assert!(validate_plugin_page_formats("application/x-custom", &ok).is_ok());
+        };
+        assert!(validate_plugin_page_formats("application/x-custom", &ok, None, None).is_ok());
 
         for bad in [
             FormatsRequest {
@@ -384,7 +361,7 @@ mod tests {
                 ..FormatsRequest::default()
             },
         ] {
-            let err = validate_plugin_page_formats("application/x-custom", &formats_params(bad))
+            let err = validate_plugin_page_formats("application/x-custom", &bad, None, None)
                 .expect_err("incompatible format must be refused");
             assert_eq!(err.code(), "convert_format_unsupported");
             assert_eq!(
@@ -395,11 +372,11 @@ mod tests {
             );
         }
 
-        let ocr = formats_params(FormatsRequest {
+        let ocr = FormatsRequest {
             ocr: Some(Asked),
             ..FormatsRequest::default()
-        });
-        let ocr_err = validate_plugin_page_formats("application/x-custom", &ocr)
+        };
+        let ocr_err = validate_plugin_page_formats("application/x-custom", &ocr, None, None)
             .expect_err("ocr must fail with ocr_assets_unavailable");
         assert_eq!(
             ocr_err
@@ -427,6 +404,7 @@ mod tests {
         let out = project_page_formats("https://example.test/doc.custom", &req, &extracted);
         assert_eq!(out.url, "https://example.test/doc.custom");
         assert_eq!(out.main_content, None);
+        assert_eq!(out.text_status, Some(DocumentTextStatus::Present));
         assert_eq!(
             out.markdown.as_deref(),
             Some("# Custom Doc\n\nHello custom")
@@ -435,5 +413,17 @@ mod tests {
         let meta = out.metadata.expect("metadata requested");
         assert_eq!(meta.title.as_deref(), Some("Custom Doc"));
         assert_eq!(meta.meta.get("author").map(String::as_str), Some("Ada"));
+
+        let empty = ExtractContentResult {
+            title: None,
+            text: "   ".to_owned(),
+            markdown: String::new(),
+            metadata: BTreeMap::new(),
+        };
+        let empty_out = project_page_formats("https://example.test/empty.custom", &req, &empty);
+        assert_eq!(
+            empty_out.text_status,
+            Some(DocumentTextStatus::InsufficientText)
+        );
     }
 }

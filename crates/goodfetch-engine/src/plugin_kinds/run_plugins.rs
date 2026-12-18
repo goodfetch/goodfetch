@@ -42,9 +42,8 @@ use serde_json::{Value, json};
 
 use super::SdkHandlers;
 use super::content_type_extractor::{
-    SelectedExtractor, extractor_unsupported, is_builtin_convert_content_type,
-    manifest_handles_html, select_for_content_type, settings_has_configured_plugins,
-    verify_declared_content_type,
+    SelectedExtractor, extractor_unsupported, manifest_handles_html, select_for_content_type,
+    settings_has_configured_plugins, verify_declared_content_type,
 };
 use super::extractor::{ProcessExtractor, RunExtractor, SdkExtractor, unavailable};
 use super::hook::{ProcessHook, hook_failed};
@@ -384,10 +383,10 @@ impl RunPlugins {
         essence: &str,
         explicit: Option<&str>,
         settings: Option<&Resolved>,
+        is_builtin: bool,
     ) -> Result<Option<Installed>, CallError> {
         let plugins_configured = settings_has_configured_plugins(settings);
-        let allow_scan = !is_builtin_convert_content_type(essence);
-        if explicit.is_none() && !plugins_configured && !allow_scan {
+        if explicit.is_none() && !plugins_configured && is_builtin {
             return Ok(None);
         }
         let store = self.store.clone();
@@ -411,7 +410,7 @@ impl RunPlugins {
                     explicit_owned.as_deref(),
                     sdk_extractors.as_ref(),
                     plugins_configured,
-                    allow_scan,
+                    is_builtin,
                 )
             })
             .await?;

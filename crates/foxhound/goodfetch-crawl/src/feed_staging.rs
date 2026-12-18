@@ -7,7 +7,6 @@
 //! committing atomically with the attempt under its lease while keeping the
 //! ordinary URL-keyed `pages` Dataset intact.
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::Arc;
@@ -15,12 +14,25 @@ use std::sync::Arc;
 use goodfetch_dataset::Datasets;
 use goodfetch_engine::CallError;
 use goodfetch_engine::settings::Resolved;
+use goodfetch_extractor::ConvertError;
+use goodfetch_extractor::bounded_io::ExpansionBudget;
+use goodfetch_extractor::feeds::{
+    FeedKind, FeedNodeSelector, FeedParseOptions, default_feed_limits, parse_feed,
+};
+use goodfetch_fetch_tier::FetchTiers;
+use goodfetch_protocol::convert::{
+    CONVERT_ENCODING_UNRESOLVED, CONVERT_FORMAT_UNSUPPORTED, CONVERT_INPUT_INVALID,
+    ConvertEncodingUnresolvedDetails, ConvertFormatUnsupportedDetails, ConvertInputInvalidDetails,
+};
 use goodfetch_protocol::foxhound::crawl::{
     CODE_FREE_DATASET, CRAWL_FEED_DATASET, CRAWL_FEED_NODE_SELECTOR, LabelDeclaration,
 };
 use goodfetch_protocol::foxhound::dataset::{DATASET_UNKNOWN, DatasetUnknownDetails, RecordData};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
-use goodfetch_protocol::page::PageId;
+use goodfetch_protocol::page::{PASSAGE_INVALID, PageId};
+use goodfetch_protocol::response_limits::{
+    LimitSetting, RESPONSE_LIMIT_EXCEEDED, ResponseLimitExceededDetails,
+};
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::settings::{SETTING_INVALID, SettingInvalidDetails, SettingsLayer};
 use serde::Serialize;
@@ -86,19 +98,48 @@ pub struct FeedStageRequest<'a> {
 
 /// Callback seam producing logical [`FeedRowInput`] entries for a handled feed
 /// response.
-///
-/// The join pass plugs `goodfetch_extractor::feeds::parse_feed` and
-/// `FetchTiers::own_response_bytes` into [`default_feed_row_source`].
 pub type FeedRowSource =
     Arc<dyn Fn(&FeedStageRequest<'_>) -> Result<Vec<FeedRowInput>, CallError> + Send + Sync>;
 
-/// Default [`FeedRowSource`] used by `CrawlRuntime::new`.
-///
-/// Produces no rows until the join pass wires `goodfetch_extractor::feeds::parse_feed`
-/// and `FetchTiers::own_response_bytes`.
+/// Default [`FeedRowSource`] used by `CrawlRuntime::new`: reads raw response
+/// bytes from `tiers` for `request.page_id`, parses CSV/TSV/XML feeds once via
+/// `goodfetch_extractor::feeds::parse_feed` (`Row::PageDocumentParses == 1`,
+/// `Row::PageParses == 0`), and maps each [`goodfetch_extractor::feeds::FeedRowRecord`]
+/// to a [`FeedRowInput`].
 #[must_use]
-pub fn default_feed_row_source() -> FeedRowSource {
-    Arc::new(|_request: &FeedStageRequest<'_>| Ok(Vec::new()))
+pub fn default_feed_row_source(tiers: FetchTiers) -> FeedRowSource {
+    Arc::new(move |request: &FeedStageRequest<'_>| {
+        let Some((body, forced_encoding, work)) = tiers.own_response_bytes(request.page_id) else {
+            return Ok(Vec::new());
+        };
+        let essence = content_type_essence(request.content_type);
+        let header_charset = content_type_charset(request.content_type);
+        let declared_charset = header_charset.as_deref().or(request.encoding);
+        let xml_selector = match request.target.node_selector.as_deref() {
+            Some(raw) => FeedNodeSelector::parse(raw)
+                .map_err(|err| map_feed_convert_error(err, request.parent_url))?,
+            None => FeedNodeSelector::default(),
+        };
+        let options = FeedParseOptions {
+            xml_selector,
+            forced_encoding,
+            declared_charset,
+            ..FeedParseOptions::default()
+        };
+        let mut budget = ExpansionBudget::new(default_feed_limits(), body.len());
+        let document = parse_feed(&body, &essence, &options, &mut budget, &work)
+            .map_err(|err| map_feed_convert_error(err, request.parent_url))?;
+        Ok(document
+            .records
+            .into_iter()
+            .map(|row| FeedRowInput {
+                occurrence_index: row.occurrence_index,
+                source_order: row.source_order,
+                node_path: row.node_path,
+                fields: row.fields,
+            })
+            .collect())
+    })
 }
 
 /// Extracts the lowercase MIME essence (`type/subtype`) from a `Content-Type` header.
@@ -111,39 +152,83 @@ fn content_type_essence(content_type: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// Extracts an optional `charset=...` parameter from a `Content-Type` header.
+fn content_type_charset(content_type: &str) -> Option<String> {
+    content_type.split(';').skip(1).find_map(|param| {
+        let (name, value) = param.split_once('=')?;
+        if !name.trim().eq_ignore_ascii_case("charset") {
+            return None;
+        }
+        let cleaned = value.trim().trim_matches('"').trim();
+        (!cleaned.is_empty()).then(|| cleaned.to_owned())
+    })
+}
+
+/// Maps a feed parser [`ConvertError`] into a protocol [`CallError`].
+fn map_feed_convert_error(error: ConvertError, url: &str) -> CallError {
+    match error {
+        ConvertError::LimitExceeded { limit, .. } => CallError::new(
+            &RESPONSE_LIMIT_EXCEEDED,
+            format!("Feed response exceeded the {limit}-byte conversion limit."),
+            &ResponseLimitExceededDetails {
+                url: url.to_owned(),
+                limit,
+                setting: LimitSetting::MaxBodySize,
+            },
+        ),
+        ConvertError::EncodingUnresolved { content_type } => CallError::new(
+            &CONVERT_ENCODING_UNRESOLVED,
+            format!(
+                "Could not determine the character encoding of `{content_type}` without guessing."
+            ),
+            &ConvertEncodingUnresolvedDetails {
+                content_type,
+                fix: "Set `fetch.encoding` or declare a `charset` parameter on `Content-Type`."
+                    .to_owned(),
+            },
+        ),
+        ConvertError::Unsupported {
+            content_type,
+            reason,
+            fix,
+        } => CallError::new(
+            &CONVERT_FORMAT_UNSUPPORTED,
+            fix.clone(),
+            &ConvertFormatUnsupportedDetails {
+                content_type,
+                reason,
+                fix,
+            },
+        ),
+        ConvertError::Invalid {
+            reason,
+            detail,
+            fix,
+        } => CallError::new(
+            &CONVERT_INPUT_INVALID,
+            detail.clone(),
+            &ConvertInputInvalidDetails {
+                reason,
+                detail,
+                fix,
+            },
+        ),
+        ConvertError::PassageInvalid(details) => {
+            CallError::new(&PASSAGE_INVALID, details.message.clone(), &details)
+        }
+    }
+}
+
 /// Returns `true` when `content_type` names a supported CSV, TSV, RSS, Atom, or
 /// XML feed media type.
 ///
-/// Matches `goodfetch_extractor::feeds::FeedKind::from_content_type` so HTML,
-/// XHTML, and other non-feed responses never invoke the [`FeedRowSource`].
+/// Delegates directly to `goodfetch_extractor::feeds::FeedKind::from_content_type`
+/// so HTML, XHTML, FB2 e-books, and other non-feed responses never invoke the
+/// [`FeedRowSource`].
 #[must_use]
 pub(crate) fn is_feed_content_type(content_type: &str) -> bool {
     let essence = content_type_essence(content_type);
-    matches!(
-        essence.as_str(),
-        "text/csv"
-            | "application/csv"
-            | "text/tab-separated-values"
-            | "text/tsv"
-            | "application/rss+xml"
-            | "text/rss+xml"
-            | "application/atom+xml"
-            | "application/xml"
-            | "text/xml"
-            | "application/rdf+xml"
-    ) || is_generic_xml_feed_mime(&essence)
-}
-
-fn is_generic_xml_feed_mime(essence: &str) -> bool {
-    if !essence.ends_with("+xml") {
-        return false;
-    }
-    if !(essence.starts_with("application/") || essence.starts_with("text/")) {
-        return false;
-    }
-    !matches!(essence, "application/xhtml+xml" | "application/mathml+xml")
-        && !essence.starts_with("application/vnd.")
-        && !essence.starts_with("text/vnd.")
+    FeedKind::from_content_type(&essence).is_some()
 }
 
 /// Resolved Run-level and per-Label feed staging configuration, validated once
@@ -269,30 +354,6 @@ impl FeedStagingConfig {
     }
 }
 
-/// Returns `labels` unchanged ([`Cow::Borrowed`]) when no Label sets
-/// `crawl.feed_dataset` or `crawl.feed_node_selector`, or an owned copy with
-/// those two keys removed so `goodfetch_fetch_tier::LabelSettings::of` accepts
-/// the remaining Label settings before the join pass adds them there.
-pub(crate) fn strip_feed_settings(
-    labels: &BTreeMap<String, LabelDeclaration>,
-) -> Cow<'_, BTreeMap<String, LabelDeclaration>> {
-    let any_present = labels
-        .values()
-        .any(|declaration| has_feed_settings(&declaration.settings));
-    if !any_present {
-        return Cow::Borrowed(labels);
-    }
-    let stripped = labels
-        .iter()
-        .map(|(name, declaration)| {
-            let mut updated = declaration.clone();
-            strip_feed_settings_map(&mut updated.settings);
-            (name.clone(), updated)
-        })
-        .collect();
-    Cow::Owned(stripped)
-}
-
 /// Collects valid non-`pages` Dataset names referenced by `crawl.feed_dataset`
 /// in raw Run `settings` and Label `labels` maps.
 ///
@@ -391,33 +452,6 @@ struct FeedStagedRecord<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     node_path: Option<&'a str>,
     fields: &'a BTreeMap<String, Value>,
-}
-
-fn has_feed_settings(map: &Map<String, Value>) -> bool {
-    if map.contains_key(CRAWL_FEED_DATASET.name) || map.contains_key(CRAWL_FEED_NODE_SELECTOR.name)
-    {
-        return true;
-    }
-    map.get(CRAWL_PREFIX)
-        .and_then(Value::as_object)
-        .is_some_and(|crawl| {
-            crawl.contains_key(FEED_DATASET_LEAF) || crawl.contains_key(FEED_NODE_SELECTOR_LEAF)
-        })
-}
-
-fn strip_feed_settings_map(map: &mut Map<String, Value>) {
-    map.remove(CRAWL_FEED_DATASET.name);
-    map.remove(CRAWL_FEED_NODE_SELECTOR.name);
-    let remove_crawl = if let Some(Value::Object(crawl)) = map.get_mut(CRAWL_PREFIX) {
-        crawl.remove(FEED_DATASET_LEAF);
-        crawl.remove(FEED_NODE_SELECTOR_LEAF);
-        crawl.is_empty()
-    } else {
-        false
-    };
-    if remove_crawl {
-        map.remove(CRAWL_PREFIX);
-    }
 }
 
 fn extract_feed_settings(map: &Map<String, Value>) -> (Option<&Value>, Option<&Value>) {

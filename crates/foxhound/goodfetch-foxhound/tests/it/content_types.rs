@@ -39,7 +39,7 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use crate::fetch_tiers::{engine, provenance, settings};
-use crate::frontier::{Inside, crawl_declaring};
+use crate::frontier::{Inside, crawl_declaring, crawl_from};
 
 /// The Proving ground's seed.
 const SEED: u64 = 950;
@@ -1509,19 +1509,54 @@ fn mixed_crawl_invokes_content_type_extractor_plugin_only_once_for_authorized_ma
     std::fs::write(bundle.join("goodfetch-plugin.json"), manifest.to_string()).unwrap();
 
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let raw_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let raw_addr = raw_listener.local_addr().unwrap();
+    let raw_stop = Arc::new(AtomicBool::new(false));
+    let raw_stop_loop = Arc::clone(&raw_stop);
+    let raw_thread = thread::spawn(move || {
+        for incoming in raw_listener.incoming() {
+            if raw_stop_loop.load(Ordering::Acquire) {
+                break;
+            }
+            let Ok(mut stream) = incoming else {
+                break;
+            };
+            let mut buf = [0_u8; 1024];
+            let Ok(n) = stream.read(&mut buf) else {
+                continue;
+            };
+            if n == 0 {
+                continue;
+            }
+            let payload: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00];
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            let _ = stream.write_all(payload);
+        }
+    });
     let mut engine = engine(&env);
     let run_id = "mixed-plugin-crawl";
     let html_url = proving_ground.url(FILES, "/files");
     let json_url = proving_ground.url(FILES, "/files/data.json");
     let zip_url = proving_ground.url(FILES, "/files/archive.zip");
+    let png_url = format!("http://raw-image.test:{}/logo.png", raw_addr.port());
     let pdf_url = proving_ground.url(FILES, "/files/report.pdf");
     let label = json!({
         "settings": {
             "crawl": {
-                "content_types": ["text/html", "application/json", "application/zip"]
+                "content_types": ["text/html", "application/json", "application/zip", "image/png"]
             }
         }
     });
+    let mut crawl_settings = on(&proving_ground, "http", &json!({}));
+    crawl_settings["network"]["resolve"]["raw-image.test"] = json!(["127.0.0.1"]);
+    crawl_settings["egress"]["private_ranges"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("raw-image.test"));
 
     let mut seen: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     let finished = crawl_declaring(
@@ -1531,10 +1566,11 @@ fn mixed_crawl_invokes_content_type_extractor_plugin_only_once_for_authorized_ma
             json!({ "url": html_url, "label": "mixed" }),
             json!({ "url": json_url, "label": "mixed" }),
             json!({ "url": zip_url, "label": "mixed" }),
+            json!({ "url": png_url, "label": "mixed" }),
             json!({ "url": pdf_url, "label": "mixed" }),
         ],
         &json!({ "mixed": label }),
-        &on(&proving_ground, "http", &json!({})),
+        &crawl_settings,
         &mut |inside: &mut Inside<'_>, handle: &Value| {
             let url = handle["crawl_request"]["url"]
                 .as_str()
@@ -1553,7 +1589,7 @@ fn mixed_crawl_invokes_content_type_extractor_plugin_only_once_for_authorized_ma
                 );
                 let dom_call = inside.call("page.content", &json!({ "page_id": page_id }));
                 seen.insert(url, vec![first, second, dom_call]);
-            } else if url.ends_with("/files/archive.zip") {
+            } else if url.ends_with("/files/archive.zip") || url.ends_with("/logo.png") {
                 let formats = inside.call(
                     "page.formats",
                     &json!({ "page_id": page_id, "formats": { "markdown": true } }),
@@ -1570,6 +1606,9 @@ fn mixed_crawl_invokes_content_type_extractor_plugin_only_once_for_authorized_ma
             json!({ "result": {} })
         },
     );
+    raw_stop.store(true, Ordering::Release);
+    let _ = TcpStream::connect(raw_addr);
+    let _ = raw_thread.join();
     let outcomes = ended(&mut engine, run_id);
     assert!(engine.finished());
     assert_eq!(finished["result"]["lifecycle"], "finished", "{finished}");
@@ -1583,6 +1622,7 @@ fn mixed_crawl_invokes_content_type_extractor_plugin_only_once_for_authorized_ma
         outcomes["/files/archive.zip"],
         json!(["succeeded", null, null, 1])
     );
+    assert_eq!(outcomes["/logo.png"], json!(["succeeded", null, null, 1]));
     assert_eq!(
         outcomes["/files/report.pdf"],
         json!(["skipped", "content_type", null, 1])
@@ -1604,6 +1644,10 @@ fn mixed_crawl_invokes_content_type_extractor_plugin_only_once_for_authorized_ma
         "{json_first}"
     );
     assert_eq!(
+        json_first["result"]["text_status"], "present",
+        "{json_first}"
+    );
+    assert_eq!(
         json_second["result"]["text"], "Structured JSON text",
         "{json_second}"
     );
@@ -1620,16 +1664,28 @@ fn mixed_crawl_invokes_content_type_extractor_plugin_only_once_for_authorized_ma
         "{json_dom}"
     );
 
-    // ZIP has no matching Extractor Plugin -> `response_not_document`.
+    // ZIP read by built-in archive reader (#4858), while DOM calls stay refused.
     let zip_formats = &seen[&zip_url][0];
     let zip_dom = &seen[&zip_url][1];
-    assert_eq!(
-        zip_formats["error"]["data"]["code"], "response_not_document",
-        "{zip_formats}"
+    assert!(
+        zip_formats["result"]["markdown"].is_string(),
+        "built-in archive reader serves page.formats for selected ZIP: {zip_formats}"
     );
     assert_eq!(
         zip_dom["error"]["data"]["code"], "response_not_document",
         "{zip_dom}"
+    );
+
+    // PNG has neither a built-in reader nor a matching Extractor Plugin -> `response_not_document`.
+    let png_formats = &seen[&png_url][0];
+    let png_dom = &seen[&png_url][1];
+    assert_eq!(
+        png_formats["error"]["data"]["code"], "response_not_document",
+        "{png_formats}"
+    );
+    assert_eq!(
+        png_dom["error"]["data"]["code"], "response_not_document",
+        "{png_dom}"
     );
 
     // Plugin trace proves `json-ext` was invoked EXACTLY ONCE across the whole mixed crawl.
@@ -1646,4 +1702,175 @@ fn mixed_crawl_invokes_content_type_extractor_plugin_only_once_for_authorized_ma
     );
     assert_eq!(calls[0]["plugin"], "json-ext");
     assert_eq!(calls[0]["method"], "extract.content");
+}
+
+/// Real HTTP crawl of a CSV feed and an XML catalog with `crawl.feed_dataset`
+/// and `crawl.feed_node_selector` stages 1 Record per row/node into the
+/// declared feed Dataset while keeping `pages` intact and serving cached
+/// `page.formats` (`#4857`).
+///
+/// Covers: `setting:crawl.feed_dataset`, `setting:crawl.feed_node_selector`, `setting:crawl.content_types`
+#[test]
+fn http_crawl_stages_csv_and_xml_feeds_into_declared_dataset_keeping_pages_intact() {
+    let env = TestEnv::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_loop = Arc::clone(&stop);
+    let server = thread::spawn(move || {
+        for incoming in listener.incoming() {
+            if stop_loop.load(Ordering::Acquire) {
+                break;
+            }
+            let Ok(mut stream) = incoming else {
+                break;
+            };
+            let mut buf = [0_u8; 4096];
+            let Ok(n) = stream.read(&mut buf) else {
+                continue;
+            };
+            if n == 0 {
+                continue;
+            }
+            let head = String::from_utf8_lossy(&buf[..n]);
+            let path = head
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let (ct, body): (&str, &[u8]) = match path {
+                "/items.csv" => (
+                    "text/csv; charset=utf-8",
+                    b"sku,qty\nA1,2\nA1,2\nB2,5\n",
+                ),
+                "/catalog.xml" => (
+                    "application/xml; charset=utf-8",
+                    br#"<?xml version="1.0" encoding="utf-8"?><catalog><products><product><sku>X9</sku><title>Desk</title></product><product><sku>Y4</sku><title>Lamp</title></product></products></catalog>"#,
+                ),
+                _ => ("text/plain", b"not found"),
+            };
+            let status = if matches!(path, "/items.csv" | "/catalog.xml") {
+                "200 OK"
+            } else {
+                "404 Not Found"
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(body);
+        }
+    });
+
+    let mut engine = crate::attached(&env);
+    let run_id = "http-feed-staging-4857";
+    let csv_url = format!("http://feeds-it.test:{}/items.csv", addr.port());
+    let xml_url = format!("http://feeds-it.test:{}/catalog.xml", addr.port());
+    let params = json!({
+        "run_id": run_id,
+        "seeds": [
+            { "url": csv_url, "label": "csv_label" },
+            { "url": xml_url, "label": "xml_label" }
+        ],
+        "labels": {
+            "csv_label": {
+                "settings": {
+                    "crawl": {
+                        "content_types": ["text/csv"],
+                        "feed_dataset": "feed_items"
+                    }
+                }
+            },
+            "xml_label": {
+                "settings": {
+                    "crawl": {
+                        "content_types": ["application/xml"],
+                        "feed_dataset": "feed_items",
+                        "feed_node_selector": "/catalog/products/product"
+                    }
+                }
+            }
+        },
+        "datasets": [
+            { "name": "pages" },
+            { "name": "feed_items" }
+        ],
+        "settings": {
+            "fetch": { "tier": "http" },
+            "network": { "resolve": { "feeds-it.test": ["127.0.0.1"] } },
+            "egress": { "private_ranges": ["feeds-it.test"] },
+            "politeness": { "domain": { "delay": 0 } },
+            "site_preferences": { "respect_robots_txt": false }
+        }
+    });
+
+    let mut page_formats_seen = BTreeMap::new();
+    let finished = crawl_from(
+        &mut engine,
+        &params,
+        &mut |inside: &mut Inside<'_>, handle: &Value| {
+            let url = handle["crawl_request"]["url"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            let formats = inside.call(
+            "page.formats",
+            &json!({ "page_id": handle["page_id"], "formats": { "markdown": true, "text": true } }),
+        );
+            page_formats_seen.insert(url.clone(), formats);
+            let _ = inside.call(
+                "dataset.push",
+                &json!({
+                    "run_id": run_id,
+                    "dataset": "pages",
+                    "records": [{ "url": url }]
+                }),
+            );
+            json!({ "result": {} })
+        },
+    );
+    stop.store(true, Ordering::Release);
+    let _ = TcpStream::connect(addr);
+    let _ = server.join();
+    assert_eq!(finished["result"]["lifecycle"], "finished", "{finished}");
+
+    let pages_res = engine.call(
+        "pages",
+        "dataset.records",
+        &json!({ "run_id": run_id, "dataset": "pages" }),
+        &mut |_| None,
+    );
+    let feed_res = engine.call(
+        "feed_items",
+        "dataset.records",
+        &json!({ "run_id": run_id, "dataset": "feed_items" }),
+        &mut |_| None,
+    );
+    assert!(engine.finished());
+
+    let pages_rows = pages_res["result"]["records"].as_array().unwrap();
+    let feed_rows = feed_res["result"]["records"].as_array().unwrap();
+    assert_eq!(pages_rows.len(), 2, "{pages_res}");
+    assert_eq!(
+        feed_rows.len(),
+        5,
+        "3 CSV rows + 2 XML product nodes: {feed_res}"
+    );
+    assert!(
+        page_formats_seen[&csv_url]["result"]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("A1"),
+        "{:?}",
+        page_formats_seen[&csv_url]
+    );
+    assert!(
+        page_formats_seen[&xml_url]["result"]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Desk"),
+        "{:?}",
+        page_formats_seen[&xml_url]
+    );
 }

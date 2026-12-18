@@ -34,12 +34,6 @@ pub fn is_html_content_type(essence: &str) -> bool {
     essence == HTML_CONTENT_TYPE || essence == XHTML_CONTENT_TYPE
 }
 
-/// Whether `essence` has a built-in `document.convert` reader.
-#[must_use]
-pub fn is_builtin_convert_content_type(essence: &str) -> bool {
-    is_html_content_type(essence) || essence == PDF_CONTENT_TYPE
-}
-
 /// Whether an Extractor Plugin's `manifest` handles HTML pages: either it
 /// leaves `content_types` empty (legacy HTML main-content Extractor) or it
 /// explicitly declares `text/html` / `application/xhtml+xml`.
@@ -86,11 +80,11 @@ pub enum SelectedExtractor {
 ///   that `manifest.content_types` is non-empty (`ExtractorTypeAbsent`) and
 ///   contains `essence` (`ExtractorTypeIncompatible`).
 /// - When `explicit` is `None`: returns `SelectedExtractor::None` immediately
-///   when `!plugins_configured && !allow_scan_without_settings` (zero
-///   `F1.file_opens` fast path). Otherwise scans installed Extractor Plugins
-///   claiming `essence`, refusing conflicts (`ExtractorConflict`) when 2+
-///   Plugins claim `essence` or when a Plugin conflicts with a built-in
-///   converter on a built-in content type.
+///   when `!plugins_configured && is_builtin` (zero `F1.file_opens` fast path
+///   for all built-in HTML and document families). Otherwise scans installed
+///   Extractor Plugins claiming `essence`, refusing conflicts
+///   (`ExtractorConflict`) when 2+ Plugins claim `essence` or when a Plugin
+///   conflicts with a built-in reader (`is_builtin`).
 ///
 /// # Errors
 ///
@@ -105,12 +99,12 @@ pub fn select_for_content_type(
     explicit: Option<&str>,
     sdk_extractors: Option<&BTreeSet<String>>,
     plugins_configured: bool,
-    allow_scan_without_settings: bool,
+    is_builtin: bool,
 ) -> Result<SelectedExtractor, CallError> {
     if let Some(name) = explicit {
         return select_explicit(store, essence, name, sdk_extractors);
     }
-    if !plugins_configured && !allow_scan_without_settings {
+    if !plugins_configured && is_builtin {
         return Ok(SelectedExtractor::None);
     }
     let installed = match store.installed_all() {
@@ -131,7 +125,7 @@ pub fn select_for_content_type(
         0 => Ok(SelectedExtractor::None),
         1 => {
             let selected = matches.remove(0);
-            if is_builtin_convert_content_type(essence) {
+            if is_builtin {
                 return Err(extractor_unsupported(
                     Some(essence),
                     ConvertUnsupportedReason::ExtractorConflict,
@@ -378,11 +372,22 @@ mod tests {
         // Conflicting with built-in PDF converter when selected implicitly.
         install_extractor(dir.path(), "pdf-plugin", &[PDF_CONTENT_TYPE]);
         let builtin_conflict =
-            select_for_content_type(&store, PDF_CONTENT_TYPE, None, None, true, false)
+            select_for_content_type(&store, PDF_CONTENT_TYPE, None, None, true, true)
                 .expect_err("plugin claiming built-in PDF without explicit extractor conflicts");
         assert_eq!(builtin_conflict.code(), "convert_format_unsupported");
         assert_eq!(
             reason_of(&builtin_conflict).as_deref(),
+            Some("extractor_conflict")
+        );
+
+        // Conflicting with any other built-in document family (e.g. DOCX) when selected implicitly.
+        let docx = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+        install_extractor(dir.path(), "docx-plugin", &[docx]);
+        let docx_conflict = select_for_content_type(&store, docx, None, None, true, true)
+            .expect_err("plugin claiming built-in DOCX without explicit extractor conflicts");
+        assert_eq!(docx_conflict.code(), "convert_format_unsupported");
+        assert_eq!(
+            reason_of(&docx_conflict).as_deref(),
             Some("extractor_conflict")
         );
     }
@@ -426,7 +431,7 @@ mod tests {
     fn zero_file_opens_fast_path_and_html_manifest_filter() {
         let missing_dir = std::path::PathBuf::from("/nonexistent/goodfetch-test-store-fast-path");
         let store = PluginStore::new(missing_dir);
-        let skipped = select_for_content_type(&store, HTML_CONTENT_TYPE, None, None, false, false)
+        let skipped = select_for_content_type(&store, HTML_CONTENT_TYPE, None, None, false, true)
             .expect("fast path skips store scan");
         assert!(matches!(skipped, SelectedExtractor::None));
 

@@ -97,9 +97,9 @@ use serde_json::value::RawValue;
 use url::Url;
 
 use super::http_tier::HttpTier;
-use super::plugin_doc;
 use super::provenance::page_response;
-use super::served::{SelectedPdf, Served as ServedState, ServedPage};
+use super::selected_doc;
+use super::served::{Served as ServedState, ServedPage};
 use crate::driver::{FetchFailure, Fetched, Hop};
 use crate::gate::{self, Gate, HandOver};
 use crate::redirects;
@@ -127,9 +127,7 @@ pub(super) fn answer(
         LightAnswer::NotLight => {}
     }
     let page = tiers.served_page(page_id)?;
-    if operation == PAGE_FORMATS.name
-        && (page.selected_plugin_doc().is_some() || page.selected_pdf().is_some())
-    {
+    if operation == PAGE_FORMATS.name && page.selected_doc().is_some() {
         if let Some(call) = page.escalated() {
             return Some(ready(Err(tiers.unserved(page_id, call, false))));
         }
@@ -224,21 +222,11 @@ pub(super) fn answer(
     }
 }
 
-/// Serves `page.formats` for a selected Extractor Plugin document or PDF.
+/// Serves `page.formats` for a selected Extractor Plugin or built-in document.
 fn answer_document_formats(page: &ServedPage, params: ReadParams<'_>) -> Option<Served> {
-    if let Some(plugin_doc) = page.selected_plugin_doc() {
-        let params: &FormatsParams = read(params)?;
-        return Some(plugin_doc::formats_call(
-            plugin_doc.clone(),
-            page.selected_pdf().cloned(),
-            params,
-        ));
-    }
-    if let Some(pdf) = page.selected_pdf() {
-        let params: &FormatsParams = read(params)?;
-        return Some(pdf_formats_call(pdf.clone(), params));
-    }
-    None
+    let doc = page.selected_doc()?;
+    let params: &FormatsParams = read(params)?;
+    Some(selected_doc::formats_call(doc.clone(), params))
 }
 
 /// Arms a `discovered_api` replayed-call wait (`page.wait_for_request`,
@@ -397,19 +385,11 @@ pub(super) fn on_browser(
         return None;
     }
     if let Some(held) = held_not_document {
-        if operation == PAGE_FORMATS.name {
-            if let Some(plugin_doc) = held.selected_plugin_doc() {
-                let params: &FormatsParams = read(params)?;
-                return Some(plugin_doc::formats_call(
-                    plugin_doc.clone(),
-                    held.selected_pdf().cloned(),
-                    params,
-                ));
-            }
-            if let Some(pdf) = held.selected_pdf() {
-                let params: &FormatsParams = read(params)?;
-                return Some(pdf_formats_call(pdf.clone(), params));
-            }
+        if operation == PAGE_FORMATS.name
+            && let Some(doc) = held.selected_doc()
+        {
+            let params: &FormatsParams = read(params)?;
+            return Some(selected_doc::formats_call(doc.clone(), params));
         }
         if Row::of(operation).is_some_and(Row::reads_document) {
             return Some(ready(Err(not_document(held.content_type(), operation))));
@@ -455,19 +435,6 @@ pub(super) fn on_browser(
         }));
     }
     None
-}
-
-/// Serves `page.formats` on an explicitly selected crawl PDF page.
-fn pdf_formats_call(pdf: SelectedPdf, params: &FormatsParams) -> Served {
-    let request = params.formats;
-    let resolve = params.resolve.clone();
-    let selection = params.selection.clone();
-    Box::pin(async move {
-        let formats = pdf
-            .formats_with_options(request, resolve, selection)
-            .await?;
-        Ok(encoded(&formats))
-    })
 }
 
 /// `response_not_document` for the call `operation` on a page whose

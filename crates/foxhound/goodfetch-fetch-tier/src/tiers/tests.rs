@@ -2581,10 +2581,9 @@ fn replace_body_updates_live_browser_response_and_skips_document_write_for_non_d
             super::served::NotDocument::new(
                 "application/octet-stream".to_owned(),
                 "req-bin".to_owned(),
-                "https://example.test/bin".to_owned(),
                 bytes::Bytes::from_static(b"orig"),
+                None,
                 Arc::clone(&live.browser),
-                false,
                 None,
             ),
         );
@@ -4933,7 +4932,7 @@ fn selected_pdf_formats_offloads_cpu_work_without_reparse_or_plain_handler_hando
         let live = LiveRun::start().await;
         let pdf_bytes =
             minimal_one_page_pdf("Audit summary [ref](https://example.test/ref) holds.");
-        let selected = super::served::SelectedPdf::new(
+        let selected = super::selected_doc::SelectedPdf::new(
             "https://docs.test/audit.pdf".to_owned(),
             pdf_bytes,
             Arc::clone(&live.browser),

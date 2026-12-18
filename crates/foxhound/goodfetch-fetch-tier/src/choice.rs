@@ -30,8 +30,8 @@ use goodfetch_protocol::foxhound::continuous::{
     REVISIT_SITE_HINTS_RETRY_AFTER, RevisitChangeCheck, RevisitOnUnchanged, RevisitPolicy,
 };
 use goodfetch_protocol::foxhound::crawl::{
-    ATTEMPT_ENDED, CRAWL_CONTENT_TYPES, CRAWL_HANDLE_STATUSES, CRAWL_RETRY_HANDLER_FAILED,
-    LabelDeclaration,
+    ATTEMPT_ENDED, CRAWL_CONTENT_TYPES, CRAWL_FEED_DATASET, CRAWL_FEED_NODE_SELECTOR,
+    CRAWL_HANDLE_STATUSES, CRAWL_RETRY_HANDLER_FAILED, LabelDeclaration,
 };
 use goodfetch_protocol::foxhound::fetch::{
     BROWSER_REQUIRED, BrowserRequiredDetails, FETCH_ENCODING, FETCH_HTTP_FROM,
@@ -269,6 +269,9 @@ impl LabelSettings {
             let types =
                 ContentTypes::of(value).map_err(|reason| invalid(name, &key, value, &reason))?;
             self.content_types.insert(name.to_owned(), types);
+        } else if key == CRAWL_FEED_DATASET.name || key == CRAWL_FEED_NODE_SELECTOR.name {
+            // `goodfetch-crawl::feed_staging::FeedStagingConfig` reads and validates
+            // a Label's own feed staging target and XML node selector (#4857).
         } else if key == CRAWL_HANDLE_STATUSES.name {
             let statuses = handle_statuses_of(name, &key, value)?;
             self.handle_statuses.insert(name.to_owned(), statuses);

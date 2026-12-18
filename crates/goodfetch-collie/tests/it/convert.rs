@@ -40,9 +40,7 @@ fn run_collie_convert(
 ) -> std::process::Output {
     let mut cmd = Command::new(COLLIE);
     cmd.env_clear()
-        .env("GOODFETCH_HOME", env.home())
-        .env("HOME", env.home())
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .envs(env.env_os())
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1094,15 +1092,7 @@ fn cli_and_sdk_convert_with_content_type_extractor_plugin_and_refusals() {
     //    same-name SDK handler non-substitution, and conflict + disambiguation.
     let rt = goodfetch_test_support::runtime();
     rt.block_on(async {
-        let mut sdk_env = BTreeMap::new();
-        sdk_env.insert(
-            std::ffi::OsString::from("GOODFETCH_HOME"),
-            env.home().as_os_str().to_os_string(),
-        );
-        sdk_env.insert(
-            std::ffi::OsString::from("HOME"),
-            env.home().as_os_str().to_os_string(),
-        );
+        let mut sdk_env = env.env_os();
         sdk_env.insert(
             std::ffi::OsString::from("GOODFETCH_COLLIE_ENGINE_PATH"),
             std::ffi::OsString::from(COLLIE),

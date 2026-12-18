@@ -230,8 +230,7 @@ pub(crate) async fn prepare_ephemeral_setup(
 
     let work = context.runs().counted_work();
     let feed_staging = crate::feed_staging::FeedStagingConfig::of(labels, settings.resolved())?;
-    let stripped_labels = crate::feed_staging::strip_feed_settings(labels);
-    let label_settings = LabelSettings::of(stripped_labels.as_ref())?;
+    let label_settings = LabelSettings::of(labels)?;
     let label_pools = goodfetch_session_pool::LabelPools::of(labels)?;
     if FetchTiers::strict_http(settings.resolved()) {
         crate::servable::check(settings.resolved(), &label_settings)?;

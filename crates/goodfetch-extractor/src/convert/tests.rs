@@ -536,10 +536,14 @@ fn archive_and_mail_recursive_dispatch_handles_pdfs_refusals_and_overlimit_nesti
         ..ConvertFormats::default()
     });
 
-    // 1. Archive with 2 admitted nested PDFs + 1 refused path-traversal entry.
+    // 1. Archive with 2 admitted nested PDFs, 1 nested HTML page, + 1 refused path-traversal entry.
     let zip_bytes = make_zip(&[
         ("docs/alpha.pdf", &pdf_a),
         ("../escape.pdf", b"blocked"),
+        (
+            "docs/note.html",
+            b"<html><body><h1>Nested HTML</h1><p>Archive HTML body</p></body></html>",
+        ),
         ("docs/beta.pdf", &pdf_b),
     ]);
     let zip_work = CountedWork::default();
@@ -552,11 +556,12 @@ fn archive_and_mail_recursive_dispatch_handles_pdfs_refusals_and_overlimit_nesti
     let zip_text = zip_res.text.as_deref().unwrap_or("");
     assert!(zip_text.contains("Nested Alpha Report"), "{zip_text}");
     assert!(zip_text.contains("Nested Beta Summary"), "{zip_text}");
+    assert!(zip_text.contains("Archive HTML body"), "{zip_text}");
     assert!(zip_text.contains("path_traversal"), "{zip_text}");
     assert_eq!(zip_res.omissions.len(), 1);
-    // 1 archive envelope + 2 admitted nested PDFs; 0 HTML parses.
+    // 1 archive envelope + 2 admitted nested PDFs; 1 nested HTML parse.
     assert_eq!(zip_work.read(Row::PageDocumentParses), 3);
-    assert_eq!(zip_work.read(Row::PageParses), 0);
+    assert_eq!(zip_work.read(Row::PageParses), 1);
 
     // 2. Email (.eml) with 2 admitted nested PDFs + 1 refused traversal attachment.
     let eml = format!(

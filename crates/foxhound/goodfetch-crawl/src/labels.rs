@@ -80,9 +80,8 @@ impl Declared {
     ) -> Result<Self, CallError> {
         let (run_sources, run_pool_sources_origin) = run_pool_sources(settings);
         let feed_staging = crate::feed_staging::FeedStagingConfig::of(labels, settings)?;
-        let stripped = crate::feed_staging::strip_feed_settings(labels);
         Ok(Self {
-            settings: LabelSettings::of(stripped.as_ref())?,
+            settings: LabelSettings::of(labels)?,
             pools: LabelPools::of(labels)?.with_run_sources(run_sources),
             fragments,
             run_login: run_login(settings),

@@ -1096,6 +1096,7 @@ fn content_type_extractor_refuses_reduced_confinement_and_sdk_handlers_and_filte
                 "application/x-custom",
                 Some("sdk-only-ext"),
                 Some(&resolved),
+                false,
             )
             .await
             .expect_err("SDK handler must not substitute for content-type Extractor");
@@ -1114,6 +1115,7 @@ fn content_type_extractor_refuses_reduced_confinement_and_sdk_handlers_and_filte
                 "application/x-custom",
                 Some("custom-ext"),
                 Some(&resolved),
+                false,
             )
             .await
             .expect("process plugin resolves")

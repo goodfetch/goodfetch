@@ -95,6 +95,7 @@ mod http_tier;
 mod plugin_doc;
 mod provenance;
 mod reading;
+mod selected_doc;
 mod served;
 mod sitemap;
 #[cfg(test)]
@@ -1730,11 +1731,22 @@ impl FetchTiers {
         page_id: &PageId,
         request: FormatsRequest,
     ) -> Option<Result<PageFormats, CallError>> {
-        if let Some(pdf) = self.served.selected_pdf(page_id) {
-            return Some(pdf.formats(request).await);
+        if let Some(doc) = self.served.selected_doc(page_id) {
+            return Some(doc.formats(request).await);
         }
         let pages = Arc::clone(self.served.browser()?);
         Some(pages.formats(page_id, request).await)
+    }
+
+    /// Returns the crawl request's own raw response bytes, forced encoding
+    /// (if any), and [`CountedWork`] for `page_id` while the page is open,
+    /// used by crawl feed Dataset staging (`#4857`).
+    #[must_use]
+    pub fn own_response_bytes(
+        &self,
+        page_id: &PageId,
+    ) -> Option<(Bytes, Option<&'static Encoding>, CountedWork)> {
+        self.served.own_response_bytes(page_id)
     }
 
     /// Closes the served page `page_id`: later calls on it answer

@@ -22,7 +22,6 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use crate::sniffing::sniff;
 use goodfetch_encoding::content_type;
 
 /// HTML's essence.
@@ -157,14 +156,11 @@ pub(crate) fn declared(header: Option<&str>) -> Option<&str> {
 /// ([`declared`]), the type Chromium's sniffer gives the body, and
 /// `text/html` for no body at all.
 pub(crate) fn typed(header: Option<&str>, body: &[u8], path: &str) -> (String, Option<String>) {
-    match declared(header) {
-        Some(value) => {
-            let (essence, charset) = content_type(value);
-            (essence, charset.map(str::to_owned))
-        }
-        None if body.is_empty() => (HTML.to_owned(), None),
-        None => (sniff(body, path).to_owned(), None),
+    if declared(header).is_none() && body.is_empty() {
+        return (HTML.to_owned(), None);
     }
+    let filename = (!path.is_empty()).then_some(path);
+    goodfetch_extractor::classify_convert_content_type(header, body, filename)
 }
 
 /// Whether a response of the type `essence` is a document: HTML or XHTML.

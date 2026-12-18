@@ -12,20 +12,25 @@
 #
 # This script splits that output across two crates:
 # - `goodfetch-workspace-hack` (in `[dependencies]` of every member except
-#   `goodfetch-protocol` and the hack crates): keeps the build-side tables
-#   only, so every selection (`-p a -p b`, `xtask affected`'s, a test build,
-#   a release build) compiles build scripts and `-sys` C/C++ once per profile
-#   without adding any runtime crate or dev feature to Product executables
-#   (ADRs 0087 and 0094).
+#   `goodfetch-protocol`, `goodfetch-build-info` and the hack crates): keeps the
+#   build-side tables only, so every selection (`-p a -p b`, `xtask affected`'s,
+#   a test build, a release build) compiles build scripts and `-sys` C/C++ once
+#   per profile without adding any runtime crate or dev feature to Product
+#   executables (ADRs 0087 and 0094).
 # - `goodfetch-dev-workspace-hack` (in `[dev-dependencies]` only of every
-#   member except `goodfetch-protocol` and the hack crates): keeps the
-#   code-side tables, so every test and `--all-targets` selection (`-p
-#   goodfetch-engine`, `-p goodfetch-page`, `-p xtask`, clippy) shares one
-#   code-side feature resolution, while release and `--bin` test-tool builds
-#   never read `[dev-dependencies]` under Cargo's resolver 3.
+#   member except `goodfetch-protocol`, `goodfetch-build-info` and the hack
+#   crates): keeps the code-side tables, so every test and `--all-targets`
+#   selection (`-p goodfetch-engine`, `-p goodfetch-page`, `-p xtask`, clippy)
+#   shares one code-side feature resolution, while release and `--bin` test-tool
+#   builds never read `[dev-dependencies]` under Cargo's resolver 3.
 #
 # `goodfetch-protocol` is left out of both: the Kennel's workspace (ADR 0141)
-# links it by path.
+# links it by path. `goodfetch-build-info` is left out of both too: it is a
+# host `[build-dependencies]` crate, so taking `goodfetch-dev-workspace-hack`
+# in its `[dev-dependencies]` leaks code-side features into the host build
+# graph during `--workspace` test builds and forces `--bin`/release builds
+# (which skip `[dev-dependencies]`) to recompile every proc-macro and `-sys`
+# crate from scratch.
 #
 # Before running `cargo hakari generate`, `goodfetch-dev-workspace-hack`'s
 # hakari section is cleared so its previous generated lines cannot feed back
@@ -153,11 +158,14 @@ workspace_members() {
 }
 
 # Whether $1 is excluded from taking `goodfetch-dev-workspace-hack`: the
-# protocol crate (linked by the Kennel's workspace, ADR 0141) and the two
-# workspace-hack crates themselves.
+# protocol crate (linked by the Kennel's workspace, ADR 0141), host
+# `[build-dependencies]` crates (`goodfetch-build-info`, whose `[dev-dependencies]`
+# unify into the host build graph during `--workspace` test runs and would
+# force `--bin`/release builds to recompile proc-macros and `-sys` crates), and
+# the two workspace-hack crates themselves.
 is_excluded_member() {
   case "$1" in
-    goodfetch-protocol | goodfetch-workspace-hack | goodfetch-dev-workspace-hack) return 0 ;;
+    goodfetch-protocol | goodfetch-build-info | goodfetch-workspace-hack | goodfetch-dev-workspace-hack) return 0 ;;
     *) return 1 ;;
   esac
 }

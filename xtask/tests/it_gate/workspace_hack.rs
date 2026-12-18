@@ -28,6 +28,9 @@ const MEMBER_MANIFEST: &str = "crates/goodfetch-sample/Cargo.toml";
 /// The excluded protocol crate's manifest, from the workspace's folder.
 const PROTOCOL_MANIFEST: &str = "crates/goodfetch-protocol/Cargo.toml";
 
+/// The excluded host build-dependency helper crate's manifest, from the workspace's folder.
+const BUILD_INFO_MANIFEST: &str = "crates/goodfetch-build-info/Cargo.toml";
+
 /// A workspace-hack manifest named `name` with `section` as its hakari section.
 fn manifest_with(name: &str, section: &str) -> String {
     format!(
@@ -95,6 +98,11 @@ impl HackedWorkspace {
                 "[package]\nname = \"goodfetch-protocol\"\nversion = \"0.0.0\"\n".to_owned(),
             ),
             ("crates/goodfetch-protocol/src/lib.rs", String::new()),
+            (
+                BUILD_INFO_MANIFEST,
+                "[package]\nname = \"goodfetch-build-info\"\nversion = \"0.0.0\"\n".to_owned(),
+            ),
+            ("crates/goodfetch-build-info/src/lib.rs", String::new()),
         ];
         for (relative, contents) in files {
             let path = root.join(relative);
@@ -108,6 +116,7 @@ impl HackedWorkspace {
             DEV_MANIFEST,
             MEMBER_MANIFEST,
             PROTOCOL_MANIFEST,
+            BUILD_INFO_MANIFEST,
         ] {
             std::fs::File::options()
                 .write(true)
@@ -166,6 +175,7 @@ impl HackedWorkspace {
             DEV_MANIFEST,
             MEMBER_MANIFEST,
             PROTOCOL_MANIFEST,
+            BUILD_INFO_MANIFEST,
         ]
         .iter()
         .map(|relative| {
@@ -317,6 +327,26 @@ fn a_check_rejects_protocol_taking_the_dev_workspace_hack() {
     let stderr = String::from_utf8_lossy(&check.stderr);
     assert!(
         stderr.contains("excluded member goodfetch-protocol"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_check_rejects_build_info_taking_the_dev_workspace_hack() {
+    let workspace = HackedWorkspace::new(BUILD_SIDE, CODE_SIDE, MEMBER_WITH_DEV_HACK);
+    std::fs::write(
+        workspace.folder.path().join(BUILD_INFO_MANIFEST),
+        "[package]\nname = \"goodfetch-build-info\"\nversion = \"0.0.0\"\n\n\
+         [dev-dependencies]\ngoodfetch-dev-workspace-hack.workspace = true\n",
+    )
+    .unwrap();
+
+    let check = workspace.check();
+
+    assert_eq!(check.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&check.stderr);
+    assert!(
+        stderr.contains("excluded member goodfetch-build-info"),
         "{stderr}"
     );
 }

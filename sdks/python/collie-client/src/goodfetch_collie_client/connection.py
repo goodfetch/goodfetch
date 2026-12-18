@@ -97,6 +97,8 @@ if TYPE_CHECKING:
     from goodfetch_collie_client._relink import Reconnect
     from goodfetch_collie_client._rpc import ServedRequest, TransportEnd
     from goodfetch_collie_client.generated.models import (
+        ConvertParams,
+        ConvertResult,
         Product,
         ProjectSettings,
         Recording,
@@ -1253,6 +1255,19 @@ class ClientConnection:
         return await self._operations.config_explain(
             explain_params(keys, project=self._project)
         )
+
+    async def convert(self, params: ConvertParams) -> ConvertResult:
+        """Converts caller-supplied Base64 bytes (HTML or PDF) offline.
+
+        Converts caller-supplied Base64 bytes (HTML or PDF) offline into text,
+        Markdown, fields, or per-page/layout views with zero network, browser,
+        Run, or persistence.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        self.ensure_owner("document.convert")
+        self.ensure_open("document.convert")
+        return await self._operations.document_convert(params)
 
     def notified(self, method: str, params: object) -> None:
         """Logs each of the engine's `$/log` events; drops any other notification."""

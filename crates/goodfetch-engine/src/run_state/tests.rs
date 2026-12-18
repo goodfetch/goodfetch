@@ -2039,3 +2039,66 @@ fn has_unclean_mark_reports_absent_empty_and_marked_tables() {
         .unwrap();
     assert!(super::has_unclean_mark(&connection).unwrap());
 }
+
+/// `synced_commits` advances only on durably synced commits without forcing a
+/// flush, and `can_prove_durable_batch` is `true` for `BatchSync::Each` and
+/// `false` for `BatchSync::Never` and `Durability::OFF` (ADR 0118; #4851).
+#[test]
+fn synced_commits_tracks_batch_sync_without_forcing_flush() {
+    use super::BatchSync;
+
+    // 1. BatchSync::Each can prove durable batches and advances synced_commits.
+    let env_each = TestEnv::new();
+    let opts_each = RunStateOptions {
+        durability: Durability::BATCH,
+        ..RunStateOptions::default()
+    };
+    let (can_each, before_each, after_each) =
+        with_writer_options(&env_each, &opts_each, async |state| {
+            let can = state.can_prove_durable_batch();
+            let mut rx = state.synced_commits();
+            let before = *rx.borrow_and_update();
+            state.write(insert(1)).await.unwrap();
+            let after = *rx.borrow_and_update();
+            (can, before, after)
+        });
+    assert!(can_each);
+    assert_eq!(before_each, 0);
+    assert!(
+        after_each >= 1,
+        "synced_commits must advance on synced commit: {after_each}"
+    );
+
+    // 2. BatchSync::Never cannot prove durable batches and does not advance synced_commits.
+    let env_never = TestEnv::new();
+    let opts_never = RunStateOptions {
+        durability: Durability {
+            sync: BatchSync::Never,
+            ..Durability::BATCH
+        },
+        ..RunStateOptions::default()
+    };
+    let (can_never, synced_never) = with_writer_options(&env_never, &opts_never, async |state| {
+        let can = state.can_prove_durable_batch();
+        let mut rx = state.synced_commits();
+        state.write(insert(2)).await.unwrap();
+        (can, *rx.borrow_and_update())
+    });
+    assert!(!can_never);
+    assert_eq!(synced_never, 0);
+
+    // 3. Durability::OFF cannot prove durable batches and does not advance synced_commits.
+    let env_off = TestEnv::new();
+    let opts_off = RunStateOptions {
+        durability: Durability::OFF,
+        ..RunStateOptions::default()
+    };
+    let (can_off, synced_off) = with_writer_options(&env_off, &opts_off, async |state| {
+        let can = state.can_prove_durable_batch();
+        let mut rx = state.synced_commits();
+        state.write(insert(3)).await.unwrap();
+        (can, *rx.borrow_and_update())
+    });
+    assert!(!can_off);
+    assert_eq!(synced_off, 0);
+}

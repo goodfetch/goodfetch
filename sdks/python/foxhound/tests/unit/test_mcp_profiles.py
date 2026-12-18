@@ -176,7 +176,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "session_new_page",
                     "session_pages",
                 ],
-                "wire_bytes": 160865,
+                "wire_bytes": 161157,
             },
             "data": {
                 "count": 11,
@@ -193,7 +193,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "run_rejected_records",
                     "run_report",
                 ],
-                "wire_bytes": 16827,
+                "wire_bytes": 16879,
             },
             "browser": {
                 "count": 54,
@@ -253,7 +253,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "session_new_page",
                     "session_pages",
                 ],
-                "wire_bytes": 131895,
+                "wire_bytes": 131975,
             },
             "agent": {
                 "count": 54,
@@ -313,7 +313,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "session_new_page",
                     "session_pages",
                 ],
-                "wire_bytes": 131895,
+                "wire_bytes": 131975,
             },
             "run": {
                 "count": 22,
@@ -345,7 +345,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
             },
             "code": {"count": 0, "tools": [], "wire_bytes": 12},
             "full": {
-                "count": 134,
+                "count": 135,
                 "tools": [
                     "audit_export",
                     "audit_verify",
@@ -371,6 +371,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "dataset_page",
                     "dataset_query",
                     "dataset_search",
+                    "document_convert",
                     "engine_info",
                     "group_init",
                     "group_join",
@@ -482,7 +483,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "usage_list",
                     "usage_set",
                 ],
-                "wire_bytes": 244353,
+                "wire_bytes": 246769,
             },
         }
     )

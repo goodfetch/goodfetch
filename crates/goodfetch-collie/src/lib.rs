@@ -71,16 +71,18 @@ pub use composition::{composition, composition_with};
 pub use engine_choice::{EngineChoice, EngineFallback, EngineInfo, EngineKind, RemoteDaemon};
 pub use goodfetch_collie_client::{
     AiWorkResult, Answer, AriaRole, BoxError, Call, Checkpoint, CheckpointSaved, Connection,
-    CreatedSchedule, DeclareEffect, DispatchDecision, Effect, EffectResult, Ended, Error,
-    ErrorCode, ErrorDetails, EventStream, Exchange, FieldValues, HandlerCall, HandlerlessStart,
-    Identities, InspectRunOutcome, InspectRunsOptions, KeyValueStore, KeyValueStoreView, Limits,
-    Locator, LocatorFilterOptions, LocatorQuery, LocatorRegex, Money, MoneyError, Page,
-    PartialOutput, PlannedRun, Query, RawCall, RecordingSaved, Response, RoleOptions, Run,
-    RunSelection, RunTrace, RunView, SaveFile, Schedule, Schedules, Schema, SchemaError,
-    SecretPlaceholder, SecretRequest, SelectedRunKind, SelectedRunSpec, SelectionCancel,
-    SelectionReview, Session, Start, StartRunOutcome, StartSelectionOptions, StopRunOutcome,
-    StopRunTarget, StopRunsOptions, StoredBytes, TextInput, TextMatch, TextOptions, TraceSaved,
-    UnsentReason, UsageKind, VerifyWebhookOptions, events, inspect_runs, logging,
+    ConvertEncodingSource, ConvertFormats, ConvertParams, ConvertResult, CreatedSchedule,
+    DeclareEffect, DispatchDecision, DocumentOmission, DocumentOmissionReason, DocumentPage,
+    DocumentPageStatus, DocumentTextStatus, Effect, EffectResult, Ended, Error, ErrorCode,
+    ErrorDetails, EventStream, Exchange, FieldValues, HandlerCall, HandlerlessStart, Identities,
+    InspectRunOutcome, InspectRunsOptions, KeyValueStore, KeyValueStoreView, LayoutBlock,
+    LayoutBlockKind, Limits, Locator, LocatorFilterOptions, LocatorQuery, LocatorRegex, Money,
+    MoneyError, Page, PartialOutput, PlannedRun, Query, RawCall, RecordingSaved, Response,
+    RoleOptions, Run, RunSelection, RunTrace, RunView, SaveFile, Schedule, Schedules, Schema,
+    SchemaError, SecretPlaceholder, SecretRequest, SelectedRunKind, SelectedRunSpec,
+    SelectionCancel, SelectionReview, Session, Start, StartRunOutcome, StartSelectionOptions,
+    StopRunOutcome, StopRunTarget, StopRunsOptions, StoredBytes, TextInput, TextMatch, TextOptions,
+    TraceSaved, UnsentReason, UsageKind, VerifyWebhookOptions, events, inspect_runs, logging,
     new_planned_run_id, plugins, schemars, secret, settings, sort_needs_you_items, stop_runs,
     verify_webhook, verify_webhook_with,
 };
@@ -92,7 +94,7 @@ pub use goodfetch_protocol::page::ai_work::{Claim, NotVerifiedDetails, Reported}
 pub use goodfetch_protocol::page::events::PageRequest;
 pub use goodfetch_protocol::page::read::{
     FieldLocator, FieldMatch, FieldTransform, ListField, PageField, PageRead, RowsField,
-    UnreadField, UnreadReason, ValueField,
+    TransformOutcome, TransformProvenance, UnreadField, UnreadReason, ValueField, ValueTransform,
 };
 pub use goodfetch_protocol::run::{
     AxisReason, CatalogTarget, Recording, RecordingMode, RunId, RunInstance, RunReport, StartedAs,

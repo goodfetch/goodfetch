@@ -1420,6 +1420,7 @@ async fn http_admission_is_given_back_before_analysis_and_reacquired_on_refresh_
                 pass: None,
                 certificate_exception: None,
                 origin: None,
+                observed_at: None,
                 forwarded: false,
             })
         }
@@ -2190,6 +2191,7 @@ fn all_bodies_refresh_hop_keeps_reservation_until_final_document() {
                     pass: None,
                     certificate_exception: None,
                     origin: None,
+                    observed_at: None,
                     forwarded: false,
                 })
             },
@@ -2282,6 +2284,7 @@ impl goodfetch_page::page_value::BrowserPages for OversizedDomPages {
                 headers: Vec::new(),
                 body: goodfetch_page::page_value::FetchedBody::Whole(Vec::new()),
                 forwarded: false,
+                observation: goodfetch_page::page_value::FetchObservation::Live,
             },
         )))
     }
@@ -2477,6 +2480,7 @@ impl goodfetch_page::page_value::BrowserPages for RecordingReadPages {
                 headers: Vec::new(),
                 body: goodfetch_page::page_value::FetchedBody::Whole(Vec::new()),
                 forwarded: false,
+                observation: goodfetch_page::page_value::FetchObservation::Live,
             },
         )))
     }
@@ -2574,10 +2578,14 @@ fn replace_body_updates_live_browser_response_and_skips_document_write_for_non_d
         tiers.served.learn_browser_not_document(
             &hand_over,
             &bin_page,
-            "application/octet-stream".to_owned(),
-            "req-bin".to_owned(),
-            bytes::Bytes::from_static(b"orig"),
-            Arc::clone(&live.browser),
+            super::served::NotDocument::new(
+                "application/octet-stream".to_owned(),
+                "req-bin".to_owned(),
+                "https://example.test/bin".to_owned(),
+                bytes::Bytes::from_static(b"orig"),
+                Arc::clone(&live.browser),
+                false,
+            ),
         );
         let replacement = vec![0xFF, 0x00, 0x42];
         tiers
@@ -2755,6 +2763,7 @@ impl goodfetch_page::page_value::BrowserPages for RecordingClassifyPages {
                 headers: Vec::new(),
                 body: goodfetch_page::page_value::FetchedBody::Whole(Vec::new()),
                 forwarded: false,
+                observation: goodfetch_page::page_value::FetchObservation::Live,
             },
         )))
     }
@@ -3030,7 +3039,10 @@ impl ServeFixture {
             hits,
             choice: TierChoice {
                 tier: FetchTier::Http,
-                forced: Some(Forced { label: None }),
+                forced: Some(Forced {
+                    label: None,
+                    strict_http: false,
+                }),
             },
             session_id: session("serve-session"),
         }
@@ -3412,6 +3424,49 @@ async fn fetch_tiers_open_served_preserves_non_document_redirects_and_saved_resp
     assert_eq!(
         resp_saved.headers.get("x-dup").map(String::as_str),
         Some("v1, v2")
+    );
+    assert_eq!(
+        fx.tiers.served.open_for_fields(&page_saved).unwrap().2,
+        None,
+        "undated inline SavedResponse must leave observed_at None"
+    );
+
+    // 4. Inline SavedResponse with HTTP Date header keeps observed_at on HTTP tier (browser parity).
+    let expected_date = goodfetch_engine::response_recording::http_date_from_headers(&[(
+        "Date".to_owned(),
+        "Sat, 10 Jan 2026 08:30:00 GMT".to_owned(),
+    )])
+    .expect("valid HTTP Date");
+    let ho_dated = fx.hand_over("req-saved-dated", true, ContentTypes::default());
+    let _g_dated = fx.tiers.attempt_pages(Arc::clone(&ho_dated));
+    let page_dated = fx
+        .tiers
+        .serve_saved(
+            &fx.http,
+            &fx.live.browser,
+            &fx.choice,
+            &ho_dated,
+            Url::parse("http://shop.test/saved-dated").unwrap(),
+            200,
+            vec![
+                (
+                    "Content-Type".to_owned(),
+                    "text/html; charset=utf-8".to_owned(),
+                ),
+                (
+                    "Date".to_owned(),
+                    "Sat, 10 Jan 2026 08:30:00 GMT".to_owned(),
+                ),
+            ],
+            Bytes::from_static(b"<html><body><main>Dated body</main></body></html>"),
+            None,
+        )
+        .await
+        .expect("serve_saved dated");
+    assert_eq!(
+        fx.tiers.served.open_for_fields(&page_dated).unwrap().2,
+        Some(expected_date),
+        "inline SavedResponse with HTTP Date header must set observed_at on HTTP tier"
     );
 
     fx.live.finish().await;
@@ -4299,4 +4354,524 @@ async fn run_level_http_tier_with_fetch_backend_withholds_proxied_hops_unsent() 
         open_tier, open_run, open_parts, take_tier, take_run, take_parts,
     ));
     live.finish().await;
+}
+
+/// Regression test for F7: an untyped `%PDF-` response accepted with
+/// `fetch.refresh = true` must record zero `Row::PageParses` and ignore any
+/// embedded `<meta http-equiv="refresh">` bytes, while an untyped `text/plain`
+/// refresh stub still follows refresh.
+#[test]
+fn untyped_pdf_with_fetch_refresh_records_zero_page_parses_and_ignores_meta_refresh() {
+    use goodfetch_counted_work::Row;
+
+    use super::decoding::{OpenedReading, ReadAhead};
+    use crate::chain::{Following, ReadingRuntime, follow_reading};
+    use crate::driver::{FetchFailure, Fetched, Hop};
+    use crate::gate::ChainGate;
+    use crate::headers::Headers;
+    use crate::untouched::{UntouchedDemand, UntouchedReaders};
+
+    let rt = goodfetch_test_support::runtime();
+    rt.block_on(async {
+        let live = LiveRun::start().await;
+        let layers = goodfetch_engine::settings::Layers {
+            run: goodfetch_engine::settings::Values::read(
+                goodfetch_protocol::settings::SettingsLayer::Run,
+                serde_json::json!({
+                    "site_preferences": {
+                        "respect_robots_txt": false,
+                        "respect_use_signals": false,
+                    }
+                })
+                .as_object()
+                .unwrap(),
+                goodfetch_protocol::catalog::Product::Foxhound,
+            )
+            .unwrap(),
+            ..goodfetch_engine::settings::Layers::default()
+        };
+        let (of_run, second_copies) = test_run_hand_over_with(&live, &layers);
+        let hand_over = test_hand_over(
+            &of_run,
+            &second_copies,
+            "req-untyped-pdf-refresh",
+            1,
+            Arc::new(AlwaysLiveLease),
+        );
+        let gate = ChainGate {
+            hand_over: Arc::clone(&hand_over),
+        };
+        let reading = Arc::new(OpenedReading::new(
+            Arc::clone(&live.browser),
+            None,
+            None,
+            Arc::new(UntouchedReaders::of(
+                UntouchedDemand::default(),
+                live.browser.identity.metrics().counted_work(),
+            )),
+            ReadAhead::default(),
+        ));
+        let following = Following {
+            max: 5,
+            refresh: true,
+            refresh_max_delay: Some(std::time::Duration::from_secs(5)),
+            handled: std::collections::BTreeSet::new(),
+            retry_after_max: None,
+            conditional_revisit: false,
+        };
+
+        // 1. Untyped `%PDF-` response containing an embedded `<meta http-equiv="refresh">`.
+        let pdf_hop = Hop::get(url::Url::parse("https://docs.test/report").unwrap());
+        let pdf_followed = follow_reading(
+            pdf_hop,
+            &following,
+            &gate,
+            ReadingRuntime {
+                clock: &live.browser.identity.clock(),
+                owner: live.browser.identity.owner(),
+                reading: &reading,
+            },
+            |hop| async move {
+                let body: &'static [u8] =
+                    b"%PDF-1.7\n%<meta http-equiv=\"refresh\" content=\"0;url=/hijack\">\n%%EOF\n";
+                Ok::<_, FetchFailure>(Fetched {
+                    url: hop.url,
+                    status: 200,
+                    headers: Headers::from_pairs(Vec::new()),
+                    body: bytes::Bytes::from_static(body),
+                    unaccepted: None,
+                    text: None,
+                    pass: None,
+                    certificate_exception: None,
+                    origin: None,
+                    observed_at: None,
+                    forwarded: false,
+                })
+            },
+        )
+        .await
+        .expect("untyped PDF hop must succeed");
+
+        assert!(
+            pdf_followed.redirects.is_empty(),
+            "binary PDF must not follow embedded meta refresh"
+        );
+        let pdf_parts = pdf_followed
+            .read
+            .expect("OpenedReading produces Opened")
+            .into_parts();
+        assert_eq!(pdf_parts.not_document.as_deref(), Some("application/pdf"));
+        assert_eq!(
+            live.browser
+                .identity
+                .metrics()
+                .counted_work()
+                .read(Row::PageParses),
+            0,
+            "untyped PDF must trigger zero HTML Row::PageParses"
+        );
+
+        // 2. Untyped `text/plain` refresh stub still follows `<meta http-equiv="refresh">`.
+        let stub_hop = Hop::get(url::Url::parse("https://docs.test/stub").unwrap());
+        let stub_followed = follow_reading(
+            stub_hop,
+            &following,
+            &gate,
+            ReadingRuntime {
+                clock: &live.browser.identity.clock(),
+                owner: live.browser.identity.owner(),
+                reading: &reading,
+            },
+            |hop| async move {
+                let body: &'static [u8] = if hop.url.path() == "/stub" {
+                    br#"<meta http-equiv="refresh" content="0;url=/landing">"#
+                } else {
+                    b"<!doctype html><html><body>Landed</body></html>"
+                };
+                Ok::<_, FetchFailure>(Fetched {
+                    url: hop.url,
+                    status: 200,
+                    headers: Headers::from_pairs(Vec::new()),
+                    body: bytes::Bytes::from_static(body),
+                    unaccepted: None,
+                    text: None,
+                    pass: None,
+                    certificate_exception: None,
+                    origin: None,
+                    observed_at: None,
+                    forwarded: false,
+                })
+            },
+        )
+        .await
+        .expect("untyped text/plain refresh stub must succeed");
+
+        assert_eq!(stub_followed.redirects.len(), 1);
+        assert_eq!(stub_followed.fetched.url.path(), "/landing");
+
+        live.finish().await;
+    });
+}
+
+struct CountingDocumentRequestPages(Arc<crate::sync::AtomicU64>);
+
+impl goodfetch_page::page_value::BrowserPages for CountingDocumentRequestPages {
+    fn open<'a>(
+        &'a self,
+        _run_id: &'a goodfetch_protocol::run::RunId,
+        _pooled: &'a goodfetch_page::page_value::PooledSession,
+        _own: goodfetch_page::page_value::OwnFetch<'a>,
+        _context: &'a goodfetch_engine::CallContext,
+    ) -> goodfetch_page::page_value::Opening<
+        'a,
+        Result<
+            (
+                goodfetch_protocol::page::PageId,
+                goodfetch_protocol::page::Navigated,
+            ),
+            goodfetch_engine::CallError,
+        >,
+    > {
+        unreachable!("strict_http must never open a browser page")
+    }
+    fn close<'a>(
+        &'a self,
+        _page_id: &'a goodfetch_protocol::page::PageId,
+    ) -> goodfetch_page::page_value::Opening<'a, ()> {
+        Box::pin(std::future::ready(()))
+    }
+    fn document_request<'a>(
+        &'a self,
+        _run: &'a goodfetch_engine::run_identity::RunIdentity,
+    ) -> goodfetch_page::page_value::Opening<
+        'a,
+        Result<
+            Option<goodfetch_page::document_request::DocumentRequest>,
+            goodfetch_page::document_request::Unread,
+        >,
+    > {
+        self.0.fetch_add(1, crate::sync::Ordering::SeqCst);
+        Box::pin(std::future::ready(Ok(None)))
+    }
+    fn certificate_exception<'a>(
+        &'a self,
+        _page_id: &'a goodfetch_protocol::page::PageId,
+        _host: &'a str,
+    ) -> goodfetch_page::page_value::Opening<'a, Option<goodfetch_engine::tls::ExceptionUsed>> {
+        Box::pin(std::future::ready(None))
+    }
+    fn retire<'a>(
+        &'a self,
+        _run_id: &'a goodfetch_protocol::run::RunId,
+        _pooled: &'a goodfetch_protocol::page::SessionId,
+        _context: &'a goodfetch_engine::CallContext,
+    ) -> goodfetch_page::page_value::Opening<'a, Result<(), goodfetch_engine::CallError>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+    fn fetch<'a>(
+        &'a self,
+        _run_id: &'a goodfetch_protocol::run::RunId,
+        _pooled: &'a goodfetch_page::page_value::PooledSession,
+        _value: goodfetch_page::page_value::PageValue,
+        _request: &'a goodfetch_page::page_value::EngineFetch,
+        _context: &'a goodfetch_engine::CallContext,
+    ) -> goodfetch_page::page_value::Opening<
+        'a,
+        Result<goodfetch_page::page_value::EngineFetched, goodfetch_engine::CallError>,
+    > {
+        unreachable!("strict_http must never run browser_fetch")
+    }
+    fn read<'a>(
+        &'a self,
+        _page_id: &'a goodfetch_protocol::page::PageId,
+        _function: &'static str,
+        _argument: serde_json::Value,
+        _cosmetic: goodfetch_page::page_value::CosmeticSelectors,
+        _operation: &'static str,
+    ) -> goodfetch_page::page_value::Opening<
+        'a,
+        Result<Option<serde_json::Value>, goodfetch_engine::CallError>,
+    > {
+        unreachable!("strict_http must never read browser DOM")
+    }
+    fn formats<'a>(
+        &'a self,
+        _page_id: &'a goodfetch_protocol::page::PageId,
+        _request: goodfetch_protocol::page::FormatsRequest,
+    ) -> goodfetch_page::page_value::Opening<
+        'a,
+        Result<goodfetch_protocol::page::PageFormats, goodfetch_engine::CallError>,
+    > {
+        unreachable!("strict_http must never call browser formats")
+    }
+    fn served_formats<'a>(
+        &'a self,
+        _run: &'a goodfetch_page::BrowserRun,
+        _request: goodfetch_protocol::page::FormatsRequest,
+        _label: Option<crate::BuiltIn>,
+    ) -> goodfetch_page::page_value::Opening<
+        'a,
+        Option<Arc<dyn goodfetch_page::page_value::ServedFormatsAhead>>,
+    > {
+        Box::pin(std::future::ready(None))
+    }
+    fn prepare_served_formats(&self, _run: &goodfetch_page::BrowserRun) {}
+    fn classify(
+        &self,
+        _response: &goodfetch_protocol::page::PageResponse,
+        _markup: &str,
+    ) -> Option<goodfetch_page::blocks::Block> {
+        None
+    }
+}
+
+fn resolve_foxhound_run(run_json: &serde_json::Value) -> goodfetch_engine::settings::Resolved {
+    use goodfetch_engine::settings::{Layers, Values, resolve};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::settings::SettingsLayer;
+
+    let layers = Layers {
+        run: Values::read(
+            SettingsLayer::Run,
+            run_json.as_object().unwrap(),
+            Product::Foxhound,
+        )
+        .unwrap(),
+        ..Layers::default()
+    };
+    resolve(&layers, Product::Foxhound, Product::Foxhound).unwrap()
+}
+
+/// `FetchTiers::check_without_context` rejects every browser-requiring Run
+/// setting under `fetch.strict_http: true` before dispatch (Spec #4754 / #4850).
+#[rstest::rstest]
+#[case::default_consent_answer(
+    &serde_json::json!({ "fetch": { "strict_http": true } }),
+    "consent.handling"
+)]
+#[case::consent_detect(
+    &serde_json::json!({
+        "fetch": { "strict_http": true },
+        "consent": { "handling": "detect" }
+    }),
+    "consent.handling"
+)]
+#[case::consent_on_wall_ask(
+    &serde_json::json!({
+        "fetch": { "strict_http": true },
+        "consent": { "handling": "off", "on_wall": "ask" }
+    }),
+    "consent.on_wall"
+)]
+#[case::tier_race(
+    &serde_json::json!({
+        "fetch": { "strict_http": true, "tier_race": true },
+        "consent": { "handling": "off" }
+    }),
+    "fetch.tier_race"
+)]
+#[case::light_browser(
+    &serde_json::json!({
+        "fetch": { "strict_http": true, "light_browser": true },
+        "consent": { "handling": "off" }
+    }),
+    "fetch.light_browser"
+)]
+#[case::run_tier_browser(
+    &serde_json::json!({
+        "fetch": { "strict_http": true, "tier": "browser" },
+        "consent": { "handling": "off" }
+    }),
+    "fetch.tier"
+)]
+#[case::run_tier_discovered_api(
+    &serde_json::json!({
+        "fetch": { "strict_http": true, "tier": "discovered_api" },
+        "consent": { "handling": "off" }
+    }),
+    "fetch.tier"
+)]
+#[case::run_http_from_browser(
+    &serde_json::json!({
+        "fetch": { "strict_http": true, "http_from": "browser" },
+        "consent": { "handling": "off" }
+    }),
+    "fetch.http_from"
+)]
+#[case::run_session_source_cdp(
+    &serde_json::json!({
+        "fetch": { "strict_http": true },
+        "consent": { "handling": "off" },
+        "session": {
+            "source": {
+                "kind": "cdp_url",
+                "url": "ws://127.0.0.1:9222/devtools/browser/1"
+            }
+        }
+    }),
+    "session.source"
+)]
+#[case::run_pool_sources_installed(
+    &serde_json::json!({
+        "fetch": { "strict_http": true },
+        "consent": { "handling": "off" },
+        "session": {
+            "pool": {
+                "sources": [{
+                    "kind": "installed_browser",
+                    "browser": "chromium",
+                    "domains": ["shop.test"]
+                }]
+            }
+        }
+    }),
+    "session.pool.sources"
+)]
+fn strict_http_rejects_early_run_conflicts(
+    #[case] run_json: &serde_json::Value,
+    #[case] expected_key: &str,
+) {
+    use std::collections::BTreeMap;
+
+    let empty_labels = crate::choice::LabelSettings::of(&BTreeMap::new()).unwrap();
+    let resolved = resolve_foxhound_run(run_json);
+    let err = super::FetchTiers::check_without_context(&resolved, &empty_labels)
+        .expect_err("strict_http conflict must be refused");
+    assert_eq!(err.code(), "setting_not_applicable", "{err}");
+    assert_eq!(
+        err.details()
+            .and_then(|d| d.get("key"))
+            .and_then(|v| v.as_str()),
+        Some(expected_key),
+        "{err}"
+    );
+}
+
+/// `FetchTiers::check` rejects browser-requiring Label settings under
+/// `fetch.strict_http: true` and accepts non-browser `session.source`
+/// (Spec #4754 / #4850).
+#[test]
+fn strict_http_rejects_label_conflicts_and_accepts_cookie_header_source() {
+    use std::collections::BTreeMap;
+
+    use goodfetch_protocol::foxhound::crawl::LabelDeclaration;
+    use serde_json::json;
+
+    let rt = goodfetch_test_support::runtime();
+    rt.block_on(async {
+        let live = LiveRun::start().await;
+        let empty_labels = crate::choice::LabelSettings::of(&BTreeMap::new()).unwrap();
+        let valid_strict = resolve_foxhound_run(&json!({
+            "fetch": { "strict_http": true },
+            "consent": { "handling": "off" }
+        }));
+        let bad_tier_labels = crate::choice::LabelSettings::of(&BTreeMap::from([(
+            "browser_label".to_owned(),
+            LabelDeclaration {
+                payload: None,
+                settings: json!({ "fetch": { "tier": "browser" } })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            },
+        )]))
+        .unwrap();
+        let err = super::FetchTiers::check(&valid_strict, &bad_tier_labels, &live.context)
+            .expect_err("label forcing browser must be refused");
+        assert_eq!(err.code(), "setting_not_applicable");
+
+        let bad_from_labels = crate::choice::LabelSettings::of(&BTreeMap::from([(
+            "from_browser".to_owned(),
+            LabelDeclaration {
+                payload: None,
+                settings: json!({ "fetch": { "http_from": "browser" } })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            },
+        )]))
+        .unwrap();
+        let err = super::FetchTiers::check(&valid_strict, &bad_from_labels, &live.context)
+            .expect_err("label setting fetch.http_from: browser must be refused");
+        assert_eq!(err.code(), "setting_not_applicable");
+
+        let with_cookies = resolve_foxhound_run(&json!({
+            "fetch": { "strict_http": true, "tier": "http" },
+            "consent": { "handling": "off" },
+            "session": {
+                "source": {
+                    "kind": "cookie_header",
+                    "header": "sid=acct-a",
+                    "domain": "shop.test"
+                }
+            }
+        }));
+        super::FetchTiers::check(&with_cookies, &empty_labels, &live.context)
+            .expect("strict_http with consent.handling=off and cookie_header must succeed");
+
+        live.finish().await;
+    });
+}
+
+/// `HttpTier::build` skips `BrowserPages::document_request` (zero `--version`
+/// discovery/probes) under `fetch.strict_http: true` while keeping ordinary
+/// forced HTTP intact (Spec #4754 / #4850).
+#[test]
+fn strict_http_skips_browser_version_discovery_while_forced_http_keeps_it() {
+    use serde_json::json;
+
+    use crate::sync::{AtomicU64, Ordering};
+
+    let rt = goodfetch_test_support::runtime();
+    rt.block_on(async {
+        let live = LiveRun::start().await;
+        let valid_strict = resolve_foxhound_run(&json!({
+            "fetch": { "strict_http": true },
+            "consent": { "handling": "off" }
+        }));
+
+        let strict_calls = Arc::new(AtomicU64::new(0));
+        let strict_pages: Arc<dyn goodfetch_page::page_value::BrowserPages> =
+            Arc::new(CountingDocumentRequestPages(Arc::clone(&strict_calls)));
+        let _strict_tier = super::HttpTier::build(
+            Some(&strict_pages),
+            None,
+            &live.browser,
+            &live.context,
+            &valid_strict,
+            None,
+        )
+        .await
+        .expect("strict_http HttpTier must build without browser version discovery");
+        assert_eq!(
+            strict_calls.load(Ordering::SeqCst),
+            0,
+            "fetch.strict_http: true must never invoke BrowserPages::document_request"
+        );
+
+        let control_forced_http = resolve_foxhound_run(&json!({
+            "fetch": { "tier": "http" },
+            "consent": { "handling": "off" }
+        }));
+        let control_calls = Arc::new(AtomicU64::new(0));
+        let control_pages: Arc<dyn goodfetch_page::page_value::BrowserPages> =
+            Arc::new(CountingDocumentRequestPages(Arc::clone(&control_calls)));
+        let _control_tier = super::HttpTier::build(
+            Some(&control_pages),
+            None,
+            &live.browser,
+            &live.context,
+            &control_forced_http,
+            None,
+        )
+        .await
+        .expect("ordinary forced HTTP HttpTier must build");
+        assert_eq!(
+            control_calls.load(Ordering::SeqCst),
+            1,
+            "ordinary forced HTTP (strict_http=false) keeps browser document_request probe intact"
+        );
+
+        live.finish().await;
+    });
 }

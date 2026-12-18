@@ -266,14 +266,38 @@ impl CallStream {
     /// # Cancel safety
     ///
     /// Dropping the future stops the chunks; those sent stay sent.
-    pub async fn send_file(
+    pub async fn send_file(&self, file: std::fs::File, owner: &TaskOwner) -> std::io::Result<u64> {
+        match self
+            .send_file_checked(file, owner, || Ok::<(), std::convert::Infallible>(()))
+            .await
+        {
+            Ok(result) => result,
+            Err(never) => match never {},
+        }
+    }
+
+    /// Like [`CallStream::send_file`], rechecking `check` after each credit
+    /// grant before emitting the next `$/chunk` so revoked callers stop
+    /// immediately without receiving further bytes (ADR 0103).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(error)` when `check` rejects the call, or `Ok(Err(io))`
+    /// when reading the file fails.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops the chunks; those sent stay sent.
+    pub async fn send_file_checked<E>(
         &self,
         mut file: std::fs::File,
         owner: &TaskOwner,
-    ) -> std::io::Result<u64> {
+        check: impl Fn() -> Result<(), E>,
+    ) -> Result<std::io::Result<u64>, E> {
         let mut offset: u64 = 0;
         let mut chunk = vec![0; CHUNK_BYTES];
         loop {
+            check()?;
             let read;
             (file, chunk, read) = owner
                 .blocking(move || {
@@ -281,11 +305,15 @@ impl CallStream {
                     (file, chunk, read)
                 })
                 .await;
-            let read = read?;
+            let read = match read {
+                Ok(read) => read,
+                Err(error) => return Ok(Err(error)),
+            };
             if read == 0 {
-                return Ok(offset);
+                return Ok(Ok(offset));
             }
             let _ = self.spend(1).await;
+            check()?;
             let sent = self
                 .notify(
                     CHUNK,
@@ -297,7 +325,7 @@ impl CallStream {
                 )
                 .await;
             if !sent {
-                return Ok(offset);
+                return Ok(Ok(offset));
             }
             offset += u64::try_from(read).unwrap_or(u64::MAX);
         }

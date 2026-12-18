@@ -440,6 +440,11 @@ fn check_borrow_browser(browser: Option<&str>) -> Result<(), CallError> {
 }
 
 fn validate_borrow_run(run: &crate::browser_run::BrowserRun) -> Result<(), CallError> {
+    if run.identity.is_strict_http() {
+        return Err(goodfetch_engine::run::strict_http_browser_required(
+            RUN_BORROW.name,
+        ));
+    }
     if run.identity.is_strict_replay() {
         return Err(CallError::new(
             &REPLAY_NOT_ALLOWED,

@@ -277,6 +277,14 @@ impl Pages {
         else {
             return Ok(None);
         };
+        super::record_navigation_observation(
+            page,
+            loader.as_deref().or_else(|| {
+                Some(crate::page_events::PageEvents::loader_of(
+                    &response.request_id,
+                ))
+            }),
+        );
         self.events(page_id)?.judged(&response.request_id);
         let judging_ctx = judging(page, page_id, again, self.blocks.as_ref());
         let DetectedNavigation {

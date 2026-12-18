@@ -284,7 +284,7 @@ class AsyncFoxhoundOperations:
         return result_of(RunCompareQualityResult, await self._caller.call("run.compare_quality", params))
 
     async def run_export(self, params: RunExportParams) -> Export:
-        """Writes a Dataset Export of committed Records in number order to the Run's folder (`export.save_as` / `export.stream` read it). Supports table, JSON/XML/feed, and typed formats, `gzip`/`zstd` compression, and `wall` filtering. Fails with `dataset_unknown`, `setting_invalid`, `file_write_failed`, or `sheet_capacity_exceeded`.
+        """Writes a Dataset Export of committed Records in number order to the Run's folder (`export.save_as` / `export.stream` read it). Supports table, JSON/XML/feed, and typed formats, `gzip`/`zstd` compression, and `wall` filtering. Fails with `dataset_unknown`, `setting_invalid`, `file_write_failed`, `sheet_capacity_exceeded`, `export_selection_changed`, or `csv_header_collision`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
@@ -678,7 +678,7 @@ class FoxhoundOperations:
         return result_of(RunCompareQualityResult, self._caller.call("run.compare_quality", params))
 
     def run_export(self, params: RunExportParams) -> Export:
-        """Writes a Dataset Export of committed Records in number order to the Run's folder (`export.save_as` / `export.stream` read it). Supports table, JSON/XML/feed, and typed formats, `gzip`/`zstd` compression, and `wall` filtering. Fails with `dataset_unknown`, `setting_invalid`, `file_write_failed`, or `sheet_capacity_exceeded`.
+        """Writes a Dataset Export of committed Records in number order to the Run's folder (`export.save_as` / `export.stream` read it). Supports table, JSON/XML/feed, and typed formats, `gzip`/`zstd` compression, and `wall` filtering. Fails with `dataset_unknown`, `setting_invalid`, `file_write_failed`, `sheet_capacity_exceeded`, `export_selection_changed`, or `csv_header_collision`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """

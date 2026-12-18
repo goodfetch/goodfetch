@@ -7,12 +7,13 @@
 
 use goodfetch_engine::CallError;
 use goodfetch_protocol::foxhound::export::{
-    ExportCompression, ExportFormat, SHEET_CAPACITY_EXCEEDED, SheetCapacityExceededDetails,
+    CSV_HEADER_COLLISION, CsvHeaderCollisionDetails, ExportCompression, ExportFormat,
+    SHEET_CAPACITY_EXCEEDED, SheetCapacityExceededDetails,
 };
 use rusqlite::Connection;
 
 use crate::encoding::{
-    Columns, Compressor, EncodingError, ExportEncoder, ExportOptions, Exported,
+    Columns, Compressor, CsvHeaderCollision, EncodingError, ExportEncoder, ExportOptions, Exported,
     SheetCapacityExceeded, sheet_fits,
 };
 use crate::records::{CommittedText, Pages, last_number};
@@ -126,9 +127,13 @@ impl Encoding {
 
     /// Writes the Export's end, and answers the file's last bytes: what it
     /// encoded since it last answered, the end, and the compression's end.
-    pub(crate) fn finish(mut self) -> Vec<u8> {
-        self.encoder.end(self.compressor.input());
-        self.compressor.finish()
+    ///
+    /// # Errors
+    ///
+    /// [`EncodingError`] when flushing buffered typed columns at the end fails.
+    pub(crate) fn finish(mut self) -> Result<Vec<u8>, EncodingError> {
+        self.encoder.end(self.compressor.input())?;
+        Ok(self.compressor.finish())
     }
 }
 
@@ -161,6 +166,24 @@ fn sheet_refused(dataset: &str, refused: SheetCapacityExceeded) -> CallError {
     )
 }
 
+/// `csv_header_collision` for the flattened CSV Export of `dataset` whose
+/// source paths collided, without leaking any cell values.
+pub(crate) fn csv_collision_refused(dataset: &str, collision: CsvHeaderCollision) -> CallError {
+    let fix = format!(
+        "Export `{dataset}` with the default `export.csv.nested: json` so nested objects stay in their own column as JSON text."
+    );
+    CallError::new(
+        &CSV_HEADER_COLLISION,
+        format!("The flattened CSV Export of `{dataset}` was refused: {collision}. {fix}"),
+        &CsvHeaderCollisionDetails {
+            dataset: dataset.to_owned(),
+            header: collision.header,
+            paths: vec![collision.first, collision.second],
+            fix,
+        },
+    )
+}
+
 /// Why [`write_export`] wrote no Export.
 #[derive(Debug, thiserror::Error)]
 pub enum WriteExportError {
@@ -171,9 +194,24 @@ pub enum WriteExportError {
     #[error(transparent)]
     Encode(#[from] EncodingError),
     /// The Export was refused, as `run.export` refuses it:
-    /// `sheet_capacity_exceeded` for an XLSX sheet past what Excel opens.
+    /// `sheet_capacity_exceeded` for an XLSX sheet past what Excel opens, or
+    /// `csv_header_collision` for colliding flattened CSV headers.
     #[error(transparent)]
     Refused(#[from] CallError),
+}
+
+impl WriteExportError {
+    /// Maps an [`EncodingError`] for `dataset` into [`WriteExportError`],
+    /// turning flattened CSV header collisions into a typed refusal.
+    #[must_use]
+    pub fn from_encoding(dataset: &str, error: EncodingError) -> Self {
+        match error {
+            EncodingError::CsvHeaderCollision(collision) => {
+                Self::Refused(csv_collision_refused(dataset, collision))
+            }
+            other => Self::Encode(other),
+        }
+    }
 }
 
 /// The Export of the Dataset `dataset`'s Records in the run file
@@ -200,7 +238,9 @@ pub fn write_export(
         let mut pages = Pages::new(dataset, 0, through, None);
         loop {
             let (page, full) = pages.values(connection)?;
-            pipeline.see(&page)?;
+            pipeline
+                .see(&page)
+                .map_err(|error| WriteExportError::from_encoding(dataset, error))?;
             if !full {
                 break;
             }
@@ -216,7 +256,7 @@ pub fn write_export(
         }
         encoding.compress();
     }
-    Ok(encoding.finish())
+    Ok(encoding.finish()?)
 }
 
 /// One Record handed to [`PartColumns::encode`] for a Files-mode Sink Export
@@ -279,10 +319,13 @@ impl PartEncoder {
     }
 
     /// Writes the format trailer and flushes the final compressed bytes.
-    #[must_use]
-    pub fn finish(mut self) -> Vec<u8> {
-        self.encoder.end(self.compressor.input());
-        self.compressor.finish()
+    ///
+    /// # Errors
+    ///
+    /// [`EncodingError`] when flushing buffered typed columns fails.
+    pub fn finish(mut self) -> Result<Vec<u8>, EncodingError> {
+        self.encoder.end(self.compressor.input())?;
+        Ok(self.compressor.finish())
     }
 }
 
@@ -295,12 +338,19 @@ impl PartColumns {
         }
     }
 
-    /// Incorporates every Record's fields from `records` into the union.
+    /// Incorporates every Record's fields from `records` into the union
+    /// atomically: on any error, the previously accepted column state is
+    /// left unchanged.
     ///
     /// # Errors
     ///
-    /// [`EncodingError`] when any Record's value is not valid JSON.
+    /// [`EncodingError`] when any Record's value is not valid JSON or two
+    /// flattened CSV paths collide on one header.
     pub fn see(&mut self, records: &[PartRecord<'_>]) -> Result<(), EncodingError> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let mut staged = self.columns.clone();
         for record in records {
             let exported = Exported {
                 number: record.number,
@@ -309,8 +359,9 @@ impl PartColumns {
                 committed_at: record.committed_at,
             };
             let marked = exported.marked()?;
-            self.columns.see(&marked)?;
+            staged.see(&marked)?;
         }
+        self.columns = staged;
         Ok(())
     }
 
@@ -361,7 +412,7 @@ impl PartColumns {
                 part.compressor.compress();
             }
         }
-        Ok(part.finish())
+        Ok(part.finish()?)
     }
 }
 

@@ -97,6 +97,166 @@ exit: 0
             ],
             "type": "object"
           },
+          "DocumentOmission": {
+            "additionalProperties": false,
+            "description": "One recorded omission in a converted or read document.",
+            "properties": {
+              "detail": {
+                "arrived_in": "0.1",
+                "description": "Optional human-readable detail.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "page": {
+                "arrived_in": "0.1",
+                "description": "Original 1-based page number when tied to a page.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "reason": {
+                "$ref": "#/$defs/DocumentOmissionReason",
+                "arrived_in": "0.1",
+                "description": "Typed reason for the omission."
+              }
+            },
+            "required": [
+              "reason"
+            ],
+            "type": "object"
+          },
+          "DocumentOmissionReason": {
+            "description": "Why a document page or position omitted selectable text.",
+            "oneOf": [
+              {
+                "const": "blank_page",
+                "description": "The page is blank.",
+                "type": "string"
+              },
+              {
+                "const": "scanned_no_selectable_text",
+                "description": "The page appears scanned with no selectable text layer.",
+                "type": "string"
+              },
+              {
+                "const": "ocr_assets_unavailable",
+                "description": "Local OCR was requested but required local OCR assets are not available.",
+                "type": "string"
+              },
+              {
+                "const": "unreadable_page",
+                "description": "The page stream or object structure could not be parsed.",
+                "type": "string"
+              }
+            ]
+          },
+          "DocumentPage": {
+            "additionalProperties": false,
+            "description": "One page of a paginated document in original `1..=N` page order.",
+            "properties": {
+              "layout": {
+                "arrived_in": "0.1",
+                "description": "Positioned layout blocks in reading order when `layout` was requested.",
+                "items": {
+                  "$ref": "#/$defs/LayoutBlock"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "markdown": {
+                "arrived_in": "0.1",
+                "description": "Per-page Markdown when `per_page_markdown` was requested and text exists.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "omission_reason": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/DocumentOmissionReason"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "arrived_in": "0.1",
+                "description": "Explicit omission reason when this page has no selectable text."
+              },
+              "page": {
+                "arrived_in": "0.1",
+                "description": "Original 1-based page number, never shifted by preceding omissions.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "status": {
+                "$ref": "#/$defs/DocumentPageStatus",
+                "arrived_in": "0.1",
+                "description": "Outcome classification for this page."
+              },
+              "text": {
+                "arrived_in": "0.1",
+                "description": "Extracted text for this page when present.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "page",
+              "status"
+            ],
+            "type": "object"
+          },
+          "DocumentPageStatus": {
+            "description": "Classification of one page in a paginated document (such as a PDF).",
+            "oneOf": [
+              {
+                "const": "text",
+                "description": "Selectable text was extracted from this page.",
+                "type": "string"
+              },
+              {
+                "const": "blank",
+                "description": "Page contains no selectable text and no image/drawing content.",
+                "type": "string"
+              },
+              {
+                "const": "scanned",
+                "description": "Page contains image or graphic content without selectable text.",
+                "type": "string"
+              },
+              {
+                "const": "unreadable",
+                "description": "Page content stream or objects could not be read cleanly.",
+                "type": "string"
+              }
+            ]
+          },
+          "DocumentTextStatus": {
+            "description": "Overall selectable-text status of a non-HTML document such as a PDF.",
+            "oneOf": [
+              {
+                "const": "present",
+                "description": "At least one page yielded selectable text.",
+                "type": "string"
+              },
+              {
+                "const": "insufficient_text",
+                "description": "No page yielded selectable text (for example all pages are blank or scanned).",
+                "type": "string"
+              }
+            ]
+          },
           "Email": {
             "additionalProperties": false,
             "description": "An e-mail address the page shows.",
@@ -206,6 +366,98 @@ exit: 0
               "alt"
             ],
             "type": "object"
+          },
+          "LayoutBlock": {
+            "additionalProperties": false,
+            "description": "One positioned text block on a document page in reading order.",
+            "properties": {
+              "font_size_centipt": {
+                "arrived_in": "0.1",
+                "description": "Font size in hundredths of a PDF point when known.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "height_centipt": {
+                "arrived_in": "0.1",
+                "description": "Estimated block height in hundredths of a PDF point.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "index": {
+                "arrived_in": "0.1",
+                "description": "0-based reading-order index on the page.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "$ref": "#/$defs/LayoutBlockKind",
+                "arrived_in": "0.1",
+                "description": "Structural role of the block."
+              },
+              "page": {
+                "arrived_in": "0.1",
+                "description": "1-based page number.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "text": {
+                "arrived_in": "0.1",
+                "description": "Block text content.",
+                "type": "string"
+              },
+              "width_centipt": {
+                "arrived_in": "0.1",
+                "description": "Estimated block width in hundredths of a PDF point.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "x_centipt": {
+                "arrived_in": "0.1",
+                "description": "Left coordinate in hundredths of a PDF point (1 pt = 100 units).",
+                "format": "int32",
+                "type": "integer"
+              },
+              "y_centipt": {
+                "arrived_in": "0.1",
+                "description": "Top-origin vertical coordinate in hundredths of a PDF point.",
+                "format": "int32",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "page",
+              "index",
+              "x_centipt",
+              "y_centipt",
+              "width_centipt",
+              "height_centipt",
+              "kind",
+              "text"
+            ],
+            "type": "object"
+          },
+          "LayoutBlockKind": {
+            "description": "Structural role of a positioned layout block on a document page.",
+            "oneOf": [
+              {
+                "const": "heading",
+                "description": "A heading-sized text block.",
+                "type": "string"
+              },
+              {
+                "const": "paragraph",
+                "description": "A body text paragraph or line block.",
+                "type": "string"
+              }
+            ]
           },
           "Link": {
             "additionalProperties": false,
@@ -1082,6 +1334,19 @@ exit: 0
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
         "description": "What `page.formats` answers: the formats the request asked for, and\nnone it did not, with the document's URL, its base URL and, when a\nformat it asked for is read from the main content, whether the document\nhas main content. Text is as the document holds it, never repaired.",
+        "oneOf": [
+          {
+            "required": [
+              "main_content"
+            ]
+          },
+          {
+            "required": [
+              "text_status",
+              "pages"
+            ]
+          }
+        ],
         "properties": {
           "base_url": {
             "arrived_in": "0.1",
@@ -1103,6 +1368,22 @@ exit: 0
             "description": "Its content as Markdown, when the request asked for it.",
             "type": "string"
           },
+          "omissions": {
+            "arrived_in": "0.1",
+            "description": "Omitted pages or positions with explicit reasons for non-HTML documents.",
+            "items": {
+              "$ref": "#/$defs/DocumentOmission"
+            },
+            "type": "array"
+          },
+          "pages": {
+            "arrived_in": "0.1",
+            "description": "Per-page outcomes in `1..=N` page order for paginated documents (PDF).",
+            "items": {
+              "$ref": "#/$defs/DocumentPage"
+            },
+            "type": "array"
+          },
           "status": {
             "description": "The status of the page's response; null when the browser's navigation answered none.",
             "maximum": 999,
@@ -1111,6 +1392,11 @@ exit: 0
               "integer",
               "null"
             ]
+          },
+          "text_status": {
+            "$ref": "#/$defs/DocumentTextStatus",
+            "arrived_in": "0.1",
+            "description": "Selectable-text outcome for paginated/non-HTML documents (PDF)."
           },
           "url": {
             "arrived_in": "0.1",
@@ -1121,7 +1407,6 @@ exit: 0
         "required": [
           "url",
           "base_url",
-          "main_content",
           "markdown",
           "status",
           "fetched_at"

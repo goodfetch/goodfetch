@@ -150,7 +150,6 @@ export type FoxhoundWireType =
   | "StaticExportedFile"
   | "StaticMissingResource"
   | "TierProvenance"
-  | "TransformProvenance"
   | "WaitGroup"
   | "YieldComparisonInput"
   | "YieldEndingSnapshot"
@@ -303,7 +302,6 @@ export const foxhoundWire: Wire<keyof FoxhoundOperationTypes & string, keyof Fox
     "StaticExportedFile": { fields: { "content_type": "contentType", "local_path": "localPath", "redirect_from": "redirectFrom", "rewritten_sha256": "rewrittenSha256", "source_sha256": "sourceSha256" } },
     "StaticMissingResource": { fields: { "referenced_by": "referencedBy" } },
     "TierProvenance": { fields: { "calls_sent_on": "callsSentOn", "forced_by": "forcedBy" } },
-    "TransformProvenance": { fields: { "anchor": ["anchor", "time"], "time_zone": "timeZone" } },
     "WaitGroup": { fields: { "domains": ["domains", { items: { type: "HeldDomain" } }], "more_domains": "moreDomains" } },
     "YieldComparisonInput": { fields: { "baseline_eligible": "baselineEligible", "eligible_for_deletion_comparison": "eligibleForDeletionComparison", "withheld_reasons": "withheldReasons", "yield_status": "yieldStatus" } },
     "YieldEndingSnapshot": { fields: { "ended_at": ["endedAt", "time"] } },

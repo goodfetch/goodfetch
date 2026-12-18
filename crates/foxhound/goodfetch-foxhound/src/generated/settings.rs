@@ -574,6 +574,17 @@ pub mod crawl {
                 ::goodfetch_protocol::catalog::SettingScope::Run,
             ],
         );
+
+        /// Retry a plain document GET once when blocked on a live site 429: `false`.
+        ///
+        /// `crawl.retry.rate_limit`.
+        pub const RATE_LIMIT: crate::settings::Setting<bool> = crate::settings::Setting::new(
+            "crawl.retry.rate_limit",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+            ],
+        );
     }
 
     /// The `crawl.revisit.*` settings.
@@ -1050,7 +1061,7 @@ pub mod export {
             ],
         );
 
-        /// How a CSV Export writes a field whose value is an object: `json`, the default, its JSON text in the field's column; `flatten`, each of its fields in a column of its own named by its dotted path, such as `author.name`, at any depth. An array, and an empty object, is its JSON text either way. Set for the connection or the Run.
+        /// How a CSV Export writes a field whose value is an object: `json`, the default, its JSON text in the field's column; `flatten`, each of its fields in a column of its own named by its dotted path, such as `author.name`, at any depth, refusing distinct source paths that collide on one header with `csv_header_collision`. An array, and an empty object, is its JSON text either way. Set for the connection or the Run.
         ///
         /// `export.csv.nested`.
         pub const NESTED: crate::settings::Setting<Nested> = crate::settings::Setting::new(
@@ -1299,6 +1310,17 @@ pub mod fetch {
     /// `fetch.light_browser`.
     pub const LIGHT_BROWSER: crate::settings::Setting<bool> = crate::settings::Setting::new(
         "fetch.light_browser",
+        &[
+            ::goodfetch_protocol::catalog::SettingScope::Connection,
+            ::goodfetch_protocol::catalog::SettingScope::Run,
+        ],
+    );
+
+    /// Prohibits every browser invocation, executable discovery, `--version` probe, download and wall probe for the Run, forcing HTTP across every scope. Off by default with zero added work; rejects browser-requiring policies before dispatch and fails later browser needs with `browser_required`.
+    ///
+    /// `fetch.strict_http`.
+    pub const STRICT_HTTP: crate::settings::Setting<bool> = crate::settings::Setting::new(
+        "fetch.strict_http",
         &[
             ::goodfetch_protocol::catalog::SettingScope::Connection,
             ::goodfetch_protocol::catalog::SettingScope::Run,

@@ -535,6 +535,24 @@ impl Shared {
         }
     }
 
+    /// Records `ending` on `key` in shared Politeness without returning a
+    /// Permit or decrementing `in_flight` (ADR 0053; #4851).
+    async fn record_ending(
+        &mut self,
+        key: &str,
+        ending: Ending,
+    ) -> Result<Option<SystemTime>, PolitenessError> {
+        let wall = self.clock.wall();
+        match &mut self.own {
+            Some(own) => Ok(own.record_ending(key, &self.rule, ending, wall)),
+            None => {
+                self.politeness
+                    .record_ending(key, self.rule.clone(), ending, wall)
+                    .await
+            }
+        }
+    }
+
     /// Withdraws its holder as a waiter of every key.
     async fn stop_waiting(&mut self) -> Result<(), PolitenessError> {
         match &mut self.own {
@@ -1021,7 +1039,10 @@ impl Admission {
                     return Some(admitted);
                 }
                 Ok(Taken::Wait(Some((until, hold)))) => {
-                    let until = now + until.duration_since(wall).unwrap_or_default();
+                    let until = crate::retry_after::saturating_add_instant(
+                        now,
+                        until.duration_since(wall).unwrap_or_default(),
+                    );
                     self.gate.hold(&key, until, hold.into());
                 }
                 Ok(Taken::Refused(until)) => {
@@ -1090,7 +1111,10 @@ impl Admission {
                 PermitAnswer::Granted(send_at)
             }
             Ok(Taken::Wait(Some((until, _)))) => PermitAnswer::Wait {
-                until: now + until.duration_since(wall).unwrap_or_default(),
+                until: crate::retry_after::saturating_add_instant(
+                    now,
+                    until.duration_since(wall).unwrap_or_default(),
+                ),
                 wakes: None,
             },
             Ok(Taken::Wait(None)) => PermitAnswer::Wait {
@@ -1150,14 +1174,40 @@ impl Admission {
             .and_then(Permit::send_at)
     }
 
-    /// A request it admitted, `id` of `key` (or rewritten to `effective_key`
-    /// by a `before_request` Hook, ADR 0104), ended at `now`, as `ended`
+    /// Releases the lead Permit held for `id` on `key` (`Ending::Done`) while
+    /// keeping the request's local gate slot and lease intact: called on a hop
+    /// 0 redirect before admitting hop 1 so cross-domain redirects at
+    /// concurrency 1 cannot deadlock on each other's lead Permits (ADR 0118;
+    /// #4851).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future may leave the Permit held until the request ends.
+    pub async fn release_lead_permit(&mut self, id: &str, key: &str) {
+        let permit = self
+            .shared
+            .as_mut()
+            .and_then(|shared| shared.permits.remove(id));
+        if let Some(permit) = permit {
+            let permit_key = permit.key().to_owned();
+            let _ = self.give_back(permit, Ending::Done).await;
+            self.wake(Some(&permit_key));
+            if permit_key != key {
+                self.wake(Some(key));
+            }
+        }
+    }
+
+    /// A request it admitted, `id` of `key` (or rewritten/redirected to
+    /// `effective_key`, ADRs 0053 and 0104), ended at `now`, as `ended`
     /// says: its Permit goes back to the Politeness it shares, whose rule
     /// says when its effective key may go again, for this Run and every other
     /// sharing it. A key it refuses ([`Admission::refuse`]) is not held
-    /// for it. When the request was rewritten across domains, `key`'s
+    /// for it. When the request was rewritten or redirected across domains, or
+    /// its lead Permit was already released on hop 0 redirect, `key`'s
     /// admitted gate slot releases cleanly while delay, backoff and wakeups
-    /// apply to the rewritten domain key.
+    /// apply to the answering domain key in shared Politeness without
+    /// decrementing `in_flight` twice.
     ///
     /// # Cancel safety
     ///
@@ -1170,6 +1220,20 @@ impl Admission {
         now: Instant,
         ended: Ended,
     ) {
+        let wall = self.wall();
+        let ending = match ended {
+            Ended::Done => Ending::Done,
+            Ended::BackOff(until) => Ending::BackOff(until.map(|until| {
+                crate::retry_after::saturating_add_wall(wall, until.saturating_duration_since(now))
+            })),
+            Ended::Until(until) => Ending::Until(crate::retry_after::saturating_add_wall(
+                wall,
+                until.saturating_duration_since(now),
+            )),
+            Ended::TooManyRequests(until) => Ending::TooManyRequests(until.map(|until| {
+                crate::retry_after::saturating_add_wall(wall, until.saturating_duration_since(now))
+            })),
+        };
         let permit = self
             .shared
             .as_mut()
@@ -1183,41 +1247,55 @@ impl Admission {
                 .and_then(|shared| shared.unpermitted.as_mut())
                 .and_then(|unpermitted| unpermitted.remove(id))
                 .is_some();
+            let local = if !matches!(ended, Ended::Done) && self.shared.is_some() {
+                let ready_at = self.record_ending(target_key, ending).await;
+                match ready_at.map(|ready_at| ready_at.duration_since(wall)) {
+                    Some(Ok(wait)) if !wait.is_zero() && !refused => {
+                        Ended::Until(crate::retry_after::saturating_add_instant(now, wait))
+                    }
+                    _ => Ended::Done,
+                }
+            } else if refused {
+                Ended::Done
+            } else {
+                ended
+            };
             if target_key == key {
-                self.gate
-                    .ended(key, now, if refused { Ended::Done } else { ended });
-                // Its key's next request waited for it to end.
-                if unpermitted {
+                self.gate.ended(key, now, local);
+                if self.shared.is_some() || unpermitted || !matches!(local, Ended::Done) {
                     self.wake(Some(key));
                 }
             } else {
                 self.gate.ended(key, now, Ended::Done);
-                if !refused && !matches!(ended, Ended::Done) {
-                    self.gate.record_ending(target_key, now, ended);
+                if !matches!(local, Ended::Done) {
+                    self.gate.record_ending(target_key, now, local);
                 }
-                if unpermitted {
+                if self.shared.is_some() || unpermitted {
                     self.wake(Some(key));
+                }
+                if self.shared.is_some() || unpermitted || !matches!(local, Ended::Done) {
                     self.wake(Some(target_key));
                 }
             }
             return;
         };
-        let target_key = permit.key().to_owned();
+        let permit_key = permit.key().to_owned();
+        let target_key = effective_key.unwrap_or(&permit_key).to_owned();
         let refused = self.refused_at(&target_key, now).is_some();
-        let wall = self.wall();
-        let ending = match ended {
-            Ended::Done => Ending::Done,
-            Ended::BackOff(until) => {
-                Ending::BackOff(until.map(|until| wall + until.saturating_duration_since(now)))
+        let ready_at = if target_key == permit_key {
+            self.give_back(permit, ending).await
+        } else {
+            let _ = self.give_back(permit, Ending::Done).await;
+            if matches!(ended, Ended::Done) {
+                None
+            } else {
+                self.record_ending(&target_key, ending).await
             }
-            Ended::Until(until) => Ending::Until(wall + until.saturating_duration_since(now)),
-            Ended::TooManyRequests(until) => Ending::TooManyRequests(
-                until.map(|until| wall + until.saturating_duration_since(now)),
-            ),
         };
-        let ready_at = self.give_back(permit, ending).await;
         let local = match ready_at.map(|ready_at| ready_at.duration_since(wall)) {
-            Some(Ok(wait)) if !wait.is_zero() && !refused => Ended::Until(now + wait),
+            Some(Ok(wait)) if !wait.is_zero() && !refused => {
+                Ended::Until(crate::retry_after::saturating_add_instant(now, wait))
+            }
             _ => Ended::Done,
         };
         if target_key == key {
@@ -1226,6 +1304,9 @@ impl Admission {
         } else {
             self.gate.ended(key, now, Ended::Done);
             self.wake(Some(key));
+            if permit_key != key {
+                self.wake(Some(&permit_key));
+            }
             if !matches!(local, Ended::Done) {
                 self.gate.record_ending(&target_key, now, local);
             }
@@ -1290,6 +1371,19 @@ impl Admission {
             Ok(ready_at) => ready_at,
             Err(error) => {
                 tracing::warn!(%error, run_id = %shared.holder.run_id, "a Permit was not given back; another engine reclaims it once its Run is gone");
+                None
+            }
+        }
+    }
+
+    /// Records `ending` on `key` in shared Politeness without returning a
+    /// Permit; answers when `key` may go again.
+    async fn record_ending(&mut self, key: &str, ending: Ending) -> Option<SystemTime> {
+        let shared = self.shared.as_mut()?;
+        match shared.record_ending(key, ending).await {
+            Ok(ready_at) => ready_at,
+            Err(error) => {
+                tracing::warn!(%error, run_id = %shared.holder.run_id, key, "an answering domain's ending was not recorded in Politeness");
                 None
             }
         }
@@ -1396,7 +1490,10 @@ impl SecondCopies {
                 match taken {
                     Ok(Taken::Granted(permit)) => Some(permit),
                     Ok(Taken::Wait(Some((until, _)))) => {
-                        return Room::Until(now + until.duration_since(wall).unwrap_or_default());
+                        return Room::Until(crate::retry_after::saturating_add_instant(
+                            now,
+                            until.duration_since(wall).unwrap_or_default(),
+                        ));
                     }
                     Ok(Taken::Wait(None) | Taken::Refused(_)) => return Room::Full,
                     Err(error) => {

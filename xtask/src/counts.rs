@@ -279,7 +279,7 @@ const LARGE: &str = "large_params";
 
 /// Every row with a counter. Adding one here, with its counter and its
 /// plant in the family's benchmark, is what gives a row its command.
-static ROWS: [Row; 197] = [
+static ROWS: [Row; 198] = [
     Row {
         name: "F1.parses",
         family: "B1",
@@ -364,6 +364,10 @@ static ROWS: [Row; 197] = [
     // A code-free crawl that asks for a format reads it in its page's one
     // hand-off, on a copy of the tree its untouched readers parsed (#2189).
     b4("F1.parses", "pages", true),
+    // One document parse per explicitly selected PDF across text, per-page
+    // Markdown, layout, and repeated reads; 0 on HTML pages and unselected PDFs
+    // (ADR 0119, #4853).
+    b4("F1.document_parses", "pdf_documents", false),
     // The read ahead's copy for the landmarks fallback, once a page, and
     // twice in `single_attempt`, a cell the register names (#2639).
     b4("F1.tree_copies", "pages", true),
@@ -3104,6 +3108,7 @@ fn one_of(unit: &str) -> &str {
         CALLGRIND_CRAWLS => "crawl",
         HANDLED_PAGE_HUNDREDTHS => "hundredth of a handled page",
         SECOND_COPIES => "second copy",
+        "pdf_documents" => "PDF document",
         unit => unit.trim_end_matches('s'),
     }
 }

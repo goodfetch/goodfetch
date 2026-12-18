@@ -747,6 +747,7 @@ mod sampled_browser {
                     b"<html><body><main>sampled</main></body></html>".to_vec(),
                 ),
                 forwarded: false,
+                observation: goodfetch_page::page_value::FetchObservation::Live,
             })))
         }
         fn read<'a>(
@@ -787,6 +788,9 @@ mod sampled_browser {
                 contacts: None,
                 passages: None,
                 resolved: None,
+                pages: None,
+                text_status: None,
+                omissions: None,
             })))
         }
         fn served_formats<'a>(

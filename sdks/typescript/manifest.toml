@@ -50,6 +50,14 @@ words = ["explain", "settings"]
 form = "round_trip"
 
 [[member]]
+package = "@goodfetch/collie"
+receiver = "Collie"
+member = "convert"
+entry = "document.convert"
+words = ["convert"]
+form = "round_trip"
+
+[[member]]
 package = "@goodfetch/foxhound"
 receiver = "Foxhound"
 member = "start"
@@ -79,6 +87,14 @@ receiver = "Foxhound"
 member = "explainSettings"
 entry = "config.explain"
 words = ["explain", "settings"]
+form = "round_trip"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "Foxhound"
+member = "convert"
+entry = "document.convert"
+words = ["convert"]
 form = "round_trip"
 
 [[member]]
@@ -424,6 +440,14 @@ receiver = "Connection"
 member = "explainSettings"
 entry = "config.explain"
 words = ["explain", "settings"]
+form = "round_trip"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "Connection"
+member = "convert"
+entry = "document.convert"
+words = ["convert"]
 form = "round_trip"
 
 [[member]]

@@ -5492,6 +5492,518 @@
         }
       ]
     },
+    "ConvertEncodingSource": {
+      "description": "Where the character encoding of converted text/HTML bytes came from\n(ADR 0119 decoding order).",
+      "oneOf": [
+        {
+          "const": "bom",
+          "description": "Byte order mark at the start of the input.",
+          "type": "string"
+        },
+        {
+          "const": "forced",
+          "description": "Caller-forced `encoding` parameter.",
+          "type": "string"
+        },
+        {
+          "const": "header",
+          "description": "Recognized `charset` parameter on `content_type`.",
+          "type": "string"
+        },
+        {
+          "const": "meta",
+          "description": "HTML `<meta>` prescan or leading XML declaration in the bytes.",
+          "type": "string"
+        },
+        {
+          "const": "utf8",
+          "description": "Undeclared bytes that are valid UTF-8.",
+          "type": "string"
+        }
+      ]
+    },
+    "ConvertEncodingUnresolvedDetails": {
+      "description": "Details of `convert_encoding_unresolved`.",
+      "properties": {
+        "content_type": {
+          "arrived_in": "0.1",
+          "description": "Resolved content type whose encoding could not be determined offline.",
+          "type": "string"
+        },
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "Actionable fix naming `encoding`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "content_type",
+        "fix"
+      ],
+      "type": "object"
+    },
+    "ConvertFormatUnsupportedDetails": {
+      "description": "Details of `convert_format_unsupported`.",
+      "properties": {
+        "content_type": {
+          "arrived_in": "0.1",
+          "description": "Resolved or declared content type when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "Actionable fix.",
+          "type": "string"
+        },
+        "reason": {
+          "$ref": "#/$defs/ConvertUnsupportedReason",
+          "arrived_in": "0.1",
+          "description": "Typed reason for the refusal."
+        }
+      },
+      "required": [
+        "reason",
+        "fix"
+      ],
+      "type": "object"
+    },
+    "ConvertFormats": {
+      "additionalProperties": false,
+      "description": "Compact requested output formats for `document.convert`.",
+      "properties": {
+        "contacts": {
+          "arrived_in": "0.1",
+          "description": "Contacts (HTML).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "html": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HtmlKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "HTML slice (`main`, `cleaned`, or `raw`); refused for non-HTML files such as PDFs."
+        },
+        "images": {
+          "arrived_in": "0.1",
+          "description": "Resolved images (HTML).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "layout": {
+          "arrived_in": "0.1",
+          "description": "Opt-in positioned layout blocks in reading order for paginated documents (PDF).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "links": {
+          "arrived_in": "0.1",
+          "description": "Resolved links (HTML).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "markdown": {
+          "arrived_in": "0.1",
+          "description": "Document content as Markdown.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "metadata": {
+          "arrived_in": "0.1",
+          "description": "Document metadata.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "ocr": {
+          "arrived_in": "0.1",
+          "description": "Opt-in local OCR; fails explicitly when local OCR assets are unavailable.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "per_page_markdown": {
+          "arrived_in": "0.1",
+          "description": "Opt-in per-page Markdown for paginated documents (PDF).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "tables": {
+          "arrived_in": "0.1",
+          "description": "Extracted tables.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "text": {
+          "arrived_in": "0.1",
+          "description": "Plain text content.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ConvertInputInvalidDetails": {
+      "description": "Details of `convert_input_invalid`.",
+      "properties": {
+        "detail": {
+          "arrived_in": "0.1",
+          "description": "Diagnostic detail.",
+          "type": "string"
+        },
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "Actionable fix.",
+          "type": "string"
+        },
+        "reason": {
+          "$ref": "#/$defs/ConvertInvalidReason",
+          "arrived_in": "0.1",
+          "description": "Typed reason the input could not be converted."
+        }
+      },
+      "required": [
+        "reason",
+        "detail",
+        "fix"
+      ],
+      "type": "object"
+    },
+    "ConvertInvalidReason": {
+      "description": "Why supplied conversion bytes could not be read.",
+      "oneOf": [
+        {
+          "const": "invalid_base64",
+          "description": "`bytes` is not valid Base64.",
+          "type": "string"
+        },
+        {
+          "const": "unreadable_document",
+          "description": "Document structure is corrupt, encrypted without key, or unreadable.",
+          "type": "string"
+        },
+        {
+          "const": "limit_exceeded",
+          "description": "Document exceeded bounded parse, expansion, or page safety limits.",
+          "type": "string"
+        },
+        {
+          "const": "invalid_field",
+          "description": "A named field CSS selector is invalid.",
+          "type": "string"
+        }
+      ]
+    },
+    "ConvertParams": {
+      "additionalProperties": false,
+      "description": "Input parameters for `document.convert`.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "base_url": {
+          "arrived_in": "0.1",
+          "description": "Optional base URL used only to resolve relative references offline; never fetched or invented.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "bytes": {
+          "arrived_in": "0.1",
+          "description": "Base64-encoded input bytes to convert offline.",
+          "type": "string"
+        },
+        "content_type": {
+          "arrived_in": "0.1",
+          "description": "Optional declared `Content-Type` header (for example `text/html; charset=shift_jis` or `application/pdf`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "encoding": {
+          "arrived_in": "0.1",
+          "description": "Optional forced WHATWG encoding label applied after BOM and before header/meta declarations.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fields": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "arrived_in": "0.1",
+          "description": "Named fields read from HTML (`name -> CSS selector`).",
+          "type": "object"
+        },
+        "filename": {
+          "arrived_in": "0.1",
+          "description": "Optional filename hint used only for sniffing when `content_type` is absent; never opened on disk.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "formats": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConvertFormats"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Requested output formats; defaults to `markdown: true` when omitted and `fields` is empty."
+        },
+        "max_bytes": {
+          "arrived_in": "0.1",
+          "description": "Optional caller-lowered decoded input byte limit (capped by `network.max_body_size`).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "bytes"
+      ],
+      "type": "object"
+    },
+    "ConvertResult": {
+      "description": "Output of `document.convert`.",
+      "properties": {
+        "base_url": {
+          "arrived_in": "0.1",
+          "description": "Resolved base URL when supplied; `null`/omitted when none was given (never invented for stdin).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "contacts": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Contacts"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Extracted contacts when requested."
+        },
+        "content_type": {
+          "arrived_in": "0.1",
+          "description": "Resolved MIME type essence (for example `text/html` or `application/pdf`).",
+          "type": "string"
+        },
+        "encoding": {
+          "arrived_in": "0.1",
+          "description": "Canonical WHATWG encoding name used to decode text/HTML bytes.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "encoding_source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConvertEncodingSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Where the character encoding came from in ADR 0119 order."
+        },
+        "fields": {
+          "additionalProperties": true,
+          "arrived_in": "0.1",
+          "description": "Evaluated named fields for HTML inputs, `null` where absent.",
+          "type": "object"
+        },
+        "html": {
+          "arrived_in": "0.1",
+          "description": "Extracted HTML slice when requested (HTML inputs only).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "images": {
+          "arrived_in": "0.1",
+          "description": "Extracted images when requested.",
+          "items": {
+            "$ref": "#/$defs/Image"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "links": {
+          "arrived_in": "0.1",
+          "description": "Extracted links when requested.",
+          "items": {
+            "$ref": "#/$defs/Link"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "main_content": {
+          "$ref": "#/$defs/MainContent",
+          "arrived_in": "0.1",
+          "description": "Whether main content was found for HTML main-content formats; absent for non-HTML files."
+        },
+        "markdown": {
+          "arrived_in": "0.1",
+          "description": "Converted Markdown when requested.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "metadata": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Metadata"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Extracted metadata when requested."
+        },
+        "omissions": {
+          "arrived_in": "0.1",
+          "description": "Omitted pages or positions with explicit reasons.",
+          "items": {
+            "$ref": "#/$defs/DocumentOmission"
+          },
+          "type": "array"
+        },
+        "pages": {
+          "arrived_in": "0.1",
+          "description": "Per-page outcomes in `1..=N` page order for paginated documents (PDF).",
+          "items": {
+            "$ref": "#/$defs/DocumentPage"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "raw_bytes_length": {
+          "arrived_in": "0.1",
+          "description": "Decoded input size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tables": {
+          "arrived_in": "0.1",
+          "description": "Extracted tables when requested.",
+          "items": {
+            "$ref": "#/$defs/Table"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "text": {
+          "arrived_in": "0.1",
+          "description": "Extracted plain text when requested.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "text_status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DocumentTextStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Selectable-text outcome for paginated/non-HTML documents."
+        }
+      },
+      "required": [
+        "content_type",
+        "raw_bytes_length"
+      ],
+      "type": "object"
+    },
+    "ConvertUnsupportedReason": {
+      "description": "Why a conversion format or option combination was refused.",
+      "oneOf": [
+        {
+          "const": "unsupported_content_type",
+          "description": "The input content type has no built-in converter.",
+          "type": "string"
+        },
+        {
+          "const": "incompatible_formats",
+          "description": "Two or more requested representations cannot be produced for this content type.",
+          "type": "string"
+        },
+        {
+          "const": "ocr_assets_unavailable",
+          "description": "Local OCR was requested but local OCR assets are not available.",
+          "type": "string"
+        },
+        {
+          "const": "invalid_encoding",
+          "description": "The supplied `encoding` label is not a recognized WHATWG encoding.",
+          "type": "string"
+        },
+        {
+          "const": "invalid_base_url",
+          "description": "The supplied `base_url` is not a valid absolute URL.",
+          "type": "string"
+        }
+      ]
+    },
     "Cookie": {
       "additionalProperties": false,
       "description": "One cookie of a Session, carrying Playwright's fields with an RFC 3339\nUTC expiry (`null` for a session cookie; ADR 0092).",
@@ -8788,6 +9300,44 @@
       ],
       "type": "object"
     },
+    "CsvHeaderCollisionDetails": {
+      "description": "What `csv_header_collision` details.",
+      "properties": {
+        "dataset": {
+          "arrived_in": "0.1",
+          "description": "The Dataset's name.",
+          "type": "string"
+        },
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "What to do instead.",
+          "type": "string"
+        },
+        "header": {
+          "arrived_in": "0.1",
+          "description": "The flattened CSV header that two distinct source paths produced.",
+          "type": "string"
+        },
+        "paths": {
+          "arrived_in": "0.1",
+          "description": "The distinct source paths, each as its ordered field segments, that\ncollided on `header` (without cell values).",
+          "items": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "dataset",
+        "header",
+        "paths",
+        "fix"
+      ],
+      "type": "object"
+    },
     "CursorInvalidDetails": {
       "description": "Details carried by `cursor_invalid`.",
       "properties": {
@@ -10276,6 +10826,166 @@
         "message"
       ],
       "type": "object"
+    },
+    "DocumentOmission": {
+      "additionalProperties": false,
+      "description": "One recorded omission in a converted or read document.",
+      "properties": {
+        "detail": {
+          "arrived_in": "0.1",
+          "description": "Optional human-readable detail.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "page": {
+          "arrived_in": "0.1",
+          "description": "Original 1-based page number when tied to a page.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "reason": {
+          "$ref": "#/$defs/DocumentOmissionReason",
+          "arrived_in": "0.1",
+          "description": "Typed reason for the omission."
+        }
+      },
+      "required": [
+        "reason"
+      ],
+      "type": "object"
+    },
+    "DocumentOmissionReason": {
+      "description": "Why a document page or position omitted selectable text.",
+      "oneOf": [
+        {
+          "const": "blank_page",
+          "description": "The page is blank.",
+          "type": "string"
+        },
+        {
+          "const": "scanned_no_selectable_text",
+          "description": "The page appears scanned with no selectable text layer.",
+          "type": "string"
+        },
+        {
+          "const": "ocr_assets_unavailable",
+          "description": "Local OCR was requested but required local OCR assets are not available.",
+          "type": "string"
+        },
+        {
+          "const": "unreadable_page",
+          "description": "The page stream or object structure could not be parsed.",
+          "type": "string"
+        }
+      ]
+    },
+    "DocumentPage": {
+      "additionalProperties": false,
+      "description": "One page of a paginated document in original `1..=N` page order.",
+      "properties": {
+        "layout": {
+          "arrived_in": "0.1",
+          "description": "Positioned layout blocks in reading order when `layout` was requested.",
+          "items": {
+            "$ref": "#/$defs/LayoutBlock"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "markdown": {
+          "arrived_in": "0.1",
+          "description": "Per-page Markdown when `per_page_markdown` was requested and text exists.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "omission_reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DocumentOmissionReason"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Explicit omission reason when this page has no selectable text."
+        },
+        "page": {
+          "arrived_in": "0.1",
+          "description": "Original 1-based page number, never shifted by preceding omissions.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "status": {
+          "$ref": "#/$defs/DocumentPageStatus",
+          "arrived_in": "0.1",
+          "description": "Outcome classification for this page."
+        },
+        "text": {
+          "arrived_in": "0.1",
+          "description": "Extracted text for this page when present.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "page",
+        "status"
+      ],
+      "type": "object"
+    },
+    "DocumentPageStatus": {
+      "description": "Classification of one page in a paginated document (such as a PDF).",
+      "oneOf": [
+        {
+          "const": "text",
+          "description": "Selectable text was extracted from this page.",
+          "type": "string"
+        },
+        {
+          "const": "blank",
+          "description": "Page contains no selectable text and no image/drawing content.",
+          "type": "string"
+        },
+        {
+          "const": "scanned",
+          "description": "Page contains image or graphic content without selectable text.",
+          "type": "string"
+        },
+        {
+          "const": "unreadable",
+          "description": "Page content stream or objects could not be read cleanly.",
+          "type": "string"
+        }
+      ]
+    },
+    "DocumentTextStatus": {
+      "description": "Overall selectable-text status of a non-HTML document such as a PDF.",
+      "oneOf": [
+        {
+          "const": "present",
+          "description": "At least one page yielded selectable text.",
+          "type": "string"
+        },
+        {
+          "const": "insufficient_text",
+          "description": "No page yielded selectable text (for example all pages are blank or scanned).",
+          "type": "string"
+        }
+      ]
     },
     "DomainCookieExpiry": {
       "description": "Earliest persistent cookie expiry recorded for one domain of a Saved identity\n(ADR 0056, ADR 0092).",
@@ -11911,7 +12621,7 @@
         },
         {
           "const": "parquet",
-          "description": "One Apache Parquet file of one column per field seen, typed: a\ncolumn whose values are all `true` or `false` is boolean, all whole\nnumbers a 64-bit integer, all numbers a 64-bit float, and any other\na string holding each cell's text, every column nullable.",
+          "description": "One Apache Parquet file of one nullable column per field seen: all\n`true`/`false` is boolean, all signed 64-bit integers a 64-bit\ninteger, mixed numbers a 64-bit float only when every committed\ninteger is exact in IEEE 754 float64, and otherwise a UTF-8 string\nholding each cell's exact committed text (precision already lost\nbefore commit cannot be recovered).",
           "type": "string"
         },
         {
@@ -12000,6 +12710,61 @@
         "sha256",
         "written",
         "run_epoch"
+      ],
+      "type": "object"
+    },
+    "ExportSelectionChangeReason": {
+      "description": "Why a Dataset Export's selection could not be read consistently (ADR 0103).",
+      "oneOf": [
+        {
+          "const": "records_removed",
+          "description": "One or more selected Records expired or were erased during the Export.",
+          "type": "string"
+        },
+        {
+          "const": "history_replaced",
+          "description": "The Run's source history changed or was replaced during the Export.",
+          "type": "string"
+        }
+      ]
+    },
+    "ExportSelectionChangedDetails": {
+      "description": "What `export_selection_changed` details.",
+      "properties": {
+        "dataset": {
+          "arrived_in": "0.1",
+          "description": "The Dataset's name.",
+          "type": "string"
+        },
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "What to do instead.",
+          "type": "string"
+        },
+        "reason": {
+          "$ref": "#/$defs/ExportSelectionChangeReason",
+          "arrived_in": "0.1",
+          "description": "Why the selection captured when the Export started could not be verified."
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The crawl's Run."
+        },
+        "through": {
+          "arrived_in": "0.1",
+          "description": "The upper Record number bound captured when the Export began.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "run_id",
+        "dataset",
+        "reason",
+        "through",
+        "fix"
       ],
       "type": "object"
     },
@@ -13206,6 +13971,11 @@
           "arrived_in": "0.1",
           "description": "The page's images, each with its URL resolved and its `alt`."
         },
+        "layout": {
+          "$ref": "#/$defs/Asked",
+          "arrived_in": "0.1",
+          "description": "Reading-order layout blocks (PDF)."
+        },
         "links": {
           "anyOf": [
             {
@@ -13254,10 +14024,20 @@
           "arrived_in": "0.1",
           "description": "The page's metadata: its title, description, canonical URL,\nlanguage, Open Graph and Twitter tags, JSON-LD blocks and microdata\nitems."
         },
+        "ocr": {
+          "$ref": "#/$defs/Asked",
+          "arrived_in": "0.1",
+          "description": "Local OCR (requires assets)."
+        },
         "passages": {
           "$ref": "#/$defs/Asked",
           "arrived_in": "0.1",
           "description": "Cited passages with source and extraction identity and UTF-8 byte ranges."
+        },
+        "per_page_markdown": {
+          "$ref": "#/$defs/Asked",
+          "arrived_in": "0.1",
+          "description": "Per-page Markdown (PDF)."
         },
         "tables": {
           "anyOf": [
@@ -15943,6 +16723,98 @@
         "misses"
       ],
       "type": "object"
+    },
+    "LayoutBlock": {
+      "additionalProperties": false,
+      "description": "One positioned text block on a document page in reading order.",
+      "properties": {
+        "font_size_centipt": {
+          "arrived_in": "0.1",
+          "description": "Font size in hundredths of a PDF point when known.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "height_centipt": {
+          "arrived_in": "0.1",
+          "description": "Estimated block height in hundredths of a PDF point.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "index": {
+          "arrived_in": "0.1",
+          "description": "0-based reading-order index on the page.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kind": {
+          "$ref": "#/$defs/LayoutBlockKind",
+          "arrived_in": "0.1",
+          "description": "Structural role of the block."
+        },
+        "page": {
+          "arrived_in": "0.1",
+          "description": "1-based page number.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "text": {
+          "arrived_in": "0.1",
+          "description": "Block text content.",
+          "type": "string"
+        },
+        "width_centipt": {
+          "arrived_in": "0.1",
+          "description": "Estimated block width in hundredths of a PDF point.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "x_centipt": {
+          "arrived_in": "0.1",
+          "description": "Left coordinate in hundredths of a PDF point (1 pt = 100 units).",
+          "format": "int32",
+          "type": "integer"
+        },
+        "y_centipt": {
+          "arrived_in": "0.1",
+          "description": "Top-origin vertical coordinate in hundredths of a PDF point.",
+          "format": "int32",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "page",
+        "index",
+        "x_centipt",
+        "y_centipt",
+        "width_centipt",
+        "height_centipt",
+        "kind",
+        "text"
+      ],
+      "type": "object"
+    },
+    "LayoutBlockKind": {
+      "description": "Structural role of a positioned layout block on a document page.",
+      "oneOf": [
+        {
+          "const": "heading",
+          "description": "A heading-sized text block.",
+          "type": "string"
+        },
+        {
+          "const": "paragraph",
+          "description": "A body text paragraph or line block.",
+          "type": "string"
+        }
+      ]
     },
     "LeadEpoch": {
       "description": "A Daemon group's lead epoch (ADRs 0003 and 0055): each Lead Daemon\npromoted takes a higher one, and a Group member refuses a peer message\ncarrying a lower epoch than the highest it has recorded.",
@@ -21129,6 +22001,22 @@
           "arrived_in": "0.1",
           "description": "Its metadata, when the request asked for it."
         },
+        "omissions": {
+          "arrived_in": "0.1",
+          "description": "Omitted pages or positions with explicit reasons for non-HTML documents.",
+          "items": {
+            "$ref": "#/$defs/DocumentOmission"
+          },
+          "type": "array"
+        },
+        "pages": {
+          "arrived_in": "0.1",
+          "description": "Per-page outcomes in `1..=N` page order for paginated documents (PDF).",
+          "items": {
+            "$ref": "#/$defs/DocumentPage"
+          },
+          "type": "array"
+        },
         "passages": {
           "$ref": "#/$defs/Passages",
           "arrived_in": "0.1",
@@ -21151,6 +22039,11 @@
           "arrived_in": "0.1",
           "description": "Its main content's text, when the request asked for it.",
           "type": "string"
+        },
+        "text_status": {
+          "$ref": "#/$defs/DocumentTextStatus",
+          "arrived_in": "0.1",
+          "description": "Selectable-text outcome for paginated/non-HTML documents (PDF)."
         },
         "url": {
           "arrived_in": "0.1",
@@ -21557,13 +22450,21 @@
       "type": "object"
     },
     "PageRead": {
-      "description": "What `page.read` answers: each field's value by its name, and each\nvalue the page did not give, with why.",
+      "description": "What `page.read` answers: each field's value by its name, each Value\ntransform attempted in order, and each value the page did not give,\nwith why.",
       "properties": {
         "unread": {
           "arrived_in": "0.1",
           "description": "Each null the page did not give, in the order read; absent where\nevery value was read.",
           "items": {
             "$ref": "#/$defs/UnreadField"
+          },
+          "type": "array"
+        },
+        "value_transforms": {
+          "arrived_in": "0.1",
+          "description": "Each Value transform attempted in order, including failed steps with\ntheir reason; absent where no transform ran.",
+          "items": {
+            "$ref": "#/$defs/TransformProvenance"
           },
           "type": "array"
         },
@@ -26823,7 +27724,7 @@
         },
         "unread_fields": {
           "arrived_in": "0.1",
-          "description": "Each field of a code-free crawl the page did not give, null in the\nRecord, with why; absent where every field was read.",
+          "description": "Each field of this Record's extract that the page did not give, null\nin the Record, with why; absent where every field was read.",
           "items": {
             "$ref": "#/$defs/UnreadField"
           },
@@ -26832,7 +27733,7 @@
         "value_transforms": {
           "arrived_in": "0.1",
           "default": [],
-          "description": "Each field whose value an engine Value transform gave, in the\norder read; empty where the program parsed its own values.",
+          "description": "Each Value transform attempted for the fields of this Record's\nextract, in the order read; empty where the program parsed its own\nvalues.",
           "items": {
             "$ref": "#/$defs/TransformProvenance"
           },
@@ -28235,7 +29136,7 @@
         },
         "fix": {
           "arrived_in": "0.1",
-          "description": "What reads such a response: the handler's `ctx.response`.",
+          "description": "What reads such a response: the handler's `ctx.response`, and `formats`\nwhen the Label explicitly selects a supported non-HTML document type.",
           "type": "string"
         }
       },
@@ -38563,8 +39464,23 @@
       ],
       "type": "object"
     },
+    "TransformOutcome": {
+      "description": "Whether an attempted Value transform produced a value or failed (ADR 0123).",
+      "oneOf": [
+        {
+          "const": "succeeded",
+          "description": "The step produced its output.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "The step did not produce a value; `reason` names why.",
+          "type": "string"
+        }
+      ]
+    },
     "TransformProvenance": {
-      "description": "How a Value transform gave one field (ADR 0123).",
+      "description": "How one attempted Value transform acted on a field (ADR 0123).",
       "properties": {
         "anchor": {
           "anyOf": [
@@ -38576,7 +39492,7 @@
             }
           ],
           "arrived_in": "0.1",
-          "description": "A relative time's anchor: the fetch time of the page's document."
+          "description": "The original observation time anchoring a localized date, date-time,\nor relative time; absent when invariant or unavailable."
         },
         "field": {
           "arrived_in": "0.1",
@@ -38591,6 +39507,12 @@
             "null"
           ]
         },
+        "outcome": {
+          "$ref": "#/$defs/TransformOutcome",
+          "arrived_in": "0.1",
+          "default": "succeeded",
+          "description": "Whether the step succeeded or failed; defaults to `succeeded` when\nomitted by older records."
+        },
         "pattern": {
           "arrived_in": "0.1",
           "description": "The stated CLDR pattern, such as `dd/MM/yyyy`, when one was.",
@@ -38598,6 +39520,18 @@
             "string",
             "null"
           ]
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UnreadReason"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Why a failed step did not produce a value; absent when `outcome` is\n`succeeded`."
         },
         "text": {
           "arrived_in": "0.1",
@@ -41076,6 +42010,45 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "Offline conversion bytes had no BOM, forced `encoding`, recognized `Content-Type` charset, or in-body declaration, and are not valid UTF-8. Conversion never guesses or launches a browser. Supply `encoding` explicitly.",
+      "details": {
+        "$ref": "#/$defs/ConvertEncodingUnresolvedDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "convert_encoding_unresolved",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The supplied content type is unsupported, the requested output formats are incompatible (such as PDF Markdown combined with HTML), requested local OCR assets are unavailable, or `encoding`/`base_url` is invalid.",
+      "details": {
+        "$ref": "#/$defs/ConvertFormatUnsupportedDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "convert_format_unsupported",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "Supplied conversion input could not be decoded or parsed: invalid Base64, unreadable/corrupt document, safety limit exceeded, or invalid field selector.",
+      "details": {
+        "$ref": "#/$defs/ConvertInputInvalidDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "convert_input_invalid",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
       "description": "A crawl started with `workers > 1` cannot be imported by an extra worker process: it was defined inside a function rather than at module level, no module was named, or the named module or export does not yield a `Crawl`. Nothing was started. Define the `Crawl` at module level or name `module`.",
       "details": {
         "$ref": "#/$defs/CrawlNotImportableDetails"
@@ -41084,6 +42057,19 @@
       "group": "program",
       "json_rpc_class": -32001,
       "name": "crawl_not_importable",
+      "product": "foxhound",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A CSV Export under `export.csv.nested: flatten` encountered two distinct source field paths that flatten to the same column header. Nothing was written, and any previous file was left intact. The details name the Dataset, the colliding header and the two source paths as segment lists without cell values. Export with the default `export.csv.nested: json` so nested objects stay in their own column as JSON text.",
+      "details": {
+        "$ref": "#/$defs/CsvHeaderCollisionDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "csv_header_collision",
       "product": "foxhound",
       "retryable": false
     },
@@ -41428,6 +42414,19 @@
       "json_rpc_class": -32002,
       "name": "executable_blocked_by_smart_app_control",
       "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The authorized retained selection captured when `run.export` started changed before the Export completed, because selected Records expired or were erased (`records_removed`) or the Run's source history changed or was replaced (`history_replaced`). No file or handle was published from this attempt, and any previous file was left intact. Request a fresh Export of the currently retained Records.",
+      "details": {
+        "$ref": "#/$defs/ExportSelectionChangedDetails"
+      },
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "export_selection_changed",
+      "product": "foxhound",
       "retryable": false
     },
     {
@@ -42770,7 +43769,7 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "A handler's call that reads, waits on or acts on the document of a page whose accepted response is not an HTML document, such as a PDF its Label's `crawl.content_types` lists: a locator, `content()`, `formats`, `evaluate`, a screenshot or an AI verb. It fails at once on every tier and never escalates. The details name the response's content type and the call; the fix names `ctx.response`, which holds the body.",
+      "description": "A handler's call that reads, waits on or acts on the DOM document of a page whose accepted response is not an HTML document, such as a PDF its Label's `crawl.content_types` lists: a locator, `content()`, `evaluate`, a screenshot, an AI verb, or `formats` when the type is not explicitly selected for document conversion (such as a wildcard or handler navigation). It fails at once on every tier and never escalates. The details name the response's content type and the call; the fix names `ctx.response`, which holds the body, and `formats` for explicitly selected supported document types.",
       "details": {
         "$ref": "#/$defs/ResponseNotDocumentDetails"
       },
@@ -44515,6 +45514,7 @@
             "delegation_transactions",
             "delegations",
             "detection_reads",
+            "document_parses",
             "document_worlds",
             "due_window_reads",
             "effect_syncs",
@@ -45908,6 +46908,25 @@
       "reach": "sdk_only",
       "result": {
         "$ref": "#/$defs/DialogAnswered"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Converts caller-supplied Base64 bytes (HTML or PDF) offline into text, Markdown, fields, or per-page/layout views with zero network, browser, Run, or persistence.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "document.convert",
+      "params": {
+        "$ref": "#/$defs/ConvertParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/ConvertResult"
       },
       "stability": "experimental"
     },
@@ -48310,7 +49329,7 @@
       "cancellable": true,
       "class": "idempotent_write",
       "deprecated": null,
-      "description": "Writes a Dataset Export of committed Records in number order to the Run's folder (`export.save_as` / `export.stream` read it). Supports table, JSON/XML/feed, and typed formats, `gzip`/`zstd` compression, and `wall` filtering. Fails with `dataset_unknown`, `setting_invalid`, `file_write_failed`, or `sheet_capacity_exceeded`.",
+      "description": "Writes a Dataset Export of committed Records in number order to the Run's folder (`export.save_as` / `export.stream` read it). Supports table, JSON/XML/feed, and typed formats, `gzip`/`zstd` compression, and `wall` filtering. Fails with `dataset_unknown`, `setting_invalid`, `file_write_failed`, `sheet_capacity_exceeded`, `export_selection_changed`, or `csv_header_collision`.",
       "events": [],
       "kind": "round_trip",
       "name": "run.export",
@@ -52571,6 +53590,29 @@
       "arrived_in": "0.1",
       "authority": "every",
       "clearable": false,
+      "default": false,
+      "deprecated": null,
+      "description": "Retry a plain document GET once when blocked on a live site 429: `false`.",
+      "fixed_for_run": false,
+      "name": "crawl.retry.rate_limit",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "type": "boolean"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
       "default": 0.5,
       "deprecated": null,
       "description": "Maximum share of a domain's starts revisits may take while first visits wait on that domain in a Continuous crawl (0.0 to 1.0, `0.5` by default). Accepted on a batch crawl, where `config explain` marks it inactive.",
@@ -54487,7 +55529,7 @@
       "clearable": false,
       "default": "json",
       "deprecated": null,
-      "description": "How a CSV Export writes a field whose value is an object: `json`, the default, its JSON text in the field's column; `flatten`, each of its fields in a column of its own named by its dotted path, such as `author.name`, at any depth. An array, and an empty object, is its JSON text either way. Set for the connection or the Run.",
+      "description": "How a CSV Export writes a field whose value is an object: `json`, the default, its JSON text in the field's column; `flatten`, each of its fields in a column of its own named by its dotted path, such as `author.name`, at any depth, refusing distinct source paths that collide on one header with `csv_header_collision`. An array, and an empty object, is its JSON text either way. Set for the connection or the Run.",
       "fixed_for_run": false,
       "name": "export.csv.nested",
       "product": "foxhound",
@@ -55219,6 +56261,29 @@
           "after"
         ],
         "type": "object"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": false,
+      "deprecated": null,
+      "description": "Prohibits every browser invocation, executable discovery, `--version` probe, download and wall probe for the Run, forcing HTTP across every scope. Off by default with zero added work; rejects browser-requiring policies before dispatch and fails later browser needs with `browser_required`.",
+      "fixed_for_run": false,
+      "name": "fetch.strict_http",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "type": "boolean"
       },
       "weakening": null,
       "weakens": false
@@ -62356,7 +63421,7 @@
                         },
                         {
                           "const": "parquet",
-                          "description": "One Apache Parquet file of one column per field seen, typed: a\ncolumn whose values are all `true` or `false` is boolean, all whole\nnumbers a 64-bit integer, all numbers a 64-bit float, and any other\na string holding each cell's text, every column nullable.",
+                          "description": "One Apache Parquet file of one nullable column per field seen: all\n`true`/`false` is boolean, all signed 64-bit integers a 64-bit\ninteger, mixed numbers a 64-bit float only when every committed\ninteger is exact in IEEE 754 float64, and otherwise a UTF-8 string\nholding each cell's exact committed text (precision already lost\nbefore commit cannot be recovered).",
                           "type": "string"
                         },
                         {
@@ -65318,6 +66383,13 @@
       "name": "rate_limit",
       "product": "collie",
       "type": "block_cause"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "Withheld `crawl.retry.rate_limit` retry and retained `blocked` (`rate_limit`) because durable batch consumption could not be proved before dispatch.",
+      "name": "rate_limit_retry_unproved",
+      "product": "foxhound",
+      "type": "run_warning_code"
     },
     {
       "arrived_in": "0.1",

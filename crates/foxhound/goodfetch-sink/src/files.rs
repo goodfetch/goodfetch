@@ -297,7 +297,7 @@ impl PartBuffer {
                     else {
                         unreachable!("checked StreamingPart::Open above");
                     };
-                    let tail = encoder.finish();
+                    let tail = encoder.finish()?;
                     if !tail.is_empty() {
                         chunks.push(Bytes::from(tail));
                     }
@@ -316,7 +316,9 @@ impl PartBuffer {
                         committed_at: r.committed_at.as_str(),
                     })
                     .collect();
-                self.columns.see(&part_records)?;
+                self.columns
+                    .see(&part_records)
+                    .map_err(|error| WriteExportError::from_encoding(dataset, error))?;
                 let mut enc = self.columns.begin_part(
                     dataset,
                     config.format,
@@ -330,7 +332,7 @@ impl PartBuffer {
                         out.push(Bytes::from(chunk));
                     }
                 }
-                let tail = enc.finish();
+                let tail = enc.finish()?;
                 if !tail.is_empty() {
                     out.push(Bytes::from(tail));
                 }

@@ -28,7 +28,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use goodfetch_counted_work::CountedWork;
-use goodfetch_dataset::{Checked, Committing};
+use goodfetch_dataset::{Checked, Committing, StagedRecords};
 use goodfetch_engine::admission::Waiting;
 use goodfetch_engine::mask::Masks;
 use goodfetch_engine::run_state::{BatchRows, BatchWriter, RunStateTables, run_row};
@@ -44,6 +44,7 @@ use goodfetch_protocol::foxhound::outcomes::{
 };
 use goodfetch_protocol::foxhound::provenance::{
     CertificateExceptionMark, EncodingProvenance, RecordProvenance, RobotsTxtMark, TierProvenance,
+    pointer_matches_any_field,
 };
 use goodfetch_protocol::foxhound::report::{SitemapReport, SourceReport};
 use goodfetch_protocol::page::read::{TransformProvenance, UnreadField};
@@ -173,6 +174,13 @@ pub(crate) const TABLES: RunStateTables = RunStateTables {
             lifecycle TEXT NOT NULL,
             verdict TEXT NOT NULL,
             yield_json TEXT NOT NULL
+        ) STRICT",
+        // Consumed one-time `crawl.retry.rate_limit` allowances (ADR 0118;
+        // #4851). Never written or read when `crawl.retry.rate_limit` is off.
+        "CREATE TABLE IF NOT EXISTS rate_limit_retries (
+            work_item TEXT NOT NULL PRIMARY KEY,
+            retried_from INTEGER NOT NULL,
+            recovery_attempt INTEGER NOT NULL
         ) STRICT",
     ],
 };
@@ -323,7 +331,7 @@ impl Leased {
     pub(crate) fn after(self, again: Again) -> Option<Self> {
         match again {
             Again::Not => None,
-            Again::Retried => Some(self.next()),
+            Again::Retried | Again::RateLimitRetried => Some(self.next()),
             Again::Released => Some(self.released()),
         }
     }
@@ -383,6 +391,9 @@ pub(crate) enum Again {
     Not,
     /// Pending for a retry, its attempt counted.
     Retried,
+    /// Pending for the one optional `crawl.retry.rate_limit` recovery, held
+    /// out of admission until durable batch proof arrives (ADR 0118; #4851).
+    RateLimitRetried,
     /// Pending, its attempt uncounted: the program gave its request back
     /// (ADR 0102).
     Released,
@@ -425,6 +436,10 @@ impl Failure {
 pub(crate) enum Unsuccessful {
     /// Back to pending, its error kept for the work item's outcome.
     Retried(Failure),
+    /// Staged one-time `crawl.retry.rate_limit` recovery, falling back to
+    /// `Blocked(RateLimit)` if already consumed for this admission or if an
+    /// Effect exists for this work item (ADR 0118; #4851).
+    RateLimitRetry(Failure),
     /// Failed, with no retry left.
     Failed(Failure),
     /// Skipped: by its handler with its message, by the site's
@@ -1008,14 +1023,37 @@ pub(crate) struct FieldsRead {
     pub(crate) unread: Vec<UnreadField>,
 }
 
+impl FieldsRead {
+    /// Returns the subset of field-level evidence whose JSON Pointer addresses
+    /// one of the top-level field names in `declared`, preserving order
+    /// (ADR 0123, #4898).
+    #[must_use]
+    pub(crate) fn scoped_to(&self, declared: &[String]) -> Self {
+        Self {
+            value_transforms: self
+                .value_transforms
+                .iter()
+                .filter(|entry| pointer_matches_any_field(&entry.field, declared))
+                .cloned()
+                .collect(),
+            unread: self
+                .unread
+                .iter()
+                .filter(|entry| pointer_matches_any_field(&entry.field, declared))
+                .cloned()
+                .collect(),
+        }
+    }
+}
+
 /// What an attempt commits: its Records, how its run fetched its
-/// document, what it read of its page's fields, the masks that hold the
-/// values its Run resolved, and when it ended.
-#[derive(Clone, Copy, Debug)]
+/// document, per-Record scoped field evidence (1:1 with `records.records()`),
+/// the masks that hold the values its Run resolved, and when it ended.
+#[derive(Debug)]
 pub(crate) struct Committed<'a> {
-    pub(crate) records: &'a Checked,
+    pub(crate) records: &'a mut Checked,
     pub(crate) fetched: &'a Fetched,
-    pub(crate) fields: &'a FieldsRead,
+    pub(crate) record_fields: &'a [Option<FieldsRead>],
     pub(crate) masks: &'a Masks,
     pub(crate) ended_at: SystemTime,
     /// Each request the attempt staged that the commit did not add.
@@ -1113,14 +1151,14 @@ pub(crate) fn commit_counting(
     connection: &Connection,
     id: &str,
     lease_epoch: u64,
-    committed: Committed<'_>,
+    mut committed: Committed<'_>,
     changed: &mut Changed,
 ) -> rusqlite::Result<Option<u64>> {
     if !still_leased(connection, AttemptKey::new(id, lease_epoch))? {
         return Ok(None);
     }
     let (counted, record_bytes) = if committed.keeps_records {
-        commit_records(connection, id, committed)?
+        commit_records(connection, id, &mut committed)?
     } else {
         (Vec::new(), 0)
     };
@@ -1169,41 +1207,125 @@ pub(crate) fn commit_counting(
     Ok(Some(record_bytes))
 }
 
-/// Commits the attempt `id`'s Records, each numbered in its Dataset and
-/// naming its Provenance: its request, how its document was fetched and
-/// the Clean-up rules the Run holds to, under the Run's masks, counted in
-/// `work` and indexed for search when `indexes_records`; answers what each
-/// Dataset counted and the accepted Record row bytes written.
-fn commit_records(
-    connection: &Connection,
+/// Merges per-Dataset commit/drop/rejection counts from `incoming` into
+/// `target`, preserving first-seen Dataset order.
+fn merge_dataset_records(target: &mut Vec<DatasetRecords>, incoming: Vec<DatasetRecords>) {
+    for part in incoming {
+        match target
+            .iter_mut()
+            .find(|existing| existing.dataset == part.dataset)
+        {
+            Some(existing) => {
+                existing.committed += part.committed;
+                existing.dropped += part.dropped;
+                existing.rejected += part.rejected;
+                for (reason, count) in part.dropped_by_reason {
+                    *existing.dropped_by_reason.entry(reason).or_insert(0) += count;
+                }
+            }
+            None => target.push(part),
+        }
+    }
+}
+
+/// Builds a [`RecordProvenance`] from shared request facts and optional
+/// per-Record scoped field evidence.
+fn build_provenance(
     id: &str,
-    committed: Committed<'_>,
-) -> rusqlite::Result<(Vec<DatasetRecords>, u64)> {
-    let url = url_of(connection, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-    let clean_up_rules = committed.clean_up_rules.digest(connection)?;
-    let provenance = RecordProvenance {
+    fetched: &Fetched,
+    clean_up_rules: Option<String>,
+    fields: Option<&FieldsRead>,
+) -> RecordProvenance {
+    RecordProvenance {
         request_id: id.to_owned(),
-        tier: committed.fetched.tier.clone(),
-        encoding: committed.fetched.encoding.clone(),
-        origin: committed.fetched.origin.clone(),
+        tier: fetched.tier.clone(),
+        encoding: fetched.encoding.clone(),
+        origin: fetched.origin.clone(),
         clean_up_rules,
         wall: None,
         payment: None,
-        certificate_exception: committed.fetched.certificate_exception.clone(),
-        robots_txt: committed.fetched.robots_txt,
-        value_transforms: committed.fields.value_transforms.clone(),
-        unread_fields: committed.fields.unread.clone(),
-    };
-    let committing = Committing {
-        request_id: id,
-        url: &url,
-        at: &committed.ended_at,
-        provenance: &provenance,
-        masks: committed.masks,
-        work: committed.work,
-        index: committed.indexes_records,
-    };
-    committing.commit_counting(connection, committed.records)
+        certificate_exception: fetched.certificate_exception.clone(),
+        robots_txt: fetched.robots_txt,
+        value_transforms: fields
+            .map(|read| read.value_transforms.clone())
+            .unwrap_or_default(),
+        unread_fields: fields.map(|read| read.unread.clone()).unwrap_or_default(),
+    }
+}
+
+/// Commits the attempt `id`'s Records, each numbered in its Dataset and
+/// naming its Provenance: its request, how its document was fetched, the
+/// Clean-up rules the Run holds to, and only the field evidence of its own
+/// extract, under the Run's masks, counted in `work` and indexed for search
+/// when `indexes_records`; answers what each Dataset counted and the accepted
+/// Record row bytes written.
+fn commit_records(
+    connection: &Connection,
+    id: &str,
+    committed: &mut Committed<'_>,
+) -> rusqlite::Result<(Vec<DatasetRecords>, u64)> {
+    let url = url_of(connection, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    let clean_up_rules = committed.clean_up_rules.digest(connection)?;
+    let record_count = committed.records.records().len();
+    let has_scoped = committed.record_fields.iter().any(Option::is_some);
+    if record_count <= 1 || !has_scoped {
+        let fields = committed.record_fields.first().and_then(Option::as_ref);
+        let provenance = build_provenance(id, committed.fetched, clean_up_rules, fields);
+        let committing = Committing {
+            request_id: id,
+            url: &url,
+            at: &committed.ended_at,
+            provenance: &provenance,
+            masks: committed.masks,
+            work: committed.work,
+            index: committed.indexes_records,
+        };
+        return committing.commit_counting(connection, committed.records);
+    }
+
+    let staged = committed.records.take_staged();
+    let total = staged.len();
+    let mut restored = StagedRecords::with_capacity(total);
+    let mut counted = Vec::new();
+    let mut total_bytes = 0_u64;
+    let mut one_checked = Checked::default();
+    let mut fields_iter = committed.record_fields.iter();
+    for (idx, staged_record) in staged.into_iter().enumerate() {
+        let fields = fields_iter.next().and_then(Option::as_ref);
+        let provenance = build_provenance(id, committed.fetched, clean_up_rules.clone(), fields);
+        let committing = Committing {
+            request_id: id,
+            url: &url,
+            at: &committed.ended_at,
+            provenance: &provenance,
+            masks: committed.masks,
+            work: committed.work,
+            index: committed.indexes_records,
+        };
+        let mut single = StagedRecords::with_capacity(1);
+        single.push(staged_record);
+        if idx + 1 < total {
+            one_checked.restore_staged(single);
+            let (part_counted, part_bytes) =
+                committing.commit_counting(connection, &one_checked)?;
+            merge_dataset_records(&mut counted, part_counted);
+            total_bytes = total_bytes.saturating_add(part_bytes);
+            for back in one_checked.take_staged() {
+                restored.push(back);
+            }
+        } else {
+            committed.records.restore_staged(single);
+            let (part_counted, part_bytes) =
+                committing.commit_counting(connection, committed.records)?;
+            merge_dataset_records(&mut counted, part_counted);
+            total_bytes = total_bytes.saturating_add(part_bytes);
+            for back in committed.records.take_staged() {
+                restored.push(back);
+            }
+        }
+    }
+    committed.records.restore_staged(restored);
+    Ok((counted, total_bytes))
 }
 
 /// Updates a work item's `status` and optional `error_code`.
@@ -1249,6 +1371,10 @@ pub(crate) fn end(
             keep_error(connection, id, &failure)?;
             return Ok(true);
         }
+        Unsuccessful::RateLimitRetry(failure) => {
+            return end_rate_limit_retry_checked(connection, id, &failure, ended_at, changed)
+                .map(|_| true);
+        }
         Unsuccessful::Failed(failure) => {
             update_work_item_status(connection, id, FAILED, Some(&failure.code))?;
             Ending::Failed {
@@ -1284,6 +1410,114 @@ pub(crate) fn end(
         },
         id,
         ending,
+    )?;
+    Ok(true)
+}
+
+/// Checks whether `effect_journal` holds any declared or uncertain Effect for
+/// `work_item`.
+fn has_declared_or_uncertain_effect(connection: &Connection, id: &str) -> rusqlite::Result<bool> {
+    let mut statement =
+        connection.prepare_cached("SELECT 1 FROM effect_journal WHERE namespace = ?1 LIMIT 1")?;
+    Ok(statement.query_row([id], |_| Ok(())).optional()?.is_some())
+}
+
+/// Records one-time consumption of `crawl.retry.rate_limit` in the existing
+/// attempt batch when not yet consumed for the current `retried_from` and no
+/// declared/uncertain Effect exists; otherwise ends terminally as
+/// `Blocked(RateLimit)`. Returns `Ok(true)` when staged as a retry and
+/// `Ok(false)` when ended terminally as `Blocked(RateLimit)`.
+fn end_rate_limit_retry_checked(
+    connection: &Connection,
+    id: &str,
+    failure: &Failure,
+    ended_at: SystemTime,
+    changed: &mut Changed,
+) -> rusqlite::Result<bool> {
+    let has_effect = has_declared_or_uncertain_effect(connection, id)?;
+    let (attempts, retried_from, consumed_from): (i64, i64, Option<i64>) = connection
+        .prepare_cached(
+            "SELECT w.attempts, w.retried_from, r.retried_from
+             FROM work_items w
+             LEFT JOIN rate_limit_retries r ON r.work_item = w.id
+             WHERE w.id = ?1",
+        )?
+        .query_row([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+    if has_effect || consumed_from == Some(retried_from) {
+        update_work_item_status(connection, id, BLOCKED, None)?;
+        write_outcome(
+            &mut EndWrite {
+                connection,
+                ended_at,
+                changed,
+            },
+            id,
+            Ending::Blocked {
+                cause: BlockCause::RateLimit,
+            },
+        )?;
+        return Ok(false);
+    }
+    let recovery_attempt = attempts.saturating_add(1);
+    connection
+        .prepare_cached(
+            "INSERT OR REPLACE INTO rate_limit_retries (work_item, retried_from, recovery_attempt)
+             VALUES (?1, ?2, ?3)",
+        )?
+        .execute((id, retried_from, recovery_attempt))?;
+    update_work_item_status(connection, id, PENDING, Some(&failure.code))?;
+    keep_error(connection, id, failure)?;
+    Ok(true)
+}
+
+/// Ends a leased attempt under `Unsuccessful::RateLimitRetry`, answering
+/// `None` when the lease was lost, `Some(true)` when the one-time recovery was
+/// staged in `rate_limit_retries`, or `Some(false)` when it fell back to a
+/// terminal `Blocked(RateLimit)` outcome.
+pub(crate) fn end_rate_limit_retry(
+    connection: &Connection,
+    id: &str,
+    lease_epoch: u64,
+    failure: &Failure,
+    ended_at: SystemTime,
+    changed: &mut Changed,
+) -> rusqlite::Result<Option<bool>> {
+    if !still_leased(connection, AttemptKey::new(id, lease_epoch))? {
+        return Ok(None);
+    }
+    end_rate_limit_retry_checked(connection, id, failure, ended_at, changed).map(Some)
+}
+
+/// Finalizes a staged `crawl.retry.rate_limit` retry back to terminal
+/// `Blocked(RateLimit)` when timely durable batch proof did not arrive before
+/// dispatch (ADR 0118; #4851).
+pub(crate) fn finalize_unproved_rate_limit_block(
+    connection: &Connection,
+    id: &str,
+    ended_at: SystemTime,
+    changed: &mut Changed,
+) -> rusqlite::Result<bool> {
+    let pending: Option<()> = connection
+        .prepare_cached("SELECT 1 FROM work_items WHERE id = ?1 AND status = ?2")?
+        .query_row((id, PENDING), |_| Ok(()))
+        .optional()?;
+    if pending.is_none() {
+        return Ok(false);
+    }
+    connection
+        .prepare_cached("DELETE FROM rate_limit_retries WHERE work_item = ?1")?
+        .execute([id])?;
+    update_work_item_status(connection, id, BLOCKED, None)?;
+    write_outcome(
+        &mut EndWrite {
+            connection,
+            ended_at,
+            changed,
+        },
+        id,
+        Ending::Blocked {
+            cause: BlockCause::RateLimit,
+        },
     )?;
     Ok(true)
 }
@@ -2105,15 +2339,24 @@ pub(crate) fn left(connection: &Connection) -> rusqlite::Result<u64> {
 }
 
 /// Loads all work items left `leased` from a prior engine run along with
-/// whether each still has retries remaining under `retry_max`.
+/// whether each still has retries remaining under `retry_max` (and is not a
+/// consumed/uncertain `crawl.retry.rate_limit` recovery attempt).
 fn load_lost_leases(
     connection: &Connection,
     retry_max: u32,
 ) -> rusqlite::Result<Vec<(String, u64, bool)>> {
     connection
         .prepare_cached(
-            "SELECT id, lease_epoch, attempts - retried_from <= ?1 FROM work_items
-             WHERE status = ?2 ORDER BY position",
+            "SELECT w.id, w.lease_epoch,
+                    w.attempts - w.retried_from <= ?1
+                    AND NOT EXISTS (
+                        SELECT 1 FROM rate_limit_retries r
+                        WHERE r.work_item = w.id
+                          AND r.retried_from = w.retried_from
+                          AND w.attempts <= r.recovery_attempt
+                    )
+             FROM work_items w
+             WHERE w.status = ?2 ORDER BY w.position",
         )?
         .query_map((i64::from(retry_max), LEASED), |row| {
             Ok((row.get(0)?, parse_u64(row, 1)?, row.get(2)?))
@@ -2121,13 +2364,9 @@ fn load_lost_leases(
         .collect()
 }
 
-/// Settles every work item still leased when its engine stopped without
-/// settling it, on a resume, as [`end`] settles a live attempt that failed
-/// with `failure`, ended at `ended_at`: its attempt counted and its error
-/// kept, it returns to pending while it has retries left of `retry_max`
-/// since its latest admission, and fails otherwise, with its outcome
-/// (ADR 0102). Each ending counts in `changed`.
-pub(crate) fn recover_leases(
+/// Settles only `leased` work items when draining at crawl finish (zero extra
+/// SQL prepares when `crawl.retry.rate_limit` is off, preserving `F2.prepares`).
+pub(crate) fn recover_drained_leases(
     connection: &Connection,
     failure: &Failure,
     retry_max: u32,
@@ -2150,6 +2389,48 @@ pub(crate) fn recover_leases(
             ended_at,
             changed,
         )?;
+    }
+    Ok(recovered)
+}
+
+/// Settles every work item still leased when its engine stopped without
+/// settling it, on a resume, and terminally closes any `pending` work item
+/// whose `crawl.retry.rate_limit` allowance was durably consumed before crash
+/// so restart grants no replacement (ADR 0102; ADR 0118; #4851). Each ending
+/// counts in `changed`.
+pub(crate) fn recover_leases(
+    connection: &Connection,
+    failure: &Failure,
+    retry_max: u32,
+    ended_at: SystemTime,
+    changed: &mut Changed,
+) -> rusqlite::Result<u64> {
+    let mut recovered = recover_drained_leases(connection, failure, retry_max, ended_at, changed)?;
+    let pending_consumed: Vec<String> = connection
+        .prepare_cached(
+            "SELECT w.id
+             FROM work_items w
+             JOIN rate_limit_retries r
+               ON r.work_item = w.id AND r.retried_from = w.retried_from
+             WHERE w.status = ?1 AND w.attempts < r.recovery_attempt
+             ORDER BY w.position",
+        )?
+        .query_map([PENDING], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for id in pending_consumed {
+        update_work_item_status(connection, &id, BLOCKED, None)?;
+        write_outcome(
+            &mut EndWrite {
+                connection,
+                ended_at,
+                changed,
+            },
+            &id,
+            Ending::Blocked {
+                cause: BlockCause::RateLimit,
+            },
+        )?;
+        recovered = recovered.saturating_add(1);
     }
     Ok(recovered)
 }

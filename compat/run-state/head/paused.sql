@@ -244,6 +244,11 @@ CREATE TABLE pool_tiers (
             browser INTEGER NOT NULL,
             state TEXT NOT NULL DEFAULT 'base'
         ) STRICT;
+CREATE TABLE rate_limit_retries (
+            work_item TEXT NOT NULL PRIMARY KEY,
+            retried_from INTEGER NOT NULL,
+            recovery_attempt INTEGER NOT NULL
+        ) STRICT;
 CREATE TABLE record_counts (
             dataset TEXT NOT NULL PRIMARY KEY,
             committed INTEGER NOT NULL,

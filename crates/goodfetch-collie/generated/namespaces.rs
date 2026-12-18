@@ -2,6 +2,12 @@
 // the namespaces of its commands; never edit by hand.
 [
     Namespace {
+        name: "document",
+        spelled: "document",
+        about: "Calls the catalog's `document` operations",
+        product: Product::Collie,
+    },
+    Namespace {
         name: "daemon",
         spelled: "daemon",
         about: "Calls the catalog's `daemon` operations",

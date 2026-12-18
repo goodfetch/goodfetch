@@ -34,10 +34,10 @@ jiff.workspace = true
 psl.workspace = true
 http.workspace = true
 http2.workspace = true
-hyper.workspace = true
+hyper = { workspace = true, features = ["client", "http1", "http2"] }
+hyper-util = { workspace = true, features = ["client-legacy", "client-proxy", "http1", "http2", "tokio"] }
 quick-xml.workspace = true
 rcgen = { workspace = true, features = ["ring"] }
-reqwest = { workspace = true, features = ["http2", "rustls-no-provider"] }
 rustls = { workspace = true, features = ["ring", "std", "tls12"] }
 secrecy.workspace = true
 serde.workspace = true
@@ -64,8 +64,7 @@ goodfetch-workspace-hack.workspace = true
 flate2.workspace = true
 goodfetch-runtime.workspace = true
 goodfetch-test-support.workspace = true
-hyper = { workspace = true, features = ["http1", "server"] }
-hyper-util = { workspace = true, features = ["tokio"] }
+hyper = { workspace = true, features = ["server"] }
 gungraun.workspace = true
 mimalloc.workspace = true
 proptest.workspace = true

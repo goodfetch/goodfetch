@@ -12,6 +12,7 @@ use std::sync::Arc;
 use goodfetch_collie::EngineInfo;
 use goodfetch_collie::linked::ProductConnection;
 use goodfetch_collie_client::{Error, SecretRequest, blocking};
+use goodfetch_protocol::convert::{ConvertParams, ConvertResult};
 use goodfetch_protocol::foxhound::batch::BatchInput;
 use goodfetch_protocol::foxhound::quality_compare::{
     RUN_COMPARE_QUALITY, RunCompareQualityParams, RunCompareQualityResult,
@@ -353,6 +354,15 @@ impl Foxhound {
         self.connection.explain_settings()
     }
 
+    /// Converts caller-supplied Base64 bytes (HTML or PDF) offline into text,
+    /// Markdown, fields, or per-page/layout views with zero network, browser,
+    /// Run, or persistence.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn convert(&self, params: &ConvertParams) -> Call<ConvertResult> {
+        self.connection.convert(params)
+    }
+
     /// Closes the connection for every clone, as
     /// [`crate::Foxhound::close`] does, and returns once its linked engine
     /// has stopped.
@@ -406,6 +416,10 @@ impl Connection for Foxhound {
 
     fn explain_settings(&self) -> Query<SettingsExplanation, ConfigExplainParams> {
         Foxhound::explain_settings(self)
+    }
+
+    fn convert(&self, params: &ConvertParams) -> Call<ConvertResult> {
+        Foxhound::convert(self, params)
     }
 
     fn close(&self) -> Result<(), Error> {

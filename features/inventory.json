@@ -335,6 +335,17 @@
       ]
     },
     {
+      "id": "command:convert",
+      "kind": "command",
+      "area": 6,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "command:crawl-request.kept-responses",
       "kind": "command",
       "area": 5,
@@ -549,6 +560,17 @@
       "id": "command:doctor",
       "kind": "command",
       "area": 11,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "command:document.convert",
+      "kind": "command",
+      "area": 6,
       "milestone": null,
       "status": "active",
       "products": [
@@ -2556,9 +2578,52 @@
       ]
     },
     {
+      "id": "error:convert_encoding_unresolved",
+      "kind": "error",
+      "area": 6,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "error:convert_format_unsupported",
+      "kind": "error",
+      "area": 6,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "error:convert_input_invalid",
+      "kind": "error",
+      "area": 6,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "error:crawl_not_importable",
       "kind": "error",
       "area": 11,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "error:csv_header_collision",
+      "kind": "error",
+      "area": 6,
       "milestone": null,
       "status": "active",
       "products": [
@@ -2863,6 +2928,16 @@
       "status": "active",
       "products": [
         "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "error:export_selection_changed",
+      "kind": "error",
+      "area": 6,
+      "milestone": null,
+      "status": "active",
+      "products": [
         "foxhound"
       ]
     },
@@ -6466,6 +6541,17 @@
       "id": "operation:dialog.dismiss",
       "kind": "operation",
       "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "operation:document.convert",
+      "kind": "operation",
+      "area": 6,
       "milestone": null,
       "status": "active",
       "products": [
@@ -13402,6 +13488,16 @@
       ]
     },
     {
+      "id": "setting:crawl.retry.rate_limit",
+      "kind": "setting",
+      "area": 3,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
       "id": "setting:crawl.revisit.domain_share",
       "kind": "setting",
       "area": 3,
@@ -14205,6 +14301,16 @@
     },
     {
       "id": "setting:fetch.sample.refresh_after",
+      "kind": "setting",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "setting:fetch.strict_http",
       "kind": "setting",
       "area": 5,
       "milestone": null,

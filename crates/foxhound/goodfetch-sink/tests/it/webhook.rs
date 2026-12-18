@@ -607,7 +607,7 @@ async fn end_with_failed_sink(
     let run = context.runs().live(id.clone()).await.unwrap();
     let prepared = AlertDelivery::prepare(case, &context, &run, &original).await;
     if let AlertRun::Stale(order) = case {
-        return Ok(stale_activation(order, &pause, &context, &run, prepared).await);
+        return Ok(Box::pin(stale_activation(order, &pause, &context, &run, prepared)).await);
     }
     let AlertDelivery {
         delivery,
@@ -3441,7 +3441,7 @@ fn daemon_backlog_fences_same_folder_reopen_during_wait(
                             timeout: None,
                             settings: None,
                             retry_failed,
-                            redeclared: true,
+                            redeclared: goodfetch_engine::runs::ReopenRedeclared::ALL,
                             detached: false,
                             accept_plugin_change: Vec::new(),
                             accepted_by: None,
@@ -4452,7 +4452,7 @@ fn daemon_backlog_mid_pass_fence_stops_outbound_chunks_on_discard_replace_and_re
                                     timeout: None,
                                     settings: None,
                                     retry_failed: true,
-                                    redeclared: true,
+                                    redeclared: goodfetch_engine::runs::ReopenRedeclared::ALL,
                                     detached: false,
                                     accept_plugin_change: Vec::new(),
                                     accepted_by: None,
@@ -4700,7 +4700,7 @@ fn past_run_dead_letter_mid_batch_fence_stops_outbound_retries_on_discard_replac
                                     timeout: None,
                                     settings: None,
                                     retry_failed: true,
-                                    redeclared: true,
+                                    redeclared: goodfetch_engine::runs::ReopenRedeclared::ALL,
                                     detached: false,
                                     accept_plugin_change: Vec::new(),
                                     accepted_by: None,

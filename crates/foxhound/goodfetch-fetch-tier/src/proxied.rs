@@ -33,7 +33,8 @@ use tokio::sync::OnceCell;
 use url::Url;
 
 use crate::driver::{
-    Body, CallFailure, Finishing, Hop, Reuse, Sending, Sent, Transport, TransportFailure,
+    Body, CallFailure, Finishing, Hop, ObservationTime, Reuse, Sending, Sent, Transport,
+    TransportFailure,
 };
 use crate::headers::Headers;
 use crate::transports::{LocalSource, Reqwest, TransportConfig, TransportIdentity};
@@ -447,6 +448,10 @@ impl Body for Holding {
 
     fn protocol(&self) -> Option<&'static str> {
         self.body.protocol()
+    }
+
+    fn observation_time(&self) -> ObservationTime {
+        self.body.observation_time()
     }
 }
 

@@ -55,8 +55,8 @@ use goodfetch_protocol::browser_cache::PinnedBy;
 use goodfetch_protocol::connection::CLOSED;
 use goodfetch_protocol::foxhound::crawl::{CRAWL_CONTENT_TYPES, CRAWL_START, CrawlRequest};
 use goodfetch_protocol::foxhound::fetch::{
-    FETCH_BACKEND, FETCH_ENCODING, FETCH_HEDGE_ENABLED, FETCH_LIGHT_BROWSER, FETCH_TIER,
-    FETCH_TIER_RACE, FetchTier,
+    FETCH_BACKEND, FETCH_ENCODING, FETCH_HEDGE_ENABLED, FETCH_HTTP_FROM, FETCH_LIGHT_BROWSER,
+    FETCH_STRICT_HTTP, FETCH_TIER, FETCH_TIER_RACE, FetchTier,
 };
 use goodfetch_protocol::foxhound::frontier::{CRAWL_REQUEST_LINKS, HttpBody};
 use goodfetch_protocol::foxhound::provenance::{CertificateExceptionMark, EncodingProvenance};
@@ -70,8 +70,8 @@ use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::settings::page_check::PageCheck;
 use goodfetch_protocol::settings::session_source::SessionSource;
 use goodfetch_protocol::settings::{
-    CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, SETTING_INVALID, SettingInvalidDetails,
-    SettingsLayer,
+    CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, SETTING_INVALID, SETTING_NOT_APPLICABLE,
+    SettingInvalidDetails, SettingNotApplicableDetails, SettingsLayer,
 };
 use url::Url;
 
@@ -131,6 +131,68 @@ struct OpenServedContext<'a> {
 #[derive(Clone, Default)]
 pub struct FetchTiers {
     served: Arc<Served>,
+}
+
+fn strict_http_conflict(
+    key: &str,
+    layer: SettingsLayer,
+    message: String,
+    fix: String,
+) -> CallError {
+    CallError::new(
+        &SETTING_NOT_APPLICABLE,
+        message,
+        &SettingNotApplicableDetails {
+            key: key.to_owned(),
+            layer,
+            fix,
+        },
+    )
+}
+
+pub use goodfetch_engine::run::source_requires_browser;
+
+/// Rejects any resolved setting or Label policy that requires a browser before
+/// choosing tiers, preparing executables or dispatching when
+/// `fetch.strict_http` is enabled (Spec #4754 / #4850; ADR 0048).
+fn refuse_strict_http_conflicts(
+    settings: &Resolved,
+    labels: &LabelSettings,
+) -> Result<(), CallError> {
+    if !FetchTiers::strict_http(settings) {
+        return Ok(());
+    }
+    goodfetch_engine::run::refuse_strict_http_run_conflicts(settings)?;
+    refuse_strict_http_label_conflicts(labels)
+}
+
+fn refuse_strict_http_label_conflicts(labels: &LabelSettings) -> Result<(), CallError> {
+    for (label, tier) in labels.forced() {
+        if tier != FetchTier::Http {
+            return Err(strict_http_conflict(
+                FETCH_TIER.name,
+                SettingsLayer::Run,
+                format!(
+                    "`fetch.strict_http` prohibits browser work, which conflicts with Label `{label}` forcing `fetch.tier: {}`: set `fetch.tier` to `http` or `auto`, or disable `fetch.strict_http`.",
+                    tier.as_str()
+                ),
+                "`fetch.tier: http` or `fetch.strict_http: false`".to_owned(),
+            ));
+        }
+    }
+    for (label, http_from) in labels.own_http_from() {
+        if http_from == crate::choice::HttpFrom::Browser {
+            return Err(strict_http_conflict(
+                FETCH_HTTP_FROM.name,
+                SettingsLayer::Run,
+                format!(
+                    "`fetch.strict_http` prohibits browser work, which conflicts with Label `{label}` setting `fetch.http_from: browser`: remove `fetch.http_from: browser` or disable `fetch.strict_http`."
+                ),
+                "`fetch.http_from: learned` or `fetch.strict_http: false`".to_owned(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Refuses a Run that allows the light-browser tier beside a proxy: the
@@ -288,8 +350,28 @@ impl FetchTiers {
         labels: &LabelSettings,
         context: &CallContext,
     ) -> Result<(), CallError> {
+        refuse_strict_http_conflicts(settings, labels)?;
         let pool_sources = run_pool_sources(settings);
         goodfetch_page::run_signing_plan_for_sources(settings, &pool_sources, context)?;
+        Self::check_tier_rules(settings, labels)
+    }
+
+    /// Runs every tier and `fetch.strict_http` compatibility check that does
+    /// not require a [`CallContext`] (for reopen validation on `run.resume`
+    /// and `run.retry_failed`, Spec #4754 / #4850).
+    ///
+    /// # Errors
+    ///
+    /// As [`FetchTiers::check`], excluding signing-plan checks.
+    pub fn check_without_context(
+        settings: &Resolved,
+        labels: &LabelSettings,
+    ) -> Result<(), CallError> {
+        refuse_strict_http_conflicts(settings, labels)?;
+        Self::check_tier_rules(settings, labels)
+    }
+
+    fn check_tier_rules(settings: &Resolved, labels: &LabelSettings) -> Result<(), CallError> {
         goodfetch_frontier::refuse_second_copies(settings, &FETCH_HEDGE_ENABLED)?;
         goodfetch_frontier::refuse_second_copies(settings, &FETCH_TIER_RACE)?;
         refuse_redirect_max(settings)?;
@@ -392,11 +474,22 @@ impl FetchTiers {
         }
     }
 
-    /// The Run's own `fetch.tier`: the tier it forces, else `auto`, set or
-    /// the built-in default, under which the engine chooses each request's
-    /// tier.
+    /// Whether `fetch.strict_http` prohibits every browser invocation,
+    /// executable discovery, `--version` probe, download and wall probe for
+    /// this Run (Spec #4754 / #4850).
+    #[must_use]
+    pub fn strict_http(settings: &Resolved) -> bool {
+        settings.get(&FETCH_STRICT_HTTP)
+    }
+
+    /// The Run's own `fetch.tier`: strict HTTP when `fetch.strict_http` is
+    /// enabled, else the tier `fetch.tier` forces, else `auto`.
     pub fn run_tier(settings: &Resolved) -> RunTier {
-        forced(settings).map_or(RunTier::Auto, |(tier, _)| RunTier::Forced(tier))
+        if Self::strict_http(settings) {
+            RunTier::StrictHttp
+        } else {
+            forced(settings).map_or(RunTier::Auto, |(tier, _)| RunTier::Forced(tier))
+        }
     }
 
     /// An HTTP tier for `run` under its settings, one per Run so its hops
@@ -625,6 +718,16 @@ impl FetchTiers {
         origin: Option<goodfetch_protocol::foxhound::provenance::ResponseOrigin>,
     ) -> Result<PageId, Stop> {
         let ahead = self.read_ahead(run, hand_over).await;
+        let observed_at = match origin {
+            Some(goodfetch_protocol::foxhound::provenance::ResponseOrigin::ResponseRecording {
+                recorded_at,
+            }) => Some(recorded_at),
+            Some(goodfetch_protocol::foxhound::provenance::ResponseOrigin::ResponseCache {
+                fetched_at,
+                ..
+            }) => Some(fetched_at),
+            None => goodfetch_engine::response_recording::http_date_from_headers(&headers),
+        };
         let fetched = crate::driver::Fetched {
             url,
             status,
@@ -633,6 +736,7 @@ impl FetchTiers {
             unaccepted: None,
             certificate_exception: None,
             origin,
+            observed_at,
             forwarded: false,
             text: None,
             pass: None,
@@ -769,6 +873,7 @@ impl FetchTiers {
                 escalated,
                 certificate_exception,
                 fetched.origin,
+                fetched.observed_at,
                 fetched.forwarded,
             ),
             (redirects, deferred_cache, body_guard),
@@ -1066,6 +1171,7 @@ impl FetchTiers {
             unaccepted: None,
             certificate_exception: None,
             origin: None,
+            observed_at: None,
             forwarded: false,
             text: None,
             pass: None,
@@ -1320,7 +1426,7 @@ impl FetchTiers {
         page_id: &PageId,
         fields: &BTreeMap<String, PageField>,
     ) -> Option<Result<FieldsFound, CallError>> {
-        let Some((served, untouched)) = self.served.open_for_fields(page_id) else {
+        let Some((served, untouched, observed_at)) = self.served.open_for_fields(page_id) else {
             return self.browser_field_elements(page_id, fields).await;
         };
         let invalid =
@@ -1334,6 +1440,7 @@ impl FetchTiers {
                 read.map(|elements| FieldsFound {
                     base_url: served.base_url.as_str().to_owned(),
                     found: elements.into_iter().map(Found::One).collect(),
+                    observed_at,
                 })
                 .map_err(|refused| invalid(refused.to_string())),
             );
@@ -1342,7 +1449,11 @@ impl FetchTiers {
         let work = served.run.identity.metrics().counted_work().clone();
         let base_url = served.base_url.as_str().to_owned();
         let read = calls::on_tree(&served, move |tree| {
-            document::found(tree, &fields, &work).map(|found| FieldsFound { base_url, found })
+            document::found(tree, &fields, &work).map(|found| FieldsFound {
+                base_url,
+                found,
+                observed_at,
+            })
         })
         .await?;
         Some(read.map_err(invalid))
@@ -1373,11 +1484,13 @@ impl FetchTiers {
             Err(error) if error.code() == CLOSED.name => return None,
             Err(error) => return Some(Err(error)),
         };
+        let observed_at = pages.observed_at(page_id).await;
         Some(
             goodfetch_page::fields::answered(&answer, fields, CRAWL_START.name).map(|answered| {
                 FieldsFound {
                     base_url: answered.base_url,
                     found: answered.found,
+                    observed_at,
                 }
             }),
         )
@@ -1616,6 +1729,9 @@ impl FetchTiers {
         page_id: &PageId,
         request: FormatsRequest,
     ) -> Option<Result<PageFormats, CallError>> {
+        if let Some(pdf) = self.served.selected_pdf(page_id) {
+            return Some(pdf.formats(request).await);
+        }
         let pages = Arc::clone(self.served.browser()?);
         Some(pages.formats(page_id, request).await)
     }

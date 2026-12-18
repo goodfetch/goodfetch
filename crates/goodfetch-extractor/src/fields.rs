@@ -24,11 +24,12 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_protocol::page::read::{
-    FieldTransform, PageField, TransformProvenance, UnreadField, UnreadReason, ValueField,
-    ValueTransform,
+    FieldTransform, PageField, TransformOutcome, TransformProvenance, UnreadField, UnreadReason,
+    ValueField, ValueTransform,
 };
 use jiff::Timestamp;
 use jiff::civil::Date;
@@ -145,6 +146,20 @@ impl Fields {
     /// its own, or none, found nothing.
     #[must_use]
     pub fn read(&self, found: Vec<Found>, base_url: &str) -> Values {
+        self.read_at(found, base_url, None)
+    }
+
+    /// As [`Self::read`], anchoring localized date and date-time evidence to
+    /// `observed_at` when the document's original observation time is known.
+    /// Invariant machine-readable values and unavailable observation times
+    /// leave `anchor` absent.
+    #[must_use]
+    pub fn read_at(
+        &self,
+        found: Vec<Found>,
+        base_url: &str,
+        observed_at: Option<SystemTime>,
+    ) -> Values {
         let mut read = Values::default();
         let mut found = found.into_iter();
         for (name, declared) in &self.declared {
@@ -160,6 +175,7 @@ impl Fields {
                         (field, reader),
                         element.as_ref(),
                         base_url,
+                        observed_at,
                     ))
                 }
                 Declared::List(field, reader) => Value::Array(
@@ -172,7 +188,13 @@ impl Fields {
                     .enumerate()
                     .map(|(index, element)| {
                         let at = format!("{field_pointer}/{index}");
-                        read.take(read_one(&at, (field, reader), Some(element), base_url))
+                        read.take(read_one(
+                            &at,
+                            (field, reader),
+                            Some(element),
+                            base_url,
+                            observed_at,
+                        ))
                     })
                     .collect(),
                 ),
@@ -186,7 +208,13 @@ impl Fields {
                                 for (name, field, reader) in fields {
                                     let element = first_rung(&mut entries, field, Option::as_ref);
                                     let at = format!("{field_pointer}/{index}{}", pointer(name));
-                                    let one = read_one(&at, (field, reader), element, base_url);
+                                    let one = read_one(
+                                        &at,
+                                        (field, reader),
+                                        element,
+                                        base_url,
+                                        observed_at,
+                                    );
                                     object.insert(name.clone(), read.take(one));
                                 }
                                 Value::Object(object)
@@ -436,6 +464,7 @@ fn read_one(
     (field, reader): (&ValueField, &Reader),
     element: Option<&FieldElement>,
     base_url: &str,
+    observed_at: Option<SystemTime>,
 ) -> Read {
     let mut transforms = Vec::new();
     let unread =
@@ -458,13 +487,19 @@ fn read_one(
         field: field_pointer.to_owned(),
         text: text.to_owned(),
         transform,
+        outcome: TransformOutcome::Succeeded,
+        reason: None,
         locale: None,
         time_zone: None,
         pattern: None,
         anchor: None,
     };
     let mut text = match (&field.attribute, form) {
-        (Some(attribute), _) if URL_ATTRIBUTES.contains(&attribute.as_str()) => {
+        (Some(attribute), _)
+            if URL_ATTRIBUTES
+                .iter()
+                .any(|url_attr| url_attr.eq_ignore_ascii_case(attribute)) =>
+        {
             resolved(&raw, base_url)
         }
         (None, Form::Printed) => collapsed(&raw),
@@ -472,14 +507,18 @@ fn read_one(
     };
     let mut read_text = raw;
     if field.matched.is_some() {
-        transforms.push(provenance(&text, ValueTransform::Match));
         let group = reader.matched.as_ref().and_then(|(regex, group)| {
             let captures = regex.captures(&text)?;
             Some(captures.get(*group)?.as_str().to_owned())
         });
         let Some(group) = group else {
+            let mut failed = provenance(&text, ValueTransform::Match);
+            failed.outcome = TransformOutcome::Failed;
+            failed.reason = Some(UnreadReason::NoMatch);
+            transforms.push(failed);
             return unread(UnreadReason::NoMatch, Some(text), transforms);
         };
+        transforms.push(provenance(&text, ValueTransform::Match));
         text.clone_from(&group);
         read_text = group;
     }
@@ -491,54 +530,65 @@ fn read_one(
             unread: None,
         };
     }
-    match typed(&reader.typed, provenance(&text, ValueTransform::Text), form) {
-        Ok((named, value)) => {
-            transforms.push(named);
-            Read {
-                value,
-                transforms,
-                unread: None,
-            }
-        }
+    let (named, outcome) = typed(
+        &reader.typed,
+        provenance(&text, ValueTransform::Text),
+        form,
+        observed_at,
+    );
+    transforms.push(named);
+    match outcome {
+        Ok(value) => Read {
+            value,
+            transforms,
+            unread: None,
+        },
         Err(reason) => unread(reason, Some(text), transforms),
     }
 }
 
 /// The value a `number`, `date` or `date_time` gives of the text `named`
 /// holds, read in `form`, and `named` completed as Provenance names that
-/// transform: its locale, and the time zone that gave a date-time's
-/// offset; why the field is null otherwise.
+/// transform: its outcome, reason on failure, locale, the time zone that gave
+/// a date-time's offset or was configured for it, and the original
+/// observation `anchor` when `form` is printed for a date or date-time.
 fn typed(
     transform: &Typed,
     mut named: TransformProvenance,
     form: Form,
-) -> Result<(TransformProvenance, Value), UnreadReason> {
+    observed_at: Option<SystemTime>,
+) -> (TransformProvenance, Result<Value, UnreadReason>) {
     let invariant = form == Form::Invariant;
-    let value = match transform {
-        Typed::Text => Some(Value::String(named.text.clone())),
+    let outcome = match transform {
+        Typed::Text => Ok(Value::String(named.text.clone())),
         Typed::Number { locale, printed } => {
             named.transform = ValueTransform::Number;
             named.locale = Some(locale.clone());
-            if invariant {
+            let value = if invariant {
                 number(&named.text)
             } else {
                 printed
                     .as_ref()
                     .and_then(|printed| printed.read(&named.text))
                     .and_then(|read| number(&read))
-            }
+            };
+            value.ok_or(UnreadReason::NotParsed)
         }
         Typed::Date { locale, printed } => {
             named.transform = ValueTransform::Date;
             named.locale = Some(locale.clone());
-            if invariant {
+            if !invariant {
+                named.anchor = observed_at;
+            }
+            let value = if invariant {
                 date(&named.text)
             } else {
                 printed
                     .as_ref()
                     .and_then(|printed| printed.read(&named.text))
                     .map(Value::String)
-            }
+            };
+            value.ok_or(UnreadReason::NotParsed)
         }
         Typed::DateTime {
             locale,
@@ -547,6 +597,9 @@ fn typed(
         } => {
             named.transform = ValueTransform::DateTime;
             named.locale = Some(locale.clone());
+            if !invariant {
+                named.anchor = observed_at;
+            }
             let read = if invariant {
                 date_time(&named.text, time_zone.as_deref())
             } else {
@@ -562,16 +615,21 @@ fn typed(
                     if zoned {
                         named.time_zone.clone_from(time_zone);
                     }
-                    Some(value)
+                    Ok(value)
                 }
-                DateTime::NoTimeZone => return Err(UnreadReason::NoTimeZone),
-                DateTime::NotParsed => None,
+                DateTime::NoTimeZone => Err(UnreadReason::NoTimeZone),
+                DateTime::NotParsed => {
+                    named.time_zone.clone_from(time_zone);
+                    Err(UnreadReason::NotParsed)
+                }
             }
         }
     };
-    value
-        .map(|value| (named, value))
-        .ok_or(UnreadReason::NotParsed)
+    if let Err(reason) = outcome {
+        named.outcome = TransformOutcome::Failed;
+        named.reason = Some(reason);
+    }
+    (named, outcome)
 }
 
 /// The text `field` reads of `element`, and its form: the attribute it
@@ -587,9 +645,10 @@ fn text_of(field: &ValueField, element: &FieldElement) -> Option<(String, Form)>
             .map(|(_, value)| value.clone())
     };
     let machine_readable = |name: &str| {
-        MACHINE_READABLE
-            .iter()
-            .any(|(tag, readable)| *readable == name && tag.is_none_or(|tag| tag == element.tag))
+        MACHINE_READABLE.iter().any(|(tag, readable)| {
+            readable.eq_ignore_ascii_case(name)
+                && tag.is_none_or(|tag| tag.eq_ignore_ascii_case(&element.tag))
+        })
     };
     if let Some(name) = &field.attribute {
         let form = if machine_readable(name) {
@@ -601,7 +660,7 @@ fn text_of(field: &ValueField, element: &FieldElement) -> Option<(String, Form)>
     }
     if field.transform != FieldTransform::Text {
         let readable = MACHINE_READABLE.iter().find_map(|(tag, name)| {
-            tag.is_none_or(|tag| tag == element.tag)
+            tag.is_none_or(|tag| tag.eq_ignore_ascii_case(&element.tag))
                 .then(|| attribute(name))
                 .flatten()
         });

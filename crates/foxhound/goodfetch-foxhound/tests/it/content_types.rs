@@ -113,6 +113,7 @@ fn body(handle: &Value) -> Vec<u8> {
 /// Covers: `story:6-264`, `setting:crawl.content_types`, `setting:crawl.handle_statuses`
 #[rstest::rstest]
 #[case::http("http")]
+#[case::browser_fetch("browser_fetch")]
 #[case::auto("auto")]
 /// Covers: `story:5-130`
 #[case::browser("browser")]
@@ -180,10 +181,12 @@ fn the_built_in_content_types_skip_every_file_before_its_handler(#[case] tier: &
     assert_eq!(ended, expected);
 }
 
-/// A Label listing `application/pdf` gets the PDF: its handler's response
-/// holds its status, its type and its bytes, readable through
-/// `response.body`, and its page holds no document, so `page.formats` and
-/// a locator's wait fail at once with `response_not_document` naming the
+/// A Label explicitly listing `application/pdf` gets the PDF: its handler's
+/// response holds its status, its type and its bytes readable through
+/// `response.body`, and `page.formats` extracts text, Markdown, opt-in
+/// per-page Markdown and layout directly from the cached PDF while rejecting
+/// incompatible `markdown` + `html` and `ocr`. DOM calls (`locator.wait_for`,
+/// `page.content`) still fail at once with `response_not_document` naming the
 /// type and the call, and under `auto` nothing escalates. On a forced
 /// `browser` tier the PDF is read at the interception and its navigation
 /// stopped, so the same holds and no download starts.
@@ -217,13 +220,51 @@ fn an_accepted_pdf_reaches_its_handler_with_its_bytes_and_no_document(#[case] ti
             );
             let formats = inside.call(
                 "page.formats",
-                &json!({ "page_id": handle["page_id"], "formats": { "markdown": true } }),
+                &json!({
+                    "page_id": handle["page_id"],
+                    "formats": {
+                        "text": true,
+                        "markdown": true,
+                        "per_page_markdown": true,
+                        "layout": true
+                    }
+                }),
             );
+            let incompatible = inside.call(
+                "page.formats",
+                &json!({
+                    "page_id": handle["page_id"],
+                    "formats": {
+                        "markdown": true,
+                        "html": true
+                    }
+                }),
+            );
+            let ocr = inside.call(
+                "page.formats",
+                &json!({
+                    "page_id": handle["page_id"],
+                    "formats": {
+                        "text": true,
+                        "ocr": true
+                    }
+                }),
+            );
+            let content = inside.call("page.content", &json!({ "page_id": handle["page_id"] }));
             let waited = inside.call(
                 "locator.wait_for",
                 &json!({ "locator": { "page_id": handle["page_id"], "selector": "body" } }),
             );
-            seen.push((handle["tier"].clone(), response, read, formats, waited));
+            seen.push((
+                handle["tier"].clone(),
+                response,
+                read,
+                formats,
+                incompatible,
+                ocr,
+                content,
+                waited,
+            ));
             json!({ "result": {} })
         },
     );
@@ -235,7 +276,9 @@ fn an_accepted_pdf_reaches_its_handler_with_its_bytes_and_no_document(#[case] ti
         ended["/files/report.pdf"],
         json!(["succeeded", null, null, 1])
     );
-    let [(tier_seen, response, read, formats, waited)] = seen.as_slice() else {
+    let [(tier_seen, response, read, formats, incompatible, ocr, content, waited)] =
+        seen.as_slice()
+    else {
         panic!("one handler run: {seen:?}");
     };
     let expected_tier = if tier == "browser" { "browser" } else { "http" };
@@ -250,7 +293,60 @@ fn an_accepted_pdf_reaches_its_handler_with_its_bytes_and_no_document(#[case] ti
         bytes(&proving_ground, &url),
         "{read}"
     );
-    for (call, answered) in [("page.formats", formats), ("locator.wait_for", waited)] {
+    let result = &formats["result"];
+    assert_eq!(result["text_status"], "present", "{formats}");
+    assert!(
+        result["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("survey found nothing amiss"),
+        "{formats}"
+    );
+    assert!(
+        result["markdown"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("survey found nothing amiss"),
+        "{formats}"
+    );
+    let pages = result["pages"].as_array().expect("PDF pages present");
+    assert_eq!(pages.len(), 1, "{formats}");
+    assert_eq!(pages[0]["page"], 1);
+    assert_eq!(pages[0]["status"], "text");
+    assert!(
+        pages[0]["markdown"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("survey found nothing amiss"),
+        "{formats}"
+    );
+    assert!(
+        !pages[0]["layout"].as_array().unwrap().is_empty(),
+        "opt-in layout blocks present: {formats}"
+    );
+    assert_eq!(
+        (
+            &incompatible["error"]["data"]["code"],
+            &incompatible["error"]["data"]["reason"],
+        ),
+        (
+            &json!("convert_format_unsupported"),
+            &json!("incompatible_formats"),
+        ),
+        "{incompatible}"
+    );
+    assert_eq!(
+        (
+            &ocr["error"]["data"]["code"],
+            &ocr["error"]["data"]["reason"],
+        ),
+        (
+            &json!("convert_format_unsupported"),
+            &json!("ocr_assets_unavailable"),
+        ),
+        "{ocr}"
+    );
+    for (call, answered) in [("page.content", content), ("locator.wait_for", waited)] {
         let data = &answered["error"]["data"];
         assert_eq!(
             (&data["code"], &data["content_type"], &data["call"]),
@@ -269,6 +365,70 @@ fn an_accepted_pdf_reaches_its_handler_with_its_bytes_and_no_document(#[case] ti
     assert_eq!(escalated, Vec::<Value>::new());
 }
 
+/// Wildcard `crawl.content_types` (`*/*` or `application/*`) accept a PDF's
+/// bytes into the handler via `response.body`, but never select automatic PDF
+/// document conversion: `page.formats` still refuses with
+/// `response_not_document` (ADR 0119; spec #4755 / #4853).
+///
+/// Covers: `story:6-264`, `setting:crawl.content_types`, `error:response_not_document`
+#[rstest::rstest]
+#[case::any("any", "*/*")]
+#[case::application_wildcard("application", "application/*")]
+fn wildcard_content_types_keep_pdf_bytes_but_refuse_page_formats(
+    #[case] slug: &str,
+    #[case] pattern: &str,
+) {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine(&env);
+    let run_id = format!("pdf-wildcard-{slug}");
+    let url = proving_ground.url(FILES, "/files/report.pdf");
+    let label = json!({ "settings": { "crawl": { "content_types": [pattern] } } });
+
+    let mut seen = Vec::new();
+    let finished = crawl_declaring(
+        &mut engine,
+        &run_id,
+        &[json!({ "url": url, "label": "wild" })],
+        &json!({ "wild": label }),
+        &on(&proving_ground, "http", &json!({})),
+        &mut |inside: &mut Inside<'_>, handle: &Value| {
+            let response = handle["response"].clone();
+            let read = inside.call(
+                "response.body",
+                &json!({ "page_id": handle["page_id"], "request_id": response["request_id"] }),
+            );
+            let formats = inside.call(
+                "page.formats",
+                &json!({ "page_id": handle["page_id"], "formats": { "markdown": true } }),
+            );
+            seen.push((read, formats));
+            json!({ "result": {} })
+        },
+    );
+    assert!(engine.finished());
+
+    assert_eq!(finished["result"]["lifecycle"], "finished", "{finished}");
+    let [(read, formats)] = seen.as_slice() else {
+        panic!("one handler run: {seen:?}");
+    };
+    assert_eq!(
+        body(&read["result"]),
+        bytes(&proving_ground, &url),
+        "{read}"
+    );
+    let data = &formats["error"]["data"];
+    assert_eq!(
+        (&data["code"], &data["content_type"], &data["call"]),
+        (
+            &json!("response_not_document"),
+            &json!("application/pdf"),
+            &json!("page.formats"),
+        ),
+        "{formats}"
+    );
+}
+
 /// A handler's own `goto` to a PDF is not judged by `crawl.content_types`:
 /// it answers the PDF's `Response`, its status, its type and its bytes
 /// readable through `response.body`, and no download starts; its page then
@@ -277,22 +437,32 @@ fn an_accepted_pdf_reaches_its_handler_with_its_bytes_and_no_document(#[case] ti
 ///
 /// Covers: `story:5-130`, `error:response_not_document`, `operation:page.goto`, `operation:response.body`
 #[rstest::rstest]
-#[case::http("http")]
-#[case::browser("browser")]
-fn a_handlers_own_goto_to_a_pdf_answers_its_response_and_body_and_no_document(#[case] tier: &str) {
+#[case::http("http", false)]
+#[case::browser("browser", false)]
+#[case::http_label_selects_pdf("http", true)]
+#[case::browser_label_selects_pdf("browser", true)]
+fn a_handlers_own_goto_to_a_pdf_answers_its_response_and_body_and_no_document(
+    #[case] tier: &str,
+    #[case] select_pdf: bool,
+) {
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     let mut engine = engine(&env);
-    let run_id = format!("goto-pdf-{tier}");
+    let run_id = format!("goto-pdf-{tier}-{select_pdf}");
     let index = proving_ground.url(FILES, "/files");
     let pdf = proving_ground.url(FILES, "/files/report.pdf");
+    let labels = if select_pdf {
+        json!({ "page": { "settings": { "crawl": { "content_types": ["text/html", "application/pdf"] } } } })
+    } else {
+        json!({ "page": {} })
+    };
 
     let mut seen = Vec::new();
     let finished = crawl_declaring(
         &mut engine,
         &run_id,
         &[json!({ "url": index, "label": "page" })],
-        &json!({ "page": {} }),
+        &labels,
         &on(&proving_ground, tier, &json!({})),
         &mut |inside: &mut Inside<'_>, handle: &Value| {
             let page_id = &handle["page_id"];

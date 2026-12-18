@@ -437,6 +437,11 @@ pub(crate) async fn maybe_open_remote(
     let Ok(run) = context.runs().live(run_id.clone()).await else {
         return Ok(None);
     };
+    if run.identity.is_strict_http() {
+        return Err(goodfetch_engine::run::strict_http_browser_required(
+            operation.name,
+        ));
+    }
     let Some(config) = browser_host_of(&run)? else {
         return Ok(None);
     };

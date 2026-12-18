@@ -23,18 +23,21 @@ use goodfetch_engine::runs::{RunError, RunReader};
 use goodfetch_engine::settings::{Opening, Resolved};
 use goodfetch_engine::{CallContext, CallError, Handler};
 use goodfetch_protocol::catalog::Setting;
+use goodfetch_protocol::connection::{CALL_CANCELLED, CallCancelledDetails, CancelledBy};
 use goodfetch_protocol::foxhound::export::{
     EXPORT_CSV_BOM, EXPORT_CSV_DELIMITER, EXPORT_CSV_NESTED, EXPORT_FEED_LINK,
     EXPORT_FEED_PUBLISHED, EXPORT_FEED_SUMMARY, EXPORT_FEED_TITLE, EXPORT_JSON_INDENT,
-    EXPORT_PARQUET_COMPRESSION, EXPORT_SAVE_AS, EXPORT_STREAM, EXPORT_XLSX_SHEET,
-    EXPORT_XML_RECORD, EXPORT_XML_ROOT, Export, ExportFormat, ExportId, ExportSaveAsParams,
-    ExportSaved, ExportStreamParams, ExportStreamed, RUN_EXPORT, RunExportParams,
+    EXPORT_PARQUET_COMPRESSION, EXPORT_SAVE_AS, EXPORT_SELECTION_CHANGED, EXPORT_STREAM,
+    EXPORT_XLSX_SHEET, EXPORT_XML_RECORD, EXPORT_XML_ROOT, Export, ExportFormat, ExportId,
+    ExportSaveAsParams, ExportSaved, ExportSelectionChangeReason, ExportSelectionChangedDetails,
+    ExportStreamParams, ExportStreamed, RUN_EXPORT, RunExportParams,
 };
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::settings::{
     RunOrigin, SETTING_INVALID, SettingInvalidDetails, SettingsLayer,
 };
+use sha2::{Digest as _, Sha256};
 use tokio::sync::mpsc;
 
 use crate::declaration::Declarations;
@@ -42,9 +45,9 @@ use crate::encoding::{
     EncodingError, ExportOptions, Nested, ParquetCodec, csv_delimiter, feed_field, json_indent,
     sheet_name, xml_name,
 };
-use crate::open::{open_dataset, open_run};
-use crate::pipeline::{Encoding, Pipeline};
-use crate::records::{self, Pages};
+use crate::open::open_run;
+use crate::pipeline::{Encoding, Pipeline, csv_collision_refused};
+use crate::records::{self, CommittedText, ExportPage, Pages, SelectionSnapshot};
 
 /// How many encoded pages wait for the file's writer at most.
 const QUEUED: usize = 4;
@@ -104,22 +107,15 @@ impl Read for Parts {
 }
 
 async fn export(params: RunExportParams, context: CallContext) -> Result<Export, CallError> {
+    context.check_authority()?;
     let options = options(&params, &context).await?;
     let failed = |error: RunError| run_error(error, &context);
-    let mut reader = open_dataset(&context, params.run_id.clone(), &params.dataset).await?;
-    let dataset = params.dataset.clone();
-    let (through, run_epoch, personal_columns) = reader
-        .read(move |connection| {
-            let read = connection.unchecked_transaction()?;
-            let personal = Declarations::read(&read)?.personal_fields(&dataset);
-            Ok((
-                records::last_number(&read, &dataset)?,
-                run_row::epoch(&read)?,
-                personal,
-            ))
-        })
+    let mut reader = context
+        .runs()
+        .reader(params.run_id.clone())
         .await
         .map_err(failed)?;
+    let (snapshot, personal_columns) = capture_selection(&mut reader, &params, &context).await?;
     let (send, receiver) = mpsc::channel(QUEUED);
     let source = Parts {
         receiver,
@@ -129,36 +125,45 @@ async fn export(params: RunExportParams, context: CallContext) -> Result<Export,
     };
     let compression = params.compression.unwrap_or_default();
     let mut pipeline = Pipeline::new(params.format, options, compression);
-    if pipeline.reads_columns() {
-        let mut pages = Pages::new(&params.dataset, 0, Some(through), params.wall);
-        loop {
-            let (page, full) = pages.next_values(&mut reader).await.map_err(failed)?;
-            if let Err(error) = pipeline.see(&page) {
-                return Err(encoding_error(&params.run_id, &context, error).await);
-            }
-            if !full {
-                break;
-            }
-        }
-    }
+    let pass1_digest = if pipeline.reads_columns() {
+        Some(discover_columns(&mut reader, &params, &context, snapshot, &mut pipeline).await?)
+    } else {
+        None
+    };
+    context.check_authority()?;
     let encoding = pipeline.encoding(&params.dataset)?;
-    let pages = Pages::new(&params.dataset, 0, Some(through), params.wall);
+    let pages = Pages::new(&params.dataset, 0, Some(snapshot.through), params.wall);
     let (kept, written) = tokio::join!(
         context
             .runs()
-            .keep_export(params.run_id.clone(), run_epoch, source),
-        encode(&mut reader, pages, encoding, send),
+            .keep_export(params.run_id.clone(), snapshot.run_epoch, source),
+        encode(
+            &mut reader,
+            &context,
+            EncodeTarget {
+                run_id: &params.run_id,
+                dataset: &params.dataset,
+                snapshot,
+                pass1_digest,
+            },
+            pages,
+            encoding,
+            send,
+        ),
     );
     let (records, last_number) = match written {
         Ok(written) => written,
+        Err(EncodeFailure::Call(error)) => return Err(error),
         Err(EncodeFailure::Read(error)) => return Err(failed(error)),
         Err(EncodeFailure::Encode(error)) => {
-            return Err(encoding_error(&params.run_id, &context, error).await);
+            context.check_authority()?;
+            return Err(encoding_error(&params.run_id, &params.dataset, &context, error).await);
         }
     };
     let kept = match kept {
         Ok(kept) => kept,
         Err(error) => {
+            context.check_authority()?;
             let folder = context
                 .runs()
                 .folder(params.run_id.clone())
@@ -167,50 +172,285 @@ async fn export(params: RunExportParams, context: CallContext) -> Result<Export,
             return Err(keep_error(&params.run_id, &folder, error));
         }
     };
+    context.check_authority()?;
     Ok(Export {
-        export_id: ExportId::of(&params.run_id, run_epoch, &kept.sha256),
+        export_id: ExportId::of(&params.run_id, snapshot.run_epoch, &kept.sha256),
         format: params.format,
         compression,
         records,
         last_number,
         size: kept.size,
         sha256: kept.sha256,
-        run_epoch,
+        run_epoch: snapshot.run_epoch,
         personal_columns,
     })
 }
 
+/// Captures the authorized Dataset declaration, Run history identity, upper
+/// bound, and retained selection bounds atomically in one read transaction.
+async fn capture_selection(
+    reader: &mut RunReader,
+    params: &RunExportParams,
+    context: &CallContext,
+) -> Result<(SelectionSnapshot, Vec<String>), CallError> {
+    let dataset = params.dataset.clone();
+    let wall = params.wall;
+    reader
+        .read(move |connection| {
+            let read = connection.unchecked_transaction()?;
+            let declarations = Declarations::read(&read)?;
+            if let Err(error) = declarations.readable(&dataset) {
+                read.finish()?;
+                return Ok(Err(error));
+            }
+            let personal = declarations.personal_fields(&dataset);
+            let run_epoch = run_row::epoch(&read)?;
+            let run_instance = run_row::instance(&read)?;
+            let through = records::last_number(&read, &dataset)?;
+            let bounds = records::selection_bounds(&read, &dataset, through, wall)?;
+            read.finish()?;
+            Ok(Ok((
+                SelectionSnapshot {
+                    run_epoch,
+                    run_instance,
+                    through,
+                    bounds,
+                },
+                personal,
+            )))
+        })
+        .await
+        .map_err(|error| run_error(error, context))?
+}
+
+/// Runs column discovery across the bounded selection, returning a SHA-256
+/// digest of the observed Records so Pass 2 proves it encoded the exact same
+/// selection.
+async fn discover_columns(
+    reader: &mut RunReader,
+    params: &RunExportParams,
+    context: &CallContext,
+    snapshot: SelectionSnapshot,
+    pipeline: &mut Pipeline,
+) -> Result<[u8; 32], CallError> {
+    let mut pages = Pages::new(&params.dataset, 0, Some(snapshot.through), params.wall);
+    let mut seen = 0_u64;
+    let mut hasher = Sha256::new();
+    loop {
+        context.check_authority()?;
+        if context.is_cancelled() {
+            return Err(call_cancelled());
+        }
+        let page = match pages.next_values_checked(reader, snapshot, false).await {
+            Ok(ExportPage::Page { records, full }) => (records, full),
+            Ok(ExportPage::Changed(reason)) => {
+                context.check_authority()?;
+                return Err(selection_changed(
+                    &params.run_id,
+                    &params.dataset,
+                    reason,
+                    snapshot.through,
+                ));
+            }
+            Err(RunError::NotFound(_)) => {
+                context.check_authority()?;
+                return Err(selection_changed(
+                    &params.run_id,
+                    &params.dataset,
+                    ExportSelectionChangeReason::HistoryReplaced,
+                    snapshot.through,
+                ));
+            }
+            Err(error) => return Err(run_error(error, context)),
+        };
+        let (records, full) = page;
+        hash_page(&mut hasher, &records);
+        seen = seen.saturating_add(u64::try_from(records.len()).unwrap_or(u64::MAX));
+        if let Err(error) = pipeline.see(&records) {
+            context.check_authority()?;
+            return Err(encoding_error(&params.run_id, &params.dataset, context, error).await);
+        }
+        if !full {
+            break;
+        }
+    }
+    if seen != snapshot.bounds.count || pages.after() != snapshot.bounds.last_number {
+        context.check_authority()?;
+        return Err(selection_changed(
+            &params.run_id,
+            &params.dataset,
+            ExportSelectionChangeReason::RecordsRemoved,
+            snapshot.through,
+        ));
+    }
+    Ok(hasher.finalize().into())
+}
+
+/// Feeds a page's committed Records into a streaming consistency digest.
+fn hash_page(hasher: &mut Sha256, page: &[CommittedText]) {
+    for record in page {
+        hasher.update(record.number.to_le_bytes());
+        hasher.update(
+            u64::try_from(record.value.len())
+                .unwrap_or(u64::MAX)
+                .to_le_bytes(),
+        );
+        hasher.update(record.value.as_bytes());
+        match &record.wall {
+            Some(wall) => {
+                hasher.update([1]);
+                hasher.update(u64::try_from(wall.len()).unwrap_or(u64::MAX).to_le_bytes());
+                hasher.update(wall.as_bytes());
+            }
+            None => hasher.update([0]),
+        }
+    }
+}
+
 /// Failure while reading or encoding Records during `run.export`.
+#[derive(Debug)]
 enum EncodeFailure {
+    Call(CallError),
     Read(RunError),
     Encode(EncodingError),
 }
 
-/// Maps an [`EncodingError`] encountered while reading committed Run records
-/// into `run_state_unavailable`, matching `run.records`.
-async fn encoding_error(run_id: &RunId, context: &CallContext, error: EncodingError) -> CallError {
+fn call_cancelled() -> CallError {
+    CallError::new(
+        &CALL_CANCELLED,
+        "The call was cancelled by its Client.",
+        &CallCancelledDetails {
+            by: CancelledBy::Client,
+            closed: None,
+            person: None,
+        },
+    )
+}
+
+fn selection_changed(
+    run_id: &RunId,
+    dataset: &str,
+    reason: ExportSelectionChangeReason,
+    through: u64,
+) -> CallError {
+    let why = match reason {
+        ExportSelectionChangeReason::RecordsRemoved => {
+            "one or more selected Records expired or were erased before the Export finished"
+        }
+        ExportSelectionChangeReason::HistoryReplaced => {
+            "the Run's source history changed or was replaced before the Export finished"
+        }
+    };
+    let fix = "Request a new Export of the currently retained Records.".to_owned();
+    CallError::new(
+        &EXPORT_SELECTION_CHANGED,
+        format!(
+            "The Export of Dataset `{dataset}` in Run `{run_id}` failed because {why}; no file or Export handle was published from this attempt. {fix}"
+        ),
+        &ExportSelectionChangedDetails {
+            run_id: run_id.clone(),
+            dataset: dataset.to_owned(),
+            reason,
+            through,
+            fix,
+        },
+    )
+}
+
+/// Maps an [`EncodingError`] encountered while reading committed Run records:
+/// flattened CSV header collisions become `csv_header_collision`, and corrupt
+/// stored JSON becomes `run_state_unavailable`, matching `run.records`.
+async fn encoding_error(
+    run_id: &RunId,
+    dataset: &str,
+    context: &CallContext,
+    error: EncodingError,
+) -> CallError {
+    if let EncodingError::CsvHeaderCollision(collision) = error {
+        return csv_collision_refused(dataset, collision);
+    }
     match context.runs().folder(run_id.clone()).await {
         Ok(folder) => state_unavailable(run_id.clone(), &folder, &error.to_string()),
         Err(run_err) => run_error(run_err, context),
     }
 }
 
+/// Target selection and optional Pass-1 consistency digest for [`encode`].
+#[derive(Clone, Copy, Debug)]
+struct EncodeTarget<'a> {
+    run_id: &'a RunId,
+    dataset: &'a str,
+    snapshot: SelectionSnapshot,
+    pass1_digest: Option<[u8; 32]>,
+}
+
+impl EncodeTarget<'_> {
+    fn selection_changed(
+        &self,
+        context: &CallContext,
+        reason: ExportSelectionChangeReason,
+    ) -> EncodeFailure {
+        if let Err(error) = context.check_authority() {
+            return EncodeFailure::Call(error);
+        }
+        EncodeFailure::Call(selection_changed(
+            self.run_id,
+            self.dataset,
+            reason,
+            self.snapshot.through,
+        ))
+    }
+
+    fn map_encode_error(&self, context: &CallContext, error: EncodingError) -> EncodeFailure {
+        if matches!(error, EncodingError::ColumnKindMismatch) && self.pass1_digest.is_some() {
+            return self.selection_changed(context, ExportSelectionChangeReason::HistoryReplaced);
+        }
+        EncodeFailure::Encode(error)
+    }
+}
+
 /// Reads the Records `pages` takes, a page at a time, and sends their
 /// compressed bytes as `encoding` writes them to `send`, then the end;
 /// answers how many it encoded and the last one's number. It stops,
-/// sending no end, once the file's writer stops taking them.
+/// sending no end, when selection consistency fails, authority is revoked,
+/// the call is cancelled, or the file's writer stops taking bytes.
 async fn encode(
     reader: &mut RunReader,
+    context: &CallContext,
+    target: EncodeTarget<'_>,
     mut pages: Pages,
     mut encoding: Encoding,
     send: mpsc::Sender<Part>,
 ) -> Result<(u64, u64), EncodeFailure> {
+    let mut pass2_hasher = target.pass1_digest.map(|_| Sha256::new());
     loop {
-        let (page, full) = pages
-            .next_values(reader)
+        if let Err(error) = context.check_authority() {
+            return Err(EncodeFailure::Call(error));
+        }
+        if context.is_cancelled() {
+            return Err(EncodeFailure::Call(call_cancelled()));
+        }
+        let (page, full) = match pages
+            .next_values_checked(reader, target.snapshot, true)
             .await
-            .map_err(EncodeFailure::Read)?;
-        encoding.write(&page).map_err(EncodeFailure::Encode)?;
+        {
+            Ok(ExportPage::Page { records, full }) => (records, full),
+            Ok(ExportPage::Changed(reason)) => {
+                return Err(target.selection_changed(context, reason));
+            }
+            Err(RunError::NotFound(_)) => {
+                return Err(
+                    target.selection_changed(context, ExportSelectionChangeReason::HistoryReplaced)
+                );
+            }
+            Err(error) => return Err(EncodeFailure::Read(error)),
+        };
+        if let Some(hasher) = &mut pass2_hasher {
+            hash_page(hasher, &page);
+        }
+        encoding
+            .write(&page)
+            .map_err(|error| target.map_encode_error(context, error))?;
         if !full {
             break;
         }
@@ -218,8 +458,37 @@ async fn encode(
             return Ok((encoding.records(), pages.after()));
         }
     }
+    if let Err(error) = context.check_authority() {
+        return Err(EncodeFailure::Call(error));
+    }
+    if context.is_cancelled() {
+        return Err(EncodeFailure::Call(call_cancelled()));
+    }
     let encoded = (encoding.records(), pages.after());
-    if send.send(Part::Bytes(encoding.finish())).await.is_ok() {
+    if encoded.0 != target.snapshot.bounds.count || encoded.1 != target.snapshot.bounds.last_number
+    {
+        return Err(EncodeFailure::Call(selection_changed(
+            target.run_id,
+            target.dataset,
+            ExportSelectionChangeReason::RecordsRemoved,
+            target.snapshot.through,
+        )));
+    }
+    if let (Some(expected_digest), Some(hasher)) = (target.pass1_digest, pass2_hasher) {
+        let actual: [u8; 32] = hasher.finalize().into();
+        if actual != expected_digest {
+            return Err(EncodeFailure::Call(selection_changed(
+                target.run_id,
+                target.dataset,
+                ExportSelectionChangeReason::HistoryReplaced,
+                target.snapshot.through,
+            )));
+        }
+    }
+    let final_bytes = encoding
+        .finish()
+        .map_err(|error| target.map_encode_error(context, error))?;
+    if send.send(Part::Bytes(final_bytes)).await.is_ok() {
         let _ = send.send(Part::End).await;
     }
     Ok(encoded)
@@ -348,8 +617,10 @@ struct KeptFile {
     run_epoch: u64,
 }
 
-/// The file of the Export `export_id`, once its Run is found.
+/// The file of the Export `export_id`, once its Run is found and caller
+/// authority is confirmed.
 async fn kept_export(export_id: &ExportId, context: &CallContext) -> Result<KeptFile, CallError> {
+    context.check_authority()?;
     let Some((run_id, run_epoch, sha256)) = export_id.split() else {
         return Err(no_export(export_id));
     };
@@ -364,6 +635,7 @@ async fn kept_export(export_id: &ExportId, context: &CallContext) -> Result<Kept
     let size = kept_size(context, &file)
         .await
         .map_err(|_| no_export(export_id))?;
+    context.check_authority()?;
     Ok(KeptFile {
         folder,
         file,
@@ -399,3 +671,6 @@ async fn stream(
         run_epoch: kept.run_epoch,
     })
 }
+
+#[cfg(test)]
+mod tests;

@@ -73,6 +73,7 @@ pub(crate) const POLICY: CrawlPolicy = CrawlPolicy {
     retry_max: 2,
     retry_handler_failed: false,
     retry_engine_panicked: true,
+    retry_rate_limit: false,
     handler_concurrency: 4,
 };
 

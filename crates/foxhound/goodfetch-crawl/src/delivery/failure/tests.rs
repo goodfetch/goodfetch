@@ -188,3 +188,31 @@ fn a_fetch_backends_own_failure_keeps_its_entered_classification(
         (code, retryable)
     );
 }
+
+/// A truncated 429 keeps `response_truncated` (`Why::Other`, never `Why::Blocked`)
+/// while carrying its trusted `CutResponseHead` for answering-domain backoff (#4851).
+#[test]
+fn cut_429_preserves_cut_head_while_remaining_response_truncated() {
+    use goodfetch_fetch_tier::CutResponseHead;
+    use goodfetch_protocol::page::RESPONSE_TRUNCATED;
+
+    let head = CutResponseHead {
+        url: "https://other.test/limited".to_owned(),
+        status: 429,
+        retry_after: Some("120".to_owned()),
+        date: None,
+        proxy_status: None,
+        forwarded: false,
+    };
+    let fetch_failure = FetchFailure::from(CallError::new(
+        &RESPONSE_TRUNCATED,
+        "response truncated".to_owned(),
+        &json!({ "url": "https://other.test/limited", "received": 10, "expected": 500 }),
+    ))
+    .with_cut_head(head.clone());
+
+    let failure = AttemptFailure::of_fetch(&fetch_failure);
+    assert_eq!(failure.code, RESPONSE_TRUNCATED.name);
+    assert_eq!(failure.why(), &Why::Other);
+    assert_eq!(failure.cut_head(), Some(&head));
+}

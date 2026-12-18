@@ -84,7 +84,7 @@ fn starting() -> Contribution {
                             timeout: None,
                             settings: None,
                             retry_failed: false,
-                            redeclared: true,
+                            redeclared: crate::runs::ReopenRedeclared::ALL,
                             detached,
                             accept_plugin_change: Vec::new(),
                             accepted_by: None,

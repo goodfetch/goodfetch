@@ -1835,10 +1835,21 @@ fn mcp_page_formats_reads_markdown_and_other_formats_on_held_page() {
         assert_eq!(
             schema_formats,
             BTreeSet::from([
-                "markdown", "html", "text", "links", "images", "media", "tables", "metadata",
-                "contacts", "passages",
+                "markdown",
+                "html",
+                "text",
+                "links",
+                "images",
+                "media",
+                "tables",
+                "metadata",
+                "contacts",
+                "passages",
+                "per_page_markdown",
+                "layout",
+                "ocr",
             ]),
-            "page_formats schema must expose all ten FormatsRequest formats: {formats_props:?}"
+            "page_formats schema must expose all thirteen FormatsRequest formats: {formats_props:?}"
         );
 
         let call_ok = |result: rmcp::model::CallToolResult, label: &str| -> Value {

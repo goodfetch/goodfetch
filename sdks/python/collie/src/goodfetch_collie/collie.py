@@ -62,6 +62,8 @@ if TYPE_CHECKING:
     from goodfetch_collie_client.connection import EngineInfo
     from goodfetch_collie_client.engine_choice import EngineChoice
     from goodfetch_collie_client.generated.models import (
+        ConvertParams,
+        ConvertResult,
         Form,
         Recording,
         SettingsExplanation,
@@ -503,6 +505,17 @@ class AsyncCollie(AsyncConnection):
         """
         return await self._connection.explain_settings(keys)
 
+    async def convert(self, params: ConvertParams) -> ConvertResult:
+        """Converts caller-supplied Base64 bytes (HTML or PDF) offline.
+
+        Converts caller-supplied Base64 bytes (HTML or PDF) offline into text,
+        Markdown, fields, or per-page/layout views with zero network, browser,
+        Run, or persistence.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        return await self._connection.convert(params)
+
     async def close(self) -> None:
         """Closes the Connection; idempotent.
 
@@ -914,6 +927,20 @@ class Collie(Connection):
             return self._loop.call(explaining)
         except LoopStopped:
             raise closed_error("config.explain") from None
+
+    def convert(self, params: ConvertParams) -> ConvertResult:
+        """Converts caller-supplied Base64 bytes (HTML or PDF) offline.
+
+        Converts caller-supplied Base64 bytes (HTML or PDF) offline into text,
+        Markdown, fields, or per-page/layout views with zero network, browser,
+        Run, or persistence.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        try:
+            return self._loop.call(functools.partial(self._connection.convert, params))
+        except LoopStopped:
+            raise closed_error("document.convert") from None
 
     def close(self) -> None:
         """Closes the Connection and joins its thread; idempotent, from any thread.

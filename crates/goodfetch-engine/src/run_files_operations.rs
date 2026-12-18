@@ -592,13 +592,15 @@ async fn written(
     source: PathBuf,
     path: String,
 ) -> Result<(), CallError> {
+    context.check_authority()?;
     let owner = Arc::clone(context.engine().owner());
     let token = context.child_cancellation();
     let target = PathBuf::from(&path);
     owner
         .blocking(move || run_files::save(&source, &target, &|| token.is_cancelled()))
         .await
-        .map_err(|error| save_error(error, &path, folder))
+        .map_err(|error| save_error(error, &path, folder))?;
+    context.check_authority()
 }
 
 /// Sends the file `source` that the Run whose folder is `folder` keeps in
@@ -608,7 +610,7 @@ async fn written(
 /// # Errors
 ///
 /// `file_write_failed` with side `engine` when the kept file could not be
-/// read.
+/// read, or `token_not_authorized` when the caller's authority is revoked.
 ///
 /// # Cancel safety
 ///
@@ -618,6 +620,7 @@ pub async fn send_kept(
     folder: &Path,
     source: &Path,
 ) -> Result<(), CallError> {
+    context.check_authority()?;
     let unreadable = |error: std::io::Error| {
         save_error(
             SaveError::Source {
@@ -643,10 +646,10 @@ pub async fn send_kept(
         .map_err(unreadable)?;
     context
         .stream()
-        .send_file(file, owner)
-        .await
+        .send_file_checked(file, owner, || context.check_authority())
+        .await?
         .map_err(unreadable)?;
-    Ok(())
+    context.check_authority()
 }
 
 /// The size of the kept file `source`, read on the engine's blocking work

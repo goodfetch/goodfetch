@@ -61,6 +61,11 @@ export type CollieWireType =
   | "ContinuationNotFoundDetails"
   | "ContinuationOwnerLostDetails"
   | "ContinuationReadCancelledDetails"
+  | "ConvertEncodingUnresolvedDetails"
+  | "ConvertFormatUnsupportedDetails"
+  | "ConvertFormats"
+  | "ConvertParams"
+  | "ConvertResult"
   | "Cookie"
   | "CpuReading"
   | "DaemonSetupResult"
@@ -74,6 +79,7 @@ export type CollieWireType =
   | "DialogAlreadyHandledDetails"
   | "DialogDismissParams"
   | "DialogHandleParams"
+  | "DocumentPage"
   | "DomainCookieExpiry"
   | "DownloadProgress"
   | "DownloadSaveAsParams"
@@ -141,6 +147,7 @@ export type CollieWireType =
   | "KindConcurrency"
   | "KindUsage"
   | "LastRead"
+  | "LayoutBlock"
   | "LeadEpochStaleDetails"
   | "Limit"
   | "LimitNotUnderstoodDetails"
@@ -215,6 +222,7 @@ export type CollieWireType =
   | "PagePauseAnswerParams"
   | "PagePauseParams"
   | "PagePopup"
+  | "PageRead"
   | "PageReadParams"
   | "PageRequest"
   | "PageRequestParams"
@@ -446,6 +454,11 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "ContinuationNotFoundDetails": f("uncertain_effect"),
     "ContinuationOwnerLostDetails": f("uncertain_effect"),
     "ContinuationReadCancelledDetails": f("continuation_id", "expires_at"),
+    "ConvertEncodingUnresolvedDetails": f("content_type"),
+    "ConvertFormatUnsupportedDetails": f("content_type"),
+    "ConvertFormats": f("per_page_markdown"),
+    "ConvertParams": f("base_url", "content_type", ["formats", t("ConvertFormats")], "max_bytes"),
+    "ConvertResult": f("base_url", "content_type", "encoding_source", "main_content", ["metadata", t("Metadata")], ["pages", i(t("DocumentPage"))], "raw_bytes_length", ["tables", i(t("Table"))], "text_status"),
     "Cookie": f(["expires", "time"], "http_only", "same_site"),
     "CpuReading": f("tokio_busy"),
     "DaemonSetupResult": f(["completed_at", "time"]),
@@ -459,6 +472,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "DialogAlreadyHandledDetails": f("dialog_id"),
     "DialogDismissParams": f("dialog_id"),
     "DialogHandleParams": f(["dialog", t("Dialog")], "dialog_id", "page_id"),
+    "DocumentPage": f(["layout", i(t("LayoutBlock"))], "omission_reason"),
     "DomainCookieExpiry": f(["earliest_expiry", "time"]),
     "DownloadProgress": f("received_bytes", "total_bytes"),
     "DownloadSaveAsParams": f("download_id"),
@@ -486,7 +500,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "FillParams": f(["locator", t("Locator")]),
     "ForceLocatorParams": f(["locator", t("Locator")]),
     "FormatsParams": f(["formats", t("FormatsRequest")], "page_id", ["resolve", t("PassageRef")], ["selection", t("PassageSelection")]),
-    "FormatsRequest": f(["markdown", t("MarkdownFormat")]),
+    "FormatsRequest": f(["markdown", t("MarkdownFormat")], "per_page_markdown"),
     "FullNotification": f("event_id", "run_id", "schedule_id"),
     "GotoParams": f("page_id", "wait_until"),
     "GroupFormed": f("authority_key", "lead_epoch", "peer_address"),
@@ -526,6 +540,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "KindConcurrency": f("in_use"),
     "KindUsage": f("usage_kind"),
     "LastRead": f("engine_instance"),
+    "LayoutBlock": f("font_size_centipt", "height_centipt", "width_centipt", "x_centipt", "y_centipt"),
     "LeadEpochStaleDetails": f("highest_lead_epoch", "lead_epoch"),
     "Limit": f("must_understand", ["period", t("Period")], "set_by", "usage_kind"),
     "LimitNotUnderstoodDetails": f(["limit", t("Limit")]),
@@ -588,7 +603,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "PageExchange": f(["request", t("PageRequest")], ["response", t("PageResponse")]),
     "PageField": f(["fields", v(t("ValueField"))], ["list", t("ValueField")], ["transform", t("FieldTransform")]),
     "PageFired": f("page_id"),
-    "PageFormats": f("base_url", "main_content", ["metadata", t("Metadata")], ["passages", t("Passages")], ["resolved", t("ResolvedPassage")], ["tables", i(t("Table"))]),
+    "PageFormats": f("base_url", "main_content", ["metadata", t("Metadata")], ["pages", i(t("DocumentPage"))], ["passages", t("Passages")], ["resolved", t("ResolvedPassage")], ["tables", i(t("Table"))], "text_status"),
     "PageLendParams": f("page_id"),
     "PageMemoryExceededDetails": f("page_id"),
     "PageNavigatedDuringCallDetails": f("navigated_to"),
@@ -600,6 +615,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "PagePauseAnswerParams": f("page_id"),
     "PagePauseParams": f("page_id"),
     "PagePopup": f("page_id", ["popup", t("PageOpened")]),
+    "PageRead": f(["value_transforms", i(t("TransformProvenance"))]),
     "PageReadParams": f(["fields", v(t("PageField"))], "page_id"),
     "PageRequest": f(["failure", t("RequestFailure")], "is_navigation_request", "page_id", "post_data", "redirect_chain", "redirected_from", "request_id", "resource_type"),
     "PageRequestParams": f("json_secrets", "max_redirects", "page_id", "post_data", "secret_headers"),
@@ -786,6 +802,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "connection.set_log_level": t("SetLogLevelParams"),
     "dialog.accept": t("DialogAcceptParams"),
     "dialog.dismiss": t("DialogDismissParams"),
+    "document.convert": t("ConvertParams"),
     "download.save_as": t("DownloadSaveAsParams"),
     "effect.close": t("EffectCloseParams"),
     "effect.open": t("EffectOpenParams"),
@@ -927,6 +944,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "daemon.setup": t("DaemonSetupResult"),
     "daemon.status": t("DaemonState"),
     "daemon.stop": t("DaemonStopping"),
+    "document.convert": t("ConvertResult"),
     "effect.close": t("EffectClosed"),
     "effect.open": t("EffectOpened"),
     "engine.info": t("EngineInfo"),
@@ -948,6 +966,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "page.lend": t("CdpEndpointOpened"),
     "page.new_cdp_session": t("CdpSessionOpened"),
     "page.pause": t("HumanPauseResult"),
+    "page.read": t("PageRead"),
     "page.reload": t("Navigated"),
     "page.request": t("PageResponse"),
     "page.wait_for_request": t("PageRequest"),

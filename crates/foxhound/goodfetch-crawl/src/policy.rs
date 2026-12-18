@@ -15,7 +15,7 @@ use goodfetch_engine::egress::{InvalidEntry, Policy};
 use goodfetch_engine::settings::Resolved;
 use goodfetch_protocol::foxhound::crawl::{
     CRAWL_HANDLER_CONCURRENCY, CRAWL_RETRY_ENGINE_PANICKED, CRAWL_RETRY_HANDLER_FAILED,
-    CRAWL_RETRY_MAX, TIMEOUT_HANDLER,
+    CRAWL_RETRY_MAX, CRAWL_RETRY_RATE_LIMIT, TIMEOUT_HANDLER,
 };
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::settings::{SETTING_INVALID, SettingInvalidDetails};
@@ -33,6 +33,9 @@ pub(crate) struct CrawlPolicy {
     /// `crawl.retry.engine_panicked`: whether an attempt the engine's panic
     /// ended is retried (ADR 0148).
     pub(crate) retry_engine_panicked: bool,
+    /// `crawl.retry.rate_limit`: whether an original plain document GET ending
+    /// blocked on a live site 429 may be tried once more (ADR 0118).
+    pub(crate) retry_rate_limit: bool,
     /// `crawl.handler.concurrency`: how many work items the program handles
     /// at once.
     pub(crate) handler_concurrency: usize,
@@ -46,6 +49,7 @@ impl CrawlPolicy {
             retry_max: u32::try_from(resolved.get::<u64>(&CRAWL_RETRY_MAX)).unwrap_or(u32::MAX),
             retry_handler_failed: resolved.get(&CRAWL_RETRY_HANDLER_FAILED),
             retry_engine_panicked: resolved.get(&CRAWL_RETRY_ENGINE_PANICKED),
+            retry_rate_limit: resolved.get(&CRAWL_RETRY_RATE_LIMIT),
             handler_concurrency: usize::try_from(resolved.get::<u64>(&CRAWL_HANDLER_CONCURRENCY))
                 .unwrap_or(usize::MAX)
                 .max(1),
@@ -58,6 +62,7 @@ impl CrawlPolicy {
         let next = Self::of(resolved);
         self.handler_timeout = self.handler_timeout.min(next.handler_timeout);
         self.retry_max = self.retry_max.min(next.retry_max);
+        self.retry_rate_limit &= next.retry_rate_limit;
         self.handler_concurrency = self.handler_concurrency.min(next.handler_concurrency);
     }
 
@@ -194,6 +199,7 @@ mod tests {
         retry_max: 2,
         retry_handler_failed: false,
         retry_engine_panicked: true,
+        retry_rate_limit: false,
         handler_concurrency: 16,
     };
 

@@ -21,16 +21,20 @@
 //! tier stored is served to the other.
 
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use crate::sync::Mutex;
 
 use bytes::{Bytes, BytesMut};
-use goodfetch_engine::response_cache::{CacheRequest, Caching, KeptOut, ResponseHead, Source};
+use goodfetch_engine::response_cache::{
+    CacheRequest, Caching, Hit, KeptOut, ResponseHead, Served, Source,
+};
 use goodfetch_engine::response_recording::not_recorded_error;
 use goodfetch_protocol::foxhound::provenance::ResponseOrigin;
 
 use crate::driver::{
-    Body, CallFailure, Finishing, Hop, Reuse, Sending, Sent, Transport, TransportFailure,
+    Body, CallFailure, Finishing, Hop, ObservationTime, Reuse, Sending, Sent, Transport,
+    TransportFailure,
 };
 
 /// One completed HTTP response held in memory until Block classification and
@@ -179,16 +183,12 @@ impl Transport for Cached {
                 .await
             {
                 Source::Routed(served) => {
-                    return Ok(whole(served.head, served.body, None));
+                    return Ok(whole(served.head, served.body, None, ObservationTime::Live));
                 }
                 Source::Recorded {
                     served,
                     recorded_at,
-                } => {
-                    let origin = recorded_at
-                        .map(|recorded_at| ResponseOrigin::ResponseRecording { recorded_at });
-                    return Ok(whole(served.head.clone(), served.body.clone(), origin));
-                }
+                } => return Ok(whole_recorded(&served, recorded_at)),
                 Source::RecordedCut(served) => {
                     return Ok(cut_body(served.head.clone(), served.body.clone()));
                 }
@@ -197,16 +197,7 @@ impl Transport for Cached {
                         &miss,
                     ))));
                 }
-                Source::Fresh(hit) => {
-                    return Ok(whole(
-                        hit.head,
-                        hit.body,
-                        Some(ResponseOrigin::ResponseCache {
-                            fetched_at: hit.fetched_at,
-                            run_id: hit.run_id,
-                        }),
-                    ));
-                }
+                Source::Fresh(hit) => return Ok(whole_cache_hit(hit)),
                 Source::Network => {
                     let sent = self.transport.send(hop, reuse).await?;
                     return Ok(kept(
@@ -244,14 +235,7 @@ impl Transport for Cached {
             if let Some(hit) = caching.revalidated(stale, &request, &head).await {
                 return Ok(Sent {
                     reused: sent.reused,
-                    ..whole(
-                        hit.head,
-                        hit.body,
-                        Some(ResponseOrigin::ResponseCache {
-                            fetched_at: hit.fetched_at,
-                            run_id: hit.run_id,
-                        }),
-                    )
+                    ..whole_cache_hit(hit)
                 });
             }
             // The entry or its body is gone: the request is sent again
@@ -269,12 +253,46 @@ impl Transport for Cached {
     }
 }
 
+/// A recorded response answered whole, preserving its recording timestamp.
+fn whole_recorded(served: &Served, recorded_at: Option<SystemTime>) -> Sent {
+    let origin = recorded_at.map(|recorded_at| ResponseOrigin::ResponseRecording { recorded_at });
+    let observed_at = recorded_at.map_or(ObservationTime::Unknown, ObservationTime::At);
+    whole(
+        served.head.clone(),
+        served.body.clone(),
+        origin,
+        observed_at,
+    )
+}
+
+/// A fresh or revalidated Response cache hit answered whole.
+fn whole_cache_hit(hit: Hit) -> Sent {
+    let observed_at = ObservationTime::At(hit.fetched_at);
+    whole(
+        hit.head,
+        hit.body,
+        Some(ResponseOrigin::ResponseCache {
+            fetched_at: hit.fetched_at,
+            run_id: hit.run_id,
+        }),
+        observed_at,
+    )
+}
+
 /// `head` and `body` as a hop's answer, its body whole.
-fn whole(head: ResponseHead, body: Bytes, origin: Option<ResponseOrigin>) -> Sent {
+fn whole(
+    head: ResponseHead,
+    body: Bytes,
+    origin: Option<ResponseOrigin>,
+    observed_at: ObservationTime,
+) -> Sent {
     Sent {
         status: head.status,
         headers: head.headers.into_iter().collect(),
-        body: Box::new(Whole(Some(body).filter(|body| !body.is_empty()))),
+        body: Box::new(Whole {
+            body: Some(body).filter(|body| !body.is_empty()),
+            observed_at,
+        }),
         reused: false,
         decoded: false,
         certificate_exception: None,
@@ -302,12 +320,19 @@ fn cut_body(head: ResponseHead, body: Bytes) -> Sent {
 }
 
 /// A body served whole from a source.
-struct Whole(Option<Bytes>);
+struct Whole {
+    body: Option<Bytes>,
+    observed_at: ObservationTime,
+}
 
 impl Body for Whole {
     fn chunk(&mut self) -> Sending<'_, Option<Bytes>> {
-        let next = self.0.take();
+        let next = self.body.take();
         Box::pin(async move { Ok(next) })
+    }
+
+    fn observation_time(&self) -> ObservationTime {
+        self.observed_at
     }
 }
 
@@ -437,6 +462,10 @@ impl Body for Teed {
 
     fn protocol(&self) -> Option<&'static str> {
         self.body.protocol()
+    }
+
+    fn observation_time(&self) -> ObservationTime {
+        self.body.observation_time()
     }
 }
 

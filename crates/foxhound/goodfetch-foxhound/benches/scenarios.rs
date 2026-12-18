@@ -834,6 +834,7 @@ impl BrowserPages for ScriptedBrowser {
                         )],
                         body: FetchedBody::Whole(body),
                         forwarded: false,
+                        observation: goodfetch_page::page_value::FetchObservation::Live,
                     })
                 }
                 None => Ok(EngineFetched {
@@ -842,6 +843,7 @@ impl BrowserPages for ScriptedBrowser {
                     headers: Vec::new(),
                     body: FetchedBody::Whole(Vec::new()),
                     forwarded: false,
+                    observation: goodfetch_page::page_value::FetchObservation::Live,
                 }),
             }
         })
@@ -966,6 +968,9 @@ impl BrowserPages for ScriptedBrowser {
                 contacts: None,
                 passages: None,
                 resolved: None,
+                text_status: None,
+                pages: None,
+                omissions: None,
             })
         })
     }

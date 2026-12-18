@@ -53,8 +53,8 @@ use goodfetch_engine::run::{
 };
 use goodfetch_engine::run_state::run_row;
 use goodfetch_engine::runs::{
-    CheckpointRead, Driving, EndedBy, FromCheckpoint, Initialize, RunError, Start, StartError,
-    Started,
+    CheckpointRead, Driving, EndedBy, FromCheckpoint, Initialize, ReopenRedeclared, RunError,
+    Start, StartError, Started,
 };
 use goodfetch_engine::settings::{Opening, Resolved, RunSettings};
 use goodfetch_engine::{CallContext, CallError, Contribution, Handler};
@@ -1131,8 +1131,36 @@ const DRIVING: Driving = Driving {
     defers_charges: true,
     provenance_log: Some(&PROVENANCE_LOG),
     admits: true,
-    reopen_check: Some(hooks::undeclared),
+    reopen_check: Some(reopen_check),
 };
+
+/// Validates a crawl reopen (`run.resume` or `run.retry_failed`) against
+/// persisted Hooks (when not redeclared) and `fetch.strict_http` / tier /
+/// servable / Label browser-source rules before reopening the Run (ADR 0104's
+/// note of #2912; Spec #4754 / #4850).
+fn reopen_check(
+    connection: &rusqlite::Connection,
+    run_id: &RunId,
+    settings: Option<&Resolved>,
+    redeclared: ReopenRedeclared,
+) -> rusqlite::Result<Result<(), CallError>> {
+    if !redeclared.hooks
+        && let Err(error) = hooks::undeclared(connection, run_id)?
+    {
+        return Ok(Err(error));
+    }
+    if let Some(settings) = settings {
+        let declared = if redeclared.labels {
+            BTreeMap::new()
+        } else {
+            labels::read(connection)?
+        };
+        if let Err(error) = servable::check_reopen_settings(settings, &declared, None) {
+            return Ok(Err(error));
+        }
+    }
+    Ok(Ok(()))
+}
 
 /// Joins the calling Connection's handler to the live crawl the params
 /// name, until the Run ends, whose report it answers, or the call ends.
@@ -1348,6 +1376,7 @@ async fn validate_crawl_config(
     let fragments = labels::Fragments::of(settings.resolved(), &label_settings);
     let avoid_trap_links = labels::TrapLinksAvoidance::of(settings.resolved(), &label_settings);
     let labels = labels::Declared::of(&params.labels, fragments.clone(), settings.resolved())?;
+    servable::check_strict_http_label_sources(settings.resolved(), &label_pools)?;
     labels.sends_from_login_pools(settings.resolved())?;
     let datasets = pages.map_or_else(|| Datasets::declare(&params.datasets), Ok)?;
     crate::yield_check::validate(settings.resolved(), &params.labels, &datasets)?;
@@ -2732,12 +2761,17 @@ async fn resume_started(args: ResumeStartedArgs<'_>) -> Result<CrawlStarted, Cal
     let pending = redeclared
         .keep_for_resume(&run_id, kept.into_tuple(), hooks, crawls)
         .await;
-    // When resuming from a Checkpoint, skip `Driving::reopen_check` only when
-    // the start kept its declarations AND declared Hooks in code (ADR 0104's
-    // note of #3541): a Checkpoint of a crawl with no Hooks still passes
+    // When resuming from a Checkpoint, skip `hooks::undeclared` only when the
+    // start kept its declarations AND declared Hooks in code (ADR 0104's note
+    // of #3541): a Checkpoint of a crawl with no Hooks still passes
     // `hooks::undeclared`, while a start that declares no Hooks (such as the
-    // CLI) cannot silently bypass a Checkpoint's recorded Hooks.
-    let redeclared_hooks = pending.is_some() && (checkpoint.is_none() || has_hooks);
+    // CLI) cannot silently bypass a Checkpoint's recorded Hooks. Redeclared
+    // Labels were already validated in `build_start_setup`, so skip checking
+    // stale persisted Labels whenever `pending.is_some()` (Spec #4754 / #4850).
+    let redeclared = ReopenRedeclared {
+        hooks: pending.is_some() && (checkpoint.is_none() || has_hooks),
+        labels: pending.is_some(),
+    };
     let from_checkpoint = checkpoint.map(|path| FromCheckpoint {
         path,
         rollback: None,
@@ -2750,7 +2784,7 @@ async fn resume_started(args: ResumeStartedArgs<'_>) -> Result<CrawlStarted, Cal
         settings,
         timeout,
         ResumeSource::Start {
-            redeclared: redeclared_hooks,
+            redeclared,
             detached,
         },
         Vec::new(),

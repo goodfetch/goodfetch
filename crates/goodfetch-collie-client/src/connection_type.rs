@@ -8,10 +8,11 @@
 
 use std::future::Future;
 
+use goodfetch_protocol::convert::{ConvertParams, ConvertResult};
 use goodfetch_protocol::run::{CatalogTarget, RunId};
 use goodfetch_protocol::settings::{ConfigExplainParams, SettingsExplanation};
 
-use crate::call::Query;
+use crate::call::{Call, Query};
 use crate::error::Error;
 use crate::handlerless::HandlerlessStart;
 use crate::identities::Identities;
@@ -120,6 +121,13 @@ pub trait Connection {
     /// those [`Query::keys`] names, with the origin that set it. Once the
     /// connection is closed it fails with `closed`.
     fn explain_settings(&self) -> Query<SettingsExplanation, ConfigExplainParams>;
+
+    /// Converts caller-supplied Base64 bytes (HTML or PDF) offline into text,
+    /// Markdown, fields, or per-page/layout views with zero network, browser,
+    /// Run, or persistence.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    fn convert(&self, params: &ConvertParams) -> Call<ConvertResult>;
 
     /// Closes the connection for every clone: first every Run it started
     /// that still runs, then its engine; returns once it has stopped. Any

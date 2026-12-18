@@ -42,7 +42,7 @@ use tokio::time::Instant;
 
 pub(crate) use crate::staging::SoFar;
 use crate::staging::{SetAside, Staging};
-use crate::work_items::{self, AttemptKey, Changed, CleanUpRules, Fetched, FieldsRead};
+use crate::work_items::{self, AttemptKey, Changed, CleanUpRules, Fetched};
 
 /// The `tracing` target of the run fencing model's transitions.
 pub(crate) const TARGET: &str = "goodfetch::lease";
@@ -354,12 +354,11 @@ impl Commit {
         let kv_bytes = staged_write_bytes(writes);
         let suspected = staged.suspected(connection)?;
         let fetched = staged.fetched().clone();
-        let fields = staged.fields().clone();
-        let records = staged.records();
+        let (mut records, record_fields) = staged.into_records();
         let committed = work_items::Committed {
-            records: &records,
+            records: &mut records,
             fetched: &fetched,
-            fields: &fields,
+            record_fields: &record_fields,
             masks: &masks,
             ended_at,
             not_added: &not_added,
@@ -713,12 +712,6 @@ impl WorkItemLease {
             .leases
             .staging
             .set_final_url(self.attempt(), url.to_owned());
-    }
-
-    /// Notes what its attempt read of its page's fields, which the
-    /// Provenance of the Record it commits names (ADR 0123).
-    pub(crate) fn fields_read(&self, fields: FieldsRead) {
-        self.0.leases.staging.fields_read(self.attempt(), fields);
     }
 
     /// Its attempt: its work item under the lease epoch it holds now.

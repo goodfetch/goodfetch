@@ -123,6 +123,41 @@ fn an_absurd_number_of_seconds_is_still_a_time() {
     );
 }
 
+/// Boundary huge `Retry-After` delta-seconds near `i64::MAX - now_secs`,
+/// `u64::MAX`, and 100-digit numbers never panic in `read` or subsequent
+/// `SystemTime`/`Instant` additions.
+#[rstest]
+#[case::near_i64_max(None)]
+#[case::exact_i64_max_minus_now(Some(0))]
+#[case::u64_max(Some(u64::MAX))]
+fn huge_retry_after_values_never_overflow_wall_or_instant_arithmetic(
+    #[case] explicit: Option<u64>,
+) {
+    let received = skewed();
+    let now_secs = received.duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let header = match explicit {
+        None => ((i64::MAX as u64).saturating_sub(now_secs).saturating_sub(1)).to_string(),
+        Some(0) => ((i64::MAX as u64).saturating_sub(now_secs)).to_string(),
+        Some(v) => v.to_string(),
+    };
+    let RetryAfter::Until(until) = read(&header, None, received) else {
+        panic!("expected Until for {header}");
+    };
+    assert!(until > received + Duration::from_hours(876_000));
+    let wait = until.duration_since(received).unwrap();
+    let instant_now = crate::clock::Clock::system().now();
+    let _ = super::saturating_add_instant(instant_now, wait);
+    let _ = super::saturating_add_wall(received + Duration::from_secs(60), wait);
+    let _ = super::saturating_add_instant(instant_now, Duration::MAX);
+    let _ = super::saturating_add_wall(received, Duration::MAX);
+
+    let hundred_digits = "9".repeat(100);
+    assert!(matches!(
+        read(&hundred_digits, None, received),
+        RetryAfter::Until(u) if u > received + Duration::from_hours(876_000)
+    ));
+}
+
 /// The time a site asked for reads back from the `retry_after` detail it is
 /// written as, and a detail that names no time names none.
 ///
@@ -138,5 +173,22 @@ fn a_retry_after_detail_names_the_time_the_site_asked_for() {
             of_detail(&serde_json::Value::Null),
         ),
         ("2026-10-21T07:27:30Z".to_owned(), Some(asked), None)
+    );
+}
+
+/// `MAX_WAIT` stays safely below `i64::MAX` nanoseconds (~292 years), so it
+/// fits without overflow on both `i64`-ns and macOS `x86_64` `u64`-ns `Instant`
+/// representations while staying strictly above 100 years (ADR 0118; #4851).
+#[test]
+fn max_wait_fits_safely_in_signed_and_unsigned_64bit_nanoseconds() {
+    assert!(
+        super::MAX_WAIT.as_nanos() < u128::from(i64::MAX as u64),
+        "MAX_WAIT ({:?}) must stay below i64::MAX ns",
+        super::MAX_WAIT
+    );
+    assert!(
+        super::MAX_WAIT > Duration::from_hours(876_000),
+        "MAX_WAIT ({:?}) must remain above 100 years",
+        super::MAX_WAIT
     );
 }

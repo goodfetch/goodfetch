@@ -5,9 +5,10 @@
 //! reaches a Daemon ([`crate::EngineChoice`]).
 
 use goodfetch_collie_client::{
-    ClientConnection, Connection, Error, EventStream, HandlerlessStart, Identities, Query, RawCall,
-    RunView, Schedules, SecretRequest, Start,
+    Call, ClientConnection, Connection, Error, EventStream, HandlerlessStart, Identities, Query,
+    RawCall, RunView, Schedules, SecretRequest, Start,
 };
+use goodfetch_protocol::convert::{ConvertParams, ConvertResult};
 use goodfetch_protocol::run::{CatalogTarget, RunId};
 use goodfetch_protocol::settings::{ConfigExplainParams, SettingsExplanation};
 
@@ -313,6 +314,15 @@ impl Collie {
         self.linked.connection().explain_settings()
     }
 
+    /// Converts caller-supplied Base64 bytes (HTML or PDF) offline into text,
+    /// Markdown, fields, or per-page/layout views with zero network, browser,
+    /// Run, or persistence.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn convert(&self, params: &ConvertParams) -> Call<ConvertResult> {
+        self.linked.connection().convert(params)
+    }
+
     /// Closes the connection for every clone: first every Run it started
     /// that still runs, then the linked engine, which checkpoints and stops;
     /// returns once it has stopped, or once `timeout.close` has run out.
@@ -390,6 +400,10 @@ impl Connection for Collie {
 
     fn explain_settings(&self) -> Query<SettingsExplanation, ConfigExplainParams> {
         Collie::explain_settings(self)
+    }
+
+    fn convert(&self, params: &ConvertParams) -> Call<ConvertResult> {
+        Collie::convert(self, params)
     }
 
     async fn close(&self) -> Result<(), Error> {

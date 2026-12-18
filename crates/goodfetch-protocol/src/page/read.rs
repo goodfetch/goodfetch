@@ -278,7 +278,18 @@ pub enum UnreadReason {
     NoTimeZone,
 }
 
-/// How a Value transform gave one field (ADR 0123).
+/// Whether an attempted Value transform produced a value or failed (ADR 0123).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TransformOutcome {
+    /// The step produced its output.
+    #[default]
+    Succeeded,
+    /// The step did not produce a value; `reason` names why.
+    Failed,
+}
+
+/// How one attempted Value transform acted on a field (ADR 0123).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TransformProvenance {
     /// The field, a JSON Pointer into the Record.
@@ -290,6 +301,16 @@ pub struct TransformProvenance {
     /// The transform.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub transform: ValueTransform,
+    /// Whether the step succeeded or failed; defaults to `succeeded` when
+    /// omitted by older records.
+    #[serde(default)]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub outcome: TransformOutcome,
+    /// Why a failed step did not produce a value; absent when `outcome` is
+    /// `succeeded`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub reason: Option<UnreadReason>,
     /// Its resolved locale, a BCP 47 tag, for a locale-dependent one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
@@ -303,7 +324,8 @@ pub struct TransformProvenance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub pattern: Option<String>,
-    /// A relative time's anchor: the fetch time of the page's document.
+    /// The original observation time anchoring a localized date, date-time,
+    /// or relative time; absent when invariant or unavailable.
     #[serde(
         with = "crate::point_in_time::nullable",
         default,
@@ -347,8 +369,9 @@ pub struct PageReadParams {
     pub fields: BTreeMap<String, PageField>,
 }
 
-/// What `page.read` answers: each field's value by its name, and each
-/// value the page did not give, with why.
+/// What `page.read` answers: each field's value by its name, each Value
+/// transform attempted in order, and each value the page did not give,
+/// with why.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PageRead {
     /// Each field's value, by name: a value field's value or null, a
@@ -358,6 +381,11 @@ pub struct PageRead {
     /// types it (ADR 0147).
     #[schemars(extend("arrived_in" = "0.1", "typed_by" = "fields"))]
     pub values: Map<String, Value>,
+    /// Each Value transform attempted in order, including failed steps with
+    /// their reason; absent where no transform ran.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub value_transforms: Vec<TransformProvenance>,
     /// Each null the page did not give, in the order read; absent where
     /// every value was read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

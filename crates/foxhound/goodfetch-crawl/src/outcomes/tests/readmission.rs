@@ -128,14 +128,15 @@ fn end_each(connection: &Connection, end: impl Fn(usize) -> First) {
         let ended = match end(index) {
             First::Succeeds => {
                 let ended_at = ended_at();
+                let mut records = Checked::default();
                 work_items::commit_counting(
                     connection,
                     id,
                     epoch,
                     work_items::Committed {
-                        records: &Checked::default(),
+                        records: &mut records,
                         fetched: &work_items::Fetched::default(),
-                        fields: &work_items::FieldsRead::default(),
+                        record_fields: &[],
                         masks: &goodfetch_engine::mask::Masks::new(),
                         ended_at,
                         not_added: &[],

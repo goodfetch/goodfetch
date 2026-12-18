@@ -986,6 +986,99 @@ export type ContinuationUnsupportedReason =
   | "invalid_bound"
   | "unconfigured_limits";
 /**
+ * Where the character encoding of converted text/HTML bytes came from
+ * (ADR 0119 decoding order).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ConvertEncodingSource".
+ */
+export type ConvertEncodingSource = "bom" | "forced" | "header" | "meta" | "utf8";
+/**
+ * Why a conversion format or option combination was refused.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ConvertUnsupportedReason".
+ */
+export type ConvertUnsupportedReason =
+  | "unsupported_content_type"
+  | "incompatible_formats"
+  | "ocr_assets_unavailable"
+  | "invalid_encoding"
+  | "invalid_base_url";
+/**
+ * Which of the page's HTML an `html` format holds.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "HtmlKind".
+ */
+export type HtmlKind = "raw" | "cleaned" | "main";
+/**
+ * Why supplied conversion bytes could not be read.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ConvertInvalidReason".
+ */
+export type ConvertInvalidReason = "invalid_base64" | "unreadable_document" | "limit_exceeded" | "invalid_field";
+/**
+ * Whether the extractor found the document's main content.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "MainContent".
+ */
+export type MainContent = "found" | "none";
+/**
+ * The value of a microdata property: text, or an item of its own.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "MicrodataValue".
+ */
+export type MicrodataValue = string | MicrodataItem;
+/**
+ * Why a document page or position omitted selectable text.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "DocumentOmissionReason".
+ */
+export type DocumentOmissionReason =
+  "blank_page" | "scanned_no_selectable_text" | "ocr_assets_unavailable" | "unreadable_page";
+/**
+ * Structural role of a positioned layout block on a document page.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LayoutBlockKind".
+ */
+export type LayoutBlockKind = "heading" | "paragraph";
+/**
+ * Classification of one page in a paginated document (such as a PDF).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "DocumentPageStatus".
+ */
+export type DocumentPageStatus = "text" | "blank" | "scanned" | "unreadable";
+/**
+ * Overall selectable-text status of a non-HTML document such as a PDF.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "DocumentTextStatus".
+ */
+export type DocumentTextStatus = "present" | "insufficient_text";
+/**
  * Where a Daemon or an Attached engine's private endpoint listens (ADR
  * 0024): a `0600` Unix socket on macOS and Linux, loopback TCP on
  * Windows.
@@ -1087,6 +1180,13 @@ export type ForcedBy = "run" | "label";
  * via the `definition` "UnreadReason".
  */
 export type UnreadReason = "no_element" | "no_attribute" | "no_match" | "not_parsed" | "no_time_zone";
+/**
+ * Whether an attempted Value transform produced a value or failed (ADR 0123).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "TransformOutcome".
+ */
+export type TransformOutcome = "succeeded" | "failed";
 /**
  * One of the engine's closed list of Value transforms (ADR 0123).
  *
@@ -1533,15 +1633,6 @@ export type Form = "typescript" | "python" | "rust" | "cli" | "tool" | "catalog"
  * via the `definition` "HtmlFormat".
  */
 export type HtmlFormat = Asked | HtmlOptions;
-/**
- * Which of the page's HTML an `html` format holds.
- *
- * @experimental
- *
- * This interface was referenced by `CollieTypes`'s JSON-Schema
- * via the `definition` "HtmlKind".
- */
-export type HtmlKind = "raw" | "cleaned" | "main";
 /**
  * The `markdown` format of a request: `true`, or its options.
  *
@@ -2060,15 +2151,6 @@ export type RecoveryStepOutcome = "skipped" | "failed" | "recovered";
  */
 export type RecoveryStep = "refresh" | "reimport" | "login" | "agent" | "human_pause";
 /**
- * Whether the extractor found the document's main content.
- *
- * @experimental
- *
- * This interface was referenced by `CollieTypes`'s JSON-Schema
- * via the `definition` "MainContent".
- */
-export type MainContent = "found" | "none";
-/**
  * Whether a media source plays video or audio.
  *
  * @experimental
@@ -2077,15 +2159,6 @@ export type MainContent = "found" | "none";
  * via the `definition` "MediaKind".
  */
 export type MediaKind = "video" | "audio";
-/**
- * The value of a microdata property: text, or an item of its own.
- *
- * @experimental
- *
- * This interface was referenced by `CollieTypes`'s JSON-Schema
- * via the `definition` "MicrodataValue".
- */
-export type MicrodataValue = string | MicrodataItem;
 /**
  * A duration, in milliseconds.
  *
@@ -5790,6 +5863,510 @@ export interface ContinuationUnsupportedDetails {
   reason: ContinuationUnsupportedReason;
 }
 /**
+ * Details of `convert_encoding_unresolved`.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ConvertEncodingUnresolvedDetails".
+ */
+export interface ConvertEncodingUnresolvedDetails {
+  /**
+   * Resolved content type whose encoding could not be determined offline.
+   */
+  contentType: string;
+}
+/**
+ * Details of `convert_format_unsupported`.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ConvertFormatUnsupportedDetails".
+ */
+export interface ConvertFormatUnsupportedDetails {
+  /**
+   * Resolved or declared content type when known.
+   */
+  contentType?: string | null;
+  /**
+   * Typed reason for the refusal.
+   */
+  reason: ConvertUnsupportedReason;
+}
+/**
+ * Compact requested output formats for `document.convert`.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ConvertFormats".
+ */
+export interface ConvertFormats {
+  /**
+   * Contacts (HTML).
+   */
+  contacts?: boolean | null;
+  /**
+   * HTML slice (`main`, `cleaned`, or `raw`); refused for non-HTML files such as PDFs.
+   */
+  html?: HtmlKind | null;
+  /**
+   * Resolved images (HTML).
+   */
+  images?: boolean | null;
+  /**
+   * Opt-in positioned layout blocks in reading order for paginated documents (PDF).
+   */
+  layout?: boolean | null;
+  /**
+   * Resolved links (HTML).
+   */
+  links?: boolean | null;
+  /**
+   * Document content as Markdown.
+   */
+  markdown?: boolean | null;
+  /**
+   * Document metadata.
+   */
+  metadata?: boolean | null;
+  /**
+   * Opt-in local OCR; fails explicitly when local OCR assets are unavailable.
+   */
+  ocr?: boolean | null;
+  /**
+   * Opt-in per-page Markdown for paginated documents (PDF).
+   */
+  perPageMarkdown?: boolean | null;
+  /**
+   * Extracted tables.
+   */
+  tables?: boolean | null;
+  /**
+   * Plain text content.
+   */
+  text?: boolean | null;
+}
+/**
+ * Details of `convert_input_invalid`.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ConvertInputInvalidDetails".
+ */
+export interface ConvertInputInvalidDetails {
+  /**
+   * Diagnostic detail.
+   */
+  detail: string;
+  /**
+   * Typed reason the input could not be converted.
+   */
+  reason: ConvertInvalidReason;
+}
+/**
+ * Input parameters for `document.convert`.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ConvertParams".
+ */
+export interface ConvertParams {
+  /**
+   * Optional base URL used only to resolve relative references offline; never fetched or invented.
+   */
+  baseURL?: string | null;
+  /**
+   * Base64-encoded input bytes to convert offline.
+   */
+  bytes: string;
+  /**
+   * Optional declared `Content-Type` header (for example `text/html; charset=shift_jis` or `application/pdf`).
+   */
+  contentType?: string | null;
+  /**
+   * Optional forced WHATWG encoding label applied after BOM and before header/meta declarations.
+   */
+  encoding?: string | null;
+  /**
+   * Named fields read from HTML (`name -> CSS selector`).
+   */
+  fields?: {
+    [k: string]: string;
+  };
+  /**
+   * Optional filename hint used only for sniffing when `content_type` is absent; never opened on disk.
+   */
+  filename?: string | null;
+  /**
+   * Requested output formats; defaults to `markdown: true` when omitted and `fields` is empty.
+   */
+  formats?: ConvertFormats | null;
+  /**
+   * Optional caller-lowered decoded input byte limit (capped by `network.max_body_size`).
+   */
+  maxBytes?: number | null;
+}
+/**
+ * Output of `document.convert`.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ConvertResult".
+ */
+export interface ConvertResult {
+  /**
+   * Resolved base URL when supplied; `null`/omitted when none was given (never invented for stdin).
+   */
+  baseURL?: string | null;
+  /**
+   * Extracted contacts when requested.
+   */
+  contacts?: Contacts | null;
+  /**
+   * Resolved MIME type essence (for example `text/html` or `application/pdf`).
+   */
+  contentType: string;
+  /**
+   * Canonical WHATWG encoding name used to decode text/HTML bytes.
+   */
+  encoding?: string | null;
+  /**
+   * Where the character encoding came from in ADR 0119 order.
+   */
+  encodingSource?: ConvertEncodingSource | null;
+  /**
+   * Evaluated named fields for HTML inputs, `null` where absent.
+   */
+  fields?: {
+    [k: string]: unknown;
+  };
+  /**
+   * Extracted HTML slice when requested (HTML inputs only).
+   */
+  html?: string | null;
+  /**
+   * Extracted images when requested.
+   */
+  images?: Image[] | null;
+  /**
+   * Extracted links when requested.
+   */
+  links?: Link[] | null;
+  /**
+   * Whether main content was found for HTML main-content formats; absent for non-HTML files.
+   */
+  mainContent?: MainContent;
+  /**
+   * Converted Markdown when requested.
+   */
+  markdown?: string | null;
+  /**
+   * Extracted metadata when requested.
+   */
+  metadata?: Metadata | null;
+  /**
+   * Omitted pages or positions with explicit reasons.
+   */
+  omissions?: DocumentOmission[];
+  /**
+   * Per-page outcomes in `1..=N` page order for paginated documents (PDF).
+   */
+  pages?: DocumentPage[] | null;
+  /**
+   * Decoded input size in bytes.
+   */
+  rawBytesLength: number;
+  /**
+   * Extracted tables when requested.
+   */
+  tables?: Table[] | null;
+  /**
+   * Extracted plain text when requested.
+   */
+  text?: string | null;
+  /**
+   * Selectable-text outcome for paginated/non-HTML documents.
+   */
+  textStatus?: DocumentTextStatus | null;
+}
+/**
+ * An image of the page: an `<img src>`, in document order.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "Image".
+ */
+export interface Image {
+  /**
+   * Its `alt`: empty for an image marked decorative, `null` when it has
+   * none.
+   */
+  alt?: string | null;
+  /**
+   * Its `src` as the document writes it.
+   */
+  src: string;
+  /**
+   * Its `src` resolved against the document's base URL; `null` when it
+   * does not parse.
+   */
+  url?: string | null;
+}
+/**
+ * A link of the page: an `<a href>` or `<area href>`, in document order.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "Link".
+ */
+export interface Link {
+  /**
+   * Its `href` as the document writes it, its character references
+   * decoded.
+   */
+  href: string;
+  /**
+   * The tokens of its `rel`, as written; empty when it has none.
+   */
+  rel: string[];
+  /**
+   * Its text, white space collapsed.
+   */
+  text: string;
+  /**
+   * Its `href` resolved against the document's base URL by the WHATWG
+   * URL Standard; `null` when it does not parse.
+   */
+  url?: string | null;
+}
+/**
+ * The page's metadata, each value as the document writes it.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "Metadata".
+ */
+export interface Metadata {
+  /**
+   * Its `<link rel="canonical">`'s `href` resolved against the base URL;
+   * `null` when it has none or it does not parse.
+   */
+  canonical?: string | null;
+  /**
+   * Its `<meta name="description">`'s content; `null` when it has none.
+   */
+  description?: string | null;
+  /**
+   * Each `<script type="application/ld+json">` block that parses, as
+   * JSON, in document order.
+   */
+  jsonLd: unknown[];
+  /**
+   * Its root element's `lang`; `null` when it has none.
+   */
+  lang?: string | null;
+  /**
+   * Its `<meta name>` tags other than Open Graph's and Twitter's, by name
+   * in lower case, the first of a name kept.
+   */
+  meta: {
+    [k: string]: string;
+  };
+  /**
+   * Its top-level microdata items, in tree order.
+   */
+  microdata: MicrodataItem[];
+  /**
+   * Its Open Graph tags: every `<meta property>` not named `twitter:`,
+   * and every `<meta name>` named `og:`.
+   */
+  openGraph: MetaTag[];
+  /**
+   * Its first `<title>`'s text, white space collapsed; `null` when it
+   * has none.
+   */
+  title?: string | null;
+  /**
+   * Its Twitter tags, those named `twitter:`.
+   */
+  twitter: MetaTag[];
+}
+/**
+ * A microdata item (the HTML Standard's microdata), as its JSON
+ * conversion writes it, with every field given.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "MicrodataItem".
+ */
+export interface MicrodataItem {
+  /**
+   * Its `itemid`, resolved against the document's base URL; `null` when
+   * it has none or it does not parse.
+   */
+  id?: string | null;
+  /**
+   * Its properties, by name, each name's values in tree order.
+   */
+  properties: {
+    [k: string]: MicrodataValue[];
+  };
+  /**
+   * Its `itemtype` tokens; empty when it has none.
+   */
+  type: string[];
+}
+/**
+ * One `<meta>` tag of a vocabulary, Open Graph's or Twitter's, in
+ * document order: a property a page writes more than once, such as
+ * `og:image`, is listed once per tag.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "MetaTag".
+ */
+export interface MetaTag {
+  /**
+   * Its `content`.
+   */
+  content: string;
+  /**
+   * Its `property`, else its `name`, as written, such as `og:title`.
+   */
+  property: string;
+}
+/**
+ * One recorded omission in a converted or read document.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "DocumentOmission".
+ */
+export interface DocumentOmission {
+  /**
+   * Optional human-readable detail.
+   */
+  detail?: string | null;
+  /**
+   * Original 1-based page number when tied to a page.
+   */
+  page?: number | null;
+  /**
+   * Typed reason for the omission.
+   */
+  reason: DocumentOmissionReason;
+}
+/**
+ * One page of a paginated document in original `1..=N` page order.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "DocumentPage".
+ */
+export interface DocumentPage {
+  /**
+   * Positioned layout blocks in reading order when `layout` was requested.
+   */
+  layout?: LayoutBlock[] | null;
+  /**
+   * Per-page Markdown when `per_page_markdown` was requested and text exists.
+   */
+  markdown?: string | null;
+  /**
+   * Explicit omission reason when this page has no selectable text.
+   */
+  omissionReason?: DocumentOmissionReason | null;
+  /**
+   * Original 1-based page number, never shifted by preceding omissions.
+   */
+  page: number;
+  /**
+   * Outcome classification for this page.
+   */
+  status: DocumentPageStatus;
+  /**
+   * Extracted text for this page when present.
+   */
+  text?: string | null;
+}
+/**
+ * One positioned text block on a document page in reading order.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LayoutBlock".
+ */
+export interface LayoutBlock {
+  /**
+   * Font size in hundredths of a PDF point when known.
+   */
+  fontSizeCentipt?: number | null;
+  /**
+   * Estimated block height in hundredths of a PDF point.
+   */
+  heightCentipt: number;
+  /**
+   * 0-based reading-order index on the page.
+   */
+  index: number;
+  /**
+   * Structural role of the block.
+   */
+  kind: LayoutBlockKind;
+  /**
+   * 1-based page number.
+   */
+  page: number;
+  /**
+   * Block text content.
+   */
+  text: string;
+  /**
+   * Estimated block width in hundredths of a PDF point.
+   */
+  widthCentipt: number;
+  /**
+   * Left coordinate in hundredths of a PDF point (1 pt = 100 units).
+   */
+  xCentipt: number;
+  /**
+   * Top-origin vertical coordinate in hundredths of a PDF point.
+   */
+  yCentipt: number;
+}
+/**
+ * A table of the page, in document order, a table inside another listed
+ * on its own: each row its cells' text, white space collapsed, a row's
+ * header kept as its first cell.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "Table".
+ */
+export interface Table {
+  /**
+   * Its other rows, its `<tfoot>`'s last.
+   */
+  bodyRows: string[][];
+  /**
+   * Its `<caption>`'s text; `null` when it has none.
+   */
+  caption?: string | null;
+  /**
+   * Its header rows: its `<thead>`'s, else the rows it begins with whose
+   * cells are all `<th>`.
+   */
+  headerRows: string[][];
+}
+/**
  * One cookie of a Session, carrying Playwright's fields with an RFC 3339
  * UTC expiry (`null` for a session cookie; ADR 0092).
  *
@@ -6179,13 +6756,14 @@ export interface RecordProvenance {
    */
   tier?: TierProvenance | null;
   /**
-   * Each field of a code-free crawl the page did not give, null in the
-   * Record, with why; absent where every field was read.
+   * Each field of this Record's extract that the page did not give, null
+   * in the Record, with why; absent where every field was read.
    */
   unreadFields?: UnreadField[];
   /**
-   * Each field whose value an engine Value transform gave, in the
-   * order read; empty where the program parsed its own values.
+   * Each Value transform attempted for the fields of this Record's
+   * extract, in the order read; empty where the program parsed its own
+   * values.
    */
   valueTransforms?: TransformProvenance[];
   /**
@@ -6294,14 +6872,15 @@ export interface UnreadField {
   text?: string | null;
 }
 /**
- * How a Value transform gave one field (ADR 0123).
+ * How one attempted Value transform acted on a field (ADR 0123).
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "TransformProvenance".
  */
 export interface TransformProvenance {
   /**
-   * A relative time's anchor: the fetch time of the page's document.
+   * The original observation time anchoring a localized date, date-time,
+   * or relative time; absent when invariant or unavailable.
    */
   anchor?: PointInTime | null;
   /**
@@ -6313,9 +6892,19 @@ export interface TransformProvenance {
    */
   locale?: string | null;
   /**
+   * Whether the step succeeded or failed; defaults to `succeeded` when
+   * omitted by older records.
+   */
+  outcome?: TransformOutcome & string;
+  /**
    * The stated CLDR pattern, such as `dd/MM/yyyy`, when one was.
    */
   pattern?: string | null;
+  /**
+   * Why a failed step did not produce a value; absent when `outcome` is
+   * `succeeded`.
+   */
+  reason?: UnreadReason | null;
   /**
    * The page text exactly as read.
    */
@@ -7702,6 +8291,10 @@ export interface FormatsRequest {
    */
   images?: Asked | null;
   /**
+   * Reading-order layout blocks (PDF).
+   */
+  layout?: Asked;
+  /**
    * The page's links, each with its URL resolved.
    */
   links?: Asked | null;
@@ -7720,9 +8313,17 @@ export interface FormatsRequest {
    */
   metadata?: Asked | null;
   /**
+   * Local OCR (requires assets).
+   */
+  ocr?: Asked;
+  /**
    * Cited passages with source and extraction identity and UTF-8 byte ranges.
    */
   passages?: Asked;
+  /**
+   * Per-page Markdown (PDF).
+   */
+  perPageMarkdown?: Asked;
   /**
    * The page's tables, as rows of cells.
    */
@@ -8722,30 +9323,6 @@ export interface IdentityStorageStateExported {
   storageState: string;
 }
 /**
- * An image of the page: an `<img src>`, in document order.
- *
- * @experimental
- *
- * This interface was referenced by `CollieTypes`'s JSON-Schema
- * via the `definition` "Image".
- */
-export interface Image {
-  /**
-   * Its `alt`: empty for an image marked decorative, `null` when it has
-   * none.
-   */
-  alt?: string | null;
-  /**
-   * Its `src` as the document writes it.
-   */
-  src: string;
-  /**
-   * Its `src` resolved against the document's base URL; `null` when it
-   * does not parse.
-   */
-  url?: string | null;
-}
-/**
  * One Plugin listed in the Plugin index (ADR 0033).
  *
  * @experimental
@@ -9472,34 +10049,6 @@ export interface LimitUsage {
   standing: LimitStanding;
 }
 /**
- * A link of the page: an `<a href>` or `<area href>`, in document order.
- *
- * @experimental
- *
- * This interface was referenced by `CollieTypes`'s JSON-Schema
- * via the `definition` "Link".
- */
-export interface Link {
-  /**
-   * Its `href` as the document writes it, its character references
-   * decoded.
-   */
-  href: string;
-  /**
-   * The tokens of its `rel`, as written; empty when it has none.
-   */
-  rel: string[];
-  /**
-   * Its text, white space collapsed.
-   */
-  text: string;
-  /**
-   * Its `href` resolved against the document's base URL by the WHATWG
-   * URL Standard; `null` when it does not parse.
-   */
-  url?: string | null;
-}
-/**
  * A list: the value field read from every element its locator finds, in
  * document order.
  *
@@ -9995,105 +10544,6 @@ export interface MemoryReading {
    * pages its browsers share count once.
    */
   used: number;
-}
-/**
- * One `<meta>` tag of a vocabulary, Open Graph's or Twitter's, in
- * document order: a property a page writes more than once, such as
- * `og:image`, is listed once per tag.
- *
- * @experimental
- *
- * This interface was referenced by `CollieTypes`'s JSON-Schema
- * via the `definition` "MetaTag".
- */
-export interface MetaTag {
-  /**
-   * Its `content`.
-   */
-  content: string;
-  /**
-   * Its `property`, else its `name`, as written, such as `og:title`.
-   */
-  property: string;
-}
-/**
- * The page's metadata, each value as the document writes it.
- *
- * @experimental
- *
- * This interface was referenced by `CollieTypes`'s JSON-Schema
- * via the `definition` "Metadata".
- */
-export interface Metadata {
-  /**
-   * Its `<link rel="canonical">`'s `href` resolved against the base URL;
-   * `null` when it has none or it does not parse.
-   */
-  canonical?: string | null;
-  /**
-   * Its `<meta name="description">`'s content; `null` when it has none.
-   */
-  description?: string | null;
-  /**
-   * Each `<script type="application/ld+json">` block that parses, as
-   * JSON, in document order.
-   */
-  jsonLd: unknown[];
-  /**
-   * Its root element's `lang`; `null` when it has none.
-   */
-  lang?: string | null;
-  /**
-   * Its `<meta name>` tags other than Open Graph's and Twitter's, by name
-   * in lower case, the first of a name kept.
-   */
-  meta: {
-    [k: string]: string;
-  };
-  /**
-   * Its top-level microdata items, in tree order.
-   */
-  microdata: MicrodataItem[];
-  /**
-   * Its Open Graph tags: every `<meta property>` not named `twitter:`,
-   * and every `<meta name>` named `og:`.
-   */
-  openGraph: MetaTag[];
-  /**
-   * Its first `<title>`'s text, white space collapsed; `null` when it
-   * has none.
-   */
-  title?: string | null;
-  /**
-   * Its Twitter tags, those named `twitter:`.
-   */
-  twitter: MetaTag[];
-}
-/**
- * A microdata item (the HTML Standard's microdata), as its JSON
- * conversion writes it, with every field given.
- *
- * @experimental
- *
- * This interface was referenced by `CollieTypes`'s JSON-Schema
- * via the `definition` "MicrodataItem".
- */
-export interface MicrodataItem {
-  /**
-   * Its `itemid`, resolved against the document's base URL; `null` when
-   * it has none or it does not parse.
-   */
-  id?: string | null;
-  /**
-   * Its properties, by name, each name's values in tree order.
-   */
-  properties: {
-    [k: string]: MicrodataValue[];
-  };
-  /**
-   * Its `itemtype` tokens; empty when it has none.
-   */
-  type: string[];
 }
 /**
  * One kind of a Run's Model allowance (ADR 0107): the most model Usage
@@ -11707,6 +12157,14 @@ export interface PageFormats {
    */
   metadata?: Metadata;
   /**
+   * Omitted pages or positions with explicit reasons for non-HTML documents.
+   */
+  omissions?: DocumentOmission[];
+  /**
+   * Per-page outcomes in `1..=N` page order for paginated documents (PDF).
+   */
+  pages?: DocumentPage[];
+  /**
    * Cited passages of the extraction, when requested.
    */
   passages?: Passages;
@@ -11722,6 +12180,10 @@ export interface PageFormats {
    * Its main content's text, when the request asked for it.
    */
   text?: string;
+  /**
+   * Selectable-text outcome for paginated/non-HTML documents (PDF).
+   */
+  textStatus?: DocumentTextStatus;
   /**
    * The document's URL, after redirects.
    */
@@ -11892,31 +12354,6 @@ export interface ResolvedPassage {
    * Explicit offset unit (`utf8_bytes`).
    */
   unit: RangeUnit;
-}
-/**
- * A table of the page, in document order, a table inside another listed
- * on its own: each row its cells' text, white space collapsed, a row's
- * header kept as its first cell.
- *
- * @experimental
- *
- * This interface was referenced by `CollieTypes`'s JSON-Schema
- * via the `definition` "Table".
- */
-export interface Table {
-  /**
-   * Its other rows, its `<tfoot>`'s last.
-   */
-  bodyRows: string[][];
-  /**
-   * Its `<caption>`'s text; `null` when it has none.
-   */
-  caption?: string | null;
-  /**
-   * Its header rows: its `<thead>`'s, else the rows it begins with whose
-   * cells are all `<th>`.
-   */
-  headerRows: string[][];
 }
 /**
  * What `page_function_failed` details.
@@ -12187,8 +12624,9 @@ export interface PagePopup {
   popup: PageOpened;
 }
 /**
- * What `page.read` answers: each field's value by its name, and each
- * value the page did not give, with why.
+ * What `page.read` answers: each field's value by its name, each Value
+ * transform attempted in order, and each value the page did not give,
+ * with why.
  *
  * @experimental
  *
@@ -12201,6 +12639,11 @@ export interface PageRead {
    * every value was read.
    */
   unread?: UnreadField[];
+  /**
+   * Each Value transform attempted in order, including failed steps with
+   * their reason; absent where no transform ran.
+   */
+  valueTransforms?: TransformProvenance[];
   /**
    * Each field's value, by name: a value field's value or null, a
    * list's array of values or nulls, rows' array of objects, each

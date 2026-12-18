@@ -1108,7 +1108,7 @@ exports[`@goodfetch/foxhound-ai-sdk converted tools and bridge > snapshots conve
       "readOnly": false,
     },
     {
-      "description": "Writes a Dataset Export of committed Records in number order to the Run's folder (\`export.save_as\` / \`export.stream\` read it). Supports table, JSON/XML/feed, and typed formats, \`gzip\`/\`zstd\` compression, and \`wall\` filtering. Fails with \`dataset_unknown\`, \`setting_invalid\`, \`file_write_failed\`, or \`sheet_capacity_exceeded\`.",
+      "description": "Writes a Dataset Export of committed Records in number order to the Run's folder (\`export.save_as\` / \`export.stream\` read it). Supports table, JSON/XML/feed, and typed formats, \`gzip\`/\`zstd\` compression, and \`wall\` filtering. Fails with \`dataset_unknown\`, \`setting_invalid\`, \`file_write_failed\`, \`sheet_capacity_exceeded\`, \`export_selection_changed\`, or \`csv_header_collision\`.",
       "hasObjectSchema": true,
       "name": "run_export",
       "operationClass": "idempotent_write",
@@ -1257,7 +1257,7 @@ exports[`@goodfetch/foxhound-ai-sdk converted tools and bridge > snapshots conve
       "readOnly": true,
     },
     {
-      "description": "Writes a Dataset Export of committed Records in number order to the Run's folder (\`export.save_as\` / \`export.stream\` read it). Supports table, JSON/XML/feed, and typed formats, \`gzip\`/\`zstd\` compression, and \`wall\` filtering. Fails with \`dataset_unknown\`, \`setting_invalid\`, \`file_write_failed\`, or \`sheet_capacity_exceeded\`.",
+      "description": "Writes a Dataset Export of committed Records in number order to the Run's folder (\`export.save_as\` / \`export.stream\` read it). Supports table, JSON/XML/feed, and typed formats, \`gzip\`/\`zstd\` compression, and \`wall\` filtering. Fails with \`dataset_unknown\`, \`setting_invalid\`, \`file_write_failed\`, \`sheet_capacity_exceeded\`, \`export_selection_changed\`, or \`csv_header_collision\`.",
       "hasObjectSchema": true,
       "name": "run_export",
       "operationClass": "idempotent_write",
@@ -1465,6 +1465,13 @@ exports[`@goodfetch/foxhound-ai-sdk converted tools and bridge > snapshots conve
       "description": "Answers one page of the committed Records of one Dataset of a run that hold every word of \`text\`, each anywhere in the Record's values, in any case and with or without diacritics, in number order, after \`after\` and at most \`limit\` (1 to 1000, 100 by default), with the next page's \`after\` while more follow. It reads the index a crawl writes as it commits each Record while \`dataset.search.index\` is on, so a crawl with it off finds none. An empty \`text\` fails with \`invalid_params\`, and a Dataset the crawl does not declare with \`dataset_unknown\`.",
       "hasObjectSchema": true,
       "name": "dataset_search",
+      "operationClass": "read",
+      "readOnly": true,
+    },
+    {
+      "description": "Converts caller-supplied Base64 bytes (HTML or PDF) offline into text, Markdown, fields, or per-page/layout views with zero network, browser, Run, or persistence.",
+      "hasObjectSchema": true,
+      "name": "document_convert",
       "operationClass": "read",
       "readOnly": true,
     },
@@ -1959,7 +1966,7 @@ exports[`@goodfetch/foxhound-ai-sdk converted tools and bridge > snapshots conve
       "readOnly": false,
     },
     {
-      "description": "Writes a Dataset Export of committed Records in number order to the Run's folder (\`export.save_as\` / \`export.stream\` read it). Supports table, JSON/XML/feed, and typed formats, \`gzip\`/\`zstd\` compression, and \`wall\` filtering. Fails with \`dataset_unknown\`, \`setting_invalid\`, \`file_write_failed\`, or \`sheet_capacity_exceeded\`.",
+      "description": "Writes a Dataset Export of committed Records in number order to the Run's folder (\`export.save_as\` / \`export.stream\` read it). Supports table, JSON/XML/feed, and typed formats, \`gzip\`/\`zstd\` compression, and \`wall\` filtering. Fails with \`dataset_unknown\`, \`setting_invalid\`, \`file_write_failed\`, \`sheet_capacity_exceeded\`, \`export_selection_changed\`, or \`csv_header_collision\`.",
       "hasObjectSchema": true,
       "name": "run_export",
       "operationClass": "idempotent_write",

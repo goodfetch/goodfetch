@@ -35,8 +35,8 @@ use goodfetch_protocol::foxhound::crawl::{
 };
 use goodfetch_protocol::foxhound::fetch::{
     BROWSER_REQUIRED, BrowserRequiredDetails, FETCH_ENCODING, FETCH_HTTP_FROM,
-    FETCH_KEPT_RESPONSES_MAX_SIZE, FETCH_KEPT_RESPONSES_URLS, FETCH_TIER, FETCH_TIER_RACE,
-    FETCH_TIERS, FetchTier, HTTP_FROM_VALUES, KeptResponseUrl,
+    FETCH_KEPT_RESPONSES_MAX_SIZE, FETCH_KEPT_RESPONSES_URLS, FETCH_STRICT_HTTP, FETCH_TIER,
+    FETCH_TIER_RACE, FETCH_TIERS, FetchTier, HTTP_FROM_VALUES, KeptResponseUrl,
 };
 use goodfetch_protocol::foxhound::frontier::{CRAWL_KEEP_URL_FRAGMENT, CRAWL_TRAP_LINKS_AVOID};
 use goodfetch_protocol::foxhound::session_pool::SESSION_POOL_SOURCES;
@@ -163,14 +163,18 @@ impl HttpFrom {
     }
 }
 
-/// The Run's own `fetch.tier`: automatic (whether set or by built-in default)
-/// or forced to one tier (issue 2511).
+/// The Run's own `fetch.tier`: automatic (whether set or by built-in default),
+/// forced to one tier, or prohibited from every browser under
+/// `fetch.strict_http` (issue 2511; spec #4754).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RunTier {
     /// `auto`: set, or the built-in default.
     Auto,
-    /// A tier the Run forces.
+    /// A tier the Run forces via `fetch.tier`.
     Forced(FetchTier),
+    /// `fetch.strict_http: true`: resolves to `http` across every scope and
+    /// prohibits every browser discovery, probe, download and launch.
+    StrictHttp,
 }
 
 /// A declared Label's own `fetch.tier`.
@@ -692,16 +696,38 @@ impl LabelSettings {
             self.tiers.get(label).cloned().unwrap_or(SetTier::Unset),
             run,
         ) {
+            (SetTier::Forced(FetchTier::Http), RunTier::StrictHttp) => {
+                Choosing::Forced(TierChoice {
+                    tier: FetchTier::Http,
+                    forced: Some(Forced {
+                        label: Some(label.to_owned()),
+                        strict_http: true,
+                    }),
+                })
+            }
+            (SetTier::Forced(_) | SetTier::Auto | SetTier::Unset, RunTier::StrictHttp) => {
+                Choosing::Forced(TierChoice {
+                    tier: FetchTier::Http,
+                    forced: Some(Forced {
+                        label: None,
+                        strict_http: true,
+                    }),
+                })
+            }
             (SetTier::Forced(tier), _) => Choosing::Forced(TierChoice {
                 tier,
                 forced: Some(Forced {
                     label: Some(label.to_owned()),
+                    strict_http: false,
                 }),
             }),
             (SetTier::Auto, _) | (SetTier::Unset, RunTier::Auto) => Choosing::Engine,
             (SetTier::Unset, RunTier::Forced(tier)) => Choosing::Forced(TierChoice {
                 tier,
-                forced: Some(Forced { label: None }),
+                forced: Some(Forced {
+                    label: None,
+                    strict_http: false,
+                }),
             }),
         }
     }
@@ -958,11 +984,13 @@ pub struct TierChoice {
     pub forced: Option<Forced>,
 }
 
-/// Who forced a tier with `fetch.tier`.
+/// Who forced a tier with `fetch.tier` or `fetch.strict_http`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Forced {
     /// The Label that set it, or `None` for the Run.
     pub label: Option<String>,
+    /// Whether `fetch.strict_http` prohibited browser fallback (Spec #4754).
+    pub strict_http: bool,
 }
 
 impl Forced {
@@ -973,6 +1001,15 @@ impl Forced {
             || "the Run".to_owned(),
             |label| format!("the Label `{label}`"),
         )
+    }
+
+    /// The setting key that forced the tier (`fetch.strict_http` or `fetch.tier`).
+    const fn setting_key(&self) -> &'static str {
+        if self.strict_http {
+            FETCH_STRICT_HTTP.name
+        } else {
+            FETCH_TIER.name
+        }
     }
 }
 
@@ -1001,22 +1038,38 @@ pub(crate) fn unserved(choice: &TierChoice, call: &str, waits: bool) -> Unserved
         )),
         Some(forced) => {
             let set = forced.setter();
+            let key = forced.setting_key();
             let lacks = if waits {
                 ", or the page may simply lack what it waits for"
             } else {
                 ""
             };
+            let (message, fix) = if forced.strict_http {
+                (
+                    format!(
+                        "`{call}` requires a browser and cannot be served on the `{tier}` tier while `fetch.strict_http` prohibits browser work: disable `fetch.strict_http` and set `fetch.tier` to `auto` or `browser`{lacks}."
+                    ),
+                    format!(
+                        "`fetch.strict_http: false` with `fetch.tier: auto` or `fetch.tier: browser`{lacks}"
+                    ),
+                )
+            } else {
+                (
+                    format!(
+                        "`{call}` cannot be served exactly on the `{tier}` tier, which {set} forces with `fetch.tier`, so it does not escalate to the browser: set `fetch.tier` to `auto` or `browser`{lacks}."
+                    ),
+                    format!("`fetch.tier: auto` or `fetch.tier: browser`{lacks}"),
+                )
+            };
             Unserved::Refused(CallError::new(
                 &BROWSER_REQUIRED,
-                format!(
-                    "`{call}` cannot be served exactly on the `{tier}` tier, which {set} forces with `fetch.tier`, so it does not escalate to the browser: set `fetch.tier` to `auto` or `browser`{lacks}."
-                ),
+                message,
                 &BrowserRequiredDetails {
-                    key: FETCH_TIER.name.to_owned(),
+                    key: key.to_owned(),
                     tier: choice.tier.clone(),
                     label: forced.label.clone(),
                     call: call.to_owned(),
-                    fix: format!("`fetch.tier: auto` or `fetch.tier: browser`{lacks}"),
+                    fix,
                 },
             ))
         }
@@ -1055,17 +1108,32 @@ pub(crate) const ENCODING_CALL: &str = "fetch.encoding";
 pub(crate) fn undeclared(tier: FetchTier, forced: &Forced, url: &str) -> CallError {
     let name = tier.as_str();
     let set = forced.setter();
+    let key = forced.setting_key();
+    let (message, fix) = if forced.strict_http {
+        (
+            format!(
+                "The document at {url} declares no encoding and is not UTF-8, so only a browser's guess could read it, and `fetch.strict_http` prohibits browser work on the `{name}` tier: set `fetch.encoding` to the document's encoding, or disable `fetch.strict_http`."
+            ),
+            "`fetch.encoding` set to the document's encoding, or `fetch.strict_http: false`"
+                .to_owned(),
+        )
+    } else {
+        (
+            format!(
+                "The document at {url} declares no encoding and is not UTF-8, so only the browser's guess could read it, and the `{name}` tier, which {set} forces with `fetch.tier`, never guesses: set `fetch.encoding` to the document's encoding, or `fetch.tier` to `auto` or `browser`."
+            ),
+            "`fetch.encoding` set to the document's encoding, or `fetch.tier: auto` or `fetch.tier: browser`".to_owned(),
+        )
+    };
     CallError::new(
         &BROWSER_REQUIRED,
-        format!(
-            "The document at {url} declares no encoding and is not UTF-8, so only the browser's guess could read it, and the `{name}` tier, which {set} forces with `fetch.tier`, never guesses: set `fetch.encoding` to the document's encoding, or `fetch.tier` to `auto` or `browser`."
-        ),
+        message,
         &BrowserRequiredDetails {
-            key: FETCH_TIER.name.to_owned(),
+            key: key.to_owned(),
             tier,
             label: forced.label.clone(),
             call: ENCODING_CALL.to_owned(),
-            fix: "`fetch.encoding` set to the document's encoding, or `fetch.tier: auto` or `fetch.tier: browser`".to_owned(),
+            fix,
         },
     )
 }

@@ -18,6 +18,7 @@ pub mod checkpoint;
 pub mod clean_up_rules;
 pub mod cli;
 pub mod connection;
+pub mod convert;
 pub mod daemon;
 pub mod deploy;
 pub mod dns;

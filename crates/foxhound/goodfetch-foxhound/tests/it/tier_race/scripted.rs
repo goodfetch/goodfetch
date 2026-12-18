@@ -241,6 +241,7 @@ impl BrowserPages for Scripted {
                     headers: Vec::new(),
                     body: FetchedBody::Whole(Vec::new()),
                     forwarded: false,
+                    observation: goodfetch_page::page_value::FetchObservation::Live,
                 });
             };
             if let Some(hold) = self.hold_charge.as_ref().filter(|hold| hold.path == path) {
@@ -264,6 +265,7 @@ impl BrowserPages for Scripted {
                 headers,
                 body: FetchedBody::Whole(answer.html.clone().into_bytes()),
                 forwarded: false,
+                observation: goodfetch_page::page_value::FetchObservation::Live,
             })
         })
     }

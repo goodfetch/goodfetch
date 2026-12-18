@@ -409,6 +409,7 @@ mod replacement_session_wait {
                     headers: Vec::new(),
                     body: FetchedBody::Whole(Vec::new()),
                     forwarded: false,
+                    observation: goodfetch_page::page_value::FetchObservation::Live,
                 })
             })
         }

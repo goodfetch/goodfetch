@@ -149,6 +149,7 @@ pub(super) async fn navigate(
         tiers.navigated(
             page_id,
             blank(&run, &fetched.url, (extractor, &hand_over.untouched)),
+            None,
             at,
         );
         return Err(refused(fetched.url.as_str(), &refusal));
@@ -184,9 +185,10 @@ pub(super) async fn navigate(
             });
         }
     }
+    let observed_at = fetched.observed_at;
     let mut response = answered(tiers, page_id, &run.files, fetched).await?;
     response.encoding = opened.encoding_name();
-    tiers.navigated(page_id, opened, at);
+    tiers.navigated(page_id, opened, observed_at, at);
     Ok(Navigated {
         response: Some(response),
     })
@@ -228,6 +230,7 @@ fn blank(
         unaccepted: None,
         certificate_exception: None,
         origin: None,
+        observed_at: None,
         forwarded: false,
         text: None,
         pass: None,

@@ -23,6 +23,8 @@ if TYPE_CHECKING:
 
     from goodfetch_collie_client.connection import EngineInfo
     from goodfetch_collie_client.generated.models import (
+        ConvertParams,
+        ConvertResult,
         Recording,
         SettingsExplanation,
     )
@@ -207,6 +209,17 @@ class AsyncConnection(ABC):
         such as `timeout`, every one when left out, with the origin that set
         it too. The Connection's own `settings` are what each Run it starts
         inherits. Raises `closed` once the Connection is closed.
+        """
+
+    @abstractmethod
+    async def convert(self, params: ConvertParams) -> ConvertResult:
+        """Converts caller-supplied Base64 bytes (HTML or PDF) offline.
+
+        Converts caller-supplied Base64 bytes (HTML or PDF) offline into text,
+        Markdown, fields, or per-page/layout views with zero network, browser,
+        Run, or persistence.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
         """
 
     @property
@@ -413,6 +426,17 @@ class Connection(ABC):
         such as `timeout`, every one when left out, with the origin that set
         it too. The Connection's own `settings` are what each Run it starts
         inherits. Raises `closed` once the Connection is closed.
+        """
+
+    @abstractmethod
+    def convert(self, params: ConvertParams) -> ConvertResult:
+        """Converts caller-supplied Base64 bytes (HTML or PDF) offline.
+
+        Converts caller-supplied Base64 bytes (HTML or PDF) offline into text,
+        Markdown, fields, or per-page/layout views with zero network, browser,
+        Run, or persistence.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
         """
 
     @property

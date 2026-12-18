@@ -32,14 +32,17 @@ pub(super) async fn passed(target: HookTarget<'_>, handled: CrawlRequestHandled)
     let Some(mut pushed) = target.lease.set_aside() else {
         return Answer::Handled(handled);
     };
+    let (staged, staged_fields) = pushed.take_staged_with_fields();
     let checked = pushed.records_mut();
-    let staged = checked.take_staged();
     let mut kept = StagedRecords::with_capacity(staged.len());
+    let mut kept_fields = Vec::with_capacity(staged.len());
     let mut ended = None;
     let work = target.run.identity().metrics().counted_work();
     let datasets = target.lease.datasets();
+    let mut fields_iter = staged_fields.into_iter();
 
     'records: for mut staged_record in staged {
+        let record_fields = fields_iter.next().flatten();
         if let Err(answer) = run_settings_hooks(
             target,
             &CrawlHookStage::BeforeRecordCommit,
@@ -110,15 +113,19 @@ pub(super) async fn passed(target: HookTarget<'_>, handled: CrawlRequestHandled)
             match staged_record.try_map_data(|dataset, data| {
                 datasets.check_hook_record(dataset, data, &hook_name, work)
             }) {
-                Ok(valid) => kept.push(valid),
+                Ok(valid) => {
+                    kept.push(valid);
+                    kept_fields.push(record_fields);
+                }
                 Err(rejection) => checked.record_rejection(rejection),
             }
         } else {
             kept.push(staged_record);
+            kept_fields.push(record_fields);
         }
     }
 
-    checked.restore_staged(kept);
+    pushed.restore_staged_with_fields(kept, kept_fields);
     target.lease.put_back(pushed);
     ended.unwrap_or(Answer::Handled(handled))
 }

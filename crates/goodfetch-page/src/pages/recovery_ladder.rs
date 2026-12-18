@@ -756,6 +756,14 @@ impl Pages {
         loader: Option<String>,
         read_encoding: bool,
     ) -> Result<Navigated, RejudgeError> {
+        super::record_navigation_observation(
+            page,
+            loader.as_deref().or_else(|| {
+                Some(crate::page_events::PageEvents::loader_of(
+                    &response.request_id,
+                ))
+            }),
+        );
         let judging = arrival::judging(page, page_id, destination, self.blocks.as_ref());
         let super::DetectedNavigation {
             block,

@@ -678,6 +678,14 @@ trait Erased: Send + Sync {
         now: SystemTime,
     ) -> rusqlite::Result<(Option<SystemTime>, Option<Turn>)>;
 
+    fn recorded_ending(
+        &self,
+        transaction: &Connection,
+        key: &str,
+        ending: Ending,
+        now: SystemTime,
+    ) -> rusqlite::Result<Option<SystemTime>>;
+
     /// `take`, whose rule this is, in memory.
     fn taken_in_memory(
         &self,
@@ -694,6 +702,15 @@ trait Erased: Send + Sync {
         ending: Ending,
         now: SystemTime,
     ) -> (Option<SystemTime>, Option<Turn>);
+
+    fn recorded_ending_in_memory(
+        &self,
+        store: &memory::Store,
+        tables: &mut MemoryTables,
+        key: &str,
+        ending: Ending,
+        now: SystemTime,
+    ) -> Option<SystemTime>;
 
     /// [`KeyState::DELEGATES`] of its state.
     fn delegates(&self) -> bool;
@@ -800,6 +817,16 @@ impl<R: PermitRule> Erased for R {
         given_back_in(transaction, permit, self, ending, now)
     }
 
+    fn recorded_ending(
+        &self,
+        transaction: &Connection,
+        key: &str,
+        ending: Ending,
+        now: SystemTime,
+    ) -> rusqlite::Result<Option<SystemTime>> {
+        recorded_ending_in(transaction, key, self, ending, now)
+    }
+
     fn taken_in_memory(
         &self,
         store: &mut memory::Store,
@@ -825,6 +852,17 @@ impl<R: PermitRule> Erased for R {
         now: SystemTime,
     ) -> (Option<SystemTime>, Option<Turn>) {
         store.given_back(tables, permit, self, ending, now)
+    }
+
+    fn recorded_ending_in_memory(
+        &self,
+        store: &memory::Store,
+        tables: &mut MemoryTables,
+        key: &str,
+        ending: Ending,
+        now: SystemTime,
+    ) -> Option<SystemTime> {
+        store.record_ending(tables, key, self, ending, now)
     }
 
     fn delegates(&self) -> bool {
@@ -1668,6 +1706,35 @@ impl Politeness {
         Ok(ready_at)
     }
 
+    /// Records `ending` on `key` at `now` under `rule` without returning a
+    /// Permit or decrementing `in_flight` (ADR 0053; #4851), so every sharing
+    /// Run observes a redirected or rewritten answering domain's 429 or
+    /// backoff. Answers when `key` may go again, if later than `now`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Politeness::give_back`].
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future does not withdraw a queued write.
+    pub async fn record_ending(
+        &self,
+        key: &str,
+        rule: SharedRule,
+        ending: Ending,
+        now: SystemTime,
+    ) -> Result<Option<SystemTime>, PolitenessError> {
+        if let PolitenessKind::Store(store) = &self.0.kind {
+            return store.record_ending(key.to_owned(), rule, ending, now).await;
+        }
+        let key = key.to_owned();
+        self.run(move |backend, context| {
+            record_ending_in(backend, context, &key, &rule, ending, now)
+        })
+        .await
+    }
+
     /// Withdraws `holder` as a waiter of every key, as its Run stops at
     /// `now`, and gives back the Delegations no running Run of the engine
     /// took a Permit of, waking the waiters whose turn came.
@@ -2347,6 +2414,21 @@ impl OwnPoliteness {
         ready_at
     }
 
+    /// Records `ending` on `key` at `now` without returning a Permit or
+    /// decrementing `in_flight` (ADR 0053; #4851).
+    pub fn record_ending(
+        &mut self,
+        key: &str,
+        rule: &SharedRule,
+        ending: Ending,
+        now: SystemTime,
+    ) -> Option<SystemTime> {
+        self.drain();
+        let (store, tables) = memory_of(&mut self.backend);
+        rule.0
+            .recorded_ending_in_memory(store, tables, key, ending, now)
+    }
+
     /// Withdraws `holder` as a waiter of every key, as its Run stops.
     pub fn stop_waiting(&mut self, holder: &Holder) {
         self.drain();
@@ -2570,6 +2652,38 @@ fn given_back_in<R: PermitRule>(
         .and_then(|mut cached| cached.query_row([&permit.key], |row| row.get(0)))?;
     let turn = next_turn(transaction, &permit.key, generation, now)?;
     Ok((ready_at, turn))
+}
+
+fn record_ending_in(
+    backend: &mut Backend,
+    context: &Context,
+    key: &str,
+    rule: &SharedRule,
+    ending: Ending,
+    now: SystemTime,
+) -> Result<Option<SystemTime>, PolitenessError> {
+    match backend {
+        Backend::File(file) => file.record_ending(context, key, rule, ending, now),
+        Backend::Memory(store, tables) => Ok(rule
+            .0
+            .recorded_ending_in_memory(store, tables, key, ending, now)),
+    }
+}
+
+/// Applies `ending` to `key`'s rule state in the file without deleting a
+/// Permit row or decrementing `in_flight`.
+fn recorded_ending_in<R: PermitRule>(
+    transaction: &Connection,
+    key: &str,
+    rule: &R,
+    ending: Ending,
+    now: SystemTime,
+) -> rusqlite::Result<Option<SystemTime>> {
+    let others = in_flight(transaction, key)?;
+    let mut state = R::State::load(transaction, key, rule.reads(Step::GiveBack))?;
+    let (ready_at, writes) = rule.ended(&mut state, others, ending, now);
+    state.save(transaction, key, &writes)?;
+    Ok(ready_at)
 }
 
 #[cfg(test)]

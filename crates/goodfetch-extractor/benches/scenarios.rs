@@ -124,6 +124,7 @@ fn every_format() -> FormatsRequest {
         metadata: Some(Asked),
         contacts: Some(Asked),
         passages: None,
+        ..FormatsRequest::default()
     }
 }
 

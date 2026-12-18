@@ -1089,6 +1089,15 @@ exports[`@goodfetch/collie-mastra > snapshots the converted Mastra tools per pro
       "readOnlyHint": false,
     },
     {
+      "description": "Converts caller-supplied Base64 bytes (HTML or PDF) offline into text, Markdown, fields, or per-page/layout views with zero network, browser, Run, or persistence.",
+      "destructiveHint": false,
+      "hasObjectSchema": true,
+      "id": "document_convert",
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+    },
+    {
       "description": "Says which Product the engine runs as, its Product version and major, and the protocol version it speaks.",
       "destructiveHint": false,
       "hasObjectSchema": true,

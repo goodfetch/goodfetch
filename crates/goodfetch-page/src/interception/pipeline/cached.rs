@@ -55,6 +55,13 @@ const CONTENT_ENCODING: &str = "content-encoding";
 /// The response headers a body served decoded no longer matches.
 const DECODED_AWAY: [&str; 2] = [CONTENT_ENCODING, "content-length"];
 
+/// Main-frame cache-hit and observation metadata applied before `fulfill_whole`
+/// delivers a stored or recorded response to the browser (ADR 0123).
+pub(super) struct ServedNavigation {
+    cache_hit: bool,
+    observation: super::super::NavigationObservation,
+}
+
 /// A request sent on to the network whose response the cache may store,
 /// or answers once a 304 revalidated its stale entry.
 pub(super) struct Storing {
@@ -168,11 +175,18 @@ impl PageContext {
         hit: goodfetch_engine::response_cache::Hit,
     ) -> bool {
         let (status, fetched_at, run_id) = (hit.head.status, hit.fetched_at, hit.run_id);
-        let served = self.serve(held, hit.head, &hit.body).await;
+        let served = self
+            .serve_with_observation(
+                held,
+                hit.head,
+                &hit.body,
+                Some(ServedNavigation {
+                    cache_hit: true,
+                    observation: super::super::NavigationObservation::At(fetched_at),
+                }),
+            )
+            .await;
         if served {
-            if held.navigation {
-                self.state.mark_navigation_cache_hit();
-            }
             self.record_cache_hit(
                 held.method(),
                 held.url(),
@@ -185,8 +199,42 @@ impl PageContext {
         served
     }
 
+    async fn serve_recorded(
+        &self,
+        held: &Held,
+        served: &goodfetch_engine::response_cache::Served,
+        recorded_at: Option<std::time::SystemTime>,
+    ) -> Result<bool, CallError> {
+        let observation = recorded_at.map_or(
+            super::super::NavigationObservation::Unknown,
+            super::super::NavigationObservation::At,
+        );
+        if self
+            .serve_with_observation(
+                held,
+                served.head.clone(),
+                &served.body,
+                Some(ServedNavigation {
+                    cache_hit: false,
+                    observation,
+                }),
+            )
+            .await
+        {
+            self.record_recording_provenance(held, served.head.status, recorded_at)
+                .await;
+            return Ok(true);
+        }
+        let error = network_error(held.url(), "net::ERR_CONTENT_DECODING_FAILED");
+        if held.navigation {
+            self.state.leave(error.clone());
+        }
+        self.fail(held.paused.id(), AbortReason::Failed).await;
+        Err(error)
+    }
+
     /// Serves a 304-revalidated cache hit and records its Usage and Provenance.
-    async fn serve_revalidated_hit(
+    pub(super) async fn serve_revalidated_hit(
         &self,
         paused: &PausedRequest,
         method: &str,
@@ -195,12 +243,19 @@ impl PageContext {
     ) -> bool {
         let (status, fetched_at, run_id) = (hit.head.status, hit.fetched_at, hit.run_id);
         let answered = self
-            .answer(paused, method, navigation, hit.head, &hit.body)
+            .answer_with_observation(
+                paused,
+                method,
+                navigation,
+                hit.head,
+                &hit.body,
+                Some(ServedNavigation {
+                    cache_hit: true,
+                    observation: super::super::NavigationObservation::At(fetched_at),
+                }),
+            )
             .await;
         if answered {
-            if navigation {
-                self.state.mark_navigation_cache_hit();
-            }
             self.record_cache_hit(method, paused.url(), status, fetched_at, run_id.as_ref())
                 .await;
         }
@@ -238,15 +293,23 @@ impl PageContext {
         crate::trace::provenance(&self.run.lists.trace, entry).await;
     }
 
-    /// When a fulfilling route answers a main-frame navigation on a replaying
-    /// Run with an HTTP `Date` header, registers that timestamp so the
-    /// document's `Date` starts from it (ADR 0105, issue 801).
+    /// Records the observation timestamp for a route-fulfilled main-frame
+    /// navigation (ADR 0123) and, on a replaying Run with an HTTP `Date`
+    /// header, registers that timestamp so the document's JS `Date` starts
+    /// from it (ADR 0105, issue 801).
     pub(super) async fn note_routed_document_date(
         &self,
         held: &Held,
         fulfillment: &super::Fulfillment,
+        already_fetched: bool,
     ) {
-        if !held.navigation || !self.replays_url(held.url()) {
+        if !held.navigation {
+            return;
+        }
+        let network_id = held.paused.network_id().map(NetworkId::as_str);
+        if !self.replays_url(held.url()) {
+            self.state
+                .note_navigation_observation(network_id, super::super::NavigationObservation::Live);
             return;
         }
         let headers: Vec<(String, String)> = fulfillment
@@ -254,8 +317,20 @@ impl PageContext {
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        let Some(millis) = goodfetch_engine::response_recording::http_date_from_headers(&headers)
-            .and_then(goodfetch_engine::response_recording::system_time_millis)
+        let http_date = goodfetch_engine::response_recording::http_date_from_headers(&headers);
+        if let Some(at) = http_date {
+            self.state.note_navigation_observation(
+                network_id,
+                super::super::NavigationObservation::At(at),
+            );
+        } else if !already_fetched {
+            self.state.note_navigation_observation(
+                network_id,
+                super::super::NavigationObservation::Unknown,
+            );
+        }
+        let Some(millis) =
+            http_date.and_then(goodfetch_engine::response_recording::system_time_millis)
         else {
             return;
         };
@@ -281,6 +356,12 @@ impl PageContext {
         held: &Held,
         command: &mut ContinueRequest,
     ) -> Result<bool, CallError> {
+        if held.navigation {
+            self.state.note_navigation_observation(
+                held.paused.network_id().map(NetworkId::as_str),
+                super::super::NavigationObservation::Live,
+            );
+        }
         let Some(caching) = self.state.caching.clone() else {
             return Ok(false);
         };
@@ -316,19 +397,7 @@ impl PageContext {
             Source::Recorded {
                 served,
                 recorded_at,
-            } => {
-                if self.serve(held, served.head.clone(), &served.body).await {
-                    self.record_recording_provenance(held, served.head.status, recorded_at)
-                        .await;
-                    return Ok(true);
-                }
-                let error = network_error(held.url(), "net::ERR_CONTENT_DECODING_FAILED");
-                if held.navigation {
-                    self.state.leave(error.clone());
-                }
-                self.fail(held.paused.id(), AbortReason::Failed).await;
-                return Err(error);
-            }
+            } => return self.serve_recorded(held, &served, recorded_at).await,
             Source::RecordedCut(served) => {
                 let expected = cdp_response::declared_length(&cdp_response::headers_of_list(
                     &served.head.headers,
@@ -416,6 +485,15 @@ impl PageContext {
                         Some(Routed::Ended),
                     );
                 };
+                if held.navigation {
+                    self.state.note_navigation_observation(
+                        held.paused.network_id().map(NetworkId::as_str),
+                        recorded_at.map_or(
+                            super::super::NavigationObservation::Unknown,
+                            super::super::NavigationObservation::At,
+                        ),
+                    );
+                }
                 let map = header_map(&headers);
                 let decoded = Bytes::from(decoded);
                 let body_base64 = BASE64.encode(&decoded);
@@ -617,11 +695,33 @@ impl PageContext {
     /// it did. A main-frame document is handed to its page as the site's,
     /// and a service worker's request is traced as one it sent.
     pub(super) async fn serve(&self, held: &Held, stored: ResponseHead, body: &[u8]) -> bool {
+        self.serve_with_observation(held, stored, body, None).await
+    }
+
+    /// Answers `held` with `stored` and `body`, recording any main-frame
+    /// cache-hit flag and observation time strictly before `fulfill_whole`
+    /// sends the response to the browser.
+    async fn serve_with_observation(
+        &self,
+        held: &Held,
+        stored: ResponseHead,
+        body: &[u8],
+        nav: Option<ServedNavigation>,
+    ) -> bool {
         let Some((status, headers, decoded)) = self.decoded(held.url(), stored, body) else {
             return false;
         };
         let decoded = Bytes::from(decoded);
         if held.navigation {
+            if let Some(nav) = nav {
+                if nav.cache_hit {
+                    self.state.mark_navigation_cache_hit();
+                }
+                self.state.note_navigation_observation(
+                    held.paused.network_id().map(NetworkId::as_str),
+                    nav.observation,
+                );
+            }
             if let Some(on_document) = &self.state.on_document {
                 on_document.received(held.url(), &self.state.engine_requests);
             }
@@ -638,8 +738,16 @@ impl PageContext {
             status,
             &decoded,
         );
-        self.fulfill_whole(held.paused.id(), status, headers, &decoded)
-            .await;
+        if !self
+            .fulfill_whole(held.paused.id(), status, headers, &decoded)
+            .await
+            && held.navigation
+        {
+            self.state.note_navigation_observation(
+                held.paused.network_id().map(NetworkId::as_str),
+                super::super::NavigationObservation::Live,
+            );
+        }
         self.trace_service_worker(held, None);
         true
     }
@@ -949,20 +1057,31 @@ impl PageContext {
             .is_some()
     }
 
-    /// Answers the paused request `paused` with `head` and `body`: whether
-    /// it did.
-    pub(super) async fn answer(
+    /// Answers `paused` with `head` and `body`, recording any main-frame
+    /// cache-hit flag and observation time strictly before `fulfill_whole`
+    /// sends the response to the browser.
+    pub(super) async fn answer_with_observation(
         &self,
         paused: &PausedRequest,
         method: &str,
         navigation: bool,
         head: ResponseHead,
         body: &[u8],
+        nav: Option<ServedNavigation>,
     ) -> bool {
         let Some((status, headers, decoded)) = self.decoded(paused.url(), head, body) else {
             return false;
         };
         let decoded = Bytes::from(decoded);
+        if navigation && let Some(nav) = nav {
+            if nav.cache_hit {
+                self.state.mark_navigation_cache_hit();
+            }
+            self.state.note_navigation_observation(
+                paused.network_id().map(NetworkId::as_str),
+                nav.observation,
+            );
+        }
         self.stage_fulfilled(
             paused.network_id(),
             navigation,
@@ -971,8 +1090,16 @@ impl PageContext {
             status,
             &decoded,
         );
-        self.fulfill_whole(paused.id(), status, headers, &decoded)
-            .await;
+        if !self
+            .fulfill_whole(paused.id(), status, headers, &decoded)
+            .await
+            && navigation
+        {
+            self.state.note_navigation_observation(
+                paused.network_id().map(NetworkId::as_str),
+                super::super::NavigationObservation::Live,
+            );
+        }
         true
     }
 

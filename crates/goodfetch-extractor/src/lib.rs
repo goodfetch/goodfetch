@@ -13,6 +13,8 @@ mod blocks;
 mod canonical;
 mod character_references;
 mod contacts;
+pub mod convert;
+mod convert_error;
 mod extractor;
 pub mod fields;
 mod formats;
@@ -22,6 +24,7 @@ mod markdown;
 #[cfg(test)]
 mod metamorphic;
 pub mod passages;
+pub mod pdf;
 mod plan;
 mod references;
 mod shadow;
@@ -35,6 +38,7 @@ mod whitespace;
 
 pub use canonical::{canonical_url, is_canonical_link};
 pub use character_references::{decode_attribute_value, decode_text};
+pub use convert::{ConvertError, ConvertInput, convert_bytes};
 pub use extractor::{
     Attempts, BuiltIn, Chosen, DOM_SMOOTHIE_EXTRACTOR_VERSION, Extractor, ExtractorIdentity, Found,
     MainText, TRAFILATURA_EXTRACTOR_VERSION,
@@ -52,6 +56,10 @@ pub use passages::{
     resolve_in_canonical,
     selection::{ESTIMATE_TOKEN_COUNTER, EXACT_TOKEN_COUNTER, count_tokens},
     source_sha256,
+};
+pub use pdf::{
+    PDF_CONTENT_TYPE, ParsedPdf, parse_pdf_document, pdf_convert_result, pdf_page_formats,
+    validate_pdf_convert_formats, validate_pdf_page_formats,
 };
 pub use plan::{Demand, Plan, Product, Reader};
 pub use signature::{page_signature, page_signature_of};

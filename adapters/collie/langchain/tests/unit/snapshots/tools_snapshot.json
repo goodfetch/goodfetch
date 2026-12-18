@@ -846,6 +846,13 @@
       "read_only": false
     },
     {
+      "description": "Converts caller-supplied Base64 bytes (HTML or PDF) offline into text, Markdown, fields, or per-page/layout views with zero network, browser, Run, or persistence.",
+      "has_object_schema": true,
+      "name": "document_convert",
+      "operation_class": "read",
+      "read_only": true
+    },
+    {
       "description": "Says which Product the engine runs as, its Product version and major, and the protocol version it speaks.",
       "has_object_schema": true,
       "name": "engine_info",

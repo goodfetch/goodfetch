@@ -1451,3 +1451,673 @@ fn apply_tightened_caps_is_cancel_safe_across_lazy_politeness_open() {
         shared_owner.stop().await;
     });
 }
+
+/// Hop-0 `release_lead_permit` frees the lead domain's shared Permit before
+/// hop 1 admits its target domain, breaking AB-BA redirect deadlocks at
+/// concurrency 1 while `ended` later cleans up without double-releasing (#4851).
+#[test]
+fn release_lead_permit_avoids_abba_redirect_deadlock_at_concurrency_one() {
+    on_the_runtime(async |owner| {
+        let politeness = Politeness::in_memory(&PolitenessOptions::default(), owner).unwrap();
+        let rule = SharedRule::new(BackOffRule);
+        let settings = resolve(&Layers::default(), Product::Foxhound, Product::Foxhound).unwrap();
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH + Duration::from_hours(500_000));
+
+        let holder_a = Holder {
+            run_id: "run-a".to_owned(),
+            epoch: 1,
+            run_folder: "run-a".into(),
+            delegates: false,
+        };
+        let gate_a = RecordingGate {
+            waiting: [("req-a", "a.test")].into_iter().collect(),
+            rule: rule.clone(),
+            ended_calls: Arc::default(),
+            recorded_endings: Arc::default(),
+        };
+        let mut run_a = Admission::new(Box::new(gate_a), &settings).sharing(
+            (politeness.clone(), None),
+            holder_a.clone(),
+            clock,
+            &settings,
+        );
+        let holder_b = Holder {
+            run_id: "run-b".to_owned(),
+            epoch: 1,
+            run_folder: "run-b".into(),
+            delegates: false,
+        };
+        let gate_b = RecordingGate {
+            waiting: [("req-b", "b.test")].into_iter().collect(),
+            rule: rule.clone(),
+            ended_calls: Arc::default(),
+            recorded_endings: Arc::default(),
+        };
+        let mut run_b = Admission::new(Box::new(gate_b), &settings).sharing(
+            (politeness.clone(), None),
+            holder_b.clone(),
+            clock,
+            &settings,
+        );
+
+        let now = Instant::now();
+        let wall = clock.wall();
+        let lead_a = run_a.admit(now).await.unwrap();
+        let lead_b = run_b.admit(now).await.unwrap();
+        assert_eq!(lead_a.key, "a.test");
+        assert_eq!(lead_b.key, "b.test");
+
+        // Before releasing lead permits, cross-domain hops cannot proceed at concurrency 1.
+        assert!(matches!(
+            politeness
+                .take("b.test", &holder_a, rule.clone(), wall)
+                .await
+                .unwrap(),
+            Taken::Wait(None)
+        ));
+        assert!(matches!(
+            politeness
+                .take("a.test", &holder_b, rule.clone(), wall)
+                .await
+                .unwrap(),
+            Taken::Wait(None)
+        ));
+
+        // Hop 0 redirects release each lead permit while keeping the request's gate slot.
+        run_a.release_lead_permit(&lead_a.id, "a.test").await;
+        run_b.release_lead_permit(&lead_b.id, "b.test").await;
+
+        // Now both cross-domain hops acquire permits immediately with zero deadlock.
+        let Taken::Granted(hop_a) = politeness
+            .take("b.test", &holder_a, rule.clone(), wall)
+            .await
+            .unwrap()
+        else {
+            panic!("hop a->b must acquire b.test after b released its lead permit");
+        };
+        let Taken::Granted(hop_b) = politeness
+            .take("a.test", &holder_b, rule.clone(), wall)
+            .await
+            .unwrap()
+        else {
+            panic!("hop b->a must acquire a.test after a released its lead permit");
+        };
+
+        // Ending the lead requests after lead-permit release must not double-decrement in_flight.
+        run_a
+            .ended(&lead_a.id, "a.test", Some("b.test"), now, Ended::Done)
+            .await;
+        run_b
+            .ended(&lead_b.id, "b.test", Some("a.test"), now, Ended::Done)
+            .await;
+        // Hop permits are still held, so a third request on b.test must still see Busy.
+        assert!(matches!(
+            politeness
+                .take("b.test", &holder_a, rule.clone(), wall)
+                .await
+                .unwrap(),
+            Taken::Wait(None)
+        ));
+
+        let _ = politeness
+            .give_back(hop_a, rule.clone(), Ending::Done, wall)
+            .await;
+        let _ = politeness.give_back(hop_b, rule, Ending::Done, wall).await;
+        run_a.close().await;
+        run_b.close().await;
+    });
+}
+
+/// A 429 + `Retry-After` on a redirected answering domain records the shared
+/// hold on `target.test` across sharing Runs via `record_ending` without
+/// double-releasing `target.test`'s `in_flight` count (#4851).
+#[test]
+fn answering_domain_429_and_retry_after_shared_across_runs_without_double_release() {
+    #[derive(Clone, Debug, Default)]
+    struct HoldState {
+        until: Option<SystemTime>,
+    }
+    impl KeyState for HoldState {
+        type Key = str;
+        type Reads = ();
+        type Writes = ();
+
+        fn load(_: &Connection, _: &str, (): ()) -> rusqlite::Result<Self> {
+            Ok(Self::default())
+        }
+
+        fn save(&self, _: &Connection, _: &str, (): &()) -> rusqlite::Result<()> {
+            Ok(())
+        }
+
+        fn load_from(tables: &MemoryTables, key: &str, (): ()) -> Self {
+            let until = tables
+                .get::<std::collections::BTreeMap<String, SystemTime>>()
+                .and_then(|map| map.get(key).copied());
+            Self { until }
+        }
+
+        fn save_to(&self, tables: &mut MemoryTables, key: &str, (): &()) {
+            let map = tables.get_mut::<std::collections::BTreeMap<String, SystemTime>>();
+            if let Some(until) = self.until {
+                map.insert(key.to_owned(), until);
+            }
+        }
+    }
+    struct HoldRule;
+    impl PermitRule for HoldRule {
+        type State = HoldState;
+        fn reads(&self, _: Step) {}
+        fn concurrency(&self) -> Option<u64> {
+            Some(1)
+        }
+        fn admit(&self, state: &HoldState, in_flight: u64, now: SystemTime) -> Verdict {
+            if let Some(until) = state.until
+                && until > now
+            {
+                return Verdict::Until(until, Hold::BackOff);
+            }
+            if in_flight >= 1 {
+                Verdict::Busy
+            } else {
+                Verdict::Go
+            }
+        }
+        fn started(&self, _: &mut HoldState, _: SystemTime) {}
+        fn ended(
+            &self,
+            state: &mut HoldState,
+            _: u64,
+            ending: Ending,
+            _: SystemTime,
+        ) -> (Option<SystemTime>, ()) {
+            if let Ending::TooManyRequests(Some(until)) = ending {
+                state.until = Some(until);
+                (Some(until), ())
+            } else {
+                (None, ())
+            }
+        }
+    }
+
+    on_the_runtime(async |owner| {
+        let politeness = Politeness::in_memory(&PolitenessOptions::default(), owner).unwrap();
+        let rule = SharedRule::new(HoldRule);
+        let settings = resolve(&Layers::default(), Product::Foxhound, Product::Foxhound).unwrap();
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_hours(500_000);
+        let clock = Clock::paused(wall);
+
+        let ended_calls = Arc::new(Mutex::new(Vec::new()));
+        let recorded_endings = Arc::new(Mutex::new(Vec::new()));
+        let gate_1 = RecordingGate {
+            waiting: [("r1", "origin.test")].into_iter().collect(),
+            rule: rule.clone(),
+            ended_calls: Arc::clone(&ended_calls),
+            recorded_endings: Arc::clone(&recorded_endings),
+        };
+        let mut run_1 = Admission::new(Box::new(gate_1), &settings).sharing(
+            (politeness.clone(), None),
+            Holder {
+                run_id: "run-1".to_owned(),
+                epoch: 1,
+                run_folder: "run-1".into(),
+                delegates: false,
+            },
+            clock,
+            &settings,
+        );
+        let holder_2 = Holder {
+            run_id: "run-2".to_owned(),
+            epoch: 1,
+            run_folder: "run-2".into(),
+            delegates: false,
+        };
+        let gate_2 = RecordingGate {
+            waiting: [("r2", "target.test")].into_iter().collect(),
+            rule: rule.clone(),
+            ended_calls: Arc::default(),
+            recorded_endings: Arc::default(),
+        };
+        let mut run_2 = Admission::new(Box::new(gate_2), &settings).sharing(
+            (politeness.clone(), None),
+            holder_2.clone(),
+            clock,
+            &settings,
+        );
+
+        let now = Instant::now();
+        let lead = run_1.admit(now).await.unwrap();
+        // Redirect released lead permit on origin.test before hop 1 on target.test finished.
+        run_1.release_lead_permit(&lead.id, "origin.test").await;
+        run_1
+            .ended(
+                &lead.id,
+                "origin.test",
+                Some("target.test"),
+                now,
+                Ended::TooManyRequests(Some(now + Duration::from_mins(1))),
+            )
+            .await;
+
+        assert_eq!(*ended_calls.lock(), vec![("origin.test".to_owned(), false)]);
+        assert_eq!(
+            *recorded_endings.lock(),
+            vec![("target.test".to_owned(), true)]
+        );
+
+        // Sharing Run 2 trying to admit target.test observes the 60s hold.
+        let taken = politeness
+            .take("target.test", &holder_2, rule, wall)
+            .await
+            .unwrap();
+        assert!(
+            matches!(taken, Taken::Wait(Some((until, Hold::BackOff))) if until == wall + Duration::from_mins(1)),
+            "sharing run must observe target.test 60s hold, got {taken:?}"
+        );
+
+        run_1.close().await;
+        run_2.close().await;
+    });
+}
+
+/// Under `politeness.sharing: "run"` (`OwnPoliteness`, `concurrency: 1`), when
+/// a redirected request releases its lead Permit and later settles `Ended::Done`
+/// on the same domain, a waiter parked in `Held::Concurrency` wakes immediately
+/// at `now` instead of stalling for `reclaim_check` (Spec #4754 / #4851).
+#[test]
+fn own_politeness_release_lead_permit_same_domain_done_wakes_waiter_immediately() {
+    use std::collections::{BTreeMap, VecDeque};
+
+    use goodfetch_protocol::settings::SettingsLayer;
+    use serde_json::json;
+
+    use crate::politeness::PolitenessOptions;
+    use crate::settings::Values;
+
+    let read = |value: serde_json::Value| {
+        let map = value.as_object().unwrap().clone();
+        Values::read(SettingsLayer::Run, &map, Product::Collie).unwrap()
+    };
+    let cap_one = resolve(
+        &Layers {
+            run: read(json!({ "politeness": { "proxy": { "concurrency": 1 } } })),
+            ..Layers::default()
+        },
+        Product::Collie,
+        Product::Collie,
+    )
+    .unwrap();
+
+    on_the_runtime(async |_owner| {
+        let (politeness, own) = Politeness::own(&PolitenessOptions::default());
+        let holder = Holder {
+            run_id: "run-own".to_owned(),
+            epoch: 1,
+            run_folder: std::path::PathBuf::new(),
+            delegates: false,
+        };
+        let gate = DynamicGate {
+            waiting: VecDeque::from([("a1", "a.test"), ("a2", "a.test")]),
+            held: BTreeMap::new(),
+        };
+        let mut admission = Admission::new(Box::new(gate), &cap_one).sharing(
+            (politeness.clone(), Some(own)),
+            holder.clone(),
+            Clock::system(),
+            &cap_one,
+        );
+        let now = Instant::now();
+        // a1 takes the sole lead permit on a.test.
+        let a1 = admission.admit(now).await.expect("a1 admits");
+        // Hop 0 redirect releases a1's lead permit.
+        admission.release_lead_permit(&a1.id, "a.test").await;
+        // Hop 1 acquires a direct permit on a.test (simulating ChainGate taking
+        // the same-domain hop permit while a1 is still in flight), while the
+        // driver serves `OwnPoliteness` beside it.
+        let hop_rule = SharedRule::new(ConfigurableRule(Some(1)));
+        let take_hop = politeness.take("a.test", &holder, hop_rule.clone(), SystemTime::UNIX_EPOCH);
+        tokio::pin!(take_hop);
+        let taken = loop {
+            tokio::select! {
+                res = &mut take_hop => break res.unwrap(),
+                () = admission.serve_politeness() => {}
+            }
+        };
+        let Taken::Granted(hop_permit) = taken else {
+            panic!("hop 1 must take a.test permit after lead permit release");
+        };
+        // While hop 1 holds the permit, a2 tries to admit and gets parked in
+        // `self.gate.hold("a.test", now + reclaim_check, Held::Concurrency)`.
+        assert!(
+            admission.admit(now).await.is_none(),
+            "a2 must be held while hop 1 holds the permit"
+        );
+        assert!(
+            admission.ready_at(now).is_some_and(|at| at > now),
+            "a2 must be parked past now while hop 1 holds the permit"
+        );
+        // Hop 1 finishes and returns its permit (OwnPoliteness emits no wake).
+        let give_back_hop =
+            politeness.give_back(hop_permit, hop_rule, Ending::Done, SystemTime::UNIX_EPOCH);
+        tokio::pin!(give_back_hop);
+        let _ = loop {
+            tokio::select! {
+                res = &mut give_back_hop => break res.unwrap(),
+                () = admission.serve_politeness() => {}
+            }
+        };
+        // a1 settles Ended::Done (with lead permit already released): Admission
+        // must wake a.test so a2 becomes ready immediately at `now`.
+        admission
+            .ended(&a1.id, "a.test", Some("a.test"), now, Ended::Done)
+            .await;
+        assert_eq!(
+            admission.ready_at(now),
+            Some(now),
+            "a2 must wake immediately at now after same-domain Ended::Done"
+        );
+        let a2 = admission
+            .admit(now)
+            .await
+            .expect("a2 must admit immediately at now");
+        assert_eq!(a2.id, "a2");
+        admission.close().await;
+    });
+}
+
+/// Extreme `Retry-After` deadlines passed to `Admission::ended` saturate rather
+/// than panicking on `SystemTime + Duration` or `Instant + Duration` overflow.
+#[test]
+fn ended_saturates_extreme_retry_after_without_panicking() {
+    on_the_runtime(async |owner| {
+        let politeness = Politeness::in_memory(&PolitenessOptions::default(), owner).unwrap();
+        let settings = resolve(&Layers::default(), Product::Foxhound, Product::Foxhound).unwrap();
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_hours(500_000);
+        let clock = Clock::paused(wall);
+        let gate = DynamicGate {
+            waiting: [("r1", "a.test")].into_iter().collect(),
+            held: std::collections::BTreeMap::new(),
+        };
+        let mut admission = Admission::new(Box::new(gate), &settings).sharing(
+            (politeness, None),
+            Holder {
+                run_id: "run-extreme".to_owned(),
+                epoch: 1,
+                run_folder: "run-extreme".into(),
+                delegates: false,
+            },
+            clock,
+            &settings,
+        );
+        let now = Instant::now();
+        let far = crate::retry_after::saturating_add_instant(now, Duration::MAX);
+        admission
+            .ended("r1", "a.test", None, now, Ended::TooManyRequests(Some(far)))
+            .await;
+        admission.close().await;
+    });
+}
+
+/// Under `politeness.sharing: "run"` (`OwnPoliteness`, `concurrency: 1`), when
+/// `a1` on `a.test` redirects to `b.test` (`release_lead_permit("a1", "a.test")`),
+/// queued `b1` on `b.test` hits `Taken::Wait(None)` (parked in `shared.waiting`
+/// and `Held::Concurrency`), and `a1` later settles `Ended::Done` on `b.test`,
+/// `b1` wakes immediately at `now` without waiting for `reclaim_check`
+/// (Spec #4754 / #4851).
+#[test]
+fn own_politeness_release_lead_permit_cross_domain_done_wakes_target_waiter_immediately() {
+    use std::collections::{BTreeMap, VecDeque};
+
+    use goodfetch_protocol::settings::SettingsLayer;
+    use serde_json::json;
+
+    use crate::politeness::PolitenessOptions;
+    use crate::settings::Values;
+
+    let read = |value: serde_json::Value| {
+        let map = value.as_object().unwrap().clone();
+        Values::read(SettingsLayer::Run, &map, Product::Collie).unwrap()
+    };
+    let cap_one = resolve(
+        &Layers {
+            run: read(json!({ "politeness": { "proxy": { "concurrency": 1 } } })),
+            ..Layers::default()
+        },
+        Product::Collie,
+        Product::Collie,
+    )
+    .unwrap();
+
+    on_the_runtime(async |_owner| {
+        let (politeness, own) = Politeness::own(&PolitenessOptions::default());
+        let holder = Holder {
+            run_id: "run-own-cross".to_owned(),
+            epoch: 1,
+            run_folder: std::path::PathBuf::new(),
+            delegates: false,
+        };
+        let gate = DynamicGate {
+            waiting: VecDeque::from([("a1", "a.test"), ("b1", "b.test")]),
+            held: BTreeMap::new(),
+        };
+        let mut admission = Admission::new(Box::new(gate), &cap_one).sharing(
+            (politeness.clone(), Some(own)),
+            holder.clone(),
+            Clock::system(),
+            &cap_one,
+        );
+        let now = Instant::now();
+        // a1 takes the sole lead permit on a.test.
+        let a1 = admission.admit(now).await.expect("a1 admits");
+        // Redirect from a.test -> b.test releases a1's lead permit on a.test.
+        admission.release_lead_permit(&a1.id, "a.test").await;
+        // Hop 1 acquires a direct permit on b.test while a1 is still in flight.
+        let hop_rule = SharedRule::new(ConfigurableRule(Some(1)));
+        let take_hop = politeness.take("b.test", &holder, hop_rule.clone(), SystemTime::UNIX_EPOCH);
+        tokio::pin!(take_hop);
+        let taken = loop {
+            tokio::select! {
+                res = &mut take_hop => break res.unwrap(),
+                () = admission.serve_politeness() => {}
+            }
+        };
+        let Taken::Granted(hop_permit) = taken else {
+            panic!("hop 1 must take b.test permit");
+        };
+        // While hop 1 holds b.test's sole permit, b1 tries to admit and gets
+        // parked in `shared.waiting` + `Held::Concurrency`.
+        assert!(
+            admission.admit(now).await.is_none(),
+            "b1 must be held while hop 1 holds b.test permit"
+        );
+        assert!(
+            admission.ready_at(now).is_some_and(|at| at > now),
+            "b1 must be parked past now while hop 1 holds b.test permit"
+        );
+        // Hop 1 finishes and returns its b.test permit (OwnPoliteness emits no wake).
+        let give_back_hop =
+            politeness.give_back(hop_permit, hop_rule, Ending::Done, SystemTime::UNIX_EPOCH);
+        tokio::pin!(give_back_hop);
+        let _ = loop {
+            tokio::select! {
+                res = &mut give_back_hop => break res.unwrap(),
+                () = admission.serve_politeness() => {}
+            }
+        };
+        // a1 settles Ended::Done with effective_key = Some("b.test"): Admission
+        // must wake b.test immediately at `now`.
+        admission
+            .ended(&a1.id, "a.test", Some("b.test"), now, Ended::Done)
+            .await;
+        assert_eq!(
+            admission.ready_at(now),
+            Some(now),
+            "b1 must wake immediately at now after cross-domain Ended::Done"
+        );
+        let b1 = admission
+            .admit(now)
+            .await
+            .expect("b1 must admit immediately at now");
+        assert_eq!(b1.id, "b1");
+        admission.close().await;
+    });
+}
+
+/// Far-future `Taken::Wait(Some((until, Hold::BackOff)))` returned by shared
+/// Politeness saturates cleanly in `Admission::admit`, `Admission::permit`,
+/// and `SecondCopies::take` without panicking on `Instant` overflow (#4851).
+#[test]
+fn far_future_taken_wait_saturates_in_admit_permit_and_second_copies() {
+    use std::collections::{BTreeMap, VecDeque};
+
+    struct FarFutureRule(SystemTime);
+    impl PermitRule for FarFutureRule {
+        type State = Stateless;
+        fn reads(&self, _: Step) {}
+        fn concurrency(&self) -> Option<u64> {
+            Some(1)
+        }
+        fn admit(&self, _: &Stateless, _: u64, _: SystemTime) -> Verdict {
+            Verdict::Until(self.0, Hold::BackOff)
+        }
+        fn started(&self, _: &mut Stateless, _: SystemTime) {}
+        fn ended(
+            &self,
+            _: &mut Stateless,
+            _: u64,
+            _: Ending,
+            _: SystemTime,
+        ) -> (Option<SystemTime>, ()) {
+            (None, ())
+        }
+    }
+    struct FixedRuleGate {
+        waiting: VecDeque<(&'static str, &'static str)>,
+        held: BTreeMap<String, Instant>,
+        rule: SharedRule,
+    }
+    impl Gate for FixedRuleGate {
+        fn key(&self, url: &str) -> String {
+            url.to_owned()
+        }
+        fn keys(&self) -> Keys {
+            Keys::new(ToOwned::to_owned)
+        }
+        fn bound(&self) -> usize {
+            4
+        }
+        fn enqueue(&mut self, _: Waiting) -> bool {
+            false
+        }
+        fn ready_at(&self, now: Instant) -> Option<Instant> {
+            let (_, key) = self.waiting.front()?;
+            Some(self.held.get(*key).copied().map_or(now, |at| at.max(now)))
+        }
+        fn admit(&mut self, now: Instant) -> Option<Admitted> {
+            let &(id, key) = self.waiting.front()?;
+            if self.held.get(key).is_some_and(|&at| at > now) {
+                return None;
+            }
+            self.waiting.pop_front();
+            Some(Admitted {
+                id: id.to_owned(),
+                key: key.to_owned(),
+                drained: self.waiting.is_empty(),
+                refused_until: None,
+            })
+        }
+        fn next_key(&self, now: Instant) -> Option<String> {
+            let (_, key) = self.waiting.front()?;
+            if self.held.get(*key).is_some_and(|&at| at > now) {
+                return None;
+            }
+            Some((*key).to_owned())
+        }
+        fn waiting_under(&self, key: &str) -> usize {
+            self.waiting.iter().filter(|(_, k)| *k == key).count()
+        }
+        fn hold(&mut self, key: &str, until: Instant, _: Held) {
+            self.held.insert(key.to_owned(), until);
+        }
+        fn wake(&mut self, key: &str) {
+            self.held.remove(key);
+        }
+        fn rule(&self, _: &Resolved) -> Option<SharedRule> {
+            Some(self.rule.clone())
+        }
+        fn ended(&mut self, _: &str, _: Instant, _: Ended) {}
+        fn journal(&mut self, _: SystemTime, _: Instant) -> Option<Journal> {
+            None
+        }
+    }
+
+    let far_wall = SystemTime::UNIX_EPOCH + Duration::from_secs(u64::MAX / 2);
+    let rule = SharedRule::new(FarFutureRule(far_wall));
+
+    on_the_runtime(async |owner| {
+        let politeness = Politeness::in_memory(&PolitenessOptions::default(), owner).unwrap();
+        let settings = resolve(&Layers::default(), Product::Foxhound, Product::Foxhound).unwrap();
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_hours(500_000);
+        let clock = Clock::paused(wall);
+        let holder = Holder {
+            run_id: "run-far-wait".to_owned(),
+            epoch: 1,
+            run_folder: "run-far-wait".into(),
+            delegates: false,
+        };
+        let now = Instant::now();
+
+        // 1. Admission::admit saturates without panicking.
+        let gate_admit = FixedRuleGate {
+            waiting: VecDeque::from([("r1", "far.test")]),
+            held: BTreeMap::new(),
+            rule: rule.clone(),
+        };
+        let mut admit_run = Admission::new(Box::new(gate_admit), &settings).sharing(
+            (politeness.clone(), None),
+            holder.clone(),
+            clock,
+            &settings,
+        );
+        assert!(admit_run.admit(now).await.is_none());
+        assert!(admit_run.ready_at(now).is_some_and(|at| at > now));
+        admit_run.close().await;
+
+        // 2. Admission::permit saturates without panicking.
+        let gate_permit = FixedRuleGate {
+            waiting: VecDeque::from([("r2", "far.test")]),
+            held: BTreeMap::new(),
+            rule: rule.clone(),
+        };
+        let mut permit_run = Admission::new(Box::new(gate_permit), &settings).sharing(
+            (politeness.clone(), None),
+            holder.clone(),
+            clock,
+            &settings,
+        );
+        permit_run.permit_after_hooks();
+        let admitted = permit_run.admit(now).await.expect("r2 admits before hooks");
+        let answer = permit_run.permit(&admitted.id, &admitted.key, now).await;
+        assert!(
+            matches!(answer, PermitAnswer::Wait { until, wakes: None } if until > now),
+            "expected saturated PermitAnswer::Wait, got {answer:?}"
+        );
+        permit_run.close().await;
+
+        // 3. SecondCopies::take saturates without panicking.
+        let second = SecondCopies {
+            shared: Some(BesideShared {
+                politeness,
+                holder,
+                rule,
+                clock,
+            }),
+            rate: Arc::new(Mutex::new(None)),
+        };
+        let room = second.take("far.test", now).await;
+        assert!(
+            matches!(room, Room::Until(until) if until > now),
+            "expected saturated Room::Until, got {room:?}"
+        );
+    });
+}

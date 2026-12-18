@@ -917,6 +917,21 @@ pub const CRAWL_RETRY_ENGINE_PANICKED: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
+/// `crawl.retry.rate_limit` (ADR 0118; Spec #4754).
+pub const CRAWL_RETRY_RATE_LIMIT: Setting = Setting {
+    name: "crawl.retry.rate_limit",
+    description: "Retry a plain document GET once when blocked on a live site 429: `false`.",
+    kind: ValueKind::Boolean,
+    default: no,
+    clearable: false,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// `crawl.handler.concurrency` (ADR 0093).
 pub const CRAWL_HANDLER_CONCURRENCY: Setting = Setting {
     name: "crawl.handler.concurrency",
@@ -1307,6 +1322,7 @@ pub const ENTRIES: Entries = Entries {
         CRAWL_RETRY_MAX,
         CRAWL_RETRY_HANDLER_FAILED,
         CRAWL_RETRY_ENGINE_PANICKED,
+        CRAWL_RETRY_RATE_LIMIT,
         CRAWL_MAX_STAGED_ENQUEUES,
         CRAWL_HANDLER_CONCURRENCY,
         CRAWL_DOMAIN_KEYS,

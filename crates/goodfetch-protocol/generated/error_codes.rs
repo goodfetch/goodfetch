@@ -229,6 +229,23 @@ impl ErrorCode {
     /// Call continuation was refused before execution because continuation is disabled, unconfigured, ineligible for the operation, unbounded, lacks retrieval margin after completion, or cannot isolate callers on this transport.
     pub const CONTINUATION_UNSUPPORTED: Self = ErrorCode::from_static("continuation_unsupported");
 
+    /// `convert_encoding_unresolved`, in the `program` group, not retryable.
+    ///
+    /// Offline conversion bytes had no BOM, forced `encoding`, recognized `Content-Type` charset, or in-body declaration, and are not valid UTF-8. Conversion never guesses or launches a browser. Supply `encoding` explicitly.
+    pub const CONVERT_ENCODING_UNRESOLVED: Self =
+        ErrorCode::from_static("convert_encoding_unresolved");
+
+    /// `convert_format_unsupported`, in the `program` group, not retryable.
+    ///
+    /// The supplied content type is unsupported, the requested output formats are incompatible (such as PDF Markdown combined with HTML), requested local OCR assets are unavailable, or `encoding`/`base_url` is invalid.
+    pub const CONVERT_FORMAT_UNSUPPORTED: Self =
+        ErrorCode::from_static("convert_format_unsupported");
+
+    /// `convert_input_invalid`, in the `program` group, not retryable.
+    ///
+    /// Supplied conversion input could not be decoded or parsed: invalid Base64, unreadable/corrupt document, safety limit exceeded, or invalid field selector.
+    pub const CONVERT_INPUT_INVALID: Self = ErrorCode::from_static("convert_input_invalid");
+
     /// `daemon_draining`, in the `unavailable` group, retryable.
     ///
     /// The foreground Daemon is draining on `SIGTERM`: it takes no run and checkpoints every live run as resumable, then exits. Start or resume the run on the Daemon that replaces it.
@@ -1141,6 +1158,9 @@ impl ErrorCode {
         Self::CONTINUATION_OWNER_LOST,
         Self::CONTINUATION_READ_CANCELLED,
         Self::CONTINUATION_UNSUPPORTED,
+        Self::CONVERT_ENCODING_UNRESOLVED,
+        Self::CONVERT_FORMAT_UNSUPPORTED,
+        Self::CONVERT_INPUT_INVALID,
         Self::DAEMON_DRAINING,
         Self::DAEMON_STOP_UNCONFIRMED,
         Self::DAEMON_UNREACHABLE,

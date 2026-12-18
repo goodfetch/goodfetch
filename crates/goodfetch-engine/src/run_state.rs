@@ -1009,6 +1009,8 @@ pub struct RunState {
     batches: std::sync::Arc<batch::Batches>,
     per_attempt: bool,
     has_batch_threshold: bool,
+    can_prove_durable_batch: bool,
+    durable_proof_wait: std::time::Duration,
     open_batch: std::sync::Arc<OpenBatchTelemetry>,
     memory_budget: u64,
     watching: Watching,
@@ -1021,8 +1023,51 @@ pub struct RunState {
 #[derive(Debug)]
 struct Watched {
     commits: watch::Receiver<u64>,
+    synced_commits: watch::Receiver<u64>,
     failures: watch::Receiver<Option<String>>,
     rolled_back: watch::Receiver<RedoneReport>,
+}
+
+struct BatchProofPolicy {
+    has_batch_threshold: bool,
+    can_prove_durable_batch: bool,
+    durable_proof_wait: std::time::Duration,
+}
+
+impl BatchProofPolicy {
+    fn from_durability(durability: Durability) -> Self {
+        let has_batch_threshold = !durability.per_attempt
+            && !matches!(
+                (durability.pages, durability.interval, durability.bytes),
+                (
+                    BatchThreshold::Never,
+                    BatchThreshold::Never,
+                    BatchThreshold::Never,
+                )
+            );
+        let can_prove_durable_batch =
+            matches!(durability.sync, BatchSync::Each | BatchSync::Interval(_));
+        let batch_iv = match durability.interval {
+            BatchThreshold::At(ms) => std::time::Duration::from_millis(ms.get()),
+            BatchThreshold::Never => std::time::Duration::ZERO,
+        };
+        let sync_iv = durability
+            .sync_interval()
+            .unwrap_or(std::time::Duration::ZERO);
+        let base = batch_iv.saturating_add(sync_iv);
+        let durable_proof_wait = if base.is_zero() {
+            std::time::Duration::from_secs(2)
+        } else {
+            base.saturating_mul(2)
+                .saturating_add(std::time::Duration::from_secs(2))
+                .min(std::time::Duration::from_secs(30))
+        };
+        Self {
+            has_batch_threshold,
+            can_prove_durable_batch,
+            durable_proof_wait,
+        }
+    }
 }
 
 impl RunState {
@@ -1061,6 +1106,7 @@ impl RunState {
             .map_err(|error| sqlite_error(&path, &error))?;
         let (mailbox, jobs) = mpsc::channel(MAILBOX);
         let (committed, commits) = watch::channel(0_u64);
+        let (synced_committed, synced_commits) = watch::channel(0_u64);
         let (failed, failures) = watch::channel(None);
         let (rolled_back_tx, rolled_back) = watch::channel(RedoneReport::default());
         let watching = Watching::default();
@@ -1074,19 +1120,7 @@ impl RunState {
             options.switch_timeout,
         ));
         let open_batch = std::sync::Arc::new(OpenBatchTelemetry::default());
-        let has_batch_threshold = !options.durability.per_attempt
-            && !matches!(
-                (
-                    options.durability.pages,
-                    options.durability.interval,
-                    options.durability.bytes,
-                ),
-                (
-                    BatchThreshold::Never,
-                    BatchThreshold::Never,
-                    BatchThreshold::Never,
-                )
-            );
+        let proof_policy = BatchProofPolicy::from_durability(options.durability);
         let mut writer = Writer {
             connection: WriterConnection {
                 connection,
@@ -1108,6 +1142,7 @@ impl RunState {
             checkpointer,
             signals: Signals {
                 commits: committed,
+                synced_commits: synced_committed,
                 commit_observer: options.commit_observer.clone(),
                 failures: failed,
                 rolled_back: rolled_back_tx,
@@ -1136,13 +1171,16 @@ impl RunState {
             epoch,
             watched: std::sync::Arc::new(Watched {
                 commits,
+                synced_commits,
                 failures,
                 rolled_back,
             }),
             readers,
             batches: std::sync::Arc::new(batch::Batches::new()),
             per_attempt: options.durability.per_attempt,
-            has_batch_threshold,
+            has_batch_threshold: proof_policy.has_batch_threshold,
+            can_prove_durable_batch: proof_policy.can_prove_durable_batch,
+            durable_proof_wait: proof_policy.durable_proof_wait,
             open_batch,
             memory_budget: options.memory_budget,
             watching,
@@ -1235,6 +1273,26 @@ impl RunState {
     /// stops.
     pub fn commits(&self) -> watch::Receiver<u64> {
         self.watched.commits.clone()
+    }
+
+    /// Highest commit counter durably synced to disk (`synced == true`,
+    /// ADR 0118; #4851): never forces a flush and advances only when an
+    /// existing batch or commit syncs.
+    pub fn synced_commits(&self) -> watch::Receiver<u64> {
+        self.watched.synced_commits.clone()
+    }
+
+    /// Whether this writer's `run_state.batch.sync` policy produces durable
+    /// synced batches (`each` or `interval`); `false` under `never` and `off`.
+    pub fn can_prove_durable_batch(&self) -> bool {
+        self.can_prove_durable_batch
+    }
+
+    /// How long a caller awaiting durable proof of an already-staged batch
+    /// waits for the natural commit/sync cycle before treating proof as
+    /// unavailable.
+    pub fn durable_proof_wait(&self) -> std::time::Duration {
+        self.durable_proof_wait
     }
 
     /// Runs `work` in the writer's next commit, grouped with every write
@@ -1780,9 +1838,13 @@ impl Writer {
         let declared = commit_group(
             on,
             &self.path,
-            (self.epoch, marks),
+            CommitGroupMeta {
+                epoch: self.epoch,
+                marks,
+                synced: planned.synced || synced_stop,
+                last,
+            },
             group,
-            last,
             &self.signals,
         )?;
         self.deferral.committed(planned, declared);
@@ -2396,6 +2458,7 @@ where
 /// failure.
 struct Signals {
     commits: watch::Sender<u64>,
+    synced_commits: watch::Sender<u64>,
     commit_observer: Option<std::sync::Arc<watch::Sender<u64>>>,
     failures: watch::Sender<Option<String>>,
     rolled_back: watch::Sender<RedoneReport>,
@@ -2415,21 +2478,28 @@ struct Marks {
     clean: bool,
 }
 
-/// Commits `group` in one transaction under `epoch`, declaring how the
-/// Run's charges reach the file when `marks` say so and clearing its
+#[derive(Clone, Copy)]
+struct CommitGroupMeta {
+    epoch: u64,
+    marks: Marks,
+    synced: bool,
+    last: bool,
+}
+
+/// Commits `group` in one transaction under `meta.epoch`, declaring how the
+/// Run's charges reach the file when `meta.marks` say so and clearing its
 /// "unclean" mark when they say so, counts the commit in
 /// `commits`, then answers each write: all of them with the failure when
 /// the transaction fails or the file holds another epoch, and a full disk or
 /// an I/O error also goes to `failures`. The commit hook counts the commit,
 /// and each other job of its group counts here: a transaction is one job,
 /// whatever group it commits in (ADR 0138's note). Answers, once it
-/// committed, whether it declared what `marks` say.
+/// committed, whether it declared what `meta.marks` say.
 fn commit_group(
     connection: &Connection,
     path: &Path,
-    (epoch, marks): (u64, Marks),
+    meta: CommitGroupMeta,
     group: Vec<QueuedWrite>,
-    last: bool,
     signals: &Signals,
 ) -> Result<bool, RunStateError> {
     let grouped = u64::try_from(group.len().saturating_sub(1)).unwrap_or(u64::MAX);
@@ -2440,21 +2510,22 @@ fn commit_group(
         watch,
     };
     let ending = signals.ending();
-    let (completions, outcome) = match commit_writes(running, ending, (epoch, marks), group) {
-        Ok((completions, declaring)) => {
-            signals.work.count_many(Row::RunTransactions, grouped);
-            signals.note_commit();
-            (completions, Ok(declaring))
-        }
-        Err((completions, error)) => {
-            if !last && matches!(error, RunStateError::Storage { .. }) {
-                let attempts = u64::try_from(completions.len()).unwrap_or(u64::MAX);
-                signals.record_rolled_back(attempts, 0);
+    let (completions, outcome) =
+        match commit_writes(running, ending, (meta.epoch, meta.marks), group) {
+            Ok((completions, declaring)) => {
+                signals.work.count_many(Row::RunTransactions, grouped);
+                signals.note_commit(meta.synced);
+                (completions, Ok(declaring))
             }
-            signals.failed(path, &error);
-            (completions, Err(error))
-        }
-    };
+            Err((completions, error)) => {
+                if !meta.last && matches!(error, RunStateError::Storage { .. }) {
+                    let attempts = u64::try_from(completions.len()).unwrap_or(u64::MAX);
+                    signals.record_rolled_back(attempts, 0);
+                }
+                signals.failed(path, &error);
+                (completions, Err(error))
+            }
+        };
     let committed = outcome.as_ref().map(|_| ()).map_err(Clone::clone);
     for completion in completions {
         completion(committed.clone());
@@ -2463,10 +2534,20 @@ fn commit_group(
 }
 
 impl Signals {
-    /// Increments the writer's commit counter and notifies any external commit
-    /// observer installed through [`RunStateOptions::commit_observer`].
-    pub(super) fn note_commit(&self) {
-        self.commits.send_modify(|count| *count += 1);
+    /// Increments the writer's commit counter, updates `synced_commits` when
+    /// `synced` is `true`, and notifies any external commit observer installed
+    /// through [`RunStateOptions::commit_observer`].
+    pub(super) fn note_commit(&self, synced: bool) {
+        let mut current = 0_u64;
+        self.commits.send_modify(|count| {
+            *count += 1;
+            current = *count;
+        });
+        if synced {
+            self.synced_commits.send_modify(|synced_count| {
+                *synced_count = (*synced_count).max(current);
+            });
+        }
         if let Some(observer) = &self.commit_observer {
             observer.send_modify(|count| *count += 1);
         }

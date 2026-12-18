@@ -34,6 +34,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use bytes::Bytes;
 use encoding_rs::Encoding;
@@ -125,6 +126,21 @@ pub type Sending<'a, T> = Pin<Box<dyn Future<Output = Result<T, TransportFailure
 /// A boxed future a [`Body`] hook answers, so a body stays object-safe.
 pub type Finishing<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
+/// When a response carried by a [`Body`] was originally observed (for
+/// anchoring localized field evidence on replay and cache hits; ADR 0123).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ObservationTime {
+    /// Observed live now: resolve from the fetch's [`Clock::wall`].
+    #[default]
+    Live,
+    /// Preserved from an earlier observation (Response cache `fetched_at` or
+    /// Response recording `recorded_at`).
+    At(SystemTime),
+    /// Explicitly unavailable (e.g., a Response recording without
+    /// `WARC-Date` or HTTP `Date`): never replace with the replay clock.
+    Unknown,
+}
+
 /// A body still arriving, as a transport reads it.
 pub trait Body: Send {
     /// Its next bytes; `None` once it ended whole.
@@ -153,6 +169,12 @@ pub trait Body: Send {
     /// when reported by the transport (default: `None`).
     fn protocol(&self) -> Option<&'static str> {
         None
+    }
+
+    /// When the response this body carries was originally observed (default:
+    /// [`ObservationTime::Live`]).
+    fn observation_time(&self) -> ObservationTime {
+        ObservationTime::Live
     }
 }
 
@@ -740,6 +762,11 @@ pub struct Fetched {
     /// the network, which the Provenance of its Records marks (ADRs 0046 and
     /// 0105, issue 802).
     pub origin: Option<goodfetch_protocol::foxhound::provenance::ResponseOrigin>,
+    /// When the response was originally observed: wall time on a live fetch,
+    /// `fetched_at` on a Response cache hit, `recorded_at` on a Response
+    /// recording, or `None` when unavailable (e.g. a WARC entry lacking a
+    /// date).
+    pub observed_at: Option<SystemTime>,
     /// Whether an HTTP or HTTPS forward proxy forwarded this response itself
     /// (ADR 0053).
     pub forwarded: bool,
@@ -944,7 +971,12 @@ fn asked(transport: &dyn Transport, hop: &Hop) -> Hop {
 }
 
 /// A response whose type the request's Label refused, its body dropped.
-fn unaccepted_fetched(url: Url, sent: Sent, refused: String) -> Fetched {
+fn unaccepted_fetched(
+    url: Url,
+    sent: Sent,
+    observed_at: Option<SystemTime>,
+    refused: String,
+) -> Fetched {
     Fetched {
         url,
         status: sent.status,
@@ -953,10 +985,30 @@ fn unaccepted_fetched(url: Url, sent: Sent, refused: String) -> Fetched {
         unaccepted: Some(refused),
         certificate_exception: sent.certificate_exception,
         origin: sent.origin,
+        observed_at,
         forwarded: sent.forwarded,
         text: None,
         pass: None,
     }
+}
+
+/// Attaches [`CutResponseHead`] metadata when a retryable status (`429`,
+/// `502`, `503`, `504`) terminates with `response_truncated`.
+fn attach_cut_response_head(error: CallError, hop: &Hop, sent: &Sent) -> FetchFailure {
+    let mut failure = FetchFailure::from(error);
+    if failure.error().code() == RESPONSE_TRUNCATED.name
+        && matches!(sent.status, 429 | 502 | 503 | 504)
+    {
+        failure = failure.with_cut_head(CutResponseHead {
+            url: hop.url.to_string(),
+            status: sent.status,
+            retry_after: sent.headers.get("retry-after").map(str::to_owned),
+            date: sent.headers.get("date").map(str::to_owned),
+            proxy_status: sent.headers.get("proxy-status").map(str::to_owned),
+            forwarded: sent.forwarded,
+        });
+    }
+    failure
 }
 
 /// [`fetch`] under `options`: connection reuse, an `own` document, and a
@@ -979,6 +1031,11 @@ async fn fetch_on(
             .within(clock, WaitedFor::FIRST_BYTE, answer(transport, hop, reuse))
             .await?
             .map_err(|failure| FetchFailure::of(failure, url, transport.proxy().as_ref()))?;
+        let observed_at = match sent.body.observation_time() {
+            ObservationTime::Live => Some(clock.wall()),
+            ObservationTime::At(at) => Some(at),
+            ObservationTime::Unknown => None,
+        };
         // A type that names none counts as none, so the body is sniffed.
         let declared = declared(sent.headers.get("content-type")).map(str::to_owned);
         // A type the head names is judged before any byte of the body is
@@ -987,7 +1044,12 @@ async fn fetch_on(
             && let Some(refused) = accepts.refused(sent.status, &typed(Some(declared), &[], "").0)
         {
             sent.body.abort().await;
-            return Ok(unaccepted_fetched(hop.url.clone(), sent, refused));
+            return Ok(unaccepted_fetched(
+                hop.url.clone(),
+                sent,
+                observed_at,
+                refused,
+            ));
         }
         let codings: Vec<&str> = if sent.decoded {
             Vec::new()
@@ -1007,12 +1069,19 @@ async fn fetch_on(
             keep,
         };
         let mut own_read = own.zip(declared.as_deref()).and_then(OwnRead::of);
-        let read = read_body(&mut *sent.body, hop, answered, (reading, own_read.as_mut())).await?;
+        let read = read_body(&mut *sent.body, hop, answered, (reading, own_read.as_mut()))
+            .await
+            .map_err(|error| attach_cut_response_head(error, hop, &sent))?;
         let body = match read {
             Read::Whole(body) => body,
             Read::Refused(refused) => {
                 sent.body.abort().await;
-                return Ok(unaccepted_fetched(hop.url.clone(), sent, refused));
+                return Ok(unaccepted_fetched(
+                    hop.url.clone(),
+                    sent,
+                    observed_at,
+                    refused,
+                ));
             }
         };
         if decoding::still_compressed(declared.as_deref(), &body) {
@@ -1039,6 +1108,7 @@ async fn fetch_on(
             unaccepted,
             certificate_exception: sent.certificate_exception,
             origin: sent.origin,
+            observed_at,
             forwarded: sent.forwarded,
             text,
             pass,
@@ -1188,53 +1258,87 @@ fn truncated(url: &str, received: usize, expected: Option<u64>) -> CallError {
     )
 }
 
+/// Trusted response head metadata attached to a `response_truncated`
+/// [`FetchFailure`] when a 429/502/503/504 body broke off, so Politeness
+/// retains any trusted backoff and `Retry-After` on the answering domain while
+/// the attempt still fails as a cut (ADR 0118; #4851).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CutResponseHead {
+    pub url: String,
+    pub status: u16,
+    pub retry_after: Option<String>,
+    pub date: Option<String>,
+    pub proxy_status: Option<String>,
+    pub forwarded: bool,
+}
+
+#[derive(Clone, Debug)]
+struct FetchFailureInner {
+    error: CallError,
+    transport: Option<TransportFailure>,
+    cut_head: Option<CutResponseHead>,
+}
+
 /// A fetch that failed: the error its attempt ends with, written once
 /// here, and the transport's failure when one made it, which says what
 /// the hop met to whoever retries or paces on it, so no one reads the
 /// error's details back (ADR 0127).
 #[derive(Clone, Debug)]
-pub struct FetchFailure {
-    error: CallError,
-    transport: Option<TransportFailure>,
-}
+pub struct FetchFailure(Box<FetchFailureInner>);
 
 impl FetchFailure {
     /// The failure of a hop to `url` that `transport` gave no whole answer
     /// to, through `proxy` when its transport leaves through one.
     #[must_use]
     pub fn of(transport: TransportFailure, url: &str, proxy: Option<&Url>) -> Self {
-        Self {
+        Self(Box::new(FetchFailureInner {
             error: transport.error_through(url, proxy),
             transport: Some(transport),
-        }
+            cut_head: None,
+        }))
     }
 
     /// The error the attempt ends with.
     #[must_use]
     pub fn error(&self) -> &CallError {
-        &self.error
+        &self.0.error
     }
 
     /// The error the attempt ends with, the failure given up.
     #[must_use]
     pub fn into_error(self) -> CallError {
-        self.error
+        self.0.error
     }
 
     /// The transport's failure, when one made it: none for an answer the
     /// crawl refuses, a deadline or a limit.
     #[must_use]
     pub fn transport(&self) -> Option<&TransportFailure> {
-        self.transport.as_ref()
+        self.0.transport.as_ref()
+    }
+
+    /// Trusted head metadata of a cut 429/502/503/504 response, if this
+    /// failure truncated one.
+    #[must_use]
+    pub fn cut_head(&self) -> Option<&CutResponseHead> {
+        self.0.cut_head.as_ref()
+    }
+
+    /// Attaches trusted head metadata from a cut 429/502/503/504 response.
+    #[must_use]
+    pub fn with_cut_head(mut self, head: CutResponseHead) -> Self {
+        self.0.cut_head = Some(head);
+        self
     }
 }
 
 impl From<CallError> for FetchFailure {
     fn from(error: CallError) -> Self {
-        Self {
+        Self(Box::new(FetchFailureInner {
             error,
             transport: None,
-        }
+            cut_head: None,
+        }))
     }
 }
 

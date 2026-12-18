@@ -14,6 +14,7 @@
 
 pub(crate) mod gaps;
 mod search_text;
+mod selection;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -32,6 +33,7 @@ use rusqlite::{Connection, ToSql as _};
 use crate::rejections::{self, Rejection};
 use crate::sequences;
 use search_text::{SearchTextScratch, extract_search_text};
+pub(crate) use selection::{ExportPage, SelectionSnapshot, selection_bounds};
 
 /// One staged Record paired with the hash of the schema it was checked
 /// against, taken out of [`Checked`] for `before_record_commit` Hook
@@ -717,22 +719,6 @@ impl Pages {
         Ok((page, full))
     }
 
-    /// [`Pages::values`] on `reader`'s read-only connection.
-    ///
-    /// # Errors
-    ///
-    /// The Run's, when its run file cannot be read.
-    ///
-    /// # Cancel safety
-    ///
-    /// Cancel safe: a dropped read leaves the cursor where it was.
-    pub(crate) async fn next_values(
-        &mut self,
-        reader: &mut RunReader,
-    ) -> Result<(Vec<CommittedText>, bool), RunError> {
-        self.next_on(reader, Self::values).await
-    }
-
     /// Gap-checked read of at most `most` Records on `reader`'s read-only
     /// connection, updating the cursor atomically inside the same transaction.
     ///
@@ -781,24 +767,6 @@ impl Pages {
         reader
             .read(move |connection| gaps::has_unread(connection, pages.query(), pages.gap_check))
             .await
-    }
-
-    /// The next page `read` reads on `reader`'s read-only connection, the
-    /// cursor moved there and back.
-    async fn next_on<T: Send + 'static>(
-        &mut self,
-        reader: &mut RunReader,
-        read: fn(&mut Self, &Connection) -> rusqlite::Result<T>,
-    ) -> Result<T, RunError> {
-        let mut pages = self.clone();
-        let (pages, page) = reader
-            .read(move |connection| {
-                let page = read(&mut pages, connection)?;
-                Ok((pages, page))
-            })
-            .await?;
-        *self = pages;
-        Ok(page)
     }
 }
 

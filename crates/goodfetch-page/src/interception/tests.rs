@@ -37,7 +37,7 @@ use crate::page_value::Permit;
 /// The interception state of a page or a service worker of the Session
 /// whose side is `session`: its handlers' failures wait in `failure`, the
 /// page's own slot, or its Session's for a worker.
-fn state_of(session: &SessionInterception, failure: Option<LeftFailure>) -> PageState {
+pub(crate) fn state_of(session: &SessionInterception, failure: Option<LeftFailure>) -> PageState {
     PageState {
         routes: Arc::default(),
         session: Arc::clone(&session.routes),
@@ -68,6 +68,7 @@ fn state_of(session: &SessionInterception, failure: Option<LeftFailure>) -> Page
         scriptlets: None,
         retrying: AtomicBool::new(false),
         navigation_cache_hit: AtomicBool::new(false),
+        navigation_observations: Mutex::new(std::collections::VecDeque::new()),
         lists_blocked: std::sync::atomic::AtomicU64::new(0),
         lists_blocked_wall: std::sync::atomic::AtomicU64::new(0),
         removed_fields: std::sync::atomic::AtomicU16::new(0),
@@ -109,8 +110,38 @@ pub(crate) fn hold_serving(
     page: &watch::Receiver<PageId>,
     session: &SessionInterception,
 ) -> PageInterception {
+    hold_serving_with_state(page, session).0
+}
+
+/// Like [`hold_serving`], also returning the page's [`PageState`] so tests can
+/// observe or inject interception-side navigation observation transitions.
+pub(crate) fn hold_serving_with_state(
+    page: &watch::Receiver<PageId>,
+    session: &SessionInterception,
+) -> (PageInterception, Arc<PageState>) {
     let state = Arc::new(state_of(session, Some(LeftFailure::default())));
-    PageInterception::joined(page, &session.pending, &state)
+    let interception = PageInterception::joined(page, &session.pending, &state);
+    (interception, state)
+}
+
+/// Builds [`EngineRequests`] backed by `caching` for unit tests of
+/// `browser_fetch` replay without spawning a full Session.
+pub(crate) fn engine_requests_with_caching(
+    caching: Option<Arc<goodfetch_engine::response_cache::Caching>>,
+) -> EngineRequests {
+    EngineRequests {
+        policy: Policy::new(&["*"], &[] as &[&str]).expect("invariant: `*` is a host pattern"),
+        blocking: steps::Blocking {
+            never_block: Arc::new(NeverBlock::new()),
+            lists: None,
+            choices: goodfetch_clean_up_rules::matching::Choices::default(),
+            work: goodfetch_counted_work::CountedWork::default(),
+        },
+        signing: None,
+        send_gpc_header: false,
+        caching,
+        trace: None,
+    }
 }
 
 /// The side of the interception of a Session `session-1`, held by its
@@ -450,5 +481,97 @@ fn header_only_gpc_adds_sec_gpc_in_place_of_any_carried_one() {
             ("Accept".to_owned(), "text/html".to_owned()),
             ("Sec-GPC".to_owned(), "1".to_owned()),
         ]
+    );
+}
+
+/// Regression for #4900 (R3/R4 B2): `take_navigation_observation(loader)` is
+/// keyed by `network_id`/`loaderId`, destructive per loader, bounded to
+/// [`super::MAX_NAVIGATION_OBSERVATIONS`], and isolates sibling redirects
+/// (`L1`/`L2`) as well as non-Fetch commits.
+#[test]
+fn take_navigation_observation_is_destructive_and_resets_to_live() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use super::{MAX_NAVIGATION_OBSERVATIONS, NavigationObservation};
+
+    let (page_id, session) = page_and_session();
+    let state = Arc::new(state_of(&session, Some(LeftFailure::default())));
+    let page = PageInterception::joined(
+        &watch::Sender::new(page_id).subscribe(),
+        &session.pending,
+        &state,
+    );
+    let t1 = UNIX_EPOCH + Duration::from_secs(1_772_000_000);
+    let t2 = t1 + Duration::from_secs(3_600);
+
+    // Default before any cached/recorded response is Live.
+    assert_eq!(
+        page.take_navigation_observation(Some("l0")),
+        NavigationObservation::Live
+    );
+    assert_eq!(
+        page.take_navigation_observation(None),
+        NavigationObservation::Live
+    );
+
+    // Taking a cached/recorded timestamp for `l1` returns it once and leaves `l2` intact.
+    state.note_navigation_observation(Some("l1"), NavigationObservation::At(t1));
+    state.note_navigation_observation(Some("l2"), NavigationObservation::At(t2));
+    assert_eq!(
+        page.take_navigation_observation(Some("l1")),
+        NavigationObservation::At(t1)
+    );
+    assert_eq!(
+        page.take_navigation_observation(Some("l1")),
+        NavigationObservation::Live
+    );
+    assert_eq!(
+        page.take_navigation_observation(Some("l2")),
+        NavigationObservation::At(t2)
+    );
+    assert_eq!(
+        page.take_navigation_observation(Some("l2")),
+        NavigationObservation::Live
+    );
+
+    // Setting Live removes only that loader's entry.
+    state.note_navigation_observation(Some("l3"), NavigationObservation::At(t1));
+    state.note_navigation_observation(Some("l4"), NavigationObservation::Unknown);
+    state.note_navigation_observation(Some("l3"), NavigationObservation::Live);
+    assert_eq!(
+        page.take_navigation_observation(Some("l3")),
+        NavigationObservation::Live
+    );
+    assert_eq!(
+        page.take_navigation_observation(Some("l4")),
+        NavigationObservation::Unknown
+    );
+    assert_eq!(
+        page.take_navigation_observation(Some("l4")),
+        NavigationObservation::Live
+    );
+
+    // Bounded capacity evicts the oldest entry once MAX_NAVIGATION_OBSERVATIONS is exceeded.
+    for idx in 0..=MAX_NAVIGATION_OBSERVATIONS {
+        state.note_navigation_observation(
+            Some(&format!("bound-{idx}")),
+            NavigationObservation::At(t1 + Duration::from_secs(idx as u64)),
+        );
+    }
+    assert_eq!(
+        page.take_navigation_observation(Some("bound-0")),
+        NavigationObservation::Live,
+        "oldest entry must be evicted once capacity is exceeded"
+    );
+    assert_eq!(
+        page.take_navigation_observation(Some(&format!("bound-{MAX_NAVIGATION_OBSERVATIONS}"))),
+        NavigationObservation::At(t1 + Duration::from_secs(MAX_NAVIGATION_OBSERVATIONS as u64))
+    );
+
+    // replace_request clears all remaining entries.
+    page.replace_request();
+    assert_eq!(
+        page.take_navigation_observation(Some("bound-1")),
+        NavigationObservation::Live
     );
 }

@@ -261,13 +261,14 @@ fn markdown_neutralizes_malicious_links_and_scripts_while_preserving_safe_links_
 #[test]
 fn source_decoding_honors_adr_0119_encoding_order_without_guessing() {
     let work = CountedWork::default();
-    let latin1 = b"caf\xE9 = 1\n";
+    let latin1 = b"Caf\xe9 = 1\n";
 
-    // Undeclared non-UTF-8 text MUST fail with EncodingUnresolved (never guess).
+    // Undeclared non-UTF-8 text MUST fail with EncodingUnresolved (never guess)
+    // and preserve the real source content type.
     let unresolved = parse_source_document(
         &SourceInput {
             bytes: latin1,
-            content_type: "text/plain",
+            content_type: "text/markdown",
             filename: None,
             forced_encoding: None,
             declared_charset: None,
@@ -278,7 +279,7 @@ fn source_decoding_honors_adr_0119_encoding_order_without_guessing() {
     .expect_err("unresolved non-UTF-8");
     assert!(matches!(
         unresolved,
-        ConvertError::EncodingUnresolved { .. }
+        ConvertError::EncodingUnresolved { ref content_type } if content_type == "text/markdown"
     ));
 
     // Header charset decodes cleanly.
@@ -294,7 +295,7 @@ fn source_decoding_honors_adr_0119_encoding_order_without_guessing() {
         &work,
     )
     .expect("header windows-1252");
-    assert_eq!(from_header.text, "café = 1\n");
+    assert_eq!(from_header.text, "Café = 1\n");
     assert_eq!(from_header.encoding_source, ConvertEncodingSource::Header);
 
     // Forced encoding overrides header charset.
@@ -310,7 +311,7 @@ fn source_decoding_honors_adr_0119_encoding_order_without_guessing() {
         &work,
     )
     .expect("forced windows-1252");
-    assert_eq!(from_forced.text, "café = 1\n");
+    assert_eq!(from_forced.text, "Café = 1\n");
     assert_eq!(from_forced.encoding_source, ConvertEncodingSource::Forced);
 
     // UTF-16LE with BOM (contains 0x00 wire bytes) decodes cleanly and is NOT misclassified as binary.
@@ -500,4 +501,111 @@ fn source_projections_and_format_refusals() {
             ..
         }
     ));
+}
+
+#[test]
+fn markdown_sanitizes_nested_labels_multiline_refs_html5_entities_attrs_and_indented_continuations()
+{
+    let md = concat!(
+        "Nested1: [![x](javascript:alert(1))](https://example.com)\n",
+        "Nested2: [<script>alert(2)</script>](https://example.com)\n",
+        "Nested3: [<script>alert(3)</script>](javascript:void(0))\n",
+        "FalseRef: [Click](javascript:alert(4)) [ref]: https://safe.example\n",
+        "\n",
+        "[evil]:\n",
+        "    javascript:alert(5)\n",
+        "[good]:\n",
+        "    https://example.com/multi\n",
+        "\n",
+        "Ent1: [tabbed](java&Tab;script&colon;alert(6))\n",
+        "Ent2: [nl](java&NewLine;script:alert(7))\n",
+        "Attr1: <img src=\"https://x.example\" onerror=\"alert(8)\">\n",
+        "Attr2: <svg onload=alert(9)>\n",
+        "Attr3: <a href = \"javascript:alert(10)\">spaced</a>\n",
+        "Attr4: <a data-href=\"safe\" href=\"javascript:alert(11)\">suffix</a>\n",
+        "\n",
+        "- item\n",
+        "    - [nested-list](javascript:alert(12))\n",
+        "Paragraph start\n",
+        "    [para-cont](javascript:alert(13))\n",
+        "\n",
+        "    // True indented code after blank line stays verbatim: javascript:literal()\n",
+    );
+
+    let work = CountedWork::default();
+    let parsed = parse_source_document(
+        &SourceInput {
+            bytes: md.as_bytes(),
+            content_type: "text/markdown",
+            filename: None,
+            forced_encoding: None,
+            declared_charset: None,
+        },
+        ExpansionLimits::default(),
+        &work,
+    )
+    .expect("sanitize bypass regressions");
+
+    assert!(parsed.neutralized_references >= 14);
+    assert!(parsed.markdown.contains("[x](https://example.com)"));
+    assert!(
+        parsed
+            .markdown
+            .contains("[good]:\n    https://example.com/multi")
+    );
+    assert!(
+        parsed
+            .text
+            .contains("FalseRef: Click [ref]: https://safe.example")
+    );
+    assert!(parsed.text.contains("nested-list"));
+    assert!(parsed.text.contains("para-cont"));
+    assert!(parsed.markdown.contains(
+        "    // True indented code after blank line stays verbatim: javascript:literal()"
+    ));
+
+    let before_indented_code = parsed
+        .markdown
+        .split("    // True indented code")
+        .next()
+        .expect("prose before indented code");
+    assert!(!before_indented_code.contains("alert("));
+    assert!(!before_indented_code.contains("javascript:"));
+    assert!(!before_indented_code.contains("void(0)"));
+    assert!(!before_indented_code.contains("<script>"));
+    assert!(!before_indented_code.contains("onerror"));
+    assert!(!before_indented_code.contains("onload"));
+}
+
+#[test]
+fn markdown_thematic_break_is_not_consumed_as_yaml_frontmatter() {
+    let md = concat!(
+        "---\n",
+        "\n",
+        "# Section One\n",
+        "\n",
+        "Opening prose paragraph.\n",
+        "\n",
+        "---\n",
+        "\n",
+        "# Section Two\n",
+    );
+    let work = CountedWork::default();
+    let parsed = parse_source_document(
+        &SourceInput {
+            bytes: md.as_bytes(),
+            content_type: "text/markdown",
+            filename: None,
+            forced_encoding: None,
+            declared_charset: None,
+        },
+        ExpansionLimits::default(),
+        &work,
+    )
+    .expect("thematic break markdown");
+
+    let headings: Vec<&str> = parsed.headings.iter().map(|h| h.text.as_str()).collect();
+    assert_eq!(headings, vec!["Section One", "Section Two"]);
+    assert!(parsed.text.contains("Opening prose paragraph."));
+    assert_eq!(parsed.metadata.title.as_deref(), Some("Section One"));
 }

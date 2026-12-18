@@ -3,7 +3,7 @@
 //!
 //! Pure over caller-supplied bytes: zero network I/O, zero filesystem I/O,
 //! zero encoding guessing (strictly delegates to
-//! [`crate::bounded_io::decode_text_bytes`]), exact code indentation
+//! [`crate::bounded_io::decode_text_bytes_for`]), exact code indentation
 //! preservation, collision-safe code fences, fence-aware Markdown heading
 //! extraction, malicious reference neutralization, and explicit binary refusal.
 
@@ -43,7 +43,7 @@ use self::types::{
     contains_binary_control_chars, refined_fence_language, reject_binary_payload_bytes,
 };
 use crate::bounded_io::{
-    ExpansionBudget, ExpansionLimits, decode_text_bytes, limit_exceeded_error,
+    ExpansionBudget, ExpansionLimits, decode_text_bytes_for, limit_exceeded_error,
     unreadable_document_error,
 };
 use crate::convert_error::ConvertError;
@@ -107,7 +107,7 @@ pub(crate) struct ParsedSource {
 /// [`Row::PageDocumentParses`] and zero [`Row::PageParses`].
 ///
 /// Explicitly refuses unsupported MIME types and binary payloads, and decodes
-/// strictly via [`crate::bounded_io::decode_text_bytes`] (never guessing).
+/// strictly via [`crate::bounded_io::decode_text_bytes_for`] (never guessing).
 pub(crate) fn parse_source_document(
     input: &SourceInput<'_>,
     limits: ExpansionLimits,
@@ -136,7 +136,12 @@ pub(crate) fn parse_source_document(
 
     reject_binary_payload_bytes(input.bytes, input.forced_encoding, input.declared_charset)?;
 
-    let decoded = decode_text_bytes(input.bytes, input.forced_encoding, input.declared_charset)?;
+    let decoded = decode_text_bytes_for(
+        input.bytes,
+        spec.content_type,
+        input.forced_encoding,
+        input.declared_charset,
+    )?;
 
     if contains_binary_control_chars(&decoded.text) {
         return Err(unreadable_document_error(

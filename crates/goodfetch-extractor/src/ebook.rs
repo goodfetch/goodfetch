@@ -325,27 +325,31 @@ pub(crate) fn ebook_convert_result(
     raw_bytes_length: u64,
 ) -> Result<ConvertResult, ConvertError> {
     validate_ebook_convert_formats(&parsed.content_type, formats, fields)?;
-    let include_per_page_markdown = formats.per_page_markdown == Some(true);
+    let markdown = (formats.markdown == Some(true)).then(|| parsed.combined_markdown.clone());
+    let text = (formats.text == Some(true)).then(|| parsed.combined_text.clone());
+    let metadata = (formats.metadata == Some(true)).then(|| parsed.metadata.clone());
+    let pages = Some(parsed.project_pages(formats.per_page_markdown == Some(true)));
+    let omissions = parsed.omissions.clone();
 
     Ok(ConvertResult {
         content_type: parsed.content_type.clone(),
+        base_url,
+        markdown,
+        text,
+        metadata,
+        text_status: Some(parsed.text_status),
+        pages,
+        omissions,
+        raw_bytes_length,
         encoding: None,
         encoding_source: None,
-        base_url,
         main_content: None,
-        markdown: (formats.markdown == Some(true)).then(|| parsed.combined_markdown.clone()),
-        text: (formats.text == Some(true)).then(|| parsed.combined_text.clone()),
         html: None,
         links: None,
         images: None,
         tables: None,
-        metadata: (formats.metadata == Some(true)).then(|| parsed.metadata.clone()),
         contacts: None,
         fields: Map::new(),
-        text_status: Some(parsed.text_status),
-        pages: Some(parsed.project_pages(include_per_page_markdown)),
-        omissions: parsed.omissions.clone(),
-        raw_bytes_length,
     })
 }
 
@@ -390,26 +394,30 @@ pub(crate) fn ebook_page_formats(
     url: &str,
 ) -> Result<PageFormats, ConvertError> {
     validate_ebook_page_formats(&parsed.content_type, request)?;
-    let include_per_page_markdown = request.per_page_markdown.is_some();
+    let markdown = request.markdown.map(|_| parsed.combined_markdown.clone());
+    let text = request.text.map(|_| parsed.combined_text.clone());
+    let metadata = request.metadata.map(|_| parsed.metadata.clone());
+    let pages = Some(parsed.project_pages(request.per_page_markdown.is_some()));
+    let omissions = (!parsed.omissions.is_empty()).then(|| parsed.omissions.clone());
 
     Ok(PageFormats {
         url: url.to_owned(),
         base_url: url.to_owned(),
+        markdown,
+        text,
+        metadata,
+        text_status: Some(parsed.text_status),
+        pages,
+        omissions,
         main_content: None,
-        markdown: request.markdown.map(|_| parsed.combined_markdown.clone()),
         html: None,
-        text: request.text.map(|_| parsed.combined_text.clone()),
         links: None,
         images: None,
         media: None,
         tables: None,
-        metadata: request.metadata.map(|_| parsed.metadata.clone()),
         contacts: None,
         passages: None,
         resolved: None,
-        text_status: Some(parsed.text_status),
-        pages: Some(parsed.project_pages(include_per_page_markdown)),
-        omissions: (!parsed.omissions.is_empty()).then(|| parsed.omissions.clone()),
     })
 }
 

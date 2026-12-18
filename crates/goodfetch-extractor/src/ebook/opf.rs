@@ -9,7 +9,7 @@ use quick_xml::{Reader, XmlVersion};
 
 use super::EbookFormat;
 use super::path::resolve_opf_href;
-use super::xhtml_text::decode_xml_entities;
+use super::xhtml_text::{decode_xml_entities, resolve_named_or_char_ref};
 use crate::bounded_io::{checked_capacity, limit_exceeded_error, unreadable_document_error};
 use crate::convert_error::ConvertError;
 use crate::whitespace;
@@ -142,6 +142,21 @@ pub(super) fn parse_opf_document(
                     state
                         .current_meta_buf
                         .push_str(&decode_xml_entities(&decoded));
+                }
+            }
+            Event::CData(cdata) => {
+                if state.current_meta_tag.is_some()
+                    && let Ok(raw) = std::str::from_utf8(cdata.as_ref())
+                {
+                    state.current_meta_buf.push_str(raw);
+                }
+            }
+            Event::GeneralRef(entity) => {
+                if state.current_meta_tag.is_some()
+                    && let Ok(name) = entity.decode()
+                    && let Some(resolved) = resolve_named_or_char_ref(&name)
+                {
+                    state.current_meta_buf.push_str(&resolved);
                 }
             }
             Event::End(end) => {

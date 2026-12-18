@@ -9,6 +9,7 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 
 use super::path::preflight_xml_strict;
+use super::xhtml_text::{decode_xml_entities, resolve_named_or_char_ref};
 use super::{
     EbookFormat, EbookHeading, FB2_CONTENT_TYPE, MAX_EBOOK_OUTPUT_BYTES, ParsedEbook,
     ParsedEbookChapter,
@@ -58,8 +59,28 @@ pub(super) fn parse_fb2(
                 }
             }
             Event::Text(text) => {
-                if let Ok(decoded_text) = text.decode() {
-                    walker.on_text(&decoded_text)?;
+                let decoded_text = text.decode().map_err(|err| {
+                    unreadable_document_error(format!("invalid UTF-8 in FictionBook 2 XML: {err}"))
+                })?;
+                let unescaped = decode_xml_entities(&decoded_text);
+                walker.on_text(&unescaped)?;
+            }
+            Event::CData(cdata) => {
+                let raw = std::str::from_utf8(cdata.as_ref()).map_err(|err| {
+                    unreadable_document_error(format!(
+                        "invalid UTF-8 CDATA in FictionBook 2 XML: {err}"
+                    ))
+                })?;
+                walker.on_text(raw)?;
+            }
+            Event::GeneralRef(entity) => {
+                let name = entity.decode().map_err(|err| {
+                    unreadable_document_error(format!(
+                        "invalid XML entity in FictionBook 2 XML: {err}"
+                    ))
+                })?;
+                if let Some(resolved) = resolve_named_or_char_ref(&name) {
+                    walker.on_text(&resolved)?;
                 }
             }
             Event::End(end) => {
@@ -144,6 +165,13 @@ impl Fb2Walker {
                 self.body_inline = BodyInline::Title;
                 self.title_buf.clear();
             }
+            "p" | "v"
+                if self.region == Fb2Region::Body && self.body_inline == BodyInline::Title =>
+            {
+                if !self.title_buf.is_empty() && !self.title_buf.ends_with(' ') {
+                    self.title_buf.push(' ');
+                }
+            }
             "code" if self.region == Fb2Region::Body => {
                 self.body_inline = BodyInline::Code;
             }
@@ -214,52 +242,21 @@ impl Fb2Walker {
                     self.author_parts.push(part);
                 }
             }
-            "title" if self.body_inline == BodyInline::Title => {
-                self.body_inline = BodyInline::Normal;
-                let heading = whitespace::collapsed(&self.title_buf);
-                self.title_buf.clear();
-                if !heading.is_empty() {
-                    let level = u8::try_from(self.section_depth.clamp(1, 6)).unwrap_or(1);
-                    if self.current_chapter_title.is_none() {
-                        self.current_chapter_title = Some(heading.clone());
-                    }
-                    self.current_chapter_headings.push(EbookHeading {
-                        level,
-                        text: heading.clone(),
-                    });
-                    self.push_block(
-                        &heading,
-                        &format!("{} {heading}", "#".repeat(usize::from(level))),
-                    );
-                }
-            }
+            "title" if self.body_inline == BodyInline::Title => self.finish_title(),
             "code" if self.body_inline == BodyInline::Code => {
                 self.body_inline = BodyInline::Normal;
+            }
+            "p" | "v"
+                if self.region == Fb2Region::Body && self.body_inline == BodyInline::Title =>
+            {
+                if !self.title_buf.is_empty() && !self.title_buf.ends_with(' ') {
+                    self.title_buf.push(' ');
+                }
             }
             "p" | "v" | "subtitle"
                 if self.region == Fb2Region::Body && self.body_inline != BodyInline::Title =>
             {
-                let para = if self.body_inline == BodyInline::Code {
-                    self.paragraph_buf.clone()
-                } else {
-                    whitespace::collapsed(&self.paragraph_buf)
-                };
-                self.paragraph_buf.clear();
-                if !para.is_empty() {
-                    if tag == "subtitle" {
-                        let level = u8::try_from((self.section_depth + 1).clamp(2, 6)).unwrap_or(2);
-                        self.current_chapter_headings.push(EbookHeading {
-                            level,
-                            text: para.clone(),
-                        });
-                        self.push_block(
-                            &para,
-                            &format!("{} {para}", "#".repeat(usize::from(level))),
-                        );
-                    } else {
-                        self.push_block(&para, &para);
-                    }
-                }
+                self.finish_paragraph(tag);
             }
             "section" if self.region == Fb2Region::Body && self.section_depth > 0 => {
                 self.section_depth -= 1;
@@ -274,6 +271,49 @@ impl Fb2Walker {
             _ => {}
         }
         self.check_output_limit()
+    }
+
+    fn finish_title(&mut self) {
+        self.body_inline = BodyInline::Normal;
+        let heading = whitespace::collapsed(&self.title_buf);
+        self.title_buf.clear();
+        if heading.is_empty() {
+            return;
+        }
+        let level = u8::try_from(self.section_depth.clamp(1, 6)).unwrap_or(1);
+        if self.current_chapter_title.is_none() {
+            self.current_chapter_title = Some(heading.clone());
+        }
+        self.current_chapter_headings.push(EbookHeading {
+            level,
+            text: heading.clone(),
+        });
+        self.push_block(
+            &heading,
+            &format!("{} {heading}", "#".repeat(usize::from(level))),
+        );
+    }
+
+    fn finish_paragraph(&mut self, tag: &str) {
+        let para = if self.body_inline == BodyInline::Code {
+            self.paragraph_buf.clone()
+        } else {
+            whitespace::collapsed(&self.paragraph_buf)
+        };
+        self.paragraph_buf.clear();
+        if para.is_empty() {
+            return;
+        }
+        if tag == "subtitle" {
+            let level = u8::try_from((self.section_depth + 1).clamp(2, 6)).unwrap_or(2);
+            self.current_chapter_headings.push(EbookHeading {
+                level,
+                text: para.clone(),
+            });
+            self.push_block(&para, &format!("{} {para}", "#".repeat(usize::from(level))));
+        } else {
+            self.push_block(&para, &para);
+        }
     }
 
     fn push_blank_line(&mut self) {
@@ -331,7 +371,8 @@ impl Fb2Walker {
             .output_bytes
             .saturating_add(self.current_chapter_text.len())
             .saturating_add(self.current_chapter_md.len())
-            .saturating_add(self.paragraph_buf.len());
+            .saturating_add(self.paragraph_buf.len())
+            .saturating_add(self.title_buf.len());
         if pending > MAX_EBOOK_OUTPUT_BYTES {
             return Err(limit_exceeded_error(format!(
                 "FB2 extracted output ({pending} bytes) exceeded limit ({MAX_EBOOK_OUTPUT_BYTES} bytes)"

@@ -713,3 +713,81 @@ fn fb2_ordered_sections_metadata_and_xxe_refusal() {
         })
     ));
 }
+
+#[test]
+fn fb2_and_opf_decode_xml_entities_cdata_multi_title_and_html5_void_tags() {
+    let work = CountedWork::default();
+
+    // 1. FB2 entities, CDATA, and multi-<p> <title> joined by a single space.
+    let fb2 = br#"<?xml version="1.0" encoding="UTF-8"?>
+<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">
+  <description><title-info>
+    <author><first-name>A &amp; B</first-name><last-name>O&apos;Neil</last-name></author>
+    <book-title><![CDATA[Tom & Jerry]]> &#x2014; &quot;Vol 1&quot;</book-title>
+  </title-info></description>
+  <body><section>
+    <title><p>Part I</p><p>Departure &amp; Return</p></title>
+    <p>1 &lt; 2 &amp; 3 &gt; 2 <![CDATA[<raw>]]></p>
+  </section></body>
+</FictionBook>"#;
+    let parsed_fb2 = parse_fb2_document(fb2, ExpansionLimits::default(), &work).expect("FB2");
+    assert_eq!(
+        parsed_fb2.metadata.title.as_deref(),
+        Some("Tom & Jerry \u{2014} \"Vol 1\"")
+    );
+    assert_eq!(
+        parsed_fb2.metadata.meta.get("creator").map(String::as_str),
+        Some("A & B O'Neil")
+    );
+    assert_eq!(
+        parsed_fb2.chapters[0].title.as_deref(),
+        Some("Part I Departure & Return")
+    );
+    assert!(parsed_fb2.combined_text.contains("1 < 2 & 3 > 2 <raw>"));
+
+    // 2. OPF metadata entities + CDATA, and HTML5 text/html void elements in <head>/<body>.
+    let opf = r#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Cats &amp; Dogs &#x2014; <![CDATA[A & B]]></dc:title>
+    <dc:creator>O&apos;Reilly &amp; Co</dc:creator>
+    <dc:description>&lt;Intro&gt; &quot;Guide&quot;</dc:description>
+    <meta property="dcterms:source">Ed &amp; Rev</meta>
+  </metadata>
+  <manifest><item id="c1" href="c1.html" media-type="text/html"/></manifest>
+  <spine><itemref idref="c1"/></spine>
+</package>"#;
+    let html_ch = format!(
+        r#"<!DOCTYPE html><html><head><meta charset="utf-8"><link rel="stylesheet" href="a.css"><title>HTML5</title></head><body><h1>Body</h1><p>One<br>Two</p><img src="a.png" alt="Pic"><hr>{}</body></html>"#,
+        "<br>".repeat(260)
+    );
+    let d = CompressionMethod::Deflated;
+    let cxml = container_xml("content.opf");
+    let epub = build_zip(&[
+        ("META-INF/container.xml", &cxml, d),
+        ("content.opf", opf.as_bytes(), d),
+        ("c1.html", html_ch.as_bytes(), d),
+    ]);
+    let pe = parse_epub_document(&epub, ExpansionLimits::default(), &work).expect("EPUB HTML5");
+    assert_eq!(
+        pe.metadata.title.as_deref(),
+        Some("Cats & Dogs \u{2014} A & B")
+    );
+    assert_eq!(
+        pe.metadata.meta.get("creator").map(String::as_str),
+        Some("O'Reilly & Co")
+    );
+    assert_eq!(
+        pe.metadata.description.as_deref(),
+        Some("<Intro> \"Guide\"")
+    );
+    assert_eq!(
+        pe.metadata.meta.get("dcterms:source").map(String::as_str),
+        Some("Ed & Rev")
+    );
+    assert!(
+        pe.combined_text.contains("Body")
+            && pe.combined_text.contains("One\nTwo")
+            && pe.combined_text.contains("Pic")
+    );
+}

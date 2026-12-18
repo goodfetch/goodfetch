@@ -1,37 +1,103 @@
 //! Strict `O(N)` inline Markdown link, autolink, reference-definition, and
 //! active-HTML sanitizer (spec #4755, #4859).
 
+const MAX_INLINE_NESTING: usize = 64;
+
+/// Classification of a candidate `CommonMark` link reference definition line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RefDefStatus {
+    /// Complete single-line reference definition with a safe destination.
+    Safe,
+    /// Complete single-line reference definition with a dangerous destination.
+    Malicious,
+    /// Label header `[id]:` with no destination on this line; the immediately
+    /// following line may supply the destination (`CommonMark` §4.7).
+    NeedsContinuation,
+}
+
 /// Checks if `line` is a Markdown reference link definition `[id]: destination`.
-/// Returns `Some(true)` when its destination uses a dangerous URI scheme,
-/// `Some(false)` when it is a safe reference definition, and `None` otherwise.
-pub(super) fn inspect_reference_definition(line: &str) -> Option<bool> {
+///
+/// Rejects labels containing unescaped `[` or `]` (`CommonMark` §4.7) so prose
+/// lines like `[Click](javascript:alert(1)) [ref]: https://safe.example` never
+/// bypass inline sanitization.
+pub(super) fn inspect_reference_definition(line: &str) -> Option<RefDefStatus> {
     let spaces = line.bytes().take_while(|&b| b == b' ').count();
     let rest = &line[spaces..];
     if spaces > 3 || !rest.starts_with('[') {
         return None;
     }
-    let close = rest[1..].find("]:")? + 1;
-    if close <= 1 {
+    let bytes = rest.as_bytes();
+    let mut i = 1;
+    let mut has_non_ws = false;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            has_non_ws = true;
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'[' {
+            return None;
+        }
+        if bytes[i] == b']' {
+            break;
+        }
+        if !bytes[i].is_ascii_whitespace() {
+            has_non_ws = true;
+        }
+        i += 1;
+    }
+    if !has_non_ws || i >= bytes.len() || bytes[i] != b']' || bytes.get(i + 1) != Some(&b':') {
         return None;
     }
-    let after_colon = rest[close + 2..].trim_start();
+    let after_colon = rest[i + 2..].trim_start();
     if after_colon.is_empty() {
-        return Some(false);
+        return Some(RefDefStatus::NeedsContinuation);
     }
-    let dest = if let Some(inner) = after_colon.strip_prefix('<') {
-        inner.split('>').next().unwrap_or(inner)
+    let (dest, trailing) = extract_ref_destination(after_colon)?;
+    if is_dangerous_destination(dest) {
+        Some(RefDefStatus::Malicious)
+    } else if trailing.contains('<') || trailing.contains("](") {
+        None
     } else {
-        after_colon
-            .split_ascii_whitespace()
-            .next()
-            .unwrap_or(after_colon)
-    };
-    Some(is_dangerous_destination(dest))
+        Some(RefDefStatus::Safe)
+    }
+}
+
+/// Extracts the destination token and trailing text from the destination
+/// portion of a single-line or multi-line `CommonMark` reference link
+/// definition.
+pub(super) fn extract_ref_destination(raw: &str) -> Option<(&str, &str)> {
+    let trimmed = raw.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(inner) = trimmed.strip_prefix('<') {
+        let close = inner.find('>')?;
+        let dest = &inner[..close];
+        if dest.contains('<') {
+            return None;
+        }
+        let after_gt = &inner[close + 1..];
+        if !after_gt.is_empty() && !after_gt.as_bytes()[0].is_ascii_whitespace() {
+            return None;
+        }
+        Some((dest, after_gt))
+    } else {
+        let end = trimmed
+            .bytes()
+            .position(|b| b.is_ascii_whitespace())
+            .unwrap_or(trimmed.len());
+        Some((&trimmed[..end], &trimmed[end..]))
+    }
 }
 
 /// Sanitizes inline Markdown links, images, autolinks, and active HTML tags
 /// in one `O(N)` pass while skipping inline code spans verbatim.
 pub(super) fn sanitize_inline(line: &str, neutralized: &mut usize) -> String {
+    sanitize_inline_depth(line, neutralized, 0)
+}
+
+fn sanitize_inline_depth(line: &str, neutralized: &mut usize, depth: usize) -> String {
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
     let mut idx = 0;
@@ -66,11 +132,22 @@ pub(super) fn sanitize_inline(line: &str, neutralized: &mut usize) -> String {
             let is_image = bytes[idx] == b'!';
             let bracket_start = if is_image { idx + 1 } else { idx };
             if let Some((label, dest, end_idx)) = parse_inline_link(line, bracket_start) {
+                if depth >= MAX_INLINE_NESTING {
+                    *neutralized += 1;
+                    idx = end_idx;
+                    continue;
+                }
+                let sanitized_label = sanitize_inline_depth(label, neutralized, depth + 1);
                 if is_dangerous_destination(dest) {
                     *neutralized += 1;
-                    out.push_str(label);
+                    out.push_str(&sanitized_label);
                 } else {
-                    out.push_str(&line[idx..end_idx]);
+                    if is_image {
+                        out.push('!');
+                    }
+                    out.push('[');
+                    out.push_str(&sanitized_label);
+                    out.push_str(&line[bracket_start + 1 + label.len()..end_idx]);
                 }
                 idx = end_idx;
                 continue;
@@ -98,6 +175,10 @@ pub(super) fn sanitize_inline(line: &str, neutralized: &mut usize) -> String {
 /// Converts one sanitized Markdown prose line to clean plain text while
 /// leaving inline code content readable and stripping link destinations.
 pub(super) fn strip_inline_markdown(line: &str) -> String {
+    strip_inline_markdown_depth(line, 0)
+}
+
+fn strip_inline_markdown_depth(line: &str, depth: usize) -> String {
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
     let mut idx = 0;
@@ -119,7 +200,11 @@ pub(super) fn strip_inline_markdown(line: &str) -> String {
         {
             let bracket_start = if bytes[idx] == b'!' { idx + 1 } else { idx };
             if let Some((label, _, end_idx)) = parse_inline_link(line, bracket_start) {
-                out.push_str(label);
+                if depth < MAX_INLINE_NESTING {
+                    out.push_str(&strip_inline_markdown_depth(label, depth + 1));
+                } else {
+                    out.push_str(label);
+                }
                 idx = end_idx;
                 continue;
             }
@@ -318,26 +403,88 @@ fn parse_angle_construct(line: &str, start: usize) -> Option<(bool, &str, usize)
 }
 
 fn contains_dangerous_html_attr(tag_inner: &str) -> bool {
-    let lower = tag_inner.to_ascii_lowercase();
-    for attr in ["href=", "src=", "xlink:href=", "formaction="] {
-        if let Some(pos) = lower.find(attr) {
-            let value_part = tag_inner[pos + attr.len()..].trim_start();
-            let raw_val = if let Some(stripped) = value_part.strip_prefix('"') {
-                stripped.split('"').next().unwrap_or(stripped)
-            } else if let Some(stripped) = value_part.strip_prefix('\'') {
-                stripped.split('\'').next().unwrap_or(stripped)
-            } else {
-                value_part
-                    .split_ascii_whitespace()
-                    .next()
-                    .unwrap_or(value_part)
-            };
-            if is_dangerous_destination(raw_val) {
-                return true;
+    let bytes = tag_inner.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= bytes.len() || !bytes[i].is_ascii_alphabetic() {
+        return false;
+    }
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b':')) {
+        i += 1;
+    }
+
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'=' | b'/' | b'>')
+        {
+            i += 1;
+        }
+        let attr_name = &tag_inner[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            if name_start == i {
+                i += 1;
             }
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let raw_val = if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
+            let quote = bytes[i];
+            i += 1;
+            let val_start = i;
+            while i < bytes.len() && bytes[i] != quote {
+                i += 1;
+            }
+            let val = &tag_inner[val_start..i];
+            if i < bytes.len() && bytes[i] == quote {
+                i += 1;
+            }
+            val
+        } else {
+            let val_start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            &tag_inner[val_start..i]
+        };
+
+        if is_event_handler_attr(attr_name)
+            || (is_url_bearing_attr(attr_name) && is_dangerous_destination(raw_val))
+        {
+            return true;
         }
     }
     false
+}
+
+fn is_event_handler_attr(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() >= 3
+        && bytes[..2].eq_ignore_ascii_case(b"on")
+        && bytes[2..].iter().all(u8::is_ascii_alphabetic)
+}
+
+fn is_url_bearing_attr(name: &str) -> bool {
+    name.eq_ignore_ascii_case("href")
+        || name.eq_ignore_ascii_case("src")
+        || name.eq_ignore_ascii_case("xlink:href")
+        || name.eq_ignore_ascii_case("formaction")
+        || name.eq_ignore_ascii_case("action")
 }
 
 fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
@@ -359,7 +506,7 @@ fn decode_basic_entities(input: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == b'&'
             && let Some(rel) = bytes[i + 1..].iter().position(|&b| b == b';')
-            && rel <= 10
+            && rel <= 32
         {
             let entity = &input[i + 1..i + 1 + rel];
             if let Some(ch) = decode_char_entity(entity) {
@@ -384,10 +531,14 @@ fn decode_char_entity(entity: &str) -> Option<char> {
         };
         return char::from_u32(code);
     }
-    match entity {
-        "colon" => Some(':'),
-        "tab" => Some('\t'),
-        "newline" => Some('\n'),
-        _ => None,
+    if entity.eq_ignore_ascii_case("colon") {
+        return Some(':');
     }
+    if entity.eq_ignore_ascii_case("tab") {
+        return Some('\t');
+    }
+    if entity.eq_ignore_ascii_case("newline") {
+        return Some('\n');
+    }
+    None
 }

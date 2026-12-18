@@ -164,6 +164,9 @@ impl ChapterWalker {
     }
 
     fn on_start(&mut self, start: &BytesStart<'_>, is_empty: bool) -> Result<(), ConvertError> {
+        let tag = local_tag_name(start.name().as_ref());
+        let is_empty = is_empty || is_html_void_element(&tag);
+
         if !is_empty {
             self.xml_depth = self.xml_depth.saturating_add(1);
             if self.xml_depth > MAX_XML_DEPTH {
@@ -172,8 +175,6 @@ impl ChapterWalker {
                 )));
             }
         }
-
-        let tag = local_tag_name(start.name().as_ref());
 
         if self.skip_depth > 0 {
             if tag == "title" && self.skip_depth == 1 && !is_empty && self.head_title.is_none() {
@@ -321,6 +322,9 @@ impl ChapterWalker {
     }
 
     fn on_end(&mut self, tag: &str) -> Result<(), ConvertError> {
+        if is_html_void_element(tag) {
+            return Ok(());
+        }
         self.xml_depth = self.xml_depth.saturating_sub(1);
 
         if self.skip_depth > 0 {
@@ -603,4 +607,24 @@ impl ChapterWalker {
         self.text.push('\n');
         self.markdown.push('\n');
     }
+}
+
+fn is_html_void_element(tag: &str) -> bool {
+    matches!(
+        tag,
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
 }

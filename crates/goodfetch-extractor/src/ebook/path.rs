@@ -92,7 +92,7 @@ fn reject_unsafe_href_syntax(value: &str, label: &str) -> Result<(), ConvertErro
 }
 
 /// Returns `true` when `value` starts with an RFC 3986 URI scheme (`scheme:`)
-/// or a whitespace/control-obfuscated dangerous scheme.
+/// or a single-letter Windows drive prefix (`C:`).
 fn has_uri_scheme(value: &str) -> bool {
     let bytes = value.as_bytes();
     let Some(colon) = bytes.iter().position(|&b| b == b':') else {

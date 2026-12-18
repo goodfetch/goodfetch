@@ -4,7 +4,10 @@
 use std::collections::BTreeMap;
 
 use super::SourceHeading;
-use super::sanitize::{inspect_reference_definition, sanitize_inline, strip_inline_markdown};
+use super::sanitize::{
+    RefDefStatus, extract_ref_destination, inspect_reference_definition, is_dangerous_destination,
+    sanitize_inline, strip_inline_markdown,
+};
 use crate::whitespace;
 
 /// Output of scanning and sanitizing a Markdown document in one `O(N)` pass.
@@ -95,6 +98,7 @@ struct BodyScanState {
 
 fn scan_body_lines(lines: &[&str], body_start: usize, state: &mut BodyScanState) {
     let mut idx = body_start;
+    let mut prev_allows_indented_code = true;
     while idx < lines.len() {
         let line = lines[idx];
         let line_num = idx + 1;
@@ -102,6 +106,7 @@ fn scan_body_lines(lines: &[&str], body_start: usize, state: &mut BodyScanState)
         if let Some(fence) = state.open_fence {
             if is_closing_fence(line, fence) {
                 state.open_fence = None;
+                prev_allows_indented_code = false;
                 state.md_lines.push(line.to_owned());
             } else {
                 state.md_lines.push(line.to_owned());
@@ -113,25 +118,31 @@ fn scan_body_lines(lines: &[&str], body_start: usize, state: &mut BodyScanState)
 
         if let Some(fence) = parse_opening_fence(line) {
             state.open_fence = Some(fence);
+            prev_allows_indented_code = false;
             state.md_lines.push(line.to_owned());
             idx += 1;
             continue;
         }
 
-        if is_indented_code_line(line) {
+        if line.trim().is_empty() {
+            state.md_lines.push(line.to_owned());
+            state.text_lines.push(String::new());
+            prev_allows_indented_code = true;
+            idx += 1;
+            continue;
+        }
+
+        if prev_allows_indented_code && is_indented_code_line(line) {
             state.md_lines.push(line.to_owned());
             state.text_lines.push(line.to_owned());
+            prev_allows_indented_code = true;
             idx += 1;
             continue;
         }
 
-        if let Some(is_malicious) = inspect_reference_definition(line) {
-            if is_malicious {
-                state.neutralized += 1;
-            } else {
-                state.md_lines.push(line.to_owned());
-            }
-            idx += 1;
+        if let Some(consumed) = try_consume_reference_definition(lines, idx, state) {
+            prev_allows_indented_code = false;
+            idx += consumed;
             continue;
         }
 
@@ -148,6 +159,7 @@ fn scan_body_lines(lines: &[&str], body_start: usize, state: &mut BodyScanState)
             let prefix = "#".repeat(usize::from(level));
             state.md_lines.push(format!("{prefix} {sanitized_heading}"));
             state.text_lines.push(clean_text);
+            prev_allows_indented_code = false;
             idx += 1;
             continue;
         }
@@ -168,6 +180,7 @@ fn scan_body_lines(lines: &[&str], body_start: usize, state: &mut BodyScanState)
             state.md_lines.push(sanitized_line);
             state.md_lines.push(lines[idx + 1].to_owned());
             state.text_lines.push(clean_text);
+            prev_allows_indented_code = false;
             idx += 2;
             continue;
         }
@@ -177,7 +190,40 @@ fn scan_body_lines(lines: &[&str], body_start: usize, state: &mut BodyScanState)
             .text_lines
             .push(strip_inline_markdown(&sanitized_line));
         state.md_lines.push(sanitized_line);
+        prev_allows_indented_code = false;
         idx += 1;
+    }
+}
+
+fn try_consume_reference_definition(
+    lines: &[&str],
+    idx: usize,
+    state: &mut BodyScanState,
+) -> Option<usize> {
+    let line = lines[idx];
+    match inspect_reference_definition(line)? {
+        RefDefStatus::Malicious => {
+            state.neutralized += 1;
+            Some(1)
+        }
+        RefDefStatus::Safe => {
+            state.md_lines.push(line.to_owned());
+            Some(1)
+        }
+        RefDefStatus::NeedsContinuation => {
+            let next_line = *lines.get(idx + 1)?;
+            let (dest, trailing) = extract_ref_destination(next_line)?;
+            if is_dangerous_destination(dest) {
+                state.neutralized += 1;
+                Some(2)
+            } else if !trailing.contains('<') && !trailing.contains("](") {
+                state.md_lines.push(line.to_owned());
+                state.md_lines.push(next_line.to_owned());
+                Some(2)
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -198,6 +244,9 @@ fn parse_yaml_frontmatter(
         return 0;
     };
     let end_idx = end_rel + 1;
+    if !is_yaml_frontmatter_block(&lines[1..end_idx]) {
+        return 0;
+    }
     for &line in &lines[1..end_idx] {
         let Some((raw_key, raw_val)) = line.split_once(':') else {
             continue;
@@ -224,6 +273,35 @@ fn parse_yaml_frontmatter(
         }
     }
     end_idx + 1
+}
+
+fn is_yaml_frontmatter_block(block: &[&str]) -> bool {
+    let mut saw_key_value = false;
+    for &line in block {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if line.starts_with([' ', '\t']) {
+            if !saw_key_value {
+                return false;
+            }
+            continue;
+        }
+        let Some((raw_key, _)) = line.split_once(':') else {
+            return false;
+        };
+        let key = raw_key.trim();
+        if key.is_empty()
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return false;
+        }
+        saw_key_value = true;
+    }
+    saw_key_value
 }
 
 fn count_leading_spaces(line: &str) -> (usize, &str) {

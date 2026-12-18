@@ -10,13 +10,15 @@ use crate::perf::reference_cache::{self, CacheHits, HostFingerprint, TreePositio
 use crate::perf::{BENCH_FEATURE_UNIFIER_MANIFEST, BENCH_FEATURE_UNIFIER_PACKAGE};
 
 use super::{
-    Plan, PoolJob, PoolSide, PreparedRun, STARTUP_COLLIE_BIN_ENV, STARTUP_FOXHOUND_BIN_ENV,
-    STARTUP_ISOLATED_TARGET, admission_command, admission_filter, cargo_bench, cargo_bench_batches,
-    cargo_command, cargo_startup_binary_builds, has_valid_worktree,
-    hash_head_executables_from_messages, is_clean_tree_at, make_bench_job, max_parallel_perf_trees,
-    measure_at_once_with_workers, measure_head_base_aux_reports, move_tree, persist_cache_entries,
-    plan_head_jobs, reference_tree, remove_reference_tree, resolve_mem_available_gib_with,
-    run_pool, serial_tree_cargo_build_jobs, target_priority, target_tokens, verify_shadow_diff,
+    Plan, PoolJob, PoolSide, PreparedRun, Reference, SKIP_AUX_ENV, STARTUP_COLLIE_BIN_ENV,
+    STARTUP_FOXHOUND_BIN_ENV, STARTUP_ISOLATED_TARGET, admission_command, admission_filter,
+    cargo_bench, cargo_bench_batches, cargo_command, cargo_startup_binary_builds,
+    has_valid_worktree, hash_head_executables_from_messages, is_clean_tree_at, make_bench_job,
+    max_parallel_perf_trees, measure_at_once_with_workers, measure_head_base_aux_reports,
+    move_tree, needs_size_limit_prepare, parse_bool_env_value, persist_cache_entries,
+    plan_head_jobs, prepare_size_limit_trees_with, reference_tree, remove_reference_tree,
+    resolve_mem_available_gib_with, run_pool, serial_tree_cargo_build_jobs,
+    size_limit_prep_targets, target_priority, target_tokens, verify_shadow_diff,
 };
 
 fn relative_from_cwd(target: &Path) -> PathBuf {
@@ -1423,4 +1425,244 @@ fn admission_command_passes_absolute_isolated_startup_binary_paths() {
         command_env_entry(&admit_other, STARTUP_FOXHOUND_BIN_ENV),
         EnvEntry::Removed
     );
+}
+
+#[test]
+fn skip_aux_env_parser_accepts_bool_values_and_rejects_invalid_strings() {
+    for falsy in [
+        None,
+        Some(""),
+        Some("0"),
+        Some("false"),
+        Some("no"),
+        Some(" 0 "),
+    ] {
+        assert!(
+            !parse_bool_env_value(SKIP_AUX_ENV, falsy).expect("falsy value must parse"),
+            "expected false for {falsy:?}"
+        );
+    }
+    for truthy in [Some("1"), Some("true"), Some("yes"), Some(" 1 ")] {
+        assert!(
+            parse_bool_env_value(SKIP_AUX_ENV, truthy).expect("truthy value must parse"),
+            "expected true for {truthy:?}"
+        );
+    }
+    let err = parse_bool_env_value(SKIP_AUX_ENV, Some("maybe"))
+        .expect_err("invalid boolean must fail closed");
+    assert!(
+        err.to_string().contains(SKIP_AUX_ENV),
+        "error should name {SKIP_AUX_ENV}: {err}"
+    );
+}
+
+fn write_size_limit_prepare_manifest(dir: &Path) {
+    std::fs::create_dir_all(dir).expect("invariant: create tree dir");
+    std::fs::write(dir.join(".size-limit.json"), b"[]").expect("invariant: write .size-limit.json");
+    std::fs::write(
+        dir.join("package.json"),
+        br#"{"name":"goodfetch","scripts":{"size-limit:prepare":"pnpm run build:ts"}}"#,
+    )
+    .expect("invariant: write package.json");
+}
+
+#[test]
+fn size_limit_prep_targets_selects_prepared_trees_and_skips_cached_reference() {
+    let temp = tempfile::tempdir().expect("invariant: tempdir");
+    let root = temp.path().join("root");
+    let base = root.join("target/perf-base-tree");
+    let ref_dir = reference_tree(&root);
+    let target_dir = root.join("target");
+
+    write_size_limit_prepare_manifest(&root);
+    write_size_limit_prepare_manifest(&base);
+    write_size_limit_prepare_manifest(&ref_dir);
+
+    let uncached_ref = Reference {
+        commit: "abc123".to_owned(),
+        targets: Vec::new(),
+        absent_targets: BTreeSet::new(),
+        cached: false,
+    };
+    let targets = size_limit_prep_targets(&root, &base, Some(&uncached_ref), &target_dir)
+        .expect("select prep targets");
+    let sides: Vec<&str> = targets.iter().map(|t| t.side).collect();
+    assert_eq!(sides, vec!["head", "base", "reference"]);
+
+    let cached_ref = Reference {
+        cached: true,
+        ..uncached_ref
+    };
+    let targets = size_limit_prep_targets(&root, &base, Some(&cached_ref), &target_dir)
+        .expect("select prep targets with cached reference");
+    let sides: Vec<&str> = targets.iter().map(|t| t.side).collect();
+    assert_eq!(sides, vec!["head", "base"]);
+
+    // Older tree without `size-limit:prepare` in package.json is skipped cleanly.
+    std::fs::write(
+        base.join("package.json"),
+        br#"{"name":"goodfetch","scripts":{}}"#,
+    )
+    .expect("invariant: write old package.json");
+    assert!(
+        !needs_size_limit_prepare(&base).expect("check old package.json"),
+        "tree without size-limit:prepare script must be skipped"
+    );
+    let targets = size_limit_prep_targets(&root, &base, Some(&cached_ref), &target_dir)
+        .expect("select prep targets without base prepare script");
+    let sides: Vec<&str> = targets.iter().map(|t| t.side).collect();
+    assert_eq!(sides, vec!["head"]);
+}
+
+fn init_git_size_limit_repo(root: &Path) -> String {
+    std::fs::create_dir_all(root).expect("invariant: create repo dir");
+    git::text(root, &["init", "-q"]).expect("invariant: git init");
+    git::text(root, &["config", "user.email", "test@example.com"]).expect("invariant: git email");
+    git::text(root, &["config", "user.name", "Test User"]).expect("invariant: git name");
+    std::fs::write(
+        root.join(".gitignore"),
+        "node_modules/\n/target\ntarget/\n/website/.docusaurus/\ndist/\n",
+    )
+    .expect("invariant: write .gitignore");
+    write_size_limit_prepare_manifest(root);
+    git::text(root, &["add", "."]).expect("invariant: git add");
+    git::text(root, &["commit", "-q", "-m", "init"]).expect("invariant: git commit");
+    git::commit(root, "HEAD").expect("invariant: HEAD sha")
+}
+
+fn write_fake_pnpm_script(dir: &Path, log_file: &Path, fail_offline_dir: &Path) -> PathBuf {
+    let fake_pnpm = dir.join("fake-pnpm");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+cwd=$(pwd)
+echo "$cwd|$*|xtask=${{GOODFETCH_XTASK_BIN:-}}|target=${{CARGO_TARGET_DIR:-}}" >> "{log}"
+if [ "$1" = "install" ]; then
+  if [ "$cwd" = "{fail_dir}" ] && [ "${{3:-}}" = "--offline" ]; then
+    echo "simulated missing tarball in offline store" >&2
+    exit 1
+  fi
+  mkdir -p "$cwd/node_modules"
+  exit 0
+fi
+if [ "$1" = "run" ] && [ "$2" = "size-limit:prepare" ]; then
+  mkdir -p "$cwd/sdks/typescript/collie-client/dist" "$cwd/target/docs-site/budget" "$cwd/website/.docusaurus"
+  printf 'export {{}};\n' > "$cwd/sdks/typescript/collie-client/dist/index.js"
+  printf '{{}}\n' > "$cwd/target/docs-site/budget/search-index-root.json"
+  printf '{{}}\n' > "$cwd/website/.docusaurus/client-manifest.json"
+  exit 0
+fi
+exit 2
+"#,
+        log = log_file.display(),
+        fail_dir = std::fs::canonicalize(fail_offline_dir)
+            .expect("invariant: canonicalize fail_offline_dir")
+            .display()
+    );
+    std::fs::write(&fake_pnpm, script).expect("invariant: write fake pnpm");
+    std::fs::set_permissions(&fake_pnpm, std::fs::Permissions::from_mode(0o755))
+        .expect("invariant: chmod fake pnpm");
+    fake_pnpm
+}
+
+#[test]
+fn prepare_size_limit_trees_runs_offline_install_with_fallback_and_keeps_worktrees_clean() {
+    let temp = tempfile::tempdir().expect("invariant: tempdir");
+    let root = temp.path().join("repo");
+    let commit = init_git_size_limit_repo(&root);
+
+    let base = root.join("target/perf-base-tree");
+    let ref_dir = reference_tree(&root);
+    move_tree(&root, &base, &commit).expect("invariant: checkout base worktree");
+    move_tree(&root, &ref_dir, &commit).expect("invariant: checkout reference worktree");
+    // Pre-populate HEAD node_modules so HEAD skips `pnpm install`.
+    std::fs::create_dir_all(root.join("node_modules")).expect("invariant: head node_modules");
+
+    let log_file = temp.path().join("pnpm.log");
+    let fake_pnpm = write_fake_pnpm_script(temp.path(), &log_file, &ref_dir);
+    let uncached_ref = Reference {
+        commit: commit.clone(),
+        targets: Vec::new(),
+        absent_targets: BTreeSet::new(),
+        cached: false,
+    };
+    let head_xtask = PathBuf::from("/fake/head/xtask");
+    let target_dir = root.join("target");
+    prepare_size_limit_trees_with(
+        fake_pnpm.as_os_str(),
+        &root,
+        &base,
+        Some(&uncached_ref),
+        &target_dir,
+        Some(&head_xtask),
+    )
+    .expect("prepare_size_limit_trees_with must succeed");
+
+    let log = std::fs::read_to_string(&log_file).expect("read pnpm invocation log");
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines.len(), 6, "unexpected pnpm call sequence:\n{log}");
+
+    let root_c = std::fs::canonicalize(&root).expect("canon root");
+    let base_c = std::fs::canonicalize(&base).expect("canon base");
+    let ref_c = std::fs::canonicalize(&ref_dir).expect("canon ref");
+    let base_target = std::path::absolute(target_dir.join("perf-base")).expect("abs base target");
+    let ref_target =
+        std::path::absolute(target_dir.join("perf-reference")).expect("abs ref target");
+
+    assert!(
+        lines[0].starts_with(&format!(
+            "{}|run size-limit:prepare|xtask=/fake/head/xtask|",
+            root_c.display()
+        )),
+        "unexpected head call: {}",
+        lines[0]
+    );
+    assert!(
+        lines[1].starts_with(&format!(
+            "{}|install --frozen-lockfile --offline|",
+            base_c.display()
+        )),
+        "unexpected base install call: {}",
+        lines[1]
+    );
+    assert_eq!(
+        lines[2],
+        format!(
+            "{}|run size-limit:prepare|xtask=|target={}",
+            base_c.display(),
+            base_target.display()
+        )
+    );
+    assert!(
+        lines[3].starts_with(&format!(
+            "{}|install --frozen-lockfile --offline|",
+            ref_c.display()
+        )),
+        "unexpected ref offline install call: {}",
+        lines[3]
+    );
+    assert!(
+        lines[4].starts_with(&format!(
+            "{}|install --frozen-lockfile --prefer-offline|",
+            ref_c.display()
+        )),
+        "unexpected ref fallback install call: {}",
+        lines[4]
+    );
+    assert_eq!(
+        lines[5],
+        format!(
+            "{}|run size-limit:prepare|xtask=|target={}",
+            ref_c.display(),
+            ref_target.display()
+        )
+    );
+
+    assert!(is_clean_tree_at(&root, &commit), "HEAD must stay clean");
+    assert!(is_clean_tree_at(&base, &commit), "base must stay clean");
+    assert!(
+        is_clean_tree_at(&ref_dir, &commit),
+        "reference must stay clean"
+    );
+    remove_reference_tree(&root).expect("cleanup reference worktree");
 }

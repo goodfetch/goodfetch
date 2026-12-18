@@ -68,7 +68,7 @@ fn make_sample_msg_bytes() -> Vec<u8> {
         &encode_utf16le_nul("bob@example.com"),
     );
     // Windows-1252 `café` in String8 (`001E`) to verify codepage decoding via `decode_text_bytes`.
-    write_cfb_stream(&mut comp, "/__substg1.0_1000001E", b"Hello from caf\xE9!\0");
+    write_cfb_stream(&mut comp, "/__substg1.0_1000001E", b"Hello from Caf\xe9!\0");
     write_cfb_stream(&mut comp, "/__substg1.0_10130102", b"<p>HTML body</p>");
 
     // Attachment #00000002 created BEFORE #00000000 to verify deterministic index sorting.
@@ -163,7 +163,7 @@ fn msg_parses_mapi_properties_and_attachments_in_order() {
         Some("Alice Example <alice@example.com>")
     );
     assert_eq!(msg.headers.to.as_deref(), Some("bob@example.com"));
-    assert_eq!(msg.plain_body.as_deref(), Some("Hello from café!"));
+    assert_eq!(msg.plain_body.as_deref(), Some("Hello from Café!"));
     assert_eq!(msg.html_body.as_deref(), Some("<p>HTML body</p>"));
 
     assert_eq!(msg.attachments.len(), 4);
@@ -412,7 +412,7 @@ fn msg_short_circuits_unicode_mapi_properties_over_undecodable_ansi_fallbacks() 
         "/__substg1.0_0C1F001F",
         &encode_utf16le_nul("alice@example.com"),
     );
-    write_cfb_stream(&mut comp, "/__substg1.0_5D01001E", b"caf\xE9@example.com\0");
+    write_cfb_stream(&mut comp, "/__substg1.0_5D01001E", b"Caf\xe9@example.com\0");
     write_cfb_stream(
         &mut comp,
         "/__substg1.0_1000001F",
@@ -460,7 +460,7 @@ fn msg_short_circuits_unicode_mapi_properties_over_undecodable_ansi_fallbacks() 
 
     // Also verify ADR 0119 forced encoding retry works for undeclared ANSI `.msg` bodies.
     let mut ansi_comp = CompoundFile::create(Cursor::new(Vec::new())).expect("create cfb");
-    write_cfb_stream(&mut ansi_comp, "/__substg1.0_1000001E", b"caf\xE9\0");
+    write_cfb_stream(&mut ansi_comp, "/__substg1.0_1000001E", b"Caf\xe9\0");
     let ansi_bytes = ansi_comp.into_inner().into_inner();
 
     let mut budget_unresolved = ExpansionBudget::new(ExpansionLimits::default(), ansi_bytes.len());
@@ -485,5 +485,5 @@ fn msg_short_circuits_unicode_mapi_properties_over_undecodable_ansi_fallbacks() 
         &work,
     )
     .expect("forced windows-1252 retry succeeds");
-    assert_eq!(retried.messages[0].plain_body.as_deref(), Some("café"));
+    assert_eq!(retried.messages[0].plain_body.as_deref(), Some("Café"));
 }

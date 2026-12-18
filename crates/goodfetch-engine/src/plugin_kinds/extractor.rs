@@ -97,6 +97,13 @@ impl ProcessExtractor {
     pub const fn confinement(&self) -> PluginConfinement {
         self.confinement
     }
+
+    /// Whether this process Extractor instance's network gate forbids every
+    /// outbound network call back (`net.fetch` and `net.connect`, #4860).
+    #[must_use]
+    pub const fn is_network_forbidden(&self) -> bool {
+        self.instance.is_network_forbidden()
+    }
 }
 
 impl ExtractPrimitives for ProcessExtractor {

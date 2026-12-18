@@ -522,6 +522,7 @@ pub struct PluginInstance {
     stopping: CancellationToken,
     stop_reason: Arc<Mutex<Option<CallError>>>,
     ended: watch::Receiver<Option<CallError>>,
+    network_forbidden: bool,
 }
 
 /// A call on its way to the Plugin: its line, encoded once, its class and
@@ -745,6 +746,7 @@ impl PluginInstance {
         let (dummy_answers, _) = mpsc::channel(CALL_BACKS);
         let (dummy_streams, _) = mpsc::channel(STREAM_EVENTS);
         let waits = config.fetch.waits();
+        let network_forbidden = config.fetch.is_network_forbidden();
         let running = Running {
             owner: own,
             stopping: stopping.clone(),
@@ -790,8 +792,16 @@ impl PluginInstance {
             stopping,
             stop_reason,
             ended,
+            network_forbidden,
         };
         (handle, running, span)
+    }
+
+    /// Whether this instance's [`PluginFetch`] gate forbids every outbound
+    /// network call back (`net.fetch` and `net.connect`, #4860).
+    #[must_use]
+    pub const fn is_network_forbidden(&self) -> bool {
+        self.network_forbidden
     }
 
     /// Calls `method` with `params` and waits for the Plugin's answer, with

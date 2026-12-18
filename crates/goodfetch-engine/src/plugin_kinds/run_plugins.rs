@@ -88,6 +88,7 @@ struct PluginGateInput<'a> {
 #[derive(Clone, Copy)]
 struct LaunchTarget<'a> {
     name: &'a str,
+    folder_suffix: Option<&'a str>,
     probe: &'a SandboxProbe,
     network_level: NetworkLevel,
     resolved: &'a Resolved,
@@ -173,14 +174,21 @@ pub struct RunPlugins {
     /// Shared cache locks held for each started Plugin's runtime until the
     /// Run drops.
     held_runtimes: crate::sync::AsyncMutex<Vec<HeldArtifact>>,
-    /// Running Plugin instances, by name, tracked so revocations stop them
-    /// immediately.
-    running: crate::sync::AsyncMutex<BTreeMap<String, RunningInstance>>,
+    /// Running Plugin instances, by name, tracked so revocations stop every
+    /// live instance of a Plugin immediately (including dual-type Extractors
+    /// with separate HTML and zero-egress content-type instances).
+    running: crate::sync::AsyncMutex<BTreeMap<String, Vec<RunningInstance>>>,
     /// The Extractors, by name, each set once its instance started: one
     /// whose start failed stays unset, so a Plugin installed after a failed
     /// start is found on the next call. The lock is held only to find a
     /// name's cell, never across a start.
     extractors:
+        crate::sync::AsyncMutex<BTreeMap<String, Arc<tokio::sync::OnceCell<ProcessExtractor>>>>,
+    /// Confined, zero-egress content-type Extractors, by name, kept separate
+    /// from [`Self::extractors`] so a dual-type Plugin never shares a live OS
+    /// process or [`PluginFetch`] gate between HTML and non-HTML extraction
+    /// (#4860).
+    content_type_extractors:
         crate::sync::AsyncMutex<BTreeMap<String, Arc<tokio::sync::OnceCell<ProcessExtractor>>>>,
     /// The Secret providers, by declared scheme, each set once its instance
     /// started.
@@ -263,6 +271,10 @@ impl RunPlugins {
             held_runtimes: crate::sync::AsyncMutex::owned(Vec::new(), owner.state_owner()),
             running: crate::sync::AsyncMutex::owned(BTreeMap::new(), owner.state_owner()),
             extractors: crate::sync::AsyncMutex::owned(BTreeMap::new(), owner.state_owner()),
+            content_type_extractors: crate::sync::AsyncMutex::owned(
+                BTreeMap::new(),
+                owner.state_owner(),
+            ),
             secret_providers: crate::sync::AsyncMutex::owned(BTreeMap::new(), owner.state_owner()),
             hooks: crate::sync::AsyncMutex::owned(BTreeMap::new(), owner.state_owner()),
             notification_channels: crate::sync::AsyncMutex::owned(
@@ -461,7 +473,7 @@ impl RunPlugins {
         };
         let name = installed.manifest.name.clone();
         let started = Arc::clone(
-            self.extractors
+            self.content_type_extractors
                 .lock()
                 .await
                 .entry(name.clone())
@@ -480,6 +492,7 @@ impl RunPlugins {
                             require_full_confinement: true,
                             forbid_network: true,
                             content_type_for_unconfined: Some(essence),
+                            folder_suffix: Some("-ct"),
                         },
                     )
                     .await?;
@@ -494,6 +507,15 @@ impl RunPlugins {
                 format!(
                     "Extractor Plugin `{name}` is running under `{}` confinement, but content-type extraction requires full confinement.",
                     extractor.confinement().as_str()
+                ),
+            )));
+        }
+        if !extractor.is_network_forbidden() {
+            return Err(StartError::Refused(extractor_unsupported(
+                Some(essence),
+                goodfetch_protocol::convert::ConvertUnsupportedReason::ExtractorUnconfined,
+                format!(
+                    "Extractor Plugin `{name}` does not forbid outbound network callbacks, which content-type extraction requires."
                 ),
             )));
         }
@@ -895,25 +917,42 @@ impl RunPlugins {
         signer: Option<SignerIdentity>,
         instance: PluginInstance,
     ) {
-        self.running.lock().await.insert(
-            name,
-            RunningInstance {
+        self.running
+            .lock()
+            .await
+            .entry(name)
+            .or_default()
+            .push(RunningInstance {
                 digest,
                 signer,
                 instance,
-            },
-        );
+            });
     }
 
     /// Whether this live Run is currently using the Plugin `name` (either a
     /// running instance is tracked for it or an Extractor cell has been
     /// initialized for it, ADR 0033, issue 928).
     pub async fn is_using(&self, name: &str) -> bool {
-        if self.running.lock().await.contains_key(name) {
+        if self
+            .running
+            .lock()
+            .await
+            .get(name)
+            .is_some_and(|instances| !instances.is_empty())
+        {
             return true;
         }
         if self
             .extractors
+            .lock()
+            .await
+            .get(name)
+            .is_some_and(|cell| cell.initialized())
+        {
+            return true;
+        }
+        if self
+            .content_type_extractors
             .lock()
             .await
             .get(name)
@@ -995,25 +1034,14 @@ impl RunPlugins {
         let mut to_stop = Vec::new();
         {
             let mut running = self.running.lock().await;
-            let matching: Vec<String> = running
-                .iter()
-                .filter(|(name, record)| {
-                    let effective_signer = record.signer.as_ref().or_else(|| {
-                        index
-                            .entry(name)
-                            .filter(|entry| {
-                                record.digest.as_deref().is_none_or(|d| entry.digest == d)
-                            })
-                            .map(|entry| &entry.signer)
-                    });
-                    index
-                        .revocation_for(record.digest.as_deref(), effective_signer)
-                        .is_some()
-                })
-                .map(|(name, _)| name.clone())
-                .collect();
-            for name in matching {
-                if let Some(record) = running.remove(&name) {
+            let names: Vec<String> = running.keys().cloned().collect();
+            for name in names {
+                let Some(records) = running.get_mut(&name) else {
+                    continue;
+                };
+                let mut kept = Vec::new();
+                let mut matched = Vec::new();
+                for record in std::mem::take(records) {
                     let effective_signer = record.signer.as_ref().or_else(|| {
                         index
                             .entry(&name)
@@ -1025,15 +1053,26 @@ impl RunPlugins {
                     if let Some(revocation) =
                         index.revocation_for(record.digest.as_deref(), effective_signer)
                     {
-                        to_stop.push((name, record, revocation.clone()));
+                        matched.push((record, revocation.clone()));
+                    } else {
+                        kept.push(record);
                     }
+                }
+                if kept.is_empty() {
+                    running.remove(&name);
+                } else {
+                    *records = kept;
+                }
+                if !matched.is_empty() {
+                    to_stop.push((name, matched));
                 }
             }
         }
         let mut stopped = Vec::with_capacity(to_stop.len());
         let now = self.clock.timestamp();
-        for (name, record, revocation) in to_stop {
+        for (name, matched) in to_stop {
             self.extractors.lock().await.remove(&name);
+            self.content_type_extractors.lock().await.remove(&name);
             self.hooks.lock().await.remove(&name);
             self.notification_channels.lock().await.remove(&name);
             self.other_kinds
@@ -1048,19 +1087,24 @@ impl RunPlugins {
                 cell.get()
                     .is_none_or(|provider| provider.name() != name.as_str())
             });
-            let error = plugin_index::revoked_error(&name, record.digest.as_deref(), &revocation);
-            record.instance.stop_with(error).await;
-            if let Some(audit) = &self.audit {
-                plugin_index::audit_revocation(
-                    audit,
-                    &name,
-                    record.digest.as_deref(),
-                    &revocation,
-                    Some(self.run_id.clone()),
-                    true,
-                    now,
-                )
-                .await;
+            let mut audited = false;
+            for (record, revocation) in matched {
+                let error =
+                    plugin_index::revoked_error(&name, record.digest.as_deref(), &revocation);
+                record.instance.stop_with(error).await;
+                if !audited && let Some(audit) = &self.audit {
+                    plugin_index::audit_revocation(
+                        audit,
+                        &name,
+                        record.digest.as_deref(),
+                        &revocation,
+                        Some(self.run_id.clone()),
+                        true,
+                        now,
+                    )
+                    .await;
+                    audited = true;
+                }
             }
             stopped.push(name);
         }
@@ -1540,6 +1584,7 @@ impl RunPlugins {
                 resolved_runtime,
                 LaunchTarget {
                     name: &name,
+                    folder_suffix: options.folder_suffix,
                     probe,
                     network_level,
                     resolved,
@@ -1610,12 +1655,17 @@ impl RunPlugins {
     ) -> Result<SetUp, StartError> {
         let LaunchTarget {
             name,
+            folder_suffix,
             probe,
             network_level,
             resolved,
             reduced_confinement,
         } = target;
-        let folder = self.instances.join(format!("{}-{name}", self.run_id));
+        let folder_name = match folder_suffix {
+            Some(suffix) => format!("{}-{name}{suffix}", self.run_id),
+            None => format!("{}-{name}", self.run_id),
+        };
+        let folder = self.instances.join(folder_name);
         let places = self.places.clone();
         let cache_root = self.cache.root().to_path_buf();
         let (launcher, is_helper) = self.select_launcher(probe, network_level, resolved).await?;
@@ -2290,6 +2340,10 @@ struct StartOptions<'a> {
     /// Content type carried in `extractor_unconfined` details when full
     /// confinement is required.
     content_type_for_unconfined: Option<&'a str>,
+    /// Optional suffix appended to the instance temporary folder name
+    /// (`{run_id}-{name}{folder_suffix}`) so distinct instances of a Plugin
+    /// within one Run never collide on the same working folder.
+    folder_suffix: Option<&'a str>,
 }
 
 /// Facts about a process Plugin instance that just started, recorded into the

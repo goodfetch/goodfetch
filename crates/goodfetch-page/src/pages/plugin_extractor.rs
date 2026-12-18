@@ -48,19 +48,8 @@ pub(super) fn selection_needs_main(
     selection.is_some() && asked.passages_content() != MarkdownContent::Full
 }
 
-/// How a page whose formats are `asked` is read: the Extractor Plugin that
-/// reads its main content, when `asked`, `resolve`, or `selection` names it
-/// and the nearest of the Run's settings `run`, the Session's or the crawl
-/// request's Label `scopes` and the page's settings `page` names one
-/// ([`extractor::plugin`]); the request the page's one read takes; and
-/// whether that read also keeps the page's raw HTML, which only a Plugin's
-/// answer to a request for it needs.
-///
-/// # Errors
-///
-/// [`cleaned_request`]'s.
 /// Inputs for choosing an Extractor Plugin on an HTML page without packing
-/// scope tuples into positional parameters (`OD-03`).
+/// scope tuples into positional parameters.
 pub(super) struct HtmlPluginChoice<'a> {
     pub(super) asked: FormatsRequest,
     pub(super) resolve: Option<&'a PassageRef>,
@@ -71,9 +60,19 @@ pub(super) struct HtmlPluginChoice<'a> {
     pub(super) page: &'a Values,
 }
 
-/// Like [`chosen`], but skips an Extractor Plugin that explicitly declares
-/// non-HTML `content_types` so HTML pages continue using the built-in reader
-/// (#4860).
+/// How an HTML page whose formats are `asked` is read: the Extractor Plugin
+/// that reads its main content, when `asked`, `resolve`, or `selection` names
+/// it and the nearest of the Run's settings `resolved`, the Session's or the
+/// crawl request's Label scopes, and the page's settings `page` names one
+/// ([`extractor::plugin`]); the request the page's one read takes; and whether
+/// that read also keeps the page's raw HTML, which only a Plugin's answer to a
+/// request for it needs. Skips an Extractor Plugin that explicitly declares
+/// only non-HTML `content_types` so HTML pages continue using the built-in
+/// reader (#4860).
+///
+/// # Errors
+///
+/// [`cleaned_request`]'s.
 pub(super) async fn chosen_for_html(
     run: &BrowserRun,
     choice: HtmlPluginChoice<'_>,
@@ -173,7 +172,7 @@ pub(super) struct AnsweredInput<'a> {
 }
 
 /// The formats `asked` names: `read`, what the page's one read answered,
-/// as it is when no `plugin` reads the main content ([`chosen`]). With
+/// as it is when no `plugin` reads the main content ([`chosen_for_html`]). With
 /// the Plugin `plugin` of `run`, `read` answered [`cleaned_request`], its
 /// `html` the cleaned page, and the Plugin reads the main content from it;
 /// `raw` is the page's raw HTML when `asked` names it. The Plugin starts on

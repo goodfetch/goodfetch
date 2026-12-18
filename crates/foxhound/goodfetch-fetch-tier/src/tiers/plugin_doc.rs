@@ -250,7 +250,7 @@ fn validate_plugin_page_formats(
         return Err(extractor_unsupported(
             Some(essence),
             ConvertUnsupportedReason::IncompatibleFormats,
-            "Passage `resolve` and `selection` apply only to HTML documents; omit them when reading a non-HTML document with an Extractor Plugin.".to_owned(),
+            "Passage `resolve` and `selection` apply only to HTML and PDF documents; omit them when reading a non-HTML document with an Extractor Plugin.".to_owned(),
         ));
     }
     if req.ocr.is_some() {

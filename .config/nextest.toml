@@ -43,8 +43,12 @@ path = "junit.xml"
 # The Pre-merge and Release suites in CI: slow after 30 s, killed at 5 min.
 # The distribution-Chromium identity test runs only on Linux arm64 and musl
 # (the `[[profile.ci.overrides]]` entry below, issue 2556).
+# Third-party bench competitor live validation (`validate_core_competitors`)
+# requires un-fetched AGPL container images, Python 3.12, and Chrome for
+# Testing, and is exercised in host benchmark campaigns rather than offline
+# `release-suite` `Test: Rust`.
 [profile.ci]
-default-filter = "not (kind(test) & test(/^lazyfs::/)) and not (binary_id(goodfetch-foxhound::it) & test(/^http_identity::a_standard_sessions_http_tier_sends_the_distribution_chromiums_document_request/))"
+default-filter = "not (kind(test) & test(/^lazyfs::/)) and not (binary_id(goodfetch-foxhound::it) & test(/^http_identity::a_standard_sessions_http_tier_sends_the_distribution_chromiums_document_request/)) and not (package(goodfetch-bench) & test(validate_core_competitors))"
 retries = 0
 flaky-result = "fail"
 fail-fast = false
@@ -69,7 +73,11 @@ path = "junit.xml"
 # --browser` succeed as a no-op returning an empty cache dir), while tests that
 # directly require Chrome for Testing binaries (`chrome_for_testing*`,
 # `chrome_headless`, `browser_builds`, `browser_cache_with_headless_shell`,
-# `browser_cache::*`) are excluded here. Never exclude `journeys::`,
+# `browser_cache::*`) are excluded here. `docker.io/atmoz/sftp:alpine`
+# (`ci/sftp/image.toml`) publishes only a `linux/amd64` manifest (zero
+# `linux/arm64` build), so SFTP conformance runs on `linux-x64-gnu` while FTP
+# (`ci/ftp/image.toml`) and MongoDB (`mongodb-image.toml`) use multi-arch
+# digests and run natively on `aarch64`. Never exclude `journeys::`,
 # `navigation_egress::`, `request_kinds::`, or `discovered_api::`.
 [[profile.ci.overrides]]
 platform = 'cfg(all(target_os = "linux", any(target_arch = "aarch64", target_env = "musl")))'
@@ -85,8 +93,9 @@ and not (
     | test(/^sdk::product_and_provisioning::first_use_/)
     | (test(/^(locator|page|page_events|sessions)::/) & not test(/no_engine_holds|run_not_found|run_ended/))
     | test(/^ops::(daemon_health_answers_whether_the_foreground_daemon_is_ready_or_live|metrics_answer_the_ops_token|the_ops_listener_passes_its_endpoint_table_rows|the_probes_answer_whether_the_daemon_is_live_and_ready)/)
-    | test(/^proxy::(a_failing_proxy_raises_a_proxy_error|two_sessions_of_one_run_reach_the_site|a_host_proxy_bypass_names_is_reached|the_credentials_of_a_socks5_proxy_reach_it)/)
+    | test(/^proxy::(a_failing_proxy_raises_a_proxy_error|two_sessions_of_one_run_reach_the_site|a_host_proxy_bypass_names_is_reached|the_credentials_of_a_socks5_proxy_reach_it|headless_shell_proxy_auth_failures_raise_proxy_auth_failed)/)
   ))
+  | (package(goodfetch-bench) & test(validate_core_competitors))
   | (binary_id(goodfetch-fetch-tier::it) & test(/^fingerprint::/))
   | (binary_id(goodfetch-foxhound::it) & (
     test(=label_pools::borrowed_browser_session_is_never_rotated_and_raises_human_pause_while_other_label_rotates)
@@ -97,6 +106,7 @@ and not (
   | (binary_id(goodfetch-conformance::it) & test(/^page::the_page_suite_proves_/))
   | (binary_id(goodfetch-conformance::it) & test(/^protocol::the_reset_gate_is_proved_against_collie_in_either_layout/))
   | (binary_id(goodfetch-proving-ground::it) & test(/^rungs::(a_browser_identity_page_answers_the_pinned_browser|a_pinned_browser_s_crawl_reads_exactly_the_manifest_s_records)/))
+  | (binary_id(goodfetch-sink::it) & test(=sftp_ftp::sftp_sink_conformance_against_sftp_container))
   | (binary_id(goodfetch-test-support::it) & (test(/^(browser_cache|chromium_probe_pages)::/) | test(=journey_run::a_run_downloading_its_browser_starts_on_an_empty_cache_with_the_proving_grounds_mirror)))
 )
 """
@@ -242,10 +252,13 @@ priority = 100
 # builds (up to 48 `rustc` jobs), and `case_1_spider` spawns a 24-job
 # `cargo build --release` for Spider; running either beside the rest of a T3
 # wave at t=0 starves CPU/IO past the 300 s kill cap, so each runs alone.
+# On 2-to-4-vCPU hosted CI runners (`ubuntu-24.04-arm`), the nested ~590-crate
+# build also exceeds the 300 s default cap even solo, so it gets a 20 min cap.
 [[profile.default.overrides]]
 filter = "binary_id(goodfetch-foxhound::it) & test(/^foxhound_heavy::package_consumer::/)"
 threads-required = "num-test-threads"
 priority = 100
+slow-timeout = { period = "60s", terminate-after = 20 }
 
 [[profile.default.overrides]]
 filter = "binary_id(goodfetch-bench::it) & test(/^validate_core_competitors::core_competitor_passes_live_validate_against_proving_ground::case_1_spider$/)"

@@ -1,4 +1,6 @@
 # Pinned MongoDB 8 container image for `goodfetch-plugin-sink-mongodb`
-# conformance integration tests (ADRs 0026 and 0062; issue 1176).
+# conformance integration tests (ADRs 0026 and 0062; issue 1176). Its `digest`
+# is the multi-platform index of `mongo:8.3.17-noble` (linux/amd64 + linux/arm64).
 repository = "docker.io/library/mongo"
-digest = "sha256:528a7717e782a548789e4559c6b416cc262dc997e1825110b2f0b7309c524f47"
+tag = "8.3.17-noble"
+digest = "sha256:8d1a75c5e7db2bfd540025732bb1845c79c20b803a7dbb7b1cd2c6c16a5e5060"

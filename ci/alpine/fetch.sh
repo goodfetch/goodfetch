@@ -10,22 +10,31 @@
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
-# shellcheck source=ci/container.sh
-source "$root/ci/container.sh"
 
 [[ "$(uname -s)" == Linux ]] || exit 0
-engine=$(container_engine)
-if [[ -z "$engine" ]]; then
+engines=()
+for candidate in docker podman; do
+  if command -v "$candidate" >/dev/null 2>&1 && "$candidate" info >/dev/null 2>&1; then
+    engines+=("$candidate")
+  fi
+done
+if [[ ${#engines[@]} -eq 0 ]]; then
   echo "No container engine answers: the Alpine image of ci/alpine/image.toml is not pulled"
   exit 0
 fi
 
 key() { sed -n "s/^$1 = \"\\(.*\\)\"\$/\\1/p" "$root/ci/alpine/image.toml"; }
 image="$(key repository)@$(key digest)"
-"$engine" image inspect "$image" >/dev/null 2>&1 && exit 0
-for attempt in 1 2 3; do
-  "$engine" pull --quiet "$image" >/dev/null && exit 0
-  echo "pulling $image failed (attempt $attempt of 3)" >&2
-  sleep $((attempt * 5))
+pull_with_engine() {
+  local eng=$1
+  "$eng" image inspect "$image" >/dev/null 2>&1 && return 0
+  for attempt in 1 2 3; do
+    "$eng" pull --quiet "$image" >/dev/null && return 0
+    echo "pulling $image with $eng failed (attempt $attempt of 3)" >&2
+    sleep $((attempt * 5))
+  done
+  return 1
+}
+for eng in "${engines[@]}"; do
+  pull_with_engine "$eng"
 done
-exit 1

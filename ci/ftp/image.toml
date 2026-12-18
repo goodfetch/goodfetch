@@ -1,5 +1,7 @@
-# The pinned FTP image the FTP Sink conformance tests run
-# (ADRs 0026 and 0043).
+# The pinned FTP image the FTP Sink conformance tests run (ADRs 0026 and 0043).
+# Its `digest` is the multi-platform index of `repository:tag`, so Linux x64
+# and arm64 each run their own architecture's image (also used by
+# `goodfetch-sink` `bridge_sink` rootless Podman probes on arm64).
 repository = "docker.io/delfer/alpine-ftp-server"
 tag = "latest"
-digest = "sha256:8bb646a1dca7b0e796650c138c6318a369afa5a0399b8e6410188d245b7c7a5a"
+digest = "sha256:b27013e7436cea343826ba7edb77aa3a8b2d22df14e366b82d10a3b0b5ecc880"

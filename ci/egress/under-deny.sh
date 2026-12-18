@@ -31,7 +31,7 @@ forward_signal() {
   local sig=$1
   local child_pid=""
   local waited=0
-  trap '' INT HUP
+  trap '' INT TERM HUP
   while [[ -n "$pid_file" && ! -s "$pid_file" && -n "$sudo_pid" && -d "/proc/$sudo_pid" ]] && ((waited < 20)); do
     sleep 0.05
     waited=$((waited + 1))

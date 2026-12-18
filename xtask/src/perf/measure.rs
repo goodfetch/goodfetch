@@ -360,6 +360,7 @@ pub(crate) fn build(cargo: &OsStr, root: &Path, options: &BuildOptions<'_>) -> R
             budget,
             mem_available_gib,
             shadow,
+            skip_aux,
         )?
     } else {
         build_trees_serial(
@@ -374,6 +375,7 @@ pub(crate) fn build(cargo: &OsStr, root: &Path, options: &BuildOptions<'_>) -> R
             &fingerprint,
             budget,
             shadow,
+            skip_aux,
         )?
     };
 
@@ -558,6 +560,7 @@ fn build_trees_serial(
     fingerprint: &HostFingerprint,
     budget: PerfJobsBudget,
     shadow: bool,
+    skip_aux: bool,
 ) -> Result<(Option<Reference>, Vec<u8>)> {
     let never_cancel = AtomicBool::new(false);
     let caller_cargo_build_jobs = std::env::var("CARGO_BUILD_JOBS").ok();
@@ -598,6 +601,7 @@ fn build_trees_serial(
         cache_path,
         fingerprint,
         shadow,
+        skip_aux,
     )?;
     if !prepared.cached {
         build_side(
@@ -636,6 +640,7 @@ fn build_trees_parallel(
     budget: PerfJobsBudget,
     mem_available_gib: Option<u64>,
     shadow: bool,
+    skip_aux: bool,
 ) -> Result<(Option<Reference>, Vec<u8>)> {
     let prepared_ref = ref_commit
         .map(|commit| {
@@ -647,6 +652,7 @@ fn build_trees_parallel(
                 cache_path,
                 fingerprint,
                 shadow,
+                skip_aux,
             )
         })
         .transpose()?;
@@ -838,8 +844,24 @@ fn first_root_build_error(results: Vec<Result<()>>) -> Result<()> {
     Ok(())
 }
 
+/// Returns `true` when auxiliary reports (`size-limit` / `protocol`) are
+/// enabled (`!skip_aux`), HEAD expects at least one of them, and the cached
+/// `TreePosition::Reference` entry omits it (for example because an earlier
+/// shard ran with `GOODFETCH_PERF_SKIP_AUX=1`).
+fn reference_cache_missing_aux(root: &Path, entry: &CacheEntry, skip_aux: bool) -> bool {
+    if skip_aux {
+        return false;
+    }
+    (root.join(SIZE_LIMIT_CONFIG).is_file() && entry.size_json.is_none())
+        || (protocol::has_snapshots(root) && entry.protocol_json.is_none())
+}
+
 /// Checks the host-local reference cache and, on miss (or in shadow mode),
 /// checks out `reference_tree` and resolves its present/absent targets.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "checks reference cache against host fingerprint, shadow, and auxiliary report flags"
+)]
 fn check_reference_cache(
     cargo: &OsStr,
     root: &Path,
@@ -848,10 +870,11 @@ fn check_reference_cache(
     cache_path: &Path,
     fingerprint: &HostFingerprint,
     shadow: bool,
+    skip_aux: bool,
 ) -> Result<Reference> {
     let short = &ref_commit[..ref_commit.len().min(9)];
     match reference_cache::lookup(cache_path, ref_commit, targets, fingerprint) {
-        Lookup::Hit(entry) if !shadow => {
+        Lookup::Hit(entry) if !shadow && !reference_cache_missing_aux(root, &entry, skip_aux) => {
             output::error(&format!(
                 "drift.reference: reusing host-local cache {} for {short} ({})",
                 cache_path.display(),
@@ -863,6 +886,11 @@ fn check_reference_cache(
                 absent_targets: BTreeSet::new(),
                 cached: true,
             });
+        }
+        Lookup::Hit(_) if !shadow => {
+            output::error(&format!(
+                "drift.reference: cached entry for {short} is missing auxiliary reports (size-limit/protocol); building reference {short}"
+            ));
         }
         Lookup::Hit(_) => {
             output::error(&format!(
@@ -1384,6 +1412,7 @@ pub(crate) fn run(cargo: &OsStr, root: &Path, options: &RunOptions<'_>) -> Resul
         &fingerprint,
         budget,
         shadow,
+        skip_aux,
         &gungraun_root,
         &parts_dir,
     )?;
@@ -1582,6 +1611,7 @@ fn prepare_pool_run(
     fingerprint: &HostFingerprint,
     budget: usize,
     shadow: bool,
+    skip_aux: bool,
     gungraun_root: &Path,
     parts_dir: &Path,
 ) -> Result<PreparedRun> {
@@ -1628,6 +1658,7 @@ fn prepare_pool_run(
         fingerprint,
         budget,
         shadow,
+        skip_aux,
         gungraun_root,
         parts_dir,
         &mut prepared,
@@ -1820,6 +1851,7 @@ fn plan_reference_jobs(
     fingerprint: &HostFingerprint,
     budget: usize,
     shadow: bool,
+    skip_aux: bool,
     gungraun_root: &Path,
     parts_dir: &Path,
     prepared: &mut PreparedRun,
@@ -1834,7 +1866,10 @@ fn plan_reference_jobs(
             &reference.targets,
             fingerprint,
         ) {
-            Lookup::Hit(entry) => entry,
+            Lookup::Hit(entry) if !reference_cache_missing_aux(root, &entry, skip_aux) => entry,
+            Lookup::Hit(_) => bail!(
+                "drift.reference cache is missing auxiliary reports (size-limit/protocol) for `xtask perf run` with auxiliary checks enabled; rerun `xtask perf build` without `GOODFETCH_PERF_SKIP_AUX=1`"
+            ),
             Lookup::Miss(reason) => bail!(
                 "drift.reference cache invalidated between `xtask perf build` and `xtask perf run` ({reason}); rerun `xtask perf build`"
             ),

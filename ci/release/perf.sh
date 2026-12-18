@@ -14,11 +14,13 @@
 #                 compares, writing the table to the job's summary page and
 #                 the figures beside the JUnit files, which the results store
 #                 keeps for the drift check. Keeps the working tree clean during
-#                 `xtask perf run` so commit-cache persistence works. Non-final
-#                 shards (`perf_shard != perf_shards`) set
-#                 `GOODFETCH_PERF_SKIP_AUX=1` so the final (lightest LPT) shard
-#                 remains sole owner of `size-limit` (`brotli`) and `protocol`
-#                 (`wire-bytes`) preparation and measurement.
+#                 `xtask perf run` so commit-cache persistence works. Non-aux
+#                 shards (`perf_shard != aux_shard`, where `aux_shard=2` for
+#                 `PERF_SHARDS >= 2` and `1` otherwise) set
+#                 `GOODFETCH_PERF_SKIP_AUX=1` so shard 2 (1 target:
+#                 `goodfetch-collie/startup`) remains sole owner of
+#                 `size-limit` (`brotli`) and `protocol` (`wire-bytes`)
+#                 preparation and measurement.
 set -euo pipefail
 
 part=${1:?usage: ci/release/perf.sh build|pull-request|run}
@@ -34,11 +36,17 @@ if ! [[ "$perf_shard" =~ ^[1-9][0-9]*$ && "$perf_shards" =~ ^[1-9][0-9]*$ ]] || 
   exit 2
 fi
 
-# Non-final shards measure only their assigned gungraun crates; the final
-# (lightest LPT) shard (`perf_shard == perf_shards`, shard 1 when
-# `PERF_SHARDS=1`) owns size-limit (`brotli`) and protocol (`wire-bytes`)
-# preparation and reporting.
-if ((perf_shard != perf_shards)); then
+# Shard 2 (1 target: `goodfetch-collie/startup`) owns size-limit (`brotli`)
+# and protocol (`wire-bytes`) preparation and reporting when `PERF_SHARDS >= 2`
+# (shard 1 when `PERF_SHARDS == 1`), keeping heavy multi-crate shards (`1`,
+# `3`–`5`) focused on gungraun builds. Non-aux shards set
+# `GOODFETCH_PERF_SKIP_AUX=1`.
+if ((perf_shards >= 2)); then
+  aux_shard=2
+else
+  aux_shard=1
+fi
+if ((perf_shard != aux_shard)); then
   export GOODFETCH_PERF_SKIP_AUX="${GOODFETCH_PERF_SKIP_AUX:-1}"
 fi
 
@@ -112,7 +120,7 @@ case "$part" in
     selection=$(xtask affected --base HEAD^1 --head HEAD)
     all_targets=$(output_value bench-targets "$selection")
     shard_targets=$(select_shard_targets "$all_targets")
-    if ((perf_shard != perf_shards)) && [[ -z "$shard_targets" ]]; then
+    if ((perf_shard != aux_shard)) && [[ -z "$shard_targets" ]]; then
       mkdir -p target/perf
       echo "shard ${perf_shard}/${perf_shards} has no assigned bench targets" >"$empty_shard_marker"
       echo "perf shard ${perf_shard}/${perf_shards}: no assigned bench targets; skipping build."
@@ -142,10 +150,9 @@ case "$part" in
       --summary "${GITHUB_STEP_SUMMARY:?the job sets GITHUB_STEP_SUMMARY}" || status=$?
     # Keep the checkout 100% clean during `xtask perf run` so `clean_head_commit`
     # persists HEAD commit cache entries, then strip duplicate size-limit
-    # (`brotli`) and protocol (`wire-bytes`) outputs on non-final shards so the
-    # final shard (`perf_shard == perf_shards`) remains authoritative in
-    # uploaded JUnit artifacts.
-    if ((perf_shard != perf_shards)); then
+    # (`brotli`) and protocol (`wire-bytes`) outputs on non-aux shards so
+    # `aux_shard` remains authoritative in uploaded JUnit artifacts.
+    if ((perf_shard != aux_shard)); then
       if [[ -f target/junit/perf-figures.json ]]; then
         tmp_figures=$(mktemp target/junit/perf-figures.XXXXXX)
         jq '.figures |= map(select(.figure != "brotli" and .figure != "wire-bytes"))' \

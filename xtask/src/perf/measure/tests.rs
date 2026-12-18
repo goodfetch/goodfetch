@@ -6,7 +6,7 @@ use std::process::Command;
 
 use crate::git;
 use crate::metadata;
-use crate::perf::reference_cache::{self, CacheHits, HostFingerprint, TreePosition};
+use crate::perf::reference_cache::{self, CacheEntry, CacheHits, HostFingerprint, TreePosition};
 use crate::perf::{BENCH_FEATURE_UNIFIER_MANIFEST, BENCH_FEATURE_UNIFIER_PACKAGE};
 
 use super::{
@@ -16,8 +16,8 @@ use super::{
     has_valid_worktree, hash_head_executables_from_messages, is_clean_tree_at, make_bench_job,
     max_parallel_perf_trees, measure_at_once_with_workers, measure_head_base_aux_reports,
     move_tree, needs_size_limit_prepare, parse_bool_env_value, persist_cache_entries,
-    plan_head_jobs, prepare_size_limit_trees_with, reference_tree, remove_reference_tree,
-    resolve_mem_available_gib_with, run_pool, serial_tree_cargo_build_jobs,
+    plan_head_jobs, prepare_size_limit_trees_with, reference_cache_missing_aux, reference_tree,
+    remove_reference_tree, resolve_mem_available_gib_with, run_pool, serial_tree_cargo_build_jobs,
     size_limit_prep_targets, target_priority, target_tokens, verify_shadow_diff,
 };
 
@@ -1686,4 +1686,44 @@ fn prepare_size_limit_trees_runs_offline_install_with_fallback_and_keeps_worktre
         "reference must stay clean"
     );
     remove_reference_tree(&root).expect("cleanup reference worktree");
+}
+
+#[test]
+fn reference_cache_missing_aux_detects_skip_aux_poisoned_entries() {
+    let temp = tempfile::tempdir().expect("invariant: tempdir");
+    let root = temp.path();
+
+    let empty_aux_entry = CacheEntry {
+        commit: "abc123".to_owned(),
+        tree_position: TreePosition::Reference,
+        fingerprint: HostFingerprint::default(),
+        gungraun_by_target: BTreeMap::new(),
+        absent_targets: BTreeSet::new(),
+        size_json: None,
+        protocol_json: None,
+    };
+    assert!(
+        !reference_cache_missing_aux(root, &empty_aux_entry, false),
+        "tree without size-limit or protocol snapshots must not require cached aux"
+    );
+
+    std::fs::write(root.join(".size-limit.json"), b"[]")
+        .expect("invariant: write .size-limit.json");
+    assert!(
+        !reference_cache_missing_aux(root, &empty_aux_entry, true),
+        "GOODFETCH_PERF_SKIP_AUX=1 must accept cached reference entries without aux reports"
+    );
+    assert!(
+        reference_cache_missing_aux(root, &empty_aux_entry, false),
+        "aux-enabled runs must reject cached reference entries missing size_json"
+    );
+
+    let populated_size_entry = CacheEntry {
+        size_json: Some("[]".to_owned()),
+        ..empty_aux_entry
+    };
+    assert!(
+        !reference_cache_missing_aux(root, &populated_size_entry, false),
+        "populated size_json satisfies aux check when protocol snapshots are absent"
+    );
 }

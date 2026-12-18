@@ -410,7 +410,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/perf-reference-cache.json
-          key: perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}-${{ hashFiles('ci/perf-reference.toml') }}
+          key: perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}-${{ hashFiles('ci/perf-reference.toml', 'ci/release/perf.sh') }}
       - name: Install Valgrind and gungraun's runner
         run: ci/host/perf-tools.sh
       - name: Build the base's and the commit's benchmarks
@@ -448,7 +448,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/perf-reference-cache.json
-          key: perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}-${{ hashFiles('ci/perf-reference.toml') }}
+          key: perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}-${{ hashFiles('ci/perf-reference.toml', 'ci/release/perf.sh') }}
       - name: Remove transient perf base and reference artifacts before rust-cache saves
         if: always()
         run: rm -rf target/perf-base-tree target/perf-base target/perf-reference target/perf/reference
@@ -723,7 +723,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/perf-reference-cache.json
-          key: perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}-${{ hashFiles('ci/perf-reference.toml') }}
+          key: perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}-${{ hashFiles('ci/perf-reference.toml', 'ci/release/perf.sh') }}
       - name: Install Valgrind and gungraun's runner
         run: ci/host/perf-tools.sh
       - name: Build the base's and the commit's benchmarks
@@ -761,7 +761,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/perf-reference-cache.json
-          key: perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}-${{ hashFiles('ci/perf-reference.toml') }}
+          key: perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}-${{ hashFiles('ci/perf-reference.toml', 'ci/release/perf.sh') }}
       - name: Remove transient perf base and reference artifacts before rust-cache saves
         if: always()
         run: rm -rf target/perf-base-tree target/perf-base target/perf-reference target/perf/reference

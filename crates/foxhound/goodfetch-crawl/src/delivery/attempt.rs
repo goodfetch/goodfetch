@@ -4472,7 +4472,17 @@ fn reserved_session(session: &ServingSession) -> Answer {
 /// An attempt whose fetch ended with `failure` before its handler was
 /// asked; a decoy as [`failed`] says.
 fn fetch_failed(failure: &FetchFailure) -> Answer {
-    ended(AttemptFailure::of_fetch(failure))
+    let mut attempt = AttemptFailure::of_fetch(failure);
+    // A redirect chain's 3xx `Retry-After` past `politeness.retry_after.max`
+    // stays chain-local rather than holding the domain in
+    // `politeness::held_past_bound` (ADR 0118; Spec #4754), so mark it
+    // non-retryable here to end the request `failed` at once instead of
+    // retrying it.
+    if matches!(attempt.why(), Why::Unavailable(Some(300..=399))) && attempt.retry_after().is_some()
+    {
+        attempt.retryable = false;
+    }
+    ended(attempt)
 }
 
 /// The answer of an attempt that failed with `failure`: a page marked

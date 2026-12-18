@@ -76,15 +76,22 @@ fn a_guess_takes_as_long_to_refuse_whatever_prefix_it_shares_with_the_token() {
         differing_at(&token, 0),
         differing_at(&token, token.len() - 1),
     ];
+    // Copy each trial's guess into one reused buffer so the two guess kinds
+    // share the same address and cache-line alignment on every measurement.
+    let mut scratch = String::with_capacity(token.len());
     let mut order = ChaCha20Rng::seed_from_u64(0x0e4d_9017);
     let mut times: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
     for guess in &guesses {
-        timed(guess, &token);
+        scratch.clear();
+        scratch.push_str(guess);
+        timed(&scratch, &token);
     }
     while times.iter().any(|kind| kind.len() < SAMPLES) {
         let kind = usize::from(order.next_u32() % 2 == 1);
         if times[kind].len() < SAMPLES {
-            times[kind].push(timed(&guesses[kind], &token));
+            scratch.clear();
+            scratch.push_str(&guesses[kind]);
+            times[kind].push(timed(&scratch, &token));
         }
     }
     for kind in &mut times {

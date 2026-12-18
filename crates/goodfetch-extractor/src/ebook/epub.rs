@@ -19,7 +19,7 @@ use super::path::{
 use super::xhtml::extract_xhtml_chapter;
 use super::{EPUB_CONTENT_TYPE, MAX_EBOOK_OUTPUT_BYTES, ParsedEbook, ParsedEbookChapter};
 use crate::bounded_io::{
-    ExpansionBudget, ExpansionLimits, decode_text_bytes_for, limit_exceeded_error, read_bounded,
+    ExpansionBudget, decode_text_bytes_for, limit_exceeded_error, read_bounded,
     sanitize_archive_path, unreadable_document_error,
 };
 use crate::convert_error::ConvertError;
@@ -29,14 +29,15 @@ const ENCRYPTION_PATH_LOWER: &str = "meta-inf/encryption.xml";
 const RIGHTS_PATH_LOWER: &str = "meta-inf/rights.xml";
 const MIMETYPE_PATH_LOWER: &str = "mimetype";
 
-/// Parses an EPUB 2 or EPUB 3 archive using a single shared [`ExpansionBudget`]
-/// across `mimetype`, `META-INF/container.xml`, the OPF package document, and
-/// every XHTML spine chapter.
-pub(super) fn parse_epub(
+/// Parses an EPUB 2 or EPUB 3 archive using a caller-supplied shared
+/// [`ExpansionBudget`] across `mimetype`, `META-INF/container.xml`, the OPF
+/// package document, and every XHTML spine chapter.
+pub(super) fn parse_epub_with_budget(
     bytes: &[u8],
-    limits: ExpansionLimits,
+    budget: &mut ExpansionBudget,
 ) -> Result<ParsedEbook, ConvertError> {
-    let mut budget = ExpansionBudget::new(limits, bytes.len());
+    let mut depth_guard = budget.enter_depth()?;
+    let limits = depth_guard.limits();
     let mut archive =
         ZipArchive::new(Cursor::new(bytes)).map_err(|err| map_zip_open_error(&err))?;
 
@@ -48,13 +49,13 @@ pub(super) fn parse_epub(
         )));
     }
 
-    let index = build_archive_index(&mut archive, &mut budget)?;
+    let index = build_archive_index(&mut archive, &mut depth_guard)?;
 
     // Refuse DRM-protected or encrypted/obfuscated EPUB packages explicitly.
-    reject_drm_or_encryption(&mut archive, &index, &mut budget)?;
+    reject_drm_or_encryption(&mut archive, &index, &mut depth_guard)?;
 
     // Validate optional `mimetype` member when present.
-    validate_optional_mimetype(&mut archive, &index, &mut budget)?;
+    validate_optional_mimetype(&mut archive, &index, &mut depth_guard)?;
 
     // Locate and parse `META-INF/container.xml`.
     let container_idx = find_entry_ci(&index, CONTAINER_PATH).ok_or_else(|| {
@@ -62,7 +63,7 @@ pub(super) fn parse_epub(
             "EPUB archive is missing required `META-INF/container.xml`".to_owned(),
         )
     })?;
-    let container_bytes = read_zip_member(&mut archive, container_idx, &mut budget)?;
+    let container_bytes = read_zip_member(&mut archive, container_idx, &mut depth_guard)?;
     preflight_xml_strict(&container_bytes)?;
     let container_decoded = decode_text_bytes_for(&container_bytes, "application/xml", None, None)?;
     let raw_rootfile = parse_container_rootfile(&container_decoded.text)?;
@@ -74,7 +75,7 @@ pub(super) fn parse_epub(
             "EPUB OPF package `{opf_path}` referenced by container.xml is missing from archive"
         ))
     })?;
-    let opf_bytes = read_zip_member(&mut archive, opf_idx, &mut budget)?;
+    let opf_bytes = read_zip_member(&mut archive, opf_idx, &mut depth_guard)?;
     preflight_xml_strict(&opf_bytes)?;
     let opf_decoded =
         decode_text_bytes_for(&opf_bytes, "application/oebps-package+xml", None, None)?;
@@ -87,7 +88,7 @@ pub(super) fn parse_epub(
         ));
     }
 
-    extract_spine_chapters(&mut archive, &index, opf, &mut budget)
+    extract_spine_chapters(&mut archive, &index, opf, &mut depth_guard)
 }
 
 fn build_archive_index(

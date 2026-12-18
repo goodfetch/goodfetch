@@ -99,11 +99,11 @@ pub const PDF_CONTENT_TYPE: &str = "application/pdf";
 /// reuse the same single [`Row::PageDocumentParses`] parse.
 #[derive(Clone, Debug)]
 pub struct ParsedPdf {
-    text_status: DocumentTextStatus,
+    pub(crate) text_status: DocumentTextStatus,
     pages: Vec<ParsedPdfPage>,
-    omissions: Vec<DocumentOmission>,
-    combined_text: String,
-    combined_markdown: String,
+    pub(crate) omissions: Vec<DocumentOmission>,
+    pub(crate) combined_text: String,
+    pub(crate) combined_markdown: String,
     metadata: Metadata,
 }
 

@@ -7,24 +7,27 @@
 //! [`ExpansionBudget`] across nested containers while preserving member order,
 //! parent identity, 1-based position, origin metadata, and explicit per-member
 //! extraction or refusal outcomes.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired into convert.rs by the #4755-p2 integration worker"
-    )
-)]
 
 mod tar_reader;
 mod zip_reader;
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use goodfetch_counted_work::{CountedWork, Row};
-use goodfetch_protocol::convert::{DocumentOmission, DocumentOmissionReason};
+use goodfetch_protocol::convert::{
+    ConvertFormats, ConvertResult, DocumentOmission, DocumentOmissionReason, DocumentTextStatus,
+};
+use goodfetch_protocol::page::{FormatsRequest, Metadata, PageFormats, Table};
 
 use crate::bounded_io::ExpansionBudget;
 use crate::convert_error::ConvertError;
+use crate::doc_formats::{
+    DispatchedContainer, FamilyFormatPolicy, any_nested_text, append_nested_omissions,
+    collect_nested_tables, project_dispatched_convert, project_dispatched_page,
+    validate_family_convert_formats, validate_family_page_formats,
+};
+pub(crate) use crate::doc_formats::{DispatchedContent, NestedDispatchOutcome};
 
 /// Canonical MIME essence for ZIP archives.
 pub(crate) const ZIP_CONTENT_TYPE: &str = "application/zip";
@@ -49,6 +52,35 @@ pub(crate) enum ArchiveFormat {
 }
 
 impl ArchiveFormat {
+    /// Maps a MIME type essence (ASCII case-insensitive) to a supported
+    /// [`ArchiveFormat`].
+    pub(crate) fn from_content_type(essence: &str) -> Option<Self> {
+        let normalized = essence.split(';').next().unwrap_or("").trim();
+        if normalized.eq_ignore_ascii_case("application/zip")
+            || normalized.eq_ignore_ascii_case("application/x-zip-compressed")
+        {
+            return Some(Self::Zip);
+        }
+        if normalized.eq_ignore_ascii_case("application/x-tar")
+            || normalized.eq_ignore_ascii_case("application/tar")
+        {
+            return Some(Self::Tar);
+        }
+        if normalized.eq_ignore_ascii_case("application/tar+gzip")
+            || normalized.eq_ignore_ascii_case("application/x-gtar")
+            || normalized.eq_ignore_ascii_case("application/gzip")
+            || normalized.eq_ignore_ascii_case("application/x-gzip")
+        {
+            return Some(Self::TarGz);
+        }
+        if normalized.eq_ignore_ascii_case("application/zstd")
+            || normalized.eq_ignore_ascii_case("application/x-zstd")
+        {
+            return Some(Self::TarZst);
+        }
+        None
+    }
+
     /// Canonical MIME type essence for this archive format.
     pub(crate) const fn content_type(self) -> &'static str {
         match self {
@@ -72,38 +104,14 @@ impl ArchiveFormat {
 
 /// Detects an archive format from declared MIME essence, filename extension,
 /// and leading magic bytes without allocating or reading beyond header probes.
+#[cfg(test)]
 pub(crate) fn detect_archive_format(
     content_type: Option<&str>,
     filename: Option<&str>,
     bytes: &[u8],
 ) -> Option<ArchiveFormat> {
-    if let Some(ct) = content_type {
-        let essence = ct.split(';').next().unwrap_or("").trim();
-        if essence.eq_ignore_ascii_case("application/zip")
-            || essence.eq_ignore_ascii_case("application/x-zip-compressed")
-        {
-            return Some(ArchiveFormat::Zip);
-        }
-        if essence.eq_ignore_ascii_case("application/x-tar")
-            || essence.eq_ignore_ascii_case("application/tar")
-        {
-            return Some(ArchiveFormat::Tar);
-        }
-        if essence.eq_ignore_ascii_case("application/tar+gzip")
-            || essence.eq_ignore_ascii_case("application/x-gtar")
-        {
-            return Some(ArchiveFormat::TarGz);
-        }
-        if essence.eq_ignore_ascii_case("application/gzip")
-            || essence.eq_ignore_ascii_case("application/x-gzip")
-        {
-            return Some(ArchiveFormat::TarGz);
-        }
-        if essence.eq_ignore_ascii_case("application/zstd")
-            || essence.eq_ignore_ascii_case("application/x-zstd")
-        {
-            return Some(ArchiveFormat::TarZst);
-        }
+    if let Some(format) = content_type.and_then(ArchiveFormat::from_content_type) {
+        return Some(format);
     }
 
     if let Some(name) = filename {
@@ -243,11 +251,13 @@ impl ArchiveMember {
     }
 
     /// Returns whether this member was extracted cleanly.
+    #[cfg(test)]
     pub(crate) const fn is_extracted(&self) -> bool {
         matches!(self.outcome, MemberOutcome::Extracted { .. })
     }
 
     /// Returns the refusal reason if this member was refused.
+    #[cfg(test)]
     pub(crate) const fn refusal_reason(&self) -> Option<MemberRefusalReason> {
         match self.outcome {
             MemberOutcome::Extracted { .. } => None,
@@ -391,6 +401,7 @@ pub(crate) struct DispatchedArchive<T> {
 /// [`ConvertInvalidReason::UnreadableDocument`] when the container framing
 /// itself is corrupt, truncated, or contains overlapping/duplicate raw ZIP
 /// central-directory entries.
+#[cfg(test)]
 pub(crate) fn parse_archive(
     bytes: &[u8],
     format: ArchiveFormat,
@@ -474,6 +485,155 @@ pub(super) fn bound_raw_name(raw: &str) -> String {
         end -= 1;
     }
     format!("{}...", &raw[..end])
+}
+
+const ARCHIVE_FORMAT_POLICY: FamilyFormatPolicy = FamilyFormatPolicy {
+    family: "Archive",
+    tables: true,
+    per_page_markdown: false,
+    supported_list: "`markdown`, `text`, `tables`, and `metadata`",
+};
+
+impl DispatchedContainer for DispatchedArchive<NestedDispatchOutcome> {
+    fn content_type(&self) -> &'static str {
+        self.archive.format.content_type()
+    }
+
+    fn policy(&self) -> &'static FamilyFormatPolicy {
+        &ARCHIVE_FORMAT_POLICY
+    }
+
+    fn render_text(&self) -> String {
+        let mut out = self.archive.render_text();
+        for (member, outcome) in self.archive.members.iter().zip(&self.dispatched) {
+            if let NestedDispatchOutcome::Parsed(content) = outcome
+                && !content.text.trim().is_empty()
+            {
+                let display = member
+                    .normalized_path
+                    .as_deref()
+                    .unwrap_or(&member.raw_name);
+                let _ = write!(
+                    out,
+                    "\n\n--- [{}] {} ({}) ---\n{}",
+                    member.position,
+                    display,
+                    content.content_type,
+                    content.text.trim_end()
+                );
+            }
+        }
+        out
+    }
+
+    fn render_markdown(&self) -> String {
+        let mut out = self.archive.render_markdown();
+        for (member, outcome) in self.archive.members.iter().zip(&self.dispatched) {
+            if let NestedDispatchOutcome::Parsed(content) = outcome
+                && !content.markdown.trim().is_empty()
+            {
+                let display = member
+                    .normalized_path
+                    .as_deref()
+                    .unwrap_or(&member.raw_name);
+                let _ = write!(
+                    out,
+                    "\n\n## `{}` (position {}, `{}`)\n\n{}",
+                    display,
+                    member.position,
+                    content.content_type,
+                    content.markdown.trim_end()
+                );
+            }
+        }
+        out
+    }
+
+    fn tables(&self) -> Vec<Table> {
+        collect_nested_tables(&self.dispatched)
+    }
+
+    fn omissions(&self) -> Vec<DocumentOmission> {
+        let mut omissions = self.archive.omissions();
+        append_nested_omissions(
+            &mut omissions,
+            self.archive
+                .members
+                .iter()
+                .zip(&self.dispatched)
+                .map(|(m, outcome)| (m.position, m.origin.as_str(), outcome)),
+        );
+        omissions
+    }
+
+    fn metadata(&self) -> Metadata {
+        let mut meta = BTreeMap::new();
+        meta.insert(
+            "archive_format".to_owned(),
+            self.archive.format.label().to_owned(),
+        );
+        meta.insert(
+            "member_count".to_owned(),
+            self.archive.members.len().to_string(),
+        );
+        Metadata {
+            title: Some(self.archive.origin.clone()),
+            description: None,
+            canonical: None,
+            lang: None,
+            open_graph: Vec::new(),
+            twitter: Vec::new(),
+            json_ld: Vec::new(),
+            microdata: Vec::new(),
+            meta,
+        }
+    }
+
+    fn text_status(&self) -> DocumentTextStatus {
+        if any_nested_text(&self.dispatched) || !self.archive.members.is_empty() {
+            DocumentTextStatus::Present
+        } else {
+            DocumentTextStatus::InsufficientText
+        }
+    }
+}
+
+/// Validates `document.convert` format compatibility for an archive BEFORE
+/// parsing.
+pub(crate) fn validate_archive_convert_formats(
+    content_type: &str,
+    formats: ConvertFormats,
+    fields: &BTreeMap<String, String>,
+) -> Result<(), ConvertError> {
+    validate_family_convert_formats(content_type, formats, fields, &ARCHIVE_FORMAT_POLICY)
+}
+
+/// Projects a [`DispatchedArchive`] into a protocol [`ConvertResult`].
+pub(crate) fn archive_convert_result(
+    parsed: &DispatchedArchive<NestedDispatchOutcome>,
+    formats: ConvertFormats,
+    fields: &BTreeMap<String, String>,
+    base_url: Option<String>,
+    raw_bytes_length: u64,
+) -> Result<ConvertResult, ConvertError> {
+    project_dispatched_convert(parsed, formats, fields, base_url, raw_bytes_length)
+}
+
+/// Validates `page.formats` compatibility for an archive BEFORE parsing.
+pub(crate) fn validate_archive_page_formats(
+    content_type: &str,
+    request: &FormatsRequest,
+) -> Result<(), ConvertError> {
+    validate_family_page_formats(content_type, request, &ARCHIVE_FORMAT_POLICY)
+}
+
+/// Projects a [`DispatchedArchive`] into a protocol [`PageFormats`] answer.
+pub(crate) fn archive_page_formats(
+    parsed: &DispatchedArchive<NestedDispatchOutcome>,
+    request: &FormatsRequest,
+    url: &str,
+) -> Result<PageFormats, ConvertError> {
+    project_dispatched_page(parsed, request, url)
 }
 
 #[cfg(test)]

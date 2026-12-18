@@ -5,14 +5,6 @@
 //! external references, zero active content, and zero HTML DOM parses
 //! (`Row::PageDocumentParses` counted once per document, zero `Row::PageParses`).
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired into convert.rs and lib.rs by #4755-p2 integration worker"
-    )
-)]
-
 mod epub;
 mod fb2;
 mod opf;
@@ -31,10 +23,15 @@ use goodfetch_protocol::convert::{
     DocumentOmissionReason, DocumentPage, DocumentPageStatus, DocumentTextStatus,
 };
 use goodfetch_protocol::page::{FormatsRequest, Metadata, PageFormats};
-use serde_json::Map;
 
+use crate::bounded_io::ExpansionBudget;
+#[cfg(test)]
 use crate::bounded_io::ExpansionLimits;
 use crate::convert_error::ConvertError;
+use crate::doc_formats::{
+    DocumentOutput, FamilyFormatPolicy, project_convert_result, project_page_formats,
+    validate_family_convert_formats, validate_family_page_formats,
+};
 
 /// Canonical MIME type essence for EPUB 2 & EPUB 3 e-books.
 pub(crate) const EPUB_CONTENT_TYPE: &str = "application/epub+zip";
@@ -46,6 +43,7 @@ pub(crate) const FB2_CONTENT_TYPE: &str = "application/x-fictionbook+xml";
 pub(crate) const SUPPORTED_EBOOK_CONTENT_TYPES: &[&str] = &[EPUB_CONTENT_TYPE, FB2_CONTENT_TYPE];
 
 /// Supported e-book filename extensions declared by `#4859`.
+#[cfg(test)]
 pub(crate) const SUPPORTED_EBOOK_EXTENSIONS: &[&str] = &[".epub", ".fb2"];
 
 /// Recognized but explicitly unsupported e-book MIME types (`.mobi`, `.azw`,
@@ -230,10 +228,23 @@ pub(crate) fn sniff_ebook_content_type(
 ///
 /// Explicitly refuses unsupported e-book formats (such as `.mobi`, `.azw3`,
 /// Kindle, or unknown MIME types) with [`ConvertError::Unsupported`].
+#[cfg(test)]
 pub(crate) fn parse_ebook_document(
     bytes: &[u8],
     content_type: &str,
     limits: ExpansionLimits,
+    work: &CountedWork,
+) -> Result<ParsedEbook, ConvertError> {
+    let mut budget = ExpansionBudget::new(limits, bytes.len());
+    parse_ebook_document_with_budget(bytes, content_type, &mut budget, work)
+}
+
+/// Parses an e-book document while charging all container entries and expanded
+/// bytes against a caller-supplied [`ExpansionBudget`].
+pub(crate) fn parse_ebook_document_with_budget(
+    bytes: &[u8],
+    content_type: &str,
+    budget: &mut ExpansionBudget,
     work: &CountedWork,
 ) -> Result<ParsedEbook, ConvertError> {
     let normalized = content_type.trim().to_ascii_lowercase();
@@ -243,17 +254,18 @@ pub(crate) fn parse_ebook_document(
                 return Err(unsupported_ebook_error("application/x-mobipocket-ebook"));
             }
             work.count(Row::PageDocumentParses);
-            epub::parse_epub(bytes, limits)
+            epub::parse_epub_with_budget(bytes, budget)
         }
         FB2_CONTENT_TYPE => {
             work.count(Row::PageDocumentParses);
-            fb2::parse_fb2(bytes, limits)
+            fb2::parse_fb2_with_budget(bytes, budget)
         }
         other => Err(unsupported_ebook_error(other)),
     }
 }
 
 /// Convenience wrapper for parsing EPUB 2 / EPUB 3 bytes with `limits`.
+#[cfg(test)]
 pub(crate) fn parse_epub_document(
     bytes: &[u8],
     limits: ExpansionLimits,
@@ -263,6 +275,7 @@ pub(crate) fn parse_epub_document(
 }
 
 /// Convenience wrapper for parsing `FictionBook` 2 bytes with `limits`.
+#[cfg(test)]
 pub(crate) fn parse_fb2_document(
     bytes: &[u8],
     limits: ExpansionLimits,
@@ -271,49 +284,20 @@ pub(crate) fn parse_fb2_document(
     parse_ebook_document(bytes, FB2_CONTENT_TYPE, limits, work)
 }
 
+const EBOOK_FORMAT_POLICY: FamilyFormatPolicy = FamilyFormatPolicy {
+    family: "E-book",
+    tables: false,
+    per_page_markdown: true,
+    supported_list: "`markdown`, `text`, `per_page_markdown`, and `metadata`",
+};
+
 /// Validates requested `document.convert` formats for an e-book BEFORE parsing.
 pub(crate) fn validate_ebook_convert_formats(
     content_type: &str,
     formats: ConvertFormats,
     fields: &BTreeMap<String, String>,
 ) -> Result<(), ConvertError> {
-    if formats.ocr == Some(true) {
-        return Err(ConvertError::Unsupported {
-            content_type: Some(content_type.to_owned()),
-            reason: ConvertUnsupportedReason::OcrAssetsUnavailable,
-            fix: "Local OCR is not available in this build; omit `ocr` for e-book conversion."
-                .to_owned(),
-        });
-    }
-    if formats.html.is_some() {
-        return Err(incompatible_ebook_format(
-            content_type,
-            "E-book conversion does not expose a DOM/HTML slice; request `markdown`, `text`, `per_page_markdown`, or `metadata` without `html`.",
-        ));
-    }
-    if formats.layout == Some(true) {
-        return Err(incompatible_ebook_format(
-            content_type,
-            "`layout` applies only to fixed-coordinate paginated documents (PDF); omit `layout` for reflowable e-books.",
-        ));
-    }
-    if !fields.is_empty() {
-        return Err(incompatible_ebook_format(
-            content_type,
-            "CSS `fields` apply only to HTML documents; omit `fields` for e-book inputs.",
-        ));
-    }
-    if formats.links == Some(true)
-        || formats.images == Some(true)
-        || formats.tables == Some(true)
-        || formats.contacts == Some(true)
-    {
-        return Err(incompatible_ebook_format(
-            content_type,
-            "E-book conversion supports `markdown`, `text`, `per_page_markdown`, and `metadata`; omit HTML-only formats (`links`, `images`, `tables`, `contacts`).",
-        ));
-    }
-    Ok(())
+    validate_family_convert_formats(content_type, formats, fields, &EBOOK_FORMAT_POLICY)
 }
 
 /// Projects a [`ParsedEbook`] into a protocol [`ConvertResult`].
@@ -325,32 +309,23 @@ pub(crate) fn ebook_convert_result(
     raw_bytes_length: u64,
 ) -> Result<ConvertResult, ConvertError> {
     validate_ebook_convert_formats(&parsed.content_type, formats, fields)?;
-    let markdown = (formats.markdown == Some(true)).then(|| parsed.combined_markdown.clone());
-    let text = (formats.text == Some(true)).then(|| parsed.combined_text.clone());
-    let metadata = (formats.metadata == Some(true)).then(|| parsed.metadata.clone());
-    let pages = Some(parsed.project_pages(formats.per_page_markdown == Some(true)));
-    let omissions = parsed.omissions.clone();
-
-    Ok(ConvertResult {
-        content_type: parsed.content_type.clone(),
+    Ok(project_convert_result(
+        DocumentOutput {
+            content_type: &parsed.content_type,
+            encoding: None,
+            encoding_source: None,
+            markdown: &parsed.combined_markdown,
+            text: &parsed.combined_text,
+            tables: None,
+            text_status: parsed.text_status,
+            omissions: &parsed.omissions,
+        },
+        formats,
         base_url,
-        markdown,
-        text,
-        metadata,
-        text_status: Some(parsed.text_status),
-        pages,
-        omissions,
         raw_bytes_length,
-        encoding: None,
-        encoding_source: None,
-        main_content: None,
-        html: None,
-        links: None,
-        images: None,
-        tables: None,
-        contacts: None,
-        fields: Map::new(),
-    })
+        || parsed.metadata.clone(),
+        |include_md| Some(parsed.project_pages(include_md)),
+    ))
 }
 
 /// Validates `page.formats` compatibility for an e-book BEFORE parsing.
@@ -358,33 +333,7 @@ pub(crate) fn validate_ebook_page_formats(
     content_type: &str,
     request: &FormatsRequest,
 ) -> Result<(), ConvertError> {
-    if request.ocr.is_some() {
-        return Err(ConvertError::Unsupported {
-            content_type: Some(content_type.to_owned()),
-            reason: ConvertUnsupportedReason::OcrAssetsUnavailable,
-            fix: "Local OCR is not available in this build; omit `ocr` for e-book conversion."
-                .to_owned(),
-        });
-    }
-    if request.html.is_some() || request.layout.is_some() {
-        return Err(incompatible_ebook_format(
-            content_type,
-            "E-book `page.formats` supports `markdown`, `text`, `per_page_markdown`, and `metadata`; omit `html` and `layout`.",
-        ));
-    }
-    if request.links.is_some()
-        || request.images.is_some()
-        || request.media.is_some()
-        || request.tables.is_some()
-        || request.contacts.is_some()
-        || request.passages.is_some()
-    {
-        return Err(incompatible_ebook_format(
-            content_type,
-            "E-book `page.formats` supports `markdown`, `text`, `per_page_markdown`, and `metadata`; omit HTML-only formats (`links`, `images`, `media`, `tables`, `contacts`, `passages`).",
-        ));
-    }
-    Ok(())
+    validate_family_page_formats(content_type, request, &EBOOK_FORMAT_POLICY)
 }
 
 /// Projects a [`ParsedEbook`] into a [`PageFormats`] answer.
@@ -394,31 +343,22 @@ pub(crate) fn ebook_page_formats(
     url: &str,
 ) -> Result<PageFormats, ConvertError> {
     validate_ebook_page_formats(&parsed.content_type, request)?;
-    let markdown = request.markdown.map(|_| parsed.combined_markdown.clone());
-    let text = request.text.map(|_| parsed.combined_text.clone());
-    let metadata = request.metadata.map(|_| parsed.metadata.clone());
-    let pages = Some(parsed.project_pages(request.per_page_markdown.is_some()));
-    let omissions = (!parsed.omissions.is_empty()).then(|| parsed.omissions.clone());
-
-    Ok(PageFormats {
-        url: url.to_owned(),
-        base_url: url.to_owned(),
-        markdown,
-        text,
-        metadata,
-        text_status: Some(parsed.text_status),
-        pages,
-        omissions,
-        main_content: None,
-        html: None,
-        links: None,
-        images: None,
-        media: None,
-        tables: None,
-        contacts: None,
-        passages: None,
-        resolved: None,
-    })
+    Ok(project_page_formats(
+        &DocumentOutput {
+            content_type: &parsed.content_type,
+            encoding: None,
+            encoding_source: None,
+            markdown: &parsed.combined_markdown,
+            text: &parsed.combined_text,
+            tables: None,
+            text_status: parsed.text_status,
+            omissions: &parsed.omissions,
+        },
+        request,
+        url,
+        || parsed.metadata.clone(),
+        |include_md| Some(parsed.project_pages(include_md)),
+    ))
 }
 
 fn unsupported_ebook_error(content_type: &str) -> ConvertError {
@@ -428,14 +368,6 @@ fn unsupported_ebook_error(content_type: &str) -> ConvertError {
         fix: format!(
             "`{content_type}` is not a supported e-book format; supply an unencrypted EPUB (`application/epub+zip`) or FictionBook 2 (`application/x-fictionbook+xml`)."
         ),
-    }
-}
-
-fn incompatible_ebook_format(content_type: &str, fix: &str) -> ConvertError {
-    ConvertError::Unsupported {
-        content_type: Some(content_type.to_owned()),
-        reason: ConvertUnsupportedReason::IncompatibleFormats,
-        fix: fix.to_owned(),
     }
 }
 

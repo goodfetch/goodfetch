@@ -7,27 +7,29 @@
 //! headers, body text, attachment order, parent identity, 1-based position,
 //! origin provenance, and explicit extraction/refusal outcomes while sharing
 //! one [`ExpansionBudget`] across nested parts and containers.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired into convert.rs by the #4755-p2 integration worker"
-    )
-)]
 
 mod cfb_preflight;
 mod eml;
 mod mbox;
 mod msg;
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use encoding_rs::Encoding;
 use goodfetch_counted_work::{CountedWork, Row};
-use goodfetch_protocol::convert::{DocumentOmission, DocumentOmissionReason};
+use goodfetch_protocol::convert::{
+    ConvertFormats, ConvertResult, DocumentOmission, DocumentOmissionReason, DocumentTextStatus,
+};
+use goodfetch_protocol::page::{FormatsRequest, Metadata, PageFormats, Table};
 
 use crate::bounded_io::ExpansionBudget;
 use crate::convert_error::ConvertError;
+use crate::doc_formats::{
+    DispatchedContainer, FamilyFormatPolicy, NestedDispatchOutcome, any_nested_text,
+    append_nested_omissions, collect_nested_tables, project_dispatched_convert,
+    project_dispatched_page, validate_family_convert_formats, validate_family_page_formats,
+};
 
 /// Canonical MIME essence for RFC 5322 email messages (`.eml`).
 pub(crate) const EML_CONTENT_TYPE: &str = "message/rfc822";
@@ -37,6 +39,7 @@ pub(crate) const MBOX_CONTENT_TYPE: &str = "application/mbox";
 pub(crate) const MSG_CONTENT_TYPE: &str = "application/vnd.ms-outlook";
 
 /// CFB magic prefix shared by `.msg` and legacy Office binary containers.
+#[cfg(test)]
 const CFB_MAGIC: &[u8; 8] = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1";
 
 /// Supported email container formats.
@@ -51,6 +54,22 @@ pub(crate) enum MailFormat {
 }
 
 impl MailFormat {
+    /// Maps a MIME type essence (ASCII case-insensitive) to a supported
+    /// [`MailFormat`].
+    pub(crate) fn from_content_type(essence: &str) -> Option<Self> {
+        let normalized = essence.split(';').next().unwrap_or("").trim();
+        if normalized.eq_ignore_ascii_case(EML_CONTENT_TYPE) {
+            return Some(Self::Eml);
+        }
+        if normalized.eq_ignore_ascii_case(MBOX_CONTENT_TYPE) {
+            return Some(Self::Mbox);
+        }
+        if normalized.eq_ignore_ascii_case(MSG_CONTENT_TYPE) {
+            return Some(Self::Msg);
+        }
+        None
+    }
+
     /// Canonical MIME type essence for this email format.
     pub(crate) const fn content_type(self) -> &'static str {
         match self {
@@ -72,22 +91,14 @@ impl MailFormat {
 
 /// Detects an email format from declared MIME essence, filename extension, and
 /// leading header bytes.
+#[cfg(test)]
 pub(crate) fn detect_mail_format(
     content_type: Option<&str>,
     filename: Option<&str>,
     bytes: &[u8],
 ) -> Option<MailFormat> {
-    if let Some(ct) = content_type {
-        let essence = ct.split(';').next().unwrap_or("").trim();
-        if essence.eq_ignore_ascii_case(EML_CONTENT_TYPE) {
-            return Some(MailFormat::Eml);
-        }
-        if essence.eq_ignore_ascii_case(MBOX_CONTENT_TYPE) {
-            return Some(MailFormat::Mbox);
-        }
-        if essence.eq_ignore_ascii_case(MSG_CONTENT_TYPE) {
-            return Some(MailFormat::Msg);
-        }
+    if let Some(format) = content_type.and_then(MailFormat::from_content_type) {
+        return Some(format);
     }
 
     if let Some(name) = filename {
@@ -216,11 +227,13 @@ impl MailAttachment {
     }
 
     /// Returns whether this attachment was extracted cleanly.
+    #[cfg(test)]
     pub(crate) const fn is_extracted(&self) -> bool {
         matches!(self.outcome, AttachmentOutcome::Extracted { .. })
     }
 
     /// Returns the refusal reason when this attachment was refused.
+    #[cfg(test)]
     pub(crate) const fn refusal_reason(&self) -> Option<AttachmentRefusalReason> {
         match self.outcome {
             AttachmentOutcome::Extracted { .. } => None,
@@ -333,6 +346,7 @@ pub(crate) struct DispatchedMailbox<T> {
 /// [`ConvertInvalidReason::LimitExceeded`] when nesting depth, message/part
 /// count, or decoded byte caps are exceeded, or [`ConvertError::EncodingUnresolved`]
 /// when a text body part has undeclared non-UTF-8 bytes (ADR 0119).
+#[cfg(test)]
 pub(crate) fn parse_mail(
     bytes: &[u8],
     format: MailFormat,
@@ -546,6 +560,185 @@ fn write_message_markdown(out: &mut String, msg: &ParsedMessage) {
             }
         }
     }
+}
+
+const MAIL_FORMAT_POLICY: FamilyFormatPolicy = FamilyFormatPolicy {
+    family: "Email",
+    tables: true,
+    per_page_markdown: false,
+    supported_list: "`markdown`, `text`, `tables`, and `metadata`",
+};
+
+impl DispatchedMailbox<NestedDispatchOutcome> {
+    fn attachment_pairs(&self) -> impl Iterator<Item = (&MailAttachment, &NestedDispatchOutcome)> {
+        self.mailbox
+            .messages
+            .iter()
+            .flat_map(|msg| msg.attachments.iter())
+            .zip(self.dispatched.iter())
+    }
+}
+
+impl DispatchedContainer for DispatchedMailbox<NestedDispatchOutcome> {
+    fn content_type(&self) -> &'static str {
+        self.mailbox.format.content_type()
+    }
+
+    fn policy(&self) -> &'static FamilyFormatPolicy {
+        &MAIL_FORMAT_POLICY
+    }
+
+    fn render_text(&self) -> String {
+        let mut out = self.mailbox.render_text();
+        for (att, outcome) in self.attachment_pairs() {
+            if let NestedDispatchOutcome::Parsed(content) = outcome
+                && !content.text.trim().is_empty()
+            {
+                let name = att
+                    .normalized_filename
+                    .as_deref()
+                    .or(att.raw_filename.as_deref())
+                    .unwrap_or("<unnamed>");
+                let _ = write!(
+                    out,
+                    "\n\n--- Attachment [{}] {} ({}) ---\n{}",
+                    att.position,
+                    name,
+                    content.content_type,
+                    content.text.trim_end()
+                );
+            }
+        }
+        out
+    }
+
+    fn render_markdown(&self) -> String {
+        let mut out = self.mailbox.render_markdown();
+        for (att, outcome) in self.attachment_pairs() {
+            if let NestedDispatchOutcome::Parsed(content) = outcome
+                && !content.markdown.trim().is_empty()
+            {
+                let name = att
+                    .normalized_filename
+                    .as_deref()
+                    .or(att.raw_filename.as_deref())
+                    .unwrap_or("<unnamed>");
+                let _ = write!(
+                    out,
+                    "\n\n### Attachment `{}` (position {}, `{}`)\n\n{}",
+                    name,
+                    att.position,
+                    content.content_type,
+                    content.markdown.trim_end()
+                );
+            }
+        }
+        out
+    }
+
+    fn tables(&self) -> Vec<Table> {
+        collect_nested_tables(&self.dispatched)
+    }
+
+    fn omissions(&self) -> Vec<DocumentOmission> {
+        let mut omissions = self.mailbox.omissions();
+        append_nested_omissions(
+            &mut omissions,
+            self.attachment_pairs()
+                .map(|(att, outcome)| (att.position, att.origin.as_str(), outcome)),
+        );
+        omissions
+    }
+
+    fn metadata(&self) -> Metadata {
+        let mut meta = BTreeMap::new();
+        meta.insert(
+            "mail_format".to_owned(),
+            self.mailbox.format.label().to_owned(),
+        );
+        meta.insert(
+            "message_count".to_owned(),
+            self.mailbox.messages.len().to_string(),
+        );
+        let title = self.mailbox.messages.first().and_then(|first| {
+            for (k, v) in [
+                ("from", &first.headers.from),
+                ("to", &first.headers.to),
+                ("date", &first.headers.date),
+                ("message_id", &first.headers.message_id),
+            ] {
+                if let Some(val) = v {
+                    meta.insert(k.to_owned(), val.clone());
+                }
+            }
+            first.headers.subject.clone()
+        });
+        Metadata {
+            title,
+            description: None,
+            canonical: None,
+            lang: None,
+            open_graph: Vec::new(),
+            twitter: Vec::new(),
+            json_ld: Vec::new(),
+            microdata: Vec::new(),
+            meta,
+        }
+    }
+
+    fn text_status(&self) -> DocumentTextStatus {
+        let has_message_text = self.mailbox.messages.iter().any(|m| {
+            m.plain_body
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                || m.html_body.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || m.headers.subject.is_some()
+        });
+        if has_message_text || any_nested_text(&self.dispatched) {
+            DocumentTextStatus::Present
+        } else {
+            DocumentTextStatus::InsufficientText
+        }
+    }
+}
+
+/// Validates `document.convert` format compatibility for an email container
+/// BEFORE parsing.
+pub(crate) fn validate_mail_convert_formats(
+    content_type: &str,
+    formats: ConvertFormats,
+    fields: &BTreeMap<String, String>,
+) -> Result<(), ConvertError> {
+    validate_family_convert_formats(content_type, formats, fields, &MAIL_FORMAT_POLICY)
+}
+
+/// Projects a [`DispatchedMailbox`] into a protocol [`ConvertResult`].
+pub(crate) fn mail_convert_result(
+    parsed: &DispatchedMailbox<NestedDispatchOutcome>,
+    formats: ConvertFormats,
+    fields: &BTreeMap<String, String>,
+    base_url: Option<String>,
+    raw_bytes_length: u64,
+) -> Result<ConvertResult, ConvertError> {
+    project_dispatched_convert(parsed, formats, fields, base_url, raw_bytes_length)
+}
+
+/// Validates `page.formats` compatibility for an email container BEFORE
+/// parsing.
+pub(crate) fn validate_mail_page_formats(
+    content_type: &str,
+    request: &FormatsRequest,
+) -> Result<(), ConvertError> {
+    validate_family_page_formats(content_type, request, &MAIL_FORMAT_POLICY)
+}
+
+/// Projects a [`DispatchedMailbox`] into a protocol [`PageFormats`] answer.
+pub(crate) fn mail_page_formats(
+    parsed: &DispatchedMailbox<NestedDispatchOutcome>,
+    request: &FormatsRequest,
+    url: &str,
+) -> Result<PageFormats, ConvertError> {
+    project_dispatched_page(parsed, request, url)
 }
 
 #[cfg(test)]

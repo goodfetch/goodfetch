@@ -28,56 +28,37 @@ use goodfetch_protocol::convert::{
     DocumentOmissionReason, DocumentPage, DocumentPageStatus, DocumentTextStatus,
 };
 use goodfetch_protocol::page::{FormatsRequest, Metadata, PageFormats, Table};
-use serde_json::Map;
 
 use self::table_render::OutputBudget;
 pub(crate) use self::table_render::SheetLimits;
-use crate::bounded_io::{ExpansionBudget, ExpansionLimits};
+use crate::bounded_io::ExpansionBudget;
+#[cfg(test)]
+use crate::bounded_io::ExpansionLimits;
 use crate::convert_error::ConvertError;
+use crate::doc_formats::{
+    DocumentOutput, FamilyFormatPolicy, project_convert_result, project_page_formats,
+    validate_family_convert_formats, validate_family_page_formats,
+};
 
 /// Canonical MIME type essence for OOXML `.xlsx` workbooks.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired into convert.rs by integration worker")
-)]
 pub(crate) const XLSX_CONTENT_TYPE: &str =
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 
 /// Canonical MIME type essence for legacy BIFF8 `.xls` workbooks.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired into convert.rs by integration worker")
-)]
 pub(crate) const XLS_CONTENT_TYPE: &str = "application/vnd.ms-excel";
 
 /// Canonical MIME type essence for `OpenDocument` `.ods` workbooks.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired into convert.rs by integration worker")
-)]
 pub(crate) const ODS_CONTENT_TYPE: &str = "application/vnd.oasis.opendocument.spreadsheet";
 
 /// Canonical MIME type essence for OOXML `.pptx` presentations.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired into convert.rs by integration worker")
-)]
 pub(crate) const PPTX_CONTENT_TYPE: &str =
     "application/vnd.openxmlformats-officedocument.presentationml.presentation";
 
 /// Canonical MIME type essence for `OpenDocument` `.odp` presentations.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired into convert.rs by integration worker")
-)]
 pub(crate) const ODP_CONTENT_TYPE: &str = "application/vnd.oasis.opendocument.presentation";
 
 /// Supported workbook and presentation container formats (`#4855`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired into convert.rs by integration worker")
-)]
 pub(crate) enum SpreadsheetFormat {
     /// OOXML `SpreadsheetML` workbook (`.xlsx`).
     Xlsx,
@@ -92,11 +73,8 @@ pub(crate) enum SpreadsheetFormat {
 }
 
 /// High-level document kind for a [`SpreadsheetFormat`].
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired into convert.rs by integration worker")
-)]
 pub(crate) enum DocumentKind {
     /// Multi-sheet spreadsheet workbook (`.xlsx`, `.xls`, `.ods`).
     Workbook,
@@ -106,10 +84,6 @@ pub(crate) enum DocumentKind {
 
 impl SpreadsheetFormat {
     /// Resolves a MIME essence (ASCII case-insensitive) into a supported format.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired into convert.rs by integration worker")
-    )]
     pub(crate) fn from_content_type(essence: &str) -> Option<Self> {
         let lower = essence.trim().to_ascii_lowercase();
         match lower.as_str() {
@@ -123,10 +97,6 @@ impl SpreadsheetFormat {
     }
 
     /// Canonical MIME essence for this format.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired into convert.rs by integration worker")
-    )]
     pub(crate) const fn content_type(self) -> &'static str {
         match self {
             Self::Xlsx => XLSX_CONTENT_TYPE,
@@ -138,10 +108,7 @@ impl SpreadsheetFormat {
     }
 
     /// Whether this format is a workbook or presentation.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired into convert.rs by integration worker")
-    )]
+    #[cfg(test)]
     pub(crate) const fn kind(self) -> DocumentKind {
         match self {
             Self::Xlsx | Self::Xls | Self::Ods => DocumentKind::Workbook,
@@ -151,10 +118,7 @@ impl SpreadsheetFormat {
 }
 
 /// Returns whether `essence` is handled by this workbook/presentation module.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired into convert.rs by integration worker")
-)]
+#[cfg(test)]
 pub(crate) fn is_spreadsheet_content_type(essence: &str) -> bool {
     SpreadsheetFormat::from_content_type(essence).is_some()
 }
@@ -162,10 +126,6 @@ pub(crate) fn is_spreadsheet_content_type(essence: &str) -> bool {
 /// One parsed sheet (for workbooks) or slide (for presentations) in original
 /// `1..=N` declared order.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired into convert.rs by integration worker")
-)]
 pub(crate) struct ParsedSection {
     /// Original 1-based sheet or slide index, never shifted by omissions.
     pub(crate) index: u32,
@@ -191,10 +151,6 @@ pub(crate) struct ParsedSection {
 /// [`Row::PageDocumentParses`] count so repeated `document.convert` or
 /// `page.formats` projections reuse the same analysis.
 #[derive(Clone, Debug)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired into convert.rs by integration worker")
-)]
 pub(crate) struct ParsedSpreadsheet {
     format: SpreadsheetFormat,
     text_status: DocumentTextStatus,
@@ -208,82 +164,49 @@ pub(crate) struct ParsedSpreadsheet {
 
 impl ParsedSpreadsheet {
     /// Format of the parsed workbook or presentation.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired into convert.rs by integration worker")
-    )]
+    #[cfg(test)]
     pub(crate) const fn format(&self) -> SpreadsheetFormat {
         self.format
     }
 
     /// Canonical MIME type essence of the parsed document.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired into convert.rs by integration worker")
-    )]
     pub(crate) const fn content_type(&self) -> &'static str {
         self.format.content_type()
     }
 
     /// Sheets or slides in original `1..=N` declared order.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired into convert.rs by integration worker")
-    )]
+    #[cfg(test)]
     pub(crate) fn sections(&self) -> &[ParsedSection] {
         &self.sections
     }
 
     /// All extracted tables across all sheets/slides in document order.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired into convert.rs by integration worker")
-    )]
     pub(crate) fn tables(&self) -> &[Table] {
         &self.tables
     }
 
     /// Overall selectable-text status (`present` or `insufficient_text`).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired into convert.rs by integration worker")
-    )]
     pub(crate) const fn text_status(&self) -> DocumentTextStatus {
         self.text_status
     }
 
     /// Explicit omissions for blank or unreadable sheets/slides.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired into convert.rs by integration worker")
-    )]
     pub(crate) fn omissions(&self) -> &[DocumentOmission] {
         &self.omissions
     }
 
     /// Combined plain text across all readable sheets/slides in order.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired into convert.rs by integration worker")
-    )]
     pub(crate) fn combined_text(&self) -> &str {
         &self.combined_text
     }
 
     /// Combined Markdown across all readable sheets/slides in order.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired into convert.rs by integration worker")
-    )]
     pub(crate) fn combined_markdown(&self) -> &str {
         &self.combined_markdown
     }
 
     /// Extracted document metadata.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired into convert.rs by integration worker")
-    )]
+    #[cfg(test)]
     pub(crate) fn metadata(&self) -> &Metadata {
         &self.metadata
     }
@@ -363,10 +286,7 @@ impl RawSection {
 /// Parses a workbook or presentation once using default [`ExpansionLimits`] and
 /// [`SheetLimits`], counting one [`Row::PageDocumentParses`] and zero
 /// [`Row::PageParses`].
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired into convert.rs by integration worker")
-)]
+#[cfg(test)]
 pub(crate) fn parse_spreadsheet_document(
     bytes: &[u8],
     content_type: &str,
@@ -384,10 +304,24 @@ pub(crate) fn parse_spreadsheet_document(
 /// Parses a workbook or presentation once with explicit [`ExpansionLimits`] and
 /// [`SheetLimits`], counting one [`Row::PageDocumentParses`] and charging all
 /// required package parts under one shared [`ExpansionBudget`].
+#[cfg(test)]
 pub(crate) fn parse_spreadsheet_document_with_limits(
     bytes: &[u8],
     content_type: &str,
     expansion_limits: ExpansionLimits,
+    sheet_limits: SheetLimits,
+    work: &CountedWork,
+) -> Result<ParsedSpreadsheet, ConvertError> {
+    let mut budget = ExpansionBudget::new(expansion_limits, bytes.len());
+    parse_spreadsheet_document_with_budget(bytes, content_type, &mut budget, sheet_limits, work)
+}
+
+/// Parses a workbook or presentation while charging all required container
+/// parts against a caller-supplied [`ExpansionBudget`].
+pub(crate) fn parse_spreadsheet_document_with_budget(
+    bytes: &[u8],
+    content_type: &str,
+    budget: &mut ExpansionBudget,
     sheet_limits: SheetLimits,
     work: &CountedWork,
 ) -> Result<ParsedSpreadsheet, ConvertError> {
@@ -403,15 +337,14 @@ pub(crate) fn parse_spreadsheet_document_with_limits(
 
     work.count(Row::PageDocumentParses);
 
-    let mut budget = ExpansionBudget::new(expansion_limits, bytes.len());
     let mut output = OutputBudget::new(sheet_limits);
 
     let raw = match format {
-        SpreadsheetFormat::Xlsx => xlsx::parse_xlsx(bytes, &mut budget, sheet_limits, &mut output)?,
-        SpreadsheetFormat::Xls => xls::parse_xls(bytes, &mut budget, sheet_limits, &mut output)?,
-        SpreadsheetFormat::Ods => ods::parse_ods(bytes, &mut budget, sheet_limits, &mut output)?,
-        SpreadsheetFormat::Pptx => pptx::parse_pptx(bytes, &mut budget, sheet_limits, &mut output)?,
-        SpreadsheetFormat::Odp => odp::parse_odp(bytes, &mut budget, sheet_limits, &mut output)?,
+        SpreadsheetFormat::Xlsx => xlsx::parse_xlsx(bytes, budget, sheet_limits, &mut output)?,
+        SpreadsheetFormat::Xls => xls::parse_xls(bytes, budget, sheet_limits, &mut output)?,
+        SpreadsheetFormat::Ods => ods::parse_ods(bytes, budget, sheet_limits, &mut output)?,
+        SpreadsheetFormat::Pptx => pptx::parse_pptx(bytes, budget, sheet_limits, &mut output)?,
+        SpreadsheetFormat::Odp => odp::parse_odp(bytes, budget, sheet_limits, &mut output)?,
     };
 
     Ok(assemble_parsed_spreadsheet(format, raw))
@@ -478,6 +411,13 @@ fn assemble_parsed_spreadsheet(format: SpreadsheetFormat, raw: RawDocument) -> P
     }
 }
 
+const SPREADSHEET_FORMAT_POLICY: FamilyFormatPolicy = FamilyFormatPolicy {
+    family: "Workbooks and presentations",
+    tables: true,
+    per_page_markdown: true,
+    supported_list: "`markdown`, `text`, `tables`, `per_page_markdown`, and `metadata`",
+};
+
 /// Validates requested `document.convert` formats for a workbook or
 /// presentation BEFORE parsing so incompatible combinations fail early.
 pub(crate) fn validate_spreadsheet_convert_formats(
@@ -485,43 +425,10 @@ pub(crate) fn validate_spreadsheet_convert_formats(
     formats: ConvertFormats,
     fields: &BTreeMap<String, String>,
 ) -> Result<(), ConvertError> {
-    if formats.ocr == Some(true) {
-        return Err(ConvertError::Unsupported {
-            content_type: Some(content_type.to_owned()),
-            reason: ConvertUnsupportedReason::OcrAssetsUnavailable,
-            fix: "Local OCR is not available in this build; omit `ocr`.".to_owned(),
-        });
-    }
-    if formats.html.is_some() {
-        return Err(incompatible_format(
-            content_type,
-            "Workbooks and presentations have no HTML/DOM representation; request `markdown`, `text`, `tables`, `per_page_markdown`, or `metadata` without `html`.",
-        ));
-    }
-    if !fields.is_empty() {
-        return Err(incompatible_format(
-            content_type,
-            "CSS `fields` apply only to HTML documents; omit `fields` for workbooks and presentations.",
-        ));
-    }
-    if formats.links == Some(true)
-        || formats.images == Some(true)
-        || formats.contacts == Some(true)
-        || formats.layout == Some(true)
-    {
-        return Err(incompatible_format(
-            content_type,
-            "Workbooks and presentations support `markdown`, `text`, `tables`, `per_page_markdown`, and `metadata`; omit unsupported formats (`links`, `images`, `contacts`, `layout`).",
-        ));
-    }
-    Ok(())
+    validate_family_convert_formats(content_type, formats, fields, &SPREADSHEET_FORMAT_POLICY)
 }
 
 /// Projects a [`ParsedSpreadsheet`] into a [`ConvertResult`].
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired into convert.rs by integration worker")
-)]
 pub(crate) fn spreadsheet_convert_result(
     parsed: &ParsedSpreadsheet,
     formats: ConvertFormats,
@@ -531,29 +438,23 @@ pub(crate) fn spreadsheet_convert_result(
 ) -> Result<ConvertResult, ConvertError> {
     let content_type = parsed.content_type();
     validate_spreadsheet_convert_formats(content_type, formats, fields)?;
-
-    let include_per_page_markdown = formats.per_page_markdown == Some(true);
-
-    Ok(ConvertResult {
-        content_type: content_type.to_owned(),
-        encoding: None,
-        encoding_source: None,
+    Ok(project_convert_result(
+        DocumentOutput {
+            content_type,
+            encoding: None,
+            encoding_source: None,
+            markdown: &parsed.combined_markdown,
+            text: &parsed.combined_text,
+            tables: Some(&parsed.tables),
+            text_status: parsed.text_status,
+            omissions: &parsed.omissions,
+        },
+        formats,
         base_url,
-        main_content: None,
-        markdown: (formats.markdown == Some(true)).then(|| parsed.combined_markdown.clone()),
-        text: (formats.text == Some(true)).then(|| parsed.combined_text.clone()),
-        html: None,
-        links: None,
-        images: None,
-        tables: (formats.tables == Some(true)).then(|| parsed.tables.clone()),
-        metadata: (formats.metadata == Some(true)).then(|| parsed.metadata.clone()),
-        contacts: None,
-        fields: Map::new(),
-        text_status: Some(parsed.text_status),
-        pages: Some(parsed.project_pages(include_per_page_markdown)),
-        omissions: parsed.omissions.clone(),
         raw_bytes_length,
-    })
+        || parsed.metadata.clone(),
+        |include_md| Some(parsed.project_pages(include_md)),
+    ))
 }
 
 /// Validates requested `page.formats` for a selected crawl workbook or
@@ -562,73 +463,31 @@ pub(crate) fn validate_spreadsheet_page_formats(
     content_type: &str,
     request: &FormatsRequest,
 ) -> Result<(), ConvertError> {
-    if request.ocr.is_some() {
-        return Err(ConvertError::Unsupported {
-            content_type: Some(content_type.to_owned()),
-            reason: ConvertUnsupportedReason::OcrAssetsUnavailable,
-            fix: "Local OCR is not available in this build; omit `ocr`.".to_owned(),
-        });
-    }
-    if request.html.is_some() {
-        return Err(incompatible_format(
-            content_type,
-            "Workbooks and presentations have no HTML/DOM representation; request `markdown`, `text`, `tables`, `per_page_markdown`, or `metadata` without `html`.",
-        ));
-    }
-    if request.links.is_some()
-        || request.images.is_some()
-        || request.media.is_some()
-        || request.contacts.is_some()
-        || request.passages.is_some()
-        || request.layout.is_some()
-    {
-        return Err(incompatible_format(
-            content_type,
-            "Workbooks and presentations `page.formats` supports `markdown`, `text`, `tables`, `per_page_markdown`, and `metadata`; omit unsupported formats (`html`, `links`, `images`, `media`, `contacts`, `passages`, `layout`).",
-        ));
-    }
-    Ok(())
+    validate_family_page_formats(content_type, request, &SPREADSHEET_FORMAT_POLICY)
 }
 
 /// Projects a [`ParsedSpreadsheet`] into a [`PageFormats`] answer for
 /// `page.formats`.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired into convert.rs by integration worker")
-)]
 pub(crate) fn spreadsheet_page_formats(
     parsed: &ParsedSpreadsheet,
     request: &FormatsRequest,
     url: &str,
 ) -> Result<PageFormats, ConvertError> {
     validate_spreadsheet_page_formats(parsed.content_type(), request)?;
-    let include_per_page_markdown = request.per_page_markdown.is_some();
-
-    Ok(PageFormats {
-        url: url.to_owned(),
-        base_url: url.to_owned(),
-        main_content: None,
-        markdown: request.markdown.map(|_| parsed.combined_markdown.clone()),
-        html: None,
-        text: request.text.map(|_| parsed.combined_text.clone()),
-        links: None,
-        images: None,
-        media: None,
-        tables: request.tables.map(|_| parsed.tables.clone()),
-        metadata: request.metadata.map(|_| parsed.metadata.clone()),
-        contacts: None,
-        passages: None,
-        resolved: None,
-        text_status: Some(parsed.text_status),
-        pages: Some(parsed.project_pages(include_per_page_markdown)),
-        omissions: (!parsed.omissions.is_empty()).then(|| parsed.omissions.clone()),
-    })
-}
-
-fn incompatible_format(content_type: &str, fix: &str) -> ConvertError {
-    ConvertError::Unsupported {
-        content_type: Some(content_type.to_owned()),
-        reason: ConvertUnsupportedReason::IncompatibleFormats,
-        fix: fix.to_owned(),
-    }
+    Ok(project_page_formats(
+        &DocumentOutput {
+            content_type: parsed.content_type(),
+            encoding: None,
+            encoding_source: None,
+            markdown: &parsed.combined_markdown,
+            text: &parsed.combined_text,
+            tables: Some(&parsed.tables),
+            text_status: parsed.text_status,
+            omissions: &parsed.omissions,
+        },
+        request,
+        url,
+        || parsed.metadata.clone(),
+        |include_md| Some(parsed.project_pages(include_md)),
+    ))
 }

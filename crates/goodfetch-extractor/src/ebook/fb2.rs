@@ -15,21 +15,21 @@ use super::{
     ParsedEbookChapter,
 };
 use crate::bounded_io::{
-    ExpansionBudget, ExpansionLimits, decode_text_bytes_for, limit_exceeded_error,
-    unreadable_document_error,
+    ExpansionBudget, decode_text_bytes_for, limit_exceeded_error, unreadable_document_error,
 };
 use crate::convert_error::ConvertError;
 use crate::whitespace;
 
 const MAX_XML_DEPTH: usize = 128;
 
-/// Parses a `FictionBook` 2 XML e-book bounded by `limits`.
-pub(super) fn parse_fb2(
+/// Parses a `FictionBook` 2 XML e-book charged against `budget`.
+pub(super) fn parse_fb2_with_budget(
     bytes: &[u8],
-    limits: ExpansionLimits,
+    budget: &mut ExpansionBudget,
 ) -> Result<ParsedEbook, ConvertError> {
-    let mut budget = ExpansionBudget::new(limits, bytes.len());
-    budget.reserve_bytes(bytes.len())?;
+    if budget.depth() == 0 {
+        budget.reserve_bytes(bytes.len())?;
+    }
     preflight_xml_strict(bytes)?;
 
     let decoded = decode_text_bytes_for(bytes, FB2_CONTENT_TYPE, None, None)?;

@@ -9,18 +9,6 @@
 //! crawl Dataset staging, while offline `document.convert` produces values,
 //! Markdown, text, and tables with zero Dataset created.
 
-#![expect(
-    unreachable_pub,
-    reason = "feeds public API will be re-exported by the #4857 integration wiring"
-)]
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "feeds module will be wired into convert.rs and crawl staging by the #4857 integration worker"
-    )
-)]
-
 mod csv_feed;
 mod render;
 mod xml_feed;
@@ -44,6 +32,10 @@ use crate::bounded_io::{
     DEFAULT_MAX_TOTAL_BYTES, DecodedText, ExpansionBudget, ExpansionLimits,
 };
 use crate::convert_error::ConvertError;
+use crate::doc_formats::{
+    DocumentOutput, FamilyFormatPolicy, project_convert_result, project_page_formats,
+    validate_family_convert_formats, validate_family_page_formats,
+};
 
 /// Canonical MIME type essence for CSV feeds.
 pub const CSV_CONTENT_TYPE: &str = "text/csv";
@@ -123,8 +115,10 @@ fn is_generic_xml_feed_mime(essence: &str) -> bool {
     if !(essence.starts_with("application/") || essence.starts_with("text/")) {
         return false;
     }
-    !matches!(essence, "application/xhtml+xml" | "application/mathml+xml")
-        && !essence.starts_with("application/vnd.")
+    !matches!(
+        essence,
+        "application/xhtml+xml" | "application/mathml+xml" | "application/x-fictionbook+xml"
+    ) && !essence.starts_with("application/vnd.")
         && !essence.starts_with("text/vnd.")
 }
 
@@ -527,6 +521,13 @@ pub fn parse_feed(
     }
 }
 
+const FEED_FORMAT_POLICY: FamilyFormatPolicy = FamilyFormatPolicy {
+    family: "CSV and XML feed",
+    tables: true,
+    per_page_markdown: false,
+    supported_list: "`markdown`, `text`, `tables`, and `metadata`",
+};
+
 /// Validates `document.convert` format compatibility for CSV/TSV and XML feeds
 /// BEFORE parsing so incompatible HTML/DOM or paginated representations fail
 /// at the earliest point (spec #4755).
@@ -542,33 +543,7 @@ pub fn validate_feed_convert_formats(
     formats: ConvertFormats,
     fields: &BTreeMap<String, String>,
 ) -> Result<(), ConvertError> {
-    if formats.ocr == Some(true) {
-        return Err(ConvertError::Unsupported {
-            content_type: Some(content_type.to_owned()),
-            reason: ConvertUnsupportedReason::OcrAssetsUnavailable,
-            fix: "Local OCR is not available in this build; omit `ocr` for text feeds.".to_owned(),
-        });
-    }
-    if formats.html.is_some()
-        || formats.links == Some(true)
-        || formats.images == Some(true)
-        || formats.contacts == Some(true)
-        || !fields.is_empty()
-    {
-        return Err(ConvertError::Unsupported {
-            content_type: Some(content_type.to_owned()),
-            reason: ConvertUnsupportedReason::IncompatibleFormats,
-            fix: "CSV and XML feeds are not HTML DOM pages; request `markdown`, `text`, `tables`, or `metadata` without HTML-only formats or CSS `fields`.".to_owned(),
-        });
-    }
-    if formats.per_page_markdown == Some(true) || formats.layout == Some(true) {
-        return Err(ConvertError::Unsupported {
-            content_type: Some(content_type.to_owned()),
-            reason: ConvertUnsupportedReason::IncompatibleFormats,
-            fix: "`per_page_markdown` and `layout` apply only to paginated documents; use `markdown`, `text`, `tables`, or `metadata` for feeds.".to_owned(),
-        });
-    }
-    Ok(())
+    validate_family_convert_formats(content_type, formats, fields, &FEED_FORMAT_POLICY)
 }
 
 /// Projects a [`FeedDocument`] into an offline [`ConvertResult`] (zero Dataset
@@ -587,33 +562,24 @@ pub fn feed_convert_result(
     raw_bytes_length: u64,
 ) -> Result<ConvertResult, ConvertError> {
     validate_feed_convert_formats(&parsed.content_type, formats, fields)?;
-
-    let text_status = if parsed.text.is_empty() && parsed.records.is_empty() {
-        DocumentTextStatus::InsufficientText
-    } else {
-        DocumentTextStatus::Present
-    };
-
-    Ok(ConvertResult {
-        content_type: parsed.content_type.clone(),
-        encoding: Some(parsed.encoding.name.clone()),
-        encoding_source: Some(parsed.encoding.source),
+    let text_status = feed_text_status(parsed);
+    Ok(project_convert_result(
+        DocumentOutput {
+            content_type: &parsed.content_type,
+            encoding: Some(parsed.encoding.name.clone()),
+            encoding_source: Some(parsed.encoding.source),
+            markdown: &parsed.markdown,
+            text: &parsed.text,
+            tables: Some(&parsed.tables),
+            text_status,
+            omissions: &parsed.omissions,
+        },
+        formats,
         base_url,
-        main_content: None,
-        markdown: (formats.markdown == Some(true)).then(|| parsed.markdown.clone()),
-        text: (formats.text == Some(true)).then(|| parsed.text.clone()),
-        html: None,
-        links: None,
-        images: None,
-        tables: (formats.tables == Some(true)).then(|| parsed.tables.clone()),
-        metadata: (formats.metadata == Some(true)).then(|| parsed.metadata()),
-        contacts: None,
-        fields: Map::new(),
-        text_status: Some(text_status),
-        pages: None,
-        omissions: parsed.omissions.clone(),
         raw_bytes_length,
-    })
+        || parsed.metadata(),
+        |_| None,
+    ))
 }
 
 /// Validates `page.formats` compatibility for an explicitly selected CSV/TSV
@@ -629,29 +595,7 @@ pub fn validate_feed_page_formats(
     content_type: &str,
     request: &FormatsRequest,
 ) -> Result<(), ConvertError> {
-    if request.ocr.is_some() {
-        return Err(ConvertError::Unsupported {
-            content_type: Some(content_type.to_owned()),
-            reason: ConvertUnsupportedReason::OcrAssetsUnavailable,
-            fix: "Local OCR is not available in this build; omit `ocr` for text feeds.".to_owned(),
-        });
-    }
-    if request.html.is_some()
-        || request.links.is_some()
-        || request.images.is_some()
-        || request.media.is_some()
-        || request.contacts.is_some()
-        || request.passages.is_some()
-        || request.per_page_markdown.is_some()
-        || request.layout.is_some()
-    {
-        return Err(ConvertError::Unsupported {
-            content_type: Some(content_type.to_owned()),
-            reason: ConvertUnsupportedReason::IncompatibleFormats,
-            fix: "Feed `page.formats` supports `markdown`, `text`, `tables`, and `metadata`; omit HTML-only or paginated formats.".to_owned(),
-        });
-    }
-    Ok(())
+    validate_family_page_formats(content_type, request, &FEED_FORMAT_POLICY)
 }
 
 /// Projects a [`FeedDocument`] into a [`PageFormats`] answer for `page.formats`.
@@ -666,30 +610,29 @@ pub fn feed_page_formats(
     url: &str,
 ) -> Result<PageFormats, ConvertError> {
     validate_feed_page_formats(&parsed.content_type, request)?;
+    let text_status = feed_text_status(parsed);
+    Ok(project_page_formats(
+        &DocumentOutput {
+            content_type: &parsed.content_type,
+            encoding: Some(parsed.encoding.name.clone()),
+            encoding_source: Some(parsed.encoding.source),
+            markdown: &parsed.markdown,
+            text: &parsed.text,
+            tables: Some(&parsed.tables),
+            text_status,
+            omissions: &parsed.omissions,
+        },
+        request,
+        url,
+        || parsed.metadata(),
+        |_| None,
+    ))
+}
 
-    let text_status = if parsed.text.is_empty() && parsed.records.is_empty() {
+pub(crate) fn feed_text_status(parsed: &FeedDocument) -> DocumentTextStatus {
+    if parsed.text.is_empty() && parsed.records.is_empty() {
         DocumentTextStatus::InsufficientText
     } else {
         DocumentTextStatus::Present
-    };
-
-    Ok(PageFormats {
-        url: url.to_owned(),
-        base_url: url.to_owned(),
-        main_content: None,
-        markdown: request.markdown.map(|_| parsed.markdown.clone()),
-        html: None,
-        text: request.text.map(|_| parsed.text.clone()),
-        links: None,
-        images: None,
-        media: None,
-        tables: request.tables.map(|_| parsed.tables.clone()),
-        metadata: request.metadata.map(|_| parsed.metadata()),
-        contacts: None,
-        passages: None,
-        resolved: None,
-        text_status: Some(text_status),
-        pages: None,
-        omissions: (!parsed.omissions.is_empty()).then(|| parsed.omissions.clone()),
-    })
+    }
 }

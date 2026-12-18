@@ -5,13 +5,6 @@
 //! zero macro/active-content execution, zero external relationship/link
 //! fetching, and one shared [`ExpansionBudget`] across all required container
 //! parts. Counts one [`Row::PageDocumentParses`] and zero [`Row::PageParses`].
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired into convert.rs and SelectedDocument by the #4755-p2 integration worker"
-    )
-)]
 
 mod doc;
 mod doc_cfb;
@@ -27,14 +20,18 @@ use std::collections::BTreeMap;
 use encoding_rs::Encoding;
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_protocol::convert::{
-    ConvertEncodingSource, ConvertFormats, ConvertResult, ConvertUnsupportedReason,
-    DocumentOmission, DocumentTextStatus,
+    ConvertEncodingSource, ConvertFormats, ConvertResult, DocumentOmission, DocumentTextStatus,
 };
 use goodfetch_protocol::page::{FormatsRequest, Metadata, PageFormats, Table};
-use serde_json::Map;
 
-use crate::bounded_io::{ExpansionBudget, ExpansionLimits};
+use crate::bounded_io::ExpansionBudget;
+#[cfg(test)]
+use crate::bounded_io::ExpansionLimits;
 use crate::convert_error::ConvertError;
+use crate::doc_formats::{
+    DocumentOutput, FamilyFormatPolicy, project_convert_result, project_page_formats,
+    validate_family_convert_formats, validate_family_page_formats,
+};
 
 /// Canonical MIME type essence for OOXML `WordprocessingML` (`.docx`).
 pub(crate) const DOCX_CONTENT_TYPE: &str =
@@ -78,6 +75,7 @@ impl WordFormat {
     }
 
     /// Returns the canonical MIME type essence for this format.
+    #[cfg(test)]
     pub(crate) const fn content_type(self) -> &'static str {
         match self {
             Self::Docx => DOCX_CONTENT_TYPE,
@@ -130,6 +128,7 @@ pub(crate) struct ParsedWordDocument {
 /// Parses a word-processing document once with a fresh [`ExpansionBudget`]
 /// derived from `limits`, counting one [`Row::PageDocumentParses`] and zero
 /// [`Row::PageParses`].
+#[cfg(test)]
 pub(crate) fn parse_word_document(
     bytes: &[u8],
     format: WordFormat,
@@ -170,6 +169,13 @@ pub(crate) fn parse_word_document_with_budget(
     }
 }
 
+const WORD_FORMAT_POLICY: FamilyFormatPolicy = FamilyFormatPolicy {
+    family: "Word-processing",
+    tables: true,
+    per_page_markdown: false,
+    supported_list: "`markdown`, `text`, `tables`, and `metadata`",
+};
+
 /// Validates word-processing format compatibility for `document.convert` BEFORE
 /// parsing so incompatible representations and unavailable OCR fail immediately.
 pub(crate) fn validate_word_convert_formats(
@@ -177,40 +183,7 @@ pub(crate) fn validate_word_convert_formats(
     formats: ConvertFormats,
     fields: &BTreeMap<String, String>,
 ) -> Result<(), ConvertError> {
-    if formats.ocr == Some(true) {
-        return Err(ConvertError::Unsupported {
-            content_type: Some(content_type.to_owned()),
-            reason: ConvertUnsupportedReason::OcrAssetsUnavailable,
-            fix: "Local OCR is not available in this build; omit `ocr` for word-processing documents."
-                .to_owned(),
-        });
-    }
-    if formats.html.is_some() {
-        return Err(incompatible_word_format(
-            content_type,
-            "Word-processing documents have no HTML/DOM representation; request `markdown`, `text`, `tables`, or `metadata` without `html`.",
-        ));
-    }
-    if !fields.is_empty() {
-        return Err(incompatible_word_format(
-            content_type,
-            "CSS `fields` apply only to HTML documents; omit `fields` for word-processing inputs.",
-        ));
-    }
-    if formats.per_page_markdown == Some(true) || formats.layout == Some(true) {
-        return Err(incompatible_word_format(
-            content_type,
-            "`per_page_markdown` and `layout` apply only to paginated documents (such as PDF); use `markdown`, `text`, `tables`, or `metadata`.",
-        ));
-    }
-    if formats.links == Some(true) || formats.images == Some(true) || formats.contacts == Some(true)
-    {
-        return Err(incompatible_word_format(
-            content_type,
-            "Word-processing conversion supports `markdown`, `text`, `tables`, and `metadata`; omit HTML-only formats (`links`, `images`, `contacts`).",
-        ));
-    }
-    Ok(())
+    validate_family_convert_formats(content_type, formats, fields, &WORD_FORMAT_POLICY)
 }
 
 /// Projects a [`ParsedWordDocument`] into a [`ConvertResult`].
@@ -222,27 +195,23 @@ pub(crate) fn word_convert_result(
     raw_bytes_length: u64,
 ) -> Result<ConvertResult, ConvertError> {
     validate_word_convert_formats(parsed.content_type, formats, fields)?;
-
-    Ok(ConvertResult {
-        content_type: parsed.content_type.to_owned(),
-        encoding: parsed.encoding.clone(),
-        encoding_source: parsed.encoding_source,
+    Ok(project_convert_result(
+        DocumentOutput {
+            content_type: parsed.content_type,
+            encoding: parsed.encoding.clone(),
+            encoding_source: parsed.encoding_source,
+            markdown: &parsed.markdown,
+            text: &parsed.text,
+            tables: Some(&parsed.tables),
+            text_status: parsed.text_status,
+            omissions: &parsed.omissions,
+        },
+        formats,
         base_url,
-        main_content: None,
-        markdown: (formats.markdown == Some(true)).then(|| parsed.markdown.clone()),
-        text: (formats.text == Some(true)).then(|| parsed.text.clone()),
-        html: None,
-        links: None,
-        images: None,
-        tables: (formats.tables == Some(true)).then(|| parsed.tables.clone()),
-        metadata: (formats.metadata == Some(true)).then(|| parsed.metadata.clone()),
-        contacts: None,
-        fields: Map::new(),
-        text_status: Some(parsed.text_status),
-        pages: None,
-        omissions: parsed.omissions.clone(),
         raw_bytes_length,
-    })
+        || parsed.metadata.clone(),
+        |_| None,
+    ))
 }
 
 /// Validates word-processing format compatibility for `page.formats` BEFORE
@@ -251,38 +220,7 @@ pub(crate) fn validate_word_page_formats(
     content_type: &str,
     request: &FormatsRequest,
 ) -> Result<(), ConvertError> {
-    if request.ocr.is_some() {
-        return Err(ConvertError::Unsupported {
-            content_type: Some(content_type.to_owned()),
-            reason: ConvertUnsupportedReason::OcrAssetsUnavailable,
-            fix: "Local OCR is not available in this build; omit `ocr` for word-processing documents."
-                .to_owned(),
-        });
-    }
-    if request.html.is_some() {
-        return Err(incompatible_word_format(
-            content_type,
-            "Word-processing documents have no HTML/DOM representation; request `markdown`, `text`, `tables`, or `metadata` without `html`.",
-        ));
-    }
-    if request.per_page_markdown.is_some() || request.layout.is_some() {
-        return Err(incompatible_word_format(
-            content_type,
-            "`per_page_markdown` and `layout` apply only to paginated documents (such as PDF); use `markdown`, `text`, `tables`, or `metadata`.",
-        ));
-    }
-    if request.links.is_some()
-        || request.images.is_some()
-        || request.media.is_some()
-        || request.contacts.is_some()
-        || request.passages.is_some()
-    {
-        return Err(incompatible_word_format(
-            content_type,
-            "Word-processing `page.formats` supports `markdown`, `text`, `tables`, and `metadata`; omit HTML-only formats (`html`, `links`, `images`, `media`, `contacts`, `passages`).",
-        ));
-    }
-    Ok(())
+    validate_family_page_formats(content_type, request, &WORD_FORMAT_POLICY)
 }
 
 /// Projects a [`ParsedWordDocument`] into a [`PageFormats`] answer for
@@ -293,34 +231,22 @@ pub(crate) fn word_page_formats(
     url: &str,
 ) -> Result<PageFormats, ConvertError> {
     validate_word_page_formats(parsed.content_type, request)?;
-
-    Ok(PageFormats {
-        url: url.to_owned(),
-        base_url: url.to_owned(),
-        main_content: None,
-        markdown: request.markdown.map(|_| parsed.markdown.clone()),
-        html: None,
-        text: request.text.map(|_| parsed.text.clone()),
-        links: None,
-        images: None,
-        media: None,
-        tables: request.tables.map(|_| parsed.tables.clone()),
-        metadata: request.metadata.map(|_| parsed.metadata.clone()),
-        contacts: None,
-        passages: None,
-        resolved: None,
-        text_status: Some(parsed.text_status),
-        pages: None,
-        omissions: (!parsed.omissions.is_empty()).then(|| parsed.omissions.clone()),
-    })
-}
-
-fn incompatible_word_format(content_type: &str, fix: &str) -> ConvertError {
-    ConvertError::Unsupported {
-        content_type: Some(content_type.to_owned()),
-        reason: ConvertUnsupportedReason::IncompatibleFormats,
-        fix: fix.to_owned(),
-    }
+    Ok(project_page_formats(
+        &DocumentOutput {
+            content_type: parsed.content_type,
+            encoding: parsed.encoding.clone(),
+            encoding_source: parsed.encoding_source,
+            markdown: &parsed.markdown,
+            text: &parsed.text,
+            tables: Some(&parsed.tables),
+            text_status: parsed.text_status,
+            omissions: &parsed.omissions,
+        },
+        request,
+        url,
+        || parsed.metadata.clone(),
+        |_| None,
+    ))
 }
 
 #[cfg(test)]

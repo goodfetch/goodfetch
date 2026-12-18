@@ -1168,6 +1168,27 @@ fn build_batches(
     cancel: &AtomicBool,
     capture_json: bool,
 ) -> Result<Vec<u8>> {
+    // Build production-only startup executables FIRST in the shared
+    // `target_directory` (Cargo resolver 3 guarantees zero `[dev-dependencies]`
+    // unification on `cargo build --bin`) and snapshot each binary into
+    // `<target_directory>/perf-startup-isolated/release/<bin>` before
+    // `cargo bench --no-run` runs so all compiled dependencies are reused while
+    // keeping #4437's isolation contract intact.
+    for (spec, label, mut command) in
+        cargo_startup_binary_builds(cargo, folder, target_directory, targets)
+    {
+        if let Some(jobs) = cargo_build_jobs {
+            command.env("CARGO_BUILD_JOBS", jobs.to_string());
+        }
+        let _ = run_side_command(
+            side,
+            &mut command,
+            &format!("building the {side}'s {label}"),
+            cancel,
+            false,
+        )?;
+        spec.copy_to_isolated(target_directory)?;
+    }
     let mut captured = Vec::new();
     for (label, mut command) in
         cargo_bench_batches(cargo, folder, target_directory, targets, capture_json)
@@ -1183,20 +1204,6 @@ fn build_batches(
             capture_json,
         )?;
         captured.extend_from_slice(&chunk);
-    }
-    for (label, mut command) in
-        cargo_startup_binary_builds(cargo, folder, target_directory, targets)
-    {
-        if let Some(jobs) = cargo_build_jobs {
-            command.env("CARGO_BUILD_JOBS", jobs.to_string());
-        }
-        let _ = run_side_command(
-            side,
-            &mut command,
-            &format!("building the {side}'s {label}"),
-            cancel,
-            false,
-        )?;
     }
     Ok(captured)
 }
@@ -2858,16 +2865,55 @@ const STARTUP_BINARIES: [StartupBinarySpec; 2] = [
 ];
 
 impl StartupBinarySpec {
+    fn binary_file_name(self) -> String {
+        format!("{}{}", self.package, std::env::consts::EXE_SUFFIX)
+    }
+
+    fn shared_binary_path(self, side_target_directory: &Path) -> PathBuf {
+        side_target_directory
+            .join("release")
+            .join(self.binary_file_name())
+    }
+
     fn isolated_target_directory(side_target_directory: &Path) -> PathBuf {
         side_target_directory.join(STARTUP_ISOLATED_TARGET)
     }
 
     fn isolated_binary_path(self, side_target_directory: &Path) -> PathBuf {
-        let file_name = format!("{}{}", self.package, std::env::consts::EXE_SUFFIX);
         let path = Self::isolated_target_directory(side_target_directory)
             .join("release")
-            .join(file_name);
+            .join(self.binary_file_name());
         std::path::absolute(&path).unwrap_or(path)
+    }
+
+    /// Snapshots the freshly built production-only startup executable from
+    /// `<side_target>/release/<bin>` into
+    /// `<side_target>/perf-startup-isolated/release/<bin>` before
+    /// `cargo bench --no-run` can overwrite it with a `[dev-dependencies]`-
+    /// unified build (#4437).
+    fn copy_to_isolated(self, side_target_directory: &Path) -> Result<()> {
+        let src = self.shared_binary_path(side_target_directory);
+        let dst = self.isolated_binary_path(side_target_directory);
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+        }
+        match std::fs::remove_file(&dst) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| format!("removing {}", dst.display()));
+            }
+        }
+        std::fs::copy(&src, &dst).with_context(|| {
+            format!(
+                "copying isolated {} binary from {} to {}",
+                self.package,
+                src.display(),
+                dst.display()
+            )
+        })?;
+        Ok(())
     }
 }
 
@@ -2888,22 +2934,25 @@ fn apply_startup_binary_env(command: &mut Command, target: &str, side_target_dir
 
 /// Builds isolated production-only `--profile bench` startup executables for
 /// any selected startup bench targets (`goodfetch-collie/startup`,
-/// `goodfetch-foxhound/startup`) into `<side_target>/perf-startup-isolated`,
-/// one separate `cargo build` per binary without [`BENCH_FEATURE_UNIFIER_PACKAGE`]
-/// or `[dev-dependencies]` feature unification (#4437).
+/// `goodfetch-foxhound/startup`) using the shared `side_target_directory`,
+/// one separate `cargo build --bin` per binary without
+/// [`BENCH_FEATURE_UNIFIER_PACKAGE`] or `[dev-dependencies]` feature
+/// unification (#4437). Callers run these before [`cargo_bench_batches`] and
+/// copy `<side_target>/release/<bin>` into
+/// `<side_target>/perf-startup-isolated/release/<bin>` via
+/// [`StartupBinarySpec::copy_to_isolated`].
 fn cargo_startup_binary_builds(
     cargo: &OsStr,
     folder: &Path,
     side_target_directory: &Path,
     targets: &[String],
-) -> Vec<(String, Command)> {
-    let isolated_target = StartupBinarySpec::isolated_target_directory(side_target_directory);
+) -> Vec<(StartupBinarySpec, String, Command)> {
     let mut builds = Vec::new();
     for spec in STARTUP_BINARIES {
         if !targets.iter().any(|target| target == spec.target) {
             continue;
         }
-        let mut command = cargo_command(cargo, folder, &isolated_target);
+        let mut command = cargo_command(cargo, folder, side_target_directory);
         command.args([
             "build",
             "--locked",
@@ -2916,7 +2965,7 @@ fn cargo_startup_binary_builds(
             "--features",
             "executable",
         ]);
-        builds.push((format!("isolated {} binary", spec.package), command));
+        builds.push((spec, format!("isolated {} binary", spec.package), command));
     }
     builds
 }

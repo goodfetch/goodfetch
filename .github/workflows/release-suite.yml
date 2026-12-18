@@ -408,6 +408,7 @@ jobs:
         with:
           path: target/perf-reference-cache.json
           key: perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}-${{ hashFiles('ci/perf-reference.toml') }}
+          save-always: true
       - name: Install Valgrind and gungraun's runner
         run: ci/host/perf-tools.sh
       - name: Build the base's and the commit's benchmarks
@@ -712,6 +713,7 @@ jobs:
         with:
           path: target/perf-reference-cache.json
           key: perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}-${{ hashFiles('ci/perf-reference.toml') }}
+          save-always: true
       - name: Install Valgrind and gungraun's runner
         run: ci/host/perf-tools.sh
       - name: Build the base's and the commit's benchmarks
@@ -970,6 +972,12 @@ jobs:
       GOODFETCH_TEST_NO_GUI_SESSION: "1"
       # xtask's own `dev` build with line tables only, as on Linux and Windows.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      # Parallelize `[profile.ci]` codegen and skip debuginfo / `.dSYM` work
+      # that `ci/release/cell.sh` strips immediately (ADR 0057 reserves
+      # `codegen-units = 1` for `[profile.release]`, not `[profile.ci]`).
+      CARGO_PROFILE_CI_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_CI_DEBUG: "0"
+      CARGO_PROFILE_CI_SPLIT_DEBUGINFO: "off"
     steps:
       - name: Check out the commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1108,6 +1116,14 @@ jobs:
       GOODFETCH_TEST_NO_GUI_SESSION: "1"
       # xtask's own `dev` build with line tables only, as on Linux and Windows.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      # As in `macos-arm64`, parallelize `[profile.ci]` codegen and skip
+      # debuginfo / `.dSYM` work (`cell.sh` deletes `.dSYM` immediately), and
+      # omit `ci-test` debuginfo (matching `windows-x64`) so cold-cache macOS
+      # Intel builds fit inside the 360m cap.
+      CARGO_PROFILE_CI_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_CI_DEBUG: "0"
+      CARGO_PROFILE_CI_SPLIT_DEBUGINFO: "off"
+      CARGO_PROFILE_CI_TEST_DEBUG: "0"
     steps:
       - name: Check out the commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

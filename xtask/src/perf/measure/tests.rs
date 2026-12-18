@@ -11,8 +11,8 @@ use crate::perf::{BENCH_FEATURE_UNIFIER_MANIFEST, BENCH_FEATURE_UNIFIER_PACKAGE}
 
 use super::{
     Plan, PoolJob, PoolSide, PreparedRun, Reference, SKIP_AUX_ENV, STARTUP_COLLIE_BIN_ENV,
-    STARTUP_FOXHOUND_BIN_ENV, STARTUP_ISOLATED_TARGET, admission_command, admission_filter,
-    cargo_bench, cargo_bench_batches, cargo_command, cargo_startup_binary_builds,
+    STARTUP_FOXHOUND_BIN_ENV, STARTUP_ISOLATED_TARGET, StartupBinarySpec, admission_command,
+    admission_filter, cargo_bench, cargo_bench_batches, cargo_command, cargo_startup_binary_builds,
     has_valid_worktree, hash_head_executables_from_messages, is_clean_tree_at, make_bench_job,
     max_parallel_perf_trees, measure_at_once_with_workers, measure_head_base_aux_reports,
     move_tree, needs_size_limit_prepare, parse_bool_env_value, persist_cache_entries,
@@ -1218,13 +1218,30 @@ fn cargo_command_clears_stale_startup_binary_env_vars() {
     );
 }
 
+fn assert_copy_to_isolated_preserves_bytes(spec: StartupBinarySpec, temp_side: &Path) {
+    let shared_bin = spec.shared_binary_path(temp_side);
+    std::fs::create_dir_all(shared_bin.parent().expect("invariant: release parent"))
+        .expect("invariant: create shared release dir");
+    let prod_bytes = format!("prod-only-{}", spec.package);
+    std::fs::write(&shared_bin, &prod_bytes).expect("invariant: write shared bin");
+    spec.copy_to_isolated(temp_side)
+        .expect("invariant: copy startup binary into perf-startup-isolated");
+    std::fs::write(&shared_bin, "dev-dep-unified-overwrite")
+        .expect("invariant: overwrite shared bin");
+    let isolated_bin = spec.isolated_binary_path(temp_side);
+    assert_eq!(
+        std::fs::read_to_string(&isolated_bin).expect("invariant: read isolated bin"),
+        prod_bytes,
+        "isolated copy under {STARTUP_ISOLATED_TARGET} must survive later bench overwrites"
+    );
+}
+
 #[test]
 fn cargo_startup_binary_builds_emits_separate_isolated_builds_only_for_startup_targets() {
     let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("invariant: xtask has workspace parent");
     let side_target = workspace_root.join("target/perf-base");
-    let expected_isolated_target = side_target.join(STARTUP_ISOLATED_TARGET);
 
     let non_startup = vec![
         "goodfetch-engine/instructions".to_owned(),
@@ -1288,7 +1305,9 @@ fn cargo_startup_binary_builds_emits_separate_isolated_builds_only_for_startup_t
             ],
         ),
     ];
-    for ((label, cmd), (exp_label, exp_args)) in builds.iter().zip(expected.iter()) {
+    let temp = tempfile::tempdir().expect("invariant: tempdir");
+    let temp_side = temp.path().join("perf-base");
+    for ((spec, label, cmd), (exp_label, exp_args)) in builds.iter().zip(expected.iter()) {
         assert_eq!(label, exp_label);
         let args: Vec<String> = cmd
             .get_args()
@@ -1301,7 +1320,8 @@ fn cargo_startup_binary_builds_emits_separate_isolated_builds_only_for_startup_t
         );
         assert_eq!(
             command_env_entry(cmd, "CARGO_TARGET_DIR"),
-            EnvEntry::Set(expected_isolated_target.to_string_lossy().into_owned())
+            EnvEntry::Set(side_target.to_string_lossy().into_owned()),
+            "startup build must reuse the shared side target directory before copying"
         );
         assert_eq!(
             command_env_entry(cmd, STARTUP_COLLIE_BIN_ENV),
@@ -1311,6 +1331,7 @@ fn cargo_startup_binary_builds_emits_separate_isolated_builds_only_for_startup_t
             command_env_entry(cmd, STARTUP_FOXHOUND_BIN_ENV),
             EnvEntry::Removed
         );
+        assert_copy_to_isolated_preserves_bytes(*spec, &temp_side);
     }
 }
 

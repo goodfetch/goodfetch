@@ -237,7 +237,10 @@ case "$part" in
       elif [[ -n "${NUMBER_OF_PROCESSORS:-}" ]]; then
         cpus=$NUMBER_OF_PROCESSORS
       fi
-      if [[ "$target" == *-linux-musl ]] || ((cpus <= 2)); then
+      # Cap `*-linux-musl` (16 GiB thin-LTO RSS) and `aarch64-apple-darwin`
+      # (7 GiB `macos-15` swap-thrash prevention; `codegen-units=16` still
+      # saturates all 3 cores) at 2 parallel Cargo jobs.
+      if [[ "$target" == *-linux-musl || "$target" == aarch64-apple-darwin ]] || ((cpus <= 2)); then
         ci_build_jobs=2
       else
         ci_build_jobs=3

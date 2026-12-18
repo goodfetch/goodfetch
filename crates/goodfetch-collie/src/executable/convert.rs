@@ -54,6 +54,9 @@ pub(super) struct Arguments {
     /// Optional maximum input byte limit (capped by `network.max_body_size`).
     #[arg(long = "max-bytes", value_name = "BYTES")]
     pub(super) max_bytes: Option<u64>,
+    /// Optional Extractor Plugin name to select explicitly by content type.
+    #[arg(long = "extractor", value_name = "NAME")]
+    pub(super) extractor: Option<String>,
     /// Prints the structured `ConvertResult` as one line of JSON on stdout.
     #[arg(long)]
     pub(super) json: bool,
@@ -106,6 +109,7 @@ pub(super) fn run(
         formats,
         fields,
         max_bytes: args.max_bytes,
+        extractor: args.extractor,
     };
     let params_value =
         serde_json::to_value(&params).expect("invariant: ConvertParams serializes to JSON");

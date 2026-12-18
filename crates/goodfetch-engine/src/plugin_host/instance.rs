@@ -59,7 +59,9 @@ use futures_util::future::BoxFuture;
 use goodfetch_confinement::launch::Launch;
 use goodfetch_protocol::audit::Actor;
 use goodfetch_protocol::catalog::{ErrorCodeDefinition, OperationClass, Product};
-use goodfetch_protocol::connection::{CALL_CANCELLED, INTERNAL, WaitedFor};
+use goodfetch_protocol::connection::{
+    CALL_CANCELLED, CancelledBy, INTERNAL, WaitedFor, cancelled_call,
+};
 use goodfetch_protocol::effect::UncertainReason;
 use goodfetch_protocol::error_code::ErrorCode;
 use goodfetch_protocol::jsonrpc::{ErrorObject, ProtocolFailure, RequestId};
@@ -308,6 +310,15 @@ pub struct CallOptions {
     /// call, used to scope `net.connect` callbacks during that call (ADR 0033,
     /// issue 1108).
     pub fetch_target: Option<url::Origin>,
+    /// When `true`, refuses every `net.fetch` and `net.connect` call back made
+    /// while this call is in flight with `plugin_call_back_refused` before any
+    /// egress, trusted-origin, search-grant, DNS, or socket check (#4860).
+    pub forbid_network_callbacks: bool,
+    /// Optional caller cancellation token: cancelling it abandons the call with
+    /// `$/cancel` (waiting for the instance loop's acknowledgement so late call
+    /// backs are refused with `plugin_call_back_refused`) and returns
+    /// `call_cancelled` (#4860).
+    pub cancel: Option<CancellationToken>,
 }
 
 impl Default for CallOptions {
@@ -320,6 +331,8 @@ impl Default for CallOptions {
             uncertain: None,
             page_callback: None,
             fetch_target: None,
+            forbid_network_callbacks: false,
+            cancel: None,
         }
     }
 }
@@ -397,6 +410,22 @@ impl CallOptions {
     #[must_use]
     pub fn with_fetch_target(mut self, target: url::Origin) -> Self {
         self.fetch_target = Some(target);
+        self
+    }
+
+    /// Forbids every `net.fetch` and `net.connect` call back while this call is
+    /// in flight (#4860).
+    #[must_use]
+    pub fn with_forbid_network_callbacks(mut self, forbid: bool) -> Self {
+        self.forbid_network_callbacks = forbid;
+        self
+    }
+
+    /// Attaches a caller cancellation token that abandons this call with
+    /// `$/cancel` and returns `call_cancelled` when cancelled (#4860).
+    #[must_use]
+    pub fn with_cancel(mut self, cancel: CancellationToken) -> Self {
+        self.cancel = Some(cancel);
         self
     }
 }
@@ -505,6 +534,7 @@ struct Call {
     uncertain: Option<Arc<dyn UncertainReporter>>,
     page_callback: Option<Arc<dyn PageCallBack>>,
     fetch_target: Option<url::Origin>,
+    forbid_network_callbacks: bool,
     sent: Arc<AtomicBool>,
     reported: Arc<Mutex<ReportedSpend>>,
     answer: oneshot::Sender<Result<Received, CallFailure>>,
@@ -817,6 +847,13 @@ impl PluginInstance {
         {
             return Err(CallFailure::Unavailable(lease.withheld(ended, method)));
         }
+        if options
+            .cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(CallFailure::Unavailable(caller_cancelled()));
+        }
         let id = RequestId::Number(self.next.fetch_add(1, Ordering::Relaxed));
         let line = wire::request_line(&id, method, params).map_err(|error| {
             CallFailure::Unavailable(internal(&format!(
@@ -848,6 +885,7 @@ impl PluginInstance {
             uncertain: options.uncertain,
             page_callback: options.page_callback,
             fetch_target: options.fetch_target,
+            forbid_network_callbacks: options.forbid_network_callbacks,
             sent: Arc::clone(&sent),
             reported: Arc::clone(&reported),
             answer,
@@ -868,38 +906,48 @@ impl PluginInstance {
             enqueued.store(true, Ordering::Release);
             answered.await.unwrap_or_else(|_| Err(self.end()))
         };
-        let timed = bounded(
-            &self.clock,
-            options.deadline.as_ref(),
-            enclosing.as_ref(),
-            work,
-        )
-        .await;
+        let waited = self
+            .await_call_work(options.cancel, options.deadline, enclosing, work)
+            .await;
         guard.disarm();
-        let outcome = match timed {
-            Ok(result) => result,
-            Err(deadline_error) => {
+        let outcome = match waited {
+            WaitOutcome::Bounded(Ok(result)) => result,
+            WaitOutcome::Bounded(Err(deadline_error)) => {
                 if enqueued.load(Ordering::Acquire) {
-                    self.cancel_at_deadline(id).await;
+                    self.cancel_in_flight(id, true).await;
                 }
                 Err(CallFailure::DeadlineExceeded(deadline_error))
             }
+            WaitOutcome::Cancelled => {
+                if enqueued.load(Ordering::Acquire) {
+                    self.cancel_in_flight(id, false).await;
+                }
+                Err(CallFailure::Unavailable(caller_cancelled()))
+            }
         };
         if let Some(spend) = spend_guard.take() {
-            let was_sent = sent.load(Ordering::Acquire);
-            let answered = matches!(
-                outcome,
-                Ok(_) | Err(CallFailure::Answered(_) | CallFailure::Malformed(_))
-            );
-            let reported = reported.lock().clone();
-            let settled = spend.finish(was_sent, answered, reported).await;
-            if outcome.is_ok()
-                && let Err(refusal) = settled
-            {
-                return Err(CallFailure::Refused(refusal));
-            }
+            return settle_call_spend(spend, &sent, &reported, outcome).await;
         }
         outcome
+    }
+
+    async fn await_call_work(
+        &self,
+        cancel: Option<CancellationToken>,
+        deadline: Option<Deadline>,
+        enclosing: Option<Enclosing>,
+        work: impl std::future::Future<Output = Result<Received, CallFailure>>,
+    ) -> WaitOutcome {
+        tokio::select! {
+            biased;
+            () = wait_cancelled(cancel.as_ref()), if cancel.is_some() => WaitOutcome::Cancelled,
+            timed = bounded(
+                &self.clock,
+                deadline.as_ref(),
+                enclosing.as_ref(),
+                work,
+            ) => WaitOutcome::Bounded(timed),
+        }
     }
 
     /// Calls `method` with `params` under `options`, retrying on retryable
@@ -976,13 +1024,13 @@ impl PluginInstance {
         CallFailure::Unavailable(self.ended().unwrap_or_else(cancelled))
     }
 
-    async fn cancel_at_deadline(&self, id: RequestId) {
+    async fn cancel_in_flight(&self, id: RequestId, deadline: bool) {
         let (ack_tx, ack_rx) = oneshot::channel();
         if self
             .cancels
             .send(Cancel {
                 id,
-                deadline: true,
+                deadline,
                 ack: Some(ack_tx),
             })
             .await
@@ -2262,6 +2310,18 @@ impl Running {
                 return write(&self.stopping, stdin, &call_back_line(id, Some(Err(error)))).await;
             }
         };
+        if self.config.fetch.is_network_forbidden()
+            || self
+                .waiting
+                .get(&params.call_id)
+                .is_some_and(|active| active.forbid_network_callbacks)
+        {
+            let error = code(
+                &PLUGIN_CALL_BACK_REFUSED,
+                "`net.fetch` is refused during offline conversion or content-type extraction",
+            );
+            return write(&self.stopping, stdin, &call_back_line(id, Some(Err(error)))).await;
+        }
         let call_backs = &mut self.call_backs;
         let stopped = call_backs
             .serving
@@ -2318,6 +2378,18 @@ impl Running {
                 return write(&self.stopping, stdin, &call_back_line(id, Some(Err(error)))).await;
             }
         };
+        if self.config.fetch.is_network_forbidden()
+            || self
+                .waiting
+                .get(&params.call_id)
+                .is_some_and(|active| active.forbid_network_callbacks)
+        {
+            let error = code(
+                &PLUGIN_CALL_BACK_REFUSED,
+                "`net.connect` is refused during offline conversion or content-type extraction",
+            );
+            return write(&self.stopping, stdin, &call_back_line(id, Some(Err(error)))).await;
+        }
         let fetch_target = self
             .waiting
             .get(&params.call_id)
@@ -2955,6 +3027,40 @@ fn cancelled() -> CallError {
         &CALL_CANCELLED,
         "the Plugin's instance stopped with its run or its task",
     )
+}
+
+/// The failure of a call cancelled by its caller (`CallOptions::cancel`).
+fn caller_cancelled() -> CallError {
+    CallError::from_wire(cancelled_call(
+        CancelledBy::Client,
+        "the Plugin call was cancelled",
+    ))
+}
+
+enum WaitOutcome {
+    Bounded(Result<Result<Received, CallFailure>, CallError>),
+    Cancelled,
+}
+
+async fn settle_call_spend(
+    spend: CallSpend,
+    sent: &AtomicBool,
+    reported: &Mutex<ReportedSpend>,
+    outcome: Result<Received, CallFailure>,
+) -> Result<Received, CallFailure> {
+    let was_sent = sent.load(Ordering::Acquire);
+    let answered = matches!(
+        outcome,
+        Ok(_) | Err(CallFailure::Answered(_) | CallFailure::Malformed(_))
+    );
+    let reported = reported.lock().clone();
+    let settled = spend.finish(was_sent, answered, reported).await;
+    if outcome.is_ok()
+        && let Err(refusal) = settled
+    {
+        return Err(CallFailure::Refused(refusal));
+    }
+    outcome
 }
 
 async fn wait_cancelled(token: Option<&CancellationToken>) {

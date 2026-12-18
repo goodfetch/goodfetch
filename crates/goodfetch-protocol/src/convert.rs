@@ -143,6 +143,10 @@ pub struct ConvertParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub max_bytes: Option<u64>,
+    /// Optional Extractor Plugin name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub extractor: Option<String>,
 }
 
 /// Output of `document.convert`.
@@ -234,6 +238,14 @@ pub enum ConvertUnsupportedReason {
     InvalidEncoding,
     /// The supplied `base_url` is not a valid absolute URL.
     InvalidBaseUrl,
+    /// The selected Extractor Plugin declares no `content_types` in its manifest.
+    ExtractorTypeAbsent,
+    /// The selected Extractor Plugin does not declare the resolved content type.
+    ExtractorTypeIncompatible,
+    /// Multiple conflicting Extractor readers claim the resolved content type.
+    ExtractorConflict,
+    /// The selected Extractor cannot run under verified confinement (such as a same-name SDK handler).
+    ExtractorUnconfined,
 }
 
 /// Details of `convert_format_unsupported`.

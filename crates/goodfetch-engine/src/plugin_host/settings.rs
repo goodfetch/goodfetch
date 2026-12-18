@@ -251,6 +251,40 @@ impl PluginSettings {
         }
         Ok(environment)
     }
+
+    /// Builds the Plugin's environment for an offline task outside any Run
+    /// (`document.convert`, #4860): copies non-secret variables declared in
+    /// `manifest.env` and refuses any secret field because no Run Secrets exist
+    /// offline.
+    ///
+    /// # Errors
+    ///
+    /// [`EnvironmentError::Ungranted`] if any variable references a secret
+    /// field in `manifest.env`.
+    pub fn offline_environment(
+        &self,
+        manifest: &PluginManifest,
+    ) -> Result<BTreeMap<String, String>, EnvironmentError> {
+        let mut environment = BTreeMap::new();
+        for (variable, field) in &manifest.env {
+            let path: Vec<String> = field.split('.').map(str::to_owned).collect();
+            let Some(value) = at(&self.values, &path).filter(|value| !value.is_null()) else {
+                continue;
+            };
+            if self.secret.contains(&path) {
+                return Err(EnvironmentError::Ungranted {
+                    variable: variable.clone(),
+                    field: field.clone(),
+                });
+            }
+            let text = match value {
+                Value::String(text) => text.clone(),
+                other => other.to_string(),
+            };
+            environment.insert(variable.clone(), text);
+        }
+        Ok(environment)
+    }
 }
 
 /// Context for resolving a Plugin's declared environment variables and secret

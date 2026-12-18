@@ -7,6 +7,7 @@
 //! hands it on as such and never reads an instruction in it.
 
 use futures_util::future::BoxFuture;
+use goodfetch_counted_work::{CountedWork, Row as CountedRow};
 use goodfetch_protocol::connection::WaitedFor;
 use goodfetch_protocol::page::CONTENT_EXTRACTOR;
 use goodfetch_protocol::plugin::extractor::{
@@ -15,6 +16,7 @@ use goodfetch_protocol::plugin::extractor::{
     is_metadata_key,
 };
 use goodfetch_protocol::run::PluginConfinement;
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use super::{Accounts, Failure, PluginCall, Primitive, call_sdk_handler};
@@ -47,6 +49,19 @@ pub trait ExtractPrimitives: Send + Sync {
         deadline: &'call Deadline,
     ) -> Option<BoxFuture<'call, Result<Received, CallFailure>>> {
         let _ = (params, deadline);
+        None
+    }
+
+    /// Answers `extract.content` for `params` under full [`CallOptions`] (such
+    /// as `forbid_network_callbacks` and caller `cancel`) when supported by the
+    /// implementation (#4860). Defaults to `None`, letting the driver fall back
+    /// to [`Self::content_under`].
+    fn content_with_options<'call>(
+        &'call self,
+        params: &'call ExtractContentParams,
+        options: CallOptions,
+    ) -> Option<BoxFuture<'call, Result<Received, CallFailure>>> {
+        let _ = (params, options);
         None
     }
 }
@@ -107,6 +122,18 @@ impl ExtractPrimitives for ProcessExtractor {
             CallOptions::read(deadline.clone()),
         )))
     }
+
+    fn content_with_options<'call>(
+        &'call self,
+        params: &'call ExtractContentParams,
+        options: CallOptions,
+    ) -> Option<BoxFuture<'call, Result<Received, CallFailure>>> {
+        Some(Box::pin(self.instance.call_under(
+            EXTRACT_CONTENT,
+            params,
+            options,
+        )))
+    }
 }
 
 /// An Extractor implemented by an SDK handler on the Run's owning Connection
@@ -140,6 +167,9 @@ impl SdkExtractor {
             url: params.url.clone(),
             html: params.html.clone(),
             handler: Some(self.name.clone()),
+            content_type: params.content_type.clone(),
+            bytes: params.bytes.clone(),
+            filename: params.filename.clone(),
         };
         call_sdk_handler(
             &self.client,
@@ -237,6 +267,17 @@ impl ExtractPrimitives for RunExtractor {
             Self::Sdk(extractor) => extractor.content_under(params, deadline),
         }
     }
+
+    fn content_with_options<'call>(
+        &'call self,
+        params: &'call ExtractContentParams,
+        options: CallOptions,
+    ) -> Option<BoxFuture<'call, Result<Received, CallFailure>>> {
+        match self {
+            Self::Process(extractor) => extractor.content_with_options(params, options),
+            Self::Sdk(_) => None,
+        }
+    }
 }
 
 /// The Extractor's driver: it calls one implementation under a deadline,
@@ -246,6 +287,9 @@ pub struct ExtractorDriver<'a> {
     accounts: &'a dyn Accounts,
     clock: &'a Clock,
     deadline: &'a Deadline,
+    counted_work: Option<&'a CountedWork>,
+    forbid_network_callbacks: bool,
+    cancel: Option<CancellationToken>,
 }
 
 impl<'a> ExtractorDriver<'a> {
@@ -264,7 +308,34 @@ impl<'a> ExtractorDriver<'a> {
             accounts,
             clock,
             deadline,
+            counted_work: None,
+            forbid_network_callbacks: false,
+            cancel: None,
         }
+    }
+
+    /// Counts `F1.plugin_serializations` and `F1.plugin_answer_parses` on
+    /// `work` (ADR 0140, #4860).
+    #[must_use]
+    pub fn with_counted_work(mut self, work: &'a CountedWork) -> Self {
+        self.counted_work = Some(work);
+        self
+    }
+
+    /// Forbids every `net.fetch` and `net.connect` call back while this
+    /// extraction call is in flight (#4860).
+    #[must_use]
+    pub fn with_forbid_network_callbacks(mut self, forbid: bool) -> Self {
+        self.forbid_network_callbacks = forbid;
+        self
+    }
+
+    /// Attaches a caller cancellation token that abandons the in-flight call
+    /// with `$/cancel` (#4860).
+    #[must_use]
+    pub fn with_cancel(mut self, cancel: CancellationToken) -> Self {
+        self.cancel = Some(cancel);
+        self
     }
 
     /// The main content of the page at `url`, read from its document
@@ -284,13 +355,40 @@ impl<'a> ExtractorDriver<'a> {
     /// goes to nobody; a call dropped once it went stays charged, with no
     /// time and no line in the Run trace.
     pub async fn content(&self, url: &Url, html: String) -> Result<ExtractContentResult, Failure> {
+        self.content_for_params(ExtractContentParams {
+            url: url.as_str().to_owned(),
+            html,
+            handler: None,
+            content_type: None,
+            bytes: None,
+            filename: None,
+        })
+        .await
+    }
+
+    /// Runs `extract.content` for arbitrary [`ExtractContentParams`] (including
+    /// content-type extraction with Base64 `bytes` and `content_type`),
+    /// accounting for the call and counting `F1.plugin_serializations` and
+    /// `F1.plugin_answer_parses` when [`Self::with_counted_work`] is set.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::content`].
+    ///
+    /// # Cancel safety
+    ///
+    /// As [`Self::content`].
+    pub async fn content_for_params(
+        &self,
+        params: ExtractContentParams,
+    ) -> Result<ExtractContentResult, Failure> {
         let call = PluginCall::of(self.implementation.name(), Primitive::ExtractContent);
         self.accounts
             .call_starts(&call)
             .await
             .map_err(Failure::Refused)?;
         let started = self.clock.now();
-        let read = self.read(url, html).await;
+        let read = self.read_params(params).await;
         let failed = read.as_ref().err().map(|failure| failure.error().code());
         let ended = call.ended(self.clock.now().duration_since(started), failed);
         match (read, self.accounts.call_ended(&ended).await) {
@@ -299,17 +397,27 @@ impl<'a> ExtractorDriver<'a> {
         }
     }
 
-    /// What the implementation answers for the page at `url`, as the
-    /// driver reads and checks it.
-    async fn read(&self, url: &Url, html: String) -> Result<ExtractContentResult, Failure> {
-        let params = ExtractContentParams {
-            url: url.as_str().to_owned(),
-            html,
-            handler: None,
-        };
-        let handler_failed = || self.handler_failed(url);
+    /// What the implementation answers for `params`, as the driver reads and
+    /// checks it.
+    async fn read_params(
+        &self,
+        params: ExtractContentParams,
+    ) -> Result<ExtractContentResult, Failure> {
+        if let Some(work) = self.counted_work {
+            work.count(CountedRow::PagePluginSerializations);
+        }
+        let handler_failed = || self.handler_failed(&params.url);
+        let mut options = CallOptions::read(self.deadline.clone())
+            .with_forbid_network_callbacks(self.forbid_network_callbacks);
+        if let Some(cancel) = &self.cancel {
+            options = options.with_cancel(cancel.clone());
+        }
         let received =
-            if let Some(under) = self.implementation.content_under(&params, self.deadline) {
+            if let Some(with_opts) = self.implementation.content_with_options(&params, options) {
+                with_opts
+                    .await
+                    .map_err(|failure| Failure::of(failure, handler_failed))?
+            } else if let Some(under) = self.implementation.content_under(&params, self.deadline) {
                 under
                     .await
                     .map_err(|failure| Failure::of(failure, handler_failed))?
@@ -324,6 +432,9 @@ impl<'a> ExtractorDriver<'a> {
                     .map_err(Failure::DeadlineExceeded)?
                     .map_err(|failure| Failure::of(failure, handler_failed))?
             };
+        if let Some(work) = self.counted_work {
+            work.count(CountedRow::PagePluginAnswerParses);
+        }
         let result = received.read::<ExtractContentResult>().map_err(|error| {
             tracing::warn!(
                 extractor = self.implementation.name(),
@@ -343,9 +454,9 @@ impl<'a> ExtractorDriver<'a> {
         Ok(result)
     }
 
-    /// The `extract_handler_failed` of a call for the page at `url`, which
-    /// names the Extractor and never holds what it answered.
-    fn handler_failed(&self, url: &Url) -> CallError {
+    /// The `extract_handler_failed` of a call for `url`, which names the
+    /// Extractor and never holds what it answered.
+    fn handler_failed(&self, url: &str) -> CallError {
         let extractor = self.implementation.name();
         CallError::new(
             &EXTRACT_HANDLER_FAILED,
@@ -355,7 +466,7 @@ impl<'a> ExtractorDriver<'a> {
             ),
             &ExtractHandlerFailedDetails {
                 extractor: extractor.to_owned(),
-                url: url.as_str().to_owned(),
+                url: url.to_owned(),
                 handler: None,
                 exception_type: None,
                 exception_message: None,

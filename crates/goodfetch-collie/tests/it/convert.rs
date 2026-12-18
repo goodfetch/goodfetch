@@ -19,7 +19,10 @@ use std::time::Duration;
 use data_encoding::BASE64;
 use goodfetch_collie::{Collie, ConnectOptions, ConvertFormats, ConvertParams};
 use goodfetch_protocol::catalog::PROTOCOL_VERSION;
-use goodfetch_protocol::convert::{DocumentOmissionReason, DocumentPageStatus, DocumentTextStatus};
+use goodfetch_protocol::convert::{
+    ConvertFormatUnsupportedDetails, ConvertUnsupportedReason, DocumentOmissionReason,
+    DocumentPageStatus, DocumentTextStatus,
+};
 use goodfetch_protocol::error_code::ErrorCode;
 use goodfetch_protocol::page::HtmlKind;
 use goodfetch_test_support::{RuntimeFile, StrictStdout, TestEnv};
@@ -38,6 +41,7 @@ fn run_collie_convert(
     let mut cmd = Command::new(COLLIE);
     cmd.env_clear()
         .env("GOODFETCH_HOME", env.home())
+        .env("HOME", env.home())
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .args(args)
         .stdout(Stdio::piped())
@@ -295,6 +299,7 @@ fn sdk_convert_offline_late_meta_and_unresolved_error() {
             }),
             fields: BTreeMap::from([("title".to_owned(), "h1".to_owned())]),
             max_bytes: None,
+            extractor: None,
         };
         let answer = collie.convert(&params).await.expect("convert succeeds");
         assert_eq!(answer.encoding.as_deref(), Some("Shift_JIS"));
@@ -318,6 +323,7 @@ fn sdk_convert_offline_late_meta_and_unresolved_error() {
             formats: None,
             fields: BTreeMap::new(),
             max_bytes: None,
+            extractor: None,
         };
         let err = collie
             .convert(&bad)
@@ -710,6 +716,7 @@ fn pdf_convert_end_to_end_across_cli_sdk_http_rpc_and_mcp() {
                 }),
                 fields: BTreeMap::new(),
                 max_bytes: None,
+                extractor: None,
             })
             .await
             .expect("SDK PDF convert succeeds");
@@ -752,6 +759,7 @@ fn pdf_convert_end_to_end_across_cli_sdk_http_rpc_and_mcp() {
                 }),
                 fields: BTreeMap::new(),
                 max_bytes: None,
+                extractor: None,
             })
             .await
             .expect_err("markdown + html on PDF fails");
@@ -771,6 +779,7 @@ fn pdf_convert_end_to_end_across_cli_sdk_http_rpc_and_mcp() {
                 }),
                 fields: BTreeMap::new(),
                 max_bytes: None,
+                extractor: None,
             })
             .await
             .expect_err("ocr fails without OCR assets");
@@ -928,4 +937,357 @@ fn pdf_convert_end_to_end_across_cli_sdk_http_rpc_and_mcp() {
         mcp_status.success(),
         "mcp server exited cleanly: {mcp_status}"
     );
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "integration test lays out scripted Extractor Plugin bundles in TestEnv home"
+)]
+fn install_scripted_extractor_plugin(
+    home: &std::path::Path,
+    name: &str,
+    content_types: &[&str],
+    allow: bool,
+    answer: &Value,
+) {
+    use goodfetch_test_client::HomeLayout;
+    use goodfetch_test_support::{Tool, tools};
+
+    if allow {
+        let policy = HomeLayout::of(home).operator_policy();
+        std::fs::create_dir_all(policy.parent().unwrap()).unwrap();
+        let written =
+            std::fs::read_to_string(&policy).unwrap_or_else(|_| "version = \"0.1\"\n".to_owned());
+        std::fs::write(
+            &policy,
+            format!("{written}\n[settings.plugins.{name}]\nallow = true\n"),
+        )
+        .unwrap();
+    }
+    let bundle = home.join("plugins").join(name).join("1.0.0");
+    std::fs::create_dir_all(&bundle).unwrap();
+    let scripted = tools()
+        .unwrap()
+        .path(Tool::ScriptedPlugin)
+        .unwrap()
+        .to_owned();
+    std::fs::copy(scripted, bundle.join("plugin")).unwrap();
+    let mut hello = json!({
+        "protocol_version": "0.1",
+        "name": name,
+        "version": "1.0.0",
+        "kinds": [{ "kind": "extract", "capabilities": [] }],
+        "network_level": "none",
+    });
+    if !content_types.is_empty() {
+        hello["content_types"] = json!(content_types);
+    }
+    let script = json!({
+        "hello": hello,
+        "answers": { "extract.content": answer },
+    });
+    std::fs::write(bundle.join("script.json"), script.to_string()).unwrap();
+    let mut manifest = json!({
+        "manifest_version": "0.1",
+        "name": name,
+        "version": "1.0.0",
+        "kinds": ["extract"],
+        "protocol": { "min": "0.1", "max": "0.1" },
+        "entrypoint": "plugin",
+        "network_level": "none",
+    });
+    if !content_types.is_empty() {
+        manifest["content_types"] = json!(content_types);
+    }
+    std::fs::write(bundle.join("goodfetch-plugin.json"), manifest.to_string()).unwrap();
+}
+
+/// End-to-end content-type Extractor Plugin selection across CLI `--extractor`
+/// and Rust SDK `Collie::convert`: declared match, absent/incompatible/conflicting
+/// claims, Operator policy refusal, and same-name SDK handler non-substitution
+/// (spec #4755, #4860).
+///
+/// Covers: `command:convert`, `operation:document.convert`, `error:convert_format_unsupported`, `error:plugin_not_allowed`
+#[test]
+fn cli_and_sdk_convert_with_content_type_extractor_plugin_and_refusals() {
+    let env = TestEnv::new();
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    install_scripted_extractor_plugin(
+        env.home(),
+        "custom-ext",
+        &["application/x-custom"],
+        true,
+        &json!({
+            "result": {
+                "title": "Custom Spec",
+                "text": "Decoded custom payload",
+                "markdown": "# Custom Spec\n\nDecoded custom payload",
+                "metadata": { "format": "custom_v1" }
+            }
+        }),
+    );
+    install_scripted_extractor_plugin(
+        env.home(),
+        "no-types-ext",
+        &[],
+        true,
+        &json!({ "result": { "title": null, "text": "", "markdown": "", "metadata": {} } }),
+    );
+    install_scripted_extractor_plugin(
+        env.home(),
+        "other-type-ext",
+        &["application/x-other"],
+        true,
+        &json!({ "result": { "title": null, "text": "", "markdown": "", "metadata": {} } }),
+    );
+    install_scripted_extractor_plugin(
+        env.home(),
+        "unallowed-ext",
+        &["application/x-denied"],
+        false,
+        &json!({ "result": { "title": null, "text": "", "markdown": "", "metadata": {} } }),
+    );
+
+    let custom_path = dir.path().join("sample.custom");
+    std::fs::write(&custom_path, b"CUSTOM-BYTES-4860").expect("write custom fixture");
+
+    // 1. CLI `convert --extractor custom-ext --content-type application/x-custom --json`.
+    let cli_out = run_collie_convert(
+        &env,
+        &[
+            "convert",
+            custom_path.to_str().unwrap(),
+            "--attached",
+            "--content-type",
+            "application/x-custom",
+            "--extractor",
+            "custom-ext",
+            "--format",
+            "markdown",
+            "--format",
+            "text",
+            "--format",
+            "metadata",
+            "--json",
+        ],
+        None,
+        &[],
+    );
+    assert!(
+        cli_out.status.success(),
+        "CLI convert --extractor failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&cli_out.stdout),
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    let cli_json: Value = serde_json::from_slice(&cli_out.stdout).expect("valid JSON stdout");
+    assert_eq!(cli_json["content_type"], "application/x-custom");
+    assert_eq!(
+        cli_json["markdown"],
+        "# Custom Spec\n\nDecoded custom payload"
+    );
+    assert_eq!(cli_json["text"], "Decoded custom payload");
+    assert_eq!(cli_json["metadata"]["title"], "Custom Spec");
+    assert_eq!(cli_json["metadata"]["meta"]["format"], "custom_v1");
+
+    // 2. Rust SDK: implicit match, absent/incompatible/unallowed refusals,
+    //    same-name SDK handler non-substitution, and conflict + disambiguation.
+    let rt = goodfetch_test_support::runtime();
+    rt.block_on(async {
+        let mut sdk_env = BTreeMap::new();
+        sdk_env.insert(
+            std::ffi::OsString::from("GOODFETCH_HOME"),
+            env.home().as_os_str().to_os_string(),
+        );
+        sdk_env.insert(
+            std::ffi::OsString::from("HOME"),
+            env.home().as_os_str().to_os_string(),
+        );
+        sdk_env.insert(
+            std::ffi::OsString::from("GOODFETCH_COLLIE_ENGINE_PATH"),
+            std::ffi::OsString::from(COLLIE),
+        );
+        let collie = Collie::connect(
+            ConnectOptions::default()
+                .environment(sdk_env)
+                .with_handler("extract", "sdk-only-ext")
+                .no_project(),
+        )
+        .await
+        .expect("connect Collie");
+
+        // Implicit declared match (no `extractor` passed).
+        let implicit = collie
+            .convert(&ConvertParams {
+                bytes: BASE64.encode(b"CUSTOM-BYTES-4860"),
+                content_type: Some("application/x-custom".to_owned()),
+                filename: Some("sample.custom".to_owned()),
+                encoding: None,
+                base_url: None,
+                formats: Some(ConvertFormats {
+                    markdown: Some(true),
+                    text: Some(true),
+                    ..ConvertFormats::default()
+                }),
+                fields: BTreeMap::new(),
+                max_bytes: None,
+                extractor: None,
+            })
+            .await
+            .expect("implicit declared Extractor Plugin succeeds");
+        assert_eq!(implicit.content_type, "application/x-custom");
+        assert_eq!(implicit.text.as_deref(), Some("Decoded custom payload"));
+
+        // Absent `content_types` -> `convert_format_unsupported` (`extractor_type_absent`).
+        let absent_err = collie
+            .convert(&ConvertParams {
+                bytes: BASE64.encode(b"CUSTOM-BYTES-4860"),
+                content_type: Some("application/x-custom".to_owned()),
+                filename: None,
+                encoding: None,
+                base_url: None,
+                formats: None,
+                fields: BTreeMap::new(),
+                max_bytes: None,
+                extractor: Some("no-types-ext".to_owned()),
+            })
+            .await
+            .expect_err("absent content_types must be refused");
+        assert_eq!(absent_err.code(), ErrorCode::CONVERT_FORMAT_UNSUPPORTED);
+        assert_eq!(
+            absent_err
+                .details::<ConvertFormatUnsupportedDetails>()
+                .map(|d| d.reason),
+            Some(ConvertUnsupportedReason::ExtractorTypeAbsent)
+        );
+
+        // Incompatible `content_types` -> `convert_format_unsupported` (`extractor_type_incompatible`).
+        let incompat_err = collie
+            .convert(&ConvertParams {
+                bytes: BASE64.encode(b"CUSTOM-BYTES-4860"),
+                content_type: Some("application/x-custom".to_owned()),
+                filename: None,
+                encoding: None,
+                base_url: None,
+                formats: None,
+                fields: BTreeMap::new(),
+                max_bytes: None,
+                extractor: Some("other-type-ext".to_owned()),
+            })
+            .await
+            .expect_err("incompatible content_types must be refused");
+        assert_eq!(incompat_err.code(), ErrorCode::CONVERT_FORMAT_UNSUPPORTED);
+        assert_eq!(
+            incompat_err
+                .details::<ConvertFormatUnsupportedDetails>()
+                .map(|d| d.reason),
+            Some(ConvertUnsupportedReason::ExtractorTypeIncompatible)
+        );
+
+        // Same-name SDK handler -> `convert_format_unsupported` (`extractor_unconfined`), never substituted.
+        let sdk_err = collie
+            .convert(&ConvertParams {
+                bytes: BASE64.encode(b"CUSTOM-BYTES-4860"),
+                content_type: Some("application/x-custom".to_owned()),
+                filename: None,
+                encoding: None,
+                base_url: None,
+                formats: None,
+                fields: BTreeMap::new(),
+                max_bytes: None,
+                extractor: Some("sdk-only-ext".to_owned()),
+            })
+            .await
+            .expect_err("SDK handler must never be substituted for content-type Extractor");
+        assert_eq!(sdk_err.code(), ErrorCode::CONVERT_FORMAT_UNSUPPORTED);
+        assert_eq!(
+            sdk_err
+                .details::<ConvertFormatUnsupportedDetails>()
+                .map(|d| d.reason),
+            Some(ConvertUnsupportedReason::ExtractorUnconfined)
+        );
+
+        // Unapproved third-party Plugin -> `plugin_not_allowed` before sending bytes.
+        let denied_err = collie
+            .convert(&ConvertParams {
+                bytes: BASE64.encode(b"DENIED-BYTES"),
+                content_type: Some("application/x-denied".to_owned()),
+                filename: None,
+                encoding: None,
+                base_url: None,
+                formats: None,
+                fields: BTreeMap::new(),
+                max_bytes: None,
+                extractor: Some("unallowed-ext".to_owned()),
+            })
+            .await
+            .expect_err("unallowed third-party plugin must be refused");
+        assert_eq!(denied_err.code(), ErrorCode::PLUGIN_NOT_ALLOWED);
+
+        // Conflicting second Plugin claiming `application/x-custom`: implicit refuses, explicit succeeds.
+        install_scripted_extractor_plugin(
+            env.home(),
+            "custom-ext-2",
+            &["application/x-custom"],
+            true,
+            &json!({
+                "result": {
+                    "title": "Second Plugin",
+                    "text": "From second plugin",
+                    "markdown": "From second plugin",
+                    "metadata": {}
+                }
+            }),
+        );
+        let conflict_err = collie
+            .convert(&ConvertParams {
+                bytes: BASE64.encode(b"CUSTOM-BYTES-4860"),
+                content_type: Some("application/x-custom".to_owned()),
+                filename: None,
+                encoding: None,
+                base_url: None,
+                formats: None,
+                fields: BTreeMap::new(),
+                max_bytes: None,
+                extractor: None,
+            })
+            .await
+            .expect_err("conflicting plugins must refuse implicit selection");
+        assert_eq!(conflict_err.code(), ErrorCode::CONVERT_FORMAT_UNSUPPORTED);
+        assert_eq!(
+            conflict_err
+                .details::<ConvertFormatUnsupportedDetails>()
+                .map(|d| d.reason),
+            Some(ConvertUnsupportedReason::ExtractorConflict)
+        );
+
+        // Explicitly choosing `custom-ext-2` resolves the conflict (needs fresh policy snapshot via CLI or reconnect).
+        let _ = collie.close().await;
+    });
+
+    // CLI disambiguation after adding second conflicting Plugin.
+    let disambig_out = run_collie_convert(
+        &env,
+        &[
+            "convert",
+            custom_path.to_str().unwrap(),
+            "--attached",
+            "--content-type",
+            "application/x-custom",
+            "--extractor",
+            "custom-ext-2",
+            "--format",
+            "text",
+            "--json",
+        ],
+        None,
+        &[],
+    );
+    assert!(
+        disambig_out.status.success(),
+        "CLI disambiguation failed: stderr={}",
+        String::from_utf8_lossy(&disambig_out.stderr)
+    );
+    let disambig_json: Value = serde_json::from_slice(&disambig_out.stdout).unwrap();
+    assert_eq!(disambig_json["text"], "From second plugin");
 }

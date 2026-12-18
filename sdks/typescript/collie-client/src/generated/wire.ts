@@ -100,6 +100,7 @@ export type CollieWireType =
   | "ExplainedSetting"
   | "ExportedAuditEntry"
   | "Exposure"
+  | "ExtractContentParams"
   | "ExtractHandlerFailedDetails"
   | "ExtractionIdentity"
   | "FieldTransform"
@@ -493,6 +494,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "ExplainedSetting": f("fixed_for_run", "locked_by", "user_settable", "yields_to"),
     "ExportedAuditEntry": f("group_member", "run_id", ["time", "time"]),
     "Exposure": f("one_of"),
+    "ExtractContentParams": f("content_type"),
     "ExtractHandlerFailedDetails": f("exception_message", "exception_stack", "exception_type"),
     "ExtractionIdentity": f("clean_up_version", "extractor_version", "main_content_source", "rules_version"),
     "FieldTransform": f("time_zone"),

@@ -29,6 +29,7 @@ use goodfetch_extractor::PDF_CONTENT_TYPE;
 use goodfetch_page::page_value::{DocumentReader, ReadDocument, Reading};
 use url::Url;
 
+use super::plugin_doc::SelectedPluginDoc;
 use super::served::Served;
 use crate::chain::{self, Stop};
 use crate::charset::{self, Read, Source};
@@ -123,9 +124,22 @@ impl BrowserReader {
             }
             return Reading::Stop;
         }
+        let body_bytes = Bytes::copy_from_slice(body);
         let selected_pdf = document.own
             && essence == PDF_CONTENT_TYPE
             && self.hand_over.content_types.selects_exact(PDF_CONTENT_TYPE);
+        let selected_plugin_doc = document
+            .own
+            .then(|| {
+                SelectedPluginDoc::maybe_new(
+                    &essence,
+                    &self.hand_over.content_types,
+                    document.url,
+                    &body_bytes,
+                    self.hand_over.run(),
+                )
+            })
+            .flatten();
         self.served.learn_browser_not_document(
             &self.hand_over,
             document.page_id,
@@ -133,9 +147,10 @@ impl BrowserReader {
                 essence,
                 document.request_id.to_owned(),
                 document.url.to_owned(),
-                Bytes::copy_from_slice(body),
+                body_bytes,
                 Arc::clone(self.hand_over.run()),
                 selected_pdf,
+                selected_plugin_doc,
             ),
         );
         Reading::Stop

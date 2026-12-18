@@ -150,6 +150,10 @@ pub struct PluginFetch {
     /// active Fetch backend call's target (first-party backends always may;
     /// third-party backends only with `target_connections` approved; ADR 0033).
     target_connections: bool,
+    /// When `true`, refuses every `net.fetch`, `net.connect`, and direct
+    /// destination check with `plugin_call_back_refused` before any DNS,
+    /// socket, trusted-origin, or search-grant check (ADR 0119; #4860).
+    forbid_network: bool,
     /// What the machine's settings let an endpoint reach and trust.
     settings: EndpointSettings,
     /// Derived wait durations from the Run's settings (ADR 0059).
@@ -201,6 +205,7 @@ impl PluginFetch {
             page: run_page.clone().for_plugin(),
             run_page,
             target_connections: false,
+            forbid_network: false,
             waits: settings.waits(),
             settings: EndpointSettings::of(settings, clock, blocking),
             max_body_size: Limits::of(settings).max_body_size,
@@ -219,6 +224,62 @@ impl PluginFetch {
             target_connections: allowed,
             ..self
         }
+    }
+
+    /// Forbids every outbound network call back (`net.fetch` and `net.connect`),
+    /// clearing any Operator-configured endpoints, target connections, Secret
+    /// insertion, or Effects gate so no remote resource can be reached even
+    /// through trusted service origins or search grants (ADRs 0033 and 0119;
+    /// #4860).
+    #[must_use]
+    pub fn forbid_network(self) -> Self {
+        Self {
+            forbid_network: true,
+            endpoints: Vec::new(),
+            settings_class: EgressClass::PageReachable,
+            target_connections: false,
+            inserting: None,
+            effects: None,
+            ..self
+        }
+    }
+
+    /// Builds a network-forbidden [`PluginFetch`] for offline conversion
+    /// (`document.convert`, #4860): carries zero Operator-configured endpoints,
+    /// zero target connections, and refuses every `net.fetch` and `net.connect`
+    /// call back before any DNS, socket, trusted-origin, or search-grant check.
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidEntry`] for an entry of the domain policy or private ranges
+    /// that is invalid.
+    pub fn offline_conversion(
+        settings: &Resolved,
+        clock: Clock,
+        blocking: BlockingThreads,
+    ) -> Result<Self, InvalidEntry> {
+        let run_page = Policy::of(settings)?;
+        Ok(Self {
+            endpoints: Vec::new(),
+            settings_class: EgressClass::PageReachable,
+            page: run_page.clone().for_plugin(),
+            run_page,
+            target_connections: false,
+            forbid_network: true,
+            waits: settings.waits(),
+            settings: EndpointSettings::of(settings, clock, blocking),
+            max_body_size: Limits::of(settings).max_body_size,
+            trust: OnceCell::new(),
+            inserting: None,
+            effects: None,
+            streams: None,
+        })
+    }
+
+    /// Whether every outbound network call back is forbidden on this gate.
+    #[must_use]
+    pub const fn is_network_forbidden(&self) -> bool {
+        self.forbid_network
     }
 
     /// Attaches a [`StreamAccountant`] to record `net.connect` and `proxy_tcp`
@@ -297,6 +358,11 @@ impl PluginFetch {
         secret_paths: &[Vec<String>],
         origin: PluginOrigin,
     ) -> Result<Vec<goodfetch_confinement::windows::broker::AllowedDestination>, CallError> {
+        if self.forbid_network {
+            return Err(refused(
+                "direct network destinations are forbidden during offline conversion or content-type extraction",
+            ));
+        }
         direct::check_direct_destinations(
             self.settings_class,
             &self.settings,
@@ -341,6 +407,11 @@ impl PluginFetch {
         port: u16,
         fetch_target: Option<&Origin>,
     ) -> Result<tokio::net::TcpStream, CallError> {
+        if self.forbid_network {
+            return Err(refused(
+                "`net.connect` is refused during offline conversion or content-type extraction",
+            ));
+        }
         if host.is_empty() || port == 0 {
             return Err(CallError::protocol(
                 ProtocolFailure::InvalidParams,
@@ -441,6 +512,11 @@ impl PluginFetch {
     ///
     /// Dropping the future closes the connection it opened.
     pub async fn fetch(&self, mut params: NetFetchParams) -> Result<NetFetchResult, CallError> {
+        if self.forbid_network {
+            return Err(refused(
+                "`net.fetch` is refused during offline conversion or content-type extraction",
+            ));
+        }
         let method = Method::from_bytes(params.method.as_bytes()).map_err(|_| {
             CallError::protocol(
                 ProtocolFailure::InvalidParams,
@@ -517,6 +593,10 @@ impl PluginFetch {
                 return Err(self.failed(&params.url, class, failure));
             }
         };
+        Ok(self.masked_fetch_result(&response))
+    }
+
+    fn masked_fetch_result(&self, response: &http::Response<Bytes>) -> NetFetchResult {
         let masked = |bytes: &[u8]| match &self.inserting {
             Some(inserting) => inserting
                 .masks()
@@ -532,11 +612,11 @@ impl PluginFetch {
                 value: String::from_utf8_lossy(&masked(value.as_bytes())).into_owned(),
             })
             .collect();
-        Ok(NetFetchResult {
+        NetFetchResult {
             status: response.status().as_u16(),
             headers,
             body: NetFetchBody::new(masked(response.body())),
-        })
+        }
     }
 
     /// Authorizes a page-reachable `net.fetch` Effect against `self.effects`

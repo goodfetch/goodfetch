@@ -46,6 +46,7 @@ use url::Url;
 
 use super::decoding::{Classified, Opened, PageFacts};
 use super::http_tier::{BuiltError, HttpTier};
+use super::plugin_doc::SelectedPluginDoc;
 use super::provenance::{blocked, classifies_blocks, mark, page_response};
 use crate::cached;
 use crate::chain::Redirected;
@@ -264,6 +265,10 @@ pub(in crate::tiers) struct NotDocument {
     /// Cached PDF state when this is the crawl request's own response and its
     /// Label explicitly selected `application/pdf` in `crawl.content_types`.
     selected_pdf: Option<SelectedPdf>,
+    /// Cached Extractor Plugin state when this is the crawl request's own
+    /// non-HTML response whose exact MIME type was selected in
+    /// `crawl.content_types` (#4860).
+    selected_plugin_doc: Option<SelectedPluginDoc>,
 }
 
 impl NotDocument {
@@ -274,6 +279,7 @@ impl NotDocument {
         body: Bytes,
         run: Arc<BrowserRun>,
         selected_pdf: bool,
+        selected_plugin_doc: Option<SelectedPluginDoc>,
     ) -> Self {
         let selected_pdf =
             selected_pdf.then(|| SelectedPdf::new(url, body.clone(), Arc::clone(&run)));
@@ -283,6 +289,7 @@ impl NotDocument {
             body,
             run,
             selected_pdf,
+            selected_plugin_doc,
         }
     }
 
@@ -292,6 +299,10 @@ impl NotDocument {
 
     pub(in crate::tiers) fn selected_pdf(&self) -> Option<&SelectedPdf> {
         self.selected_pdf.as_ref()
+    }
+
+    pub(in crate::tiers) fn selected_plugin_doc(&self) -> Option<&SelectedPluginDoc> {
+        self.selected_plugin_doc.as_ref()
     }
 
     pub(in crate::tiers) fn matches_request(&self, request_id: &str) -> bool {
@@ -666,6 +677,15 @@ impl Served {
                 Arc::clone(&document.run),
             )
         });
+        let selected_plugin_doc = not_document.as_deref().and_then(|essence| {
+            SelectedPluginDoc::maybe_new(
+                essence,
+                &hand_over.content_types,
+                document.url.as_str(),
+                &body,
+                &document.run,
+            )
+        });
         pages.open.insert(
             page_id.clone(),
             Arc::new(ServedPage {
@@ -680,6 +700,7 @@ impl Served {
                 bodies: BTreeMap::new(),
                 not_document,
                 selected_pdf,
+                selected_plugin_doc,
                 read,
                 untouched,
                 classified,
@@ -1334,6 +1355,7 @@ impl Served {
         page.document = document;
         page.not_document = not_document;
         page.selected_pdf = None;
+        page.selected_plugin_doc = None;
         page.read = read;
         page.untouched = untouched;
         page.classified = Classified::NotRead;
@@ -1372,6 +1394,15 @@ impl Served {
                 Arc::clone(&document.run),
             )
         });
+        let selected_plugin_doc = not_document.as_deref().and_then(|essence| {
+            SelectedPluginDoc::maybe_new(
+                essence,
+                &page.hand_over.content_types,
+                document.url.as_str(),
+                &body,
+                &document.run,
+            )
+        });
         if let Some((response, own_body)) = &mut page.own {
             page.bodies.remove(&response.request_id);
             response.encoding = read.map(|r| r.encoding.name().to_owned());
@@ -1383,6 +1414,7 @@ impl Served {
         page.document = document;
         page.not_document = not_document;
         page.selected_pdf = selected_pdf;
+        page.selected_plugin_doc = selected_plugin_doc;
         page.read = read;
         page.untouched = untouched;
         page.classified = classified;
@@ -1403,6 +1435,9 @@ impl Served {
         {
             if let Some(pdf) = &mut not_document.selected_pdf {
                 *pdf = SelectedPdf::new(pdf.url.clone(), body.clone(), Arc::clone(&pdf.run));
+            }
+            if let Some(plugin_doc) = &mut not_document.selected_plugin_doc {
+                *plugin_doc = plugin_doc.with_body(body.clone());
             }
             not_document.body = body;
             return true;
@@ -1735,6 +1770,7 @@ impl Served {
                 at: 0,
                 not_document: None,
                 selected_pdf: None,
+                selected_plugin_doc: None,
                 read: None,
                 untouched: Arc::new(untouched::Read::default()),
                 classified: Classified::NotRead,
@@ -2178,6 +2214,10 @@ pub(in crate::tiers) struct ServedPage {
     /// Cached PDF state when this page holds the crawl request's own PDF
     /// explicitly selected by its Label's `crawl.content_types`.
     selected_pdf: Option<SelectedPdf>,
+    /// Cached Extractor Plugin state when this page holds the crawl request's
+    /// own non-HTML response whose exact MIME type was selected in
+    /// `crawl.content_types` (#4860).
+    selected_plugin_doc: Option<SelectedPluginDoc>,
     /// The encoding its document was read in and where that came from;
     /// none for a page holding no document.
     read: Option<Read>,
@@ -2258,6 +2298,10 @@ impl ServedPage {
 
     pub(in crate::tiers) fn selected_pdf(&self) -> Option<&SelectedPdf> {
         self.selected_pdf.as_ref()
+    }
+
+    pub(in crate::tiers) fn selected_plugin_doc(&self) -> Option<&SelectedPluginDoc> {
+        self.selected_plugin_doc.as_ref()
     }
 
     pub(super) fn untouched(&self) -> &Arc<untouched::Read> {

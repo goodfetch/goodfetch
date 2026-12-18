@@ -59,6 +59,36 @@ pub(super) fn selection_needs_main(
 /// # Errors
 ///
 /// [`cleaned_request`]'s.
+/// Like [`chosen`], but skips an Extractor Plugin that explicitly declares
+/// non-HTML `content_types` so HTML pages continue using the built-in reader
+/// (#4860).
+pub(super) async fn chosen_for_html(
+    run: &BrowserRun,
+    asked: FormatsRequest,
+    resolve: Option<&PassageRef>,
+    selection: Option<&PassageSelection>,
+    resolved: Option<&Resolved>,
+    scopes: (&Values, Option<BuiltIn>),
+    page: &Values,
+) -> Result<(Option<String>, FormatsRequest, bool), CallError> {
+    let needs_main = asked.reads_main_content()
+        || resolve_needs_main(resolve)
+        || selection_needs_main(asked, selection);
+    let plugin = needs_main
+        .then(|| extractor::plugin(resolved, scopes, page))
+        .flatten();
+    let Some(name) = plugin else {
+        return Ok((None, asked, false));
+    };
+    if !run.plugins.extractor_handles_html(&name).await {
+        return Ok((None, asked, false));
+    }
+    let raw = asked.html.map(HtmlFormat::kind) == Some(HtmlKind::Raw);
+    let read = cleaned_request(asked, &name)?;
+    Ok((Some(name), read, raw))
+}
+
+#[cfg(test)]
 pub(super) fn chosen(
     asked: FormatsRequest,
     resolve: Option<&PassageRef>,
@@ -241,6 +271,7 @@ async fn invoke_plugin_extractor(
         trace: &run.trace,
     };
     let result = ExtractorDriver::new(&extractor, &accounts, &clock, &deadline)
+        .with_counted_work(run.identity.metrics().counted_work())
         .content(&url, cleaned)
         .await
         .map_err(Failure::into_error)?;

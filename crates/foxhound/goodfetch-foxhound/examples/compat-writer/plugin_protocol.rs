@@ -95,6 +95,7 @@ pub(crate) fn run(output_dir: std::path::PathBuf) {
                     capabilities: vec!["put".to_owned()],
                 }],
                 hook_stages: BTreeSet::new(),
+                content_types: BTreeSet::new(),
                 network_level: NetworkLevel::None,
             },
         ),

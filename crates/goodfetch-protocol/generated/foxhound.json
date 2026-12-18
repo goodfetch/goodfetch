@@ -5757,6 +5757,14 @@
             "null"
           ]
         },
+        "extractor": {
+          "arrived_in": "0.1",
+          "description": "Optional Extractor Plugin name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "fields": {
           "additionalProperties": {
             "type": "string"
@@ -6000,6 +6008,26 @@
         {
           "const": "invalid_base_url",
           "description": "The supplied `base_url` is not a valid absolute URL.",
+          "type": "string"
+        },
+        {
+          "const": "extractor_type_absent",
+          "description": "The selected Extractor Plugin declares no `content_types` in its manifest.",
+          "type": "string"
+        },
+        {
+          "const": "extractor_type_incompatible",
+          "description": "The selected Extractor Plugin does not declare the resolved content type.",
+          "type": "string"
+        },
+        {
+          "const": "extractor_conflict",
+          "description": "Multiple conflicting Extractor readers claim the resolved content type.",
+          "type": "string"
+        },
+        {
+          "const": "extractor_unconfined",
+          "description": "The selected Extractor cannot run under verified confinement (such as a same-name SDK handler).",
           "type": "string"
         }
       ]
@@ -12950,6 +12978,30 @@
         "_meta": {
           "$ref": "#/$defs/RequestMeta",
           "arrived_in": "0.1"
+        },
+        "bytes": {
+          "arrived_in": "0.1",
+          "description": "Base64-encoded raw bytes when extracting a non-HTML content type or\nconverting supplied bytes.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "content_type": {
+          "arrived_in": "0.1",
+          "description": "Resolved MIME content type (`type/subtype`) when selected by content\ntype (ADRs 0033 and 0119; #4860).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "filename": {
+          "arrived_in": "0.1",
+          "description": "Optional filename hint when converting supplied bytes.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "handler": {
           "arrived_in": "0.1",

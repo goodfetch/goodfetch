@@ -92,6 +92,7 @@ use crate::transports::LocalSource;
 pub(crate) mod calls;
 mod decoding;
 mod http_tier;
+mod plugin_doc;
 mod provenance;
 mod reading;
 mod served;

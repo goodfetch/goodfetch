@@ -289,3 +289,47 @@ fn a_settings_schema_with_the_raw_value_sentinel_key_round_trips() {
     );
     crate::plugin::fuzz_plugin_manifest(raw);
 }
+
+#[test]
+fn an_extractor_manifest_accepts_exact_lowercase_content_types() {
+    let mut manifest = least();
+    manifest["kinds"] = json!(["extract"]);
+    manifest["content_types"] = json!(["application/pdf", "application/vnd.acme+doc"]);
+
+    let read = PluginManifest::read(manifest.to_string().as_bytes()).unwrap();
+    assert!(read.content_types.contains("application/pdf"));
+    assert!(read.content_types.contains("application/vnd.acme+doc"));
+}
+
+#[rstest]
+#[case::wildcard_any("*/*")]
+#[case::wildcard_subtype("application/*")]
+#[case::uppercase("Application/PDF")]
+#[case::with_charset("text/html; charset=utf-8")]
+#[case::no_slash("pdf")]
+#[case::unknown_placeholder("unknown/unknown")]
+#[case::application_unknown("application/unknown")]
+fn an_extractor_manifest_refuses_invalid_or_wildcard_content_types(#[case] bad: &str) {
+    let mut manifest = least();
+    manifest["kinds"] = json!(["extract"]);
+    manifest["content_types"] = json!([bad]);
+
+    let refused = PluginManifest::read(manifest.to_string().as_bytes()).unwrap_err();
+    assert!(
+        matches!(&refused, ManifestError::InvalidContentType(found) if found == bad),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn a_non_extractor_manifest_cannot_declare_content_types() {
+    let mut manifest = least();
+    manifest["kinds"] = json!(["hook"]);
+    manifest["content_types"] = json!(["application/pdf"]);
+
+    let refused = PluginManifest::read(manifest.to_string().as_bytes()).unwrap_err();
+    assert!(
+        matches!(refused, ManifestError::ContentTypesWithoutExtractor),
+        "{refused:?}"
+    );
+}

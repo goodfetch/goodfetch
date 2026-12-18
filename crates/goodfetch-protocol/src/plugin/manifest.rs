@@ -47,6 +47,12 @@ pub struct PluginManifest {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub hook_stages: BTreeSet<HookStageName>,
+    /// Exact MIME content types (`type/subtype`) an Extractor Plugin handles
+    /// (ADRs 0033 and 0119; spec #4755, #4860). Empty means HTML main-content
+    /// extraction only.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub content_types: BTreeSet<String>,
     /// The plugin protocol versions it speaks.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub protocol: PluginProtocolRange,
@@ -422,6 +428,38 @@ pub enum ManifestError {
         "the Plugin manifest declares the Secret provider scheme `{0}`, which is reserved by a built-in provider"
     )]
     SchemeReserved(String),
+    /// It declares `content_types` without implementing the `extract` kind.
+    #[error(
+        "the Plugin manifest declares `content_types` without implementing the `extract` Plugin kind"
+    )]
+    ContentTypesWithoutExtractor,
+    /// It declares an invalid or wildcard MIME content type in `content_types`.
+    #[error(
+        "the Plugin manifest declares invalid Extractor content type `{0}`; expected an exact lowercase `type/subtype` without wildcards or parameters"
+    )]
+    InvalidContentType(String),
+}
+
+/// Whether `media_type` is a valid exact lowercase MIME `type/subtype`
+/// accepted in an Extractor Plugin manifest's `content_types` (no wildcards,
+/// parameters, whitespace, or unknown placeholders).
+#[must_use]
+pub fn is_valid_extractor_content_type(media_type: &str) -> bool {
+    let Some((kind, subtype)) = media_type.split_once('/') else {
+        return false;
+    };
+    if subtype.contains('/') {
+        return false;
+    }
+    let is_token = |part: &str| {
+        !part.is_empty()
+            && part.bytes().all(|byte| {
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"!#$&-^_.+".contains(&byte)
+            })
+    };
+    is_token(kind)
+        && is_token(subtype)
+        && !matches!(media_type, "unknown/unknown" | "application/unknown")
 }
 
 /// The part of a manifest read before the rest: its version.
@@ -460,7 +498,8 @@ impl PluginManifest {
     fn check(&self) -> Result<(), ManifestError> {
         self.check_network_level()?;
         self.check_env()?;
-        self.check_scheme()
+        self.check_scheme()?;
+        self.check_content_types()
     }
 
     fn check_network_level(&self) -> Result<(), ManifestError> {
@@ -493,6 +532,23 @@ impl PluginManifest {
             if is_built_in_scheme(scheme) {
                 return Err(ManifestError::SchemeReserved(scheme.clone()));
             }
+        }
+        Ok(())
+    }
+
+    fn check_content_types(&self) -> Result<(), ManifestError> {
+        if self.content_types.is_empty() {
+            return Ok(());
+        }
+        if !self.kinds.contains(&PluginKindName::EXTRACT) {
+            return Err(ManifestError::ContentTypesWithoutExtractor);
+        }
+        if let Some(invalid) = self
+            .content_types
+            .iter()
+            .find(|media_type| !is_valid_extractor_content_type(media_type))
+        {
+            return Err(ManifestError::InvalidContentType(invalid.clone()));
         }
         Ok(())
     }

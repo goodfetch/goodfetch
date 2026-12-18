@@ -984,3 +984,154 @@ fn first_party_direct_plugin_receives_cloud_secret_without_approved_secret_value
         "{report_plugins:?}"
     );
 }
+
+/// Content-type Extractor selection bypasses same-name SDK handlers, enforces
+/// full host confinement (refusing `reduced_confinement` with
+/// `extractor_unconfined`), and skips non-HTML Plugins on HTML pages (#4860).
+#[test]
+fn content_type_extractor_refuses_reduced_confinement_and_sdk_handlers_and_filters_html() {
+    use std::collections::BTreeSet;
+
+    use goodfetch_protocol::plugin::approvals::Origin;
+
+    use crate::client::Client;
+    use crate::plugin_kinds::SdkHandlers;
+
+    let env = TestEnv::new();
+    let home = Home::new(env.home().to_path_buf());
+    let bundle = home.plugins().join("custom-ext").join("1.0.0");
+    std::fs::create_dir_all(&bundle).unwrap();
+    let manifest = json!({
+        "manifest_version": "0.1",
+        "name": "custom-ext",
+        "version": "1.0.0",
+        "kinds": ["extract"],
+        "content_types": ["application/x-custom"],
+        "protocol": { "min": "0.1", "max": "0.1" },
+        "entrypoint": "plugin",
+        "network_level": "none",
+    });
+    std::fs::write(bundle.join("goodfetch-plugin.json"), manifest.to_string()).unwrap();
+    write_index_with_origin(
+        &home,
+        "custom-ext",
+        Origin::FirstParty,
+        jiff::Timestamp::try_from(env.start_time()).unwrap(),
+    );
+
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let policy = object(json!({
+        "plugins": {
+            "custom-ext": {
+                "allow": true,
+                "reduced_confinement": true
+            }
+        }
+    }));
+    let layers = Layers {
+        operator_policy: Policy {
+            settings: Values::read(SettingsLayer::OperatorPolicy, &policy, Product::Collie)
+                .unwrap(),
+            ..Policy::default()
+        },
+        ..Layers::default()
+    };
+    let resolved = resolve(&layers, Product::Collie, Product::Collie).unwrap();
+    let probe = SandboxProbe::of(refusing_host, BTreeMap::new());
+    let audit = Arc::new(AuditLog::of(&home, None, Arc::clone(&owner)));
+
+    goodfetch_test_support::runtime().block_on(async {
+        let secrets = Secrets::new(
+            Carried {
+                environment: BTreeMap::new(),
+                keychain: Keychain::absent(),
+                home: home.clone(),
+                entropy: Entropy::seeded(env.seed()),
+            },
+            Arc::clone(&audit),
+            Arc::clone(&owner),
+            Clock::paused(env.start_time()),
+        )
+        .for_run_under(&resolved, Duration::from_secs(30), Redaction::On);
+
+        let process_only_plugins = RunPlugins::new(
+            &home,
+            None,
+            Product::Collie,
+            RunId::parse("content-type-check-html").unwrap(),
+            (Arc::clone(&owner), Clock::paused(env.start_time())),
+        )
+        .with_sandbox_probe(probe.clone());
+        // Non-HTML process Plugin is skipped on HTML pages.
+        assert!(
+            !process_only_plugins
+                .extractor_handles_html("custom-ext")
+                .await
+        );
+
+        let (client, _rx) = Client::new();
+        let sdk_handlers = SdkHandlers::new(
+            client,
+            BTreeMap::from([(
+                "extract".to_owned(),
+                BTreeSet::from(["sdk-only-ext".to_owned(), "custom-ext".to_owned()]),
+            )]),
+        );
+        let plugins = RunPlugins::new(
+            &home,
+            None,
+            Product::Collie,
+            RunId::parse("content-type-check").unwrap(),
+            (Arc::clone(&owner), Clock::paused(env.start_time())),
+        )
+        .with_sandbox_probe(probe)
+        .with_sdk_handlers(Some(sdk_handlers));
+
+        // SDK handler handles HTML (legacy).
+        assert!(plugins.extractor_handles_html("sdk-only-ext").await);
+
+        // Same-name SDK handler without installed process Plugin is refused as unconfined.
+        let sdk_err = plugins
+            .resolve_content_type_extractor(
+                "application/x-custom",
+                Some("sdk-only-ext"),
+                Some(&resolved),
+            )
+            .await
+            .expect_err("SDK handler must not substitute for content-type Extractor");
+        assert_eq!(sdk_err.code(), "convert_format_unsupported");
+        assert_eq!(
+            sdk_err
+                .details()
+                .and_then(|d| d.get("reason"))
+                .and_then(|v| v.as_str()),
+            Some("extractor_unconfined")
+        );
+
+        // Installed process Plugin resolves, then refuses reduced_confinement on refusing_host.
+        let installed = plugins
+            .resolve_content_type_extractor(
+                "application/x-custom",
+                Some("custom-ext"),
+                Some(&resolved),
+            )
+            .await
+            .expect("process plugin resolves")
+            .expect("matched installed plugin");
+        let start_err = plugins
+            .process_extractor_for_content_type(
+                installed,
+                "application/x-custom",
+                Some(&resolved),
+                &secrets,
+            )
+            .await
+            .expect_err("reduced confinement must be refused for content-type extraction");
+        let (code, details) = refusal(Err(start_err));
+        assert_eq!(code, "convert_format_unsupported");
+        assert_eq!(
+            details.get("reason").and_then(|v| v.as_str()),
+            Some("extractor_unconfined")
+        );
+    });
+}

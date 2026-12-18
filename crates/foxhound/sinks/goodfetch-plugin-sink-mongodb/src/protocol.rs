@@ -429,6 +429,7 @@ fn handle_hello(params: Value) -> Result<Value, Value> {
             capabilities: vec!["deliver".to_owned()],
         }],
         hook_stages: BTreeSet::new(),
+        content_types: BTreeSet::new(),
         network_level: NetworkLevel::Direct,
     };
     Ok(serde_json::to_value(result).expect("invariant: PluginHelloResult serializes"))

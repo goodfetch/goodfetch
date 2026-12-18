@@ -1196,6 +1196,18 @@ class ConnectionCrawlSettings(_ConnectionCrawlSettingsKeywords):
     `crawl.domain_order`.
     """
 
+    feed_dataset: NotRequired[str | None]
+    """The declared Dataset into which a crawl's Label stages one Record per logical CSV/TSV row or selected XML feed node for responses whose media type is a selected feed type: unset (`null`) by default, staging nothing. Never names `pages`, preserving the ordinary URL-keyed `pages` Dataset and parent observation. Each staged Record carries `parent_url`, `source_order`, `occurrence_index`, `fields`, and (for XML) `node_path`, committing atomically with its attempt.
+
+    `crawl.feed_dataset`.
+    """
+
+    feed_node_selector: NotRequired[str | None]
+    """Optional XML element name (such as `item`) or root-to-node path (such as `/catalog/products/product`) selecting which XML nodes stage Records into `crawl.feed_dataset`: unset (`null`) by default for automatic feed-item detection.
+
+    `crawl.feed_node_selector`.
+    """
+
     forwarding: NotRequired[ConnectionCrawlForwardingSettings]
 
     handle_statuses: NotRequired[list[int]]
@@ -4379,6 +4391,18 @@ class RunCrawlSettings(_RunCrawlSettingsKeywords):
     `crawl.domain_order`.
     """
 
+    feed_dataset: NotRequired[str | None]
+    """The declared Dataset into which a crawl's Label stages one Record per logical CSV/TSV row or selected XML feed node for responses whose media type is a selected feed type: unset (`null`) by default, staging nothing. Never names `pages`, preserving the ordinary URL-keyed `pages` Dataset and parent observation. Each staged Record carries `parent_url`, `source_order`, `occurrence_index`, `fields`, and (for XML) `node_path`, committing atomically with its attempt.
+
+    `crawl.feed_dataset`.
+    """
+
+    feed_node_selector: NotRequired[str | None]
+    """Optional XML element name (such as `item`) or root-to-node path (such as `/catalog/products/product`) selecting which XML nodes stage Records into `crawl.feed_dataset`: unset (`null`) by default for automatic feed-item detection.
+
+    `crawl.feed_node_selector`.
+    """
+
     forwarding: NotRequired[RunCrawlForwardingSettings]
 
     handle_statuses: NotRequired[list[int]]
@@ -6171,6 +6195,18 @@ class LabelCrawlSettings(TypedDict):
     """The media types a Label's handler takes, each `type/subtype`, `type/*` or `*/*`, set for the Run or for one of its Labels, whose own list wins for its requests: `text/html` and `application/xhtml+xml` by default. A response that would reach the handler (a 2xx, or a status `crawl.handle_statuses` lists) of another type ends its request `skipped` with the reason `content_type` before its body is read, never retried. The type is the response's `Content-Type` essence, or, when it names none, the type the pinned Chromium's MIME sniffer gives its first 1,024 bytes; a response with neither a type nor a body is an empty HTML document. An accepted type that is not HTML or XHTML reaches the handler with its body in its response and a page holding no document, whose document calls fail with `response_not_document`. A handler's own navigations are not checked. A value that is no list of media ranges is refused with `setting_invalid` when the crawl starts.
 
     `crawl.content_types`.
+    """
+
+    feed_dataset: NotRequired[str | None]
+    """The declared Dataset into which a crawl's Label stages one Record per logical CSV/TSV row or selected XML feed node for responses whose media type is a selected feed type: unset (`null`) by default, staging nothing. Never names `pages`, preserving the ordinary URL-keyed `pages` Dataset and parent observation. Each staged Record carries `parent_url`, `source_order`, `occurrence_index`, `fields`, and (for XML) `node_path`, committing atomically with its attempt.
+
+    `crawl.feed_dataset`.
+    """
+
+    feed_node_selector: NotRequired[str | None]
+    """Optional XML element name (such as `item`) or root-to-node path (such as `/catalog/products/product`) selecting which XML nodes stage Records into `crawl.feed_dataset`: unset (`null`) by default for automatic feed-item detection.
+
+    `crawl.feed_node_selector`.
     """
 
     handle_statuses: NotRequired[list[int]]

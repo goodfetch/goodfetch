@@ -32,8 +32,6 @@ use goodfetch_protocol::page::{FormatsRequest, Metadata, PageFormats, Table};
 use self::table_render::OutputBudget;
 pub(crate) use self::table_render::SheetLimits;
 use crate::bounded_io::ExpansionBudget;
-#[cfg(test)]
-use crate::bounded_io::ExpansionLimits;
 use crate::convert_error::ConvertError;
 use crate::doc_formats::{
     DocumentOutput, FamilyFormatPolicy, project_convert_result, project_page_formats,
@@ -72,16 +70,6 @@ pub(crate) enum SpreadsheetFormat {
     Odp,
 }
 
-/// High-level document kind for a [`SpreadsheetFormat`].
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum DocumentKind {
-    /// Multi-sheet spreadsheet workbook (`.xlsx`, `.xls`, `.ods`).
-    Workbook,
-    /// Multi-slide presentation deck (`.pptx`, `.odp`).
-    Presentation,
-}
-
 impl SpreadsheetFormat {
     /// Resolves a MIME essence (ASCII case-insensitive) into a supported format.
     pub(crate) fn from_content_type(essence: &str) -> Option<Self> {
@@ -106,21 +94,6 @@ impl SpreadsheetFormat {
             Self::Odp => ODP_CONTENT_TYPE,
         }
     }
-
-    /// Whether this format is a workbook or presentation.
-    #[cfg(test)]
-    pub(crate) const fn kind(self) -> DocumentKind {
-        match self {
-            Self::Xlsx | Self::Xls | Self::Ods => DocumentKind::Workbook,
-            Self::Pptx | Self::Odp => DocumentKind::Presentation,
-        }
-    }
-}
-
-/// Returns whether `essence` is handled by this workbook/presentation module.
-#[cfg(test)]
-pub(crate) fn is_spreadsheet_content_type(essence: &str) -> bool {
-    SpreadsheetFormat::from_content_type(essence).is_some()
 }
 
 /// One parsed sheet (for workbooks) or slide (for presentations) in original
@@ -163,21 +136,9 @@ pub(crate) struct ParsedSpreadsheet {
 }
 
 impl ParsedSpreadsheet {
-    /// Format of the parsed workbook or presentation.
-    #[cfg(test)]
-    pub(crate) const fn format(&self) -> SpreadsheetFormat {
-        self.format
-    }
-
     /// Canonical MIME type essence of the parsed document.
     pub(crate) const fn content_type(&self) -> &'static str {
         self.format.content_type()
-    }
-
-    /// Sheets or slides in original `1..=N` declared order.
-    #[cfg(test)]
-    pub(crate) fn sections(&self) -> &[ParsedSection] {
-        &self.sections
     }
 
     /// All extracted tables across all sheets/slides in document order.
@@ -203,12 +164,6 @@ impl ParsedSpreadsheet {
     /// Combined Markdown across all readable sheets/slides in order.
     pub(crate) fn combined_markdown(&self) -> &str {
         &self.combined_markdown
-    }
-
-    /// Extracted document metadata.
-    #[cfg(test)]
-    pub(crate) fn metadata(&self) -> &Metadata {
-        &self.metadata
     }
 
     /// Projects sheets/slides into protocol [`DocumentPage`] entries in `1..=N`
@@ -281,39 +236,6 @@ impl RawSection {
             markdown: None,
         }
     }
-}
-
-/// Parses a workbook or presentation once using default [`ExpansionLimits`] and
-/// [`SheetLimits`], counting one [`Row::PageDocumentParses`] and zero
-/// [`Row::PageParses`].
-#[cfg(test)]
-pub(crate) fn parse_spreadsheet_document(
-    bytes: &[u8],
-    content_type: &str,
-    work: &CountedWork,
-) -> Result<ParsedSpreadsheet, ConvertError> {
-    parse_spreadsheet_document_with_limits(
-        bytes,
-        content_type,
-        ExpansionLimits::default(),
-        SheetLimits::default(),
-        work,
-    )
-}
-
-/// Parses a workbook or presentation once with explicit [`ExpansionLimits`] and
-/// [`SheetLimits`], counting one [`Row::PageDocumentParses`] and charging all
-/// required package parts under one shared [`ExpansionBudget`].
-#[cfg(test)]
-pub(crate) fn parse_spreadsheet_document_with_limits(
-    bytes: &[u8],
-    content_type: &str,
-    expansion_limits: ExpansionLimits,
-    sheet_limits: SheetLimits,
-    work: &CountedWork,
-) -> Result<ParsedSpreadsheet, ConvertError> {
-    let mut budget = ExpansionBudget::new(expansion_limits, bytes.len());
-    parse_spreadsheet_document_with_budget(bytes, content_type, &mut budget, sheet_limits, work)
 }
 
 /// Parses a workbook or presentation while charging all required container

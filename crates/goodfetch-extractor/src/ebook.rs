@@ -25,8 +25,6 @@ use goodfetch_protocol::convert::{
 use goodfetch_protocol::page::{FormatsRequest, Metadata, PageFormats};
 
 use crate::bounded_io::ExpansionBudget;
-#[cfg(test)]
-use crate::bounded_io::ExpansionLimits;
 use crate::convert_error::ConvertError;
 use crate::doc_formats::{
     DocumentOutput, FamilyFormatPolicy, project_convert_result, project_page_formats,
@@ -41,10 +39,6 @@ pub(crate) const FB2_CONTENT_TYPE: &str = "application/x-fictionbook+xml";
 
 /// Supported e-book MIME type essences declared by `#4859`.
 pub(crate) const SUPPORTED_EBOOK_CONTENT_TYPES: &[&str] = &[EPUB_CONTENT_TYPE, FB2_CONTENT_TYPE];
-
-/// Supported e-book filename extensions declared by `#4859`.
-#[cfg(test)]
-pub(crate) const SUPPORTED_EBOOK_EXTENSIONS: &[&str] = &[".epub", ".fb2"];
 
 /// Recognized but explicitly unsupported e-book MIME types (`.mobi`, `.azw`,
 /// `.azw3`, `.lit`, `.lrf`, comic archives) refused with a clear actionable error.
@@ -223,22 +217,6 @@ pub(crate) fn sniff_ebook_content_type(
     None
 }
 
-/// Parses an e-book document once, counting one [`Row::PageDocumentParses`] and
-/// zero [`Row::PageParses`].
-///
-/// Explicitly refuses unsupported e-book formats (such as `.mobi`, `.azw3`,
-/// Kindle, or unknown MIME types) with [`ConvertError::Unsupported`].
-#[cfg(test)]
-pub(crate) fn parse_ebook_document(
-    bytes: &[u8],
-    content_type: &str,
-    limits: ExpansionLimits,
-    work: &CountedWork,
-) -> Result<ParsedEbook, ConvertError> {
-    let mut budget = ExpansionBudget::new(limits, bytes.len());
-    parse_ebook_document_with_budget(bytes, content_type, &mut budget, work)
-}
-
 /// Parses an e-book document while charging all container entries and expanded
 /// bytes against a caller-supplied [`ExpansionBudget`].
 pub(crate) fn parse_ebook_document_with_budget(
@@ -262,26 +240,6 @@ pub(crate) fn parse_ebook_document_with_budget(
         }
         other => Err(unsupported_ebook_error(other)),
     }
-}
-
-/// Convenience wrapper for parsing EPUB 2 / EPUB 3 bytes with `limits`.
-#[cfg(test)]
-pub(crate) fn parse_epub_document(
-    bytes: &[u8],
-    limits: ExpansionLimits,
-    work: &CountedWork,
-) -> Result<ParsedEbook, ConvertError> {
-    parse_ebook_document(bytes, EPUB_CONTENT_TYPE, limits, work)
-}
-
-/// Convenience wrapper for parsing `FictionBook` 2 bytes with `limits`.
-#[cfg(test)]
-pub(crate) fn parse_fb2_document(
-    bytes: &[u8],
-    limits: ExpansionLimits,
-    work: &CountedWork,
-) -> Result<ParsedEbook, ConvertError> {
-    parse_ebook_document(bytes, FB2_CONTENT_TYPE, limits, work)
 }
 
 const EBOOK_FORMAT_POLICY: FamilyFormatPolicy = FamilyFormatPolicy {

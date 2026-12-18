@@ -13298,6 +13298,26 @@
       ]
     },
     {
+      "id": "setting:crawl.feed_dataset",
+      "kind": "setting",
+      "area": 6,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "setting:crawl.feed_node_selector",
+      "kind": "setting",
+      "area": 6,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
       "id": "setting:crawl.forwarding.max_report_domain_bytes",
       "kind": "setting",
       "area": 3,

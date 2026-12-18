@@ -197,8 +197,13 @@ fn stage_feed_rows_skips_stage_callback_when_source_returns_zero_rows() {
     };
     let stage_calls = Arc::new(AtomicU64::new(0));
     let calls_ref = Arc::clone(&stage_calls);
+    let owner =
+        goodfetch_engine::tasks::TaskOwner::root(goodfetch_engine::tasks::BlockingPolicy::Inline);
+    let work = goodfetch_counted_work::CountedWork::default();
     let staged = goodfetch_test_support::runtime()
         .block_on(stage_feed_rows(
+            &owner,
+            &work,
             &source,
             &request,
             move |_dataset, _rows| {

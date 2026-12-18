@@ -11,28 +11,22 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::Arc;
 
+use goodfetch_counted_work::CountedWork;
 use goodfetch_dataset::Datasets;
 use goodfetch_engine::CallError;
 use goodfetch_engine::settings::Resolved;
-use goodfetch_extractor::ConvertError;
+use goodfetch_engine::tasks::TaskStarter;
 use goodfetch_extractor::bounded_io::ExpansionBudget;
 use goodfetch_extractor::feeds::{
     FeedKind, FeedNodeSelector, FeedParseOptions, default_feed_limits, parse_feed,
 };
-use goodfetch_fetch_tier::FetchTiers;
-use goodfetch_protocol::convert::{
-    CONVERT_ENCODING_UNRESOLVED, CONVERT_FORMAT_UNSUPPORTED, CONVERT_INPUT_INVALID,
-    ConvertEncodingUnresolvedDetails, ConvertFormatUnsupportedDetails, ConvertInputInvalidDetails,
-};
+use goodfetch_fetch_tier::{FetchTiers, map_convert_error};
 use goodfetch_protocol::foxhound::crawl::{
     CODE_FREE_DATASET, CRAWL_FEED_DATASET, CRAWL_FEED_NODE_SELECTOR, LabelDeclaration,
 };
 use goodfetch_protocol::foxhound::dataset::{DATASET_UNKNOWN, DatasetUnknownDetails, RecordData};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
-use goodfetch_protocol::page::{PASSAGE_INVALID, PageId};
-use goodfetch_protocol::response_limits::{
-    LimitSetting, RESPONSE_LIMIT_EXCEEDED, ResponseLimitExceededDetails,
-};
+use goodfetch_protocol::page::PageId;
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::settings::{SETTING_INVALID, SettingInvalidDetails, SettingsLayer};
 use serde::Serialize;
@@ -117,7 +111,7 @@ pub fn default_feed_row_source(tiers: FetchTiers) -> FeedRowSource {
         let declared_charset = header_charset.as_deref().or(request.encoding);
         let xml_selector = match request.target.node_selector.as_deref() {
             Some(raw) => FeedNodeSelector::parse(raw)
-                .map_err(|err| map_feed_convert_error(err, request.parent_url))?,
+                .map_err(|err| map_convert_error(err, Some(request.parent_url)))?,
             None => FeedNodeSelector::default(),
         };
         let options = FeedParseOptions {
@@ -128,7 +122,7 @@ pub fn default_feed_row_source(tiers: FetchTiers) -> FeedRowSource {
         };
         let mut budget = ExpansionBudget::new(default_feed_limits(), body.len());
         let document = parse_feed(&body, &essence, &options, &mut budget, &work)
-            .map_err(|err| map_feed_convert_error(err, request.parent_url))?;
+            .map_err(|err| map_convert_error(err, Some(request.parent_url)))?;
         Ok(document
             .records
             .into_iter()
@@ -162,61 +156,6 @@ fn content_type_charset(content_type: &str) -> Option<String> {
         let cleaned = value.trim().trim_matches('"').trim();
         (!cleaned.is_empty()).then(|| cleaned.to_owned())
     })
-}
-
-/// Maps a feed parser [`ConvertError`] into a protocol [`CallError`].
-fn map_feed_convert_error(error: ConvertError, url: &str) -> CallError {
-    match error {
-        ConvertError::LimitExceeded { limit, .. } => CallError::new(
-            &RESPONSE_LIMIT_EXCEEDED,
-            format!("Feed response exceeded the {limit}-byte conversion limit."),
-            &ResponseLimitExceededDetails {
-                url: url.to_owned(),
-                limit,
-                setting: LimitSetting::MaxBodySize,
-            },
-        ),
-        ConvertError::EncodingUnresolved { content_type } => CallError::new(
-            &CONVERT_ENCODING_UNRESOLVED,
-            format!(
-                "Could not determine the character encoding of `{content_type}` without guessing."
-            ),
-            &ConvertEncodingUnresolvedDetails {
-                content_type,
-                fix: "Set `fetch.encoding` or declare a `charset` parameter on `Content-Type`."
-                    .to_owned(),
-            },
-        ),
-        ConvertError::Unsupported {
-            content_type,
-            reason,
-            fix,
-        } => CallError::new(
-            &CONVERT_FORMAT_UNSUPPORTED,
-            fix.clone(),
-            &ConvertFormatUnsupportedDetails {
-                content_type,
-                reason,
-                fix,
-            },
-        ),
-        ConvertError::Invalid {
-            reason,
-            detail,
-            fix,
-        } => CallError::new(
-            &CONVERT_INPUT_INVALID,
-            detail.clone(),
-            &ConvertInputInvalidDetails {
-                reason,
-                detail,
-                fix,
-            },
-        ),
-        ConvertError::PassageInvalid(details) => {
-            CallError::new(&PASSAGE_INVALID, details.message.clone(), &details)
-        }
-    }
 }
 
 /// Returns `true` when `content_type` names a supported CSV, TSV, RSS, Atom, or
@@ -414,9 +353,11 @@ pub(crate) fn build_feed_records(
     Ok(records)
 }
 
-/// Runs `source` for `request`, builds the feed [`RecordData`] entries, and
-/// stages them via `stage` (`crate::push::stage`) in one batch under the
-/// attempt's lease.
+/// Runs `source` and [`build_feed_records`] on the Run's CPU analysis pool
+/// (`owner.analysis`, ADR 0138) so CPU-bound CSV/TSV/XML parsing and JSON
+/// serialization never block a Tokio worker thread, then stages the resulting
+/// [`RecordData`] entries via `stage` (`crate::push::stage`) in one batch
+/// under the attempt's lease.
 ///
 /// When `source` produces zero rows, `stage` is skipped completely so no empty
 /// push occurs and zero extra work is performed.
@@ -426,6 +367,8 @@ pub(crate) fn build_feed_records(
 /// Propagates any [`CallError`] returned by `source`, [`build_feed_records`],
 /// or `stage`.
 pub(crate) async fn stage_feed_rows<F, Fut>(
+    owner: &TaskStarter,
+    work: &CountedWork,
     source: &FeedRowSource,
     request: &FeedStageRequest<'_>,
     stage: F,
@@ -434,13 +377,43 @@ where
     F: FnOnce(String, Vec<RecordData>) -> Fut,
     Fut: Future<Output = Result<(), CallError>>,
 {
-    let rows = source(request)?;
-    if rows.is_empty() {
+    let source = Arc::clone(source);
+    let run_id = request.run_id.clone();
+    let crawl_request_id = request.crawl_request_id.to_owned();
+    let lease_epoch = request.lease_epoch;
+    let label = request.label.to_owned();
+    let page_id = request.page_id.clone();
+    let parent_url = request.parent_url.to_owned();
+    let content_type = request.content_type.to_owned();
+    let encoding = request.encoding.map(str::to_owned);
+    let target = request.target.clone();
+    let dataset = target.dataset.clone();
+
+    let records = owner
+        .analysis(work, move || {
+            let owned_request = FeedStageRequest {
+                run_id: &run_id,
+                crawl_request_id: &crawl_request_id,
+                lease_epoch,
+                label: &label,
+                page_id: &page_id,
+                parent_url: &parent_url,
+                content_type: &content_type,
+                encoding: encoding.as_deref(),
+                target: &target,
+            };
+            let rows = source(&owned_request)?;
+            if rows.is_empty() {
+                return Ok(Vec::new());
+            }
+            build_feed_records(&parent_url, &rows)
+        })
+        .await?;
+    if records.is_empty() {
         return Ok(0);
     }
-    let records = build_feed_records(request.parent_url, &rows)?;
     let count = records.len();
-    stage(request.target.dataset.clone(), records).await?;
+    stage(dataset, records).await?;
     Ok(count)
 }
 

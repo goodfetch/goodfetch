@@ -16,6 +16,34 @@ use zip::write::SimpleFileOptions;
 use super::*;
 use crate::bounded_io::ExpansionLimits;
 
+const SUPPORTED_EBOOK_EXTENSIONS: &[&str] = &[".epub", ".fb2"];
+
+fn parse_ebook_document(
+    bytes: &[u8],
+    content_type: &str,
+    limits: ExpansionLimits,
+    work: &CountedWork,
+) -> Result<ParsedEbook, ConvertError> {
+    let mut budget = ExpansionBudget::new(limits, bytes.len());
+    parse_ebook_document_with_budget(bytes, content_type, &mut budget, work)
+}
+
+fn parse_epub_document(
+    bytes: &[u8],
+    limits: ExpansionLimits,
+    work: &CountedWork,
+) -> Result<ParsedEbook, ConvertError> {
+    parse_ebook_document(bytes, EPUB_CONTENT_TYPE, limits, work)
+}
+
+fn parse_fb2_document(
+    bytes: &[u8],
+    limits: ExpansionLimits,
+    work: &CountedWork,
+) -> Result<ParsedEbook, ConvertError> {
+    parse_ebook_document(bytes, FB2_CONTENT_TYPE, limits, work)
+}
+
 fn build_zip(entries: &[(&str, &[u8], CompressionMethod)]) -> Vec<u8> {
     let mut buf = Cursor::new(Vec::new());
     {

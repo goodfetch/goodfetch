@@ -3,7 +3,7 @@ use std::io::{Cursor, Write};
 use goodfetch_protocol::convert::ConvertInvalidReason;
 
 use super::super::*;
-use super::{build_rho_cycle_cfb, default_work};
+use super::{build_rho_cycle_cfb, default_work, parse_word_document};
 use crate::bounded_io::ExpansionLimits;
 
 fn build_synthetic_doc(

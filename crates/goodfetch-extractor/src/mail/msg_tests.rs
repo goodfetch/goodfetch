@@ -5,6 +5,7 @@ use encoding_rs::WINDOWS_1252;
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_protocol::convert::ConvertInvalidReason;
 
+use super::tests::parse_mail;
 use super::*;
 use crate::bounded_io::ExpansionLimits;
 

@@ -11,6 +11,85 @@ use zip::{CompressionMethod, ZipWriter};
 use super::*;
 use crate::bounded_io::ExpansionLimits;
 
+impl ArchiveMember {
+    const fn is_extracted(&self) -> bool {
+        matches!(self.outcome, MemberOutcome::Extracted { .. })
+    }
+
+    const fn refusal_reason(&self) -> Option<MemberRefusalReason> {
+        match self.outcome {
+            MemberOutcome::Extracted { .. } => None,
+            MemberOutcome::Refused { reason, .. } => Some(reason),
+        }
+    }
+}
+
+pub(crate) fn detect_archive_format(
+    content_type: Option<&str>,
+    filename: Option<&str>,
+    bytes: &[u8],
+) -> Option<ArchiveFormat> {
+    if let Some(format) = content_type.and_then(ArchiveFormat::from_content_type) {
+        return Some(format);
+    }
+    if let Some(name) = filename {
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".tar.gz")
+            || std::path::Path::new(name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("tgz"))
+        {
+            return Some(ArchiveFormat::TarGz);
+        }
+        if lower.ends_with(".tar.zst")
+            || std::path::Path::new(name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("tzst"))
+        {
+            return Some(ArchiveFormat::TarZst);
+        }
+        if std::path::Path::new(name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("tar"))
+        {
+            return Some(ArchiveFormat::Tar);
+        }
+        if std::path::Path::new(name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+        {
+            return Some(ArchiveFormat::Zip);
+        }
+    }
+    if bytes.starts_with(b"PK\x03\x04")
+        || bytes.starts_with(b"PK\x05\x06")
+        || bytes.starts_with(b"PK\x07\x08")
+    {
+        return Some(ArchiveFormat::Zip);
+    }
+    if bytes.starts_with(&[0x1F, 0x8B]) {
+        return Some(ArchiveFormat::TarGz);
+    }
+    if bytes.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
+        return Some(ArchiveFormat::TarZst);
+    }
+    if bytes.len() >= 263 && &bytes[257..262] == b"ustar" {
+        return Some(ArchiveFormat::Tar);
+    }
+    None
+}
+
+pub(crate) fn parse_archive(
+    bytes: &[u8],
+    format: ArchiveFormat,
+    origin: &str,
+    budget: &mut ExpansionBudget,
+    work: &CountedWork,
+) -> Result<ParsedArchive, ConvertError> {
+    let mut depth_guard = budget.enter_depth()?;
+    parse_archive_within_depth(bytes, format, origin, &mut depth_guard, work)
+}
+
 fn make_zip(entries: &[(&str, &[u8], SimpleFileOptions)]) -> Vec<u8> {
     let mut cursor = Cursor::new(Vec::new());
     {

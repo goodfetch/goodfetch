@@ -102,6 +102,10 @@ impl WordDocumentBuilder {
         }
     }
 
+    pub(super) fn push_omission(&mut self, omission: DocumentOmission) {
+        self.omissions.push(omission);
+    }
+
     pub(super) fn insert_meta(&mut self, key: &str, value: &str) {
         let clean = collapsed(value);
         if !clean.is_empty() {

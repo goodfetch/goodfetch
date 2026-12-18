@@ -38,10 +38,6 @@ pub(crate) const MBOX_CONTENT_TYPE: &str = "application/mbox";
 /// Canonical MIME essence for Microsoft Outlook CFB messages (`.msg`).
 pub(crate) const MSG_CONTENT_TYPE: &str = "application/vnd.ms-outlook";
 
-/// CFB magic prefix shared by `.msg` and legacy Office binary containers.
-#[cfg(test)]
-const CFB_MAGIC: &[u8; 8] = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1";
-
 /// Supported email container formats.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum MailFormat {
@@ -87,39 +83,6 @@ impl MailFormat {
             Self::Msg => "msg",
         }
     }
-}
-
-/// Detects an email format from declared MIME essence, filename extension, and
-/// leading header bytes.
-#[cfg(test)]
-pub(crate) fn detect_mail_format(
-    content_type: Option<&str>,
-    filename: Option<&str>,
-    bytes: &[u8],
-) -> Option<MailFormat> {
-    if let Some(format) = content_type.and_then(MailFormat::from_content_type) {
-        return Some(format);
-    }
-
-    if let Some(name) = filename {
-        let ext = std::path::Path::new(name).extension();
-        if ext.is_some_and(|e| e.eq_ignore_ascii_case("eml")) {
-            return Some(MailFormat::Eml);
-        }
-        if ext.is_some_and(|e| e.eq_ignore_ascii_case("mbox")) {
-            return Some(MailFormat::Mbox);
-        }
-        if ext.is_some_and(|e| e.eq_ignore_ascii_case("msg"))
-            && (bytes.is_empty() || bytes.starts_with(CFB_MAGIC))
-        {
-            return Some(MailFormat::Msg);
-        }
-    }
-
-    if bytes.starts_with(b"From ") {
-        return Some(MailFormat::Mbox);
-    }
-    None
 }
 
 /// Extracted message envelope and routing headers.
@@ -225,21 +188,6 @@ impl MailAttachment {
             AttachmentOutcome::Refused { .. } => None,
         }
     }
-
-    /// Returns whether this attachment was extracted cleanly.
-    #[cfg(test)]
-    pub(crate) const fn is_extracted(&self) -> bool {
-        matches!(self.outcome, AttachmentOutcome::Extracted { .. })
-    }
-
-    /// Returns the refusal reason when this attachment was refused.
-    #[cfg(test)]
-    pub(crate) const fn refusal_reason(&self) -> Option<AttachmentRefusalReason> {
-        match self.outcome {
-            AttachmentOutcome::Extracted { .. } => None,
-            AttachmentOutcome::Refused { reason, .. } => Some(reason),
-        }
-    }
 }
 
 /// One parsed email message (standalone `.eml`/`.msg` or one item inside `.mbox`).
@@ -334,36 +282,6 @@ pub(crate) struct DispatchedMailbox<T> {
     pub(crate) mailbox: ParsedMailbox,
     /// Per-attachment dispatch results in exact order across messages.
     pub(crate) dispatched: Vec<T>,
-}
-
-/// Parses an `.eml`, `.mbox`, or `.msg` container offline within `budget`,
-/// counting exactly one [`Row::PageDocumentParses`] and guarding nesting depth
-/// via [`ExpansionBudget::enter_depth`].
-///
-/// # Errors
-///
-/// Returns [`ConvertError::Invalid`] on malformed/corrupt email/CFB framing or
-/// [`ConvertInvalidReason::LimitExceeded`] when nesting depth, message/part
-/// count, or decoded byte caps are exceeded, or [`ConvertError::EncodingUnresolved`]
-/// when a text body part has undeclared non-UTF-8 bytes (ADR 0119).
-#[cfg(test)]
-pub(crate) fn parse_mail(
-    bytes: &[u8],
-    format: MailFormat,
-    origin: &str,
-    forced_encoding: Option<&'static Encoding>,
-    budget: &mut ExpansionBudget,
-    work: &CountedWork,
-) -> Result<ParsedMailbox, ConvertError> {
-    let mut depth_guard = budget.enter_depth()?;
-    parse_mail_within_depth(
-        bytes,
-        format,
-        origin,
-        forced_encoding,
-        &mut depth_guard,
-        work,
-    )
 }
 
 /// Parses an email container and invokes `on_attachment` for every attachment

@@ -64,6 +64,32 @@ pub mod crawl {
         ],
     );
 
+    /// The declared Dataset into which a crawl's Label stages one Record per logical CSV/TSV row or selected XML feed node for responses whose media type is a selected feed type: unset (`null`) by default, staging nothing. Never names `pages`, preserving the ordinary URL-keyed `pages` Dataset and parent observation. Each staged Record carries `parent_url`, `source_order`, `occurrence_index`, `fields`, and (for XML) `node_path`, committing atomically with its attempt.
+    ///
+    /// `crawl.feed_dataset`. `None` clears it.
+    pub const FEED_DATASET: crate::settings::Setting<Option<String>> =
+        crate::settings::Setting::new(
+            "crawl.feed_dataset",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+                ::goodfetch_protocol::catalog::SettingScope::Label,
+            ],
+        );
+
+    /// Optional XML element name (such as `item`) or root-to-node path (such as `/catalog/products/product`) selecting which XML nodes stage Records into `crawl.feed_dataset`: unset (`null`) by default for automatic feed-item detection.
+    ///
+    /// `crawl.feed_node_selector`. `None` clears it.
+    pub const FEED_NODE_SELECTOR: crate::settings::Setting<Option<String>> =
+        crate::settings::Setting::new(
+            "crawl.feed_node_selector",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+                ::goodfetch_protocol::catalog::SettingScope::Label,
+            ],
+        );
+
     /// Statuses whose responses go to the handler as they are: a redirect status listed here is not followed, and the handler gets the 3xx as its response. None by default.
     ///
     /// `crawl.handle_statuses`.

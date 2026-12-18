@@ -1834,10 +1834,14 @@ impl On<'_> {
             encoding: response.encoding.as_deref(),
             target: &feed_staging.target,
         };
+        let owner = self.run.identity().owner();
+        let work = self.run.identity().metrics().counted_work();
         tokio::select! {
             biased;
             _ = self.lease.ended() => Answer::LeaseEnded,
             staged = crate::feed_staging::stage_feed_rows(
+                owner,
+                work,
                 &feed_staging.source,
                 &request,
                 |dataset, records| async {

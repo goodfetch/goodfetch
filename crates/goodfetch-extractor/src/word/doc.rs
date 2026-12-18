@@ -13,7 +13,9 @@
 use std::io::Cursor;
 
 use encoding_rs::{UTF_16LE, WINDOWS_1252};
-use goodfetch_protocol::convert::{ConvertEncodingSource, ConvertInvalidReason};
+use goodfetch_protocol::convert::{
+    ConvertEncodingSource, ConvertInvalidReason, DocumentOmission, DocumentOmissionReason,
+};
 use goodfetch_protocol::page::Table;
 
 use crate::bounded_io::{
@@ -104,7 +106,13 @@ pub(super) fn parse_doc(
                 }
                 | ConvertError::LimitExceeded { .. }),
             ) => return Err(err),
-            Err(_) => {}
+            Err(err) => builder.push_omission(DocumentOmission {
+                page: None,
+                reason: DocumentOmissionReason::UnreadablePage,
+                detail: Some(format!(
+                    "SummaryInformation metadata stream unreadable: {err}"
+                )),
+            }),
         }
     }
 

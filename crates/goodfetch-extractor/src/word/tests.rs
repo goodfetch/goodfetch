@@ -15,6 +15,36 @@ use zip::write::SimpleFileOptions;
 use super::*;
 use crate::bounded_io::{ExpansionBudget, ExpansionLimits};
 
+impl WordFormat {
+    pub(super) const fn content_type(self) -> &'static str {
+        match self {
+            Self::Docx => DOCX_CONTENT_TYPE,
+            Self::Doc => DOC_CONTENT_TYPE,
+            Self::Odt => ODT_CONTENT_TYPE,
+            Self::Rtf => RTF_CONTENT_TYPE,
+        }
+    }
+}
+
+pub(super) fn parse_word_document(
+    bytes: &[u8],
+    format: WordFormat,
+    limits: ExpansionLimits,
+    forced_encoding: Option<&'static Encoding>,
+    declared_charset: Option<&str>,
+    work: &CountedWork,
+) -> Result<ParsedWordDocument, ConvertError> {
+    let mut budget = ExpansionBudget::new(limits, bytes.len());
+    parse_word_document_with_budget(
+        bytes,
+        format,
+        &mut budget,
+        forced_encoding,
+        declared_charset,
+        work,
+    )
+}
+
 pub(super) fn build_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut cursor = Cursor::new(Vec::new());
     {

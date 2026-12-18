@@ -375,6 +375,7 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
         "bytes",
         "content_type",
         "encoding",
+        "extractor",
         "fields",
         "filename",
         "formats",
@@ -1950,5 +1951,5 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       "operation": "usage.set"
     }
   ],
-  "tools_list_bytes": 244299
+  "tools_list_bytes": 244386
 }

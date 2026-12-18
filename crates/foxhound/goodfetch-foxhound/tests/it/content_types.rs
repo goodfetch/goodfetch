@@ -1481,7 +1481,7 @@ fn mixed_crawl_invokes_content_type_extractor_plugin_only_once_for_authorized_ma
             "name": "json-ext",
             "version": "1.0.0",
             "kinds": [{ "kind": "extract", "capabilities": [] }],
-            "content_types": ["application/json"],
+            "content_types": ["application/vnd.acme.report+bin"],
             "network_level": "none",
         },
         "answers": {
@@ -1501,7 +1501,7 @@ fn mixed_crawl_invokes_content_type_extractor_plugin_only_once_for_authorized_ma
         "name": "json-ext",
         "version": "1.0.0",
         "kinds": ["extract"],
-        "content_types": ["application/json"],
+        "content_types": ["application/vnd.acme.report+bin"],
         "protocol": { "min": "0.1", "max": "0.1" },
         "entrypoint": "plugin",
         "network_level": "none",
@@ -1528,10 +1528,23 @@ fn mixed_crawl_invokes_content_type_extractor_plugin_only_once_for_authorized_ma
             if n == 0 {
                 continue;
             }
-            let payload: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00];
+            let head = String::from_utf8_lossy(&buf[..n]);
+            let path = head
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let (ct, payload): (&str, &[u8]) = if path == "/custom.acme" {
+                ("application/vnd.acme.report+bin", b"ACME-REPORT-v1")
+            } else {
+                (
+                    "image/png",
+                    &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00],
+                )
+            };
             let _ = write!(
                 stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 payload.len()
             );
             let _ = stream.write_all(payload);
@@ -1540,14 +1553,14 @@ fn mixed_crawl_invokes_content_type_extractor_plugin_only_once_for_authorized_ma
     let mut engine = engine(&env);
     let run_id = "mixed-plugin-crawl";
     let html_url = proving_ground.url(FILES, "/files");
-    let json_url = proving_ground.url(FILES, "/files/data.json");
+    let custom_url = format!("http://raw-image.test:{}/custom.acme", raw_addr.port());
     let zip_url = proving_ground.url(FILES, "/files/archive.zip");
     let png_url = format!("http://raw-image.test:{}/logo.png", raw_addr.port());
     let pdf_url = proving_ground.url(FILES, "/files/report.pdf");
     let label = json!({
         "settings": {
             "crawl": {
-                "content_types": ["text/html", "application/json", "application/zip", "image/png"]
+                "content_types": ["text/html", "application/vnd.acme.report+bin", "application/zip", "image/png"]
             }
         }
     });
@@ -1564,7 +1577,7 @@ fn mixed_crawl_invokes_content_type_extractor_plugin_only_once_for_authorized_ma
         run_id,
         &[
             json!({ "url": html_url, "label": "mixed" }),
-            json!({ "url": json_url, "label": "mixed" }),
+            json!({ "url": custom_url, "label": "mixed" }),
             json!({ "url": zip_url, "label": "mixed" }),
             json!({ "url": png_url, "label": "mixed" }),
             json!({ "url": pdf_url, "label": "mixed" }),
@@ -1577,7 +1590,7 @@ fn mixed_crawl_invokes_content_type_extractor_plugin_only_once_for_authorized_ma
                 .unwrap_or_default()
                 .to_owned();
             let page_id = handle["page_id"].clone();
-            if url.ends_with("/files/data.json") {
+            if url.ends_with("/custom.acme") {
                 // Call `page.formats` twice on the same page to verify single cached Plugin call.
                 let first = inside.call(
                     "page.formats",
@@ -1615,7 +1628,7 @@ fn mixed_crawl_invokes_content_type_extractor_plugin_only_once_for_authorized_ma
 
     assert_eq!(outcomes["/files"], json!(["succeeded", null, null, 1]));
     assert_eq!(
-        outcomes["/files/data.json"],
+        outcomes["/custom.acme"],
         json!(["succeeded", null, null, 1])
     );
     assert_eq!(
@@ -1635,10 +1648,10 @@ fn mixed_crawl_invokes_content_type_extractor_plugin_only_once_for_authorized_ma
         "{html_formats}"
     );
 
-    // JSON read by `json-ext` Plugin across two `page.formats` calls, DOM call refused.
-    let json_first = &seen[&json_url][0];
-    let json_second = &seen[&json_url][1];
-    let json_dom = &seen[&json_url][2];
+    // Custom MIME type read by `json-ext` Plugin across two `page.formats` calls, DOM call refused.
+    let json_first = &seen[&custom_url][0];
+    let json_second = &seen[&custom_url][1];
+    let json_dom = &seen[&custom_url][2];
     assert_eq!(
         json_first["result"]["markdown"], "# JSON Payload\n\nStructured JSON text",
         "{json_first}"
@@ -1819,13 +1832,19 @@ fn http_crawl_stages_csv_and_xml_feeds_into_declared_dataset_keeping_pages_intac
             &json!({ "page_id": handle["page_id"], "formats": { "markdown": true, "text": true } }),
         );
             page_formats_seen.insert(url.clone(), formats);
-            let _ = inside.call(
-                "dataset.push",
+            let pushed = inside.call(
+                "crawl_request.push",
                 &json!({
                     "run_id": run_id,
+                    "crawl_request_id": handle["crawl_request"]["id"],
+                    "lease_epoch": handle["lease_epoch"],
                     "dataset": "pages",
                     "records": [{ "url": url }]
                 }),
+            );
+            assert!(
+                pushed["result"].is_object(),
+                "crawl_request.push into pages failed: {pushed}"
             );
             json!({ "result": {} })
         },
@@ -1837,13 +1856,13 @@ fn http_crawl_stages_csv_and_xml_feeds_into_declared_dataset_keeping_pages_intac
 
     let pages_res = engine.call(
         "pages",
-        "dataset.records",
+        "dataset.page",
         &json!({ "run_id": run_id, "dataset": "pages" }),
         &mut |_| None,
     );
     let feed_res = engine.call(
         "feed_items",
-        "dataset.records",
+        "dataset.page",
         &json!({ "run_id": run_id, "dataset": "feed_items" }),
         &mut |_| None,
     );

@@ -423,6 +423,18 @@ export interface FoxhoundSettings {
      * `crawl.domain_order`.
      */
     readonly domainOrder?: "fewest_in_flight" | "round_robin";
+    /**
+     * The declared Dataset into which a crawl's Label stages one Record per logical CSV/TSV row or selected XML feed node for responses whose media type is a selected feed type: unset (`null`) by default, staging nothing. Never names `pages`, preserving the ordinary URL-keyed `pages` Dataset and parent observation. Each staged Record carries `parent_url`, `source_order`, `occurrence_index`, `fields`, and (for XML) `node_path`, committing atomically with its attempt.
+     *
+     * `crawl.feed_dataset`.
+     */
+    readonly feedDataset?: string | null;
+    /**
+     * Optional XML element name (such as `item`) or root-to-node path (such as `/catalog/products/product`) selecting which XML nodes stage Records into `crawl.feed_dataset`: unset (`null`) by default for automatic feed-item detection.
+     *
+     * `crawl.feed_node_selector`.
+     */
+    readonly feedNodeSelector?: string | null;
     readonly forwarding?: {
       /**
        * Byte limit for domain keys in Partitioned crawl forwarding errors.
@@ -2471,6 +2483,18 @@ export interface CrawlSettings {
      * `crawl.domain_order`.
      */
     readonly domainOrder?: "fewest_in_flight" | "round_robin";
+    /**
+     * The declared Dataset into which a crawl's Label stages one Record per logical CSV/TSV row or selected XML feed node for responses whose media type is a selected feed type: unset (`null`) by default, staging nothing. Never names `pages`, preserving the ordinary URL-keyed `pages` Dataset and parent observation. Each staged Record carries `parent_url`, `source_order`, `occurrence_index`, `fields`, and (for XML) `node_path`, committing atomically with its attempt.
+     *
+     * `crawl.feed_dataset`.
+     */
+    readonly feedDataset?: string | null;
+    /**
+     * Optional XML element name (such as `item`) or root-to-node path (such as `/catalog/products/product`) selecting which XML nodes stage Records into `crawl.feed_dataset`: unset (`null`) by default for automatic feed-item detection.
+     *
+     * `crawl.feed_node_selector`.
+     */
+    readonly feedNodeSelector?: string | null;
     readonly forwarding?: {
       /**
        * Byte limit for domain keys in Partitioned crawl forwarding errors.
@@ -4133,6 +4157,18 @@ export interface LabelSettings {
      * `crawl.content_types`.
      */
     readonly contentTypes?: readonly string[];
+    /**
+     * The declared Dataset into which a crawl's Label stages one Record per logical CSV/TSV row or selected XML feed node for responses whose media type is a selected feed type: unset (`null`) by default, staging nothing. Never names `pages`, preserving the ordinary URL-keyed `pages` Dataset and parent observation. Each staged Record carries `parent_url`, `source_order`, `occurrence_index`, `fields`, and (for XML) `node_path`, committing atomically with its attempt.
+     *
+     * `crawl.feed_dataset`.
+     */
+    readonly feedDataset?: string | null;
+    /**
+     * Optional XML element name (such as `item`) or root-to-node path (such as `/catalog/products/product`) selecting which XML nodes stage Records into `crawl.feed_dataset`: unset (`null`) by default for automatic feed-item detection.
+     *
+     * `crawl.feed_node_selector`.
+     */
+    readonly feedNodeSelector?: string | null;
     /**
      * Statuses whose responses go to the handler as they are: a redirect status listed here is not followed, and the handler gets the 3xx as its response. None by default.
      *

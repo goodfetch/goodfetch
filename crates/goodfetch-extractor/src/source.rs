@@ -25,8 +25,6 @@ use goodfetch_protocol::convert::{
 };
 use goodfetch_protocol::page::{FormatsRequest, Metadata, PageFormats};
 
-#[cfg(test)]
-pub(crate) use self::types::SUPPORTED_SOURCE_TYPES;
 pub(crate) use self::types::{
     SourceKind, SourceTypeSpec, is_supported_source_content_type, sniff_source_content_type,
     source_type_for_content_type, source_type_for_extension,
@@ -34,8 +32,6 @@ pub(crate) use self::types::{
 use self::types::{
     contains_binary_control_chars, refined_fence_language, reject_binary_payload_bytes,
 };
-#[cfg(test)]
-use crate::bounded_io::ExpansionLimits;
 use crate::bounded_io::{
     ExpansionBudget, decode_text_bytes_for, limit_exceeded_error, unreadable_document_error,
 };
@@ -98,21 +94,6 @@ pub(crate) struct ParsedSource {
     pub metadata: Metadata,
     /// Number of malicious links/references neutralized (Markdown).
     pub neutralized_references: usize,
-}
-
-/// Parses a Markdown, plain-text, or source-code document once, counting one
-/// [`Row::PageDocumentParses`] and zero [`Row::PageParses`].
-///
-/// Explicitly refuses unsupported MIME types and binary payloads, and decodes
-/// strictly via [`crate::bounded_io::decode_text_bytes_for`] (never guessing).
-#[cfg(test)]
-pub(crate) fn parse_source_document(
-    input: &SourceInput<'_>,
-    limits: ExpansionLimits,
-    work: &CountedWork,
-) -> Result<ParsedSource, ConvertError> {
-    let mut budget = ExpansionBudget::new(limits, input.bytes.len());
-    parse_source_document_with_budget(input, &mut budget, work)
 }
 
 /// Parses a Markdown, plain-text, or source-code document while honoring a

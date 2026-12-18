@@ -71,41 +71,35 @@ pub(super) async fn chosen_for_html(
     scopes: (&Values, Option<BuiltIn>),
     page: &Values,
 ) -> Result<(Option<String>, FormatsRequest, bool), CallError> {
-    let needs_main = asked.reads_main_content()
-        || resolve_needs_main(resolve)
-        || selection_needs_main(asked, selection);
-    let plugin = needs_main
-        .then(|| extractor::plugin(resolved, scopes, page))
-        .flatten();
-    let Some(name) = plugin else {
+    let Some(name) = candidate_plugin(asked, resolve, selection, resolved, scopes, page) else {
         return Ok((None, asked, false));
     };
     if !run.plugins.extractor_handles_html(&name).await {
         return Ok((None, asked, false));
     }
-    let raw = asked.html.map(HtmlFormat::kind) == Some(HtmlKind::Raw);
-    let read = cleaned_request(asked, &name)?;
-    Ok((Some(name), read, raw))
+    plan_plugin_read(asked, name)
 }
 
-#[cfg(test)]
-pub(super) fn chosen(
+fn candidate_plugin(
     asked: FormatsRequest,
     resolve: Option<&PassageRef>,
     selection: Option<&PassageSelection>,
     run: Option<&Resolved>,
     scopes: (&Values, Option<BuiltIn>),
     page: &Values,
-) -> Result<(Option<String>, FormatsRequest, bool), CallError> {
+) -> Option<String> {
     let needs_main = asked.reads_main_content()
         || resolve_needs_main(resolve)
         || selection_needs_main(asked, selection);
-    let plugin = needs_main
+    needs_main
         .then(|| extractor::plugin(run, scopes, page))
-        .flatten();
-    let Some(name) = plugin else {
-        return Ok((None, asked, false));
-    };
+        .flatten()
+}
+
+fn plan_plugin_read(
+    asked: FormatsRequest,
+    name: String,
+) -> Result<(Option<String>, FormatsRequest, bool), CallError> {
     let raw = asked.html.map(HtmlFormat::kind) == Some(HtmlKind::Raw);
     let read = cleaned_request(asked, &name)?;
     Ok((Some(name), read, raw))

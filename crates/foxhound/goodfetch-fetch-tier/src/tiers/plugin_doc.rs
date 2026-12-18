@@ -44,6 +44,7 @@ pub(in crate::tiers) struct SelectedPluginDoc {
     url: String,
     body: Bytes,
     run: Arc<BrowserRun>,
+    resolved: Arc<OnceCell<Result<Option<Installed>, CallError>>>,
     extracted: Arc<OnceCell<Result<ExtractContentResult, CallError>>>,
 }
 
@@ -76,6 +77,7 @@ impl SelectedPluginDoc {
             url: url.to_owned(),
             body: body.clone(),
             run: Arc::clone(run),
+            resolved: Arc::new(OnceCell::new()),
             extracted: Arc::new(OnceCell::new()),
         })
     }
@@ -88,13 +90,14 @@ impl SelectedPluginDoc {
             url: self.url.clone(),
             body,
             run: Arc::clone(&self.run),
+            resolved: Arc::new(OnceCell::new()),
             extracted: Arc::new(OnceCell::new()),
         }
     }
 
     /// Reads `request` from this selected non-HTML response via a confined
-    /// process Extractor Plugin, caching the single Plugin invocation across
-    /// repeated `page.formats` calls on the same page.
+    /// process Extractor Plugin, caching both Plugin resolution and the single
+    /// Plugin invocation across repeated `page.formats` calls on the same page.
     ///
     /// Returns `Ok(None)` when no Extractor Plugin is registered for
     /// `self.essence`, letting the caller fall back to the built-in document
@@ -112,7 +115,12 @@ impl SelectedPluginDoc {
         }
 
         let resolved = self.run.identity.settings().map(RunSettings::resolved);
-        let Some(installed) = self.resolve_plugin(resolved).await? else {
+        let Some(installed) = self
+            .resolved
+            .get_or_init(|| self.resolve_plugin(resolved))
+            .await
+            .clone()?
+        else {
             return Ok(None);
         };
         validate_plugin_page_formats(&self.essence, request, resolve, selection)?;
@@ -147,11 +155,12 @@ impl SelectedPluginDoc {
             Err(err)
                 if is_builtin_document_content_type(&self.essence)
                     && configured.is_some()
-                    && err
-                        .details()
-                        .and_then(|d| d.get("reason"))
-                        .and_then(|v| v.as_str())
-                        == Some("extractor_type_incompatible") =>
+                    && matches!(
+                        err.details()
+                            .and_then(|d| d.get("reason"))
+                            .and_then(|v| v.as_str()),
+                        Some("extractor_type_incompatible" | "extractor_type_absent")
+                    ) =>
             {
                 Ok(None)
             }

@@ -72,7 +72,21 @@ fn chosen_activates_plugin_for_empty_formats_with_selection_or_non_full_resolve(
     use goodfetch_protocol::page::{PassageRef, PassageSelection, RangeUnit};
     use goodfetch_protocol::settings::SettingsLayer;
 
-    use super::chosen;
+    use super::{candidate_plugin, plan_plugin_read};
+
+    fn chosen(
+        asked: FormatsRequest,
+        resolve: Option<&PassageRef>,
+        selection: Option<&PassageSelection>,
+        run: Option<&goodfetch_engine::settings::Resolved>,
+        scopes: (&Values, Option<goodfetch_extractor::BuiltIn>),
+        page: &Values,
+    ) -> Result<(Option<String>, FormatsRequest, bool), goodfetch_engine::CallError> {
+        let Some(name) = candidate_plugin(asked, resolve, selection, run, scopes, page) else {
+            return Ok((None, asked, false));
+        };
+        plan_plugin_read(asked, name)
+    }
 
     let Value::Object(map) = json!({ "content": { "extractor": "kettle" } }) else {
         unreachable!("JSON object");

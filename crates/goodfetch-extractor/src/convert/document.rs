@@ -118,25 +118,6 @@ impl ParsedDocument {
         }
     }
 
-    /// Returns the underlying [`ParsedPdf`] when this document is a PDF.
-    #[must_use]
-    pub fn as_pdf(&self) -> Option<&ParsedPdf> {
-        match &self.inner {
-            ParsedDocumentInner::Pdf(doc) => Some(doc),
-            _ => None,
-        }
-    }
-
-    /// Returns the underlying [`FeedDocument`] when this document is a CSV/TSV
-    /// or XML feed.
-    #[must_use]
-    pub fn as_feed(&self) -> Option<&FeedDocument> {
-        match &self.inner {
-            ParsedDocumentInner::Feed(doc) => Some(doc),
-            _ => None,
-        }
-    }
-
     fn into_dispatched_content(self) -> DispatchedContent {
         match self.inner {
             ParsedDocumentInner::Pdf(doc) => DispatchedContent {

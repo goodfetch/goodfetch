@@ -102,66 +102,6 @@ impl ArchiveFormat {
     }
 }
 
-/// Detects an archive format from declared MIME essence, filename extension,
-/// and leading magic bytes without allocating or reading beyond header probes.
-#[cfg(test)]
-pub(crate) fn detect_archive_format(
-    content_type: Option<&str>,
-    filename: Option<&str>,
-    bytes: &[u8],
-) -> Option<ArchiveFormat> {
-    if let Some(format) = content_type.and_then(ArchiveFormat::from_content_type) {
-        return Some(format);
-    }
-
-    if let Some(name) = filename {
-        let lower = name.to_ascii_lowercase();
-        if lower.ends_with(".tar.gz")
-            || std::path::Path::new(name)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("tgz"))
-        {
-            return Some(ArchiveFormat::TarGz);
-        }
-        if lower.ends_with(".tar.zst")
-            || std::path::Path::new(name)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("tzst"))
-        {
-            return Some(ArchiveFormat::TarZst);
-        }
-        if std::path::Path::new(name)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("tar"))
-        {
-            return Some(ArchiveFormat::Tar);
-        }
-        if std::path::Path::new(name)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
-        {
-            return Some(ArchiveFormat::Zip);
-        }
-    }
-
-    if bytes.starts_with(b"PK\x03\x04")
-        || bytes.starts_with(b"PK\x05\x06")
-        || bytes.starts_with(b"PK\x07\x08")
-    {
-        return Some(ArchiveFormat::Zip);
-    }
-    if bytes.starts_with(&[0x1F, 0x8B]) {
-        return Some(ArchiveFormat::TarGz);
-    }
-    if bytes.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
-        return Some(ArchiveFormat::TarZst);
-    }
-    if bytes.len() >= 263 && &bytes[257..262] == b"ustar" {
-        return Some(ArchiveFormat::Tar);
-    }
-    None
-}
-
 /// Typed reason an individual archive member was refused while preserving its
 /// position and sibling members.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -247,21 +187,6 @@ impl ArchiveMember {
         match &self.outcome {
             MemberOutcome::Extracted { bytes } => Some(bytes.as_slice()),
             MemberOutcome::Refused { .. } => None,
-        }
-    }
-
-    /// Returns whether this member was extracted cleanly.
-    #[cfg(test)]
-    pub(crate) const fn is_extracted(&self) -> bool {
-        matches!(self.outcome, MemberOutcome::Extracted { .. })
-    }
-
-    /// Returns the refusal reason if this member was refused.
-    #[cfg(test)]
-    pub(crate) const fn refusal_reason(&self) -> Option<MemberRefusalReason> {
-        match self.outcome {
-            MemberOutcome::Extracted { .. } => None,
-            MemberOutcome::Refused { reason, .. } => Some(reason),
         }
     }
 }
@@ -387,30 +312,6 @@ pub(crate) struct DispatchedArchive<T> {
     pub(crate) archive: ParsedArchive,
     /// Per-member dispatch results in exact `1..=N` member order.
     pub(crate) dispatched: Vec<T>,
-}
-
-/// Parses one archive container offline within `budget`, counting exactly one
-/// [`Row::PageDocumentParses`] and guarding nesting depth via
-/// [`ExpansionBudget::enter_depth`].
-///
-/// # Errors
-///
-/// Returns [`ConvertError::Invalid`] with [`ConvertInvalidReason::LimitExceeded`]
-/// when aggregate decompressed bytes, per-member size, expansion ratio, entry
-/// count, or container nesting depth exceeds `budget`, or
-/// [`ConvertInvalidReason::UnreadableDocument`] when the container framing
-/// itself is corrupt, truncated, or contains overlapping/duplicate raw ZIP
-/// central-directory entries.
-#[cfg(test)]
-pub(crate) fn parse_archive(
-    bytes: &[u8],
-    format: ArchiveFormat,
-    origin: &str,
-    budget: &mut ExpansionBudget,
-    work: &CountedWork,
-) -> Result<ParsedArchive, ConvertError> {
-    let mut depth_guard = budget.enter_depth()?;
-    parse_archive_within_depth(bytes, format, origin, &mut depth_guard, work)
 }
 
 /// Parses one archive container and invokes `on_member` for every member in
@@ -637,4 +538,4 @@ pub(crate) fn archive_page_formats(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -25,8 +25,6 @@ use goodfetch_protocol::convert::{
 use goodfetch_protocol::page::{FormatsRequest, Metadata, PageFormats, Table};
 
 use crate::bounded_io::ExpansionBudget;
-#[cfg(test)]
-use crate::bounded_io::ExpansionLimits;
 use crate::convert_error::ConvertError;
 use crate::doc_formats::{
     DocumentOutput, FamilyFormatPolicy, project_convert_result, project_page_formats,
@@ -73,17 +71,6 @@ impl WordFormat {
             _ => None,
         }
     }
-
-    /// Returns the canonical MIME type essence for this format.
-    #[cfg(test)]
-    pub(crate) const fn content_type(self) -> &'static str {
-        match self {
-            Self::Docx => DOCX_CONTENT_TYPE,
-            Self::Doc => DOC_CONTENT_TYPE,
-            Self::Odt => ODT_CONTENT_TYPE,
-            Self::Rtf => RTF_CONTENT_TYPE,
-        }
-    }
 }
 
 /// One extracted heading in document order.
@@ -123,29 +110,6 @@ pub(crate) struct ParsedWordDocument {
     pub(crate) text_status: DocumentTextStatus,
     /// Explicit omissions for skipped or unreadable positions.
     pub(crate) omissions: Vec<DocumentOmission>,
-}
-
-/// Parses a word-processing document once with a fresh [`ExpansionBudget`]
-/// derived from `limits`, counting one [`Row::PageDocumentParses`] and zero
-/// [`Row::PageParses`].
-#[cfg(test)]
-pub(crate) fn parse_word_document(
-    bytes: &[u8],
-    format: WordFormat,
-    limits: ExpansionLimits,
-    forced_encoding: Option<&'static Encoding>,
-    declared_charset: Option<&str>,
-    work: &CountedWork,
-) -> Result<ParsedWordDocument, ConvertError> {
-    let mut budget = ExpansionBudget::new(limits, bytes.len());
-    parse_word_document_with_budget(
-        bytes,
-        format,
-        &mut budget,
-        forced_encoding,
-        declared_charset,
-        work,
-    )
 }
 
 /// Parses a word-processing document while charging all container entries and

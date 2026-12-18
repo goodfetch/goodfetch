@@ -8,6 +8,7 @@ use super::fixtures::{
     biff_bof, biff_boundsheet, biff_eof, biff_label, biff_labelsst, biff_rec, build_xls_cfb,
     build_zip,
 };
+use super::{parse_spreadsheet_document, parse_spreadsheet_document_with_limits};
 use crate::bounded_io::ExpansionLimits;
 
 const CFB_MAGIC: &[u8; 8] = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1";

@@ -7,8 +7,71 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 use super::*;
-use crate::archive::{ArchiveFormat, detect_archive_format, parse_archive};
+use crate::archive::ArchiveFormat;
+use crate::archive::tests::{detect_archive_format, parse_archive};
 use crate::bounded_io::ExpansionLimits;
+
+const CFB_MAGIC: &[u8; 8] = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1";
+
+impl MailAttachment {
+    pub(super) const fn is_extracted(&self) -> bool {
+        matches!(self.outcome, AttachmentOutcome::Extracted { .. })
+    }
+
+    pub(super) const fn refusal_reason(&self) -> Option<AttachmentRefusalReason> {
+        match self.outcome {
+            AttachmentOutcome::Extracted { .. } => None,
+            AttachmentOutcome::Refused { reason, .. } => Some(reason),
+        }
+    }
+}
+
+pub(super) fn detect_mail_format(
+    content_type: Option<&str>,
+    filename: Option<&str>,
+    bytes: &[u8],
+) -> Option<MailFormat> {
+    if let Some(format) = content_type.and_then(MailFormat::from_content_type) {
+        return Some(format);
+    }
+    if let Some(name) = filename {
+        let ext = std::path::Path::new(name).extension();
+        if ext.is_some_and(|e| e.eq_ignore_ascii_case("eml")) {
+            return Some(MailFormat::Eml);
+        }
+        if ext.is_some_and(|e| e.eq_ignore_ascii_case("mbox")) {
+            return Some(MailFormat::Mbox);
+        }
+        if ext.is_some_and(|e| e.eq_ignore_ascii_case("msg"))
+            && (bytes.is_empty() || bytes.starts_with(CFB_MAGIC))
+        {
+            return Some(MailFormat::Msg);
+        }
+    }
+    if bytes.starts_with(b"From ") {
+        return Some(MailFormat::Mbox);
+    }
+    None
+}
+
+pub(super) fn parse_mail(
+    bytes: &[u8],
+    format: MailFormat,
+    origin: &str,
+    forced_encoding: Option<&'static Encoding>,
+    budget: &mut ExpansionBudget,
+    work: &CountedWork,
+) -> Result<ParsedMailbox, ConvertError> {
+    let mut depth_guard = budget.enter_depth()?;
+    parse_mail_within_depth(
+        bytes,
+        format,
+        origin,
+        forced_encoding,
+        &mut depth_guard,
+        work,
+    )
+}
 
 fn make_zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut cursor = Cursor::new(Vec::new());

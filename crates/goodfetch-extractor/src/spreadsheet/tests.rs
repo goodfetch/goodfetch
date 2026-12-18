@@ -18,6 +18,64 @@ use self::fixtures::{
 use super::*;
 use crate::bounded_io::ExpansionLimits;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum DocumentKind {
+    Workbook,
+    Presentation,
+}
+
+impl SpreadsheetFormat {
+    pub(super) const fn kind(self) -> DocumentKind {
+        match self {
+            Self::Xlsx | Self::Xls | Self::Ods => DocumentKind::Workbook,
+            Self::Pptx | Self::Odp => DocumentKind::Presentation,
+        }
+    }
+}
+
+pub(super) fn is_spreadsheet_content_type(essence: &str) -> bool {
+    SpreadsheetFormat::from_content_type(essence).is_some()
+}
+
+impl ParsedSpreadsheet {
+    pub(super) const fn format(&self) -> SpreadsheetFormat {
+        self.format
+    }
+
+    pub(super) fn sections(&self) -> &[ParsedSection] {
+        &self.sections
+    }
+
+    pub(super) fn metadata(&self) -> &Metadata {
+        &self.metadata
+    }
+}
+
+pub(super) fn parse_spreadsheet_document(
+    bytes: &[u8],
+    content_type: &str,
+    work: &CountedWork,
+) -> Result<ParsedSpreadsheet, ConvertError> {
+    parse_spreadsheet_document_with_limits(
+        bytes,
+        content_type,
+        ExpansionLimits::default(),
+        SheetLimits::default(),
+        work,
+    )
+}
+
+pub(super) fn parse_spreadsheet_document_with_limits(
+    bytes: &[u8],
+    content_type: &str,
+    expansion_limits: ExpansionLimits,
+    sheet_limits: SheetLimits,
+    work: &CountedWork,
+) -> Result<ParsedSpreadsheet, ConvertError> {
+    let mut budget = ExpansionBudget::new(expansion_limits, bytes.len());
+    parse_spreadsheet_document_with_budget(bytes, content_type, &mut budget, sheet_limits, work)
+}
+
 #[test]
 fn xlsx_preserves_sheet_order_empty_cells_cached_formulas_and_single_parse() {
     let bytes = sample_xlsx_bytes();

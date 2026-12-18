@@ -463,6 +463,8 @@ provider = "example"
 sample_pages = 4
 handle_statuses = [4]
 content_types = ["example"]
+feed_dataset = "example"
+feed_node_selector = "example"
 max_staged_enqueues = 4
 domain_keys = { "example.test" = "example" }
 domain_order = "fewest_in_flight"

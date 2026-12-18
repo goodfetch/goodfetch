@@ -10,8 +10,18 @@ use goodfetch_protocol::page::{
     Asked, FormatsRequest, HtmlFormat, HtmlKind, HtmlOptions, MarkdownFormat,
 };
 
+use super::types::SUPPORTED_SOURCE_TYPES;
 use super::*;
 use crate::bounded_io::ExpansionLimits;
+
+fn parse_source_document(
+    input: &SourceInput<'_>,
+    limits: ExpansionLimits,
+    work: &CountedWork,
+) -> Result<ParsedSource, ConvertError> {
+    let mut budget = ExpansionBudget::new(limits, input.bytes.len());
+    parse_source_document_with_budget(input, &mut budget, work)
+}
 
 #[test]
 fn declared_source_types_cover_markdown_plain_and_common_languages() {

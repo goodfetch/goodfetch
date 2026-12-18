@@ -14,9 +14,13 @@
 #                 compares, writing the table to the job's summary page and
 #                 the figures beside the JUnit files, which the results store
 #                 keeps for the drift check. Keeps the working tree clean during
-#                 `xtask perf run` so commit-cache persistence works, then
-#                 strips duplicate size-limit/protocol entries on `shard > 1`
-#                 so shard 1 remains authoritative.
+#                 `xtask perf run` so commit-cache persistence works. Non-aux
+#                 shards (`perf_shard != aux_shard`, where `aux_shard=2` for
+#                 `PERF_SHARDS >= 2` and `1` otherwise) set
+#                 `GOODFETCH_PERF_SKIP_AUX=1` so shard 2 (1 target:
+#                 `goodfetch-collie/startup`) remains sole owner of
+#                 `size-limit` (`brotli`) and `protocol` (`wire-bytes`)
+#                 preparation and measurement.
 set -euo pipefail
 
 part=${1:?usage: ci/release/perf.sh build|pull-request|run}
@@ -30,6 +34,20 @@ perf_shards=${PERF_SHARDS:-1}
 if ! [[ "$perf_shard" =~ ^[1-9][0-9]*$ && "$perf_shards" =~ ^[1-9][0-9]*$ ]] || ((perf_shard > perf_shards)); then
   echo "error: invalid PERF_SHARD=$perf_shard PERF_SHARDS=$perf_shards (expected 1 <= PERF_SHARD <= PERF_SHARDS)" >&2
   exit 2
+fi
+
+# Shard 2 (1 target: `goodfetch-collie/startup`) owns size-limit (`brotli`)
+# and protocol (`wire-bytes`) preparation and reporting when `PERF_SHARDS >= 2`
+# (shard 1 when `PERF_SHARDS == 1`), keeping heavy multi-crate shards (`1`,
+# `3`–`5`) focused on gungraun builds. Non-aux shards set
+# `GOODFETCH_PERF_SKIP_AUX=1`.
+if ((perf_shards >= 2)); then
+  aux_shard=2
+else
+  aux_shard=1
+fi
+if ((perf_shard != aux_shard)); then
+  export GOODFETCH_PERF_SKIP_AUX="${GOODFETCH_PERF_SKIP_AUX:-1}"
 fi
 
 empty_shard_marker="target/perf/empty-shard"
@@ -53,8 +71,8 @@ select_shard_targets() {
         if endswith("/heap") then 20 else 10 end;
       def crate_weight($crate; $ts):
         if $crate == "goodfetch-foxhound" then 400
+        elif $crate == "goodfetch-collie" then 300
         elif $crate == "goodfetch-frontier" then 101
-        elif $crate == "goodfetch-collie" then 100
         else ($ts | map(target_weight) | add // 0)
         end;
       ($targets | split(" ") | map(select(length > 0))) as $list
@@ -95,14 +113,14 @@ select_shard_targets() {
 
 case "$part" in
   build)
-    # Cap parallel rustc jobs during thin-LTO `[profile.bench]` compilation so
-    # peak RSS stays inside 16 GiB hosted runners.
-    export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
+    # Cap parallel rustc jobs during thin-LTO `[profile.bench]` compilation to 3
+    # (matching `ci/release/cell.sh` on 4-vCPU / 16 GiB hosted runners).
+    export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-3}"
     rm -f "$empty_shard_marker"
     selection=$(xtask affected --base HEAD^1 --head HEAD)
     all_targets=$(output_value bench-targets "$selection")
     shard_targets=$(select_shard_targets "$all_targets")
-    if ((perf_shard > 1)) && [[ -z "$shard_targets" ]]; then
+    if ((perf_shard != aux_shard)) && [[ -z "$shard_targets" ]]; then
       mkdir -p target/perf
       echo "shard ${perf_shard}/${perf_shards} has no assigned bench targets" >"$empty_shard_marker"
       echo "perf shard ${perf_shard}/${perf_shards}: no assigned bench targets; skipping build."
@@ -132,9 +150,9 @@ case "$part" in
       --summary "${GITHUB_STEP_SUMMARY:?the job sets GITHUB_STEP_SUMMARY}" || status=$?
     # Keep the checkout 100% clean during `xtask perf run` so `clean_head_commit`
     # persists HEAD commit cache entries, then strip duplicate size-limit
-    # (`brotli`) and protocol (`wire-bytes`) outputs on secondary shards so
-    # shard 1 remains authoritative in uploaded JUnit artifacts.
-    if ((perf_shard > 1)); then
+    # (`brotli`) and protocol (`wire-bytes`) outputs on non-aux shards so
+    # `aux_shard` remains authoritative in uploaded JUnit artifacts.
+    if ((perf_shard != aux_shard)); then
       if [[ -f target/junit/perf-figures.json ]]; then
         tmp_figures=$(mktemp target/junit/perf-figures.XXXXXX)
         jq '.figures |= map(select(.figure != "brotli" and .figure != "wire-bytes"))' \

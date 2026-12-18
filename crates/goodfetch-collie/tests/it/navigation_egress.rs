@@ -2067,14 +2067,16 @@ mod linux {
     /// lookup and `rebound` on its next two lookups (repeating `rebound` so a
     /// background lookup after the first navigation cannot wrap the fixture
     /// back to `public` before the second navigation). When `rebound` is IPv6,
-    /// `nx` separates the two turns so the first lookup yields only `public`
-    /// and the next yield only `rebound`.
+    /// a single `nx` separates the two turns: `proving-ground` filters entries
+    /// per family while sharing `nx` across both, so `A` cycles `[first, nx]`
+    /// and `AAAA` cycles `[nx, second, second]` — yielding only `public` on
+    /// turn 0 and including `rebound` on turns 1 and 2.
     fn alternating_name(public: Ipv4Addr, rebound: IpAddr) -> String {
         let first = dns_label(IpAddr::V4(public));
         let second = dns_label(rebound);
         match rebound {
             IpAddr::V4(_) => format!("{first}.{second}.{second}.alternating.dns.test"),
-            IpAddr::V6(_) => format!("{first}.nx.nx.{second}.{second}.alternating.dns.test"),
+            IpAddr::V6(_) => format!("{first}.nx.{second}.{second}.alternating.dns.test"),
         }
     }
 

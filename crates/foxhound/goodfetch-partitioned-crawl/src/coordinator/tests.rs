@@ -3448,3 +3448,146 @@ fn partitioned_records_stream_is_credit_bounded_and_reauthorizes_after_pause() {
         assert!(matches!(served, DaemonEnd::Stopped), "{served:?}");
     });
 }
+
+/// `goodfetch-partitioned-crawl`'s contribution registers a synchronous
+/// local-coordinator predicate on `EngineContext` that returns `true` for
+/// known Partitioned crawl IDs and `false` for individual Partition Run IDs
+/// and unrelated Run IDs (ADRs 0054, 0055 and 0087).
+#[tokio::test]
+async fn contribution_registers_local_run_coordinator_for_known_partitioned_crawls_only() {
+    use goodfetch_engine::clock::Clock;
+    use goodfetch_engine::entropy::Entropy;
+    use goodfetch_engine::home::{Home, RunStateLocation};
+    use goodfetch_engine::politeness::PolitenessOptions;
+    use goodfetch_engine::run_state::RunStateOptions;
+    use goodfetch_engine::secrets::Keychain;
+    use goodfetch_engine::tasks::BlockingPolicy;
+    use goodfetch_engine::transport::{self, Network};
+    use goodfetch_engine::{
+        CallContext, Channel, Composition, Contribution, Dependencies, Engine, Handler, Identity,
+    };
+    use goodfetch_memory_site::{MemorySite, Page};
+    use goodfetch_protocol::catalog::{
+        Operation, OperationClass, OperationKind, Product, Reach, Stability, schema_of,
+    };
+    use goodfetch_protocol::connection::ProductVersion;
+    use goodfetch_sink::Sinks;
+    use goodfetch_test_support::TestEnv;
+
+    use super::handoff_tests::{connect_and_hello, send_rpc};
+    use super::*;
+
+    static CHECK_COORDINATED: Operation = Operation {
+        name: "test.check_coordinated",
+        description: "checks EngineContext::is_coordinated_locally for a run_id",
+        class: OperationClass::Read,
+        kind: OperationKind::RoundTrip,
+        reach: Reach::AllSurfaces,
+        params: schema_of::<Value>,
+        result: schema_of::<Value>,
+        events: &[],
+        cancellable: false,
+        input: None,
+        bound: None,
+        stability: Stability::Experimental,
+        deprecated: None,
+        arrived_in: goodfetch_protocol::catalog::PROTOCOL_VERSION,
+    };
+
+    let env = TestEnv::new();
+    let site = MemorySite::new(|_url: &goodfetch_frontier::Url| {
+        Page::html("<html><body>ok</body></html>")
+    });
+    let runtime = CrawlRuntime::new(site.tiers(), Sinks::new());
+    let state = Arc::new(State::new(runtime));
+
+    let crawl_id = RunId::parse("pc-known").unwrap();
+    let partition_run_id = RunId::parse("pc-known-p0").unwrap();
+    let unknown_id = RunId::parse("single-run").unwrap();
+    state.cache_record(PartitionedCrawlRecord {
+        crawl_id: crawl_id.clone(),
+        map: PartitionMap::new(
+            1,
+            vec![PartitionSlot {
+                partition: 0,
+                member: "lead".to_owned(),
+                run_id: partition_run_id.clone(),
+                peer_address: "127.0.0.1:9671".to_owned(),
+            }],
+        ),
+        created_at: 100,
+        start_token: None,
+        domain_keys: BTreeMap::new(),
+        report_domain_bytes: None,
+        start_params: None,
+        known_domains: BTreeSet::new(),
+        departed: Vec::new(),
+        incomplete_forwards: Vec::new(),
+        forwarding_settlements: Vec::new(),
+        report_budget_revision: 0,
+    });
+
+    let composition = Composition::default()
+        .with(goodfetch_engine::contribution())
+        .with(contribution_for_state(&state))
+        .with(
+            Contribution::new("test-check-coordinated").with_handler(Handler::new(
+                &CHECK_COORDINATED,
+                |params: Value, context: CallContext| async move {
+                    let raw = params["run_id"].as_str().unwrap();
+                    let run_id = RunId::parse(raw).unwrap();
+                    Ok(json!({
+                        "coordinated": context.engine().is_coordinated_locally(&run_id),
+                    }))
+                },
+            )),
+        );
+    let identity = Identity {
+        product: Product::Foxhound,
+        product_version: ProductVersion::parse("0.1.0").unwrap(),
+        channel: Channel::CratesIo,
+    };
+    let engine = Engine::new(identity, &composition).unwrap();
+    let dependencies = Dependencies {
+        home: Home::new(env.home().to_path_buf()),
+        clock: Clock::paused(env.start_time()),
+        entropy: Entropy::seeded(env.seed()),
+        blocking: BlockingPolicy::Inline,
+        run_state_location: RunStateLocation::default(),
+        run_state: RunStateOptions::default(),
+        politeness: PolitenessOptions::default(),
+        environment: BTreeMap::new(),
+        keychain: Keychain::absent(),
+    };
+
+    let (network, dialer) = transport::in_memory();
+    let driver = async move {
+        let (mut writer, mut lines) = connect_and_hello(dialer).await;
+        for (id, run_id, expected) in [
+            ("1", &crawl_id, true),
+            ("2", &partition_run_id, false),
+            ("3", &unknown_id, false),
+        ] {
+            let reply = send_rpc(
+                &mut writer,
+                &mut lines,
+                id,
+                CHECK_COORDINATED.name,
+                json!({ "run_id": run_id.as_str() }),
+            )
+            .await;
+            assert_eq!(
+                reply["result"]["coordinated"].as_bool(),
+                Some(expected),
+                "unexpected is_coordinated_locally for `{run_id}`: {reply}"
+            );
+        }
+        drop((writer, lines));
+    };
+
+    let (served, ()) = tokio::join!(
+        engine.run_attached(Network::InMemory(network), dependencies),
+        driver
+    );
+    assert!(served.is_ok(), "{served:?}");
+}

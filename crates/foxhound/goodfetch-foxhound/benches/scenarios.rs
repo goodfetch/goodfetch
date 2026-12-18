@@ -2166,7 +2166,10 @@ fn dependencies(
     Dependencies {
         environment: std::collections::BTreeMap::new(),
         keychain: goodfetch_engine::secrets::Keychain::absent(),
-        home: Home::new(home.to_owned()),
+        // Point at an empty explicit `GOODFETCH_BROWSERS_PATH` so in-memory
+        // `FetchTiers::serving` runs never probe a host distribution Chromium
+        // when no scripted browser seam is attached.
+        home: Home::new(home.to_owned()).with_browsers_path(Some(home.join("no-browser"))),
         clock: Clock::paused(start),
         entropy: Entropy::seeded(seed),
         blocking: BlockingPolicy::Inline,

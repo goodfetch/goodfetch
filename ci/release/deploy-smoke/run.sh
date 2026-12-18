@@ -48,7 +48,7 @@ cleanup() {
     kill "$pg_pid" 2>/dev/null || true
     wait "$pg_pid" 2>/dev/null || true
   fi
-  rm -rf "$scratch"
+  rm -rf "$scratch" 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -297,11 +297,15 @@ upstream = true
 address = "0.0.0.0:8081"
 EOF
   chmod 644 "$policy"
+  local cloud_run_home="$scratch/cloud-run-${product}-home"
+  mkdir -p "$cloud_run_home/${major_folder}"
+  chmod 0777 "$cloud_run_home" "$cloud_run_home/${major_folder}"
   local k_service="goodfetch-${product}-smoke"
   local k_revision="goodfetch-${product}-smoke-00001"
   local cid
   cid=$(docker run -d \
     --network host \
+    -v "${cloud_run_home}:/home/goodfetch/.goodfetch" \
     -v "${policy}:/home/goodfetch/.goodfetch/${major_folder}/operator-policy.toml:ro" \
     -e PORT=8080 \
     -e "K_SERVICE=${k_service}" \

@@ -24,13 +24,56 @@ source "$here/host.sh"
 }
 export CARGO_NET_OFFLINE=true UV_OFFLINE=1 npm_config_offline=true
 
+pid_file=""
+sudo_pid=""
+
+forward_signal() {
+  local sig=$1
+  local child_pid=""
+  local waited=0
+  trap '' INT TERM HUP
+  while [[ -n "$pid_file" && ! -s "$pid_file" && -n "$sudo_pid" && -d "/proc/$sudo_pid" ]] && ((waited < 20)); do
+    sleep 0.05
+    waited=$((waited + 1))
+  done
+  if [[ -n "$pid_file" && -s "$pid_file" ]]; then
+    child_pid=$(<"$pid_file")
+  fi
+  if [[ -n "$child_pid" ]]; then
+    kill "-$sig" -- "-$child_pid" 2>/dev/null || kill "-$sig" "$child_pid" 2>/dev/null || true
+    waited=0
+    while (kill -0 -- "-$child_pid" 2>/dev/null || kill -0 "$child_pid" 2>/dev/null) && ((waited < 50)); do
+      sleep 0.1
+      waited=$((waited + 1))
+    done
+    if kill -0 -- "-$child_pid" 2>/dev/null || kill -0 "$child_pid" 2>/dev/null; then
+      kill -KILL -- "-$child_pid" 2>/dev/null || kill -KILL "$child_pid" 2>/dev/null || true
+    fi
+  fi
+  if [[ -n "$sudo_pid" ]]; then
+    wait "$sudo_pid" 2>/dev/null || true
+  fi
+  if [[ -n "$pid_file" ]]; then
+    rm -f "$pid_file"
+  fi
+  case "$sig" in
+    INT) exit 130 ;;
+    TERM) exit 143 ;;
+    HUP) exit 129 ;;
+    *) exit 143 ;;
+  esac
+}
+
 backend=$(deny_backend)
 case "$backend" in
   namespace)
+    uid=$(id -u)
+    gid=$(id -g)
     env_args=(
       "PATH=$PATH"
       "USER=$(id -un)"
       "LOGNAME=$(id -un)"
+      "GOODFETCH_EGRESS_NETNS=1"
     )
     if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
       env_args+=("XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR")
@@ -38,8 +81,50 @@ case "$backend" in
     if [[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]]; then
       env_args+=("DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS")
     fi
-    exec sudo --preserve-env ip netns exec "$NAMESPACE" \
-      setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups -- env "${env_args[@]}" "$@"
+    # Keep this runner-owned shell as the step's direct child rather than
+    # `exec sudo` (whose UID 0 causes EPERM when GitHub Actions Runner.Worker
+    # sends SIGINT/SIGTERM on timeout or cancellation). Use `nsenter --net` plus
+    # a private mount namespace for `/etc/netns/$NAMESPACE/*` instead of
+    # `ip netns exec`, which detaches `/sys/fs/cgroup` and marks `/` MS_SLAVE.
+    pid_file=$(mktemp "${TMPDIR:-/tmp}/goodfetch-under-deny.XXXXXX")
+    trap 'rm -f "$pid_file"' EXIT
+    trap 'forward_signal INT' INT
+    trap 'forward_signal TERM' TERM
+    trap 'forward_signal HUP' HUP
+
+    IFS= read -r -d '' mount_etc_script <<'EOF' || true
+ns=$1
+shift
+if [ -d "/etc/netns/$ns" ]; then
+  for src in "/etc/netns/$ns"/*; do
+    [ -f "$src" ] || continue
+    name=${src##*/}
+    if [ -e "/etc/$name" ]; then
+      mount --bind "$src" "/etc/$name"
+    fi
+  done
+fi
+exec "$@"
+EOF
+    IFS= read -r -d '' record_pid_script <<'EOF' || true
+pid_file=$1
+shift
+printf "%s\n" "$$" >"$pid_file"
+exec "$@"
+EOF
+
+    sudo --preserve-env \
+      nsenter --net="/var/run/netns/$NAMESPACE" -- \
+      unshare --mount --propagation private -- \
+      sh -c "$mount_etc_script" _ "$NAMESPACE" \
+      setpriv --reuid="$uid" --regid="$gid" --init-groups -- \
+      setsid --wait -- \
+      sh -c "$record_pid_script" _ "$pid_file" \
+      env "${env_args[@]}" "$@" <&0 &
+    sudo_pid=$!
+    rc=0
+    wait "$sudo_pid" || rc=$?
+    exit "$rc"
     ;;
   windows) exec "$@" ;;
   vm)

@@ -237,7 +237,10 @@ case "$part" in
       elif [[ -n "${NUMBER_OF_PROCESSORS:-}" ]]; then
         cpus=$NUMBER_OF_PROCESSORS
       fi
-      if [[ "$target" == *-linux-musl ]] || ((cpus <= 2)); then
+      # Cap `*-linux-musl` (16 GiB thin-LTO RSS) and `aarch64-apple-darwin`
+      # (7 GiB `macos-15` swap-thrash prevention; `codegen-units=16` still
+      # saturates all 3 cores) at 2 parallel Cargo jobs.
+      if [[ "$target" == *-linux-musl || "$target" == aarch64-apple-darwin ]] || ((cpus <= 2)); then
         ci_build_jobs=2
       else
         ci_build_jobs=3
@@ -249,10 +252,12 @@ case "$part" in
     # Only the top-level `ci` executables in `target/$target/ci/` are read by
     # `size` and `rss`. Preserve `target/$target/ci/deps` `.rlib`s (plus
     # `build` and `.fingerprint`) for `Swatinem/rust-cache` whenever at least
-    # 20 GiB remain free, stripping only duplicate executables and `.dSYM`
-    # bundles; fall back to full `ci` cleanup when disk headroom is tight.
+    # 45 GiB remain free (enough headroom for `Test: Rust` to unpack
+    # `tests.tar.zst` into `/tmp` alongside transient test outputs), stripping
+    # only duplicate executables and `.dSYM` bundles; fall back to full `ci`
+    # cleanup when disk headroom is tight.
     free_gib=$(df -Pk "$root/target" 2>/dev/null | awk 'NR == 2 { printf "%d", int($4 / 1048576) }')
-    if [[ -n "$free_gib" ]] && ((free_gib >= 20)); then
+    if [[ -n "$free_gib" ]] && ((free_gib >= 45)); then
       if [[ -d "target/$target/ci/deps" ]]; then
         find "target/$target/ci/deps" -maxdepth 1 -type f \
           ! -name '*.rlib' ! -name '*.rmeta' ! -name '*.a' ! -name '*.so' \

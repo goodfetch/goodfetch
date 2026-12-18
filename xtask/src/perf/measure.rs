@@ -62,6 +62,9 @@ pub(crate) const OUT: &str = "target/perf";
 const JUNIT: &str = "target/junit";
 /// The size-limit configuration whose presence turns size-limit on.
 const SIZE_LIMIT_CONFIG: &str = ".size-limit.json";
+/// `package.json` script that builds gitignored `size-limit` inputs before
+/// egress deny.
+const SIZE_LIMIT_PREPARE_SCRIPT: &str = "size-limit:prepare";
 /// The base's target folder, inside the workspace's.
 pub(crate) const BASE_TARGET: &str = "perf-base";
 /// The base's worktree, relative to the repository.
@@ -86,6 +89,9 @@ const PERF_JOBS_ENV: &str = "GOODFETCH_PERF_JOBS";
 /// Environment variable enabling cache shadow verification (`1` measures on
 /// cache hit and fails loudly on `> 0.5%` diff).
 const CACHE_SHADOW_ENV: &str = "GOODFETCH_PERF_CACHE_SHADOW";
+/// Environment variable skipping auxiliary (`size-limit` and `protocol`)
+/// preparation and measurement on secondary perf shards (`1`, `true`, `yes`).
+const SKIP_AUX_ENV: &str = "GOODFETCH_PERF_SKIP_AUX";
 /// Environment variable cleared on every `xtask perf` Cargo command so
 /// Callgrind symbol-naming builds never leak into `perf` runs.
 const CALLGRIND_NAMES_ENV: &str = "GOODFETCH_CALLGRIND_NAMES";
@@ -260,19 +266,33 @@ fn perf_jobs() -> Result<usize> {
     Ok(perf_jobs_budget()?.cores)
 }
 
-/// Whether `GOODFETCH_PERF_CACHE_SHADOW=1` shadow verification is enabled.
-fn cache_shadow_enabled() -> Result<bool> {
-    match std::env::var(CACHE_SHADOW_ENV) {
-        Ok(raw) => match raw.trim() {
-            "" | "0" | "false" | "no" => Ok(false),
-            "1" | "true" | "yes" => Ok(true),
-            other => bail!("{CACHE_SHADOW_ENV} must be 0 or 1, got `{other}`"),
-        },
+fn parse_bool_env_value(name: &str, value: Option<&str>) -> Result<bool> {
+    match value.map(str::trim) {
+        None | Some("" | "0" | "false" | "no") => Ok(false),
+        Some("1" | "true" | "yes") => Ok(true),
+        Some(other) => bail!("{name} must be 0 or 1, got `{other}`"),
+    }
+}
+
+fn parse_bool_env(name: &str) -> Result<bool> {
+    match std::env::var(name) {
+        Ok(raw) => parse_bool_env_value(name, Some(&raw)),
         Err(std::env::VarError::NotPresent) => Ok(false),
         Err(std::env::VarError::NotUnicode(_)) => {
-            bail!("{CACHE_SHADOW_ENV} is not valid UTF-8")
+            bail!("{name} is not valid UTF-8")
         }
     }
+}
+
+/// Whether `GOODFETCH_PERF_CACHE_SHADOW=1` shadow verification is enabled.
+fn cache_shadow_enabled() -> Result<bool> {
+    parse_bool_env(CACHE_SHADOW_ENV)
+}
+
+/// Whether `GOODFETCH_PERF_SKIP_AUX=1` skips auxiliary (`size-limit` and
+/// `protocol`) preparation and measurement.
+fn skip_aux_enabled() -> Result<bool> {
+    parse_bool_env(SKIP_AUX_ENV)
 }
 
 /// Resolves `base` against optional gate `records`, walking back to `perf.base`
@@ -294,6 +314,7 @@ pub(crate) fn build(cargo: &OsStr, root: &Path, options: &BuildOptions<'_>) -> R
     let budget = perf_jobs_budget()?;
     let granted_cores = budget.cores;
     let shadow = cache_shadow_enabled()?;
+    let skip_aux = skip_aux_enabled()?;
     let commit = resolve_perf_base(root, options.base, options.records)?;
     let head_commit = git::commit(root, "HEAD").context("resolving HEAD commit for perf plan")?;
     let targets = options.targets;
@@ -339,6 +360,7 @@ pub(crate) fn build(cargo: &OsStr, root: &Path, options: &BuildOptions<'_>) -> R
             budget,
             mem_available_gib,
             shadow,
+            skip_aux,
         )?
     } else {
         build_trees_serial(
@@ -353,8 +375,24 @@ pub(crate) fn build(cargo: &OsStr, root: &Path, options: &BuildOptions<'_>) -> R
             &fingerprint,
             budget,
             shadow,
+            skip_aux,
         )?
     };
+
+    if !skip_aux {
+        let head_xtask = std::env::var_os("GOODFETCH_XTASK_BIN")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::current_exe().ok());
+        prepare_size_limit_trees_with(
+            OsStr::new("pnpm"),
+            root,
+            &tree,
+            reference.as_ref(),
+            &target_directory,
+            head_xtask.as_deref(),
+        )?;
+    }
 
     let head_executable_hashes =
         hash_head_executables_from_messages(&head_packages, root, targets, &head_stdout)?;
@@ -522,6 +560,7 @@ fn build_trees_serial(
     fingerprint: &HostFingerprint,
     budget: PerfJobsBudget,
     shadow: bool,
+    skip_aux: bool,
 ) -> Result<(Option<Reference>, Vec<u8>)> {
     let never_cancel = AtomicBool::new(false);
     let caller_cargo_build_jobs = std::env::var("CARGO_BUILD_JOBS").ok();
@@ -562,6 +601,7 @@ fn build_trees_serial(
         cache_path,
         fingerprint,
         shadow,
+        skip_aux,
     )?;
     if !prepared.cached {
         build_side(
@@ -600,6 +640,7 @@ fn build_trees_parallel(
     budget: PerfJobsBudget,
     mem_available_gib: Option<u64>,
     shadow: bool,
+    skip_aux: bool,
 ) -> Result<(Option<Reference>, Vec<u8>)> {
     let prepared_ref = ref_commit
         .map(|commit| {
@@ -611,6 +652,7 @@ fn build_trees_parallel(
                 cache_path,
                 fingerprint,
                 shadow,
+                skip_aux,
             )
         })
         .transpose()?;
@@ -802,8 +844,24 @@ fn first_root_build_error(results: Vec<Result<()>>) -> Result<()> {
     Ok(())
 }
 
+/// Returns `true` when auxiliary reports (`size-limit` / `protocol`) are
+/// enabled (`!skip_aux`), HEAD expects at least one of them, and the cached
+/// `TreePosition::Reference` entry omits it (for example because an earlier
+/// shard ran with `GOODFETCH_PERF_SKIP_AUX=1`).
+fn reference_cache_missing_aux(root: &Path, entry: &CacheEntry, skip_aux: bool) -> bool {
+    if skip_aux {
+        return false;
+    }
+    (root.join(SIZE_LIMIT_CONFIG).is_file() && entry.size_json.is_none())
+        || (protocol::has_snapshots(root) && entry.protocol_json.is_none())
+}
+
 /// Checks the host-local reference cache and, on miss (or in shadow mode),
 /// checks out `reference_tree` and resolves its present/absent targets.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "checks reference cache against host fingerprint, shadow, and auxiliary report flags"
+)]
 fn check_reference_cache(
     cargo: &OsStr,
     root: &Path,
@@ -812,10 +870,11 @@ fn check_reference_cache(
     cache_path: &Path,
     fingerprint: &HostFingerprint,
     shadow: bool,
+    skip_aux: bool,
 ) -> Result<Reference> {
     let short = &ref_commit[..ref_commit.len().min(9)];
     match reference_cache::lookup(cache_path, ref_commit, targets, fingerprint) {
-        Lookup::Hit(entry) if !shadow => {
+        Lookup::Hit(entry) if !shadow && !reference_cache_missing_aux(root, &entry, skip_aux) => {
             output::error(&format!(
                 "drift.reference: reusing host-local cache {} for {short} ({})",
                 cache_path.display(),
@@ -827,6 +886,11 @@ fn check_reference_cache(
                 absent_targets: BTreeSet::new(),
                 cached: true,
             });
+        }
+        Lookup::Hit(_) if !shadow => {
+            output::error(&format!(
+                "drift.reference: cached entry for {short} is missing auxiliary reports (size-limit/protocol); building reference {short}"
+            ));
         }
         Lookup::Hit(_) => {
             output::error(&format!(
@@ -1132,6 +1196,27 @@ fn build_batches(
     cancel: &AtomicBool,
     capture_json: bool,
 ) -> Result<Vec<u8>> {
+    // Build production-only startup executables FIRST in the shared
+    // `target_directory` (Cargo resolver 3 guarantees zero `[dev-dependencies]`
+    // unification on `cargo build --bin`) and snapshot each binary into
+    // `<target_directory>/perf-startup-isolated/release/<bin>` before
+    // `cargo bench --no-run` runs so all compiled dependencies are reused while
+    // keeping #4437's isolation contract intact.
+    for (spec, label, mut command) in
+        cargo_startup_binary_builds(cargo, folder, target_directory, targets)
+    {
+        if let Some(jobs) = cargo_build_jobs {
+            command.env("CARGO_BUILD_JOBS", jobs.to_string());
+        }
+        let _ = run_side_command(
+            side,
+            &mut command,
+            &format!("building the {side}'s {label}"),
+            cancel,
+            false,
+        )?;
+        spec.copy_to_isolated(target_directory)?;
+    }
     let mut captured = Vec::new();
     for (label, mut command) in
         cargo_bench_batches(cargo, folder, target_directory, targets, capture_json)
@@ -1147,20 +1232,6 @@ fn build_batches(
             capture_json,
         )?;
         captured.extend_from_slice(&chunk);
-    }
-    for (label, mut command) in
-        cargo_startup_binary_builds(cargo, folder, target_directory, targets)
-    {
-        if let Some(jobs) = cargo_build_jobs {
-            command.env("CARGO_BUILD_JOBS", jobs.to_string());
-        }
-        let _ = run_side_command(
-            side,
-            &mut command,
-            &format!("building the {side}'s {label}"),
-            cancel,
-            false,
-        )?;
     }
     Ok(captured)
 }
@@ -1320,6 +1391,7 @@ fn verify_plan_head_commit(root: &Path, plan: &Plan) -> Result<()> {
 pub(crate) fn run(cargo: &OsStr, root: &Path, options: &RunOptions<'_>) -> Result<Reports> {
     let budget = perf_jobs()?;
     let shadow = cache_shadow_enabled()?;
+    let skip_aux = skip_aux_enabled()?;
     let out = out(root);
     let (plan, cache_path, fingerprint) = load_run_plan(root, &out, options)?;
     verify_plan_head_commit(root, &plan)?;
@@ -1340,6 +1412,7 @@ pub(crate) fn run(cargo: &OsStr, root: &Path, options: &RunOptions<'_>) -> Resul
         &fingerprint,
         budget,
         shadow,
+        skip_aux,
         &gungraun_root,
         &parts_dir,
     )?;
@@ -1370,13 +1443,7 @@ pub(crate) fn run(cargo: &OsStr, root: &Path, options: &RunOptions<'_>) -> Resul
     }
 
     let (base_report, head_report, reference_report) = write_side_reports(&out, &plan, &prepared)?;
-
-    // Check worktree cleanliness for base and reference cache persistence.
-    let base_is_clean = is_clean_tree_at(&tree, &plan.base);
-    let ref_is_clean = plan
-        .reference
-        .as_ref()
-        .is_some_and(|r| !r.cached && is_clean_tree_at(&reference_tree(root), &r.commit));
+    let (base_is_clean, ref_is_clean) = side_tree_cleanliness(root, &tree, &plan);
 
     let admission = admit(
         cargo,
@@ -1396,6 +1463,7 @@ pub(crate) fn run(cargo: &OsStr, root: &Path, options: &RunOptions<'_>) -> Resul
         &plan,
         prepared.cached_reference_entry.as_deref(),
         options.size_limit,
+        skip_aux,
     )?;
     persist_cache_entries(
         &cache_path,
@@ -1410,7 +1478,8 @@ pub(crate) fn run(cargo: &OsStr, root: &Path, options: &RunOptions<'_>) -> Resul
         ref_aux.size.as_deref(),
         ref_aux.protocol.as_deref(),
     )?;
-    let head_base_aux = measure_head_base_aux_reports(root, &tree, &out, options.size_limit)?;
+    let head_base_aux =
+        measure_head_base_aux_reports_if_enabled(root, &tree, &out, options.size_limit, skip_aux)?;
     copy_reports(root)?;
     remove_reference_tree(root)?;
     Ok(build_reports(
@@ -1433,9 +1502,19 @@ struct GungraunReportPaths<'a> {
     reference: Option<&'a Path>,
 }
 
+#[derive(Default)]
 struct ReferenceAuxReports {
     size: Option<PathBuf>,
     protocol: Option<PathBuf>,
+}
+
+fn side_tree_cleanliness(root: &Path, tree: &Path, plan: &Plan) -> (bool, bool) {
+    let base_is_clean = is_clean_tree_at(tree, &plan.base);
+    let ref_is_clean = plan
+        .reference
+        .as_ref()
+        .is_some_and(|r| !r.cached && is_clean_tree_at(&reference_tree(root), &r.commit));
+    (base_is_clean, ref_is_clean)
 }
 
 fn build_reports(
@@ -1532,6 +1611,7 @@ fn prepare_pool_run(
     fingerprint: &HostFingerprint,
     budget: usize,
     shadow: bool,
+    skip_aux: bool,
     gungraun_root: &Path,
     parts_dir: &Path,
 ) -> Result<PreparedRun> {
@@ -1578,6 +1658,7 @@ fn prepare_pool_run(
         fingerprint,
         budget,
         shadow,
+        skip_aux,
         gungraun_root,
         parts_dir,
         &mut prepared,
@@ -1770,6 +1851,7 @@ fn plan_reference_jobs(
     fingerprint: &HostFingerprint,
     budget: usize,
     shadow: bool,
+    skip_aux: bool,
     gungraun_root: &Path,
     parts_dir: &Path,
     prepared: &mut PreparedRun,
@@ -1784,7 +1866,10 @@ fn plan_reference_jobs(
             &reference.targets,
             fingerprint,
         ) {
-            Lookup::Hit(entry) => entry,
+            Lookup::Hit(entry) if !reference_cache_missing_aux(root, &entry, skip_aux) => entry,
+            Lookup::Hit(_) => bail!(
+                "drift.reference cache is missing auxiliary reports (size-limit/protocol) for `xtask perf run` with auxiliary checks enabled; rerun `xtask perf build` without `GOODFETCH_PERF_SKIP_AUX=1`"
+            ),
             Lookup::Miss(reason) => bail!(
                 "drift.reference cache invalidated between `xtask perf build` and `xtask perf run` ({reason}); rerun `xtask perf build`"
             ),
@@ -1922,7 +2007,11 @@ fn resolve_reference_aux_reports(
     plan: &Plan,
     cached_entry: Option<&CacheEntry>,
     size_limit: BundleRunner,
+    skip_aux: bool,
 ) -> Result<ReferenceAuxReports> {
+    if skip_aux {
+        return Ok(ReferenceAuxReports::default());
+    }
     if let Some(entry) = cached_entry {
         let size_ref = entry
             .size_json
@@ -2071,6 +2160,181 @@ type AuxReports = (
     Option<PathBuf>,
     Option<PathBuf>,
 );
+
+/// One checked-out tree whose gitignored `size-limit` inputs must be prepared
+/// during `xtask perf build` (before egress deny).
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct SizeLimitPrepTarget {
+    side: &'static str,
+    tree: PathBuf,
+    target_directory: PathBuf,
+    is_temp_worktree: bool,
+}
+
+/// Returns `true` when `tree` configures `.size-limit.json` and declares a
+/// `size-limit:prepare` script in `package.json`.
+fn needs_size_limit_prepare(tree: &Path) -> Result<bool> {
+    if !tree.join(SIZE_LIMIT_CONFIG).is_file() {
+        return Ok(false);
+    }
+    let manifest = tree.join("package.json");
+    if !manifest.is_file() {
+        return Ok(false);
+    }
+    let text = std::fs::read_to_string(&manifest)
+        .with_context(|| format!("reading {}", manifest.display()))?;
+    let json: serde_json::Value =
+        serde_json::from_str(&text).with_context(|| format!("parsing {}", manifest.display()))?;
+    Ok(json
+        .get("scripts")
+        .and_then(|scripts| scripts.get(SIZE_LIMIT_PREPARE_SCRIPT))
+        .and_then(serde_json::Value::as_str)
+        .is_some())
+}
+
+/// Lists the trees (`head`, `base`, and uncached `reference`) whose gitignored
+/// `size-limit` artifacts must be built during `xtask perf build` before egress
+/// deny.
+fn size_limit_prep_targets(
+    root: &Path,
+    base_tree: &Path,
+    reference: Option<&Reference>,
+    target_directory: &Path,
+) -> Result<Vec<SizeLimitPrepTarget>> {
+    if !root.join(SIZE_LIMIT_CONFIG).is_file() {
+        return Ok(Vec::new());
+    }
+    let mut candidates = vec![
+        SizeLimitPrepTarget {
+            side: "head",
+            tree: root.to_path_buf(),
+            target_directory: target_directory.to_path_buf(),
+            is_temp_worktree: false,
+        },
+        SizeLimitPrepTarget {
+            side: "base",
+            tree: base_tree.to_path_buf(),
+            target_directory: target_directory.join(BASE_TARGET),
+            is_temp_worktree: true,
+        },
+    ];
+    if reference.is_some_and(|r| !r.cached) {
+        candidates.push(SizeLimitPrepTarget {
+            side: "reference",
+            tree: reference_tree(root),
+            target_directory: target_directory.join(REFERENCE_TARGET),
+            is_temp_worktree: true,
+        });
+    }
+    let mut targets = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        if needs_size_limit_prepare(&candidate.tree)? {
+            targets.push(candidate);
+        }
+    }
+    Ok(targets)
+}
+
+fn pnpm_install_command(pnpm: &OsStr, tree: &Path, offline: bool) -> Command {
+    let mut command = Command::new(pnpm);
+    command
+        .current_dir(tree)
+        .args(["install", "--frozen-lockfile"]);
+    if offline {
+        command.arg("--offline");
+    } else {
+        command.arg("--prefer-offline");
+    }
+    command
+}
+
+fn pnpm_size_limit_prepare_command(
+    pnpm: &OsStr,
+    target: &SizeLimitPrepTarget,
+    head_xtask_bin: Option<&Path>,
+) -> Command {
+    let mut command = Command::new(pnpm);
+    command
+        .current_dir(&target.tree)
+        .args(["run", SIZE_LIMIT_PREPARE_SCRIPT]);
+    if target.is_temp_worktree {
+        // Temp worktrees must render docs with their own commit's xtask
+        // compiled into their isolated target directory, never HEAD's xtask.
+        let abs_target = std::path::absolute(&target.target_directory)
+            .unwrap_or_else(|_| target.target_directory.clone());
+        command
+            .env_remove("GOODFETCH_XTASK_BIN")
+            .env("CARGO_TARGET_DIR", abs_target);
+    } else if let Some(exe) = head_xtask_bin {
+        command.env("GOODFETCH_XTASK_BIN", exe);
+    }
+    command
+}
+
+/// Prepares gitignored `size-limit` inputs in `root`, `base_tree`, and (on
+/// cache miss) `reference_tree` before egress deny: installs workspace
+/// `node_modules` in temp worktrees (or when absent in `root`) via
+/// `pnpm install --frozen-lockfile --offline` (falling back to
+/// `--prefer-offline` if an older commit's lockfile needs packages absent from
+/// HEAD's warm store), then runs `pnpm run size-limit:prepare`.
+fn prepare_size_limit_trees_with(
+    pnpm: &OsStr,
+    root: &Path,
+    base_tree: &Path,
+    reference: Option<&Reference>,
+    target_directory: &Path,
+    head_xtask_bin: Option<&Path>,
+) -> Result<()> {
+    let never_cancel = AtomicBool::new(false);
+    for target in size_limit_prep_targets(root, base_tree, reference, target_directory)? {
+        if target.is_temp_worktree || !target.tree.join("node_modules").is_dir() {
+            let mut offline_install = pnpm_install_command(pnpm, &target.tree, true);
+            let offline_what = format!("pnpm install --offline in the {}", target.side);
+            if let Err(offline_err) = run_side_command(
+                target.side,
+                &mut offline_install,
+                &offline_what,
+                &never_cancel,
+                false,
+            ) {
+                output::error(&format!(
+                    "[{}] {offline_err}; retrying pnpm install with --prefer-offline before egress deny",
+                    target.side
+                ));
+                let mut online_install = pnpm_install_command(pnpm, &target.tree, false);
+                run_side_command(
+                    target.side,
+                    &mut online_install,
+                    &format!("pnpm install --prefer-offline in the {}", target.side),
+                    &never_cancel,
+                    false,
+                )?;
+            }
+        }
+        let mut prepare = pnpm_size_limit_prepare_command(pnpm, &target, head_xtask_bin);
+        run_side_command(
+            target.side,
+            &mut prepare,
+            &format!("running {SIZE_LIMIT_PREPARE_SCRIPT} in the {}", target.side),
+            &never_cancel,
+            false,
+        )?;
+    }
+    Ok(())
+}
+
+fn measure_head_base_aux_reports_if_enabled(
+    root: &Path,
+    tree: &Path,
+    out: &Path,
+    size_limit: BundleRunner,
+    skip_aux: bool,
+) -> Result<AuxReports> {
+    if skip_aux {
+        return Ok(AuxReports::default());
+    }
+    measure_head_base_aux_reports(root, tree, out, size_limit)
+}
 
 fn measure_head_base_aux_reports(
     root: &Path,
@@ -2636,16 +2900,55 @@ const STARTUP_BINARIES: [StartupBinarySpec; 2] = [
 ];
 
 impl StartupBinarySpec {
+    fn binary_file_name(self) -> String {
+        format!("{}{}", self.package, std::env::consts::EXE_SUFFIX)
+    }
+
+    fn shared_binary_path(self, side_target_directory: &Path) -> PathBuf {
+        side_target_directory
+            .join("release")
+            .join(self.binary_file_name())
+    }
+
     fn isolated_target_directory(side_target_directory: &Path) -> PathBuf {
         side_target_directory.join(STARTUP_ISOLATED_TARGET)
     }
 
     fn isolated_binary_path(self, side_target_directory: &Path) -> PathBuf {
-        let file_name = format!("{}{}", self.package, std::env::consts::EXE_SUFFIX);
         let path = Self::isolated_target_directory(side_target_directory)
             .join("release")
-            .join(file_name);
+            .join(self.binary_file_name());
         std::path::absolute(&path).unwrap_or(path)
+    }
+
+    /// Snapshots the freshly built production-only startup executable from
+    /// `<side_target>/release/<bin>` into
+    /// `<side_target>/perf-startup-isolated/release/<bin>` before
+    /// `cargo bench --no-run` can overwrite it with a `[dev-dependencies]`-
+    /// unified build (#4437).
+    fn copy_to_isolated(self, side_target_directory: &Path) -> Result<()> {
+        let src = self.shared_binary_path(side_target_directory);
+        let dst = self.isolated_binary_path(side_target_directory);
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+        }
+        match std::fs::remove_file(&dst) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| format!("removing {}", dst.display()));
+            }
+        }
+        std::fs::copy(&src, &dst).with_context(|| {
+            format!(
+                "copying isolated {} binary from {} to {}",
+                self.package,
+                src.display(),
+                dst.display()
+            )
+        })?;
+        Ok(())
     }
 }
 
@@ -2666,22 +2969,25 @@ fn apply_startup_binary_env(command: &mut Command, target: &str, side_target_dir
 
 /// Builds isolated production-only `--profile bench` startup executables for
 /// any selected startup bench targets (`goodfetch-collie/startup`,
-/// `goodfetch-foxhound/startup`) into `<side_target>/perf-startup-isolated`,
-/// one separate `cargo build` per binary without [`BENCH_FEATURE_UNIFIER_PACKAGE`]
-/// or `[dev-dependencies]` feature unification (#4437).
+/// `goodfetch-foxhound/startup`) using the shared `side_target_directory`,
+/// one separate `cargo build --bin` per binary without
+/// [`BENCH_FEATURE_UNIFIER_PACKAGE`] or `[dev-dependencies]` feature
+/// unification (#4437). Callers run these before [`cargo_bench_batches`] and
+/// copy `<side_target>/release/<bin>` into
+/// `<side_target>/perf-startup-isolated/release/<bin>` via
+/// [`StartupBinarySpec::copy_to_isolated`].
 fn cargo_startup_binary_builds(
     cargo: &OsStr,
     folder: &Path,
     side_target_directory: &Path,
     targets: &[String],
-) -> Vec<(String, Command)> {
-    let isolated_target = StartupBinarySpec::isolated_target_directory(side_target_directory);
+) -> Vec<(StartupBinarySpec, String, Command)> {
     let mut builds = Vec::new();
     for spec in STARTUP_BINARIES {
         if !targets.iter().any(|target| target == spec.target) {
             continue;
         }
-        let mut command = cargo_command(cargo, folder, &isolated_target);
+        let mut command = cargo_command(cargo, folder, side_target_directory);
         command.args([
             "build",
             "--locked",
@@ -2694,7 +3000,7 @@ fn cargo_startup_binary_builds(
             "--features",
             "executable",
         ]);
-        builds.push((format!("isolated {} binary", spec.package), command));
+        builds.push((spec, format!("isolated {} binary", spec.package), command));
     }
     builds
 }

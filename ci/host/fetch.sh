@@ -53,6 +53,82 @@ uv sync --frozen --quiet --directory sdks/python/collie/tests/integration/google
 uv sync --frozen --quiet --directory integrations/foxhound/airbyte/runtime
 uv sync --frozen --quiet --directory adapters/foxhound/llamaindex
 just fetch
+
+# Pull Linux container test images into rootless Podman as well whenever Podman
+# answers: under `ci/egress/under-deny.sh`'s isolated network namespace,
+# `goodfetch-test-support`'s `container_engine()` prefers rootless Podman so
+# published ports and `--network host` bind inside the namespace's loopback, and
+# `goodfetch-sink`'s `bridge_sink` tests require a pinned Alpine image in
+# rootless Podman. Also pull MongoDB (not part of `ci/fetch-assets.sh`) into
+# every answering engine before the deny.
+if [[ "$(uname -s)" == Linux ]]; then
+  pull_image_into_engine() {
+    local eng=$1 image=$2 attempt
+    "$eng" image inspect "$image" >/dev/null 2>&1 && return 0
+    for attempt in 1 2 3; do
+      "$eng" pull --quiet "$image" >/dev/null && return 0
+      echo "pulling $image with $eng failed (attempt $attempt of 3)" >&2
+      sleep $((attempt * 5))
+    done
+    return 1
+  }
+
+  pull_pin_file_into_engine() {
+    local eng=$1 pin_file=$2 repo digest
+    repo=$(sed -n 's/^repository = "\(.*\)"$/\1/p' "$pin_file")
+    digest=$(sed -n 's/^digest = "\(.*\)"$/\1/p' "$pin_file")
+    pull_image_into_engine "$eng" "${repo}@${digest}"
+  }
+
+  for eng in docker podman; do
+    if command -v "$eng" >/dev/null 2>&1 && "$eng" info >/dev/null 2>&1; then
+      pull_pin_file_into_engine "$eng" "$root/crates/foxhound/goodfetch-sink/tests/it/mongodb-image.toml"
+    fi
+  done
+
+  if command -v podman >/dev/null 2>&1 && podman info >/dev/null 2>&1; then
+    podman_pins=(
+      "$root/ci/alpine/image.toml"
+      "$root/ci/valkey/image.toml"
+      "$root/ci/rustfs/image.toml"
+      "$root/ci/azurite/image.toml"
+      "$root/ci/fake-gcs/image.toml"
+      "$root/ci/postgres/image.toml"
+      "$root/ci/mariadb/image.toml"
+      "$root/ci/ftp/image.toml"
+      "$root/ci/registry/image.toml"
+      "$root/ci/pypiserver/image.toml"
+    )
+    # `atmoz/sftp:alpine` publishes only a linux/amd64 manifest; omit it from
+    # Podman on aarch64 so `bridge_sink` resolves multi-arch `ci/ftp/image.toml`.
+    if [[ "$(uname -m)" != aarch64 ]]; then
+      podman_pins+=("$root/ci/sftp/image.toml")
+    fi
+    for pin_file in "${podman_pins[@]}"; do
+      pull_pin_file_into_engine podman "$pin_file"
+    done
+    for section in rustfs azurite fake_gcs; do
+      repo=$(awk -v s="[$section]" '$0==s{f=1;next} /^\[/{f=0} f && /^repository = /{gsub(/"/,"",$3); print $3}' "$root/ci/object-storage/images.toml")
+      digest=$(awk -v s="[$section]" '$0==s{f=1;next} /^\[/{f=0} f && /^digest = /{gsub(/"/,"",$3); print $3}' "$root/ci/object-storage/images.toml")
+      pull_image_into_engine podman "${repo}@${digest}"
+    done
+    if [[ "$(uname -m)" == x86_64 ]]; then
+      sb_file="$root/ci/source-build/Containerfile"
+      sb_image="goodfetch-source-build:$(sha256sum "$sb_file" | cut -c1-16)"
+      if ! podman image inspect "$sb_image" >/dev/null 2>&1; then
+        for attempt in 1 2 3; do
+          if podman build --quiet --tag "$sb_image" --file "$sb_file" "$root/ci/source-build" >/dev/null; then
+            break
+          fi
+          echo "building $sb_image with podman failed (attempt $attempt of 3)" >&2
+          if [[ "$attempt" -eq 3 ]]; then exit 1; fi
+          sleep $((attempt * 5))
+        done
+      fi
+    fi
+  fi
+fi
+
 # The browsers of the locked Playwright: the Release suite runs every
 # Playwright test on Chromium, Firefox and WebKit (TESTING.md, Browsers), and
 # none can be downloaded under the deny. On Linux, with the system libraries

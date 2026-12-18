@@ -1374,7 +1374,11 @@ fn with_partition_guards(contribution: Contribution, state: &Arc<State>) -> Cont
             async move { ownership.hydrate().await }
         })
     };
+    let coordinated = Arc::clone(state);
     contribution
+        .with_local_run_coordinator(Arc::new(move |run_id| {
+            coordinated.registry.read().known.contains_key(run_id)
+        }))
         .with_operation_guard(
             &[CRAWL_START.name],
             build_crawl_start_guard(Arc::clone(state)),

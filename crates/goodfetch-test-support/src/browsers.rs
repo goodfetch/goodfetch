@@ -83,6 +83,15 @@ const CHROME_FOR_TESTING: &str = "chrome-for-testing";
 /// its entry's folder (#3224).
 const CHROME_HEADLESS_SHELL: &str = "chrome-headless-shell";
 
+/// Opt-in distribution Chromium link laid out inside a test's
+/// `GOODFETCH_BROWSERS_PATH` directory on platforms without Chrome for
+/// Testing (`aarch64` / `musl`), so tests calling [`browser_cache`] opt in to
+/// distribution Chromium while empty explicit `GOODFETCH_BROWSERS_PATH`
+/// directories remain isolated. Mirrors
+/// `goodfetch_engine::browser_cache::INSTALLED_BROWSER_LINK` (ADR 0062:
+/// `goodfetch-test-support` depends on no engine crate).
+pub(crate) const INSTALLED_BROWSER_LINK: &str = "chromium";
+
 /// The folder the headless shell's archive unpacks to on this platform.
 fn shell_platform_folder() -> Option<String> {
     let platform = platform_folder()?.strip_prefix("chrome-")?;
@@ -115,7 +124,7 @@ fn distribution_chromium_executable_in(candidates: &[&Path]) -> Option<PathBuf> 
 /// (`aarch64` and true musl hosts). Returns `None` on platforms with a pinned
 /// Chrome for Testing build (including static musl builds running on a glibc
 /// x86-64 host, matching `goodfetch-engine/src/browser_cache/platform.rs`).
-fn distribution_chromium_executable() -> Option<PathBuf> {
+pub(crate) fn distribution_chromium_executable() -> Option<PathBuf> {
     if platform_folder().is_some() {
         return None;
     }
@@ -289,6 +298,15 @@ pub fn chrome_for_testing_files(cache: &Path) -> PathBuf {
 /// The executable of the pinned build in the Browser cache at `cache`, for a
 /// test that starts a browser of its own.
 pub fn chrome_for_testing(cache: &Path) -> PathBuf {
+    let linked = cache.join(INSTALLED_BROWSER_LINK);
+    if linked.is_file() {
+        return linked;
+    }
+    if platform_folder().is_none()
+        && let Some(distro) = distribution_chromium_executable()
+    {
+        return distro;
+    }
     let files = chrome_for_testing_files(cache);
     if cfg!(target_os = "linux") {
         return files.join("chrome-linux64").join("chrome");
@@ -301,6 +319,20 @@ pub fn chrome_for_testing(cache: &Path) -> PathBuf {
     files
         .join(platform)
         .join("Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing")
+}
+
+/// Resolves the headless Chromium executable from `cache`, falling back to
+/// the opt-in distribution Chromium link or system distribution Chromium on
+/// platforms without a pinned Chrome for Testing build.
+fn resolve_headless_executable(cache: &Path) -> Option<PathBuf> {
+    let linked = cache.join(INSTALLED_BROWSER_LINK);
+    if linked.is_file() {
+        return Some(linked);
+    }
+    if platform_folder().is_some() {
+        return Some(chrome_headless(cache));
+    }
+    distribution_chromium_executable()
 }
 
 /// Starts the pinned build of the Browser cache at `cache` headless, as
@@ -322,13 +354,13 @@ pub fn chrome_for_testing_dumping_dom(
     switches: &[&str],
     url: &str,
 ) -> io::Result<Process> {
-    if platform_folder().is_none() {
-        return Err(io::Error::new(
+    let executable = resolve_headless_executable(cache).ok_or_else(|| {
+        io::Error::new(
             io::ErrorKind::Unsupported,
             BrowserCacheError::NoBuild.to_string(),
-        ));
-    }
-    let mut command = env.process_command(chrome_headless(cache));
+        )
+    })?;
+    let mut command = env.process_command(executable);
     command.args([
         "--headless",
         "--no-first-run",
@@ -378,13 +410,13 @@ pub fn chrome_for_testing_debugged(
     profile: &Path,
     switches: impl IntoIterator<Item: AsRef<OsStr>>,
 ) -> io::Result<DebuggedBrowser> {
-    if platform_folder().is_none() {
-        return Err(io::Error::new(
+    let executable = resolve_headless_executable(cache).ok_or_else(|| {
+        io::Error::new(
             io::ErrorKind::Unsupported,
             BrowserCacheError::NoBuild.to_string(),
-        ));
-    }
-    let mut command = env.process_command(chrome_headless(cache));
+        )
+    })?;
+    let mut command = env.process_command(executable);
     command
         .args([
             "--headless",
@@ -457,6 +489,10 @@ pub fn chrome_headless_shell(cache: &Path) -> PathBuf {
 /// start headless, the headless shell of the same release, which
 /// [`browser_cache`] then lays out too (#3224).
 pub fn chrome_headless(cache: &Path) -> PathBuf {
+    let linked = cache.join(INSTALLED_BROWSER_LINK);
+    if linked.is_file() {
+        return linked;
+    }
     if Variables::from_process().no_gui_session() {
         chrome_headless_shell(cache)
     } else {
@@ -518,9 +554,10 @@ fn entry(cache: &Path, name: &str) -> PathBuf {
 /// from the build's copy in `tests_folder`, and its headless shell too
 /// where the tests run with no GUI session; `root`. On Linux `arm64` and
 /// `musl` hosts where Chrome for Testing has no build (or Playwright's build
-/// is absent) and the distribution's Chromium is installed, creates and
-/// returns the empty cache folder as a no-op so engine callers run against
-/// distribution Chromium (`goodfetch-engine/src/browser_cache/platform.rs`).
+/// is absent) and the distribution's Chromium is installed, creates `root`
+/// and links `<root>/chromium` to distribution Chromium so engine callers
+/// opt in to it while empty explicit `GOODFETCH_BROWSERS_PATH` directories
+/// remain isolated (`goodfetch-engine/src/browser_cache/platform.rs`).
 fn chrome_for_testing_at(root: PathBuf, tests_folder: &Path) -> Result<PathBuf, BrowserCacheError> {
     let variables = Variables::from_process();
     chrome_for_testing_at_with(
@@ -532,6 +569,15 @@ fn chrome_for_testing_at(root: PathBuf, tests_folder: &Path) -> Result<PathBuf, 
     )
 }
 
+fn link_installed_browser(root: &Path, distro: &Path) -> io::Result<()> {
+    fs::create_dir_all(root)?;
+    let link = root.join(INSTALLED_BROWSER_LINK);
+    if fs::symlink_metadata(&link).is_err() {
+        symlink(distro, &link)?;
+    }
+    Ok(())
+}
+
 fn chrome_for_testing_at_with(
     root: PathBuf,
     tests_folder: &Path,
@@ -540,8 +586,8 @@ fn chrome_for_testing_at_with(
     distribution_chromium: Option<&Path>,
 ) -> Result<PathBuf, BrowserCacheError> {
     let Some(platform) = platform else {
-        if distribution_chromium.is_some() {
-            fs::create_dir_all(&root)?;
+        if let Some(distro) = distribution_chromium {
+            link_installed_browser(&root, distro)?;
             return Ok(root);
         }
         return Err(BrowserCacheError::NoBuild);
@@ -550,8 +596,10 @@ fn chrome_for_testing_at_with(
         .unwrap_or_default()
         .join(format!("chromium-{PLAYWRIGHT_REVISION}"))
         .join(platform);
-    if !source.is_dir() && distribution_chromium.is_some() {
-        fs::create_dir_all(&root)?;
+    if !source.is_dir()
+        && let Some(distro) = distribution_chromium
+    {
+        link_installed_browser(&root, distro)?;
         return Ok(root);
     }
     lay_out_entry(&root, tests_folder, CHROME_FOR_TESTING, &source, platform)?;

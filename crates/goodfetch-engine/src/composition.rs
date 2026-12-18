@@ -1063,7 +1063,7 @@ impl PreparedHandler<'_> {
 pub(crate) use crate::engine_context::NotificationDispatcher;
 pub use crate::engine_context::{
     AdoptHookOutcome, AdoptPeerClient, GroupMembershipContext, GroupMembershipHook,
-    PeerExtensionAnswer, PeerExtensionHandler, RunAdoptHook,
+    LocalRunCoordinator, PeerExtensionAnswer, PeerExtensionHandler, RunAdoptHook,
 };
 pub use crate::run_state::LimitScopeReader;
 
@@ -1077,6 +1077,7 @@ pub struct Contribution {
     operation_guards: Vec<(&'static [&'static str], GuardEntry)>,
     peer_extensions: Vec<(&'static str, Arc<dyn PeerExtensionHandler>)>,
     group_membership_hooks: Vec<Arc<dyn GroupMembershipHook>>,
+    local_run_coordinators: Vec<LocalRunCoordinator>,
     run_adopt_hooks: Vec<Arc<dyn RunAdoptHook>>,
     limit_scope_readers: Vec<LimitScopeReader>,
     run_state_tables: Vec<RunStateTables>,
@@ -1121,6 +1122,7 @@ impl Contribution {
             operation_guards: Vec::new(),
             peer_extensions: Vec::new(),
             group_membership_hooks: Vec::new(),
+            local_run_coordinators: Vec::new(),
             run_adopt_hooks: Vec::new(),
             limit_scope_readers: Vec::new(),
             run_state_tables: Vec::new(),
@@ -1181,6 +1183,15 @@ impl Contribution {
     #[must_use]
     pub fn with_group_membership_hook(mut self, hook: Arc<dyn GroupMembershipHook>) -> Self {
         self.group_membership_hooks.push(hook);
+        self
+    }
+
+    /// Registers a synchronous predicate reporting whether a `RunId` is
+    /// coordinated locally on this Group member, skipping single-Run Daemon
+    /// group placement and route forwarding (ADRs 0054, 0055 and 0087).
+    #[must_use]
+    pub fn with_local_run_coordinator(mut self, predicate: LocalRunCoordinator) -> Self {
+        self.local_run_coordinators.push(predicate);
         self
     }
 
@@ -1763,6 +1774,15 @@ impl Composition {
         self.contributions
             .iter()
             .flat_map(|contribution| contribution.group_membership_hooks.iter().cloned())
+            .collect()
+    }
+
+    /// All local-coordinator Run-ID predicates registered across contributions.
+    #[must_use]
+    pub(crate) fn local_run_coordinators(&self) -> Arc<[LocalRunCoordinator]> {
+        self.contributions
+            .iter()
+            .flat_map(|contribution| contribution.local_run_coordinators.iter().cloned())
             .collect()
     }
 

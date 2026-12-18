@@ -1578,10 +1578,26 @@ case "$1" in
 esac
 printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$CARGO_TARGET_DIR" "${{GOODFETCH_PERF_STARTUP_COLLIE_BIN:-}}" "${{GOODFETCH_PERF_STARTUP_FOXHOUND_BIN:-}}" "$*" >> "{log}"
 if [ "$1" = build ]; then
+  bin_name=""
+  prev=""
+  for arg in "$@"; do
+    if [ "$prev" = "--bin" ]; then
+      bin_name="$arg"
+      break
+    fi
+    prev="$arg"
+  done
+  mkdir -p "$CARGO_TARGET_DIR/release"
+  printf 'isolated-%s\n' "$bin_name" > "$CARGO_TARGET_DIR/release/$bin_name"
   exit 0
 fi
 case "$*" in
-  *--no-run*) exit 0 ;;
+  *--no-run*)
+    mkdir -p "$CARGO_TARGET_DIR/release"
+    printf 'bench-overwritten\n' > "$CARGO_TARGET_DIR/release/goodfetch-collie"
+    printf 'bench-overwritten\n' > "$CARGO_TARGET_DIR/release/goodfetch-foxhound"
+    exit 0
+    ;;
   *startup::startup::new_probe*)
     cat "{folder}/collie-new.jsonl"
     exit 0
@@ -1649,21 +1665,51 @@ fn assert_isolated_startup_builds(rows: &[StartupCargoCall], side_targets: &[Str
         "expected 2 isolated startup builds per side (head, base, reference): {build_rows:#?}"
     );
     for side in side_targets {
-        let iso_target = format!("{side}/perf-startup-isolated");
         for pkg in ["goodfetch-collie", "goodfetch-foxhound"] {
             let expected_args = format!(
                 "build --locked --profile bench --package {pkg} --bin {pkg} --features executable"
             );
             assert!(
                 build_rows.iter().any(|row| {
-                    row.target_dir == iso_target
+                    row.target_dir == *side
                         && row.collie_env.is_empty()
                         && row.foxhound_env.is_empty()
                         && row.args == expected_args
                 }),
-                "missing isolated build for {pkg} in {iso_target}: {build_rows:#?}"
+                "missing shared-target isolated build for {pkg} in {side}: {build_rows:#?}"
+            );
+            let copied_bin = format!(
+                "{side}/perf-startup-isolated/release/{pkg}{}",
+                std::env::consts::EXE_SUFFIX
+            );
+            assert_eq!(
+                std::fs::read_to_string(&copied_bin).unwrap_or_else(|err| {
+                    panic!("missing copied isolated binary {copied_bin}: {err}")
+                }),
+                format!("isolated-{pkg}\n"),
+                "copied isolated binary {copied_bin} must preserve pre-bench build bytes"
             );
         }
+        let last_build_idx = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.cmd == "build" && r.target_dir == *side)
+            .map(|(idx, _)| idx)
+            .max()
+            .unwrap_or_else(|| panic!("expected startup builds for {side}"));
+        let first_no_run_idx = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                r.cmd == "bench" && r.args.contains("--no-run") && r.target_dir == *side
+            })
+            .map(|(idx, _)| idx)
+            .min()
+            .unwrap_or_else(|| panic!("expected bench --no-run for {side}"));
+        assert!(
+            last_build_idx < first_no_run_idx,
+            "startup binary builds on {side} must complete before bench --no-run ({last_build_idx} < {first_no_run_idx}): {rows:#?}"
+        );
     }
     assert!(
         build_rows
@@ -1748,10 +1794,12 @@ fn assert_isolated_startup_runs(
 }
 
 /// `#4437`: `xtask perf build` compiles `goodfetch-collie` and
-/// `goodfetch-foxhound` via separate `cargo build --locked --profile bench
-/// --package <pkg> --bin <pkg> --features executable` calls into
-/// `<side_target>/perf-startup-isolated` (without `goodfetch-crawl` feature
-/// unification) for head, base, and reference; `xtask perf run` and `admit`
+/// `goodfetch-foxhound` FIRST via separate `cargo build --locked --profile bench
+/// --package <pkg> --bin <pkg> --features executable` calls in the shared
+/// `<side_target>` (without `goodfetch-crawl` or `[dev-dependencies]` feature
+/// unification) and snapshots each binary into
+/// `<side_target>/perf-startup-isolated/release/<pkg>` before `cargo bench
+/// --no-run` runs, for head, base, and reference; `xtask perf run` and `admit`
 /// pass those absolute paths via `GOODFETCH_PERF_STARTUP_*_BIN` while clearing
 /// stale outer env values on every Cargo invocation.
 #[cfg(unix)]

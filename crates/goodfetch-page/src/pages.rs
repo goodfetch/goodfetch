@@ -358,6 +358,7 @@ pub fn contribution_with(
         product: handler_pages,
         blocks,
         remote: Arc::clone(&remote),
+        in_flight_gestures: InFlightGestures::default(),
     };
     let contribution = with_page_handlers(
         Contribution::new("page")
@@ -2256,6 +2257,51 @@ async fn settle_request(
     }
 }
 
+/// Tracks per-page in-flight locator gestures so a concurrent superseding
+/// navigation skips pre-goto renderer `localStorage` capture while Chromium
+/// may be holding renderer commands for the gesture's uncommitted load
+/// (#4783, #4784).
+#[derive(Clone, Default)]
+struct InFlightGestures {
+    counts: Arc<crate::sync::Mutex<BTreeMap<PageId, usize>>>,
+}
+
+impl InFlightGestures {
+    fn enter(&self, page_id: PageId) -> InFlightGestureGuard {
+        let key = page_id.clone();
+        *self.counts.lock().entry(key).or_insert(0) += 1;
+        InFlightGestureGuard {
+            counts: Arc::clone(&self.counts),
+            page_id,
+        }
+    }
+
+    fn is_active(&self, page_id: &PageId) -> bool {
+        self.counts
+            .lock()
+            .get(page_id)
+            .is_some_and(|count| *count > 0)
+    }
+}
+
+struct InFlightGestureGuard {
+    counts: Arc<crate::sync::Mutex<BTreeMap<PageId, usize>>>,
+    page_id: PageId,
+}
+
+impl Drop for InFlightGestureGuard {
+    fn drop(&mut self) {
+        if let Some(mut counts) = self.counts.lock_on_drop()
+            && let Some(count) = counts.get_mut(&self.page_id)
+        {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counts.remove(&self.page_id);
+            }
+        }
+    }
+}
+
 /// The engine's pages, which every call of every Connection shares.
 #[derive(Clone)]
 struct Pages {
@@ -2282,6 +2328,8 @@ struct Pages {
     blocks: Arc<dyn BlockClassifier>,
     /// Routing table of Sessions driven through remote Browser hosts.
     remote: Arc<RemoteSessions>,
+    /// Per-page count of in-flight locator gestures (incl. `settle_gesture`).
+    in_flight_gestures: InFlightGestures,
 }
 
 impl Pages {
@@ -2381,30 +2429,16 @@ impl Pages {
         let blocked_before = page.owner.interception().lists_blocked();
         let applied_scriptlets = prepare_navigation_scriptlets(&page, destination).await;
         page.owner.interception().clear_navigation_cache_hit();
-        if navigating == Navigating::Program
-            && let Err(error) = page.sending(destination.operation()).await
-        {
-            settle_request(&page, request_reservation, true).await;
-            return Err(error);
-        }
-        let run_hooks = hooks::has_any(page.run.identity.settings().map(RunSettings::resolved));
-        if let Err(error) =
-            run_before_navigation_hooks(page_id, &page, destination, run_hooks, before_navigate)
-                .await
-        {
-            settle_request(&page, request_reservation, true).await;
-            return Err(error);
-        }
-        // Capture cookies and localStorage for the departed origin before
-        // navigating away so updates or removals made on the current origin
-        // survive cross-origin navigation and recovery (#4784).
-        if let Err(error) = self
-            .persist_departed_before_goto(page_id, &page, destination.operation())
+        let run_hooks = match self
+            .prepare_before_goto(page_id, &page, destination, navigating, before_navigate)
             .await
         {
-            settle_request(&page, request_reservation, true).await;
-            return Err(error);
-        }
+            Ok(run_hooks) => run_hooks,
+            Err(error) => {
+                settle_request(&page, request_reservation, true).await;
+                return Err(error);
+            }
+        };
         let navigated = run_navigation(
             &page,
             spent,
@@ -2758,6 +2792,35 @@ impl Pages {
         Ok(navigated)
     }
 
+    /// Runs pre-send lease and lifecycle checks, send-window marking,
+    /// `before_navigation` hooks, and departed-origin storage capture before
+    /// launching the navigation request, returning whether hooks are configured.
+    async fn prepare_before_goto(
+        &self,
+        page_id: &PageId,
+        page: &OpenPage,
+        destination: Destination<'_>,
+        navigating: Navigating,
+        before_navigate: Option<BeforeNavigate<'_>>,
+    ) -> Result<bool, CallError> {
+        page.life
+            .call(PageEvent::Read, async {
+                check_lease(page, destination.operation())
+            })
+            .await?;
+        if navigating == Navigating::Program {
+            page.sending(destination.operation()).await?;
+        }
+        let run_hooks = hooks::has_any(page.run.identity.settings().map(RunSettings::resolved));
+        run_before_navigation_hooks(page_id, page, destination, run_hooks, before_navigate).await?;
+        // Capture cookies and localStorage for the departed origin before
+        // navigating away so updates or removals made on the current origin
+        // survive cross-origin navigation and recovery (#4784).
+        self.persist_departed_before_goto(page_id, page, destination.operation())
+            .await?;
+        Ok(run_hooks)
+    }
+
     /// Persists the departed origin's cookies and `localStorage` before
     /// navigating away, when `page_id` already holds a committed document
     /// (#4784, #4785).
@@ -2767,6 +2830,9 @@ impl Pages {
         page: &OpenPage,
         operation: &'static str,
     ) -> Result<(), CallError> {
+        if self.in_flight_gestures.is_active(page_id) {
+            return Ok(());
+        }
         if self
             .events(page_id)
             .ok()
@@ -3018,6 +3084,7 @@ impl Pages {
                 "unguarded": true,
             })
         });
+        let in_flight_gesture = self.in_flight_gestures.enter(locator.page_id.clone());
         let (outcome, forced_guard) = Box::pin(guard::track_forced_dispatch(
             forced,
             gesture(
@@ -3039,6 +3106,7 @@ impl Pages {
             },
         ))
         .await;
+        drop(in_flight_gesture);
         if let Some(entry) = entry.as_ref()
             && (outcome.is_ok() || forced_guard.dispatched())
         {

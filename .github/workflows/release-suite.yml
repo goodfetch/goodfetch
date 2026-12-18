@@ -135,10 +135,10 @@ jobs:
     needs: plan
     if: needs.plan.outputs.linux-x64 != '[]'
     runs-on: ubuntu-24.04
-    # The hard cap that stops a hang (ADR 0061, amended 2026-10-23): a
-    # 2-vCPU hosted runner needs past 90 minutes for this cell's steps,
-    # as measured on 2026-10-23's run (TESTING.md, Time budgets).
-    timeout-minutes: ${{ matrix.cell == 'linux-x64-gnu' && 300 || 210 }}
+    # The hard cap that stops a hang (ADR 0061, amended 2026-10-23): hosted
+    # runners need cold-cache headroom past 90 minutes for this cell's steps
+    # (TESTING.md, Time budgets).
+    timeout-minutes: 300
     permissions:
       contents: read
       # ci/release/reuse.sh lists the pull-request workflow's runs on the
@@ -401,13 +401,16 @@ jobs:
           shared-key: release-suite-${{ matrix.cell }}-perf-${{ matrix.shard }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
-      # Restored AFTER `Swatinem/rust-cache` so its post-step saves
-      # `target/perf-reference-cache.json` before `rust-cache` cleans `target/`.
-      - name: Cache perf reference measurements
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # Restored separately and saved via `actions/cache/save` under `if: always()`
+      # before `Remove transient perf base and reference artifacts` so reference
+      # measurements survive a later benchmark failure without relying on
+      # `actions/cache`'s deprecated `save-always` input.
+      - name: Restore perf reference measurements
+        id: perf-ref-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/perf-reference-cache.json
-          key: perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}-${{ hashFiles('ci/perf-reference.toml') }}
+          key: perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}-${{ hashFiles('ci/perf-reference.toml', 'ci/release/perf.sh') }}
       - name: Install Valgrind and gungraun's runner
         run: ci/host/perf-tools.sh
       - name: Build the base's and the commit's benchmarks
@@ -440,6 +443,12 @@ jobs:
           name: junit-release-dispatch-${{ matrix.cell }}-perf-${{ matrix.shard }}
           path: target/junit/
           if-no-files-found: ignore
+      - name: Save perf reference measurements
+        if: always() && steps.perf-ref-cache.outputs.cache-hit != 'true' && hashFiles('target/perf-reference-cache.json') != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/perf-reference-cache.json
+          key: perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}-${{ hashFiles('ci/perf-reference.toml', 'ci/release/perf.sh') }}
       - name: Remove transient perf base and reference artifacts before rust-cache saves
         if: always()
         run: rm -rf target/perf-base-tree target/perf-base target/perf-reference target/perf/reference
@@ -536,10 +545,10 @@ jobs:
     needs: plan
     if: needs.plan.outputs.linux-arm64 != '[]'
     runs-on: ubuntu-24.04-arm
-    # The hard cap that stops a hang (ADR 0061, amended 2026-10-23): a
-    # 2-vCPU hosted runner needs past 90 minutes for this cell's steps,
-    # as measured on 2026-10-23's run (TESTING.md, Time budgets).
-    timeout-minutes: 210
+    # The hard cap that stops a hang (ADR 0061, amended 2026-10-23): hosted
+    # runners need cold-cache headroom past 90 minutes for this cell's steps
+    # (TESTING.md, Time budgets).
+    timeout-minutes: 300
     permissions:
       contents: read
     strategy:
@@ -705,13 +714,16 @@ jobs:
           shared-key: release-suite-${{ matrix.cell }}-perf-${{ matrix.shard }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
-      # Restored AFTER `Swatinem/rust-cache` so its post-step saves
-      # `target/perf-reference-cache.json` before `rust-cache` cleans `target/`.
-      - name: Cache perf reference measurements
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # Restored separately and saved via `actions/cache/save` under `if: always()`
+      # before `Remove transient perf base and reference artifacts` so reference
+      # measurements survive a later benchmark failure without relying on
+      # `actions/cache`'s deprecated `save-always` input.
+      - name: Restore perf reference measurements
+        id: perf-ref-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/perf-reference-cache.json
-          key: perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}-${{ hashFiles('ci/perf-reference.toml') }}
+          key: perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}-${{ hashFiles('ci/perf-reference.toml', 'ci/release/perf.sh') }}
       - name: Install Valgrind and gungraun's runner
         run: ci/host/perf-tools.sh
       - name: Build the base's and the commit's benchmarks
@@ -744,6 +756,12 @@ jobs:
           name: junit-release-dispatch-${{ matrix.cell }}-perf-${{ matrix.shard }}
           path: target/junit/
           if-no-files-found: ignore
+      - name: Save perf reference measurements
+        if: always() && steps.perf-ref-cache.outputs.cache-hit != 'true' && hashFiles('target/perf-reference-cache.json') != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/perf-reference-cache.json
+          key: perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}-${{ hashFiles('ci/perf-reference.toml', 'ci/release/perf.sh') }}
       - name: Remove transient perf base and reference artifacts before rust-cache saves
         if: always()
         run: rm -rf target/perf-base-tree target/perf-base target/perf-reference target/perf/reference
@@ -802,10 +820,10 @@ jobs:
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.cells), 'windows-x64')
     runs-on: windows-2025
-    # The hard cap that stops a hang (ADR 0061, amended 2026-10-23): a
-    # 2-vCPU hosted runner needs past 90 minutes for this cell's steps,
-    # as measured on 2026-10-23's run (TESTING.md, Time budgets).
-    timeout-minutes: 210
+    # The hard cap that stops a hang (ADR 0061, amended 2026-10-23): hosted
+    # runners need cold-cache headroom past 90 minutes for this cell's steps
+    # (TESTING.md, Time budgets).
+    timeout-minutes: 300
     permissions:
       contents: read
     defaults:
@@ -817,6 +835,11 @@ jobs:
       SHARD: 1/1
       # xtask's own `dev` build with line tables only, as on Linux.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      # Disable MSVC `/DEBUG` `.pdb` emission for `ci-test` binaries on Windows
+      # to prevent multi-GB `.pdb` bloat and the 4 GiB PDB cap (`LNK1140` /
+      # `LNK1180`) while keeping debug assertions, overflow checks, and tests
+      # intact.
+      CARGO_PROFILE_CI_TEST_DEBUG: "0"
     steps:
       # The runner's Git converts LF to CRLF on checkout, which the build
       # scripts and tests that read a file's bytes do not expect: the tree
@@ -871,34 +894,12 @@ jobs:
         with:
           target: x86_64-pc-windows-msvc
           runtimes: release-other
-      # `host-tools` junctions `target` to a 40 GB Dev Drive VHDX on D:. When
-      # C: has more free headroom after disk reclaim than the Dev Drive, point
-      # `target` to C:\goodfetch-target so `ci-test` + `ci` + `liblibduckdb_sys`
-      # never hit ENOSPC (mirroring Linux's `ci/host/free-disk.sh`).
-      - name: Ensure build target has enough disk headroom
-        shell: pwsh
-        run: |
-          $cFree = (Get-PSDrive -Name C).Free
-          $devFree = 0
-          if ($env:DEV_DRIVE) {
-            $devName = $env:DEV_DRIVE.TrimEnd(':', '\')
-            $devDrive = Get-PSDrive -Name $devName -ErrorAction SilentlyContinue
-            if ($devDrive) { $devFree = $devDrive.Free }
-          }
-          Write-Output ("Free space: C={0:N1} GiB, DevDrive={1:N1} GiB" -f ($cFree / 1GB), ($devFree / 1GB))
-          if ($cFree -gt $devFree) {
-            $cTarget = New-Item -ItemType Directory -Force -Path 'C:\goodfetch-target'
-            if (Test-Path -LiteralPath 'target') {
-              cmd /c rmdir target
-            }
-            New-Item -ItemType Junction -Path 'target' -Target $cTarget.FullName | Out-Null
-            Write-Output "Repointed target junction to $($cTarget.FullName) for larger disk headroom."
-          }
       - name: Restore the build cache
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           shared-key: release-suite-windows-x64
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
       # `target` is a junction to the Dev Drive, a VHDX file on D: that
       # host-tools creates; the toolchains and caches sit on C:.
       - name: "Show the free space on C:, D: and the Dev Drive"
@@ -973,7 +974,7 @@ jobs:
       github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
       && contains(fromJSON(needs.plan.outputs.cells), 'macos-arm64')
     runs-on: macos-15
-    timeout-minutes: 240
+    timeout-minutes: 300
     permissions:
       contents: read
     env:
@@ -987,6 +988,12 @@ jobs:
       GOODFETCH_TEST_NO_GUI_SESSION: "1"
       # xtask's own `dev` build with line tables only, as on Linux and Windows.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      # Parallelize `[profile.ci]` codegen and skip debuginfo / `.dSYM` work
+      # that `ci/release/cell.sh` strips immediately (ADR 0057 reserves
+      # `codegen-units = 1` for `[profile.release]`, not `[profile.ci]`).
+      CARGO_PROFILE_CI_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_CI_DEBUG: "0"
+      CARGO_PROFILE_CI_SPLIT_DEBUGINFO: "off"
     steps:
       - name: Check out the commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1125,6 +1132,14 @@ jobs:
       GOODFETCH_TEST_NO_GUI_SESSION: "1"
       # xtask's own `dev` build with line tables only, as on Linux and Windows.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      # As in `macos-arm64`, parallelize `[profile.ci]` codegen and skip
+      # debuginfo / `.dSYM` work (`cell.sh` deletes `.dSYM` immediately), and
+      # omit `ci-test` debuginfo (matching `windows-x64`) so cold-cache macOS
+      # Intel builds fit inside the 360m cap.
+      CARGO_PROFILE_CI_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_CI_DEBUG: "0"
+      CARGO_PROFILE_CI_SPLIT_DEBUGINFO: "off"
+      CARGO_PROFILE_CI_TEST_DEBUG: "0"
     steps:
       - name: Check out the commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

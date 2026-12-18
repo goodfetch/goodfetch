@@ -17,7 +17,7 @@ use std::process::ExitCode;
 
 use goodfetch_engine::browser_cache::{
     BrowserChoice, BrowserSource, CHROME_HEADLESS_SHELL, Pins, Platform, browser_source,
-    entry_present,
+    entry_present, installed_browser_candidates,
 };
 use goodfetch_engine::settings::{Resolved, get_or_default};
 use goodfetch_protocol::browser_cache::PinnedBy;
@@ -321,7 +321,12 @@ fn browsers(machine: &Machine<'_>, settings: Option<&Resolved>, executable: &str
             (if shell { CHROME_HEADLESS_SHELL } else { name }, platform)
         }
         BrowserSource::Installed { candidates, .. } => {
-            return match candidates.iter().find(|candidate| candidate.exists()) {
+            let candidates = installed_browser_candidates(
+                &BrowserChoice::Default,
+                candidates,
+                machine.home.browsers_path(),
+            );
+            return match candidates.iter().find(|candidate| candidate.is_file()) {
                 Some(found) => ok(
                     FindingId::Browsers,
                     format!("Runs launch the installed browser at {}", found.display()),
@@ -408,5 +413,36 @@ fn id_name(id: FindingId) -> &'static str {
         FindingId::Daemon => "daemon",
         FindingId::VersionSkew => "version_skew",
         FindingId::Browsers => "browsers",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use goodfetch_engine::browser_cache::{
+        BrowserChoice, INSTALLED_BROWSER_LINK, installed_browser_candidates,
+    };
+
+    #[test]
+    fn installed_browser_candidates_respects_explicit_browsers_path() {
+        let system = vec![PathBuf::from("/usr/bin/chromium")];
+        assert_eq!(
+            installed_browser_candidates(&BrowserChoice::Default, system.clone(), None),
+            system
+        );
+        assert_eq!(
+            installed_browser_candidates(
+                &BrowserChoice::Default,
+                system.clone(),
+                Some(Path::new(""))
+            ),
+            system
+        );
+        let explicit = Path::new("/tmp/test-browsers");
+        assert_eq!(
+            installed_browser_candidates(&BrowserChoice::Default, system, Some(explicit)),
+            vec![explicit.join(INSTALLED_BROWSER_LINK)]
+        );
     }
 }

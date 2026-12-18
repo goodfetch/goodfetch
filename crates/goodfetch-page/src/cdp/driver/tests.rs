@@ -12,7 +12,7 @@ use goodfetch_cdp::{Failure, SessionId as TargetSession};
 use goodfetch_engine::clock::Clock;
 use serde_json::json;
 
-use super::{Browser, PageDriver, replay};
+use super::{Browser, GpcDelivery, PageDriver, replay};
 use crate::cdp::CdpPage;
 use crate::emulation::SessionEmulation;
 
@@ -397,4 +397,162 @@ async fn take_styles_opening_preserves_dom_before_css_when_queue_is_full() {
         &methods[QUEUE_SLOTS..],
         &["DOM.enable".to_owned(), "CSS.enable".to_owned()]
     );
+}
+
+/// When `Browser.setGlobalPrivacyControl` returns `-32000` (unsupported on
+/// distribution Chromium 156), `enable_gpc_or_fallback` activates the fallback
+/// instead of aborting with `browser_launch_failed`, and `prepare_page` sends
+/// `Network.setExtraHTTPHeaders` (`Sec-GPC: 1`) plus a main-world
+/// `Page.addScriptToEvaluateOnNewDocument` overriding
+/// `navigator.globalPrivacyControl`.
+#[tokio::test(start_paused = true)]
+async fn unsupported_set_gpc_falls_back_to_sec_gpc_header_and_init_script() {
+    let ((connection, driver), mut played) = replay::connected();
+    let mut browser = Browser::played(connection);
+    let session = TargetSession(replay::SESSION.to_owned());
+
+    let server = async move {
+        let gpc = played.command().await;
+        assert_eq!(gpc["method"], json!("Browser.setGlobalPrivacyControl"));
+        played
+            .send(&[json!({
+                "id": gpc["id"],
+                "error": {
+                    "code": -32000,
+                    "message": "'Browser.setGlobalPrivacyControl' wasn't found",
+                }
+            })])
+            .await;
+
+        // `prepare_page` pipelines the 5 standard opening commands.
+        let initial = [
+            played.command().await,
+            played.command().await,
+            played.command().await,
+            played.command().await,
+            played.command().await,
+        ];
+        assert_eq!(
+            initial.each_ref().map(|cmd| cmd["method"].clone()),
+            [
+                json!("Emulation.setFocusEmulationEnabled"),
+                json!("Page.enable"),
+                json!("Page.setLifecycleEventsEnabled"),
+                json!("Network.enable"),
+                json!("Emulation.setDeviceMetricsOverride"),
+            ]
+        );
+        played
+            .send(&initial.each_ref().map(|cmd| replay::answer(cmd, json!({}))))
+            .await;
+
+        // Followed by the GPC fallback header and init script.
+        let extra_headers = played.command().await;
+        assert_eq!(
+            extra_headers["method"],
+            json!("Network.setExtraHTTPHeaders")
+        );
+        assert_eq!(extra_headers["params"]["headers"]["Sec-GPC"], json!("1"));
+        played
+            .send(&[replay::answer(&extra_headers, json!({}))])
+            .await;
+
+        let init_script = played.command().await;
+        assert_eq!(
+            init_script["method"],
+            json!("Page.addScriptToEvaluateOnNewDocument")
+        );
+        assert!(init_script["params"]["worldName"].is_null());
+        assert_eq!(init_script["params"]["runImmediately"], json!(true));
+        let source = init_script["params"]["source"]
+            .as_str()
+            .expect("source string");
+        assert!(
+            source.contains("globalPrivacyControl"),
+            "fallback script must define navigator.globalPrivacyControl: {source}"
+        );
+        played
+            .send(&[replay::answer(&init_script, json!({ "identifier": "1" }))])
+            .await;
+        drop(played);
+    };
+
+    let (_, result, ()) = tokio::join!(
+        driver.run(),
+        async {
+            let delivery = browser.enable_gpc_or_fallback().await?;
+            assert_eq!(
+                delivery,
+                GpcDelivery::PageFallback,
+                "-32000 must enable GPC fallback"
+            );
+            browser.set_gpc_delivery(delivery);
+            let res = browser
+                .prepare_page(&session, &SessionEmulation::default())
+                .await;
+            drop(browser);
+            res
+        },
+        server,
+    );
+    result.unwrap();
+}
+
+/// When `Browser.setGlobalPrivacyControl` succeeds natively, no fallback is
+/// enabled and `prepare_page` sends neither `Network.setExtraHTTPHeaders` nor
+/// an extra new-document script.
+#[tokio::test(start_paused = true)]
+async fn supported_set_gpc_keeps_native_path_without_extra_page_commands() {
+    let ((connection, driver), mut played) = replay::connected();
+    let browser = Browser::played(connection);
+    let session = TargetSession(replay::SESSION.to_owned());
+
+    let server = async move {
+        let gpc = played.command().await;
+        assert_eq!(gpc["method"], json!("Browser.setGlobalPrivacyControl"));
+        played
+            .send(&[replay::answer(&gpc, json!({ "gpc": true }))])
+            .await;
+
+        let initial = [
+            played.command().await,
+            played.command().await,
+            played.command().await,
+            played.command().await,
+            played.command().await,
+        ];
+        assert_eq!(
+            initial.each_ref().map(|cmd| cmd["method"].clone()),
+            [
+                json!("Emulation.setFocusEmulationEnabled"),
+                json!("Page.enable"),
+                json!("Page.setLifecycleEventsEnabled"),
+                json!("Network.enable"),
+                json!("Emulation.setDeviceMetricsOverride"),
+            ]
+        );
+        played
+            .send(&initial.each_ref().map(|cmd| replay::answer(cmd, json!({}))))
+            .await;
+        drop(played);
+    };
+
+    let (_, result, ()) = tokio::join!(
+        driver.run(),
+        async {
+            let delivery = browser.enable_gpc_or_fallback().await?;
+            assert_eq!(
+                delivery,
+                GpcDelivery::Native,
+                "native CDP GPC must not activate fallback"
+            );
+            let res = browser
+                .prepare_page(&session, &SessionEmulation::default())
+                .await;
+            drop(browser);
+            res
+        },
+        server,
+    );
+    result.unwrap();
 }

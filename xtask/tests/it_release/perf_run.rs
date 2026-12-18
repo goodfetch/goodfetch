@@ -553,3 +553,60 @@ fn perf_run_uses_node_path_for_size_limit_and_fails_closed_on_ceiling_breach() {
     );
     assert_size_limit_artifacts(&workspace, &summary_path);
 }
+
+#[test]
+fn perf_run_skips_aux_reports_when_skip_aux_env_is_set() {
+    let (workspace, cargo) = setup_size_limit_workspace();
+    // Make `size-limit` fail unconditionally so any accidental invocation fails the test.
+    let bin = workspace.path().join("node_modules/.bin/size-limit");
+    std::fs::write(
+        &bin,
+        "#!/bin/sh\necho 'size-limit must not run' >&2\nexit 99\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let skipped = workspace.xtask_with_env(
+        &["perf", "run"],
+        &[
+            ("CARGO", cargo.as_os_str()),
+            ("GOODFETCH_PERF_JOBS", std::ffi::OsStr::new("16")),
+            ("GOODFETCH_PERF_SKIP_AUX", std::ffi::OsStr::new("1")),
+        ],
+    );
+    assert_eq!(skipped.code, 0, "{}", skipped.stderr);
+    for aux in [
+        "target/junit/perf/size-base.json",
+        "target/junit/perf/size-head.json",
+        "target/junit/perf/size-reference.json",
+        "target/junit/perf/protocol-base.json",
+        "target/junit/perf/protocol-head.json",
+        "target/junit/perf/protocol-reference.json",
+    ] {
+        assert!(
+            !workspace.path().join(aux).exists(),
+            "GOODFETCH_PERF_SKIP_AUX=1 must not emit {aux}"
+        );
+    }
+    let figures =
+        std::fs::read_to_string(workspace.path().join("target/junit/perf-figures.json")).unwrap();
+    assert!(
+        !figures.contains("\"brotli\"") && !figures.contains("\"wire-bytes\""),
+        "GOODFETCH_PERF_SKIP_AUX=1 must not record aux figures:\n{figures}"
+    );
+
+    let invalid = workspace.xtask_with_env(
+        &["perf", "run"],
+        &[
+            ("CARGO", cargo.as_os_str()),
+            ("GOODFETCH_PERF_JOBS", std::ffi::OsStr::new("16")),
+            ("GOODFETCH_PERF_SKIP_AUX", std::ffi::OsStr::new("maybe")),
+        ],
+    );
+    assert_ne!(invalid.code, 0, "invalid GOODFETCH_PERF_SKIP_AUX must fail");
+    assert!(
+        invalid.stderr.contains("GOODFETCH_PERF_SKIP_AUX"),
+        "expected error naming GOODFETCH_PERF_SKIP_AUX:\n{}",
+        invalid.stderr
+    );
+}

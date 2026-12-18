@@ -322,15 +322,16 @@ fn superseding_a_gestures_uncommitted_navigation_returns_navigation_interrupted_
             )
             .await;
 
-        // Concurrent Route answer runs and completes while the click waits.
+        // Concurrent Route answer runs while the click waits (send `request`
+        // rather than awaiting `call` because `route.continue` awaits Step 6
+        // `gate.admit` before replying, which would sleep out the 10 s hold).
         let route_req = program.until_request("route.handle").await;
-        let continued = program
-            .call(
+        let _continued = program
+            .request(
                 "route.continue",
                 &json!({ "route_id": route_req["params"]["route_id"] }),
             )
             .await;
-        assert!(continued.get("result").is_some(), "{continued}");
         program.reply(&route_req, json!({})).await;
 
         // Wait until the click's navigation to `/b` is held at the gate.

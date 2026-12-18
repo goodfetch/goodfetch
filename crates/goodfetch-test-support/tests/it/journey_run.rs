@@ -256,7 +256,23 @@ fn a_run_downloading_its_browser_starts_on_an_empty_cache_with_the_proving_groun
 
     let cache = cache.unwrap();
     assert_eq!(named, Some(cache.to_string_lossy().into_owned()));
-    assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
+    let entries: Vec<_> = std::fs::read_dir(&cache)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    let uses_distribution_chromium = cfg!(all(target_os = "linux", target_arch = "aarch64"))
+        || (cfg!(all(target_os = "linux", target_env = "musl"))
+            && !std::fs::read("/usr/bin/ldd").is_ok_and(|bytes| {
+                bytes
+                    .windows(b"GNU C Library".len())
+                    .any(|window| window == b"GNU C Library")
+                    && !bytes.windows(b"musl".len()).any(|window| window == b"musl")
+            }));
+    if uses_distribution_chromium {
+        assert_eq!(entries, vec!["chromium"]);
+    } else {
+        assert!(entries.is_empty(), "expected empty cache, got {entries:?}");
+    }
     let explained: Value = serde_json::from_slice(&output.stdout).unwrap();
     let mirror = &explained["settings"][0];
     assert_eq!(

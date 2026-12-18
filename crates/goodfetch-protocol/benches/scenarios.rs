@@ -3,7 +3,7 @@
 //! and typed identifier/version validation.
 
 use goodfetch_protocol::connection::{HelloParams, ProductVersion, Surface};
-use goodfetch_protocol::jsonrpc::{Request, Response};
+use goodfetch_protocol::jsonrpc::{Message, Request};
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::secret_reference::SecretReference;
 
@@ -23,7 +23,7 @@ const RESPONSE_SAMPLES: [&str; 3] = [
 const SECRET_REFS: [&str; 10] = [
     "env:SHOP_API_TOKEN",
     "keychain:goodfetch/shop-login",
-    "secretfile:/etc/goodfetch/secrets.age#api_key",
+    "secretfile:shop_api_key",
     "op://vault-prod/shop-account/password",
     "bw:shop-login/password",
     "vault:secret/prod/shop#token",
@@ -44,10 +44,10 @@ pub(crate) fn jsonrpc_round_trips(repeats: usize) -> usize {
             .len();
 
         let resp_raw = RESPONSE_SAMPLES[idx % RESPONSE_SAMPLES.len()];
-        let resp: Response =
+        let resp: Message =
             serde_json::from_str(resp_raw).expect("invariant: valid JSON-RPC response");
         bytes += serde_json::to_vec(&resp)
-            .expect("invariant: Response serializes")
+            .expect("invariant: Message serializes")
             .len();
     }
     assert!(bytes > 0, "JSON-RPC round trips must emit bytes");

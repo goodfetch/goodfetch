@@ -1,10 +1,5 @@
-//! BIFF8 string, `SST`/`CONTINUE`, `RK`, error-code, codepage, and little-endian
+//! BIFF8 string, `SST`/`CONTINUE`, `RK`, error-code, and little-endian
 //! binary decoders for [`super::xls`] (spec #4755, #4855).
-
-use encoding_rs::{
-    BIG5, EUC_KR, Encoding, GBK, SHIFT_JIS, UTF_8, WINDOWS_1250, WINDOWS_1251, WINDOWS_1252,
-    WINDOWS_1253, WINDOWS_1254, WINDOWS_1255, WINDOWS_1256, WINDOWS_1257, WINDOWS_1258,
-};
 
 use super::table_render::SheetLimits;
 use crate::bounded_io::{
@@ -81,7 +76,6 @@ impl<'a> ContinueReader<'a> {
     /// character data spans into a `CONTINUE` record.
     pub(super) fn read_rich_string(
         &mut self,
-        encoding: &'static Encoding,
         remaining_bytes: &mut usize,
     ) -> Result<String, ConvertError> {
         let cch = usize::from(self.read_u16()?);
@@ -144,7 +138,7 @@ impl<'a> ContinueReader<'a> {
             let take_chars = chars_left.min(avail_chars);
             let take_bytes = take_chars * bytes_per_char;
             let chunk = &slice[self.pos..self.pos + take_bytes];
-            let decoded = decode_biff_chars(chunk, take_chars, high_byte, encoding)?;
+            let decoded = decode_biff_chars(chunk, take_chars, high_byte)?;
             if decoded.len() > *remaining_bytes {
                 return Err(limit_exceeded_error(
                     "BIFF8 shared string table decoded bytes exceeded safety limit".to_owned(),
@@ -167,7 +161,6 @@ impl<'a> ContinueReader<'a> {
 
 pub(super) fn parse_sst(
     slices: &[&[u8]],
-    encoding: &'static Encoding,
     limits: SheetLimits,
     budget: &ExpansionBudget,
 ) -> Result<Vec<String>, ConvertError> {
@@ -195,16 +188,13 @@ pub(super) fn parse_sst(
     let mut remaining_bytes = limits.output_bytes;
 
     for _ in 0..unique_count {
-        strings.push(reader.read_rich_string(encoding, &mut remaining_bytes)?);
+        strings.push(reader.read_rich_string(&mut remaining_bytes)?);
     }
 
     Ok(strings)
 }
 
-pub(super) fn parse_inline_xl_string(
-    bytes: &[u8],
-    encoding: &'static Encoding,
-) -> Result<String, ConvertError> {
+pub(super) fn parse_inline_xl_string(bytes: &[u8]) -> Result<String, ConvertError> {
     if bytes.len() < 3 {
         return Err(unreadable_document_error(
             "truncated BIFF8 inline string".to_owned(),
@@ -213,14 +203,13 @@ pub(super) fn parse_inline_xl_string(
     let cch = usize::from(read_u16_le(bytes, 0)?);
     let flags = bytes[2];
     let high_byte = (flags & 0x01) != 0;
-    decode_biff_chars(&bytes[3..], cch, high_byte, encoding)
+    decode_biff_chars(&bytes[3..], cch, high_byte)
 }
 
 pub(super) fn decode_biff_chars(
     bytes: &[u8],
     cch: usize,
     high_byte: bool,
-    encoding: &'static Encoding,
 ) -> Result<String, ConvertError> {
     if cch == 0 {
         return Ok(String::new());
@@ -240,11 +229,12 @@ pub(super) fn decode_biff_chars(
             .collect();
         Ok(String::from_utf16_lossy(&units))
     } else {
+        // MS-XLS BIFF8 compressed 8-bit `XLUnicodeString` stores UCS-2 code
+        // points with high byte 0x00 (ISO-8859-1 / Latin-1), never CODEPAGE.
         let raw = bytes.get(..cch).ok_or_else(|| {
             unreadable_document_error("truncated BIFF8 compressed 8-bit string".to_owned())
         })?;
-        let (decoded, _, _) = encoding.decode(raw);
-        Ok(decoded.into_owned())
+        Ok(raw.iter().map(|&b| char::from(b)).collect())
     }
 }
 
@@ -272,25 +262,6 @@ pub(super) fn biff_error_text(code: u8) -> &'static str {
         0x24 => "#NUM!",
         0x2A => "#N/A",
         _ => "#ERROR!",
-    }
-}
-
-pub(super) fn codepage_to_encoding(codepage: u16) -> &'static Encoding {
-    match codepage {
-        932 => SHIFT_JIS,
-        936 => GBK,
-        949 => EUC_KR,
-        950 => BIG5,
-        1250 => WINDOWS_1250,
-        1251 => WINDOWS_1251,
-        1253 => WINDOWS_1253,
-        1254 => WINDOWS_1254,
-        1255 => WINDOWS_1255,
-        1256 => WINDOWS_1256,
-        1257 => WINDOWS_1257,
-        1258 => WINDOWS_1258,
-        65001 => UTF_8,
-        _ => WINDOWS_1252,
     }
 }
 

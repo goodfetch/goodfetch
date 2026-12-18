@@ -7,15 +7,12 @@
 //! `table:number-rows-repeated` with strict implied-area and repeat-count caps
 //! BEFORE allocating rows or cells. Never evaluates `table:formula`.
 
-use goodfetch_protocol::convert::DocumentPageStatus;
 use quick_xml::events::{BytesStart, Event};
 
-use super::table_render::{
-    OutputBudget, SectionItem, SheetLimits, SparseGrid, render_section_items,
-};
+use super::table_render::{OutputBudget, SheetLimits, SparseGrid, materialize_sheet_section};
 use super::zip_xml::{
-    BoundedZipPackage, XmlGuard, append_xml_text_event, attr_local, next_xml_event,
-    read_package_metadata, reject_odf_encryption, xml_reader,
+    BoundedZipPackage, XmlGuard, append_opendocument_spaces, append_xml_text_event, attr_local,
+    next_xml_event, read_package_metadata, reject_opendocument_encryption, xml_reader,
 };
 use super::{RawDocument, RawSection};
 use crate::bounded_io::{ExpansionBudget, limit_exceeded_error, unreadable_document_error};
@@ -27,9 +24,6 @@ use crate::convert_error::ConvertError;
 /// multi-million empty repeat bombs fail closed).
 const MAX_EMPTY_REPEAT_SKIP: u64 = 1_048_576;
 
-/// Maximum spaces expanded for a single `<text:s text:c="N"/>` element.
-const MAX_TEXT_SPACE_REPEAT: usize = 1_024;
-
 /// Parses an `.ods` workbook under one shared [`ExpansionBudget`].
 pub(super) fn parse_ods(
     bytes: &[u8],
@@ -38,7 +32,7 @@ pub(super) fn parse_ods(
     output: &mut OutputBudget,
 ) -> Result<RawDocument, ConvertError> {
     let mut package = BoundedZipPackage::open(bytes, budget)?;
-    reject_odf_encryption(&mut package, budget, limits.xml_events, limits.xml_depth)?;
+    reject_opendocument_encryption(&mut package, budget, limits.xml_events, limits.xml_depth)?;
 
     let content_xml = package
         .read_xml_part("content.xml", budget)?
@@ -75,6 +69,7 @@ struct ActiveSheet {
 struct ActiveRow {
     repeat: u64,
     col_cursor: u64,
+    text_bytes: usize,
     populated_cells: Vec<(u64, u64, String)>,
 }
 
@@ -123,6 +118,7 @@ impl<'a> OdsParser<'a> {
                 self.active_row = Some(ActiveRow {
                     repeat,
                     col_cursor: 0,
+                    text_bytes: 0,
                     populated_cells: Vec::new(),
                 });
             }
@@ -186,7 +182,7 @@ impl<'a> OdsParser<'a> {
                 let repeat = parse_repeat_attr(e, b"number-columns-repeated")?;
                 let value = extract_ods_cell_value_attr(e)?.unwrap_or_default();
                 if let Some(row) = self.active_row.as_mut() {
-                    record_ods_cell(row, repeat, value, self.limits)?;
+                    record_ods_cell(row, repeat, value, self.limits, self.output)?;
                 }
             }
             b"s" | b"tab" | b"line-break" => self.on_inline_token(e)?,
@@ -215,7 +211,7 @@ impl<'a> OdsParser<'a> {
                 if let (Some(sheet), Some(row)) =
                     (self.active_sheet.as_mut(), self.active_row.take())
                 {
-                    finish_ods_row(sheet, &row, self.limits)?;
+                    finish_ods_row(sheet, &row, self.limits, self.output)?;
                 }
             }
             b"table-cell" | b"covered-table-cell" if self.nested_table_depth == 0 => {
@@ -226,7 +222,7 @@ impl<'a> OdsParser<'a> {
                     } else {
                         cell.paragraphs.join("\n")
                     };
-                    record_ods_cell(row, cell.repeat, text, self.limits)?;
+                    record_ods_cell(row, cell.repeat, text, self.limits, self.output)?;
                 }
             }
             b"annotation" => {
@@ -281,7 +277,7 @@ impl<'a> OdsParser<'a> {
             return Ok(());
         }
         match e.local_name().as_ref() {
-            b"s" => append_ods_spaces(e, &mut cell.current_para)?,
+            b"s" => append_opendocument_spaces(e, &mut cell.current_para)?,
             b"tab" => cell.current_para.push('\t'),
             b"line-break" => cell.current_para.push('\n'),
             _ => {}
@@ -355,6 +351,7 @@ fn record_ods_cell(
     repeat: u64,
     value: String,
     limits: SheetLimits,
+    output: &OutputBudget,
 ) -> Result<(), ConvertError> {
     if !value.is_empty() {
         let max_cols = u64::try_from(limits.cols_per_sheet).unwrap_or(u64::MAX);
@@ -364,6 +361,38 @@ fn record_ods_cell(
                 limits.cols_per_sheet
             )));
         }
+        let first_col = row
+            .populated_cells
+            .first()
+            .map_or(row.col_cursor, |&(col, _, _)| col);
+        let end_col = row.col_cursor.checked_add(repeat).ok_or_else(|| {
+            limit_exceeded_error("ODS column cursor overflowed bounds".to_owned())
+        })?;
+        let col_span = end_col.saturating_sub(first_col);
+        if col_span > max_cols || row.populated_cells.len() >= limits.cols_per_sheet {
+            return Err(limit_exceeded_error(format!(
+                "ODS row column span ({col_span}) exceeded column limit ({})",
+                limits.cols_per_sheet
+            )));
+        }
+        let rep_usize = usize::try_from(repeat).map_err(|_| {
+            limit_exceeded_error("ODS non-empty cell column repeat overflowed bounds".to_owned())
+        })?;
+        let cell_bytes = rep_usize.checked_mul(value.len()).ok_or_else(|| {
+            limit_exceeded_error("ODS cell repeated text byte count overflowed".to_owned())
+        })?;
+        let next_row_bytes = row
+            .text_bytes
+            .checked_add(cell_bytes)
+            .ok_or_else(|| limit_exceeded_error("ODS row text byte count overflowed".to_owned()))?;
+        let max_bytes = output.remaining_output_bytes().min(limits.output_bytes);
+        if next_row_bytes > max_bytes {
+            return Err(limit_exceeded_error(format!(
+                "ODS row text ({next_row_bytes} bytes) exceeded output limit ({} bytes)",
+                limits.output_bytes
+            )));
+        }
+        row.text_bytes = next_row_bytes;
         row.populated_cells.push((row.col_cursor, repeat, value));
     }
     advance_empty_cursor(&mut row.col_cursor, repeat, "column")
@@ -373,6 +402,7 @@ fn finish_ods_row(
     sheet: &mut ActiveSheet,
     row: &ActiveRow,
     limits: SheetLimits,
+    output: &OutputBudget,
 ) -> Result<(), ConvertError> {
     if row.populated_cells.is_empty() {
         return advance_empty_cursor(&mut sheet.row_cursor, row.repeat, "row");
@@ -395,11 +425,36 @@ fn finish_ods_row(
         .repeat
         .checked_mul(cells_per_row)
         .ok_or_else(|| limit_exceeded_error("ODS repeated row area overflowed".to_owned()))?;
-    let max_area = u64::try_from(limits.implied_area).unwrap_or(u64::MAX);
+    let max_area =
+        u64::try_from(limits.implied_area.min(output.remaining_cells())).unwrap_or(u64::MAX);
     if total_new > max_area {
         return Err(limit_exceeded_error(format!(
             "ODS repeated row cell count ({total_new}) exceeded sheet area limit ({})",
             limits.implied_area
+        )));
+    }
+
+    let row_repeat = usize::try_from(row.repeat).map_err(|_| {
+        limit_exceeded_error(format!(
+            "ODS non-empty row repeat ({}) exceeded row limit ({})",
+            row.repeat, limits.rows_per_sheet
+        ))
+    })?;
+    let added_bytes = row_repeat.checked_mul(row.text_bytes).ok_or_else(|| {
+        limit_exceeded_error("ODS repeated row text byte count overflowed".to_owned())
+    })?;
+    let next_bytes = sheet
+        .grid
+        .cell_bytes()
+        .checked_add(added_bytes)
+        .ok_or_else(|| {
+            limit_exceeded_error("ODS worksheet text byte count overflowed".to_owned())
+        })?;
+    let max_bytes = output.remaining_output_bytes().min(limits.output_bytes);
+    if next_bytes > max_bytes {
+        return Err(limit_exceeded_error(format!(
+            "ODS repeated row text ({next_bytes} bytes) exceeded output limit ({} bytes)",
+            limits.output_bytes
         )));
     }
 
@@ -415,7 +470,7 @@ fn finish_ods_row(
                 })?;
                 sheet
                     .grid
-                    .insert(target_row, target_col, text.clone(), limits)?;
+                    .insert(target_row, target_col, text.clone(), limits, output)?;
             }
         }
     }
@@ -436,31 +491,14 @@ fn finish_ods_sheet(
     limits: SheetLimits,
     output: &mut OutputBudget,
 ) -> Result<RawSection, ConvertError> {
-    let Some(table) = sheet.grid.materialize(
-        Some(sheet.name.clone()),
+    materialize_sheet_section(
+        index,
+        sheet.name,
+        sheet.grid,
         sheet.declared_header_rows,
         limits,
         output,
-    )?
-    else {
-        return Ok(RawSection::blank(index, sheet.name));
-    };
-
-    let items = vec![SectionItem::Table(table.clone())];
-    let (plain_text, markdown) = render_section_items(Some(&sheet.name), &items, output)?;
-
-    Ok(RawSection {
-        index,
-        title: sheet.name.clone(),
-        headings: vec![sheet.name],
-        paragraphs: Vec::new(),
-        tables: vec![table],
-        status: DocumentPageStatus::Text,
-        omission_reason: None,
-        omission_detail: None,
-        text: Some(plain_text),
-        markdown: Some(markdown),
-    })
+    )
 }
 
 fn extract_ods_cell_value_attr(e: &BytesStart<'_>) -> Result<Option<String>, ConvertError> {
@@ -490,22 +528,4 @@ fn extract_ods_cell_value_attr(e: &BytesStart<'_>) -> Result<Option<String>, Con
         return Ok(Some(val));
     }
     Ok(None)
-}
-
-fn append_ods_spaces(e: &BytesStart<'_>, out: &mut String) -> Result<(), ConvertError> {
-    let count: usize = match attr_local(e, b"c")? {
-        Some(raw) => raw.trim().parse().map_err(|_| {
-            unreadable_document_error(format!("ODS `<text:s c=\"{raw}\">` is invalid"))
-        })?,
-        None => 1,
-    };
-    if count > MAX_TEXT_SPACE_REPEAT {
-        return Err(limit_exceeded_error(format!(
-            "ODS `<text:s c=\"{count}\">` exceeded space-repeat limit ({MAX_TEXT_SPACE_REPEAT})"
-        )));
-    }
-    for _ in 0..count {
-        out.push(' ');
-    }
-    Ok(())
 }

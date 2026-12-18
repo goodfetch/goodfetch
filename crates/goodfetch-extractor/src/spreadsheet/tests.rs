@@ -1,4 +1,5 @@
 mod fixtures;
+mod security_regressions;
 
 use std::collections::BTreeMap;
 

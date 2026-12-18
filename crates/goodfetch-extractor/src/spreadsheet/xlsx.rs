@@ -9,15 +9,12 @@
 
 use std::collections::BTreeMap;
 
-use goodfetch_protocol::convert::DocumentPageStatus;
 use goodfetch_protocol::page::Metadata;
 use quick_xml::events::{BytesStart, Event};
 
-use super::table_render::{
-    OutputBudget, SectionItem, SheetLimits, SparseGrid, render_section_items,
-};
+use super::table_render::{OutputBudget, SheetLimits, SparseGrid, materialize_sheet_section};
 use super::zip_xml::{
-    BoundedZipPackage, OoxmlRel, XmlGuard, append_xml_text_event, attr_exact, attr_local,
+    BoundedZipPackage, OoxmlRel, XmlGuard, append_xml_text_event, attr_local, attr_rel_id,
     next_xml_event, parse_ooxml_relationships, read_package_metadata, xml_reader,
 };
 use super::{RawDocument, RawSection};
@@ -143,26 +140,8 @@ fn parse_one_xlsx_sheet(
         ));
     };
 
-    let grid = parse_worksheet_grid(&sheet_xml, shared_strings, limits)?;
-    let Some(table) = grid.materialize(Some(sheet.name.clone()), 0, limits, output)? else {
-        return Ok(RawSection::blank(index, sheet.name));
-    };
-
-    let items = vec![SectionItem::Table(table.clone())];
-    let (plain_text, markdown) = render_section_items(Some(&sheet.name), &items, output)?;
-
-    Ok(RawSection {
-        index,
-        title: sheet.name.clone(),
-        headings: vec![sheet.name],
-        paragraphs: Vec::new(),
-        tables: vec![table],
-        status: DocumentPageStatus::Text,
-        omission_reason: None,
-        omission_detail: None,
-        text: Some(plain_text),
-        markdown: Some(markdown),
-    })
+    let grid = parse_worksheet_grid(&sheet_xml, shared_strings, limits, output)?;
+    materialize_sheet_section(index, sheet.name, grid, 0, limits, output)
 }
 
 fn parse_workbook_sheets(
@@ -185,9 +164,7 @@ fn parse_workbook_sheets(
                 let name = attr_local(e, b"name")?
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| format!("Sheet{}", sheets.len() + 1));
-                let rel_id = attr_exact(e, b"r:id")?
-                    .or(attr_local(e, b"id")?)
-                    .unwrap_or_default();
+                let rel_id = attr_rel_id(e)?.unwrap_or_default();
                 sheets.push(DeclaredSheet { name, rel_id });
             }
             Event::Eof => break,
@@ -301,6 +278,7 @@ struct ActiveCell {
 struct WorksheetParser<'a> {
     shared_strings: &'a [String],
     limits: SheetLimits,
+    output: &'a OutputBudget,
     grid: SparseGrid,
     in_sheet_data: bool,
     next_row: u64,
@@ -310,10 +288,11 @@ struct WorksheetParser<'a> {
 }
 
 impl<'a> WorksheetParser<'a> {
-    fn new(shared_strings: &'a [String], limits: SheetLimits) -> Self {
+    fn new(shared_strings: &'a [String], limits: SheetLimits, output: &'a OutputBudget) -> Self {
         Self {
             shared_strings,
             limits,
+            output,
             grid: SparseGrid::default(),
             in_sheet_data: false,
             next_row: 0,
@@ -416,7 +395,7 @@ impl<'a> WorksheetParser<'a> {
                 if let Some(cell) = self.active_cell.take() {
                     let resolved = resolve_cell_value(&cell, self.shared_strings)?;
                     self.grid
-                        .insert(cell.row, cell.col, resolved, self.limits)?;
+                        .insert(cell.row, cell.col, resolved, self.limits, self.output)?;
                 }
             }
             _ => {}
@@ -467,10 +446,11 @@ fn parse_worksheet_grid(
     xml: &str,
     shared_strings: &[String],
     limits: SheetLimits,
+    output: &OutputBudget,
 ) -> Result<SparseGrid, ConvertError> {
     let mut reader = xml_reader(xml);
     let mut guard = XmlGuard::new(limits.xml_events, limits.xml_depth);
-    let mut parser = WorksheetParser::new(shared_strings, limits);
+    let mut parser = WorksheetParser::new(shared_strings, limits, output);
 
     loop {
         let event = next_xml_event(&mut reader, &mut guard)?;

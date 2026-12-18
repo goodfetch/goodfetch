@@ -14,15 +14,12 @@ use super::table_render::{
     OutputBudget, SectionItem, SheetLimits, build_dense_table, render_section_items,
 };
 use super::zip_xml::{
-    BoundedZipPackage, XmlGuard, append_xml_text_event, attr_local, next_xml_event,
-    read_package_metadata, reject_odf_encryption, xml_reader,
+    BoundedZipPackage, XmlGuard, append_opendocument_spaces, append_xml_text_event, attr_local,
+    next_xml_event, read_package_metadata, reject_opendocument_encryption, xml_reader,
 };
 use super::{RawDocument, RawSection};
 use crate::bounded_io::{ExpansionBudget, limit_exceeded_error, unreadable_document_error};
 use crate::convert_error::ConvertError;
-
-/// Maximum spaces expanded for a single `<text:s text:c="N"/>` element.
-const MAX_TEXT_SPACE_REPEAT: usize = 1_024;
 
 /// Parses an `.odp` presentation under one shared [`ExpansionBudget`].
 pub(super) fn parse_odp(
@@ -32,7 +29,7 @@ pub(super) fn parse_odp(
     output: &mut OutputBudget,
 ) -> Result<RawDocument, ConvertError> {
     let mut package = BoundedZipPackage::open(bytes, budget)?;
-    reject_odf_encryption(&mut package, budget, limits.xml_events, limits.xml_depth)?;
+    reject_opendocument_encryption(&mut package, budget, limits.xml_events, limits.xml_depth)?;
 
     let content_xml = package
         .read_xml_part("content.xml", budget)?
@@ -70,7 +67,10 @@ struct ActiveOdpTable {
     header_rows_closed: bool,
     declared_header_rows: usize,
     rows: Vec<Vec<String>>,
-    current_row: Option<(usize, Vec<String>)>,
+    max_cols: usize,
+    total_cells: usize,
+    text_bytes: usize,
+    current_row: Option<(usize, Vec<String>, usize)>,
     current_cell: Option<(usize, Vec<String>)>,
     current_para: String,
     in_para: bool,
@@ -136,7 +136,7 @@ impl<'a> OdpParser<'a> {
                 let rep =
                     parse_bounded_repeat(e, b"number-rows-repeated", self.limits.rows_per_sheet)?;
                 if let Some(table) = self.active_table_mut() {
-                    table.current_row = Some((rep, Vec::new()));
+                    table.current_row = Some((rep, Vec::new(), 0));
                 }
             }
             b"table-cell" | b"covered-table-cell" => {
@@ -181,10 +181,10 @@ impl<'a> OdpParser<'a> {
                     self.limits.cols_per_sheet,
                 )?;
                 let limits = self.limits;
-                if let Some(table) = self.active_table_mut()
-                    && let Some((_, row_cells)) = table.current_row.as_mut()
+                if let Some(slide) = self.active_slide.as_mut()
+                    && let Some(table) = slide.active_table.as_mut()
                 {
-                    push_repeated_cell(row_cells, rep, "", limits)?;
+                    push_repeated_cell(table, rep, "", limits, self.output)?;
                 }
             }
             b"s" | b"tab" | b"line-break" => self.on_inline_token(e)?,
@@ -218,19 +218,20 @@ impl<'a> OdpParser<'a> {
             b"p" | b"h" => self.end_text(),
             b"table-cell" | b"covered-table-cell" => {
                 let limits = self.limits;
-                if let Some(table) = self.active_table_mut()
+                if let Some(slide) = self.active_slide.as_mut()
+                    && let Some(table) = slide.active_table.as_mut()
                     && let Some((rep, paras)) = table.current_cell.take()
-                    && let Some((_, row_cells)) = table.current_row.as_mut()
                 {
-                    push_repeated_cell(row_cells, rep, &paras.join("\n"), limits)?;
+                    push_repeated_cell(table, rep, &paras.join("\n"), limits, self.output)?;
                 }
             }
             b"table-row" => {
                 let limits = self.limits;
-                if let Some(table) = self.active_table_mut()
-                    && let Some((rep, row_cells)) = table.current_row.take()
+                if let Some(slide) = self.active_slide.as_mut()
+                    && let Some(table) = slide.active_table.as_mut()
+                    && let Some((rep, row_cells, row_bytes)) = table.current_row.take()
                 {
-                    push_repeated_row(table, rep, &row_cells, limits)?;
+                    push_repeated_row(table, rep, &row_cells, row_bytes, limits, self.output)?;
                 }
             }
             b"table" => self.end_table()?,
@@ -279,6 +280,9 @@ impl<'a> OdpParser<'a> {
                 header_rows_closed: false,
                 declared_header_rows: 0,
                 rows: Vec::new(),
+                max_cols: 0,
+                total_cells: 0,
+                text_bytes: 0,
                 current_row: None,
                 current_cell: None,
                 current_para: String::new(),
@@ -384,10 +388,10 @@ impl<'a> OdpParser<'a> {
                 if let Some(slide) = self.active_slide.as_mut() {
                     if let Some(table) = slide.active_table.as_mut() {
                         if table.in_para {
-                            append_odp_spaces(e, &mut table.current_para)?;
+                            append_opendocument_spaces(e, &mut table.current_para)?;
                         }
                     } else if let Some((_, buf)) = slide.active_text.as_mut() {
-                        append_odp_spaces(e, buf)?;
+                        append_opendocument_spaces(e, buf)?;
                     }
                 }
             }
@@ -522,12 +526,16 @@ fn parse_bounded_repeat(
 }
 
 fn push_repeated_cell(
-    row: &mut Vec<String>,
+    table: &mut ActiveOdpTable,
     repeat: usize,
     value: &str,
     limits: SheetLimits,
+    output: &OutputBudget,
 ) -> Result<(), ConvertError> {
-    let next_len = row
+    let Some((row_repeat, row_cells, row_bytes)) = table.current_row.as_mut() else {
+        return Ok(());
+    };
+    let next_len = row_cells
         .len()
         .checked_add(repeat)
         .ok_or_else(|| limit_exceeded_error("ODP table column count overflowed".to_owned()))?;
@@ -537,8 +545,65 @@ fn push_repeated_cell(
             limits.cols_per_sheet
         )));
     }
+    let projected_rows = table
+        .rows
+        .len()
+        .checked_add(*row_repeat)
+        .ok_or_else(|| limit_exceeded_error("ODP table row count overflowed".to_owned()))?;
+    if projected_rows > limits.rows_per_sheet {
+        return Err(limit_exceeded_error(format!(
+            "ODP table row count ({projected_rows}) exceeded limit ({})",
+            limits.rows_per_sheet
+        )));
+    }
+    let projected_max_cols = table.max_cols.max(next_len);
+    let projected_area = projected_rows
+        .checked_mul(projected_max_cols)
+        .ok_or_else(|| limit_exceeded_error("ODP table area overflowed".to_owned()))?;
+    if projected_area > limits.implied_area || projected_area > output.remaining_cells() {
+        return Err(limit_exceeded_error(format!(
+            "ODP table area ({projected_rows}x{projected_max_cols} = {projected_area} cells) exceeded limit ({})",
+            limits.implied_area.min(output.remaining_cells())
+        )));
+    }
+    let added_cells = row_repeat
+        .checked_mul(next_len)
+        .ok_or_else(|| limit_exceeded_error("ODP table cell count overflowed".to_owned()))?;
+    let projected_cells = table
+        .total_cells
+        .checked_add(added_cells)
+        .ok_or_else(|| limit_exceeded_error("ODP table total cell count overflowed".to_owned()))?;
+    if projected_cells > output.remaining_cells() {
+        return Err(limit_exceeded_error(format!(
+            "ODP table cell count ({projected_cells}) exceeded remaining document limit ({})",
+            output.remaining_cells()
+        )));
+    }
+
+    let added_cell_bytes = repeat
+        .checked_mul(value.len())
+        .ok_or_else(|| limit_exceeded_error("ODP cell text byte count overflowed".to_owned()))?;
+    let next_row_bytes = row_bytes
+        .checked_add(added_cell_bytes)
+        .ok_or_else(|| limit_exceeded_error("ODP row text byte count overflowed".to_owned()))?;
+    let projected_row_bytes = row_repeat.checked_mul(next_row_bytes).ok_or_else(|| {
+        limit_exceeded_error("ODP repeated row text byte count overflowed".to_owned())
+    })?;
+    let projected_table_bytes = table
+        .text_bytes
+        .checked_add(projected_row_bytes)
+        .ok_or_else(|| limit_exceeded_error("ODP table text byte count overflowed".to_owned()))?;
+    let max_bytes = output.remaining_output_bytes().min(limits.output_bytes);
+    if projected_table_bytes > max_bytes {
+        return Err(limit_exceeded_error(format!(
+            "ODP table text ({projected_table_bytes} bytes) exceeded output limit ({} bytes)",
+            limits.output_bytes
+        )));
+    }
+
+    *row_bytes = next_row_bytes;
     for _ in 0..repeat {
-        row.push(value.to_owned());
+        row_cells.push(value.to_owned());
     }
     Ok(())
 }
@@ -547,7 +612,9 @@ fn push_repeated_row(
     table: &mut ActiveOdpTable,
     repeat: usize,
     row_cells: &[String],
+    row_bytes: usize,
     limits: SheetLimits,
+    output: &OutputBudget,
 ) -> Result<(), ConvertError> {
     let next_rows = table
         .rows
@@ -560,15 +627,47 @@ fn push_repeated_row(
             limits.rows_per_sheet
         )));
     }
+    let next_max_cols = table.max_cols.max(row_cells.len());
+    let next_area = next_rows
+        .checked_mul(next_max_cols)
+        .ok_or_else(|| limit_exceeded_error("ODP table area overflowed".to_owned()))?;
+    if next_area > limits.implied_area || next_area > output.remaining_cells() {
+        return Err(limit_exceeded_error(format!(
+            "ODP table area ({next_rows}x{next_max_cols} = {next_area} cells) exceeded limit ({})",
+            limits.implied_area.min(output.remaining_cells())
+        )));
+    }
     let added_cells = repeat
         .checked_mul(row_cells.len())
         .ok_or_else(|| limit_exceeded_error("ODP table cell count overflowed".to_owned()))?;
-    if added_cells > limits.implied_area {
+    let next_total_cells = table
+        .total_cells
+        .checked_add(added_cells)
+        .ok_or_else(|| limit_exceeded_error("ODP table total cell count overflowed".to_owned()))?;
+    if next_total_cells > output.remaining_cells() {
         return Err(limit_exceeded_error(format!(
-            "ODP table cell count ({added_cells}) exceeded area limit ({})",
-            limits.implied_area
+            "ODP table cell count ({next_total_cells}) exceeded remaining document limit ({})",
+            output.remaining_cells()
         )));
     }
+    let added_bytes = repeat.checked_mul(row_bytes).ok_or_else(|| {
+        limit_exceeded_error("ODP repeated row text byte count overflowed".to_owned())
+    })?;
+    let next_text_bytes = table
+        .text_bytes
+        .checked_add(added_bytes)
+        .ok_or_else(|| limit_exceeded_error("ODP table text byte count overflowed".to_owned()))?;
+    let max_bytes = output.remaining_output_bytes().min(limits.output_bytes);
+    if next_text_bytes > max_bytes {
+        return Err(limit_exceeded_error(format!(
+            "ODP table text ({next_text_bytes} bytes) exceeded output limit ({} bytes)",
+            limits.output_bytes
+        )));
+    }
+
+    table.max_cols = next_max_cols;
+    table.total_cells = next_total_cells;
+    table.text_bytes = next_text_bytes;
     if table.in_header_rows && !table.header_rows_closed {
         table.declared_header_rows = table.declared_header_rows.saturating_add(repeat);
     } else {
@@ -591,22 +690,4 @@ fn push_special_char(slide: Option<&mut ActiveSlide>, ch: char) {
     } else if let Some((_, buf)) = slide.active_text.as_mut() {
         buf.push(ch);
     }
-}
-
-fn append_odp_spaces(e: &BytesStart<'_>, out: &mut String) -> Result<(), ConvertError> {
-    let count: usize = match attr_local(e, b"c")? {
-        Some(raw) => raw.trim().parse().map_err(|_| {
-            unreadable_document_error(format!("ODP `<text:s c=\"{raw}\">` is invalid"))
-        })?,
-        None => 1,
-    };
-    if count > MAX_TEXT_SPACE_REPEAT {
-        return Err(limit_exceeded_error(format!(
-            "ODP `<text:s c=\"{count}\">` exceeded space-repeat limit ({MAX_TEXT_SPACE_REPEAT})"
-        )));
-    }
-    for _ in 0..count {
-        out.push(' ');
-    }
-    Ok(())
 }

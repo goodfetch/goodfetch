@@ -14,16 +14,14 @@ use std::collections::BTreeSet;
 use std::io::Cursor;
 
 use cfb::CompoundFile;
-use encoding_rs::{Encoding, WINDOWS_1252};
-use goodfetch_protocol::convert::DocumentPageStatus;
 
 use super::cfb_preflight::preflight_cfb;
 use super::table_render::{
-    OutputBudget, SectionItem, SheetLimits, SparseGrid, format_excel_number, render_section_items,
+    OutputBudget, SheetLimits, SparseGrid, format_excel_number, materialize_sheet_section,
 };
 use super::xls_codec::{
-    ContinueReader, biff_error_text, codepage_to_encoding, decode_biff_chars, decode_rk,
-    parse_inline_xl_string, parse_sst, read_f64_le, read_u16_le, read_u32_le,
+    ContinueReader, biff_error_text, decode_biff_chars, decode_rk, parse_inline_xl_string,
+    parse_sst, read_f64_le, read_u16_le, read_u32_le,
 };
 use super::zip_xml::empty_metadata;
 use super::{RawDocument, RawSection};
@@ -37,7 +35,6 @@ const REC_FORMULA: u16 = 0x0006;
 const REC_EOF: u16 = 0x000A;
 const REC_FILEPASS: u16 = 0x002F;
 const REC_CONTINUE: u16 = 0x003C;
-const REC_CODEPAGE: u16 = 0x0042;
 const REC_BOUNDSHEET: u16 = 0x0085;
 const REC_MULRK: u16 = 0x00BD;
 const REC_RSTRING: u16 = 0x00D6;
@@ -196,7 +193,6 @@ pub(super) fn parse_xls(
             &data,
             sheet.offset,
             &globals.sst,
-            globals.encoding,
             limits,
             remaining_records,
             output,
@@ -233,7 +229,6 @@ fn find_workbook_stream_path(comp: &CompoundFile<Cursor<&[u8]>>) -> Result<Strin
 }
 
 struct WorkbookGlobals {
-    encoding: &'static Encoding,
     sheets: Vec<BoundSheet>,
     sst: Vec<String>,
     records_consumed: usize,
@@ -261,7 +256,6 @@ fn parse_workbook_globals(
         )));
     }
 
-    let mut encoding: &'static Encoding = WINDOWS_1252;
     let mut sheets = Vec::new();
     let mut sst = Vec::new();
     let mut saw_eof = false;
@@ -274,11 +268,6 @@ fn parse_workbook_globals(
                         .to_owned(),
                 ));
             }
-            REC_CODEPAGE => {
-                if rec.payload.len() >= 2 {
-                    encoding = codepage_to_encoding(read_u16_le(rec.payload, 0)?);
-                }
-            }
             REC_BOUNDSHEET => {
                 if sheets.len() >= limits.sheets_or_slides {
                     return Err(limit_exceeded_error(format!(
@@ -286,12 +275,12 @@ fn parse_workbook_globals(
                         limits.sheets_or_slides
                     )));
                 }
-                sheets.push(parse_boundsheet(rec.payload, encoding)?);
+                sheets.push(parse_boundsheet(rec.payload)?);
             }
             REC_SST => {
                 let mut slices = vec![rec.payload];
                 cursor.collect_continues(&mut slices)?;
-                sst = parse_sst(&slices, encoding, limits, budget)?;
+                sst = parse_sst(&slices, limits, budget)?;
             }
             REC_EOF => {
                 saw_eof = true;
@@ -308,17 +297,13 @@ fn parse_workbook_globals(
     }
 
     Ok(WorkbookGlobals {
-        encoding,
         sheets,
         sst,
         records_consumed: cursor.records_seen,
     })
 }
 
-fn parse_boundsheet(
-    payload: &[u8],
-    encoding: &'static Encoding,
-) -> Result<BoundSheet, ConvertError> {
+fn parse_boundsheet(payload: &[u8]) -> Result<BoundSheet, ConvertError> {
     if payload.len() < 8 {
         return Err(unreadable_document_error(
             "truncated BIFF8 BOUNDSHEET record".to_owned(),
@@ -330,7 +315,7 @@ fn parse_boundsheet(
     let sheet_type = payload[5];
     let cch = usize::from(payload[6]);
     let high_byte = (payload[7] & 0x01) != 0;
-    let name = decode_biff_chars(payload.get(8..).unwrap_or(&[]), cch, high_byte, encoding)?;
+    let name = decode_biff_chars(payload.get(8..).unwrap_or(&[]), cch, high_byte)?;
     Ok(BoundSheet {
         offset,
         sheet_type,
@@ -340,8 +325,8 @@ fn parse_boundsheet(
 
 struct WorksheetDecodeCtx<'a> {
     sst: &'a [String],
-    encoding: &'static Encoding,
     limits: SheetLimits,
+    output: &'a OutputBudget,
     grid: SparseGrid,
     pending_formula_string: Option<(u64, u64)>,
 }
@@ -356,7 +341,6 @@ fn parse_worksheet_substream(
     data: &[u8],
     start_offset: usize,
     sst: &[String],
-    encoding: &'static Encoding,
     limits: SheetLimits,
     max_records: usize,
     output: &mut OutputBudget,
@@ -384,53 +368,46 @@ fn parse_worksheet_substream(
         ));
     }
 
-    let mut ctx = WorksheetDecodeCtx {
-        sst,
-        encoding,
-        limits,
-        grid: SparseGrid::default(),
-        pending_formula_string: None,
-    };
-    let mut saw_eof = false;
+    let grid = {
+        let mut ctx = WorksheetDecodeCtx {
+            sst,
+            limits,
+            output: &*output,
+            grid: SparseGrid::default(),
+            pending_formula_string: None,
+        };
+        let mut bof_depth: usize = 1;
+        let mut saw_eof = false;
 
-    while let Some(rec) = cursor.next_record()? {
-        if rec.id == REC_EOF {
-            saw_eof = true;
-            break;
+        while let Some(rec) = cursor.next_record()? {
+            match rec.id {
+                REC_BOF => {
+                    bof_depth = bof_depth.saturating_add(1);
+                }
+                REC_EOF => {
+                    bof_depth -= 1;
+                    if bof_depth == 0 {
+                        saw_eof = true;
+                        break;
+                    }
+                }
+                _ if bof_depth == 1 => {
+                    apply_worksheet_record(&mut ctx, &rec, &mut cursor)?;
+                }
+                _ => {}
+            }
         }
-        apply_worksheet_record(&mut ctx, &rec, &mut cursor)?;
-    }
 
-    if !saw_eof {
-        return Err(unreadable_document_error(format!(
-            "BIFF8 sheet `{name}` ended without EOF record"
-        )));
-    }
+        if !saw_eof {
+            return Err(unreadable_document_error(format!(
+                "BIFF8 sheet `{name}` ended without EOF record"
+            )));
+        }
 
-    let Some(table) = ctx
-        .grid
-        .materialize(Some(name.to_owned()), 0, limits, output)?
-    else {
-        return Ok((
-            RawSection::blank(index, name.to_owned()),
-            cursor.records_seen,
-        ));
+        ctx.grid
     };
 
-    let items = vec![SectionItem::Table(table.clone())];
-    let (plain_text, markdown) = render_section_items(Some(name), &items, output)?;
-    let section = RawSection {
-        index,
-        title: name.to_owned(),
-        headings: vec![name.to_owned()],
-        paragraphs: Vec::new(),
-        tables: vec![table],
-        status: DocumentPageStatus::Text,
-        omission_reason: None,
-        omission_detail: None,
-        text: Some(plain_text),
-        markdown: Some(markdown),
-    };
+    let section = materialize_sheet_section(index, name.to_owned(), grid, 0, limits, output)?;
     Ok((section, cursor.records_seen))
 }
 
@@ -456,7 +433,7 @@ fn apply_worksheet_record<'a>(
             let col = u64::from(read_u16_le(rec.payload, 2)?);
             let num = read_f64_le(rec.payload, 6)?;
             ctx.grid
-                .insert(row, col, format_excel_number(num), ctx.limits)?;
+                .insert(row, col, format_excel_number(num), ctx.limits, ctx.output)?;
         }
         REC_RK => {
             if rec.payload.len() < 10 {
@@ -467,10 +444,15 @@ fn apply_worksheet_record<'a>(
             let row = u64::from(read_u16_le(rec.payload, 0)?);
             let col = u64::from(read_u16_le(rec.payload, 2)?);
             let rk = read_u32_le(rec.payload, 6)?;
-            ctx.grid
-                .insert(row, col, format_excel_number(decode_rk(rk)), ctx.limits)?;
+            ctx.grid.insert(
+                row,
+                col,
+                format_excel_number(decode_rk(rk)),
+                ctx.limits,
+                ctx.output,
+            )?;
         }
-        REC_MULRK => parse_mulrk(rec.payload, &mut ctx.grid, ctx.limits)?,
+        REC_MULRK => parse_mulrk(rec.payload, &mut ctx.grid, ctx.limits, ctx.output)?,
         REC_BOOLERR => decode_boolerr(ctx, rec.payload)?,
         REC_FORMULA => decode_formula_cached(ctx, rec.payload)?,
         REC_STRING => {
@@ -478,9 +460,12 @@ fn apply_worksheet_record<'a>(
                 let mut slices = vec![rec.payload];
                 cursor.collect_continues(&mut slices)?;
                 let mut reader = ContinueReader::new(&slices, 0);
-                let mut rem = ctx.limits.output_bytes;
-                let text = reader.read_rich_string(ctx.encoding, &mut rem)?;
-                ctx.grid.insert(row, col, text, ctx.limits)?;
+                let mut rem = ctx
+                    .output
+                    .remaining_output_bytes()
+                    .min(ctx.limits.output_bytes);
+                let text = reader.read_rich_string(&mut rem)?;
+                ctx.grid.insert(row, col, text, ctx.limits, ctx.output)?;
             }
         }
         // Formatting placeholders (`BLANK`, `MULBLANK`) and non-cell records are skipped.
@@ -505,7 +490,7 @@ fn decode_labelsst(ctx: &mut WorksheetDecodeCtx<'_>, payload: &[u8]) -> Result<(
             ctx.sst.len()
         ))
     })?;
-    ctx.grid.insert(row, col, value, ctx.limits)
+    ctx.grid.insert(row, col, value, ctx.limits, ctx.output)
 }
 
 fn decode_inline_label(
@@ -519,8 +504,8 @@ fn decode_inline_label(
     }
     let row = u64::from(read_u16_le(payload, 0)?);
     let col = u64::from(read_u16_le(payload, 2)?);
-    let value = parse_inline_xl_string(&payload[6..], ctx.encoding)?;
-    ctx.grid.insert(row, col, value, ctx.limits)
+    let value = parse_inline_xl_string(&payload[6..])?;
+    ctx.grid.insert(row, col, value, ctx.limits, ctx.output)
 }
 
 fn decode_boolerr(ctx: &mut WorksheetDecodeCtx<'_>, payload: &[u8]) -> Result<(), ConvertError> {
@@ -536,7 +521,7 @@ fn decode_boolerr(ctx: &mut WorksheetDecodeCtx<'_>, payload: &[u8]) -> Result<()
     } else {
         biff_error_text(payload[6]).to_owned()
     };
-    ctx.grid.insert(row, col, text, ctx.limits)
+    ctx.grid.insert(row, col, text, ctx.limits, ctx.output)
 }
 
 fn decode_formula_cached(
@@ -556,18 +541,24 @@ fn decode_formula_cached(
             0x00 => ctx.pending_formula_string = Some((row, col)),
             0x01 => {
                 let b = if res[2] != 0 { "TRUE" } else { "FALSE" };
-                ctx.grid.insert(row, col, b.to_owned(), ctx.limits)?;
+                ctx.grid
+                    .insert(row, col, b.to_owned(), ctx.limits, ctx.output)?;
             }
             0x02 => {
-                ctx.grid
-                    .insert(row, col, biff_error_text(res[2]).to_owned(), ctx.limits)?;
+                ctx.grid.insert(
+                    row,
+                    col,
+                    biff_error_text(res[2]).to_owned(),
+                    ctx.limits,
+                    ctx.output,
+                )?;
             }
             _ => {}
         }
     } else {
         let num = read_f64_le(payload, 6)?;
         ctx.grid
-            .insert(row, col, format_excel_number(num), ctx.limits)?;
+            .insert(row, col, format_excel_number(num), ctx.limits, ctx.output)?;
     }
     Ok(())
 }
@@ -576,6 +567,7 @@ fn parse_mulrk(
     payload: &[u8],
     grid: &mut SparseGrid,
     limits: SheetLimits,
+    output: &OutputBudget,
 ) -> Result<(), ConvertError> {
     if payload.len() < 12 {
         return Err(unreadable_document_error(
@@ -604,7 +596,7 @@ fn parse_mulrk(
     for i in 0..count {
         let rk = read_u32_le(payload, 4 + i * 6 + 2)?;
         let col = u64::from(col_first) + u64::try_from(i).unwrap_or(0);
-        grid.insert(row, col, format_excel_number(decode_rk(rk)), limits)?;
+        grid.insert(row, col, format_excel_number(decode_rk(rk)), limits, output)?;
     }
     Ok(())
 }

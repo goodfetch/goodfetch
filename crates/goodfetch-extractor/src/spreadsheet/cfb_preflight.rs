@@ -78,7 +78,6 @@ pub(super) fn preflight_cfb(bytes: &[u8]) -> Result<(), ConvertError> {
         total_sectors,
         num_fat_sectors,
         first_difat_sector,
-        num_difat_sectors,
     )?;
 
     let fat = read_fat_table(bytes, sector_size, &fat_sectors)?;
@@ -90,7 +89,6 @@ pub(super) fn preflight_cfb(bytes: &[u8]) -> Result<(), ConvertError> {
         total_sectors,
         &fat,
         first_minifat_sector,
-        num_minifat_sectors,
         "MiniFAT",
     )?;
     check_table_acyclic(&minifat, "MiniFAT")?;
@@ -105,20 +103,23 @@ fn collect_fat_sectors(
     total_sectors: usize,
     num_fat_sectors: usize,
     first_difat_sector: u32,
-    num_difat_sectors: usize,
 ) -> Result<Vec<usize>, ConvertError> {
-    let mut fat_sectors = Vec::with_capacity(num_fat_sectors);
-    let mut seen_fat = vec![false; total_sectors];
+    const HEADER_DIFAT_ENTRIES: usize = 109;
 
-    for i in 0..109 {
-        if fat_sectors.len() >= num_fat_sectors {
+    // Mirror cfb 0.17.0 header parsing: stop at the first FREESECT and reject
+    // any special sector id (> MAX_REG_SECT) in the initial 109-entry array.
+    let mut difat = vec![FREESECT; HEADER_DIFAT_ENTRIES];
+    for (i, slot) in difat.iter_mut().enumerate() {
+        let sid = read_u32(bytes, 76 + i * 4)?;
+        if sid == FREESECT {
             break;
         }
-        let sid = read_u32(bytes, 76 + i * 4)?;
-        if sid == FREESECT || sid == ENDOFCHAIN {
-            continue;
+        if sid > MAX_REG_SECT {
+            return Err(unreadable_document_error(format!(
+                "OLE2/CFB header DIFAT has invalid sector id 0x{sid:08X}"
+            )));
         }
-        push_unique_sector(sid, total_sectors, &mut seen_fat, &mut fat_sectors, "FAT")?;
+        *slot = sid;
     }
 
     let entries_per_difat = (sector_size / 4).saturating_sub(1);
@@ -128,9 +129,9 @@ fn collect_fat_sectors(
 
     while cur != ENDOFCHAIN && cur != FREESECT {
         visited_difat += 1;
-        if visited_difat > num_difat_sectors.max(total_sectors) {
+        if visited_difat > total_sectors {
             return Err(unreadable_document_error(
-                "OLE2/CFB DIFAT chain exceeded declared sector count".to_owned(),
+                "OLE2/CFB DIFAT chain exceeded container sector count".to_owned(),
             ));
         }
         let idx = checked_sector_index(cur, total_sectors, "DIFAT")?;
@@ -143,16 +144,33 @@ fn collect_fat_sectors(
 
         let sector = sector_slice(bytes, sector_size, idx)?;
         for i in 0..entries_per_difat {
-            if fat_sectors.len() >= num_fat_sectors {
-                break;
-            }
             let sid = read_u32(sector, i * 4)?;
-            if sid == FREESECT || sid == ENDOFCHAIN {
-                continue;
+            if sid != FREESECT && sid > MAX_REG_SECT {
+                return Err(unreadable_document_error(format!(
+                    "OLE2/CFB DIFAT sector has invalid sector id 0x{sid:08X}"
+                )));
             }
-            push_unique_sector(sid, total_sectors, &mut seen_fat, &mut fat_sectors, "FAT")?;
+            difat.push(sid);
         }
         cur = read_u32(sector, entries_per_difat * 4)?;
+    }
+
+    // Mirror cfb 0.17.0 Permissive trimming: strip trailing 0s only from DIFAT
+    // sectors beyond num_fat_sectors, then strip trailing FREESECT padding.
+    while difat.len() > HEADER_DIFAT_ENTRIES
+        && difat.len() > num_fat_sectors
+        && difat.last() == Some(&0)
+    {
+        difat.pop();
+    }
+    while difat.last() == Some(&FREESECT) {
+        difat.pop();
+    }
+
+    let mut fat_sectors = Vec::with_capacity(difat.len().min(total_sectors));
+    let mut seen_fat = vec![false; total_sectors];
+    for sid in difat {
+        push_unique_sector(sid, total_sectors, &mut seen_fat, &mut fat_sectors, "FAT")?;
     }
 
     if fat_sectors.is_empty() {
@@ -185,7 +203,6 @@ fn read_chain_u32_table(
     total_sectors: usize,
     fat: &[u32],
     start: u32,
-    max_sectors: usize,
     label: &str,
 ) -> Result<Vec<u32>, ConvertError> {
     let mut table = Vec::new();
@@ -194,9 +211,9 @@ fn read_chain_u32_table(
 
     while cur != ENDOFCHAIN && cur != FREESECT {
         steps += 1;
-        if steps > max_sectors.saturating_add(1).min(total_sectors) {
+        if steps > total_sectors {
             return Err(unreadable_document_error(format!(
-                "OLE2/CFB {label} chain exceeded sector bounds"
+                "OLE2/CFB {label} chain exceeded container sector count"
             )));
         }
         let idx = checked_sector_index(cur, total_sectors, label)?;

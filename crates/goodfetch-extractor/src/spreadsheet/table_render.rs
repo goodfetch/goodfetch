@@ -7,8 +7,10 @@
 
 use std::collections::BTreeMap;
 
+use goodfetch_protocol::convert::DocumentPageStatus;
 use goodfetch_protocol::page::Table;
 
+use super::RawSection;
 use crate::bounded_io::limit_exceeded_error;
 use crate::convert_error::ConvertError;
 
@@ -94,6 +96,16 @@ impl OutputBudget {
             max_total_cells: limits.total_cells,
             max_output_bytes: limits.output_bytes,
         }
+    }
+
+    /// Remaining cell budget across the document.
+    pub(super) const fn remaining_cells(&self) -> usize {
+        self.remaining_cells
+    }
+
+    /// Remaining output byte budget across the document.
+    pub(super) const fn remaining_output_bytes(&self) -> usize {
+        self.remaining_output_bytes
     }
 
     /// Charges `count` materialized cells against `total_cells`.
@@ -225,15 +237,22 @@ impl GridBounds {
     }
 }
 
-/// Sparse worksheet grid that validates implied-area bounds on every insertion
-/// and BEFORE dense allocation.
+/// Sparse worksheet grid that validates implied-area, cell-count, and
+/// accumulated cell-text byte bounds on every insertion and BEFORE dense
+/// allocation.
 #[derive(Default)]
 pub(super) struct SparseGrid {
     cells: BTreeMap<(u64, u64), String>,
     bounds: Option<GridBounds>,
+    cell_bytes: usize,
 }
 
 impl SparseGrid {
+    /// Total UTF-8 bytes currently retained across populated cells in this grid.
+    pub(super) const fn cell_bytes(&self) -> usize {
+        self.cell_bytes
+    }
+
     /// Records a populated cell value at 0-based `(row, col)`.
     pub(super) fn insert(
         &mut self,
@@ -241,6 +260,7 @@ impl SparseGrid {
         col: u64,
         value: String,
         limits: SheetLimits,
+        output: &OutputBudget,
     ) -> Result<(), ConvertError> {
         if value.is_empty() {
             return Ok(());
@@ -250,13 +270,33 @@ impl SparseGrid {
             None => GridBounds::single(row, col),
         };
         let _ = next_bounds.checked_dimensions(limits)?;
-        if !self.cells.contains_key(&(row, col)) && self.cells.len() >= limits.total_cells {
+        let prev_len = self.cells.get(&(row, col)).map_or(0, String::len);
+        let max_cells = output.remaining_cells().min(limits.total_cells);
+        if prev_len == 0 && self.cells.len() >= max_cells {
             return Err(limit_exceeded_error(format!(
                 "populated cell count exceeded document limit ({})",
                 limits.total_cells
             )));
         }
+        let next_cell_bytes = self
+            .cell_bytes
+            .saturating_sub(prev_len)
+            .checked_add(value.len())
+            .ok_or_else(|| {
+                limit_exceeded_error(format!(
+                    "worksheet cell text bytes overflowed output limit ({} bytes)",
+                    limits.output_bytes
+                ))
+            })?;
+        let max_bytes = output.remaining_output_bytes().min(limits.output_bytes);
+        if next_cell_bytes > max_bytes {
+            return Err(limit_exceeded_error(format!(
+                "worksheet cell text ({next_cell_bytes} bytes) exceeded output limit ({} bytes)",
+                limits.output_bytes
+            )));
+        }
         self.bounds = Some(next_bounds);
+        self.cell_bytes = next_cell_bytes;
         self.cells.insert((row, col), value);
         Ok(())
     }
@@ -300,6 +340,39 @@ impl SparseGrid {
             body_rows,
         }))
     }
+}
+
+/// Materializes a worksheet [`SparseGrid`] into a rendered [`RawSection`] (or
+/// [`RawSection::blank`] when empty) while charging `output`.
+pub(super) fn materialize_sheet_section(
+    index: u32,
+    title: String,
+    grid: SparseGrid,
+    declared_header_rows: usize,
+    limits: SheetLimits,
+    output: &mut OutputBudget,
+) -> Result<RawSection, ConvertError> {
+    let Some(table) =
+        grid.materialize(Some(title.clone()), declared_header_rows, limits, output)?
+    else {
+        return Ok(RawSection::blank(index, title));
+    };
+
+    let items = vec![SectionItem::Table(table.clone())];
+    let (plain_text, markdown) = render_section_items(Some(&title), &items, output)?;
+
+    Ok(RawSection {
+        index,
+        title: title.clone(),
+        headings: vec![title],
+        paragraphs: Vec::new(),
+        tables: vec![table],
+        status: DocumentPageStatus::Text,
+        omission_reason: None,
+        omission_detail: None,
+        text: Some(plain_text),
+        markdown: Some(markdown),
+    })
 }
 
 /// Normalizes a dense list of rows (for example from a presentation table) to a

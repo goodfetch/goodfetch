@@ -16,7 +16,7 @@ use super::table_render::{
     OutputBudget, SectionItem, SheetLimits, build_dense_table, render_section_items,
 };
 use super::zip_xml::{
-    BoundedZipPackage, OoxmlRel, XmlGuard, append_xml_text_event, attr_exact, attr_local,
+    BoundedZipPackage, OoxmlRel, XmlGuard, append_xml_text_event, attr_local, attr_rel_id,
     next_xml_event, parse_ooxml_relationships, read_package_metadata, xml_reader,
 };
 use super::{RawDocument, RawSection};
@@ -130,9 +130,7 @@ fn push_slide_rel_id(
             limits.sheets_or_slides
         )));
     }
-    let rel_id = attr_exact(e, b"r:id")?
-        .or(attr_local(e, b"id")?)
-        .unwrap_or_default();
+    let rel_id = attr_rel_id(e)?.unwrap_or_default();
     rel_ids.push(rel_id);
     Ok(())
 }
@@ -225,6 +223,9 @@ enum ShapeRole {
 struct ActiveTable {
     explicit_first_row: Option<bool>,
     rows: Vec<Vec<String>>,
+    max_cols: usize,
+    total_cells: usize,
+    text_bytes: usize,
     current_row: Option<Vec<String>>,
     current_cell_paras: Option<Vec<String>>,
     current_para: String,
@@ -286,6 +287,9 @@ impl<'a> PptxSlideParser<'a> {
                 self.active_table = Some(ActiveTable {
                     explicit_first_row: None,
                     rows: Vec::new(),
+                    max_cols: 0,
+                    total_cells: 0,
+                    text_bytes: 0,
                     current_row: None,
                     current_cell_paras: None,
                     current_para: String::new(),
@@ -308,16 +312,8 @@ impl<'a> PptxSlideParser<'a> {
             b"ph" => self.set_placeholder(e)?,
             b"tblPr" => self.set_table_props(e)?,
             b"tc" => {
-                if let Some(table) = self.active_table.as_mut()
-                    && let Some(row) = table.current_row.as_mut()
-                {
-                    if row.len() >= self.limits.cols_per_sheet {
-                        return Err(limit_exceeded_error(format!(
-                            "PPTX table column count exceeded limit ({})",
-                            self.limits.cols_per_sheet
-                        )));
-                    }
-                    row.push(String::new());
+                if let Some(table) = self.active_table.as_mut() {
+                    push_pptx_table_cell(table, String::new(), self.limits, self.output)?;
                 }
             }
             b"br" => self.push_inline_char('\n'),
@@ -334,15 +330,20 @@ impl<'a> PptxSlideParser<'a> {
             b"tc" => {
                 if let Some(table) = self.active_table.as_mut()
                     && let Some(paras) = table.current_cell_paras.take()
-                    && let Some(row) = table.current_row.as_mut()
                 {
-                    row.push(paras.join("\n"));
+                    push_pptx_table_cell(table, paras.join("\n"), self.limits, self.output)?;
                 }
             }
             b"tr" => {
                 if let Some(table) = self.active_table.as_mut()
                     && let Some(row) = table.current_row.take()
                 {
+                    let next_rows = table.rows.len().checked_add(1).ok_or_else(|| {
+                        limit_exceeded_error("PPTX table row count overflowed".to_owned())
+                    })?;
+                    let next_max_cols = table.max_cols.max(row.len());
+                    check_pptx_table_area(next_rows, next_max_cols, self.limits, self.output)?;
+                    table.max_cols = next_max_cols;
                     table.rows.push(row);
                 }
             }
@@ -380,12 +381,16 @@ impl<'a> PptxSlideParser<'a> {
 
     fn start_table_row(&mut self) -> Result<(), ConvertError> {
         if let Some(table) = self.active_table.as_mut() {
-            if table.rows.len() >= self.limits.rows_per_sheet {
+            let next_rows = table.rows.len().checked_add(1).ok_or_else(|| {
+                limit_exceeded_error("PPTX table row count overflowed".to_owned())
+            })?;
+            if next_rows > self.limits.rows_per_sheet {
                 return Err(limit_exceeded_error(format!(
                     "PPTX table row count exceeded limit ({})",
                     self.limits.rows_per_sheet
                 )));
             }
+            check_pptx_table_area(next_rows, table.max_cols, self.limits, self.output)?;
             table.current_row = Some(Vec::new());
         }
         Ok(())
@@ -395,12 +400,7 @@ impl<'a> PptxSlideParser<'a> {
         if let Some(table) = self.active_table.as_mut()
             && let Some(row) = table.current_row.as_ref()
         {
-            if row.len() >= self.limits.cols_per_sheet {
-                return Err(limit_exceeded_error(format!(
-                    "PPTX table column count exceeded limit ({})",
-                    self.limits.cols_per_sheet
-                )));
-            }
+            let _ = check_next_pptx_cell(table, row.len(), self.limits, self.output)?;
             table.current_cell_paras = Some(Vec::new());
         }
         Ok(())
@@ -495,6 +495,85 @@ impl<'a> PptxSlideParser<'a> {
         }
         Ok(())
     }
+}
+
+fn check_pptx_table_area(
+    rows: usize,
+    max_cols: usize,
+    limits: SheetLimits,
+    output: &OutputBudget,
+) -> Result<(), ConvertError> {
+    let area = rows
+        .checked_mul(max_cols)
+        .ok_or_else(|| limit_exceeded_error("PPTX table area overflowed bounds".to_owned()))?;
+    let max_area = limits.implied_area.min(output.remaining_cells());
+    if area > max_area {
+        return Err(limit_exceeded_error(format!(
+            "PPTX table area ({rows}x{max_cols} = {area} cells) exceeded limit ({max_area})"
+        )));
+    }
+    Ok(())
+}
+
+fn check_next_pptx_cell(
+    table: &ActiveTable,
+    row_len: usize,
+    limits: SheetLimits,
+    output: &OutputBudget,
+) -> Result<(usize, usize), ConvertError> {
+    let next_cols = row_len
+        .checked_add(1)
+        .ok_or_else(|| limit_exceeded_error("PPTX table column count overflowed".to_owned()))?;
+    if next_cols > limits.cols_per_sheet {
+        return Err(limit_exceeded_error(format!(
+            "PPTX table column count exceeded limit ({})",
+            limits.cols_per_sheet
+        )));
+    }
+    let next_rows = table.rows.len().saturating_add(1);
+    let next_max_cols = table.max_cols.max(next_cols);
+    check_pptx_table_area(next_rows, next_max_cols, limits, output)?;
+    let next_total_cells = table
+        .total_cells
+        .checked_add(1)
+        .ok_or_else(|| limit_exceeded_error("PPTX table cell count overflowed".to_owned()))?;
+    if next_total_cells > output.remaining_cells() {
+        return Err(limit_exceeded_error(format!(
+            "PPTX table cell count ({next_total_cells}) exceeded remaining document limit ({})",
+            output.remaining_cells()
+        )));
+    }
+    Ok((next_max_cols, next_total_cells))
+}
+
+fn push_pptx_table_cell(
+    table: &mut ActiveTable,
+    value: String,
+    limits: SheetLimits,
+    output: &OutputBudget,
+) -> Result<(), ConvertError> {
+    let Some(row_len) = table.current_row.as_ref().map(Vec::len) else {
+        return Ok(());
+    };
+    let (next_max_cols, next_total_cells) = check_next_pptx_cell(table, row_len, limits, output)?;
+    let next_text_bytes = table
+        .text_bytes
+        .checked_add(value.len())
+        .ok_or_else(|| limit_exceeded_error("PPTX table text byte count overflowed".to_owned()))?;
+    let max_bytes = output.remaining_output_bytes().min(limits.output_bytes);
+    if next_text_bytes > max_bytes {
+        return Err(limit_exceeded_error(format!(
+            "PPTX table text ({next_text_bytes} bytes) exceeded output limit ({} bytes)",
+            limits.output_bytes
+        )));
+    }
+    table.max_cols = next_max_cols;
+    table.total_cells = next_total_cells;
+    table.text_bytes = next_text_bytes;
+    if let Some(row) = table.current_row.as_mut() {
+        row.push(value);
+    }
+    Ok(())
 }
 
 fn parse_pptx_slide_items(

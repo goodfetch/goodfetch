@@ -1,5 +1,5 @@
 //! Shared bounded ZIP container and strict XML helpers for OOXML (`.xlsx`,
-//! `.pptx`) and ODF (`.ods`, `.odp`) parsers (spec #4755, #4855).
+//! `.pptx`) and `OpenDocument` (`.ods`, `.odp`) parsers (spec #4755, #4855).
 //!
 //! Enforces a single [`ExpansionBudget`] across every required package part,
 //! sanitizes every archive path via [`sanitize_archive_path`], rejects
@@ -22,6 +22,9 @@ use crate::bounded_io::{
 };
 use crate::convert_error::ConvertError;
 use crate::whitespace::collapsed;
+
+/// Maximum spaces expanded for a single `OpenDocument` `<text:s text:c="N"/>` element.
+const MAX_OPENDOCUMENT_SPACE_REPEAT: usize = 1_024;
 
 /// Compound File Binary (OLE2) magic bytes — also used by password-encrypted
 /// OOXML packages wrapped in an OLE2 `EncryptedPackage` container.
@@ -268,15 +271,14 @@ pub(super) fn append_xml_text_event(
     }
 }
 
-/// Returns the first attribute whose local name equals `local`.
-pub(super) fn attr_local(
+fn attr_matching(
     element: &BytesStart<'_>,
-    local: &[u8],
+    mut predicate: impl FnMut(quick_xml::name::QName<'_>) -> bool,
 ) -> Result<Option<String>, ConvertError> {
     for attr in element.attributes() {
         let attr = attr
             .map_err(|err| unreadable_document_error(format!("malformed XML attribute: {err}")))?;
-        if attr.key.local_name().as_ref() == local {
+        if predicate(attr.key) {
             let value = attr
                 .normalized_value(XmlVersion::Explicit1_0)
                 .map_err(|err| {
@@ -288,24 +290,50 @@ pub(super) fn attr_local(
     Ok(None)
 }
 
-/// Returns the first attribute whose exact qualified name equals `name`.
-pub(super) fn attr_exact(
+/// Returns the first attribute whose local name equals `local`.
+pub(super) fn attr_local(
     element: &BytesStart<'_>,
-    name: &[u8],
+    local: &[u8],
 ) -> Result<Option<String>, ConvertError> {
-    for attr in element.attributes() {
-        let attr = attr
-            .map_err(|err| unreadable_document_error(format!("malformed XML attribute: {err}")))?;
-        if attr.key.as_ref() == name {
-            let value = attr
-                .normalized_value(XmlVersion::Explicit1_0)
-                .map_err(|err| {
-                    unreadable_document_error(format!("malformed XML attribute value: {err}"))
-                })?;
-            return Ok(Some(value.into_owned()));
-        }
+    attr_matching(element, |key| key.local_name().as_ref() == local)
+}
+
+/// Resolves an OOXML relationship identifier attribute (`r:id`, or any
+/// namespace-prefixed `*:id`, lazily falling back to unprefixed `id`).
+pub(super) fn attr_rel_id(element: &BytesStart<'_>) -> Result<Option<String>, ConvertError> {
+    attr_matching(element, |key| key.as_ref() == b"r:id")?
+        .map_or_else(
+            || {
+                attr_matching(element, |key| {
+                    key.as_ref() != b"id" && key.local_name().as_ref() == b"id"
+                })
+            },
+            |id| Ok(Some(id)),
+        )?
+        .map_or_else(|| attr_local(element, b"id"), |id| Ok(Some(id)))
+}
+
+/// Expands an `OpenDocument` `<text:s text:c="N"/>` element into `out` under a
+/// strict space-repeat cap.
+pub(super) fn append_opendocument_spaces(
+    e: &BytesStart<'_>,
+    out: &mut String,
+) -> Result<(), ConvertError> {
+    let count: usize = match attr_local(e, b"c")? {
+        Some(raw) => raw.trim().parse().map_err(|_| {
+            unreadable_document_error(format!("OpenDocument `<text:s c=\"{raw}\">` is invalid"))
+        })?,
+        None => 1,
+    };
+    if count > MAX_OPENDOCUMENT_SPACE_REPEAT {
+        return Err(limit_exceeded_error(format!(
+            "OpenDocument `<text:s c=\"{count}\">` exceeded space-repeat limit ({MAX_OPENDOCUMENT_SPACE_REPEAT})"
+        )));
     }
-    Ok(None)
+    for _ in 0..count {
+        out.push(' ');
+    }
+    Ok(())
 }
 
 /// A sanitized internal OOXML relationship entry from a `.rels` part.
@@ -431,9 +459,9 @@ pub(super) fn resolve_ooxml_target(
     sanitize_archive_path(&joined)
 }
 
-/// Checks ODF `META-INF/manifest.xml` (when present) and refuses encrypted ODF
-/// archives cleanly.
-pub(super) fn reject_odf_encryption(
+/// Checks `OpenDocument` `META-INF/manifest.xml` (when present) and refuses
+/// encrypted `OpenDocument` archives cleanly.
+pub(super) fn reject_opendocument_encryption(
     package: &mut BoundedZipPackage<'_>,
     budget: &mut ExpansionBudget,
     max_events: usize,
@@ -477,7 +505,7 @@ pub(super) fn empty_metadata() -> Metadata {
 }
 
 /// Extracts optional Dublin Core metadata from OOXML `docProps/core.xml` or
-/// ODF `meta.xml` under `budget`.
+/// `OpenDocument` `meta.xml` under `budget`.
 pub(super) fn read_package_metadata(
     package: &mut BoundedZipPackage<'_>,
     path: &str,

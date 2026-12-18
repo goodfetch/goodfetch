@@ -618,38 +618,10 @@ pub(crate) fn run(arguments: &RunArguments, environment: &Environment) -> Result
         }
     };
 
-    if docs_site_build_reused
-        && !executor
-            .root
-            .join("target/docs-site/build/sitemap.xml")
-            .is_file()
-        && needs_docs_site_build(&nodes, config.only.as_deref(), config.plan.as_ref())
+    if let Some(early_exit) =
+        pre_materialize_docs_site_build(&executor, &nodes, &config, docs_site_build_reused)
     {
-        match executor.run_timed(
-            "docs-site-build",
-            None,
-            &["docs-site-build".to_owned()],
-            &[],
-            None,
-        ) {
-            Ok((status, _)) => {
-                if executor.interrupted() {
-                    let sig = executor.stop_signal().unwrap_or(15);
-                    let code = 128i32.saturating_add(sig);
-                    return Ok(ExitCode::from(u8::try_from(code).unwrap_or(143)));
-                }
-                if status != 0 {
-                    output::error(&format!(
-                        "error: pre-materializing reused `docs-site-build` failed with exit status {status}"
-                    ));
-                    return Ok(ExitCode::from(1));
-                }
-            }
-            Err(fatal) => {
-                output::error(&format!("error: {}", fatal.message));
-                return Ok(ExitCode::from(u8::try_from(fatal.exit_code).unwrap_or(1)));
-            }
-        }
+        return Ok(early_exit);
     }
 
     let dyn_exec: Arc<dyn StepExecutor> = Arc::clone(&executor) as Arc<dyn StepExecutor>;
@@ -661,6 +633,52 @@ pub(crate) fn run(arguments: &RunArguments, environment: &Environment) -> Result
         }
     };
     Ok(conclude_run(&executor, planning, &summary))
+}
+
+/// Pre-materializes a reused `docs-site-build` once before concurrent DAG steps
+/// start so `t2-suite-playwright` and `docs-site-axe` never race on
+/// `target/docs-site/build`. Returns `Some(ExitCode)` on interruption or error.
+fn pre_materialize_docs_site_build(
+    executor: &ProcessStepExecutor,
+    nodes: &[super::dag::DagNode],
+    config: &SchedulerConfig,
+    docs_site_build_reused: bool,
+) -> Option<ExitCode> {
+    if !docs_site_build_reused
+        || executor
+            .root
+            .join("target/docs-site/build/sitemap.xml")
+            .is_file()
+        || !needs_docs_site_build(nodes, config.only.as_deref(), config.plan.as_ref())
+    {
+        return None;
+    }
+    match executor.run_timed(
+        "docs-site-build",
+        None,
+        &["docs-site-build".to_owned()],
+        &[],
+        None,
+    ) {
+        Ok((status, _)) => {
+            if executor.interrupted() {
+                let sig = executor.stop_signal().unwrap_or(15);
+                let code = 128i32.saturating_add(sig);
+                return Some(ExitCode::from(u8::try_from(code).unwrap_or(143)));
+            }
+            if status != 0 {
+                output::error(&format!(
+                    "error: pre-materializing reused `docs-site-build` failed with exit status {status}"
+                ));
+                return Some(ExitCode::from(1));
+            }
+            None
+        }
+        Err(fatal) => {
+            output::error(&format!("error: {}", fatal.message));
+            Some(ExitCode::from(u8::try_from(fatal.exit_code).unwrap_or(1)))
+        }
+    }
 }
 fn conclude_run(
     executor: &ProcessStepExecutor,

@@ -21,6 +21,7 @@ table inet goodfetch_egress {
 	chain output {
 		type filter hook output priority filter; policy accept;
 		oifname "lo" accept
+		oifname "gfh-*" ip daddr 10.201.0.0/16 accept
 		ct state established,related accept
 		udp sport 68 udp dport 67 accept
 		icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert, mld-listener-report, mld-listener-done, mld2-listener-report } accept

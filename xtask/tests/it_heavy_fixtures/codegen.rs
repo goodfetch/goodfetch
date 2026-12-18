@@ -2332,3 +2332,77 @@ fn generated_experimental_types_pass_sdk_api_while_stable_types_fail() {
         "{findings:?}"
     );
 }
+
+/// Every external crate `(name, version)` pinned by an offline-resolvable
+/// fixture `Cargo.lock` must exist in the workspace root `Cargo.lock` so
+/// `CARGO_NET_OFFLINE=true` runs (where `ci/host/fetch.sh` pre-fetches only
+/// the workspace lockfile) never fail with a missing crate download.
+#[test]
+fn every_fixture_cargo_lock_stays_within_the_workspace_lockfile() {
+    use std::collections::BTreeSet;
+
+    /// Synthetic fixtures whose `Cargo.lock` files hold fictional/dummy
+    /// packages parsed as text and never resolved by Cargo.
+    const SYNTHETIC_LOCK_FIXTURES: [&str; 2] = ["notices", "release"];
+
+    let parse_external_packages = |path: &std::path::Path| -> BTreeSet<(String, String)> {
+        let text = std::fs::read_to_string(path)
+            .unwrap_or_else(|error| panic!("reading {}: {error}", path.display()));
+        let table: toml::Table = text
+            .parse()
+            .unwrap_or_else(|error| panic!("parsing {}: {error}", path.display()));
+        table
+            .get("package")
+            .and_then(toml::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| {
+                let package = entry.as_table()?;
+                package.get("source")?;
+                let name = package.get("name")?.as_str()?.to_owned();
+                let version = package.get("version")?.as_str()?.to_owned();
+                Some((name, version))
+            })
+            .collect()
+    };
+
+    let root = repo_root();
+    let workspace_packages = parse_external_packages(&root.join("Cargo.lock"));
+    let fixtures_dir = root.join("xtask/tests/fixtures");
+
+    let mut checked = BTreeSet::new();
+    let mut missing = Vec::new();
+    let mut entries: Vec<_> = std::fs::read_dir(&fixtures_dir)
+        .expect("reading xtask/tests/fixtures")
+        .map(|entry| entry.expect("fixture entry"))
+        .collect();
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+
+    for entry in entries {
+        let lockfile = entry.path().join("Cargo.lock");
+        if !lockfile.is_file() {
+            continue;
+        }
+        let fixture_name = entry.file_name().to_string_lossy().into_owned();
+        if SYNTHETIC_LOCK_FIXTURES.contains(&fixture_name.as_str()) {
+            continue;
+        }
+        checked.insert(fixture_name.clone());
+        for (name, version) in parse_external_packages(&lockfile) {
+            if !workspace_packages.contains(&(name.clone(), version.clone())) {
+                missing.push(format!("{fixture_name}/Cargo.lock: {name} {version}"));
+            }
+        }
+    }
+
+    assert!(
+        checked.contains("codegen") && checked.contains("telemetry"),
+        "expected codegen and telemetry lockfiles to be checked, got: {checked:?}"
+    );
+    assert!(
+        missing.is_empty(),
+        "fixture Cargo.lock entries missing from workspace Cargo.lock \
+         (will fail under CARGO_NET_OFFLINE=true):\n{}",
+        missing.join("\n")
+    );
+}

@@ -272,7 +272,12 @@ fn parse_element(
                     "XML document contains a disallowed `<!DOCTYPE` declaration".to_owned(),
                 ));
             }
-            Event::Comment(_) | Event::PI(_) | Event::Decl(_) => {}
+            Event::Decl(_) => {
+                return Err(unreadable_document_error(format!(
+                    "malformed XML: unexpected XML declaration inside `<{name}>`"
+                )));
+            }
+            Event::Comment(_) | Event::PI(_) => {}
             Event::End(_) => break,
             Event::Eof => {
                 return Err(unreadable_document_error(format!(

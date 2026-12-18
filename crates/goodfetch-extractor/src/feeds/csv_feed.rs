@@ -145,13 +145,44 @@ fn build_csv_records(
     };
 
     let data_row_count = raw_rows.len().saturating_sub(data_start);
+    let max_width = raw_rows.iter().map(Vec::len).max().unwrap_or(0);
+    if data_row_count
+        .checked_mul(max_width)
+        .is_none_or(|cells| cells > MAX_CSV_CELLS)
+    {
+        return Err(limit_exceeded_error(format!(
+            "CSV materialized cell count ({data_row_count} rows x {max_width} columns) exceeded limit ({MAX_CSV_CELLS})"
+        )));
+    }
+
+    ensure_columns_for_width(&mut columns, &mut used_names, max_width)?;
+
+    let col_width = columns.len();
+    let column_key_bytes: usize = columns.iter().fold(0, |acc, col| {
+        acc.saturating_add(col.len().saturating_add(1))
+    });
+    if column_key_bytes > 0 {
+        budget.reserve_bytes(column_key_bytes)?;
+    }
+
     let mut records =
         Vec::with_capacity(checked_capacity(data_row_count, MAX_INITIAL_ROW_PREALLOC));
     let mut body_rows =
         Vec::with_capacity(checked_capacity(data_row_count, MAX_INITIAL_ROW_PREALLOC));
 
     for (offset, row) in raw_rows[data_start..].iter().enumerate() {
-        ensure_columns_for_width(&mut columns, &mut used_names, row.len())?;
+        let present_cell_bytes: usize = row
+            .iter()
+            .fold(0, |acc, cell| acc.saturating_add(cell.len()));
+        let padded_cells = col_width.saturating_sub(row.len());
+        let raw_text_len = present_cell_bytes.saturating_add(row.len().saturating_sub(1));
+        let row_bytes = column_key_bytes
+            .saturating_add(present_cell_bytes)
+            .saturating_add(padded_cells)
+            .saturating_add(raw_text_len);
+        if row_bytes > 0 {
+            budget.reserve_bytes(row_bytes)?;
+        }
 
         let mut fields = BTreeMap::new();
         for (col_idx, col_name) in columns.iter().enumerate() {
@@ -165,9 +196,6 @@ fn build_csv_records(
         let source_order = u64::try_from(offset).unwrap_or(u64::MAX);
         let occurrence_index = source_order.saturating_add(1);
         let raw_text = row.join("\t");
-        if !raw_text.is_empty() {
-            budget.reserve_bytes(raw_text.len())?;
-        }
 
         records.push(FeedRowRecord {
             occurrence_index,
@@ -176,15 +204,13 @@ fn build_csv_records(
             fields,
             raw_text,
         });
-        body_rows.push(row.clone());
-    }
 
-    // Pad short rows to the final column width so Table and Markdown stay aligned.
-    let col_width = columns.len();
-    for row in &mut body_rows {
-        if row.len() < col_width {
-            row.resize_with(col_width, String::new);
+        let mut body_row = Vec::with_capacity(checked_capacity(col_width, MAX_CSV_COLUMNS));
+        body_row.extend(row.iter().cloned());
+        if body_row.len() < col_width {
+            body_row.resize_with(col_width, String::new);
         }
+        body_rows.push(body_row);
     }
 
     Ok(CsvTableParts {

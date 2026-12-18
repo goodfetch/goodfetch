@@ -198,14 +198,14 @@ fn xml_explicit_element_and_path_selectors_handle_nested_nodes() {
 fn xml_honors_xml_declaration_encoding_and_utf16_bom() {
     let work = CountedWork::default();
 
-    // XML declaration naming windows-1252 (café = 0xE9)
-    let win_xml = b"<?xml version=\"1.0\" encoding=\"windows-1252\"?><feed><entry><title>caf\xE9 &#x2603;</title></entry></feed>";
+    // XML declaration naming windows-1252 (passé = 0xE9)
+    let win_xml = b"<?xml version=\"1.0\" encoding=\"windows-1252\"?><feed><entry><title>pass\xE9 &#x2603;</title></entry></feed>";
     let mut b1 = feed_budget(win_xml.len());
     let doc1 =
         parse_xml_feed(win_xml, &XmlOptions::default(), &mut b1, &work).expect("windows-1252 XML");
     assert_eq!(doc1.encoding.name, "windows-1252");
     assert_eq!(doc1.encoding.source, ConvertEncodingSource::Meta);
-    assert_eq!(doc1.records[0].fields["title"], json!("café ☃"));
+    assert_eq!(doc1.records[0].fields["title"], json!("passé ☃"));
 
     // XML declaration naming Shift_JIS (東京 = 0x93 0x8C 0x8B 0x9E)
     let sjis_xml = b"<?xml version=\"1.0\" encoding=\"shift_jis\"?><feed><entry><title>\x93\x8C\x8B\x9E</title></entry></feed>";
@@ -250,6 +250,7 @@ fn xml_refuses_xxe_dtd_billion_laughs_custom_entities_and_malformed_xml() {
         b"<rss><channel><item>",
         b"<a/><b/>",
         b"stray text <root/>",
+        br#"<root><?xml version="1.0"?></root>"#,
     ];
 
     for payload in hostile_payloads {
@@ -420,6 +421,58 @@ fn xml_rdf_sitemap_index_and_entry_or_byte_limits() {
         &work,
     )
     .expect_err("XML member byte limit exceeded");
+    assert!(matches!(
+        err,
+        ConvertError::Invalid {
+            reason: ConvertInvalidReason::LimitExceeded,
+            ..
+        }
+    ));
+
+    // Single deeply nested record renders beyond depth 32 (aligned with MAX_XML_DEPTH=64)
+    // and enforces tight max_total_bytes incrementally per rendered line.
+    let mut nested_40 = String::from("<feed><entry>");
+    for _ in 0..38 {
+        nested_40.push_str("<n>");
+    }
+    nested_40.push_str("deep-leaf");
+    for _ in 0..38 {
+        nested_40.push_str("</n>");
+    }
+    nested_40.push_str("</entry></feed>");
+
+    let mut b_deep_ok = ExpansionBudget::new(
+        ExpansionLimits {
+            max_depth: 64,
+            ..default_feed_limits()
+        },
+        nested_40.len(),
+    );
+    let doc_deep = parse_xml_feed(
+        nested_40.as_bytes(),
+        &XmlOptions::default(),
+        &mut b_deep_ok,
+        &work,
+    )
+    .expect("depth 40 XML renders cleanly under MAX_XML_DEPTH");
+    assert!(doc_deep.markdown.contains("deep-leaf"));
+
+    let mut b_tight = ExpansionBudget::new(
+        ExpansionLimits {
+            max_depth: 64,
+            max_total_bytes: nested_40.len() + 200,
+            max_ratio: 0,
+            ..default_feed_limits()
+        },
+        nested_40.len(),
+    );
+    let err = parse_xml_feed(
+        nested_40.as_bytes(),
+        &XmlOptions::default(),
+        &mut b_tight,
+        &work,
+    )
+    .expect_err("tight total byte budget must stop deeply nested Markdown rendering");
     assert!(matches!(
         err,
         ConvertError::Invalid {

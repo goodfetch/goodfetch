@@ -161,8 +161,8 @@ fn tsv_utf8_bom_and_empty_csv_inputs_parse_cleanly() {
 fn csv_supports_windows_1252_shift_jis_utf16_bom_and_refuses_guessing() {
     let work = CountedWork::default();
 
-    // Windows-1252: "name,city\ncafé,München\n" -> é = 0xE9, ü = 0xFC
-    let win1252 = b"name,city\ncaf\xE9,M\xFCnchen\n";
+    // Windows-1252: "name,city\npassé,München\n" -> é = 0xE9, ü = 0xFC
+    let win1252 = b"name,city\npass\xE9,M\xFCnchen\n";
     let mut b1 = feed_budget(win1252.len());
     let unresolved = parse_csv_feed(win1252, &CsvOptions::csv(), &mut b1, &work)
         .expect_err("undeclared non-UTF-8 must not guess");
@@ -180,7 +180,7 @@ fn csv_supports_windows_1252_shift_jis_utf16_bom_and_refuses_guessing() {
         parse_csv_feed(win1252, &forced_opts, &mut b2, &work).expect("forced windows-1252");
     assert_eq!(doc_w1252.encoding.name, "windows-1252");
     assert_eq!(doc_w1252.encoding.source, ConvertEncodingSource::Forced);
-    assert_eq!(doc_w1252.records[0].fields["name"], json!("café"));
+    assert_eq!(doc_w1252.records[0].fields["name"], json!("passé"));
     assert_eq!(doc_w1252.records[0].fields["city"], json!("München"));
 
     // Shift_JIS: "k,v\n1,東京\n" (東 = 0x93 0x8C, 京 = 0x8B 0x9E)
@@ -408,4 +408,113 @@ fn parse_feed_dispatch_and_convert_or_page_format_projections() {
             ..
         })
     ));
+
+    // Non-feed XML media types must not match FeedKind::from_content_type.
+    for excluded in [
+        "image/svg+xml",
+        "application/xhtml+xml",
+        "application/mathml+xml",
+        "application/vnd.google-earth.kml+xml",
+        "application/vnd.ms-excel+xml",
+        "text/vnd.example+xml",
+    ] {
+        assert_eq!(
+            FeedKind::from_content_type(excluded),
+            None,
+            "{excluded} must be excluded"
+        );
+    }
+    assert_eq!(
+        FeedKind::from_content_type("application/sitemap+xml"),
+        Some(FeedKind::XmlGeneric)
+    );
+}
+
+#[test]
+fn csv_refuses_ragged_oom_bombs_and_unifies_late_wide_schema() {
+    let work = CountedWork::default();
+
+    // 1. Wide-header + narrow-rows OOM bomb: 4,096 header cols x 300 1-col rows (> MAX_CSV_CELLS).
+    let mut wide_header_bomb = String::with_capacity(6_000);
+    wide_header_bomb.push_str(&",".repeat(4_095));
+    wide_header_bomb.push('\n');
+    for _ in 0..300 {
+        wide_header_bomb.push_str("x\n");
+    }
+    let mut b_wide = feed_budget(wide_header_bomb.len());
+    let err = parse_csv_feed(
+        wide_header_bomb.as_bytes(),
+        &CsvOptions::csv(),
+        &mut b_wide,
+        &work,
+    )
+    .expect_err("wide-header + narrow-rows bomb must fail with LimitExceeded");
+    assert!(matches!(
+        err,
+        ConvertError::Invalid {
+            reason: ConvertInvalidReason::LimitExceeded,
+            ..
+        }
+    ));
+
+    // 2. Narrow-header + late-wide-row OOM bomb: 1-col header + 300 1-col rows + 1 trailing 4,096-col row.
+    let mut late_wide_bomb = String::with_capacity(6_000);
+    late_wide_bomb.push_str("a\n");
+    for _ in 0..300 {
+        late_wide_bomb.push_str("x\n");
+    }
+    late_wide_bomb.push_str(&",".repeat(4_095));
+    late_wide_bomb.push('\n');
+    let mut b_late = feed_budget(late_wide_bomb.len());
+    let err = parse_csv_feed(
+        late_wide_bomb.as_bytes(),
+        &CsvOptions::csv(),
+        &mut b_late,
+        &work,
+    )
+    .expect_err("narrow-header + late-wide-row bomb must fail with LimitExceeded");
+    assert!(matches!(
+        err,
+        ConvertError::Invalid {
+            reason: ConvertInvalidReason::LimitExceeded,
+            ..
+        }
+    ));
+
+    // 3. Sub-MAX_CSV_CELLS ragged expansion (4,096 cols x 200 rows = 819,200 cells) stopped by byte budget.
+    let mut budget_bomb = String::with_capacity(5_000);
+    budget_bomb.push_str(&",".repeat(4_095));
+    budget_bomb.push('\n');
+    for _ in 0..200 {
+        budget_bomb.push_str("x\n");
+    }
+    let mut b_mem = feed_budget(budget_bomb.len());
+    let err = parse_csv_feed(
+        budget_bomb.as_bytes(),
+        &CsvOptions::csv(),
+        &mut b_mem,
+        &work,
+    )
+    .expect_err("sub-MAX_CSV_CELLS ragged expansion must fail byte budget");
+    assert!(matches!(
+        err,
+        ConvertError::Invalid {
+            reason: ConvertInvalidReason::LimitExceeded,
+            ..
+        }
+    ));
+
+    // 4. Late wide row unifies record schema for earlier short rows too.
+    let ragged = b"a,b\n1\n2,3,4\n";
+    let mut b_ragged = feed_budget(ragged.len());
+    let doc = parse_csv_feed(ragged, &CsvOptions::csv(), &mut b_ragged, &work)
+        .expect("small ragged CSV parses cleanly");
+    assert_eq!(doc.columns, vec!["a", "b", "col_3"]);
+    assert_eq!(doc.records.len(), 2);
+    assert_eq!(doc.records[0].fields.get("a"), Some(&json!("1")));
+    assert_eq!(doc.records[0].fields.get("b"), Some(&Value::Null));
+    assert_eq!(doc.records[0].fields.get("col_3"), Some(&Value::Null));
+    assert_eq!(doc.records[1].fields.get("col_3"), Some(&json!("4")));
+    assert_eq!(doc.tables[0].body_rows[0], vec!["1", "", ""]);
+    assert_eq!(doc.tables[0].body_rows[1], vec!["2", "3", "4"]);
 }

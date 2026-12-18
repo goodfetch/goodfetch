@@ -7,11 +7,11 @@ use serde_json::Value;
 
 use crate::bounded_io::ExpansionBudget;
 use crate::convert_error::ConvertError;
-use crate::feeds::FeedRowRecord;
+use crate::feeds::{FeedRowRecord, MAX_XML_DEPTH};
 
 /// Maximum recursion depth when formatting nested JSON values inside XML
-/// Markdown rendering.
-const MAX_RENDER_DEPTH: usize = 32;
+/// Markdown rendering, aligned with [`MAX_XML_DEPTH`].
+const MAX_RENDER_DEPTH: usize = MAX_XML_DEPTH;
 
 /// Renders a CSV/TSV table as a valid GFM Markdown pipe table, escaping pipes
 /// and embedded newlines (`<br>`) while charging every output byte to `budget`.
@@ -117,32 +117,33 @@ pub(super) fn render_csv_text(
 }
 
 /// Renders selected XML feed records as structured Markdown in source order,
-/// charging output bytes to `budget`.
+/// charging output bytes incrementally per line to `budget`.
 pub(super) fn render_xml_markdown(
     title: Option<&str>,
     records: &[FeedRowRecord],
     budget: &mut ExpansionBudget,
 ) -> Result<String, ConvertError> {
     let mut out = String::new();
-    let mut buf = String::new();
+    let mut line = String::new();
+    let mut sink = MarkdownSink {
+        out: &mut out,
+        line: &mut line,
+        budget,
+    };
 
     if let Some(feed_title) = title
         && !feed_title.is_empty()
     {
-        buf.clear();
-        let _ = writeln!(buf, "# {}", single_line(feed_title));
-        append_charged(&mut out, &buf, budget)?;
+        sink.push_line(format_args!("# {}", single_line(feed_title)))?;
     }
 
     for record in records {
-        buf.clear();
-        if !out.is_empty() {
-            buf.push('\n');
+        if !sink.out.is_empty() {
+            append_charged(sink.out, "\n", sink.budget)?;
         }
         let heading = record_heading(record);
-        let _ = writeln!(buf, "## {}", single_line(&heading));
-        render_fields_markdown(&record.fields, 0, &mut buf);
-        append_charged(&mut out, &buf, budget)?;
+        sink.push_line(format_args!("## {}", single_line(&heading)))?;
+        render_fields_markdown(&record.fields, 0, &mut sink)?;
     }
 
     Ok(out)
@@ -229,68 +230,100 @@ fn extract_scalar_text(value: &Value) -> Option<String> {
     }
 }
 
-fn render_fields_markdown(fields: &BTreeMap<String, Value>, indent: usize, out: &mut String) {
-    if indent >= MAX_RENDER_DEPTH {
-        return;
-    }
-    let pad = "  ".repeat(indent);
-    for (key, value) in fields {
-        render_kv_markdown(&pad, key, value, indent, out);
+struct MarkdownSink<'a> {
+    out: &'a mut String,
+    line: &'a mut String,
+    budget: &'a mut ExpansionBudget,
+}
+
+impl MarkdownSink<'_> {
+    fn push_line(&mut self, args: std::fmt::Arguments<'_>) -> Result<(), ConvertError> {
+        self.line.clear();
+        let _ = self.line.write_fmt(args);
+        self.line.push('\n');
+        append_charged(self.out, self.line, self.budget)
     }
 }
 
-fn render_kv_markdown(pad: &str, key: &str, value: &Value, indent: usize, out: &mut String) {
+fn render_fields_markdown(
+    fields: &BTreeMap<String, Value>,
+    indent: usize,
+    sink: &mut MarkdownSink<'_>,
+) -> Result<(), ConvertError> {
+    if indent >= MAX_RENDER_DEPTH {
+        return Ok(());
+    }
+    let pad = "  ".repeat(indent);
+    for (key, value) in fields {
+        render_kv_markdown(&pad, key, value, indent, sink)?;
+    }
+    Ok(())
+}
+
+fn render_kv_markdown(
+    pad: &str,
+    key: &str,
+    value: &Value,
+    indent: usize,
+    sink: &mut MarkdownSink<'_>,
+) -> Result<(), ConvertError> {
     match value {
         Value::Null => {}
         Value::Bool(flag) => {
-            let _ = writeln!(out, "{pad}- **{key}**: {flag}");
+            sink.push_line(format_args!("{pad}- **{key}**: {flag}"))?;
         }
         Value::Number(num) => {
-            let _ = writeln!(out, "{pad}- **{key}**: {num}");
+            sink.push_line(format_args!("{pad}- **{key}**: {num}"))?;
         }
         Value::String(text) => {
-            let _ = writeln!(out, "{pad}- **{key}**: {}", single_line(text));
+            sink.push_line(format_args!("{pad}- **{key}**: {}", single_line(text)))?;
         }
         Value::Array(items) => {
             if items.is_empty() {
-                return;
+                return Ok(());
             }
-            let _ = writeln!(out, "{pad}- **{key}**:");
+            sink.push_line(format_args!("{pad}- **{key}**:"))?;
             if indent + 1 >= MAX_RENDER_DEPTH {
-                return;
+                return Ok(());
             }
             let item_pad = "  ".repeat(indent + 1);
             for item in items {
                 match item {
                     Value::Object(map) => {
-                        let _ = writeln!(out, "{item_pad}-");
-                        render_json_map_markdown(map, indent + 2, out);
+                        sink.push_line(format_args!("{item_pad}-"))?;
+                        render_json_map_markdown(map, indent + 2, sink)?;
                     }
                     Value::String(s) => {
-                        let _ = writeln!(out, "{item_pad}- {}", single_line(s));
+                        sink.push_line(format_args!("{item_pad}- {}", single_line(s)))?;
                     }
                     other => {
-                        let _ = writeln!(out, "{item_pad}- {other}");
+                        sink.push_line(format_args!("{item_pad}- {other}"))?;
                     }
                 }
             }
         }
         Value::Object(map) => {
             if map.is_empty() {
-                return;
+                return Ok(());
             }
-            let _ = writeln!(out, "{pad}- **{key}**:");
-            render_json_map_markdown(map, indent + 1, out);
+            sink.push_line(format_args!("{pad}- **{key}**:"))?;
+            render_json_map_markdown(map, indent + 1, sink)?;
         }
     }
+    Ok(())
 }
 
-fn render_json_map_markdown(map: &serde_json::Map<String, Value>, indent: usize, out: &mut String) {
+fn render_json_map_markdown(
+    map: &serde_json::Map<String, Value>,
+    indent: usize,
+    sink: &mut MarkdownSink<'_>,
+) -> Result<(), ConvertError> {
     if indent >= MAX_RENDER_DEPTH {
-        return;
+        return Ok(());
     }
     let pad = "  ".repeat(indent);
     for (key, value) in map {
-        render_kv_markdown(&pad, key, value, indent, out);
+        render_kv_markdown(&pad, key, value, indent, sink)?;
     }
+    Ok(())
 }

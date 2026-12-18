@@ -110,12 +110,22 @@ impl FeedKind {
             "application/rss+xml" | "text/rss+xml" => Some(Self::XmlRss),
             "application/atom+xml" => Some(Self::XmlAtom),
             "application/xml" | "text/xml" | "application/rdf+xml" => Some(Self::XmlGeneric),
-            other if other.ends_with("+xml") && other != "application/xhtml+xml" => {
-                Some(Self::XmlGeneric)
-            }
+            other if is_generic_xml_feed_mime(other) => Some(Self::XmlGeneric),
             _ => None,
         }
     }
+}
+
+fn is_generic_xml_feed_mime(essence: &str) -> bool {
+    if !essence.ends_with("+xml") {
+        return false;
+    }
+    if !(essence.starts_with("application/") || essence.starts_with("text/")) {
+        return false;
+    }
+    !matches!(essence, "application/xhtml+xml" | "application/mathml+xml")
+        && !essence.starts_with("application/vnd.")
+        && !essence.starts_with("text/vnd.")
 }
 
 /// Selects which XML elements become logical [`FeedRowRecord`] entries.
@@ -419,6 +429,14 @@ pub const fn default_feed_limits() -> ExpansionLimits {
 
 /// Parses raw CSV or TSV bytes once (`Row::PageDocumentParses`, zero
 /// `Row::PageParses`), enforcing all limits against `budget`.
+///
+/// # Errors
+///
+/// Returns [`ConvertError::EncodingUnresolved`] if character decoding cannot be
+/// resolved without guessing, or [`ConvertError::Invalid`] with
+/// [`ConvertInvalidReason::UnreadableDocument`] on malformed quoting/columns or
+/// [`ConvertInvalidReason::LimitExceeded`] when row, column, cell, or byte
+/// bounds are exceeded.
 pub fn parse_csv_feed(
     bytes: &[u8],
     options: &CsvOptions<'_>,
@@ -432,6 +450,14 @@ pub fn parse_csv_feed(
 /// Parses raw XML feed/document bytes once (`Row::PageDocumentParses`, zero
 /// `Row::PageParses`), refusing DTD/ENTITY/XXE and enforcing depth, node, and
 /// byte limits against `budget`.
+///
+/// # Errors
+///
+/// Returns [`ConvertError::EncodingUnresolved`] if character decoding cannot be
+/// resolved without guessing, or [`ConvertError::Invalid`] with
+/// [`ConvertInvalidReason::UnreadableDocument`] on DTD/ENTITY/XXE, disallowed
+/// entity references, or malformed XML, or [`ConvertInvalidReason::LimitExceeded`]
+/// when depth, element, attribute, entry, or byte bounds are exceeded.
 pub fn parse_xml_feed(
     bytes: &[u8],
     options: &XmlOptions<'_>,
@@ -444,6 +470,13 @@ pub fn parse_xml_feed(
 
 /// Dispatches raw bytes to the appropriate bounded CSV/TSV or XML feed parser
 /// based on the resolved MIME `content_type` essence.
+///
+/// # Errors
+///
+/// Returns [`ConvertError::Unsupported`] with
+/// [`ConvertUnsupportedReason::UnsupportedContentType`] if `content_type` is
+/// not a supported feed MIME essence, or propagates any encoding, syntax,
+/// security, or limit error from [`parse_csv_feed`] or [`parse_xml_feed`].
 pub fn parse_feed(
     bytes: &[u8],
     content_type: &str,
@@ -497,6 +530,13 @@ pub fn parse_feed(
 /// Validates `document.convert` format compatibility for CSV/TSV and XML feeds
 /// BEFORE parsing so incompatible HTML/DOM or paginated representations fail
 /// at the earliest point (spec #4755).
+///
+/// # Errors
+///
+/// Returns [`ConvertError::Unsupported`] with
+/// [`ConvertUnsupportedReason::OcrAssetsUnavailable`] when `ocr` is requested
+/// or [`ConvertUnsupportedReason::IncompatibleFormats`] when HTML-only,
+/// CSS `fields`, or paginated formats are requested.
 pub fn validate_feed_convert_formats(
     content_type: &str,
     formats: ConvertFormats,
@@ -533,6 +573,12 @@ pub fn validate_feed_convert_formats(
 
 /// Projects a [`FeedDocument`] into an offline [`ConvertResult`] (zero Dataset
 /// created).
+///
+/// # Errors
+///
+/// Propagates [`ConvertError::Unsupported`] from
+/// [`validate_feed_convert_formats`] if incompatible or unavailable formats are
+/// requested.
 pub fn feed_convert_result(
     parsed: &FeedDocument,
     formats: ConvertFormats,
@@ -572,6 +618,13 @@ pub fn feed_convert_result(
 
 /// Validates `page.formats` compatibility for an explicitly selected CSV/TSV
 /// or XML feed crawl response BEFORE parsing.
+///
+/// # Errors
+///
+/// Returns [`ConvertError::Unsupported`] with
+/// [`ConvertUnsupportedReason::OcrAssetsUnavailable`] when `ocr` is requested
+/// or [`ConvertUnsupportedReason::IncompatibleFormats`] when HTML-only or
+/// paginated formats are requested.
 pub fn validate_feed_page_formats(
     content_type: &str,
     request: &FormatsRequest,
@@ -602,6 +655,11 @@ pub fn validate_feed_page_formats(
 }
 
 /// Projects a [`FeedDocument`] into a [`PageFormats`] answer for `page.formats`.
+///
+/// # Errors
+///
+/// Propagates [`ConvertError::Unsupported`] from [`validate_feed_page_formats`]
+/// if incompatible or unavailable formats are requested.
 pub fn feed_page_formats(
     parsed: &FeedDocument,
     request: &FormatsRequest,

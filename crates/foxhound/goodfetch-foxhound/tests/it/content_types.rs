@@ -1451,8 +1451,12 @@ fn code_free_crawl_read_extracts_pdf_passages_against_pages_schema() {
 /// Covers: `story:6-264`, `setting:crawl.content_types`, `operation:page.formats`, `error:response_not_document`
 #[test]
 #[expect(
+    clippy::disallowed_types,
+    reason = "loopback fixture server listens on raw TcpListener/AtomicBool outside the engine (ADR 0060)"
+)]
+#[expect(
     clippy::disallowed_methods,
-    reason = "integration test installs scripted Plugin bundle and reads trace/plugin-calls.jsonl after engine exit"
+    reason = "integration test runs loopback fixture thread, installs scripted Plugin bundle, and reads trace/plugin-calls.jsonl after engine exit"
 )]
 fn mixed_crawl_invokes_content_type_extractor_plugin_only_once_for_authorized_matching_type() {
     use goodfetch_protocol::home::RUN_TRACE_PLUGIN_CALLS;
@@ -1724,6 +1728,14 @@ fn mixed_crawl_invokes_content_type_extractor_plugin_only_once_for_authorized_ma
 ///
 /// Covers: `setting:crawl.feed_dataset`, `setting:crawl.feed_node_selector`, `setting:crawl.content_types`
 #[test]
+#[expect(
+    clippy::disallowed_types,
+    reason = "loopback HTTP feed fixture listens on raw TcpListener/AtomicBool outside the engine (ADR 0060)"
+)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "loopback HTTP feed fixture runs on its own OS thread outside the engine (ADR 0060)"
+)]
 fn http_crawl_stages_csv_and_xml_feeds_into_declared_dataset_keeping_pages_intact() {
     let env = TestEnv::new();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

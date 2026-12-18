@@ -10,12 +10,14 @@ publish = false
 
 [dependencies]
 sha2.workspace = true
-goodfetch-workspace-hack.workspace = true
 
+# Keep `[dev-dependencies]` minimal (no `goodfetch-dev-workspace-hack` and no
+# `tempfile`): this crate is a host `[build-dependencies]` of
+# `goodfetch-foxhound`, so any extra features pulled in here unify into the
+# host build graph during `--workspace` test runs and force `--bin`/release
+# builds to recompile proc-macros and `-sys` crates (such as `libduckdb-sys`).
 [dev-dependencies]
 serde_json.workspace = true
-tempfile.workspace = true
-goodfetch-dev-workspace-hack.workspace = true
 
 [lints]
 workspace = true

@@ -6,9 +6,53 @@
     reason = "unit tests create temporary files to verify build-script file hashing and output"
 )]
 
-use std::io::Cursor;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+use std::io::{Cursor, ErrorKind};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
+
+/// Minimal RAII temporary directory using `std` only so `goodfetch-build-info`
+/// does not take `tempfile` in `[dev-dependencies]` (which would leak
+/// `rustix/default` into host `[build-dependencies]` and recompile
+/// `libduckdb-sys` between `--workspace` test runs and `--bin` builds).
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        let pid = std::process::id();
+        let base = std::env::temp_dir();
+        for attempt in 0u64..1024 {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let mut hasher = RandomState::new().build_hasher();
+            hasher.write_u64(attempt);
+            let nonce = hasher.finish();
+            let path = base.join(format!(
+                "goodfetch-build-info-test-{pid}-{nanos}-{nonce:016x}"
+            ));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+                Err(err) => panic!("failed to create test temp dir {}: {err}", path.display()),
+            }
+        }
+        panic!("exhausted attempts creating unique test temp dir");
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 use crate::emit::{
     BuildEnv, MISSING_DOCS_SAMPLES_STUB, emit_build_info_with, emit_docs_samples_with,
@@ -57,7 +101,7 @@ fn sha256_matches_fips_180_4_one_million_a_streaming_vector() {
 
 #[test]
 fn sha256_file_hashes_disk_file_and_errors_when_missing() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = TempDir::new();
     let sample = dir.path().join("merged.profdata");
     std::fs::write(&sample, b"abc").unwrap();
 
@@ -166,7 +210,7 @@ fn rustflags_parsing_detects_all_pgo_spellings_and_symbol_ordering() {
 
 #[test]
 fn emit_docs_samples_writes_stub_when_absent_and_copies_when_present() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = TempDir::new();
     let manifest_dir = dir.path().join("crate");
     let out_dir = dir.path().join("out");
     std::fs::create_dir_all(&manifest_dir).unwrap();
@@ -229,7 +273,7 @@ fn emit_docs_samples_writes_stub_when_absent_and_copies_when_present() {
 
 #[test]
 fn emit_build_info_hashes_pgo_file_and_falls_back_outside_workspace() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = TempDir::new();
     let manifest_dir = dir.path().join("crate");
     let out_dir = dir.path().join("out");
     std::fs::create_dir_all(&manifest_dir).unwrap();

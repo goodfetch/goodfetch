@@ -2941,11 +2941,8 @@ dependencies = [
 name = "goodfetch-build-info"
 version = "0.0.0"
 dependencies = [
- "goodfetch-dev-workspace-hack",
- "goodfetch-workspace-hack",
  "serde_json",
  "sha2 0.10.9",
- "tempfile",
 ]
 
 [[package]]

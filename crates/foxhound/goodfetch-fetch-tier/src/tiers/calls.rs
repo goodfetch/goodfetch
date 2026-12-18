@@ -79,7 +79,7 @@ use goodfetch_protocol::page::events::{
 use goodfetch_protocol::page::read::{PAGE_READ, PageRead, PageReadParams};
 use goodfetch_protocol::page::request::{MAX_REDIRECTS, PAGE_REQUEST, PageRequestParams};
 use goodfetch_protocol::page::route::UrlMatcher;
-use goodfetch_protocol::page::session_pages::PAGE_CLOSE;
+use goodfetch_protocol::page::session_pages::{PAGE_CLOSE, PageCloseParams};
 use goodfetch_protocol::page::waits::{
     Count, Counted, ElementState, LOCATOR_WAIT_FOR, LOCATOR_WAIT_FOR_COUNT, LocatorWaitForParams,
     PAGE_WAIT_FOR_LOAD_STATE, PAGE_WAIT_FOR_REQUEST, PAGE_WAIT_FOR_RESPONSE, PAGE_WAIT_FOR_URL,
@@ -98,7 +98,8 @@ use url::Url;
 
 use super::http_tier::HttpTier;
 use super::provenance::page_response;
-use super::served::{SelectedPdf, Served as ServedState, ServedPage};
+use super::selected_doc;
+use super::served::{Served as ServedState, ServedPage};
 use crate::driver::{FetchFailure, Fetched, Hop};
 use crate::gate::{self, Gate, HandOver};
 use crate::redirects;
@@ -126,11 +127,13 @@ pub(super) fn answer(
         LightAnswer::NotLight => {}
     }
     let page = tiers.served_page(page_id)?;
-    if operation == PAGE_FORMATS.name
-        && let Some(pdf) = page.selected_pdf()
-    {
-        let params: &FormatsParams = read(params)?;
-        return Some(pdf_formats_call(pdf.clone(), params));
+    if operation == PAGE_FORMATS.name && page.selected_doc().is_some() {
+        if let Some(call) = page.escalated() {
+            return Some(ready(Err(tiers.unserved(page_id, call, false))));
+        }
+        if let Some(served) = answer_document_formats(&page, params) {
+            return Some(served);
+        }
     }
     if let Some(refused) = check_served_gate(tiers, page_id, &page, operation) {
         return Some(refused);
@@ -217,6 +220,13 @@ pub(super) fn answer(
             Some(ready(Err(tiers.unserved(page_id, operation, false))))
         }
     }
+}
+
+/// Serves `page.formats` for a selected Extractor Plugin or built-in document.
+fn answer_document_formats(page: &ServedPage, params: ReadParams<'_>) -> Option<Served> {
+    let doc = page.selected_doc()?;
+    let params: &FormatsParams = read(params)?;
+    Some(selected_doc::formats_call(doc.clone(), params))
 }
 
 /// Arms a `discovered_api` replayed-call wait (`page.wait_for_request`,
@@ -362,12 +372,24 @@ pub(super) fn on_browser(
         replaced_body,
         kept_responses,
     } = tiers.browser_page_state(page_id)?;
+    if operation == PAGE_CLOSE.name
+        && let Some(close) = read::<PageCloseParams>(params)
+    {
+        // Detach held response / PDF state so follow-up `page.formats` or
+        // `response.body` calls cannot serve a closed browser page (#4865).
+        // Preserve state when `run_before_unload` is requested on a real
+        // document page; a `not_document` page has no DOM or `beforeunload`.
+        if held_not_document.is_some() || !close.run_before_unload.unwrap_or(false) {
+            tiers.detach_browser_page(page_id);
+        }
+        return None;
+    }
     if let Some(held) = held_not_document {
         if operation == PAGE_FORMATS.name
-            && let Some(pdf) = held.selected_pdf()
+            && let Some(doc) = held.selected_doc()
         {
             let params: &FormatsParams = read(params)?;
-            return Some(pdf_formats_call(pdf.clone(), params));
+            return Some(selected_doc::formats_call(doc.clone(), params));
         }
         if Row::of(operation).is_some_and(Row::reads_document) {
             return Some(ready(Err(not_document(held.content_type(), operation))));
@@ -415,26 +437,9 @@ pub(super) fn on_browser(
     None
 }
 
-/// Serves `page.formats` on an explicitly selected crawl PDF page.
-fn pdf_formats_call(pdf: SelectedPdf, params: &FormatsParams) -> Served {
-    if params.resolve.is_some() || params.selection.is_some() {
-        let err = goodfetch_extractor::ConvertError::Unsupported {
-            content_type: Some(goodfetch_extractor::PDF_CONTENT_TYPE.to_owned()),
-            reason: goodfetch_protocol::convert::ConvertUnsupportedReason::IncompatibleFormats,
-            fix: "Passage `resolve` and `selection` apply only to HTML documents; omit them when reading a PDF with `page.formats`.".to_owned(),
-        };
-        return ready(Err(goodfetch_page::map_convert_error(err, Some(pdf.url()))));
-    }
-    let request = params.formats;
-    Box::pin(async move {
-        let formats = pdf.formats(request).await?;
-        Ok(encoded(&formats))
-    })
-}
-
 /// `response_not_document` for the call `operation` on a page whose
 /// response, of the type `content_type`, holds no document (ADR 0119).
-fn not_document(content_type: &str, operation: &str) -> CallError {
+pub(super) fn not_document(content_type: &str, operation: &str) -> CallError {
     CallError::new(
         &RESPONSE_NOT_DOCUMENT,
         format!(
@@ -469,7 +474,7 @@ fn ready(answer: Result<Box<RawValue>, CallError>) -> Served {
 /// (`--cfg goodfetch_callgrind_names`), so that the run can name it in
 /// `E1.handled_page_wire_share` (ADR 0140).
 #[cfg_attr(goodfetch_callgrind_names, inline(never))]
-fn encoded(value: &impl Serialize) -> Box<RawValue> {
+pub(super) fn encoded(value: &impl Serialize) -> Box<RawValue> {
     serde_json::value::to_raw_value(value).expect("invariant: a protocol type encodes as JSON")
 }
 

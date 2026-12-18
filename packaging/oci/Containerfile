@@ -36,7 +36,6 @@ ARG PRODUCT_EXECUTABLE=goodfetch-collie
 RUN ln -sf "/usr/local/bin/${PRODUCT_EXECUTABLE}" /usr/local/bin/goodfetch-entrypoint
 USER 10001:10001
 ARG TARGETARCH
-ENV GOODFETCH_PRODUCT_EXECUTABLE=${PRODUCT_EXECUTABLE}
 COPY --chmod=0755 bin/${TARGETARCH}/${PRODUCT_EXECUTABLE} /usr/local/bin/${PRODUCT_EXECUTABLE}
 
 # ── default-base: shared browser runtime libs + default browser cache ────────
@@ -56,7 +55,6 @@ ARG PRODUCT_EXECUTABLE=goodfetch-collie
 RUN ln -sf "/usr/local/bin/${PRODUCT_EXECUTABLE}" /usr/local/bin/goodfetch-entrypoint
 USER 10001:10001
 ARG TARGETARCH
-ENV GOODFETCH_PRODUCT_EXECUTABLE=${PRODUCT_EXECUTABLE}
 COPY --chmod=0755 bin/${TARGETARCH}/${PRODUCT_EXECUTABLE} /usr/local/bin/${PRODUCT_EXECUTABLE}
 
 # ── full (`<v>-full`): engine + every pinned browser + Clean-up rules ────────
@@ -66,7 +64,6 @@ ARG PRODUCT_EXECUTABLE=goodfetch-collie
 RUN ln -sf "/usr/local/bin/${PRODUCT_EXECUTABLE}" /usr/local/bin/goodfetch-entrypoint
 USER 10001:10001
 ARG TARGETARCH
-ENV GOODFETCH_PRODUCT_EXECUTABLE=${PRODUCT_EXECUTABLE}
 COPY --chmod=0755 bin/${TARGETARCH}/${PRODUCT_EXECUTABLE} /usr/local/bin/${PRODUCT_EXECUTABLE}
 
 # ── node (`<v>-node`): default + Node.js runtime + matching Product SDK ──────
@@ -80,8 +77,7 @@ ARG PRODUCT_EXECUTABLE=goodfetch-collie
 RUN ln -sf "/usr/local/bin/${PRODUCT_EXECUTABLE}" /usr/local/bin/goodfetch-entrypoint
 USER 10001:10001
 ARG TARGETARCH
-ENV GOODFETCH_PRODUCT_EXECUTABLE=${PRODUCT_EXECUTABLE} \
-    NODE_PATH=/usr/local/lib/goodfetch-sdk/node
+ENV NODE_PATH=/usr/local/lib/goodfetch-sdk/node
 COPY --chmod=0755 bin/${TARGETARCH}/${PRODUCT_EXECUTABLE} /usr/local/bin/${PRODUCT_EXECUTABLE}
 
 # ── python (`<v>-python`): default + Python 3 runtime + matching Product SDK ─
@@ -102,5 +98,4 @@ RUN arch_tag=$([ "${TARGETARCH}" = "arm64" ] && echo "aarch64" || echo "x86_64")
 ARG PRODUCT_EXECUTABLE=goodfetch-collie
 RUN ln -sf "/usr/local/bin/${PRODUCT_EXECUTABLE}" /usr/local/bin/goodfetch-entrypoint
 USER 10001:10001
-ENV GOODFETCH_PRODUCT_EXECUTABLE=${PRODUCT_EXECUTABLE}
 COPY --chmod=0755 bin/${TARGETARCH}/${PRODUCT_EXECUTABLE} /usr/local/bin/${PRODUCT_EXECUTABLE}

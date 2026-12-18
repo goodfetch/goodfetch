@@ -209,6 +209,7 @@ impl Plugin {
             .chain(claimed)
             .collect(),
             hook_stages: BTreeSet::new(),
+            content_types: BTreeSet::new(),
             network_level: NetworkLevel::None,
         })
         .expect("invariant: a `hello` result serializes"))

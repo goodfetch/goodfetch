@@ -1,11 +1,12 @@
 //! The Plugin manifest's writer for the Compatibility corpus (ADR 0066):
-//! three manifests that together fill every field, a Hook on Node.js at
-//! `none`, a Model and Secret provider on Python at `direct`, and a
-//! Browser backend executable at `proxy_tcp`, each built from the
+//! four manifests that together fill every field, a Hook on Node.js at
+//! `none`, a Model and Secret provider on Python at `direct`, a
+//! Browser backend executable at `proxy_tcp`, and an Extractor executable at
+//! `none` with `content_types`, each built from the
 //! protocol's types and read back through the manifest's own reader, then
 //! written into the folder given as the only argument as `hook.json`,
-//! `model-provider.json` and `browser-backend.json`. `xtask compat write`
-//! runs it.
+//! `model-provider.json`, `browser-backend.json` and `extractor.json`.
+//! `xtask compat write` runs it.
 #![expect(
     clippy::disallowed_methods,
     reason = "a synchronous corpus writer that writes files (ADR 0066)"
@@ -26,6 +27,7 @@ pub(crate) fn run(output_dir: std::path::PathBuf) {
         ("hook.json", hook()),
         ("model-provider.json", model_provider()),
         ("browser-backend.json", browser_backend()),
+        ("extractor.json", extractor()),
     ] {
         let mut text =
             serde_json::to_string_pretty(&manifest).expect("invariant: a manifest serializes");
@@ -46,6 +48,7 @@ fn manifest(name: &str, kinds: &[PluginKindName], entrypoint: &str) -> PluginMan
         version: "1.0.0".to_owned(),
         kinds: kinds.iter().copied().collect(),
         hook_stages: BTreeSet::new(),
+        content_types: BTreeSet::new(),
         protocol: PLUGIN_PROTOCOL,
         settings_schema: None,
         runtime: Runtime::None,
@@ -166,6 +169,18 @@ fn browser_backend() -> PluginManifest {
             "remote-browser",
             &[PluginKindName::BROWSER],
             "bin/remote-browser",
+        )
+    }
+}
+
+/// An Extractor executable at `none` declaring exact MIME `content_types`.
+fn extractor() -> PluginManifest {
+    PluginManifest {
+        content_types: ["application/pdf".to_owned()].into(),
+        ..manifest(
+            "pdf-extractor",
+            &[PluginKindName::EXTRACT],
+            "bin/pdf-extractor",
         )
     }
 }

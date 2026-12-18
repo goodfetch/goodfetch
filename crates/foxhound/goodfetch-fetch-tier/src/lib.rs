@@ -92,7 +92,9 @@ pub use goodfetch_page::page_value::{
     BeforeNavigate, BrowserSampleFacts, DiscoveredByClicking, HeldPlace, Opening, Permit,
     PooledSession, PooledSourceOrigin, RemovedFields,
 };
-pub use goodfetch_page::{OfferedProxyKind, is_login_redirect, offered_proxy_kinds};
+pub use goodfetch_page::{
+    OfferedProxyKind, is_login_redirect, map_convert_error, offered_proxy_kinds,
+};
 pub use headers::Headers;
 pub use http_profile::HttpProfile;
 pub use kept_responses::{

@@ -11,6 +11,7 @@ mod cmap;
 mod decompress;
 mod layout;
 mod objstm;
+mod passages;
 mod preflight;
 mod raw_lex;
 mod resources;
@@ -28,9 +29,14 @@ use goodfetch_protocol::convert::{
     DocumentOmission, DocumentOmissionReason, DocumentPage, DocumentPageStatus, DocumentTextStatus,
     LayoutBlock,
 };
-use goodfetch_protocol::page::{FormatsRequest, Metadata, PageFormats};
+use goodfetch_protocol::page::Metadata;
 use lopdf::{Dictionary, Document, Error as LopdfError, LoadOptions, Object};
 use serde_json::Map;
+
+pub use self::passages::{
+    PDF_EXTRACTOR_NAME, PDF_EXTRACTOR_VERSION, pdf_extraction_identity, pdf_page_formats,
+    pdf_page_formats_with_options, resolve_pdf_passage, validate_pdf_page_formats,
+};
 
 use self::decompress::{ByteBudget, decompress_stream_bounded, is_limit_error};
 use self::layout::{
@@ -93,11 +99,11 @@ pub const PDF_CONTENT_TYPE: &str = "application/pdf";
 /// reuse the same single [`Row::PageDocumentParses`] parse.
 #[derive(Clone, Debug)]
 pub struct ParsedPdf {
-    text_status: DocumentTextStatus,
+    pub(crate) text_status: DocumentTextStatus,
     pages: Vec<ParsedPdfPage>,
-    omissions: Vec<DocumentOmission>,
-    combined_text: String,
-    combined_markdown: String,
+    pub(crate) omissions: Vec<DocumentOmission>,
+    pub(crate) combined_text: String,
+    pub(crate) combined_markdown: String,
     metadata: Metadata,
 }
 
@@ -335,74 +341,6 @@ pub fn pdf_convert_result(
         pages: Some(parsed.project_pages(include_per_page_markdown, include_layout)),
         omissions: parsed.omissions.clone(),
         raw_bytes_length,
-    })
-}
-
-/// Validates PDF format compatibility for `page.formats` on an explicitly
-/// selected crawl Label PDF response BEFORE parsing.
-///
-/// # Errors
-///
-/// Returns [`ConvertError::Unsupported`] when `ocr` is requested or when HTML
-/// / DOM-only formats (`html`, `links`, `images`, `media`, `tables`,
-/// `contacts`, `passages`) are requested on a PDF.
-pub fn validate_pdf_page_formats(request: &FormatsRequest) -> Result<(), ConvertError> {
-    if request.ocr.is_some() {
-        return Err(ocr_unavailable_error());
-    }
-    if request.html.is_some() {
-        return Err(incompatible_pdf_format(
-            "PDF documents have no HTML/DOM representation; request `markdown`, `text`, `per_page_markdown`, `layout`, or `metadata` without `html`.",
-        ));
-    }
-    if request.links.is_some()
-        || request.images.is_some()
-        || request.media.is_some()
-        || request.tables.is_some()
-        || request.contacts.is_some()
-        || request.passages.is_some()
-    {
-        return Err(incompatible_pdf_format(
-            "PDF `page.formats` supports `markdown`, `text`, `per_page_markdown`, `layout`, and `metadata`; omit HTML-only formats (`html`, `links`, `images`, `media`, `tables`, `contacts`, `passages`).",
-        ));
-    }
-    Ok(())
-}
-
-/// Projects a [`ParsedPdf`] into a [`PageFormats`] answer for `page.formats`.
-///
-/// # Errors
-///
-/// Returns [`ConvertError::Unsupported`] when `request` names incompatible
-/// formats or unavailable OCR.
-pub fn pdf_page_formats(
-    parsed: &ParsedPdf,
-    request: &FormatsRequest,
-    url: &str,
-) -> Result<PageFormats, ConvertError> {
-    validate_pdf_page_formats(request)?;
-
-    let include_per_page_markdown = request.per_page_markdown.is_some();
-    let include_layout = request.layout.is_some();
-
-    Ok(PageFormats {
-        url: url.to_owned(),
-        base_url: url.to_owned(),
-        main_content: None,
-        markdown: request.markdown.map(|_| parsed.combined_markdown.clone()),
-        html: None,
-        text: request.text.map(|_| parsed.combined_text.clone()),
-        links: None,
-        images: None,
-        media: None,
-        tables: None,
-        metadata: request.metadata.map(|_| parsed.metadata.clone()),
-        contacts: None,
-        passages: None,
-        resolved: None,
-        text_status: Some(parsed.text_status),
-        pages: Some(parsed.project_pages(include_per_page_markdown, include_layout)),
-        omissions: (!parsed.omissions.is_empty()).then(|| parsed.omissions.clone()),
     })
 }
 
@@ -890,5 +828,7 @@ fn info_string(doc: &Document, dict: &Dictionary, key: &[u8]) -> Option<String> 
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
+#[cfg(test)]
+mod passage_tests;
 #[cfg(test)]
 mod tests;

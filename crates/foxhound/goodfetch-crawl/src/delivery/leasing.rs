@@ -284,6 +284,7 @@ async fn lease_to_servers(
             let fetches = tiering
                 .tier()
                 .or(leased.is_source().then_some(FetchTier::Http));
+            let handling = fetching.handling(&leased.crawl_request.label, hand_over);
             record_in_flight_start(run, &pooled, &leased, fetches).await;
             pages.start(Box::new(Start {
                 server: place,
@@ -295,7 +296,7 @@ async fn lease_to_servers(
                 lease,
                 watch,
                 tiering,
-                handling: fetching.handling(hand_over),
+                handling,
                 admission,
             }));
         }

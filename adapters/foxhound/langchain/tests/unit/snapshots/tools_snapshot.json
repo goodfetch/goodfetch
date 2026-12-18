@@ -6132,6 +6132,10 @@
             "default": null,
             "description": "Optional forced WHATWG encoding label applied after BOM and before header/meta declarations."
           },
+          "extractor": {
+            "default": null,
+            "description": "Optional Extractor Plugin name."
+          },
           "fields": {
             "anyOf": [
               {

@@ -100,7 +100,7 @@ pub use fuzz::{fuzz_plugin_manifest, fuzz_plugin_messages};
 pub use manifest::{
     Download, FILE_NAME, Grant, LOADER_VARIABLES, Limits, MANIFEST_VERSION, MEDIA_TYPE,
     ManifestBrowser, ManifestError, ManifestModel, NetworkLevel, Permissions, PluginManifest,
-    Runtime, Spend, StructuredOutputStrategy,
+    Runtime, Spend, StructuredOutputStrategy, is_valid_extractor_content_type,
 };
 pub use names::{HookStageName, PluginKindName};
 
@@ -215,6 +215,10 @@ pub struct PluginHelloResult {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub hook_stages: BTreeSet<HookStageName>,
+    /// The exact MIME content types it handles, for an Extractor (ADRs 0033 and 0119; #4860).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub content_types: BTreeSet<String>,
     /// The network level it was built to run at.
     #[serde(default)]
     #[schemars(extend("arrived_in" = "0.1"))]
@@ -262,6 +266,8 @@ pub enum ManifestField {
     Kinds,
     /// The Hook stages.
     HookStages,
+    /// The Extractor content types.
+    ContentTypes,
     /// The plugin protocol range, which the version spoken lies outside.
     Protocol,
     /// The network level.
@@ -275,6 +281,7 @@ impl ManifestField {
         match self {
             Self::Kinds => "kinds",
             Self::HookStages => "hook_stages",
+            Self::ContentTypes => "content_types",
             Self::Protocol => "protocol",
             Self::NetworkLevel => "network_level",
         }
@@ -333,6 +340,8 @@ fn manifest_mismatch(
         Some(ManifestField::Kinds)
     } else if result.hook_stages != approved.hook_stages {
         Some(ManifestField::HookStages)
+    } else if result.content_types != approved.content_types {
+        Some(ManifestField::ContentTypes)
     } else if !approved.protocol.contains(result.protocol_version) {
         Some(ManifestField::Protocol)
     } else if result.network_level != approved.network_level {

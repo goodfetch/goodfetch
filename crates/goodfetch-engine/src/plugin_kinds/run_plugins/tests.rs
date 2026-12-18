@@ -984,3 +984,468 @@ fn first_party_direct_plugin_receives_cloud_secret_without_approved_secret_value
         "{report_plugins:?}"
     );
 }
+
+/// Content-type Extractor selection bypasses same-name SDK handlers, enforces
+/// full host confinement (refusing `reduced_confinement` with
+/// `extractor_unconfined`), and skips non-HTML Plugins on HTML pages (#4860).
+#[test]
+fn content_type_extractor_refuses_reduced_confinement_and_sdk_handlers_and_filters_html() {
+    use std::collections::BTreeSet;
+
+    use goodfetch_protocol::plugin::approvals::Origin;
+
+    use crate::client::Client;
+    use crate::plugin_kinds::SdkHandlers;
+
+    let env = TestEnv::new();
+    let home = Home::new(env.home().to_path_buf());
+    let bundle = home.plugins().join("custom-ext").join("1.0.0");
+    std::fs::create_dir_all(&bundle).unwrap();
+    let manifest = json!({
+        "manifest_version": "0.1",
+        "name": "custom-ext",
+        "version": "1.0.0",
+        "kinds": ["extract"],
+        "content_types": ["application/x-custom"],
+        "protocol": { "min": "0.1", "max": "0.1" },
+        "entrypoint": "plugin",
+        "network_level": "none",
+    });
+    std::fs::write(bundle.join("goodfetch-plugin.json"), manifest.to_string()).unwrap();
+    write_index_with_origin(
+        &home,
+        "custom-ext",
+        Origin::FirstParty,
+        jiff::Timestamp::try_from(env.start_time()).unwrap(),
+    );
+
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let policy = object(json!({
+        "plugins": {
+            "custom-ext": {
+                "allow": true,
+                "reduced_confinement": true
+            }
+        }
+    }));
+    let layers = Layers {
+        operator_policy: Policy {
+            settings: Values::read(SettingsLayer::OperatorPolicy, &policy, Product::Collie)
+                .unwrap(),
+            ..Policy::default()
+        },
+        ..Layers::default()
+    };
+    let resolved = resolve(&layers, Product::Collie, Product::Collie).unwrap();
+    let probe = SandboxProbe::of(refusing_host, BTreeMap::new());
+    let audit = Arc::new(AuditLog::of(&home, None, Arc::clone(&owner)));
+
+    goodfetch_test_support::runtime().block_on(async {
+        let secrets = Secrets::new(
+            Carried {
+                environment: BTreeMap::new(),
+                keychain: Keychain::absent(),
+                home: home.clone(),
+                entropy: Entropy::seeded(env.seed()),
+            },
+            Arc::clone(&audit),
+            Arc::clone(&owner),
+            Clock::paused(env.start_time()),
+        )
+        .for_run_under(&resolved, Duration::from_secs(30), Redaction::On);
+
+        let process_only_plugins = RunPlugins::new(
+            &home,
+            None,
+            Product::Collie,
+            RunId::parse("content-type-check-html").unwrap(),
+            (Arc::clone(&owner), Clock::paused(env.start_time())),
+        )
+        .with_sandbox_probe(probe.clone());
+        // Non-HTML process Plugin is skipped on HTML pages.
+        assert!(
+            !process_only_plugins
+                .extractor_handles_html("custom-ext")
+                .await
+        );
+
+        let (client, _rx) = Client::new();
+        let sdk_handlers = SdkHandlers::new(
+            client,
+            BTreeMap::from([(
+                "extract".to_owned(),
+                BTreeSet::from(["sdk-only-ext".to_owned(), "custom-ext".to_owned()]),
+            )]),
+        );
+        let plugins = RunPlugins::new(
+            &home,
+            None,
+            Product::Collie,
+            RunId::parse("content-type-check").unwrap(),
+            (Arc::clone(&owner), Clock::paused(env.start_time())),
+        )
+        .with_sandbox_probe(probe)
+        .with_sdk_handlers(Some(sdk_handlers));
+
+        // SDK handler handles HTML (legacy).
+        assert!(plugins.extractor_handles_html("sdk-only-ext").await);
+
+        // Same-name SDK handler without installed process Plugin is refused as unconfined.
+        let sdk_err = plugins
+            .resolve_content_type_extractor(
+                "application/x-custom",
+                Some("sdk-only-ext"),
+                Some(&resolved),
+                false,
+            )
+            .await
+            .expect_err("SDK handler must not substitute for content-type Extractor");
+        assert_eq!(sdk_err.code(), "convert_format_unsupported");
+        assert_eq!(
+            sdk_err
+                .details()
+                .and_then(|d| d.get("reason"))
+                .and_then(|v| v.as_str()),
+            Some("extractor_unconfined")
+        );
+
+        // Installed process Plugin resolves, then refuses reduced_confinement on refusing_host.
+        let installed = plugins
+            .resolve_content_type_extractor(
+                "application/x-custom",
+                Some("custom-ext"),
+                Some(&resolved),
+                false,
+            )
+            .await
+            .expect("process plugin resolves")
+            .expect("matched installed plugin");
+        let start_err = plugins
+            .process_extractor_for_content_type(
+                installed,
+                "application/x-custom",
+                Some(&resolved),
+                &secrets,
+            )
+            .await
+            .expect_err("reduced confinement must be refused for content-type extraction");
+        let (code, details) = refusal(Err(start_err));
+        assert_eq!(code, "convert_format_unsupported");
+        assert_eq!(
+            details.get("reason").and_then(|v| v.as_str()),
+            Some("extractor_unconfined")
+        );
+    });
+}
+
+fn install_dual_type_extractor(home: &Home, name: &str) {
+    let plugin_dir = home.plugins().join(name);
+    let bundle = plugin_dir.join("1.0.0");
+    std::fs::create_dir_all(&bundle).unwrap();
+    let manifest = json!({
+        "manifest_version": "0.1",
+        "name": name,
+        "version": "1.0.0",
+        "kinds": ["extract"],
+        "content_types": ["text/html", "application/x-custom"],
+        "protocol": { "min": "0.1", "max": "0.1" },
+        "entrypoint": "plugin",
+        "network_level": "none",
+    });
+    std::fs::write(bundle.join("goodfetch-plugin.json"), manifest.to_string()).unwrap();
+    std::fs::write(plugin_dir.join("1.0.0.digest"), DIGEST).unwrap();
+}
+
+/// A dual-type Extractor Plugin (`text/html` + `application/x-custom`) starts
+/// separate OS instances and working folders for HTML (`self.extractors`) vs
+/// non-HTML content-type extraction (`self.content_type_extractors`):
+/// - Starting HTML first never bypasses zero-egress (`forbid_network: true`)
+///   or full confinement for content-type extraction.
+/// - Starting content-type first never breaks HTML extraction's
+///   `forbid_network: false` instance.
+/// - `is_using` observes content-type instances, and `enforce_revocations`
+///   stops every running instance and evicts both caches without leaking.
+#[test]
+fn dual_type_extractor_isolates_html_and_content_type_instances_and_revokes_both() {
+    use goodfetch_confinement::deny_list::Places;
+    use goodfetch_protocol::plugin::approvals::Origin;
+    use goodfetch_protocol::plugin::index::{PLUGIN_REVOKED, PluginIndex, Revocation};
+    use goodfetch_protocol::run::PluginConfinement;
+
+    use crate::plugin_kinds::extractor::RunExtractor;
+
+    let env = TestEnv::new();
+    let home = Home::new(env.home().to_path_buf());
+    install_dual_type_extractor(&home, "dual-ext");
+    let now = jiff::Timestamp::try_from(env.start_time()).unwrap();
+    write_index_with_origin(&home, "dual-ext", Origin::FirstParty, now);
+
+    let policy = object(json!({
+        "plugins": {
+            "dual-ext": {
+                "allow": true,
+                "reduced_confinement": true
+            }
+        }
+    }));
+    let resolved = resolve(
+        &Layers {
+            operator_policy: Policy {
+                settings: Values::read(SettingsLayer::OperatorPolicy, &policy, Product::Collie)
+                    .unwrap(),
+                ..Policy::default()
+            },
+            ..Layers::default()
+        },
+        Product::Collie,
+        Product::Collie,
+    )
+    .unwrap();
+    let places = Arc::new(Places {
+        home: env.folder().to_path_buf(),
+        goodfetch_home: home.root().to_path_buf(),
+        app_data: None,
+        local_app_data: None,
+    });
+    let revoking_index = PluginIndex {
+        version: 2,
+        signed_at: now.to_string(),
+        expires_at: now
+            .checked_add(jiff::Span::new().hours(24))
+            .unwrap()
+            .to_string(),
+        plugins: Vec::new(),
+        revocations: vec![Revocation {
+            digest: Some(DIGEST.to_owned()),
+            signer: None,
+            reason: "dual-type revocation test".to_owned(),
+            revoked_at: now.to_string(),
+        }],
+    };
+
+    goodfetch_test_support::runtime().block_on(async {
+        let make_run = |run_name: &str, host: fn() -> HostFacts| {
+            let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+            let audit = Arc::new(AuditLog::of(&home, None, Arc::clone(&owner)));
+            let secrets = Secrets::new(
+                Carried {
+                    environment: BTreeMap::new(),
+                    keychain: Keychain::absent(),
+                    home: home.clone(),
+                    entropy: Entropy::seeded(env.seed()),
+                },
+                Arc::clone(&audit),
+                Arc::clone(&owner),
+                Clock::paused(env.start_time()),
+            )
+            .for_run_under(&resolved, Duration::from_secs(30), Redaction::On);
+            let plugins = RunPlugins::new(
+                &home,
+                Some(Arc::clone(&places)),
+                Product::Collie,
+                RunId::parse(run_name).unwrap(),
+                (Arc::clone(&owner), Clock::paused(env.start_time())),
+            )
+            .with_audit((*audit).clone())
+            .with_sandbox_probe(SandboxProbe::of(host, BTreeMap::new()));
+            (owner, audit, secrets, plugins)
+        };
+
+        // Case 1: HTML starts first -> content-type starts its own zero-egress
+        // instance and temp folder; revocation stops BOTH instances cleanly.
+        let (owner_a, audit_a, secrets_a, plugins_a) = make_run("dual-html-first", confining_host);
+        let html_a = match plugins_a
+            .extractor_for_run("dual-ext", Some(&resolved), &secrets_a)
+            .await
+            .expect("HTML extractor starts")
+        {
+            RunExtractor::Process(ext) => ext,
+            RunExtractor::Sdk(_) => panic!("expected process extractor"),
+        };
+        assert!(!html_a.is_network_forbidden());
+        assert_eq!(html_a.confinement(), PluginConfinement::Full);
+        assert!(
+            home.plugin_instances()
+                .join("dual-html-first-dual-ext")
+                .is_dir()
+        );
+        assert!(
+            !home
+                .plugin_instances()
+                .join("dual-html-first-dual-ext-ct")
+                .exists()
+        );
+        assert!(
+            plugins_a
+                .content_type_extractors
+                .lock()
+                .await
+                .get("dual-ext")
+                .is_none()
+        );
+
+        let installed_a = plugins_a
+            .resolve_content_type_extractor(
+                "application/x-custom",
+                Some("dual-ext"),
+                Some(&resolved),
+                false,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let ct_a = plugins_a
+            .process_extractor_for_content_type(
+                installed_a,
+                "application/x-custom",
+                Some(&resolved),
+                &secrets_a,
+            )
+            .await
+            .expect("content-type extractor starts independently");
+        assert!(ct_a.is_network_forbidden());
+        assert_eq!(ct_a.confinement(), PluginConfinement::Full);
+        assert!(
+            home.plugin_instances()
+                .join("dual-html-first-dual-ext-ct")
+                .is_dir()
+        );
+
+        let tracked_a: Vec<_> = {
+            let running = plugins_a.running.lock().await;
+            let entries = running.get("dual-ext").expect("dual-ext tracked");
+            assert_eq!(entries.len(), 2);
+            assert!(!entries[0].instance.is_network_forbidden());
+            assert!(entries[1].instance.is_network_forbidden());
+            entries.iter().map(|r| r.instance.clone()).collect()
+        };
+
+        let stopped = plugins_a.enforce_revocations(&revoking_index).await;
+        assert_eq!(stopped, vec!["dual-ext".to_owned()]);
+        for inst in &tracked_a {
+            let ended = inst.ended().expect("revoked instance must have ended");
+            assert_eq!(ended.code(), "plugin_revoked");
+        }
+        assert!(!plugins_a.is_using("dual-ext").await);
+        assert!(plugins_a.extractors.lock().await.get("dual-ext").is_none());
+        assert!(
+            plugins_a
+                .content_type_extractors
+                .lock()
+                .await
+                .get("dual-ext")
+                .is_none()
+        );
+        let revoked_audits: Vec<_> = audit_a
+            .export()
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.entry.kind == PLUGIN_REVOKED.name)
+            .collect();
+        assert_eq!(revoked_audits.len(), 1, "{revoked_audits:?}");
+        owner_a.stop().await;
+
+        // Case 2: Content-type starts first -> `is_using` is true while only
+        // `content_type_extractors` is populated, and subsequent HTML start
+        // still gets its own `forbid_network: false` instance.
+        let (owner_b, _audit_b, secrets_b, plugins_b) = make_run("dual-ct-first", confining_host);
+        let installed_b = plugins_b
+            .resolve_content_type_extractor(
+                "application/x-custom",
+                Some("dual-ext"),
+                Some(&resolved),
+                false,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let ct_b = plugins_b
+            .process_extractor_for_content_type(
+                installed_b,
+                "application/x-custom",
+                Some(&resolved),
+                &secrets_b,
+            )
+            .await
+            .expect("content-type extractor starts first");
+        assert!(ct_b.is_network_forbidden());
+        assert!(plugins_b.is_using("dual-ext").await);
+        assert!(plugins_b.extractors.lock().await.get("dual-ext").is_none());
+        assert!(
+            home.plugin_instances()
+                .join("dual-ct-first-dual-ext-ct")
+                .is_dir()
+        );
+        assert!(
+            !home
+                .plugin_instances()
+                .join("dual-ct-first-dual-ext")
+                .exists()
+        );
+
+        let html_b = match plugins_b
+            .extractor_for_run("dual-ext", Some(&resolved), &secrets_b)
+            .await
+            .expect("HTML extractor starts independently after content-type")
+        {
+            RunExtractor::Process(ext) => ext,
+            RunExtractor::Sdk(_) => panic!("expected process extractor"),
+        };
+        assert!(!html_b.is_network_forbidden());
+        assert!(
+            home.plugin_instances()
+                .join("dual-ct-first-dual-ext")
+                .is_dir()
+        );
+        assert_eq!(plugins_b.running.lock().await["dual-ext"].len(), 2);
+        owner_b.stop().await;
+
+        // Case 3: HTML started under reduced confinement does not leak into
+        // content-type extraction, which refuses with `extractor_unconfined`.
+        let (owner_c, _audit_c, secrets_c, plugins_c) = make_run("dual-reduced", refusing_host);
+        let html_c = match plugins_c
+            .extractor_for_run("dual-ext", Some(&resolved), &secrets_c)
+            .await
+            .expect("first-party HTML extractor allows reduced confinement")
+        {
+            RunExtractor::Process(ext) => ext,
+            RunExtractor::Sdk(_) => panic!("expected process extractor"),
+        };
+        assert_eq!(html_c.confinement(), PluginConfinement::Reduced);
+
+        let installed_c = plugins_c
+            .resolve_content_type_extractor(
+                "application/x-custom",
+                Some("dual-ext"),
+                Some(&resolved),
+                false,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let err_c = plugins_c
+            .process_extractor_for_content_type(
+                installed_c,
+                "application/x-custom",
+                Some(&resolved),
+                &secrets_c,
+            )
+            .await
+            .expect_err("content-type extraction must refuse reduced confinement");
+        let (code, details) = refusal(Err(err_c));
+        assert_eq!(code, "convert_format_unsupported");
+        assert_eq!(
+            details.get("reason").and_then(|v| v.as_str()),
+            Some("extractor_unconfined")
+        );
+        assert!(
+            plugins_c
+                .content_type_extractors
+                .lock()
+                .await
+                .get("dual-ext")
+                .is_none_or(|cell| !cell.initialized())
+        );
+        owner_c.stop().await;
+    });
+}

@@ -101,6 +101,7 @@ pub(crate) struct DriveArgs {
     pub(crate) code_free: Option<CodeFree>,
     pub(crate) hooks: Vec<CrawlHookDeclaration>,
     pub(crate) yield_policy: Option<crate::yield_check::YieldPolicy>,
+    pub(crate) feed_row_source: crate::feed_staging::FeedRowSource,
 }
 
 /// Drives `run`'s work items to the handler of `client`, and of each
@@ -160,6 +161,8 @@ pub(crate) async fn drive(mut args: DriveArgs) {
     let untouched = Untouched::of(&args.run, &args.labels, args.code_free.as_ref());
     let wall_test = forced_wall_test(resolved, &args.tiers, &args.run, &servers[0].context).await;
     let (run_kept_responses, label_kept_responses) = kept_responses_for_run(resolved, &args.labels);
+    let feed_staging = serving::keeps_records(args.run.identity())
+        .then(|| (args.crawls.clone(), args.feed_row_source));
     let fetching = Fetching {
         tiers: &args.tiers,
         http: Some(&http),
@@ -194,6 +197,7 @@ pub(crate) async fn drive(mut args: DriveArgs) {
         sitemap: std::sync::Arc::new(SitemapReadConfig::of(resolved)),
         run_kept_responses,
         label_kept_responses,
+        feed_staging,
     };
     let handing = prepare_delivery_run(&args.run, resolved, &args.arrivals, &fetching).await;
     let choices = args.choices.sampled_as(sampling(resolved));
@@ -383,6 +387,7 @@ pub(crate) struct ResumeArgs {
     pub(crate) tiers: FetchTiers,
     pub(crate) opening: OpeningGuard,
     pub(crate) hooks: Vec<CrawlHookDeclaration>,
+    pub(crate) feed_row_source: crate::feed_staging::FeedRowSource,
 }
 
 /// Drives a resumed crawl (ADRs 0002 and 0102), its bounds recorded again
@@ -408,6 +413,7 @@ pub(crate) async fn resume(args: ResumeArgs) {
         tiers,
         opening,
         hooks,
+        feed_row_source,
     } = args;
     let policy = CrawlPolicy::of(settings.resolved());
     let retry_max = policy.retry_max;
@@ -458,6 +464,7 @@ pub(crate) async fn resume(args: ResumeArgs) {
         code_free,
         hooks,
         yield_policy: recovered.yield_policy,
+        feed_row_source,
     }))
     .await;
 }

@@ -132,6 +132,8 @@ const SPELLING: Spelling = {
     }],
     domainKeys: "domain_keys",
     domainOrder: "domain_order",
+    feedDataset: "feed_dataset",
+    feedNodeSelector: "feed_node_selector",
     forwarding: ["forwarding", {
       maxReportDomainBytes: "max_report_domain_bytes",
     }],

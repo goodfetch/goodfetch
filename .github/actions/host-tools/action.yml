@@ -55,6 +55,38 @@ runs:
         New-Item -ItemType Junction -Path target -Target $folder.FullName | Out-Null
         Write-Output "target is a junction to $($folder.FullName) on the Dev Drive."
 
+    # BoringSSL's assembly (`btls-sys`) needs NASM on Windows (matching
+    # `ci/windows/Containerfile`).
+    - name: Install NASM for BoringSSL
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: | # zizmor: ignore[github-env] only the installed nasm.exe parent directory is written
+        $nasm = Get-Command nasm -ErrorAction SilentlyContinue
+        if (-not $nasm) {
+          choco install nasm -y --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $machinePath = [System.Environment]::GetEnvironmentVariable('Path', 'Machine')
+          $userPath = [System.Environment]::GetEnvironmentVariable('Path', 'User')
+          $env:Path = "$machinePath;$userPath;$env:Path"
+          $nasm = Get-Command nasm -ErrorAction SilentlyContinue
+        }
+        if (-not $nasm) {
+          foreach ($dir in @('C:\Program Files\NASM', 'C:\Program Files (x86)\NASM', 'C:\ProgramData\chocolatey\bin')) {
+            $candidate = Join-Path $dir 'nasm.exe'
+            if (Test-Path -LiteralPath $candidate) {
+              $nasm = Get-Command $candidate
+              break
+            }
+          }
+        }
+        if (-not $nasm) {
+          Write-Error 'NASM installation succeeded but nasm.exe was not found on PATH or standard install directories.'
+          exit 1
+        }
+        $nasmDir = Split-Path -Parent $nasm.Source
+        Add-Content -Path $env:GITHUB_PATH -Value $nasmDir
+        & $nasm.Source -v
+
     # Linux test builds link with mold (ci/host/mold.sh); local builds keep
     # the default linker.
     - name: Install mold

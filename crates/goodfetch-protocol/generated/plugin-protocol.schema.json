@@ -619,6 +619,15 @@
       "additionalProperties": false,
       "description": "What a Plugin answers to `hello`, which the engine holds to the approved\nmanifest.",
       "properties": {
+        "content_types": {
+          "arrived_in": "0.1",
+          "description": "The exact MIME content types it handles, for an Extractor (ADRs 0033 and 0119; #4860).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
         "hook_stages": {
           "arrived_in": "0.1",
           "description": "The Hook stages it implements, for a Hook.",
@@ -739,6 +748,15 @@
             "$ref": "#/$defs/ManifestBrowser"
           },
           "type": "array"
+        },
+        "content_types": {
+          "arrived_in": "0.1",
+          "description": "Exact MIME content types (`type/subtype`) an Extractor Plugin handles\n(ADRs 0033 and 0119; spec #4755, #4860). Empty means HTML main-content\nextraction only.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
         },
         "entrypoint": {
           "arrived_in": "0.1",

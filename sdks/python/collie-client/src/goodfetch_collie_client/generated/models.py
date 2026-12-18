@@ -1655,6 +1655,14 @@ class ConvertUnsupportedReason(StrEnum):
     """The supplied `encoding` label is not a recognized WHATWG encoding."""
     invalid_base_url = "invalid_base_url"
     """The supplied `base_url` is not a valid absolute URL."""
+    extractor_type_absent = "extractor_type_absent"
+    """The selected Extractor Plugin declares no `content_types` in its manifest."""
+    extractor_type_incompatible = "extractor_type_incompatible"
+    """The selected Extractor Plugin does not declare the resolved content type."""
+    extractor_conflict = "extractor_conflict"
+    """Multiple conflicting Extractor readers claim the resolved content type."""
+    extractor_unconfined = "extractor_unconfined"
+    """The selected Extractor cannot run under verified confinement (such as a same-name SDK handler)."""
 
 
 class CookieSameSite(StrEnum):
@@ -2618,6 +2626,18 @@ class ExtractContentParams(BaseModel):
     model_config = ConfigDict(
         extra="allow",
     )
+    bytes: str | None = None
+    """
+    Base64-encoded raw bytes when extracting a non-HTML content type or
+    converting supplied bytes.
+    """
+    content_type: str | None = None
+    """
+    Resolved MIME content type (`type/subtype`) when selected by content
+    type (ADRs 0033 and 0119; #4860).
+    """
+    filename: str | None = None
+    """Optional filename hint when converting supplied bytes."""
     handler: str | None = None
     """
     The registered SDK handler's name when the engine routes
@@ -11776,6 +11796,8 @@ class ConvertParams(BaseModel):
     """Optional declared `Content-Type` header (for example `text/html; charset=shift_jis` or `application/pdf`)."""
     encoding: str | None = None
     """Optional forced WHATWG encoding label applied after BOM and before header/meta declarations."""
+    extractor: str | None = None
+    """Optional Extractor Plugin name."""
     fields: dict[str, str] | None = None
     """Named fields read from HTML (`name -> CSS selector`)."""
     filename: str | None = None

@@ -206,6 +206,11 @@ prefix = "crawl.content_types"
 [[area]]
 number = 6
 kind = "setting"
+prefix = "crawl.feed_"
+
+[[area]]
+number = 6
+kind = "setting"
 prefix = "crawl.handle_statuses"
 
 [[area]]

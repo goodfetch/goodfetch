@@ -1,0 +1,349 @@
+//! Bounded offline e-book parsing (`.epub`, `.fb2`; spec #4755, #4859;
+//! ADR 0119).
+//!
+//! Pure over caller-supplied bytes: zero network I/O, zero filesystem I/O, zero
+//! external references, zero active content, and zero HTML DOM parses
+//! (`Row::PageDocumentParses` counted once per document, zero `Row::PageParses`).
+
+mod epub;
+mod fb2;
+mod opf;
+mod path;
+mod xhtml;
+mod xhtml_text;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeMap;
+
+use goodfetch_counted_work::{CountedWork, Row};
+use goodfetch_protocol::convert::{
+    ConvertFormats, ConvertResult, ConvertUnsupportedReason, DocumentOmission,
+    DocumentOmissionReason, DocumentPage, DocumentPageStatus, DocumentTextStatus,
+};
+use goodfetch_protocol::page::{FormatsRequest, Metadata, PageFormats};
+
+use crate::bounded_io::ExpansionBudget;
+use crate::convert_error::ConvertError;
+use crate::doc_formats::{
+    DocumentOutput, FamilyFormatPolicy, project_convert_result, project_page_formats,
+    validate_family_convert_formats, validate_family_page_formats,
+};
+
+/// Canonical MIME type essence for EPUB 2 & EPUB 3 e-books.
+pub(crate) const EPUB_CONTENT_TYPE: &str = "application/epub+zip";
+
+/// Canonical MIME type essence for `FictionBook` 2 XML e-books.
+pub(crate) const FB2_CONTENT_TYPE: &str = "application/x-fictionbook+xml";
+
+/// Supported e-book MIME type essences declared by `#4859`.
+pub(crate) const SUPPORTED_EBOOK_CONTENT_TYPES: &[&str] = &[EPUB_CONTENT_TYPE, FB2_CONTENT_TYPE];
+
+/// Recognized but explicitly unsupported e-book MIME types (`.mobi`, `.azw`,
+/// `.azw3`, `.lit`, `.lrf`, comic archives) refused with a clear actionable error.
+pub(crate) const UNSUPPORTED_EBOOK_CONTENT_TYPES: &[&str] = &[
+    "application/x-mobipocket-ebook",
+    "application/vnd.amazon.ebook",
+    "application/vnd.amazon.mobi8-ebook",
+    "application/x-ms-reader",
+    "application/x-sony-bbeb",
+    "application/vnd.comicbook+zip",
+    "application/vnd.comicbook-rar",
+];
+
+/// Recognized but explicitly unsupported e-book extensions.
+pub(crate) const UNSUPPORTED_EBOOK_EXTENSIONS: &[&str] = &[
+    ".mobi", ".azw", ".azw3", ".prc", ".kfx", ".lit", ".lrf", ".pdb", ".cbz", ".cbr",
+];
+
+/// Aggregate extracted text/Markdown ceiling across one e-book (16 MiB).
+pub(crate) const MAX_EBOOK_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Concrete e-book container format parsed by [`parse_ebook_document`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EbookFormat {
+    /// EPUB 2 (`application/epub+zip`, OPF 2.x).
+    Epub2,
+    /// EPUB 3 (`application/epub+zip`, OPF 3.x).
+    Epub3,
+    /// `FictionBook` 2 (`application/x-fictionbook+xml`).
+    Fb2,
+}
+
+/// One heading extracted from an e-book chapter in document order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EbookHeading {
+    /// Heading depth (`1..=6`).
+    pub level: u8,
+    /// Collapsed heading text.
+    pub text: String,
+}
+
+/// One spine chapter or section of a parsed e-book in original `1..=N` order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ParsedEbookChapter {
+    /// 1-based chapter/section number in original spine order.
+    pub index: u32,
+    /// OPF spine `idref` when parsed from EPUB.
+    pub idref: Option<String>,
+    /// Normalized in-archive member path when resolved from OPF manifest.
+    pub href: Option<String>,
+    /// Chapter title from first heading or `<head><title>`.
+    pub title: Option<String>,
+    /// Whether the OPF spine item is linear (`linear != "no"`).
+    pub linear: bool,
+    /// Outcome status for this chapter (`text`, `blank`, or `unreadable`).
+    pub status: DocumentPageStatus,
+    /// Headings extracted from this chapter in document order.
+    pub headings: Vec<EbookHeading>,
+    /// Extracted plain text for this chapter when present.
+    pub text: Option<String>,
+    /// Extracted Markdown for this chapter when present.
+    pub markdown: Option<String>,
+    /// Explicit omission reason when this chapter could not yield text.
+    pub omission_reason: Option<DocumentOmissionReason>,
+    /// Optional human-readable omission diagnostic detail.
+    pub omission_detail: Option<String>,
+}
+
+/// An e-book parsed once into ordered chapters, combined text/Markdown,
+/// explicit omissions, and package metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ParsedEbook {
+    /// Canonical MIME type essence (`application/epub+zip` or `application/x-fictionbook+xml`).
+    pub content_type: String,
+    /// Detected format variant (`Epub2`, `Epub3`, or `Fb2`).
+    pub format: EbookFormat,
+    /// Overall selectable-text status across chapters.
+    pub text_status: DocumentTextStatus,
+    /// Ordered spine chapters (`1..=N`), preserving omitted slots.
+    pub chapters: Vec<ParsedEbookChapter>,
+    /// Explicit omissions for missing/unreadable/blank chapters.
+    pub omissions: Vec<DocumentOmission>,
+    /// Combined plain text in strict spine order.
+    pub combined_text: String,
+    /// Combined Markdown in strict spine order.
+    pub combined_markdown: String,
+    /// Extracted package metadata (`dc:title`, `dc:creator`, `dc:language`, etc.).
+    pub metadata: Metadata,
+}
+
+impl ParsedEbook {
+    /// Projects ordered chapters into protocol [`DocumentPage`] records so
+    /// chapter numbers never shift across omitted sections.
+    pub(crate) fn project_pages(&self, include_per_page_markdown: bool) -> Vec<DocumentPage> {
+        self.chapters
+            .iter()
+            .map(|chapter| DocumentPage {
+                page: chapter.index,
+                status: chapter.status,
+                text: chapter.text.clone(),
+                markdown: include_per_page_markdown
+                    .then(|| chapter.markdown.clone())
+                    .flatten(),
+                layout: None,
+                omission_reason: chapter.omission_reason,
+            })
+            .collect()
+    }
+}
+
+/// Returns `true` when `essence` is a supported e-book MIME type.
+pub(crate) fn is_supported_ebook_content_type(essence: &str) -> bool {
+    SUPPORTED_EBOOK_CONTENT_TYPES
+        .iter()
+        .any(|supported| supported.eq_ignore_ascii_case(essence))
+}
+
+/// Returns `true` when `essence` is a known but unsupported e-book MIME type.
+pub(crate) fn is_unsupported_ebook_content_type(essence: &str) -> bool {
+    UNSUPPORTED_EBOOK_CONTENT_TYPES
+        .iter()
+        .any(|unsupported| unsupported.eq_ignore_ascii_case(essence))
+}
+
+/// Classifies e-book bytes and optional filename hint within at most the first
+/// 1,024 leading bytes (ADR 0119), returning either a supported or explicitly
+/// recognized unsupported e-book MIME type.
+pub(crate) fn sniff_ebook_content_type(
+    bytes: &[u8],
+    filename: Option<&str>,
+) -> Option<&'static str> {
+    let head = &bytes[..bytes.len().min(1024)];
+
+    // Mobipocket / PalmDOC / Kindle magic bytes (`BOOKMOBI` or `TEXtREAd` at offset 60, or `DRMION`).
+    if is_mobipocket_magic(head) {
+        return Some("application/x-mobipocket-ebook");
+    }
+
+    // EPUB ZIP magic: `PK\x03\x04` with `.epub` extension or uncompressed `mimetypeapplication/epub+zip`.
+    if head.starts_with(b"PK\x03\x04") {
+        let has_epub_mimetype = head
+            .windows(EPUB_CONTENT_TYPE.len())
+            .any(|w| w == EPUB_CONTENT_TYPE.as_bytes());
+        if has_epub_mimetype || filename_has_ext(filename, ".epub") {
+            return Some(EPUB_CONTENT_TYPE);
+        }
+    }
+
+    // FictionBook 2 XML magic.
+    if head
+        .windows(b"<FictionBook".len())
+        .any(|w| w.eq_ignore_ascii_case(b"<FictionBook"))
+        || filename_has_ext(filename, ".fb2")
+    {
+        return Some(FB2_CONTENT_TYPE);
+    }
+
+    // Explicitly recognize unsupported e-book filename extensions so callers
+    // receive an explicit e-book format refusal instead of generic bytes fallback.
+    if let Some(name) = filename {
+        for ext in UNSUPPORTED_EBOOK_EXTENSIONS {
+            if filename_has_ext(Some(name), ext) {
+                return Some(match *ext {
+                    ".azw" => "application/vnd.amazon.ebook",
+                    ".azw3" | ".kfx" => "application/vnd.amazon.mobi8-ebook",
+                    ".lit" => "application/x-ms-reader",
+                    ".lrf" => "application/x-sony-bbeb",
+                    ".cbz" => "application/vnd.comicbook+zip",
+                    ".cbr" => "application/vnd.comicbook-rar",
+                    _ => "application/x-mobipocket-ebook",
+                });
+            }
+        }
+    }
+
+    None
+}
+
+/// Parses an e-book document while charging all container entries and expanded
+/// bytes against a caller-supplied [`ExpansionBudget`].
+pub(crate) fn parse_ebook_document_with_budget(
+    bytes: &[u8],
+    content_type: &str,
+    budget: &mut ExpansionBudget,
+    work: &CountedWork,
+) -> Result<ParsedEbook, ConvertError> {
+    let normalized = content_type.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        EPUB_CONTENT_TYPE => {
+            if is_mobipocket_magic(bytes) {
+                return Err(unsupported_ebook_error("application/x-mobipocket-ebook"));
+            }
+            work.count(Row::PageDocumentParses);
+            epub::parse_epub_with_budget(bytes, budget)
+        }
+        FB2_CONTENT_TYPE => {
+            work.count(Row::PageDocumentParses);
+            fb2::parse_fb2_with_budget(bytes, budget)
+        }
+        other => Err(unsupported_ebook_error(other)),
+    }
+}
+
+const EBOOK_FORMAT_POLICY: FamilyFormatPolicy = FamilyFormatPolicy {
+    family: "E-book",
+    tables: false,
+    per_page_markdown: true,
+    supported_list: "`markdown`, `text`, `per_page_markdown`, and `metadata`",
+};
+
+/// Validates requested `document.convert` formats for an e-book BEFORE parsing.
+pub(crate) fn validate_ebook_convert_formats(
+    content_type: &str,
+    formats: ConvertFormats,
+    fields: &BTreeMap<String, String>,
+) -> Result<(), ConvertError> {
+    validate_family_convert_formats(content_type, formats, fields, &EBOOK_FORMAT_POLICY)
+}
+
+/// Projects a [`ParsedEbook`] into a protocol [`ConvertResult`].
+pub(crate) fn ebook_convert_result(
+    parsed: &ParsedEbook,
+    formats: ConvertFormats,
+    fields: &BTreeMap<String, String>,
+    base_url: Option<String>,
+    raw_bytes_length: u64,
+) -> Result<ConvertResult, ConvertError> {
+    validate_ebook_convert_formats(&parsed.content_type, formats, fields)?;
+    Ok(project_convert_result(
+        DocumentOutput {
+            content_type: &parsed.content_type,
+            encoding: None,
+            encoding_source: None,
+            markdown: &parsed.combined_markdown,
+            text: &parsed.combined_text,
+            tables: None,
+            text_status: parsed.text_status,
+            omissions: &parsed.omissions,
+        },
+        formats,
+        base_url,
+        raw_bytes_length,
+        || parsed.metadata.clone(),
+        |include_md| Some(parsed.project_pages(include_md)),
+    ))
+}
+
+/// Validates `page.formats` compatibility for an e-book BEFORE parsing.
+pub(crate) fn validate_ebook_page_formats(
+    content_type: &str,
+    request: &FormatsRequest,
+) -> Result<(), ConvertError> {
+    validate_family_page_formats(content_type, request, &EBOOK_FORMAT_POLICY)
+}
+
+/// Projects a [`ParsedEbook`] into a [`PageFormats`] answer.
+pub(crate) fn ebook_page_formats(
+    parsed: &ParsedEbook,
+    request: &FormatsRequest,
+    url: &str,
+) -> Result<PageFormats, ConvertError> {
+    validate_ebook_page_formats(&parsed.content_type, request)?;
+    Ok(project_page_formats(
+        &DocumentOutput {
+            content_type: &parsed.content_type,
+            encoding: None,
+            encoding_source: None,
+            markdown: &parsed.combined_markdown,
+            text: &parsed.combined_text,
+            tables: None,
+            text_status: parsed.text_status,
+            omissions: &parsed.omissions,
+        },
+        request,
+        url,
+        || parsed.metadata.clone(),
+        |include_md| Some(parsed.project_pages(include_md)),
+    ))
+}
+
+fn unsupported_ebook_error(content_type: &str) -> ConvertError {
+    ConvertError::Unsupported {
+        content_type: Some(content_type.to_owned()),
+        reason: ConvertUnsupportedReason::UnsupportedContentType,
+        fix: format!(
+            "`{content_type}` is not a supported e-book format; supply an unencrypted EPUB (`application/epub+zip`) or FictionBook 2 (`application/x-fictionbook+xml`)."
+        ),
+    }
+}
+
+fn is_mobipocket_magic(bytes: &[u8]) -> bool {
+    if bytes.starts_with(b"\xEA\x44\x52\x4D\x49\x4F\x4E\xEE") || bytes.starts_with(b"DRMION") {
+        return true;
+    }
+    bytes
+        .get(60..68)
+        .is_some_and(|sig| sig == b"BOOKMOBI" || sig == b"TEXtREAd")
+}
+
+fn filename_has_ext(filename: Option<&str>, ext: &str) -> bool {
+    let Some(name) = filename else {
+        return false;
+    };
+    let name_bytes = name.as_bytes();
+    let ext_bytes = ext.as_bytes();
+    name_bytes.len() >= ext_bytes.len()
+        && name_bytes[name_bytes.len() - ext_bytes.len()..].eq_ignore_ascii_case(ext_bytes)
+}

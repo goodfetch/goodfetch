@@ -9,16 +9,22 @@
 //! needs. Pure over its input: no I/O, no clock, and no Foxhound type, so a
 //! Collie page and a Foxhound handler's page read alike (ADRs 0087, 0088).
 
+mod archive;
 mod blocks;
+pub mod bounded_io;
 mod canonical;
 mod character_references;
 mod contacts;
 pub mod convert;
 mod convert_error;
+mod doc_formats;
+mod ebook;
 mod extractor;
+pub mod feeds;
 pub mod fields;
 mod formats;
 mod light;
+mod mail;
 mod main_content;
 mod markdown;
 #[cfg(test)]
@@ -30,15 +36,23 @@ mod references;
 mod shadow;
 mod signature;
 mod social;
+mod source;
+mod spreadsheet;
 mod stream;
 mod structured_data;
 mod sync;
 mod tables;
 mod whitespace;
+mod word;
 
 pub use canonical::{canonical_url, is_canonical_link};
 pub use character_references::{decode_attribute_value, decode_text};
-pub use convert::{ConvertError, ConvertInput, convert_bytes};
+pub use convert::{
+    ConvertError, ConvertInput, DocumentParseOptions, ParsedDocument,
+    classify_convert_content_type, convert_bytes, document_convert_result, document_page_formats,
+    is_builtin_document_content_type, parse_document, validate_document_convert_formats,
+    validate_document_page_formats,
+};
 pub use extractor::{
     Attempts, BuiltIn, Chosen, DOM_SMOOTHIE_EXTRACTOR_VERSION, Extractor, ExtractorIdentity, Found,
     MainText, TRAFILATURA_EXTRACTOR_VERSION,
@@ -53,13 +67,14 @@ pub use passages::{
     CanonicalExtraction, DocumentPage, PASSAGE_RULES_VERSION, PageByteSpan, canonical_from_pages,
     extract_passages, extract_passages_with_selection, extraction_identity,
     links::number_markdown_links,
-    resolve_in_canonical,
+    reader_extraction_identity, resolve_in_canonical,
     selection::{ESTIMATE_TOKEN_COUNTER, EXACT_TOKEN_COUNTER, count_tokens},
     source_sha256,
 };
 pub use pdf::{
-    PDF_CONTENT_TYPE, ParsedPdf, parse_pdf_document, pdf_convert_result, pdf_page_formats,
-    validate_pdf_convert_formats, validate_pdf_page_formats,
+    PDF_CONTENT_TYPE, PDF_EXTRACTOR_NAME, PDF_EXTRACTOR_VERSION, ParsedPdf, parse_pdf_document,
+    pdf_convert_result, pdf_extraction_identity, pdf_page_formats, pdf_page_formats_with_options,
+    resolve_pdf_passage, validate_pdf_convert_formats, validate_pdf_page_formats,
 };
 pub use plan::{Demand, Plan, Product, Reader};
 pub use signature::{page_signature, page_signature_of};

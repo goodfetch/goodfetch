@@ -41,6 +41,10 @@ use goodfetch_protocol::run::{PluginConfinement, PluginForm, PluginRun, RunId};
 use serde_json::{Value, json};
 
 use super::SdkHandlers;
+use super::content_type_extractor::{
+    SelectedExtractor, extractor_unsupported, manifest_handles_html, select_for_content_type,
+    settings_has_configured_plugins, verify_declared_content_type,
+};
 use super::extractor::{ProcessExtractor, RunExtractor, SdkExtractor, unavailable};
 use super::hook::{ProcessHook, hook_failed};
 use super::notification::{ProcessNotificationChannel, unavailable as notification_unavailable};
@@ -84,6 +88,7 @@ struct PluginGateInput<'a> {
 #[derive(Clone, Copy)]
 struct LaunchTarget<'a> {
     name: &'a str,
+    folder_suffix: Option<&'a str>,
     probe: &'a SandboxProbe,
     network_level: NetworkLevel,
     resolved: &'a Resolved,
@@ -169,14 +174,21 @@ pub struct RunPlugins {
     /// Shared cache locks held for each started Plugin's runtime until the
     /// Run drops.
     held_runtimes: crate::sync::AsyncMutex<Vec<HeldArtifact>>,
-    /// Running Plugin instances, by name, tracked so revocations stop them
-    /// immediately.
-    running: crate::sync::AsyncMutex<BTreeMap<String, RunningInstance>>,
+    /// Running Plugin instances, by name, tracked so revocations stop every
+    /// live instance of a Plugin immediately (including dual-type Extractors
+    /// with separate HTML and zero-egress content-type instances).
+    running: crate::sync::AsyncMutex<BTreeMap<String, Vec<RunningInstance>>>,
     /// The Extractors, by name, each set once its instance started: one
     /// whose start failed stays unset, so a Plugin installed after a failed
     /// start is found on the next call. The lock is held only to find a
     /// name's cell, never across a start.
     extractors:
+        crate::sync::AsyncMutex<BTreeMap<String, Arc<tokio::sync::OnceCell<ProcessExtractor>>>>,
+    /// Confined, zero-egress content-type Extractors, by name, kept separate
+    /// from [`Self::extractors`] so a dual-type Plugin never shares a live OS
+    /// process or [`PluginFetch`] gate between HTML and non-HTML extraction
+    /// (#4860).
+    content_type_extractors:
         crate::sync::AsyncMutex<BTreeMap<String, Arc<tokio::sync::OnceCell<ProcessExtractor>>>>,
     /// The Secret providers, by declared scheme, each set once its instance
     /// started.
@@ -259,6 +271,10 @@ impl RunPlugins {
             held_runtimes: crate::sync::AsyncMutex::owned(Vec::new(), owner.state_owner()),
             running: crate::sync::AsyncMutex::owned(BTreeMap::new(), owner.state_owner()),
             extractors: crate::sync::AsyncMutex::owned(BTreeMap::new(), owner.state_owner()),
+            content_type_extractors: crate::sync::AsyncMutex::owned(
+                BTreeMap::new(),
+                owner.state_owner(),
+            ),
             secret_providers: crate::sync::AsyncMutex::owned(BTreeMap::new(), owner.state_owner()),
             hooks: crate::sync::AsyncMutex::owned(BTreeMap::new(), owner.state_owner()),
             notification_channels: crate::sync::AsyncMutex::owned(
@@ -340,6 +356,170 @@ impl RunPlugins {
             .as_ref()
             .expect("invariant: RunPlugins created for a live Run carries its SandboxProbe");
         self.extractor(name, settings, secrets, probe).await
+    }
+
+    /// Whether the Extractor `name` handles HTML/XHTML pages (either an SDK
+    /// handler, a legacy process Extractor Plugin with empty `content_types`,
+    /// or one explicitly declaring `text/html` or `application/xhtml+xml`;
+    /// #4860). Returns `true` when `name` is not installed so normal startup
+    /// produces its canonical unavailable refusal.
+    pub async fn extractor_handles_html(&self, name: &str) -> bool {
+        if self.sdk_handlers.as_ref().is_some_and(|handlers| {
+            handlers.has(goodfetch_protocol::plugin::extractor::EXTRACTOR.name, name)
+        }) {
+            return true;
+        }
+        let store = self.store.clone();
+        let named = name.to_owned();
+        match self
+            .owner
+            .blocking(move || store.resolve(&named, &PluginKindName::EXTRACT))
+            .await
+        {
+            Ok(installed) => manifest_handles_html(&installed.manifest),
+            Err(_) => true,
+        }
+    }
+
+    /// Resolves an installed confined process Extractor Plugin for exact MIME
+    /// `essence`, never substituting a same-name SDK handler (#4860).
+    ///
+    /// # Errors
+    ///
+    /// `convert_format_unsupported` (`extractor_type_absent`,
+    /// `extractor_type_incompatible`, `extractor_conflict`, or
+    /// `extractor_unconfined`), or `extractor_unavailable` when an explicit
+    /// name is not installed.
+    pub async fn resolve_content_type_extractor(
+        &self,
+        essence: &str,
+        explicit: Option<&str>,
+        settings: Option<&Resolved>,
+        is_builtin: bool,
+    ) -> Result<Option<Installed>, CallError> {
+        let plugins_configured = settings_has_configured_plugins(settings);
+        if explicit.is_none() && !plugins_configured && is_builtin {
+            return Ok(None);
+        }
+        let store = self.store.clone();
+        let essence_owned = essence.to_owned();
+        let explicit_owned = explicit.map(str::to_owned);
+        let sdk_extractors = self
+            .sdk_handlers
+            .as_ref()
+            .and_then(|handlers| {
+                handlers
+                    .declared()
+                    .get(goodfetch_protocol::plugin::extractor::EXTRACTOR.name)
+            })
+            .cloned();
+        let selected = self
+            .owner
+            .blocking(move || {
+                select_for_content_type(
+                    &store,
+                    &essence_owned,
+                    explicit_owned.as_deref(),
+                    sdk_extractors.as_ref(),
+                    plugins_configured,
+                    is_builtin,
+                )
+            })
+            .await?;
+        Ok(match selected {
+            SelectedExtractor::None => None,
+            SelectedExtractor::Matched(installed) => Some(*installed),
+        })
+    }
+
+    /// Starts or reuses the confined process Extractor Plugin `installed` for
+    /// `essence`, strictly bypassing `self.sdk_handlers`, enforcing full host
+    /// confinement (refusing `reduced_confinement` or missing probe), and
+    /// forbidding every outbound network call back (#4860).
+    ///
+    /// # Errors
+    ///
+    /// [`StartError::Secret`] on unresolved secret fields, or
+    /// [`StartError::Refused`] on declared-type mismatch, unconfined/reduced
+    /// confinement, policy/permission refusal, or startup failure.
+    pub async fn process_extractor_for_content_type(
+        &self,
+        installed: Installed,
+        essence: &str,
+        settings: Option<&Resolved>,
+        secrets: &RunSecrets,
+    ) -> Result<ProcessExtractor, StartError> {
+        verify_declared_content_type(&installed.manifest, essence).map_err(StartError::Refused)?;
+        if installed.manifest.network_level != NetworkLevel::None {
+            return Err(StartError::Refused(extractor_unsupported(
+                Some(essence),
+                goodfetch_protocol::convert::ConvertUnsupportedReason::ExtractorUnconfined,
+                format!(
+                    "Extractor Plugin `{}` declares network level `{}`, but content-type extraction requires `none`.",
+                    installed.manifest.name,
+                    installed.manifest.network_level.as_str()
+                ),
+            )));
+        }
+        let Some(probe) = self.sandbox_probe.as_ref() else {
+            return Err(StartError::Refused(extractor_unsupported(
+                Some(essence),
+                goodfetch_protocol::convert::ConvertUnsupportedReason::ExtractorUnconfined,
+                format!(
+                    "Cannot verify host confinement for Extractor Plugin `{}` on `{essence}`.",
+                    installed.manifest.name
+                ),
+            )));
+        };
+        let name = installed.manifest.name.clone();
+        let started = Arc::clone(
+            self.content_type_extractors
+                .lock()
+                .await
+                .entry(name.clone())
+                .or_default(),
+        );
+        let extractor = started
+            .get_or_try_init(|| async {
+                let (instance, _, confinement) = self
+                    .start_instance_with_options(
+                        installed,
+                        settings,
+                        secrets,
+                        probe,
+                        unavailable,
+                        StartOptions {
+                            require_full_confinement: true,
+                            forbid_network: true,
+                            content_type_for_unconfined: Some(essence),
+                            folder_suffix: Some("-ct"),
+                        },
+                    )
+                    .await?;
+                Ok(ProcessExtractor::new(name.clone(), instance).with_confinement(confinement))
+            })
+            .await?
+            .clone();
+        if extractor.confinement() != PluginConfinement::Full {
+            return Err(StartError::Refused(extractor_unsupported(
+                Some(essence),
+                goodfetch_protocol::convert::ConvertUnsupportedReason::ExtractorUnconfined,
+                format!(
+                    "Extractor Plugin `{name}` is running under `{}` confinement, but content-type extraction requires full confinement.",
+                    extractor.confinement().as_str()
+                ),
+            )));
+        }
+        if !extractor.is_network_forbidden() {
+            return Err(StartError::Refused(extractor_unsupported(
+                Some(essence),
+                goodfetch_protocol::convert::ConvertUnsupportedReason::ExtractorUnconfined,
+                format!(
+                    "Extractor Plugin `{name}` does not forbid outbound network callbacks, which content-type extraction requires."
+                ),
+            )));
+        }
+        Ok(extractor)
     }
 
     /// Starts or reuses the process-Plugin Hook `plugin_name` using the Run's
@@ -737,25 +917,42 @@ impl RunPlugins {
         signer: Option<SignerIdentity>,
         instance: PluginInstance,
     ) {
-        self.running.lock().await.insert(
-            name,
-            RunningInstance {
+        self.running
+            .lock()
+            .await
+            .entry(name)
+            .or_default()
+            .push(RunningInstance {
                 digest,
                 signer,
                 instance,
-            },
-        );
+            });
     }
 
     /// Whether this live Run is currently using the Plugin `name` (either a
     /// running instance is tracked for it or an Extractor cell has been
     /// initialized for it, ADR 0033, issue 928).
     pub async fn is_using(&self, name: &str) -> bool {
-        if self.running.lock().await.contains_key(name) {
+        if self
+            .running
+            .lock()
+            .await
+            .get(name)
+            .is_some_and(|instances| !instances.is_empty())
+        {
             return true;
         }
         if self
             .extractors
+            .lock()
+            .await
+            .get(name)
+            .is_some_and(|cell| cell.initialized())
+        {
+            return true;
+        }
+        if self
+            .content_type_extractors
             .lock()
             .await
             .get(name)
@@ -837,25 +1034,14 @@ impl RunPlugins {
         let mut to_stop = Vec::new();
         {
             let mut running = self.running.lock().await;
-            let matching: Vec<String> = running
-                .iter()
-                .filter(|(name, record)| {
-                    let effective_signer = record.signer.as_ref().or_else(|| {
-                        index
-                            .entry(name)
-                            .filter(|entry| {
-                                record.digest.as_deref().is_none_or(|d| entry.digest == d)
-                            })
-                            .map(|entry| &entry.signer)
-                    });
-                    index
-                        .revocation_for(record.digest.as_deref(), effective_signer)
-                        .is_some()
-                })
-                .map(|(name, _)| name.clone())
-                .collect();
-            for name in matching {
-                if let Some(record) = running.remove(&name) {
+            let names: Vec<String> = running.keys().cloned().collect();
+            for name in names {
+                let Some(records) = running.get_mut(&name) else {
+                    continue;
+                };
+                let mut kept = Vec::new();
+                let mut matched = Vec::new();
+                for record in std::mem::take(records) {
                     let effective_signer = record.signer.as_ref().or_else(|| {
                         index
                             .entry(&name)
@@ -867,15 +1053,26 @@ impl RunPlugins {
                     if let Some(revocation) =
                         index.revocation_for(record.digest.as_deref(), effective_signer)
                     {
-                        to_stop.push((name, record, revocation.clone()));
+                        matched.push((record, revocation.clone()));
+                    } else {
+                        kept.push(record);
                     }
+                }
+                if kept.is_empty() {
+                    running.remove(&name);
+                } else {
+                    *records = kept;
+                }
+                if !matched.is_empty() {
+                    to_stop.push((name, matched));
                 }
             }
         }
         let mut stopped = Vec::with_capacity(to_stop.len());
         let now = self.clock.timestamp();
-        for (name, record, revocation) in to_stop {
+        for (name, matched) in to_stop {
             self.extractors.lock().await.remove(&name);
+            self.content_type_extractors.lock().await.remove(&name);
             self.hooks.lock().await.remove(&name);
             self.notification_channels.lock().await.remove(&name);
             self.other_kinds
@@ -890,19 +1087,24 @@ impl RunPlugins {
                 cell.get()
                     .is_none_or(|provider| provider.name() != name.as_str())
             });
-            let error = plugin_index::revoked_error(&name, record.digest.as_deref(), &revocation);
-            record.instance.stop_with(error).await;
-            if let Some(audit) = &self.audit {
-                plugin_index::audit_revocation(
-                    audit,
-                    &name,
-                    record.digest.as_deref(),
-                    &revocation,
-                    Some(self.run_id.clone()),
-                    true,
-                    now,
-                )
-                .await;
+            let mut audited = false;
+            for (record, revocation) in matched {
+                let error =
+                    plugin_index::revoked_error(&name, record.digest.as_deref(), &revocation);
+                record.instance.stop_with(error).await;
+                if !audited && let Some(audit) = &self.audit {
+                    plugin_index::audit_revocation(
+                        audit,
+                        &name,
+                        record.digest.as_deref(),
+                        &revocation,
+                        Some(self.run_id.clone()),
+                        true,
+                        now,
+                    )
+                    .await;
+                    audited = true;
+                }
             }
             stopped.push(name);
         }
@@ -1282,8 +1484,35 @@ impl RunPlugins {
         probe: &SandboxProbe,
         unavailable_error: impl Fn(&str) -> CallError,
     ) -> Result<(PluginInstance, Option<EffectsGate>, PluginConfinement), StartError> {
-        Box::pin(self.start_instance_inner(installed, settings, secrets, probe, unavailable_error))
-            .await
+        self.start_instance_with_options(
+            installed,
+            settings,
+            secrets,
+            probe,
+            unavailable_error,
+            StartOptions::default(),
+        )
+        .await
+    }
+
+    async fn start_instance_with_options(
+        &self,
+        installed: Installed,
+        settings: Option<&Resolved>,
+        secrets: &RunSecrets,
+        probe: &SandboxProbe,
+        unavailable_error: impl Fn(&str) -> CallError,
+        options: StartOptions<'_>,
+    ) -> Result<(PluginInstance, Option<EffectsGate>, PluginConfinement), StartError> {
+        Box::pin(self.start_instance_inner(
+            installed,
+            settings,
+            secrets,
+            probe,
+            unavailable_error,
+            options,
+        ))
+        .await
     }
 
     async fn start_instance_inner(
@@ -1293,6 +1522,7 @@ impl RunPlugins {
         secrets: &RunSecrets,
         probe: &SandboxProbe,
         unavailable_error: impl Fn(&str) -> CallError,
+        options: StartOptions<'_>,
     ) -> Result<(PluginInstance, Option<EffectsGate>, PluginConfinement), StartError> {
         let name = installed.manifest.name.clone();
         let cannot_start = |reason: &dyn std::fmt::Display| {
@@ -1319,7 +1549,7 @@ impl RunPlugins {
         check_direct_approval(&name, network_level, origin, &entry)?;
         check_remote_fetch_vendor_approval(&name, &installed.manifest, origin, &entry)?;
         let (confinement, confinement_missing, reduced_confinement) = self
-            .check_confinement(&name, network_level, origin, &entry, probe)
+            .check_confinement(&name, network_level, origin, &entry, probe, options)
             .await?;
         let (given, layer) = plugin_settings::given(settings, &name);
         let (fetch, effects, environment, direct_destinations) = self
@@ -1335,6 +1565,7 @@ impl RunPlugins {
                 },
                 secrets,
                 &cannot_start,
+                options.forbid_network,
             )
             .await?;
         let resolved_runtime = self
@@ -1353,6 +1584,7 @@ impl RunPlugins {
                 resolved_runtime,
                 LaunchTarget {
                     name: &name,
+                    folder_suffix: options.folder_suffix,
                     probe,
                     network_level,
                     resolved,
@@ -1423,12 +1655,17 @@ impl RunPlugins {
     ) -> Result<SetUp, StartError> {
         let LaunchTarget {
             name,
+            folder_suffix,
             probe,
             network_level,
             resolved,
             reduced_confinement,
         } = target;
-        let folder = self.instances.join(format!("{}-{name}", self.run_id));
+        let folder_name = match folder_suffix {
+            Some(suffix) => format!("{}-{name}{suffix}", self.run_id),
+            None => format!("{}-{name}", self.run_id),
+        };
+        let folder = self.instances.join(folder_name);
         let places = self.places.clone();
         let cache_root = self.cache.root().to_path_buf();
         let (launcher, is_helper) = self.select_launcher(probe, network_level, resolved).await?;
@@ -1512,7 +1749,8 @@ impl RunPlugins {
 
     /// Checks host confinement for `network_level`, permitting reduced
     /// confinement only for a first-party Plugin whose Operator policy sets
-    /// `plugins.<name>.reduced_confinement = true` (ADR 0033).
+    /// `plugins.<name>.reduced_confinement = true` and only when
+    /// `options.require_full_confinement` is `false` (ADR 0033; #4860).
     async fn check_confinement(
         &self,
         name: &str,
@@ -1520,6 +1758,7 @@ impl RunPlugins {
         origin: Origin,
         entry: &PluginEntry,
         probe: &SandboxProbe,
+        options: StartOptions<'_>,
     ) -> Result<(PluginConfinement, Vec<String>, bool), StartError> {
         let probe = probe.clone();
         match self
@@ -1529,6 +1768,24 @@ impl RunPlugins {
         {
             Ok(()) => Ok((PluginConfinement::Full, Vec::new(), false)),
             Err((missing, refusal)) => {
+                if options.require_full_confinement {
+                    tracing::warn!(
+                        plugin = %name,
+                        %refusal,
+                        "content-type extraction requires full host confinement"
+                    );
+                    if entry.reduced_confinement {
+                        return Err(StartError::Refused(extractor_unsupported(
+                            options.content_type_for_unconfined,
+                            goodfetch_protocol::convert::ConvertUnsupportedReason::ExtractorUnconfined,
+                            format!(
+                                "Extractor Plugin `{name}` cannot run under reduced confinement for content-type extraction: {}",
+                                refusal.message()
+                            ),
+                        )));
+                    }
+                    return Err(StartError::Refused(refusal));
+                }
                 if origin == Origin::FirstParty && entry.reduced_confinement {
                     Ok((PluginConfinement::Reduced, missing, true))
                 } else {
@@ -1642,6 +1899,7 @@ impl RunPlugins {
         input: PluginGateInput<'_>,
         secrets: &RunSecrets,
         cannot_start: &impl Fn(&dyn std::fmt::Display) -> StartError,
+        forbid_network: bool,
     ) -> Result<
         (
             PluginFetch,
@@ -1664,6 +1922,11 @@ impl RunPlugins {
         let (fetch, effects) = self
             .build_fetch(name, manifest, approved, origin, resolved, secrets)
             .map_err(|invalid| cannot_start(&invalid))?;
+        let (fetch, effects) = if forbid_network {
+            (fetch.forbid_network(), None)
+        } else {
+            (fetch, effects)
+        };
         let direct_destinations = if manifest.network_level == NetworkLevel::Direct {
             fetch
                 .check_direct_destinations(
@@ -1987,7 +2250,7 @@ fn secret_plugin_unavailable(name: &str) -> CallError {
 /// # Errors
 ///
 /// `plugin_not_allowed` naming why.
-fn admitted(
+pub(crate) fn admitted(
     origin: Origin,
     resolved: &Resolved,
     name: &str,
@@ -2066,6 +2329,23 @@ fn check_remote_fetch_vendor_approval(
     Ok(())
 }
 
+/// Per-start overrides for [`RunPlugins::start_instance_with_options`].
+#[derive(Clone, Copy, Default)]
+struct StartOptions<'a> {
+    /// Refuse reduced confinement and require full host confinement (#4860).
+    require_full_confinement: bool,
+    /// Forbid every outbound network call back (`net.fetch` and `net.connect`)
+    /// at the [`PluginFetch`] gate (#4860).
+    forbid_network: bool,
+    /// Content type carried in `extractor_unconfined` details when full
+    /// confinement is required.
+    content_type_for_unconfined: Option<&'a str>,
+    /// Optional suffix appended to the instance temporary folder name
+    /// (`{run_id}-{name}{folder_suffix}`) so distinct instances of a Plugin
+    /// within one Run never collide on the same working folder.
+    folder_suffix: Option<&'a str>,
+}
+
 /// Facts about a process Plugin instance that just started, recorded into the
 /// Audit log and `run_plugins`.
 struct StartedPlugin {
@@ -2080,11 +2360,11 @@ struct StartedPlugin {
 }
 
 /// What starts one instance, set up on the blocking policy.
-struct SetUp {
-    launcher: PathBuf,
-    launcher_env: Vec<(String, String)>,
-    launch: Launch,
-    manifest: PluginManifest,
+pub(crate) struct SetUp {
+    pub(crate) launcher: PathBuf,
+    pub(crate) launcher_env: Vec<(String, String)>,
+    pub(crate) launch: Launch,
+    pub(crate) manifest: PluginManifest,
 }
 
 /// Sets up the instance of `installed`, an Extractor, with `environment`,
@@ -2098,7 +2378,7 @@ struct SetUp {
     clippy::too_many_arguments,
     reason = "internal blocking setup helper assembling a Plugin launch from resolved values"
 )]
-fn set_up(
+pub(crate) fn set_up(
     installed: Installed,
     environment: BTreeMap<String, String>,
     resolved_runtime: Option<(PathBuf, PathBuf)>,

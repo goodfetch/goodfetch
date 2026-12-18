@@ -15,19 +15,14 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use encoding_rs::Encoding;
-use goodfetch_counted_work::Row;
+use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::deadline::Enclosing;
 use goodfetch_engine::home::Home;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::{CallContext, CallError, ParsedUrl};
-use goodfetch_extractor::{
-    ConvertError, PDF_CONTENT_TYPE, ParsedPdf, parse_pdf_document, pdf_page_formats,
-    validate_pdf_page_formats,
-};
 use goodfetch_page::BrowserRun;
 use goodfetch_page::blocks::Block;
-use goodfetch_page::map_convert_error;
 use goodfetch_page::page_value::{BrowserPages, ReleaseOptions, ServedDocument, SparePageMode};
 use goodfetch_page::url_pattern::UrlPattern;
 use goodfetch_protocol::browser_cache::PinnedBy;
@@ -37,8 +32,7 @@ use goodfetch_protocol::foxhound::crawl::{
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::provenance::{CertificateExceptionMark, EncodingProvenance};
 use goodfetch_protocol::page::{
-    BodyHandle, FormatsRequest, PageAttempt, PageFormats, PageId, PageResponse, ResponseRedirect,
-    SessionId,
+    BodyHandle, PageAttempt, PageId, PageResponse, ResponseRedirect, SessionId,
 };
 use goodfetch_protocol::run::RunId;
 use tokio::sync::oneshot;
@@ -47,6 +41,7 @@ use url::Url;
 use super::decoding::{Classified, Opened, PageFacts};
 use super::http_tier::{BuiltError, HttpTier};
 use super::provenance::{blocked, classifies_blocks, mark, page_response};
+use super::selected_doc::SelectedDocument;
 use crate::cached;
 use crate::chain::Redirected;
 use crate::charset::Read;
@@ -192,64 +187,6 @@ impl ReplacedBody {
     }
 }
 
-/// Cached parse state for a crawl request's own PDF response explicitly
-/// selected by its Label's `crawl.content_types` (`application/pdf`,
-/// ADR 0119; spec #4755, #4853).
-#[derive(Clone)]
-pub(in crate::tiers) struct SelectedPdf {
-    url: String,
-    body: Bytes,
-    run: Arc<BrowserRun>,
-    parsed: Arc<OnceLock<Result<ParsedPdf, ConvertError>>>,
-}
-
-impl SelectedPdf {
-    pub(in crate::tiers) fn new(url: String, body: Bytes, run: Arc<BrowserRun>) -> Self {
-        Self {
-            url,
-            body,
-            run,
-            parsed: Arc::new(OnceLock::new()),
-        }
-    }
-
-    pub(in crate::tiers) fn url(&self) -> &str {
-        &self.url
-    }
-
-    /// Reads `request` from this selected PDF, validating format compatibility
-    /// before parsing and caching the single [`Row::PageDocumentParses`] parse
-    /// across `text`, `per_page_markdown`, `layout`, and repeated reads.
-    pub(in crate::tiers) async fn formats(
-        self,
-        request: FormatsRequest,
-    ) -> Result<PageFormats, CallError> {
-        if let Err(err) = validate_pdf_page_formats(&request) {
-            return Err(map_convert_error(err, Some(&self.url)));
-        }
-        let parsed = if let Some(cached) = self.parsed.get() {
-            cached.clone()
-        } else {
-            let body = self.body.clone();
-            let cache = Arc::clone(&self.parsed);
-            let work = self.run.identity.metrics().counted_work().clone();
-            let work_for_task = work.clone();
-            self.run
-                .identity
-                .owner()
-                .analysis(&work, move || {
-                    cache
-                        .get_or_init(|| parse_pdf_document(&body, &work_for_task))
-                        .clone()
-                })
-                .await
-        };
-        let parsed = parsed.map_err(|err| map_convert_error(err, Some(&self.url)))?;
-        pdf_page_formats(&parsed, &request, &self.url)
-            .map_err(|err| map_convert_error(err, Some(&self.url)))
-    }
-}
-
 /// A response a browser page holds instead of a document.
 #[derive(Clone)]
 pub(in crate::tiers) struct NotDocument {
@@ -259,30 +196,33 @@ pub(in crate::tiers) struct NotDocument {
     request_id: String,
     /// Its body, after any content coding.
     body: Bytes,
+    /// Optional forced encoding from `fetch.encoding` when this is the crawl
+    /// request's own response.
+    forced_encoding: Option<&'static Encoding>,
     /// The Run its body is stored in once `response.body` asks.
     run: Arc<BrowserRun>,
-    /// Cached PDF state when this is the crawl request's own response and its
-    /// Label explicitly selected `application/pdf` in `crawl.content_types`.
-    selected_pdf: Option<SelectedPdf>,
+    /// Unified selected non-HTML document state when this is the crawl
+    /// request's own response and its Label explicitly named its exact MIME
+    /// essence in `crawl.content_types`.
+    selected_doc: Option<SelectedDocument>,
 }
 
 impl NotDocument {
     pub(in crate::tiers) fn new(
         content_type: String,
         request_id: String,
-        url: String,
         body: Bytes,
+        forced_encoding: Option<&'static Encoding>,
         run: Arc<BrowserRun>,
-        selected_pdf: bool,
+        selected_doc: Option<SelectedDocument>,
     ) -> Self {
-        let selected_pdf =
-            selected_pdf.then(|| SelectedPdf::new(url, body.clone(), Arc::clone(&run)));
         Self {
             content_type,
             request_id,
             body,
+            forced_encoding,
             run,
-            selected_pdf,
+            selected_doc,
         }
     }
 
@@ -290,8 +230,8 @@ impl NotDocument {
         &self.content_type
     }
 
-    pub(in crate::tiers) fn selected_pdf(&self) -> Option<&SelectedPdf> {
-        self.selected_pdf.as_ref()
+    pub(in crate::tiers) fn selected_doc(&self) -> Option<&SelectedDocument> {
+        self.selected_doc.as_ref()
     }
 
     pub(in crate::tiers) fn matches_request(&self, request_id: &str) -> bool {
@@ -657,13 +597,20 @@ impl Served {
                 refresh: hop.refresh,
             })
             .collect();
-        let selected_pdf = (not_document.as_deref() == Some(PDF_CONTENT_TYPE)
-            && hand_over.content_types.selects_exact(PDF_CONTENT_TYPE))
-        .then(|| {
-            SelectedPdf::new(
-                document.url.as_str().to_owned(),
-                body.clone(),
-                Arc::clone(&document.run),
+        let declared_charset = response
+            .headers
+            .get("content-type")
+            .and_then(|header| goodfetch_encoding::content_type(header).1)
+            .map(str::to_owned);
+        let selected_doc = not_document.as_deref().and_then(|essence| {
+            SelectedDocument::maybe_new(
+                essence,
+                &hand_over.content_types,
+                document.url.as_str(),
+                &body,
+                declared_charset,
+                hand_over.encoding,
+                &document.run,
             )
         });
         pages.open.insert(
@@ -679,7 +626,7 @@ impl Served {
                 requests: 0,
                 bodies: BTreeMap::new(),
                 not_document,
-                selected_pdf,
+                selected_doc,
                 read,
                 untouched,
                 classified,
@@ -1025,19 +972,51 @@ impl Served {
         });
     }
 
-    /// Returns the cached [`SelectedPdf`] for `page_id` on either a served
+    /// Returns the cached [`SelectedDocument`] for `page_id` on either a served
     /// document-tier page or a live browser page, when this page holds the
-    /// crawl request's own explicitly-selected PDF response.
-    pub(super) fn selected_pdf(&self, page_id: &PageId) -> Option<SelectedPdf> {
+    /// crawl request's own explicitly-selected non-HTML document response.
+    pub(super) fn selected_doc(&self, page_id: &PageId) -> Option<SelectedDocument> {
         let pages = lock(&self.pages);
         if let Some(page) = pages.open.get(page_id) {
-            return page.selected_pdf.clone();
+            return page.selected_doc.clone();
         }
         pages
             .browser
             .get(page_id)
             .and_then(|read| read.not_document.as_ref())
-            .and_then(|doc| doc.selected_pdf.clone())
+            .and_then(|doc| doc.selected_doc.clone())
+    }
+
+    /// Returns the crawl request's own raw response bytes, forced encoding (if
+    /// any), and [`CountedWork`] for `page_id` while the page is open.
+    pub(super) fn own_response_bytes(
+        &self,
+        page_id: &PageId,
+    ) -> Option<(Bytes, Option<&'static Encoding>, CountedWork)> {
+        let pages = lock(&self.pages);
+        if let Some(page) = pages.open.get(page_id) {
+            let (_, body) = page.own.as_ref()?;
+            return Some((
+                body.clone(),
+                page.hand_over.encoding,
+                page.document.run.identity.metrics().counted_work().clone(),
+            ));
+        }
+        let browser = pages.browser.get(page_id)?;
+        if let Some(doc) = &browser.not_document {
+            return Some((
+                doc.body.clone(),
+                doc.forced_encoding,
+                doc.run.identity.metrics().counted_work().clone(),
+            ));
+        }
+        browser.replaced_body.as_ref().map(|replaced| {
+            (
+                replaced.body.clone(),
+                None,
+                replaced.run.identity.metrics().counted_work().clone(),
+            )
+        })
     }
 
     pub(super) fn clear_browser_not_document(&self, hand_over: &HandOver, page_id: &PageId) {
@@ -1333,7 +1312,7 @@ impl Served {
         }
         page.document = document;
         page.not_document = not_document;
-        page.selected_pdf = None;
+        page.selected_doc = None;
         page.read = read;
         page.untouched = untouched;
         page.classified = Classified::NotRead;
@@ -1363,13 +1342,21 @@ impl Served {
             return;
         };
         let page = Arc::make_mut(page);
-        let selected_pdf = (not_document.as_deref() == Some(PDF_CONTENT_TYPE)
-            && page.hand_over.content_types.selects_exact(PDF_CONTENT_TYPE))
-        .then(|| {
-            SelectedPdf::new(
-                document.url.as_str().to_owned(),
-                body.clone(),
-                Arc::clone(&document.run),
+        let declared_charset = page
+            .own
+            .as_ref()
+            .and_then(|(response, _)| response.headers.get("content-type"))
+            .and_then(|header| goodfetch_encoding::content_type(header).1)
+            .map(str::to_owned);
+        let selected_doc = not_document.as_deref().and_then(|essence| {
+            SelectedDocument::maybe_new(
+                essence,
+                &page.hand_over.content_types,
+                document.url.as_str(),
+                &body,
+                declared_charset,
+                page.hand_over.encoding,
+                &document.run,
             )
         });
         if let Some((response, own_body)) = &mut page.own {
@@ -1382,7 +1369,7 @@ impl Served {
         }
         page.document = document;
         page.not_document = not_document;
-        page.selected_pdf = selected_pdf;
+        page.selected_doc = selected_doc;
         page.read = read;
         page.untouched = untouched;
         page.classified = classified;
@@ -1401,8 +1388,8 @@ impl Served {
         if let Some(browser) = pages.browser.get_mut(page_id)
             && let Some(not_document) = &mut browser.not_document
         {
-            if let Some(pdf) = &mut not_document.selected_pdf {
-                *pdf = SelectedPdf::new(pdf.url.clone(), body.clone(), Arc::clone(&pdf.run));
+            if let Some(doc) = &mut not_document.selected_doc {
+                *doc = doc.with_body(body.clone());
             }
             not_document.body = body;
             return true;
@@ -1734,7 +1721,7 @@ impl Served {
                 history: vec!["http://127.0.0.1/feed".to_owned()],
                 at: 0,
                 not_document: None,
-                selected_pdf: None,
+                selected_doc: None,
                 read: None,
                 untouched: Arc::new(untouched::Read::default()),
                 classified: Classified::NotRead,
@@ -2175,9 +2162,10 @@ pub(in crate::tiers) struct ServedPage {
     /// The type of its response when that is no HTML document (ADR
     /// 0119): the page then holds none.
     not_document: Option<String>,
-    /// Cached PDF state when this page holds the crawl request's own PDF
-    /// explicitly selected by its Label's `crawl.content_types`.
-    selected_pdf: Option<SelectedPdf>,
+    /// Unified selected non-HTML document state when this page holds the crawl
+    /// request's own response whose exact MIME essence was explicitly selected
+    /// in `crawl.content_types`.
+    selected_doc: Option<SelectedDocument>,
     /// The encoding its document was read in and where that came from;
     /// none for a page holding no document.
     read: Option<Read>,
@@ -2256,8 +2244,8 @@ impl ServedPage {
         self.not_document.as_deref()
     }
 
-    pub(in crate::tiers) fn selected_pdf(&self) -> Option<&SelectedPdf> {
-        self.selected_pdf.as_ref()
+    pub(in crate::tiers) fn selected_doc(&self) -> Option<&SelectedDocument> {
+        self.selected_doc.as_ref()
     }
 
     pub(super) fn untouched(&self) -> &Arc<untouched::Read> {

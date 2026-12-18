@@ -31,6 +31,7 @@ mod delivery;
 mod direct_read;
 mod enqueue;
 mod ephemeral;
+mod feed_staging;
 mod hooks;
 mod intake;
 mod invariants;
@@ -65,5 +66,8 @@ mod yield_check;
 
 pub use dataset_list::read_dataset_summaries;
 pub use delivery::count_hook_wire_message;
+pub use feed_staging::{
+    FeedRowInput, FeedRowSource, FeedStageRequest, FeedStagingTarget, default_feed_row_source,
+};
 pub use start::{CallContextObserver, CrawlRuntime, IncomingHold, contribution, contribution_with};
 pub use work_items::url_of;

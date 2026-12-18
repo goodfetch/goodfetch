@@ -2328,18 +2328,18 @@ pub fn page_formats_schema(request: &FormatsRequest) -> Value {
     let allows_document_fields = request.text.is_some()
         || request.markdown.is_some()
         || request.metadata.is_some()
+        || request.tables.is_some()
         || request.per_page_markdown.is_some()
-        || request.layout.is_some();
-    let pdf_compatible = allows_document_fields
+        || request.layout.is_some()
+        || request.passages.is_some();
+    let document_compatible = allows_document_fields
         && request.html.is_none()
         && request.links.is_none()
         && request.images.is_none()
         && request.media.is_none()
-        && request.tables.is_none()
         && request.contacts.is_none()
-        && request.passages.is_none()
         && request.ocr.is_none();
-    let conditional_main_content = request.reads_main_content() && pdf_compatible;
+    let conditional_main_content = request.reads_main_content() && document_compatible;
     if request.reads_main_content() && !conditional_main_content {
         asked.insert("main_content".to_owned(), Value::Bool(true));
     }
@@ -2353,19 +2353,20 @@ pub fn page_formats_schema(request: &FormatsRequest) -> Value {
             envelope.contains(name)
                 || asked.contains_key(name)
                 || (conditional_main_content && name == "main_content")
-                || (pdf_compatible
+                || (document_compatible
                     && matches!(name.as_str(), "text_status" | "pages" | "omissions"))
         });
     }
     required.extend(asked.keys().map(|name| Value::String(name.clone())));
     schema["required"] = Value::Array(required);
     if conditional_main_content {
-        // HTML records carry `main_content`; paginated PDF records omit
+        // HTML records carry `main_content`; non-HTML document records omit
         // `main_content` (no fabricated main content, spec #4755) and carry
-        // `text_status` + `pages` instead.
+        // `text_status` instead (with top-level `pages` required whenever
+        // `per_page_markdown` or `layout` was requested).
         schema["oneOf"] = serde_json::json!([
             { "required": ["main_content"] },
-            { "required": ["text_status", "pages"] }
+            { "required": ["text_status"] }
         ]);
     }
     schema["additionalProperties"] = Value::Bool(false);

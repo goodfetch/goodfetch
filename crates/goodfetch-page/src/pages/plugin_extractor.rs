@@ -48,34 +48,71 @@ pub(super) fn selection_needs_main(
     selection.is_some() && asked.passages_content() != MarkdownContent::Full
 }
 
-/// How a page whose formats are `asked` is read: the Extractor Plugin that
-/// reads its main content, when `asked`, `resolve`, or `selection` names it
-/// and the nearest of the Run's settings `run`, the Session's or the crawl
-/// request's Label `scopes` and the page's settings `page` names one
-/// ([`extractor::plugin`]); the request the page's one read takes; and
-/// whether that read also keeps the page's raw HTML, which only a Plugin's
-/// answer to a request for it needs.
+/// Inputs for choosing an Extractor Plugin on an HTML page without packing
+/// scope tuples into positional parameters.
+pub(super) struct HtmlPluginChoice<'a> {
+    pub(super) asked: FormatsRequest,
+    pub(super) resolve: Option<&'a PassageRef>,
+    pub(super) selection: Option<&'a PassageSelection>,
+    pub(super) resolved: Option<&'a Resolved>,
+    pub(super) session: &'a Values,
+    pub(super) label: Option<BuiltIn>,
+    pub(super) page: &'a Values,
+}
+
+/// How an HTML page whose formats are `asked` is read: the Extractor Plugin
+/// that reads its main content, when `asked`, `resolve`, or `selection` names
+/// it and the nearest of the Run's settings `resolved`, the Session's or the
+/// crawl request's Label scopes, and the page's settings `page` names one
+/// ([`extractor::plugin`]); the request the page's one read takes; and whether
+/// that read also keeps the page's raw HTML, which only a Plugin's answer to a
+/// request for it needs. Skips an Extractor Plugin that explicitly declares
+/// only non-HTML `content_types` so HTML pages continue using the built-in
+/// reader (#4860).
 ///
 /// # Errors
 ///
 /// [`cleaned_request`]'s.
-pub(super) fn chosen(
+pub(super) async fn chosen_for_html(
+    run: &BrowserRun,
+    choice: HtmlPluginChoice<'_>,
+) -> Result<(Option<String>, FormatsRequest, bool), CallError> {
+    let Some(name) = candidate_plugin(
+        choice.asked,
+        choice.resolve,
+        choice.selection,
+        choice.resolved,
+        (choice.session, choice.label),
+        choice.page,
+    ) else {
+        return Ok((None, choice.asked, false));
+    };
+    if !run.plugins.extractor_handles_html(&name).await {
+        return Ok((None, choice.asked, false));
+    }
+    plan_plugin_read(choice.asked, name)
+}
+
+fn candidate_plugin(
     asked: FormatsRequest,
     resolve: Option<&PassageRef>,
     selection: Option<&PassageSelection>,
     run: Option<&Resolved>,
     scopes: (&Values, Option<BuiltIn>),
     page: &Values,
-) -> Result<(Option<String>, FormatsRequest, bool), CallError> {
+) -> Option<String> {
     let needs_main = asked.reads_main_content()
         || resolve_needs_main(resolve)
         || selection_needs_main(asked, selection);
-    let plugin = needs_main
+    needs_main
         .then(|| extractor::plugin(run, scopes, page))
-        .flatten();
-    let Some(name) = plugin else {
-        return Ok((None, asked, false));
-    };
+        .flatten()
+}
+
+fn plan_plugin_read(
+    asked: FormatsRequest,
+    name: String,
+) -> Result<(Option<String>, FormatsRequest, bool), CallError> {
     let raw = asked.html.map(HtmlFormat::kind) == Some(HtmlKind::Raw);
     let read = cleaned_request(asked, &name)?;
     Ok((Some(name), read, raw))
@@ -135,7 +172,7 @@ pub(super) struct AnsweredInput<'a> {
 }
 
 /// The formats `asked` names: `read`, what the page's one read answered,
-/// as it is when no `plugin` reads the main content ([`chosen`]). With
+/// as it is when no `plugin` reads the main content ([`chosen_for_html`]). With
 /// the Plugin `plugin` of `run`, `read` answered [`cleaned_request`], its
 /// `html` the cleaned page, and the Plugin reads the main content from it;
 /// `raw` is the page's raw HTML when `asked` names it. The Plugin starts on
@@ -241,6 +278,7 @@ async fn invoke_plugin_extractor(
         trace: &run.trace,
     };
     let result = ExtractorDriver::new(&extractor, &accounts, &clock, &deadline)
+        .with_counted_work(run.identity.metrics().counted_work())
         .content(&url, cleaned)
         .await
         .map_err(Failure::into_error)?;

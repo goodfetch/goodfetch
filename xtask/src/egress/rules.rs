@@ -118,6 +118,7 @@ pub(crate) fn rules(root: &Path, job: &JobKey, resolved: &Path, uid: Uid) -> Res
          \t\tct state established,related accept\n\
          \t\tudp sport 68 udp dport 67 accept\n\
          \t\ticmpv6 type {{ nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert, mld-listener-report, mld-listener-done, mld2-listener-report }} accept\n\
+         \t\tip protocol igmp ip daddr 224.0.0.22 accept\n\
          \t\tip daddr . tcp dport @allowed_ipv4 accept\n\
          \t\tip6 daddr . tcp dport @allowed_ipv6 accept\n\
          \t\tmeta skuid != {uid} counter name \"background\" reject\n\
@@ -132,4 +133,40 @@ pub(crate) fn rules(root: &Path, job: &JobKey, resolved: &Path, uid: Uid) -> Res
         canary_port = endpoints.canary.port(),
     );
     Ok(ruleset)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_chain_accepts_link_local_igmpv3_membership_reports_beside_mldv2() {
+        let dir = tempfile::tempdir().unwrap();
+        let egress_dir = dir.path().join("ci/egress");
+        std::fs::create_dir_all(&egress_dir).unwrap();
+        std::fs::write(
+            egress_dir.join("endpoints.toml"),
+            "canary = \"1.1.1.1:443\"\n\n[[deny]]\njob = \"release-suite.yml#linux-arm64\"\n",
+        )
+        .unwrap();
+        let resolved = dir.path().join("resolved.txt");
+        std::fs::write(&resolved, "").unwrap();
+        let job = JobKey::try_from("release-suite.yml#linux-arm64".to_owned()).unwrap();
+
+        let rendered = rules(dir.path(), &job, &resolved, Uid(1001)).unwrap();
+
+        let mld = rendered
+            .find("mld2-listener-report")
+            .expect("rules include IPv6 MLDv2 accept");
+        let igmp = rendered
+            .find("ip protocol igmp ip daddr 224.0.0.22 accept")
+            .expect("rules include IPv4 IGMPv3 accept");
+        let skuid = rendered
+            .find("meta skuid != 1001")
+            .expect("rules include non-job uid reject");
+        assert!(
+            mld < igmp && igmp < skuid,
+            "IGMPv3 rule must sit beside MLDv2 before meta skuid reject:\n{rendered}"
+        );
+    }
 }

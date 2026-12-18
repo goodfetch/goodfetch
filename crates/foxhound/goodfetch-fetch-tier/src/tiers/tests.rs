@@ -2581,10 +2581,10 @@ fn replace_body_updates_live_browser_response_and_skips_document_write_for_non_d
             super::served::NotDocument::new(
                 "application/octet-stream".to_owned(),
                 "req-bin".to_owned(),
-                "https://example.test/bin".to_owned(),
                 bytes::Bytes::from_static(b"orig"),
+                None,
                 Arc::clone(&live.browser),
-                false,
+                None,
             ),
         );
         let replacement = vec![0xFF, 0x00, 0x42];
@@ -4871,6 +4871,156 @@ fn strict_http_skips_browser_version_discovery_while_forced_http_keeps_it() {
             1,
             "ordinary forced HTTP (strict_http=false) keeps browser document_request probe intact"
         );
+
+        live.finish().await;
+    });
+}
+
+/// Builds a minimal valid single-page PDF containing `text` for `SelectedPdf`
+/// analysis-pool offloading unit tests (`#4865`).
+fn minimal_one_page_pdf(text: &str) -> bytes::Bytes {
+    use std::fmt::Write as _;
+
+    let escaped = text
+        .replace('\\', "\\\\")
+        .replace('(', "\\(")
+        .replace(')', "\\)");
+    let stream = format!("BT /F1 12 Tf 72 720 Td ({escaped}) Tj ET\n");
+    let objects = [
+        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_owned(),
+        "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_owned(),
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n".to_owned(),
+        "4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_owned(),
+        format!(
+            "5 0 obj\n<< /Length {} >>\nstream\n{stream}endstream\nendobj\n",
+            stream.len()
+        ),
+    ];
+    let mut out = String::from("%PDF-1.4\n");
+    let mut offsets = vec![0usize];
+    for obj in &objects {
+        offsets.push(out.len());
+        out.push_str(obj);
+    }
+    let xref_offset = out.len();
+    let _ = writeln!(out, "xref\n0 {}", offsets.len());
+    out.push_str("0000000000 65535 f \n");
+    for offset in offsets.iter().skip(1) {
+        let _ = writeln!(out, "{offset:010} 00000 n ");
+    }
+    let _ = write!(
+        out,
+        "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+        offsets.len()
+    );
+    bytes::Bytes::from(out.into_bytes())
+}
+
+/// `SelectedPdf::formats_with_options` offloads the cold parse + projection in
+/// one `owner().analysis` handoff (`F1.analysis_handoffs = 1`,
+/// `F1.document_parses = 1`), keeps plain warm-cache reads zero-handoff without
+/// cloning `ParsedPdf`, and offloads warm-cache CPU-heavy reads (`passages`,
+/// `resolve`, `numbered_links`) onto `owner().handler_analysis` (`#4865`).
+#[test]
+fn selected_pdf_formats_offloads_cpu_work_without_reparse_or_plain_handler_handoff() {
+    use goodfetch_counted_work::Row;
+    use goodfetch_protocol::page::{
+        Asked, FormatsRequest, MarkdownContent, MarkdownFormat, MarkdownOptions,
+    };
+
+    goodfetch_test_support::runtime().block_on(async {
+        let live = LiveRun::start().await;
+        let pdf_bytes =
+            minimal_one_page_pdf("Audit summary [ref](https://example.test/ref) holds.");
+        let selected = super::selected_doc::SelectedPdf::new(
+            "https://docs.test/audit.pdf".to_owned(),
+            pdf_bytes,
+            Arc::clone(&live.browser),
+        );
+        let work = live.browser.identity.metrics().counted_work().clone();
+
+        // 1. Cold-cache `passages` request: single `analysis` handoff parses AND projects.
+        let first = selected
+            .clone()
+            .formats_with_options(
+                FormatsRequest {
+                    passages: Some(Asked),
+                    ..FormatsRequest::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .expect("cold passages succeeds");
+        let cite = first.passages.as_ref().expect("passages present").passages[0]
+            .citation
+            .clone();
+        assert_eq!(work.read(Row::PageDocumentParses), 1);
+        assert_eq!(work.read(Row::PageAnalysisHandoffs), 1);
+        assert_eq!(work.read(Row::HandlerAnalysisHandoffs), 0);
+
+        // 2. Warm-cache plain read: borrows cached Arc<ParsedPdf> with zero extra handoff.
+        let plain = selected
+            .clone()
+            .formats_with_options(
+                FormatsRequest {
+                    text: Some(Asked),
+                    markdown: Some(MarkdownFormat::Asked(Asked)),
+                    ..FormatsRequest::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .expect("warm plain read succeeds");
+        assert!(
+            plain
+                .text
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Audit summary")
+        );
+        assert_eq!(work.read(Row::PageDocumentParses), 1);
+        assert_eq!(work.read(Row::PageAnalysisHandoffs), 1);
+        assert_eq!(work.read(Row::HandlerAnalysisHandoffs), 0);
+
+        // 3. Warm-cache `resolve` offloads onto `handler_analysis` without re-parsing.
+        let resolved = selected
+            .clone()
+            .formats_with_options(FormatsRequest::default(), Some(cite), None)
+            .await
+            .expect("warm resolve succeeds");
+        assert_eq!(resolved.resolved.as_ref().and_then(|r| r.page), Some(1));
+        assert_eq!(work.read(Row::PageDocumentParses), 1);
+        assert_eq!(work.read(Row::PageAnalysisHandoffs), 1);
+        assert_eq!(work.read(Row::HandlerAnalysisHandoffs), 1);
+
+        // 4. Warm-cache `numbered_links` markdown offloads onto `handler_analysis`.
+        let numbered = selected
+            .clone()
+            .formats_with_options(
+                FormatsRequest {
+                    markdown: Some(MarkdownFormat::Options(MarkdownOptions {
+                        content: MarkdownContent::Full,
+                        numbered_links: true,
+                    })),
+                    ..FormatsRequest::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .expect("warm numbered_links succeeds");
+        assert!(
+            numbered
+                .markdown
+                .as_deref()
+                .unwrap_or_default()
+                .contains("[1]: https://example.test/ref")
+        );
+        assert_eq!(work.read(Row::PageDocumentParses), 1);
+        assert_eq!(work.read(Row::PageAnalysisHandoffs), 1);
+        assert_eq!(work.read(Row::HandlerAnalysisHandoffs), 2);
 
         live.finish().await;
     });

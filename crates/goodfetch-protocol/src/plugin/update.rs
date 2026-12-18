@@ -437,6 +437,7 @@ mod tests {
             version: "1.0.0".to_owned(),
             kinds: BTreeSet::from([PluginKindName::NOTIFICATION]),
             hook_stages: BTreeSet::new(),
+            content_types: BTreeSet::new(),
             protocol: PLUGIN_PROTOCOL,
             settings_schema: None,
             runtime: crate::plugin::Runtime::None,

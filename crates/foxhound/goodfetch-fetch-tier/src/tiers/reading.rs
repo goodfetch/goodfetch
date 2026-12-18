@@ -25,10 +25,10 @@ use std::sync::Arc;
 use bytes::Bytes;
 use goodfetch_encoding::Kind;
 use goodfetch_engine::response_limits::Limits;
-use goodfetch_extractor::PDF_CONTENT_TYPE;
 use goodfetch_page::page_value::{DocumentReader, ReadDocument, Reading};
 use url::Url;
 
+use super::selected_doc::SelectedDocument;
 use super::served::Served;
 use crate::chain::{self, Stop};
 use crate::charset::{self, Read, Source};
@@ -109,6 +109,7 @@ impl BrowserReader {
         &self,
         document: &ReadDocument<'_>,
         essence: String,
+        charset: Option<String>,
         body: &[u8],
     ) -> Reading {
         let limits = Limits::of_run(self.hand_over.run().identity.settings());
@@ -123,19 +124,32 @@ impl BrowserReader {
             }
             return Reading::Stop;
         }
-        let selected_pdf = document.own
-            && essence == PDF_CONTENT_TYPE
-            && self.hand_over.content_types.selects_exact(PDF_CONTENT_TYPE);
+        let body_bytes = Bytes::copy_from_slice(body);
+        let forced = self.hand_over.encoding.filter(|_| document.own);
+        let selected_doc = document
+            .own
+            .then(|| {
+                SelectedDocument::maybe_new(
+                    &essence,
+                    &self.hand_over.content_types,
+                    document.url,
+                    &body_bytes,
+                    charset,
+                    forced,
+                    self.hand_over.run(),
+                )
+            })
+            .flatten();
         self.served.learn_browser_not_document(
             &self.hand_over,
             document.page_id,
             super::served::NotDocument::new(
                 essence,
                 document.request_id.to_owned(),
-                document.url.to_owned(),
-                Bytes::copy_from_slice(body),
+                body_bytes,
+                forced,
                 Arc::clone(self.hand_over.run()),
-                selected_pdf,
+                selected_doc,
             ),
         );
         Reading::Stop
@@ -198,7 +212,7 @@ impl DocumentReader for BrowserReader {
             return Reading::Body;
         };
         if !is_document(&essence) {
-            return self.record_not_document(document, essence, body);
+            return self.record_not_document(document, essence, charset, body);
         }
         let forced = self.hand_over.encoding.filter(|_| document.own);
         let found = charset::read(body, Kind::of(&essence), charset.as_deref(), forced);

@@ -554,6 +554,7 @@ Options:
       --base-url <URL>         Optional base URL used only to resolve relative references offline; never fetched or invented
       --max-bytes <BYTES>      Optional maximum input byte limit (capped by `network.max_body_size`)
       --color <WHEN>           When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+      --extractor <NAME>       Optional Extractor Plugin name to select explicitly by content type
       --json                   Prints the structured `ConvertResult` as one line of JSON on stdout
       --attached               Runs the call on an Attached engine in this process, even when a Daemon runs
       --daemon                 Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
@@ -1020,9 +1021,10 @@ Options:
       --bytes <BYTES>                Base64-encoded input bytes to convert offline
       --content-type <CONTENT_TYPE>  Optional declared `Content-Type` header (for example `text/html; charset=shift_jis` or `application/pdf`)
       --encoding <ENCODING>          Optional forced WHATWG encoding label applied after BOM and before header/meta declarations
+      --extractor <EXTRACTOR>        Optional Extractor Plugin name
       --fields <FIELDS>              Named fields read from HTML (`name -> CSS selector`)
-      --filename <FILENAME>          Optional filename hint used only for sniffing when `content_type` is absent; never opened on disk
       --color <WHEN>                 When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+      --filename <FILENAME>          Optional filename hint used only for sniffing when `content_type` is absent; never opened on disk
       --formats <FORMATS>            Requested output formats; defaults to `markdown: true` when omitted and `fields` is empty
       --max-bytes <MAX_BYTES>        Optional caller-lowered decoded input byte limit (capped by `network.max_body_size`)
       --json                         Prints the result as JSON

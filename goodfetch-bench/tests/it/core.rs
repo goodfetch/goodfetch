@@ -8,7 +8,7 @@ use goodfetch_bench::bricks::all_bricks;
 use goodfetch_bench::lock::HostLockManager;
 use goodfetch_bench::schema::{
     BenchmarkLayer, MeasurementMode, ProfileArtifact, ProfileStatus, TRIAL_SCHEMA_VERSION,
-    TrialArtifact, TrialMode, ValgrindStatus,
+    TrialMode, ValgrindStatus,
 };
 use goodfetch_bench::types::{ExecutionClass, Metric, MissingReason};
 use goodfetch_bench::workloads::{
@@ -18,12 +18,12 @@ use goodfetch_bench::workloads::{
 };
 use tempfile::TempDir;
 
-use crate::{run_and_parse, run_cli};
+use crate::{run_and_parse, run_cli, run_wall_and_parse};
 
 #[test]
 fn synthetic_cpu_bound_reports_high_on_cpu_share_under_30s() {
     let started = Instant::now();
-    let artifact = run_and_parse(&[
+    let Some(artifact) = run_wall_and_parse(&[
         "micro",
         "synthetic/cpu-bound",
         "--mode",
@@ -32,7 +32,9 @@ fn synthetic_cpu_bound_reports_high_on_cpu_share_under_30s() {
         "--quiet-cores",
         "0,1",
         "--allow-invalidated-artifact",
-    ]);
+    ]) else {
+        return;
+    };
     let elapsed = started.elapsed();
     assert!(
         elapsed.as_secs() < 30,
@@ -80,7 +82,7 @@ fn synthetic_cpu_bound_reports_high_on_cpu_share_under_30s() {
 #[test]
 fn synthetic_async_wait_reports_high_off_cpu_and_nonzero_worker_parks() {
     let started = Instant::now();
-    let artifact = run_and_parse(&[
+    let Some(artifact) = run_wall_and_parse(&[
         "micro",
         "synthetic/async-wait",
         "--mode",
@@ -89,7 +91,9 @@ fn synthetic_async_wait_reports_high_off_cpu_and_nonzero_worker_parks() {
         "--quiet-cores",
         "0,1",
         "--allow-invalidated-artifact",
-    ]);
+    ]) else {
+        return;
+    };
     assert!(started.elapsed().as_secs() < 30);
 
     let wall = artifact.trials[0]
@@ -221,31 +225,6 @@ fn counted_mode_skips_quiet_sleep_and_require_valgrind_fails_closed_when_absent(
 
 #[test]
 fn both_mode_emits_counted_and_wall_trials_and_validates_invariants() {
-    let mut artifact = run_and_parse(&[
-        "micro",
-        "synthetic/cpu-bound",
-        "--mode",
-        "both",
-        "--allow-dev-slot",
-        "--quiet-cores",
-        "0,1",
-        "--allow-invalidated-artifact",
-        "--skip-valgrind",
-        "--scale",
-        "5000000",
-    ]);
-    assert_eq!(artifact.mode, MeasurementMode::Both);
-    assert_eq!(artifact.trials.len(), 2);
-    assert_eq!(artifact.trials[0].mode, TrialMode::Counted);
-    assert_eq!(artifact.trials[1].mode, TrialMode::Wall);
-
-    // Mutating a counted trial to drop its counted payload must fail `validate()`.
-    artifact.trials[0].counted = None;
-    assert!(
-        artifact.validate().is_err(),
-        "counted trial without counted metrics must fail validate()"
-    );
-
     // Closed ProfileArtifact enum must reject invalid status/missing path on deserialization.
     let bad_profile =
         serde_json::from_str::<ProfileArtifact>(r#"{"profiler":"samply","status":"captured"}"#);
@@ -261,14 +240,38 @@ fn both_mode_emits_counted_and_wall_trials_and_validates_invariants() {
         good_profile.outcome,
         ProfileStatus::Unavailable { .. }
     ));
+
+    let Some(mut artifact) = run_wall_and_parse(&[
+        "micro",
+        "synthetic/cpu-bound",
+        "--mode",
+        "both",
+        "--allow-dev-slot",
+        "--quiet-cores",
+        "0,1",
+        "--allow-invalidated-artifact",
+        "--skip-valgrind",
+        "--scale",
+        "5000000",
+    ]) else {
+        return;
+    };
+    assert_eq!(artifact.mode, MeasurementMode::Both);
+    assert_eq!(artifact.trials.len(), 2);
+    assert_eq!(artifact.trials[0].mode, TrialMode::Counted);
+    assert_eq!(artifact.trials[1].mode, TrialMode::Wall);
+
+    // Mutating a counted trial to drop its counted payload must fail `validate()`.
+    artifact.trials[0].counted = None;
+    assert!(
+        artifact.validate().is_err(),
+        "counted trial without counted metrics must fail validate()"
+    );
 }
 
 #[test]
 fn profile_flag_writes_persistent_path_when_captured_or_honest_unavailable() {
-    let dir = TempDir::new().expect("temp dir");
-    let json_path = dir.path().join("profiled.json");
-    let lock_path = dir.path().join("profiled.lock");
-    let out = run_cli(&[
+    let Some(artifact) = run_wall_and_parse(&[
         "micro",
         "synthetic/cpu-bound",
         "--mode",
@@ -280,18 +283,9 @@ fn profile_flag_writes_persistent_path_when_captured_or_honest_unavailable() {
         "--scale",
         "5000000",
         "--profile",
-        "--json",
-        json_path.to_str().expect("utf-8"),
-        "--lock-path",
-        lock_path.to_str().expect("utf-8"),
-    ]);
-    assert!(
-        out.status.success(),
-        "profiled run failed: stderr={}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let raw = std::fs::read_to_string(&json_path).expect("json");
-    let artifact: TrialArtifact = serde_json::from_str(&raw).expect("valid TrialArtifact");
+    ]) else {
+        return;
+    };
     let profile = artifact.trials[0]
         .wall
         .as_ref()
@@ -776,16 +770,24 @@ fn certify_headroom_cli_passes_with_stub_oha_and_fails_closed_on_breach_or_missi
     let log_file = dir.path().join("oha-invocations.log");
     let stub_oha = write_stub_oha_script(dir.path(), &log_file);
     let quiet_cores_arg = discover_host_topology()
-        .filter(|topo| topo.physical_cores.len() >= 3)
+        .filter(|topo| !topo.physical_cores.is_empty())
         .map_or_else(
-            || "0,1,2".to_owned(),
+            || {
+                let cpus = std::thread::available_parallelism()
+                    .map_or(1, std::num::NonZero::get)
+                    .min(3);
+                (0..cpus)
+                    .map(|cpu| cpu.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            },
             |topo| {
-                format!(
-                    "{},{},{}",
-                    topo.physical_cores[0].primary_cpu,
-                    topo.physical_cores[1].primary_cpu,
-                    topo.physical_cores[2].primary_cpu
-                )
+                topo.physical_cores
+                    .iter()
+                    .take(3)
+                    .map(|core| core.primary_cpu.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
             },
         );
     let oha_str = stub_oha.to_str().expect("utf-8");

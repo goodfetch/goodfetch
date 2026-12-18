@@ -38,6 +38,20 @@ pub struct ExtractContentParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub handler: Option<String>,
+    /// Resolved MIME content type (`type/subtype`) when selected by content
+    /// type (ADRs 0033 and 0119; #4860).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub content_type: Option<String>,
+    /// Base64-encoded raw bytes when extracting a non-HTML content type or
+    /// converting supplied bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub bytes: Option<String>,
+    /// Optional filename hint when converting supplied bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub filename: Option<String>,
 }
 
 /// A page's main content, as an Extractor read it. Everything in it is

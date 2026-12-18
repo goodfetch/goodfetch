@@ -1150,6 +1150,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cfb"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e248fafff4fe4ec504973c4f6789f29f1b5d5131f2999949abba8e661275d197"
+dependencies = [
+ "fnv",
+ "uuid",
+ "web-time",
+]
+
+[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1196,6 +1207,16 @@ dependencies = [
  "cipher 0.4.4",
  "poly1305 0.8.0",
  "zeroize",
+]
+
+[[package]]
+name = "charset"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1f927b07c74ba84c7e5fe4db2baeb3e996ab2688992e39ac68ce3220a677c7e"
+dependencies = [
+ "base64 0.22.1",
+ "encoding_rs",
 ]
 
 [[package]]
@@ -3291,7 +3312,6 @@ dependencies = [
  "digest 0.10.7",
  "digest 0.11.3",
  "dom_query",
- "duckdb",
  "ecdsa",
  "ed25519 2.2.3",
  "ed25519 3.0.0",
@@ -3339,7 +3359,6 @@ dependencies = [
  "jiff 0.2.38",
  "jiff 1.0.3",
  "libc",
- "libduckdb-sys",
  "linux-raw-sys",
  "litemap",
  "log",
@@ -3558,10 +3577,13 @@ dependencies = [
 name = "goodfetch-extractor"
 version = "0.0.0"
 dependencies = [
+ "cfb",
+ "csv",
  "dom_query",
  "dom_smoothie",
  "encoding_rs",
  "fixed_decimal",
+ "flate2",
  "goodfetch-counted-work",
  "goodfetch-dev-workspace-hack",
  "goodfetch-encoding",
@@ -3578,18 +3600,23 @@ dependencies = [
  "jiff 0.2.38",
  "lol_html",
  "lopdf",
+ "mailparse",
  "mimalloc",
  "phonenumber",
  "proptest",
+ "quick-xml 0.41.0",
  "regex",
  "rs-trafilatura",
  "rstest",
  "serde_json",
  "sha2 0.10.9",
+ "tar",
  "thiserror 2.0.21",
  "tiktoken-rs",
  "url",
  "writeable",
+ "zip",
+ "zstd",
 ]
 
 [[package]]
@@ -6159,6 +6186,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "mailparse"
+version = "0.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "94daffa95f6c9ff80673913666a27cb4bec31c40b53cd3715a6aca594a7da46e"
+dependencies = [
+ "charset",
+ "data-encoding",
+ "quoted_printable",
+]
+
+[[package]]
 name = "markup5ever"
 version = "0.39.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7872,6 +7910,12 @@ checksum = "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"
 dependencies = [
  "proc-macro2",
 ]
+
+[[package]]
+name = "quoted_printable"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "478e0585659a122aa407eb7e3c0e1fa51b1d8a870038bd29f0cf4a8551eea972"
 
 [[package]]
 name = "r-efi"

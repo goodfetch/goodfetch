@@ -1,18 +1,19 @@
 //! Pure offline conversion of caller-supplied bytes (`document.convert`,
-//! spec #4755, #4852, #4853; ADR 0119).
+//! spec #4755, #4852, #4853, #4854, #4855, #4857, #4858, #4859; ADR 0119).
 //!
 //! Performs zero network I/O, zero filesystem I/O, zero browser launches, and
 //! zero persistence. Character decoding follows ADR 0119's exact order via
 //! `goodfetch_encoding::resolve_encoding`, and MIME sniffing caps untyped
 //! inputs at `goodfetch_encoding::MAX_BYTES_TO_SNIFF` (1,024 bytes).
 
+mod classify;
+mod document;
+
 use std::collections::BTreeMap;
 
 use encoding_rs::Encoding;
 use goodfetch_counted_work::{CountedWork, ParsedHtml, Row};
-use goodfetch_encoding::{
-    EncodingOrigin, Kind, content_type, declared_content_type, decode_with, resolve_encoding, sniff,
-};
+use goodfetch_encoding::{EncodingOrigin, Kind, decode_with, resolve_encoding};
 use goodfetch_protocol::convert::{
     ConvertEncodingSource, ConvertFormats, ConvertInvalidReason, ConvertResult,
     ConvertUnsupportedReason,
@@ -21,10 +22,14 @@ use goodfetch_protocol::page::{Asked, FormatsRequest, HtmlFormat, HtmlOptions, M
 use serde_json::{Map, Value};
 use url::Url;
 
-use crate::formats::{Context, Document, Serialization, measured_formats_of, parse_html_document};
-use crate::pdf::{
-    PDF_CONTENT_TYPE, parse_pdf_document, pdf_convert_result, validate_pdf_convert_formats,
+pub use self::classify::{classify_convert_content_type, is_builtin_document_content_type};
+pub use self::document::{
+    DocumentParseOptions, ParsedDocument, document_convert_result, document_page_formats,
+    parse_document, validate_document_convert_formats, validate_document_page_formats,
 };
+use crate::bounded_io::ExpansionLimits;
+pub use crate::convert_error::ConvertError;
+use crate::formats::{Context, Document, Serialization, measured_formats_of, parse_html_document};
 
 /// Inputs to pure offline conversion.
 #[derive(Clone, Debug)]
@@ -46,8 +51,6 @@ pub struct ConvertInput<'a> {
     /// Effective decoded input byte limit.
     pub max_bytes: u64,
 }
-
-pub use crate::convert_error::ConvertError;
 
 /// Converts caller-supplied bytes offline into requested formats and fields.
 ///
@@ -110,10 +113,11 @@ pub fn convert_bytes(
         });
     }
 
-    let (essence, header_charset) = classify_input(input.content_type, input.bytes, input.filename);
+    let (essence, header_charset) =
+        classify_convert_content_type(input.content_type, input.bytes, input.filename);
 
-    match essence.as_str() {
-        "text/html" | "application/xhtml+xml" => convert_html(
+    if matches!(essence.as_str(), "text/html" | "application/xhtml+xml") {
+        return convert_html(
             input,
             &essence,
             header_charset.as_deref(),
@@ -122,26 +126,24 @@ pub fn convert_bytes(
             formats,
             raw_bytes_length,
             work,
-        ),
-        PDF_CONTENT_TYPE => {
-            validate_pdf_convert_formats(formats, input.fields)?;
-            let parsed = parse_pdf_document(input.bytes, work)?;
-            pdf_convert_result(
-                &parsed,
-                formats,
-                input.fields,
-                parsed_base_url.map(String::from),
-                raw_bytes_length,
-            )
-        }
-        _ => Err(ConvertError::Unsupported {
-            content_type: Some(essence.clone()),
-            reason: ConvertUnsupportedReason::UnsupportedContentType,
-            fix: format!(
-                "`{essence}` has no built-in offline converter in this build; supply `text/html`, `application/xhtml+xml`, or `application/pdf`."
-            ),
-        }),
+        );
     }
+
+    validate_document_convert_formats(&essence, formats, input.fields)?;
+    let parse_options = DocumentParseOptions {
+        filename: input.filename,
+        forced_encoding,
+        declared_charset: header_charset.as_deref(),
+        limits: ExpansionLimits::default(),
+    };
+    let parsed = parse_document(input.bytes, &essence, &parse_options, work)?;
+    document_convert_result(
+        &parsed,
+        formats,
+        input.fields,
+        parsed_base_url.map(String::from),
+        raw_bytes_length,
+    )
 }
 
 fn effective_formats(
@@ -155,24 +157,6 @@ fn effective_formats(
             markdown: Some(true),
             ..ConvertFormats::default()
         },
-    }
-}
-
-fn classify_input(
-    declared_header: Option<&str>,
-    bytes: &[u8],
-    filename: Option<&str>,
-) -> (String, Option<String>) {
-    match declared_content_type(declared_header) {
-        Some(header) => {
-            let (essence, charset) = content_type(header);
-            (essence, charset.map(str::to_owned))
-        }
-        // Empty untyped input (such as empty stdin) has no bytes to sniff;
-        // default to HTML so callers receive an empty conversion rather than an
-        // unsupported `text/plain` refusal.
-        None if bytes.is_empty() => ("text/html".to_owned(), None),
-        None => (sniff(bytes, filename.unwrap_or("")).to_owned(), None),
     }
 }
 

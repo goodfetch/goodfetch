@@ -167,6 +167,7 @@ pub struct CrawlRuntime {
     redeclared: Redeclared,
     pages: code_free::Pages,
     context_observer: Arc<OnceLock<CallContextObserver>>,
+    feed_row_source: crate::feed_staging::FeedRowSource,
 }
 
 impl Default for CrawlRuntime {
@@ -179,6 +180,7 @@ impl CrawlRuntime {
     /// Creates a new crawl runtime bound to `tiers` and `sinks`.
     #[must_use]
     pub fn new(tiers: FetchTiers, sinks: Sinks) -> Self {
+        let feed_row_source = crate::feed_staging::default_feed_row_source(tiers.clone());
         Self {
             crawls: Crawls::default(),
             tiers,
@@ -186,7 +188,16 @@ impl CrawlRuntime {
             redeclared: Redeclared::default(),
             pages: code_free::Pages::default(),
             context_observer: Arc::new(OnceLock::new()),
+            feed_row_source,
         }
+    }
+
+    /// Replaces the [`crate::feed_staging::FeedRowSource`] used to parse feed
+    /// responses into staged Dataset Records when `crawl.feed_dataset` is set.
+    #[must_use]
+    pub fn with_feed_row_source(mut self, source: crate::feed_staging::FeedRowSource) -> Self {
+        self.feed_row_source = source;
+        self
     }
 
     /// Registers a [`CallContextObserver`] notified whenever a crawl resumes
@@ -229,6 +240,7 @@ impl CrawlRuntime {
             pages: self.pages.clone(),
             require_records: false,
             batch_start: None,
+            feed_row_source: Arc::clone(&self.feed_row_source),
         }));
         future.await.map(|started| started.started)
     }
@@ -836,6 +848,7 @@ struct ResumedCrawlArgs {
     crawls: Crawls,
     tiers: FetchTiers,
     opening: OpeningGuard,
+    feed_row_source: crate::feed_staging::FeedRowSource,
 }
 
 async fn drive_resumed_crawl(args: ResumedCrawlArgs) {
@@ -848,6 +861,7 @@ async fn drive_resumed_crawl(args: ResumedCrawlArgs) {
         crawls,
         tiers,
         opening,
+        feed_row_source,
     } = args;
     // A resumed copy probes its Sinks again (ADR 0026): one that no longer
     // meets the Run's minimum ends it. Read the Run's declared Datasets so
@@ -897,6 +911,7 @@ async fn drive_resumed_crawl(args: ResumedCrawlArgs) {
         tiers,
         opening,
         hooks,
+        feed_row_source,
     }))
     .await;
 }
@@ -925,6 +940,7 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
     let redeclared = runtime.redeclared.clone();
     let (redeclared_retry, redeclared_batch) = (redeclared.clone(), redeclared.clone());
     let pages = runtime.pages.clone();
+    let feed_row_source = Arc::clone(&runtime.feed_row_source);
     let [read_outcomes, read_failed_requests] = outcomes::handlers();
     let [add_seed, add_seeds] = seeding::handlers(&crawls);
     let [batch_append, batch_deliver, batch_snapshot, batch_retry] =
@@ -947,14 +963,23 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
             sinks,
             &redeclared,
             &pages,
+            &feed_row_source,
         ))
-        .with_handler(read_handler(&crawls, &starting, sinks, &redeclared, &pages))
+        .with_handler(read_handler(
+            &crawls,
+            &starting,
+            sinks,
+            &redeclared,
+            &pages,
+            &feed_row_source,
+        ))
         .with_handler(batch_start_handler(
             &crawls,
             &starting,
             sinks,
             &redeclared,
             &pages,
+            &feed_row_source,
         ))
         .with_handler(batch_append)
         .with_handler(batch_deliver)
@@ -993,6 +1018,7 @@ fn attach_tables_and_driver(contribution: Contribution, runtime: &CrawlRuntime) 
     let context_observer = Arc::clone(&runtime.context_observer);
     let redeclaring = runtime.redeclared.clone();
     let resuming = crawls.clone();
+    let feed_row_source = Arc::clone(&runtime.feed_row_source);
     contribution
         .with_run_state_tables(work_items::TABLES)
         .with_run_state_tables(batch_ledger::TABLES)
@@ -1023,8 +1049,12 @@ fn attach_tables_and_driver(contribution: Contribution, runtime: &CrawlRuntime) 
                 if let Some(observer) = context_observer.get() {
                     observer(run.identity.id(), &context);
                 }
-                let (redeclared, crawls, tiers) =
-                    (redeclaring.clone(), resuming.clone(), tiers.clone());
+                let (redeclared, crawls, tiers, feed_row_source) = (
+                    redeclaring.clone(),
+                    resuming.clone(),
+                    tiers.clone(),
+                    Arc::clone(&feed_row_source),
+                );
                 let opening = crawls.begin_opening(run.identity.id().clone());
                 Box::pin(drive_resumed_crawl(ResumedCrawlArgs {
                     run,
@@ -1035,6 +1065,7 @@ fn attach_tables_and_driver(contribution: Contribution, runtime: &CrawlRuntime) 
                     crawls,
                     tiers,
                     opening,
+                    feed_row_source,
                 }))
             }),
             DRIVING,
@@ -1047,12 +1078,14 @@ fn start_handler(
     sinks: Sinks,
     redeclared: &Redeclared,
     pages: &code_free::Pages,
+    feed_row_source: &crate::feed_staging::FeedRowSource,
 ) -> Handler {
-    let (crawls, tiers, redeclared, pages) = (
+    let (crawls, tiers, redeclared, pages, feed_row_source) = (
         crawls.clone(),
         tiers.clone(),
         redeclared.clone(),
         pages.clone(),
+        Arc::clone(feed_row_source),
     );
     Handler::new(&CRAWL_START, move |params, context| {
         start(
@@ -1063,6 +1096,7 @@ fn start_handler(
             sinks,
             redeclared.clone(),
             pages.clone(),
+            Arc::clone(&feed_row_source),
         )
     })
 }
@@ -1073,12 +1107,14 @@ fn read_handler(
     sinks: Sinks,
     redeclared: &Redeclared,
     pages: &code_free::Pages,
+    feed_row_source: &crate::feed_staging::FeedRowSource,
 ) -> Handler {
-    let (crawls, tiers, redeclared, pages) = (
+    let (crawls, tiers, redeclared, pages, feed_row_source) = (
         crawls.clone(),
         tiers.clone(),
         redeclared.clone(),
         pages.clone(),
+        Arc::clone(feed_row_source),
     );
     Handler::new(&CRAWL_READ, move |params, context| {
         read_direct(
@@ -1089,6 +1125,7 @@ fn read_handler(
             sinks,
             redeclared.clone(),
             pages.clone(),
+            Arc::clone(&feed_row_source),
         )
     })
 }
@@ -1099,12 +1136,14 @@ fn batch_start_handler(
     sinks: Sinks,
     redeclared: &Redeclared,
     pages: &code_free::Pages,
+    feed_row_source: &crate::feed_staging::FeedRowSource,
 ) -> Handler {
-    let (crawls, tiers, redeclared, pages) = (
+    let (crawls, tiers, redeclared, pages, feed_row_source) = (
         crawls.clone(),
         tiers.clone(),
         redeclared.clone(),
         pages.clone(),
+        Arc::clone(feed_row_source),
     );
     Handler::new(&BATCH_START, move |params, context| {
         start_batch(
@@ -1115,6 +1154,7 @@ fn batch_start_handler(
             sinks,
             redeclared.clone(),
             pages.clone(),
+            Arc::clone(&feed_row_source),
         )
     })
 }
@@ -1231,6 +1271,10 @@ fn seed_inputs(
     inputs
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal handler forwarding shared crawl runtime dependencies into StartArgs"
+)]
 async fn start(
     params: CrawlStartParams,
     context: CallContext,
@@ -1239,6 +1283,7 @@ async fn start(
     sinks: Sinks,
     redeclared: Redeclared,
     pages: code_free::Pages,
+    feed_row_source: crate::feed_staging::FeedRowSource,
 ) -> Result<CrawlStarted, CallError> {
     Box::pin(start_with_options(StartArgs {
         params,
@@ -1252,10 +1297,15 @@ async fn start(
         pages,
         require_records: false,
         batch_start: None,
+        feed_row_source,
     }))
     .await
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal handler forwarding shared crawl runtime dependencies into StartArgs"
+)]
 async fn read_direct(
     params: CrawlReadParams,
     context: CallContext,
@@ -1264,6 +1314,7 @@ async fn read_direct(
     sinks: Sinks,
     redeclared: Redeclared,
     pages: code_free::Pages,
+    feed_row_source: crate::feed_staging::FeedRowSource,
 ) -> Result<CrawlReadResult, CallError> {
     let (start_params, prepared) = direct_read::prepare(params);
     let started = Box::pin(start_with_options(StartArgs {
@@ -1278,11 +1329,16 @@ async fn read_direct(
         pages,
         require_records: true,
         batch_start: None,
+        feed_row_source,
     }))
     .await?;
     direct_read::finish(prepared, started, &context).await
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal handler forwarding shared crawl runtime dependencies into StartArgs"
+)]
 async fn start_batch(
     params: BatchStartParams,
     context: CallContext,
@@ -1291,6 +1347,7 @@ async fn start_batch(
     sinks: Sinks,
     redeclared: Redeclared,
     pages: code_free::Pages,
+    feed_row_source: crate::feed_staging::FeedRowSource,
 ) -> Result<BatchStarted, CallError> {
     let (start_params, batch_init) = batch::prepare_start(params, &context)?;
     let result_cell = Arc::clone(&batch_init.result);
@@ -1306,6 +1363,7 @@ async fn start_batch(
         pages,
         require_records: false,
         batch_start: Some(batch_init),
+        feed_row_source,
     }))
     .await?;
     batch::finish_start(started, result_cell, &context).await
@@ -1379,6 +1437,7 @@ async fn validate_crawl_config(
     servable::check_strict_http_label_sources(settings.resolved(), &label_pools)?;
     labels.sends_from_login_pools(settings.resolved())?;
     let datasets = pages.map_or_else(|| Datasets::declare(&params.datasets), Ok)?;
+    labels.validate_feed_datasets(&datasets)?;
     crate::yield_check::validate(settings.resolved(), &params.labels, &datasets)?;
     hooks::validate(
         &params.hooks,
@@ -1427,6 +1486,7 @@ struct StartArgs {
     pages: code_free::Pages,
     require_records: bool,
     batch_start: Option<batch::BatchStartInit>,
+    feed_row_source: crate::feed_staging::FeedRowSource,
 }
 
 struct StartSetup {
@@ -1599,6 +1659,7 @@ async fn start_with_options(args: StartArgs) -> Result<CrawlStarted, CallError> 
         declarations: setup.declarations,
         existing_seeds: setup.existing_seeds,
         batch_start: args.batch_start,
+        feed_row_source: args.feed_row_source,
     })
     .await
 }
@@ -1740,6 +1801,7 @@ struct OpenAndFinishStartArgs {
     declarations: StartDeclarations,
     existing_seeds: Option<Vec<Enqueued>>,
     batch_start: Option<batch::BatchStartInit>,
+    feed_row_source: crate::feed_staging::FeedRowSource,
 }
 
 async fn open_and_finish_start(args: OpenAndFinishStartArgs) -> Result<CrawlStarted, CallError> {
@@ -1790,6 +1852,7 @@ async fn open_and_finish_start(args: OpenAndFinishStartArgs) -> Result<CrawlStar
         declarations: args.declarations,
         new_answers,
         existing_seeds: args.existing_seeds,
+        feed_row_source: args.feed_row_source,
     }))
     .await
 }
@@ -2220,6 +2283,7 @@ struct FinishStartedArgs {
     declarations: StartDeclarations,
     new_answers: Arc<OnceLock<Vec<Enqueued>>>,
     existing_seeds: Option<Vec<Enqueued>>,
+    feed_row_source: crate::feed_staging::FeedRowSource,
 }
 
 fn attach_start_recording(
@@ -2266,6 +2330,7 @@ async fn finish_started(args: FinishStartedArgs) -> Result<CrawlStarted, CallErr
         declarations,
         new_answers,
         existing_seeds,
+        feed_row_source,
     } = args;
     let software = software_label(&context);
     match started {
@@ -2288,6 +2353,7 @@ async fn finish_started(args: FinishStartedArgs) -> Result<CrawlStarted, CallErr
                 labels: declarations.labels,
                 crawl: declarations.crawl,
                 hooks: declarations.hooks,
+                feed_row_source,
             })
             .await
         }
@@ -2506,6 +2572,7 @@ struct StartNewArgs<'a> {
     labels: labels::Declared,
     crawl: Option<CodeFreeCrawl>,
     hooks: Vec<CrawlHookDeclaration>,
+    feed_row_source: crate::feed_staging::FeedRowSource,
 }
 
 /// Starts delivery for a newly created crawl Run after applying its Limits.
@@ -2531,6 +2598,7 @@ async fn start_new(args: StartNewArgs<'_>) -> Result<CrawlStarted, CallError> {
         labels,
         crawl,
         hooks,
+        feed_row_source,
     } = args;
     if let Some(router) = partition_router {
         crawls.register_router(run.identity.id().clone(), router);
@@ -2582,6 +2650,7 @@ async fn start_new(args: StartNewArgs<'_>) -> Result<CrawlStarted, CallError> {
         code_free,
         hooks,
         yield_policy,
+        feed_row_source,
     }));
     Ok(CrawlStarted {
         started,

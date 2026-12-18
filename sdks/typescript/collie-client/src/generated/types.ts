@@ -1006,7 +1006,11 @@ export type ConvertUnsupportedReason =
   | "incompatible_formats"
   | "ocr_assets_unavailable"
   | "invalid_encoding"
-  | "invalid_base_url";
+  | "invalid_base_url"
+  | "extractor_type_absent"
+  | "extractor_type_incompatible"
+  | "extractor_conflict"
+  | "extractor_unconfined";
 /**
  * Which of the page's HTML an `html` format holds.
  *
@@ -5986,6 +5990,10 @@ export interface ConvertParams {
    */
   encoding?: string | null;
   /**
+   * Optional Extractor Plugin name.
+   */
+  extractor?: string | null;
+  /**
    * Named fields read from HTML (`name -> CSS selector`).
    */
   fields?: {
@@ -7978,6 +7986,20 @@ export interface Exposure {
  * via the `definition` "ExtractContentParams".
  */
 export interface ExtractContentParams {
+  /**
+   * Base64-encoded raw bytes when extracting a non-HTML content type or
+   * converting supplied bytes.
+   */
+  bytes?: string | null;
+  /**
+   * Resolved MIME content type (`type/subtype`) when selected by content
+   * type (ADRs 0033 and 0119; #4860).
+   */
+  contentType?: string | null;
+  /**
+   * Optional filename hint when converting supplied bytes.
+   */
+  filename?: string | null;
   /**
    * The registered SDK handler's name when the engine routes
    * `extract.content` to a Client's SDK handler; absent for a process

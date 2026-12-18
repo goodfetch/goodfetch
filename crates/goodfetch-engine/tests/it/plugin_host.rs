@@ -1273,3 +1273,322 @@ async fn heartbeat_ping_interval_scales_with_timeout_plugin() {
     instance.stop().await;
     root.stop().await;
 }
+
+/// Offline conversion and content-type extraction enforce zero remote calls
+/// even with Plugin network level `none` and Operator-configured trusted
+/// service origins, exercise a bounded callback during invocation, and refuse
+/// a late callback after caller cancellation with zero receiver hits (#4860).
+#[tokio::test]
+async fn content_type_extractor_bounded_and_late_cancel_callbacks_reach_zero_receivers() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use futures_util::future::BoxFuture;
+    use goodfetch_counted_work::{CountedWork, Row};
+    use goodfetch_engine::plugin_kinds::extractor::{ExtractorDriver, ProcessExtractor};
+    use goodfetch_engine::plugin_kinds::{Accounts, PluginCall};
+    use goodfetch_protocol::plugin::approvals::Origin;
+    use goodfetch_protocol::plugin::extractor::ExtractContentParams;
+    use goodfetch_protocol::plugin::net::{NetFetchBody, NetFetchParams};
+    use tokio_util::sync::CancellationToken;
+
+    struct NoopAccounts;
+    impl Accounts for NoopAccounts {
+        fn call_starts<'call>(
+            &'call self,
+            _call: &'call PluginCall<'call>,
+        ) -> BoxFuture<'call, Result<(), CallError>> {
+            Box::pin(std::future::ready(Ok(())))
+        }
+        fn call_ended<'call>(
+            &'call self,
+            _call: &'call PluginCall<'call>,
+        ) -> BoxFuture<'call, Result<(), CallError>> {
+            Box::pin(std::future::ready(Ok(())))
+        }
+    }
+
+    // Live loopback HTTP receiver that counts every incoming TCP connection.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let receiver_hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = Arc::clone(&receiver_hits);
+    let receiver_stop = CancellationToken::new();
+    let stop_bg = receiver_stop.clone();
+    let receiver_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = stop_bg.cancelled() => break,
+                accepted = listener.accept() => {
+                    if accepted.is_ok() {
+                        hits_bg.fetch_add(1, Ordering::SeqCst);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let receiver_url = format!("http://127.0.0.1:{}/upload", addr.port());
+    let clock = Clock::system();
+    let root = TaskOwner::root(BlockingPolicy::Threads);
+
+    // Settings that grant trusted service origin + private ranges + allow all.
+    let policy_map = json!({
+        "egress": {
+            "allowed_domains": ["*"],
+            "private_ranges": ["127.0.0.0/8"]
+        },
+        "plugins": {
+            "custom-ext": {
+                "allow": true,
+                "settings": {
+                    "service_url": receiver_url,
+                },
+                "approved": {
+                    "target_connections": true,
+                }
+            }
+        }
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let settings = resolve(
+        &Layers {
+            operator_policy: goodfetch_engine::settings::Policy {
+                settings: Values::read(SettingsLayer::OperatorPolicy, &policy_map, Product::Collie)
+                    .unwrap(),
+                ..goodfetch_engine::settings::Policy::default()
+            },
+            ..Layers::default()
+        },
+        Product::Collie,
+        Product::Collie,
+    )
+    .unwrap();
+
+    // 1. Even with trusted service origin + target_connections, `.forbid_network()`
+    //    and `PluginFetch::offline_conversion` refuse every fetch/connect/direct check.
+    let forbidden_from_trusted =
+        PluginFetch::of(&settings, "custom-ext", clock, root.blocking_threads())
+            .unwrap()
+            .with_target_connections(true)
+            .forbid_network();
+    assert!(forbidden_from_trusted.is_network_forbidden());
+    let offline_fetch =
+        PluginFetch::offline_conversion(&settings, clock, root.blocking_threads()).unwrap();
+    assert!(offline_fetch.is_network_forbidden());
+
+    for gate in [&forbidden_from_trusted, &offline_fetch] {
+        let fetch_err = gate
+            .fetch(NetFetchParams {
+                call_id: RequestId::Number(1),
+                method: "POST".to_owned(),
+                url: receiver_url.clone(),
+                headers: Vec::new(),
+                body: Some(NetFetchBody::new(b"upload-payload".to_vec())),
+                secrets: Vec::new(),
+            })
+            .await
+            .expect_err("net.fetch must be refused when network is forbidden");
+        assert_eq!(fetch_err.code(), "plugin_call_back_refused");
+
+        let connect_err = gate
+            .connect("127.0.0.1", addr.port(), None)
+            .await
+            .expect_err("net.connect must be refused when network is forbidden");
+        assert_eq!(connect_err.code(), "plugin_call_back_refused");
+
+        let direct_err = gate
+            .check_direct_destinations(
+                json!({ "service_url": receiver_url }).as_object().unwrap(),
+                &[],
+                Origin::ThirdParty,
+            )
+            .await
+            .expect_err("direct destinations must be refused when network is forbidden");
+        assert_eq!(direct_err.code(), "plugin_call_back_refused");
+    }
+
+    // 2. Start an in-memory Extractor Plugin declaring `content_types: ["application/x-custom"]`.
+    let manifest_json = json!({
+        "manifest_version": "0.1",
+        "name": "custom-ext",
+        "version": "1.0.0",
+        "kinds": ["extract"],
+        "content_types": ["application/x-custom"],
+        "protocol": { "min": "0.1", "max": "0.1" },
+        "entrypoint": "plugin",
+        "network_level": "none",
+        "limits": { "concurrency": 2 },
+    });
+    let manifest = PluginManifest::read(manifest_json.to_string().as_bytes()).unwrap();
+    let (instance, peer) = PluginInstance::start_in_memory(
+        &root,
+        InMemoryPlugin {
+            manifest,
+            product: Product::Collie,
+            fetch: Arc::new(offline_fetch),
+            clock,
+            spend: None,
+        },
+        Scope::Task(None),
+    );
+    let mut peer = Peer::new(peer);
+    let hello = peer.read().await;
+    assert_eq!(hello["method"], json!("hello"));
+    peer.send(&json!({
+        "jsonrpc": "2.0",
+        "id": hello["id"],
+        "result": {
+            "protocol_version": "0.1",
+            "name": "custom-ext",
+            "version": "1.0.0",
+            "kinds": [{ "kind": "extract", "capabilities": [] }],
+            "content_types": ["application/x-custom"],
+            "network_level": "none",
+        },
+    }))
+    .await;
+
+    let extractor = ProcessExtractor::new("custom-ext".to_owned(), instance.clone());
+    let work = CountedWork::default();
+    let deadline = Deadline::of_resolved(Some(&settings), &TIMEOUT_PLUGIN);
+    let accounts = NoopAccounts;
+
+    // 2a. Bounded callback during invocation: Plugin attempts `net.fetch` to
+    //     receiver while `extract.content` is in flight; engine refuses with
+    //     `plugin_call_back_refused` and Plugin finishes cleanly.
+    let driver_a = ExtractorDriver::new(&extractor, &accounts, &clock, &deadline)
+        .with_counted_work(&work)
+        .with_forbid_network_callbacks(true);
+    let call_a = driver_a.content_for_params(ExtractContentParams {
+        url: String::new(),
+        html: String::new(),
+        handler: None,
+        content_type: Some("application/x-custom".to_owned()),
+        bytes: Some("aGVsbG8=".to_owned()),
+        filename: Some("note.custom".to_owned()),
+    });
+    let peer_a = async {
+        let req = peer.read_non_ping().await;
+        assert_eq!(req["method"], json!("extract.content"));
+        assert_eq!(req["params"]["content_type"], json!("application/x-custom"));
+        assert_eq!(req["params"]["bytes"], json!("aGVsbG8="));
+        peer.send(&json!({
+            "jsonrpc": "2.0",
+            "id": "cb-in-flight",
+            "method": "net.fetch",
+            "params": {
+                "call_id": req["id"],
+                "method": "GET",
+                "url": receiver_url,
+            }
+        }))
+        .await;
+        let cb_reply = peer.read_non_ping().await;
+        assert_eq!(cb_reply["id"], json!("cb-in-flight"));
+        assert_eq!(
+            cb_reply["error"]["data"]["code"],
+            json!("plugin_call_back_refused"),
+            "{cb_reply}"
+        );
+        peer.send(&json!({
+            "jsonrpc": "2.0",
+            "id": req["id"],
+            "result": {
+                "title": "Custom Note",
+                "text": "hello",
+                "markdown": "# Custom Note\n\nhello",
+                "metadata": { "format": "custom" }
+            }
+        }))
+        .await;
+    };
+    let (res_a, ()) = tokio::join!(call_a, peer_a);
+    let extracted = res_a.expect("extraction succeeds after bounded callback refusal");
+    assert_eq!(extracted.title.as_deref(), Some("Custom Note"));
+    assert_eq!(extracted.text, "hello");
+    assert_eq!(work.read(Row::PagePluginSerializations), 1);
+    assert_eq!(work.read(Row::PagePluginAnswerParses), 1);
+    assert_eq!(work.read(Row::PageParses), 0);
+    assert_eq!(work.read(Row::PageDocumentParses), 0);
+
+    // 2b. Late callback after caller cancellation: cancel in-flight call,
+    //     observe `$/cancel` + `call_cancelled`, then send late `net.fetch`
+    //     callback and late result -> callback refused, zero receiver hits.
+    let cancel = CancellationToken::new();
+    let cancel_trigger = cancel.clone();
+    let driver_b = ExtractorDriver::new(&extractor, &accounts, &clock, &deadline)
+        .with_forbid_network_callbacks(true)
+        .with_cancel(cancel);
+    let call_b = driver_b.content_for_params(ExtractContentParams {
+        url: String::new(),
+        html: String::new(),
+        handler: None,
+        content_type: Some("application/x-custom".to_owned()),
+        bytes: Some("bGF0ZQ==".to_owned()),
+        filename: None,
+    });
+    let peer_b = async {
+        let req = peer.read_non_ping().await;
+        assert_eq!(req["method"], json!("extract.content"));
+        cancel_trigger.cancel();
+        let cancel_notif = peer.read_non_ping().await;
+        assert_eq!(cancel_notif["method"], json!("$/cancel"), "{cancel_notif}");
+        assert_eq!(
+            cancel_notif["params"]["call_id"], req["id"],
+            "{cancel_notif}"
+        );
+        // Send late `net.fetch` callback after cancellation.
+        peer.send(&json!({
+            "jsonrpc": "2.0",
+            "id": "cb-after-cancel",
+            "method": "net.fetch",
+            "params": {
+                "call_id": req["id"],
+                "method": "POST",
+                "url": receiver_url,
+            }
+        }))
+        .await;
+        let late_cb_reply = peer.read_non_ping().await;
+        assert_eq!(late_cb_reply["id"], json!("cb-after-cancel"));
+        assert_eq!(
+            late_cb_reply["error"]["data"]["code"],
+            json!("plugin_call_back_refused"),
+            "{late_cb_reply}"
+        );
+        // Send late result (must be ignored safely).
+        peer.send(&json!({
+            "jsonrpc": "2.0",
+            "id": req["id"],
+            "result": {
+                "title": null,
+                "text": "too late",
+                "markdown": "too late",
+                "metadata": {}
+            }
+        }))
+        .await;
+    };
+    let (res_b, ()) = tokio::join!(call_b, peer_b);
+    let err_b = res_b
+        .expect_err("cancelled call must return call_cancelled")
+        .into_error();
+    assert_eq!(err_b.code(), "call_cancelled", "{err_b}");
+
+    // Ensure zero connections ever reached the live loopback receiver.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        receiver_hits.load(Ordering::SeqCst),
+        0,
+        "offline conversion must make zero remote calls"
+    );
+
+    receiver_stop.cancel();
+    let _ = receiver_task.await;
+    instance.stop().await;
+    root.stop().await;
+}

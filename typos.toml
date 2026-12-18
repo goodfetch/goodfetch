@@ -86,3 +86,7 @@ extend-ignore-re = [
   "(?i)\\bimmortalis\\b",
   "\\bDecodeParms\\b",
 ]
+
+# Open Packaging Format (EPUB `.opf` package manifest, spec #4859).
+[default.extend-words]
+opf = "opf"

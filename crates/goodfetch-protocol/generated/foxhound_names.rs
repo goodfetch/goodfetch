@@ -190,6 +190,8 @@ pub const SETTINGS: &[&str] = &[
     "crawl.continuous.retention",
     "crawl.domain_keys",
     "crawl.domain_order",
+    "crawl.feed_dataset",
+    "crawl.feed_node_selector",
     "crawl.forwarding.max_report_domain_bytes",
     "crawl.handle_statuses",
     "crawl.handler.concurrency",

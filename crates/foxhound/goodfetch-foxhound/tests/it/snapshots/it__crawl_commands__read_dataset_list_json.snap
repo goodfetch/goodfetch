@@ -1342,8 +1342,7 @@ exit: 0
           },
           {
             "required": [
-              "text_status",
-              "pages"
+              "text_status"
             ]
           }
         ],

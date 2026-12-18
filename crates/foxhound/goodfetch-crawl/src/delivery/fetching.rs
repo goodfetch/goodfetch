@@ -343,6 +343,9 @@ pub(super) struct Fetching<'a> {
     pub(super) run_kept_responses: KeptResponsesConfig,
     /// Compiled kept-response config per Label overriding the Run's (ADR 0110).
     pub(super) label_kept_responses: BTreeMap<String, KeptResponsesConfig>,
+    /// Live crawl handle and row source for feed staging when `dataset.records`
+    /// is enabled (`None` when records are off, #4857).
+    pub(super) feed_staging: Option<(crate::serving::Crawls, crate::feed_staging::FeedRowSource)>,
 }
 
 /// The readers of the untouched page a Run's documents are read by (ADR
@@ -442,12 +445,23 @@ impl Untouched {
 
 impl Fetching<'_> {
     /// What an attempt that hands `hand_over` over is handled with: the
-    /// crawl's code-free handling, if any, and its Hooks in code.
-    pub(super) fn handling(&self, hand_over: std::sync::Arc<HandOver>) -> Handling {
+    /// crawl's code-free handling, if any, its Hooks in code, and its Label's
+    /// feed staging config when `crawl.feed_dataset` is configured.
+    pub(super) fn handling(&self, label: &str, hand_over: std::sync::Arc<HandOver>) -> Handling {
+        let feed_staging = self.feed_staging.as_ref().and_then(|(crawls, source)| {
+            self.labels
+                .feed_staging(label)
+                .map(|target| attempt::AttemptFeedStaging {
+                    target: target.clone(),
+                    crawls: crawls.clone(),
+                    source: std::sync::Arc::clone(source),
+                })
+        });
         Handling {
             hand_over,
             code_free: self.code_free.clone(),
             hooks: std::sync::Arc::clone(&self.hooks),
+            feed_staging,
         }
     }
 

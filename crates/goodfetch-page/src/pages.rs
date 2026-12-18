@@ -3851,14 +3851,19 @@ impl Pages {
         let (_, session) = self.sessions.own_settings(&page.session)?;
         let resolved = page.run.identity.settings().map(RunSettings::resolved);
         let label = page.driver.value().extractor();
-        let (plugin, read_request, raw) = plugin_extractor::chosen(
-            request,
-            resolve.as_ref(),
-            selection.as_ref(),
-            resolved,
-            (&session, label),
-            &page.settings,
-        )?;
+        let (plugin, read_request, raw) = plugin_extractor::chosen_for_html(
+            &page.run,
+            plugin_extractor::HtmlPluginChoice {
+                asked: request,
+                resolve: resolve.as_ref(),
+                selection: selection.as_ref(),
+                resolved,
+                session: &session,
+                label,
+                page: &page.settings,
+            },
+        )
+        .await?;
         let extractor = extractor::chosen(resolved, (&session, label), &page.settings);
         let measure = page
             .run

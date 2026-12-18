@@ -5,14 +5,22 @@
 //! and zero implicit persistence.
 
 use data_encoding::BASE64;
+use goodfetch_engine::plugin_convert::{OfflineConvertRequest, try_convert_with_plugin};
+use goodfetch_engine::plugin_kinds::content_type_extractor::{
+    is_html_content_type, settings_has_configured_plugins,
+};
 use goodfetch_engine::{CallContext, CallError, Contribution, Handler};
-use goodfetch_extractor::{ConvertError, ConvertInput, convert_bytes};
+use goodfetch_extractor::{
+    ConvertError, ConvertInput, classify_convert_content_type, convert_bytes,
+    is_builtin_document_content_type,
+};
 use goodfetch_protocol::connection::{CancelledBy, cancelled_call};
 use goodfetch_protocol::convert::{
     CONVERT_ENCODING_UNRESOLVED, CONVERT_FORMAT_UNSUPPORTED, CONVERT_INPUT_INVALID,
     ConvertEncodingUnresolvedDetails, ConvertFormatUnsupportedDetails, ConvertInputInvalidDetails,
-    ConvertInvalidReason, ConvertParams, ConvertResult, DOCUMENT_CONVERT,
+    ConvertInvalidReason, ConvertParams, ConvertResult, ConvertUnsupportedReason, DOCUMENT_CONVERT,
 };
+use goodfetch_protocol::page::PASSAGE_INVALID;
 use goodfetch_protocol::response_limits::{
     DEFAULT_MAX_BODY_SIZE, LimitSetting, NETWORK_MAX_BODY_SIZE, RESPONSE_LIMIT_EXCEEDED,
     ResponseLimitExceededDetails,
@@ -31,16 +39,114 @@ async fn handle(params: ConvertParams, context: &CallContext) -> Result<ConvertR
         return Err(cancelled());
     }
 
-    let configured_limit = context
-        .engine()
-        .settings()
-        .snapshot()
-        .await
-        .resolved()
-        .map_or(DEFAULT_MAX_BODY_SIZE, |resolved| {
-            resolved.get::<u64>(&NETWORK_MAX_BODY_SIZE)
-        });
+    let snapshot = context.engine().settings().snapshot().await;
+    let resolved = snapshot.resolved().ok();
+    let configured_limit = resolved.map_or(DEFAULT_MAX_BODY_SIZE, |resolved| {
+        resolved.get::<u64>(&NETWORK_MAX_BODY_SIZE)
+    });
+    let (decoded, decoded_len, effective_limit) = decode_bounded_bytes(&params, configured_limit)?;
 
+    if context.is_cancelled() {
+        return Err(cancelled());
+    }
+
+    let plugins_configured = settings_has_configured_plugins(resolved);
+    if params.extractor.is_some() || plugins_configured {
+        let (essence, _) = classify_convert_content_type(
+            params.content_type.as_deref(),
+            &decoded,
+            params.filename.as_deref(),
+        );
+        let is_builtin =
+            is_html_content_type(&essence) || is_builtin_document_content_type(&essence);
+        if let Some(result) = try_convert_with_plugin(
+            context,
+            resolved,
+            OfflineConvertRequest {
+                essence: &essence,
+                is_builtin,
+                base64_bytes: &params.bytes,
+                raw_bytes_length: decoded_len,
+                params: &params,
+            },
+        )
+        .await?
+        {
+            return Ok(result);
+        }
+    }
+
+    let work = context.engine().counted_work().clone();
+    let work_for_task = work.clone();
+    let base_url_for_err = params.base_url.clone();
+    let content_type_for_task = params.content_type.clone();
+    let filename_for_task = params.filename.clone();
+    let encoding_for_task = params.encoding.clone();
+    let base_url_for_task = params.base_url.clone();
+    let formats_for_task = params.formats;
+    let fields_for_task = params.fields.clone();
+    let outcome = context
+        .engine()
+        .tasks()
+        .analysis(&work, move || {
+            let input = ConvertInput {
+                bytes: &decoded,
+                content_type: content_type_for_task.as_deref(),
+                filename: filename_for_task.as_deref(),
+                encoding: encoding_for_task.as_deref(),
+                base_url: base_url_for_task.as_deref(),
+                formats: formats_for_task,
+                fields: &fields_for_task,
+                max_bytes: effective_limit,
+            };
+            convert_bytes(&input, &work_for_task)
+        })
+        .await;
+
+    if context.is_cancelled() {
+        return Err(cancelled());
+    }
+
+    match outcome {
+        Ok(result) => Ok(result),
+        Err(
+            err @ ConvertError::Unsupported {
+                content_type: Some(_),
+                reason: ConvertUnsupportedReason::UnsupportedContentType,
+                ..
+            },
+        ) if params.extractor.is_none() && !plugins_configured => {
+            if let ConvertError::Unsupported {
+                content_type: Some(ref essence),
+                ..
+            } = err
+                && let Some(result) = try_convert_with_plugin(
+                    context,
+                    resolved,
+                    OfflineConvertRequest {
+                        essence,
+                        is_builtin: false,
+                        base64_bytes: &params.bytes,
+                        raw_bytes_length: decoded_len,
+                        params: &params,
+                    },
+                )
+                .await?
+            {
+                return Ok(result);
+            }
+            Err(map_convert_error(err, base_url_for_err.as_deref()))
+        }
+        Err(err) => Err(map_convert_error(err, base_url_for_err.as_deref())),
+    }
+}
+
+/// Validates `max_bytes` and decodes `params.bytes` without allocating past
+/// the effective byte cap.
+fn decode_bounded_bytes(
+    params: &ConvertParams,
+    configured_limit: u64,
+) -> Result<(Vec<u8>, u64, u64), CallError> {
     let effective_limit = match params.max_bytes {
         Some(0) => {
             return Err(CallError::new(
@@ -92,36 +198,7 @@ async fn handle(params: ConvertParams, context: &CallContext) -> Result<ConvertR
         ));
     }
 
-    if context.is_cancelled() {
-        return Err(cancelled());
-    }
-
-    let work = context.engine().counted_work().clone();
-    let work_for_task = work.clone();
-    let base_url_for_err = params.base_url.clone();
-    let outcome = context
-        .engine()
-        .tasks()
-        .analysis(&work, move || {
-            let input = ConvertInput {
-                bytes: &decoded,
-                content_type: params.content_type.as_deref(),
-                filename: params.filename.as_deref(),
-                encoding: params.encoding.as_deref(),
-                base_url: params.base_url.as_deref(),
-                formats: params.formats,
-                fields: &params.fields,
-                max_bytes: effective_limit,
-            };
-            convert_bytes(&input, &work_for_task)
-        })
-        .await;
-
-    if context.is_cancelled() {
-        return Err(cancelled());
-    }
-
-    outcome.map_err(|err| map_convert_error(err, base_url_for_err.as_deref()))
+    Ok((decoded, decoded_len, effective_limit))
 }
 
 /// `CallContext::is_cancelled` tracks the client's `$/cancel` token for this call.
@@ -187,5 +264,8 @@ pub fn map_convert_error(err: ConvertError, base_url: Option<&str>) -> CallError
                 fix,
             },
         ),
+        ConvertError::PassageInvalid(details) => {
+            CallError::new(&PASSAGE_INVALID, details.message.clone(), &details)
+        }
     }
 }

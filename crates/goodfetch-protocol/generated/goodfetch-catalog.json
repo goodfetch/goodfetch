@@ -5801,6 +5801,14 @@
             "null"
           ]
         },
+        "extractor": {
+          "arrived_in": "0.1",
+          "description": "Optional Extractor Plugin name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "fields": {
           "additionalProperties": {
             "type": "string"
@@ -6044,6 +6052,26 @@
         {
           "const": "invalid_base_url",
           "description": "The supplied `base_url` is not a valid absolute URL.",
+          "type": "string"
+        },
+        {
+          "const": "extractor_type_absent",
+          "description": "The selected Extractor Plugin declares no `content_types` in its manifest.",
+          "type": "string"
+        },
+        {
+          "const": "extractor_type_incompatible",
+          "description": "The selected Extractor Plugin does not declare the resolved content type.",
+          "type": "string"
+        },
+        {
+          "const": "extractor_conflict",
+          "description": "Multiple conflicting Extractor readers claim the resolved content type.",
+          "type": "string"
+        },
+        {
+          "const": "extractor_unconfined",
+          "description": "The selected Extractor cannot run under verified confinement (such as a same-name SDK handler).",
           "type": "string"
         }
       ]
@@ -13098,6 +13126,30 @@
         "_meta": {
           "$ref": "#/$defs/RequestMeta",
           "arrived_in": "0.1"
+        },
+        "bytes": {
+          "arrived_in": "0.1",
+          "description": "Base64-encoded raw bytes when extracting a non-HTML content type or\nconverting supplied bytes.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "content_type": {
+          "arrived_in": "0.1",
+          "description": "Resolved MIME content type (`type/subtype`) when selected by content\ntype (ADRs 0033 and 0119; #4860).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "filename": {
+          "arrived_in": "0.1",
+          "description": "Optional filename hint when converting supplied bytes.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "handler": {
           "arrived_in": "0.1",
@@ -53315,6 +53367,54 @@
             "fewest_in_flight",
             "round_robin"
           ]
+        },
+        "weakening": null,
+        "weakens": false
+      },
+      {
+        "arrived_in": "0.1",
+        "authority": "every",
+        "clearable": true,
+        "default": null,
+        "deprecated": null,
+        "description": "The declared Dataset into which a crawl's Label stages one Record per logical CSV/TSV row or selected XML feed node for responses whose media type is a selected feed type: unset (`null`) by default, staging nothing. Never names `pages`, preserving the ordinary URL-keyed `pages` Dataset and parent observation. Each staged Record carries `parent_url`, `source_order`, `occurrence_index`, `fields`, and (for XML) `node_path`, committing atomically with its attempt.",
+        "fixed_for_run": false,
+        "name": "crawl.feed_dataset",
+        "product": "foxhound",
+        "products": [
+          "foxhound"
+        ],
+        "scopes": [
+          "connection",
+          "run",
+          "label"
+        ],
+        "value": {
+          "type": "string"
+        },
+        "weakening": null,
+        "weakens": false
+      },
+      {
+        "arrived_in": "0.1",
+        "authority": "every",
+        "clearable": true,
+        "default": null,
+        "deprecated": null,
+        "description": "Optional XML element name (such as `item`) or root-to-node path (such as `/catalog/products/product`) selecting which XML nodes stage Records into `crawl.feed_dataset`: unset (`null`) by default for automatic feed-item detection.",
+        "fixed_for_run": false,
+        "name": "crawl.feed_node_selector",
+        "product": "foxhound",
+        "products": [
+          "foxhound"
+        ],
+        "scopes": [
+          "connection",
+          "run",
+          "label"
+        ],
+        "value": {
+          "type": "string"
         },
         "weakening": null,
         "weakens": false

@@ -61,13 +61,14 @@ pub use passages::{
     CanonicalExtraction, DocumentPage, PASSAGE_RULES_VERSION, PageByteSpan, canonical_from_pages,
     extract_passages, extract_passages_with_selection, extraction_identity,
     links::number_markdown_links,
-    resolve_in_canonical,
+    reader_extraction_identity, resolve_in_canonical,
     selection::{ESTIMATE_TOKEN_COUNTER, EXACT_TOKEN_COUNTER, count_tokens},
     source_sha256,
 };
 pub use pdf::{
-    PDF_CONTENT_TYPE, ParsedPdf, parse_pdf_document, pdf_convert_result, pdf_page_formats,
-    validate_pdf_convert_formats, validate_pdf_page_formats,
+    PDF_CONTENT_TYPE, PDF_EXTRACTOR_NAME, PDF_EXTRACTOR_VERSION, ParsedPdf, parse_pdf_document,
+    pdf_convert_result, pdf_extraction_identity, pdf_page_formats, pdf_page_formats_with_options,
+    resolve_pdf_passage, validate_pdf_convert_formats, validate_pdf_page_formats,
 };
 pub use plan::{Demand, Plan, Product, Reader};
 pub use signature::{page_signature, page_signature_of};

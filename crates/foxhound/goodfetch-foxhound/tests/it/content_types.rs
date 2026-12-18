@@ -16,11 +16,27 @@
 
 use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::thread;
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "loopback PDF fixture listens and counts hits outside the engine (ADR 0060)"
+)]
+use std::net::{TcpListener, TcpStream};
+#[expect(
+    clippy::disallowed_types,
+    reason = "loopback PDF fixture counts HTTP requests outside the engine (ADR 0060)"
+)]
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 use goodfetch_test_client::Attached;
 use goodfetch_test_support::ToolStatus;
 use goodfetch_test_support::{ProvingGround, TestEnv};
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 
 use crate::fetch_tiers::{engine, provenance, settings};
 use crate::frontier::{Inside, crawl_declaring};
@@ -90,6 +106,17 @@ fn bytes(proving_ground: &ProvingGround, url: &str) -> Vec<u8> {
         .position(|window| window == b"\r\n\r\n")
         .unwrap();
     response.split_off(at + 4)
+}
+
+/// Lowercase hex SHA-256 of `bytes`.
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
 }
 
 /// The bytes of the body `handle` names, read from its file.
@@ -230,6 +257,31 @@ fn an_accepted_pdf_reaches_its_handler_with_its_bytes_and_no_document(#[case] ti
                     }
                 }),
             );
+            let selected = inside.call(
+                "page.formats",
+                &json!({
+                    "page_id": handle["page_id"],
+                    "formats": {
+                        "passages": true
+                    },
+                    "selection": {
+                        "query": "survey",
+                        "rank": "keyword",
+                        "max_tokens": 64,
+                        "token_count": "exact",
+                        "numbered_links": false
+                    }
+                }),
+            );
+            let citation = selected["result"]["passages"]["passages"][0]["citation"].clone();
+            let resolved = inside.call(
+                "page.formats",
+                &json!({
+                    "page_id": handle["page_id"],
+                    "formats": {},
+                    "resolve": citation
+                }),
+            );
             let incompatible = inside.call(
                 "page.formats",
                 &json!({
@@ -255,15 +307,28 @@ fn an_accepted_pdf_reaches_its_handler_with_its_bytes_and_no_document(#[case] ti
                 "locator.wait_for",
                 &json!({ "locator": { "page_id": handle["page_id"], "selector": "body" } }),
             );
+            let closed = inside.call("page.close", &json!({ "page_id": handle["page_id"] }));
+            let after_close = inside.call(
+                "page.formats",
+                &json!({
+                    "page_id": handle["page_id"],
+                    "formats": {},
+                    "resolve": citation
+                }),
+            );
             seen.push((
                 handle["tier"].clone(),
                 response,
                 read,
                 formats,
+                selected,
+                resolved,
                 incompatible,
                 ocr,
                 content,
                 waited,
+                closed,
+                after_close,
             ));
             json!({ "result": {} })
         },
@@ -276,8 +341,22 @@ fn an_accepted_pdf_reaches_its_handler_with_its_bytes_and_no_document(#[case] ti
         ended["/files/report.pdf"],
         json!(["succeeded", null, null, 1])
     );
-    let [(tier_seen, response, read, formats, incompatible, ocr, content, waited)] =
-        seen.as_slice()
+    let [
+        (
+            tier_seen,
+            response,
+            read,
+            formats,
+            selected,
+            resolved,
+            incompatible,
+            ocr,
+            content,
+            waited,
+            closed,
+            after_close,
+        ),
+    ] = seen.as_slice()
     else {
         panic!("one handler run: {seen:?}");
     };
@@ -288,13 +367,15 @@ fn an_accepted_pdf_reaches_its_handler_with_its_bytes_and_no_document(#[case] ti
         (&json!(200), &json!("application/pdf")),
         "{response}"
     );
-    assert_eq!(
-        body(&read["result"]),
-        bytes(&proving_ground, &url),
-        "{read}"
-    );
+    let raw_bytes = body(&read["result"]);
+    assert_eq!(raw_bytes, bytes(&proving_ground, &url), "{read}");
+    let expected_sha = sha256_hex(&raw_bytes);
     let result = &formats["result"];
     assert_eq!(result["text_status"], "present", "{formats}");
+    assert!(
+        result.get("passages").is_none() && result.get("resolved").is_none(),
+        "plain PDF output must add no passage fingerprint: {formats}"
+    );
     assert!(
         result["text"]
             .as_str()
@@ -323,6 +404,31 @@ fn an_accepted_pdf_reaches_its_handler_with_its_bytes_and_no_document(#[case] ti
     assert!(
         !pages[0]["layout"].as_array().unwrap().is_empty(),
         "opt-in layout blocks present: {formats}"
+    );
+    let passages = &selected["result"]["passages"];
+    assert_eq!(passages["source_sha256"], expected_sha, "{selected}");
+    assert_eq!(
+        passages["extraction"]["extractor"], "pdf_reader",
+        "{selected}"
+    );
+    assert_eq!(passages["budget"]["max_tokens"], 64, "{selected}");
+    assert_eq!(passages["budget"]["used"]["mode"], "exact", "{selected}");
+    assert_ne!(
+        passages["chunks"].as_array().unwrap().as_slice(),
+        &[] as &[Value],
+        "{selected}"
+    );
+    let first_passage = &passages["passages"][0];
+    assert_eq!(first_passage["page"], 1, "{selected}");
+    let resolved_passage = &resolved["result"]["resolved"];
+    assert_eq!(resolved_passage["page"], 1, "{resolved}");
+    assert_eq!(
+        resolved_passage["source_sha256"], expected_sha,
+        "{resolved}"
+    );
+    assert_eq!(
+        resolved_passage["excerpt"], first_passage["excerpt"],
+        "{resolved}"
     );
     assert_eq!(
         (
@@ -358,6 +464,11 @@ fn an_accepted_pdf_reaches_its_handler_with_its_bytes_and_no_document(#[case] ti
             "{answered}"
         );
     }
+    assert!(closed.get("result").is_some(), "{closed}");
+    assert_eq!(
+        after_close["error"]["data"]["code"], "closed",
+        "page.close must invalidate PDF page.formats on tier `{tier}`: {after_close}"
+    );
     let escalated: Vec<Value> = provenance(&env, &run_id, "fetch_tier")
         .into_iter()
         .filter(|entry| entry["tier"] == "browser" && entry["chosen"] != "forced")
@@ -402,14 +513,18 @@ fn wildcard_content_types_keep_pdf_bytes_but_refuse_page_formats(
                 "page.formats",
                 &json!({ "page_id": handle["page_id"], "formats": { "markdown": true } }),
             );
-            seen.push((read, formats));
+            let passages = inside.call(
+                "page.formats",
+                &json!({ "page_id": handle["page_id"], "formats": { "passages": true } }),
+            );
+            seen.push((read, formats, passages));
             json!({ "result": {} })
         },
     );
     assert!(engine.finished());
 
     assert_eq!(finished["result"]["lifecycle"], "finished", "{finished}");
-    let [(read, formats)] = seen.as_slice() else {
+    let [(read, formats, passages)] = seen.as_slice() else {
         panic!("one handler run: {seen:?}");
     };
     assert_eq!(
@@ -417,16 +532,20 @@ fn wildcard_content_types_keep_pdf_bytes_but_refuse_page_formats(
         bytes(&proving_ground, &url),
         "{read}"
     );
-    let data = &formats["error"]["data"];
-    assert_eq!(
-        (&data["code"], &data["content_type"], &data["call"]),
-        (
-            &json!("response_not_document"),
-            &json!("application/pdf"),
-            &json!("page.formats"),
-        ),
-        "{formats}"
-    );
+    let assert_refused = |refused: &Value| {
+        let data = &refused["error"]["data"];
+        assert_eq!(
+            (&data["code"], &data["content_type"], &data["call"]),
+            (
+                &json!("response_not_document"),
+                &json!("application/pdf"),
+                &json!("page.formats"),
+            ),
+            "{refused}"
+        );
+    };
+    assert_refused(formats);
+    assert_refused(passages);
 }
 
 /// A handler's own `goto` to a PDF is not judged by `crawl.content_types`:
@@ -663,4 +782,662 @@ fn provenance_names_each_documents_encoding_and_where_it_came_from() {
         .map(|entry| json!([entry["tier"], entry["encoding"], entry["encoding_source"]]))
         .collect();
     assert_eq!(set, vec![json!(["http", "Shift_JIS", "setting"])]);
+}
+
+#[derive(Clone, Copy)]
+enum PdfPageSpec<'a> {
+    Text(&'a str),
+    Scanned,
+    Blank,
+}
+
+struct PdfPageEntry {
+    page_id: usize,
+    stream: Option<(usize, Vec<u8>)>,
+}
+
+/// Builds a minimal valid PDF 1.4 document with exact `xref` offsets.
+fn build_synthetic_pdf(pages: &[PdfPageSpec<'_>], title: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut offsets: Vec<usize> = Vec::new();
+    let push_obj = |out: &mut Vec<u8>, offsets: &mut Vec<usize>, id: usize, body: &[u8]| {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\nendobj\n");
+    };
+
+    out.extend_from_slice(b"%PDF-1.4\n");
+
+    let mut next_id = 7usize;
+    let mut page_entries = Vec::with_capacity(pages.len());
+    for spec in pages {
+        let stream = match *spec {
+            PdfPageSpec::Text(ops) => {
+                let sid = next_id;
+                next_id += 1;
+                Some((sid, ops.as_bytes().to_vec()))
+            }
+            PdfPageSpec::Scanned => {
+                let sid = next_id;
+                next_id += 1;
+                Some((sid, b"q 200 0 0 200 72 500 cm /Im1 Do Q".to_vec()))
+            }
+            PdfPageSpec::Blank => None,
+        };
+        let page_id = next_id;
+        next_id += 1;
+        page_entries.push(PdfPageEntry { page_id, stream });
+    }
+
+    let kids = page_entries
+        .iter()
+        .map(|entry| format!("{} 0 R", entry.page_id))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    push_obj(
+        &mut out,
+        &mut offsets,
+        1,
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+    );
+    push_obj(
+        &mut out,
+        &mut offsets,
+        2,
+        format!("<< /Type /Pages /Kids [ {kids} ] /Count {} >>", pages.len()).as_bytes(),
+    );
+    push_obj(
+        &mut out,
+        &mut offsets,
+        3,
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+    );
+    let mut img = b"<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 4 >>\nstream\n".to_vec();
+    img.extend_from_slice(&[0xFF, 0x00, 0x00, 0xFF]);
+    img.extend_from_slice(b"\nendstream");
+    push_obj(&mut out, &mut offsets, 4, &img);
+    push_obj(
+        &mut out,
+        &mut offsets,
+        5,
+        b"<< /Font << /F1 3 0 R >> /XObject << /Im1 4 0 R >> >>",
+    );
+    push_obj(
+        &mut out,
+        &mut offsets,
+        6,
+        format!("<< /Title ({title}) /Author (Audit Team) >>").as_bytes(),
+    );
+
+    for entry in &page_entries {
+        if let Some((sid, data)) = &entry.stream {
+            let mut s = format!("<< /Length {} >>\nstream\n", data.len()).into_bytes();
+            s.extend_from_slice(data);
+            s.extend_from_slice(b"\nendstream");
+            push_obj(&mut out, &mut offsets, *sid, &s);
+            let page_dict = format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources 5 0 R /Contents {sid} 0 R >>"
+            );
+            push_obj(&mut out, &mut offsets, entry.page_id, page_dict.as_bytes());
+        } else {
+            let page_dict =
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources 5 0 R >>";
+            push_obj(&mut out, &mut offsets, entry.page_id, page_dict);
+        }
+    }
+
+    let xref_offset = out.len();
+    let total_objs = offsets.len() + 1;
+    out.extend_from_slice(format!("xref\n0 {total_objs}\n0000000000 65535 f \n").as_bytes());
+    for offset in offsets {
+        out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {total_objs} /Root 1 0 R /Info 6 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n"
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+/// Seven-page PDF with identical accented (`résumé`, `WinAnsi` `\351`) passages
+/// on pages 2 and 7 around a scanned page 3 and blank pages 4..=6.
+fn seven_page_pdf_fixture(title: &str) -> Vec<u8> {
+    let page1 = concat!(
+        "BT /F1 20 Tf 72 720 Td (Quarterly Report) Tj ET\n",
+        "BT /F1 12 Tf 72 680 Td (See [Docs]\\(https://example.test/a\\) for notes.) Tj ET\n",
+    );
+    let repeated = concat!(
+        "BT /F1 16 Tf 72 720 Td (Findings) Tj ET\n",
+        "BT /F1 12 Tf 72 680 Td (Repeated r\\351sum\\351 observation holds steady.) Tj ET\n",
+    );
+    build_synthetic_pdf(
+        &[
+            PdfPageSpec::Text(page1),
+            PdfPageSpec::Text(repeated),
+            PdfPageSpec::Scanned,
+            PdfPageSpec::Blank,
+            PdfPageSpec::Blank,
+            PdfPageSpec::Blank,
+            PdfPageSpec::Text(repeated),
+        ],
+        title,
+    )
+}
+
+/// Minimal loopback HTTP/1.1 fixture serving versioned PDFs and a 403 endpoint
+/// while counting every HTTP request per path to prove zero hidden fetches.
+#[expect(
+    clippy::disallowed_types,
+    reason = "loopback PDF fixture listens outside the engine (ADR 0060)"
+)]
+struct PdfFixtureSite {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    v1_hits: Arc<AtomicUsize>,
+    v2_hits: Arc<AtomicUsize>,
+    protected_hits: Arc<AtomicUsize>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "loopback PDF fixture reads/writes raw TcpStream outside the engine (ADR 0060)"
+)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "loopback PDF fixture runs on its own OS thread outside the engine (ADR 0060)"
+)]
+impl PdfFixtureSite {
+    fn start(v1: Vec<u8>, v2: Vec<u8>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback PDF fixture");
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let v1_hits = Arc::new(AtomicUsize::new(0));
+        let v2_hits = Arc::new(AtomicUsize::new(0));
+        let protected_hits = Arc::new(AtomicUsize::new(0));
+
+        let stop_loop = Arc::clone(&stop);
+        let v1_count = Arc::clone(&v1_hits);
+        let v2_count = Arc::clone(&v2_hits);
+        let prot_count = Arc::clone(&protected_hits);
+
+        let thread = thread::spawn(move || {
+            for incoming in listener.incoming() {
+                if stop_loop.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(mut stream) = incoming else {
+                    break;
+                };
+                let mut buf = [0_u8; 4096];
+                let Ok(n) = stream.read(&mut buf) else {
+                    continue;
+                };
+                if n == 0 {
+                    continue;
+                }
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let path = head
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                match path {
+                    "/v1.pdf" => {
+                        v1_count.fetch_add(1, Ordering::AcqRel);
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            v1.len()
+                        );
+                        let _ = stream.write_all(&v1);
+                    }
+                    "/v2.pdf" => {
+                        v2_count.fetch_add(1, Ordering::AcqRel);
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            v2.len()
+                        );
+                        let _ = stream.write_all(&v2);
+                    }
+                    "/protected.pdf" => {
+                        prot_count.fetch_add(1, Ordering::AcqRel);
+                        let body = b"forbidden";
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(body);
+                    }
+                    _ => {
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                    }
+                }
+            }
+        });
+
+        Self {
+            addr,
+            stop,
+            v1_hits,
+            v2_hits,
+            protected_hits,
+            thread: Some(thread),
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://pdf-passages.test:{}{path}", self.addr.port())
+    }
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "loopback PDF fixture wakes its accept loop on drop (ADR 0060)"
+)]
+impl Drop for PdfFixtureSite {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// End-to-end Foxhound PDF passage provenance (`#4865` / spec `#4757`):
+/// distinguishes identical accented (`résumé`) passages on pages 2 and 7 across
+/// an unavailable scanned page 3 without shifting page numbers, verifies plain
+/// output emits no fingerprint, rejects swapped page / unavailable-crossing /
+/// bisected-`é` / changed-extractor / mismatched-excerpt / changed-source with
+/// `passage_invalid`, enforces selection budgeting & link numbering, handles
+/// `$/cancel` cleanly, respects `403` authorization and `page.close`, and never
+/// triggers a hidden HTTP fetch.
+#[test]
+fn pdf_passages_distinguish_repeated_pages_reject_mutations_and_never_fetch() {
+    let env = TestEnv::new();
+    let v1_bytes = seven_page_pdf_fixture("Audit v1");
+    let v2_bytes = seven_page_pdf_fixture("Audit v2");
+    let v1_sha = sha256_hex(&v1_bytes);
+    assert_ne!(v1_sha, sha256_hex(&v2_bytes));
+
+    let site = PdfFixtureSite::start(v1_bytes, v2_bytes);
+    let mut engine = crate::attached(&env);
+    let run_id = "pdf-passages-4865";
+    let settings = json!({
+        "fetch": { "tier": "http" },
+        "network": { "resolve": { "pdf-passages.test": ["127.0.0.1"] } },
+        "egress": { "private_ranges": ["pdf-passages.test"] },
+        "politeness": { "domain": { "delay": 0 } },
+        "site_preferences": { "respect_robots_txt": false },
+    });
+    let labels = json!({
+        "pdf": { "settings": { "crawl": { "content_types": ["application/pdf"] } } }
+    });
+    let seeds = vec![
+        json!({ "url": site.url("/v1.pdf"), "label": "pdf" }),
+        json!({ "url": site.url("/v2.pdf"), "label": "pdf" }),
+        json!({ "url": site.url("/protected.pdf"), "label": "pdf" }),
+    ];
+
+    let mut handled_paths = Vec::new();
+    let mut v1_cite_p7: Option<Value> = None;
+    let mut v2_changed_err: Option<Value> = None;
+
+    let finished = crawl_declaring(
+        &mut engine,
+        run_id,
+        &seeds,
+        &labels,
+        &settings,
+        &mut |inside: &mut Inside<'_>, handle: &Value| {
+            let url = handle["crawl_request"]["url"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            let page_id = handle["page_id"].clone();
+
+            if url.ends_with("/v1.pdf") {
+                handled_paths.push("/v1.pdf");
+
+                // 1. Plain output has no passage fingerprint.
+                let plain = inside.call(
+                    "page.formats",
+                    &json!({ "page_id": page_id, "formats": { "markdown": true, "text": true } }),
+                );
+                assert!(plain.get("result").is_some(), "{plain}");
+                assert!(
+                    plain["result"].get("passages").is_none()
+                        && plain["result"].get("resolved").is_none(),
+                    "plain PDF formats must not emit passages or resolved: {plain}"
+                );
+                assert_eq!(site.v1_hits.load(Ordering::Acquire), 1);
+
+                // 2. Repeated passages on pages 2 and 7 across unavailable page 3.
+                let extracted = inside.call(
+                    "page.formats",
+                    &json!({
+                        "page_id": page_id,
+                        "formats": { "markdown": true, "passages": true }
+                    }),
+                );
+                let res = &extracted["result"];
+                let md = res["markdown"].as_str().expect("markdown present");
+                let passages = &res["passages"];
+                assert_eq!(passages["source_sha256"], v1_sha, "{extracted}");
+                assert_eq!(
+                    passages["extraction"]["extractor"], "pdf_reader",
+                    "{extracted}"
+                );
+                let unavail = passages["unavailable_ranges"]
+                    .as_array()
+                    .expect("unavailable_ranges array");
+                assert_eq!(unavail.len(), 1, "{extracted}");
+                assert_eq!(unavail[0]["page"], 3, "{extracted}");
+                assert_eq!(unavail[0]["reason"], "scanned_no_selectable_text");
+
+                let repeated: Vec<&Value> = passages["passages"]
+                    .as_array()
+                    .expect("passages array")
+                    .iter()
+                    .filter(|p| p["excerpt"] == "Repeated résumé observation holds steady.")
+                    .collect();
+                assert_eq!(repeated.len(), 2, "{extracted}");
+                assert_eq!(repeated[0]["page"], 2, "{extracted}");
+                assert_eq!(repeated[1]["page"], 7, "{extracted}");
+                let cite_p2 = repeated[0]["citation"].clone();
+                let cite_p7 = repeated[1]["citation"].clone();
+                assert_ne!(cite_p2["start"], cite_p7["start"]);
+
+                let p2_start = usize::try_from(cite_p2["start"].as_u64().unwrap()).unwrap();
+                let p2_end = usize::try_from(cite_p2["end"].as_u64().unwrap()).unwrap();
+                let p7_start = usize::try_from(cite_p7["start"].as_u64().unwrap()).unwrap();
+                let p7_end = usize::try_from(cite_p7["end"].as_u64().unwrap()).unwrap();
+                assert_eq!(
+                    &md[p2_start..p2_end],
+                    "Repeated résumé observation holds steady."
+                );
+                assert_eq!(
+                    &md[p7_start..p7_end],
+                    "Repeated résumé observation holds steady."
+                );
+
+                // 3. Resolve page 2 and page 7 independently.
+                let res_p2 = inside.call(
+                    "page.formats",
+                    &json!({ "page_id": page_id, "formats": {}, "resolve": cite_p2 }),
+                );
+                assert_eq!(res_p2["result"]["resolved"]["page"], 2, "{res_p2}");
+                assert_eq!(
+                    res_p2["result"]["resolved"]["start"], cite_p2["start"],
+                    "{res_p2}"
+                );
+                let res_p7 = inside.call(
+                    "page.formats",
+                    &json!({ "page_id": page_id, "formats": {}, "resolve": cite_p7 }),
+                );
+                assert_eq!(res_p7["result"]["resolved"]["page"], 7, "{res_p7}");
+                assert_eq!(
+                    res_p7["result"]["resolved"]["start"], cite_p7["start"],
+                    "{res_p7}"
+                );
+
+                // 4. Typed PASSAGE_INVALID rejections.
+                let mut wrong_page = cite_p7.clone();
+                wrong_page["page"] = json!(2);
+                let err = inside.call(
+                    "page.formats",
+                    &json!({ "page_id": page_id, "formats": {}, "resolve": wrong_page }),
+                );
+                assert_eq!(
+                    (
+                        &err["error"]["data"]["code"],
+                        &err["error"]["data"]["reason"]
+                    ),
+                    (&json!("passage_invalid"), &json!("invalid_range")),
+                    "{err}"
+                );
+
+                let crossing = json!({
+                    "source_sha256": v1_sha,
+                    "extraction": passages["extraction"]["id"],
+                    "start": cite_p2["start"],
+                    "end": cite_p7["end"],
+                    "unit": "utf8_bytes",
+                });
+                let err = inside.call(
+                    "page.formats",
+                    &json!({ "page_id": page_id, "formats": {}, "resolve": crossing }),
+                );
+                assert_eq!(
+                    (
+                        &err["error"]["data"]["code"],
+                        &err["error"]["data"]["reason"]
+                    ),
+                    (&json!("passage_invalid"), &json!("unavailable_content")),
+                    "{err}"
+                );
+
+                let accent_offset = "Repeated résumé observation holds steady."
+                    .find('é')
+                    .expect("accented é present");
+                let mut bisected = cite_p7.clone();
+                bisected["start"] =
+                    json!(cite_p7["start"].as_u64().unwrap() + accent_offset as u64 + 1);
+                bisected["excerpt"] = Value::Null;
+                let err = inside.call(
+                    "page.formats",
+                    &json!({ "page_id": page_id, "formats": {}, "resolve": bisected }),
+                );
+                assert_eq!(
+                    (
+                        &err["error"]["data"]["code"],
+                        &err["error"]["data"]["reason"]
+                    ),
+                    (&json!("passage_invalid"), &json!("invalid_range")),
+                    "{err}"
+                );
+
+                let mut wrong_extractor = cite_p7.clone();
+                wrong_extractor["extraction"] =
+                    json!("dom_smoothie@1|main|retry|rules:1|clean:none");
+                let err = inside.call(
+                    "page.formats",
+                    &json!({ "page_id": page_id, "formats": {}, "resolve": wrong_extractor }),
+                );
+                assert_eq!(
+                    (
+                        &err["error"]["data"]["code"],
+                        &err["error"]["data"]["reason"]
+                    ),
+                    (&json!("passage_invalid"), &json!("extraction_mismatch")),
+                    "{err}"
+                );
+
+                let mut wrong_excerpt = cite_p7.clone();
+                wrong_excerpt["excerpt"] = json!("Different text");
+                let err = inside.call(
+                    "page.formats",
+                    &json!({ "page_id": page_id, "formats": {}, "resolve": wrong_excerpt }),
+                );
+                assert_eq!(
+                    (
+                        &err["error"]["data"]["code"],
+                        &err["error"]["data"]["reason"]
+                    ),
+                    (&json!("passage_invalid"), &json!("excerpt_mismatch")),
+                    "{err}"
+                );
+
+                // 5. Selection budgeting + numbered_links preserves canonical citations.
+                let budgeted = inside.call(
+                    "page.formats",
+                    &json!({
+                        "page_id": page_id,
+                        "formats": {
+                            "markdown": { "content": "full", "numbered_links": true },
+                            "passages": true
+                        },
+                        "selection": {
+                            "query": "résumé",
+                            "rank": "keyword",
+                            "max_tokens": 40,
+                            "token_count": "estimate",
+                            "numbered_links": true
+                        }
+                    }),
+                );
+                assert!(
+                    budgeted["result"]["markdown"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains("[1]: https://example.test/a"),
+                    "{budgeted}"
+                );
+                let budget = &budgeted["result"]["passages"]["budget"];
+                assert_eq!(budget["used"]["mode"], "estimate", "{budgeted}");
+                assert!(
+                    budget["used"]["tokens"].as_u64().unwrap() <= 40,
+                    "{budgeted}"
+                );
+                let chunk_cite =
+                    budgeted["result"]["passages"]["chunks"][0]["citations"][0].clone();
+                let chunk_resolved = inside.call(
+                    "page.formats",
+                    &json!({ "page_id": page_id, "formats": {}, "resolve": chunk_cite }),
+                );
+                assert!(chunk_resolved.get("result").is_some(), "{chunk_resolved}");
+
+                // 6. $/cancel on page.formats settles cleanly without breaking the page.
+                inside.engine().send(&json!({
+                    "jsonrpc": "2.0",
+                    "id": "cancel-pdf-formats",
+                    "method": "page.formats",
+                    "params": { "page_id": page_id, "formats": {}, "resolve": cite_p7 },
+                }));
+                inside.engine().send(&json!({
+                    "jsonrpc": "2.0",
+                    "method": "$/cancel",
+                    "params": { "id": "cancel-pdf-formats" },
+                }));
+                let cancelled_reply = inside.engine().next().expect("reply to cancelled formats");
+                assert_eq!(
+                    cancelled_reply["id"], "cancel-pdf-formats",
+                    "{cancelled_reply}"
+                );
+                assert!(
+                    cancelled_reply.get("result").is_some()
+                        || cancelled_reply["error"]["data"]["code"] == "call_cancelled",
+                    "unexpected $/cancel outcome: {cancelled_reply}"
+                );
+
+                // 7. page.close invalidates access without a hidden HTTP fetch.
+                let closed = inside.call("page.close", &json!({ "page_id": page_id }));
+                assert!(closed.get("result").is_some(), "{closed}");
+                let after_close = inside.call(
+                    "page.formats",
+                    &json!({ "page_id": page_id, "formats": {}, "resolve": cite_p7 }),
+                );
+                assert!(after_close.get("error").is_some(), "{after_close}");
+                assert_eq!(site.v1_hits.load(Ordering::Acquire), 1);
+
+                v1_cite_p7 = Some(cite_p7);
+            } else if url.ends_with("/v2.pdf") {
+                handled_paths.push("/v2.pdf");
+                let cite_from_v1 = v1_cite_p7
+                    .as_ref()
+                    .expect("v1 handled before v2 with concurrency=1");
+                let err = inside.call(
+                    "page.formats",
+                    &json!({ "page_id": page_id, "formats": {}, "resolve": cite_from_v1 }),
+                );
+                v2_changed_err = Some(err);
+            } else {
+                handled_paths.push("/unexpected");
+            }
+
+            json!({ "result": {} })
+        },
+    );
+    let ended = ended(&mut engine, run_id);
+    assert!(engine.finished());
+
+    assert_eq!(finished["result"]["lifecycle"], "finished", "{finished}");
+    assert_eq!(handled_paths, vec!["/v1.pdf", "/v2.pdf"]);
+    assert_eq!(ended["/v1.pdf"], json!(["succeeded", null, null, 1]));
+    assert_eq!(ended["/v2.pdf"], json!(["succeeded", null, null, 1]));
+    assert_ne!(ended["/protected.pdf"][0], json!("succeeded"), "{ended:?}");
+
+    let changed = v2_changed_err.expect("v2 source_changed error captured");
+    assert_eq!(
+        (
+            &changed["error"]["data"]["code"],
+            &changed["error"]["data"]["reason"],
+        ),
+        (&json!("passage_invalid"), &json!("source_changed")),
+        "{changed}"
+    );
+
+    // Every endpoint fetched exactly once: zero hidden fetches on resolve, rejections, close, or 403.
+    assert_eq!(site.v1_hits.load(Ordering::Acquire), 1);
+    assert_eq!(site.v2_hits.load(Ordering::Acquire), 1);
+    assert_eq!(site.protected_hits.load(Ordering::Acquire), 1);
+}
+
+/// Code-free `crawl.read` with `formats: { passages: true }` against an
+/// explicitly selected `application/pdf` passes `pages` Dataset schema
+/// validation without fabricating `main_content` (`#4865`).
+#[test]
+fn code_free_crawl_read_extracts_pdf_passages_against_pages_schema() {
+    let env = TestEnv::new();
+    let v1_bytes = seven_page_pdf_fixture("Code-free passages");
+    let v1_sha = sha256_hex(&v1_bytes);
+    let site = PdfFixtureSite::start(v1_bytes.clone(), v1_bytes);
+    let mut engine = crate::attached(&env);
+
+    let reply = engine.call(
+        "read-pdf-passages",
+        "crawl.read",
+        &json!({
+            "run_id": "pdf-read-passages-4865",
+            "url": site.url("/v1.pdf"),
+            "formats": { "passages": true },
+            "settings": {
+                "fetch": { "tier": "http" },
+                "crawl": { "content_types": ["application/pdf"] },
+                "network": { "resolve": { "pdf-passages.test": ["127.0.0.1"] } },
+                "egress": { "private_ranges": ["pdf-passages.test"] },
+                "politeness": { "domain": { "delay": 0 } },
+                "site_preferences": { "respect_robots_txt": false },
+            }
+        }),
+        &mut |handle| panic!("crawl.read must not dispatch handler calls: {handle}"),
+    );
+    assert!(reply.get("error").is_none(), "{reply}");
+    let passages = &reply["result"]["passages"];
+    assert_eq!(passages["source_sha256"], v1_sha, "{reply}");
+    assert_eq!(passages["extraction"]["extractor"], "pdf_reader", "{reply}");
+    let items = passages["passages"].as_array().expect("passages array");
+    assert!(
+        items
+            .iter()
+            .any(|p| p["page"] == 2 && p["excerpt"] == "Repeated résumé observation holds steady."),
+        "{reply}"
+    );
+    assert!(
+        items
+            .iter()
+            .any(|p| p["page"] == 7 && p["excerpt"] == "Repeated résumé observation holds steady."),
+        "{reply}"
+    );
+    assert_eq!(site.v1_hits.load(Ordering::Acquire), 1);
 }

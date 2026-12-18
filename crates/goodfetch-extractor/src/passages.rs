@@ -119,6 +119,19 @@ pub fn extraction_identity(
     }
 }
 
+/// Builds the canonical [`ExtractionIdentity`] for a non-HTML file reader
+/// (such as Goodfetch's offline PDF reader, `#4865`) that extracts full
+/// paginated Markdown without HTML readability or cosmetic Clean-up rules.
+#[must_use]
+pub fn reader_extraction_identity(name: &'static str, version: &'static str) -> ExtractionIdentity {
+    extraction_identity(
+        ExtractorIdentity::borrowed(name, version, "none"),
+        MarkdownContent::Full,
+        None,
+        MainContentSource::Full,
+    )
+}
+
 /// Parses the [`MarkdownContent`] slice encoded in an [`ExtractionIdentity::id`].
 #[must_use]
 pub fn content_from_extraction_id(extraction_id: &str) -> Option<MarkdownContent> {
@@ -167,10 +180,6 @@ pub fn canonical_from_pages(pages: &[DocumentPage<'_>]) -> CanonicalExtraction {
             }
         }
     }
-    if !out.is_empty() {
-        out.push('\n');
-    }
-
     CanonicalExtraction {
         markdown: out,
         page_spans,
@@ -298,6 +307,54 @@ pub fn resolve_in_canonical(
             ),
         });
     }
+
+    let (start, end) = validate_citation_range(citation, canonical)?;
+
+    let resolved_page = page_for_range(&canonical.page_spans, start, end);
+    if let Some(expected_page) = citation.page
+        && resolved_page != Some(expected_page)
+    {
+        return Err(PassageInvalidDetails {
+            reason: PassageRejectionReason::InvalidRange,
+            message: format!(
+                "byte range [{start}, {end}) does not lie within cited page {expected_page}"
+            ),
+        });
+    }
+
+    let slice = &canonical.markdown[start..end];
+    if let Some(expected_excerpt) = &citation.excerpt
+        && expected_excerpt != slice
+    {
+        return Err(PassageInvalidDetails {
+            reason: PassageRejectionReason::ExcerptMismatch,
+            message: "resolved slice does not match citation excerpt".to_owned(),
+        });
+    }
+
+    let heading_path = heading_path_at(
+        &canonical.markdown,
+        start,
+        &canonical.page_spans,
+        &canonical.unavailable_ranges,
+    );
+
+    Ok(ResolvedPassage {
+        source_sha256: actual_source_sha256.to_owned(),
+        extraction: actual_extraction,
+        heading_path,
+        page: resolved_page,
+        unit: RangeUnit::Utf8Bytes,
+        start: citation.start,
+        end: citation.end,
+        excerpt: slice.to_owned(),
+    })
+}
+
+fn validate_citation_range(
+    citation: &PassageRef,
+    canonical: &CanonicalExtraction,
+) -> Result<(usize, usize), PassageInvalidDetails> {
     if citation.unit != RangeUnit::Utf8Bytes {
         return Err(PassageInvalidDetails {
             reason: PassageRejectionReason::InvalidRange,
@@ -305,7 +362,34 @@ pub fn resolve_in_canonical(
         });
     }
 
+    if let Some(expected_page) = citation.page
+        && !canonical
+            .page_spans
+            .iter()
+            .any(|span| span.page == expected_page)
+        && let Some(unavail) = canonical
+            .unavailable_ranges
+            .iter()
+            .find(|unavail| unavail.page == Some(expected_page))
+    {
+        return Err(PassageInvalidDetails {
+            reason: PassageRejectionReason::UnavailableContent,
+            message: format!(
+                "cited page {expected_page} has unavailable content ({})",
+                unavail.reason
+            ),
+        });
+    }
+
     let len = canonical.markdown.len();
+    if len == 0
+        && let Some(unavail) = canonical.unavailable_ranges.first()
+    {
+        return Err(PassageInvalidDetails {
+            reason: PassageRejectionReason::UnavailableContent,
+            message: format!("document has only unavailable content ({})", unavail.reason),
+        });
+    }
     let start = usize::try_from(citation.start).map_err(|_| PassageInvalidDetails {
         reason: PassageRejectionReason::InvalidRange,
         message: "start byte offset overflows platform usize".to_owned(),
@@ -342,40 +426,7 @@ pub fn resolve_in_canonical(
         });
     }
 
-    let resolved_page = page_for_range(&canonical.page_spans, start, end);
-    if let Some(expected_page) = citation.page
-        && resolved_page != Some(expected_page)
-    {
-        return Err(PassageInvalidDetails {
-            reason: PassageRejectionReason::InvalidRange,
-            message: format!(
-                "byte range [{start}, {end}) does not lie within cited page {expected_page}"
-            ),
-        });
-    }
-
-    let slice = &canonical.markdown[start..end];
-    if let Some(expected_excerpt) = &citation.excerpt
-        && expected_excerpt != slice
-    {
-        return Err(PassageInvalidDetails {
-            reason: PassageRejectionReason::ExcerptMismatch,
-            message: "resolved slice does not match citation excerpt".to_owned(),
-        });
-    }
-
-    let heading_path = heading_path_at(&canonical.markdown, start, &canonical.unavailable_ranges);
-
-    Ok(ResolvedPassage {
-        source_sha256: actual_source_sha256.to_owned(),
-        extraction: actual_extraction,
-        heading_path,
-        page: resolved_page,
-        unit: RangeUnit::Utf8Bytes,
-        start: citation.start,
-        end: citation.end,
-        excerpt: slice.to_owned(),
-    })
+    Ok((start, end))
 }
 
 /// Returns the 1-based page number if `[start, end)` lies completely within one
@@ -457,33 +508,47 @@ pub(crate) fn is_bare_blockquote_line(line: &str) -> bool {
     saw_gt
 }
 /// Computes the active heading hierarchy at `offset` in canonical `markdown`,
-/// ignoring lines covered by non-empty unavailable ranges.
+/// ignoring lines covered by non-empty unavailable ranges and terminating
+/// unclosed code fences at page or unavailable boundaries.
 fn heading_path_at(
     markdown: &str,
     offset: usize,
+    page_spans: &[PageByteSpan],
     unavailable_ranges: &[UnavailableRange],
 ) -> Vec<String> {
     let mut stack: Vec<(u8, String)> = Vec::new();
-    let mut active_fence: Option<(char, usize)> = None;
+    let mut active_fence: Option<(char, usize, Option<u32>, usize)> = None;
     let mut pos = 0usize;
 
     while pos < markdown.len() && pos < offset {
         let line_end = next_line_end(markdown, pos);
         let line = strip_line_ending(&markdown[pos..line_end]);
-        if overlaps_non_empty_unavailable(pos, pos + line.len(), unavailable_ranges) {
+        let line_content_end = pos + line.len();
+        if overlaps_non_empty_unavailable(pos, line_content_end, unavailable_ranges) {
+            active_fence = None;
             pos = line_end;
             continue;
         }
 
-        if let Some((fc, fl)) = active_fence {
-            if is_closing_fence(line, fc, fl) {
+        if let Some((fc, fl, fence_page, fence_end)) = active_fence {
+            let cur_page = page_for_range(page_spans, pos, line_content_end);
+            if (!page_spans.is_empty() && cur_page != fence_page)
+                || breaks_for_unavailable(fence_end, line_content_end, unavailable_ranges)
+            {
                 active_fence = None;
+            } else {
+                active_fence = if is_closing_fence(line, fc, fl) {
+                    None
+                } else {
+                    Some((fc, fl, fence_page, line_content_end))
+                };
+                pos = line_end;
+                continue;
             }
-            pos = line_end;
-            continue;
         }
-        if let Some(fence) = opening_fence(line) {
-            active_fence = Some(fence);
+        if let Some((fc, fl)) = opening_fence(line) {
+            let fence_page = page_for_range(page_spans, pos, line_content_end);
+            active_fence = Some((fc, fl, fence_page, line_content_end));
             pos = line_end;
             continue;
         }
@@ -494,6 +559,13 @@ fn heading_path_at(
             stack.push((level, title.to_owned()));
         }
         pos = line_end;
+    }
+
+    if let Some((_, _, fence_page, fence_end)) = active_fence
+        && ((!page_spans.is_empty() && page_for_range(page_spans, offset, offset) != fence_page)
+            || breaks_for_unavailable(fence_end, offset, unavailable_ranges))
+    {
+        active_fence = None;
     }
 
     // When `offset` sits at the start of an ATX heading line (a `PassageKind::Heading`
@@ -544,6 +616,11 @@ pub(crate) fn segment_markdown(
     let mut pending_heading: Option<(usize, usize)> = None;
     let mut pos = 0usize;
     let len = markdown.len();
+    let scanner = BlockScanner {
+        markdown,
+        page_spans,
+        unavailable_ranges,
+    };
 
     while pos < len {
         // Skip blank lines and leading bare blockquote separators between blocks.
@@ -577,10 +654,11 @@ pub(crate) fn segment_markdown(
         let heading_path: Vec<String> = heading_stack.iter().map(|(_, t, _)| t.clone()).collect();
         let heading_lines: Vec<String> = heading_stack.iter().map(|(_, _, l)| l.clone()).collect();
 
-        // Fenced code block: consume atomically through closing fence.
+        // Fenced code block: consume atomically through closing fence, stopping
+        // before crossing a page-span or unavailable-content boundary.
         if let Some((fence_char, fence_len)) = opening_fence(line) {
             let (block_end, next_pos) =
-                consume_code_block(markdown, pos, line_end, line.len(), fence_char, fence_len);
+                scanner.consume_code_block(pos, line_end, line.len(), fence_char, fence_len);
             blocks.push(SegmentedBlock {
                 kind: PassageKind::CodeBlock,
                 start: pos,
@@ -595,15 +673,10 @@ pub(crate) fn segment_markdown(
 
         // GFM table: header row + separator row + contiguous pipe rows.
         if is_table_header_at(markdown, pos, line_end) {
-            let (block_end, next_pos) = consume_lines_while(
-                markdown,
-                pos,
-                line_end,
-                line.len(),
-                page_spans,
-                unavailable_ranges,
-                |cur_line, _, _| cur_line.trim_start().starts_with('|'),
-            );
+            let (block_end, next_pos) =
+                scanner.consume_lines_while(pos, line_end, line.len(), |cur_line, _, _| {
+                    cur_line.trim_start().starts_with('|')
+                });
             blocks.push(SegmentedBlock {
                 kind: PassageKind::Table,
                 start: pos,
@@ -624,19 +697,12 @@ pub(crate) fn segment_markdown(
         } else {
             PassageKind::Paragraph
         };
-        let (block_end, next_pos) = consume_lines_while(
-            markdown,
-            pos,
-            line_end,
-            line.len(),
-            page_spans,
-            unavailable_ranges,
-            |cur_line, cursor, next_end| {
+        let (block_end, next_pos) =
+            scanner.consume_lines_while(pos, line_end, line.len(), |cur_line, cursor, next_end| {
                 parse_atx_heading(cur_line).is_none()
                     && opening_fence(cur_line).is_none()
                     && !is_table_header_at(markdown, cursor, next_end)
-            },
-        );
+            });
         blocks.push(SegmentedBlock {
             kind,
             start: pos,
@@ -655,56 +721,68 @@ pub(crate) fn segment_markdown(
     blocks
 }
 
-fn consume_code_block(
-    markdown: &str,
-    pos: usize,
-    line_end: usize,
-    first_len: usize,
-    fence_char: char,
-    fence_len: usize,
-) -> (usize, usize) {
-    let len = markdown.len();
-    let mut cursor = line_end;
-    let mut block_end = pos + first_len;
-    while cursor < len {
-        let next_end = next_line_end(markdown, cursor);
-        let cur_line = strip_line_ending(&markdown[cursor..next_end]);
-        block_end = cursor + cur_line.len();
-        cursor = next_end;
-        if is_closing_fence(cur_line, fence_char, fence_len) {
-            break;
-        }
-    }
-    (block_end, cursor)
+struct BlockScanner<'a> {
+    markdown: &'a str,
+    page_spans: &'a [PageByteSpan],
+    unavailable_ranges: &'a [UnavailableRange],
 }
 
-fn consume_lines_while(
-    markdown: &str,
-    pos: usize,
-    line_end: usize,
-    first_len: usize,
-    page_spans: &[PageByteSpan],
-    unavailable_ranges: &[UnavailableRange],
-    mut should_continue: impl FnMut(&str, usize, usize) -> bool,
-) -> (usize, usize) {
-    let len = markdown.len();
-    let mut cursor = line_end;
-    let mut block_end = pos + first_len;
-    while cursor < len {
-        let next_end = next_line_end(markdown, cursor);
-        let cur_line = strip_line_ending(&markdown[cursor..next_end]);
-        let cur_end = cursor + cur_line.len();
-        if cur_line.trim().is_empty()
-            || breaks_for_unavailable(block_end, cur_end, unavailable_ranges)
-            || breaks_for_page(pos, block_end, cursor, cur_end, page_spans)
-            || !should_continue(cur_line, cursor, next_end)
-        {
-            break;
+impl BlockScanner<'_> {
+    fn consume_code_block(
+        &self,
+        pos: usize,
+        line_end: usize,
+        first_len: usize,
+        fence_char: char,
+        fence_len: usize,
+    ) -> (usize, usize) {
+        let len = self.markdown.len();
+        let mut cursor = line_end;
+        let mut block_end = pos + first_len;
+        while cursor < len {
+            let next_end = next_line_end(self.markdown, cursor);
+            let cur_line = strip_line_ending(&self.markdown[cursor..next_end]);
+            let cur_end = cursor + cur_line.len();
+            if breaks_for_unavailable(block_end, cur_end, self.unavailable_ranges)
+                || breaks_for_page(pos, block_end, cursor, cur_end, self.page_spans)
+            {
+                break;
+            }
+            block_end = cur_end;
+            cursor = next_end;
+            if is_closing_fence(cur_line, fence_char, fence_len) {
+                break;
+            }
         }
-        block_end = cur_end;
-        cursor = next_end;
+        (block_end, cursor)
     }
-    (block_end, cursor)
+
+    fn consume_lines_while(
+        &self,
+        pos: usize,
+        line_end: usize,
+        first_len: usize,
+        mut should_continue: impl FnMut(&str, usize, usize) -> bool,
+    ) -> (usize, usize) {
+        let len = self.markdown.len();
+        let mut cursor = line_end;
+        let mut block_end = pos + first_len;
+        while cursor < len {
+            let next_end = next_line_end(self.markdown, cursor);
+            let cur_line = strip_line_ending(&self.markdown[cursor..next_end]);
+            let cur_end = cursor + cur_line.len();
+            if cur_line.trim().is_empty()
+                || breaks_for_unavailable(block_end, cur_end, self.unavailable_ranges)
+                || breaks_for_page(pos, block_end, cursor, cur_end, self.page_spans)
+                || !should_continue(cur_line, cursor, next_end)
+            {
+                break;
+            }
+            block_end = cur_end;
+            cursor = next_end;
+        }
+        (block_end, cursor)
+    }
 }
 
 pub(crate) fn strip_line_ending(line: &str) -> &str {

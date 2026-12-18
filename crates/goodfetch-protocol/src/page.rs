@@ -2329,7 +2329,8 @@ pub fn page_formats_schema(request: &FormatsRequest) -> Value {
         || request.markdown.is_some()
         || request.metadata.is_some()
         || request.per_page_markdown.is_some()
-        || request.layout.is_some();
+        || request.layout.is_some()
+        || request.passages.is_some();
     let pdf_compatible = allows_document_fields
         && request.html.is_none()
         && request.links.is_none()
@@ -2337,7 +2338,6 @@ pub fn page_formats_schema(request: &FormatsRequest) -> Value {
         && request.media.is_none()
         && request.tables.is_none()
         && request.contacts.is_none()
-        && request.passages.is_none()
         && request.ocr.is_none();
     let conditional_main_content = request.reads_main_content() && pdf_compatible;
     if request.reads_main_content() && !conditional_main_content {

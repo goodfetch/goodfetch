@@ -401,14 +401,16 @@ jobs:
           shared-key: release-suite-${{ matrix.cell }}-perf-${{ matrix.shard }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
-      # Restored AFTER `Swatinem/rust-cache` so its post-step saves
-      # `target/perf-reference-cache.json` before `rust-cache` cleans `target/`.
-      - name: Cache perf reference measurements
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # Restored separately and saved via `actions/cache/save` under `if: always()`
+      # before `Remove transient perf base and reference artifacts` so reference
+      # measurements survive a later benchmark failure without relying on
+      # `actions/cache`'s deprecated `save-always` input.
+      - name: Restore perf reference measurements
+        id: perf-ref-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/perf-reference-cache.json
           key: perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}-${{ hashFiles('ci/perf-reference.toml') }}
-          save-always: true
       - name: Install Valgrind and gungraun's runner
         run: ci/host/perf-tools.sh
       - name: Build the base's and the commit's benchmarks
@@ -441,6 +443,12 @@ jobs:
           name: junit-release-dispatch-${{ matrix.cell }}-perf-${{ matrix.shard }}
           path: target/junit/
           if-no-files-found: ignore
+      - name: Save perf reference measurements
+        if: always() && steps.perf-ref-cache.outputs.cache-hit != 'true' && hashFiles('target/perf-reference-cache.json') != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/perf-reference-cache.json
+          key: perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}-${{ hashFiles('ci/perf-reference.toml') }}
       - name: Remove transient perf base and reference artifacts before rust-cache saves
         if: always()
         run: rm -rf target/perf-base-tree target/perf-base target/perf-reference target/perf/reference
@@ -706,14 +714,16 @@ jobs:
           shared-key: release-suite-${{ matrix.cell }}-perf-${{ matrix.shard }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
-      # Restored AFTER `Swatinem/rust-cache` so its post-step saves
-      # `target/perf-reference-cache.json` before `rust-cache` cleans `target/`.
-      - name: Cache perf reference measurements
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # Restored separately and saved via `actions/cache/save` under `if: always()`
+      # before `Remove transient perf base and reference artifacts` so reference
+      # measurements survive a later benchmark failure without relying on
+      # `actions/cache`'s deprecated `save-always` input.
+      - name: Restore perf reference measurements
+        id: perf-ref-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/perf-reference-cache.json
           key: perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}-${{ hashFiles('ci/perf-reference.toml') }}
-          save-always: true
       - name: Install Valgrind and gungraun's runner
         run: ci/host/perf-tools.sh
       - name: Build the base's and the commit's benchmarks
@@ -746,6 +756,12 @@ jobs:
           name: junit-release-dispatch-${{ matrix.cell }}-perf-${{ matrix.shard }}
           path: target/junit/
           if-no-files-found: ignore
+      - name: Save perf reference measurements
+        if: always() && steps.perf-ref-cache.outputs.cache-hit != 'true' && hashFiles('target/perf-reference-cache.json') != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/perf-reference-cache.json
+          key: perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}-${{ hashFiles('ci/perf-reference.toml') }}
       - name: Remove transient perf base and reference artifacts before rust-cache saves
         if: always()
         run: rm -rf target/perf-base-tree target/perf-base target/perf-reference target/perf/reference

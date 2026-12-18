@@ -1679,7 +1679,7 @@ fn benchmark_answered(
             };
             (json!({ "outerHTML": outer_html }), Vec::new())
         }
-        "Network.getCookies" => (json!({ "cookies": [] }), Vec::new()),
+        "Network.getCookies" | "Storage.getCookies" => (json!({ "cookies": [] }), Vec::new()),
         "Network.getResponseBody" => (
             json!({ "body": SERIALIZED, "base64Encoded": false }),
             Vec::new(),

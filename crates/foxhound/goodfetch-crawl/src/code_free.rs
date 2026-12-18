@@ -47,6 +47,7 @@ use goodfetch_protocol::foxhound::crawl::{
 };
 use goodfetch_protocol::foxhound::dataset::{DatasetDeclaration, RecordData};
 use goodfetch_protocol::foxhound::declaration::{CrawlDeclaration, FollowRule};
+use goodfetch_protocol::foxhound::fetch::RESPONSE_NOT_DOCUMENT;
 use goodfetch_protocol::foxhound::frontier::CrawlRequestEnqueueLinksParams;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::read::{FieldLocator, PageField};
@@ -709,19 +710,22 @@ impl CodeFree {
         let extraction = &handling.extraction;
         let request_id = &params.crawl_request.id;
         let read = if self.keeps_records {
-            let formats = self
-                .tiers
-                .formats(page_id, extraction.formats)
-                .await
-                .ok_or_else(|| {
-                    CallError::new(
+            let formats = match self.tiers.formats(page_id, extraction.formats).await {
+                Some(Ok(formats)) => formats,
+                Some(Err(error)) if error.code() == RESPONSE_NOT_DOCUMENT.name => {
+                    return Ok(CrawlRequestHandled::default());
+                }
+                Some(Err(error)) => return Err(error),
+                None => {
+                    return Err(CallError::new(
                         &CLOSED,
                         format!(
                             "No tier serves the page of crawl request `{request_id}`, so its formats were not read."
                         ),
                         &(),
-                    )
-                })??;
+                    ));
+                }
+            };
             let (values, read) = self
                 .fields(
                     page_id,
@@ -735,7 +739,11 @@ impl CodeFree {
             None
         };
         if let Some(scope) = &handling.scope {
-            self.follow(params, page_id, scope).await?;
+            match self.follow(params, page_id, scope).await {
+                Ok(()) => {}
+                Err(error) if error.code() == RESPONSE_NOT_DOCUMENT.name => {}
+                Err(error) => return Err(error),
+            }
         }
         let status = params.response.as_ref().map(|response| response.status);
         let Some((formats, values, read)) = read else {

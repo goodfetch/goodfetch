@@ -49,6 +49,16 @@ const SETTING_VALUE_TYPES: &[(&str, &str)] = &[
     ("SchedulePauseTimeout", "schedule.pause_timeout"),
 ];
 
+/// Protocol-defined scalar limit constants re-exported from `goodfetch-protocol`
+/// (not JSON Schema `$defs` types in `foxhound.json`).
+const PROTOCOL_CONSTANTS: &[&str] = &[
+    "BATCH_APPEND_MAX_BYTES",
+    "BATCH_APPEND_MAX_INPUTS",
+    "BATCH_DEFAULT_MAX_BYTES",
+    "BATCH_DEFAULT_PAGE_LIMIT",
+    "BATCH_MAX_PAGE_LIMIT",
+];
+
 /// The crate's own folder.
 fn crate_folder() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -98,7 +108,7 @@ fn the_sdk_re_exports_the_client_crates_values_and_foxhounds_protocol_items() {
             .find(|&&(type_name, _)| type_name == name)
             .is_some_and(|&(_, setting)| settings.contains(setting));
         assert!(
-            definitions.contains_key(name) || in_settings,
+            definitions.contains_key(name) || in_settings || PROTOCOL_CONSTANTS.contains(&name),
             "{path} is not in Foxhound's catalog"
         );
     }

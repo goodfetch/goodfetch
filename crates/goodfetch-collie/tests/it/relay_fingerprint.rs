@@ -52,9 +52,15 @@ fn secure(proving_ground: &ProvingGround, host: &str, path: &str) -> String {
     format!("https://{host}:{}{path}", proving_ground.address().port())
 }
 
-/// The pinned build's executable in the test's Browser cache.
+/// The pinned build's executable (or opt-in distribution Chromium link) in the
+/// test's Browser cache.
 fn pinned_executable(cache: &Path) -> PathBuf {
-    let names = ["chrome", "chrome.exe", "Google Chrome for Testing"];
+    let names = [
+        "chrome",
+        "chrome.exe",
+        "Google Chrome for Testing",
+        "chromium",
+    ];
     let mut folders = vec![cache.to_path_buf()];
     while let Some(folder) = folders.pop() {
         for entry in std::fs::read_dir(&folder).unwrap().flatten() {
@@ -69,7 +75,14 @@ fn pinned_executable(cache: &Path) -> PathBuf {
             }
         }
     }
-    panic!("no pinned build in {}", cache.display());
+    let fallback = goodfetch_test_support::chrome_headless(cache);
+    if fallback.is_file() {
+        return fallback;
+    }
+    panic!(
+        "no pinned build or distribution Chromium in {}",
+        cache.display()
+    );
 }
 
 /// Loads `url` in the pinned build launched by the test, connecting to the

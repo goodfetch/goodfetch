@@ -55,8 +55,9 @@ pub(crate) use artifact::{FILE, file_digest, tree_digest};
 pub use clean_up::{CleanUp, CleanUpReport, InstalledExecutable, MaxUnusedAge, kept_artifacts};
 pub use copy::{ExecutableCopy, entry_present, hold as hold_copy, place_executable_copy};
 pub use platform::{
-    Arch, BrowserChoice, BrowserSource, CHROME_FOR_TESTING, CHROME_HEADLESS_SHELL, Os,
-    PROVING_GROUND, PROVING_GROUND_SEED, Platform, PlatformNotice, browser_source,
+    Arch, BrowserChoice, BrowserSource, CHROME_FOR_TESTING, CHROME_HEADLESS_SHELL,
+    INSTALLED_BROWSER_LINK, Os, PROVING_GROUND, PROVING_GROUND_SEED, Platform, PlatformNotice,
+    browser_source, installed_browser_candidates,
 };
 pub use runtime::PinnedRuntime;
 

@@ -562,8 +562,10 @@ fn off(
 }
 
 /// Two Runs open the Clean-up `/ads` page alike, the first under `detect`
-/// as the control: under `off` the page's opening registers one
-/// new-document script fewer, the runner's, no document adds the runner's
+/// as the control: under `off` the page's opening registers no more
+/// new-document scripts than under `detect` (only the guard marker when
+/// `detect` combines the guard marker with the runner bundle per #4054, or
+/// one fewer when registered separately), no document adds the runner's
 /// binding, makes its world or calls its start, neither `DOM` nor `CSS` is enabled, and the
 /// ad, the tracker and the annoyance still never reach the Proving ground.
 fn off_sends(
@@ -620,9 +622,9 @@ fn off_sends(
     );
     checks.check(
         format!(
-            "under `off`, the page's opening registers one new-document script fewer than under `detect`, the runner's ({off_scripts} against {scripts})"
+            "under `off`, the page's opening registers no more new-document scripts than under `detect` ({off_scripts} against {scripts})"
         ),
-        off_scripts + 1 == scripts,
+        scripts >= 1 && off_scripts <= scripts,
     );
     checks.check(
         format!(

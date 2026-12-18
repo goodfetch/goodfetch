@@ -219,9 +219,11 @@ impl TestEnv {
         };
         let root = folder.path();
         let home = root.join("home");
+        let browsers = home.join("browsers");
         let crash_dumps = home.join(crash_dumps::FOLDER);
         let user = root.join("user");
         let folders = [
+            ("GOODFETCH_BROWSERS_PATH", browsers),
             ("GOODFETCH_HOME", home.clone()),
             (CRASH_DUMP_VARIABLE, crash_dumps.clone()),
             ("HOME", user.clone()),

@@ -318,6 +318,18 @@ impl Deadlines {
     }
 }
 
+/// Main-world new-document fallback used only when a launched browser refuses
+/// `Browser.setGlobalPrivacyControl` as unsupported (`-32000` / `-32601`,
+/// e.g. distribution Chromium 156): exposes `navigator.globalPrivacyControl`
+/// as `true` to match the `Sec-GPC: 1` extra HTTP header.
+const GPC_FALLBACK_SCRIPT: &str = "(() => {\
+    Object.defineProperty(Navigator.prototype, 'globalPrivacyControl', {\
+        get: () => true,\
+        enumerable: true,\
+        configurable: true,\
+    });\
+})();";
+
 /// The isolated world of the guard and every engine script (ADR 0019).
 pub(crate) const GUARD_WORLD: &str = "goodfetch-guard";
 
@@ -421,6 +433,19 @@ enum BrowserBuild {
     HeadlessShell,
 }
 
+/// How this browser applies Global Privacy Control to prepared pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GpcDelivery {
+    /// Browser handles GPC natively (or GPC is disabled); pages need no extra
+    /// header or init-script override.
+    Native,
+    /// `Browser.setGlobalPrivacyControl` was refused as unsupported
+    /// (`-32000` / `-32601`, e.g. distribution Chromium 156); every prepared
+    /// page applies `Network.setExtraHTTPHeaders` (`Sec-GPC: 1`) plus a
+    /// new-document `navigator.globalPrivacyControl` override.
+    PageFallback,
+}
+
 /// Immutable per-browser state shared by every [`Browser`] handle and
 /// referenced weakly by [`WeakBrowser`].
 pub(crate) struct BrowserShared {
@@ -455,6 +480,8 @@ pub(crate) struct BrowserShared {
     /// Which Chromium build this browser runs: `chrome-headless-shell`
     /// defaults downloads to `deny` with events disabled (#3298).
     build: BrowserBuild,
+    /// How this browser delivers Global Privacy Control to prepared pages.
+    gpc_delivery: GpcDelivery,
     /// Its own state, its owner's: its service workers, its popups, its
     /// hidden pages.
     state: Arc<BrowserState>,
@@ -675,6 +702,7 @@ impl Browser {
             default_context: false,
             local_cdp: false,
             build: BrowserBuild::Full,
+            gpc_delivery: GpcDelivery::Native,
             state: Arc::default(),
             root_fell_behind: CancellationToken::new(),
             deadlines: Arc::new(Deadlines {
@@ -794,6 +822,43 @@ impl Browser {
         Arc::get_mut(&mut self.shared)
             .expect("invariant: browser product is set before the handle is shared")
             .product = Some(product);
+    }
+
+    /// Sets how this browser delivers Global Privacy Control during connect,
+    /// before the browser handle is shared with watchers or pages.
+    fn set_gpc_delivery(&mut self, gpc_delivery: GpcDelivery) {
+        Arc::get_mut(&mut self.shared)
+            .expect("invariant: browser GPC delivery is set before the handle is shared")
+            .gpc_delivery = gpc_delivery;
+    }
+
+    /// Enables Global Privacy Control via `Browser.setGlobalPrivacyControl`,
+    /// returning [`GpcDelivery::Native`] when native CDP GPC succeeded and
+    /// [`GpcDelivery::PageFallback`] when the browser refused the method as
+    /// unsupported (`-32000` / `-32601`, e.g. distribution Chromium 156) so
+    /// pages apply the header + JS fallback instead of failing browser launch.
+    async fn enable_gpc_or_fallback(&self) -> Result<GpcDelivery, CallError> {
+        let call = self.launching();
+        let limit = self.deadlines.command_limit(&call);
+        match self
+            .try_send_within(
+                None,
+                &browser::SetGlobalPrivacyControlParams { gpc: true },
+                limit,
+            )
+            .await
+        {
+            Ok(_) => Ok(GpcDelivery::Native),
+            Err(Failure::Refused { code, .. }) if matches!(code, -32000 | -32601) => {
+                tracing::debug!(
+                    code,
+                    executable = %self.executable,
+                    "Browser.setGlobalPrivacyControl unsupported; falling back to Sec-GPC header and navigator.globalPrivacyControl init script"
+                );
+                Ok(GpcDelivery::PageFallback)
+            }
+            Err(failure) => Err(self.failed(&call, &failure).await),
+        }
     }
 
     /// Sends `params` on `session` within the deadline of `call`; a failure
@@ -2066,6 +2131,30 @@ impl Browser {
             .await?;
         self.finish_emulation(session, emulation_answers, &opening)
             .await?;
+        if self.gpc_delivery == GpcDelivery::PageFallback {
+            let mut headers = network::Headers::new();
+            headers.insert(
+                "Sec-GPC".to_owned(),
+                serde_json::Value::String("1".to_owned()),
+            );
+            self.send(
+                Some(session),
+                &network::SetExtraHTTPHeadersParams { headers },
+                &opening,
+            )
+            .await?;
+            self.send(
+                Some(session),
+                &page::AddScriptToEvaluateOnNewDocumentParams {
+                    source: GPC_FALLBACK_SCRIPT.to_owned(),
+                    world_name: None,
+                    include_command_line_api: None,
+                    run_immediately: Some(true),
+                },
+                &opening,
+            )
+            .await?;
+        }
         Ok(())
     }
 
@@ -2647,6 +2736,7 @@ impl BorrowedBrowser {
             default_context: self.is_borrowed(),
             local_cdp: !self.is_borrowed(),
             build: BrowserBuild::Full,
+            gpc_delivery: GpcDelivery::Native,
             state: Arc::clone(&self.state),
             root_fell_behind: CancellationToken::new(),
             deadlines: Deadlines::of(&self.run.identity),
@@ -3286,6 +3376,7 @@ impl Connect for LocalBrowser {
                     } else {
                         BrowserBuild::Full
                     },
+                    gpc_delivery: GpcDelivery::Native,
                     state: Arc::clone(&self.state),
                     root_fell_behind: CancellationToken::new(),
                     deadlines: Deadlines::of(&self.run.identity),
@@ -3297,13 +3388,8 @@ impl Connect for LocalBrowser {
                     .send(None, &browser::GetVersionParams {}, &browser.launching())
                     .await?;
                 if self.gpc {
-                    browser
-                        .send(
-                            None,
-                            &browser::SetGlobalPrivacyControlParams { gpc: true },
-                            &browser.launching(),
-                        )
-                        .await?;
+                    let gpc_delivery = browser.enable_gpc_or_fallback().await?;
+                    browser.set_gpc_delivery(gpc_delivery);
                 }
                 if launched.headless_shell {
                     browser.set_identity(identity::for_headless_shell(

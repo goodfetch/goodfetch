@@ -62,6 +62,8 @@ pub(crate) struct Declared {
     run_login: Option<SettingLimit>,
     /// Who supplied the Run's `session.pool.sources`, when non-empty.
     run_pool_sources_origin: Option<PooledSourceOrigin>,
+    /// Validated `crawl.feed_dataset` and `crawl.feed_node_selector` targets.
+    feed_staging: crate::feed_staging::FeedStagingConfig,
 }
 
 impl Declared {
@@ -69,19 +71,23 @@ impl Declared {
     ///
     /// # Errors
     ///
-    /// Those of [`LabelSettings::of`] and [`LabelPools::of`].
+    /// Those of [`LabelSettings::of`], [`LabelPools::of`], and feed staging
+    /// setting validation.
     pub(crate) fn of(
         labels: &BTreeMap<String, LabelDeclaration>,
         fragments: Fragments,
         settings: &Resolved,
     ) -> Result<Self, CallError> {
         let (run_sources, run_pool_sources_origin) = run_pool_sources(settings);
+        let feed_staging = crate::feed_staging::FeedStagingConfig::of(labels, settings)?;
+        let stripped = crate::feed_staging::strip_feed_settings(labels);
         Ok(Self {
-            settings: LabelSettings::of(labels)?,
+            settings: LabelSettings::of(stripped.as_ref())?,
             pools: LabelPools::of(labels)?.with_run_sources(run_sources),
             fragments,
             run_login: run_login(settings),
             run_pool_sources_origin,
+            feed_staging,
         })
     }
 
@@ -89,12 +95,36 @@ impl Declared {
     /// Labels no longer read takes, its requests on the Run's pool.
     pub(crate) fn none(settings: &Resolved) -> Self {
         let (run_sources, run_pool_sources_origin) = run_pool_sources(settings);
+        let feed_staging = crate::feed_staging::FeedStagingConfig::of(&BTreeMap::new(), settings)
+            .unwrap_or_default();
         Self {
             pools: LabelPools::default().with_run_sources(run_sources),
             run_login: run_login(settings),
             run_pool_sources_origin,
+            feed_staging,
             ..Self::default()
         }
+    }
+
+    /// The resolved feed staging target for `label`, if any.
+    pub(crate) fn feed_staging(
+        &self,
+        label: &str,
+    ) -> Option<&crate::feed_staging::FeedStagingTarget> {
+        self.feed_staging.target_for(label)
+    }
+
+    /// Ensures every Dataset referenced by `crawl.feed_dataset` at the Run or
+    /// any Label exists in `datasets`.
+    ///
+    /// # Errors
+    ///
+    /// `dataset_unknown` when a configured `crawl.feed_dataset` is not declared.
+    pub(crate) fn validate_feed_datasets(
+        &self,
+        datasets: &goodfetch_dataset::Datasets,
+    ) -> Result<(), CallError> {
+        self.feed_staging.validate_datasets(datasets)
     }
 
     /// Who supplied the Run's `session.pool.sources`, when non-empty.

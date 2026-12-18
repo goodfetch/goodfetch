@@ -130,11 +130,19 @@ fn the_start_declares_page_and_pages_and_refuses_a_dataset_of_its_own() {
         goodfetch_counted_work::CountedWork::default(),
     );
     let refused = goodfetch_test_support::runtime().block_on(async {
-        declare_into(&extraction, &mut labels, &mut datasets, &pages, &work)
-            .await
-            .unwrap();
         declare_into(
             &extraction,
+            &Map::new(),
+            &mut labels,
+            &mut datasets,
+            &pages,
+            &work,
+        )
+        .await
+        .unwrap();
+        declare_into(
+            &extraction,
+            &Map::new(),
             &mut BTreeMap::new(),
             &mut datasets.clone(),
             &pages,
@@ -287,6 +295,7 @@ fn the_start_refuses_a_field_it_cannot_hold_or_read(#[case] fields: Value) {
 
     let refused = goodfetch_test_support::runtime().block_on(declare_into(
         &extraction,
+        &Map::new(),
         &mut BTreeMap::new(),
         &mut Vec::new(),
         &Pages::default(),
@@ -1377,4 +1386,210 @@ fn reserved_hash_top_level_field_and_invalid_xpath_are_refused_before_visit() {
         "{}",
         declared_err.message()
     );
+}
+
+/// A code-free `extraction` crawl allows a user-declared Dataset named by
+/// `crawl.feed_dataset` alongside the auto-declared `pages` Dataset, while
+/// still refusing unrelated Datasets and `"pages"` with `invalid_params` (#4857).
+#[test]
+fn extraction_allows_declared_feed_dataset_and_refuses_unrelated_or_pages() {
+    use goodfetch_protocol::foxhound::dataset::DatasetDeclaration;
+
+    let extraction = extraction(json!({ "formats": { "markdown": true } }));
+    let (pages, work) = (
+        Pages::default(),
+        goodfetch_counted_work::CountedWork::default(),
+    );
+    let feed_settings: Map<String, Value> = json!({ "crawl": { "feed_dataset": "feed_items" } })
+        .as_object()
+        .cloned()
+        .unwrap();
+
+    goodfetch_test_support::runtime().block_on(async {
+        // Allowed: user declares `feed_items` matching `crawl.feed_dataset`.
+        let mut labels = BTreeMap::new();
+        let mut datasets = vec![DatasetDeclaration {
+            name: "feed_items".to_owned(),
+            schema: None,
+            key: Vec::new(),
+        }];
+        let cached = declare_into(
+            &extraction,
+            &feed_settings,
+            &mut labels,
+            &mut datasets,
+            &pages,
+            &work,
+        )
+        .await
+        .unwrap();
+        assert!(
+            cached.is_none(),
+            "extra feed Datasets must be compiled together with `pages` in validate_crawl_config"
+        );
+        let names: Vec<&str> = datasets.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, vec!["feed_items", "pages"]);
+
+        // Refused: unrelated user-declared Dataset.
+        let mut unrelated = vec![DatasetDeclaration {
+            name: "other".to_owned(),
+            schema: None,
+            key: Vec::new(),
+        }];
+        let err = declare_into(
+            &extraction,
+            &feed_settings,
+            &mut BTreeMap::new(),
+            &mut unrelated,
+            &pages,
+            &work,
+        )
+        .await
+        .map(drop)
+        .unwrap_err();
+        assert_eq!(err.code(), "invalid_params");
+
+        // Refused: user explicitly declares `"pages"` even if `crawl.feed_dataset` is set.
+        let mut pages_ds = vec![DatasetDeclaration {
+            name: "pages".to_owned(),
+            schema: None,
+            key: Vec::new(),
+        }];
+        let err = declare_into(
+            &extraction,
+            &feed_settings,
+            &mut BTreeMap::new(),
+            &mut pages_ds,
+            &pages,
+            &work,
+        )
+        .await
+        .map(drop)
+        .unwrap_err();
+        assert_eq!(err.code(), "invalid_params");
+    });
+}
+
+/// End-to-end: code-free `extraction` crawl accepts a user-declared
+/// `crawl.feed_dataset` alongside auto-declared `pages` (refusing unrelated
+/// Datasets and `"pages"`), and a code-free `declaration` crawl with
+/// `crawl.feed_dataset` keeps its extracted Dataset intact while staging 0 feed
+/// rows for `text/html`.
+#[test]
+fn extraction_crawl_with_declared_feed_dataset_keeps_pages_and_stages_zero_rows_for_html() {
+    let env = TestEnv::new();
+    let site = MemorySite::new(|url| match url.path() {
+        "/" => article_page("Feed Ready HTML", "secret-html", None),
+        _ => Page::not_found(),
+    });
+    let (fetch, network) = goodfetch_memory_site::settings(["shop.test"]);
+    let engine = engine_with(site.tiers());
+
+    let (ext_report, decl_report, unrelated_err) = crawl_on(
+        &engine,
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            // 1. `extraction` with user-declared `feed_items` matching `crawl.feed_dataset` starts cleanly.
+            let ext_started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "run_code_free_ext_feed",
+                        "seeds": [{ "url": "https://shop.test/", "label": "page" }],
+                        "datasets": [{ "name": "feed_items" }],
+                        "extraction": { "formats": { "markdown": true }, "follow": "none" },
+                        "settings": {
+                            "fetch": fetch,
+                            "network": network,
+                            "dataset": { "records": false },
+                            "crawl": { "feed_dataset": "feed_items" }
+                        },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            assert!(ext_started.get("result").is_some(), "{ext_started}");
+            let ext_report = client
+                .call(
+                    "run.finish",
+                    json!({ "run_id": "run_code_free_ext_feed" }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+
+            // 2. `extraction` with an unrelated user-declared Dataset is still refused with `invalid_params`.
+            let unrelated_err = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "seeds": [{ "url": "https://shop.test/", "label": "page" }],
+                        "datasets": [{ "name": "unrelated" }],
+                        "extraction": { "formats": { "markdown": true }, "follow": "none" },
+                        "settings": {
+                            "fetch": fetch,
+                            "network": network,
+                            "crawl": { "feed_dataset": "feed_items" }
+                        },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+
+            // 3. `declaration` crawl with `crawl.feed_dataset` commits its HTML page Record and 0 feed rows.
+            let decl_started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "run_code_free_decl_feed",
+                        "seeds": [{ "url": "https://shop.test/", "label": "page" }],
+                        "datasets": [],
+                        "declaration": {
+                            "datasets": [{ "name": "articles" }, { "name": "feed_items" }],
+                            "labels": [{
+                                "name": "page",
+                                "extract": [{
+                                    "dataset": "articles",
+                                    "fields": {
+                                        "secret_note": {
+                                            "locator": { "kind": "xpath", "selector": "//aside[@data-only-record]" }
+                                        }
+                                    }
+                                }]
+                            }]
+                        },
+                        "settings": {
+                            "fetch": fetch,
+                            "network": network,
+                            "crawl": { "feed_dataset": "feed_items" }
+                        },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            assert!(decl_started.get("result").is_some(), "{decl_started}");
+            let decl_report = client
+                .call(
+                    "run.finish",
+                    json!({ "run_id": "run_code_free_decl_feed" }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+
+            (ext_report, decl_report, unrelated_err)
+        },
+    )
+    .0;
+
+    assert_eq!(
+        ext_report["result"]["lifecycle"], "finished",
+        "{ext_report}"
+    );
+    assert_eq!(unrelated_err["error"]["code"], -32602, "{unrelated_err}");
+    assert_eq!(
+        decl_report["result"]["lifecycle"], "finished",
+        "{decl_report}"
+    );
+    let committed = records(&run_file(&env, "run_code_free_decl_feed"));
+    assert_eq!(committed.len(), 1);
+    assert_eq!(committed[0].0, "articles");
 }

@@ -192,7 +192,8 @@ pub(crate) fn check_reopen_settings(
     declared: &BTreeMap<String, goodfetch_protocol::foxhound::crawl::LabelDeclaration>,
     context: Option<&CallContext>,
 ) -> Result<(), CallError> {
-    let label_settings = LabelSettings::of(declared)?;
+    let stripped = crate::feed_staging::strip_feed_settings(declared);
+    let label_settings = LabelSettings::of(stripped.as_ref())?;
     let label_pools = goodfetch_session_pool::LabelPools::of(declared)?;
     check(settings, &label_settings)?;
     check_strict_http_label_sources(settings, &label_pools)?;

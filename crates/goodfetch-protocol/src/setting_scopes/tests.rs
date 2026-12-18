@@ -4,6 +4,7 @@ use super::{LABEL_SETTINGS, of};
 use crate::catalog::SettingScope::{Connection, Label, Page, Run, Session};
 use crate::catalog::{Setting, SettingScope};
 use crate::entries::MODULES;
+use crate::foxhound::crawl::{CRAWL_FEED_DATASET, CRAWL_FEED_NODE_SELECTOR};
 use crate::foxhound::fetch::{FETCH_TIER, FETCH_TIER_RACE, IDENTIFIED_CONTACT};
 use crate::foxhound::session_pool::SESSION_POOL_SOURCES;
 use crate::foxhound::settings::POLITENESS_DOMAIN_CONCURRENCY;
@@ -38,6 +39,8 @@ fn every_setting() -> impl Iterator<Item = &'static Setting> {
 #[case::session_pool_sources_matches_session_source_scopes(&SESSION_POOL_SOURCES, &[Connection, Run, Label])]
 #[case::secret_placeholders_apply_to_a_label_and_a_session(&SECRETS_PLACEHOLDERS, &[Connection, Run, Label, Session])]
 #[case::a_label_forces_its_own_tier(&FETCH_TIER, &[Connection, Run, Label])]
+#[case::a_label_sets_its_feed_dataset(&CRAWL_FEED_DATASET, &[Connection, Run, Label])]
+#[case::a_label_sets_its_feed_node_selector(&CRAWL_FEED_NODE_SELECTOR, &[Connection, Run, Label])]
 #[case::the_tier_race_is_the_runs_alone(&FETCH_TIER_RACE, &[Connection, Run])]
 #[case::politeness_is_the_runs_alone(&POLITENESS_DOMAIN_CONCURRENCY, &[Connection, Run])]
 #[case::a_runs_own_timeout_is_its_argument(&TIMEOUT_RUN, &[Connection])]

@@ -512,6 +512,34 @@ fn build_process_executor(
         subblock: Arc::new(Mutex::new(subblock_session)),
     }))
 }
+const DOCS_SITE_CONSUMERS: [&str; 5] = [
+    "docs-site-axe",
+    "docs-site-links",
+    "t2-suite",
+    "pre-merge",
+    "smoke-journeys",
+];
+
+/// Returns `true` when at least one scheduled docs-site consumer step is active
+/// under `--only` and planned to run (`run`, `part`, or no plan entry marking
+/// it reused/skipped).
+fn needs_docs_site_build(nodes: &[DagNode], only: Option<&str>, plan: Option<&KeyValues>) -> bool {
+    nodes.iter().any(|node| {
+        if !DOCS_SITE_CONSUMERS.contains(&node.name.as_str()) {
+            return false;
+        }
+        if let Some(target) = only
+            && node.name != target
+        {
+            return false;
+        }
+        match plan.and_then(|p| p.optional(&format!("{}.action", node.name))) {
+            Some("run" | "part") | None => true,
+            Some(_) => false,
+        }
+    })
+}
+
 /// CLI entry point for `xtask gate run`: executes a planned or unplanned gate
 /// form through the resource-token step DAG scheduler.
 pub(crate) fn run(arguments: &RunArguments, environment: &Environment) -> Result<ExitCode> {
@@ -589,6 +617,40 @@ pub(crate) fn run(arguments: &RunArguments, environment: &Environment) -> Result
             return Ok(ExitCode::from(1));
         }
     };
+
+    if docs_site_build_reused
+        && !executor
+            .root
+            .join("target/docs-site/build/sitemap.xml")
+            .is_file()
+        && needs_docs_site_build(&nodes, config.only.as_deref(), config.plan.as_ref())
+    {
+        match executor.run_timed(
+            "docs-site-build",
+            None,
+            &["docs-site-build".to_owned()],
+            &[],
+            None,
+        ) {
+            Ok((status, _)) => {
+                if executor.interrupted() {
+                    let sig = executor.stop_signal().unwrap_or(15);
+                    let code = 128i32.saturating_add(sig);
+                    return Ok(ExitCode::from(u8::try_from(code).unwrap_or(143)));
+                }
+                if status != 0 {
+                    output::error(&format!(
+                        "error: pre-materializing reused `docs-site-build` failed with exit status {status}"
+                    ));
+                    return Ok(ExitCode::from(1));
+                }
+            }
+            Err(fatal) => {
+                output::error(&format!("error: {}", fatal.message));
+                return Ok(ExitCode::from(u8::try_from(fatal.exit_code).unwrap_or(1)));
+            }
+        }
+    }
 
     let dyn_exec: Arc<dyn StepExecutor> = Arc::clone(&executor) as Arc<dyn StepExecutor>;
     let summary = match schedule_dag_with_pool(&nodes, &config, &dyn_exec, shared_pool) {

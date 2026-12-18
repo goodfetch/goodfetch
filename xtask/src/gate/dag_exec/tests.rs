@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 
 use super::super::dag::{
-    DagNode, NonRustScope, ResourceDemand, StepAction, StepExecutionRequest, TokenPool,
+    DagNode, KeyValues, NonRustScope, ResourceDemand, StepAction, StepExecutionRequest, TokenPool,
 };
 use super::super::steps::{Form, Kind, Stage};
 use super::super::subblock_key::StressTier;
@@ -18,7 +18,7 @@ use super::args::{
     standard_step_env,
 };
 use super::process::ActiveProcessGroups;
-use super::{ProcessStepExecutor, RunMode, T2SelectionFlags};
+use super::{ProcessStepExecutor, RunMode, T2SelectionFlags, needs_docs_site_build};
 use crate::runners::Runner;
 
 fn write_metadata_dir(
@@ -593,4 +593,67 @@ fn fallback_gate_variable_filter_includes_proptest_cases() {
     assert!(is_fallback_gate_variable("GOODFETCH_FOO"));
     assert!(!is_fallback_gate_variable("GOODFETCH_GATE_RUNTIME_FOO"));
     assert!(!is_fallback_gate_variable("HOME"));
+}
+
+fn stub_dag_node(name: &str) -> DagNode {
+    DagNode {
+        name: name.to_owned(),
+        kind: Kind::Step,
+        stage: Stage::T2Integration,
+        just: vec![name.to_owned()],
+        depends_on: Vec::new(),
+        skip_if_failed: Vec::new(),
+        pre_skipped_reason: None,
+        env_overrides: Vec::new(),
+        junit_path: None,
+        demand: ResourceDemand {
+            cpu_tokens: 1,
+            memory_gib_tokens: 1,
+            exclusive: None,
+        },
+    }
+}
+
+#[test]
+fn needs_docs_site_build_matches_active_docs_consumers_only() {
+    let nodes = vec![
+        stub_dag_node("lint"),
+        stub_dag_node("docs-site-build"),
+        stub_dag_node("docs-site-axe"),
+        stub_dag_node("t2-suite"),
+    ];
+
+    // Active docs-site-axe (run) requires pre-materializing docs-site-build.
+    let plan_axe_runs = KeyValues::parse(
+        "docs-site-build.action=reuse\ndocs-site-axe.action=run\nt2-suite.action=reuse\n",
+    );
+    assert!(needs_docs_site_build(&nodes, None, Some(&plan_axe_runs)));
+    assert!(needs_docs_site_build(
+        &nodes,
+        Some("docs-site-axe"),
+        Some(&plan_axe_runs)
+    ));
+
+    // Active t2-suite (part) requires pre-materializing docs-site-build.
+    let plan_t2_part = KeyValues::parse(
+        "docs-site-build.action=reuse\ndocs-site-axe.action=reuse\nt2-suite.action=part\n",
+    );
+    assert!(needs_docs_site_build(&nodes, None, Some(&plan_t2_part)));
+
+    // `--only lint` does not need docs-site-build even when docs-site-axe would run.
+    assert!(!needs_docs_site_build(
+        &nodes,
+        Some("lint"),
+        Some(&plan_axe_runs)
+    ));
+
+    // All consumers reused/skipped -> no pre-materialization needed.
+    let plan_all_reused = KeyValues::parse(
+        "docs-site-build.action=reuse\ndocs-site-axe.action=reuse\nt2-suite.action=covered\n",
+    );
+    assert!(!needs_docs_site_build(&nodes, None, Some(&plan_all_reused)));
+
+    // Unplanned run (no plan) with consumer present -> true; without consumers -> false.
+    assert!(needs_docs_site_build(&nodes, None, None));
+    assert!(!needs_docs_site_build(&[stub_dag_node("lint")], None, None));
 }

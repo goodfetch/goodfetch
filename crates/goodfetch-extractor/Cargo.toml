@@ -11,8 +11,6 @@ publish.workspace = true
 autobenches = false
 
 [dependencies]
-brotli.workspace = true
-brotli-decompressor.workspace = true
 cfb.workspace = true
 csv.workspace = true
 dom_query.workspace = true

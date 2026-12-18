@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
+use futures_util::FutureExt as _;
 use goodfetch_protocol::browser_cache::{ArtifactId, ArtifactKind, PinnedBy};
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::ProductVersion;
@@ -226,6 +227,7 @@ impl PluginShim {
                             );
                         },
                     )
+                    .boxed()
                     .await
                     .map_err(|error| error.to_call_error())?;
                 let launcher = executable_in_files(

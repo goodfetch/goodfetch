@@ -3577,8 +3577,6 @@ dependencies = [
 name = "goodfetch-extractor"
 version = "0.0.0"
 dependencies = [
- "brotli 9.0.0",
- "brotli-decompressor 6.0.1",
  "cfb",
  "csv",
  "dom_query",

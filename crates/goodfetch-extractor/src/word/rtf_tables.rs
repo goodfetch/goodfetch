@@ -55,6 +55,11 @@ pub(super) fn decode_hex_nibble(byte: u8) -> Result<u8, ConvertError> {
 }
 
 pub(super) fn destination_for_word(word: &[u8]) -> Option<RtfDest> {
+    if matches!(word.strip_prefix(b"header"), Some(b"" | b"l" | b"r" | b"f"))
+        || matches!(word.strip_prefix(b"footer"), Some(b"" | b"l" | b"r" | b"f"))
+    {
+        return Some(RtfDest::Skip);
+    }
     match word {
         b"stylesheet" => Some(RtfDest::Stylesheet),
         b"info" => Some(RtfDest::Info),
@@ -65,14 +70,6 @@ pub(super) fn destination_for_word(word: &[u8]) -> Option<RtfDest> {
         | b"objdata"
         | b"objclass"
         | b"fldinst"
-        | b"header"
-        | b"footer"
-        | b"headerl"
-        | b"headerr"
-        | b"headerf"
-        | b"footerl"
-        | b"footerr"
-        | b"footerf"
         | b"themedata"
         | b"colorschememapping"
         | b"datastore"

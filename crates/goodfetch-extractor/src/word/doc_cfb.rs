@@ -260,15 +260,16 @@ pub(super) fn parse_papx_runs(
     let Some(plcf) = table_stream.get(fc_papx..end) else {
         return Vec::new();
     };
-    let entry_count = ((lcb_papx - 4) / 8).min(MAX_PAPX_FKP_PAGES);
-    let pn_base = (entry_count + 1) * 4;
+    let total_entries = (lcb_papx - 4) / 8;
+    let entry_count = total_entries.min(MAX_PAPX_FKP_PAGES);
+    let page_num_base = (total_entries + 1) * 4;
     let mut runs = Vec::new();
 
     for idx in 0..entry_count {
-        let Ok(pn) = le_u32(plcf, pn_base + idx * 4) else {
+        let Ok(page_num) = le_u32(plcf, page_num_base + idx * 4) else {
             continue;
         };
-        let Some(page_start) = usize::try_from(pn)
+        let Some(page_start) = usize::try_from(page_num)
             .ok()
             .and_then(|p| p.checked_mul(FKP_PAGE_SIZE))
         else {

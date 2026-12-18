@@ -246,8 +246,10 @@ impl RtfParser<'_> {
         self.skip_fallback_chars = 0;
 
         match closed.dest {
-            RtfDest::StyleEntry => self.commit_style_entry(),
-            RtfDest::InfoText(field) => {
+            RtfDest::StyleEntry if self.current_dest() != RtfDest::StyleEntry => {
+                self.commit_style_entry();
+            }
+            RtfDest::InfoText(field) if self.current_dest() != RtfDest::InfoText(field) => {
                 let val = std::mem::take(&mut self.info_scratch);
                 match field {
                     InfoField::Title => self.builder.set_title(&val),
@@ -539,7 +541,8 @@ impl RtfParser<'_> {
                     }
                 }
             }
-            b"pard" if dest == RtfDest::Body => {
+            // RTF `\pard` resets paragraph formatting properties.
+            [b'p', b'a', b'r', b'd'] if dest == RtfDest::Body => {
                 self.flush_raw_bytes()?;
                 self.para_heading = None;
                 self.in_table_para = false;
@@ -575,25 +578,14 @@ impl RtfParser<'_> {
     fn handle_cell(&mut self) -> Result<(), ConvertError> {
         self.flush_raw_bytes()?;
         self.pending_high_surrogate = None;
-        self.total_cells_seen = self.total_cells_seen.saturating_add(1);
-        if self.total_cells_seen > MAX_TOTAL_TABLE_CELLS {
-            return Err(limit_exceeded_error(format!(
-                "RTF table cell count exceeded limit ({MAX_TOTAL_TABLE_CELLS})"
-            )));
-        }
-        let cell = collapsed(&self.para_buf);
-        self.para_buf.clear();
-        self.current_row.push(cell);
-        Ok(())
+        self.push_table_cell()
     }
 
     fn handle_row(&mut self) -> Result<(), ConvertError> {
         self.flush_raw_bytes()?;
         self.pending_high_surrogate = None;
         if !self.para_buf.trim().is_empty() {
-            let cell = collapsed(&self.para_buf);
-            self.para_buf.clear();
-            self.current_row.push(cell);
+            self.push_table_cell()?;
         }
         let row = std::mem::take(&mut self.current_row);
         if !row.is_empty() {
@@ -604,6 +596,19 @@ impl RtfParser<'_> {
             }
         }
         self.row_is_header = false;
+        Ok(())
+    }
+
+    fn push_table_cell(&mut self) -> Result<(), ConvertError> {
+        self.total_cells_seen = self.total_cells_seen.saturating_add(1);
+        if self.total_cells_seen > MAX_TOTAL_TABLE_CELLS {
+            return Err(limit_exceeded_error(format!(
+                "RTF table cell count exceeded limit ({MAX_TOTAL_TABLE_CELLS})"
+            )));
+        }
+        let cell = collapsed(&self.para_buf);
+        self.para_buf.clear();
+        self.current_row.push(cell);
         Ok(())
     }
 
@@ -706,9 +711,7 @@ impl RtfParser<'_> {
     fn flush_remaining_content(&mut self) -> Result<(), ConvertError> {
         if !self.para_buf.trim().is_empty() {
             if self.in_table_para {
-                let cell = collapsed(&self.para_buf);
-                self.para_buf.clear();
-                self.current_row.push(cell);
+                self.push_table_cell()?;
             } else {
                 self.flush_active_table()?;
                 let text = std::mem::take(&mut self.para_buf);

@@ -33,6 +33,29 @@ pub(super) fn default_work() -> CountedWork {
     CountedWork::default()
 }
 
+pub(super) fn build_rho_cycle_cfb() -> Vec<u8> {
+    let mut bad_cfb = vec![0u8; 512 * 5];
+    bad_cfb[0..8].copy_from_slice(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1");
+    bad_cfb[26..28].copy_from_slice(&3u16.to_le_bytes());
+    bad_cfb[28..30].copy_from_slice(&0xFFFEu16.to_le_bytes());
+    bad_cfb[30..32].copy_from_slice(&9u16.to_le_bytes());
+    bad_cfb[32..34].copy_from_slice(&6u16.to_le_bytes());
+    bad_cfb[44..48].copy_from_slice(&1u32.to_le_bytes());
+    bad_cfb[56..60].copy_from_slice(&4096u32.to_le_bytes());
+    bad_cfb[60..64].copy_from_slice(&0xFFFF_FFFEu32.to_le_bytes());
+    bad_cfb[68..72].copy_from_slice(&0xFFFF_FFFEu32.to_le_bytes());
+    bad_cfb[76..80].copy_from_slice(&3u32.to_le_bytes());
+    for i in 1..109 {
+        bad_cfb[76 + i * 4..80 + i * 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    }
+    let fat_off = 4 * 512;
+    bad_cfb[fat_off..fat_off + 4].copy_from_slice(&1u32.to_le_bytes());
+    bad_cfb[fat_off + 4..fat_off + 8].copy_from_slice(&2u32.to_le_bytes());
+    bad_cfb[fat_off + 8..fat_off + 12].copy_from_slice(&1u32.to_le_bytes());
+    bad_cfb[fat_off + 12..fat_off + 16].copy_from_slice(&0xFFFF_FFFDu32.to_le_bytes());
+    bad_cfb
+}
+
 #[test]
 fn word_docx_parses_headings_tables_metadata_footnotes_and_ignores_external_rels() {
     let rels = br#"<?xml version="1.0" encoding="UTF-8"?>
@@ -153,12 +176,8 @@ fn word_docx_parses_headings_tables_metadata_footnotes_and_ignores_external_rels
 
 #[test]
 fn word_docx_decodes_windows1252_xml_declaration() {
-    let mut xml = Vec::from(
-        b"<?xml version=\"1.0\" encoding=\"windows-1252\"?><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p><w:r><w:t>Caf",
-    );
-    xml.push(0xE9);
-    xml.extend_from_slice(b"</w:t></w:r></w:p></w:body></w:document>");
-    let zip_bytes = build_zip(&[("word/document.xml", &xml)]);
+    let xml = b"<?xml version=\"1.0\" encoding=\"windows-1252\"?><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p><w:r><w:t>Caf\xe9</w:t></w:r></w:p></w:body></w:document>";
+    let zip_bytes = build_zip(&[("word/document.xml", xml)]);
 
     let parsed = parse_word_document(
         &zip_bytes,
@@ -276,6 +295,25 @@ fn word_docx_rejects_xxe_path_traversal_zip_bomb_and_encrypted_cfb() {
             ..
         } if detail.contains("encrypted")
     ));
+
+    let rho_cfb = build_rho_cycle_cfb();
+    let err = parse_word_document(
+        &rho_cfb,
+        WordFormat::Docx,
+        ExpansionLimits::default(),
+        None,
+        None,
+        &default_work(),
+    )
+    .expect_err("rho-cycle CFB masquerading as docx must be rejected before cfb::open_with");
+    assert!(matches!(
+        &err,
+        ConvertError::Invalid {
+            reason: ConvertInvalidReason::UnreadableDocument,
+            detail,
+            ..
+        } if detail.contains("cycle")
+    ));
 }
 
 #[test]
@@ -306,6 +344,7 @@ fn word_odt_parses_headings_tables_meta_and_bounds_repeated_cells() {
     <office:text>
       <text:h text:outline-level="1">Introduction</text:h>
       <text:p>Hello<text:s text:c="2"/>world <text:a xlink:href="https://evil.example">link</text:a>.</text:p>
+      <draw:object><text:p>HIDDEN_DRAW_OBJECT</text:p></draw:object>
       <table:table>
         <table:table-header-rows>
           <table:table-row>
@@ -351,6 +390,7 @@ fn word_odt_parses_headings_tables_meta_and_bounds_repeated_cells() {
     );
     assert!(parsed.text.contains("Hello world link."));
     assert!(!parsed.text.contains("alert(1)"));
+    assert!(!parsed.text.contains("HIDDEN_DRAW_OBJECT"));
     assert_eq!(parsed.tables.len(), 1);
     assert_eq!(parsed.tables[0].header_rows, vec![vec!["Col1", "Col2"]]);
     assert_eq!(parsed.tables[0].body_rows, vec![vec!["Alpha", "Beta"]]);
@@ -408,6 +448,54 @@ fn word_odt_rejects_encrypted_manifest_and_xxe() {
         err,
         ConvertError::Invalid {
             reason: ConvertInvalidReason::UnreadableDocument,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn word_odt_rejects_repeated_large_cell_amplification_before_table_flush() {
+    let payload = "X".repeat(1_024);
+    let content = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content
+  xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+  xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+  xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0">
+  <office:body>
+    <office:text>
+      <table:table>
+        <table:table-row>
+          <table:table-cell table:number-columns-repeated="64"><text:p>{payload}</text:p></table:table-cell>
+        </table:table-row>
+      </table:table>
+    </office:text>
+  </office:body>
+</office:document-content>"#
+    );
+    let odt_bytes = build_zip(&[
+        ("mimetype", b"application/vnd.oasis.opendocument.text"),
+        ("content.xml", content.as_bytes()),
+    ]);
+    let tight = ExpansionLimits {
+        max_total_bytes: 16_384,
+        max_member_bytes: 16_384,
+        max_ratio: 0,
+        ..ExpansionLimits::default()
+    };
+    let err = parse_word_document(
+        &odt_bytes,
+        WordFormat::Odt,
+        tight,
+        None,
+        None,
+        &default_work(),
+    )
+    .expect_err("repeated large ODT cell must fail closed before pre-flush amplification");
+    assert!(matches!(
+        err,
+        ConvertError::Invalid {
+            reason: ConvertInvalidReason::LimitExceeded,
             ..
         }
     ));

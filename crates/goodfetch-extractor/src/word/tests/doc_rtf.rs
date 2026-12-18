@@ -3,7 +3,7 @@ use std::io::{Cursor, Write};
 use goodfetch_protocol::convert::ConvertInvalidReason;
 
 use super::super::*;
-use super::default_work;
+use super::{build_rho_cycle_cfb, default_work};
 use crate::bounded_io::ExpansionLimits;
 
 fn build_synthetic_doc(
@@ -43,7 +43,7 @@ fn build_synthetic_doc(
         while !word_doc.len().is_multiple_of(512) {
             word_doc.push(0);
         }
-        let pn = u32::try_from(word_doc.len() / 512).expect("pn fits u32");
+        let page_num = u32::try_from(word_doc.len() / 512).expect("page_num fits u32");
         let mut fkp = vec![0u8; 512];
         let crun = papx_runs.len();
         fkp[511] = u8::try_from(crun).expect("crun fits u8");
@@ -77,7 +77,7 @@ fn build_synthetic_doc(
         let last_fc = papx_runs.last().expect("non-empty").1;
         table_stream.extend_from_slice(&first_fc.to_le_bytes());
         table_stream.extend_from_slice(&last_fc.to_le_bytes());
-        table_stream.extend_from_slice(&pn.to_le_bytes());
+        table_stream.extend_from_slice(&page_num.to_le_bytes());
         lcb_papx = u32::try_from(table_stream.len()).expect("lcb_papx fits u32") - fc_papx;
     }
 
@@ -161,7 +161,7 @@ fn build_synthetic_doc(
 #[test]
 fn word_doc_decodes_piece_table_cp1252_utf16_headings_fields_and_tables() {
     let mut cp1252 = Vec::new();
-    cp1252.extend_from_slice(b"Title Caf\xE9\r");
+    cp1252.extend_from_slice(b"Title Caf\xe9\r");
     let heading_end = 512 + u32::try_from(cp1252.len()).expect("len");
     cp1252.extend_from_slice(b"Body \x80100 \x13HYPERLINK \"http://evil\"\x14SafeLink\x15\r");
 
@@ -252,25 +252,7 @@ fn word_doc_rejects_encrypted_empty_cfb_rho_fat_cycle_and_piece_amplification() 
     ));
 
     // 3. Adversarial CFB with rho-shaped FAT cycle: 0 -> 1 -> 2 -> 1
-    let mut bad_cfb = vec![0u8; 512 * 5];
-    bad_cfb[0..8].copy_from_slice(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1");
-    bad_cfb[26..28].copy_from_slice(&3u16.to_le_bytes());
-    bad_cfb[28..30].copy_from_slice(&0xFFFEu16.to_le_bytes());
-    bad_cfb[30..32].copy_from_slice(&9u16.to_le_bytes());
-    bad_cfb[32..34].copy_from_slice(&6u16.to_le_bytes());
-    bad_cfb[44..48].copy_from_slice(&1u32.to_le_bytes());
-    bad_cfb[56..60].copy_from_slice(&4096u32.to_le_bytes());
-    bad_cfb[60..64].copy_from_slice(&0xFFFF_FFFEu32.to_le_bytes());
-    bad_cfb[68..72].copy_from_slice(&0xFFFF_FFFEu32.to_le_bytes());
-    bad_cfb[76..80].copy_from_slice(&3u32.to_le_bytes());
-    for i in 1..109 {
-        bad_cfb[76 + i * 4..80 + i * 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
-    }
-    let fat_off = 4 * 512;
-    bad_cfb[fat_off..fat_off + 4].copy_from_slice(&1u32.to_le_bytes());
-    bad_cfb[fat_off + 4..fat_off + 8].copy_from_slice(&2u32.to_le_bytes());
-    bad_cfb[fat_off + 8..fat_off + 12].copy_from_slice(&1u32.to_le_bytes());
-    bad_cfb[fat_off + 12..fat_off + 16].copy_from_slice(&0xFFFF_FFFDu32.to_le_bytes());
+    let bad_cfb = build_rho_cycle_cfb();
 
     let err = parse_word_document(
         &bad_cfb,
@@ -356,16 +338,101 @@ fn word_doc_rejects_encrypted_empty_cfb_rho_fat_cycle_and_piece_amplification() 
 }
 
 #[test]
+fn word_doc_caps_cell_mark_spam_and_preserves_empty_middle_cell_with_papx() {
+    // 1. 0x07 cell-mark spam aliased across 2_000 pieces (> MAX_TOTAL_TABLE_CELLS = 500_000)
+    let piece_count = 2_000u32;
+    let mut word_doc = vec![0u8; 1024];
+    word_doc[0..2].copy_from_slice(&0xA5ECu16.to_le_bytes());
+    word_doc[0x0A..0x0C].copy_from_slice(&0x0200u16.to_le_bytes());
+    word_doc[32..34].copy_from_slice(&14u16.to_le_bytes());
+    word_doc[62..64].copy_from_slice(&22u16.to_le_bytes());
+    word_doc[76..80].copy_from_slice(&(piece_count * 512).to_le_bytes());
+    word_doc[152..154].copy_from_slice(&34u16.to_le_bytes());
+    word_doc[512..1024].fill(0x07);
+
+    let mut plc_pcd = Vec::new();
+    for i in 0..=piece_count {
+        plc_pcd.extend_from_slice(&(i * 512).to_le_bytes());
+    }
+    let fc_alias = (512u32 * 2) | 0x4000_0000;
+    for _ in 0..piece_count {
+        plc_pcd.extend_from_slice(&[0, 0]);
+        plc_pcd.extend_from_slice(&fc_alias.to_le_bytes());
+        plc_pcd.extend_from_slice(&[0, 0]);
+    }
+    let mut table_stream = vec![0x02];
+    table_stream.extend_from_slice(&u32::try_from(plc_pcd.len()).expect("len").to_le_bytes());
+    table_stream.extend_from_slice(&plc_pcd);
+    word_doc[154 + 33 * 8..154 + 33 * 8 + 4].copy_from_slice(&0u32.to_le_bytes());
+    word_doc[154 + 33 * 8 + 4..154 + 33 * 8 + 8].copy_from_slice(
+        &u32::try_from(table_stream.len())
+            .expect("len")
+            .to_le_bytes(),
+    );
+
+    let mut spam_buf = Cursor::new(Vec::new());
+    {
+        let mut comp = cfb::CompoundFile::create(&mut spam_buf).expect("create cfb");
+        comp.create_stream("/WordDocument")
+            .expect("wd")
+            .write_all(&word_doc)
+            .expect("w");
+        comp.create_stream("/1Table")
+            .expect("tbl")
+            .write_all(&table_stream)
+            .expect("w");
+    }
+    let limits = ExpansionLimits {
+        max_total_bytes: 8 * 1024 * 1024,
+        max_ratio: 0,
+        ..ExpansionLimits::default()
+    };
+    let err = parse_word_document(
+        spam_buf.get_ref(),
+        WordFormat::Doc,
+        limits,
+        None,
+        None,
+        &default_work(),
+    )
+    .expect_err("0x07 cell-mark spam must hit MAX_TOTAL_TABLE_CELLS");
+    assert!(matches!(
+        &err,
+        ConvertError::Invalid {
+            reason: ConvertInvalidReason::LimitExceeded,
+            detail,
+            ..
+        } if detail.contains("cell count")
+    ));
+
+    // 2. Empty middle cell with PAPX (is_ttp=false) stays in the same row until explicit TTP
+    let row_bytes = b"A\x07\x07C\x07\x07";
+    let papx_runs = [(512u32, 517u32, 0u16, false), (517u32, 518u32, 0u16, true)];
+    let doc_bytes = build_synthetic_doc(0x0200, row_bytes, "", &papx_runs, None);
+    let parsed = parse_word_document(
+        &doc_bytes,
+        WordFormat::Doc,
+        ExpansionLimits::default(),
+        None,
+        None,
+        &default_work(),
+    )
+    .expect("parse doc with empty middle cell");
+    assert_eq!(parsed.tables.len(), 1);
+    assert_eq!(parsed.tables[0].body_rows, vec![vec!["A", "", "C"]]);
+}
+
+#[test]
 fn word_rtf_parses_headings_unicode_bin_skip_codepages_and_tables() {
     let rtf = concat!(
         r"{\rtf1\ansi\ansicpg1252\uc1",
         r"{\fonttbl{\f0 Arial;}}",
         r"{\stylesheet{\s1 Heading 1;}{\s2 Heading 2;}}",
-        r"{\info{\title RTF Overview}{\author Alan Turing}}",
+        r"{\info{\title {\b RTF} Overview}{\author Alan Turing}}",
         r"{\*\generator SecretIgnored 1.0}",
         r"\pard\s1 Section One\par",
         r"\pard\outlinelevel1 Subsection\par",
-        r"\pard Caf\'e9 \u8212? \u-10179?\u-8704? ",
+        r"\pard R\'e9sum\'e9 \u8212? \u-10179?\u-8704? ",
         r#"{\field{\*\fldinst HYPERLINK "https://evil.example"}{\fldrslt Visible Link}}"#,
         r"{\pict\bin5 {}\\!after}\par",
         r"\trowd\trhdr\pard\intbl Metric\cell Value\cell\row",
@@ -402,7 +469,7 @@ fn word_rtf_parses_headings_unicode_bin_skip_codepages_and_tables() {
             },
         ]
     );
-    assert!(parsed.text.contains("Café — 😀 Visible Link"));
+    assert!(parsed.text.contains("Résumé — 😀 Visible Link"));
     assert!(!parsed.text.contains("SecretIgnored"));
     assert!(!parsed.text.contains("HYPERLINK"));
     assert_eq!(parsed.tables.len(), 1);

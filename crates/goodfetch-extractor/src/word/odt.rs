@@ -18,12 +18,12 @@ use crate::whitespace::collapsed;
 
 use super::render::{
     MAX_TOTAL_TABLE_CELLS, WordDocumentBuilder, decode_xml_bounded, enter_xml_depth,
-    index_zip_entries, push_xml_general_ref, read_zip_member_bounded,
+    finish_nested_table, index_zip_entries, parse_dc_metadata_xml, push_xml_general_ref,
+    read_zip_member_bounded, xml_local_name,
 };
 use super::{ODT_CONTENT_TYPE, ParsedWordDocument};
 
 const MAX_TABLE_NESTING: usize = 32;
-const MAX_SPACE_REPEAT: usize = 64;
 const MAX_CELL_REPEAT: usize = 64;
 
 /// Parses an `.odt` byte slice into a [`ParsedWordDocument`] using a single
@@ -88,14 +88,14 @@ fn reject_encrypted_manifest(xml: &str) -> Result<(), ConvertError> {
         match reader.read_event() {
             Ok(Event::Start(ref e)) => {
                 enter_xml_depth(&mut depth)?;
-                if local_name(e.name().as_ref()) == b"encryption-data" {
+                if xml_local_name(e.name().as_ref()) == b"encryption-data" {
                     return Err(unreadable_document_error(
                         "ODT document is encrypted and cannot be read without a key".to_owned(),
                     ));
                 }
             }
             Ok(Event::Empty(ref e)) => {
-                if local_name(e.name().as_ref()) == b"encryption-data" {
+                if xml_local_name(e.name().as_ref()) == b"encryption-data" {
                     return Err(unreadable_document_error(
                         "ODT document is encrypted and cannot be read without a key".to_owned(),
                     ));
@@ -115,60 +115,19 @@ fn reject_encrypted_manifest(xml: &str) -> Result<(), ConvertError> {
 }
 
 fn parse_odt_meta(xml: &str, builder: &mut WordDocumentBuilder) -> Result<(), ConvertError> {
-    let mut reader = Reader::from_str(xml);
-    let mut depth = 0usize;
-    let mut active_field: Option<&'static str> = None;
-    let mut buf = String::new();
-
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(ref e)) => {
-                enter_xml_depth(&mut depth)?;
-                active_field = match local_name(e.name().as_ref()) {
-                    b"title" => Some("title"),
-                    b"description" => Some("description"),
-                    b"creator" | b"initial-creator" => Some("author"),
-                    b"subject" => Some("subject"),
-                    b"language" => Some("language"),
-                    _ => None,
-                };
-                buf.clear();
-            }
-            Ok(Event::Text(ref t)) => {
-                if active_field.is_some() {
-                    let content = t.xml10_content().map_err(|err| {
-                        unreadable_document_error(format!("ODT meta.xml text error: {err}"))
-                    })?;
-                    buf.push_str(&content);
-                }
-            }
-            Ok(Event::GeneralRef(ref r)) => {
-                if active_field.is_some() {
-                    push_xml_general_ref(&mut buf, r)?;
-                }
-            }
-            Ok(Event::End(_)) => {
-                depth = depth.saturating_sub(1);
-                if let Some(field) = active_field.take() {
-                    match field {
-                        "title" => builder.set_title(&buf),
-                        "description" => builder.set_description(&buf),
-                        "language" => builder.set_lang(&buf),
-                        other => builder.insert_meta(other, &buf),
-                    }
-                    buf.clear();
-                }
-            }
-            Ok(Event::Eof) => break,
-            Ok(_) => {}
-            Err(err) => {
-                return Err(unreadable_document_error(format!(
-                    "ODT `meta.xml` is malformed XML: {err}"
-                )));
-            }
-        }
-    }
-    Ok(())
+    parse_dc_metadata_xml(
+        xml,
+        "ODT `meta.xml`",
+        |local| match local {
+            b"title" => Some("title"),
+            b"description" => Some("description"),
+            b"creator" | b"initial-creator" => Some("author"),
+            b"subject" => Some("subject"),
+            b"language" => Some("language"),
+            _ => None,
+        },
+        builder,
+    )
 }
 
 #[derive(Default)]
@@ -194,6 +153,7 @@ struct OdtParserState<'a> {
     paragraph_text: String,
     table_stack: Vec<OdtTableState>,
     total_cells_seen: usize,
+    pending_table_bytes: usize,
 }
 
 impl OdtParserState<'_> {
@@ -209,7 +169,7 @@ impl OdtParserState<'_> {
 
         let full = e.name();
         let full_bytes = full.as_ref();
-        let name = local_name(full_bytes);
+        let name = xml_local_name(full_bytes);
 
         if self.text_body_depth.is_none() {
             if !is_empty && (full_bytes == b"office:text" || name == b"text") {
@@ -238,10 +198,8 @@ impl OdtParserState<'_> {
                 self.paragraph_text.clear();
             }
             b"s" if self.paragraph_depth.is_some() => {
-                let count = parse_usize_attr(e, b"c")?
-                    .unwrap_or(1)
-                    .min(MAX_SPACE_REPEAT);
-                for _ in 0..count {
+                let count = parse_usize_attr(e, b"c")?.unwrap_or(1);
+                if count > 0 && !self.paragraph_text.ends_with(' ') {
                     self.paragraph_text.push(' ');
                 }
             }
@@ -322,7 +280,7 @@ impl OdtParserState<'_> {
             return Ok(());
         }
 
-        match local_name(raw_name) {
+        match xml_local_name(raw_name) {
             b"table-cell" => {
                 if let Some(tbl) = self.table_stack.last_mut()
                     && tbl.in_cell
@@ -342,6 +300,7 @@ impl OdtParserState<'_> {
                     let mut row = std::mem::take(&mut tbl.current_row);
                     while row.last().is_some_and(String::is_empty) {
                         row.pop();
+                        self.pending_table_bytes = self.pending_table_bytes.saturating_sub(8);
                     }
                     if !row.is_empty() {
                         if tbl.in_header_section {
@@ -360,19 +319,15 @@ impl OdtParserState<'_> {
             }
             b"table" => {
                 if let Some(finished) = self.table_stack.pop() {
-                    let table = Table {
-                        caption: None,
-                        header_rows: finished.header_rows,
-                        body_rows: finished.body_rows,
-                    };
-                    if let Some(parent) = self.table_stack.last_mut() {
-                        parent.nested_tables.push(table);
-                        parent.nested_tables.extend(finished.nested_tables);
-                    } else {
-                        self.builder.push_table(table)?;
-                        for nested in finished.nested_tables {
-                            self.builder.push_table(nested)?;
-                        }
+                    finish_nested_table(
+                        finished.header_rows,
+                        finished.body_rows,
+                        finished.nested_tables,
+                        self.table_stack.last_mut().map(|p| &mut p.nested_tables),
+                        self.builder,
+                    )?;
+                    if self.table_stack.is_empty() {
+                        self.pending_table_bytes = 0;
                     }
                 }
             }
@@ -392,6 +347,7 @@ impl OdtParserState<'_> {
         } else {
             raw_repeat.min(MAX_CELL_REPEAT)
         };
+        let per_cell_bytes = value.len().saturating_add(4).saturating_mul(2);
         for _ in 0..repeat {
             self.total_cells_seen = self.total_cells_seen.saturating_add(1);
             if self.total_cells_seen > MAX_TOTAL_TABLE_CELLS {
@@ -399,6 +355,9 @@ impl OdtParserState<'_> {
                     "ODT table cell count exceeded limit ({MAX_TOTAL_TABLE_CELLS})"
                 )));
             }
+            self.pending_table_bytes = self.pending_table_bytes.saturating_add(per_cell_bytes);
+            self.builder
+                .check_pending_output_bytes(self.pending_table_bytes)?;
             tbl.current_row.push(value.to_owned());
         }
         Ok(())
@@ -443,6 +402,7 @@ fn parse_odt_content(xml: &str, builder: &mut WordDocumentBuilder) -> Result<(),
         paragraph_text: String::new(),
         table_stack: Vec::new(),
         total_cells_seen: 0,
+        pending_table_bytes: 0,
     };
 
     loop {
@@ -492,6 +452,7 @@ fn is_skipped_odt_element(local: &[u8]) -> bool {
             | b"automatic-styles"
             | b"tracked-changes"
             | b"binary-data"
+            | b"object"
             | b"object-ole"
             | b"annotation"
             | b"index-source-styles"
@@ -514,7 +475,7 @@ fn parse_usize_attr(
     for attr in elem.attributes() {
         let attr = attr
             .map_err(|err| unreadable_document_error(format!("ODT XML attribute error: {err}")))?;
-        if local_name(attr.key.as_ref()) == expected_local {
+        if xml_local_name(attr.key.as_ref()) == expected_local {
             let val = attr
                 .normalized_value(XmlVersion::Implicit1_0)
                 .map_err(|err| {
@@ -526,11 +487,4 @@ fn parse_usize_attr(
         }
     }
     Ok(None)
-}
-
-fn local_name(full: &[u8]) -> &[u8] {
-    match full.iter().rposition(|&b| b == b':') {
-        Some(pos) => &full[pos + 1..],
-        None => full,
-    }
 }

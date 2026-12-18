@@ -13,12 +13,15 @@ use crate::convert_error::ConvertError;
 
 use super::render::{
     WordDocumentBuilder, decode_xml_bounded, enter_xml_depth, heading_level_from_style_name,
-    push_xml_general_ref, read_zip_member_bounded,
+    parse_dc_metadata_xml, read_zip_member_bounded, xml_local_name,
 };
 
 const MAX_STYLE_INHERIT_DEPTH: usize = 16;
 
-pub(super) fn detect_cfb_docx_error(bytes: &[u8]) -> ConvertError {
+pub(super) fn detect_cfb_docx_error(bytes: &[u8], budget: &ExpansionBudget) -> ConvertError {
+    if let Err(err) = super::doc_cfb::preflight_cfb_chains(bytes, budget) {
+        return err;
+    }
     if let Ok(comp) = cfb::OpenOptions::new()
         .max_buffer_size(64 * 1024)
         .open_with(Cursor::new(bytes))
@@ -74,8 +77,15 @@ pub(super) fn resolve_main_document_path<R: std::io::Read + std::io::Seek>(
     Ok(default_path)
 }
 
-fn office_document_rel_target(elem: &BytesStart<'_>) -> Result<Option<String>, ConvertError> {
-    if local_name(elem.name().as_ref()) != b"Relationship" {
+struct InternalRelationship {
+    rel_type: String,
+    target: String,
+}
+
+fn parse_relationship_attrs(
+    elem: &BytesStart<'_>,
+) -> Result<Option<InternalRelationship>, ConvertError> {
+    if xml_local_name(elem.name().as_ref()) != b"Relationship" {
         return Ok(None);
     }
     let mut rel_type = None;
@@ -85,7 +95,7 @@ fn office_document_rel_target(elem: &BytesStart<'_>) -> Result<Option<String>, C
         let attr = attr.map_err(|err| {
             unreadable_document_error(format!("DOCX relationship attribute error: {err}"))
         })?;
-        let key = local_name(attr.key.as_ref());
+        let key = xml_local_name(attr.key.as_ref());
         let val = attr
             .normalized_value(XmlVersion::Implicit1_0)
             .map_err(|err| {
@@ -101,16 +111,20 @@ fn office_document_rel_target(elem: &BytesStart<'_>) -> Result<Option<String>, C
     if is_external {
         return Ok(None);
     }
-    let Some(rel_type) = rel_type else {
+    match (rel_type, target) {
+        (Some(rel_type), Some(target)) => Ok(Some(InternalRelationship { rel_type, target })),
+        _ => Ok(None),
+    }
+}
+
+fn office_document_rel_target(elem: &BytesStart<'_>) -> Result<Option<String>, ConvertError> {
+    let Some(rel) = parse_relationship_attrs(elem)? else {
         return Ok(None);
     };
-    if !rel_type.ends_with("/officeDocument") {
+    if !rel.rel_type.ends_with("/officeDocument") {
         return Ok(None);
     }
-    let Some(raw_target) = target else {
-        return Ok(None);
-    };
-    let trimmed = raw_target.trim_start_matches('/');
+    let trimmed = rel.target.trim_start_matches('/');
     let clean = sanitize_archive_path(trimmed)?;
     Ok(Some(clean))
 }
@@ -166,53 +180,25 @@ fn collect_supported_doc_rel(
     base_dir: &str,
     targets: &mut BTreeSet<String>,
 ) -> Result<(), ConvertError> {
-    if local_name(elem.name().as_ref()) != b"Relationship" {
-        return Ok(());
-    }
-    let mut rel_type = None;
-    let mut target = None;
-    let mut is_external = false;
-    for attr in elem.attributes() {
-        let attr = attr.map_err(|err| {
-            unreadable_document_error(format!("DOCX relationship attribute error: {err}"))
-        })?;
-        let key = local_name(attr.key.as_ref());
-        let val = attr
-            .normalized_value(XmlVersion::Implicit1_0)
-            .map_err(|err| {
-                unreadable_document_error(format!("DOCX relationship value error: {err}"))
-            })?;
-        match key {
-            b"Type" => rel_type = Some(val.into_owned()),
-            b"Target" => target = Some(val.into_owned()),
-            b"TargetMode" if val.eq_ignore_ascii_case("External") => is_external = true,
-            _ => {}
-        }
-    }
-    if is_external {
-        return Ok(());
-    }
-    let Some(rel_type) = rel_type else {
+    let Some(rel) = parse_relationship_attrs(elem)? else {
         return Ok(());
     };
-    let is_text_part = rel_type.ends_with("/footnotes")
-        || rel_type.ends_with("/endnotes")
-        || rel_type.ends_with("/header")
-        || rel_type.ends_with("/footer");
+    let is_text_part = rel.rel_type.ends_with("/footnotes")
+        || rel.rel_type.ends_with("/endnotes")
+        || rel.rel_type.ends_with("/header")
+        || rel.rel_type.ends_with("/footer");
     if !is_text_part {
         return Ok(());
     }
-    if let Some(raw_target) = target {
-        let joined = if raw_target.starts_with('/') {
-            raw_target.trim_start_matches('/').to_owned()
-        } else if base_dir.is_empty() {
-            raw_target
-        } else {
-            format!("{base_dir}/{raw_target}")
-        };
-        let clean = sanitize_archive_path(&joined)?;
-        targets.insert(clean);
-    }
+    let joined = if rel.target.starts_with('/') {
+        rel.target.trim_start_matches('/').to_owned()
+    } else if base_dir.is_empty() {
+        rel.target
+    } else {
+        format!("{base_dir}/{}", rel.target)
+    };
+    let clean = sanitize_archive_path(&joined)?;
+    targets.insert(clean);
     Ok(())
 }
 
@@ -238,61 +224,19 @@ pub(super) fn parse_core_properties(
     xml: &str,
     builder: &mut WordDocumentBuilder,
 ) -> Result<(), ConvertError> {
-    let mut reader = Reader::from_str(xml);
-    let mut depth = 0usize;
-    let mut active_field: Option<&'static str> = None;
-    let mut buf = String::new();
-
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(ref e)) => {
-                enter_xml_depth(&mut depth)?;
-                let qname = e.name();
-                active_field = match local_name(qname.as_ref()) {
-                    b"title" => Some("title"),
-                    b"description" => Some("description"),
-                    b"creator" => Some("author"),
-                    b"subject" => Some("subject"),
-                    b"language" => Some("language"),
-                    _ => None,
-                };
-                buf.clear();
-            }
-            Ok(Event::Text(ref t)) => {
-                if active_field.is_some() {
-                    let content = t.xml10_content().map_err(|err| {
-                        unreadable_document_error(format!("DOCX core.xml text error: {err}"))
-                    })?;
-                    buf.push_str(&content);
-                }
-            }
-            Ok(Event::GeneralRef(ref r)) => {
-                if active_field.is_some() {
-                    push_xml_general_ref(&mut buf, r)?;
-                }
-            }
-            Ok(Event::End(_)) => {
-                depth = depth.saturating_sub(1);
-                if let Some(field) = active_field.take() {
-                    match field {
-                        "title" => builder.set_title(&buf),
-                        "description" => builder.set_description(&buf),
-                        "language" => builder.set_lang(&buf),
-                        other => builder.insert_meta(other, &buf),
-                    }
-                    buf.clear();
-                }
-            }
-            Ok(Event::Eof) => break,
-            Ok(_) => {}
-            Err(err) => {
-                return Err(unreadable_document_error(format!(
-                    "DOCX `docProps/core.xml` is malformed XML: {err}"
-                )));
-            }
-        }
-    }
-    Ok(())
+    parse_dc_metadata_xml(
+        xml,
+        "DOCX `docProps/core.xml`",
+        |local| match local {
+            b"title" => Some("title"),
+            b"description" => Some("description"),
+            b"creator" => Some("author"),
+            b"subject" => Some("subject"),
+            b"language" => Some("language"),
+            _ => None,
+        },
+        builder,
+    )
 }
 
 #[derive(Default)]
@@ -314,7 +258,7 @@ pub(super) fn parse_styles(xml: &str) -> Result<BTreeMap<String, u8>, ConvertErr
             Ok(Event::Start(ref e)) => {
                 enter_xml_depth(&mut depth)?;
                 let qname = e.name();
-                let name = local_name(qname.as_ref());
+                let name = xml_local_name(qname.as_ref());
                 if name == b"style" {
                     current_id = attr_val(e, b"styleId")?;
                     current = RawStyle::default();
@@ -325,12 +269,12 @@ pub(super) fn parse_styles(xml: &str) -> Result<BTreeMap<String, u8>, ConvertErr
             Ok(Event::Empty(ref e)) => {
                 if current_id.is_some() {
                     let qname = e.name();
-                    apply_style_child(local_name(qname.as_ref()), e, &mut current)?;
+                    apply_style_child(xml_local_name(qname.as_ref()), e, &mut current)?;
                 }
             }
             Ok(Event::End(ref e)) => {
                 depth = depth.saturating_sub(1);
-                if local_name(e.name().as_ref()) == b"style"
+                if xml_local_name(e.name().as_ref()) == b"style"
                     && let Some(id) = current_id.take()
                 {
                     raw_styles.insert(id, std::mem::take(&mut current));
@@ -404,7 +348,7 @@ pub(super) fn attr_val(
     for attr in elem.attributes() {
         let attr = attr
             .map_err(|err| unreadable_document_error(format!("DOCX XML attribute error: {err}")))?;
-        if local_name(attr.key.as_ref()) == expected_local {
+        if xml_local_name(attr.key.as_ref()) == expected_local {
             let val = attr
                 .normalized_value(XmlVersion::Implicit1_0)
                 .map_err(|err| {
@@ -414,11 +358,4 @@ pub(super) fn attr_val(
         }
     }
     Ok(None)
-}
-
-pub(super) fn local_name(full: &[u8]) -> &[u8] {
-    match full.iter().rposition(|&b| b == b':') {
-        Some(pos) => &full[pos + 1..],
-        None => full,
-    }
 }

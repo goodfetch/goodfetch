@@ -6,7 +6,8 @@ use std::io::{Read, Seek};
 
 use goodfetch_protocol::convert::{ConvertEncodingSource, DocumentOmission, DocumentTextStatus};
 use goodfetch_protocol::page::{Metadata, Table};
-use quick_xml::events::BytesRef;
+use quick_xml::Reader;
+use quick_xml::events::{BytesRef, Event};
 use zip::ZipArchive;
 
 use crate::bounded_io::{
@@ -171,6 +172,22 @@ impl WordDocumentBuilder {
         }
         self.charge_block(cell_bytes.saturating_mul(2))?;
         self.blocks.push(WordBlock::Table(table));
+        Ok(())
+    }
+
+    /// Verifies that `pending_bytes` buffered in an in-progress structure (such
+    /// as an open table) plus already committed `output_bytes` does not exceed
+    /// `output_limit`, failing closed before unbounded pre-flush allocation.
+    pub(super) fn check_pending_output_bytes(
+        &self,
+        pending_bytes: usize,
+    ) -> Result<(), ConvertError> {
+        if self.output_bytes.saturating_add(pending_bytes) > self.output_limit {
+            return Err(limit_exceeded_error(format!(
+                "extracted document output exceeded {} bytes",
+                self.output_limit
+            )));
+        }
         Ok(())
     }
 
@@ -482,6 +499,100 @@ pub(super) fn enter_xml_depth(depth: &mut usize) -> Result<(), ConvertError> {
         return Err(limit_exceeded_error(format!(
             "XML nesting depth exceeded limit ({MAX_XML_DEPTH})"
         )));
+    }
+    Ok(())
+}
+
+/// Returns the local name of a possibly namespace-prefixed XML element or
+/// attribute name.
+pub(super) fn xml_local_name(full: &[u8]) -> &[u8] {
+    match full.iter().rposition(|&b| b == b':') {
+        Some(pos) => &full[pos + 1..],
+        None => full,
+    }
+}
+
+/// Finalizes a closed table and its collected nested tables: appends them into
+/// `parent_nested` while inside an enclosing table, or flushes them into
+/// `builder` at top level.
+pub(super) fn finish_nested_table(
+    header_rows: Vec<Vec<String>>,
+    body_rows: Vec<Vec<String>>,
+    nested_tables: Vec<Table>,
+    parent_nested: Option<&mut Vec<Table>>,
+    builder: &mut WordDocumentBuilder,
+) -> Result<(), ConvertError> {
+    let table = Table {
+        caption: None,
+        header_rows,
+        body_rows,
+    };
+    if let Some(parent) = parent_nested {
+        parent.push(table);
+        parent.extend(nested_tables);
+    } else {
+        builder.push_table(table)?;
+        for nested in nested_tables {
+            builder.push_table(nested)?;
+        }
+    }
+    Ok(())
+}
+
+/// Parses Dublin Core / Office metadata XML (`docProps/core.xml` for DOCX or
+/// `meta.xml` for ODT) into `builder`.
+pub(super) fn parse_dc_metadata_xml(
+    xml: &str,
+    part_label: &str,
+    map_field: fn(&[u8]) -> Option<&'static str>,
+    builder: &mut WordDocumentBuilder,
+) -> Result<(), ConvertError> {
+    let mut reader = Reader::from_str(xml);
+    let mut depth = 0usize;
+    let mut active_field: Option<&'static str> = None;
+    let mut buf = String::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) => {
+                enter_xml_depth(&mut depth)?;
+                let qname = e.name();
+                active_field = map_field(xml_local_name(qname.as_ref()));
+                buf.clear();
+            }
+            Ok(Event::Text(ref t)) => {
+                if active_field.is_some() {
+                    let content = t.xml10_content().map_err(|err| {
+                        unreadable_document_error(format!("{part_label} text error: {err}"))
+                    })?;
+                    buf.push_str(&content);
+                }
+            }
+            Ok(Event::GeneralRef(ref r)) => {
+                if active_field.is_some() {
+                    push_xml_general_ref(&mut buf, r)?;
+                }
+            }
+            Ok(Event::End(_)) => {
+                depth = depth.saturating_sub(1);
+                if let Some(field) = active_field.take() {
+                    match field {
+                        "title" => builder.set_title(&buf),
+                        "description" => builder.set_description(&buf),
+                        "language" => builder.set_lang(&buf),
+                        other => builder.insert_meta(other, &buf),
+                    }
+                    buf.clear();
+                }
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(err) => {
+                return Err(unreadable_document_error(format!(
+                    "{part_label} is malformed XML: {err}"
+                )));
+            }
+        }
     }
     Ok(())
 }

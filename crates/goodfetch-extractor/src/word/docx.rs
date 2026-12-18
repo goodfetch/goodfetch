@@ -19,13 +19,13 @@ use crate::convert_error::ConvertError;
 use crate::whitespace::collapsed;
 
 use super::docx_parts::{
-    attr_val, collect_extra_text_parts, detect_cfb_docx_error, local_name, parse_core_properties,
-    parse_styles, read_document_internal_rels, resolve_main_document_path,
+    attr_val, collect_extra_text_parts, detect_cfb_docx_error, parse_core_properties, parse_styles,
+    read_document_internal_rels, resolve_main_document_path,
 };
 use super::render::{
     MAX_TOTAL_TABLE_CELLS, WordDocumentBuilder, decode_xml_bounded, enter_xml_depth,
-    heading_level_from_style_name, index_zip_entries, push_xml_general_ref,
-    read_zip_member_bounded,
+    finish_nested_table, heading_level_from_style_name, index_zip_entries, push_xml_general_ref,
+    read_zip_member_bounded, xml_local_name,
 };
 use super::{DOCX_CONTENT_TYPE, ParsedWordDocument};
 
@@ -40,7 +40,7 @@ pub(super) fn parse_docx(
     budget: &mut ExpansionBudget,
 ) -> Result<ParsedWordDocument, ConvertError> {
     if bytes.starts_with(CFB_MAGIC) {
-        return Err(detect_cfb_docx_error(bytes));
+        return Err(detect_cfb_docx_error(bytes, budget));
     }
 
     let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(|err| {
@@ -130,7 +130,7 @@ impl DocxParserState<'_> {
             return Ok(());
         }
         let qname = e.name();
-        let name = local_name(qname.as_ref());
+        let name = xml_local_name(qname.as_ref());
         if is_skipped_docx_element(name) {
             if !is_empty {
                 self.skip_depth = Some(elem_depth);
@@ -220,7 +220,7 @@ impl DocxParserState<'_> {
             return Ok(());
         }
 
-        match local_name(raw_name) {
+        match xml_local_name(raw_name) {
             b"t" => {
                 self.in_text = false;
             }
@@ -261,20 +261,13 @@ impl DocxParserState<'_> {
             }
             b"tbl" => {
                 if let Some(finished) = self.table_stack.pop() {
-                    let table = Table {
-                        caption: None,
-                        header_rows: finished.header_rows,
-                        body_rows: finished.body_rows,
-                    };
-                    if let Some(parent) = self.table_stack.last_mut() {
-                        parent.nested_tables.push(table);
-                        parent.nested_tables.extend(finished.nested_tables);
-                    } else {
-                        self.builder.push_table(table)?;
-                        for nested in finished.nested_tables {
-                            self.builder.push_table(nested)?;
-                        }
-                    }
+                    finish_nested_table(
+                        finished.header_rows,
+                        finished.body_rows,
+                        finished.nested_tables,
+                        self.table_stack.last_mut().map(|p| &mut p.nested_tables),
+                        self.builder,
+                    )?;
                 }
             }
             _ => {}

@@ -13,7 +13,7 @@
 use std::io::Cursor;
 
 use encoding_rs::{UTF_16LE, WINDOWS_1252};
-use goodfetch_protocol::convert::ConvertEncodingSource;
+use goodfetch_protocol::convert::{ConvertEncodingSource, ConvertInvalidReason};
 use goodfetch_protocol::page::Table;
 
 use crate::bounded_io::{
@@ -27,7 +27,7 @@ use super::doc_cfb::{
     PapxRun, le_u16, le_u32, lookup_papx, parse_papx_runs, parse_summary_information,
     preflight_cfb_chains,
 };
-use super::render::WordDocumentBuilder;
+use super::render::{MAX_TOTAL_TABLE_CELLS, WordDocumentBuilder};
 use super::{DOC_CONTENT_TYPE, ParsedWordDocument};
 
 const WORD97_IDENT: u16 = 0xA5EC;
@@ -94,10 +94,18 @@ pub(super) fn parse_doc(
     let papx_runs = parse_papx_runs(&word_doc, &table_stream, fib.fc_papx, fib.lcb_papx);
 
     let mut builder = WordDocumentBuilder::new(DOC_CONTENT_TYPE, budget);
-    if comp.is_stream("/\x05SummaryInformation")
-        && let Ok(summary_bytes) = read_cfb_stream(&mut comp, "/\x05SummaryInformation", budget)
-    {
-        parse_summary_information(&summary_bytes, &mut builder);
+    if comp.is_stream("/\x05SummaryInformation") {
+        match read_cfb_stream(&mut comp, "/\x05SummaryInformation", budget) {
+            Ok(summary_bytes) => parse_summary_information(&summary_bytes, &mut builder),
+            Err(
+                err @ (ConvertError::Invalid {
+                    reason: ConvertInvalidReason::LimitExceeded,
+                    ..
+                }
+                | ConvertError::LimitExceeded { .. }),
+            ) => return Err(err),
+            Err(_) => {}
+        }
     }
 
     let encoding_kind = decode_pieces_into_builder(
@@ -448,6 +456,8 @@ struct DocTextAssembler<'a> {
     para_buf: String,
     current_row: Vec<String>,
     active_table_rows: Vec<Vec<String>>,
+    total_cells_seen: usize,
+    pending_table_bytes: usize,
 }
 
 impl<'a> DocTextAssembler<'a> {
@@ -459,6 +469,8 @@ impl<'a> DocTextAssembler<'a> {
             para_buf: String::new(),
             current_row: Vec::new(),
             active_table_rows: Vec::new(),
+            total_cells_seen: 0,
+            pending_table_bytes: 0,
         }
     }
 
@@ -482,7 +494,7 @@ impl<'a> DocTextAssembler<'a> {
                 self.field_stack.pop();
             }
             _ if self.in_field_code() => {}
-            '\u{0007}' => self.handle_cell_or_row_mark(fc),
+            '\u{0007}' => self.handle_cell_or_row_mark(fc)?,
             '\r' | '\u{000C}' => self.handle_paragraph_end(fc)?,
             '\u{000B}' => self.para_buf.push('\n'),
             '\t' => self.para_buf.push('\t'),
@@ -492,20 +504,37 @@ impl<'a> DocTextAssembler<'a> {
         Ok(())
     }
 
-    fn handle_cell_or_row_mark(&mut self, fc: u32) {
+    fn handle_cell_or_row_mark(&mut self, fc: u32) -> Result<(), ConvertError> {
         let papx = lookup_papx(self.papx_runs, fc);
         let explicit_ttp = papx.is_some_and(|run| run.is_ttp);
         let cell_text = collapsed(&self.para_buf);
         self.para_buf.clear();
 
-        if explicit_ttp || (cell_text.is_empty() && !self.current_row.is_empty()) {
+        if explicit_ttp || (papx.is_none() && cell_text.is_empty() && !self.current_row.is_empty())
+        {
             let row = std::mem::take(&mut self.current_row);
             if !row.is_empty() {
                 self.active_table_rows.push(row);
             }
         } else {
-            self.current_row.push(cell_text);
+            self.push_table_cell(cell_text)?;
         }
+        Ok(())
+    }
+
+    fn push_table_cell(&mut self, cell_text: String) -> Result<(), ConvertError> {
+        self.total_cells_seen = self.total_cells_seen.saturating_add(1);
+        if self.total_cells_seen > MAX_TOTAL_TABLE_CELLS {
+            return Err(limit_exceeded_error(format!(
+                "DOC table cell count exceeded limit ({MAX_TOTAL_TABLE_CELLS})"
+            )));
+        }
+        let cell_bytes = cell_text.len().saturating_add(4).saturating_mul(2);
+        self.pending_table_bytes = self.pending_table_bytes.saturating_add(cell_bytes);
+        self.builder
+            .check_pending_output_bytes(self.pending_table_bytes)?;
+        self.current_row.push(cell_text);
+        Ok(())
     }
 
     fn handle_paragraph_end(&mut self, fc: u32) -> Result<(), ConvertError> {
@@ -541,6 +570,7 @@ impl<'a> DocTextAssembler<'a> {
                 body_rows: rows,
             })?;
         }
+        self.pending_table_bytes = 0;
         Ok(())
     }
 
@@ -551,8 +581,9 @@ impl<'a> DocTextAssembler<'a> {
                 let text = std::mem::take(&mut self.para_buf);
                 self.builder.push_paragraph(&text)?;
             } else {
-                self.current_row.push(collapsed(&self.para_buf));
+                let cell = collapsed(&self.para_buf);
                 self.para_buf.clear();
+                self.push_table_cell(cell)?;
             }
         }
         self.flush_active_table()

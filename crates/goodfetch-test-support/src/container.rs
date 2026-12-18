@@ -25,8 +25,39 @@ pub const MAX_CONTAINER_BIND_ATTEMPTS: usize = 3;
 
 static ENGINE: OnceLock<&'static str> = OnceLock::new();
 
+/// Environment variable set by `ci/egress/under-deny.sh` when running inside an
+/// isolated Linux network namespace (`$NAMESPACE`), where Docker's host-netns
+/// daemon publishes ports onto the host loopback instead of the namespace's
+/// loopback.
+const EGRESS_NETNS_ENV: &str = "GOODFETCH_EGRESS_NETNS";
+
+/// Returns `true` when `value` enables isolated egress-netns container routing
+/// (set, non-empty, and not `"0"`).
+#[must_use]
+fn prefer_podman_in_egress_netns(value: Option<&str>) -> bool {
+    value.is_some_and(|raw| {
+        let trimmed = raw.trim();
+        !trimmed.is_empty() && trimmed != "0"
+    })
+}
+
+/// Container-engine probe order: prefers rootless `podman` inside an isolated
+/// egress network namespace (so `-p 127.0.0.1::...` and `--network host` bind
+/// directly on the namespace's loopback), and keeps `["docker", "podman"]`
+/// everywhere else to match `ci/container.sh`.
+#[must_use]
+const fn engine_probe_order(prefer_podman: bool) -> [&'static str; 2] {
+    if prefer_podman {
+        ["podman", "docker"]
+    } else {
+        ["docker", "podman"]
+    }
+}
+
 /// The container engine that answers on this host (`docker` or `podman`),
-/// matching `ci/container.sh`'s probe order and cached for the process lifetime.
+/// preferring rootless `podman` inside an isolated egress network namespace
+/// (`GOODFETCH_EGRESS_NETNS`) and otherwise matching `ci/container.sh`'s probe
+/// order, cached for the process lifetime.
 ///
 /// # Panics
 ///
@@ -34,7 +65,9 @@ static ENGINE: OnceLock<&'static str> = OnceLock::new();
 #[must_use]
 pub fn container_engine() -> &'static str {
     ENGINE.get_or_init(|| {
-        ["docker", "podman"]
+        let prefer_podman =
+            prefer_podman_in_egress_netns(std::env::var(EGRESS_NETNS_ENV).ok().as_deref());
+        engine_probe_order(prefer_podman)
             .into_iter()
             .find(|candidate| {
                 Command::new(candidate)
@@ -381,5 +414,17 @@ mod tests {
         assert_eq!(parse_published_port("[::1]:54321\n"), Some(54321));
         assert_eq!(parse_published_port(""), None);
         assert_eq!(parse_published_port("127.0.0.1:notaport"), None);
+    }
+
+    #[test]
+    fn engine_probe_order_prefers_podman_only_inside_egress_netns() {
+        assert_eq!(engine_probe_order(false), ["docker", "podman"]);
+        assert_eq!(engine_probe_order(true), ["podman", "docker"]);
+        assert!(!prefer_podman_in_egress_netns(None));
+        assert!(!prefer_podman_in_egress_netns(Some("")));
+        assert!(!prefer_podman_in_egress_netns(Some("   ")));
+        assert!(!prefer_podman_in_egress_netns(Some("0")));
+        assert!(prefer_podman_in_egress_netns(Some("1")));
+        assert!(prefer_podman_in_egress_netns(Some("true")));
     }
 }

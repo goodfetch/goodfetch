@@ -38,7 +38,7 @@ if ! command -v rustup >/dev/null; then
   echo "$HOME/.cargo/bin" >>"${GITHUB_PATH:?the runner sets GITHUB_PATH}"
 fi
 
-rustup toolchain install "$channel" --profile minimal
+rustup toolchain install "$channel" --profile minimal --component rust-src
 rustup target add --toolchain "$channel" "$target"
 
 # A musl target's C and C++ toolchain is Zig's (ci/musl/install.sh, the

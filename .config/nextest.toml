@@ -48,7 +48,7 @@ path = "junit.xml"
 # Testing, and is exercised in host benchmark campaigns rather than offline
 # `release-suite` `Test: Rust`.
 [profile.ci]
-default-filter = "not (kind(test) & test(/^lazyfs::/)) and not (binary_id(goodfetch-foxhound::it) & test(/^http_identity::a_standard_sessions_http_tier_sends_the_distribution_chromiums_document_request/)) and not (package(goodfetch-bench) & test(validate_core_competitors))"
+default-filter = "not (kind(test) & test(/^lazyfs::/)) and not (binary_id(goodfetch-foxhound::it) & test(/^http_identity::a_standard_sessions_http_tier_sends_the_distribution_chromiums_document_request/)) and not (binary_id(goodfetch-bench::it) & test(/^validate_core_competitors::/))"
 retries = 0
 flaky-result = "fail"
 fail-fast = false
@@ -95,7 +95,7 @@ and not (
     | test(/^ops::(daemon_health_answers_whether_the_foreground_daemon_is_ready_or_live|metrics_answer_the_ops_token|the_ops_listener_passes_its_endpoint_table_rows|the_probes_answer_whether_the_daemon_is_live_and_ready)/)
     | test(/^proxy::(a_failing_proxy_raises_a_proxy_error|two_sessions_of_one_run_reach_the_site|a_host_proxy_bypass_names_is_reached|the_credentials_of_a_socks5_proxy_reach_it|headless_shell_proxy_auth_failures_raise_proxy_auth_failed)/)
   ))
-  | (package(goodfetch-bench) & test(validate_core_competitors))
+  | (binary_id(goodfetch-bench::it) & test(/^validate_core_competitors::/))
   | (binary_id(goodfetch-fetch-tier::it) & test(/^fingerprint::/))
   | (binary_id(goodfetch-foxhound::it) & (
     test(=label_pools::borrowed_browser_session_is_never_rotated_and_raises_human_pause_while_other_label_rotates)

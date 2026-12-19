@@ -1,0 +1,17 @@
+# Test-only. Installed by ci/os-services.sh setup on a host whose AppArmor
+# restricts unprivileged user namespaces (Ubuntu 23.10 and later, its hosted
+# runners included): gives them to goodfetch-confinement's test probe,
+# `goodfetch-confinement-probe`, so the Landlock mechanism can confine it at
+# the proxy_tcp network level, which enters a network namespace of its own
+# (ADR 0067). Goodfetch itself gets them on such a host only through the
+# root-owned goodfetch-sandbox profile (ADR 0033). nextest and the test tools'
+# manifest (GOODFETCH_TEST_TOOLS) place the probe binary in any folder, so the
+# profile matches its file name in any folder, as Chrome for Testing's does.
+# The restriction stays on for every other program, and no sysctl changes.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile goodfetch-confinement-probe /**/goodfetch-confinement-probe flags=(unconfined) {
+  userns,
+  include if exists <local/goodfetch-confinement-probe>
+}

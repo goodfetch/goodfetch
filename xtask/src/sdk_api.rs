@@ -53,7 +53,11 @@ const TYPESCRIPT_API: &str = include_str!("sdk_api/typescript-api.mjs");
 /// Prints the breakages of the Python packages.
 const PYTHON_API: &str = include_str!("sdk_api/python_api.py");
 /// The repository's interpreter, which `uv sync` installs.
-const PYTHON_INTERPRETER: &str = ".venv/bin/python";
+const PYTHON_INTERPRETER: &str = if cfg!(windows) {
+    r".venv\Scripts\python.exe"
+} else {
+    ".venv/bin/python"
+};
 
 /// The TypeScript packages under semver (ADR 0095), in the order a package
 /// comes after those it re-exports.

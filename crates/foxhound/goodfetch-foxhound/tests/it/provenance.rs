@@ -493,6 +493,8 @@ async fn drive_cleaned_exact_client(
                         "tier": "http",
                         "block_classification": block_classification,
                     },
+                    "network": { "resolve": { "kites.test": ["127.0.0.1"] } },
+                    "egress": { "private_ranges": ["kites.test"] },
                     "politeness": { "domain": { "delay": 0 } },
                     "crawl": { "handler": { "concurrency": 1 } },
                 },
@@ -627,7 +629,8 @@ fn run_cleaned_exact_crawl(
         let dependencies = Dependencies {
             environment: std::collections::BTreeMap::new(),
             keychain: goodfetch_engine::secrets::Keychain::absent(),
-            home: Home::new(env.home().to_owned()),
+            home: Home::new(env.home().to_owned())
+                .with_browsers_path(Some(env.home().join("no-browser"))),
             clock: Clock::paused(env.start_time()),
             entropy: Entropy::seeded(env.seed()),
             blocking: BlockingPolicy::Inline,

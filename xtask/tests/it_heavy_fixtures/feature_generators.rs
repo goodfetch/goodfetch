@@ -10,21 +10,17 @@
 
 use serde_json::{Value, json};
 
-use crate::common::workspace::{Workspace, finding};
-
-const JSON2TS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../node_modules/.bin/json2ts");
-const DATAMODEL_CODEGEN: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../.venv/bin/datamodel-codegen"
-);
+use crate::common::workspace::{Workspace, finding, node_bin, repo_root, venv_bin};
 
 fn codegen(workspace: &Workspace) {
+    let json2ts = repo_root().join(node_bin("json2ts"));
+    let datamodel_codegen = repo_root().join(venv_bin("datamodel-codegen"));
     let outcome = workspace.xtask(&[
         "codegen",
         "--json2ts",
-        JSON2TS,
+        json2ts.to_str().unwrap(),
         "--datamodel-codegen",
-        DATAMODEL_CODEGEN,
+        datamodel_codegen.to_str().unwrap(),
     ]);
     assert_eq!(outcome.code, 0, "{}", outcome.stderr);
 }

@@ -511,6 +511,8 @@ fn run_pre_merge_script(
 ) -> (i32, String, String, Vec<String>, Vec<String>) {
     let _ = std::fs::remove_file(&fx.calls_log);
     let _ = std::fs::remove_file(&fx.inventory_log);
+    fx.workspace
+        .write("runner-temp/goodfetch-os-services/env", b"");
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let script = repo_root.join("ci/pre-merge.sh");
     let path_env = format!(
@@ -524,6 +526,7 @@ fn run_pre_merge_script(
         .arg(env!("CARGO_BIN_EXE_xtask"))
         .args(args)
         .env("PATH", path_env)
+        .env("RUNNER_TEMP", fx.workspace.path().join("runner-temp"))
         .env("CARGO", env!("CARGO"))
         .env("GOODFETCH_GATE_CGROUP", "off")
         .env("GOODFETCH_GATE_MIN_FREE_GB", "0")
@@ -1541,6 +1544,7 @@ struct T3HarnessFixture {
     timings: PathBuf,
     just_log: PathBuf,
     nextest_log: PathBuf,
+    stand_in_dir: PathBuf,
     stand_in_just: PathBuf,
     stand_in_xtask: PathBuf,
     stand_in_nextest: PathBuf,
@@ -1771,6 +1775,11 @@ fn setup_t3_harness_fixture() -> T3HarnessFixture {
 
     let (stand_in_just, stand_in_xtask, stand_in_nextest) =
         write_t3_stand_ins(&stand_in_dir, &just_log, &nextest_log);
+    for tool in ["valgrind", "gungraun-runner"] {
+        let tool_path = stand_in_dir.join(tool);
+        std::fs::write(&tool_path, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+        make_executable(&tool_path);
+    }
 
     for args in [
         &["init", "--quiet"][..],
@@ -1809,6 +1818,7 @@ fn setup_t3_harness_fixture() -> T3HarnessFixture {
         timings,
         just_log,
         nextest_log,
+        stand_in_dir,
         stand_in_just,
         stand_in_xtask,
         stand_in_nextest,
@@ -2189,7 +2199,11 @@ exec "$@"
     )
     .unwrap();
     make_executable(&stand_in_timeout);
-    let timeout_path = format!("{}:{base_path}", timeout_bin_dir.display());
+    let timeout_path = format!(
+        "{}:{}:{base_path}",
+        timeout_bin_dir.display(),
+        fx.stand_in_dir.display()
+    );
     let out = run_real_t3_script(&fx, &[("PATH", &timeout_path)]);
     assert!(
         out.status.success(),

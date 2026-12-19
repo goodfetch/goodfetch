@@ -38,7 +38,7 @@ use goodfetch_engine::net_error::NetError;
 use goodfetch_protocol::page::{PageResponse, ResponseRedirect, WaitUntil};
 
 use super::cdp_response::{
-    cut_by, cut_though_finished, declared_length, from_the_network, response_of, status,
+    coded, cut_by, cut_though_finished, declared_length, from_the_network, response_of, status,
 };
 
 /// The event of a target whose renderer crashed.
@@ -439,14 +439,21 @@ impl Navigation {
         } else if let Some(finished) = event.read::<network::LoadingFinishedEvent>() {
             if let Some(loader) = self.requests.get(&finished.request_id)
                 && let Some(response) = self.responses.get(loader)
-                && cut_though_finished(
-                    self.methods.get(loader).map(String::as_str),
-                    response.status,
-                    self.from_the_network.contains(loader),
-                    finished.encoded_data_length,
-                )
             {
-                self.cut_though_finished.insert(loader.clone());
+                let satisfied_by_received = !coded(&response.headers)
+                    && declared_length(&response.headers).is_some_and(|declared| {
+                        declared > 0 && self.received.get(loader).copied().unwrap_or(0) >= declared
+                    });
+                if !satisfied_by_received
+                    && cut_though_finished(
+                        self.methods.get(loader).map(String::as_str),
+                        response.status,
+                        self.from_the_network.contains(loader),
+                        finished.encoded_data_length,
+                    )
+                {
+                    self.cut_though_finished.insert(loader.clone());
+                }
             }
         } else if let Some(data) = event.read::<network::DataReceivedEvent>() {
             if let Some(loader) = self.requests.get(&data.request_id) {

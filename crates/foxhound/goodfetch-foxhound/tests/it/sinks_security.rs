@@ -104,7 +104,7 @@ impl LocalWebhookReceiver {
                 if stop_flag.load(Ordering::Acquire) {
                     break;
                 }
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut request_line = String::new();
                 if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
@@ -131,7 +131,9 @@ impl LocalWebhookReceiver {
                     }
                 }
                 let mut body = vec![0u8; content_length];
-                let _ = reader.read_exact(&mut body);
+                if content_length > 0 && reader.read_exact(&mut body).is_err() {
+                    continue;
+                }
                 cap.lock().unwrap().push(CapturedWebhook { headers, body });
                 cond.notify_all();
                 let response = format!(
@@ -140,6 +142,7 @@ impl LocalWebhookReceiver {
                 );
                 let _ = stream.write_all(response.as_bytes());
                 let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
             }
         });
         Self {
@@ -603,6 +606,7 @@ fn assert_blocked_under_no_private_endpoints(page1: &str, v1_secret: &str, crawl
 #[test]
 fn sink_webhook_e2e_local_allowed_no_private_endpoints_refused_and_resumed_run_increments_epoch() {
     let env = TestEnv::new();
+    env.user_configuration("governor.blocking_threads = 8\n");
     let proving_ground = ProvingGround::start(&env, SEED + 1).unwrap();
     let receiver = LocalWebhookReceiver::start("200 OK", "ok");
     let webhook_url = receiver.url("/sink-hook");
@@ -974,6 +978,11 @@ fn assert_no_canary_leaks(
 fn sink_credential_and_hook_header_canaries_leak_nowhere_across_datasets_exports_deliveries_and_notifications()
  {
     let env = TestEnv::new();
+    // Two concurrent webhook Sinks hold run-state blocking-pool reads while
+    // `WebhookSink::write_with_timeout` calls `EndpointSettings::trust` on the
+    // blocking pool; ensure enough blocking threads on <= 3-vCPU hosts so a
+    // delivery cannot starve until `DEFAULT_WRITE_TIMEOUT` (30s).
+    env.user_configuration("governor.blocking_threads = 8\n");
     let proving_ground = ProvingGround::start(&env, SEED + 2).unwrap();
     let mut canaries = Canaries::new(env.seed());
     let hook_header_canary = canaries
@@ -1040,7 +1049,10 @@ fn sink_credential_and_hook_header_canaries_leak_nowhere_across_datasets_exports
     );
 
     let deliveries = ok_receiver.deliveries();
-    assert!(!deliveries.is_empty(), "expected Sink webhook delivery");
+    assert!(
+        !deliveries.is_empty(),
+        "expected Sink webhook delivery; replies={replies:?}\nstderr:\n{stderr}"
+    );
     let delivery_bytes = flatten_deliveries(&deliveries);
 
     let run_db = crate::run_file(&env, "canary-crawl");
@@ -1048,7 +1060,7 @@ fn sink_credential_and_hook_header_canaries_leak_nowhere_across_datasets_exports
     drop(run_db);
     assert!(
         !notifications.is_empty(),
-        "expected persisted Sink Notification from HTTP 410 pause"
+        "expected persisted Sink Notification from HTTP 410 pause; stderr:\n{stderr}"
     );
     let notifications_bytes = serde_json::to_vec(&notifications).unwrap();
     let replies_bytes = serde_json::to_vec(&replies).unwrap();
@@ -1074,6 +1086,7 @@ fn sink_credential_and_hook_header_canaries_leak_nowhere_across_datasets_exports
 #[test]
 fn v2a_webhook_signing_key_delivers_and_verifies_with_sink_endpoint_id() {
     let env = TestEnv::new();
+    env.user_configuration("governor.blocking_threads = 8\n");
     let proving_ground = ProvingGround::start(&env, SEED + 3).unwrap();
     let receiver = LocalWebhookReceiver::start("200 OK", "ok");
     let webhook_url = receiver.url("/v2a-hook");
@@ -1111,7 +1124,10 @@ fn v2a_webhook_signing_key_delivers_and_verifies_with_sink_endpoint_id() {
     assert!(finished.get("result").is_some(), "{finished}\n{stderr}");
 
     let deliveries = receiver.deliveries();
-    assert!(!deliveries.is_empty(), "expected v2a webhook delivery");
+    assert!(
+        !deliveries.is_empty(),
+        "expected v2a webhook delivery; stderr:\n{stderr}"
+    );
     let now_secs = i64::try_from(
         Clock::system()
             .wall()

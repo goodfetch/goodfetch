@@ -30,7 +30,8 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc as async_mpsc, oneshot, watch};
 
 use super::{
-    Reply, crawl_on, default_dependencies, dependencies, engine_with, page_of, run_folder,
+    Reply, crawl_on, crawl_on_real_time, default_dependencies, dependencies, engine_with, page_of,
+    run_folder,
 };
 
 /// Exact byte length of the first Record's serialized JSON `data` required by
@@ -395,7 +396,7 @@ fn first_record_visibility_follows_byte_threshold_while_leaf_is_held(
     let run_sqlite = run_folder(&env, &run_id).join("run.sqlite");
     let engine = engine_with(goodfetch_fetch_tier::FetchTiers::new());
 
-    let ((observed_while_held, finished), _) = crawl_on(
+    let ((observed_while_held, finished), _) = crawl_on_real_time(
         &engine,
         || default_dependencies(&env, RunStateOptions::default()),
         async |client| {
@@ -615,7 +616,7 @@ fn staged_seed_and_key_stay_private_until_commit_while_program_write_survives_fa
     };
     let engine = engine_with(goodfetch_fetch_tier::FetchTiers::new()).with_metrics(metrics);
 
-    let (observed, _) = crawl_on(
+    let (observed, _) = crawl_on_real_time(
         &engine,
         || default_dependencies(&env, options.clone()),
         async |client| {
@@ -716,7 +717,7 @@ fn zero_record_attempt_contributes_zero_bytes_and_does_not_seal() {
     let run_sqlite = run_folder(&env, run_id).join("run.sqlite");
     let engine = engine_with(goodfetch_fetch_tier::FetchTiers::new());
 
-    let ((items_while_held, finished), _) = crawl_on(
+    let ((items_while_held, finished), _) = crawl_on_real_time(
         &engine,
         || default_dependencies(&env, RunStateOptions::default()),
         async |client| {
@@ -762,7 +763,7 @@ fn staged_kv_work_crosses_byte_threshold_once_on_commit() {
     let run_sqlite = run_folder(&env, run_id).join("run.sqlite");
     let engine = engine_with(goodfetch_fetch_tier::FetchTiers::new());
 
-    let ((kvs_while_held, finished), _) = crawl_on(
+    let ((kvs_while_held, finished), _) = crawl_on_real_time(
         &engine,
         || default_dependencies(&env, RunStateOptions::default()),
         async |client| {
@@ -928,7 +929,7 @@ fn page_only_and_coincident_triggers_seal_once_without_reader_flush(
     let (_registry, _provider, metrics, work) = metrics_rig();
     let engine = engine_with(goodfetch_fetch_tier::FetchTiers::new()).with_metrics(metrics);
 
-    let ((visible, txs_first, syncs_first, reader_extra_txs, finished), _) = crawl_on(
+    let ((visible, txs_first, syncs_first, reader_extra_txs, finished), _) = crawl_on_real_time(
         &engine,
         || {
             default_dependencies(
@@ -1011,6 +1012,7 @@ fn timer_only_trigger_seals_once_interval_elapses_while_leaf_is_held() {
             )
         },
         async |client| {
+            let mut clock = HeldClock::acquire();
             let mut server = LoopbackTwoPage::start().await;
             let root_url = server.url("/root");
             let leaf_url = server.url("/leaf");
@@ -1024,13 +1026,14 @@ fn timer_only_trigger_seals_once_interval_elapses_while_leaf_is_held() {
             server.wait_for_leaf(client, &mut handle).await;
             let before_timer = independent_committed_records(&run_sqlite);
             let commits_before = commits.count();
-            tokio::time::advance(Duration::from_secs(11)).await;
+            clock.advance(Duration::from_secs(11)).await;
             commits.wait_after(commits_before).await;
             let after_timer = independent_committed_records(&run_sqlite);
             server.release();
             let finished = client
                 .call("run.finish", json!({ "run_id": run_id }), &mut handle)
                 .await;
+            clock.finish().await;
             (before_timer, after_timer, finished)
         },
     );
@@ -1053,7 +1056,7 @@ fn all_disabled_preserves_one_off_barrier_and_per_attempt_preserves_claim_and_ou
     let run_id = "all-disabled-one-off";
     let run_sqlite = run_folder(&env, run_id).join("run.sqlite");
     let engine = engine_with(goodfetch_fetch_tier::FetchTiers::new());
-    let ((before_one_off, after_one_off, finished), _) = crawl_on(
+    let ((before_one_off, after_one_off, finished), _) = crawl_on_real_time(
         &engine,
         || default_dependencies(&env, RunStateOptions::default()),
         async |client| {
@@ -1096,7 +1099,7 @@ fn all_disabled_preserves_one_off_barrier_and_per_attempt_preserves_claim_and_ou
     let run_id2 = "per-attempt-barriers";
     let run_sqlite2 = run_folder(&env2, run_id2).join("run.sqlite");
     let engine2 = engine_with(goodfetch_fetch_tier::FetchTiers::new());
-    let ((items_held, records_held, finished2), _) = crawl_on(
+    let ((items_held, records_held, finished2), _) = crawl_on_real_time(
         &engine2,
         || default_dependencies(&env2, RunStateOptions::default()),
         async |client| {
@@ -1152,7 +1155,7 @@ fn all_triggers_disabled_writes_pending_before_eviction_on_budget_exhaustion() {
     let run_sqlite = run_folder(&env, run_id).join("run.sqlite");
     let engine = engine_with(goodfetch_fetch_tier::FetchTiers::new());
 
-    let ((visible_after_overshoot, finished), _) = crawl_on(
+    let ((visible_after_overshoot, finished), _) = crawl_on_real_time(
         &engine,
         || default_dependencies(&env, RunStateOptions::default()),
         async |client| {
@@ -1220,6 +1223,7 @@ fn all_triggers_disabled_writes_pending_before_eviction_on_memory_pressure() {
             )
         },
         async |client| {
+            let mut clock = HeldClock::acquire();
             let mut server = LoopbackTwoPage::start().await;
             let (root_url, leaf_url) = (server.url("/root"), server.url("/leaf"));
             let mut handle = |_: &Value| Reply::Records(vec![json!({ "page": "small" })]);
@@ -1243,7 +1247,7 @@ fn all_triggers_disabled_writes_pending_before_eviction_on_memory_pressure() {
                 if commits.count() > commits_before {
                     break;
                 }
-                tokio::time::advance(Duration::from_secs(1)).await;
+                clock.advance(Duration::from_secs(1)).await;
             }
             commits.wait_after(commits_before).await;
             let after = independent_committed_records(&run_sqlite);
@@ -1254,6 +1258,7 @@ fn all_triggers_disabled_writes_pending_before_eviction_on_memory_pressure() {
             let finished = client
                 .call("run.finish", json!({ "run_id": run_id }), &mut handle)
                 .await;
+            clock.finish().await;
             (before, after, mem_before, mem_after, finished)
         },
     );
@@ -1285,6 +1290,7 @@ fn active_trigger_under_memory_pressure_evicts_committed_without_advancing_seal(
         &engine,
         || default_dependencies(&env, RunStateOptions::default()),
         async |client| {
+            let mut clock = HeldClock::acquire();
             let mut server = LoopbackTwoPage::start().await;
             let (root_url, leaf_url) = (server.url("/root"), server.url("/leaf"));
             let mut handle = |_: &Value| Reply::Records(vec![json!({ "page": "unsealed" })]);
@@ -1303,7 +1309,7 @@ fn active_trigger_under_memory_pressure_evicts_committed_without_advancing_seal(
 
             proc.set_used(230 * MIB);
             for _ in 0..4 {
-                tokio::time::advance(Duration::from_secs(1)).await;
+                clock.advance(Duration::from_secs(1)).await;
                 if metric_value(&registry, "goodfetch_run_state_memory_bytes").unwrap_or(0.0)
                     < mem_before
                 {
@@ -1318,6 +1324,7 @@ fn active_trigger_under_memory_pressure_evicts_committed_without_advancing_seal(
             let finished = client
                 .call("run.finish", json!({ "run_id": run_id }), &mut handle)
                 .await;
+            clock.finish().await;
             (mem_before, mem_after, records_under_pressure, finished)
         },
     );
@@ -1510,7 +1517,7 @@ fn three_independent_real_byte_seals_reconcile_counts_and_third_early_seal_excee
 
     let mut commits = CommitObserver::new();
     let commit_tx = commits.sender();
-    let ((mid_seals, finished), _) = crawl_on(
+    let ((mid_seals, finished), _) = crawl_on_real_time(
         &engine,
         || {
             default_dependencies(
@@ -1604,7 +1611,7 @@ fn third_genuinely_early_seal_on_live_crawl_exceeds_bound_of_two() {
     let ckpt_loc = ckpt.display().to_string();
     let engine2 = engine_with(goodfetch_fetch_tier::FetchTiers::new()).with_metrics(metrics2);
 
-    let (finished2, _) = crawl_on(
+    let (finished2, _) = crawl_on_real_time(
         &engine2,
         || default_dependencies(&early_env, RunStateOptions::default()),
         async |client| {
@@ -1744,7 +1751,7 @@ fn default_batch_reports_and_enforces_effective_sync_each() {
     let each_vfs = CountingVfs::register();
     let each_sqlite = run_folder(&each_env, "sync-each").join("run.sqlite");
     let each_engine = engine_with(goodfetch_fetch_tier::FetchTiers::new());
-    let ((each_explain, each_syncs_added), _) = crawl_on(
+    let ((each_explain, each_syncs_added), _) = crawl_on_real_time(
         &each_engine,
         || {
             default_dependencies(
@@ -1830,6 +1837,7 @@ fn configured_interval_sync_defers_byte_seal_fsync_until_commit_interval() {
             )
         },
         async |client| {
+            let mut clock = HeldClock::acquire();
             let mut int_server = LoopbackTwoPage::start().await;
             let (i_root, i_leaf) = (int_server.url("/root"), int_server.url("/leaf"));
             let mut handle = |_: &Value| Reply::Records(vec![record_of_exact_bytes("r", 18_000)]);
@@ -1860,7 +1868,7 @@ fn configured_interval_sync_defers_byte_seal_fsync_until_commit_interval() {
             let visible = independent_committed_records(&int_sqlite);
             assert_eq!(visible.len(), 1);
             let syncs_at_seal = int_vfs.syncs() - syncs_after_start;
-            tokio::time::advance(Duration::from_secs(11)).await;
+            clock.advance(Duration::from_secs(11)).await;
             int_vfs.wait_for_syncs(syncs_after_start + 1).await;
             let syncs_after_interval = int_vfs.syncs() - syncs_after_start;
             int_server.release();
@@ -1871,6 +1879,7 @@ fn configured_interval_sync_defers_byte_seal_fsync_until_commit_interval() {
                     &mut handle,
                 )
                 .await;
+            clock.finish().await;
             (explained, syncs_at_seal, syncs_after_interval)
         },
     );

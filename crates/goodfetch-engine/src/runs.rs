@@ -6955,7 +6955,7 @@ impl Registry {
     ) -> (RunIdentity, StopAsker) {
         let recipe_run =
             recipe.is_some() || tags.reserved(goodfetch_protocol::run::RECIPE_TAG).is_some();
-        RunIdentity::new(run_identity::Parts {
+        let (identity, stop) = RunIdentity::new(run_identity::Parts {
             id: run_id.clone(),
             folder: folder.to_owned(),
             clock: self.setup.engine.clock(),
@@ -6966,7 +6966,10 @@ impl Registry {
             metrics: self.setup.metrics.clone(),
             span: tracing::info_span!(parent: None, "run", run_id = %run_id),
             owner: Arc::clone(owner),
-        })
+        });
+        let identity = identity
+            .with_browsers_path(self.setup.engine.home().browsers_path().map(Path::to_owned));
+        (identity, stop)
     }
 
     /// Builds the live Run's `RunPoliteness` wired with storage failure and

@@ -178,6 +178,10 @@ fn workers_runs_three_serving_loops_on_catalog_without_duplicate_records_or_impo
 #[test]
 fn blocking_workers_runs_three_serving_loops_in_parallel() {
     let env = TestEnv::new();
+    // Three handlers block simultaneously on `SyncBarrier::new(3)` while the
+    // linked engine also runs SQLite work on the shared blocking pool; pin
+    // `governor.blocking_threads` above 3 so <= 3-vCPU hosts never deadlock.
+    env.user_configuration("governor.blocking_threads = 8\n");
     let site = ProvingGround::start(&env, SEED).unwrap();
     let foxhound = blocking::Foxhound::connect(fast_http_options(&env, &site)).unwrap();
 

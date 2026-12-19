@@ -143,6 +143,14 @@ fn build_linked_collie_engine(
     Ok((engine, work, vfs))
 }
 
+/// Returns the explicit browser cache root for a Foxhound trial, falling back
+/// to an empty `no-browser` directory under `home_dir` when no browser is
+/// needed so `BrowserSource::Installed` hosts (Linux arm64 / musl) never probe
+/// `/usr/bin/chromium` and fire `ForcedWallTest::Probe` on static HTTP tiers.
+fn isolated_browsers_path(home_dir: &Path, browsers_path: Option<&Path>) -> PathBuf {
+    browsers_path.map_or_else(|| home_dir.join("no-browser"), Path::to_path_buf)
+}
+
 fn build_linked_engine_deps(
     home_dir: &Path,
     browsers_path: Option<&Path>,
@@ -836,7 +844,14 @@ impl PersistentLinkedFoxhound {
                 brick: label.to_owned(),
                 detail: format!("Foxhound Engine::new failed: {err}"),
             })?;
-        let deps = build_linked_engine_deps(home.path(), browsers_path, &vfs, &work, 4174);
+        let effective_browsers = isolated_browsers_path(home.path(), browsers_path);
+        let deps = build_linked_engine_deps(
+            home.path(),
+            Some(effective_browsers.as_path()),
+            &vfs,
+            &work,
+            4174,
+        );
         let runtime = build_foxhound_runtime(label)?;
         let (lines, writer, next_rpc_id, server) = runtime.block_on(async move {
             let (network, dialer) = transport::in_memory();
@@ -924,11 +939,16 @@ impl PersistentAttachedFoxhound {
         if let Some(settings) = browser_settings {
             settings.write_to(home.path())?;
         }
+        let effective_browsers = isolated_browsers_path(home.path(), browsers_path);
         let runtime = build_foxhound_runtime(label)?;
         let (child, engine_process, lines, writer, next_rpc_id, stderr_tasks) =
             runtime.block_on(async {
-                let mut spawned =
-                    spawn_attached_engine_child(bin, home.path(), browsers_path, label)?;
+                let mut spawned = spawn_attached_engine_child(
+                    bin,
+                    home.path(),
+                    Some(effective_browsers.as_path()),
+                    label,
+                )?;
                 let mut lines = BufReader::new(spawned.stdout).lines();
                 let mut next_rpc_id = 1_u64;
                 if let Err(err) =
@@ -1030,9 +1050,10 @@ impl PersistentWarmHandledNode {
         }
         cmd.env(HOME_VARIABLE, home.path());
         cmd.env(FOXHOUND_ENGINE_PATH_ENV, foxhound_bin);
-        if let Some(browsers) = browsers_path {
-            cmd.env(BROWSERS_PATH_VARIABLE, browsers);
-        }
+        cmd.env(
+            BROWSERS_PATH_VARIABLE,
+            isolated_browsers_path(home.path(), browsers_path),
+        );
         let mut child = cmd.spawn().map_err(|source| MicroError::Io {
             context: format!(
                 "spawning warm TypeScript handled client `{} {} --warm`",
@@ -1180,6 +1201,9 @@ fn prepare_foxhound_trial(spec: &AdapterTrialSpec) -> Result<PreparedFoxhoundTri
     let requested_format = ExtractionFormat::from_spec(spec)?;
     let settings = TrialSettings::from_spec(spec, &site_ip, &hosts)?;
     let label = format!("compare/foxhound/{}", spec.scenario);
+    // Non-browser tiers keep `None` here so warm runners reuse their engine
+    // across trials; every engine boundary resolves `None` to an empty
+    // `<home_dir>/no-browser` path via `isolated_browsers_path`.
     let browsers_path = if foxhound_tier_needs_browser(settings.crawl.fetch_tier) {
         Some(resolve_verified_first_party_browsers_path(spec, &label)?)
     } else {
@@ -1737,13 +1761,14 @@ fn run_foxhound_cold_transport(
     if let Some(settings) = prep.settings.browser_home() {
         settings.write_to(home_dir)?;
     }
+    let effective_browsers = isolated_browsers_path(home_dir, prep.browsers_path.as_deref());
     match (prep.shipped_bin.as_deref(), prep.settings.crawl.transport) {
         (Some(_), _) | (None, EngineTransportMode::Attached) => {
             let explicit_bin = prep.shipped_bin.as_deref();
             let run = run_foxhound_attached_crawl_with_mode(
                 explicit_bin,
                 home_dir,
-                prep.browsers_path.as_deref(),
+                Some(effective_browsers.as_path()),
                 prep.settings.crawl.fetch_tier,
                 seed_url,
                 &prep.settings.crawl.settings_json,
@@ -1769,7 +1794,7 @@ fn run_foxhound_cold_transport(
             let vfs = CountingVfs::register();
             let (out, open_ms, open_cpu) = run_foxhound_linked_crawl_with_mode(
                 home_dir,
-                prep.browsers_path.as_deref(),
+                Some(effective_browsers.as_path()),
                 &vfs,
                 metrics,
                 seed_url,
@@ -2508,9 +2533,10 @@ fn run_foxhound_ts_handled_crawl(
     }
     cmd.env(HOME_VARIABLE, home_dir);
     cmd.env(FOXHOUND_ENGINE_PATH_ENV, &foxhound_bin);
-    if let Some(browsers) = browsers_path {
-        cmd.env(BROWSERS_PATH_VARIABLE, browsers);
-    }
+    cmd.env(
+        BROWSERS_PATH_VARIABLE,
+        isolated_browsers_path(home_dir, browsers_path),
+    );
 
     let output = cmd.output().map_err(|source| MicroError::Io {
         context: format!(
@@ -4756,6 +4782,41 @@ mod tests {
             seq.ok,
             "persistent warm Foxhound engine must satisfy warm lifecycle: {:?}",
             seq.violations
+        );
+    }
+
+    #[test]
+    fn non_browser_trials_isolate_browsers_path_to_empty_no_browser_dir() {
+        let home = TempDir::new().expect("temp home");
+        let work = Metrics::default().counted_work().clone();
+        let vfs = CountingVfs::register();
+
+        let expected_empty = home.path().join("no-browser");
+        assert_eq!(isolated_browsers_path(home.path(), None), expected_empty);
+
+        let effective = isolated_browsers_path(home.path(), None);
+        let deps_none =
+            build_linked_engine_deps(home.path(), Some(effective.as_path()), &vfs, &work, 4174);
+        assert_eq!(
+            deps_none.home.browsers_path(),
+            Some(expected_empty.as_path())
+        );
+        assert_eq!(
+            deps_none
+                .environment
+                .get(OsStr::new(BROWSERS_PATH_VARIABLE)),
+            Some(&expected_empty.as_os_str().to_os_string())
+        );
+
+        let custom = home.path().join("pinned-browsers");
+        assert_eq!(isolated_browsers_path(home.path(), Some(&custom)), custom);
+        let deps_some = build_linked_engine_deps(home.path(), Some(&custom), &vfs, &work, 4174);
+        assert_eq!(deps_some.home.browsers_path(), Some(custom.as_path()));
+        assert_eq!(
+            deps_some
+                .environment
+                .get(OsStr::new(BROWSERS_PATH_VARIABLE)),
+            Some(&custom.as_os_str().to_os_string())
         );
     }
 }

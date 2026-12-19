@@ -641,6 +641,7 @@ fn pre_merge_with_env(
         // The fixture is no repository, whose common directory holds the
         // records (ci/gate-records.sh).
         .env("GOODFETCH_GATE_RECORDS", "records")
+        .env("GOODFETCH_GATE_MIN_FREE_GB", "0")
         .envs(variables.iter().copied())
         .stdout(std::fs::File::create(&stdout).unwrap())
         .stderr(std::fs::File::create(&stderr).unwrap())
@@ -1542,10 +1543,10 @@ fn the_windows_step_starts_once_every_other_step_has_ended_and_been_recorded() {
 /// blindly unsetting them (spec #4186, #4201); a run over what changed keeps
 /// the caller's caps.
 #[rstest]
-#[case::all("all", "|6|6", true)]
-#[case::quick("quick", "|6|6", true)]
-#[case::docs("docs", "|6|6", true)]
-#[case::what_changed("", "|4|4", false)]
+#[case::all("all", "|1|1", true)]
+#[case::quick("quick", "|1|1", true)]
+#[case::docs("docs", "|1|1", true)]
+#[case::what_changed("", "|2|2", false)]
 fn the_gate_forms_run_without_the_callers_thread_and_job_caps(
     #[case] form: &str,
     #[case] seen: &str,
@@ -1560,10 +1561,10 @@ fn the_gate_forms_run_without_the_callers_thread_and_job_caps(
         &stand_in,
         args,
         &[
-            ("NEXTEST_TEST_THREADS", "4"),
-            ("CARGO_BUILD_JOBS", "4"),
-            ("GOODFETCH_GATE_CORES", "6"),
-            ("GOODFETCH_GATE_MEMORY_HIGH_GB", "24"),
+            ("NEXTEST_TEST_THREADS", "2"),
+            ("CARGO_BUILD_JOBS", "2"),
+            ("GOODFETCH_GATE_CORES", "1"),
+            ("GOODFETCH_GATE_MEMORY_HIGH_GB", "4"),
             ("GOODFETCH_GATE_CGROUP", "off"),
             ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
         ],
@@ -1581,7 +1582,7 @@ fn the_gate_forms_run_without_the_callers_thread_and_job_caps(
         run.stdout
     );
     assert_eq!(
-        run.stdout.contains("NEXTEST_TEST_THREADS=6") && run.stdout.contains("CARGO_BUILD_JOBS=6"),
+        run.stdout.contains("NEXTEST_TEST_THREADS=1") && run.stdout.contains("CARGO_BUILD_JOBS=1"),
         sized,
         "{}",
         run.stdout
@@ -2517,6 +2518,7 @@ fn a_second_sigterm_does_not_cut_the_suites_end_short() {
         .env("PATH", format!("{}:/usr/bin:/bin", stand_in.display()))
         .env("RUNNER_TEMP", workspace.path().join("runner-temp"))
         .env("GOODFETCH_GATE_RECORDS", "records")
+        .env("GOODFETCH_GATE_MIN_FREE_GB", "0")
         .stdout(std::fs::File::create(&stdout).unwrap())
         .stderr(std::process::Stdio::null())
         .spawn()

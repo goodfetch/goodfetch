@@ -237,6 +237,11 @@ pub(super) fn record_redacts_and_masks_canaries(
         checks.check("canaries/3 provides a test account", false);
         return Ok(());
     };
+    connection.hide_secret(&cookie_canary.value);
+    connection.hide_secret(&token_canary.value);
+    connection.hide_secret(&account.password);
+    connection.hide_secret("Basic cHJveHk6c2VjcmV0");
+    connection.hide_secret("cHJveHk6c2VjcmV0");
 
     let base = target
         .environment
@@ -360,6 +365,9 @@ fn send_canary_requests(
 ) -> Result<(), Gone> {
     let page_id = json!(page.page_id);
     let _ = conn.goto(page, login_url)?;
+    let login_post_data =
+        data_encoding::BASE64.encode(format!("username={username}&password={password}").as_bytes());
+    conn.hide_secret(&login_post_data);
     let _ = call(
         conn,
         PAGE_REQUEST.name,
@@ -372,9 +380,7 @@ fn send_canary_requests(
                 "authorization": format!("Bearer {token}"),
                 "proxy-authorization": "Basic cHJveHk6c2VjcmV0",
             },
-            "post_data": data_encoding::BASE64.encode(
-                format!("username={username}&password={password}").as_bytes()
-            ),
+            "post_data": login_post_data,
         }),
     )?;
     let api_url = site.named_url(CACHE_HOST, "/api/secret-check");

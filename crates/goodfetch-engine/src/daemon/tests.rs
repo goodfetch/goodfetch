@@ -384,9 +384,14 @@ fn a_services_socket_is_the_same_at_every_start_and_short_enough() {
 #[cfg(unix)]
 #[test]
 fn a_systemd_services_socket_path_holds_no_byte_systemd_escapes() {
-    let env = TestEnv::new();
-    // The test home's path holds a space and an `é` already.
-    let home = env.home().join(r#"'\""#);
+    // Keep the home under a short `/tmp` directory so `launchd`'s socket stays
+    // well below macOS's 104-byte `sun_path` limit while still carrying space,
+    // non-ASCII (`é`), single quote, backslash, and double quote bytes.
+    let short_root = tempfile::Builder::new()
+        .prefix("gf-esc ")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let home = short_root.path().join("é'\\\"");
     let files = DaemonFiles::of(&Home::new(home), &ProductVersion::parse("1.5.0").unwrap());
 
     let systemd = files.service_socket(ServiceManager::Systemd).unwrap();

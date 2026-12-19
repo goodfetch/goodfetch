@@ -128,7 +128,8 @@ fn dependencies(env: &TestEnv, blocking: BlockingPolicy) -> Dependencies {
     Dependencies {
         environment: std::collections::BTreeMap::new(),
         keychain: goodfetch_engine::secrets::Keychain::absent(),
-        home: Home::new(env.home().to_owned()),
+        home: Home::new(env.home().to_owned())
+            .with_browsers_path(Some(env.home().join("no-browser"))),
         clock: Clock::paused(env.start_time()),
         entropy: Entropy::seeded(env.seed()),
         blocking,

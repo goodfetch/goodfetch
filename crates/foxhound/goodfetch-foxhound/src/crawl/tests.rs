@@ -1843,7 +1843,15 @@ fn export_save_as_over_daemon_streams_without_path_and_reports_post_install_eacc
                 .await;
             }
             assert!(lines.next_line().await.unwrap().is_none());
-            writer.shutdown().await.unwrap();
+            // On macOS/BSD, `shutdown(SHUT_WR)` after the peer already closed
+            // the Unix socket returns `ENOTCONN` (`NotConnected`).
+            if let Err(err) = writer.shutdown().await {
+                assert_eq!(
+                    err.kind(),
+                    std::io::ErrorKind::NotConnected,
+                    "unexpected shutdown error after peer EOF: {err}"
+                );
+            }
             params_seen
         };
 

@@ -90,8 +90,16 @@ job = "release-suite.yml#confinement-22-04"
 job = "release-suite.yml#windows-x64"
 
 [[outside]]
+job = "release-suite.yml#macos-arm64-build"
+reason = "Builds and sizes the macos-arm64 test archive and executables on macos-15 without running product tests, splitting cold builds from the 360m macos-arm64 test job (#412)."
+
+[[outside]]
 job = "release-suite.yml#macos-arm64"
 reason = "On macOS itself, the runner's standard user has no deny but a sandbox profile, under which the browser's and Plugins' own Seatbelt sandboxes cannot start; the Linux cells run the same tests under the deny (ADR 0043's amendment of 2026-11-22)."
+
+[[outside]]
+job = "release-suite.yml#macos-x64-build"
+reason = "Builds and sizes the macos-x64 test archive and executables on macos-15-intel without running product tests, splitting cold builds from the 360m macos-x64 test job (#412)."
 
 [[outside]]
 job = "release-suite.yml#macos-x64"

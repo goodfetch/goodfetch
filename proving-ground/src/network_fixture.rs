@@ -189,11 +189,12 @@ impl NetworkFixtures {
 
 /// The `down` proxy's address: a port of the site's host that one end of a
 /// connection the fixtures make to themselves holds. Nothing listens there,
-/// so the kernel refuses every connection to it, and no other program can
-/// listen on it while the fixtures run, as one could on a port bound and
-/// released (fix-queue 31). A socket bound without listening would hold the
-/// port too, but macOS drops a connection to it unanswered instead of
-/// refusing it.
+/// so the kernel refuses every connection to it, and the port stays reserved
+/// against ephemeral allocation and non-`SO_REUSEADDR` binds while the
+/// fixtures run (and against `SO_REUSEADDR` listeners on Linux), rather than
+/// being bound and released (fix-queue 31). A socket bound without listening
+/// would hold the port too, but macOS/XNU drops a connection to it unanswered
+/// instead of refusing it.
 struct Down {
     address: SocketAddr,
     /// Both ends of the connection that holds the port.
@@ -209,8 +210,9 @@ impl Down {
         let peer_address = peer
             .local_addr()
             .context("reading the down proxy's peer's address")?;
-        // A socket of its own rather than a listener's, so it never reuses
-        // addresses: no other socket can bind its port.
+        // A raw socket with `SO_REUSEADDR=0` rather than a listener, so the
+        // port stays reserved in the kernel table while the connected 4-tuple
+        // makes every OS (including macOS/XNU) answer incoming SYNs with RST.
         let socket = match host {
             IpAddr::V4(_) => TcpSocket::new_v4(),
             IpAddr::V6(_) => TcpSocket::new_v6(),

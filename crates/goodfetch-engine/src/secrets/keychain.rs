@@ -46,10 +46,50 @@ type Opener = Box<dyn Fn() -> Pin<Box<dyn Future<Output = Option<Backend>> + Sen
 #[derive(Clone)]
 enum Backend {
     /// A keyring-core store, whose calls block.
-    Store(Arc<CredentialStore>),
+    Store(StoreBackend),
     /// Linux's Secret Service.
     #[cfg(target_os = "linux")]
     SecretService(Arc<secret_service::SecretService>),
+}
+
+/// A keyring-core store, plus on macOS whether calls must disable Keychain
+/// Services user-interaction dialogs (true for the OS keychain, false for an
+/// injected mock store).
+#[derive(Clone)]
+struct StoreBackend {
+    store: Arc<CredentialStore>,
+    #[cfg(target_os = "macos")]
+    disable_user_interaction: bool,
+}
+
+impl StoreBackend {
+    fn chosen(store: Arc<CredentialStore>) -> Self {
+        Self {
+            store,
+            #[cfg(target_os = "macos")]
+            disable_user_interaction: false,
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn os(store: Arc<CredentialStore>) -> Self {
+        Self {
+            store,
+            #[cfg(target_os = "macos")]
+            disable_user_interaction: true,
+        }
+    }
+
+    fn call<T>(
+        &self,
+        operation: impl FnOnce(&CredentialStore) -> keyring_core::Result<T>,
+    ) -> keyring_core::Result<T> {
+        #[cfg(target_os = "macos")]
+        if self.disable_user_interaction {
+            return without_user_interaction(|| operation(self.store.as_ref()));
+        }
+        operation(self.store.as_ref())
+    }
 }
 
 impl std::fmt::Debug for Keychain {
@@ -79,7 +119,9 @@ impl Keychain {
         Self::opened_by(
             "chosen",
             Box::new(move || {
-                Box::pin(std::future::ready(Some(Backend::Store(Arc::clone(&store)))))
+                Box::pin(std::future::ready(Some(Backend::Store(
+                    StoreBackend::chosen(Arc::clone(&store)),
+                ))))
             }),
         )
     }
@@ -134,8 +176,11 @@ impl Keychain {
                 owner
                     .blocking(move || {
                         store
-                            .build(&service, &account, None)
-                            .and_then(|entry| entry.set_password(value.expose_secret()))
+                            .call(|store| {
+                                store
+                                    .build(&service, &account, None)
+                                    .and_then(|entry| entry.set_password(value.expose_secret()))
+                            })
                             .map_err(translate)
                     })
                     .await
@@ -169,10 +214,11 @@ impl Keychain {
                 let (service, account) = (service.to_owned(), account.to_owned());
                 owner
                     .blocking(move || {
-                        match store
-                            .build(&service, &account, None)
-                            .and_then(|entry| entry.delete_credential())
-                        {
+                        match store.call(|store| {
+                            store
+                                .build(&service, &account, None)
+                                .and_then(|entry| entry.delete_credential())
+                        }) {
                             Ok(()) | Err(Error::NoEntry) => Ok(()),
                             Err(error) => Err(translate(error)),
                         }
@@ -197,8 +243,11 @@ impl Keychain {
                 owner
                     .blocking(move || {
                         store
-                            .build(&service, &account, None)
-                            .and_then(|entry| entry.get_password())
+                            .call(|store| {
+                                store
+                                    .build(&service, &account, None)
+                                    .and_then(|entry| entry.get_password())
+                            })
                             .map(SecretString::from)
                             .map_err(translate)
                     })
@@ -242,7 +291,7 @@ async fn open_os() -> Option<Backend> {
 )]
 async fn open_os() -> Option<Backend> {
     match os_store() {
-        Ok(store) => Some(Backend::Store(store)),
+        Ok(store) => Some(Backend::Store(StoreBackend::os(store))),
         Err(error) => {
             tracing::debug!(
                 failure = kind(&error),
@@ -253,6 +302,34 @@ async fn open_os() -> Option<Backend> {
     }
 }
 
+/// Serializes macOS Keychain Services calls around process-wide
+/// `SecKeychainSetUserInteractionAllowed` toggling so concurrent callers
+/// never re-enable modal GUI prompts while another call is in flight.
+#[cfg(target_os = "macos")]
+static MACOS_USER_INTERACTION: crate::sync::StaticMutex<()> = crate::sync::StaticMutex::new(());
+
+/// Runs `operation` on macOS with Keychain Services user interaction disabled,
+/// serialized under [`MACOS_USER_INTERACTION`].
+///
+/// Fails closed when user interaction cannot be disabled. Leaves user
+/// interaction disabled if the process had already turned it off.
+#[cfg(target_os = "macos")]
+fn without_user_interaction<T>(
+    operation: impl FnOnce() -> keyring_core::Result<T>,
+) -> keyring_core::Result<T> {
+    use security_framework::os::macos::keychain::SecKeychain;
+
+    let _serial = MACOS_USER_INTERACTION.lock();
+    let _guard = match SecKeychain::user_interaction_allowed() {
+        Ok(false) => None,
+        Ok(true) | Err(_) => Some(
+            SecKeychain::disable_user_interaction()
+                .map_err(apple_native_keyring_store::keychain::decode_error)?,
+        ),
+    };
+    operation()
+}
+
 /// The user's login keychain, or none where the user has no default
 /// keychain, as a user with no login session or a process whose `HOME`
 /// holds no keychain preferences, where every call of the store would
@@ -260,9 +337,11 @@ async fn open_os() -> Option<Backend> {
 #[cfg(target_os = "macos")]
 fn os_store() -> keyring_core::Result<Arc<CredentialStore>> {
     use security_framework::os::macos::keychain::{SecKeychain, SecPreferencesDomain};
-    SecKeychain::default_for_domain(SecPreferencesDomain::User)
-        .map_err(apple_native_keyring_store::keychain::decode_error)?;
-    Ok(apple_native_keyring_store::keychain::Store::new()?)
+    without_user_interaction(|| -> keyring_core::Result<Arc<CredentialStore>> {
+        SecKeychain::default_for_domain(SecPreferencesDomain::User)
+            .map_err(apple_native_keyring_store::keychain::decode_error)?;
+        Ok(apple_native_keyring_store::keychain::Store::new()?)
+    })
 }
 
 #[cfg(windows)]
@@ -319,6 +398,12 @@ pub(super) fn translate(error: Error) -> ProviderFailure {
         Error::NoStorageAccess(_) => ProviderFailure::Refused {
             fix: "The OS keychain refused access: it is locked, or this program may not read the item; unlock it, then try again.".to_owned(),
         },
+        #[cfg(target_os = "macos")]
+        Error::PlatformFailure(platform) if is_macos_refusal(platform.as_ref()) => {
+            ProviderFailure::Refused {
+                fix: "The OS keychain refused non-interactive access: it is locked, or this program may not read the item without a prompt; unlock it or allow access, then try again.".to_owned(),
+            }
+        }
         Error::BadEncoding(_) => ProviderFailure::Refused {
             fix: "The keychain item holds no UTF-8 text; store the value as text.".to_owned(),
         },
@@ -357,5 +442,72 @@ fn kind(error: &Error) -> &'static str {
         Error::NoDefaultStore => "no_default_store",
         Error::NotSupportedByStore(_) => "not_supported_by_store",
         _ => "unknown",
+    }
+}
+
+/// macOS `Security.framework` `OSStatus` codes that mean the keychain refused
+/// non-interactive access rather than an unexpected platform fault:
+/// `-128` (`errSecUserCanceled`), `-25293` (`errSecAuthFailed`), and
+/// `-25308` (`errSecInteractionNotAllowed`).
+#[cfg(any(target_os = "macos", test))]
+const fn is_macos_refusal_code(code: i32) -> bool {
+    const ERR_SEC_USER_CANCELED: i32 = -128;
+    const ERR_SEC_AUTH_FAILED: i32 = -25293;
+    const ERR_SEC_INTERACTION_NOT_ALLOWED: i32 = -25308;
+
+    matches!(
+        code,
+        ERR_SEC_USER_CANCELED | ERR_SEC_AUTH_FAILED | ERR_SEC_INTERACTION_NOT_ALLOWED
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn is_macos_refusal(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    error
+        .downcast_ref::<security_framework::base::Error>()
+        .is_some_and(|security_error| is_macos_refusal_code(security_error.code()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_refusal_codes_match_interaction_and_auth_denials_only() {
+        assert!(is_macos_refusal_code(-25308));
+        assert!(is_macos_refusal_code(-25293));
+        assert!(is_macos_refusal_code(-128));
+        assert!(!is_macos_refusal_code(-25300));
+        assert!(!is_macos_refusal_code(-50));
+        assert!(!is_macos_refusal_code(0));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_interaction_not_allowed_translates_to_refused() {
+        let refused = translate(Error::PlatformFailure(Box::new(
+            security_framework::base::Error::from_code(-25308),
+        )));
+        assert!(matches!(refused, ProviderFailure::Refused { .. }));
+
+        let unrecognized = translate(Error::PlatformFailure(Box::new(
+            security_framework::base::Error::from_code(-50),
+        )));
+        assert!(matches!(unrecognized, ProviderFailure::Unrecognized(_)));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn without_user_interaction_disables_and_restores_keychain_ui() {
+        use security_framework::os::macos::keychain::SecKeychain;
+
+        let before = SecKeychain::user_interaction_allowed().unwrap();
+        let during =
+            without_user_interaction(|| Ok(SecKeychain::user_interaction_allowed().unwrap()))
+                .unwrap();
+        let after = SecKeychain::user_interaction_allowed().unwrap();
+
+        assert!(!during);
+        assert_eq!(after, before);
     }
 }

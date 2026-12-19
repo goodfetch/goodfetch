@@ -155,21 +155,36 @@ fn refused_twice(
 }
 
 /// A name answering only an address nothing listens on, kept for a
-/// minute, the URL of that address's port under it, and the bound
-/// non-listening socket holding the port so no other test can bind it.
-fn refusing(proving_ground: &ProvingGround) -> (String, String, Socket) {
-    let address = SocketAddr::new(proving_ground.address().ip(), 0);
-    let socket = Socket::new(
-        Domain::for_address(address),
-        Type::STREAM,
-        Some(Protocol::TCP),
-    )
-    .unwrap();
-    socket.bind(&SockAddr::from(address)).unwrap();
-    let refusing = socket.local_addr().unwrap().as_socket().unwrap();
+/// minute, the URL of that address's port under it, and both ends of a
+/// connected loopback socket pair holding the port so no other test can
+/// take it (a bound non-listening socket drops SYNs unanswered on
+/// macOS/XNU, timing out instead of refusing immediately).
+fn refusing(proving_ground: &ProvingGround) -> (String, String, (Socket, Socket)) {
+    let host = proving_ground.address().ip();
+    let any_port = SocketAddr::new(host, 0);
+    let domain = Domain::for_address(any_port);
+
+    let peer = Socket::new(domain, Type::STREAM, Some(Protocol::TCP)).unwrap();
+    peer.bind(&SockAddr::from(any_port)).unwrap();
+    peer.listen(16).unwrap();
+    let peer_address = peer.local_addr().unwrap();
+
+    let client = Socket::new(domain, Type::STREAM, Some(Protocol::TCP)).unwrap();
+    client.bind(&SockAddr::from(any_port)).unwrap();
+    let refusing = client.local_addr().unwrap().as_socket().unwrap();
+
+    client.connect(&peer_address).unwrap();
+    let accepted = loop {
+        let (stream, from) = peer.accept().unwrap();
+        if from.as_socket() == Some(refusing) {
+            break stream;
+        }
+    };
+    drop(peer);
+
     let name = kept_name(refusing.ip());
     let url = format!("http://{name}:{}/", refusing.port());
-    (name, url, socket)
+    (name, url, (client, accepted))
 }
 
 /// A host whose every address refused the first connection is looked up

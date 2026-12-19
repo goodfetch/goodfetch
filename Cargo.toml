@@ -175,8 +175,9 @@ apache-avro = { version = "0.22.0", default-features = false }
 zstd = { version = "0.14.0", default-features = false }
 # The OS generator that seeds `Entropy` in production (ADR 0059).
 getrandom = { version = "0.3.4", default-features = false }
-# Endpoint tokens compared in constant time (ADR 0017).
-subtle = { version = "2.6.1", default-features = false }
+# Endpoint tokens compared in constant time (ADR 0017); `core_hint_black_box`
+# uses `core::hint::black_box` instead of volatile stack spills.
+subtle = { version = "2.6.1", default-features = false, features = ["core_hint_black_box"] }
 # The Feature scanner expands an rstest `#[files]` glob as rstest does
 # (xtask).
 glob = { version = "0.3.4", default-features = false }

@@ -6,32 +6,33 @@
 //! Covers: story:1-113
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use rstest::rstest;
 
-use crate::common::workspace::Workspace;
+use crate::common::workspace::{Workspace, node_bin, venv_bin};
 
 /// Each runner's JUnit file and the command that runs it, before the
 /// arguments `xtask repeat` gives (as the `justfile`'s `repeat` recipe runs it).
-fn command(runner: &str) -> (&'static str, Vec<&'static str>, &'static str) {
+fn command(runner: &str) -> (PathBuf, Vec<&'static str>, &'static str) {
     match runner {
         "nextest" => (
-            "cargo",
+            PathBuf::from("cargo"),
             vec!["nextest", "run"],
             "target/nextest/default/junit.xml",
         ),
         "vitest" => (
-            "node_modules/.bin/vitest",
+            node_bin("vitest"),
             vec!["run", "--reporter=junit", "--outputFile=junit/vitest.xml"],
             "junit/vitest.xml",
         ),
         "playwright" => (
-            "node_modules/.bin/playwright",
+            node_bin("playwright"),
             vec!["test", "--reporter=junit"],
             "junit/playwright.xml",
         ),
         "pytest" => (
-            ".venv/bin/pytest",
+            venv_bin("pytest"),
             vec!["-p", "no:randomly", "--junitxml=junit/pytest.xml"],
             "junit/pytest.xml",
         ),
@@ -49,8 +50,8 @@ fn repeated(workspace: &Workspace, runner: &str, selection: &[&str]) -> Vec<(Str
     assert!(batches.len() <= 1, "a few tests run in one command");
     let arguments = batches.concat();
     let (program, base, junit) = command(runner);
-    let program = if program == "cargo" {
-        program.into()
+    let program = if program == Path::new("cargo") {
+        program
     } else {
         workspace.path().join(program)
     };

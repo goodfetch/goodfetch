@@ -187,6 +187,11 @@ const TOOLCHAIN_VARIABLES: [&str; 6] = [
     "RUSTUP_TOOLCHAIN",
 ];
 
+/// What Windows needs in a cleared child environment to spawn processes
+/// (Winsock, `cmd.exe` `.cmd` shims, and system paths), matching
+/// `goodfetch-test-support`'s `WINDOWS_VARIABLES`.
+const WINDOWS_VARIABLES: [&str; 5] = ["SystemRoot", "ComSpec", "PATHEXT", "SystemDrive", "WINDIR"];
+
 /// Where an xtask built for coverage writes its profile under `just
 /// coverage` (ADR 0072): passed on, so the profile reaches cargo-llvm-cov's
 /// report rather than landing in the fixture workspace as a new file.
@@ -366,7 +371,7 @@ impl Workspace {
         // The `.pth` line and the interpreter, one per line. `addsitedir`
         // reads the repository's own `.pth` files too, so the pytest plugins
         // it installs load.
-        let output = Command::new(venv.join("bin/python"))
+        let output = Command::new(venv.join(venv_bin_rel("python")))
             .args([
                 "-c",
                 "import os, sys, sysconfig\n\
@@ -512,9 +517,15 @@ impl Workspace {
     /// variables that find and run the pinned Cargo toolchain and the
     /// coverage profile's.
     pub(crate) fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
+        let windows = if cfg!(windows) {
+            WINDOWS_VARIABLES.as_slice()
+        } else {
+            &[]
+        };
         let toolchain = TOOLCHAIN_VARIABLES
             .iter()
             .chain([&COVERAGE_VARIABLE])
+            .chain(windows)
             .filter_map(|name| std::env::var_os(name).map(|value| (*name, value)));
         let mut command = Command::new(program);
         command.current_dir(self.path()).env_clear().envs(toolchain);
@@ -632,5 +643,32 @@ impl Workspace {
             stdout: String::from_utf8(output.stdout).unwrap(),
             stderr: String::from_utf8(output.stderr).unwrap(),
         }
+    }
+}
+
+/// Relative path to an executable inside a Python virtual environment
+/// (`Scripts\<name>.exe` on Windows, `bin/<name>` on Unix).
+pub(crate) fn venv_bin_rel(name: &str) -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from("Scripts").join(format!("{name}.exe"))
+    } else {
+        PathBuf::from("bin").join(name)
+    }
+}
+
+/// Relative path to an executable inside `.venv/`
+/// (`.venv\Scripts\<name>.exe` on Windows, `.venv/bin/<name>` on Unix).
+pub(crate) fn venv_bin(name: &str) -> PathBuf {
+    PathBuf::from(".venv").join(venv_bin_rel(name))
+}
+
+/// Relative path to an executable inside `node_modules/.bin/`
+/// (`node_modules\.bin\<name>.cmd` on Windows, `node_modules/.bin/<name>` on Unix).
+pub(crate) fn node_bin(name: &str) -> PathBuf {
+    let base = PathBuf::from("node_modules").join(".bin");
+    if cfg!(windows) {
+        base.join(format!("{name}.cmd"))
+    } else {
+        base.join(name)
     }
 }

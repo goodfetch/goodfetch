@@ -224,6 +224,21 @@ impl BrowserSpy {
     }
 }
 
+fn security_origin(url: &str) -> &str {
+    if let Some(after_scheme) = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+    {
+        let scheme_len = url.len() - after_scheme.len();
+        let authority_len = after_scheme
+            .find(['/', '?', '#'])
+            .unwrap_or(after_scheme.len());
+        &url[..scheme_len + authority_len]
+    } else {
+        url
+    }
+}
+
 fn nav_events(
     session_id: &str,
     frame_id: &str,
@@ -236,7 +251,7 @@ fn nav_events(
         "loaderId": loader,
         "url": url,
         "domainAndRegistry": "",
-        "securityOrigin": url,
+        "securityOrigin": security_origin(url),
         "mimeType": "text/html",
         "adFrameStatus": { "adFrameType": "none" },
         "secureContextType": "InsecureScheme",
@@ -581,7 +596,7 @@ async fn spy_browser(mut wire: Wire, spy: BrowserSpy) {
                     },
                 }));
             }
-        } else if method == "Fetch.continueRequest"
+        } else if matches!(method, "Fetch.continueRequest" | "Fetch.fulfillRequest")
             && let Some(sid) = session_id
             && let Some(req_id) = params["requestId"].as_str()
             && let Some((frame_id, url, loader)) = paused_urls.remove(req_id)

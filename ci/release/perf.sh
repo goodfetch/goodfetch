@@ -113,9 +113,9 @@ select_shard_targets() {
 
 case "$part" in
   build)
-    # Cap parallel rustc jobs during thin-LTO `[profile.bench]` compilation to 3
-    # (matching `ci/release/cell.sh` on 4-vCPU / 16 GiB hosted runners).
-    export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-3}"
+    # Cap parallel rustc jobs during thin-LTO `[profile.bench]` compilation to 2
+    # to avoid OOM on 4-vCPU / 16 GiB hosted runners.
+    export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
     rm -f "$empty_shard_marker"
     selection=$(xtask affected --base HEAD^1 --head HEAD)
     all_targets=$(output_value bench-targets "$selection")

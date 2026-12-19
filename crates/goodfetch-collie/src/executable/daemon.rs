@@ -811,8 +811,9 @@ impl Machine<'_> {
     /// drops its listener first, then stops its Runs, and only then lets
     /// its runtime file and serving lock go (608-4).
     pub(super) fn stopped(&self, endpoint: &DaemonEndpoint) -> Result<(), Failure> {
+        let deadline = std::time::Instant::now() + STOPPING;
         let mut logged = false;
-        for _ in 0..STOPPING.as_millis() / LOOK_AGAIN.as_millis() {
+        loop {
             match self.running()? {
                 Some(found) if found.target.plain_endpoint() == Some(endpoint) => {
                     if !logged {
@@ -822,12 +823,19 @@ impl Machine<'_> {
                         );
                         logged = true;
                     }
-                    std::thread::sleep(LOOK_AGAIN);
+                    let Some(remaining) =
+                        deadline.checked_duration_since(std::time::Instant::now())
+                    else {
+                        return Ok(());
+                    };
+                    if remaining.is_zero() {
+                        return Ok(());
+                    }
+                    std::thread::sleep(LOOK_AGAIN.min(remaining));
                 }
                 _ => return Ok(()),
             }
         }
-        Ok(())
     }
 
     /// The `fix` of a refusal whose own is `given`, adding this

@@ -1398,6 +1398,14 @@ impl Requests {
                         proxy_auth_armed,
                         units,
                     );
+                } else if request.kind == "Document" {
+                    return navigated(
+                        &request.url,
+                        &request.loader,
+                        &request.network_id,
+                        &request.frame_id,
+                        proxy_auth_armed,
+                    );
                 }
                 Vec::new()
             }
@@ -1964,6 +1972,12 @@ fn called(params: &Value, document: &str) -> (Value, Vec<Value>) {
     if function == READ_FIELDS {
         return (value(called_read_fields(argument, document)), Vec::new());
     }
+    if function.contains("Object.entries(localStorage)") {
+        return (
+            value(json!({ "localStorage": [], "indexedDB": [] })),
+            Vec::new(),
+        );
+    }
     if WAITED.contains(&argument["action"].as_str().unwrap_or_default()) {
         return (value(json!({ "state": "ready" })), Vec::new());
     }
@@ -2219,6 +2233,24 @@ fn document_network_events(
     ]
 }
 
+/// Returns the `scheme://host[:port]` origin of an HTTP(S) URL so mocked
+/// `Page.frameNavigated` events carry a real Chromium `securityOrigin`
+/// (without path or trailing slash), matching `carry::commit`'s equality check.
+fn security_origin(url: &str) -> &str {
+    if let Some(after_scheme) = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+    {
+        let scheme_len = url.len() - after_scheme.len();
+        let authority_len = after_scheme
+            .find(['/', '?', '#'])
+            .unwrap_or(after_scheme.len());
+        &url[..scheme_len + authority_len]
+    } else {
+        url
+    }
+}
+
 /// The events of a navigation to `url`, its document's request `request`, that
 /// the network answered with a 200, and that committed and loaded, firing
 /// every network, WebSocket, lifecycle, console, and uncaught-exception event
@@ -2229,7 +2261,7 @@ fn navigated(url: &str, loader: &str, request: &str, frame_id: &str, proxied: bo
         "loaderId": loader,
         "url": url,
         "domainAndRegistry": "",
-        "securityOrigin": url,
+        "securityOrigin": security_origin(url),
         "mimeType": "text/html",
         "adFrameStatus": { "adFrameType": "none" },
         "secureContextType": "InsecureScheme",

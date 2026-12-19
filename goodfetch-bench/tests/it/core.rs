@@ -8,7 +8,7 @@ use goodfetch_bench::bricks::all_bricks;
 use goodfetch_bench::lock::HostLockManager;
 use goodfetch_bench::schema::{
     BenchmarkLayer, MeasurementMode, ProfileArtifact, ProfileStatus, TRIAL_SCHEMA_VERSION,
-    TrialMode, ValgrindStatus,
+    TrialArtifact, TrialMode, ValgrindStatus,
 };
 use goodfetch_bench::types::{ExecutionClass, Metric, MissingReason};
 use goodfetch_bench::workloads::{
@@ -271,7 +271,15 @@ fn both_mode_emits_counted_and_wall_trials_and_validates_invariants() {
 
 #[test]
 fn profile_flag_writes_persistent_path_when_captured_or_honest_unavailable() {
-    let Some(artifact) = run_wall_and_parse(&[
+    // Keep `dir` alive across the existence check so profile artifacts written
+    // alongside `--json` (such as macOS `xcrun xctrace` `.trace` bundles) are
+    // not deleted before the assertion inspects them.
+    let dir = TempDir::new().expect("temp dir");
+    let json_path = dir.path().join("artifact.json");
+    let lock_path = dir.path().join("bench.lock");
+    let json_str = json_path.to_str().expect("utf-8 path");
+    let lock_str = lock_path.to_str().expect("utf-8 path");
+    let args = [
         "micro",
         "synthetic/cpu-bound",
         "--mode",
@@ -283,9 +291,33 @@ fn profile_flag_writes_persistent_path_when_captured_or_honest_unavailable() {
         "--scale",
         "5000000",
         "--profile",
-    ]) else {
+        "--json",
+        json_str,
+        "--lock-path",
+        lock_str,
+    ];
+    let out = run_cli(&args);
+    if crate::linux_lacks_rootless_cgroup_v2() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "wall CLI with --quiet-cores must fail closed without rootless cgroup v2 for {args:?}; stderr={stderr}"
+        );
+        assert!(
+            stderr.contains("unsupported_on_os") && stderr.contains("AllowedCPUs"),
+            "expected fail-closed unsupported_on_os(AllowedCPUs) diagnostic for {args:?}, got: {stderr}"
+        );
         return;
-    };
+    }
+    assert!(
+        out.status.success(),
+        "CLI failed for {args:?}: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let raw = std::fs::read_to_string(&json_path).expect("json artifact");
+    let artifact: TrialArtifact = serde_json::from_str(&raw).expect("valid TrialArtifact JSON");
+    artifact.validate().expect("artifact invariants hold");
+
     let profile = artifact.trials[0]
         .wall
         .as_ref()

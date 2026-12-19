@@ -30,7 +30,7 @@
 
 use goodfetch_engine::browser_cache::{
     BrowserChoice, BrowserSource, BuildPlatform, Os, PinnedArtifact, Platform, browser_source,
-    installed_browser,
+    installed_browser, installed_browser_candidates,
 };
 use goodfetch_engine::children::Children;
 use goodfetch_engine::clock::Clock;
@@ -188,11 +188,21 @@ impl DocumentRequest {
         if run.is_strict_http() {
             return Ok(None);
         }
-        let source = browser_source(
+        let source = match browser_source(
             Platform::current(),
             &BrowserChoice::Default,
             &BTreeMap::new(),
-        );
+        ) {
+            BrowserSource::Installed { candidates, notice } => BrowserSource::Installed {
+                candidates: installed_browser_candidates(
+                    &BrowserChoice::Default,
+                    candidates,
+                    run.browsers_path(),
+                ),
+                notice,
+            },
+            source @ BrowserSource::Pinned { .. } => source,
+        };
         Self::of_source(source, pins, &run.owner().blocking_threads(), &run.clock()).await
     }
 

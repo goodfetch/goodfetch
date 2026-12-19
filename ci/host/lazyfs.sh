@@ -16,3 +16,4 @@ sudo apt-get install --yes --no-install-recommends fuse3 libfuse3-dev cmake g++ 
 }
 cd "$root"
 just lazyfs-build
+rm -rf "$root/target/lazyfs/work"

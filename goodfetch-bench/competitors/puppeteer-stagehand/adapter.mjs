@@ -84,6 +84,10 @@ function resolveFallbackPinnedChrome() {
   if (process.env.XDG_CACHE_HOME) {
     browsersRoots.push(path.join(process.env.XDG_CACHE_HOME, "goodfetch", "browsers"));
   }
+  if (process.platform === "darwin") {
+    browsersRoots.push(path.join(home, "Library", "Caches", "goodfetch", "browsers"));
+    browsersRoots.push(path.join(home, "Library", "Application Support", "goodfetch", "browsers"));
+  }
 
   for (const root of browsersRoots) {
     if (pinnedBuild) {
@@ -100,6 +104,9 @@ function resolveFallbackPinnedChrome() {
     process.env.PLAYWRIGHT_BROWSERS_PATH,
     "/ms-playwright",
     path.join(home, ".cache", "ms-playwright"),
+    ...(process.platform === "darwin"
+      ? [path.join(home, "Library", "Caches", "ms-playwright")]
+      : []),
   ].filter(Boolean);
   for (const root of pwRoots) {
     if (!fs.existsSync(root)) continue;

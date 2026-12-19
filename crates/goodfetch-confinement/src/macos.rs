@@ -252,25 +252,14 @@ pub fn profile(policy: &Policy, proxy_port: Option<u16>) -> Result<String, Confi
         out.push_str("(allow process-fork)\n");
     }
 
-    // Read-only system runtime libraries and basic device nodes needed to load
-    // dynamic executables and language runtimes on macOS.
-    out.push_str(
-        "(allow file-read*\n\
-         \x20 (subpath \"/usr/lib\")\n\
-         \x20 (subpath \"/usr/share\")\n\
-         \x20 (subpath \"/System/Library\")\n\
-         \x20 (subpath \"/Library/Apple\")\n\
-         \x20 (literal \"/dev/null\")\n\
-         \x20 (literal \"/dev/urandom\")\n\
-         \x20 (literal \"/dev/random\")\n\
-         \x20 (literal \"/dev/zero\"))\n",
-    );
-    out.push_str("(allow file-write-data (literal \"/dev/null\"))\n");
-    out.push_str("(allow process-exec (literal \"/usr/lib/dyld\"))\n");
+    emit_system_runtime_rules(&mut out);
 
     // Ancestor metadata traversal (stat/realpath only, never reading directory
-    // contents or files) for granted paths.
-    let mut ancestors = BTreeSet::new();
+    // contents or files) for system library roots and granted paths.
+    let mut ancestors: BTreeSet<String> = SYSTEM_ANCESTORS
+        .iter()
+        .map(|ancestor| (*ancestor).to_owned())
+        .collect();
     for path in policy
         .reads
         .iter()
@@ -323,7 +312,7 @@ pub fn profile(policy: &Policy, proxy_port: Option<u16>) -> Result<String, Confi
             let escaped = escape_sbpl(&path_to_utf8(&variant)?);
             let _ = writeln!(
                 out,
-                "(allow file-read* process-exec (subpath \"{escaped}\"))"
+                "(allow file-read* file-map-executable process-exec (subpath \"{escaped}\"))"
             );
         }
     }
@@ -356,6 +345,62 @@ pub fn profile(policy: &Policy, proxy_port: Option<u16>) -> Result<String, Confi
     }
 
     Ok(out)
+}
+
+/// Ancestor directories of the fixed macOS system library and Cryptex roots
+/// permitted for `file-read-metadata` (`stat`/`realpath` traversal only).
+const SYSTEM_ANCESTORS: &[&str] = &[
+    "/",
+    "/usr",
+    "/usr/local",
+    "/System",
+    "/System/Volumes",
+    "/System/Volumes/Preboot",
+    "/Library",
+    "/dev",
+    "/opt",
+    "/opt/homebrew",
+];
+
+/// Emits the read-only system runtime library, Cryptex dyld shared-cache,
+/// executable-mapping, and basic device-node rules required by `dyld` after
+/// `exec()` on macOS 13–15 without broadening user-home access.
+fn emit_system_runtime_rules(out: &mut String) {
+    out.push_str(
+        "(allow file-read*\n\
+         \x20 (subpath \"/usr/lib\")\n\
+         \x20 (subpath \"/usr/share\")\n\
+         \x20 (subpath \"/System/Library\")\n\
+         \x20 (subpath \"/System/Cryptexes\")\n\
+         \x20 (subpath \"/System/Volumes/Preboot/Cryptexes\")\n\
+         \x20 (subpath \"/Library/Apple\")\n\
+         \x20 (subpath \"/opt/homebrew/lib\")\n\
+         \x20 (subpath \"/opt/homebrew/opt\")\n\
+         \x20 (subpath \"/opt/homebrew/Cellar\")\n\
+         \x20 (subpath \"/usr/local/lib\")\n\
+         \x20 (subpath \"/usr/local/opt\")\n\
+         \x20 (subpath \"/usr/local/Cellar\")\n\
+         \x20 (literal \"/dev/null\")\n\
+         \x20 (literal \"/dev/urandom\")\n\
+         \x20 (literal \"/dev/random\")\n\
+         \x20 (literal \"/dev/zero\"))\n",
+    );
+    out.push_str(
+        "(allow file-map-executable\n\
+         \x20 (subpath \"/usr/lib\")\n\
+         \x20 (subpath \"/System/Library\")\n\
+         \x20 (subpath \"/Library\")\n\
+         \x20 (subpath \"/System/Cryptexes\")\n\
+         \x20 (subpath \"/System/Volumes/Preboot/Cryptexes\")\n\
+         \x20 (subpath \"/opt/homebrew/lib\")\n\
+         \x20 (subpath \"/opt/homebrew/opt\")\n\
+         \x20 (subpath \"/opt/homebrew/Cellar\")\n\
+         \x20 (subpath \"/usr/local/lib\")\n\
+         \x20 (subpath \"/usr/local/opt\")\n\
+         \x20 (subpath \"/usr/local/Cellar\"))\n",
+    );
+    out.push_str("(allow file-write-data (literal \"/dev/null\"))\n");
+    out.push_str("(allow process-exec (literal \"/usr/lib/dyld\"))\n");
 }
 
 fn emit_deny_dns_mach(out: &mut String) {
@@ -543,3 +588,124 @@ pub fn check_probes(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod sbpl_tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    use goodfetch_protocol::plugin::{Limits, NetworkLevel};
+
+    use super::profile;
+    use crate::policy::Policy;
+
+    fn sample_policy() -> Policy {
+        Policy {
+            network_level: NetworkLevel::None,
+            reads: vec![
+                PathBuf::from("/Users/alice/.goodfetch/plugins/demo/1.0.0"),
+                PathBuf::from("/Users/alice/.goodfetch/runtimes/node-22"),
+            ],
+            writes: vec![PathBuf::from("/var/folders/tmp/instance-1")],
+            executables: vec![
+                PathBuf::from("/var/folders/tmp/bundle/probe"),
+                PathBuf::from("/Users/alice/.goodfetch/runtimes/node-22"),
+            ],
+            env: BTreeMap::new(),
+            limits: Limits::default(),
+        }
+    }
+
+    #[test]
+    fn profile_allows_file_map_executable_and_cryptex_roots_for_dyld() {
+        let sbpl = profile(&sample_policy(), None).unwrap();
+
+        assert!(
+            sbpl.contains("(allow file-map-executable\n"),
+            "missing system file-map-executable block:\n{sbpl}"
+        );
+        for root in [
+            "/usr/lib",
+            "/System/Library",
+            "/Library",
+            "/System/Cryptexes",
+            "/System/Volumes/Preboot/Cryptexes",
+            "/opt/homebrew/lib",
+            "/opt/homebrew/opt",
+            "/opt/homebrew/Cellar",
+            "/usr/local/lib",
+            "/usr/local/opt",
+            "/usr/local/Cellar",
+        ] {
+            let needle = format!("(subpath \"{root}\")");
+            assert!(
+                sbpl.contains(&needle),
+                "missing system root {root} in SBPL:\n{sbpl}"
+            );
+        }
+
+        // Cryptex dyld shared-cache roots must be granted in BOTH file-read* and
+        // file-map-executable so dyld can open and mmap them after exec().
+        let read_block_start = sbpl.find("(allow file-read*\n").unwrap();
+        let read_block_end = sbpl[read_block_start..].find("))\n").unwrap() + read_block_start;
+        let read_block = &sbpl[read_block_start..read_block_end];
+        assert!(read_block.contains("(subpath \"/System/Cryptexes\")"));
+        assert!(read_block.contains("(subpath \"/System/Volumes/Preboot/Cryptexes\")"));
+        assert!(
+            !read_block.contains("(subpath \"/Library\")"),
+            "file-read* must stay tight on /Library/Apple and never grant /Library wholesale:\n{read_block}"
+        );
+
+        let map_block_start = sbpl.find("(allow file-map-executable\n").unwrap();
+        let map_block_end = sbpl[map_block_start..].find("))\n").unwrap() + map_block_start;
+        let map_block = &sbpl[map_block_start..map_block_end];
+        assert!(map_block.contains("(subpath \"/usr/lib\")"));
+        assert!(map_block.contains("(subpath \"/System/Library\")"));
+        assert!(map_block.contains("(subpath \"/Library\")"));
+        assert!(map_block.contains("(subpath \"/System/Cryptexes\")"));
+        assert!(map_block.contains("(subpath \"/System/Volumes/Preboot/Cryptexes\")"));
+
+        // Plugin executables (and /var <-> /private/var variants) get file-map-executable + process-exec.
+        assert!(sbpl.contains(
+            "(allow file-read* file-map-executable process-exec (subpath \"/var/folders/tmp/bundle/probe\"))"
+        ));
+        assert!(sbpl.contains(
+            "(allow file-read* file-map-executable process-exec (subpath \"/private/var/folders/tmp/bundle/probe\"))"
+        ));
+        assert!(sbpl.contains(
+            "(allow file-read* file-map-executable process-exec (subpath \"/Users/alice/.goodfetch/runtimes/node-22\"))"
+        ));
+
+        // Ancestor metadata traversal covers Cryptex parent directories without granting reads.
+        assert!(sbpl.contains("(literal \"/System/Volumes/Preboot\")"));
+    }
+
+    #[test]
+    fn profile_keeps_user_home_secrets_and_writable_exec_denied() {
+        let sbpl = profile(&sample_policy(), None).unwrap();
+
+        // User home, secrets, and keychains are never granted file-read* or file-map-executable.
+        for forbidden in [
+            "(subpath \"/Users/alice\")",
+            "(subpath \"/Users/alice/.ssh\")",
+            "(subpath \"/Users/alice/Library\")",
+            "(subpath \"/Users/alice/Library/Keychains\")",
+            "(subpath \"/Library/Keychains\")",
+            "(subpath \"/Users\")",
+        ] {
+            assert!(
+                !sbpl.contains(forbidden),
+                "SBPL must never grant {forbidden}:\n{sbpl}"
+            );
+        }
+
+        // Instance write folders never receive file-map-executable or process-exec (W^X).
+        assert!(sbpl.contains(
+            "(allow file-read* file-write* (subpath \"/private/var/folders/tmp/instance-1\"))"
+        ));
+        assert!(
+            !sbpl.contains("file-map-executable (subpath \"/private/var/folders/tmp/instance-1\")")
+        );
+        assert!(!sbpl.contains("process-exec (subpath \"/private/var/folders/tmp/instance-1\")"));
+    }
+}

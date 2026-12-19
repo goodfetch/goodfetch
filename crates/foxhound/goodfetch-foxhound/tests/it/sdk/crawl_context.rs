@@ -603,8 +603,9 @@ pub(super) fn start_unix_daemon_tap(
     let proxy_home = env.folder().join(format!("t-{label}"));
     let proxy_layout = HomeLayout::of(&proxy_home);
     std::fs::create_dir_all(proxy_layout.per_major()).unwrap();
-    let proxy_socket = env.folder().join(format!("{label}.s"));
-    let _ = std::fs::remove_file(&proxy_socket);
+    let socket_dir = goodfetch_engine::transport::socket_folder("gf-t-", "t.s")
+        .expect("short socket folder for Unix daemon tap");
+    let proxy_socket = socket_dir.path().join("t.s");
 
     std::os::unix::fs::symlink(
         real_layout.daemon_file(DaemonFile::ServingLock),
@@ -626,6 +627,7 @@ pub(super) fn start_unix_daemon_tap(
     let frames_out = Arc::clone(&frames);
 
     tracker.spawn(async move {
+        let _socket_dir = socket_dir;
         let Ok((client, _)) = listener.accept().await else {
             return;
         };

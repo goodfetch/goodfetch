@@ -902,7 +902,8 @@ fn ruff_format(
     text: &str,
 ) -> Result<Vec<u8>> {
     use std::io::Write as _;
-    let ruff = std::path::absolute(root.join(datamodel_codegen.with_file_name("ruff")))?;
+    let ruff = datamodel_codegen.with_file_name(if cfg!(windows) { "ruff.exe" } else { "ruff" });
+    let ruff = std::path::absolute(root.join(ruff))?;
     let mut child = Command::new(&ruff)
         .args(["format", "--stdin-filename", "models.py", "-"])
         .current_dir(scratch)
@@ -951,10 +952,10 @@ pub(crate) struct Arguments {
     #[arg(long, conflicts_with_all = ["check", "folders"])]
     pub(crate) matching_inputs: bool,
     /// `json-schema-to-typescript`'s executable.
-    #[arg(long, default_value = "node_modules/.bin/json2ts")]
+    #[arg(long, default_value = if cfg!(windows) { r"node_modules\.bin\json2ts.cmd" } else { "node_modules/.bin/json2ts" })]
     json2ts: PathBuf,
     /// `datamodel-code-generator`'s executable.
-    #[arg(long, default_value = ".venv/bin/datamodel-codegen")]
+    #[arg(long, default_value = if cfg!(windows) { r".venv\Scripts\datamodel-codegen.exe" } else { ".venv/bin/datamodel-codegen" })]
     datamodel_codegen: PathBuf,
 }
 

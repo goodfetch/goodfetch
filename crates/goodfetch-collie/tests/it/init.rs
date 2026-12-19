@@ -502,8 +502,8 @@ fn init_deploy_compose_redacts_canary_and_renders_valid_compose_and_policy() {
             "docker compose config rejected rendered compose.yaml: {}",
             String::from_utf8_lossy(&config_check.stderr)
         );
-    } else if std::env::var_os("CI").is_some() {
-        panic!("docker compose is required under CI to validate rendered compose.yaml");
+    } else if cfg!(target_os = "linux") && std::env::var_os("CI").is_some() {
+        panic!("docker compose is required under Linux CI to validate rendered compose.yaml");
     }
 }
 

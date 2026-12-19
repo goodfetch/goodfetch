@@ -1,10 +1,6 @@
 //! Ephemeral Linux `veth` (`MTU = 1500`) + `IFB` `tc netem` topology,
 //! pure iproute2 command-plan builder, and RAII [`VethIfbShaper`] lifecycle.
 #![expect(
-    clippy::disallowed_methods,
-    reason = "veth/IFB shaper executes iproute2 commands and reads /sys/class/net MTU synchronously on the harness control thread (STYLE.md)"
-)]
-#![expect(
     clippy::disallowed_types,
     reason = "monotonic ephemeral topology counter runs outside loom in goodfetch-bench (ADR 0060)"
 )]
@@ -328,8 +324,8 @@ impl VethIfbShaper {
         }
 
         // Verify live kernel MTU == 1500 on both host veth and IFB devices.
-        if let Err(reason) = verify_device_mtu(&topology.host_veth, ETHERNET_MTU)
-            .and_then(|()| verify_device_mtu(&topology.ifb_device, ETHERNET_MTU))
+        if let Err(reason) = verify_device_mtu(&privilege, &topology.host_veth, ETHERNET_MTU)
+            .and_then(|()| verify_device_mtu(&privilege, &topology.ifb_device, ETHERNET_MTU))
         {
             run_teardown_best_effort(&privilege, &plan);
             return Err(HostError::InvalidatedNetwork {
@@ -482,18 +478,86 @@ fn run_teardown_best_effort(privilege: &NetAdminPrivilege, plan: &VethIfbPlan) {
     }
 }
 
-fn verify_device_mtu(dev: &str, expected_mtu: u16) -> Result<(), String> {
-    let path = format!("/sys/class/net/{dev}/mtu");
-    let raw = std::fs::read_to_string(&path)
-        .map_err(|err| format!("reading MTU from `{path}`: {err}"))?;
-    let observed: u16 = raw
-        .trim()
-        .parse()
-        .map_err(|err| format!("parsing MTU `{}` from `{path}`: {err}", raw.trim()))?;
+fn verify_device_mtu(
+    privilege: &NetAdminPrivilege,
+    dev: &str,
+    expected_mtu: u16,
+) -> Result<(), String> {
+    let output = build_privileged_command(privilege, "ip")
+        .args(["-o", "link", "show", "dev", dev])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|err| format!("spawning `ip -o link show dev {dev}`: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "`ip -o link show dev {dev}` exited with {}: {}",
+            output.status,
+            stderr.trim()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let observed = parse_ip_link_mtu(&stdout, dev)?;
     if observed != expected_mtu {
         return Err(format!(
             "interface `{dev}` MTU was {observed}, expected {expected_mtu}"
         ));
     }
     Ok(())
+}
+
+/// Parses the `mtu <N>` token from `ip -o link show dev <dev>` output.
+///
+/// Queries netlink in the active network namespace instead of reading
+/// `/sys/class/net/<dev>/mtu`, which still reflects the root netns `sysfs`
+/// mount inside `nsenter --net=...` containers (`ci/egress/under-deny.sh`).
+pub(crate) fn parse_ip_link_mtu(output: &str, dev: &str) -> Result<u16, String> {
+    let mut tokens = output.split_whitespace();
+    while let Some(token) = tokens.next() {
+        if token == "mtu" {
+            let raw = tokens.next().ok_or_else(|| {
+                format!(
+                    "missing MTU value after `mtu` in `ip -o link show dev {dev}` output: `{}`",
+                    output.trim()
+                )
+            })?;
+            return raw.parse::<u16>().map_err(|err| {
+                format!("parsing MTU `{raw}` from `ip -o link show dev {dev}` output: {err}")
+            });
+        }
+    }
+    Err(format!(
+        "no `mtu <N>` token found in `ip -o link show dev {dev}` output: `{}`",
+        output.trim()
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_ip_link_mtu_extracts_mtu_from_iproute2_oneline_output() {
+        let veth_line = "12: gfh-1a2b3c@if11: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc netem state UP mode DEFAULT group default qlen 1000\\    link/ether aa:bb:cc:dd:ee:ff brd ff:ff:ff:ff:ff:ff link-netns gf-bench-42-1\n";
+        assert_eq!(parse_ip_link_mtu(veth_line, "gfh-1a2b3c"), Ok(1500));
+
+        let ifb_line = "13: gfi-1a2b3c: <BROADCAST,NOARP,UP,LOWER_UP> mtu 1500 qdisc netem state UNKNOWN mode DEFAULT group default qlen 32\\    link/ether 00:11:22:33:44:55 brd ff:ff:ff:ff:ff:ff\n";
+        assert_eq!(parse_ip_link_mtu(ifb_line, "gfi-1a2b3c"), Ok(1500));
+
+        let lo_line = "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN mode DEFAULT group default qlen 1000\\    link/loopback 00:00:00:00:00:00 brd 00:00:00:00:00:00\n";
+        let err = parse_ip_link_mtu(lo_line, "lo").expect_err("65536 overflows u16");
+        assert!(err.contains("parsing MTU `65536`"), "got: {err}");
+
+        let missing = "12: gfh-1a2b3c: <UP> qdisc noqueue state UP\n";
+        let err = parse_ip_link_mtu(missing, "gfh-1a2b3c").expect_err("missing mtu must fail");
+        assert!(err.contains("no `mtu <N>` token"), "got: {err}");
+
+        let trailing = "12: gfh-1a2b3c: <UP> mtu";
+        let err = parse_ip_link_mtu(trailing, "gfh-1a2b3c").expect_err("trailing mtu must fail");
+        assert!(err.contains("missing MTU value"), "got: {err}");
+
+        let non_numeric = "12: gfh-1a2b3c: <UP> mtu auto qdisc noqueue";
+        let err = parse_ip_link_mtu(non_numeric, "gfh-1a2b3c").expect_err("invalid mtu must fail");
+        assert!(err.contains("parsing MTU `auto`"), "got: {err}");
+    }
 }

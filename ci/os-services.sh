@@ -243,6 +243,34 @@ setup_linux() {
   if [[ -d "/run/user/$(id -u)/systemd" ]]; then runtime_dir=/run/user/$(id -u); fi
   export XDG_RUNTIME_DIR=$runtime_dir
   if [[ -d "/run/user/$(id -u)/systemd" ]]; then setup_memory_scopes; fi
+  # Keep rootless Podman/crun off systemd's D-Bus (`org.freedesktop.systemd1`)
+  # when `DBUS_SESSION_BUS_ADDRESS` points at the keyring-only session bus.
+  if command -v podman >/dev/null 2>&1; then
+    local containers_conf="${XDG_CONFIG_HOME:-$HOME/.config}/containers/containers.conf"
+    if [[ ! -f "$containers_conf" ]] || ! grep -Eq '^[[:space:]]*cgroup_manager[[:space:]]*=' "$containers_conf"; then
+      mkdir -p "$(dirname "$containers_conf")"
+      if [[ ! -s "$containers_conf" ]]; then
+        cat >"$containers_conf" <<'EOF'
+[engine]
+cgroup_manager = "cgroupfs"
+events_logger = "file"
+
+[containers]
+cgroups = "disabled"
+EOF
+      elif ! grep -Eq '^[[:space:]]*\[(engine|containers)\][[:space:]]*$' "$containers_conf"; then
+        cat >>"$containers_conf" <<'EOF'
+
+[engine]
+cgroup_manager = "cgroupfs"
+events_logger = "file"
+
+[containers]
+cgroups = "disabled"
+EOF
+      fi
+    fi
+  fi
   {
     echo "DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS"
     echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR"
@@ -280,7 +308,7 @@ setup_macos_keychain() {
 }
 
 setup_macos() {
-  local address
+  local address valkey_bin
   for address in "${addresses[@]}"; do
     ifconfig lo0 | grep -q "inet $address " && continue
     as_root ifconfig lo0 alias "$address" up || {
@@ -289,6 +317,11 @@ setup_macos() {
     }
   done
   echo "lo0 answers on ${addresses[0]} to ${addresses[${#addresses[@]} - 1]}."
+  if valkey_bin=$(command -v valkey-server 2>/dev/null); then
+    echo "valkey-server is at $valkey_bin."
+  else
+    echo "valkey-server is not on PATH."
+  fi
   setup_macos_keychain
 }
 

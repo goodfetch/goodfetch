@@ -38,7 +38,11 @@ const TYPESCRIPT_EXPORTS: &str = include_str!("typescript-exports.mjs");
 /// Prints the members the Python packages of the SDK's folder export.
 const PYTHON_EXPORTS: &str = include_str!("python_exports.py");
 /// The repository's interpreter, which `uv sync` installs.
-const PYTHON: &str = ".venv/bin/python";
+const PYTHON: &str = if cfg!(windows) {
+    r".venv\Scripts\python.exe"
+} else {
+    ".venv/bin/python"
+};
 
 /// One member an SDK's entry exports.
 #[derive(Deserialize)]

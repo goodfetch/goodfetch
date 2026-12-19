@@ -557,10 +557,25 @@ pub trait HeadroomTelemetrySource {
     fn require_listen_overflow_check(&self) -> bool;
 }
 
-/// Native OS telemetry reader backed by Linux `/proc/<pid>/stat` and
-/// `/proc/net/netstat`.
+/// Native OS telemetry reader backed by Linux `/proc/<pid>/stat` +
+/// `/proc/net/netstat` and macOS `proc_pid_rusage` (`rusage_info_v4`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NativeHeadroomTelemetry;
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_rusage_tree_cpu_seconds(
+    per_pid: &BTreeMap<u32, crate::platform::macos::MacOsRusageSample>,
+    live_pids: &[u32],
+    pg_pid: u32,
+) -> Result<f64, String> {
+    if per_pid.is_empty() {
+        return Err(format!(
+            "failed to read proc_pid_rusage CPU counters for Proving ground pid {pg_pid}"
+        ));
+    }
+    let (usage, _) = crate::platform::macos::aggregate_tree_rusage(per_pid, live_pids);
+    Ok(usage.total_seconds())
+}
 
 impl HeadroomTelemetrySource for NativeHeadroomTelemetry {
     fn sample_pg_cpu_seconds(&self, pg_pid: u32) -> Result<f64, String> {
@@ -583,7 +598,21 @@ impl HeadroomTelemetrySource for NativeHeadroomTelemetry {
                 crate::platform::linux::proc_ticks_delta_to_cpu_usage(&empty, &ticks, pg_pid);
             Ok(usage.total_seconds())
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            let pids = crate::platform::macos::collect_descendants(pg_pid);
+            let (numerator, denominator) = crate::platform::macos::read_timebase();
+            let mut per_pid = BTreeMap::new();
+            for &pid in &pids {
+                if let Some(sample) =
+                    crate::platform::macos::read_pid_rusage(pid, numerator, denominator)
+                {
+                    per_pid.insert(pid, sample);
+                }
+            }
+            macos_rusage_tree_cpu_seconds(&per_pid, &pids, pg_pid)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = pg_pid;
             Err(format!(
@@ -1365,5 +1394,37 @@ mod tests {
                 "http://127.0.0.1:18443/sites/100/1",
             ]
         );
+    }
+
+    #[test]
+    fn macos_rusage_tree_cpu_seconds_aggregates_user_and_system_and_fails_closed_when_empty() {
+        use crate::platform::macos::MacOsRusageSample;
+
+        let empty = BTreeMap::new();
+        let err = macos_rusage_tree_cpu_seconds(&empty, &[42], 42)
+            .expect_err("missing rusage samples must fail closed");
+        assert!(err.contains("pid 42"), "got: {err}");
+
+        let samples = BTreeMap::from([
+            (
+                42,
+                MacOsRusageSample {
+                    user_ns: 250_000_000,
+                    system_ns: 100_000_000,
+                    phys_footprint_bytes: 0,
+                },
+            ),
+            (
+                43,
+                MacOsRusageSample {
+                    user_ns: 150_000_000,
+                    system_ns: 50_000_000,
+                    phys_footprint_bytes: 0,
+                },
+            ),
+        ]);
+        let total =
+            macos_rusage_tree_cpu_seconds(&samples, &[42, 43], 42).expect("valid tree total");
+        assert!((total - 0.55).abs() < 1e-9, "expected 0.55s, got {total}");
     }
 }

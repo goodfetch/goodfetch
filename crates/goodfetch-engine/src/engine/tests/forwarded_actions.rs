@@ -172,10 +172,14 @@ fn publish_daemon(env: &TestEnv, endpoint: &DaemonEndpoint) -> FileLock {
 
 /// Starts a real Run on an owner Daemon at `owner.sock`, then drops the Daemon
 /// without ending the Run so `run.sqlite` stays `running`, `run-index.sqlite`
-/// keeps the Daemon's `owner`, and `run.lock` is released. Returns the socket
-/// path and endpoint the Daemon used.
-fn daemon_killed_after_start(env: &TestEnv, run_id: &str) -> (PathBuf, DaemonEndpoint) {
-    let sock_path = env.folder().join("owner.sock");
+/// keeps the Daemon's `owner`, and `run.lock` is released. Returns the RAII
+/// socket folder, socket path, and endpoint the Daemon used.
+fn daemon_killed_after_start(
+    env: &TestEnv,
+    run_id: &str,
+) -> (tempfile::TempDir, PathBuf, DaemonEndpoint) {
+    let sock_dir = transport::socket_folder("gf-fwd-", "owner.sock").unwrap();
+    let sock_path = sock_dir.path().join("owner.sock");
     let runtime = goodfetch_runtime::current_thread()
         .enable_all()
         .build()
@@ -215,7 +219,7 @@ fn daemon_killed_after_start(env: &TestEnv, run_id: &str) -> (PathBuf, DaemonEnd
         owner_endpoint
     });
     drop(runtime);
-    (sock_path, endpoint)
+    (sock_dir, sock_path, endpoint)
 }
 
 fn stopped_report(run_id: &str) -> Value {
@@ -264,9 +268,10 @@ where
         .enable_all()
         .build()
         .unwrap();
+    let sock_dir = transport::socket_folder("gf-fwd-", "owner.sock").unwrap();
     runtime.block_on(async {
         let (owner_listener, owner_endpoint) = Network::Os
-            .listen(&env.folder().join("owner.sock"))
+            .listen(&sock_dir.path().join("owner.sock"))
             .unwrap();
         let _serving_lock = publish_daemon(env, &owner_endpoint);
         let mut daemon_options: DaemonOptions = options(true, &no_handover());
@@ -496,7 +501,7 @@ fn with_stand_in_owner(
     planned_replies: &[Value],
     calls: &[Value],
 ) -> (Vec<Value>, Vec<Value>) {
-    let (sock_path, owner_endpoint) = daemon_killed_after_start(env, run_id);
+    let (_sock_dir, sock_path, owner_endpoint) = daemon_killed_after_start(env, run_id);
     let _ = std::fs::remove_file(&sock_path);
     let owner_lock = lock_file(&run_folder(env, run_id));
     owner_lock.try_lock().unwrap();
@@ -642,7 +647,7 @@ fn a_forwarded_stop_propagates_its_timeout_to_the_owner() {
 fn a_forwarded_stop_whose_owner_disconnects_after_receiving_it_does_not_abort() {
     let env = TestEnv::new();
     let run_id = "owned-disconnect";
-    let (sock_path, owner_endpoint) = daemon_killed_after_start(&env, run_id);
+    let (_sock_dir, sock_path, owner_endpoint) = daemon_killed_after_start(&env, run_id);
     let _ = std::fs::remove_file(&sock_path);
 
     let owner_lock = lock_file(&run_folder(&env, run_id));
@@ -734,7 +739,7 @@ fn a_forwarded_stop_whose_owner_disconnects_after_receiving_it_does_not_abort() 
 fn a_stop_of_a_run_whose_owner_died_falls_back_to_local_takeover() {
     let env = TestEnv::new();
     let run_id = "dead-owner";
-    let (sock_path, _) = daemon_killed_after_start(&env, run_id);
+    let (_sock_dir, sock_path, _) = daemon_killed_after_start(&env, run_id);
     let _ = std::fs::remove_file(&sock_path);
 
     let folder = run_folder(&env, run_id);
@@ -774,7 +779,7 @@ fn a_stop_of_a_run_whose_owner_died_falls_back_to_local_takeover() {
 fn a_stop_and_pause_of_a_locked_run_whose_owner_is_unreachable_answer_run_busy() {
     let env = TestEnv::new();
     let run_id = "unreachable-locked";
-    let (sock_path, owner_endpoint) = daemon_killed_after_start(&env, run_id);
+    let (_sock_dir, sock_path, owner_endpoint) = daemon_killed_after_start(&env, run_id);
     let _ = std::fs::remove_file(&sock_path);
     // Keep the Daemon's runtime file published while its socket is absent so
     // `ToOwner::reach` resolves the endpoint and connect fails as `Unreachable`.
@@ -891,7 +896,8 @@ fn local_stop_with_expected_instance_rejects_discard_and_reuse_leaving_replaceme
 fn forwarded_stop_with_expected_instance_rejects_discard_and_reuse_at_owner() {
     let env = TestEnv::new();
     let run_id = "reuse-forwarded";
-    let sock_path = env.folder().join("owner-reuse.sock");
+    let sock_dir = transport::socket_folder("gf-fwd-", "owner-reuse.sock").unwrap();
+    let sock_path = sock_dir.path().join("owner-reuse.sock");
     let runtime = goodfetch_runtime::current_thread()
         .enable_all()
         .build()

@@ -1003,7 +1003,8 @@ fn t3_run_sh_lanes_fold_print_plan_smoke() {
             .args(["--schedule", "lanes-fold", "--print-plan"])
             .env("PATH", path_with_stand_in(&fx.stand_in))
             .env("GOODFETCH_XTASK_BIN", xtask_bin())
-            .env("GOODFETCH_GATE_CPUS", "0-31");
+            .env("GOODFETCH_GATE_CPUS", "0-31")
+            .env("GOODFETCH_T3_MEM_AVAILABLE_GIB", "100");
         let fold_out = fold_cmd.output().unwrap();
         assert!(
             fold_out.status.success(),
@@ -1497,22 +1498,32 @@ fn live_perf_stderr_marker_handles_non_utf8_and_narrows_scope_once() {
             log = systemctl_log.display(),
         ),
     );
+    let perf_done = fx.root.join("perf-done.marker");
     write_executable(
         &phase_runner,
-        "#!/usr/bin/env bash\n\
-         set -euo pipefail\n\
-         phase=\"\"\n\
-         while [[ $# -gt 0 ]]; do\n\
-           case \"$1\" in\n\
-             --run-phase) phase=$2; shift 2 ;;\n\
-             *) shift ;;\n\
-           esac\n\
-         done\n\
-         if [[ $phase == perf ]]; then\n\
-           printf 'binary-line: \\377\\376 non-utf8\\n' >&2\n\
-           printf 'goodfetch-perf-tail-active <=2 (active=2)\\n' >&2\n\
-           printf 'goodfetch-perf-tail-active <=2 (active=1)\\n' >&2\n\
-         fi\n",
+        &format!(
+            "#!/usr/bin/env bash\n\
+             set -euo pipefail\n\
+             phase=\"\"\n\
+             while [[ $# -gt 0 ]]; do\n\
+               case \"$1\" in\n\
+                 --run-phase) phase=$2; shift 2 ;;\n\
+                 *) shift ;;\n\
+               esac\n\
+             done\n\
+             if [[ $phase == nextest-t3 ]]; then\n\
+               for _ in $(seq 1 100); do\n\
+                 [[ -f \"{perf_done}\" ]] && break\n\
+                 sleep 0.05\n\
+               done\n\
+             elif [[ $phase == perf ]]; then\n\
+               printf 'binary-line: \\377\\376 non-utf8\\n' >&2\n\
+               printf 'goodfetch-perf-tail-active <=2 (active=2)\\n' >&2\n\
+               printf 'goodfetch-perf-tail-active <=2 (active=1)\\n' >&2\n\
+               : > \"{perf_done}\"\n\
+             fi\n",
+            perf_done = perf_done.display(),
+        ),
     );
 
     let out = schedule_command(

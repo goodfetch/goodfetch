@@ -762,6 +762,25 @@ pub(crate) fn connected_on<T>(
     connected_with_handlers(engine, settings, &json!({}), dependencies, talk)
 }
 
+/// [`crawl_on`] on a real-time (unpaused) current-thread Tokio runtime, for
+/// tests that drive real OS loopback TCP sockets without virtual clock
+/// advances (on macOS `kqueue`, Tokio's paused clock auto-advances timers
+/// before a kernel loopback TCP handshake completes).
+pub(crate) fn crawl_on_real_time<T>(
+    engine: &Engine,
+    dependencies: impl FnOnce() -> Dependencies,
+    talk: impl AsyncFnOnce(&mut Client) -> T,
+) -> (T, Vec<Value>) {
+    connected_with_handlers_on_runtime(
+        &goodfetch_test_support::real_time_runtime(),
+        engine,
+        &json!({}),
+        &json!({}),
+        dependencies,
+        talk,
+    )
+}
+
 /// [`crawl_on`], on a Connection whose `hello` sets `settings` and `handlers`.
 pub(crate) fn connected_with_handlers<T>(
     engine: &Engine,
@@ -770,8 +789,26 @@ pub(crate) fn connected_with_handlers<T>(
     dependencies: impl FnOnce() -> Dependencies,
     talk: impl AsyncFnOnce(&mut Client) -> T,
 ) -> (T, Vec<Value>) {
+    connected_with_handlers_on_runtime(
+        &goodfetch_test_support::runtime(),
+        engine,
+        settings,
+        handlers,
+        dependencies,
+        talk,
+    )
+}
+
+fn connected_with_handlers_on_runtime<T>(
+    runtime: &tokio::runtime::Runtime,
+    engine: &Engine,
+    settings: &Value,
+    handlers: &Value,
+    dependencies: impl FnOnce() -> Dependencies,
+    talk: impl AsyncFnOnce(&mut Client) -> T,
+) -> (T, Vec<Value>) {
     let (layer, transitions) = Transitions::new();
-    let answer = goodfetch_test_support::runtime().block_on(async {
+    let answer = runtime.block_on(async {
         let dependencies = dependencies();
         let clock = dependencies.clock;
         let _subscriber = tracing::subscriber::set_default(

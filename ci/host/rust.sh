@@ -38,8 +38,14 @@ if ! command -v rustup >/dev/null; then
   echo "$HOME/.cargo/bin" >>"${GITHUB_PATH:?the runner sets GITHUB_PATH}"
 fi
 
-rustup toolchain install "$channel" --profile minimal --component rust-src
-rustup target add --toolchain "$channel" "$target"
+rustup toolchain install "$channel" --profile minimal --component rust-src --component llvm-tools
+targets=("$target")
+for extra in x86_64-unknown-linux-musl x86_64-pc-windows-msvc; do
+  if [[ "$extra" != "$target" ]]; then
+    targets+=("$extra")
+  fi
+done
+rustup target add --toolchain "$channel" "${targets[@]}"
 
 # A musl target's C and C++ toolchain is Zig's (ci/musl/install.sh, the
 # action's next step), not musl-tools: it has no C++ compiler, which DuckDB

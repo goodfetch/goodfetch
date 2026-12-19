@@ -56,6 +56,7 @@ set -euo pipefail
 # `ci/musl/link-cc` static-PIE links work without duplicate `_start` symbols).
 write_zig_cc_wrapper() {
   local wrapper_path=$1 cargo_zigbuild_bin=$2 zig_bin=$3 zig_version=$4 subcommand=$5 zig_target=$6
+  local omit_debug=${7:-0}
   local cargo_zigbuild_bin_q zig_bin_q zig_version_q zig_target_q
   cargo_zigbuild_bin_q=$(printf '%q' "$cargo_zigbuild_bin")
   zig_bin_q=$(printf '%q' "$zig_bin")
@@ -68,6 +69,11 @@ write_zig_cc_wrapper() {
     printf 'export CARGO_ZIGBUILD_ZIG_VERSION=%s\n' "$zig_version_q"
     printf 'zig_target=%s\n' "$zig_target_q"
     printf 'subcommand=%s\n' "$subcommand"
+    if [[ "$omit_debug" == "1" ]]; then
+      printf 'debug_args=()\n'
+    else
+      printf 'debug_args=(-g)\n'
+    fi
     cat <<'EOF'
 set -euo pipefail
 args=()
@@ -88,7 +94,7 @@ for arg in "$@"; do
       ;;
   esac
 done
-exec "$cargo_zigbuild_bin" zig "$subcommand" -- -g -fno-sanitize=all -target "$zig_target" ${args[@]+"${args[@]}"}
+exec "$cargo_zigbuild_bin" zig "$subcommand" -- ${debug_args[@]+"${debug_args[@]}"} -fno-sanitize=all -target "$zig_target" ${args[@]+"${args[@]}"}
 EOF
   } >"$wrapper_path"
 }
@@ -96,7 +102,7 @@ EOF
 if [[ "${1:-}" == "write-zig-cc-wrapper" ]]; then
   write_zig_cc_wrapper "${2:?missing wrapper path}" "${3:?missing cargo-zigbuild bin}" \
     "${4:?missing zig bin}" "${5:?missing zig version}" \
-    "${6:?missing subcommand}" "${7:?missing zig target}"
+    "${6:?missing subcommand}" "${7:?missing zig target}" "${8:-0}"
   exit 0
 fi
 
@@ -113,8 +119,12 @@ export_musl_trybuild_env() {
   local cargo_zigbuild_bin="${musl_toolchain:?ci/musl/toolchain.sh sets musl_toolchain}/bin/cargo-zigbuild"
   local zig_bin="${musl_toolchain}/zig/zig"
   local zig_version="${ZIG_VERSION:?ci/musl/toolchain.sh sets ZIG_VERSION}"
-  write_zig_cc_wrapper "$musl_wrappers/zig-cc" "$cargo_zigbuild_bin" "$zig_bin" "$zig_version" cc "$zig_target"
-  write_zig_cc_wrapper "$musl_wrappers/zig-cxx" "$cargo_zigbuild_bin" "$zig_bin" "$zig_version" c++ "$zig_target"
+  local omit_debug=0
+  if [[ "${CARGO_PROFILE_CI_TEST_DEBUG:-}" == "0" || "${CARGO_PROFILE_CI_DEBUG:-}" == "0" ]]; then
+    omit_debug=1
+  fi
+  write_zig_cc_wrapper "$musl_wrappers/zig-cc" "$cargo_zigbuild_bin" "$zig_bin" "$zig_version" cc "$zig_target" "$omit_debug"
+  write_zig_cc_wrapper "$musl_wrappers/zig-cxx" "$cargo_zigbuild_bin" "$zig_bin" "$zig_version" c++ "$zig_target" "$omit_debug"
   {
     printf '#!/usr/bin/env bash\n'
     printf 'exec %s ar "$@"\n' "$(printf '%q' "$zig_bin")"
@@ -250,29 +260,12 @@ case "$part" in
       --cargo-profile ci --target "$target" \
       --tool collie --tool foxhound --tool proving_ground --out "$rss_tools"
     # Only the top-level `ci` executables in `target/$target/ci/` are read by
-    # `size` and `rss`. Preserve `target/$target/ci/deps` `.rlib`s (plus
-    # `build` and `.fingerprint`) for `Swatinem/rust-cache` whenever at least
-    # 45 GiB remain free (enough headroom for `Test: Rust` to unpack
-    # `tests.tar.zst` into `/tmp` alongside transient test outputs), stripping
-    # only duplicate executables and `.dSYM` bundles; fall back to full `ci`
-    # cleanup when disk headroom is tight.
-    free_gib=$(df -Pk "$root/target" 2>/dev/null | awk 'NR == 2 { printf "%d", int($4 / 1048576) }')
-    if [[ -n "$free_gib" ]] && ((free_gib >= 45)); then
-      if [[ -d "target/$target/ci/deps" ]]; then
-        find "target/$target/ci/deps" -maxdepth 1 -type f \
-          ! -name '*.rlib' ! -name '*.rmeta' ! -name '*.a' ! -name '*.so' \
-          ! -name '*.dylib' ! -name '*.dll' ! -name '*.lib' ! -name '*.d' \
-          -delete
-        find "target/$target/ci/deps" -maxdepth 1 -type d -name '*.dSYM' -exec rm -rf {} +
-      fi
-      rm -rf "target/$target/ci/examples" "target/$target/ci/incremental" \
-        "target/ci/incremental"
-    else
-      rm -rf "target/$target/ci/deps" "target/$target/ci/build" \
-        "target/$target/ci/examples" "target/$target/ci/incremental" \
-        "target/$target/ci/.fingerprint" \
-        "target/ci/deps" "target/ci/build" "target/ci/incremental" "target/ci/.fingerprint"
-    fi
+    # `size` and `rss`; unconditionally remove `ci` intermediate build trees
+    # to maximize disk headroom before test execution.
+    rm -rf "target/$target/ci/deps" "target/$target/ci/build" \
+      "target/$target/ci/examples" "target/$target/ci/incremental" \
+      "target/$target/ci/.fingerprint" \
+      "target/ci/deps" "target/ci/build" "target/ci/incremental" "target/ci/.fingerprint"
     ;;
   tools)
     cargo run --quiet --locked --bin xtask -- test-tools build --cargo-profile ci-test \
@@ -415,6 +408,11 @@ case "$part" in
       filter=(-E "not (${joined:3})")
       echo "Release: skipping the tests of the crates a hosted run passed on this tree: ${GOODFETCH_RELEASE_REUSED}"
     fi
+    rm -rf "target/$target/ci/deps" "target/$target/ci/build" \
+      "target/$target/ci/examples" "target/$target/ci/incremental" \
+      "target/$target/ci/.fingerprint" \
+      target/ci/deps target/ci/build target/ci/incremental target/ci/.fingerprint \
+      target/lazyfs/work
     df -h || true
     # On musl targets, export the Zig C/C++/linker wrapper env and run nextest
     # with `CARGO=ci/musl/cargo` (matching `build`) so `trybuild` compile-fail
@@ -424,13 +422,32 @@ case "$part" in
       export_musl_trybuild_env
       nextest=(env CARGO="$root/ci/musl/cargo" cargo-nextest nextest)
     fi
-    "${nextest[@]}" run --archive-file "$archive" --workspace-remap . \
+    # macOS fork integration tests (`sdk::fork`, `notebooks_and_forks`) fork a
+    # multi-threaded test binary linked against Objective-C/Security frameworks;
+    # `libobjc` reads this before `main()`, while `TestEnv` clears env for
+    # spawned product children.
+    if [[ "$target" == *-apple-darwin ]]; then
+      export OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES
+    fi
+    extract_dir=$(mktemp -d)
+    trap '[[ -n "${extract_dir:-}" ]] && rm -rf "$extract_dir"' EXIT
+    extract_dir_native=$extract_dir
+    if command -v cygpath >/dev/null 2>&1; then
+      extract_dir_native=$(cygpath -m "$extract_dir")
+    fi
+    GOODFETCH_GATE_RUNTIME_NEXTEST_BINARIES_METADATA="$extract_dir_native/target/nextest/binaries-metadata.json" \
+      GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_METADATA="$extract_dir_native/target/nextest/cargo-metadata.json" \
+      GOODFETCH_GATE_RUNTIME_NEXTEST_TARGET_DIR_REMAP="$extract_dir_native/target" \
+      "${nextest[@]}" run --archive-file "$archive" --extract-to "$extract_dir_native" --workspace-remap . \
       --profile ci --partition "hash:$shard" ${filter[@]+"${filter[@]}"} ${skipped[@]+"${skipped[@]}"} || status=$?
+    rm -rf "$extract_dir"
+    extract_dir=""
     [[ -f target/nextest/ci/junit.xml ]] && cp target/nextest/ci/junit.xml "target/junit/nextest-$cell.xml"
-    # Reclaim transient `trybuild` build trees and (except on `linux-x64-gnu`,
-    # where `lazyfs` still reads the archive) `tests.tar.zst` while keeping
-    # `target/$target/ci-test` intact for `cargo test --doc`.
-    rm -rf target/tests/trybuild
+    # Reclaim transient `target/tests` build trees (incl. `trybuild`) and
+    # (except on `linux-x64-gnu`, where `lazyfs` still reads the archive)
+    # `tests.tar.zst` while keeping `target/$target/ci-test` intact for
+    # `cargo test --doc`.
+    rm -rf target/tests
     if [[ "$cell" != "linux-x64-gnu" ]]; then
       rm -f "$archive"
     fi
@@ -484,6 +501,9 @@ case "$part" in
     ;;
   python)
     status=0
+    if [[ "$target" == *-apple-darwin ]]; then
+      export OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES
+    fi
     skip_pytest=()
     while IFS= read -r argument; do skip_pytest+=("$argument"); done < <(skip pytest)
     pytest_order=()

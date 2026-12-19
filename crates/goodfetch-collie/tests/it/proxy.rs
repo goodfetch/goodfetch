@@ -46,6 +46,69 @@ use goodfetch_test_client::{Attached, Hello, hello};
 
 const COLLIE: &str = env!("CARGO_BIN_EXE_goodfetch-collie");
 
+/// The command lines of every browser process the test's engine started:
+/// the browser process whose profile or cache is in `env.folder()` plus all of
+/// its descendant helper processes found by walking `ppid` (on macOS, Chromium
+/// helper processes do not repeat `--user-data-dir=<marker>` in their argv).
+#[cfg(unix)]
+fn browser_command_lines(env: &TestEnv) -> Vec<String> {
+    let name = env.folder().file_name().unwrap().to_string_lossy();
+    let marker = name.rsplit(' ').next().unwrap().to_owned();
+    let collect = || -> Vec<String> {
+        let listed = std::process::Command::new("ps")
+            .args(["-axww", "-o", "pid=,ppid=,args="])
+            .output()
+            .unwrap();
+        let all: Vec<(u32, u32, String)> = String::from_utf8_lossy(&listed.stdout)
+            .lines()
+            .filter_map(|line| {
+                let rest = line.trim_start();
+                let (pid, rest) = rest.split_once(char::is_whitespace)?;
+                let rest = rest.trim_start();
+                let (parent_pid, args) = rest.split_once(char::is_whitespace)?;
+                Some((
+                    pid.parse().ok()?,
+                    parent_pid.parse().ok()?,
+                    args.trim_start().to_owned(),
+                ))
+            })
+            .collect();
+        let mut family: BTreeSet<u32> = all
+            .iter()
+            .filter(|(_, _, line)| {
+                line.contains(&marker)
+                    && (line.contains("--user-data-dir=")
+                        || line.contains("--type=")
+                        || line.contains("/browsers/"))
+            })
+            .map(|(pid, _, _)| *pid)
+            .collect();
+        loop {
+            let mut grew = false;
+            for (pid, parent_pid, _) in &all {
+                if family.contains(parent_pid) && family.insert(*pid) {
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        all.into_iter()
+            .filter(|(pid, _, _)| family.contains(pid))
+            .map(|(_, _, line)| line)
+            .collect()
+    };
+    for attempt in 0..5 {
+        let lines = collect();
+        if !lines.is_empty() || attempt == 4 {
+            return lines;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Vec::new()
+}
+
 /// The Error code of `answer`'s error, the key it names and its layer.
 fn refusal_of(answer: &Value) -> (Value, Value, Value) {
     let data = &answer["error"]["data"];
@@ -314,7 +377,7 @@ fn a_failing_proxy_raises_a_proxy_error_never_navigation_failed(
         "page.goto",
         &json!({ "page_id": page.page_id, "url": url }),
     );
-    let arguments = crate::page::browser_command_lines(&env);
+    let arguments = browser_command_lines(&env);
     let _ = engine.ask(4, "run.finish", &json!({ "run_id": "failing" }));
     let (_, stderr) = engine.finish_with_stderr();
 
@@ -379,7 +442,7 @@ fn headless_shell_proxy_auth_failures_raise_proxy_auth_failed(#[case] failing: F
         "page.goto",
         &json!({ "page_id": page.page_id, "url": url }),
     );
-    let arguments = crate::page::browser_command_lines(&env);
+    let arguments = browser_command_lines(&env);
     let _ = engine.ask(4, "run.finish", &json!({ "run_id": "failing-shell" }));
     let (_, stderr) = engine.finish_with_stderr();
 
@@ -471,7 +534,7 @@ fn a_failing_socks5_proxy_raises_a_proxy_error_on_an_http_navigation(
             "url": proving_ground.url("scope.test", "/storage?mark=socks"),
         }),
     );
-    let arguments = crate::page::browser_command_lines(&env);
+    let arguments = browser_command_lines(&env);
     let _ = engine.ask(4, "run.finish", &json!({ "run_id": "socks" }));
     let (_, stderr) = engine.finish_with_stderr();
 
@@ -798,7 +861,7 @@ fn a_proxy_password_the_runs_client_answers_reaches_the_proxy_and_no_file() {
             "url": proving_ground.url("scope.test", "/storage?mark=asked"),
         }),
     );
-    let arguments = crate::page::browser_command_lines(&env);
+    let arguments = browser_command_lines(&env);
     let _ = engine.ask(4, "run.finish", &json!({ "run_id": "asked" }));
     let (_, stderr) = engine.finish_with_stderr();
     let leaks = leaks_of(&canaries, env.home(), &stderr, &arguments);
@@ -891,7 +954,7 @@ fn the_credentials_of_a_socks5_proxy_reach_it_through_the_sessions_loopback_rela
             "url": proving_ground.url("scope.test", "/storage?mark=relayed"),
         }),
     );
-    let arguments = crate::page::browser_command_lines(&env);
+    let arguments = browser_command_lines(&env);
     let _ = engine.ask(4, "run.finish", &json!({ "run_id": "relayed" }));
     let (_, stderr) = engine.finish_with_stderr();
     let doctor =

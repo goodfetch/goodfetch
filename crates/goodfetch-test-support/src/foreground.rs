@@ -1,9 +1,9 @@
 //! A foreground Daemon (`daemon run`) started by a test, with its JSON stdout
-//! log lines read on a background thread and graceful `SIGTERM` termination
-//! (ADRs 0049, 0062 and 0072).
+//! log lines read on a background thread and graceful termination via
+//! `Process::terminate()` / `Process::interrupt()` (ADRs 0049, 0062 and 0072).
 #![expect(
     clippy::disallowed_methods,
-    reason = "test helper spawning foreground Daemon processes and signalling them with kill -TERM"
+    reason = "test helper spawning foreground Daemon processes and signalling them via Process::terminate()/interrupt()"
 )]
 
 use std::io::{BufRead as _, BufReader};
@@ -155,21 +155,29 @@ impl Foreground {
         })
     }
 
-    /// Sends it `SIGTERM`, and waits for it to exit, reading the rest of its
-    /// log; whether it exited with 0.
+    /// Sends a graceful termination signal (`terminate()` on Unix,
+    /// `interrupt()` on Windows) and waits for it to exit, reading the rest of
+    /// its log; whether it exited with 0.
     pub fn terminate(&mut self) -> bool {
         self.signal();
         self.exited()
     }
 
-    /// Sends it `SIGTERM`, through `kill -TERM`.
+    /// Sends it `SIGTERM` on Unix, or `CTRL_BREAK_EVENT` to its process group
+    /// on Windows.
     pub fn signal(&self) {
-        let pid = self.process.child().id().to_string();
-        let sent = std::process::Command::new("kill")
-            .args(["-TERM", &pid])
-            .status()
-            .expect("spawn kill -TERM");
-        assert!(sent.success(), "`kill -TERM {pid}` failed");
+        #[cfg(unix)]
+        {
+            self.process
+                .terminate()
+                .expect("signal foreground daemon with SIGTERM");
+        }
+        #[cfg(windows)]
+        {
+            self.process
+                .interrupt()
+                .expect("signal foreground daemon with CTRL_BREAK_EVENT");
+        }
     }
 
     /// Waits for it to exit, reading the rest of its log, and records

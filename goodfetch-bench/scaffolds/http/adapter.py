@@ -12,6 +12,7 @@ import http.client
 import json
 import os
 import re
+import socketserver
 import sys
 import threading
 import time
@@ -132,6 +133,15 @@ class _CrawlHandler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
 
+class _LoopbackHTTPServer(ThreadingHTTPServer):
+    """Loopback-only HTTP server that skips `socket.getfqdn()` during bind."""
+
+    def server_bind(self) -> None:
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = "127.0.0.1"
+        self.server_port = int(self.server_address[1])
+
+
 def _call_service(port: int, spec: dict[str, Any]) -> dict[str, Any]:
     body = json.dumps(spec).encode("utf-8")
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
@@ -160,7 +170,7 @@ def main() -> int:
     parser.add_argument("--warm", action="store_true")
     args = parser.parse_args()
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _CrawlHandler)
+    server = _LoopbackHTTPServer(("127.0.0.1", 0), _CrawlHandler)
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()

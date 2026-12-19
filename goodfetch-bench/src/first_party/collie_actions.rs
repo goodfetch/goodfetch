@@ -9,29 +9,20 @@
 )]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::Path;
 
 use goodfetch_counted_work::Row;
-use goodfetch_engine::clock::Clock;
-use goodfetch_engine::entropy::Entropy;
-use goodfetch_engine::home::{Home, RunStateLocation};
-use goodfetch_engine::metrics::Metrics;
-use goodfetch_engine::politeness::PolitenessOptions;
-use goodfetch_engine::run_state::RunStateOptions;
-use goodfetch_engine::tasks::BlockingPolicy;
-use goodfetch_protocol::catalog::Product;
+use goodfetch_engine::home::Home;
 use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::home::RUN_TRACE_PROVENANCE;
-use goodfetch_protocol::settings::BROWSERS_PATH_VARIABLE;
-use goodfetch_test_support::{CountingVfs, OracleSubmission, ROUTES, ToolStatus};
+use goodfetch_test_support::{OracleSubmission, ROUTES, ToolStatus};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
 use url::Url;
 
-use crate::ablation::collie::{CollieRow, run_in_memory_engine};
+use crate::ablation::collie::CollieRow;
 use crate::ablation::{check_rpc_ok, rpc_call};
 use crate::adapter::{AdapterItem, AdapterTrialOutput, AdapterTrialSpec};
 use crate::collie_actions::{
@@ -202,91 +193,56 @@ pub(super) fn execute_collie_actions_trial(
         .join(COLLIE_ACTIONS_RUN_ID)
         .join(RUN_TRACE_PROVENANCE);
 
-    let (page_outcomes, cdp_commands) = if let Some(shipped_bin) =
-        super::spec_shipped_bin(spec, label)?
-    {
-        let outcomes = super::run_attached_engine(
-            &shipped_bin,
-            home_dir.path(),
-            Some(&browsers_root),
-            label,
-            |stdout, stdin| {
-                drive_collie_actions_jsonrpc(
-                    stdout,
-                    stdin,
-                    &resolved_plan,
-                    guard_mode,
-                    &settings,
-                    &pg,
-                    label,
-                )
-            },
-        )?;
-        (outcomes, None)
-    } else {
-        let identity = goodfetch_engine::Identity {
-            product: Product::Collie,
-            product_version: product_version.clone(),
-            channel: goodfetch_engine::Channel::CratesIo,
+    let (page_outcomes, cdp_commands) =
+        if let Some(shipped_bin) = super::spec_shipped_bin(spec, label)? {
+            let outcomes = super::run_attached_engine(
+                &shipped_bin,
+                home_dir.path(),
+                Some(&browsers_root),
+                label,
+                |stdout, stdin| {
+                    drive_collie_actions_jsonrpc(
+                        stdout,
+                        stdin,
+                        &resolved_plan,
+                        guard_mode,
+                        &settings,
+                        &pg,
+                        label,
+                    )
+                },
+            )?;
+            (outcomes, None)
+        } else {
+            let (engine, work, vfs) = super::build_linked_collie_engine(label)?;
+            let deps = super::build_linked_engine_deps(
+                home_dir.path(),
+                Some(&browsers_root),
+                &vfs,
+                &work,
+                2440,
+            );
+
+            let outcomes = super::run_host_sized_in_memory_engine(
+                engine,
+                deps,
+                label,
+                "dialing linked Collie engine failed",
+                |reader, writer| {
+                    drive_collie_actions_jsonrpc(
+                        reader,
+                        writer,
+                        &resolved_plan,
+                        guard_mode,
+                        &settings,
+                        &pg,
+                        label,
+                    )
+                },
+            )?;
+            let cdp_count = work.read(Row::CdpEncodes);
+            (outcomes, (cdp_count > 0).then_some(cdp_count))
         };
-        let composition = goodfetch_collie::composition();
-        let metrics = Metrics::default();
-        let work = metrics.counted_work().clone();
-        let vfs = CountingVfs::register();
-        let engine = goodfetch_engine::Engine::new(identity, &composition)
-            .map(|e| e.with_metrics(metrics))
-            .map_err(|err| MicroError::WorkerFailed {
-                brick: label.to_owned(),
-                detail: format!("Collie Engine::new failed: {err}"),
-            })?;
-
-        let mut env = BTreeMap::new();
-        env.insert(
-            OsString::from(BROWSERS_PATH_VARIABLE),
-            browsers_root.as_os_str().to_os_string(),
-        );
-        let home = Home::new(home_dir.path().to_owned()).with_browsers_path(Some(browsers_root));
-
-        let deps = goodfetch_engine::Dependencies {
-            environment: env,
-            keychain: goodfetch_engine::secrets::Keychain::absent(),
-            home,
-            clock: Clock::system(),
-            entropy: Entropy::seeded(2440),
-            blocking: BlockingPolicy::Threads,
-            run_state_location: RunStateLocation::PerMajor,
-            run_state: RunStateOptions {
-                vfs: Some(vfs.name().to_owned()),
-                work: work.clone(),
-                ..RunStateOptions::default()
-            },
-            politeness: PolitenessOptions {
-                vfs: Some(vfs.name().to_owned()),
-                work: work.clone(),
-                ..PolitenessOptions::default()
-            },
-        };
-
-        let outcomes = run_in_memory_engine(
-            engine,
-            deps,
-            label,
-            "dialing linked Collie engine failed",
-            |reader, writer| {
-                drive_collie_actions_jsonrpc(
-                    reader,
-                    writer,
-                    &resolved_plan,
-                    guard_mode,
-                    &settings,
-                    &pg,
-                    label,
-                )
-            },
-        )?;
-        let cdp_count = work.read(Row::CdpEncodes);
-        (outcomes, (cdp_count > 0).then_some(cdp_count))
-    };
 
     let resolved_provenance = find_provenance_path(&provenance_path, home_dir.path());
     let provenance_entries = read_provenance_jsonl(&resolved_provenance);
@@ -385,32 +341,16 @@ fn build_collie_actions_settings(
     host_ips: &BTreeMap<String, String>,
     action_timeout_ms: u64,
 ) -> Value {
-    let resolved = ablation_row.resolved_settings();
-    let mut resolve = serde_json::Map::new();
-    let mut private_ranges = Vec::with_capacity(host_ips.len());
-    for (host, site_ip) in host_ips {
-        resolve.insert(host.clone(), json!([site_ip]));
-        private_ranges.push(host.clone());
-    }
-
+    let mut settings = ablation_row.run_settings_for_hosts(
+        host_ips
+            .iter()
+            .map(|(host, ip)| (host.as_str(), ip.as_str())),
+    );
     // Per-call `force: true` explicitly controls Guard-off on every action (#2440);
     // Collie's RunTrace always writes `trace/provenance.jsonl` for forced actions
     // without requiring Foxhound's `provenance.log` setting.
-    let mut settings = json!({
-        "network": { "resolve": resolve },
-        "egress": { "private_ranges": private_ranges },
-        "filter_lists": resolved["filter_lists"],
-        "consent": { "handling": resolved["consent.handling"] },
-        "live_view": { "hiding": resolved["live_view.hiding"] },
-        "security": {
-            "raw_cdp_egress_proxy": resolved["security.raw_cdp_egress_proxy"],
-        },
-        "timeout": { "action": action_timeout_ms },
-        "action": { "force": false },
-    });
-    if !resolved["session.page_check"].is_null() {
-        settings["session"] = json!({ "page_check": resolved["session.page_check"] });
-    }
+    settings["timeout"] = json!({ "action": action_timeout_ms });
+    settings["action"] = json!({ "force": false });
     settings
 }
 
@@ -799,4 +739,22 @@ fn read_provenance_jsonl(path: &Path) -> Vec<Value> {
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collie_actions_settings_enforce_offline_egress_and_read_only_browser_cache() {
+        let mut host_ips = BTreeMap::new();
+        host_ips.insert("1.actionability.test".to_owned(), "127.0.0.1".to_owned());
+        let settings = build_collie_actions_settings(CollieRow::Default, &host_ips, 5_000);
+        assert_eq!(settings["egress"]["offline"], json!(true));
+        assert_eq!(settings["browser_cache"]["read_only"], json!(true));
+        assert_eq!(
+            settings["egress"]["private_ranges"],
+            json!(["1.actionability.test"])
+        );
+    }
 }

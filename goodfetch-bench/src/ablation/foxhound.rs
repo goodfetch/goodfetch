@@ -348,7 +348,8 @@ impl FoxhoundRow {
 
         json!({
             "network": { "resolve": { host: [site_ip] } },
-            "egress": { "private_ranges": [host] },
+            "egress": { "private_ranges": [host], "offline": true },
+            "browser_cache": { "read_only": true },
             "fetch": {
                 "tier": "http",
                 "block_classification": block_class,

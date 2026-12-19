@@ -19,6 +19,7 @@ use crate::page::started_with;
 #[cfg(unix)]
 use crate::sessions::{page_in, session_of};
 
+#[cfg(unix)]
 const SEED: u64 = 736;
 const FAKE_PASSPHRASE: &str = "gf-fake-cli-export-passphrase-0001";
 

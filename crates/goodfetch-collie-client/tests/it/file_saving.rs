@@ -2067,7 +2067,7 @@ fn every_hostile_export_name_in_the_path_table_is_refused_with_path_not_writable
             misses.push(format!("{}: check_path accepted {name:?}", case.name));
         }
         let native_absolute = if cfg!(windows) {
-            case.name == "drive_path"
+            Path::new(name).has_root()
         } else {
             case.name == "absolute_path"
         };

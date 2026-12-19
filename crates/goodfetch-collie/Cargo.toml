@@ -105,9 +105,16 @@ goodfetch-workspace-hack.workspace = true
 libc = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
-# `daemon start` keeps its own standard handles from the Daemon it starts,
-# which would otherwise inherit them and hold its caller's pipes open.
-windows-sys = { workspace = true, optional = true, features = ["Win32_Foundation", "Win32_System_Console"] }
+# `daemon start` launches the detached Daemon with an explicit
+# `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (zero leaked parent handles) and
+# `daemon stop` waits on the stopped Daemon's process handle until exit.
+windows-sys = { workspace = true, optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
 
 [target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
 # The static musl executables have one allocator (#2208): Collie's, and

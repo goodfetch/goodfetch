@@ -274,6 +274,8 @@ fn answer(
                 return;
             }
         }
+        let _ = stream.flush();
+        let _ = stream.shutdown(std::net::Shutdown::Write);
         return;
     }
     let body = match path {
@@ -494,7 +496,17 @@ fn a_body_past_sixteen_mebibytes_reads_on_a_borrowed_browser_and_the_session_goe
     let lent = Lent::start(&env, &cache);
     let site = Site::start();
     let mut program = Program::start(&env, &cache, Surface::SdkPython);
-    program.run("large", &[(SITE, &[PUBLIC])]);
+    let started = program.call(
+        "run.start",
+        &json!({
+            "run_id": "large",
+            "settings": {
+                "network": { "resolve": { SITE: [PUBLIC] } },
+                "timeout": { "navigation": 90_000 },
+            },
+        }),
+    );
+    assert!(started.get("result").is_some(), "{started}");
     let borrowed = program.borrow("large", &lent.cdp_url);
     let page = program.new_page(&borrowed["result"]["session_id"]);
 

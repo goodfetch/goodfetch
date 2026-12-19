@@ -805,20 +805,25 @@ fn rmcp_matrix_negotiation_edge_cases() {
 
 /// Cross-platform child command that writes `bytes` to stdout and exits,
 /// avoiding Unix-only `/bin/sh` so Windows Release CI runs cleanly (ADR 0070).
+/// On Windows, avoids `cmd.exe /C type "<path>"` because `env.folder()` carries
+/// a non-ASCII character (`é`) that `cmd.exe`'s OEM codepage mangles.
 fn bad_stdout_command(env: &TestEnv, file_name: &str, bytes: &[u8]) -> (String, Vec<String>) {
-    let path = env.folder().join(file_name);
-    std::fs::write(&path, bytes).unwrap();
     if cfg!(windows) {
         let shell = env
             .env()
             .get("ComSpec")
             .cloned()
             .unwrap_or_else(|| "cmd.exe".to_owned());
+        let line = std::str::from_utf8(bytes)
+            .expect("invariant: bad stdout fixture is UTF-8")
+            .trim_end_matches(['\r', '\n']);
         (
             shell,
-            vec!["/C".to_owned(), format!("type \"{}\"", path.display())],
+            vec!["/d".to_owned(), "/c".to_owned(), format!("echo {line}")],
         )
     } else {
+        let path = env.folder().join(file_name);
+        std::fs::write(&path, bytes).unwrap();
         (
             "/bin/sh".to_owned(),
             vec!["-c".to_owned(), format!("cat '{}'", path.display())],

@@ -359,12 +359,12 @@ fn the_http_listener_terminates_exposed_daemon_tls_and_passes_the_endpoint_table
     let ops_token = provision_ops_token(&env, &mut canaries);
     env.user_configuration(&format!(
         "daemon.address = \"{ANY_PORT}\"\n\
-         daemon.tls.cert_file = \"{}\"\n\
-         daemon.tls.key_file = \"{}\"\n\
+         daemon.tls.cert_file = {}\n\
+         daemon.tls.key_file = {}\n\
          http_listener.enabled = true\n\
          http_listener.port = 0\n",
-        cert_file.display(),
-        key_file.display(),
+        toml::Value::String(cert_file.display().to_string()),
+        toml::Value::String(key_file.display().to_string()),
     ));
 
     let mut daemon = Foreground::start(&env, COLLIE, &[]);

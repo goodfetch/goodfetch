@@ -16,12 +16,15 @@ use std::ffi::OsString;
 use std::io::{BufRead as _, BufReader};
 use std::net::SocketAddr;
 use std::path::Path;
-use std::process::{ExitCode, Stdio};
+use std::process::ExitCode;
+#[cfg(not(windows))]
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
 use goodfetch_engine::accounts::{self, AccountsStore};
 use goodfetch_engine::browser_cache;
+#[cfg(not(windows))]
 use goodfetch_engine::children::give_huge_pages_as_started;
 use goodfetch_engine::daemon::files::{DaemonFiles, FileLock};
 use goodfetch_engine::daemon::service::LaunchedCommand;
@@ -53,29 +56,9 @@ pub(super) fn launch(
     home: &Home,
 ) -> Result<DaemonRuntimeFile, Failure> {
     std::fs::create_dir_all(home.root()).map_err(unavailable("Goodfetch home cannot be made"))?;
-    let mut command = std::process::Command::new(executable);
-    command
-        .args(LaunchedCommand::started(build, keep_alive).arguments())
-        .env_clear()
-        .envs(environment)
-        .current_dir(home.root())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    detach(&mut command);
-    give_huge_pages_as_started(&mut command);
-    keep_own_standard_handles();
-    let mut child = command
-        .spawn()
-        .map_err(unavailable("the Daemon's process cannot start"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .expect("invariant: the Daemon's stdout is piped");
+    let arguments = LaunchedCommand::started(build, keep_alive).arguments();
     let mut ready = String::new();
-    let read = BufReader::new(stdout).read_line(&mut ready);
-    // The Daemon outlives this process: it is never waited for here.
-    drop(child);
+    let read = launch_reading_ready(executable, &arguments, environment, home.root(), &mut ready)?;
     match read {
         Ok(read) if read > 0 => serde_json::from_str(&ready).map_err(|error| {
             Failure::Unavailable(format!(
@@ -87,6 +70,53 @@ pub(super) fn launch(
             home.logs().display()
         ))),
     }
+}
+
+/// Spawns the detached Daemon process and reads its readiness line from its
+/// piped stdout without leaking any other inherited descriptor or handle.
+#[cfg(not(windows))]
+fn launch_reading_ready(
+    executable: &Path,
+    arguments: &[String],
+    environment: &BTreeMap<OsString, OsString>,
+    working_dir: &Path,
+    ready: &mut String,
+) -> Result<std::io::Result<usize>, Failure> {
+    let mut command = std::process::Command::new(executable);
+    command
+        .args(arguments)
+        .env_clear()
+        .envs(environment)
+        .current_dir(working_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    detach(&mut command);
+    give_huge_pages_as_started(&mut command);
+    let mut child = command
+        .spawn()
+        .map_err(unavailable("the Daemon's process cannot start"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .expect("invariant: the Daemon's stdout is piped");
+    let read = BufReader::new(stdout).read_line(ready);
+    // The Daemon outlives this process: it is never waited for here.
+    drop(child);
+    Ok(read)
+}
+
+#[cfg(windows)]
+fn launch_reading_ready(
+    executable: &Path,
+    arguments: &[String],
+    environment: &BTreeMap<OsString, OsString>,
+    working_dir: &Path,
+    ready: &mut String,
+) -> Result<std::io::Result<usize>, Failure> {
+    let stdout = windows_spawn::spawn_detached(executable, arguments, environment, working_dir)
+        .map_err(unavailable("the Daemon's process cannot start"))?;
+    Ok(BufReader::new(stdout).read_line(ready))
 }
 
 /// Upper bound for the per-descriptor `fcntl(FD_CLOEXEC)` fallback when
@@ -165,60 +195,359 @@ fn detach(command: &mut std::process::Command) {
     }
 }
 
-#[cfg(windows)]
-fn detach(command: &mut std::process::Command) {
-    use std::os::windows::process::CommandExt as _;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
-}
-
 #[cfg(not(any(unix, windows)))]
 fn detach(_command: &mut std::process::Command) {}
 
-/// Keeps this process's own standard handles from the Daemon. Windows
-/// gives a started process every inheritable handle of its starter, not
-/// only the standard handles it is given, and this process's own were
-/// inheritable from its start; a Daemon holding them kept its caller's
-/// pipes open, so a caller reading `daemon start`'s output to its end
-/// waited until the Daemon ended. A child this process starts later with
-/// an inherited standard handle still gets it: the standard library hands
-/// it an inheritable copy. A handle this process has not is left as it
-/// is, and one the call refuses is logged and left as it is.
+/// Detached Daemon spawn on Windows using `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`
+/// so the background Daemon inherits strictly `NUL` for stdin/stderr and its
+/// own readiness pipe for stdout—never any inheritable handle (such as a test
+/// runner's or caller's stdout/stderr pipes) that this starter process itself
+/// inherited.
 #[cfg(windows)]
 #[expect(
     unsafe_code,
-    reason = "GetStdHandle and SetHandleInformation are Windows C calls (STYLE.md, `unsafe`)"
+    reason = "Windows only restricts handle inheritance to an explicit allowlist via CreateProcessW and PROC_THREAD_ATTRIBUTE_HANDLE_LIST (STYLE.md, `unsafe`)"
 )]
-fn keep_own_standard_handles() {
+mod windows_spawn {
+    use std::collections::BTreeMap;
+    use std::ffi::{OsStr, OsString};
+    use std::fs::File;
+    use std::io;
+    use std::marker::PhantomData;
+    use std::mem::{size_of, size_of_val};
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+    use std::path::Path;
+    use std::ptr;
+
     use windows_sys::Win32::Foundation::{
-        HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+        CloseHandle, FALSE, GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT,
+        INVALID_HANDLE_VALUE, SetHandleInformation, TRUE,
     };
-    use windows_sys::Win32::System::Console::{
-        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
-    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
-        // SAFETY: GetStdHandle only reads the process's standard handle.
-        let handle = unsafe { GetStdHandle(which) };
-        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-            continue;
+    use windows_sys::Win32::System::Pipes::CreatePipe;
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+        DETACHED_PROCESS, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+        InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
+        STARTUPINFOEXW, STARTUPINFOW, UpdateProcThreadAttribute,
+    };
+
+    struct HandleListAttr<'a> {
+        buf: Vec<u64>,
+        _handles: PhantomData<&'a [HANDLE]>,
+    }
+
+    impl<'a> HandleListAttr<'a> {
+        fn new(handles: &'a [HANDLE]) -> io::Result<Self> {
+            if handles.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "handle allowlist must not be empty",
+                ));
+            }
+            let mut byte_len = 0_usize;
+            // SAFETY: queries required byte length for 1 attribute into `byte_len`.
+            unsafe {
+                InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &raw mut byte_len);
+            }
+            if byte_len == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let words = byte_len.div_ceil(size_of::<u64>());
+            let mut buf = vec![0_u64; words];
+            let list: LPPROC_THREAD_ATTRIBUTE_LIST = buf.as_mut_ptr().cast();
+            // SAFETY: `buf` is 8-byte aligned, holds at least `byte_len`
+            // writable bytes, and is never reallocated while `Self` lives.
+            if unsafe { InitializeProcThreadAttributeList(list, 1, 0, &raw mut byte_len) } == FALSE
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let mut attr = Self {
+                buf,
+                _handles: PhantomData,
+            };
+            // SAFETY: `attr` is initialized by `InitializeProcThreadAttributeList`,
+            // `handles` is non-empty, and `'a` ties `attr`'s lifetime to `handles`
+            // so the slice stays borrowed until `DeleteProcThreadAttributeList`
+            // runs in `Drop`.
+            if unsafe {
+                UpdateProcThreadAttribute(
+                    attr.as_mut_ptr(),
+                    0,
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                    handles.as_ptr().cast(),
+                    size_of_val(handles),
+                    ptr::null_mut(),
+                    ptr::null(),
+                )
+            } == FALSE
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(attr)
         }
-        // SAFETY: the standard handles live as long as the process, and the
-        // call only clears a handle's inheritance flag.
-        let cleared = unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
-        if cleared == 0 {
-            let error = std::io::Error::last_os_error();
-            tracing::debug!(%error, "a standard handle stays inheritable by the Daemon");
+
+        fn as_mut_ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+            self.buf.as_mut_ptr().cast()
         }
     }
-}
 
-/// On Unix, a started process's standard descriptors are those it is given,
-/// the standard library opens its own descriptors close-on-exec, and
-/// [`detach`] marks any descriptor inherited beyond stdio close-on-exec.
-#[cfg(not(windows))]
-fn keep_own_standard_handles() {}
+    impl Drop for HandleListAttr<'_> {
+        fn drop(&mut self) {
+            // SAFETY: paired with `InitializeProcThreadAttributeList`; `self.buf`
+            // stays allocated until after `Drop::drop` returns.
+            unsafe {
+                DeleteProcThreadAttributeList(self.as_mut_ptr());
+            }
+        }
+    }
+
+    fn inheritable_sa() -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>())
+                .expect("invariant: SECURITY_ATTRIBUTES size fits in u32"),
+            lpSecurityDescriptor: ptr::null_mut(),
+            bInheritHandle: TRUE,
+        }
+    }
+
+    fn open_inheritable_nul() -> io::Result<OwnedHandle> {
+        let sa = inheritable_sa();
+        let name: [u16; 4] = [u16::from(b'N'), u16::from(b'U'), u16::from(b'L'), 0];
+        // SAFETY: `name` is NUL-terminated UTF-16 and `sa` is valid.
+        let handle = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                &raw const sa,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `CreateFileW` returned a fresh owned handle.
+        Ok(unsafe { OwnedHandle::from_raw_handle(handle.cast()) })
+    }
+
+    fn create_stdout_pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
+        let sa = inheritable_sa();
+        let mut read_raw: HANDLE = ptr::null_mut();
+        let mut write_raw: HANDLE = ptr::null_mut();
+        // SAFETY: output pointers and `sa` are valid.
+        if unsafe { CreatePipe(&raw mut read_raw, &raw mut write_raw, &raw const sa, 0) } == FALSE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `CreatePipe` returned a fresh owned read handle.
+        let read = unsafe { OwnedHandle::from_raw_handle(read_raw.cast()) };
+        // SAFETY: `CreatePipe` returned a fresh owned write handle.
+        let write = unsafe { OwnedHandle::from_raw_handle(write_raw.cast()) };
+        // Keep the parent's read end non-inheritable.
+        // SAFETY: `read` is a valid open pipe handle.
+        if unsafe { SetHandleInformation(read.as_raw_handle().cast(), HANDLE_FLAG_INHERIT, 0) }
+            == FALSE
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((read, write))
+    }
+
+    fn check_no_nul(os: &OsStr, label: &str) -> io::Result<()> {
+        if os.encode_wide().any(|unit| unit == 0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Windows {label} contains an interior NUL"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn wide_nul(os: &OsStr) -> io::Result<Vec<u16>> {
+        check_no_nul(os, "path")?;
+        Ok(os.encode_wide().chain(std::iter::once(0)).collect())
+    }
+
+    /// Appends `arg` to a UTF-16 Windows command line using Microsoft C runtime
+    /// `CommandLineToArgvW` quoting rules without losing unpaired surrogates.
+    fn push_wide_arg(out: &mut Vec<u16>, arg: &OsStr) -> io::Result<()> {
+        let quote = u16::from(b'"');
+        let backslash = u16::from(b'\\');
+        let space = u16::from(b' ');
+        let tab = u16::from(b'\t');
+        let units: Vec<u16> = arg.encode_wide().collect();
+        if units.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Windows command-line argument contains an interior NUL",
+            ));
+        }
+        if !units.is_empty() && !units.iter().any(|&u| u == space || u == tab || u == quote) {
+            out.extend_from_slice(&units);
+            return Ok(());
+        }
+        out.push(quote);
+        let mut backslashes = 0_usize;
+        for u in units {
+            if u == backslash {
+                backslashes += 1;
+            } else if u == quote {
+                out.resize(out.len() + backslashes * 2 + 1, backslash);
+                out.push(quote);
+                backslashes = 0;
+            } else {
+                out.resize(out.len() + backslashes, backslash);
+                backslashes = 0;
+                out.push(u);
+            }
+        }
+        out.resize(out.len() + backslashes * 2, backslash);
+        out.push(quote);
+        Ok(())
+    }
+
+    fn build_command_line(program: &Path, args: &[String]) -> io::Result<Vec<u16>> {
+        let mut cmd = Vec::new();
+        push_wide_arg(&mut cmd, program.as_os_str())?;
+        for arg in args {
+            cmd.push(u16::from(b' '));
+            push_wide_arg(&mut cmd, OsStr::new(arg))?;
+        }
+        cmd.push(0);
+        Ok(cmd)
+    }
+
+    /// Uppercase UTF-16 key for case-insensitive Windows environment
+    /// deduplication and sorting, preserving unpaired surrogates.
+    fn fold_env_key(key: &OsStr) -> Vec<u16> {
+        let mut folded = Vec::new();
+        let mut utf16 = [0_u16; 2];
+        for item in char::decode_utf16(key.encode_wide()) {
+            match item {
+                Ok(ch) => {
+                    for upper in ch.to_uppercase() {
+                        folded.extend_from_slice(upper.encode_utf16(&mut utf16));
+                    }
+                }
+                Err(unpaired) => folded.push(unpaired.unpaired_surrogate()),
+            }
+        }
+        folded
+    }
+
+    fn build_env_block(environment: &BTreeMap<OsString, OsString>) -> io::Result<Vec<u16>> {
+        let mut deduped: BTreeMap<Vec<u16>, (&OsStr, &OsStr)> = BTreeMap::new();
+        for (k, v) in environment {
+            check_no_nul(k.as_os_str(), "environment key")?;
+            check_no_nul(v.as_os_str(), "environment value")?;
+            deduped.insert(fold_env_key(k.as_os_str()), (k.as_os_str(), v.as_os_str()));
+        }
+        let mut block = Vec::new();
+        for (k, v) in deduped.into_values() {
+            block.extend(k.encode_wide());
+            block.push(u16::from(b'='));
+            block.extend(v.encode_wide());
+            block.push(0);
+        }
+        if block.is_empty() {
+            block.push(0);
+        }
+        block.push(0);
+        Ok(block)
+    }
+
+    pub(super) fn spawn_detached(
+        executable: &Path,
+        arguments: &[String],
+        environment: &BTreeMap<OsString, OsString>,
+        working_dir: &Path,
+    ) -> io::Result<File> {
+        // Single-spawner assumption: from `open_inheritable_nul` until
+        // `drop(write_pipe)` below, `nul` and the pipe's write end are
+        // inheritable process-wide. `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`
+        // requires every handle it lists to be inheritable, and it only
+        // limits this `CreateProcessW` call. Another thread that spawned a
+        // child with `bInheritHandles = TRUE` and no handle list (such as
+        // `std::process::Command::spawn`) in that window would inherit the
+        // write end and delay EOF on `read_pipe` until that child exits.
+        // `launch` runs only from `Machine::start_pick`, on the executable's
+        // synchronous Client path, where nothing else spawns meanwhile.
+        let nul = open_inheritable_nul()?;
+        let (read_pipe, write_pipe) = create_stdout_pipe()?;
+
+        let nul_raw: HANDLE = nul.as_raw_handle().cast();
+        let write_raw: HANDLE = write_pipe.as_raw_handle().cast();
+        let handle_list = [nul_raw, write_raw];
+        let mut attr = HandleListAttr::new(&handle_list)?;
+
+        let startup = STARTUPINFOEXW {
+            StartupInfo: STARTUPINFOW {
+                cb: u32::try_from(size_of::<STARTUPINFOEXW>())
+                    .expect("invariant: STARTUPINFOEXW size fits in u32"),
+                dwFlags: STARTF_USESTDHANDLES,
+                hStdInput: nul_raw,
+                hStdOutput: write_raw,
+                hStdError: nul_raw,
+                ..STARTUPINFOW::default()
+            },
+            lpAttributeList: attr.as_mut_ptr(),
+        };
+
+        let app_wide = wide_nul(executable.as_os_str())?;
+        let mut cmd_wide = build_command_line(executable, arguments)?;
+        let dir_wide = wide_nul(working_dir.as_os_str())?;
+        let env_block = build_env_block(environment)?;
+
+        let mut proc_info = PROCESS_INFORMATION::default();
+        let flags = DETACHED_PROCESS
+            | CREATE_NEW_PROCESS_GROUP
+            | CREATE_NO_WINDOW
+            | CREATE_UNICODE_ENVIRONMENT
+            | EXTENDED_STARTUPINFO_PRESENT;
+
+        // SAFETY: all wide buffers, `handle_list`, `attr`, and `startup` live
+        // through `CreateProcessW`; passing `(&raw const startup).cast()` keeps
+        // provenance over the full `STARTUPINFOEXW` (including `lpAttributeList`)
+        // as required by `EXTENDED_STARTUPINFO_PRESENT`.
+        let created = unsafe {
+            CreateProcessW(
+                app_wide.as_ptr(),
+                cmd_wide.as_mut_ptr(),
+                ptr::null(),
+                ptr::null(),
+                TRUE,
+                flags,
+                env_block.as_ptr().cast(),
+                dir_wide.as_ptr(),
+                (&raw const startup).cast(),
+                &raw mut proc_info,
+            )
+        };
+        if created == FALSE {
+            return Err(io::Error::last_os_error());
+        }
+
+        // The Daemon outlives this starter process: close both OS handles at once.
+        // SAFETY: `CreateProcessW` succeeded and returned valid thread/process handles.
+        unsafe {
+            let _ = CloseHandle(proc_info.hThread);
+            let _ = CloseHandle(proc_info.hProcess);
+        }
+        // Drop `attr`, `nul`, and `write_pipe` before returning `read_pipe` so
+        // EOF on `read_pipe` signals Daemon exit without waiting on the parent.
+        drop(attr);
+        drop(nul);
+        drop(write_pipe);
+        Ok(File::from(read_pipe))
+    }
+}
 
 /// The Daemon's process, started by [`launch`] from the copy of build
 /// `copy`, or by the major's service under `service`: waits for the serving

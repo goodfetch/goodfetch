@@ -18,7 +18,7 @@
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::process::{ChildStdin, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use goodfetch_engine::runs::{Writer, test_writer};
 use goodfetch_protocol::catalog::Product;
@@ -151,10 +151,22 @@ fn an_attached_engine_ends_when_its_client_is_killed_without_closing_its_stdin(
     }
 
     let runs = HomeLayout::of(env.home()).runs();
-    let writers: Vec<Writer> = started
-        .iter()
-        .map(|run_id| test_writer(&runs.join(run_id)).unwrap())
-        .collect();
+    // On Windows, `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` closes process handles
+    // asynchronously as the terminated engine exits, so its stdout pipe can hit
+    // EOF briefly before the kernel releases each `run.lock` handle.
+    let release_deadline = Instant::now() + DEADLINE;
+    let writers = loop {
+        let current: Vec<Writer> = started
+            .iter()
+            .map(|run_id| test_writer(&runs.join(run_id)).unwrap())
+            .collect();
+        if current.iter().all(|writer| *writer == Writer::None)
+            || Instant::now() >= release_deadline
+        {
+            break current;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
     drop(stdin);
     assert_eq!(
         writers,

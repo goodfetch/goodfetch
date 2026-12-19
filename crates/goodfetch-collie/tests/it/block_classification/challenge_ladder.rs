@@ -32,8 +32,81 @@ use serde_json::{Map, Value, json};
 use crate::COLLIE;
 use crate::daemon::{StopsTheDaemon, runtime_file};
 use crate::page::{opened, started_with};
+use goodfetch_test_client::Attached;
 
 const SEED: u64 = 1058;
+
+/// Starts `page.goto` to an interstitial challenge URL and deterministically
+/// waits until the interstitial document has loaded and the Challenge ladder is
+/// waiting (ADR 0064): subscribes to `page.on` (`load`) before sending
+/// `page.goto` so slow Chromium startup or navigation latency on arm64 cannot
+/// race a blind sleep, cancels the listener once `page.load` arrives, and
+/// verifies the engine stays quiet in step 2 (`waiting`).
+fn start_goto_into_ladder(
+    engine: &mut Attached,
+    page: &goodfetch_protocol::page::PageId,
+    url: &str,
+    goto_id: i64,
+) {
+    const LOAD_LISTENER_ID: i64 = 90;
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": LOAD_LISTENER_ID,
+        "method": "page.on",
+        "params": { "page_id": page, "event": "load" },
+    }));
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "$/credit",
+        "params": { "id": LOAD_LISTENER_ID, "credits": 8 },
+    }));
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": goto_id,
+        "method": "page.goto",
+        "params": { "page_id": page, "url": url },
+    }));
+    loop {
+        let msg = engine
+            .next()
+            .expect("engine emits page.load while entering challenge ladder");
+        assert_ne!(
+            msg["id"],
+            json!(goto_id),
+            "page.goto ended before entering challenge ladder: {msg}"
+        );
+        if msg["method"] == json!("$/events")
+            && msg["params"]["id"] == json!(LOAD_LISTENER_ID)
+            && msg["params"]["events"]
+                .as_array()
+                .is_some_and(|events| events.iter().any(|ev| ev["event"] == json!("page.load")))
+        {
+            break;
+        }
+    }
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "$/cancel",
+        "params": { "id": LOAD_LISTENER_ID },
+    }));
+    loop {
+        let msg = engine
+            .next()
+            .expect("engine replies to cancelled page.on listener");
+        assert_ne!(
+            msg["id"],
+            json!(goto_id),
+            "page.goto ended while cancelling page.on listener: {msg}"
+        );
+        if msg["id"] == json!(LOAD_LISTENER_ID) {
+            break;
+        }
+    }
+    assert!(
+        engine.is_quiet_for(Duration::from_millis(250)),
+        "ladder should be waiting quietly on the challenge page after load"
+    );
+}
 
 /// Reads all `challenge_ladder` Provenance entries written to `run_id`'s Run trace.
 fn ladder_trace_entries(env: &TestEnv, run_id: &str) -> Vec<Value> {
@@ -181,10 +254,10 @@ fn challenge_timeout_bounds_the_ladder_without_expiring_navigation_timeout() {
     let cache = browser_cache(&env).unwrap();
 
     // 1. Keep Run-level `timeout.navigation` generous (15 s) so cold browser
-    // launch and `run.new_page` (`page_open_deadline`) do not race a 500 ms
-    // deadline on slower runners, then pass per-call `timeout` (500 ms, which
+    // launch and `run.new_page` (`page_open_deadline`) do not race a short
+    // deadline on slower runners, then pass per-call `timeout` (2500 ms, which
     // overrides `timeout.navigation` for `page.goto`) strictly shorter than
-    // `timeout.challenge_wait` (1200 ms): once the page is warm, the ladder
+    // `timeout.challenge_wait` (4000 ms): once the page is warm, the ladder
     // completes its timed wait and raises `challenge_unsolved` (not
     // `deadline_exceeded` on `timeout.navigation`).
     let nav_short = Map::from_iter([
@@ -193,8 +266,8 @@ fn challenge_timeout_bounds_the_ladder_without_expiring_navigation_timeout() {
             "timeout".to_owned(),
             json!({
                 "navigation": 15_000,
-                "challenge_wait": 1_200,
-                "challenge": 5_000,
+                "challenge_wait": 4_000,
+                "challenge": 10_000,
             }),
         ),
     ]);
@@ -208,7 +281,7 @@ fn challenge_timeout_bounds_the_ladder_without_expiring_navigation_timeout() {
     );
     let page = opened(&engine.ask(2, "run.new_page", &json!({ "run_id": "nav-excl" }))).page_id;
     // Warm the browser/page first with a generous per-call timeout so initial
-    // process startup does not race the 500 ms navigation deadline below.
+    // process startup does not race the 2500 ms navigation deadline below.
     let warm_url = proving_ground.url("5.access.test", "/version");
     let warmed = engine.ask(
         3,
@@ -221,11 +294,11 @@ fn challenge_timeout_bounds_the_ladder_without_expiring_navigation_timeout() {
         "warm navigation failed: {warmed}"
     );
     let url = proving_ground.url("5.access.test", "/corpus/interstitial");
-    // Pass per-call `timeout` (500 ms) strictly shorter than `timeout.challenge_wait` (1200 ms).
+    // Pass per-call `timeout` (2500 ms) strictly shorter than `timeout.challenge_wait` (4000 ms).
     let reply = engine.ask(
         4,
         "page.goto",
-        &json!({ "page_id": page, "url": url, "timeout": 500 }),
+        &json!({ "page_id": page, "url": url, "timeout": 2_500 }),
     );
     assert_eq!(
         reply["error"]["data"]["code"],
@@ -299,18 +372,7 @@ fn cancelling_call_under_ladder_returns_call_cancelled_and_records_trace() {
 
     // Start `page.goto` without blocking for its answer so we can cancel it
     // while step 2 (`waiting`) is active.
-    engine.send(&json!({
-        "jsonrpc": "2.0",
-        "id": 3,
-        "method": "page.goto",
-        "params": { "page_id": page, "url": url },
-    }));
-    // Wait until the challenge page is loaded and the ladder is waiting (the
-    // engine stays quiet while `waiting` sleeps).
-    assert!(
-        engine.is_quiet_for(Duration::from_millis(600)),
-        "ladder should be waiting quietly on the challenge page"
-    );
+    start_goto_into_ladder(&mut engine, &page, &url, 3);
     engine.send(&json!({
         "jsonrpc": "2.0",
         "method": "$/cancel",
@@ -1242,16 +1304,7 @@ fn renderer_crash_during_timed_wait_records_page_crashed_reason_not_call_cancell
     let page = opened(&engine.ask(2, "run.new_page", &json!({ "run_id": "crash-chal" }))).page_id;
     let url = proving_ground.url("5.access.test", "/corpus/interstitial");
 
-    engine.send(&json!({
-        "jsonrpc": "2.0",
-        "id": 3,
-        "method": "page.goto",
-        "params": { "page_id": page, "url": url },
-    }));
-    assert!(
-        engine.is_quiet_for(Duration::from_millis(600)),
-        "ladder should be waiting quietly on the challenge page"
-    );
+    start_goto_into_ladder(&mut engine, &page, &url, 3);
 
     // Kill the test's browser process so the page ends with `page_crashed`.
     let marker = env.home().to_string_lossy().into_owned();

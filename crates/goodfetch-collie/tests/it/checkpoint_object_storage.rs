@@ -535,6 +535,8 @@ fn checkpoint_and_resume_through_rustfs_s3() {
             &format!("RUSTFS_ACCESS_KEY={canary_id}"),
             "-e",
             &format!("RUSTFS_SECRET_KEY={canary_secret}"),
+            "-e",
+            "RUSTFS_CHECK_UPDATE=false",
         ],
         &["/data"],
     );
@@ -618,6 +620,7 @@ fn checkpoint_and_resume_through_azurite_blob() {
             "--blobPort",
             "10000",
             "--loose",
+            "--disableTelemetry",
         ],
     );
     create_azure_container(azurite.port, "checkpoints");

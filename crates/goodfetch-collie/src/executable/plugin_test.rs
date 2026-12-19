@@ -788,6 +788,7 @@ impl Drop for RunningProvingGround {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::*;
 
     #[cfg(unix)]

@@ -2,7 +2,8 @@
 //! commit's `serve` on a seed, on port 0 under the test's environment, read
 //! from its first output line into what a test needs to reach it with no
 //! setup of its own: its address, version and seed, the `resolve` mapping of
-//! every host name it serves to loopback, the file of its certificate
+//! every host name it serves to loopback (the multi-domain site's only on
+//! request, [`ProvingGround::politeness_resolve`]), the file of its certificate
 //! authority, and its network fixtures (the forward proxies, the DNS fixture,
 //! the watched target and the connection record).
 
@@ -92,8 +93,10 @@ pub struct ProvingGroundDescription {
     /// The seed every page and expected result comes from.
     #[schemars(range(max = 9_007_199_254_740_991_u64))]
     pub seed: u64,
-    /// Every host name it serves, mapped to the IP of its address, as the
-    /// `resolve` setting takes them.
+    /// Every host name it serves but the multi-domain site's
+    /// `polite-<d>.localhost` names, mapped to the IP of its address, as the
+    /// `resolve` setting takes them: with those 1,000 names, a browser's
+    /// `--host-resolver-rules` passes Windows' command-line limit.
     pub resolve: BTreeMap<String, String>,
     /// The file of the certificate authority its TLS leaves chain to, as
     /// PEM, in the test's folder.
@@ -109,7 +112,8 @@ pub const BROWSER_BUILDS_HOST: &str = "browser-builds.test";
 
 impl ProvingGroundDescription {
     /// The settings, lines of a user configuration, with which an engine
-    /// reaches its hosts: each mapped to its address, and listed in
+    /// reaches its hosts (those of [`ProvingGroundDescription::resolve`]):
+    /// each mapped to its address, and listed in
     /// `egress.private_ranges`, since that address is loopback and listing
     /// the names keeps `localhost` and literal loopback addresses refused.
     pub fn reaching(&self) -> String {
@@ -179,6 +183,15 @@ pub struct ProvingGround {
     process: Process,
     address: SocketAddr,
     description: ProvingGroundDescription,
+    politeness_hosts: Vec<String>,
+}
+
+/// Whether `host` is one of the multi-domain site's, `polite-<d>.localhost`
+/// (`proving-ground/src/crawl/comparison.rs`).
+fn is_politeness_host(host: &str) -> bool {
+    host.strip_prefix("polite-")
+        .and_then(|rest| rest.strip_suffix(".localhost"))
+        .is_some_and(|domain| !domain.is_empty() && domain.bytes().all(|b| b.is_ascii_digit()))
 }
 
 impl ProvingGround {
@@ -253,10 +266,11 @@ impl ProvingGround {
         // none alive.
         let started = Self::read(env, &process, deadline);
         match started {
-            Ok((address, description)) => Ok(Self {
+            Ok((address, description, politeness_hosts)) => Ok(Self {
                 process,
                 address,
                 description,
+                politeness_hosts,
             }),
             Err(error) => {
                 stop(&process);
@@ -269,7 +283,7 @@ impl ProvingGround {
         env: &TestEnv,
         process: &Process,
         deadline: Duration,
-    ) -> Result<(SocketAddr, ProvingGroundDescription), ProvingGroundError> {
+    ) -> Result<(SocketAddr, ProvingGroundDescription, Vec<String>), ProvingGroundError> {
         let reported = reported_address_within(&mut process.child(), deadline)?;
         let line: ServeLine = serde_json::from_value(reported.line.clone()).map_err(|error| {
             ProvingGroundError::NotServeLine {
@@ -283,15 +297,15 @@ impl ProvingGround {
         std::fs::write(&ca, &line.certificate_authority)
             .map_err(ProvingGroundError::CertificateAuthority)?;
         let ip = line.address.ip().to_string();
+        let (politeness_hosts, hosts): (Vec<String>, Vec<String>) = line
+            .hosts
+            .into_iter()
+            .partition(|host| is_politeness_host(host));
         let description = ProvingGroundDescription {
             address: line.address.to_string(),
             version: line.version,
             seed: line.seed,
-            resolve: line
-                .hosts
-                .into_iter()
-                .map(|host| (host, ip.clone()))
-                .collect(),
+            resolve: hosts.into_iter().map(|host| (host, ip.clone())).collect(),
             ca,
             fixtures: ProvingGroundFixtures {
                 proxies: line.fixtures.proxies,
@@ -302,12 +316,25 @@ impl ProvingGround {
                 connections: format!("http://{}{}", line.address, ROUTES.observations),
             },
         };
-        Ok((line.address, description))
+        Ok((line.address, description, politeness_hosts))
     }
 
     /// What a test reads of it, and what `goodfetch-test-env` describes.
     pub fn description(&self) -> ProvingGroundDescription {
         self.description.clone()
+    }
+
+    /// The multi-domain site's hosts, `polite-1.localhost` to
+    /// `polite-1000.localhost`, each mapped to the IP of its address, as the
+    /// `resolve` setting takes them: what a test that crawls that site adds
+    /// to the description's mapping, which leaves them out (#412). A
+    /// browser given all of them gets a command line past Windows' limit.
+    pub fn politeness_resolve(&self) -> BTreeMap<String, String> {
+        let ip = self.address.ip().to_string();
+        self.politeness_hosts
+            .iter()
+            .map(|host| (host.clone(), ip.clone()))
+            .collect()
     }
 
     /// User-configuration lines that route this Proving ground's hosts to its

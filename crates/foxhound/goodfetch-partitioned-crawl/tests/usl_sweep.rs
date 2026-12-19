@@ -306,9 +306,8 @@ fn page_url(proving_ground: &ProvingGround, site_size: u64, page: u64) -> String
 }
 
 fn polite_settings(proving_ground: &ProvingGround, domain_count: u64) -> Value {
-    let description = proving_ground.description();
-    let loopback_ip = description
-        .resolve
+    let loopback_ip = proving_ground
+        .politeness_resolve()
         .get("polite-1.localhost")
         .expect("Proving ground resolves polite-1.localhost")
         .clone();

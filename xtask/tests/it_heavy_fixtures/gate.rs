@@ -2226,7 +2226,11 @@ fn a_run_with_a_tool_at_another_version_reuses_nothing(#[case] tool: &str) {
         "{:?}",
         second.steps
     );
-    assert_eq!(second.why["perf"], host_changed_since(&first));
+    assert!(
+        second.why["perf"].starts_with(&host_changed_since(&first)),
+        "{}",
+        second.why["perf"]
+    );
 }
 
 /// `PATH` with `folder` first, then Cargo's own folder, where Cargo looks
@@ -2319,7 +2323,11 @@ fn a_run_after_a_toolchain_lost_a_component_reuses_nothing() {
     let after = plan_now();
 
     assert_eq!(action(&after, "perf").0, "run");
-    assert_eq!(after.why["perf"], host_changed_since(&first.head));
+    assert!(
+        after.why["perf"].starts_with(&host_changed_since(&first.head)),
+        "{}",
+        after.why["perf"]
+    );
 }
 
 /// Lint's pyright and mypy, and the suites' pytest, run on the Python of
@@ -2339,7 +2347,11 @@ fn a_run_with_the_python_environment_on_another_python_reuses_nothing() {
     let second = plan(&workspace, &records);
 
     assert_eq!(action(&second, "perf").0, "run");
-    assert_eq!(second.why["perf"], host_changed_since(&first));
+    assert!(
+        second.why["perf"].starts_with(&host_changed_since(&first)),
+        "{}",
+        second.why["perf"]
+    );
 }
 
 /// The folder `ci/gate-records.sh` prints in `folder`, a checkout of a
@@ -2493,7 +2505,11 @@ fn a_run_after_the_ignore_file_of_the_repository_changed_reuses_nothing() {
     let second = plan(&workspace, &records);
 
     assert_eq!(action(&second, "perf").0, "run");
-    assert_eq!(second.why["perf"], host_changed_since(&first));
+    assert!(
+        second.why["perf"].starts_with(&host_changed_since(&first)),
+        "{}",
+        second.why["perf"]
+    );
 }
 
 #[test]
@@ -2527,7 +2543,11 @@ fn a_run_after_the_ignore_file_of_the_user_changed_reuses_nothing() {
     let after = plan_now();
 
     assert_eq!(action(&after, "perf").0, "run");
-    assert_eq!(after.why["perf"], host_changed_since(&first.head));
+    assert!(
+        after.why["perf"].starts_with(&host_changed_since(&first.head)),
+        "{}",
+        after.why["perf"]
+    );
 }
 
 /// The gate removes the caller's thread and job caps before any step
@@ -4644,6 +4664,10 @@ fn plan_real_workspace_with_changed_path(changed_path: &str) -> Outcome {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_xtask"))
         .current_dir(repo_root)
         .env("PATH", joined_path)
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .env_remove("RUSTFLAGS")
+        .env_remove("RUSTDOCFLAGS")
+        .env_remove("CARGO_UNSTABLE_BUILD_STD")
         .env("CARGO_TARGET_DIR", &target_dir)
         .env("GOODFETCH_GATE_RUNTIME_LISTING_CACHE", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1")

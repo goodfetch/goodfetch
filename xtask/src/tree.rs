@@ -10,9 +10,78 @@
     reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
 )]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
+
+/// Strips Windows' `\\?\` verbatim prefix (`\\?\C:\...` -> `C:\...`,
+/// `\\?\UNC\server\share` -> `\\server\share`) so canonicalized paths match
+/// ordinary paths from `cargo metadata`, `git`, and `tempfile`.
+pub(crate) fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path;
+    };
+    if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path
+    }
+}
+
+/// Canonicalizes `path` (resolving symlinks and Windows 8.3 short paths such as
+/// `RUNNER~1`) and strips Windows' `\\?\` verbatim prefix. When `path` does not
+/// exist yet, canonicalizes its nearest existing ancestor and resolves the tail
+/// (including `.` and `..` components).
+pub(crate) fn normalize_path(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return strip_verbatim_prefix(canonical);
+    }
+    let mut missing = Vec::new();
+    let mut current = path;
+    while let Some(parent) = current.parent() {
+        if let Some(component) = current.components().next_back() {
+            missing.push(component.as_os_str().to_os_string());
+        }
+        if let Ok(canonical) = std::fs::canonicalize(parent) {
+            let mut base = strip_verbatim_prefix(canonical);
+            for part in missing.into_iter().rev() {
+                if part == "." {
+                    continue;
+                }
+                if part == ".." {
+                    base.pop();
+                } else {
+                    base.push(part);
+                }
+            }
+            return base;
+        }
+        current = parent;
+    }
+    strip_verbatim_prefix(path.to_path_buf())
+}
+
+/// Strips `root` from `path`, trying direct `strip_prefix` first and falling
+/// back to comparing both sides after [`normalize_path`] so Windows 8.3 short
+/// paths (`RUNNER~1`) and `\\?\` verbatim prefixes never break prefix checks.
+pub(crate) fn strip_normalized_prefix(root: &Path, path: &Path) -> Option<PathBuf> {
+    if let Ok(rel) = path.strip_prefix(root) {
+        return Some(rel.to_path_buf());
+    }
+    let norm_root = normalize_path(root);
+    let norm_path = normalize_path(path);
+    norm_path
+        .strip_prefix(&norm_root)
+        .ok()
+        .map(Path::to_path_buf)
+}
+
+/// Renders `path` with forward slashes `/` on every OS.
+pub(crate) fn slashed(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
 
 /// Folders no walk enters, wherever they are: version control, build
 /// outputs, installed packages and caches.
@@ -171,4 +240,46 @@ fn walk(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_verbatim_prefix_removes_windows_extended_and_unc_prefixes() {
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\C:\Users\runneradmin\repo")),
+            PathBuf::from(r"C:\Users\runneradmin\repo")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\repo")),
+            PathBuf::from(r"\\server\share\repo")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from("/tmp/repo")),
+            PathBuf::from("/tmp/repo")
+        );
+    }
+
+    #[test]
+    fn strip_normalized_prefix_handles_nonexistent_leaf_and_slashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("crates/demo/Cargo.toml");
+        let rel = strip_normalized_prefix(dir.path(), &nested).unwrap();
+        assert_eq!(slashed(&rel), "crates/demo/Cargo.toml");
+    }
+
+    #[test]
+    fn normalize_path_resolves_parent_dir_in_nonexistent_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = normalize_path(dir.path());
+        let nested = dir.path().join("missing_a/../missing_b/file.rs");
+        assert_eq!(normalize_path(&nested), base.join("missing_b/file.rs"));
+        let escaped = dir.path().join("missing_a/../../outside.rs");
+        assert_eq!(
+            normalize_path(&escaped),
+            base.parent().unwrap().join("outside.rs")
+        );
+    }
 }

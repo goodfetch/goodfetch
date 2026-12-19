@@ -475,7 +475,11 @@ fn serve_folder(folder: &Path) -> GitHub {
             if path.is_dir() {
                 pending.push(path);
             } else {
-                let relative = path.strip_prefix(folder).unwrap().to_str().unwrap();
+                let relative = path
+                    .strip_prefix(folder)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
                 routes.push((
                     format!("/{relative}"),
                     std::fs::read_to_string(&path).unwrap(),

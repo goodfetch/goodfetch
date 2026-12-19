@@ -802,6 +802,38 @@ fn append_timing_line(timing_file: Option<&Path>, name: &str, elapsed_secs: u64,
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    fn pinned_toolchain_channel() -> Option<String> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent()?;
+        let text = fs::read_to_string(root.join("rust-toolchain.toml")).ok()?;
+        text.lines().find_map(|line| {
+            let rest = line
+                .trim()
+                .strip_prefix("channel")?
+                .trim()
+                .strip_prefix('=')?;
+            Some(rest.trim().trim_matches('"').to_owned())
+        })
+    }
+
+    #[cfg(unix)]
+    fn scrub_cargo_env(checks: Vec<CheckSpec>) -> Vec<CheckSpec> {
+        let toolchain_export = pinned_toolchain_channel()
+            .map(|ch| format!("export RUSTUP_TOOLCHAIN='{ch}'; "))
+            .unwrap_or_default();
+        checks
+            .into_iter()
+            .map(|mut check| {
+                if let CheckTarget::Shell(cmd) = check.target {
+                    check.target = CheckTarget::Shell(format!(
+                        "unset RUSTUP_TOOLCHAIN RUSTFLAGS RUSTDOCFLAGS CARGO_UNSTABLE_BUILD_STD CARGO_TARGET_DIR; {toolchain_export}{cmd}"
+                    ));
+                }
+                check
+            })
+            .collect()
+    }
+
     fn test_config(root: &Path, max_workers: usize) -> RunnerConfig {
         let steps_dir = root.join("steps");
         fs::create_dir_all(&steps_dir).unwrap();
@@ -1334,14 +1366,16 @@ mod tests {
                 .collect();
 
         // Wait: minimal temp workspace has no Cargo.lock, so run only the clippy check directly.
-        let clippy_only: Vec<CheckSpec> = scoped_clippy
-            .into_iter()
-            .filter(|c| c.name == "clippy")
-            .map(|mut c| {
-                c.after.clear();
-                c
-            })
-            .collect();
+        let clippy_only: Vec<CheckSpec> = scrub_cargo_env(
+            scoped_clippy
+                .into_iter()
+                .filter(|c| c.name == "clippy")
+                .map(|mut c| {
+                    c.after.clear();
+                    c
+                })
+                .collect(),
+        );
 
         let cfg = test_config(root, 2);
         let pass_summary = run_table(&clippy_only, &cfg).unwrap();
@@ -1419,7 +1453,7 @@ mod tests {
             },
             ..LintScope::default()
         };
-        let bin_clippy_only: Vec<CheckSpec> =
+        let bin_clippy_only: Vec<CheckSpec> = scrub_cargo_env(
             table::checks_for_profile_scoped(Profile::All, "test", &bin_scope, false)
                 .unwrap()
                 .into_iter()
@@ -1428,7 +1462,8 @@ mod tests {
                     c.after.clear();
                     c
                 })
-                .collect();
+                .collect(),
+        );
 
         let cfg = test_config(root, 1);
         let bin_pass_summary = run_table(&bin_clippy_only, &cfg).unwrap();
@@ -1444,7 +1479,7 @@ mod tests {
             },
             ..LintScope::default()
         };
-        let clippy_only: Vec<CheckSpec> =
+        let clippy_only: Vec<CheckSpec> = scrub_cargo_env(
             table::checks_for_profile_scoped(Profile::All, "test", &scope, false)
                 .unwrap()
                 .into_iter()
@@ -1453,7 +1488,8 @@ mod tests {
                     c.after.clear();
                     c
                 })
-                .collect();
+                .collect(),
+        );
 
         let pass_summary = run_table(&clippy_only, &cfg).unwrap();
         assert!(

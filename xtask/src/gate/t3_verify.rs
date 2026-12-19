@@ -78,10 +78,7 @@ struct JunitIndex {
 }
 
 fn workspace_roots(root: &Path) -> [PathBuf; 2] {
-    [
-        root.to_path_buf(),
-        std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()),
-    ]
+    [root.to_path_buf(), crate::tree::normalize_path(root)]
 }
 
 fn normalize_vitest_file(raw: &str, roots: &[PathBuf]) -> Option<String> {
@@ -90,12 +87,15 @@ fn normalize_vitest_file(raw: &str, roots: &[PathBuf]) -> Option<String> {
         return None;
     }
     let path = Path::new(trimmed);
-    let rel = roots
-        .iter()
-        .find_map(|r| path.strip_prefix(r).ok())
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/");
+    let rel = if path.is_absolute() {
+        roots
+            .iter()
+            .find_map(|r| crate::tree::strip_normalized_prefix(r, path))
+            .unwrap_or_else(|| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    let rel = crate::tree::slashed(&rel);
     let mut normalized = rel.as_str();
     while let Some(stripped) = normalized.strip_prefix("./") {
         normalized = stripped;

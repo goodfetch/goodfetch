@@ -2409,8 +2409,7 @@ mod tests {
         // Set deterministic old mtimes on both files.
         let old_time = UNIX_EPOCH + Duration::new(1_700_000_000, 123_000_000);
         for name in ["unchanged.rs", "changed.rs"] {
-            File::open(wt.join(name))
-                .unwrap()
+            open_for_set_times(&wt.join(name))
                 .set_times(FileTimes::new().set_modified(old_time))
                 .unwrap();
         }
@@ -2427,8 +2426,7 @@ mod tests {
         git(&wt, &["add", "changed.rs"]);
         git(&wt, &["commit", "--quiet", "-m", "modify changed.rs"]);
         for name in ["unchanged.rs", "changed.rs"] {
-            File::open(wt.join(name))
-                .unwrap()
+            open_for_set_times(&wt.join(name))
                 .set_times(FileTimes::new().set_modified(newer_time))
                 .unwrap();
         }
@@ -2550,6 +2548,25 @@ mod tests {
         assert!(!slot_dir(&cfg.pool_dir, MAIN_SEED_KEY).exists());
     }
 
+    fn open_for_set_times(path: &Path) -> File {
+        let mut options = fs::OpenOptions::new();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            options.access_mode(FILE_WRITE_ATTRIBUTES);
+            if path.is_dir() {
+                options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            options.read(true);
+        }
+        options.open(path).unwrap()
+    }
+
     fn plant_unit(profile: &Path, name: &str, hash: &str, age_hours: u64) -> Vec<PathBuf> {
         let when = SystemTime::now() - Duration::from_hours(age_hours);
         let fp_dir = profile.join(format!(".fingerprint/{name}-{hash}"));
@@ -2563,13 +2580,11 @@ mod tests {
         ];
         for file in &files {
             fs::write(file, b"unit-bytes").unwrap();
-            File::open(file)
-                .unwrap()
+            open_for_set_times(file)
                 .set_times(FileTimes::new().set_accessed(when).set_modified(when))
                 .unwrap();
         }
-        File::open(&fp_dir)
-            .unwrap()
+        open_for_set_times(&fp_dir)
             .set_times(FileTimes::new().set_accessed(when).set_modified(when))
             .unwrap();
         files

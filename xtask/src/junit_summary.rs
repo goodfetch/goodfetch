@@ -66,7 +66,11 @@ pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
             ),
             Err(error) => malformed.push(Finding::new(
                 "malformed-junit",
-                arguments.junit.join(file).display().to_string(),
+                arguments
+                    .junit
+                    .join(file)
+                    .to_string_lossy()
+                    .replace('\\', "/"),
                 format!("{error:#}"),
             )),
         }

@@ -43,6 +43,7 @@ use imports::{Bindings, Scope};
 use crate::check::Finding;
 use crate::metadata;
 use crate::rust_source::{self, Folders, cfg_test_exactly, item_attributes};
+use crate::tree;
 
 const MODULES_FILE: &str = "modules.toml";
 
@@ -76,9 +77,10 @@ struct Source {
 
 pub(crate) fn check(cargo: &OsStr, root: &Path) -> Result<Vec<Finding>> {
     // cargo metadata reports canonical paths; findings name them from the root.
-    let root = &root
-        .canonicalize()
-        .with_context(|| format!("reading {}", root.display()))?;
+    let root = &tree::strip_verbatim_prefix(
+        root.canonicalize()
+            .with_context(|| format!("reading {}", root.display()))?,
+    );
     let mut findings = Vec::new();
     for package in metadata::packages(cargo, root)? {
         let crate_folder = package
@@ -507,10 +509,11 @@ fn oversized(root: &Path, source: &Source, findings: &mut Vec<Finding>) {
             })
     });
     if counted > SIZE_ALARM_LINES && !states_why {
-        let relative = source.path.strip_prefix(root).unwrap_or(&source.path);
+        let relative = tree::strip_normalized_prefix(root, &source.path)
+            .unwrap_or_else(|| source.path.clone());
         findings.push(Finding::new(
             "oversized-file",
-            relative.to_string_lossy().replace('\\', "/"),
+            tree::slashed(&relative),
             format!("{counted} lines past 1,000 need a `Size:` line in the `//!` header saying why it is one concern"),
         ));
     }

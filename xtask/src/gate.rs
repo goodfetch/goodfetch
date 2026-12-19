@@ -1175,14 +1175,18 @@ fn plan_run(environment: &Environment, options: &PlanArguments) -> Result<()> {
         options.full,
         options.assume_green.as_deref(),
     )?;
+    let host_diffs = collect_host_diffs(records, &host_details, &earlier.chain);
     let evaluated = evaluate_gate_plan(
         environment,
         options,
         &members_read,
         &head,
         &gated,
-        &earlier,
-        &hosted,
+        PlanHistory {
+            earlier: &earlier,
+            hosted: &hosted,
+            host_diffs: &host_diffs,
+        },
     )?;
     let perf_base = earlier::perf_base(root, records, &head, &base, &key)?;
     let run_meta = PlanRecordMeta::new(root, head, base, tree, options);
@@ -1230,15 +1234,45 @@ struct EvaluatedPlan {
     rust_inputs: Option<RustInputs>,
 }
 
+#[derive(Clone, Copy)]
+struct PlanHistory<'a> {
+    earlier: &'a Previous,
+    hosted: &'a [GateRun],
+    host_diffs: &'a BTreeMap<String, Vec<String>>,
+}
+
+fn collect_host_diffs(
+    records: &Path,
+    current_host: &host::HostFingerprint,
+    chain: &[plan::LocalAncestor],
+) -> BTreeMap<String, Vec<String>> {
+    let mut diffs = BTreeMap::new();
+    for entry in chain {
+        if let plan::LocalAncestor::Record(run) = entry
+            && run.host != current_host.fingerprint
+            && !diffs.contains_key(&run.host)
+            && let Some(other_inputs) = runs::read_host_inputs(records, &run.host)
+        {
+            let differing = host::diff_inputs(&other_inputs, &current_host.inputs);
+            diffs.insert(run.host.clone(), differing);
+        }
+    }
+    diffs
+}
+
 fn evaluate_gate_plan(
     environment: &Environment,
     options: &PlanArguments,
     members_read: &WorkspaceMembers,
     head: &str,
     gated: &Head<'_>,
-    earlier: &Previous,
-    hosted: &[GateRun],
+    history: PlanHistory<'_>,
 ) -> Result<EvaluatedPlan> {
+    let PlanHistory {
+        earlier,
+        hosted,
+        host_diffs,
+    } = history;
     let target = plan_target_dir(environment, options)?;
     let reader = Reader {
         root: environment.root.as_path(),
@@ -1254,6 +1288,7 @@ fn evaluate_gate_plan(
         previous: &earlier.chain,
         no_previous: &earlier.why_none,
         hosted,
+        host_diffs: Some(host_diffs),
     };
     let mut planned = plan::plan(gated, &plan_earlier, &touched_result.touched);
     attach_compile_scopes(

@@ -61,19 +61,20 @@ impl Root {
     fn new(root: &Path) -> Self {
         Self {
             given: root.to_path_buf(),
-            canonical: root.canonicalize().unwrap_or_else(|_| root.to_path_buf()),
+            canonical: crate::tree::normalize_path(root),
         }
     }
 
     /// `file` from the workspace's folder, `/`-separated; a relative path is
     /// taken as relative to it already.
     fn relative(&self, file: &Path) -> String {
-        [&self.given, &self.canonical]
-            .into_iter()
-            .find_map(|root| file.strip_prefix(root).ok())
-            .unwrap_or(file)
-            .to_string_lossy()
-            .replace('\\', "/")
+        if file.is_relative() {
+            return crate::tree::slashed(file);
+        }
+        let rel = crate::tree::strip_normalized_prefix(&self.given, file)
+            .or_else(|| crate::tree::strip_normalized_prefix(&self.canonical, file))
+            .unwrap_or_else(|| file.to_path_buf());
+        crate::tree::slashed(&rel)
     }
 
     /// The name in the nearest manifest named `manifest` above `file`, read
@@ -211,7 +212,8 @@ fn playwright(root: &Root, bytes: &[u8]) -> Result<Vec<Declaration>> {
         let path = path.strip_prefix("./").unwrap_or(&path).to_owned();
         let package = root.package(&path, "package.json", npm_name);
         let mut tests = Vec::new();
-        collect_playwright(file, &file.title, &mut tests);
+        let file_title = file.title.replace('\\', "/");
+        collect_playwright(file, &file_title, &mut tests);
         for (test, feature) in tests {
             declarations.push(declaration(
                 feature,

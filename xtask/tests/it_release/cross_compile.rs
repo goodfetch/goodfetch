@@ -444,6 +444,10 @@ impl StampFixture {
             &stand_in.join("rustc"),
             "#!/bin/sh\necho 'rustc 1.90.0 (test)'\n",
         );
+        write_exec(
+            &stand_in.join("uname"),
+            "#!/bin/sh\ncase \"$1\" in\n  -s) echo Linux ;;\n  -m) echo x86_64 ;;\n  *) echo Linux ;;\nesac\n",
+        );
 
         let docker_digest = root.join("docker-digest");
         std::fs::write(&docker_digest, "sha256:digest-v1\n").unwrap();

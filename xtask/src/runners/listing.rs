@@ -526,7 +526,8 @@ fn playwright(root: &Path, output: &[u8]) -> Result<Vec<Listed>> {
     // Each top-level suite is a file, titled with its path.
     for file in &report.suites {
         let path = relative(&root, &report.config.root_dir.join(&file.file));
-        collect_playwright(file, &file.title, path.as_ref(), &mut tests);
+        let file_title = file.title.replace('\\', "/");
+        collect_playwright(file, &file_title, path.as_ref(), &mut tests);
     }
     Ok(tests)
 }
@@ -584,13 +585,18 @@ fn pytest(output: &[u8]) -> Result<Vec<Listed>> {
 }
 
 fn canonical(path: &Path) -> Result<PathBuf> {
-    std::fs::canonicalize(path).with_context(|| format!("resolving {}", path.display()))
+    std::fs::canonicalize(path)
+        .map(crate::tree::strip_verbatim_prefix)
+        .with_context(|| format!("resolving {}", path.display()))
 }
 
 /// `path` from `root` (canonical), `/`-separated; `None` outside it.
 pub(crate) fn relative(root: &Path, path: &Path) -> Option<String> {
-    let path = std::fs::canonicalize(path).ok()?;
-    let relative = path.strip_prefix(root).ok()?;
+    let path = crate::tree::strip_verbatim_prefix(std::fs::canonicalize(path).ok()?);
+    let root = crate::tree::strip_verbatim_prefix(
+        std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()),
+    );
+    let relative = path.strip_prefix(&root).ok()?;
     Some(
         relative
             .components()

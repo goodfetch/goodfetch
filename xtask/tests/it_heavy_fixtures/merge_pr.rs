@@ -545,10 +545,15 @@ fn after_a_green_gate_the_target_is_swept_under_the_gates_lock() {
         &run,
         "cargo run --quiet --locked --bin xtask -- sweep-target",
     );
+    let worktree = gate_worktree(&workspace);
+    let worktree_canonical = std::fs::canonicalize(&worktree).unwrap_or_else(|_| worktree.clone());
     assert!(
         run.calls[sweep].ends_with(&format!(
             "sweep-target --read-since {STARTED} --leave competitors --leave miri --leave loom in {}",
-            gate_worktree(&workspace).display()
+            worktree.display()
+        )) || run.calls[sweep].ends_with(&format!(
+            "sweep-target --read-since {STARTED} --leave competitors --leave miri --leave loom in {}",
+            worktree_canonical.display()
         )),
         "{}",
         run.calls[sweep]
@@ -659,9 +664,13 @@ fn a_failing_gate_keeps_its_log_and_test_results_and_is_swept_too() {
             .join("gate-evidence/001-quick/nextest.xml")
             .is_file()
     );
+    let kept_canonical = std::fs::canonicalize(&kept[0]).unwrap_or_else(|_| kept[0].clone());
     assert!(
         run.stdout
-            .contains(&format!("kept in {}", kept[0].display())),
+            .contains(&format!("kept in {}", kept[0].display()))
+            || run
+                .stdout
+                .contains(&format!("kept in {}", kept_canonical.display())),
         "{}",
         run.stdout
     );

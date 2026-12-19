@@ -31,17 +31,36 @@ fn rustsec(text: &str) -> (Workspace, String) {
     (repository, commit)
 }
 
+/// Formats `path` as a valid `file://` URL (`file:///C:/...` on Windows,
+/// `file:///...` on Unix, and `file://server/share/...` for verbatim UNC paths).
+fn file_url(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    if let Some(unc) = raw
+        .strip_prefix("//?/UNC/")
+        .or_else(|| raw.strip_prefix("//?/unc/"))
+    {
+        return format!("file://{unc}");
+    }
+    let trimmed = raw.strip_prefix("//?/").unwrap_or(&raw);
+    let prefix = if trimmed.starts_with('/') {
+        "file://"
+    } else {
+        "file:///"
+    };
+    format!("{prefix}{trimmed}")
+}
+
 /// A workspace whose pins file pins `commit` of `repository` and the npm
 /// database `host` serves.
 fn pinned(repository: &Workspace, commit: &str, host: &GitHub) -> Workspace {
     let workspace = Workspace::from_fixture("empty");
     let url = host.url();
+    let repo_url = toml::Value::String(file_url(repository.path()));
     workspace.write(
         PINS_FILE,
         format!(
-            "[rustsec]\nrepository = \"file://{}\"\ncommit = \"{commit}\"\n\n\
+            "[rustsec]\nrepository = {repo_url}\ncommit = \"{commit}\"\n\n\
              [[osv]]\nname = \"npm.zip\"\nurl = \"{url}/npm/all.zip\"\nsha256 = \"{NPM_DATABASE_SHA256}\"\n",
-            repository.path().display()
         )
         .as_bytes(),
     );

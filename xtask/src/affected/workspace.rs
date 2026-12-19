@@ -133,9 +133,10 @@ pub(crate) fn read_with_packages(
     root: &Path,
 ) -> Result<(Workspace, Vec<metadata::Package>)> {
     // cargo metadata reports canonical paths; folders are named from the root.
-    let root = &root
-        .canonicalize()
-        .with_context(|| format!("reading {}", root.display()))?;
+    let root = &tree::strip_verbatim_prefix(
+        root.canonicalize()
+            .with_context(|| format!("reading {}", root.display()))?,
+    );
     let mut packages = typescript_packages(root)?;
     packages.extend(python_packages(root)?);
     let mut visual_tests = Vec::new();
@@ -280,8 +281,7 @@ fn find_visual_tests(root: &Path, folder: &Path, found: &mut Vec<RepoPath>) -> R
 }
 
 fn relative(root: &Path, folder: &Path) -> Result<RepoPath> {
-    let relative = folder
-        .strip_prefix(root)
+    let relative = tree::strip_normalized_prefix(root, folder)
         .with_context(|| format!("{} is outside {}", folder.display(), root.display()))?;
     let segments: Vec<&str> = relative
         .components()

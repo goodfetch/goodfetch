@@ -15,7 +15,7 @@
 
 use std::ffi::OsStr;
 use std::fmt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 
 use anyhow::{Context as _, Result, bail};
 use goodfetch_protocol::journey::FeatureId;
@@ -195,7 +195,7 @@ pub(crate) struct Test {
 /// Every Rust test of the workspace at `root`, read from each Cargo target's
 /// module tree; only those of `packages` when given.
 pub(crate) fn tests(cargo: &OsStr, root: &Path, packages: Option<&[&str]>) -> Result<Vec<Test>> {
-    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let canonical_root = crate::tree::normalize_path(root);
     let mut tests = Vec::new();
     for package in metadata::packages(cargo, root)? {
         if packages.is_some_and(|packages| !packages.contains(&package.name.as_str())) {
@@ -438,7 +438,7 @@ impl Target<'_> {
             format!(
                 "naming the cases of `{}` in {} as nextest does",
                 function.sig.ident,
-                module.path.display()
+                crate::tree::slashed(module.path)
             )
         })?;
         // A `Covers:` line rstest gives one case declares for that case only.
@@ -528,12 +528,9 @@ fn path_attribute(attributes: &[syn::Attribute]) -> Result<Option<String>> {
 
 /// The path of `path` from the workspace's root, with `/`.
 fn relative(root: &Path, path: &Path) -> String {
-    let canonical: PathBuf = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    canonical
-        .strip_prefix(root)
-        .unwrap_or(&canonical)
-        .to_string_lossy()
-        .replace('\\', "/")
+    let rel = crate::tree::strip_normalized_prefix(root, path)
+        .unwrap_or_else(|| crate::tree::normalize_path(path));
+    crate::tree::slashed(&rel)
 }
 
 /// Whether a function is a test: `#[test]`, an async runtime's `test`

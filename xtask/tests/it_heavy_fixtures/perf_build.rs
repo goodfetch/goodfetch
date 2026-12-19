@@ -300,9 +300,12 @@ fn a_worktree_out_of_sight_keeps_its_record() {
     let worktrees = workspace.git(&["worktree", "list", "--porcelain"]);
     let other_tree = other_tree.canonicalize().unwrap();
     assert!(
-        worktrees.lines().any(
-            |line| line.strip_prefix("worktree ").map(std::path::Path::new) == Some(&other_tree)
-        ),
+        worktrees.lines().any(|line| {
+            line.strip_prefix("worktree ")
+                .and_then(|path| std::fs::canonicalize(path).ok())
+                .as_deref()
+                == Some(other_tree.as_path())
+        }),
         "{worktrees}"
     );
 }

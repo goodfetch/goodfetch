@@ -156,6 +156,7 @@ fn earlier<'a>(previous: &'a [LocalAncestor], hosted: &'a [GateRun]) -> Earlier<
         previous,
         no_previous: "no earlier run",
         hosted,
+        host_diffs: None,
     }
 }
 
@@ -8676,6 +8677,7 @@ fn scoped_ancestor_activates_only_in_quick_and_t2_and_fails_closed() {
         previous: &chain,
         no_previous: "",
         hosted: &[],
+        host_diffs: None,
     };
     for form in [Form::Quick, Form::T2] {
         let h = mk_head(form, Layer::Merge);
@@ -8729,6 +8731,7 @@ fn scoped_ancestor_activates_only_in_quick_and_t2_and_fails_closed() {
         previous: &[],
         no_previous: "full",
         hosted: &[],
+        host_diffs: None,
     };
     assert_eq!(
         scoped_ancestor(
@@ -8757,6 +8760,7 @@ fn scoped_ancestor_activates_only_in_quick_and_t2_and_fails_closed() {
                 previous: &unreadable_chain,
                 no_previous: "",
                 hosted: &[],
+                host_diffs: None,
             },
             &clean_touched
         ),
@@ -8802,6 +8806,7 @@ fn scoped_ancestor_activates_only_in_quick_and_t2_and_fails_closed() {
                     previous: &bad_chain,
                     no_previous: "",
                     hosted: &[],
+                    host_diffs: None,
                 },
                 &touched_with_absent
             ),
@@ -8859,6 +8864,7 @@ fn scoped_ancestor_activates_only_in_quick_and_t2_and_fails_closed() {
         previous: &scoped_chain,
         no_previous: "",
         hosted: &[],
+        host_diffs: None,
     };
     let mut t3_head = mk_head(Form::All, Layer::Merge);
     t3_head.tree = "tree";
@@ -9339,5 +9345,47 @@ fn resolve_host_check_lock_path_delegates_to_quiet_host_and_anchors_relative_pat
         super::resolve_host_check_lock_path(root, None, None, None),
         root.join("target")
             .join(crate::quiet_host::DEFAULT_LOCK_FILE)
+    );
+}
+
+#[test]
+fn host_mismatch_reason_includes_differing_host_input_keys() {
+    let mut record = full_green_run();
+    record.host = "other-host-fp".to_owned();
+    let chain = [LocalAncestor::Record(record)];
+    let diffs = BTreeMap::from([(
+        "other-host-fp".to_owned(),
+        vec!["probe:podman".to_owned(), "env:RUSTFLAGS".to_owned()],
+    )]);
+    let earlier = Earlier {
+        previous: &chain,
+        no_previous: "no earlier run",
+        hosted: &[],
+        host_diffs: Some(&diffs),
+    };
+    let members = members();
+    let shuffled = BTreeSet::new();
+    let lint_holds = || Ok(());
+    let head = Head {
+        base: BASE,
+        members: &members,
+        shuffled: &shuffled,
+        tree: HEAD_TREE,
+        host: HOST,
+        now: NOW,
+        lint: LintReads::new(&lint_holds),
+        form: Form::All,
+        layer: Layer::Merge,
+        pin: PIN,
+        release_differs: &BTreeMap::new(),
+        change_selects_docs: true,
+    };
+    let planned = plan(&head, &earlier, &BTreeMap::new());
+    let Action::Run { why } = action(&planned, Step::Perf) else {
+        panic!("expected Step::Perf to rerun on host mismatch");
+    };
+    assert_eq!(
+        why,
+        "the host or its tools changed since the run on earlier (differing host inputs: probe:podman, env:RUSTFLAGS)"
     );
 }

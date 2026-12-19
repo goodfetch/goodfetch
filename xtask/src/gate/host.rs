@@ -859,12 +859,14 @@ pub(super) fn host_fingerprint_details(
     variables: &str,
 ) -> HostFingerprint {
     let mut inputs = Vec::new();
-    let mut probe = |name: String, command: &mut Process| -> String {
+    let mut probe = |name: String, command: &mut Process, include_stderr: bool| -> String {
         let mut hasher = Sha256::new();
         let stdout = if let Ok(output) = command.current_dir(root).output() {
             hasher.update(output.status.code().unwrap_or(-1).to_le_bytes());
             hasher.update(&output.stdout);
-            hasher.update(&output.stderr);
+            if include_stderr {
+                hasher.update(&output.stderr);
+            }
             String::from_utf8_lossy(&output.stdout).into_owned()
         } else {
             hasher.update(b"missing");
@@ -878,16 +880,29 @@ pub(super) fn host_fingerprint_details(
     };
     for arguments in HOST_PROBES {
         let (program, rest) = arguments.split_first().unwrap_or((&"true", &[]));
-        probe(format!("probe:{program}"), Process::new(program).args(rest));
+        // `java -version` prints its version banner to stderr; every other host
+        // probe reports its version on stdout, so ignore transient stderr
+        // diagnostics (such as first-run `podman --version` warnings).
+        let include_stderr = *program == "java";
+        probe(
+            format!("probe:{program}"),
+            Process::new(program).args(rest),
+            include_stderr,
+        );
     }
     for arguments in TOOLS {
         let (program, rest) = arguments.split_first().unwrap_or((&"true", &[]));
-        probe(format!("tool:{program}"), Process::new(program).args(rest));
+        probe(
+            format!("tool:{program}"),
+            Process::new(program).args(rest),
+            true,
+        );
     }
     for subcommand in ["nextest"].into_iter().chain(CARGO_TOOLS) {
         probe(
             format!("cargo-tool:{subcommand}"),
             crate::child_cargo::command(cargo).args([subcommand, "--version"]),
+            true,
         );
     }
     // The fuzz-target check lists itself as skipped, and passes, on a host
@@ -896,6 +911,7 @@ pub(super) fn host_fingerprint_details(
     let toolchains = probe(
         "rustup:toolchains".to_owned(),
         Process::new("rustup").args(["toolchain", "list"]),
+        true,
     );
     for toolchain in toolchains
         .lines()
@@ -910,6 +926,7 @@ pub(super) fn host_fingerprint_details(
                 "--toolchain",
                 toolchain,
             ]),
+            true,
         );
     }
     inputs.insert(1, probe_dpkg_packages(root));

@@ -19,16 +19,34 @@
 // Each member carries `id`, the same for one declaration however many
 // entries export it, `doc`, its TSDoc text without its tags, and `markers`,
 // its tags' names, such as `experimental` and `deprecated`.
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { join, resolve, sep } from "node:path";
+import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { InternalSymbolName, SyntaxKind } from "typescript/unstable/ast";
 import { API, SymbolFlags } from "typescript/unstable/sync";
 
 const MODULE = "(module)";
 
-const sdk = resolve(process.argv[process.argv.length - 1]);
-const inSdk = (path) => path.startsWith(sdk + sep) && !path.split(sep).includes("node_modules");
-const generated = (paths) => paths.every((path) => path.split(sep).includes("generated"));
+const CASE_INSENSITIVE = process.platform === "win32" || process.platform === "darwin";
+const stripVerbatim = (path) => path.replace(/^\\\\\?\\UNC\\/i, "\\\\").replace(/^\\\\\?\\/, "");
+const normalizePath = (path) => {
+  const normalized = path
+    .replaceAll("\\", "/")
+    .replace(/^\/\/\?\/UNC\//i, "//")
+    .replace(/^\/\/\?\//, "");
+  return CASE_INSENSITIVE ? normalized.toLowerCase() : normalized;
+};
+const rawSdk = resolve(process.argv[process.argv.length - 1]);
+const sdk = existsSync(rawSdk) ? stripVerbatim(realpathSync.native(rawSdk)) : stripVerbatim(rawSdk);
+const sdkRoots = [...new Set([rawSdk, sdk].map((p) => normalizePath(p).replace(/\/+$/, "")))];
+const inSdk = (path) => {
+  const normalized = normalizePath(path);
+  return (
+    sdkRoots.some((root) => normalized.startsWith(`${root}/`)) &&
+    !normalized.split("/").includes("node_modules")
+  );
+};
+const generated = (paths) =>
+  paths.every((path) => normalizePath(path).split("/").includes("generated"));
 const idOf = (declarations) => declarations.map((d) => `${d.path}#${d.index}`).join(",");
 const isPublic = (node) =>
   node.name?.kind !== SyntaxKind.PrivateIdentifier &&

@@ -151,11 +151,12 @@ pub fn persist(file: NamedTempFile, target: &Path) -> io::Result<()> {
 ///
 /// When `folder` cannot be opened or its synchronization fails with a real I/O
 /// or durability error. On Unix, filesystems or special files that report
-/// `EINVAL` (`ErrorKind::InvalidInput`) or `ENOTSUP`/`EOPNOTSUPP`/`ENOSYS`
-/// (`ErrorKind::Unsupported`) on directory `fsync(2)` are treated as
-/// unsupported no-ops; `File::open` failures and real durability failures
-/// (`EIO`, `ENOSPC`, `EDQUOT`, `EROFS`, `EACCES`, `EBADF`, …) always
-/// propagate.
+/// `EINVAL` (`ErrorKind::InvalidInput`), `ENOTSUP`/`EOPNOTSUPP`/`ENOSYS`
+/// (`ErrorKind::Unsupported`), or on Apple platforms `ENODEV` (returned by
+/// `F_FULLFSYNC`/`fsync(2)` on special files such as `/dev/null`) on directory
+/// `fsync(2)` are treated as unsupported no-ops; `File::open` failures and
+/// real durability failures (`EIO`, `ENOSPC`, `EDQUOT`, `EROFS`, `EACCES`,
+/// `EBADF`, …) always propagate.
 pub fn sync_folder(folder: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -169,23 +170,33 @@ pub fn sync_folder(folder: &Path) -> io::Result<()> {
 }
 
 /// Filters `fsync(2)` results on a directory descriptor, accepting only the
-/// documented unsupported-filesystem error kinds (`EINVAL` and
-/// `ENOTSUP`/`EOPNOTSUPP`/`ENOSYS`) and propagating every real durability
+/// documented unsupported-filesystem error kinds (`EINVAL`,
+/// `ENOTSUP`/`EOPNOTSUPP`/`ENOSYS`, and `ENODEV` on Apple platforms where
+/// `F_FULLFSYNC`/`fsync(2)` on special files such as `/dev/null` reports
+/// "Operation not supported by device") and propagating every real durability
 /// error.
 #[cfg(any(unix, test))]
 fn ignore_unsupported_dir_sync(result: io::Result<()>) -> io::Result<()> {
     match result {
         Ok(()) => Ok(()),
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
-            ) =>
-        {
-            Ok(())
-        }
+        Err(error) if is_unsupported_dir_sync(&error) => Ok(()),
         Err(error) => Err(error),
     }
+}
+
+#[cfg(any(unix, test))]
+fn is_unsupported_dir_sync(error: &io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+    ) {
+        return true;
+    }
+    #[cfg(target_vendor = "apple")]
+    if error.raw_os_error() == Some(libc::ENODEV) {
+        return true;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -232,6 +243,20 @@ mod tests {
         let error = ignore_unsupported_dir_sync(Err(io::Error::new(kind, "real durability error")))
             .expect_err("real durability error must propagate");
         assert_eq!(error.kind(), kind);
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn dir_sync_filter_accepts_apple_enodev() {
+        ignore_unsupported_dir_sync(Err(io::Error::from_raw_os_error(libc::ENODEV))).unwrap();
+    }
+
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    #[test]
+    fn dir_sync_filter_propagates_non_apple_enodev() {
+        let error = ignore_unsupported_dir_sync(Err(io::Error::from_raw_os_error(libc::ENODEV)))
+            .expect_err("non-Apple ENODEV must propagate");
+        assert_eq!(error.raw_os_error(), Some(libc::ENODEV));
     }
 
     #[cfg(unix)]

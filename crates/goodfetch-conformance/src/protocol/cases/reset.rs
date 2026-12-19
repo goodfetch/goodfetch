@@ -73,14 +73,28 @@ impl Case {
     }
 }
 
-/// The canaries the Proving ground plants of each of `kinds`.
-fn planted(site: &Site, kinds: &[&str], checks: &mut Checks) -> Option<Vec<PlantedCanary>> {
+/// The canaries the Proving ground plants of each of `kinds`, registered on
+/// `connection` so their values and account passwords never land unredacted in
+/// the case's recorded evidence (ADR 0067).
+fn planted(
+    connection: &mut Connection,
+    site: &Site,
+    kinds: &[&str],
+    checks: &mut Checks,
+) -> Option<Vec<PlantedCanary>> {
     let planted: Result<Vec<PlantedCanary>, _> =
         kinds.iter().map(|kind| site.plant_canary(kind)).collect();
-    checks.read(
+    let planted = checks.read(
         "the Proving ground plants the case's Secret canaries",
         planted,
-    )
+    )?;
+    for canary in &planted {
+        connection.hide_secret(&canary.value);
+        if let Some(account) = &canary.account {
+            connection.hide_secret(&account.password);
+        }
+    }
+    Some(planted)
 }
 
 /// Each file of `home` holding one of `canaries`, in any encoding, named
@@ -136,7 +150,12 @@ fn secret_values(
     checks: &mut Checks,
 ) -> Result<(), Gone> {
     let run_id = "conformance-reset-values";
-    let Some(planted) = planted(site, &["endpoint_token", "typed_password"], checks) else {
+    let Some(planted) = planted(
+        connection,
+        site,
+        &["endpoint_token", "typed_password"],
+        checks,
+    ) else {
         return Ok(());
     };
     let (token, password) = (&planted[0].value, &planted[1].value);
@@ -198,7 +217,7 @@ fn session_cookie(
 ) -> Result<(), Gone> {
     let run_id = "conformance-reset-cookie";
     let login = site.start_url(COOKIE_TASK).map(str::to_owned);
-    let Some(planted) = planted(site, &["session_cookie"], checks) else {
+    let Some(planted) = planted(connection, site, &["session_cookie"], checks) else {
         return Ok(());
     };
     let (Some(login), Some(account)) = (login, planted[0].account.clone()) else {
@@ -304,7 +323,7 @@ fn pool_round(
     [login, account_url]: [&str; 2],
     checks: &mut Checks,
 ) -> Result<Option<String>, Gone> {
-    let Some(planted) = planted(site, &["session_cookie"], checks) else {
+    let Some(planted) = planted(connection, site, &["session_cookie"], checks) else {
         return Ok(None);
     };
     let Some(account) = planted[0].account.clone() else {

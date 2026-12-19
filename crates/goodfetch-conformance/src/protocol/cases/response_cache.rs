@@ -925,6 +925,10 @@ fn deleting_saved_identity_deletes_partition(
         return Ok(());
     };
     let canary = planted.value;
+    connection.hide_secret(&canary);
+    if let Some(account) = &planted.account {
+        connection.hide_secret(&account.password);
+    }
     let (deleted_id, kept_id) = ("conformance-cache-delete-id", "conformance-cache-keep-id");
     let (kept_id_path, kept_public_path) = ("/vary/id-keep-other", "/fresh/id-keep-public");
     let (deleted_url, kept_id_url, kept_public_url) = (

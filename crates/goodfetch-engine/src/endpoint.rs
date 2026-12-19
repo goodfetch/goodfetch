@@ -65,8 +65,21 @@ pub fn new_token() -> Result<String, getrandom::Error> {
 /// Whether `given` is the secret `expected`, such as a token or a MAC, in
 /// time that depends only on their lengths, so a Client cannot guess one
 /// byte at a time.
+///
+/// Accumulates XOR differences branchlessly with [`std::hint::black_box`] and
+/// converts to `bool` once at the end, avoiding per-byte `Choice::from`
+/// `debug_assert!` branches under debug-assertion builds (`[profile.ci-test]`)
+/// that LLVM lowers to secret-dependent branches on `aarch64`.
 pub fn same_token(given: &str, expected: &str) -> bool {
-    bool::from(given.as_bytes().ct_eq(expected.as_bytes()))
+    let (given, expected) = (given.as_bytes(), expected.as_bytes());
+    if given.len() != expected.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&left, &right) in given.iter().zip(expected.iter()) {
+        diff = std::hint::black_box(diff | (left ^ right));
+    }
+    bool::from(std::hint::black_box(diff).ct_eq(&0))
 }
 
 /// The names a listener is reached at, as `host:port`, or `host` for a

@@ -399,6 +399,13 @@ fn write_atomic(dest: &Path, bytes: &[u8], mode: u32) -> Result<(), CallError> {
     Ok(())
 }
 
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "only Linux loads AppArmor profiles, which can fail"
+    )
+)]
 fn load_apparmor_profile(profile_dest: &Path) -> Result<bool, CallError> {
     #[cfg(target_os = "linux")]
     {

@@ -336,6 +336,7 @@ fn read_active_port_blocking(port_file: &Path) -> Option<String> {
     parse_active_port(&text)
 }
 
+#[cfg(not(windows))]
 async fn read_active_port(owner: &TaskStarter, port_file: &Path) -> Option<String> {
     let path = port_file.to_path_buf();
     owner
@@ -480,7 +481,10 @@ async fn wait_for_active_port_os(
     }
 }
 
-/// macOS: watches `data_dir` using `kqueue` `EVFILT_VNODE` registered with `AsyncFd`.
+/// macOS: watches `data_dir` and (once it exists) `port_file` itself using
+/// `kqueue` `EVFILT_VNODE` registered with `AsyncFd`. Watching only `data_dir`
+/// misses in-place overwrites of an existing `DevToolsActivePort` file on
+/// macOS because file-content writes do not modify the parent directory vnode.
 #[cfg(target_os = "macos")]
 async fn wait_for_active_port_os(
     data_dir: &Path,
@@ -489,21 +493,11 @@ async fn wait_for_active_port_os(
     _stopping: CancellationToken,
     owner: &TaskStarter,
 ) -> std::io::Result<String> {
-    use std::ffi::CString;
     use std::os::fd::{AsFd as _, FromRawFd as _, OwnedFd};
-    use std::os::unix::ffi::OsStrExt as _;
     use tokio::io::Interest;
     use tokio::io::unix::AsyncFd;
 
-    let c_dir = CString::new(data_dir.as_os_str().as_bytes())
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
-    // SAFETY: `open` with `O_EVTONLY | O_CLOEXEC` opens the directory for vnode events only.
-    let dir_raw = unsafe { libc::open(c_dir.as_ptr(), libc::O_EVTONLY | libc::O_CLOEXEC) };
-    if dir_raw < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: `dir_raw` was just returned by `open` and nothing else owns it.
-    let dir_fd = unsafe { OwnedFd::from_raw_fd(dir_raw) };
+    let dir_fd = open_evtonly(data_dir)?;
 
     // SAFETY: `kqueue` takes no arguments; return value checked below.
     let kq_raw = unsafe { libc::kqueue() };
@@ -515,6 +509,10 @@ async fn wait_for_active_port_os(
 
     register_vnode_kevent(kq_fd.as_fd(), dir_fd.as_fd())?;
 
+    let mut file_fd: Option<OwnedFd> = None;
+    arm_port_file_watch(kq_fd.as_fd(), port_file, &mut file_fd)?;
+
+    // Read immediately after registering both watches to eliminate TOCTOU.
     if let Some(url) = read_active_port(owner, port_file).await {
         return Ok(url);
     }
@@ -525,8 +523,19 @@ async fn wait_for_active_port_os(
 
     loop {
         let mut guard = async_fd.readable().await?;
-        drain_vnode_kevent(async_fd.get_ref().as_fd());
+        let rearm_file = drain_vnode_kevents(
+            async_fd.get_ref().as_fd(),
+            dir_fd.as_fd(),
+            file_fd.as_ref().map(std::os::fd::AsFd::as_fd),
+        );
         guard.clear_ready();
+
+        if rearm_file || file_fd.is_none() {
+            // Closing an old `OwnedFd` automatically removes its `EVFILT_VNODE`
+            // registration from the kqueue before re-opening `port_file`.
+            file_fd = None;
+            arm_port_file_watch(async_fd.get_ref().as_fd(), port_file, &mut file_fd)?;
+        }
 
         if let Some(url) = read_active_port(owner, port_file).await {
             return Ok(url);
@@ -534,22 +543,65 @@ async fn wait_for_active_port_os(
     }
 }
 
-/// Registers an `EVFILT_VNODE` watcher on `dir_fd` with `kq_fd`.
+/// Opens `path` with `O_EVTONLY | O_CLOEXEC` for macOS `kqueue` vnode events.
+#[cfg(target_os = "macos")]
+fn open_evtonly(path: &Path) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::ffi::CString;
+    use std::os::fd::{FromRawFd as _, OwnedFd};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+    // SAFETY: `open` with `O_EVTONLY | O_CLOEXEC` opens `c_path` for vnode
+    // events only; `c_path` is a valid NUL-terminated path.
+    let raw = unsafe { libc::open(c_path.as_ptr(), libc::O_EVTONLY | libc::O_CLOEXEC) };
+    if raw < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `raw` was just returned by `open` and nothing else owns it.
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+/// Opens `port_file` (when present) and registers its `EVFILT_VNODE` watch.
+#[cfg(target_os = "macos")]
+fn arm_port_file_watch(
+    kq_fd: std::os::fd::BorrowedFd<'_>,
+    port_file: &Path,
+    file_fd: &mut Option<std::os::fd::OwnedFd>,
+) -> std::io::Result<()> {
+    use std::os::fd::AsFd as _;
+
+    match open_evtonly(port_file) {
+        Ok(fd) => {
+            register_vnode_kevent(kq_fd, fd.as_fd())?;
+            *file_fd = Some(fd);
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Registers an `EVFILT_VNODE` watcher on `target_fd` with `kq_fd`.
 ///
 /// Kept synchronous so `libc::kevent` (which is `!Send` due to `udata: *mut c_void`)
 /// never lives across an `.await` point in `wait_for_active_port_os`.
 #[cfg(target_os = "macos")]
 fn register_vnode_kevent(
     kq_fd: std::os::fd::BorrowedFd<'_>,
-    dir_fd: std::os::fd::BorrowedFd<'_>,
+    target_fd: std::os::fd::BorrowedFd<'_>,
 ) -> std::io::Result<()> {
     use std::os::fd::AsRawFd as _;
 
     let change = libc::kevent {
-        ident: usize::try_from(dir_fd.as_raw_fd()).unwrap_or(0),
+        ident: usize::try_from(target_fd.as_raw_fd()).unwrap_or(0),
         filter: libc::EVFILT_VNODE,
         flags: libc::EV_ADD | libc::EV_CLEAR,
-        fflags: libc::NOTE_WRITE | libc::NOTE_EXTEND | libc::NOTE_ATTRIB | libc::NOTE_RENAME,
+        fflags: libc::NOTE_WRITE
+            | libc::NOTE_EXTEND
+            | libc::NOTE_ATTRIB
+            | libc::NOTE_DELETE
+            | libc::NOTE_RENAME,
         data: 0,
         udata: std::ptr::null_mut(),
     };
@@ -570,37 +622,67 @@ fn register_vnode_kevent(
     Ok(())
 }
 
-/// Drains one pending event from `kq_fd` without blocking.
+/// Drains all pending events from `kq_fd` without blocking, returning `true`
+/// when `dir_fd` reported a directory change or `file_fd` reported deletion,
+/// rename, or revocation so the caller re-arms the file watch on the current
+/// inode.
 ///
 /// Kept synchronous so `libc::kevent` (which is `!Send` due to `udata: *mut c_void`)
 /// never lives across an `.await` point in `wait_for_active_port_os`.
 #[cfg(target_os = "macos")]
-fn drain_vnode_kevent(kq_fd: std::os::fd::BorrowedFd<'_>) {
+fn drain_vnode_kevents(
+    kq_fd: std::os::fd::BorrowedFd<'_>,
+    dir_fd: std::os::fd::BorrowedFd<'_>,
+    file_fd: Option<std::os::fd::BorrowedFd<'_>>,
+) -> bool {
     use std::os::fd::AsRawFd as _;
 
+    let dir_ident = usize::try_from(dir_fd.as_raw_fd()).unwrap_or(usize::MAX);
+    let file_ident = file_fd.and_then(|fd| usize::try_from(fd.as_raw_fd()).ok());
     let zero_timeout = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
-    let mut event = libc::kevent {
-        ident: 0,
-        filter: 0,
-        flags: 0,
-        fflags: 0,
-        data: 0,
-        udata: std::ptr::null_mut(),
-    };
-    // SAFETY: `kq_fd` is a valid kqueue descriptor; drains one pending event without blocking.
-    let _ = unsafe {
-        libc::kevent(
-            kq_fd.as_raw_fd(),
-            std::ptr::null(),
-            0,
-            &raw mut event,
-            1,
-            &raw const zero_timeout,
-        )
-    };
+    let mut rearm_file = false;
+    loop {
+        let mut event = libc::kevent {
+            ident: 0,
+            filter: 0,
+            flags: 0,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        // SAFETY: `kq_fd` is a valid kqueue descriptor; drains one pending event without blocking.
+        let n = unsafe {
+            libc::kevent(
+                kq_fd.as_raw_fd(),
+                std::ptr::null(),
+                0,
+                &raw mut event,
+                1,
+                &raw const zero_timeout,
+            )
+        };
+        if n < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if n == 0 {
+            break;
+        }
+        if event.ident == dir_ident {
+            rearm_file = true;
+        }
+        if file_ident == Some(event.ident)
+            && (event.fflags & (libc::NOTE_DELETE | libc::NOTE_RENAME | libc::NOTE_REVOKE)) != 0
+        {
+            rearm_file = true;
+        }
+    }
+    rearm_file
 }
 
 /// Windows: watches `data_dir` on a blocking thread with
@@ -622,6 +704,20 @@ async fn wait_for_active_port_os(
         .await
 }
 
+/// A directory change notification handle, closed when dropped.
+#[cfg(windows)]
+struct ChangeNotification(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for ChangeNotification {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was returned by `FindFirstChangeNotificationW`.
+        unsafe {
+            windows_sys::Win32::Storage::FileSystem::FindCloseChangeNotification(self.0);
+        }
+    }
+}
+
 #[cfg(windows)]
 #[expect(
     clippy::disallowed_methods,
@@ -638,7 +734,7 @@ fn wait_for_active_port_windows(
     use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
-        FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
+        FindFirstChangeNotificationW, FindNextChangeNotification,
     };
     use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
@@ -651,16 +747,7 @@ fn wait_for_active_port_windows(
     if handle == INVALID_HANDLE_VALUE || handle.is_null() {
         return Err(std::io::Error::last_os_error());
     }
-    struct Guard(windows_sys::Win32::Foundation::HANDLE);
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            // SAFETY: `self.0` was returned by `FindFirstChangeNotificationW`.
-            unsafe {
-                FindCloseChangeNotification(self.0);
-            }
-        }
-    }
-    let _guard = Guard(handle);
+    let _guard = ChangeNotification(handle);
 
     if let Some(url) = read_active_port_blocking(port_file) {
         return Ok(url);

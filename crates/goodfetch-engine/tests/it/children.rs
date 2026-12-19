@@ -32,8 +32,25 @@ fn sleeper() -> tokio::process::Command {
 }
 
 #[cfg(windows)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test resolves SystemRoot to locate Windows system executables under empty PATH"
+)]
+fn windows_system_root() -> std::path::PathBuf {
+    std::env::var_os("SystemRoot").map_or_else(
+        || std::path::PathBuf::from(r"C:\Windows"),
+        std::path::PathBuf::from,
+    )
+}
+
+#[cfg(windows)]
 fn sleeper() -> tokio::process::Command {
-    let mut command = tokio::process::Command::new("powershell.exe");
+    let powershell = windows_system_root()
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    let mut command = tokio::process::Command::new(powershell);
     command
         .args([
             "-NoProfile",
@@ -92,7 +109,8 @@ fn ended(id: u32) -> bool {
     reason = "the test asks `tasklist`, outside the engine, whether the child still runs"
 )]
 fn ended(id: u32) -> bool {
-    let output = std::process::Command::new("tasklist")
+    let tasklist = windows_system_root().join("System32").join("tasklist.exe");
+    let output = std::process::Command::new(tasklist)
         .args(["/FI", &format!("PID eq {id}"), "/NH"])
         .output()
         .unwrap();

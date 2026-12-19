@@ -5,7 +5,9 @@
 
 use std::io::{self, Read as _, Write as _};
 
-use super::{create_folder, persist, replace, sync_folder};
+#[cfg(unix)]
+use super::sync_folder;
+use super::{create_folder, persist, replace};
 
 #[test]
 fn a_folder_is_created_with_each_missing_folder_above_it_and_an_existing_one_is_kept() {

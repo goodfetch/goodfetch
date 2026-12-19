@@ -13,9 +13,11 @@ use serde_json::json;
 use tempfile::tempdir;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use super::watch_active_port;
 use super::{
     RunningBrowserRequest, check_browser_supported, check_remote_debugging_policy, discover,
-    parse_active_port, watch_active_port,
+    parse_active_port,
 };
 
 #[test]

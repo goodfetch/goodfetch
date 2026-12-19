@@ -16,7 +16,9 @@ use std::time::Duration;
 use goodfetch_protocol::catalog::{
     Operation, OperationClass, OperationKind, Product, Reach, Stability, schema_of,
 };
-use goodfetch_protocol::home::{RUN_TRACE_PROVENANCE, RUN_TRACE_REQUESTS, RUN_TRACE_STOPPED};
+use goodfetch_protocol::home::RUN_TRACE_PROVENANCE;
+#[cfg(target_os = "linux")]
+use goodfetch_protocol::home::{RUN_TRACE_REQUESTS, RUN_TRACE_STOPPED};
 use goodfetch_protocol::page::events::PAGE_REQUEST_FAILED;
 use goodfetch_protocol::run::{RunId, RunKind, Tags};
 use goodfetch_test_support::TestEnv;
@@ -24,8 +26,11 @@ use serde_json::{Map, Value, json};
 
 use super::super::disk_view::DiskView;
 use super::super::run::{call, run_folder};
-use super::super::{attached_on, attached_with, dependencies, engine_with, hello};
+use super::super::{attached_on, engine_with, hello};
+#[cfg(target_os = "linux")]
+use super::super::{attached_with, dependencies};
 use super::{LEVELS, MB, configure, opened, samples, viewed};
+#[cfg(target_os = "linux")]
 use crate::Dependencies;
 use crate::call_error::CallError;
 use crate::composition::{CallContext, Contribution, Handler};
@@ -33,6 +38,7 @@ use crate::response_recording::SanitizedExchange;
 use crate::run_trace::WarcOutputConfig;
 use crate::runs::{Driving, EndedBy, Start};
 use crate::settings::Opening;
+#[cfg(target_os = "linux")]
 use crate::tasks::BlockingPolicy;
 
 const TRY_TRACE: Operation = Operation {

@@ -771,18 +771,12 @@ impl Sessions {
             .page_owner(&opener_id)
             .and_then(|owner| owner.interception().discovery());
         let run = Arc::clone(&open.run);
-        let opener_value = PageValue::clone(&opener.driver.value());
-        let Ok(admission) = self
-            .admit_browser_page(
-                &run,
-                &opener_value,
-                opener_events.stream(),
-                &open.evicting_spares,
-            )
-            .await
-        else {
-            return false;
-        };
+        // The popup target is already open in the browser; record it without
+        // blocking so adopting it cannot self-deadlock when pressure clamps
+        // `BrowserPage` to `floor = 1` while the opener holds permit #1. Over
+        // the share, the Run's oldest Spare page gives its place, as for a
+        // page a Session waits for (ADR 0143).
+        let admission = self.admit_open_page(&run, &open.evicting_spares);
         let popup_of = Some(opener.track_popup());
         let in_browser = open.seat.popup_in(opener.in_browser.browser(), &driver);
         let driver = driver

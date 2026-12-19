@@ -432,6 +432,14 @@ const NO_SANDBOX: &str = "--no-sandbox";
 /// `GlobalPrivacyControlTest` to `GlobalPrivacyControlApi`.
 const GPC_FEATURE: &str = "--enable-features=GlobalPrivacyControlApi";
 
+/// Disables Chromium's 10-second macOS teardown crash-dump watchdog
+/// (`shutdown_watchdog_mac.cc`, Chrome 159 `crbug.com/510716234`) on headless
+/// macOS launches, where headless browser exit otherwise hangs until the
+/// watchdog triggers a crash dump. Passed only when
+/// `cfg!(target_os = "macos") && launch.headless`; does not affect
+/// `navigator.webdriver`, JA4/TLS, WebGL, UA, or ADR 0074 crash-dump checks.
+const MACOS_HEADLESS_TEST_TYPE: &str = "--test-type";
+
 /// The variables the browser starts with beside the engine's own. On
 /// Linux, a character type of UTF-8 whatever the host's locale: under one
 /// whose character type is not, `C`, none, or a `LANG` naming a locale the
@@ -675,6 +683,9 @@ pub(crate) fn arguments(launch: &Launch<'_>) -> Arguments {
     if launch.headless {
         arguments.push("--headless".to_owned());
         arguments.push("--window-size=1280,720".to_owned());
+        if cfg!(target_os = "macos") {
+            arguments.push(MACOS_HEADLESS_TEST_TYPE.to_owned());
+        }
     }
     if let Some(user_agent) = launch
         .user_agent
@@ -805,6 +816,130 @@ pub(crate) fn shared_memory_of(mounts: &str) -> Option<u64> {
         _ => return None,
     };
     digits.parse::<u64>().ok()?.checked_mul(multiplier)
+}
+
+/// What an operating system lets one process's command line carry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CommandLineLimit {
+    /// Windows' `CreateProcessW`: the whole line, in UTF-16 units with its
+    /// closing NUL, as the standard library quotes it (the executable
+    /// always, an argument when empty or holding a space or tab), joined
+    /// by spaces.
+    WholeLineUtf16(usize),
+    /// Linux's `MAX_ARG_STRLEN`: each argument, in bytes with its NUL.
+    EachArgumentBytes(usize),
+}
+
+/// The command-line limit of the host the engine runs on; `None` where no
+/// limit a launch could reach is known.
+pub(crate) const HOST_COMMAND_LINE_LIMIT: Option<CommandLineLimit> = if cfg!(windows) {
+    Some(CommandLineLimit::WholeLineUtf16(32_767))
+} else if cfg!(target_os = "linux") {
+    Some(CommandLineLimit::EachArgumentBytes(131_072))
+} else {
+    None
+};
+
+/// Whether `executable` with `arguments` fits `limit`; when it does not,
+/// why, naming the limit and the switches that weigh most.
+pub(crate) fn command_line_fits(
+    executable: &Path,
+    arguments: &[String],
+    limit: CommandLineLimit,
+) -> Result<(), String> {
+    match limit {
+        CommandLineLimit::WholeLineUtf16(limit) => {
+            let program = windows_quoted_units(&executable.to_string_lossy(), true);
+            let sizes: Vec<usize> = arguments
+                .iter()
+                .map(|argument| windows_quoted_units(argument, false))
+                .collect();
+            // One space before each argument, and the closing NUL.
+            let total = program + sizes.iter().map(|size| size + 1).sum::<usize>() + 1;
+            if total <= limit {
+                return Ok(());
+            }
+            Err(format!(
+                "its command line is {total} UTF-16 units, over Windows' limit of {limit}; \
+                 its largest switches are {}",
+                largest_switches(arguments, &sizes, "UTF-16 units")
+            ))
+        }
+        CommandLineLimit::EachArgumentBytes(limit) => {
+            let sizes: Vec<usize> = arguments
+                .iter()
+                .map(|argument| argument.len() + 1)
+                .collect();
+            let over: Vec<String> = arguments
+                .iter()
+                .zip(&sizes)
+                .filter(|(_, size)| **size > limit)
+                .map(|(argument, size)| format!("{} ({size} bytes)", switch_name(argument)))
+                .collect();
+            if over.is_empty() {
+                return Ok(());
+            }
+            Err(format!(
+                "{} over Linux's limit of {limit} bytes for one argument",
+                over.join(" and ")
+            ))
+        }
+    }
+}
+
+/// Whether `command`, with every argument it spawns with, fits `limit`;
+/// when it does not, why, as [`command_line_fits`] says.
+pub(crate) fn command_fits(
+    command: &std::process::Command,
+    limit: CommandLineLimit,
+) -> Result<(), String> {
+    let arguments: Vec<String> = command
+        .get_args()
+        .map(|argument| argument.to_string_lossy().into_owned())
+        .collect();
+    command_line_fits(Path::new(command.get_program()), &arguments, limit)
+}
+
+/// The UTF-16 units `text` takes on a Windows command line, quoted as the
+/// standard library quotes it: always when `force`, otherwise when empty
+/// or holding a space or tab; a backslash run before a quote, or before
+/// the closing quote, doubles, and each quote gains a backslash.
+fn windows_quoted_units(text: &str, force: bool) -> usize {
+    let quote = force || text.is_empty() || text.contains([' ', '\t']);
+    let mut units = if quote { 2 } else { 0 };
+    let mut backslashes = 0;
+    for character in text.chars() {
+        match character {
+            '\\' => backslashes += 1,
+            '"' => {
+                units += backslashes + 1;
+                backslashes = 0;
+            }
+            _ => backslashes = 0,
+        }
+        units += character.len_utf16();
+    }
+    if quote {
+        units += backslashes;
+    }
+    units
+}
+
+/// The two heaviest of `arguments`, by name and size in `unit`.
+fn largest_switches(arguments: &[String], sizes: &[usize], unit: &str) -> String {
+    let mut ranked: Vec<(&String, usize)> = arguments.iter().zip(sizes.iter().copied()).collect();
+    ranked.sort_by_key(|&(_, size)| std::cmp::Reverse(size));
+    ranked
+        .iter()
+        .take(2)
+        .map(|(argument, size)| format!("{} ({size} {unit})", switch_name(argument)))
+        .collect::<Vec<_>>()
+        .join(" and ")
+}
+
+/// A switch's name: the argument up to its `=`.
+fn switch_name(argument: &str) -> &str {
+    argument.split_once('=').map_or(argument, |(name, _)| name)
 }
 
 #[cfg(test)]

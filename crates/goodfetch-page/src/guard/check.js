@@ -158,6 +158,9 @@ async function check(
   });
   let stable = null;
   let scrolledFor = null;
+  // The last match a scroll waits on, and the frames it has stayed last.
+  let settle = null;
+  let frames = 0;
   const waiting = (step, observed) => {
     if (step !== "stable") stable = null;
     return { state: "waiting", step, observed };
@@ -249,7 +252,18 @@ async function check(
     if (found.length === 0) return waiting("attached", "no element matches");
     if (action === "scroll") {
       const last = found.at(-1);
-      if (!shown(last)) return waiting("visible", `${describe(last)} is not visible`);
+      if (!shown(last)) {
+        settle = null;
+        return waiting("visible", `${describe(last)} is not visible`);
+      }
+      // Scroll only once the same element has stayed the last match for two
+      // frames, so IntersectionObserver sees newly appended items push any
+      // sentinel offscreen first; a new last match starts over.
+      if (settle !== last) {
+        settle = last;
+        frames = 0;
+      }
+      if (frames++ < 2) return waiting("stable", `${describe(last)} is settling`);
       scrollAlign(last, "start", "nearest");
       return { state: "scrolled" };
     }
@@ -650,8 +664,8 @@ async function check(
       if (seen.matches) seen.matches = seen.matches.map(describe);
       return seen;
     }
-    // A frame or 20 ms, whichever comes first: a page in the background
-    // gets no frames.
+    // A frame or 20 ms (100 ms between a scroll's settle frames), whichever
+    // comes first: a page in the background gets no frames.
     await new Promise((resolve) => {
       let done = false;
       const finish = () => {
@@ -662,7 +676,7 @@ async function check(
         resolve();
       };
       const raf = requestAnimationFrame(finish);
-      const timer = setTimeout(finish, 20);
+      const timer = setTimeout(finish, action === "scroll" && seen.step === "stable" ? 100 : 20);
     });
   }
 }

@@ -341,6 +341,21 @@ impl State {
         false
     }
 
+    /// Records an accounting-only admission of kind `index` for `run` for an
+    /// already-open resource (such as a browser popup target) without blocking
+    /// on target or share limits. Always increments `in_use` so subsequent
+    /// [`Self::admit`] calls observe governor pressure and dropping the permit
+    /// decrements cleanly.
+    fn admit_existing(&mut self, run: u64, index: usize) {
+        self.kinds[index].in_use += 1;
+        if let Some(member) = self.runs.get_mut(&run) {
+            member.in_use[index] += 1;
+        }
+        if index == BROWSER_PAGE {
+            self.recompute_owed();
+        }
+    }
+
     /// `run` gave an admission of kind `index` back.
     fn give_back(&mut self, run: u64, index: usize, spare: bool) {
         self.kinds[index].in_use -= 1;
@@ -527,6 +542,21 @@ impl RunShare {
                 kind,
                 spare: AtomicBool::new(false),
             })
+    }
+
+    /// Non-blocking accounting-only admission of `kind` for an already-open
+    /// target (such as a browser popup opened via `window.open()`): increments
+    /// `in_use` so subsequent `try_admit`/`admit` calls obey governor pressure
+    /// without deadlocking popup adoption when `target` is clamped to `1`.
+    #[must_use]
+    pub fn admit_existing(&self, kind: WorkKind) -> Permit {
+        self.shares.state().admit_existing(self.run, index(kind));
+        Permit {
+            shares: self.shares.clone(),
+            run: self.run,
+            kind,
+            spare: AtomicBool::new(false),
+        }
     }
 
     /// The Run has nothing of `kind` to admit now: it waits for no turn,

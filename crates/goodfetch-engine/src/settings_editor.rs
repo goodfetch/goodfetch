@@ -60,6 +60,9 @@ pub(crate) enum TrackedRefused {
         path: PathBuf,
         #[source]
         error: io::Error,
+        /// Why, as a File write failed `reason`, read when it failed: a
+        /// directory in the file's place reads as one only then.
+        reason: &'static str,
     },
     /// The settings file was replaced and is effective, but its Audit log
     /// entry could not be confirmed before answering.
@@ -324,10 +327,9 @@ impl SettingsEditor {
         change: impl FnOnce(&mut Draft<'_>) -> Result<TrackedChange<T>, E>,
     ) -> Result<(T, Option<PendingIntent>), E> {
         let lock_path = settings_journal::lock_path(&self.settings);
-        let _lock = self.lock().map_err(|error| TrackedRefused::PublishFailed {
-            path: lock_path,
-            error,
-        })?;
+        let _lock = self
+            .lock()
+            .map_err(|error| TrackedRefused::publish_failed(lock_path, error))?;
         if self.cancellation.is_cancelled() {
             return Err(TrackedRefused::Cancelled.into());
         }
@@ -490,12 +492,23 @@ enum PublishError {
     Failed { path: PathBuf, error: io::Error },
 }
 
+impl TrackedRefused {
+    fn publish_failed(path: PathBuf, error: io::Error) -> Self {
+        let reason = goodfetch_saved_file::reason_for_path(error.kind(), &path);
+        Self::PublishFailed {
+            path,
+            error,
+            reason,
+        }
+    }
+}
+
 impl From<PublishError> for TrackedRefused {
     fn from(failed: PublishError) -> Self {
         match failed {
             PublishError::Settings(err) => Self::Settings(err),
             PublishError::Cancelled => Self::Cancelled,
-            PublishError::Failed { path, error } => Self::PublishFailed { path, error },
+            PublishError::Failed { path, error } => Self::publish_failed(path, error),
         }
     }
 }
@@ -589,10 +602,7 @@ impl Draft<'_> {
             digest_before,
             digest_after,
         )
-        .map_err(|error| TrackedRefused::PublishFailed {
-            path: journal_path,
-            error,
-        })
+        .map_err(|error| TrackedRefused::publish_failed(journal_path, error))
     }
 
     /// The Operator policy as drafted so far: as read, or new, before any

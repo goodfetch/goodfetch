@@ -492,6 +492,20 @@ fn deadline_exceeded_reply() -> Value {
     .unwrap()
 }
 
+/// Rebinds the stand-in owner listener on the exact endpoint previously used:
+/// Unix sockets reuse `sock_path`, while Windows TCP endpoints rebind the same
+/// loopback port via [`Network::listen_at`] instead of taking a new ephemeral
+/// port.
+async fn rebind_endpoint(
+    sock_path: &Path,
+    endpoint: &DaemonEndpoint,
+) -> std::io::Result<(transport::DaemonListener, DaemonEndpoint)> {
+    match endpoint {
+        DaemonEndpoint::Unix(_) => Network::Os.listen(sock_path),
+        DaemonEndpoint::Tcp(address) => Network::Os.listen_at(*address).await,
+    }
+}
+
 /// Runs a stand-in owner Daemon on `sock_path` that serves `planned_replies`
 /// in order while an Attached forwarder executes `calls`, returning the
 /// requests the stand-in received and the replies the forwarder answered.
@@ -511,7 +525,8 @@ fn with_stand_in_owner(
         .build()
         .unwrap();
     runtime.block_on(async {
-        let (mut stand_in, bound_endpoint) = Network::Os.listen(&sock_path).unwrap();
+        let (mut stand_in, bound_endpoint) =
+            rebind_endpoint(&sock_path, &owner_endpoint).await.unwrap();
         assert_eq!(bound_endpoint, owner_endpoint);
         let _serving_lock = publish_daemon(env, &owner_endpoint);
 
@@ -658,7 +673,9 @@ fn a_forwarded_stop_whose_owner_disconnects_after_receiving_it_does_not_abort() 
         .build()
         .unwrap();
     let (received, reply) = runtime.block_on(async {
-        let (mut stand_in, _) = Network::Os.listen(&sock_path).unwrap();
+        let (mut stand_in, bound_endpoint) =
+            rebind_endpoint(&sock_path, &owner_endpoint).await.unwrap();
+        assert_eq!(bound_endpoint, owner_endpoint);
         let _serving_lock = publish_daemon(&env, &owner_endpoint);
 
         let forwarder_engine = engine(Product::Collie);

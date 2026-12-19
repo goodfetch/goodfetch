@@ -149,7 +149,11 @@ pub(super) fn run(root: &Path, request: &CleanUp) -> io::Result<CleanUpReport> {
         };
         let size = store::bytes(&folder)?;
         if !request.dry_run {
-            store::delete(root, &folder, Some(lock))?;
+            // A launch that took the entry while the deletion moved it (on
+            // Windows) keeps it, as a held lock does above.
+            if store::delete(root, &folder, Some(lock))? == store::Deleted::InUse {
+                continue;
+            }
         }
         bytes.insert(id.clone(), size);
         deleted.push(id);

@@ -10547,6 +10547,7 @@ mod storage_metrics_tests {
 )]
 mod staged_checkpoint_tests {
     use std::future::Future as _;
+    #[cfg(unix)]
     use std::path::PathBuf;
     use std::task::{Context, Waker};
 

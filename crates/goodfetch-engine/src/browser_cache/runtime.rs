@@ -161,13 +161,29 @@ impl BrowserCache {
         match self.verify_and_hold(&folder, Some(entry), expected, now)? {
             VerifyOutcome::Held(held) => Ok(Some(held)),
             VerifyOutcome::Busy => Ok(None),
-            VerifyOutcome::Mismatch(_) => {
+            VerifyOutcome::Mismatch {
+                observed_digest, ..
+            } => {
+                let observed = observed_digest
+                    .map_or_else(|| "files_dir_missing".to_owned(), |d| d.to_string());
                 if self.writes() {
                     tracing::warn!(
                         folder = %folder.display(),
+                        expected_digest = %expected,
+                        observed_digest = %observed,
                         "a Plugin runtime in the cache does not match its recorded digest: removing it",
                     );
-                    store::delete(&self.root, &folder, None).map_err(CacheError::cache(&folder))?;
+                    store::delete(&self.root, &folder, None)
+                        .and_then(|deleted| deleted.gone(&folder))
+                        .map_err(CacheError::cache(&folder))?;
+                } else {
+                    tracing::warn!(
+                        folder = %folder.display(),
+                        expected_digest = %expected,
+                        observed_digest = %observed,
+                        read_only = true,
+                        "a Plugin runtime in the cache does not match its recorded digest, and cannot be removed",
+                    );
                 }
                 Ok(None)
             }

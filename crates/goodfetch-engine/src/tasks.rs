@@ -34,6 +34,7 @@
 //! thread either (#2870).
 
 use std::any::Any;
+use std::cell::Cell;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs as _};
@@ -858,6 +859,34 @@ impl Drop for Caught {
     }
 }
 
+thread_local! {
+    static IN_BLOCKING_WORK: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Marks the current thread as running blocking work [`run_blocking`]
+/// started, until dropped.
+struct InBlockingWork {
+    was: bool,
+}
+
+impl InBlockingWork {
+    fn enter() -> Self {
+        Self {
+            was: IN_BLOCKING_WORK.replace(true),
+        }
+    }
+
+    fn now() -> bool {
+        IN_BLOCKING_WORK.get()
+    }
+}
+
+impl Drop for InBlockingWork {
+    fn drop(&mut self) {
+        IN_BLOCKING_WORK.set(self.was);
+    }
+}
+
 /// Runs `work` under `policy`, on a blocking thread `tracker` tracks, and
 /// answers what it returns; a panic in `work` resumes in the caller, with
 /// the name of its crash report, or, once the caller has gone, which only
@@ -880,6 +909,7 @@ where
             // drops what the work returned on its thread, and a `Caught`
             // dropped unresumed tells its panic.
             let caught = tracker.spawn_blocking(move || {
+                let _inside = InBlockingWork::enter();
                 std::panic::catch_unwind(AssertUnwindSafe(work)).map_err(|panic| Caught {
                     panic: Some(panic),
                     crash_report: crash_report::take_written(),
@@ -889,6 +919,14 @@ where
             match caught.await {
                 Ok(Ok(answer)) => answer,
                 Ok(Err(caught)) => caught.resume(),
+                // The runtime's shutdown cancels blocking work it has not
+                // started. Awaited on an async task, the caller parks, and the
+                // runtime drops it with its task; awaited by blocking work
+                // through `Handle::block_on`, parking would hold that thread,
+                // which the runtime's drop waits for, so the caller unwinds.
+                Err(error) if error.is_cancelled() && !InBlockingWork::now() => {
+                    std::future::pending().await
+                }
                 Err(error) => panic!("invariant: a blocking task is never cancelled: {error}"),
             }
         }

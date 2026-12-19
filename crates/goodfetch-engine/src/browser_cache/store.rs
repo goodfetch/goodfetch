@@ -17,7 +17,7 @@
 )]
 
 use std::ffi::OsStr;
-use std::fs::{self, File, TryLockError};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -158,7 +158,14 @@ pub(super) enum Locking {
 }
 
 fn try_lock(folder: &Path, exclusive: bool) -> io::Result<Locking> {
-    let file = match File::open(folder.join(LOCK)) {
+    // Windows `LockFileEx` requires write access to take an exclusive lock
+    // (opening read-only returns `ERROR_ACCESS_DENIED`, os error 5).
+    let mut options = OpenOptions::new();
+    options.read(true);
+    if exclusive {
+        options.write(true);
+    }
+    let file = match options.open(folder.join(LOCK)) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Locking::Missing),
         Err(error) => return Err(error),
@@ -254,12 +261,22 @@ pub(super) fn bytes(folder: &Path) -> io::Result<u64> {
 /// deletes it. A deletion cut off after the rename is finished by
 /// [`finish_deletions`].
 ///
-/// Once moved, the entry is no longer in the cache, so its lock guards
-/// nothing more; and its lock file, open while locked, would keep the
-/// folder from being deleted where a deleted file stays in its folder
-/// until its last handle closes: Windows on a volume without POSIX delete
-/// semantics, such as FAT32 or exFAT, and Wine (os error 145).
-pub(super) fn delete(root: &Path, folder: &Path, lock: Option<Lock>) -> io::Result<()> {
+/// Outside Windows, the lock is held across the move, so a launch never
+/// takes the shared lock of an entry that is about to leave the cache. Once
+/// moved, the entry is no longer in the cache, so its lock guards nothing
+/// more; and its lock file, open while locked, would keep the folder from
+/// being deleted where a deleted file stays in its folder until its last
+/// handle closes: Windows on a volume without POSIX delete semantics, such
+/// as FAT32 or exFAT, and Wine (os error 145).
+///
+/// On Windows, the lock goes before the move instead, because an open
+/// handle to `folder\lock` makes the move fail (`ERROR_ACCESS_DENIED`, os
+/// error 5, or `ERROR_SHARING_VIOLATION`, os error 32). A launch that holds
+/// the shared lock, taken in between or held all along when `lock` is
+/// `None`, makes the move fail the same way: the move is all or nothing, so
+/// the entry stays whole in place and the deletion reports
+/// [`Deleted::InUse`].
+pub(super) fn delete(root: &Path, folder: &Path, lock: Option<Lock>) -> io::Result<Deleted> {
     let deleting = root.join(DELETING);
     fs::create_dir_all(&deleting)?;
     let target = tempfile::Builder::new()
@@ -267,9 +284,60 @@ pub(super) fn delete(root: &Path, folder: &Path, lock: Option<Lock>) -> io::Resu
         .tempdir_in(&deleting)?
         .keep();
     fs::remove_dir(&target)?;
-    fs::rename(folder, &target)?;
-    drop(lock);
-    fs::remove_dir_all(target)
+    #[cfg(windows)]
+    {
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        drop(lock);
+        if let Err(error) = fs::rename(folder, &target) {
+            return match error.raw_os_error() {
+                Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION) => {
+                    // A launch's open handle and a real permission fault
+                    // both refuse with os error 5: the log keeps the second
+                    // visible.
+                    tracing::warn!(
+                        entry = %folder.display(),
+                        %error,
+                        "a Browser cache entry stays in place: Windows refused its move, as for an entry a launch holds",
+                    );
+                    Ok(Deleted::InUse)
+                }
+                _ => Err(error),
+            };
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(folder, &target)?;
+        drop(lock);
+    }
+    fs::remove_dir_all(target)?;
+    Ok(Deleted::Gone)
+}
+
+/// How a [`delete`] went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub(super) enum Deleted {
+    /// The entry left the cache.
+    Gone,
+    /// A launch holds the entry open, so it stays whole in place. Only Windows
+    /// reports it: elsewhere the held exclusive lock keeps launches out.
+    InUse,
+}
+
+impl Deleted {
+    /// `Ok` once the entry at `folder` is gone; an error when a launch holds
+    /// it, for a caller that would otherwise install over it.
+    pub(super) fn gone(self, folder: &Path) -> io::Result<()> {
+        match self {
+            Self::Gone => Ok(()),
+            Self::InUse => Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                format!("{} is in use by another process", folder.display()),
+            )),
+        }
+    }
 }
 
 /// Finishes every deletion an earlier clean-up was cut off in.

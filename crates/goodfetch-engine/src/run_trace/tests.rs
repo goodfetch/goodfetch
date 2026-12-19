@@ -9,9 +9,10 @@
 
 use std::sync::Arc;
 
+#[cfg(target_os = "linux")]
+use goodfetch_protocol::home::RUN_TRACE_STOPPED;
 use goodfetch_protocol::home::{
     RUN_TRACE_CDP_COMMANDS, RUN_TRACE_NOTIFICATIONS, RUN_TRACE_PROVENANCE, RUN_TRACE_REQUESTS,
-    RUN_TRACE_STOPPED,
 };
 use goodfetch_protocol::page::events::PAGE_REQUEST_FAILED;
 use goodfetch_test_support::TestEnv;

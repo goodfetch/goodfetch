@@ -66,7 +66,8 @@ class ProvingGround:
     seed: int
     """The seed every page and expected result comes from."""
     resolve: Mapping[str, str]
-    """Every host name it serves, mapped to the IP of its address."""
+    """Every host name it serves but the multi-domain site's
+    `polite-<d>.localhost` names, mapped to the IP of its address."""
     ca: Path
     """The file of its certificate authority, as PEM, in the test's folder."""
     fixtures: ProvingGroundFixtures

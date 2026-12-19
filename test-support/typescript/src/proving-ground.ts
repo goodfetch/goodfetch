@@ -40,7 +40,10 @@ export interface ProvingGroundDescription {
   readonly version: string;
   /** The seed every page and expected result comes from. */
   readonly seed: number;
-  /** Every host name it serves, mapped to the IP of its address, as the `resolve` setting takes them. */
+  /**
+   * Every host name it serves but the multi-domain site's `polite-<d>.localhost` names, mapped to
+   * the IP of its address, as the `resolve` setting takes them.
+   */
   readonly resolve: Readonly<Record<string, string>>;
   /** The file of its certificate authority, as PEM, in the test's folder. */
   readonly ca: string;

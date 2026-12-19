@@ -123,6 +123,61 @@ fn the_resolve_mapping_reaches_catalog_test() {
     assert!(answer.body.contains("/products/P-0001"), "{}", answer.body);
 }
 
+/// Windows' `CreateProcessW` takes a command line of at most 32,767
+/// characters. Half of it is left to the browser's path, its profile folder
+/// and its other flags, so the mapping's own argument gets the other half.
+const HOST_RESOLVER_RULES_BUDGET: usize = 32_767 / 2;
+
+/// The browser argument the engine gives Chromium for `resolve`: one
+/// `MAP host addr` rule per host, joined by `, ` (the form
+/// `goodfetch-page`'s launch arguments write, which test support cannot
+/// reach).
+fn host_resolver_rules(resolve: &std::collections::BTreeMap<String, String>) -> String {
+    let rules: Vec<String> = resolve
+        .iter()
+        .map(|(host, address)| format!("MAP {host} {address}"))
+        .collect();
+    format!("--host-resolver-rules={}", rules.join(", "))
+}
+
+/// The default mapping, which every engine and browser a test starts takes,
+/// fits a Windows command line: the 1,000 politeness hosts alone would
+/// overflow it (#412).
+#[test]
+fn the_default_mapping_fits_a_windows_browser_command_line() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, 341).unwrap();
+
+    let length = host_resolver_rules(&proving_ground.description().resolve).len();
+
+    assert!(
+        length <= HOST_RESOLVER_RULES_BUDGET,
+        "{length} > {HOST_RESOLVER_RULES_BUDGET}"
+    );
+}
+
+/// The multi-domain site's hosts are left out of the default mapping, and
+/// a test that crawls it asks for them by name, each mapped to the
+/// Proving ground's address.
+#[test]
+fn the_politeness_hosts_are_mapped_only_when_asked_for() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, 341).unwrap();
+    let ip = proving_ground.address().ip().to_string();
+
+    let default = proving_ground.description().resolve;
+    let politeness = proving_ground.politeness_resolve();
+
+    assert!(
+        !default.keys().any(|host| host.starts_with("polite-")),
+        "{default:?}"
+    );
+    assert!(default.contains_key("catalog.test"), "{default:?}");
+    assert_eq!(politeness.len(), 1000);
+    assert_eq!(politeness.get("polite-1.localhost"), Some(&ip));
+    assert_eq!(politeness.get("polite-1000.localhost"), Some(&ip));
+}
+
 #[test]
 fn the_open_forward_proxy_reaches_catalog_test_and_the_connection_record_holds_its_relay() {
     let env = TestEnv::new();

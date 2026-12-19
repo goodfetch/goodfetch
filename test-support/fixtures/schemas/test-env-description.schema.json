@@ -47,7 +47,7 @@
           "additionalProperties": {
             "type": "string"
           },
-          "description": "Every host name it serves, mapped to the IP of its address, as the\n`resolve` setting takes them.",
+          "description": "Every host name it serves but the multi-domain site's\n`polite-<d>.localhost` names, mapped to the IP of its address, as the\n`resolve` setting takes them: with those 1,000 names, a browser's\n`--host-resolver-rules` passes Windows' command-line limit.",
           "type": "object"
         },
         "seed": {

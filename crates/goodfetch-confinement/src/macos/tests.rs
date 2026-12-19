@@ -44,6 +44,21 @@ fn none_profile_denies_all_network_and_dns_mach_services() {
     assert!(sbpl.contains(
         "(allow file-read* file-write* (subpath \"/private/var/folders/tmp/instance-1\"))"
     ));
+    assert!(sbpl.contains(
+        "(allow file-read* file-map-executable (subpath \"/Users/alice/.goodfetch/plugins/demo/1.0.0/index.js\"))"
+    ));
+    assert!(sbpl.contains(
+        "(allow process-exec (subpath \"/Users/alice/.goodfetch/plugins/demo/1.0.0/index.js\"))"
+    ));
+    assert!(!sbpl.contains("file-map-executable process-exec"));
+    assert!(sbpl.contains("(literal \"/System/Volumes/Data\")"));
+    assert!(sbpl.contains("(literal \"/private/var/db\")"));
+    assert!(sbpl.contains("(literal \"/etc\")"));
+    assert!(sbpl.contains("(subpath \"/private/var/db/dyld\")"));
+    assert!(sbpl.contains("(allow file-read-data (literal \"/\"))\n"));
+    assert!(sbpl.contains(
+        "(allow process-exec\n  (literal \"/usr/lib/dyld\")\n  (subpath \"/System/Cryptexes\")\n  (subpath \"/System/Volumes/Preboot/Cryptexes\"))\n"
+    ));
 }
 
 #[test]
@@ -159,7 +174,7 @@ fn seatbelt_is_the_only_macos_module_that_opts_into_unsafe() {
                 path.strip_prefix(&root)
                     .unwrap()
                     .to_string_lossy()
-                    .into_owned(),
+                    .replace('\\', "/"),
             );
         }
     };

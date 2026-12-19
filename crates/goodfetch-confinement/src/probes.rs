@@ -250,7 +250,7 @@ impl TryFrom<String> for Placed {
 
     fn try_from(text: String) -> Result<Self, Self::Error> {
         let Some(after) = text.strip_prefix('{') else {
-            return if Path::new(&text).is_absolute() {
+            return if text.starts_with('/') || Path::new(&text).is_absolute() {
                 Ok(Self {
                     base: None,
                     rest: PathBuf::from(text),

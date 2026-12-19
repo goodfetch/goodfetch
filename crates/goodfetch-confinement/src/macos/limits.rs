@@ -21,21 +21,42 @@ pub enum Resource {
     OpenFiles,
 }
 
+/// macOS `OPEN_MAX` (`sys/syslimits.h`): `setrlimit(RLIMIT_NOFILE, ...)` fails
+/// with `EINVAL` when `rlim_cur` exceeds `OPEN_MAX` even when `rlim_max` is
+/// `RLIM_INFINITY`.
+const MACOS_OPEN_MAX: u64 = 10_240;
+
+fn clamp_rlimit(soft: u64, hard: u64, current_hard: u64, cap: Option<u64>) -> (u64, u64) {
+    let ceiling = cap.map_or(current_hard, |limit| current_hard.min(limit));
+    let clamped_hard = hard.min(ceiling);
+    let clamped_soft = soft.min(clamped_hard);
+    (clamped_soft, clamped_hard)
+}
+
 impl Resource {
     const ALL: [Self; 2] = [Self::CpuTime, Self::OpenFiles];
 
     fn apply(self, limits: &Limits) -> io::Result<()> {
-        match self {
-            Self::CpuTime => seatbelt::set_rlimit(
+        let (resource, soft, hard, cap) = match self {
+            Self::CpuTime => (
                 libc::RLIMIT_CPU,
                 limits.cpu_time,
                 limits.cpu_time.saturating_add(1),
+                None,
             ),
             Self::OpenFiles => {
                 let open_files = u64::from(limits.open_files);
-                seatbelt::set_rlimit(libc::RLIMIT_NOFILE, open_files, open_files)
+                (
+                    libc::RLIMIT_NOFILE,
+                    open_files,
+                    open_files,
+                    Some(MACOS_OPEN_MAX),
+                )
             }
-        }
+        };
+        let (_, current_hard) = seatbelt::get_rlimit(resource)?;
+        let (clamped_soft, clamped_hard) = clamp_rlimit(soft, hard, current_hard, cap);
+        seatbelt::set_rlimit(resource, clamped_soft, clamped_hard)
     }
 
     /// Sets this resource's soft and hard rlimit to `value` (used by the
@@ -62,4 +83,24 @@ pub fn limit_self(limits: &Limits) -> io::Result<()> {
     Resource::ALL
         .into_iter()
         .try_for_each(|resource| resource.apply(limits))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MACOS_OPEN_MAX, clamp_rlimit};
+
+    #[test]
+    fn clamp_rlimit_caps_open_files_at_macos_open_max_and_current_hard() {
+        assert_eq!(
+            clamp_rlimit(16_384, 16_384, u64::MAX, Some(MACOS_OPEN_MAX)),
+            (MACOS_OPEN_MAX, MACOS_OPEN_MAX)
+        );
+        assert_eq!(
+            clamp_rlimit(4_096, 4_096, 2_560, Some(MACOS_OPEN_MAX)),
+            (2_560, 2_560)
+        );
+        assert_eq!(clamp_rlimit(32, 32, 2_560, Some(MACOS_OPEN_MAX)), (32, 32));
+        assert_eq!(clamp_rlimit(60, 61, 30, None), (30, 30));
+        assert_eq!(clamp_rlimit(60, 61, u64::MAX, None), (60, 61));
+    }
 }

@@ -55,6 +55,91 @@ struct PrebuiltCiTest {
     target_dir: PathBuf,
 }
 
+/// Preserves prebuilt executables in `<prebuilt.target_dir>/<target>/ci-test/`
+/// (specifically `goodfetch-foxhound`, whose real git `commit_sha` would
+/// otherwise be overwritten by installing the unpacked `.crate` outside the
+/// git checkout) and removes stray `goodfetch-foxhound-consumer` artifacts on
+/// drop.
+struct PrebuiltArtifactsGuard {
+    ci_test_dir: PathBuf,
+    backup_dir: PathBuf,
+    backed_up: Vec<String>,
+    restored: bool,
+}
+
+impl PrebuiltArtifactsGuard {
+    fn new(prebuilt: &PrebuiltCiTest, backup_dir: PathBuf) -> Self {
+        let ci_test_dir = prebuilt.target_dir.join(&prebuilt.target).join("ci-test");
+        Self::for_dir(ci_test_dir, backup_dir)
+    }
+
+    fn for_dir(ci_test_dir: PathBuf, backup_dir: PathBuf) -> Self {
+        std::fs::create_dir_all(&backup_dir).expect("create prebuilt backup directory");
+        let exe_name = format!("goodfetch-foxhound{}", std::env::consts::EXE_SUFFIX);
+        let mut backed_up = Vec::new();
+        let src = ci_test_dir.join(&exe_name);
+        if src.is_file() {
+            std::fs::copy(&src, backup_dir.join(&exe_name))
+                .expect("back up prebuilt goodfetch-foxhound executable");
+            backed_up.push(exe_name);
+        }
+        Self {
+            ci_test_dir,
+            backup_dir,
+            backed_up,
+            restored: false,
+        }
+    }
+
+    fn restore(&mut self) {
+        if self.restored {
+            return;
+        }
+        self.restored = true;
+        for name in &self.backed_up {
+            let backup = self.backup_dir.join(name);
+            let target = self.ci_test_dir.join(name);
+            if !backup.is_file() {
+                continue;
+            }
+            let staging = self.ci_test_dir.join(format!(".{name}.restore-tmp"));
+            if std::fs::copy(&backup, &staging).is_ok() {
+                if std::fs::rename(&staging, &target).is_err() {
+                    let _ = std::fs::remove_file(&target);
+                    if std::fs::rename(&staging, &target).is_err() {
+                        let _ = std::fs::remove_file(&staging);
+                        let _ = std::fs::copy(&backup, &target);
+                    }
+                }
+            } else {
+                let _ = std::fs::remove_file(&staging);
+                let _ = std::fs::copy(&backup, &target);
+            }
+        }
+        for stray in [
+            format!(
+                "goodfetch-foxhound-consumer{}",
+                std::env::consts::EXE_SUFFIX
+            ),
+            "goodfetch-foxhound-consumer.d".to_owned(),
+            "goodfetch-foxhound-consumer.pdb".to_owned(),
+            "goodfetch_foxhound_consumer.pdb".to_owned(),
+        ] {
+            let _ = std::fs::remove_file(self.ci_test_dir.join(stray));
+        }
+        let dsym = self.ci_test_dir.join("goodfetch-foxhound-consumer.dSYM");
+        if dsym.is_dir() {
+            let _ = std::fs::remove_dir_all(dsym);
+        }
+    }
+}
+
+impl Drop for PrebuiltArtifactsGuard {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
 fn detect_prebuilt_ci_test(workspace_root: &Path) -> Option<PrebuiltCiTest> {
     let target = std::env::var("TARGET").ok()?;
     detect_prebuilt_ci_test_in(workspace_root, &target)
@@ -126,7 +211,11 @@ fn foxhound_packaged_crate_consumer_and_dual_cargo_root() {
         // Release suite cells keep `target/$TARGET/ci-test/{deps,build,.fingerprint}`
         // warm from the cell's `build` step (`ci/release/cell.sh`). Reuse it
         // sequentially so ~590 crates (including `libduckdb-sys` and `aws-lc-sys`)
-        // do not cold-build twice on 2-vCPU runners without `sccache`.
+        // do not cold-build twice on 2-vCPU runners without `sccache`, while
+        // preserving the prebuilt `goodfetch-foxhound` binary's real git
+        // `commit_sha` and cleaning up stray `goodfetch-foxhound-consumer` outputs.
+        let mut prebuilt_guard =
+            PrebuiltArtifactsGuard::new(&prebuilt, work.join("prebuilt-backup"));
         let collie_install = build_cargo(&env, &workspace_root)
             .args(["install", "--path"])
             .arg(workspace_root.join("crates/goodfetch-collie"))
@@ -210,6 +299,7 @@ fn foxhound_packaged_crate_consumer_and_dual_cargo_root() {
             String::from_utf8_lossy(&foxhound_install.stderr),
         );
 
+        prebuilt_guard.restore();
         assert_installed_executables(&env, &cargo_root);
         return;
     }
@@ -507,7 +597,7 @@ fn serialize_profiles(root_doc: &toml::Table) -> String {
         return String::new();
     };
     let mut profile_table = toml::Table::new();
-    for name in ["dev", "ci-test"] {
+    for name in ["dev", "test", "ci-test"] {
         if let Some(profile) = profiles.get(name) {
             profile_table.insert(name.to_owned(), profile.clone());
         }
@@ -652,13 +742,15 @@ fn build_cargo(env: &TestEnv, workspace_root: &Path) -> std::process::Command {
                 | "RUSTC_WRAPPER"
                 | "GOODFETCH_SCCACHE"
                 | "CARGO_BUILD_JOBS"
-                | "CARGO_PROFILE_DEV_DEBUG"
                 | "CMAKE_C_COMPILER_LAUNCHER"
                 | "CMAKE_CXX_COMPILER_LAUNCHER"
                 | "XDG_RUNTIME_DIR"
                 | "CARGO_ZIGBUILD_ZIG_PATH"
                 | "GOODFETCH_MUSL_LINK_TARGET"
-        ) || key.starts_with("SCCACHE_")
+        ) || key.starts_with("CARGO_PROFILE_CI_TEST_")
+            || key.starts_with("CARGO_PROFILE_TEST_")
+            || key.starts_with("CARGO_PROFILE_DEV_")
+            || key.starts_with("SCCACHE_")
             || key.starts_with("CC_")
             || key.starts_with("CXX_")
             || key.starts_with("AR_")
@@ -675,9 +767,13 @@ fn build_cargo(env: &TestEnv, workspace_root: &Path) -> std::process::Command {
     cmd.env("CARGO_INCREMENTAL", "0");
     // Preserve host `CARGO_PROFILE_DEV_DEBUG` (e.g. `line-tables-only` on the
     // gate and slot hosts) so workspace crates hit `sccache`; fall back to
-    // `false` when unset so debug binaries stay small and link quickly.
+    // `0` and `split-debuginfo=off` when unset so debug binaries stay small
+    // and link quickly without generating dSYM/split-debuginfo bundles.
     if std::env::var_os("CARGO_PROFILE_DEV_DEBUG").is_none() {
-        cmd.env("CARGO_PROFILE_DEV_DEBUG", "false");
+        cmd.env("CARGO_PROFILE_DEV_DEBUG", "0");
+    }
+    if std::env::var_os("CARGO_PROFILE_DEV_SPLIT_DEBUGINFO").is_none() {
+        cmd.env("CARGO_PROFILE_DEV_SPLIT_DEBUGINFO", "off");
     }
     // `cargo_command` rewrites `HOME` into the test's temp folder and strips
     // XDG directories, hiding the host's `sccache` config (`basedirs`) and
@@ -907,4 +1003,43 @@ fn cstr(field: &[u8]) -> String {
         .position(|&byte| byte == 0)
         .unwrap_or(field.len());
     String::from_utf8_lossy(&field[..end]).into_owned()
+}
+
+#[test]
+fn prebuilt_artifacts_guard_restores_foxhound_binary_and_removes_stray_consumer_on_drop() {
+    let env = TestEnv::new();
+    let ci_test_dir = env.folder().join("ci-test");
+    std::fs::create_dir_all(&ci_test_dir).unwrap();
+    let foxhound_bin = ci_test_dir.join(format!(
+        "goodfetch-foxhound{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    let consumer_bin = ci_test_dir.join(format!(
+        "goodfetch-foxhound-consumer{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    let consumer_dsym = ci_test_dir.join("goodfetch-foxhound-consumer.dSYM");
+    std::fs::write(&foxhound_bin, b"real-git-commit-sha-binary").unwrap();
+
+    {
+        let _guard =
+            PrebuiltArtifactsGuard::for_dir(ci_test_dir.clone(), env.folder().join("backup"));
+        std::fs::write(&foxhound_bin, b"clobbered-unpacked-binary").unwrap();
+        std::fs::write(&consumer_bin, b"stray-consumer").unwrap();
+        std::fs::create_dir_all(&consumer_dsym).unwrap();
+    }
+
+    assert_eq!(
+        std::fs::read(&foxhound_bin).unwrap(),
+        b"real-git-commit-sha-binary",
+        "PrebuiltArtifactsGuard must restore the original prebuilt executable on drop"
+    );
+    assert!(
+        !consumer_bin.exists(),
+        "PrebuiltArtifactsGuard must remove stray goodfetch-foxhound-consumer binary on drop"
+    );
+    assert!(
+        !consumer_dsym.exists(),
+        "PrebuiltArtifactsGuard must remove stray goodfetch-foxhound-consumer.dSYM on drop"
+    );
 }

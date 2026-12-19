@@ -136,7 +136,7 @@ pub(super) fn session(
         let dependencies = Dependencies {
             environment: std::collections::BTreeMap::new(),
             keychain: goodfetch_engine::secrets::Keychain::absent(),
-            home: Home::new(home.to_owned()),
+            home: Home::new(home.to_owned()).with_browsers_path(Some(home.join("no-browser"))),
             clock,
             entropy: Entropy::seeded(seed),
             blocking: BlockingPolicy::Inline,
@@ -680,7 +680,8 @@ fn a_detached_code_free_crawl_resumed_on_the_daemon_outlives_its_connection() {
             let dependencies = Dependencies {
                 environment: std::collections::BTreeMap::new(),
                 keychain: goodfetch_engine::secrets::Keychain::absent(),
-                home: Home::new(env.home().to_owned()),
+                home: Home::new(env.home().to_owned())
+                    .with_browsers_path(Some(env.home().join("no-browser"))),
                 clock,
                 entropy: Entropy::seeded(env.seed()),
                 blocking: BlockingPolicy::Inline,

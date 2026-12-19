@@ -484,7 +484,7 @@ fn hung_sink_deliver_times_out_under_timeout_sink_write() {
         &json!({ "formats": { "markdown": true }, "follow": "none" }),
         &json!({
             "fetch": { "tier": "http" },
-            "timeout": { "sink_write": 200 },
+            "timeout": { "sink_write": 1_000 },
             "sinks": { "hung-sink": { "datasets": ["pages"] } },
         }),
     );

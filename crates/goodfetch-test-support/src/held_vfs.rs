@@ -100,9 +100,38 @@ impl HeldVfs {
         self.holds
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push((prefix.to_owned(), Arc::clone(&state)));
+            .push((canonical_path(prefix), Arc::clone(&state)));
         HeldAccess(state)
     }
+}
+
+/// Resolves symlinks on the longest existing ancestor of `path` and reattaches
+/// any trailing components that do not exist yet, so paths registered under
+/// macOS `/var/folders/...` match the canonical `/private/var/folders/...`
+/// paths SQLite opens in `xOpen`.
+fn canonical_path(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    let mut tail = Vec::new();
+    let mut current = path;
+    while let Some(name) = current.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = current.parent() else {
+            return path.to_owned();
+        };
+        if parent.as_os_str().is_empty() {
+            return path.to_owned();
+        }
+        if let Ok(mut canonical) = std::fs::canonicalize(parent) {
+            for component in tail.into_iter().rev() {
+                canonical.push(component);
+            }
+            return canonical;
+        }
+        current = parent;
+    }
+    path.to_owned()
 }
 
 /// A read or write held once it is reached, until the test lets it go:
@@ -308,7 +337,7 @@ unsafe extern "C" fn open(
         if code == ffi::SQLITE_OK && !(*file).pMethods.is_null() {
             (*file).pMethods = &raw const shared.table((*file).pMethods).methods;
             if !name.is_null() {
-                let path = PathBuf::from(&*CStr::from_ptr(name).to_string_lossy());
+                let path = canonical_path(Path::new(&*CStr::from_ptr(name).to_string_lossy()));
                 shared
                     .files
                     .lock()

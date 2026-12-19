@@ -771,6 +771,10 @@ struct Signals {
     terminate: tokio::signal::unix::Signal,
     #[cfg(unix)]
     interrupt: tokio::signal::unix::Signal,
+    #[cfg(windows)]
+    ctrl_c: tokio::signal::windows::CtrlC,
+    #[cfg(windows)]
+    ctrl_break: tokio::signal::windows::CtrlBreak,
 }
 
 impl Signals {
@@ -783,10 +787,18 @@ impl Signals {
         })
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    fn listen() -> std::io::Result<Self> {
+        Ok(Self {
+            ctrl_c: tokio::signal::windows::ctrl_c()?,
+            ctrl_break: tokio::signal::windows::ctrl_break()?,
+        })
+    }
+
+    #[cfg(not(any(unix, windows)))]
     #[expect(
         clippy::unnecessary_wraps,
-        reason = "listening for Unix signals can fail, for Ctrl-C never: one signature serves both"
+        reason = "listening for OS signals can fail on Unix and Windows: one signature serves all platforms"
     )]
     fn listen() -> std::io::Result<Self> {
         Ok(Self {})
@@ -801,7 +813,15 @@ impl Signals {
         }
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    async fn received(mut self) -> &'static str {
+        tokio::select! {
+            _ = self.ctrl_c.recv() => "Ctrl-C",
+            _ = self.ctrl_break.recv() => "Ctrl-Break",
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
     async fn received(self) -> &'static str {
         let _ = tokio::signal::ctrl_c().await;
         "Ctrl-C"

@@ -725,3 +725,56 @@ fn commit_returns_status_while_domcontentloaded_and_load_report_cut() {
         expected_cut,
     );
 }
+
+/// Chromium 156 can report `LoadingFinished.encodedDataLength = 0` on a
+/// complete uncompressed response whose full declared `Content-Length` arrived
+/// via `Network.dataReceived`; that must arrive whole, while short bodies and
+/// content-coded responses with `encodedDataLength = 0` still report
+/// `Ended::Truncated` (#412).
+#[test]
+fn uncompressed_response_meeting_declared_length_with_zero_encoded_length_arrives_whole() {
+    let whole = ended_after(&finished_document_with(
+        "GET",
+        200,
+        &json!({ "Content-Length": "42" }),
+        None,
+        Some(42),
+        0.0,
+    ));
+    assert!(
+        matches!(whole, Some(Ok(Arrived::Document(Some(_))))),
+        "expected whole document when uncompressed dataReceived satisfies Content-Length, got {whole:?}"
+    );
+
+    let short = ended_after(&finished_document_with(
+        "GET",
+        200,
+        &json!({ "Content-Length": "100" }),
+        None,
+        Some(42),
+        0.0,
+    ));
+    assert_eq!(
+        short,
+        Some(Err(Ended::Truncated {
+            received: 42,
+            expected: Some(100),
+        })),
+    );
+
+    let compressed = ended_after(&finished_document_with(
+        "GET",
+        200,
+        &json!({ "Content-Length": "42", "Content-Encoding": "gzip" }),
+        None,
+        Some(42),
+        0.0,
+    ));
+    assert_eq!(
+        compressed,
+        Some(Err(Ended::Truncated {
+            received: 42,
+            expected: Some(42),
+        })),
+    );
+}

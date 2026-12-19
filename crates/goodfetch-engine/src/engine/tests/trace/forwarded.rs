@@ -38,9 +38,10 @@ fn forwarded_read(env: &TestEnv, raw: bool) -> Value {
         .enable_all()
         .build()
         .unwrap();
+    let sock_dir = crate::transport::socket_folder("gf-fwd-trace-", "owner.sock").unwrap();
     runtime.block_on(async {
         let (mut listener, address) = Network::Os
-            .listen(&env.folder().join("owner.sock"))
+            .listen(&sock_dir.path().join("owner.sock"))
             .unwrap();
         let token_file = env.folder().join("owner.token");
         std::fs::write(&token_file, "the-owners-token").unwrap();

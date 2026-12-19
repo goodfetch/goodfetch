@@ -447,9 +447,18 @@ fn take_listener(
     socket: &Path,
     service: bool,
 ) -> Result<(DaemonListener, DaemonEndpoint, String, bool), Failure> {
+    let service_socket = if service {
+        files
+            .service()
+            .ok()
+            .flatten()
+            .and_then(|installed| installed.socket)
+    } else {
+        None
+    };
     let handed = if service {
         Network::Os
-            .activated(machine.environment)
+            .activated(machine.environment, service_socket.as_deref())
             .map_err(unavailable("the service manager's socket cannot be taken"))?
     } else {
         None

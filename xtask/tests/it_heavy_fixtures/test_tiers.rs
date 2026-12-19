@@ -294,26 +294,40 @@ fn repository_test_tiers_and_nextest_profiles_pass_and_parse() {
     );
 }
 
-/// Returns prebuilt `(binaries-metadata.json, cargo-metadata.json)` when the
-/// enclosing gate exported them and the binaries metadata includes `package`.
-fn prebuilt_nextest_metadata_for(package: &str) -> Option<(PathBuf, PathBuf)> {
-    let bin_meta = PathBuf::from(std::env::var_os(
+struct PrebuiltNextestMetadata {
+    binaries_metadata: PathBuf,
+    cargo_metadata: PathBuf,
+    target_dir_remap: Option<PathBuf>,
+}
+
+/// Returns prebuilt `(binaries-metadata.json, cargo-metadata.json)` (and any
+/// target-dir remap) when the enclosing gate exported them and the binaries
+/// metadata includes `package`.
+fn prebuilt_nextest_metadata_for(package: &str) -> Option<PrebuiltNextestMetadata> {
+    let binaries_metadata = PathBuf::from(std::env::var_os(
         "GOODFETCH_GATE_RUNTIME_NEXTEST_BINARIES_METADATA",
     )?);
-    let cargo_meta = PathBuf::from(std::env::var_os(
+    let cargo_metadata = PathBuf::from(std::env::var_os(
         "GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_METADATA",
     )?);
-    if !bin_meta.is_file() || !cargo_meta.is_file() {
+    if !binaries_metadata.is_file() || !cargo_metadata.is_file() {
         return None;
     }
-    let raw = std::fs::read_to_string(&bin_meta).ok()?;
+    let raw = std::fs::read_to_string(&binaries_metadata).ok()?;
     let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
     let binaries = parsed.get("rust-binaries")?.as_object()?;
     let pkg_prefix = format!("{package}::");
     let covers_package = binaries
         .keys()
         .any(|id| id == package || id.starts_with(&pkg_prefix));
-    covers_package.then_some((bin_meta, cargo_meta))
+    let target_dir_remap = std::env::var_os("GOODFETCH_GATE_RUNTIME_NEXTEST_TARGET_DIR_REMAP")
+        .filter(|val| !val.is_empty())
+        .map(PathBuf::from);
+    covers_package.then_some(PrebuiltNextestMetadata {
+        binaries_metadata,
+        cargo_metadata,
+        target_dir_remap,
+    })
 }
 
 /// Extracts only the `package`'s sections from `cargo nextest list` plain-text
@@ -337,26 +351,29 @@ fn filter_nextest_list_for_package(stdout: &str, package: &str) -> String {
 
 fn assert_nextest_profile_list(
     repo_root: &Path,
-    prebuilt: Option<&(PathBuf, PathBuf)>,
+    prebuilt: Option<&PrebuiltNextestMetadata>,
     scratch: Option<&Path>,
     profile: &str,
     package: &str,
     expected_substring: Option<&str>,
 ) -> Result<(), String> {
-    let output = if let Some((bin_meta, cargo_meta)) = prebuilt {
-        goodfetch_test_support::child_cargo::command("cargo")
-            .current_dir(repo_root)
+    let output = if let Some(meta) = prebuilt {
+        let mut cmd = goodfetch_test_support::child_cargo::command("cargo");
+        cmd.current_dir(repo_root)
             .env("GOODFETCH_TEST_TOOLS", "")
             .env("NEXTEST_NO_PAGER", "1")
             .args(["nextest", "list", "--no-pager", "--binaries-metadata"])
-            .arg(bin_meta)
+            .arg(&meta.binaries_metadata)
             .arg("--cargo-metadata")
-            .arg(cargo_meta)
-            .args(["-P", profile])
-            .output()
-            .map_err(|e| {
-                format!("running cargo nextest list --binaries-metadata -P {profile}: {e}")
-            })?
+            .arg(&meta.cargo_metadata)
+            .arg("--workspace-remap")
+            .arg(repo_root);
+        if let Some(target_dir_remap) = &meta.target_dir_remap {
+            cmd.arg("--target-dir-remap").arg(target_dir_remap);
+        }
+        cmd.args(["-P", profile]).output().map_err(|e| {
+            format!("running cargo nextest list --binaries-metadata -P {profile}: {e}")
+        })?
     } else {
         let target_dir = scratch.expect("fallback nextest list requires a scratch target dir");
         goodfetch_test_support::child_cargo::command_with_target_dir("cargo", target_dir)

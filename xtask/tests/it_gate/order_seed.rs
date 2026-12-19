@@ -5,11 +5,11 @@
 //! spec's stories stay outside the Feature inventory (#325, Out of Scope),
 //! so the module declares no Feature.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rstest::rstest;
 
-use crate::common::workspace::Workspace;
+use crate::common::workspace::{Workspace, node_bin, venv_bin};
 
 /// The tree with no entry, whose hash every Git repository knows.
 const EMPTY_TREE_SEED: &str = "5441014405922516665";
@@ -24,7 +24,8 @@ fn order_seed_is_the_first_eight_bytes_of_the_head_tree() {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ci/order-seed.sh");
 
     let output = workspace
-        .command(script)
+        .command("bash")
+        .arg(script)
         .env("PATH", std::env::var_os("PATH").unwrap())
         .output()
         .unwrap();
@@ -91,13 +92,10 @@ fn write_eight_tests(workspace: &Workspace, runner: &str) {
 /// The order `runner` ran the fixture's eight tests in, under `seed`.
 fn order(workspace: &Workspace, runner: &str, seed: &str) -> Vec<String> {
     let arguments = order_arguments(workspace, runner, seed);
-    let (program, base): (&str, Vec<&str>) = match runner {
-        "vitest" => (
-            "node_modules/.bin/vitest",
-            vec!["run", "--no-file-parallelism"],
-        ),
-        "playwright" => ("node_modules/.bin/playwright", vec!["test", "--workers=1"]),
-        "pytest" => (".venv/bin/pytest", vec!["-p", "no:cacheprovider", "tests"]),
+    let (program, base): (PathBuf, Vec<&str>) = match runner {
+        "vitest" => (node_bin("vitest"), vec!["run", "--no-file-parallelism"]),
+        "playwright" => (node_bin("playwright"), vec!["test", "--workers=1"]),
+        "pytest" => (venv_bin("pytest"), vec!["-p", "no:cacheprovider", "tests"]),
         _ => panic!("no runner {runner}"),
     };
     // A run before this one wrote its own order.

@@ -7,7 +7,7 @@ use std::process::Command;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
-use crate::common::workspace::Workspace;
+use crate::common::workspace::{Workspace, venv_bin_rel};
 
 fn repo_root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -156,7 +156,7 @@ fn verify_pip_and_uv_install(workspace: &Workspace, simple_url: &str, product: &
             .expect("create pip venv")
             .success()
     );
-    let pip_install = Command::new(pip_venv.join("bin/pip"))
+    let pip_install = Command::new(pip_venv.join(venv_bin_rel("pip")))
         .args([
             "install",
             "--quiet",
@@ -173,7 +173,7 @@ fn verify_pip_and_uv_install(workspace: &Workspace, simple_url: &str, product: &
         "pip install {product} failed:\n{}",
         String::from_utf8_lossy(&pip_install.stderr)
     );
-    let pip_check = Command::new(pip_venv.join("bin/python"))
+    let pip_check = Command::new(pip_venv.join(venv_bin_rel("python")))
         .args([
             "-c",
             &format!("import {module}; assert {module}.__version__ == '0.1.0.dev35'"),
@@ -214,7 +214,7 @@ fn verify_pip_and_uv_install(workspace: &Workspace, simple_url: &str, product: &
         "uv pip install {product} failed:\n{}",
         String::from_utf8_lossy(&uv_install.stderr)
     );
-    let uv_check = Command::new(uv_venv.join("bin/python"))
+    let uv_check = Command::new(uv_venv.join(venv_bin_rel("python")))
         .args([
             "-c",
             &format!("import {module}; assert {module}.__version__ == '0.1.0.dev35'"),

@@ -352,6 +352,7 @@ fn merge_command(workspace: &Workspace, stand_in: &Path, variables: &[(&str, &st
         .env("PATH", format!("{}:/usr/bin:/bin", stand_in.display()))
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GOODFETCH_GATE_MIN_FREE_GB", "0")
         .envs(variables.iter().copied());
     command
 }

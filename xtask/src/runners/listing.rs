@@ -287,7 +287,7 @@ pub(crate) fn build_command(
             Ok((command, "cargo nextest list", &[0]))
         }
         Runner::Vitest => {
-            let _installed = installed(root, "node_modules/.bin/vitest", "pnpm install")?;
+            let _installed = installed(root, &node_bin("vitest"), "pnpm install")?;
             let mut command = Command::new("node");
             // Collected programmatically via Vitest's `collect()` API so both
             // `test.for`/`test.each` expansions and declarative tags/projects
@@ -308,7 +308,7 @@ pub(crate) fn build_command(
             Ok((command, "the Vitest listing", &[0]))
         }
         Runner::Playwright => {
-            let program = installed(root, "node_modules/.bin/playwright", "pnpm install")?;
+            let program = installed(root, &node_bin("playwright"), "pnpm install")?;
             let mut command = Command::new(program);
             // No test is no failure: a workspace may hold none yet.
             command.args(["test", "--list", "--reporter=json", "--pass-with-no-tests"]);
@@ -349,7 +349,7 @@ pub(crate) const PYTEST_COLLECTION: &str = "pytest --collect-only";
 /// in their file order and with no cache written; its listing goes to its
 /// standard output, unless a further argument sends it elsewhere.
 pub(crate) fn pytest_collection(root: &Path) -> Result<Command> {
-    let program = installed(root, ".venv/bin/pytest", "uv sync")?;
+    let program = installed(root, &venv_bin("pytest"), "uv sync")?;
     let mut command = Command::new(program);
     command
         .args([
@@ -600,7 +600,30 @@ pub(crate) fn relative(root: &Path, path: &Path) -> Option<String> {
     )
 }
 
-fn installed(root: &Path, relative: &str, install: &str) -> Result<PathBuf> {
+/// Relative path to an executable inside `.venv/` (`.venv\Scripts\<name>.exe`
+/// on Windows, `.venv/bin/<name>` on Unix).
+fn venv_bin(name: &str) -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(".venv")
+            .join("Scripts")
+            .join(format!("{name}.exe"))
+    } else {
+        PathBuf::from(".venv").join("bin").join(name)
+    }
+}
+
+/// Relative path to an executable inside `node_modules/.bin/`
+/// (`node_modules\.bin\<name>.cmd` on Windows, `node_modules/.bin/<name>` on Unix).
+pub(crate) fn node_bin(name: &str) -> PathBuf {
+    let base = PathBuf::from("node_modules").join(".bin");
+    if cfg!(windows) {
+        base.join(format!("{name}.cmd"))
+    } else {
+        base.join(name)
+    }
+}
+
+fn installed(root: &Path, relative: &Path, install: &str) -> Result<PathBuf> {
     let program = root.join(relative);
     if !program.is_file() {
         bail!(
@@ -691,9 +714,9 @@ mod tests {
     fn build_command_sets_test_suite_env_and_quick_filters() {
         let root = tempfile::tempdir().unwrap();
         for rel in [
-            "node_modules/.bin/vitest",
-            "node_modules/.bin/playwright",
-            ".venv/bin/pytest",
+            node_bin("vitest"),
+            node_bin("playwright"),
+            venv_bin("pytest"),
         ] {
             let path = root.path().join(rel);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -793,7 +816,7 @@ mod tests {
         .unwrap();
         let counter = root.join("target/pytest-invocations.log");
         write_executable(
-            &root.join(".venv/bin/pytest"),
+            &root.join(venv_bin("pytest")),
             &format!(
                 r#"#!/usr/bin/env bash
 set -euo pipefail
@@ -1040,7 +1063,7 @@ echo "tests/test_a.py::test_one"
         .unwrap();
         let counter = root.join("target/pytest-shared.log");
         write_executable(
-            &root.join(".venv/bin/pytest"),
+            &root.join(venv_bin("pytest")),
             &format!(
                 r#"#!/usr/bin/env bash
 set -euo pipefail

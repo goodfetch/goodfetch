@@ -119,7 +119,7 @@ def assigned(node: ast.stmt) -> list[str]:
         return [target.id for target in node.targets if isinstance(target, ast.Name)]
     if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
         return [node.target.id]
-    if isinstance(node, ast.TypeAlias):
+    if sys.version_info >= (3, 12) and isinstance(node, ast.TypeAlias):
         return [node.name.id]
     return []
 

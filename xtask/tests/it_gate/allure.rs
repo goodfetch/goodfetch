@@ -7,7 +7,7 @@
 use serde_json::{Value, json};
 
 use crate::common::store::{Attempt, STORE, test_run, with, write_store};
-use crate::common::workspace::Workspace;
+use crate::common::workspace::{Workspace, node_bin};
 
 fn attempt(run: u64, started_at: &'static str, test_runs: Vec<Value>) -> Attempt {
     let mut attempt = Attempt::new(run, started_at);
@@ -91,7 +91,7 @@ fn report_shows_each_tests_history_and_durations_from_the_store() {
     let outcome = workspace.xtask(&["results", "allure", "--store", STORE, "--out", "allure"]);
     assert_eq!(outcome.code, 0);
     let generated = workspace
-        .command(workspace.path().join("node_modules/.bin/allure"))
+        .command(workspace.path().join(node_bin("allure")))
         .current_dir(workspace.path().join("allure"))
         .args(["generate", "results", "--config", "allurerc.json"])
         .output()

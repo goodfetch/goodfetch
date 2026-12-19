@@ -33,6 +33,7 @@ fn list_mode_prints_declarative_checks_without_running_them() {
     let workspace = Workspace::from_fixture("empty");
     let output = Command::new(env!("CARGO_BIN_EXE_xtask"))
         .args(["lint", "--profile", "all", "--list"])
+        .env_remove("CI")
         .current_dir(workspace.path())
         .output()
         .unwrap();

@@ -34,6 +34,7 @@ pub struct RunIdentity(Arc<Identity>, Option<Arc<TaskStarter>>);
 struct Identity {
     id: RunId,
     folder: PathBuf,
+    browsers_path: Option<PathBuf>,
     clock: Clock,
     settings: Option<RunSettings>,
     /// Whether this Run was started as a Recipe run (via a Recipe settings
@@ -102,6 +103,7 @@ impl RunIdentity {
             Arc::new(Identity {
                 id,
                 folder,
+                browsers_path: None,
                 clock,
                 settings,
                 recipe_run,
@@ -117,6 +119,16 @@ impl RunIdentity {
         (identity, StopAsker(Arc::new(asker)))
     }
 
+    /// Attaches the engine home's explicit `GOODFETCH_BROWSERS_PATH` override
+    /// (`browsers_path`) to a freshly constructed identity before it is shared.
+    #[must_use]
+    pub(crate) fn with_browsers_path(mut self, browsers_path: Option<PathBuf>) -> Self {
+        if let Some(identity) = Arc::get_mut(&mut self.0) {
+            identity.browsers_path = browsers_path;
+        }
+        self
+    }
+
     /// Its Run ID.
     pub fn id(&self) -> &RunId {
         &self.0.id
@@ -125,6 +137,12 @@ impl RunIdentity {
     /// Its folder, which holds its state and its Run trace.
     pub fn folder(&self) -> &Path {
         &self.0.folder
+    }
+
+    /// The engine home's explicit `GOODFETCH_BROWSERS_PATH` override, if any.
+    #[must_use]
+    pub fn browsers_path(&self) -> Option<&Path> {
+        self.0.browsers_path.as_deref()
     }
 
     /// The engine's clock.

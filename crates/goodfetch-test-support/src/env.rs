@@ -842,6 +842,10 @@ fn defaults(variables: &Variables) -> String {
 
 /// Writes `home`'s user configuration: `defaults` and `log.level` at
 /// `log_level`, each unless `settings` sets its key, then `settings`.
+/// When a dotted default (such as `browser.headless_shell = true`) targets a
+/// section `[settings.<section>]` already declared as a table in `settings`,
+/// it is merged into that table instead of prepending a conflicting dotted key
+/// under `[settings]`.
 fn write_user_configuration(
     home: &Path,
     defaults: &str,
@@ -850,17 +854,44 @@ fn write_user_configuration(
 ) -> io::Result<()> {
     let folder = home.join(major_folder(env!("CARGO_PKG_VERSION")));
     std::fs::create_dir_all(&folder)?;
-    let level = format!("log.level = \"{log_level}\"\n");
-    let set: Vec<&str> = settings.lines().map(key_of).collect();
-    let defaults: String = defaults
+    let level = format!("log.level = \"{log_level}\"");
+    let top_level_set: Vec<&str> = settings
         .lines()
-        .map(|line| format!("{line}\n"))
-        .chain(std::iter::once(level))
-        .filter(|line| !set.contains(&key_of(line)))
+        .take_while(|line| !line.trim_start().starts_with('['))
+        .map(key_of)
         .collect();
+    let mut settings_lines: Vec<String> = settings.lines().map(str::to_owned).collect();
+    let mut top_defaults = String::new();
+    for line in defaults.lines().chain(std::iter::once(level.as_str())) {
+        let key = key_of(line);
+        if top_level_set.contains(&key) {
+            continue;
+        }
+        if let Some((section, subkey)) = key.split_once('.')
+            && let Some(header_pos) = settings_lines
+                .iter()
+                .position(|existing| existing.trim() == format!("[settings.{section}]"))
+        {
+            let section_has_key = settings_lines[header_pos + 1..]
+                .iter()
+                .take_while(|existing| !existing.trim_start().starts_with('['))
+                .any(|existing| key_of(existing) == subkey);
+            if !section_has_key && let Some((_, rhs)) = line.split_once('=') {
+                settings_lines.insert(header_pos + 1, format!("{subkey} ={rhs}"));
+            }
+            continue;
+        }
+        top_defaults.push_str(line);
+        top_defaults.push('\n');
+    }
+    let merged_settings = if settings_lines.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", settings_lines.join("\n"))
+    };
     replace(
         &folder.join(USER_CONFIGURATION),
-        &format!("version = \"0.1\"\n\n[settings]\n{defaults}{settings}"),
+        &format!("version = \"0.1\"\n\n[settings]\n{top_defaults}{merged_settings}"),
     )
 }
 

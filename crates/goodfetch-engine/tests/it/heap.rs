@@ -37,9 +37,12 @@ use goodfetch_test_support::TestEnv;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Lines};
 
-/// The Runs before the live heap is read: the event stream's window, the
-/// Run index's and the run files' first allocations are all made by then.
-const WARM: usize = 40;
+/// The Runs before the live heap is read: past the event stream's window,
+/// the Run index's and run files' first allocations, and every bounded
+/// 256-slot internal channel/cache (`RunIndex::written` `WRITE_FEED_CAPACITY`,
+/// `NeedsYou`/`Runs` `COMMANDS`, `rpc` `MAX_IN_FLIGHT`, at 2 calls/writes per
+/// Run = 128 Runs to fill every slot before steady-state wraparound).
+const WARM: usize = 140;
 
 /// The Runs after each of which the live heap is read.
 const MEASURED: usize = 100;

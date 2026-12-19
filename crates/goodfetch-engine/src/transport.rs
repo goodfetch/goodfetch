@@ -289,7 +289,11 @@ impl Network {
     /// The listener the OS's service manager handed this process at its
     /// start, launchd's or systemd's, with the endpoint it answers on;
     /// `None` when none started it with one, and on the in-memory network.
-    /// A process takes it once.
+    /// When `known_socket` names the installed service's authoritative socket
+    /// path, macOS prefers it over `getsockname()` (whose XNU pathname on
+    /// `launch_activate_socket` descriptors can be non-connectable) and other
+    /// Unix platforms fall back to it when `local_addr()` is not an existing
+    /// absolute path. A process takes it once.
     ///
     /// # Errors
     ///
@@ -302,14 +306,15 @@ impl Network {
     pub fn activated(
         self,
         environment: &BTreeMap<OsString, OsString>,
+        known_socket: Option<&Path>,
     ) -> io::Result<Option<(DaemonListener, DaemonEndpoint)>> {
         match self {
             Self::InMemory(_) => Ok(None),
             #[cfg(unix)]
-            Self::Os => activated_os(environment),
+            Self::Os => activated_os(environment, known_socket),
             #[cfg(not(unix))]
             Self::Os => {
-                let _ = environment;
+                let _ = (environment, known_socket);
                 Ok(None)
             }
         }
@@ -319,6 +324,7 @@ impl Network {
 #[cfg(unix)]
 fn activated_os(
     environment: &BTreeMap<OsString, OsString>,
+    known_socket: Option<&Path>,
 ) -> io::Result<Option<(DaemonListener, DaemonEndpoint)>> {
     let Some(descriptor) = activation::take(environment, LAUNCHD_SOCKETS)? else {
         return Ok(None);
@@ -329,16 +335,7 @@ fn activated_os(
     )]
     let listener = std::os::unix::net::UnixListener::from(descriptor);
     listener.set_nonblocking(true)?;
-    let path = listener
-        .local_addr()?
-        .as_pathname()
-        .map(Path::to_owned)
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the service manager's socket is not at a path",
-            )
-        })?;
+    let path = activated_socket_path(&listener, known_socket)?;
     #[expect(
         clippy::disallowed_types,
         reason = "the transport module is the one place that opens sockets (ADR 0060)"
@@ -348,6 +345,43 @@ fn activated_os(
         DaemonListener(Listening::Unix(listener)),
         DaemonEndpoint::Unix(path),
     )))
+}
+
+#[cfg(unix)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "the transport module inspects the activated std::os::unix::net::UnixListener before registering it with Tokio (ADR 0060)"
+)]
+fn activated_socket_path(
+    listener: &std::os::unix::net::UnixListener,
+    known_socket: Option<&Path>,
+) -> io::Result<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    if let Some(known) = known_socket.filter(|path| path.is_absolute()) {
+        return Ok(known.to_owned());
+    }
+    let local = listener
+        .local_addr()
+        .ok()
+        .and_then(|address| address.as_pathname().map(Path::to_owned))
+        .filter(|path| path.is_absolute() && path.exists());
+    if let Some(path) = local {
+        return Ok(path);
+    }
+    #[cfg(not(target_os = "macos"))]
+    if let Some(known) = known_socket.filter(|path| path.is_absolute()) {
+        return Ok(known.to_owned());
+    }
+    listener
+        .local_addr()?
+        .as_pathname()
+        .map(Path::to_owned)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the service manager's socket is not at a path",
+            )
+        })
 }
 
 #[cfg(unix)]

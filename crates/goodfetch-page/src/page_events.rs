@@ -129,7 +129,7 @@ use self::latest::{BoundedBytes, Latest};
 use self::requests::Requests;
 use self::waiters::{Armed, answer_armed};
 use crate::cdp::driver::cdp_response::{
-    PastAMessage, cut_by, cut_though_finished, declared_length, short_of_declared,
+    PastAMessage, coded, cut_by, cut_though_finished, declared_length, short_of_declared,
 };
 use crate::cdp::driver::{PageDriver, browser_id, hop_id};
 use crate::cdp::{
@@ -2085,12 +2085,23 @@ fn finished_request(
                 Some(StagedBody::Whole(_) | StagedBody::PastLimit(_)) | None => None,
             };
             staged_cut.or_else(|| {
-                cut_though_finished(
-                    Some(&tracked.request.method),
-                    response.status,
-                    tracked.from_the_network,
-                    encoded_length,
-                )
+                let staged_whole = match state.staged.get(network_id) {
+                    Some(StagedBody::Whole(bytes)) => {
+                        u64::try_from(bytes.len()).unwrap_or(u64::MAX)
+                    }
+                    Some(StagedBody::Cut(_) | StagedBody::PastLimit(_)) | None => 0,
+                };
+                let delivered = tracked.received.max(staged_whole);
+                let declared_satisfied = !coded(&response.headers)
+                    && declared_length(&response.headers)
+                        .is_some_and(|declared| declared > 0 && delivered >= declared);
+                (!declared_satisfied
+                    && cut_though_finished(
+                        Some(&tracked.request.method),
+                        response.status,
+                        tracked.from_the_network,
+                        encoded_length,
+                    ))
                 .then_some(0)
             })
         })

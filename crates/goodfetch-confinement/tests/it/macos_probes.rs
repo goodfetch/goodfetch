@@ -8,6 +8,10 @@
     clippy::disallowed_methods,
     reason = "these tests start processes and make files outside any async worker"
 )]
+#![expect(
+    clippy::disallowed_types,
+    reason = "probe tests bind loopback TCP and Unix listeners outside the engine's transport layer"
+)]
 
 use std::fs;
 use std::net::TcpListener;
@@ -24,8 +28,6 @@ use goodfetch_confinement::probes::{Access, Layout, Outcome};
 use goodfetch_protocol::plugin::{NetworkLevel, PluginManifest};
 use serde_json::json;
 use tempfile::TempDir;
-
-const PROBE: &str = env!("CARGO_BIN_EXE_goodfetch-confinement-probe");
 
 struct Fixture {
     _root: TempDir,
@@ -100,7 +102,7 @@ fn run(probe: Probe, policy: Option<&Policy>, proxy_port: Option<u16>) -> Result
         policy: policy.cloned(),
         proxy_port,
     };
-    let status = Command::new(PROBE)
+    let status = Command::new(super::child_probe())
         .arg(serde_json::to_string(&request).unwrap())
         .stdin(Stdio::null())
         .status()

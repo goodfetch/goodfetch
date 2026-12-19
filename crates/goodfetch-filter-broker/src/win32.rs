@@ -57,8 +57,8 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0,
-    FWP_MATCH_EQUAL, FWP_SID, FWP_UINT8, FWP_UINT16, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK,
-    FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK, FWP_VALUE0, FWP_VALUE0_0,
+    FWP_MATCH_EQUAL, FWP_SID, FWP_UINT8, FWP_UINT16, FWP_UINT64, FWP_V4_ADDR_AND_MASK,
+    FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK, FWP_VALUE0, FWP_VALUE0_0,
     FWPM_CONDITION_ALE_PACKAGE_ID, FWPM_CONDITION_IP_PROTOCOL, FWPM_CONDITION_IP_REMOTE_ADDRESS,
     FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0, FWPM_FILTER_CONDITION0,
     FWPM_FILTER_ENUM_TEMPLATE0, FWPM_FILTER_FLAG_PERSISTENT, FWPM_FILTER0,
@@ -403,6 +403,11 @@ impl WfpStore for Win32WfpStore {
             FilterAction::Permit => FWP_ACTION_PERMIT,
         };
 
+        // WFP `FWP_UINT8` only accepts auto-weight buckets `0..=15`; explicit
+        // weights such as `10/50/80/100` require `FWP_UINT64` with a live
+        // pointer (`u64`) held through `FwpmFilterAdd0` and commit.
+        let mut weight = u64::from(rule.weight);
+
         // SAFETY: zero-initialized `FWPM_FILTER0` populated with valid pointers
         // living across `FwpmFilterAdd0`.
         let mut filter: FWPM_FILTER0 = unsafe { std::mem::zeroed() };
@@ -415,8 +420,10 @@ impl WfpStore for Win32WfpStore {
         filter.layerKey = layer_key;
         filter.subLayerKey = GUID::from_u128(SUBLAYER_GUID);
         filter.weight = FWP_VALUE0 {
-            r#type: FWP_UINT8,
-            Anonymous: FWP_VALUE0_0 { uint8: rule.weight },
+            r#type: FWP_UINT64,
+            Anonymous: FWP_VALUE0_0 {
+                uint64: &raw mut weight,
+            },
         };
         filter.numFilterConditions =
             u32::try_from(conditions.len()).expect("invariant: filter condition count fits in u32");
@@ -431,8 +438,9 @@ impl WfpStore for Win32WfpStore {
                 "FwpmTransactionBegin0 failed: 0x{begin:08x}"
             )));
         }
-        // SAFETY: all condition pointers (`v4_mask`, `v6_mask`, `sid_guard`,
-        // `conditions`, `name_wide`, `desc_wide`) live until after commit.
+        // SAFETY: all condition and filter pointers (`weight`, `provider_key`,
+        // `v4_mask`, `v6_mask`, `sid_guard`, `conditions`, `name_wide`,
+        // `desc_wide`) live until after commit.
         let add = unsafe {
             FwpmFilterAdd0(
                 self.engine,
@@ -474,14 +482,21 @@ impl WfpStore for Win32WfpStore {
 
     fn list_owned_filters(&self) -> Result<Vec<InstalledFilter>, BackendError> {
         let provider_key = GUID::from_u128(PROVIDER_GUID);
-        // SAFETY: zero-initialized enum template filtered by `PROVIDER_GUID`.
+        // SAFETY: zero-initialized enum template filtered by `PROVIDER_GUID`;
+        // `actionMask = u32::MAX` matches every action (`0` fails with
+        // `FWP_E_NEVER_MATCH`).
         let mut template: FWPM_FILTER_ENUM_TEMPLATE0 = unsafe { std::mem::zeroed() };
         template.providerKey = (&raw const provider_key).cast_mut();
+        template.actionMask = u32::MAX;
         let mut enum_handle: HANDLE = ptr::null_mut();
-        // SAFETY: creates filter enumeration handle scoped to our provider.
+        // SAFETY: creates filter enumeration handle scoped to our provider;
+        // `template` and `provider_key` outlive this call.
         let status = unsafe {
             FwpmFilterCreateEnumHandle0(self.engine, &raw const template, &raw mut enum_handle)
         };
+        if status == FWP_E_PROVIDER_NOT_FOUND {
+            return Ok(Vec::new());
+        }
         if status != 0 {
             return Err(BackendError::Wfp(format!(
                 "FwpmFilterCreateEnumHandle0 failed: 0x{status:08x}"

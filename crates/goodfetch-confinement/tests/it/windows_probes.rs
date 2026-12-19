@@ -1,8 +1,8 @@
-//! Windows AppContainer + filter broker probes (Release, Windows; ADR 0067,
+//! Windows `AppContainer` + filter broker probes (Release, Windows; ADR 0067,
 //! issues 873 and 879): every case of `probes/windows/none.toml`,
 //! `probes/windows/proxy_tcp.toml`, and `probes/windows/direct.toml`, run
 //! through `goodfetch-confinement-probe` unconfined (positive control), then
-//! confined via `plugin-shim` under AppContainer + restricted token + Job
+//! confined via `plugin-shim` under `AppContainer` `LowBox` token + Job
 //! Object + alternate desktop (+ persistent WFP filters for `proxy_tcp` and
 //! `direct`), asserting both the exact error (`EACCES`) and the active
 //! mechanism (`Mechanism::AppContainer`, verified by
@@ -10,6 +10,10 @@
 #![expect(
     clippy::disallowed_methods,
     reason = "these tests start processes and make files outside any async worker"
+)]
+#![expect(
+    clippy::disallowed_types,
+    reason = "probe tests bind a loopback TcpListener outside the engine's transport layer"
 )]
 
 use std::fs;
@@ -27,8 +31,6 @@ use goodfetch_protocol::plugin::{NetworkLevel, PluginManifest};
 use serde_json::json;
 use tempfile::TempDir;
 
-const PROBE: &str = env!("CARGO_BIN_EXE_goodfetch-confinement-probe");
-
 struct Fixture {
     _root: TempDir,
     layout: Layout,
@@ -44,7 +46,7 @@ impl Fixture {
         for folder in [&layout.bundle, &layout.runtime, &layout.instance] {
             fs::create_dir_all(folder).unwrap();
         }
-        fs::copy(PROBE, layout.bundle.join("probe.exe")).unwrap();
+        fs::copy(super::child_probe(), layout.bundle.join("probe.exe")).unwrap();
         for case in &table.path {
             let path = layout.resolve(&case.path);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -83,12 +85,12 @@ impl Fixture {
         self.other_listener.local_addr().unwrap().port()
     }
 
-    fn run_unconfined(&self, probe: Probe) -> Result<Report, String> {
+    fn run_unconfined(probe: Probe) -> Result<Report, String> {
         let request = Request {
             probe,
             parent_pid: Some(std::process::id()),
         };
-        let status = Command::new(PROBE)
+        let status = Command::new(super::child_probe())
             .arg(serde_json::to_string(&request).unwrap())
             .stdin(Stdio::null())
             .status()
@@ -111,7 +113,7 @@ impl Fixture {
             windows_broker: None,
             reduced_confinement: false,
         };
-        let status = Command::new(PROBE)
+        let status = Command::new(super::child_probe())
             .arg(SHIM_COMMAND)
             .env_clear()
             .env(LAUNCH_VARIABLE, serde_json::to_string(&launch).unwrap())
@@ -153,7 +155,7 @@ fn every_windows_probe_at_none_passes_unconfined_then_refuses_under_appcontainer
             operation: case.operation,
             port,
         };
-        let unconfined = fixture.run_unconfined(make());
+        let unconfined = Fixture::run_unconfined(make());
         if unconfined != Ok(Report::Outcome(case.unconfined)) {
             failures.push(format!(
                 "{}: unconfined expected {:?}, got {:?}",
@@ -180,7 +182,7 @@ fn every_windows_probe_at_none_passes_unconfined_then_refuses_under_appcontainer
             access: case.access,
             path: path.clone(),
         };
-        let unconfined = fixture.run_unconfined(make());
+        let unconfined = Fixture::run_unconfined(make());
         if unconfined != Ok(Report::Outcome(case.unconfined)) {
             failures.push(format!(
                 "{}: unconfined expected {:?}, got {:?}",

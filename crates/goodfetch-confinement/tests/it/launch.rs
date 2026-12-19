@@ -22,8 +22,6 @@ use rstest::rstest;
 use serde_json::json;
 use tempfile::TempDir;
 
-const PROBE: &str = env!("CARGO_BIN_EXE_goodfetch-confinement-probe");
-
 /// A Plugin whose entrypoint is a copy of the probe executable, with its
 /// bundle, runtime and private temporary folder under a fresh root.
 struct Plugin {
@@ -44,7 +42,7 @@ impl Plugin {
         for folder in [&layout.bundle, &layout.runtime, &layout.instance] {
             fs::create_dir_all(folder).unwrap();
         }
-        fs::copy(PROBE, layout.bundle.join("probe")).unwrap();
+        fs::copy(super::child_probe(), layout.bundle.join("probe")).unwrap();
         fs::write(layout.bundle.join("index.js"), "probe").unwrap();
         fs::write(root.path().join("elsewhere"), "probe").unwrap();
         let manifest = json!({
@@ -91,7 +89,7 @@ impl Plugin {
             windows_broker: None,
             reduced_confinement: false,
         };
-        let status = Command::new(PROBE)
+        let status = Command::new(super::shim_probe())
             .arg(SHIM_COMMAND)
             .env_clear()
             .env(LAUNCH_VARIABLE, serde_json::to_string(&launch).unwrap())
@@ -112,7 +110,7 @@ impl Plugin {
             mechanism: None,
             sandbox_baseline: false,
         };
-        let status = Command::new(PROBE)
+        let status = Command::new(super::child_probe())
             .arg(serde_json::to_string(&request).unwrap())
             .stdin(Stdio::null())
             .status()

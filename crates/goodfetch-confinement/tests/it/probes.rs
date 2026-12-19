@@ -25,8 +25,6 @@ use rstest::rstest;
 use serde_json::json;
 use tempfile::TempDir;
 
-const PROBE: &str = env!("CARGO_BIN_EXE_goodfetch-confinement-probe");
-
 /// The mechanism a runner declares it must confine with by default, so that
 /// a host that refuses it fails rather than passing on the refusal (ADR
 /// 0067): `landlock`, `pid_namespace` or `mount_namespace`.
@@ -49,7 +47,7 @@ fn run(probe: Probe, confined: Option<Confined<'_>>) -> Result<Report, String> {
         mechanism: confined.and_then(|confined| confined.kind),
         sandbox_baseline: false,
     };
-    let status = Command::new(PROBE)
+    let status = Command::new(super::child_probe())
         .arg(serde_json::to_string(&request).unwrap())
         .stdin(Stdio::null())
         .status()
@@ -182,7 +180,7 @@ fn every_probe_of_sandbox_baseline_gives_positive_control_unconfined_then_refusa
                 mechanism: None,
                 sandbox_baseline: true,
             };
-            let status = Command::new(PROBE)
+            let status = Command::new(super::child_probe())
                 .arg(serde_json::to_string(&request).unwrap())
                 .stdin(Stdio::null())
                 .status()
@@ -234,7 +232,9 @@ fn capability_drop_and_no_new_privs_probe_passes_under_sandbox_baseline() {
         })
         .unwrap();
         let status = Command::new(test_unshare)
-            .args(["--user", "--map-root-user", PROBE, &req])
+            .args(["--user", "--map-root-user"])
+            .arg(super::child_probe())
+            .arg(&req)
             .stdin(Stdio::null())
             .status()
             .unwrap();
@@ -252,7 +252,7 @@ fn capability_drop_and_no_new_privs_probe_passes_under_sandbox_baseline() {
         mechanism: None,
         sandbox_baseline: true,
     };
-    let status = Command::new(PROBE)
+    let status = Command::new(super::child_probe())
         .arg(serde_json::to_string(&request).unwrap())
         .stdin(Stdio::null())
         .status()

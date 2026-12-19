@@ -10,13 +10,7 @@ use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::deploy::{DeployImagePin, DeployTarget, DeployTemplateFile, render};
 
-use crate::common::workspace::{Workspace, finding};
-
-const JSON2TS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../node_modules/.bin/json2ts");
-const DATAMODEL_CODEGEN: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../.venv/bin/datamodel-codegen"
-);
+use crate::common::workspace::{Workspace, finding, node_bin, venv_bin};
 
 fn repo_root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -80,12 +74,14 @@ fn template_change_updates_codegen_docs_site_and_smoke_together() {
     workspace.write(compose_rel, mutated.as_bytes());
 
     // 1. Embedded `init --deploy` pipeline via `xtask codegen`:
+    let json2ts = repo_root().join(node_bin("json2ts"));
+    let datamodel_codegen = repo_root().join(venv_bin("datamodel-codegen"));
     let codegen = workspace.xtask(&[
         "codegen",
         "--json2ts",
-        JSON2TS,
+        json2ts.to_str().unwrap(),
         "--datamodel-codegen",
-        DATAMODEL_CODEGEN,
+        datamodel_codegen.to_str().unwrap(),
     ]);
     assert_eq!(codegen.code, 0, "{}", codegen.stderr);
 

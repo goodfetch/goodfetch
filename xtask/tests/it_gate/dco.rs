@@ -133,7 +133,11 @@ fn a_workspace_another_user_owns_is_read_when_the_environment_trusts_it(
     let workspace = Workspace::from_fixture("empty");
     let base = workspace.commit_all();
     let head = commit(&workspace, &["Add a page", SIGNED]);
-    let mut variables = vec![("GIT_TEST_ASSUME_DIFFERENT_OWNER", std::ffi::OsStr::new("1"))];
+    let mut variables = vec![
+        ("GIT_TEST_ASSUME_DIFFERENT_OWNER", std::ffi::OsStr::new("1")),
+        ("GIT_CONFIG_GLOBAL", std::ffi::OsStr::new("/dev/null")),
+        ("GIT_CONFIG_NOSYSTEM", std::ffi::OsStr::new("1")),
+    ];
     variables.extend(
         trust
             .iter()
@@ -160,7 +164,11 @@ fn a_workspace_another_user_owns_is_refused_when_nothing_trusts_it() {
 
     let outcome = workspace.xtask_with_env(
         &["dco", "--base", &base, "--head", &head],
-        &[("GIT_TEST_ASSUME_DIFFERENT_OWNER", std::ffi::OsStr::new("1"))],
+        &[
+            ("GIT_TEST_ASSUME_DIFFERENT_OWNER", std::ffi::OsStr::new("1")),
+            ("GIT_CONFIG_GLOBAL", std::ffi::OsStr::new("/dev/null")),
+            ("GIT_CONFIG_NOSYSTEM", std::ffi::OsStr::new("1")),
+        ],
     );
 
     assert_ne!(outcome.code, 0);

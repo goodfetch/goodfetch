@@ -6,14 +6,14 @@
 //! Covers: story:1-82, story:1-83, story:1-88, story:1-89, story:1-118
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use rstest::rstest;
 
 use crate::common::github::{GitHub, Request};
-use crate::common::workspace::{Outcome, Workspace, finding};
+use crate::common::workspace::{Outcome, Workspace, finding, node_bin, repo_root};
 use crate::release_assets::product_files;
 
 /// The Node platforms each Product's npm platform packages are named
@@ -1141,8 +1141,10 @@ impl Verdaccio {
     fn start_on(mut pick: impl FnMut() -> u16) -> Self {
         /// How many times a start is tried, each on a port picked again.
         const STARTS: usize = 3;
-        let binary = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../test-support/typescript/node_modules/.bin/verdaccio");
+        let binary = repo_root()
+            .join("test-support")
+            .join("typescript")
+            .join(node_bin("verdaccio"));
         assert!(
             binary.exists(),
             "{} is missing: run `pnpm install` at the repository's root",

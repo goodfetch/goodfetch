@@ -240,12 +240,16 @@ fn check_vitest_workspace(root: &Path) -> Result<Vec<Finding>> {
         .with_context(|| format!("reading {}", config_path.display()))?;
     let mut findings = check_vitest_config(&config_text);
 
-    let vitest_bin = root.join("node_modules/.bin/vitest");
+    let vitest_rel = listing::node_bin("vitest");
+    let vitest_bin = root.join(&vitest_rel);
     if !vitest_bin.is_file() {
         findings.push(Finding::new(
             "vitest-unavailable",
             VITEST_CONFIG,
-            "node_modules/.bin/vitest is missing; run `pnpm install` so `xtask test-tiers` can verify Vitest cost tags",
+            format!(
+                "{} is missing; run `pnpm install` so `xtask test-tiers` can verify Vitest cost tags",
+                vitest_rel.display()
+            ),
         ));
         return Ok(findings);
     }

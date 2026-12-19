@@ -12,24 +12,22 @@ use std::fmt::Write as _;
 use rstest::rstest;
 use serde_json::Value;
 
-use crate::common::workspace::{Finding, Outcome, Workspace, finding, repo_root};
+use crate::common::workspace::{
+    Finding, Outcome, Workspace, finding, node_bin, repo_root, venv_bin,
+};
 use crate::feature_generators::add_shared_type_values;
-
-const JSON2TS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../node_modules/.bin/json2ts");
-const DATAMODEL_CODEGEN: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../.venv/bin/datamodel-codegen"
-);
 
 const CATALOG: &str = "crates/goodfetch-protocol/generated/catalog.json";
 
 pub(crate) fn codegen(workspace: &Workspace) -> Outcome {
+    let json2ts = repo_root().join(node_bin("json2ts"));
+    let datamodel_codegen = repo_root().join(venv_bin("datamodel-codegen"));
     let outcome = workspace.xtask(&[
         "codegen",
         "--json2ts",
-        JSON2TS,
+        json2ts.to_str().unwrap(),
         "--datamodel-codegen",
-        DATAMODEL_CODEGEN,
+        datamodel_codegen.to_str().unwrap(),
     ]);
     assert_eq!(outcome.code, 0, "{}", outcome.stderr);
     outcome
@@ -1493,7 +1491,7 @@ fn each_declared_kind_generates_its_typescript_form_which_type_checks() {
     workspace.link_installed_runners();
 
     let checked = workspace
-        .command(repository.join("node_modules/.bin/tsc"))
+        .command(repository.join(node_bin("tsc")))
         .args(["-p", &format!("{COLLIE_CLIENT}/tsconfig.json")])
         .output()
         .unwrap();
@@ -1509,7 +1507,7 @@ fn each_declared_kind_generates_its_typescript_form_which_type_checks() {
         &format!("{COLLIE_CLIENT}/.oxlintrc.json"),
     );
     let linted = workspace
-        .command(repository.join("node_modules/.bin/oxlint"))
+        .command(repository.join(node_bin("oxlint")))
         .current_dir(workspace.path().join(COLLIE_CLIENT))
         .args([
             "-c",
@@ -1548,7 +1546,7 @@ fn repository() -> &'static std::path::Path {
 fn python_type_check(workspace: &Workspace, checker: &str, args: &[&str]) {
     let repository = repository();
     let ran = workspace
-        .command(repository.join(".venv/bin").join(checker))
+        .command(repository.join(venv_bin(checker)))
         .current_dir(workspace.path().join(PYTHON_CLIENT))
         .args(args)
         .output()
@@ -1597,7 +1595,7 @@ fn each_declared_kind_generates_its_python_form_which_type_checks() {
         );
     }
     workspace.link_installed_runners();
-    let python = workspace.path().join(".venv/bin/python");
+    let python = workspace.path().join(venv_bin("python"));
     let python = python.to_str().unwrap();
 
     python_type_check(&workspace, "pyright", &["--pythonpath", python]);

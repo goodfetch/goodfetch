@@ -2960,6 +2960,7 @@ fn capture_samply_profile(
 fn parse_first_bad_commit(stdout: &str) -> Option<String> {
     stdout.lines().find_map(|line| {
         line.strip_suffix(" is the first bad commit")
+            .or_else(|| line.strip_suffix(" is the first 'bad' commit"))
             .map(|sha| sha.trim().to_owned())
             .filter(|sha| sha.len() >= 7 && sha.chars().all(|c| c.is_ascii_hexdigit()))
     })
@@ -3881,5 +3882,33 @@ mod tests {
         assert_eq!(failed.outcome, TriageOutcome::BisectUnavailable);
         assert_eq!(failed.passed, 0);
         assert_eq!(failed.failed, 3);
+    }
+
+    #[test]
+    fn parse_first_bad_commit_accepts_unquoted_and_git_2_55_single_quoted_output() {
+        let legacy = "Bisecting: 0 revisions left to test after this (roughly 0 steps)\n\
+                      0123456789abcdef0123456789abcdef01234567 is the first bad commit\n\
+                      commit 0123456789abcdef0123456789abcdef01234567\n";
+        assert_eq!(
+            super::parse_first_bad_commit(legacy).as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
+
+        let git_2_55 = "Bisecting: 0 revisions left to test after this (roughly 0 steps)\n\
+                        fedcba9876543210fedcba9876543210fedcba98 is the first 'bad' commit\n\
+                        commit fedcba9876543210fedcba9876543210fedcba98\n";
+        assert_eq!(
+            super::parse_first_bad_commit(git_2_55).as_deref(),
+            Some("fedcba9876543210fedcba9876543210fedcba98")
+        );
+
+        assert_eq!(
+            super::parse_first_bad_commit("not-a-sha is the first 'bad' commit\n"),
+            None
+        );
+        assert_eq!(
+            super::parse_first_bad_commit("abc123 is the first bad commit\n"),
+            None
+        );
     }
 }

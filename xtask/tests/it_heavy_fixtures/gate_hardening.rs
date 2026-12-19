@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::common::helpers::{commit_all, repository, value};
-use crate::common::workspace::{Outcome, Workspace};
+use crate::common::workspace::{Outcome, Workspace, node_bin};
 use crate::gate::{gated_repository, write_signed_record};
 
 const NOW: &str = "1800000000";
@@ -2206,7 +2206,20 @@ fn docs_site_axe_record_fails_closed_on_observe_waived_and_bare_pass() {
 pub(crate) fn install_empty_js_listing_stubs(workspace: &Workspace) {
     workspace.write(".gitignore", b"node_modules/\n");
     commit_all(workspace, "Ignore node_modules for runner listing stubs");
-    workspace.write("node_modules/.bin/vitest", b"#!/bin/sh\nprintf '[]\\n'\n");
+    let vitest_bin = node_bin("vitest");
+    let playwright_bin = node_bin("playwright");
+    let (vitest_stub, playwright_stub): (&[u8], &[u8]) = if cfg!(windows) {
+        (
+            b"@echo off\r\necho []\r\n",
+            b"@echo off\r\necho {\"config\":{\"rootDir\":\".\"},\"suites\":[]}\r\n",
+        )
+    } else {
+        (
+            b"#!/bin/sh\nprintf '[]\\n'\n",
+            b"#!/bin/sh\nprintf '{\"config\":{\"rootDir\":\".\"},\"suites\":[]}\\n'\n",
+        )
+    };
+    workspace.write(vitest_bin.to_str().unwrap(), vitest_stub);
     workspace.write(
         "node_modules/vitest/package.json",
         br#"{"name":"vitest","type":"module","exports":{"./node":"./node.mjs"}}"#,
@@ -2215,14 +2228,11 @@ pub(crate) fn install_empty_js_listing_stubs(workspace: &Workspace) {
         "node_modules/vitest/node.mjs",
         b"export function parseCLI() { return { filter: [], options: {} }; }\nexport async function createVitest() { return { collect: async () => ({ testModules: [], unhandledErrors: [] }), close: async () => {} }; }\n",
     );
-    workspace.write(
-        "node_modules/.bin/playwright",
-        b"#!/bin/sh\nprintf '{\"config\":{\"rootDir\":\".\"},\"suites\":[]}\\n'\n",
-    );
+    workspace.write(playwright_bin.to_str().unwrap(), playwright_stub);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        for bin in ["node_modules/.bin/vitest", "node_modules/.bin/playwright"] {
+        for bin in [&vitest_bin, &playwright_bin] {
             let p = workspace.path().join(bin);
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         }

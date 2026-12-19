@@ -10,7 +10,7 @@ use rstest::rstest;
 use serde_json::Value;
 
 use crate::common::github::GitHub;
-use crate::common::workspace::{Outcome, Workspace, finding};
+use crate::common::workspace::{Outcome, Workspace, finding, node_bin, venv_bin};
 
 const ISSUE: &str = "/repos/goodfetch/goodfetch/issues/1601";
 
@@ -231,7 +231,7 @@ fn selected(workspace: &Workspace, runner: &str, exclusions: &[String]) -> Vec<S
                 .collect()
         }
         "vitest" => {
-            let program = root.join("node_modules/.bin/vitest");
+            let program = root.join(node_bin("vitest"));
             let listing = run(
                 workspace,
                 program.to_str().unwrap(),
@@ -247,7 +247,7 @@ fn selected(workspace: &Workspace, runner: &str, exclusions: &[String]) -> Vec<S
                 .collect()
         }
         "playwright" => {
-            let program = root.join("node_modules/.bin/playwright");
+            let program = root.join(node_bin("playwright"));
             let listing = run(
                 workspace,
                 program.to_str().unwrap(),
@@ -265,7 +265,7 @@ fn selected(workspace: &Workspace, runner: &str, exclusions: &[String]) -> Vec<S
                 .collect()
         }
         "pytest" => {
-            let program = root.join(".venv/bin/pytest");
+            let program = root.join(venv_bin("pytest"));
             let listing = run(
                 workspace,
                 program.to_str().unwrap(),

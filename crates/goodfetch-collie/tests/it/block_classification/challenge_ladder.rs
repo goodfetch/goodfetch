@@ -180,16 +180,19 @@ fn challenge_timeout_bounds_the_ladder_without_expiring_navigation_timeout() {
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     let cache = browser_cache(&env).unwrap();
 
-    // 1. `timeout.navigation` (500 ms) and per-call `timeout` (500 ms) are
-    // strictly shorter than `timeout.challenge_wait` (1200 ms): once the page
-    // is warm, the ladder completes its timed wait and raises
-    // `challenge_unsolved` (not `deadline_exceeded` on `timeout.navigation`).
+    // 1. Keep Run-level `timeout.navigation` generous (15 s) so cold browser
+    // launch and `run.new_page` (`page_open_deadline`) do not race a 500 ms
+    // deadline on slower runners, then pass per-call `timeout` (500 ms, which
+    // overrides `timeout.navigation` for `page.goto`) strictly shorter than
+    // `timeout.challenge_wait` (1200 ms): once the page is warm, the ladder
+    // completes its timed wait and raises `challenge_unsolved` (not
+    // `deadline_exceeded` on `timeout.navigation`).
     let nav_short = Map::from_iter([
         ("egress".to_owned(), json!({ "offline": true })),
         (
             "timeout".to_owned(),
             json!({
-                "navigation": 500,
+                "navigation": 15_000,
                 "challenge_wait": 1_200,
                 "challenge": 5_000,
             }),

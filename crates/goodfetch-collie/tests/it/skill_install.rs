@@ -69,10 +69,16 @@ fn skill_install_writes_the_hosts_skills_folder(
     #[case] folder: &str,
 ) {
     let env = TestEnv::new();
+    // On Unix (notably macOS `/var` -> `/private/var`), `--project` resolves
+    // through `std::env::current_dir()`, which canonicalizes symlinks in the
+    // working directory, whereas `--user` reads `HOME` directly.
+    let base = if cfg!(unix) && scope == "--project" {
+        std::fs::canonicalize(env.folder()).unwrap()
+    } else {
+        env.folder().to_path_buf()
+    };
     // One name at a time, as a path with the platform's separator.
-    let folder = folder
-        .split('/')
-        .fold(env.folder().to_path_buf(), |path, name| path.join(name));
+    let folder = folder.split('/').fold(base, |path, name| path.join(name));
 
     let checked = cli(&env, COLLIE)
         .args(["skill", "install", "--for", host, scope, "--json"])

@@ -21,6 +21,7 @@ use goodfetch_collie::settings::{Settings, network};
 use goodfetch_collie::testing::{TestEngine, TestEngineOptions};
 use goodfetch_collie::{Collie, ConnectOptions, EngineChoice, EngineKind, ErrorCode};
 use goodfetch_conformance::{ClientCaseRun, RustMode};
+use goodfetch_engine::browser_cache::{BrowserChoice, BrowserSource, Platform, browser_source};
 use goodfetch_protocol::run::Lifecycle;
 use goodfetch_protocol::secrets::KEY_REFERENCE_IN_FILE;
 use goodfetch_test_support::{
@@ -254,14 +255,33 @@ fn with_no_browser_installed_the_first_page_fails_offline_naming_browser_install
         failure.expect("the first page fails")
     });
 
-    assert_eq!(
-        (failure.code(), failure.fix()),
-        (
-            ErrorCode::ARTIFACT_UNAVAILABLE_OFFLINE,
-            Some(
-                "Run `goodfetch-collie browser install` beforehand where the Browser cache is writable, or lift `egress.offline` where it was set"
+    if matches!(
+        browser_source(
+            Platform::current(),
+            &BrowserChoice::Default,
+            &BTreeMap::new()
+        ),
+        BrowserSource::Installed { .. }
+    ) {
+        assert_eq!(
+            (failure.code(), failure.fix()),
+            (
+                ErrorCode::BROWSER_NOT_INSTALLED,
+                Some(
+                    "Install the distribution's Chromium package, or name a browser by its path; Collie runs Chrome for Testing where it has a build"
+                )
             )
-        )
-    );
+        );
+    } else {
+        assert_eq!(
+            (failure.code(), failure.fix()),
+            (
+                ErrorCode::ARTIFACT_UNAVAILABLE_OFFLINE,
+                Some(
+                    "Run `goodfetch-collie browser install` beforehand where the Browser cache is writable, or lift `egress.offline` where it was set"
+                )
+            )
+        );
+    }
     assert_eq!(tree(&cache), BTreeMap::new());
 }

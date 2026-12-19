@@ -7,6 +7,9 @@
     reason = "the test reads the bug-report file `doctor` wrote, outside any async worker"
 )]
 
+use std::collections::BTreeMap;
+
+use goodfetch_engine::browser_cache::{BrowserChoice, BrowserSource, Platform, browser_source};
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::doctor::{BugReportFile, DoctorReport, FindingId, FindingStatus};
 use goodfetch_protocol::home::BUG_REPORT;
@@ -68,8 +71,42 @@ fn doctor_exits_0_and_prints_a_fix_for_each_failing_finding() {
             vec![],
         )
     );
-    assert_cli_snapshot!("doctor_json", checked.output);
-    assert_cli_snapshot!("doctor_human", human);
+    if matches!(
+        browser_source(
+            Platform::current(),
+            &BrowserChoice::Default,
+            &BTreeMap::new()
+        ),
+        BrowserSource::Installed { .. }
+    ) {
+        let browsers = report
+            .findings
+            .iter()
+            .find(|finding| finding.id == FindingId::Browsers)
+            .expect("browsers finding present");
+        assert_eq!(
+            (
+                browsers.status,
+                browsers.message.as_str(),
+                browsers.fix.as_deref()
+            ),
+            (
+                FindingStatus::Failing,
+                "No installed browser is where Runs launch one on this platform",
+                Some("Install the distribution's Chromium"),
+            )
+        );
+        assert!(
+            human.stdout.contains(
+                "failing browsers: No installed browser is where Runs launch one on this platform\n  fix: Install the distribution's Chromium\n"
+            ),
+            "unexpected human doctor output: {human}"
+        );
+        assert!(human.stderr.is_empty(), "unexpected doctor stderr: {human}");
+    } else {
+        assert_cli_snapshot!("doctor_json", checked.output);
+        assert_cli_snapshot!("doctor_human", human);
+    }
 }
 
 /// The build a Run launches, laid out in the home's Browser cache, makes

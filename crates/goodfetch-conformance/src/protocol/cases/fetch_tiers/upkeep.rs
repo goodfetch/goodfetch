@@ -526,6 +526,7 @@ pub(super) fn domain_erasure(
         return Ok(());
     };
     let canary = planted.value;
+    connection.hide_secret(&canary);
     let domain_path = format!("/cached?erase={canary}");
     let sub_path = format!("/cart?erase={canary}");
     let run_domain = "conformance-cache-erase-domain";

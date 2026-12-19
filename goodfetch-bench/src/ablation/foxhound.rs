@@ -3,8 +3,9 @@
 //! (`Linked` in-process and `Attached` engine JSON-RPC; spec #4143, #4170).
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -20,6 +21,7 @@ use goodfetch_engine::transport::{self, Network};
 use goodfetch_engine::{Channel, Dependencies, Engine, Identity};
 use goodfetch_protocol::catalog::{PROTOCOL_VERSION, Product};
 use goodfetch_protocol::connection::ProductVersion;
+use goodfetch_protocol::settings::BROWSERS_PATH_VARIABLE;
 use goodfetch_test_support::{CountingVfs, peak_resident_bytes, private_resident_bytes_of};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -585,6 +587,14 @@ fn build_foxhound_engine(label: &str, metrics: Metrics) -> Result<Engine, MicroE
         })
 }
 
+/// Returns an isolated empty browser cache path under `home_dir` for
+/// HTTP-only Foxhound ablation runs (`fetch.tier = "http"`) so
+/// `BrowserSource::Installed` hosts (Linux arm64 / musl) never probe
+/// `/usr/bin/chromium` and fire `ForcedWallTest::Probe`.
+fn no_browser_path(home_dir: &Path) -> PathBuf {
+    home_dir.join("no-browser")
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "uses deterministic seeded Entropy for repeatable Foxhound ablation benchmark runs (ADR 0059)"
@@ -594,10 +604,16 @@ fn foxhound_dependencies(
     vfs_name: Option<String>,
     work: CountedWork,
 ) -> Dependencies {
+    let browsers_path = no_browser_path(home_dir);
+    let mut environment = BTreeMap::new();
+    environment.insert(
+        OsString::from(BROWSERS_PATH_VARIABLE),
+        browsers_path.as_os_str().to_os_string(),
+    );
     Dependencies {
-        environment: BTreeMap::new(),
+        environment,
         keychain: goodfetch_engine::secrets::Keychain::absent(),
-        home: Home::new(home_dir.to_owned()),
+        home: Home::new(home_dir.to_owned()).with_browsers_path(Some(browsers_path)),
         clock: Clock::system(),
         entropy: Entropy::seeded(4170),
         blocking: BlockingPolicy::Threads,
@@ -661,6 +677,7 @@ fn run_crawl_over_attached_engine(
     label: &str,
 ) -> Result<(u64, AttachedEngineTelemetry), MicroError> {
     let telemetry_path = home_dir.join("attached-engine-telemetry.json");
+    let browsers_path = no_browser_path(home_dir);
     let mut child = Command::new(attached_engine_bin)
         .args([
             "__ablation-attached-engine",
@@ -671,6 +688,7 @@ fn run_crawl_over_attached_engine(
             "--telemetry-out",
             &telemetry_path.display().to_string(),
         ])
+        .env(BROWSERS_PATH_VARIABLE, &browsers_path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -821,4 +839,25 @@ where
         .or_else(|| report["counts"]["succeeded"].as_u64())
         .unwrap_or(1);
     Ok(succeeded)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+
+    use super::*;
+
+    #[test]
+    fn foxhound_ablation_deps_isolate_browsers_path_to_empty_no_browser_dir() {
+        let home = TempDir::new().expect("temp home");
+        let work = Metrics::default().counted_work().clone();
+        let expected = home.path().join("no-browser");
+
+        let deps = foxhound_dependencies(home.path(), None, work);
+        assert_eq!(deps.home.browsers_path(), Some(expected.as_path()));
+        assert_eq!(
+            deps.environment.get(OsStr::new(BROWSERS_PATH_VARIABLE)),
+            Some(&expected.as_os_str().to_os_string())
+        );
+    }
 }

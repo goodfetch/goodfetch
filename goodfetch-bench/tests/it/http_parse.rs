@@ -232,7 +232,7 @@ fn live_veth_mtu_1500_ifb_netem_shaping_shared_dns_and_clean_drop_teardown() {
         program.to_owned()
     };
 
-    let run_priv = |program: &str, args: &[&str]| -> String {
+    let run_priv_output = |program: &str, args: &[&str]| -> std::process::Output {
         let resolved_program = resolve_tool(program);
         let mut cmd = match &caps.privilege {
             NetAdminPrivilege::SudoNonInteractive => {
@@ -244,10 +244,13 @@ fn live_veth_mtu_1500_ifb_netem_shaping_shared_dns_and_clean_drop_teardown() {
                 Command::new(&resolved_program)
             }
         };
-        let out = cmd
-            .args(args)
+        cmd.args(args)
             .output()
-            .unwrap_or_else(|e| panic!("running `{program} {}`: {e}", args.join(" ")));
+            .unwrap_or_else(|e| panic!("running `{program} {}`: {e}", args.join(" ")))
+    };
+
+    let run_priv = |program: &str, args: &[&str]| -> String {
+        let out = run_priv_output(program, args);
         assert!(
             out.status.success(),
             "`{program} {}` failed ({}): {}",
@@ -256,6 +259,16 @@ fn live_veth_mtu_1500_ifb_netem_shaping_shared_dns_and_clean_drop_teardown() {
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    let parse_mtu = |link_info: &str| -> Option<u16> {
+        let mut tokens = link_info.split_whitespace();
+        while let Some(tok) = tokens.next() {
+            if tok == "mtu" {
+                return tokens.next()?.parse().ok();
+            }
+        }
+        None
     };
 
     // Start Proving ground over symmetric veth (MTU 1500) + IFB tc netem with rtt-20
@@ -284,18 +297,27 @@ fn live_veth_mtu_1500_ifb_netem_shaping_shared_dns_and_clean_drop_teardown() {
     assert_eq!(pg.address().ip(), IpAddr::V4(topo.peer_ip));
 
     // 1. Verify live kernel MTU == 1500 on host veth, peer veth (inside netns), and IFB.
-    let host_mtu = std::fs::read_to_string(format!("/sys/class/net/{}/mtu", topo.host_veth))
-        .expect("read host veth mtu");
-    assert_eq!(host_mtu.trim(), "1500");
-    let ifb_mtu = std::fs::read_to_string(format!("/sys/class/net/{}/mtu", topo.ifb_device))
-        .expect("read ifb mtu");
-    assert_eq!(ifb_mtu.trim(), "1500");
+    //    Query netlink (`ip -o link show dev <dev>`) rather than `/sys/class/net/<dev>/mtu`,
+    //    which still reflects the root netns sysfs inside `nsenter --net=...` / `unshare --net`.
+    let host_link_info = run_priv("ip", &["-o", "link", "show", "dev", &topo.host_veth]);
+    assert_eq!(
+        parse_mtu(&host_link_info),
+        Some(ETHERNET_MTU),
+        "host veth must have mtu 1500: {host_link_info}"
+    );
+    let ifb_link_info = run_priv("ip", &["-o", "link", "show", "dev", &topo.ifb_device]);
+    assert_eq!(
+        parse_mtu(&ifb_link_info),
+        Some(ETHERNET_MTU),
+        "IFB device must have mtu 1500: {ifb_link_info}"
+    );
     let peer_link_info = run_priv(
         "ip",
         &["-n", &topo.netns, "link", "show", "dev", &topo.peer_veth],
     );
-    assert!(
-        peer_link_info.contains("mtu 1500"),
+    assert_eq!(
+        parse_mtu(&peer_link_info),
+        Some(ETHERNET_MTU),
         "peer veth must have mtu 1500: {peer_link_info}"
     );
 
@@ -402,13 +424,17 @@ fn live_veth_mtu_1500_ifb_netem_shaping_shared_dns_and_clean_drop_teardown() {
     let netns = topo.netns;
     drop(pg);
 
+    let host_after = run_priv_output("ip", &["-o", "link", "show", "dev", &host_veth]);
     assert!(
-        !Path::new(&format!("/sys/class/net/{host_veth}")).exists(),
-        "host veth `{host_veth}` must be removed on Drop"
+        !host_after.status.success(),
+        "host veth `{host_veth}` must be removed on Drop, still present: {}",
+        String::from_utf8_lossy(&host_after.stdout)
     );
+    let ifb_after = run_priv_output("ip", &["-o", "link", "show", "dev", &ifb_device]);
     assert!(
-        !Path::new(&format!("/sys/class/net/{ifb_device}")).exists(),
-        "IFB device `{ifb_device}` must be removed on Drop"
+        !ifb_after.status.success(),
+        "IFB device `{ifb_device}` must be removed on Drop, still present: {}",
+        String::from_utf8_lossy(&ifb_after.stdout)
     );
     let netns_list = run_priv("ip", &["netns", "list"]);
     assert!(

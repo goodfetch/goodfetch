@@ -30,7 +30,9 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension as _};
 #[cfg(unix)]
 use std::collections::BTreeSet;
 #[cfg(unix)]
-use std::net::{SocketAddr, TcpListener};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+#[cfg(unix)]
+use tokio::net::TcpSocket;
 
 #[cfg(unix)]
 use goodfetch_test_client::Attached;
@@ -284,7 +286,7 @@ fn crawled(engine: &mut Attached, params: &Value) -> Value {
 }
 
 /// The refused case's address stays refused for as long as its Proving
-/// ground runs: no other program on the machine can listen there, as one
+/// ground runs: no other program on the machine can take its port, as one
 /// could on a port bound and let go before the engine connects.
 #[cfg(unix)]
 #[test]
@@ -293,11 +295,34 @@ fn no_other_program_can_take_the_refused_cases_address() {
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     let refused = refused_address(&proving_ground);
 
-    let other = TcpListener::bind(refused);
+    // A raw TCP socket without `SO_REUSEADDR` proves the kernel holds the port
+    // reserved on every Unix (including macOS/BSD, where `TcpListener::bind`
+    // sets `SO_REUSEADDR=1`, which BSD permits over an established 4-tuple).
+    let socket = match refused {
+        SocketAddr::V4(_) => TcpSocket::new_v4(),
+        SocketAddr::V6(_) => TcpSocket::new_v6(),
+    }
+    .unwrap();
+    assert_eq!(
+        socket.bind(refused).map_err(|error| error.kind()),
+        Err(std::io::ErrorKind::AddrInUse)
+    );
+
+    // On Linux, `Down::hold`'s non-reusing socket also blocks `SO_REUSEADDR=1`
+    // listeners (`std::net::TcpListener::bind`).
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        TcpListener::bind(refused)
+            .map(|_| ())
+            .map_err(|error| error.kind()),
+        Err(std::io::ErrorKind::AddrInUse)
+    );
 
     assert_eq!(
-        other.map(|_| ()).map_err(|error| error.kind()),
-        Err(std::io::ErrorKind::AddrInUse)
+        TcpStream::connect(refused)
+            .map(|_| ())
+            .map_err(|error| error.kind()),
+        Err(std::io::ErrorKind::ConnectionRefused)
     );
 }
 

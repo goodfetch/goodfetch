@@ -32,8 +32,8 @@ use goodfetch_protocol::foxhound::continuous::{
     SITEMAP_NEWS_DEFAULT_MAX_MS, SITEMAP_NEWS_DEFAULT_MIN_MS,
 };
 use goodfetch_protocol::foxhound::fetch::{
-    DEFAULT_KEPT_RESPONSES_MAX_SIZE, FETCH_KEPT_RESPONSES_MAX_SIZE, FETCH_KEPT_RESPONSES_URLS,
-    FetchTier, KeptResponseUrl,
+    DEFAULT_KEPT_RESPONSES_MAX_SIZE, FETCH_BACKEND, FETCH_KEPT_RESPONSES_MAX_SIZE,
+    FETCH_KEPT_RESPONSES_URLS, FetchTier, KeptResponseUrl,
 };
 use goodfetch_protocol::foxhound::session_pool::ServingSession;
 use goodfetch_protocol::page::SessionId;
@@ -86,6 +86,21 @@ pub(super) fn kept_responses_for_run(
         })
 }
 
+/// Whether the one-shot consent wall probe must be skipped for this Run
+/// without probing or launching a browser (ADR 0048; issue 1638): true when
+/// `fetch.strict_http` forbids browser work, `consent_handling` is `off`, a
+/// custom `fetch.backend` handles HTTP fetches, or the Run is replaying a
+/// WARC recording.
+fn skip_forced_wall_test(settings: &Resolved, replaying: bool) -> bool {
+    FetchTiers::strict_http(settings)
+        || settings.get::<&str>(&CONSENT_HANDLING) == "off"
+        || settings
+            .value(&FETCH_BACKEND)
+            .as_str()
+            .is_some_and(|name| !name.is_empty())
+        || replaying
+}
+
 /// How forced non-browser tiers run their one-shot consent wall probe for
 /// this Run, decided once at startup without downloading a browser (ADR 0048;
 /// issue 1638).
@@ -95,7 +110,7 @@ pub(super) async fn forced_wall_test(
     run: &CrawlRun,
     context: &CallContext,
 ) -> ForcedWallTest {
-    if FetchTiers::strict_http(settings) || settings.get::<&str>(&CONSENT_HANDLING) == "off" {
+    if skip_forced_wall_test(settings, run.is_replaying()) {
         ForcedWallTest::Off
     } else if run.browser_available(tiers, context).await {
         ForcedWallTest::Probe
@@ -692,4 +707,58 @@ pub(super) struct ServedArgs<'a> {
     pub(super) second_copies: &'a SecondCopies,
     pub(super) settings: PoolSettings,
     pub(super) permits_after_hooks: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use goodfetch_engine::settings::{Layers, Resolved, Values, resolve};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::settings::SettingsLayer;
+    use serde_json::{Value, json};
+
+    use super::skip_forced_wall_test;
+
+    fn resolved_run(run_settings: &Value) -> Resolved {
+        let layers = Layers {
+            run: Values::read(
+                SettingsLayer::Run,
+                run_settings.as_object().unwrap(),
+                Product::Foxhound,
+            )
+            .unwrap(),
+            ..Layers::default()
+        };
+        resolve(&layers, Product::Foxhound, Product::Foxhound).unwrap()
+    }
+
+    #[test]
+    fn forced_wall_test_is_skipped_for_custom_fetch_backend_and_replay() {
+        let defaults = resolved_run(&json!({}));
+        assert!(
+            !skip_forced_wall_test(&defaults, false),
+            "default non-replaying Run allows forced wall test"
+        );
+        assert!(
+            skip_forced_wall_test(&defaults, true),
+            "replaying Run must skip forced wall test without launching a browser"
+        );
+
+        let custom_backend = resolved_run(&json!({
+            "fetch": { "backend": "own-http" },
+        }));
+        assert!(
+            skip_forced_wall_test(&custom_backend, false),
+            "custom fetch.backend must skip forced wall test without launching a browser"
+        );
+
+        let strict_http = resolved_run(&json!({
+            "fetch": { "strict_http": true },
+        }));
+        assert!(skip_forced_wall_test(&strict_http, false));
+
+        let consent_off = resolved_run(&json!({
+            "consent": { "handling": "off" },
+        }));
+        assert!(skip_forced_wall_test(&consent_off, false));
+    }
 }

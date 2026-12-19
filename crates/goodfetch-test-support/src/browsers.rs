@@ -144,27 +144,24 @@ pub(crate) fn distribution_chromium_executable() -> Option<PathBuf> {
 
 /// Where a Linux host keeps `ldd`, which names its C library (mirrors
 /// `goodfetch-engine/src/browser_cache/platform.rs`).
-#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "musl"))]
+#[cfg(all(target_os = "linux", target_env = "musl"))]
 const LDD: &str = "/usr/bin/ldd";
 
 /// Maximum bytes of `/usr/bin/ldd` read to detect glibc vs musl.
-#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "musl"))]
+#[cfg(all(target_os = "linux", target_env = "musl"))]
 const LDD_READ_LIMIT: u64 = 64 * 1024;
 
 /// Whether `/usr/bin/ldd`'s contents identify a glibc Linux host rather than
 /// a musl host (mirrors `goodfetch-engine/src/browser_cache/platform.rs`'s
 /// `linux_os`).
-#[cfg(any(
-    all(target_os = "linux", target_arch = "x86_64", target_env = "musl"),
-    test
-))]
+#[cfg(any(all(target_os = "linux", target_env = "musl"), test))]
 fn linux_host_is_glibc_from_ldd(ldd: Option<&[u8]>) -> bool {
     let names =
         |word: &[u8]| ldd.is_some_and(|text| text.windows(word.len()).any(|window| window == word));
     names(b"GNU C Library") && !names(b"musl")
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "musl"))]
+#[cfg(all(target_os = "linux", target_env = "musl"))]
 fn host_ldd() -> Option<Vec<u8>> {
     use std::io::Read as _;
 
@@ -177,11 +174,11 @@ fn host_ldd() -> Option<Vec<u8>> {
     Some(text)
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "musl"))]
+#[cfg(all(target_os = "linux", target_env = "musl"))]
 static MUSL_HOST_IS_GLIBC: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| linux_host_is_glibc_from_ldd(host_ldd().as_deref()));
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(target_os = "linux")]
 fn linux_host_is_glibc() -> bool {
     #[cfg(target_env = "musl")]
     {
@@ -195,6 +192,11 @@ fn linux_host_is_glibc() -> bool {
     {
         false
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+const fn linux_host_is_glibc() -> bool {
+    false
 }
 
 /// Chrome for Testing platform folder on `x86_64` Linux given the host's C
@@ -311,6 +313,9 @@ pub fn chrome_for_testing(cache: &Path) -> PathBuf {
     if cfg!(target_os = "linux") {
         return files.join("chrome-linux64").join("chrome");
     }
+    if cfg!(target_os = "windows") {
+        return files.join("chrome-win64").join("chrome.exe");
+    }
     let platform = if cfg!(target_arch = "aarch64") {
         "chrome-mac-arm64"
     } else {
@@ -369,6 +374,9 @@ pub fn chrome_for_testing_dumping_dom(
         "--use-mock-keychain",
         "--ignore-certificate-errors",
     ]);
+    // Chrome 159 crbug.com/510716234: skip macOS shutdown_watchdog_mac.cc teardown crash.
+    #[cfg(target_os = "macos")]
+    command.arg("--test-type");
     command.args(switches);
     command.arg(format!(
         "--user-data-dir={}",
@@ -476,11 +484,14 @@ pub fn reported_debugging_port(profile: &Path) -> u16 {
 /// The executable of the headless shell in the Browser cache at `cache`,
 /// which [`browser_cache_with_headless_shell`] lays out.
 pub fn chrome_headless_shell(cache: &Path) -> PathBuf {
+    let files = entry(cache, CHROME_HEADLESS_SHELL).join("files");
+    if cfg!(target_os = "windows") {
+        return files
+            .join("chrome-headless-shell-win64")
+            .join("chrome-headless-shell.exe");
+    }
     let platform = shell_platform_folder().unwrap_or_default();
-    entry(cache, CHROME_HEADLESS_SHELL)
-        .join("files")
-        .join(platform)
-        .join(CHROME_HEADLESS_SHELL)
+    files.join(platform).join(CHROME_HEADLESS_SHELL)
 }
 
 /// The executable a test starts headless itself from the Browser cache at
@@ -659,27 +670,26 @@ fn lay_out_entry(
     Ok(())
 }
 
+/// Lightpanda release executable for a given target OS, architecture, and
+/// whether a Linux host provides glibc (covering static musl binaries running
+/// on glibc hosts as well as native gnu builds).
+fn lightpanda_asset_for(os: &str, arch: &str, linux_glibc: bool) -> Option<&'static str> {
+    match (os, arch) {
+        ("macos", "aarch64") => Some("lightpanda-aarch64-macos"),
+        ("macos", "x86_64") => Some("lightpanda-x86_64-macos"),
+        ("linux", "x86_64") if linux_glibc => Some("lightpanda-x86_64-linux"),
+        ("linux", "aarch64") if linux_glibc => Some("lightpanda-aarch64-linux"),
+        _ => None,
+    }
+}
+
 /// The name of Lightpanda's release executable for this platform.
 fn lightpanda_asset() -> Option<&'static str> {
-    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        Some("lightpanda-aarch64-macos")
-    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-        Some("lightpanda-x86_64-macos")
-    } else if cfg!(all(
-        target_os = "linux",
-        target_env = "gnu",
-        target_arch = "x86_64"
-    )) {
-        Some("lightpanda-x86_64-linux")
-    } else if cfg!(all(
-        target_os = "linux",
-        target_env = "gnu",
-        target_arch = "aarch64"
-    )) {
-        Some("lightpanda-aarch64-linux")
-    } else {
-        None
-    }
+    lightpanda_asset_for(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        cfg!(target_env = "gnu") || linux_host_is_glibc(),
+    )
 }
 
 /// The tests' copy of the Lightpanda build Foxhound pins for this

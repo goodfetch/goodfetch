@@ -31,7 +31,7 @@ use self::resp::{probe_cluster_info, probe_sentinel_master};
 use crate::container::{
     ContainerStartFailure, ContainerState, MAX_CONTAINER_BIND_ATTEMPTS, container_engine,
     container_logs, container_state, detached_run_args, force_remove_container,
-    is_bind_conflict_text, retry_on_bind_conflict,
+    is_bind_conflict_text, offline_detached_run_args, retry_on_bind_conflict,
 };
 use crate::env::TestEnv;
 
@@ -123,13 +123,11 @@ fn classify_wait_outcome(label: &str, outcome: WaitOutcome) -> Result<(), Contai
 
 #[cfg(target_os = "linux")]
 fn valkey_unix_run_args(folder: &Path, image: &str) -> Vec<String> {
-    let mut args: Vec<String> = detached_run_args(false)
+    let mut args: Vec<String> = offline_detached_run_args(false)
         .into_iter()
         .map(str::to_owned)
         .collect();
     args.extend([
-        "--network".to_owned(),
-        "none".to_owned(),
         "--user".to_owned(),
         "0:0".to_owned(),
         "--entrypoint".to_owned(),
@@ -307,6 +305,17 @@ enum ValkeyEndpoint {
     Tcp(SocketAddr),
 }
 
+/// Creates a short temporary folder under `/tmp` for Valkey's Unix socket so
+/// the socket path stays well below macOS's 104-byte (`SUN_LEN`) and Linux's
+/// 108-byte limits even when `$TMPDIR` + test name is long (for example
+/// `/var/folders/...` on macOS).
+fn short_unix_socket_dir() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("gf-vk-")
+        .tempdir_in("/tmp")
+        .expect("a short Unix socket folder under /tmp is made")
+}
+
 /// A Valkey server (container on Linux, Homebrew process on macOS), until
 /// the value drops.
 pub struct Valkey {
@@ -317,19 +326,24 @@ pub struct Valkey {
     #[cfg(target_os = "macos")]
     child: Option<std::process::Child>,
     endpoint: ValkeyEndpoint,
+    /// Short `/tmp` folder holding the Unix socket; dropped after `Drop::drop`
+    /// stops the container or process.
+    _socket_dir: Option<tempfile::TempDir>,
 }
 
 impl Valkey {
-    /// Starts a server whose socket is in `env`'s folder.
+    /// Starts a server listening on a Unix socket in a short `/tmp` folder
+    /// (staying within macOS's 104-byte `SUN_LEN` limit) that is removed when
+    /// the [`Valkey`] value drops.
     ///
     /// # Panics
     ///
     /// If no container engine or Homebrew `valkey-server` answers, the image
     /// is missing, or the server does not listen within its deadline.
     #[must_use]
-    pub fn start(env: &TestEnv) -> Self {
-        let folder = env.folder().join("valkey");
-        std::fs::create_dir_all(&folder).expect("the socket's folder is made");
+    pub fn start(_env: &TestEnv) -> Self {
+        let socket_dir = short_unix_socket_dir();
+        let folder = socket_dir.path();
 
         #[cfg(target_os = "linux")]
         let valkey = {
@@ -339,22 +353,24 @@ impl Valkey {
             // socket in a folder the test's user owns, under rootless Podman
             // and Docker alike; the socket is open to every user of the host,
             // as the folder is the test's own.
-            let mut permissions = std::fs::metadata(&folder)
+            let mut permissions = std::fs::metadata(folder)
                 .expect("the socket's folder exists")
                 .permissions();
             std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o777);
-            std::fs::set_permissions(&folder, permissions).expect("the socket's folder opens");
-            let args = valkey_unix_run_args(&folder, &image);
+            std::fs::set_permissions(folder, permissions).expect("the socket's folder opens");
+            let args = valkey_unix_run_args(folder, &image);
             let output = run(Command::new(engine).args(&args));
             assert!(
                 output.status.success(),
                 "{engine} cannot start {image}: {}; `ci/valkey/fetch.sh` pulls it",
                 String::from_utf8_lossy(&output.stderr).trim()
             );
+            let socket = folder.join("valkey.sock");
             Self {
                 engine,
                 container: String::from_utf8_lossy(&output.stdout).trim().to_owned(),
-                endpoint: ValkeyEndpoint::Unix(folder.join("valkey.sock")),
+                endpoint: ValkeyEndpoint::Unix(socket),
+                _socket_dir: Some(socket_dir),
             }
         };
 
@@ -365,6 +381,7 @@ impl Valkey {
             Self {
                 child: Some(child),
                 endpoint: ValkeyEndpoint::Unix(socket),
+                _socket_dir: Some(socket_dir),
             }
         };
 
@@ -409,6 +426,7 @@ impl Valkey {
                     engine,
                     container: String::from_utf8_lossy(&output.stdout).trim().to_owned(),
                     endpoint: ValkeyEndpoint::Tcp(addr),
+                    _socket_dir: None,
                 };
                 let outcome = valkey.wait_listening_outcome();
                 classify_wait_outcome("Valkey TCP", outcome)?;
@@ -428,6 +446,7 @@ impl Valkey {
             let valkey = Self {
                 child: Some(child),
                 endpoint: ValkeyEndpoint::Tcp(addr),
+                _socket_dir: None,
             };
             valkey.wait_listening();
             valkey
@@ -1074,6 +1093,31 @@ mod tests {
         );
     }
 
+    /// Podman refuses `--dns` with `--network none` (`conflicting options`),
+    /// so the offline Unix-socket container must never carry a DNS option,
+    /// even inside the egress network namespace (`GOODFETCH_EGRESS_NETNS`).
+    /// Only the offline builder adds `--network none`, so this fails with or
+    /// without that variable if the caller switches builders.
+    #[test]
+    fn valkey_unix_run_args_never_pass_dns_to_an_offline_container() {
+        let args = valkey_unix_run_args(
+            Path::new("/tmp/valkey-sock"),
+            "docker.io/valkey/valkey@sha256:deadbeef",
+        );
+        let network_none = args
+            .windows(2)
+            .filter(|pair| pair[0] == "--network" && pair[1] == "none")
+            .count();
+        assert_eq!(
+            network_none, 1,
+            "the Unix-socket container runs offline, with one network option: {args:?}"
+        );
+        assert!(
+            !args.iter().any(|arg| arg.starts_with("--dns")),
+            "an offline container must not carry a DNS option: {args:?}"
+        );
+    }
+
     #[test]
     fn valkey_cluster_script_traps_sigterm_without_tail_dev_null() {
         let script = valkey_cluster_script([17_001, 17_002, 17_003]);
@@ -1084,6 +1128,33 @@ mod tests {
         assert!(
             !script.contains("tail -f /dev/null"),
             "cluster script must not exec tail -f /dev/null as PID 1"
+        );
+    }
+}
+
+#[cfg(test)]
+mod socket_tests {
+    use super::short_unix_socket_dir;
+
+    #[test]
+    fn short_unix_socket_dir_stays_under_darwin_sun_len_and_cleans_up_on_drop() {
+        const DARWIN_SUN_LEN: usize = 104;
+
+        let dir = short_unix_socket_dir();
+        let path = dir.path().to_path_buf();
+        let socket = path.join("valkey.sock");
+        assert!(path.exists());
+        assert!(
+            socket.as_os_str().len() < DARWIN_SUN_LEN,
+            "socket path {} ({} bytes) must fit Darwin SUN_LEN ({DARWIN_SUN_LEN})",
+            socket.display(),
+            socket.as_os_str().len()
+        );
+        drop(dir);
+        assert!(
+            !path.exists(),
+            "socket dir {} must be removed on drop",
+            path.display()
         );
     }
 }

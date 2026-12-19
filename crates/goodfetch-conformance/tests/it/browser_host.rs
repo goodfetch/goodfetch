@@ -25,8 +25,8 @@ use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -47,12 +47,57 @@ use serde_json::{Value, json};
 /// Visibly fake non-secret test token written to `--token-file` in tests.
 const TEST_TOKEN: &str = "browser-host-test-token-not-a-secret";
 
+/// Maximum `browser-host` stderr bytes kept per host/forwarder for failure
+/// diagnostics so a verbose child never grows unbounded memory or blocks on
+/// a full stderr pipe.
+const MAX_STDERR_BYTES: usize = 64 * 1024;
+
+/// Serializes a filesystem path as a valid TOML string literal (escaping
+/// Windows backslashes such as `\U` in `C:\Users\...`).
+fn toml_path(path: &Path) -> String {
+    toml::Value::String(path.display().to_string()).to_string()
+}
+
+/// Appends bounded text into `buffer`, truncating at `MAX_STDERR_BYTES`.
+fn push_bounded_stderr(buffer: &Mutex<String>, chunk: &str) {
+    if let Ok(mut guard) = buffer.lock() {
+        let remaining = MAX_STDERR_BYTES.saturating_sub(guard.len());
+        if remaining == 0 {
+            return;
+        }
+        if chunk.len() <= remaining {
+            guard.push_str(chunk);
+        } else {
+            let mut end = remaining;
+            while end > 0 && !chunk.is_char_boundary(end) {
+                end -= 1;
+            }
+            guard.push_str(&chunk[..end]);
+            guard.push_str("... [truncated]");
+        }
+    }
+}
+
+/// Drains `reader` up to `MAX_STDERR_BYTES` into `sink` so the child never
+/// blocks on a full stderr pipe.
+fn drain_bounded_stderr(mut reader: impl std::io::Read, sink: &Mutex<String>) {
+    let mut buf = [0_u8; 4096];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => push_bounded_stderr(sink, &String::from_utf8_lossy(&buf[..n])),
+        }
+    }
+}
+
 /// Spawns a real `<executable> browser-host --listen 127.0.0.1:0 --token-file <path>`
 /// process and reads its [`BrowserHostReady`] JSON line from stdout.
 struct SpawnedBrowserHost {
     child: Child,
     ready: BrowserHostReady,
     home: PathBuf,
+    stderr: Arc<Mutex<String>>,
+    stderr_thread: Option<JoinHandle<()>>,
 }
 
 impl SpawnedBrowserHost {
@@ -79,14 +124,22 @@ impl SpawnedBrowserHost {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        let stderr = Arc::new(Mutex::new(String::new()));
+        let stderr_sink = Arc::clone(&stderr);
+        let child_stderr = child.stderr.take().unwrap();
+        let stderr_thread = thread::spawn(move || drain_bounded_stderr(child_stderr, &stderr_sink));
         let stdout = child.stdout.take().unwrap();
         let mut reader = BufReader::new(stdout);
         let mut line = String::new();
         let read = reader.read_line(&mut line).unwrap();
-        assert!(
-            read > 0,
-            "browser-host exited before printing BrowserHostReady"
-        );
+        if read == 0 {
+            let status = child.wait().ok();
+            let _ = stderr_thread.join();
+            let captured = stderr.lock().map(|g| g.clone()).unwrap_or_default();
+            panic!(
+                "browser-host exited before printing BrowserHostReady (status={status:?}):\n{captured}"
+            );
+        }
         let ready: BrowserHostReady = serde_json::from_str(line.trim()).unwrap_or_else(|error| {
             panic!("invalid BrowserHostReady `{line}`: {error}");
         });
@@ -99,11 +152,26 @@ impl SpawnedBrowserHost {
             child,
             ready,
             home: env.home().to_path_buf(),
+            stderr,
+            stderr_thread: Some(stderr_thread),
         }
     }
 
     fn wait_exit(mut self) -> std::process::ExitStatus {
-        self.child.wait().unwrap()
+        let status = self.child.wait().unwrap();
+        if let Some(handle) = self.stderr_thread.take() {
+            let _ = handle.join();
+        }
+        status
+    }
+
+    fn wait_exit_with_stderr(mut self) -> (std::process::ExitStatus, String) {
+        let status = self.child.wait().unwrap();
+        if let Some(handle) = self.stderr_thread.take() {
+            let _ = handle.join();
+        }
+        let stderr = self.stderr.lock().map(|g| g.clone()).unwrap_or_default();
+        (status, stderr)
     }
 }
 
@@ -112,6 +180,9 @@ impl Drop for SpawnedBrowserHost {
         if matches!(self.child.try_wait(), Ok(None)) {
             let _ = self.child.kill();
             let _ = self.child.wait();
+        }
+        if let Some(handle) = self.stderr_thread.take() {
+            let _ = handle.join();
         }
     }
 }
@@ -123,6 +194,7 @@ impl Drop for SpawnedBrowserHost {
 struct PerSessionBrowserHost {
     address: SocketAddr,
     stop: Arc<AtomicBool>,
+    stderr: Arc<Mutex<String>>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -138,6 +210,8 @@ impl PerSessionBrowserHost {
         let address = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
+        let stderr = Arc::new(Mutex::new(String::new()));
+        let stderr_sink = Arc::clone(&stderr);
         let handle = thread::spawn(move || {
             let mut workers = Vec::new();
             while !stop_flag.load(Ordering::Relaxed) {
@@ -147,8 +221,9 @@ impl PerSessionBrowserHost {
                         let env = host_env.clone();
                         let browsers = browsers.clone();
                         let token = token_path.clone();
+                        let sink = Arc::clone(&stderr_sink);
                         workers.push(thread::spawn(move || {
-                            proxy_one_session(client, &exe, &env, &browsers, &token);
+                            proxy_one_session(client, &exe, &env, &browsers, &token, &sink);
                         }));
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -164,8 +239,18 @@ impl PerSessionBrowserHost {
         Self {
             address,
             stop,
+            stderr,
             handle: Some(handle),
         }
+    }
+
+    fn stop_and_take_stderr(mut self) -> String {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(self.address);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        self.stderr.lock().map(|g| g.clone()).unwrap_or_default()
     }
 }
 
@@ -185,6 +270,7 @@ fn proxy_one_session(
     host_env: &std::collections::BTreeMap<String, String>,
     browsers: &Path,
     token_path: &Path,
+    stderr_sink: &Arc<Mutex<String>>,
 ) {
     let Ok(mut child) = Command::new(executable)
         .env_clear()
@@ -194,27 +280,33 @@ fn proxy_one_session(
         .arg(token_path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
     else {
         return;
     };
+    let child_stderr = child.stderr.take().unwrap();
+    let sink = Arc::clone(stderr_sink);
+    let stderr_thread = thread::spawn(move || drain_bounded_stderr(child_stderr, &sink));
     let stdout = child.stdout.take().unwrap();
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
     if reader.read_line(&mut line).unwrap_or(0) == 0 {
         let _ = child.kill();
         let _ = child.wait();
+        let _ = stderr_thread.join();
         return;
     }
     let Ok(ready) = serde_json::from_str::<BrowserHostReady>(line.trim()) else {
         let _ = child.kill();
         let _ = child.wait();
+        let _ = stderr_thread.join();
         return;
     };
     let Ok(mut backend) = TcpStream::connect(&ready.address) else {
         let _ = child.kill();
         let _ = child.wait();
+        let _ = stderr_thread.join();
         return;
     };
     let _ = client.set_nonblocking(false);
@@ -228,6 +320,7 @@ fn proxy_one_session(
     let _ = client.shutdown(Shutdown::Write);
     let _ = c2b.join();
     let _ = child.wait();
+    let _ = stderr_thread.join();
 }
 
 /// Drives a short JSON-RPC session against an Attached engine executable and
@@ -437,63 +530,87 @@ fn a_session_driven_through_browser_host_passes_page_api_conformance_cases() {
         ],
     ];
 
-    let documents = thread::scope(|scope| {
-        let handles: Vec<_> = batches
-            .iter()
-            .enumerate()
-            .map(|(batch_index, capabilities)| {
+    let max_concurrent = std::thread::available_parallelism()
+        .map_or(2, |n| (n.get() / 2).clamp(1, 4))
+        .min(batches.len());
+    let next_batch = AtomicUsize::new(0);
+    let mut batch_results = thread::scope(|scope| {
+        let handles: Vec<_> = (0..max_concurrent)
+            .map(|_| {
                 let collie = collie.clone();
                 let browsers = browsers.clone();
+                let next_batch = &next_batch;
+                let batches = &batches;
                 scope.spawn(move || {
-                    let env = TestEnv::new();
-                    let host_env = TestEnv::new();
-                    let copy = LocalCopy::start(&env, env.seed()).unwrap();
-                    let proving_ground = ProvingGround::local(&copy.address().to_string());
+                    let mut completed = Vec::new();
+                    loop {
+                        let batch_index = next_batch.fetch_add(1, Ordering::Relaxed);
+                        let Some(capabilities) = batches.get(batch_index).copied() else {
+                            break;
+                        };
+                        let env = TestEnv::new();
+                        let host_env = TestEnv::new();
+                        let copy = LocalCopy::start(&env, env.seed()).unwrap();
+                        let proving_ground = ProvingGround::local(&copy.address().to_string());
 
-                    let token_path = env.folder().join("browser-host.token");
-                    std::fs::write(&token_path, TEST_TOKEN).unwrap();
-                    let forwarder = PerSessionBrowserHost::start(
-                        collie.clone(),
-                        host_env.env().clone(),
-                        browsers.clone(),
-                        token_path.clone(),
-                    );
+                        let token_path = env.folder().join("browser-host.token");
+                        std::fs::write(&token_path, TEST_TOKEN).unwrap();
+                        let forwarder = PerSessionBrowserHost::start(
+                            collie.clone(),
+                            host_env.env().clone(),
+                            browsers.clone(),
+                            token_path.clone(),
+                        );
 
-                    env.user_configuration(&format!(
-                        "browser.host = {{ address = \"{}\", token_file = \"{}\" }}\n",
-                        forwarder.address,
-                        token_path.display()
-                    ));
+                        env.user_configuration(&format!(
+                            "browser.host = {{ address = \"{}\", token_file = {} }}\n",
+                            forwarder.address,
+                            toml_path(&token_path)
+                        ));
 
-                    let mut environment = env.env().clone();
-                    environment.insert(
-                        BROWSERS_PATH_VARIABLE.to_owned(),
-                        browsers.display().to_string(),
-                    );
-                    let target = EngineTarget {
-                        executable: collie,
-                        mode: EngineMode::Attached,
-                        environment,
-                        folder: env.folder().to_path_buf(),
-                    };
+                        let mut environment = env.env().clone();
+                        environment.insert(
+                            BROWSERS_PATH_VARIABLE.to_owned(),
+                            browsers.display().to_string(),
+                        );
+                        let target = EngineTarget {
+                            executable: collie.clone(),
+                            mode: EngineMode::Attached,
+                            environment,
+                            folder: env.folder().to_path_buf(),
+                        };
 
-                    let suite = ProtocolSuite::page()
-                        .with_capabilities(capabilities)
-                        .unwrap();
-                    let document = run_protocol_suite(&suite, &target, &proving_ground).unwrap();
-                    crate::keep(
-                        &document,
-                        &format!("page-collie-browser-host-batch-{batch_index}"),
-                    );
-                    document
+                        let suite = ProtocolSuite::page()
+                            .with_capabilities(capabilities)
+                            .unwrap();
+                        let document =
+                            run_protocol_suite(&suite, &target, &proving_ground).unwrap();
+                        crate::keep(
+                            &document,
+                            &format!("page-collie-browser-host-batch-{batch_index}"),
+                        );
+                        let host_stderr = forwarder.stop_and_take_stderr();
+                        completed.push((batch_index, document, host_stderr));
+                    }
+                    completed
                 })
             })
             .collect();
         handles
             .into_iter()
-            .map(|handle| handle.join().unwrap())
+            .flat_map(|handle| handle.join().unwrap())
             .collect::<Vec<_>>()
     });
+    batch_results.sort_by_key(|(batch_index, _, _)| *batch_index);
+    let batch_stderrs: Vec<String> = batch_results
+        .iter()
+        .filter(|(_, _, stderr)| !stderr.trim().is_empty())
+        .map(|(batch_index, _, stderr)| format!("batch {batch_index} stderr:\n{stderr}"))
+        .collect();
+    let documents: Vec<_> = batch_results
+        .into_iter()
+        .map(|(_, document, _)| document)
+        .collect();
 
     let expected: Vec<(&str, Outcome)> = batches
         .iter()
@@ -521,11 +638,23 @@ fn a_session_driven_through_browser_host_passes_page_api_conformance_cases() {
                     .checks
                     .iter()
                     .filter(|check| !check.passed)
-                    .map(|check| format!("{}: {}", case.facts().id, check.name))
+                    .map(|check| {
+                        format!(
+                            "{}: {} (evidence: {:?})",
+                            case.facts().id,
+                            check.name,
+                            entry.evidence
+                        )
+                    })
             })
         })
         .collect();
-    assert_eq!(actual, expected, "{cases:?} {failed_checks:?}");
+    assert_eq!(
+        actual,
+        expected,
+        "{cases:?}\nfailed checks: {failed_checks:#?}\nbrowser-host stderr:\n{}",
+        batch_stderrs.join("\n---\n")
+    );
 }
 
 /// AC3: The same program runs locally and through a single `--listen 127.0.0.1:0`
@@ -561,17 +690,20 @@ fn the_same_program_runs_locally_and_through_browser_host_and_wipes_its_profile(
     assert_eq!(host.ready.product, Product::Collie);
 
     remote_env.user_configuration(&format!(
-        "egress.private_ranges = [\"127.0.0.0/8\"]\nbrowser.host = {{ address = \"{}\", token_file = \"{}\" }}\n",
+        "egress.private_ranges = [\"127.0.0.0/8\"]\nbrowser.host = {{ address = \"{}\", token_file = {} }}\n",
         host.ready.address,
-        token_path.display()
+        toml_path(&token_path)
     ));
 
     let remote_result = run_same_program(&remote_env, &browsers, &url);
     assert_eq!(remote_result, local_result);
 
     let host_home = host.home.clone();
-    let exit = host.wait_exit();
-    assert!(exit.success(), "browser-host exited with {exit}");
+    let (exit, host_stderr) = host.wait_exit_with_stderr();
+    assert!(
+        exit.success(),
+        "browser-host exited with {exit}:\n{host_stderr}"
+    );
 
     // Ephemeral profile folder wiped; no Run index entries written in host_home.
     let leftovers: Vec<_> = std::fs::read_dir(&host_home)
@@ -827,8 +959,8 @@ fn browser_host_session_refuses_egress_local_addresses() {
     std::fs::write(&token_path, TEST_TOKEN).unwrap();
 
     env.user_configuration(&format!(
-        "browser.host = {{ address = \"127.0.0.1:9444\", token_file = \"{}\" }}\n",
-        token_path.display()
+        "browser.host = {{ address = \"127.0.0.1:9444\", token_file = {} }}\n",
+        toml_path(&token_path)
     ));
 
     let mut child = Command::new(&collie)
@@ -929,9 +1061,9 @@ fn browser_host_enforces_egress_raw_cdp_opt_in_and_minimal_surface() {
         "browser-host must not create a Run index"
     );
     engine_env.user_configuration(&format!(
-        "browser.host = {{ address = \"{}\", token_file = \"{}\" }}\n",
+        "browser.host = {{ address = \"{}\", token_file = {} }}\n",
         host_default.ready.address,
-        token_path.display()
+        toml_path(&token_path)
     ));
 
     let mut child = Command::new(&collie)
@@ -1041,9 +1173,9 @@ fn browser_host_enforces_egress_raw_cdp_opt_in_and_minimal_surface() {
         &["--allow-raw-cdp"],
     );
     engine_env.user_configuration(&format!(
-        "browser.host = {{ address = \"{}\", token_file = \"{}\" }}\n",
+        "browser.host = {{ address = \"{}\", token_file = {} }}\n",
         host_raw.ready.address,
-        token_path.display()
+        toml_path(&token_path)
     ));
 
     let mut child2 = Command::new(&collie)
@@ -1236,9 +1368,9 @@ fn foxhound_browser_host_announces_foxhound_product_and_serves_session() {
     );
 
     engine_env.user_configuration(&format!(
-        "egress.private_ranges = [\"127.0.0.0/8\"]\nbrowser.host = {{ address = \"{}\", token_file = \"{}\" }}\n",
+        "egress.private_ranges = [\"127.0.0.0/8\"]\nbrowser.host = {{ address = \"{}\", token_file = {} }}\n",
         host.ready.address,
-        token_path.display()
+        toml_path(&token_path)
     ));
     let evaluated = run_same_program(&engine_env, &browsers, &url);
     assert!(evaluated.get("title").is_some(), "{evaluated}");
@@ -1270,9 +1402,9 @@ fn browser_host_syncs_cert_pins_and_reports_first_pin_back_to_engine() {
 
     let mut host1 = SpawnedBrowserHost::start(&collie, &host1_env, &browsers, &token_path);
     engine_env.user_configuration(&format!(
-        "egress.private_ranges = [\"127.0.0.0/8\"]\nbrowser.host = {{ address = \"{}\", token_file = \"{}\" }}\n",
+        "egress.private_ranges = [\"127.0.0.0/8\"]\nbrowser.host = {{ address = \"{}\", token_file = {} }}\n",
         host1.ready.address,
-        token_path.display()
+        toml_path(&token_path)
     ));
 
     let run_once = |env: &TestEnv, run_id: &str, resolve: Value, url: &str| -> (Value, Value) {
@@ -1390,9 +1522,9 @@ fn browser_host_syncs_cert_pins_and_reports_first_pin_back_to_engine() {
     let resolve2 = json!({ (host_name): [copy2.address().ip().to_string()] });
     let mut host2 = SpawnedBrowserHost::start(&collie, &host2_env, &browsers, &token_path);
     engine_env.user_configuration(&format!(
-        "egress.private_ranges = [\"127.0.0.0/8\"]\nbrowser.host = {{ address = \"{}\", token_file = \"{}\" }}\n",
+        "egress.private_ranges = [\"127.0.0.0/8\"]\nbrowser.host = {{ address = \"{}\", token_file = {} }}\n",
         host2.ready.address,
-        token_path.display()
+        toml_path(&token_path)
     ));
     let (nav2, _) = run_once(&engine_env, "pin-host-2", resolve2, &url2);
     assert_eq!(
@@ -1434,8 +1566,8 @@ fn personal_browser_host_connects_out_pauses_offline_reconnects_and_wipes_nothin
 
     engine_env.user_configuration(&format!(
         "egress.private_ranges = [\"127.0.0.0/8\"]\n\
-         browser.host = {{ address = \"{listen_addr}\", token_file = \"{}\", mode = \"personal\" }}\n",
-        token_path.display()
+         browser.host = {{ address = \"{listen_addr}\", token_file = {}, mode = \"personal\" }}\n",
+        toml_path(&token_path)
     ));
 
     let mut engine = Command::new(&collie)
@@ -1683,8 +1815,8 @@ fn lower_minor_browser_host_refuses_newer_calls_before_crossing_wire() {
     let token_path = env.folder().join("skew.token");
     std::fs::write(&token_path, TEST_TOKEN).unwrap();
     env.user_configuration(&format!(
-        "browser.host = {{ address = \"{addr}\", token_file = \"{}\" }}\n",
-        token_path.display()
+        "browser.host = {{ address = \"{addr}\", token_file = {} }}\n",
+        toml_path(&token_path)
     ));
 
     let mut child = Command::new(&collie)

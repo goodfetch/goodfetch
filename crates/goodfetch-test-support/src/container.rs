@@ -79,13 +79,11 @@ pub fn container_engine() -> &'static str {
     })
 }
 
-/// Base arguments for `engine run` on a detached test container.
-///
-/// Always includes `--stop-timeout 1` and `--label goodfetch.test=1`. Pass
-/// `auto_remove = false` when the caller restarts the container or inspects
-/// logs after an early exit before removing it on `Drop`.
-#[must_use]
-pub fn detached_run_args(auto_remove: bool) -> Vec<&'static str> {
+fn egress_netns_active() -> bool {
+    prefer_podman_in_egress_netns(std::env::var(EGRESS_NETNS_ENV).ok().as_deref())
+}
+
+fn detached_run_args_for(auto_remove: bool, egress_netns: bool) -> Vec<&'static str> {
     let mut args = vec!["run", "--detach"];
     if auto_remove {
         args.push("--rm");
@@ -96,10 +94,44 @@ pub fn detached_run_args(auto_remove: bool) -> Vec<&'static str> {
         "--label",
         TEST_CONTAINER_LABEL,
     ]);
+    if egress_netns {
+        args.push("--dns=127.0.0.1");
+    }
+    args
+}
+
+/// Base arguments for `engine run` on a detached test container that has a
+/// network of its own (published ports or `--network host`).
+///
+/// Always includes `--stop-timeout 1` and `--label goodfetch.test=1`, plus
+/// `--dns=127.0.0.1` inside an isolated egress network namespace
+/// (`GOODFETCH_EGRESS_NETNS`) so rootless Podman never falls back to Azure
+/// Wireserver (`168.63.129.16`). Podman refuses `--dns` with `--network none`,
+/// so never append `--network none` to these arguments. Pass
+/// `auto_remove = false` when the caller restarts the container or inspects
+/// logs after an early exit before removing it on `Drop`.
+#[must_use]
+pub fn detached_run_args(auto_remove: bool) -> Vec<&'static str> {
+    detached_run_args_for(auto_remove, egress_netns_active())
+}
+
+/// Base arguments for `engine run` on a detached test container that runs
+/// offline: the same as [`detached_run_args`] plus `--network none`, and never
+/// a DNS option, which Podman refuses with `--network none`. This builder owns
+/// both halves, so callers add neither a network nor a DNS option.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub(crate) fn offline_detached_run_args(auto_remove: bool) -> Vec<&'static str> {
+    let mut args = detached_run_args_for(auto_remove, false);
+    args.extend(["--network", "none"]);
     args
 }
 
 /// Base arguments for `engine run` on a foreground ephemeral test container.
+///
+/// Foreground containers are offline one-shot runs (`--network none`), so these
+/// arguments never carry a DNS option: Podman refuses `--dns` with
+/// `--network none`. A caller that gives one a network adds its own DNS option.
 #[must_use]
 pub fn foreground_run_args() -> Vec<&'static str> {
     vec![
@@ -426,5 +458,37 @@ mod tests {
         assert!(!prefer_podman_in_egress_netns(Some("0")));
         assert!(prefer_podman_in_egress_netns(Some("1")));
         assert!(prefer_podman_in_egress_netns(Some("true")));
+    }
+
+    #[test]
+    fn detached_run_args_set_loopback_dns_only_under_egress_netns() {
+        assert!(!detached_run_args_for(false, false).contains(&"--dns=127.0.0.1"));
+        assert!(detached_run_args_for(false, true).contains(&"--dns=127.0.0.1"));
+        assert!(detached_run_args_for(true, true).contains(&"--dns=127.0.0.1"));
+    }
+
+    /// Offline containers (`--network none`) never get `--dns`: Podman
+    /// refuses the pair, whatever `GOODFETCH_EGRESS_NETNS` says. The offline
+    /// detached builder adds `--network none` itself; foreground callers add
+    /// their own.
+    #[rstest::rstest]
+    #[case::foreground(foreground_run_args(), 0)]
+    #[cfg(target_os = "linux")]
+    #[case::offline_detached_keep(offline_detached_run_args(false), 1)]
+    #[cfg(target_os = "linux")]
+    #[case::offline_detached_rm(offline_detached_run_args(true), 1)]
+    fn offline_run_args_never_set_dns(
+        #[case] args: Vec<&'static str>,
+        #[case] expected_network_none: usize,
+    ) {
+        assert!(
+            !args.iter().any(|arg| arg.starts_with("--dns")),
+            "an offline container must not carry a DNS option: {args:?}"
+        );
+        let network_none = args
+            .windows(2)
+            .filter(|pair| pair[0] == "--network" && pair[1] == "none")
+            .count();
+        assert_eq!(network_none, expected_network_none, "{args:?}");
     }
 }

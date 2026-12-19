@@ -24,6 +24,8 @@ export interface Tools {
   readonly foxhound?: string | undefined;
   /** The Proving ground's executable. */
   readonly proving_ground?: string | undefined;
+  /** `goodfetch-confinement-probe`, the confinement probe executable. */
+  readonly confinement_probe?: string | undefined;
   /** `goodfetch-test-env`. */
   readonly test_env?: string | undefined;
   /** `goodfetch-scripted-engine`, the Scripted engine. */

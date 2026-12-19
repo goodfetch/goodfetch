@@ -156,8 +156,21 @@ pub(crate) const TEST_NAME_VARIABLE: &str = "NEXTEST_TEST_NAME";
 /// starts gets it.
 pub(crate) const COVERAGE_VARIABLE: &str = "LLVM_PROFILE_FILE";
 
-/// What Windows needs in a child's environment to start a process.
-pub(crate) const WINDOWS_VARIABLES: [&str; 3] = ["SystemRoot", "ComSpec", "PATHEXT"];
+/// What Windows needs in a child's environment to start a process, locate MSVC
+/// build tools (`link.exe`, Windows SDK headers/libs), and reuse the `uv` cache
+/// without falling back to Git Bash's `/usr/bin/link.exe`.
+pub(crate) const WINDOWS_VARIABLES: [&str; 10] = [
+    "SystemRoot",
+    "ComSpec",
+    "PATHEXT",
+    "ProgramFiles(x86)",
+    "VCToolsInstallDir",
+    "VSINSTALLDIR",
+    "WindowsSdkDir",
+    "LIB",
+    "INCLUDE",
+    "UV_CACHE_DIR",
+];
 
 /// The largest seed: every language reads a JSON integer up to 2^53 - 1
 /// exactly, so a seed in a description is the same number in each.

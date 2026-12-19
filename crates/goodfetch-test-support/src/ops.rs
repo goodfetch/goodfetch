@@ -1,8 +1,11 @@
 //! Shared ops-listener HTTP and Prometheus storage-metric scrape helpers
 //! (ADRs 0050, 0062 and 0122).
-#![expect(
-    clippy::disallowed_methods,
-    reason = "test helper polling the local ops listener and reading filesystem stats"
+#![cfg_attr(
+    target_os = "linux",
+    expect(
+        clippy::disallowed_methods,
+        reason = "test helper polling the local ops listener and reading filesystem stats"
+    )
 )]
 
 use std::collections::BTreeMap;

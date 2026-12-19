@@ -24,6 +24,7 @@ class Tool(StrEnum):
     COLLIE = "collie"
     FOXHOUND = "foxhound"
     PROVING_GROUND = "proving_ground"
+    CONFINEMENT_PROBE = "confinement_probe"
     TEST_ENV = "test_env"
     SCRIPTED_ENGINE = "scripted_engine"
     SCRIPTED_PLUGIN = "scripted_plugin"

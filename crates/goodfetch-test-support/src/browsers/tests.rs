@@ -8,8 +8,8 @@ use crate::variables::Variables;
 use super::{
     BrowserCacheError, INSTALLED_BROWSER_LINK, build_copy, chrome_for_testing,
     chrome_for_testing_at_with, chrome_headless, distribution_chromium_executable_in,
-    empty_browser_cache, linux_host_is_glibc_from_ldd, linux_x64_platform_folder,
-    resolve_headless_executable,
+    empty_browser_cache, lightpanda_asset_for, linux_host_is_glibc_from_ldd,
+    linux_x64_platform_folder, resolve_headless_executable,
 };
 
 const PLATFORM: &str = "chrome-linux64";
@@ -189,4 +189,20 @@ fn linux_host_ldd_detection_matches_engine_platform_rules() {
 
     assert_eq!(linux_x64_platform_folder(true), Some("chrome-linux64"));
     assert_eq!(linux_x64_platform_folder(false), None);
+
+    assert_eq!(
+        lightpanda_asset_for("linux", "x86_64", true),
+        Some("lightpanda-x86_64-linux")
+    );
+    assert_eq!(
+        lightpanda_asset_for("linux", "aarch64", true),
+        Some("lightpanda-aarch64-linux")
+    );
+    assert_eq!(lightpanda_asset_for("linux", "x86_64", false), None);
+    assert_eq!(lightpanda_asset_for("linux", "aarch64", false), None);
+    assert_eq!(
+        lightpanda_asset_for("macos", "aarch64", false),
+        Some("lightpanda-aarch64-macos")
+    );
+    assert_eq!(lightpanda_asset_for("windows", "x86_64", false), None);
 }

@@ -689,11 +689,11 @@ impl SlowDaemon {
         if self.unpublishes {
             files.unpublish(running.pid).unwrap();
         }
-        let stopped = StoppedDaemon {
-            target: DaemonTarget::Plain(running.endpoint),
-            token: running.token,
-            pid: Some(running.pid),
-        };
+        let stopped = StoppedDaemon::new(
+            DaemonTarget::Plain(running.endpoint),
+            running.token,
+            Some(running.pid),
+        );
         let reply = self
             .answers
             .map(|live_runs| DaemonStopping { live_runs })

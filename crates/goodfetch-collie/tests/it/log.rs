@@ -603,9 +603,9 @@ fn browser_host_spans_join_the_engines_trace_only_while_its_otlp_export_is_on(
         serde_json::from_str(ready_line.trim()).unwrap();
 
     engine_env.user_configuration(&format!(
-        "otlp.traces_endpoint = \"{engine_endpoint}\"\nbrowser.host = {{ address = \"{}\", token_file = \"{}\" }}\n",
+        "otlp.traces_endpoint = \"{engine_endpoint}\"\nbrowser.host = {{ address = \"{}\", token_file = {} }}\n",
         ready.address,
-        token_path.display()
+        toml::Value::String(token_path.display().to_string())
     ));
 
     let mut engine = Attached::start(&engine_env, COLLIE);

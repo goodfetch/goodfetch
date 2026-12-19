@@ -160,12 +160,12 @@ fn mcp_http() {
             cert_der = Some(cert.der().clone());
 
             run.env().user_configuration(&format!(
-                "daemon.tls.cert_file = \"{}\"\n\
-                 daemon.tls.key_file = \"{}\"\n\
+                "daemon.tls.cert_file = {}\n\
+                 daemon.tls.key_file = {}\n\
                  mcp.oauth.issuer = \"{issuer}\"\n\
                  mcp.oauth.audience = \"{audience}\"\n",
-                cert_path.display(),
-                key_path.display(),
+                toml::Value::String(cert_path.display().to_string()),
+                toml::Value::String(key_path.display().to_string()),
             ));
 
             let mut command = run.env().process_command(run.engine());

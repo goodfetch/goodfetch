@@ -907,10 +907,10 @@ pub(crate) mod external_providers {
         std::fs::write(&command, vendor.script(&store)).unwrap();
         std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o755)).unwrap();
         env.user_configuration(&format!(
-            "run_state.key_reference = \"{}\"\nsecret_providers.{}.command = \"{}\"\n",
+            "run_state.key_reference = \"{}\"\nsecret_providers.{}.command = {}\n",
             vendor.reference(),
             vendor.scheme(),
-            command.display()
+            toml::Value::String(command.display().to_string())
         ));
 
         let replies = started(&env, &[(vendor.sign_in(), SIGN_IN)], "keyed");

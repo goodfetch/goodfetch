@@ -120,13 +120,7 @@ fn a_connection_used_after_fork_fails_in_the_child_which_connects_on_its_own_att
             failure(run.close()),
             failure(connection.close()),
         ];
-        let own = blocking::ClientConnection::from(open(&child_engine));
-        let lifecycle = own
-            .start()
-            .send()
-            .and_then(|run| run.finish().send())
-            .map(|report| report.lifecycle);
-        let closed = own.close();
+        let (lifecycle, closed) = own_connection_in_child(&child_engine);
         json!({ "uses": uses, "own": format!("{lifecycle:?} {closed:?}") })
     });
 
@@ -153,6 +147,46 @@ fn a_connection_used_after_fork_fails_in_the_child_which_connects_on_its_own_att
         client_methods(&child_env.home().join(ATTACHED_RECORD)),
         ["hello", "run.start", "run.finish"]
     );
+}
+
+/// The forked child's own blocking Connection to the Attached engine
+/// `engine`, opened in the child on a runtime it owns: starts and finishes
+/// a Run, then closes. Returns the Run's lifecycle and the close's outcome.
+#[cfg(not(target_os = "macos"))]
+fn own_connection_in_child(engine: &Endpoint) -> (Result<Lifecycle, Error>, Result<(), Error>) {
+    let own = blocking::ClientConnection::from(open(engine));
+    let lifecycle = own
+        .start()
+        .send()
+        .and_then(|run| run.finish().send())
+        .map(|report| report.lifecycle);
+    (lifecycle, own.close())
+}
+
+/// The forked child's own Connection to the Attached engine `engine`,
+/// async on a single-thread runtime: starts and finishes a Run, then
+/// closes. On macOS, a multi-thread runtime created after `fork()` in a
+/// multi-threaded parent trapped with `SIGTRAP` in the release run, so the
+/// blocking open of the other platforms, whose Connection owns a
+/// multi-thread runtime, is not proven there.
+#[cfg(target_os = "macos")]
+fn own_connection_in_child(engine: &Endpoint) -> (Result<Lifecycle, Error>, Result<(), Error>) {
+    let runtime = real_time_runtime();
+    runtime.block_on(async {
+        let (own, _said) = ClientConnection::open(
+            ConnectionRuntime::driven(runtime.handle().clone()),
+            &Network::Os,
+            engine,
+            attached_hello(),
+        )
+        .await
+        .unwrap();
+        let lifecycle = match own.start().await {
+            Ok(run) => run.finish().await.map(|report| report.lifecycle),
+            Err(error) => Err(error),
+        };
+        (lifecycle, own.close().await)
+    })
 }
 
 /// How `used` ended, as the child reports it.

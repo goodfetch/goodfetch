@@ -31,6 +31,7 @@ use serde_json::{Map, Value, json};
 
 use crate::COLLIE;
 use crate::page::{BROWSER_DEADLINE, opened};
+#[cfg(unix)]
 use crate::proxy::PASSWORD_VARIABLE;
 use goodfetch_test_client::{Attached, hello};
 

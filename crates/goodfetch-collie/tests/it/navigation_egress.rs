@@ -1405,9 +1405,9 @@ fn a_hosted_browser_host_refuses_a_file_url_and_raw_cdp_file_navigation() {
     let host = HostedBrowserHost::start(&host_env, &cache);
 
     client_env.user_configuration(&format!(
-        "browser.host = {{ address = \"{}\", token_file = \"{}\" }}\n",
+        "browser.host = {{ address = \"{}\", token_file = {} }}\n",
         host.address,
-        host.token_path.display()
+        toml::Value::String(host.token_path.display().to_string())
     ));
 
     let mut engine = Attached::start_with(&client_env, COLLIE, BROWSER_DEADLINE, |command| {
@@ -2067,16 +2067,18 @@ mod linux {
     /// lookup and `rebound` on its next two lookups (repeating `rebound` so a
     /// background lookup after the first navigation cannot wrap the fixture
     /// back to `public` before the second navigation). When `rebound` is IPv6,
-    /// a single `nx` separates the two turns: `proving-ground` filters entries
-    /// per family while sharing `nx` across both, so `A` cycles `[first, nx]`
-    /// and `AAAA` cycles `[nx, second, second]` — yielding only `public` on
-    /// turn 0 and including `rebound` on turns 1 and 2.
+    /// a single `nodata` separates the two turns: `proving-ground` filters
+    /// entries per family while sharing `nodata` across both, so `A` cycles
+    /// `[first, nodata]` and `AAAA` cycles `[nodata, second, second]` —
+    /// yielding only `public` on turn 0 (NOERROR with zero records for `AAAA`
+    /// instead of NXDOMAIN, which musl's stub resolver treats as authoritative
+    /// non-existence for both families) and including `rebound` on turns 1 and 2.
     fn alternating_name(public: Ipv4Addr, rebound: IpAddr) -> String {
         let first = dns_label(IpAddr::V4(public));
         let second = dns_label(rebound);
         match rebound {
             IpAddr::V4(_) => format!("{first}.{second}.{second}.alternating.dns.test"),
-            IpAddr::V6(_) => format!("{first}.nx.{second}.{second}.alternating.dns.test"),
+            IpAddr::V6(_) => format!("{first}.nodata.{second}.{second}.alternating.dns.test"),
         }
     }
 

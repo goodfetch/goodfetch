@@ -102,14 +102,23 @@ impl Project {
     }
 }
 
-/// The repository's folder at `path` from its root, as an absolute path.
+/// The repository's folder at `path` from its root, as an absolute path without
+/// Windows' `\\?\` verbatim prefix (which package managers such as pnpm reject
+/// with `os error 123`).
 fn repository(path: &str) -> String {
-    Path::new(REPOSITORY)
+    let raw = Path::new(REPOSITORY)
         .join(path)
         .canonicalize()
         .unwrap()
         .to_string_lossy()
-        .into_owned()
+        .into_owned();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        stripped.to_owned()
+    } else {
+        raw
+    }
 }
 
 /// `text` as a TOML string, which a JSON string is.
@@ -142,8 +151,8 @@ fn the_typescript_starter_builds_tests_itself_and_reads_a_page() {
     let project = Project::written("typescript");
     let manifest = project.read("package.json");
     let mut package: serde_json::Value = serde_json::from_str(&manifest).unwrap();
-    package["dependencies"]["@goodfetch/collie"] =
-        format!("link:{}", repository("sdks/typescript/collie")).into();
+    let collie_sdk = repository("sdks/typescript/collie").replace('\\', "/");
+    package["dependencies"]["@goodfetch/collie"] = format!("link:{collie_sdk}").into();
     project.write("package.json", &package.to_string());
     let store = the_users(PNPM, &["store", "path"]);
     let cache = the_users(PNPM, &["cache", "path"]);

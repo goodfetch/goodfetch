@@ -135,11 +135,11 @@ fn exposed_daemon_uses_daemon_setup_token_reference_without_logging_it() {
 
     env.user_configuration(&format!(
         "daemon.address = \"{ANY_PORT}\"\n\
-         daemon.tls.cert_file = \"{}\"\n\
-         daemon.tls.key_file = \"{}\"\n\
+         daemon.tls.cert_file = {}\n\
+         daemon.tls.key_file = {}\n\
          daemon.setup_token = \"env:GF_TEST_SETUP_TOKEN\"\n",
-        cert_file.display(),
-        key_file.display(),
+        toml::Value::String(cert_file.display().to_string()),
+        toml::Value::String(key_file.display().to_string()),
     ));
 
     let mut daemon = Foreground::start(&env, COLLIE, &[("GF_TEST_SETUP_TOKEN", &setup_value)]);
@@ -397,14 +397,14 @@ fn program_tokens_declared_in_configuration_authenticate_reload_and_never_leak()
     let config_for = |tokens: &str| {
         format!(
             "daemon.address = \"{ANY_PORT}\"\n\
-             daemon.tls.cert_file = \"{}\"\n\
-             daemon.tls.key_file = \"{}\"\n\
+             daemon.tls.cert_file = {}\n\
+             daemon.tls.key_file = {}\n\
              daemon.program_tokens = {tokens}\n\
              ops.address = \"127.0.0.1:0\"\n\
              http_listener.enabled = true\n\
              http_listener.port = 0\n",
-            cert_file.display(),
-            key_file.display(),
+            toml::Value::String(cert_file.display().to_string()),
+            toml::Value::String(key_file.display().to_string()),
         )
     };
     env.user_configuration(&config_for("[\"env:GF_TEST_PROGRAM_TOKEN\"]"));

@@ -93,9 +93,9 @@ pub(crate) fn serving_tls(
 ) -> (Foreground, SocketAddr, [PathBuf; 2]) {
     let files = served.write_to(env.folder());
     env.user_configuration(&format!(
-        "daemon.address = \"{ANY_PORT}\"\ndaemon.tls.cert_file = \"{}\"\ndaemon.tls.key_file = \"{}\"\n",
-        files[0].display(),
-        files[1].display(),
+        "daemon.address = \"{ANY_PORT}\"\ndaemon.tls.cert_file = {}\ndaemon.tls.key_file = {}\n",
+        toml::Value::String(files[0].display().to_string()),
+        toml::Value::String(files[1].display().to_string()),
     ));
     let mut daemon = Foreground::start(env, COLLIE, &[]);
     let DaemonEndpoint::Tcp(address) = daemon.serving() else {

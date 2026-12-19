@@ -32,8 +32,8 @@ use goodfetch_protocol::connection::Surface;
 use goodfetch_test_client::robots_txt_readings;
 #[cfg(unix)]
 use goodfetch_test_support::{
-    Canaries, Canary, DISPATCH_TARGET, Hit, OUTCOME_TARGET, Output, SecretKind, cli, pty,
-    skipped_without_gui_session,
+    Canaries, Canary, DISPATCH_TARGET, Hit, OUTCOME_TARGET, Output, SecretKind,
+    browser_cache_with_headless_shell, cli, pty, skipped_without_gui_session,
 };
 use goodfetch_test_support::{
     ProvingGround, ReceivedRequests, TestEnv, browser_cache, proxy_in_front,
@@ -276,6 +276,7 @@ fn proxy_settings(
 
 /// Starts an engine whose environment holds `password`, and a Run whose
 /// `proxy` settings are `proxy`.
+#[cfg(unix)]
 fn started_through(
     env: &TestEnv,
     cache: &std::path::Path,
@@ -411,7 +412,7 @@ fn a_failing_proxy_raises_a_proxy_error_never_navigation_failed(
 fn headless_shell_proxy_auth_failures_raise_proxy_auth_failed(#[case] failing: Failing) {
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
-    let cache = browser_cache(&env).unwrap();
+    let cache = browser_cache_with_headless_shell(&env).unwrap();
     let credentials = proving_ground.description().fixtures.proxy_credentials;
     let mut canaries = Canaries::new(env.seed());
     let wrong = canaries.plant(SecretKind::ProxyPassword).value().to_owned();

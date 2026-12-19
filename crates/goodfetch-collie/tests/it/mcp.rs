@@ -706,9 +706,9 @@ fn mcp_http_non_loopback_refuses_without_tls_or_oauth_keys() {
     std::fs::write(&key_path, key_pair.serialize_pem()).unwrap();
 
     let no_issuer = run_remote(&format!(
-        "daemon.tls.cert_file = \"{}\"\ndaemon.tls.key_file = \"{}\"\n",
-        cert_path.display(),
-        key_path.display(),
+        "daemon.tls.cert_file = {}\ndaemon.tls.key_file = {}\n",
+        toml::Value::String(cert_path.display().to_string()),
+        toml::Value::String(key_path.display().to_string()),
     ));
     assert!(!no_issuer.status.success());
     let stderr = String::from_utf8_lossy(&no_issuer.stderr);
@@ -717,11 +717,11 @@ fn mcp_http_non_loopback_refuses_without_tls_or_oauth_keys() {
 
     // 3. TLS + `mcp.oauth.issuer` set, missing `mcp.oauth.audience` -> refused naming `mcp.oauth.audience`.
     let no_audience = run_remote(&format!(
-        "daemon.tls.cert_file = \"{}\"\n\
-         daemon.tls.key_file = \"{}\"\n\
+        "daemon.tls.cert_file = {}\n\
+         daemon.tls.key_file = {}\n\
          mcp.oauth.issuer = \"https://auth.example.test\"\n",
-        cert_path.display(),
-        key_path.display(),
+        toml::Value::String(cert_path.display().to_string()),
+        toml::Value::String(key_path.display().to_string()),
     ));
     assert!(!no_audience.status.success());
     let stderr = String::from_utf8_lossy(&no_audience.stderr);
@@ -958,12 +958,12 @@ fn mcp_http_remote_tls_oauth_validates_tokens_and_never_passes_through_to_script
     std::fs::write(&key_path, key_pair.serialize_pem()).unwrap();
 
     env.user_configuration(&format!(
-        "daemon.tls.cert_file = \"{}\"\n\
-         daemon.tls.key_file = \"{}\"\n\
+        "daemon.tls.cert_file = {}\n\
+         daemon.tls.key_file = {}\n\
          mcp.oauth.issuer = \"{issuer}\"\n\
          mcp.oauth.audience = \"{audience}\"\n",
-        cert_path.display(),
-        key_path.display(),
+        toml::Value::String(cert_path.display().to_string()),
+        toml::Value::String(key_path.display().to_string()),
     ));
 
     // 3. Start `goodfetch-collie mcp --http 0.0.0.0:0 --daemon` (non-loopback + TLS + OAuth 2.1).

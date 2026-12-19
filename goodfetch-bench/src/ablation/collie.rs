@@ -287,19 +287,33 @@ impl CollieRow {
     /// when loading `page-load.test` (and its 6 ad hosts) resolved to `site_ip`.
     #[must_use]
     pub fn run_settings_json(self, site_ip: &str) -> Value {
+        self.run_settings_for_hosts(
+            std::iter::once((PAGE_LOAD_HOST, site_ip))
+                .chain(AD_HOSTS.iter().map(|&host| (host, site_ip))),
+        )
+    }
+
+    /// Emits the real Collie `run.start` `settings` JSON for a set of
+    /// `(host, site_ip)` proving-ground overrides under hermetic offline egress
+    /// and read-only browser cache settings.
+    #[must_use]
+    pub fn run_settings_for_hosts<'a, I>(self, host_ips: I) -> Value
+    where
+        I: IntoIterator<Item = (&'a str, &'a str)>,
+    {
         let resolved = self.resolved_settings();
         let mut resolve = serde_json::Map::new();
-        let mut private_ranges = Vec::with_capacity(1 + AD_HOSTS.len());
-        resolve.insert(PAGE_LOAD_HOST.to_owned(), json!([site_ip]));
-        private_ranges.push(PAGE_LOAD_HOST);
-        for host in AD_HOSTS {
-            resolve.insert(host.to_owned(), json!([site_ip]));
-            private_ranges.push(host);
+        let mut private_ranges = Vec::new();
+        for (host, site_ip) in host_ips {
+            if resolve.insert(host.to_owned(), json!([site_ip])).is_none() {
+                private_ranges.push(host);
+            }
         }
 
         let mut settings = json!({
             "network": { "resolve": resolve },
-            "egress": { "private_ranges": private_ranges },
+            "egress": { "private_ranges": private_ranges, "offline": true },
+            "browser_cache": { "read_only": true },
             "filter_lists": resolved["filter_lists"],
             "consent": { "handling": resolved["consent.handling"] },
             "live_view": { "hiding": resolved["live_view.hiding"] },

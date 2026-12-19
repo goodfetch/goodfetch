@@ -924,6 +924,10 @@ async fn http_request_async(
     result
 }
 
+/// Environment variable naming the JSON test-tool manifest written by `just test`
+/// and Release suite cells (`GOODFETCH_TEST_TOOLS`, ADRs 0062 and 0094).
+const TEST_TOOLS_ENV: &str = "GOODFETCH_TEST_TOOLS";
+
 /// Resolves the `goodfetch-proving-ground` executable path across Linux, macOS,
 /// and Windows without assuming a POSIX shell.
 ///
@@ -943,6 +947,14 @@ pub fn resolve_proving_ground_bin(bin_override: Option<&Path>) -> Result<PathBuf
             "proving-ground binary `{}` does not exist",
             explicit.display()
         )));
+    }
+
+    if let Some(manifest_path) = std::env::var_os(TEST_TOOLS_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        && let Some(from_manifest) = proving_ground_bin_from_test_tools_manifest(&manifest_path)
+    {
+        return Ok(from_manifest);
     }
 
     let exe_name = format!("goodfetch-proving-ground{}", std::env::consts::EXE_SUFFIX);
@@ -996,7 +1008,7 @@ pub fn resolve_proving_ground_bin(bin_override: Option<&Path>) -> Result<PathBuf
         })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr.lines().take(6).collect::<Vec<_>>().join(" | ");
+        let detail = summarize_cargo_build_stderr(&stderr);
         return Err(MicroError::WorkerFailed {
             brick: "proving-ground".to_owned(),
             detail: format!("failed to build goodfetch-proving-ground: {detail}"),
@@ -1033,6 +1045,48 @@ pub fn resolve_proving_ground_bin(bin_override: Option<&Path>) -> Result<PathBuf
         brick: "proving-ground".to_owned(),
         detail: "goodfetch-proving-ground binary not found after build".to_owned(),
     })
+}
+
+/// Reads `proving_ground` from a `GOODFETCH_TEST_TOOLS` JSON manifest using
+/// untyped `serde_json::Value` so forward-compatible extra fields (such as
+/// `confinement_probe`) never reject the manifest.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous lookup of prebuilt proving-ground binary from test-tools manifest"
+)]
+fn proving_ground_bin_from_test_tools_manifest(manifest_path: &Path) -> Option<PathBuf> {
+    let raw = std::fs::read_to_string(manifest_path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let bin = value
+        .get("proving_ground")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let path = PathBuf::from(bin);
+    path.is_file().then_some(path)
+}
+
+/// Surfaces compiler/linker `error:` and `error[` diagnostics from `cargo build`
+/// stderr past leading warnings, followed by the last 6 non-empty lines.
+fn summarize_cargo_build_stderr(stderr: &str) -> String {
+    let non_empty: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let mut selected: Vec<&str> = Vec::new();
+    for &line in &non_empty {
+        if (line.contains("error:") || line.contains("error[")) && selected.len() < 8 {
+            selected.push(line);
+        }
+    }
+    let tail_start = non_empty.len().saturating_sub(6);
+    for &line in &non_empty[tail_start..] {
+        if !selected.contains(&line) {
+            selected.push(line);
+        }
+    }
+    selected.join(" | ")
 }
 
 fn find_workspace_root() -> Option<PathBuf> {
@@ -1104,5 +1158,90 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--network-profile", "none"]));
         assert!(!args.iter().any(|a| a == "--shaper"));
         assert!(!args.iter().any(|a| a == "--allow-reset-peer"));
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "synchronous unit test writes temp fixture files"
+    )]
+    fn proving_ground_bin_from_test_tools_manifest_accepts_unknown_fields_and_requires_file() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let fake_bin = dir.path().join("goodfetch-proving-ground");
+        std::fs::write(&fake_bin, b"#!/bin/sh\n").expect("write fake bin");
+        let manifest = dir.path().join("test-tools.json");
+        let body = serde_json::json!({
+            "proving_ground": fake_bin,
+            "confinement_probe": dir.path().join("confinement-probe"),
+        });
+        std::fs::write(&manifest, body.to_string()).expect("write manifest");
+
+        assert_eq!(
+            proving_ground_bin_from_test_tools_manifest(&manifest),
+            Some(fake_bin)
+        );
+
+        let missing_manifest = dir.path().join("missing-bin.json");
+        let missing_body = serde_json::json!({
+            "proving_ground": dir.path().join("does-not-exist"),
+        });
+        std::fs::write(&missing_manifest, missing_body.to_string()).expect("write missing");
+        assert_eq!(
+            proving_ground_bin_from_test_tools_manifest(&missing_manifest),
+            None
+        );
+
+        let bad_manifest = dir.path().join("bad.json");
+        std::fs::write(&bad_manifest, "not json").expect("write bad json");
+        assert_eq!(
+            proving_ground_bin_from_test_tools_manifest(&bad_manifest),
+            None
+        );
+    }
+
+    #[test]
+    fn summarize_cargo_build_stderr_surfaces_errors_past_warnings_and_keeps_tail() {
+        let stderr = "\
+warning: bindgen: line 1
+warning: bindgen: line 2
+warning: bindgen: line 3
+warning: bindgen: line 4
+warning: bindgen: line 5
+warning: bindgen: line 6
+warning: bindgen: line 7
+error[E0433]: failed to resolve: missing crate
+  --> src/lib.rs:10:5
+   |
+error: could not compile `goodfetch-proving-ground` due to 1 previous error
+note: tail line 1
+note: tail line 2
+note: tail line 3
+note: tail line 4
+note: tail line 5
+note: tail line 6
+";
+        let summary = summarize_cargo_build_stderr(stderr);
+        assert!(
+            summary.contains("error[E0433]: failed to resolve: missing crate"),
+            "must surface error[ line past warnings: {summary}"
+        );
+        assert!(
+            summary.contains("error: could not compile `goodfetch-proving-ground`"),
+            "must surface error: line: {summary}"
+        );
+        assert!(
+            summary.contains("note: tail line 1") && summary.contains("note: tail line 6"),
+            "must keep last 6 non-empty lines: {summary}"
+        );
+        assert!(
+            !summary.contains("warning: bindgen: line 1"),
+            "must not bury errors under leading warnings: {summary}"
+        );
+
+        let no_errors = "line a\nline b\n\nline c\nline d\nline e\nline f\nline g\n";
+        assert_eq!(
+            summarize_cargo_build_stderr(no_errors),
+            "line b | line c | line d | line e | line f | line g"
+        );
     }
 }

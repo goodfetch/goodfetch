@@ -1140,6 +1140,10 @@ fn set_mode(path: &Path, mode: u32) -> Result<(), SinkProcessError> {
 }
 
 #[cfg(not(unix))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "matches the fallible `#[cfg(unix)] set_mode` signature"
+)]
 fn set_mode(_path: &Path, _mode: u32) -> Result<(), SinkProcessError> {
     Ok(())
 }

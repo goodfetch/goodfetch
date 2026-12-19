@@ -325,6 +325,8 @@ impl RustFs {
                 "RUSTFS_ACCESS_KEY=goodfetch",
                 "-e",
                 "RUSTFS_SECRET_KEY=goodfetchsecret",
+                "-e",
+                "RUSTFS_CHECK_UPDATE=false",
                 "-v",
             ])
             .arg(format!("{}:/data", data_dir.path().display()))

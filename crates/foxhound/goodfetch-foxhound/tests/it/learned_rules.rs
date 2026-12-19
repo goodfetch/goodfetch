@@ -296,6 +296,7 @@ fn a_stopped_rule_gives_back_what_it_merged() {
 #[test]
 fn with_learning_off_no_rule_is_learned_and_the_report_says_so() {
     let (env, proving_ground) = ground();
+    goodfetch_test_support::browser_cache_in_home(&env).unwrap();
     let crawled = crawl_under(
         &env,
         &proving_ground,

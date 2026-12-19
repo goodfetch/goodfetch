@@ -1095,7 +1095,7 @@ fn export_save_as_refuses_hostile_names_from_the_path_table_with_path_not_writab
             ));
         }
         let native_absolute = if cfg!(windows) {
-            case.name == "drive_path"
+            std::path::Path::new(name).has_root()
         } else {
             case.name == "absolute_path"
         };

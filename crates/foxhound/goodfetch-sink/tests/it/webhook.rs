@@ -3269,6 +3269,7 @@ fn past_run_dead_letter_retry_fences_discard_and_same_run_id_reuse(
                     del_past1.finish(true).await;
                     past1.end.end(Ending::Finished(Vec::new())).await;
                     let _ = context.runs().ended(past_id.clone()).await.unwrap();
+                    drop(past1);
                     daemon_past1.wait().await;
 
                     let past1_report = context.runs().report(past_id.clone()).await.unwrap();
@@ -4425,6 +4426,7 @@ fn daemon_backlog_mid_pass_fence_stops_outbound_chunks_on_discard_replace_and_re
                     control.arm("midpass-rec-1", StatusCode::OK, "chunk-1-ok");
                     run1.end.end(Ending::Finished(Vec::new())).await;
                     let _ = context.runs().ended(id.clone()).await.unwrap();
+                    drop(run1);
                     control.received.notified().await;
 
                     let mut epoch_after_reopen_end: Option<i64> = None;
@@ -4658,6 +4660,7 @@ fn past_run_dead_letter_mid_batch_fence_stops_outbound_retries_on_discard_replac
                         past1.end.end(Ending::Finished(Vec::new())).await;
                     }
                     let _ = context.runs().ended(past_id.clone()).await.unwrap();
+                    drop(past1);
                     daemon_past1.wait().await;
 
                     let past1_report = context.runs().report(past_id.clone()).await.unwrap();

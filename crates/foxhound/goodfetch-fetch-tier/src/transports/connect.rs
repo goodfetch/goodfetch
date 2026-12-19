@@ -89,6 +89,13 @@ impl Connect {
 
     /// Builds the light-browser bridge's upstream connection policy using this
     /// connector's Session local address and bound interface device (issue 1657).
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(
+            clippy::clone_on_copy,
+            reason = "Device is Clone-only on Linux (Arc<str>) and Copy on macOS/Windows"
+        )
+    )]
     pub(super) fn bridge_upstream(
         &self,
         addresses: AddressCheck,

@@ -687,13 +687,15 @@ fn measure_http_records_writer_reads(
         let DaemonEndpoint::Tcp(http_addr) = http_endpoint else {
             panic!("expected TCP HTTP listener");
         };
+        let holds = Holds::new();
+        let hold = holds.hold();
         let options = DaemonOptions {
             token: token.to_owned(),
             endpoint: DaemonEndpoint::Tcp(http_addr),
             pid: std::process::id(),
             idle_timeout: Duration::from_millis(50),
             keep_alive: false,
-            holds: Holds::new(),
+            holds,
             succession: Arc::new(InProcessPick),
             drain: Drain {
                 asked: None,
@@ -736,6 +738,7 @@ fn measure_http_records_writer_reads(
         })
         .await
         .unwrap();
+        drop(hold);
         assert_eq!(status, 200, "in-process HTTP Records route failed: {body}");
         assert_eq!(body["records"].as_array().unwrap().len(), 1_000);
         let _ = daemon_task.await.unwrap();

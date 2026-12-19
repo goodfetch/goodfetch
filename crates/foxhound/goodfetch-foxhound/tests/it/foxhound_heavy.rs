@@ -1083,7 +1083,10 @@ fn a_million_seeds_stream_through_add_seeds_with_the_engines_memory_bounded_by_i
         &mut engine,
         "million",
         &site.url("many.test", "/0"),
-        &json!({ "memory": { "budget": 16 * 1024 * 1024 } }),
+        &json!({
+            "durability": "off",
+            "memory": { "budget": 16 * 1024 * 1024 },
+        }),
     );
     let mut unanswered = |_: &Value| None;
     engine.send(&json!({

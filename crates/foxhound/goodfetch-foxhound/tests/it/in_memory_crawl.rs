@@ -1287,6 +1287,44 @@ fn the_auto_tier_cell_chooses_tiers_in_memory_and_sees_a_planted_transaction() {
 /// `F1.selector_compilations` to 1 across the crawl (0.077 per page).
 #[test]
 fn the_light_browser_cell_keeps_parses_and_selector_compilations_from_its_document() {
+    let has_light_browser_build = goodfetch_engine::browser_cache::Platform::current()
+        .build_platform()
+        .is_some_and(|platform| {
+            goodfetch_fetch_tier::light_browser_pins()
+                .iter()
+                .any(|pin| pin.platform == Some(platform))
+        });
+    if !has_light_browser_build {
+        // Platforms with no pinned Lightpanda build (Windows, native musl)
+        // refuse a forced `light_browser` crawl at start with
+        // `capability_unavailable`.
+        let env = TestEnv::new();
+        let mut engine = crate::attached(&env);
+        let reply = engine.call(
+            "start",
+            "crawl.start",
+            &json!({
+                "run_id": "in-memory-light-browser-unbuilt",
+                "labels": { "page": {} },
+                "seeds": [{ "url": "https://example.test/", "label": "page" }],
+                "settings": {
+                    "fetch": { "tier": "light_browser", "light_browser": true },
+                },
+            }),
+            &mut |_| None,
+        );
+        assert!(engine.finished());
+        assert_eq!(
+            (
+                &reply["error"]["data"]["code"],
+                &reply["error"]["data"]["kind"],
+            ),
+            (&json!("capability_unavailable"), &json!("light_browser")),
+            "{reply}"
+        );
+        return;
+    }
+
     let run_crawl = |plant_row: Option<Row>| {
         let env = TestEnv::new();
         let metrics = Metrics::none();

@@ -200,8 +200,8 @@ fn a_resume_that_changes_warc_folder_in_configuration_is_refused() {
     std::fs::write(
         config_dir.join("configuration.toml"),
         format!(
-            "version = \"0.1\"\n\n[settings]\nwarc.folder = \"{}\"\n",
-            folder_a.display()
+            "version = \"0.1\"\n\n[settings]\nwarc.folder = {}\n",
+            serde_json::to_string(&folder_a.display().to_string()).unwrap()
         ),
     )
     .unwrap();
@@ -234,8 +234,8 @@ fn a_resume_that_changes_warc_folder_in_configuration_is_refused() {
     std::fs::write(
         config_dir.join("configuration.toml"),
         format!(
-            "version = \"0.1\"\n\n[settings]\nwarc.folder = \"{}\"\n",
-            folder_b.display()
+            "version = \"0.1\"\n\n[settings]\nwarc.folder = {}\n",
+            serde_json::to_string(&folder_b.display().to_string()).unwrap()
         ),
     )
     .unwrap();

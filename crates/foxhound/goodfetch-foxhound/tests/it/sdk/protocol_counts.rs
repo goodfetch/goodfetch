@@ -35,7 +35,9 @@ use goodfetch_foxhound::{
 use goodfetch_protocol::foxhound::outcomes::OutcomeKind;
 use goodfetch_protocol::run::Lifecycle;
 use goodfetch_protocol::settings::HOME_VARIABLE;
-use goodfetch_test_support::{ProvingGround, SnapshotValues, TestEnv, cli, real_time_runtime};
+use goodfetch_test_support::{
+    ProvingGround, SnapshotValues, TestEnv, browser_cache_in_home, cli, real_time_runtime,
+};
 use serde::{Deserialize, Serialize};
 use tokio_util::task::TaskTracker;
 
@@ -59,6 +61,7 @@ fn fast_http_settings() -> Settings {
 }
 
 fn start_daemon_and_site(env: &TestEnv) -> (ProvingGround, StopsTheDaemon<'_>) {
+    browser_cache_in_home(env).unwrap();
     let site = ProvingGround::start(env, SEED).unwrap();
     let config = format!(
         "daemon.idle_timeout = 60000\n{}",

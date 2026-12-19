@@ -667,17 +667,7 @@ impl<S: Primitives> Driver<S> {
                 DatasetStep::Done => {}
                 DatasetStep::Stopped => return Ok(None),
                 DatasetStep::Early(early) => {
-                    if matches!(
-                        &early,
-                        Status::Behind { failure, .. }
-                            if failure.kind() == FailureKind::QuotaExhausted
-                    ) && self.delivered_count == delivered_before
-                    {
-                        // Leave `self.delivered = None` if a split partially
-                        // succeeded so the next pass re-probes rather than
-                        // re-delivering the already-written prefix.
-                        self.delivered = Some(delivered);
-                    }
+                    self.restore_quota_progress(&early, delivered_before, delivered);
                     return Ok(Some(early));
                 }
             }
@@ -685,22 +675,120 @@ impl<S: Primitives> Driver<S> {
         if !should_continue() {
             return Ok(None);
         }
+        Ok(Some(self.finish_delivery_pass(
+            finished,
+            delivered,
+            rejected_before,
+        )))
+    }
+
+    /// Like [`Self::deliver_pass_while`], but opens the run file through
+    /// `open_fenced` only for each SQLite read and drops the connection before
+    /// probing, writing, or flushing so no SQLite file handle stays open across
+    /// outbound network I/O (preventing Windows `ERROR_SHARING_VIOLATION` when
+    /// `run.discard` removes the run folder mid-pass).
+    pub(crate) fn deliver_pass_fenced(
+        &mut self,
+        finished: bool,
+        mut open_fenced: impl FnMut() -> rusqlite::Result<Option<Connection>>,
+    ) -> rusqlite::Result<Option<Status>> {
+        let Some(initial) = open_fenced()? else {
+            return Ok(None);
+        };
+        drop(initial);
+        let mut delivered = match self.begin_delivery_pass() {
+            Ok(delivered) => delivered,
+            Err(early) => return Ok(Some(early)),
+        };
+        let rejected_before = self.dead_letters.len();
+        let run = self.run.clone();
+        for index in 0..self.datasets.len() {
+            let dataset = self.datasets[index].clone();
+            let (fields, declared_schema) = {
+                let Some(run_file) = open_fenced()? else {
+                    return Ok(None);
+                };
+                let fields = match self.keying.as_mut() {
+                    Some(keying) => Some(keying.fields(&run_file, &dataset)?),
+                    None => None,
+                };
+                let declared_schema = self.declared_schema(&run_file, &dataset)?;
+                (fields, declared_schema)
+            };
+            let delivered_before = self.delivered_count;
+            loop {
+                let next = {
+                    let Some(run_file) = open_fenced()? else {
+                        return Ok(None);
+                    };
+                    self.next_chunk(&run_file, &dataset, fields.as_deref(), &mut delivered)?
+                };
+                let Some((batch, last)) = next else {
+                    break;
+                };
+                match self.write_or_split(
+                    &run,
+                    &dataset,
+                    declared_schema.as_ref(),
+                    batch,
+                    &mut || Ok(open_fenced()?.is_some()),
+                )? {
+                    DatasetStep::Done => {}
+                    DatasetStep::Stopped => return Ok(None),
+                    DatasetStep::Early(early) => {
+                        self.restore_quota_progress(&early, delivered_before, delivered);
+                        return Ok(Some(early));
+                    }
+                }
+                delivered.insert(dataset.clone(), last);
+            }
+        }
+        let Some(final_check) = open_fenced()? else {
+            return Ok(None);
+        };
+        drop(final_check);
+        Ok(Some(self.finish_delivery_pass(
+            finished,
+            delivered,
+            rejected_before,
+        )))
+    }
+
+    fn restore_quota_progress(
+        &mut self,
+        early: &Status,
+        delivered_before: u64,
+        delivered: BTreeMap<String, u64>,
+    ) {
+        if matches!(
+            early,
+            Status::Behind { failure, .. } if failure.kind() == FailureKind::QuotaExhausted
+        ) && self.delivered_count == delivered_before
+        {
+            // Leave `self.delivered = None` if a split partially
+            // succeeded so the next pass re-probes rather than
+            // re-delivering the already-written prefix.
+            self.delivered = Some(delivered);
+        }
+    }
+
+    fn finish_delivery_pass(
+        &mut self,
+        finished: bool,
+        delivered: BTreeMap<String, u64>,
+        rejected_before: usize,
+    ) -> Status {
         if finished {
-            return Ok(Some(self.accept_records(delivered, rejected_before)));
+            return self.accept_records(delivered, rejected_before);
         }
         match self.sink.flush_expired(&self.run) {
-            Ok(Written::Delivered) => {}
-            Ok(Written::Superseded { run_epoch }) => {
-                return Ok(Some(Status::Superseded { run_epoch }));
-            }
+            Ok(Written::Delivered) => self.complete_delivery_pass(delivered, rejected_before),
+            Ok(Written::Superseded { run_epoch }) => Status::Superseded { run_epoch },
             Err(err) => {
                 let failure = self.sink.map_failure(err);
-                return Ok(Some(self.handle_failure(failure)));
+                self.handle_failure(failure)
             }
         }
-        Ok(Some(
-            self.complete_delivery_pass(delivered, rejected_before),
-        ))
     }
 
     /// Reads the declared JSON Schema for `dataset` from `run_file`, caching
@@ -902,7 +990,9 @@ impl<S: Primitives> Driver<S> {
             let Some((batch, last)) = self.next_chunk(run_file, dataset, fields, delivered)? else {
                 return Ok(DatasetStep::Done);
             };
-            match self.write_or_split(&run, dataset, declared_schema, batch, should_continue) {
+            match self.write_or_split(&run, dataset, declared_schema, batch, &mut || {
+                Ok(should_continue())
+            })? {
                 DatasetStep::Done => {}
                 other => return Ok(other),
             }
@@ -919,10 +1009,10 @@ impl<S: Primitives> Driver<S> {
         dataset: &str,
         declared_schema: Option<&Value>,
         records: Vec<Delivered>,
-        should_continue: &mut impl FnMut() -> bool,
-    ) -> DatasetStep {
+        should_continue: &mut impl FnMut() -> rusqlite::Result<bool>,
+    ) -> rusqlite::Result<DatasetStep> {
         if records.is_empty() {
-            return DatasetStep::Done;
+            return Ok(DatasetStep::Done);
         }
         self.write_arc_or_split(
             run,
@@ -939,16 +1029,16 @@ impl<S: Primitives> Driver<S> {
         dataset: &str,
         declared_schema: Option<&Value>,
         records: Arc<[Delivered]>,
-        should_continue: &mut impl FnMut() -> bool,
-    ) -> DatasetStep {
+        should_continue: &mut impl FnMut() -> rusqlite::Result<bool>,
+    ) -> rusqlite::Result<DatasetStep> {
         if records.is_empty() {
-            return DatasetStep::Done;
+            return Ok(DatasetStep::Done);
         }
-        if !should_continue() {
-            return DatasetStep::Stopped;
+        if !should_continue()? {
+            return Ok(DatasetStep::Stopped);
         }
         if let Some(behind) = self.acquire_write_token() {
-            return DatasetStep::Early(behind);
+            return Ok(DatasetStep::Early(behind));
         }
         let batch = Batch {
             run: run.clone(),
@@ -963,15 +1053,15 @@ impl<S: Primitives> Driver<S> {
                     .delivered_count
                     .saturating_add(u64::try_from(batch.records.len()).unwrap_or(u64::MAX));
                 self.count_late_deliveries(&batch.records);
-                DatasetStep::Done
+                Ok(DatasetStep::Done)
             }
             Ok(Written::Superseded { run_epoch }) => {
-                DatasetStep::Early(Status::Superseded { run_epoch })
+                Ok(DatasetStep::Early(Status::Superseded { run_epoch }))
             }
             Err(error) => {
                 let failure = self.sink.map_failure(error);
                 if failure.kind() != FailureKind::RejectedRecords {
-                    return DatasetStep::Early(self.handle_failure(failure));
+                    return Ok(DatasetStep::Early(self.handle_failure(failure)));
                 }
                 if batch.records.len() == 1 {
                     let record = batch.records[0].clone();
@@ -983,15 +1073,20 @@ impl<S: Primitives> Driver<S> {
                         "a Record was rejected by its destination: dead-lettered"
                     );
                     self.push_dead_letter(run, dataset, record, &reason);
-                    return DatasetStep::Done;
+                    return Ok(DatasetStep::Done);
                 }
                 let mid = batch.records.len() / 2;
                 let left: Arc<[Delivered]> = Arc::from(&batch.records[..mid]);
                 let right: Arc<[Delivered]> = Arc::from(&batch.records[mid..]);
-                match self.write_arc_or_split(run, dataset, declared_schema, left, should_continue)
-                {
+                match self.write_arc_or_split(
+                    run,
+                    dataset,
+                    declared_schema,
+                    left,
+                    should_continue,
+                )? {
                     DatasetStep::Done => {}
-                    other => return other,
+                    other => return Ok(other),
                 }
                 self.write_arc_or_split(run, dataset, declared_schema, right, should_continue)
             }

@@ -310,6 +310,9 @@ if $print_plan; then
     --cpus "$gate_cpus"
     --print-plan
   )
+  if [[ -n ${GOODFETCH_T3_MEM_AVAILABLE_GIB:-} ]]; then
+    plan_args+=(--mem-available-gib "$GOODFETCH_T3_MEM_AVAILABLE_GIB")
+  fi
   if [[ -n $records ]]; then
     plan_args+=(--records "$records")
   fi

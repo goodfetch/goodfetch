@@ -20,6 +20,7 @@ case "$(uname -s)-$(uname -m)" in
   Linux-x86_64) platform=linux64 ;;
   Darwin-arm64) platform=mac-arm64 ;;
   Darwin-x86_64) platform=mac-x64 ;;
+  MINGW*-x86_64 | MSYS*-x86_64) platform=win64 ;;
   *)
     echo "Chrome for Testing builds nothing for $(uname -s) $(uname -m): nothing to fetch"
     exit 0
@@ -34,6 +35,9 @@ read -r build digest < <(jq -er --arg platform "$platform" '
   | [$pins.build, ($pinned.archive_digest | ltrimstr("sha256:"))]
   | @tsv
 ' "$pins")
+# Strip trailing CR from native Win32 jq.exe CRLF output on Git Bash / MSYS2.
+build=${build%$'\r'}
+digest=${digest%$'\r'}
 
 archive="chrome-$platform.zip"
 folder="${GOODFETCH_CHROME_FOR_TESTING_DOWNLOADS:-$HOME/.cache/goodfetch/chrome-for-testing}/$build/$platform"

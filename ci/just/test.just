@@ -604,9 +604,12 @@ test suite *packages:
     export GOODFETCH_ORDER_SEED
     # The arguments that order each runner's tests by that seed, one source
     # for every recipe (ci/order-arguments.sh, which xtask's stress tests run).
-    mapfile -t vitest_order < <(ci/order-arguments.sh vitest)
-    mapfile -t playwright_order < <(ci/order-arguments.sh playwright)
-    mapfile -t pytest_order < <(ci/order-arguments.sh pytest)
+    vitest_order=()
+    while IFS= read -r line; do [[ -z "$line" ]] || vitest_order+=("$line"); done < <(ci/order-arguments.sh vitest)
+    playwright_order=()
+    while IFS= read -r line; do [[ -z "$line" ]] || playwright_order+=("$line"); done < <(ci/order-arguments.sh playwright)
+    pytest_order=()
+    while IFS= read -r line; do [[ -z "$line" ]] || pytest_order+=("$line"); done < <(ci/order-arguments.sh pytest)
     vitest_seed="${vitest_order[2]#--sequence.seed=}"
     echo "Test order seed: $GOODFETCH_ORDER_SEED (Vitest seed: $vitest_seed; set GOODFETCH_ORDER_SEED to repeat an order)"
     # Each runner skips the tests on the test quarantine list through its own
@@ -811,7 +814,8 @@ test suite *packages:
             nextest_no_tests=fail
           fi
           targets=$(ci/quick-targets.sh --workspace)
-          mapfile -t quick_targets <<< "$targets"
+          quick_targets=()
+          while IFS= read -r line; do [[ -z "$line" ]] || quick_targets+=("$line"); done <<< "$targets"
           rc=0
           GOODFETCH_QUICK_PACKAGES="${names[*]-}" INSTA_CARGO_NEXTEST_BIN="$PWD/ci/quick-nextest.sh" \
             NEXTEST_NO_TESTS="$nextest_no_tests" INSTA_UPDATE=no cargo insta test --workspace "${quick_targets[@]}" --check \
@@ -1139,7 +1143,8 @@ test suite *packages:
                   {{ just_executable() }} {{ _just_xtask }} _test-unreferenced-snapshots "${GOODFETCH_TEST_QUARANTINE_FILE:-}" "$prebuilt_ref_dir" "${pkg_names[@]}" || unref_status=$?
                 else
                   all_pkgs=$(jq -r '.workspace_members as $m | .packages[] | select(.id as $id | $m | index($id)) | .name' "$cargo_meta")
-                  mapfile -t ws_pkgs <<< "$all_pkgs"
+                  ws_pkgs=()
+                  while IFS= read -r line; do [[ -z "$line" ]] || ws_pkgs+=("$line"); done <<< "$all_pkgs"
                   {{ just_executable() }} {{ _just_xtask }} _test-unreferenced-snapshots "${GOODFETCH_TEST_QUARANTINE_FILE:-}" "$prebuilt_ref_dir" "${ws_pkgs[@]}" || unref_status=$?
                 fi
                 if [[ $unref_status -ne 0 ]]; then
@@ -1446,9 +1451,12 @@ _repeat count *selection:
     export GOODFETCH_ORDER_SEED
     # The arguments that order each runner's tests by that seed, one source
     # for every recipe (ci/order-arguments.sh, which xtask's stress tests run).
-    mapfile -t vitest_order < <(ci/order-arguments.sh vitest)
-    mapfile -t playwright_order < <(ci/order-arguments.sh playwright)
-    mapfile -t pytest_order < <(ci/order-arguments.sh pytest)
+    vitest_order=()
+    while IFS= read -r line; do [[ -z "$line" ]] || vitest_order+=("$line"); done < <(ci/order-arguments.sh vitest)
+    playwright_order=()
+    while IFS= read -r line; do [[ -z "$line" ]] || playwright_order+=("$line"); done < <(ci/order-arguments.sh playwright)
+    pytest_order=()
+    while IFS= read -r line; do [[ -z "$line" ]] || pytest_order+=("$line"); done < <(ci/order-arguments.sh pytest)
     vitest_seed="${vitest_order[2]#--sequence.seed=}"
     echo "Test order seed: $GOODFETCH_ORDER_SEED (Vitest seed: $vitest_seed; set GOODFETCH_ORDER_SEED to repeat an order)"
     # Derive pytest-xdist workers with the same precedence as `_suite`
@@ -1882,8 +1890,8 @@ _test-doctests *packages:
       fi
     fi
     host_triple=$(rustc -vV | awk '/^host:/ { print $2 }')
-    runner_var="CARGO_TARGET_${host_triple^^}_RUNNER"
-    runner_var="${runner_var//-/_}"
+    host_triple_upper=$(printf '%s' "$host_triple" | tr 'a-z-' 'A-Z_')
+    runner_var="CARGO_TARGET_${host_triple_upper}_RUNNER"
     doc_cmd_env+=("${runner_var}=${PWD}/ci/doctest-run.sh")
     resume_rustdoc_args=()
     if [[ -n "${GOODFETCH_GATE_RUNTIME_RUSTDOC_ARGS_FILE:-}" && -s "$GOODFETCH_GATE_RUNTIME_RUSTDOC_ARGS_FILE" ]]; then

@@ -67,3 +67,14 @@ regexTarget = "match"
 regexes = [
   '''^[a-zA-Z0-9._-]+\.test:[0-9]{1,5}(/[a-zA-Z0-9._/%-]*)?["'`)\],\s.;]*$''',
 ]
+
+[[rules.allowlists]]
+description = "Deterministic protocol Effect journal idempotency keys in JUnit result documents (#412): correlation keys, not secrets"
+condition = "AND"
+paths = [
+  '''(^|/)result-documents/[^/]+\.json$''',
+]
+regexTarget = "match"
+regexes = [
+  '''^"?idempotency_key"\s*:\s*"[A-Za-z0-9_-]+"$''',
+]

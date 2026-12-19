@@ -289,6 +289,7 @@ version = "0.1"
 
 [settings.daemon]
 address = "0.0.0.0:8080"
+trusted_proxies = ["127.0.0.1/32"]
 
 [settings.daemon.tls]
 upstream = true
@@ -315,23 +316,26 @@ EOF
     "$image" daemon run)
   trap 'docker rm -f "'"$cid"'" >/dev/null 2>&1 || true' EXIT
   local ready=0
+  local ops_code=""
   local daemon_code=""
   # Probe ops /livez (http://127.0.0.1:8081/livez) and daemon PORT=8080
   # (http://127.0.0.1:8080/) from inside the container via bash /dev/tcp so
   # the check works when run.sh executes inside goodfetch-egress netns.
   for _ in $(seq 40); do
-    if docker exec -i "$cid" /bin/bash >/dev/null 2>&1 <<'EOF'
-      exec 3<>/dev/tcp/127.0.0.1/8081 || exit 1
+    ops_code=$(docker exec -i "$cid" /bin/bash 2>/dev/null <<'EOF' || true
+      exec 3<>/dev/tcp/127.0.0.1/8081 || exit 0
       printf "GET /livez HTTP/1.1\r\nHost: 127.0.0.1:8081\r\nX-Forwarded-Proto: https\r\nConnection: close\r\n\r\n" >&3
-      IFS= read -r -t 5 status <&3 || exit 1
+      IFS= read -r -t 5 status <&3 || exit 0
       exec 3>&- 3<&-
       status=${status%$'\r'}
-      [[ "$status" =~ ^HTTP/1\.[01][[:space:]]+200([[:space:]]|$) ]]
+      set -- $status
+      printf "%s" "${2:-}"
 EOF
-    then
+    )
+    if [[ "$ops_code" == "200" ]]; then
       daemon_code=$(docker exec -i "$cid" /bin/bash 2>/dev/null <<'EOF' || true
         exec 3<>/dev/tcp/127.0.0.1/8080 || exit 0
-        printf "GET / HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: 127.0.0.1:8080\r\nConnection: close\r\n\r\n" >&3
+        printf "GET / HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: https://127.0.0.1:8080\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: 127.0.0.1:8080\r\n\r\n" >&3
         IFS= read -r -t 5 status <&3 || exit 0
         exec 3>&- 3<&-
         status=${status%$'\r'}
@@ -347,7 +351,7 @@ EOF
     sleep 0.25
   done
   if [[ $ready -ne 1 ]]; then
-    echo "cloud-run ${product}: readiness probe failed (ops /livez or daemon http://127.0.0.1:8080/, daemon_code=${daemon_code:-none})" >&2
+    echo "cloud-run ${product}: readiness probe failed (ops /livez ops_code=${ops_code:-none}, daemon http://127.0.0.1:8080/ daemon_code=${daemon_code:-none})" >&2
     docker logs "$cid" >&2 || true
     return 1
   fi

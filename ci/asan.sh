@@ -110,13 +110,16 @@ case "${1:-}" in
     # As `just test` does: quarantined tests (ADR 0064) and, on a local host,
     # the tests of an OS service it lacks are skipped (ci/nextest-skips.sh).
     skips=()
-    exclusions=$(cargo run --quiet --bin xtask -- quarantine exclude)
+    if [[ -n "${CI:-}" && -s target/release-suite/quarantine.json ]]; then
+      exclusions=$(cat target/release-suite/quarantine.json)
+    else
+      exclusions=$(cargo run --quiet --locked --offline --bin xtask -- quarantine exclude)
+    fi
     listed=$(ci/nextest-skips.sh "$exclusions")
     while IFS= read -r argument; do [[ -z "$argument" ]] || skips+=("$argument"); done <<<"$listed"
     mkdir -p target/junit
-    # nextest writes its JUnit file under the workspace's target folder,
-    # where the suite's own run left one, which this run replaces.
-    report=target/nextest/ci/junit.xml
+    # nextest writes its JUnit file under `$target_dir` (`CARGO_TARGET_DIR`).
+    report="$target_dir/nextest/ci/junit.xml"
     rm -f "$report"
     status=0
     sanitized -E "$filter" ${skips[@]+"${skips[@]}"} || status=$?

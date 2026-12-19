@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use goodfetch_bench::adapter::{AdapterTrialOutput, AdapterTrialSpec};
+use goodfetch_bench::chrome::{CHROME_BIN_ENV, resolve_pinned_chrome_cache_and_executable};
 use goodfetch_bench::compare::collie::{
     COLLIE_ACTION_TIMEOUT_MS, COLLIE_GUARD_OFF_ARM, COLLIE_GUARD_ON_ARM, COLLIE_SCENARIO_NAME,
     CollieGuardMode, collie_actionability_tasks, collie_smoke_actionability_tasks,
@@ -257,9 +258,17 @@ fn run_collie_smoke_mode(
     serde_json::from_slice(&std::fs::read(&out_path).expect("read out")).expect("decode")
 }
 
+fn resolve_staged_chrome_bin(isolated_browsers_path: &Path) -> PathBuf {
+    resolve_pinned_chrome_cache_and_executable(Some(isolated_browsers_path), None, &[])
+        .map(|(_, exe)| exe)
+        .expect("staged isolated browser cache must contain pinned Chrome for Testing executable")
+}
+
 fn run_playwright_smoke_mode(
     pg: &ProvingGroundHandle,
     adapter_path: &Path,
+    browsers_path: &Path,
+    chrome_bin: &Path,
     expected_pages: u64,
     plan_json: &serde_json::Value,
     mode: CollieGuardMode,
@@ -278,6 +287,8 @@ fn run_playwright_smoke_mode(
             "--out",
             out_path.to_str().expect("utf-8"),
         ])
+        .env("GOODFETCH_BROWSERS_PATH", browsers_path)
+        .env(CHROME_BIN_ENV, chrome_bin)
         .output()
         .expect("spawn playwright adapter.mjs");
     assert!(
@@ -290,6 +301,7 @@ fn run_playwright_smoke_mode(
 
 fn verify_live_playwright_pair(
     pg: &ProvingGroundHandle,
+    isolated_browsers_path: &Path,
     expected_pages: u64,
     plan_json: &serde_json::Value,
 ) {
@@ -302,10 +314,13 @@ fn verify_live_playwright_pair(
     if !pw.dir.join("node_modules").is_dir() {
         return;
     }
+    let chrome_bin = resolve_staged_chrome_bin(isolated_browsers_path);
     let adapter = pw.dir.join("adapter.mjs");
     let pw_on = run_playwright_smoke_mode(
         pg,
         &adapter,
+        isolated_browsers_path,
+        &chrome_bin,
         expected_pages,
         plan_json,
         CollieGuardMode::GuardOn,
@@ -313,6 +328,8 @@ fn verify_live_playwright_pair(
     let pw_off = run_playwright_smoke_mode(
         pg,
         &adapter,
+        isolated_browsers_path,
+        &chrome_bin,
         expected_pages,
         plan_json,
         CollieGuardMode::GuardOff,
@@ -438,7 +455,7 @@ fn live_collie_and_playwright_guard_off_smoke_verifies_provenance_unguarded_and_
     );
     assert!(on_sum.actionability_pages_right > off_sum.actionability_pages_right);
 
-    verify_live_playwright_pair(&pg, expected_pages, &plan_json);
+    verify_live_playwright_pair(&pg, &isolated_browsers_path, expected_pages, &plan_json);
 }
 
 fn verify_live_collie_actionability_26_default_proxy(
@@ -516,7 +533,11 @@ fn verify_live_collie_actionability_26_default_proxy(
     }
 }
 
-fn verify_live_warm_puppeteer_symmetry(pg: &ProvingGroundHandle, plan_json: serde_json::Value) {
+fn verify_live_warm_puppeteer_symmetry(
+    pg: &ProvingGroundHandle,
+    isolated_browsers_path: &Path,
+    plan_json: serde_json::Value,
+) {
     if resolve_executable_on_path("node").is_none() {
         return;
     }
@@ -526,10 +547,13 @@ fn verify_live_warm_puppeteer_symmetry(pg: &ProvingGroundHandle, plan_json: serd
     if !pup.dir.join("node_modules").is_dir() {
         return;
     }
+    let chrome_bin = resolve_staged_chrome_bin(isolated_browsers_path);
     let adapter = pup.dir.join("adapter.mjs");
     let mut child = std::process::Command::new("node")
         .arg(&adapter)
         .arg("--warm")
+        .env("GOODFETCH_BROWSERS_PATH", isolated_browsers_path)
+        .env(CHROME_BIN_ENV, &chrome_bin)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::inherit())
@@ -610,5 +634,5 @@ fn live_collie_actionability_26_default_proxy_and_warm_puppeteer_symmetry() {
     let plan_json = serde_json::to_value(&clicks_task).expect("serialize actionability/26 plan");
 
     verify_live_collie_actionability_26_default_proxy(&pg, &isolated_browsers_path, &plan_json);
-    verify_live_warm_puppeteer_symmetry(&pg, plan_json);
+    verify_live_warm_puppeteer_symmetry(&pg, &isolated_browsers_path, plan_json);
 }

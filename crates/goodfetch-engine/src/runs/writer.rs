@@ -47,7 +47,20 @@ pub enum Writer {
 pub fn test_writer(folder: &Path) -> io::Result<Writer> {
     let lock = match OpenOptions::new().read(true).open(folder.join(LOCK_FILE)) {
         Ok(lock) => lock,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Writer::None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            // On Windows, opening `<file>\run.lock` when `<file>` is a regular
+            // file returns `ERROR_PATH_NOT_FOUND` (`NotFound`) instead of
+            // `ENOTDIR` (`NotADirectory`). Inspect `folder` to distinguish a
+            // missing run folder from a non-directory path.
+            #[cfg(windows)]
+            if std::fs::metadata(folder).is_ok_and(|meta| !meta.is_dir()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotADirectory,
+                    format!("`{}` is not a directory", folder.display()),
+                ));
+            }
+            return Ok(Writer::None);
+        }
         Err(error) => return Err(error),
     };
     match lock.try_lock_shared() {

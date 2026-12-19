@@ -853,3 +853,77 @@ fn a_system_lookup_runs_on_a_thread_of_the_lookup_pools_own() {
 
     assert_eq!(name, Some(Some(super::LOOKUP_THREAD.to_owned())));
 }
+
+/// Blocking work whose runtime shut down before it could start, awaited
+/// outside any blocking work (on an async task, which the runtime then
+/// drops), parks rather than panicking.
+#[test]
+fn a_cancelled_blocking_join_outside_blocking_work_parks_without_panicking() {
+    let runtime = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("the test runtime starts");
+    let handle = runtime.handle().clone();
+    drop(runtime);
+    let _entered = handle.enter();
+    let owner = TaskOwner::root(BlockingPolicy::Threads);
+    let mut joined = std::pin::pin!(owner.blocking(|| ()));
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+
+    let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        joined.as_mut().poll(&mut context).is_pending()
+    }));
+
+    assert_eq!(polled.ok(), Some(true));
+}
+
+/// Blocking work that waits, through `Handle::block_on`, on blocking work
+/// its runtime's shutdown cancelled (a Sink's operation run from its
+/// driver's blocking thread) unwinds instead of parking, so the runtime's
+/// drop, which waits for that thread, completes.
+#[test]
+fn a_runtime_drop_completes_while_blocking_work_blocks_on_cancelled_blocking_work() {
+    let runtime = goodfetch_runtime::current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .expect("the test runtime starts");
+    let (started, starting) = std::sync::mpsc::channel::<()>();
+    runtime.block_on(async {
+        let owner = TaskOwner::root(BlockingPolicy::Threads);
+        let inner = owner.blocking_threads();
+        let handle = tokio::runtime::Handle::current();
+        let caller = owner.blocking(move || {
+            let _ = started.send(());
+            // Until the runtime's shutdown refuses new blocking work, for at
+            // most about 5 s.
+            let probes = tokio_util::task::TaskTracker::new();
+            for _ in 0..1_000 {
+                if probes.spawn_blocking(|| ()).is_finished() {
+                    break;
+                }
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "this blocking thread waits for the runtime's shutdown, which no Tokio timer outlives"
+                )]
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            handle.block_on(inner.run(|| ()));
+        });
+        tokio::select! {
+            () = caller => unreachable!("the work waits for the runtime's shutdown"),
+            () = async { while starting.try_recv().is_err() { tokio::task::yield_now().await } } => {}
+        }
+    });
+    let (dropped, dropping) = std::sync::mpsc::channel::<()>();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the runtime's drop runs on a thread of its own so a hang fails the test rather than stalling it"
+    )]
+    std::thread::spawn(move || {
+        drop(runtime);
+        let _ = dropped.send(());
+    });
+
+    assert_eq!(dropping.recv_timeout(Duration::from_secs(10)), Ok(()));
+}

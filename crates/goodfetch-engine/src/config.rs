@@ -34,7 +34,7 @@ use goodfetch_protocol::settings::{
     CONFIG_EXPLAIN, ConfigExplainParams, PluginSettingsSchema, SESSION_SOURCE, SettingsExplanation,
     SettingsLayer,
 };
-use goodfetch_saved_file::{os_code, reason_of};
+use goodfetch_saved_file::os_code;
 use serde_json::{Value, json};
 
 use crate::audit::AuditError;
@@ -218,7 +218,12 @@ enum Refused {
     /// The call was cancelled before replacement; nothing was written.
     Cancelled,
     /// Publication failed before replacement; nothing took effect.
-    PublishFailed { path: PathBuf, error: io::Error },
+    PublishFailed {
+        path: PathBuf,
+        error: io::Error,
+        /// The File write failed `reason`, read when publication failed.
+        reason: &'static str,
+    },
     /// The change was applied to the file, but its Audit log entry could not
     /// be confirmed yet (#4941).
     AuditUnconfirmed {
@@ -261,7 +266,15 @@ impl From<TrackedRefused> for Refused {
         match refused {
             TrackedRefused::Settings(error) => Self::Settings(error),
             TrackedRefused::Cancelled => Self::Cancelled,
-            TrackedRefused::PublishFailed { path, error } => Self::PublishFailed { path, error },
+            TrackedRefused::PublishFailed {
+                path,
+                error,
+                reason,
+            } => Self::PublishFailed {
+                path,
+                error,
+                reason,
+            },
             TrackedRefused::AuditUnconfirmed {
                 layer,
                 digest,
@@ -324,13 +337,17 @@ fn call_error(refused: Refused, context: &CallContext) -> CallError {
                 person: None,
             },
         ),
-        Refused::PublishFailed { path, error } => CallError::new(
+        Refused::PublishFailed {
+            path,
+            error,
+            reason,
+        } => CallError::new(
             &FILE_WRITE_FAILED,
             format!(
                 "the settings edit could not be published before replacement, so nothing was written: {error}"
             ),
             &FileWriteFailedDetails::before_replacement(
-                reason_of(error.kind()),
+                reason,
                 error.raw_os_error().and_then(os_code).map(str::to_owned),
                 Some(path.display().to_string()),
                 WriteSide::Engine,

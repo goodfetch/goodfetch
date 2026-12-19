@@ -74,7 +74,7 @@ pub fn place_executable_copy(
         {
             return Ok(ExecutableCopy { id, executable });
         }
-        Read::Entry(_) => store::delete(root, &folder, None)?,
+        Read::Entry(_) => store::delete(root, &folder, None)?.gone(&folder)?,
         Read::Absent => {}
         // An entry it cannot read is never touched: this engine cannot
         // make the copy there, so it says so.

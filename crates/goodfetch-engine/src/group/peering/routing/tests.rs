@@ -323,7 +323,7 @@ fn sample_progress_call(run_id: &RunId, traceparent: &str) -> ForwardedCall {
 
 #[test]
 fn unary_call_forwards_with_trace_context_and_retries_once_after_run_moved() {
-    goodfetch_test_support::runtime().block_on(async {
+    goodfetch_test_support::real_time_runtime().block_on(async {
         let clock = clock_at(now());
         let (lead, lead_index, lead_owner, _lead_index_env) = lead_with_index(clock).await;
 
@@ -683,7 +683,7 @@ async fn assert_events_redirect_and_forward(
 /// Covers: `story:3-109`, `story:3-110`, `setting:daemon.advertise_url`
 #[test]
 fn events_and_live_view_redirect_when_advertised_and_forward_otherwise() {
-    goodfetch_test_support::runtime().block_on(async {
+    goodfetch_test_support::real_time_runtime().block_on(async {
         let clock = clock_at(now());
         let (lead, lead_index, lead_owner, _lead_index_env) = lead_with_index(clock).await;
 
@@ -789,7 +789,7 @@ fn events_and_live_view_redirect_when_advertised_and_forward_otherwise() {
 /// Covers: `story:3-109`, `story:3-110`
 #[test]
 fn lead_lookup_routes_lead_owned_daemon_run() {
-    goodfetch_test_support::runtime().block_on(async {
+    goodfetch_test_support::real_time_runtime().block_on(async {
         let clock = clock_at(now());
         let (lead, lead_index, lead_owner, _lead_index_env) = lead_with_index(clock).await;
         let member_a = spawn_member(&lead, "member-a", clock, PeerServices::default()).await;
@@ -823,7 +823,7 @@ fn lead_lookup_routes_lead_owned_daemon_run() {
 /// Covers: `story:3-109`, `story:3-110`
 #[test]
 fn lead_lookup_returns_none_for_moved_lead_daemon_run() {
-    goodfetch_test_support::runtime().block_on(async {
+    goodfetch_test_support::real_time_runtime().block_on(async {
         let clock = clock_at(now());
         let (lead, lead_index, lead_owner, _lead_index_env) = lead_with_index(clock).await;
         let member_a = spawn_member(&lead, "member-a", clock, PeerServices::default()).await;
@@ -859,7 +859,7 @@ fn lead_lookup_returns_none_for_moved_lead_daemon_run() {
 /// Covers: `story:3-109`, `story:3-110`
 #[test]
 fn placed_run_start_caches_engine_generated_run_id_route() {
-    goodfetch_test_support::runtime().block_on(async {
+    goodfetch_test_support::real_time_runtime().block_on(async {
         let clock = clock_at(now());
         let (lead, _lead_index, lead_owner, _lead_index_env) = lead_with_index(clock).await;
 
@@ -928,7 +928,7 @@ fn placed_run_start_caches_engine_generated_run_id_route() {
 /// Covers: `story:3-109`, `story:3-110`
 #[test]
 fn placed_run_start_error_reply_does_not_cache_route() {
-    goodfetch_test_support::runtime().block_on(async {
+    goodfetch_test_support::real_time_runtime().block_on(async {
         let clock = clock_at(now());
         let (lead, _lead_index, lead_owner, _lead_index_env) = lead_with_index(clock).await;
 
@@ -1031,7 +1031,7 @@ domains = ["example.com"]
     )
     .unwrap();
 
-    goodfetch_test_support::runtime().block_on(async {
+    goodfetch_test_support::real_time_runtime().block_on(async {
         let clock = clock_at(now());
         let (lead, _lead_index, lead_owner, _lead_index_env) = lead_with_index(clock).await;
 
@@ -1090,7 +1090,7 @@ domains = ["example.com"]
 /// Covers: `error:group_member_unreachable`
 #[test]
 fn unreachable_group_member_dials_emit_group_member_unreachable() {
-    goodfetch_test_support::runtime().block_on(async {
+    goodfetch_test_support::real_time_runtime().block_on(async {
         let clock = clock_at(now());
         let (lead, lead_index, lead_owner, _lead_index_env) = lead_with_index(clock).await;
 

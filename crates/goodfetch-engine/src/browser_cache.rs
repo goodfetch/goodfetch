@@ -263,7 +263,10 @@ enum Present {
 enum VerifyOutcome {
     Held(HeldArtifact),
     Busy,
-    Mismatch(Option<BrowserCacheEntry>),
+    Mismatch {
+        entry: Option<BrowserCacheEntry>,
+        observed_digest: Option<Digest>,
+    },
 }
 
 /// How an engine uses the Browser cache, which `browser_cache.read_only`
@@ -558,19 +561,33 @@ impl BrowserCache {
         match self.verify_and_hold(&folder, entry, artifact.digest, now)? {
             VerifyOutcome::Held(held) => Ok(Present::Held(held)),
             VerifyOutcome::Busy => Ok(Present::Missing),
-            VerifyOutcome::Mismatch(entry) => {
-                if entry.is_none() || !self.writes() {
+            VerifyOutcome::Mismatch {
+                entry,
+                observed_digest,
+            } => {
+                let observed = observed_digest
+                    .map_or_else(|| "files_dir_missing".to_owned(), |d| d.to_string());
+                let read_only = !self.writes();
+                if entry.is_none() || read_only {
                     tracing::warn!(
                         folder = %folder.display(),
+                        expected_digest = %artifact.digest,
+                        observed_digest = %observed,
+                        entry_present = entry.is_some(),
+                        read_only,
                         "a build in the Browser cache does not have its pinned digest, and cannot be removed",
                     );
                     return Ok(Present::Refused);
                 }
                 tracing::warn!(
                     folder = %folder.display(),
+                    expected_digest = %artifact.digest,
+                    observed_digest = %observed,
                     "a build in the Browser cache does not have its pinned digest: removing it",
                 );
-                store::delete(&self.root, &folder, None).map_err(CacheError::cache(&folder))?;
+                store::delete(&self.root, &folder, None)
+                    .and_then(|deleted| deleted.gone(&folder))
+                    .map_err(CacheError::cache(&folder))?;
                 Ok(Present::Missing)
             }
         }
@@ -593,7 +610,10 @@ impl BrowserCache {
         let files = store::files(folder);
         if !files.is_dir() {
             drop(lock);
-            return Ok(VerifyOutcome::Mismatch(entry));
+            return Ok(VerifyOutcome::Mismatch {
+                entry,
+                observed_digest: None,
+            });
         }
         let expected_text = expected.to_string();
         // Walk first under `VerifyMode::Changed`; a file or directory the walk
@@ -612,7 +632,10 @@ impl BrowserCache {
                 record::digest_with_stats(&files).map_err(CacheError::cache(&files))?;
             if digest != expected {
                 drop(lock);
-                return Ok(VerifyOutcome::Mismatch(entry));
+                return Ok(VerifyOutcome::Mismatch {
+                    entry,
+                    observed_digest: Some(digest),
+                });
             }
             if self.writes()
                 && let Some(stats) = stats
@@ -676,7 +699,7 @@ impl BrowserCache {
                 };
                 match cache.verify_and_hold(&folder, Some(entry), expected, now)? {
                     VerifyOutcome::Held(held) => Ok(Some(held)),
-                    VerifyOutcome::Busy | VerifyOutcome::Mismatch(_) => Ok(None),
+                    VerifyOutcome::Busy | VerifyOutcome::Mismatch { .. } => Ok(None),
                 }
             })
             .await

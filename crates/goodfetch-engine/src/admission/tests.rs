@@ -2051,7 +2051,10 @@ fn far_future_taken_wait_saturates_in_admit_permit_and_second_copies() {
         }
     }
 
-    let far_wall = SystemTime::UNIX_EPOCH + Duration::from_secs(u64::MAX / 2);
+    let far_wall = crate::retry_after::saturating_add_wall(
+        SystemTime::UNIX_EPOCH,
+        Duration::from_secs(u64::MAX / 2),
+    );
     let rule = SharedRule::new(FarFutureRule(far_wall));
 
     on_the_runtime(async |owner| {

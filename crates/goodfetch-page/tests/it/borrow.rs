@@ -1018,7 +1018,9 @@ fn borrowed_preloaded_page_fails_closed_without_retry_on_interception() {
     let chrome_url = debugged.url.clone();
     let eng = engine(Metrics::none(), Launcher::Executable);
 
-    let preloaded_url = "data:text/html,%3C!doctype%20html%3E%3Cbody%3E%3Cbutton%20id%3D%22btn%22%20style%3D%22position%3Afixed%3Bleft%3A40px%3Btop%3A40px%3Bwidth%3A160px%3Bheight%3A48px%22%3ESave%3C%2Fbutton%3E%3Cscript%3Ewindow.earlyDowns%3D0%3Bwindow.addEventListener(%27pointerdown%27%2C()%3D%3E%7Bwindow.earlyDowns%2B%3D1%3B%7D%2Ctrue)%3Bdocument.getElementById(%27btn%27).addEventListener(%27pointerover%27%2C()%3D%3E%7Bconst%20c%3Ddocument.createElement(%27div%27)%3Bc.style%3D%27position%3Afixed%3Bleft%3A0%3Btop%3A0%3Bwidth%3A300px%3Bheight%3A200px%3Bz-index%3A9999%27%3Bdocument.body.appendChild(c)%3BsetTimeout(()%3D%3Ec.remove()%2C120)%3B%7D%2C%7Bonce%3Atrue%7D)%3B%3C%2Fscript%3E%3C%2Fbody%3E";
+    // The overlay's 500 ms and the action's 2.5 s timeout are margin for
+    // loaded hosted macOS runners.
+    let preloaded_url = "data:text/html,%3C!doctype%20html%3E%3Cbody%3E%3Cbutton%20id%3D%22btn%22%20style%3D%22position%3Afixed%3Bleft%3A40px%3Btop%3A40px%3Bwidth%3A160px%3Bheight%3A48px%22%3ESave%3C%2Fbutton%3E%3Cscript%3Ewindow.earlyDowns%3D0%3Bwindow.addEventListener(%27pointerdown%27%2C()%3D%3E%7Bwindow.earlyDowns%2B%3D1%3B%7D%2Ctrue)%3Bdocument.getElementById(%27btn%27).addEventListener(%27pointerover%27%2C()%3D%3E%7Bconst%20c%3Ddocument.createElement(%27div%27)%3Bc.style%3D%27position%3Afixed%3Bleft%3A0%3Btop%3A0%3Bwidth%3A300px%3Bheight%3A200px%3Bz-index%3A9999%27%3Bdocument.body.appendChild(c)%3BsetTimeout(()%3D%3Ec.remove()%2C500)%3B%7D%2C%7Bonce%3Atrue%7D)%3B%3C%2Fscript%3E%3C%2Fbody%3E";
 
     live_runtime().block_on(async {
         let (network, dialer) = transport::in_memory();
@@ -1029,7 +1031,7 @@ fn borrowed_preloaded_page_fails_closed_without_retry_on_interception() {
                     "run.start",
                     json!({
                         "run_id": RUN,
-                        "settings": { "timeout.action": 1_200 },
+                        "settings": { "timeout.action": 2_500 },
                     }),
                 )
                 .await;
@@ -1120,7 +1122,7 @@ fn borrowed_preloaded_page_fails_closed_without_retry_on_interception() {
                             const c = document.createElement('div');
                             c.style = 'position:fixed;left:0;top:0;width:300px;height:200px;z-index:9999';
                             document.body.appendChild(c);
-                            setTimeout(() => c.remove(), 120);
+                            setTimeout(() => c.remove(), 500);
                         }, { once: true });
                         return document.scripts.length === 0 && location.href === 'about:blank';
                     })()",

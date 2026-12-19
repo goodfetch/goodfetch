@@ -560,7 +560,9 @@ fn exit_of(status: std::process::ExitStatus) -> BrowserExit {
 /// `artifact_download_failed`),
 /// `executable_blocked_by_smart_app_control` where Windows' Smart App Control
 /// or another App Control policy refuses the browser (ADR 0039), and
-/// `browser_launch_failed` for a process that does not start otherwise.
+/// `browser_launch_failed` for a command line over the host's limit (a
+/// long domain policy or host mapping) and for a process that does not
+/// start otherwise.
 ///
 /// # Cancel safety
 ///
@@ -1263,6 +1265,7 @@ async fn start(
     on_interrupted: goodfetch_cdp::OwnerHook,
 ) -> std::io::Result<(Connection, Driving, Process)> {
     let (engine, browser) = pipe::attach(&mut command)?;
+    fits_host_limit(&command)?;
     let mut group = Children::new()?;
     let child = group.spawn(command)?;
     // The parent's copies of the browser's ends close now, so its end of the
@@ -1292,6 +1295,7 @@ async fn start(
 ) -> std::io::Result<(Connection, Driving, Process)> {
     let pipe = named_pipes::debugging_pipe().await?;
     command.arg(pipe.browser.switch()?);
+    fits_host_limit(&command)?;
     let mut group = Children::new()?;
     let child = group.spawn_inheriting(command, pipe.browser.into_handles().into())?;
     let (connection, driver) =
@@ -1304,6 +1308,16 @@ async fn start(
             _group: group,
         },
     ))
+}
+
+/// Refuses `command` before it spawns when the command line it spawns,
+/// its debugging pipe's switch included, is over the host's limit; the
+/// error names the limit and the switches that weigh most, which the
+/// launch reports as `browser_launch_failed`.
+fn fits_host_limit(command: &Command) -> std::io::Result<()> {
+    arguments::HOST_COMMAND_LINE_LIMIT.map_or(Ok(()), |limit| {
+        arguments::command_fits(command.as_std(), limit).map_err(std::io::Error::other)
+    })
 }
 
 /// What the supervisor of one launched browser holds until it exits.

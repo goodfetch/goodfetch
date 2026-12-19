@@ -741,7 +741,7 @@ fn through_an_https_upstream_proxy_a_private_answer_is_refused_before_the_proxy_
         },
     );
     let told = Told::default();
-    let runtime = goodfetch_test_support::runtime();
+    let runtime = goodfetch_test_support::real_time_runtime();
 
     let refused = runtime.block_on(through(
         &connect("intranet.ssrf.test:443"),
@@ -822,7 +822,7 @@ fn through_an_https_upstream_proxy_the_connection_to_the_proxy_binds_the_session
             ipv4: None,
             ipv6: Some(std::net::Ipv6Addr::LOCALHOST),
         },
-        goodfetch_engine::local_addresses::Device::default(),
+        goodfetch_engine::local_addresses::Device::of(None),
         &dns,
     ));
     let mut bound = tls_proxy_network(port, &trusted);
@@ -831,7 +831,7 @@ fn through_an_https_upstream_proxy_the_connection_to_the_proxy_binds_the_session
             ipv4: Some(BOUND),
             ipv6: None,
         },
-        goodfetch_engine::local_addresses::Device::default(),
+        goodfetch_engine::local_addresses::Device::of(None),
         &dns,
     ));
     let relaying = relaying(
@@ -842,7 +842,7 @@ fn through_an_https_upstream_proxy_the_connection_to_the_proxy_binds_the_session
     );
     let public = connect("public.ssrf.test:443");
     let told = Told::default();
-    let runtime = goodfetch_test_support::runtime();
+    let runtime = goodfetch_test_support::real_time_runtime();
 
     let (other_answer, other_outcome) =
         runtime.block_on(through(&public, GET, &relaying, &ipv6_only, &told));
@@ -1927,7 +1927,7 @@ fn bound_network(case: &SsrfCase, dns: &goodfetch_engine::dns::Dns) -> super::Tc
                 ipv4: Some(Ipv4Addr::LOCALHOST),
                 ipv6: None,
             },
-            goodfetch_engine::local_addresses::Device::default(),
+            goodfetch_engine::local_addresses::Device::of(None),
             dns,
         )),
     }

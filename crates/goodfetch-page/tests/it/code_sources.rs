@@ -253,17 +253,27 @@ where
             };
             let handler = Arc::clone(&handler);
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 16_384];
-                let Ok(n) = stream.read(&mut buf).await else {
-                    return;
+                let mut raw_bytes = Vec::new();
+                let mut chunk = [0u8; 4_096];
+                let header_end = loop {
+                    if let Some(pos) = raw_bytes
+                        .windows(4)
+                        .position(|window| window == b"\r\n\r\n")
+                    {
+                        break pos;
+                    }
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            raw_bytes.extend_from_slice(&chunk[..n]);
+                            if raw_bytes.len() > 65_536 {
+                                return;
+                            }
+                        }
+                    }
                 };
-                if n == 0 {
-                    return;
-                }
-                let raw = String::from_utf8_lossy(&buf[..n]);
-                let mut parts = raw.splitn(2, "\r\n\r\n");
-                let head = parts.next().unwrap_or("");
-                let body = parts.next().unwrap_or("");
+                let body_start = header_end + 4;
+                let head = String::from_utf8_lossy(&raw_bytes[..header_end]).into_owned();
                 let mut lines = head.lines();
                 let req_line = lines.next().unwrap_or("");
                 let mut req_parts = req_line.split_whitespace();
@@ -275,12 +285,32 @@ where
                         Some((k.trim().to_ascii_lowercase(), v.trim().to_owned()))
                     })
                     .collect();
-                let (status, resp_body) = handler(method, path, &headers, body);
+                let content_length = headers
+                    .iter()
+                    .find(|(k, _)| k == "content-length")
+                    .and_then(|(_, v)| v.parse::<usize>().ok())
+                    .unwrap_or(0);
+                while raw_bytes.len().saturating_sub(body_start) < content_length {
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => raw_bytes.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let body_slice = if content_length > 0 {
+                    let body_end = (body_start + content_length).min(raw_bytes.len());
+                    &raw_bytes[body_start..body_end]
+                } else {
+                    &raw_bytes[body_start..]
+                };
+                let body = String::from_utf8_lossy(body_slice);
+                let (status, resp_body) = handler(method, path, &headers, &body);
                 let resp = format!(
                     "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
                     resp_body.len()
                 );
                 let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.flush().await;
+                let _ = stream.shutdown().await;
             });
         }
     });

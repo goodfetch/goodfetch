@@ -368,7 +368,7 @@ export class BrowserHostUnreachableError extends UnavailableError<"browser_host_
 }
 
 /**
- * The browser's build is installed, but it did not start or did not open the page: it exited, or its connection refused or fell silent. The details name its executable and how it ended.
+ * The browser's build is installed, but it did not start or did not open the page: it exited, its connection refused or fell silent, or its command line (a long domain policy or host mapping) was over the OS's limit, so it was never started. The details name its executable and how it ended.
  */
 export class BrowserLaunchFailedError extends UnavailableError<"browser_launch_failed"> {
   /**

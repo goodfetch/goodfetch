@@ -1,6 +1,8 @@
 use std::fs;
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 
 use goodfetch_protocol::hostile_input::PathHazard;
 use proptest::prelude::*;

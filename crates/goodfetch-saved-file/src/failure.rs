@@ -3,6 +3,7 @@
 //! program chose (`path_not_writable`) or the storage (`file_write_failed`).
 
 use std::io;
+use std::path::Path;
 
 /// The reasons ADR 0116 gives `path_not_writable`; every other one is the
 /// storage's.
@@ -52,6 +53,19 @@ pub fn reason_of(kind: io::ErrorKind) -> &'static str {
         io::ErrorKind::NotFound => "not_found",
         _ => "other",
     }
+}
+
+/// Like [`reason_of`], additionally classifying Windows's `ERROR_ACCESS_DENIED`
+/// (`PermissionDenied`) on a directory `path` as `"is_a_directory"`.
+#[must_use]
+pub fn reason_for_path(kind: io::ErrorKind, path: &Path) -> &'static str {
+    #[cfg(windows)]
+    if kind == io::ErrorKind::PermissionDenied && path.is_dir() {
+        return "is_a_directory";
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+    reason_of(kind)
 }
 
 /// The OS's own name of the error numbered `code`, for the errors a file

@@ -792,7 +792,7 @@ pub const PAGE_CRASHED: ErrorCodeDefinition = ErrorCodeDefinition {
 /// An installed browser that did not start or open the page (#259).
 pub const BROWSER_LAUNCH_FAILED: ErrorCodeDefinition = ErrorCodeDefinition {
     name: "browser_launch_failed",
-    description: "The browser's build is installed, but it did not start or did not open the page: it exited, or its connection refused or fell silent. The details name its executable and how it ended.",
+    description: "The browser's build is installed, but it did not start or did not open the page: it exited, its connection refused or fell silent, or its command line (a long domain policy or host mapping) was over the OS's limit, so it was never started. The details name its executable and how it ended.",
     group: ErrorGroup::Unavailable,
     retryable: false,
     exit_code: None,

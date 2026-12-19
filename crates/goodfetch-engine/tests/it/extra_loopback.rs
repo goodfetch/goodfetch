@@ -77,7 +77,7 @@ async fn a_bindings_lookup_and_connection_leave_from_the_sessions_address() {
             ipv4: Some(BOUND),
             ipv6: None,
         },
-        goodfetch_engine::local_addresses::Device::default(),
+        goodfetch_engine::local_addresses::Device::of(None),
         &dns(&proving_ground),
     );
 

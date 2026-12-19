@@ -1919,6 +1919,115 @@ fn governor_intra_run_waiting_session_evicts_oldest_spare_page() {
 }
 
 #[test]
+fn a_popup_over_the_share_evicts_a_spare_page_and_frees_its_place_on_close() {
+    let env = TestEnv::new();
+    env.user_configuration(
+        "governor.browser_page.floor = 2\ngovernor.browser_page.ceiling = 2\ngovernor.sample_interval = 25\n",
+    );
+    let fake_proc = FakeProc::new(999_993);
+    let spy = BrowserSpy::default();
+    let rt = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(run_engine_with_client(
+        env.home(),
+        Metrics::none(),
+        Some(fake_proc.system()),
+        None,
+        Some(999_993),
+        spy,
+        |mut client, spy| async move {
+            client.start_run(base_settings()).await;
+
+            // Session A's page goes Spare, Session B's stays open: both places held.
+            let p_a = client
+                .call(
+                    "test.open_pool_page",
+                    &json!({ "run_id": RUN, "url": URL_A, "pooled": "session-a" }),
+                )
+                .await["page_id"]
+                .as_str()
+                .expect("p_a")
+                .to_owned();
+            client
+                .call(
+                    "test.release_pool_page",
+                    &json!({ "page_id": p_a, "reuse": true, "healthy": true }),
+                )
+                .await;
+            let _p_b = client
+                .call(
+                    "test.open_pool_page",
+                    &json!({ "run_id": RUN, "url": URL_B, "pooled": "session-b" }),
+                )
+                .await;
+            assert_eq!(spy.created(), 2);
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            assert_eq!(spy.closed(), 0);
+
+            // Session B's page opens a popup over the share: the Spare page gives its place.
+            spy.inject_browser_event(
+                "Target.attachedToTarget",
+                json!({
+                    "sessionId": "popup-session-1",
+                    "targetInfo": {
+                        "targetId": "popup-target-1",
+                        "type": "page",
+                        "title": "",
+                        "url": "about:blank",
+                        "attached": true,
+                        "canAccessOpener": true,
+                        "openerId": spy.target_id(1),
+                        "browserContextId": spy.context_of_target(1),
+                    },
+                    "waitingForDebugger": true,
+                }),
+            );
+            spy.wait_for_command("Runtime.runIfWaitingForDebugger", |sid, _| {
+                sid == Some("popup-session-1")
+            })
+            .await;
+            spy.wait_for_closes(1).await;
+            assert_eq!(spy.closed_target_ids(), vec![spy.target_id(0)]);
+
+            // The popup closing frees its place: Session C opens with no Spare left to evict.
+            // Its end is known only after the 2 s window that tells a lone
+            // target's close from a browser quit, so the wait leaves room past it.
+            spy.inject_browser_event(
+                "Target.detachedFromTarget",
+                json!({ "sessionId": "popup-session-1", "targetId": "popup-target-1" }),
+            );
+            let p_c = tokio::time::timeout(
+                Duration::from_secs(15),
+                client.call(
+                    "test.open_pool_page",
+                    &json!({ "run_id": RUN, "url": URL_C, "pooled": "session-c" }),
+                ),
+            )
+            .await
+            .expect("Session C gets the place the closed popup freed");
+            assert!(p_c["page_id"].as_str().is_some());
+            // Closing the popup's own target as it goes is the engine's to do.
+            let closed_pages: Vec<String> = spy
+                .closed_target_ids()
+                .into_iter()
+                .filter(|target| target != "popup-target-1")
+                .collect();
+            assert_eq!(
+                (spy.created(), closed_pages),
+                (3, vec![spy.target_id(0)]),
+                "only the Spare page closed"
+            );
+
+            client.close().await;
+        },
+    ));
+    let reasons = spare_close_reasons(env.home(), RUN);
+    assert_eq!(reasons, vec!["session_waited".to_owned()]);
+}
+
+#[test]
 fn governor_two_runs_four_places_fair_share_and_remaining_spares_reused() {
     let env = TestEnv::new();
     env.user_configuration(

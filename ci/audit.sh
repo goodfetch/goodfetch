@@ -266,8 +266,12 @@ all_lockfiles() {
   cd "$repository"
   run_xtask "${check_args[@]}"
   local -a targets=()
-  mapfile -t targets < <(run_xtask advisories targets)
-  each "${targets[@]}"
+  local targets_out target_line
+  targets_out=$(run_xtask advisories targets)
+  while IFS= read -r target_line; do
+    [[ -n "$target_line" ]] && targets+=("$target_line")
+  done <<<"$targets_out"
+  each ${targets[@]+"${targets[@]}"}
 }
 
 mode=pinned
@@ -287,8 +291,12 @@ case ${1:-} in
     if [[ -f "$repository/ci/deny/lockfiles.toml" ]]; then
       all_lockfiles
     else
-      mapfile -t comp_targets < <(discover_competitor_targets)
-      each "$@" "${comp_targets[@]}"
+      comp_targets=()
+      comp_targets_out=$(discover_competitor_targets)
+      while IFS= read -r comp_line; do
+        [[ -n "$comp_line" ]] && comp_targets+=("$comp_line")
+      done <<<"$comp_targets_out"
+      each "$@" ${comp_targets[@]+"${comp_targets[@]}"}
     fi
     exit
     ;;

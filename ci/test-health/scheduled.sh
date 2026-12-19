@@ -78,7 +78,9 @@ git fetch --quiet origin
 commit=$(git rev-parse --verify "$ref^{commit}")
 if [[ ${GOODFETCH_GATE_SCRIPTS_OF:-} != "$commit" ]]; then
   scripts=$(mktemp -d)
-  git archive "$commit" ci | tar -x -C "$scripts"
+  git archive "$commit" ci >"$scripts/ci.tar"
+  tar -x -f "$scripts/ci.tar" -C "$scripts"
+  rm -f "$scripts/ci.tar"
   GOODFETCH_GATE_SCRIPTS_OF=$commit GOODFETCH_GATE_SCRIPTS=$scripts \
     exec bash "$scripts/ci/test-health/scheduled.sh" "$run" "$commit" </dev/null
 fi
@@ -156,6 +158,67 @@ if [[ "$(uname -s)" == Linux ]]; then
   export GOODFETCH_TEST_DNS_NAMESPACE=${GOODFETCH_TEST_DNS_NAMESPACE:-sudo}
 fi
 
+# Portable bounded-duration runner: prefers GNU `timeout`, then `gtimeout`,
+# then a Perl process-group watchdog so stock macOS without GNU coreutils
+# enforces the timeout (exit 124) and forwards SIGTERM/SIGINT/SIGHUP cleanly.
+# Uses `exec` so backgrounded callers (`exec_with_timeout ... &`) can signal
+# `$!` directly without an intermediate subshell orphaning the runner; run
+# foreground calls in a subshell `(exec_with_timeout ...)`.
+exec_with_timeout() {
+  local duration_m=$1
+  shift
+  local timeout_bin=""
+  timeout_bin=$(command -v timeout || command -v gtimeout || true)
+  if [[ -n $timeout_bin ]]; then
+    exec "$timeout_bin" "${duration_m}m" "$@"
+  fi
+  local budget_s=$((duration_m * 60))
+  exec perl -e '
+    use strict;
+    use warnings;
+    use POSIX qw(:sys_wait_h);
+    use Time::HiRes qw(time);
+    my ($budget, @cmd) = @ARGV;
+    my $pid = fork();
+    die "fork: $!" unless defined $pid;
+    if ($pid == 0) {
+      setpgrp(0, 0);
+      exec @cmd;
+      exit 127;
+    }
+    my $forward = sub {
+      my ($sig) = @_;
+      kill("TERM", -$pid);
+      waitpid($pid, 0);
+      exit($sig eq "INT" ? 130 : $sig eq "HUP" ? 129 : 143);
+    };
+    $SIG{TERM} = $forward;
+    $SIG{INT}  = $forward;
+    $SIG{HUP}  = $forward;
+    my $deadline = time() + $budget;
+    while (1) {
+      my $res = waitpid($pid, WNOHANG);
+      if ($res > 0) {
+        my $st = $?;
+        exit(($st & 127) ? (128 + ($st & 127)) : ($st >> 8));
+      }
+      exit 1 if $res < 0;
+      last if time() >= $deadline;
+      select(undef, undef, undef, 0.05);
+    }
+    kill("TERM", -$pid);
+    my $kill_deadline = time() + 5;
+    while (time() < $kill_deadline) {
+      my $res = waitpid($pid, WNOHANG);
+      exit 124 if $res != 0;
+      select(undef, undef, undef, 0.05);
+    }
+    kill("KILL", -$pid);
+    waitpid($pid, 0);
+    exit 124;
+  ' -- "$budget_s" "$@"
+}
+
 status=0
 case $run in
   constrained)
@@ -163,7 +226,7 @@ case $run in
     GOODFETCH_ORDER_SEED=$(shuf --input-range=1-2147483647 --head-count=1)
     export GOODFETCH_ORDER_SEED
     echo "== order seed $GOODFETCH_ORDER_SEED"
-    timeout "${minutes}m" ci/test-health/constrained.sh || status=$?
+    (exec_with_timeout "$minutes" ci/test-health/constrained.sh) || status=$?
     ;;
   mutants | mutants-sdks)
     floor=${GOODFETCH_GATE_MIN_FREE_GB:-65}
@@ -175,11 +238,11 @@ case $run in
       [[ -n $base ]] || base=$commit
       echo "== mutants of the Rust changed since $base"
       report_dir=target/mutants
-      timeout "${minutes}m" just mutants "$base" &
+      exec_with_timeout "$minutes" just mutants "$base" &
     else
       echo "== weekly SDK mutation testing (TypeScript + Python hand-written runtimes)"
       report_dir=target/mutants-sdks
-      timeout "${minutes}m" just mutants-sdks &
+      exec_with_timeout "$minutes" just mutants-sdks &
     fi
     mutants_pid=$!
     (

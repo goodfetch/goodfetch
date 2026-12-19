@@ -2025,15 +2025,36 @@ fn the_release_cells_rust_step_skips_the_tests_and_doctests_of_the_reused_crates
         String::from_utf8_lossy(&outcome.stderr)
     );
     let calls = std::fs::read_to_string(&calls).unwrap();
+    let lines: Vec<_> = calls.lines().collect();
+    assert_eq!(lines.len(), 2, "{calls}");
+    let Some(rest) = lines[0].strip_prefix(
+        "cargo nextest run --archive-file target/release-suite/tests.tar.zst --extract-to ",
+    ) else {
+        panic!("expected --extract-to prefix in nextest call: {}", lines[0]);
+    };
+    let Some(extract_dir) = rest.strip_suffix(
+        " --workspace-remap . \
+         --profile ci --partition hash:1/1 -E not (package(goodfetch-engine) | package(goodfetch-sink-s3)) \
+         -- --skip a_quarantined_test",
+    ) else {
+        panic!(
+            "expected reused-crate filter and quarantine skips in nextest call: {}",
+            lines[0]
+        );
+    };
+    assert!(
+        !extract_dir.is_empty() && !extract_dir.contains(char::is_whitespace),
+        "unexpected --extract-to path in nextest call: {}",
+        lines[0]
+    );
+    assert!(
+        !Path::new(extract_dir).exists(),
+        "cell.sh should remove temporary extract_dir after nextest: {extract_dir}"
+    );
     assert_eq!(
-        calls.lines().collect::<Vec<_>>(),
-        [
-            "cargo nextest run --archive-file target/release-suite/tests.tar.zst --workspace-remap . \
-             --profile ci --partition hash:1/1 -E not (package(goodfetch-engine) | package(goodfetch-sink-s3)) \
-             -- --skip a_quarantined_test",
-            "cargo test --workspace --exclude goodfetch-engine --exclude goodfetch-sink-s3 --locked --doc \
-             --target x86_64-unknown-linux-gnu --profile ci-test",
-        ]
+        lines[1],
+        "cargo test --workspace --exclude goodfetch-engine --exclude goodfetch-sink-s3 --locked --doc \
+         --target x86_64-unknown-linux-gnu --profile ci-test",
     );
 }
 

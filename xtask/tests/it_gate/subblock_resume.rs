@@ -15,6 +15,70 @@ fn make_executable(path: &Path) {
 #[cfg(not(unix))]
 fn make_executable(_path: &Path) {}
 
+#[cfg(windows)]
+fn bash_executable() -> PathBuf {
+    let git_rel = ["bin/bash.exe", "usr/bin/bash.exe"];
+    if let Ok(out) = Command::new("git").arg("--exec-path").output()
+        && out.status.success()
+    {
+        let raw = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        for ancestor in Path::new(&raw).ancestors() {
+            for rel in git_rel {
+                let candidate = ancestor.join(rel);
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+    }
+    let program_files_rel = ["Git/bin/bash.exe", "Git/usr/bin/bash.exe"];
+    if let Some(pf) = std::env::var_os("ProgramFiles") {
+        for rel in program_files_rel {
+            let candidate = PathBuf::from(&pf).join(rel);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    let fixed_paths = [
+        r"C:\Program Files\Git\bin\bash.exe",
+        r"C:\Program Files\Git\usr\bin\bash.exe",
+    ];
+    for fixed in fixed_paths {
+        let candidate = PathBuf::from(fixed);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let dir_lower = dir.to_string_lossy().to_ascii_lowercase();
+            if dir_lower.contains(r"\windows\system32") || dir_lower.contains(r"\windowsapps") {
+                continue;
+            }
+            let candidate = dir.join("bash.exe");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from("bash")
+}
+
+#[cfg(not(windows))]
+fn bash_executable() -> PathBuf {
+    PathBuf::from("bash")
+}
+
+fn prepend_path(dirs: &[&Path], base_path: &str) -> std::ffi::OsString {
+    std::env::join_paths(
+        dirs.iter()
+            .map(|dir| dir.to_path_buf())
+            .chain(std::env::split_paths(base_path)),
+    )
+    .unwrap()
+}
+
 use hmac::{Hmac, Mac as _};
 use sha2::{Digest as _, Sha256};
 
@@ -847,13 +911,13 @@ fn goodfetch_gate_no_resume_is_host_fingerprint_invariant_and_honored_by_journal
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let vars_script = repo_root.join("ci/gate-variables.sh");
 
-    let without = Command::new("bash")
+    let without = Command::new(bash_executable())
         .arg(&vars_script)
         .env_remove("GOODFETCH_GATE_NO_RESUME")
         .output()
         .unwrap();
     assert!(without.status.success());
-    let with = Command::new("bash")
+    let with = Command::new(bash_executable())
         .arg(&vars_script)
         .env("GOODFETCH_GATE_NO_RESUME", "1")
         .output()
@@ -1730,7 +1794,17 @@ fn setup_t3_harness_fixture() -> T3HarnessFixture {
         .parent()
         .expect("workspace root");
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().to_path_buf();
+    let root = {
+        let canonical =
+            std::fs::canonicalize(dir.path()).unwrap_or_else(|_| dir.path().to_path_buf());
+        #[cfg(windows)]
+        let canonical = canonical
+            .to_str()
+            .and_then(|s| s.strip_prefix(r"\\?\"))
+            .map(PathBuf::from)
+            .unwrap_or(canonical);
+        canonical
+    };
     let records = root.join("records");
     let timings = root.join("timings.jsonl");
     let just_log = root.join("just-calls.log");
@@ -1829,7 +1903,7 @@ fn run_real_t3_script(fx: &T3HarnessFixture, extra_env: &[(&str, &str)]) -> std:
     let _ = std::fs::remove_file(&fx.timings);
     let _ = std::fs::remove_file(&fx.just_log);
     let _ = std::fs::remove_file(&fx.nextest_log);
-    let mut cmd = Command::new("bash");
+    let mut cmd = Command::new(bash_executable());
     for key in ["CARGO_TARGET_DIR", "GATE_CGROUP_ROOT", "GATE_PROC_CGROUP"] {
         cmd.env_remove(key);
     }
@@ -2267,30 +2341,35 @@ fn setup_formal_simulation_fixture(
         sim_root.join(".config/nextest.toml"),
     )
     .unwrap();
-    let formal_path = repo_root.join("ci/just/formal.just");
+    let formal_path = repo_root
+        .join("ci/just/formal.just")
+        .to_string_lossy()
+        .replace('\\', "/");
     std::fs::write(
         sim_root.join("justfile"),
         format!(
-            "test_profile := \"ci\"\n_just_xtask := \"\"\n_xtask := \"true\"\nimport '{}'\n",
-            formal_path.display()
+            "test_profile := \"ci\"\n_just_xtask := \"\"\n_xtask := \"true\"\nimport '{formal_path}'\n",
         ),
     )
     .unwrap();
     let sim_bin = sim_root.join("bin");
     std::fs::create_dir_all(&sim_bin).unwrap();
     let fake_cargo = sim_bin.join("cargo");
+    let manifest = sim_root
+        .join("crates/fake-crate/Cargo.toml")
+        .to_string_lossy()
+        .replace('\\', "/");
     std::fs::write(
         &fake_cargo,
         format!(
             r#"#!/usr/bin/env bash
 set -euo pipefail
 if [[ ${{1:-}} == metadata ]]; then
-  printf '{{"packages":[{{"name":"fake-crate","manifest_path":"{manifest}"}}]}}\n'
+  printf '%s\n' '{{"packages":[{{"name":"fake-crate","manifest_path":"{manifest}"}}]}}'
 elif [[ ${{1:-}} == nextest && ${{2:-}} == list ]]; then
-  printf '{{}}\n'
+  printf '%s\n' '{{}}'
 fi
 "#,
-            manifest = sim_root.join("crates/fake-crate/Cargo.toml").display()
         ),
     )
     .unwrap();
@@ -2298,14 +2377,14 @@ fi
 
     let seeds_log = sim_root.join("seeds.log");
     let fake_nextest = sim_bin.join("cargo-nextest");
+    let seeds_log_posix = seeds_log.to_string_lossy().replace('\\', "/");
     std::fs::write(
         &fake_nextest,
         format!(
             r#"#!/usr/bin/env bash
 set -euo pipefail
-printf '%s\n' "${{GOODFETCH_TEST_SEED:-}}" >> '{seeds_log}'
+printf '%s\n' "${{GOODFETCH_TEST_SEED:-}}" >> '{seeds_log_posix}'
 "#,
-            seeds_log = seeds_log.display()
         ),
     )
     .unwrap();
@@ -2316,7 +2395,7 @@ printf '%s\n' "${{GOODFETCH_TEST_SEED:-}}" >> '{seeds_log}'
 fn assert_formal_simulation_worker_pool(repo_root: &Path, base_path: &str) {
     let (sim_dir, sim_bin, fake_nextest, seeds_log) = setup_formal_simulation_fixture(repo_root);
     let sim_root = sim_dir.path();
-    let run_sim = |path: &str| {
+    let run_sim = |path: &std::ffi::OsStr| {
         Command::new("just")
             .current_dir(sim_root)
             .arg("simulation")
@@ -2329,7 +2408,7 @@ fn assert_formal_simulation_worker_pool(repo_root: &Path, base_path: &str) {
             .output()
             .unwrap()
     };
-    let sim_path = format!("{}:{base_path}", sim_bin.display());
+    let sim_path = prepend_path(&[&sim_bin], base_path);
     let sim_ok = run_sim(&sim_path);
     assert!(
         sim_ok.status.success(),
@@ -2361,7 +2440,7 @@ fn assert_formal_simulation_worker_pool(repo_root: &Path, base_path: &str) {
     // Simulate a 0-byte `$sim_rc_dir/3` (seed 4) and verify fail-closed reporting.
     let mv_bin = sim_root.join("mv-bin");
     std::fs::create_dir_all(&mv_bin).unwrap();
-    let real_mv = Command::new("sh")
+    let real_mv = Command::new(bash_executable())
         .args(["-c", "command -v mv"])
         .output()
         .unwrap();
@@ -2385,7 +2464,7 @@ exec '{real_mv_path}' "$@"
     .unwrap();
     make_executable(&fake_mv);
     let _ = std::fs::remove_file(&seeds_log);
-    let sim_empty_rc_path = format!("{}:{}:{base_path}", mv_bin.display(), sim_bin.display());
+    let sim_empty_rc_path = prepend_path(&[&mv_bin, &sim_bin], base_path);
     let sim_empty = run_sim(&sim_empty_rc_path);
     assert!(
         !sim_empty.status.success(),
@@ -2620,12 +2699,12 @@ fn formal_simulation_forwards_quarantine_skips_from_env_file() {
         std::fs::copy(&src, &dst).unwrap();
     }
     let args_log = sim_root.join("nextest-args.log");
+    let args_log_posix = args_log.to_string_lossy().replace('\\', "/");
     let capture_nextest = sim_bin.join("cargo-nextest-args");
     std::fs::write(
         &capture_nextest,
         format!(
-            "#!/usr/bin/env bash\nset -euo pipefail\nprintf '%s\\n' \"$*\" >> '{}'\n",
-            args_log.display()
+            "#!/usr/bin/env bash\nset -euo pipefail\nprintf '%s\\n' \"$*\" >> '{args_log_posix}'\n",
         ),
     )
     .unwrap();
@@ -2638,7 +2717,7 @@ fn formal_simulation_forwards_quarantine_skips_from_env_file() {
     )
     .unwrap();
     let base_path = std::env::var("PATH").unwrap_or_default();
-    let sim_path = format!("{}:{base_path}", sim_bin.display());
+    let sim_path = prepend_path(&[&sim_bin], &base_path);
     let out = Command::new("just")
         .current_dir(sim_root)
         .arg("simulation")
@@ -2680,7 +2759,7 @@ fn t3_ts_python_docs_samples_check_failure_blocks_l1_promotion() {
 
     let run_phase = |extra_env: &[(&str, &str)]| {
         let _ = std::fs::remove_file(&record_log);
-        let mut cmd = Command::new("bash");
+        let mut cmd = Command::new(bash_executable());
         for key in ["CARGO_TARGET_DIR", "GATE_CGROUP_ROOT", "GATE_PROC_CGROUP"] {
             cmd.env_remove(key);
         }

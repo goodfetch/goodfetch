@@ -259,7 +259,7 @@ fn selected(workspace: &Workspace, runner: &str, exclusions: &[String]) -> Vec<S
                 .lines()
                 .filter_map(|line| line.trim().split_once(" › "))
                 .map(|(location, titles)| {
-                    let file = location.split(':').next().unwrap();
+                    let file = location.split(':').next().unwrap().replace('\\', "/");
                     format!("{file} › {titles}")
                 })
                 .collect()

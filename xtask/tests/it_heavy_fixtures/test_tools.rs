@@ -282,10 +282,9 @@ fn an_engine_is_both_products_executable() {
     assert_eq!(manifest["collie"], engine.to_str().unwrap());
     assert_eq!(manifest["foxhound"], engine.to_str().unwrap());
     assert!(
-        manifest["test_env"]
-            .as_str()
-            .unwrap()
-            .ends_with("goodfetch-test-env"),
+        Path::new(manifest["test_env"].as_str().unwrap())
+            .file_stem()
+            .is_some_and(|stem| stem == "goodfetch-test-env"),
         "{manifest}"
     );
 }

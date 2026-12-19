@@ -578,18 +578,27 @@ fn build_installer_archive(stage: &Path, bin_name: &str, archive_name: &str) -> 
         .unwrap();
     assert!(tar_status.success(), "creating test tar.xz archive failed");
     let archive_bytes = std::fs::read(&archive_path).unwrap();
-    let sha = String::from_utf8(
-        std::process::Command::new("sha256sum")
-            .arg(&archive_path)
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .unwrap()
-    .split_whitespace()
-    .next()
-    .unwrap()
-    .to_owned();
+    let sha_output = match std::process::Command::new("sha256sum")
+        .arg(&archive_path)
+        .output()
+    {
+        Ok(out) if out.status.success() => out.stdout,
+        _ => {
+            let out = std::process::Command::new("shasum")
+                .args(["-a", "256"])
+                .arg(&archive_path)
+                .output()
+                .expect("expected sha256sum or shasum on PATH");
+            assert!(out.status.success(), "shasum -a 256 failed");
+            out.stdout
+        }
+    };
+    let sha = String::from_utf8(sha_output)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_owned();
     let sums_bytes = format!("{sha}  {archive_name}\n").into_bytes();
     (archive_bytes, sums_bytes)
 }
@@ -1212,11 +1221,13 @@ fn verify_shell_installer_rejects_failures(product: &str, target: &str) {
 }
 
 #[cfg(unix)]
-fn host_linux_musl_target() -> &'static str {
-    match std::env::consts::ARCH {
-        "x86_64" => "x86_64-unknown-linux-musl",
-        "aarch64" => "aarch64-unknown-linux-musl",
-        other => panic!("unexpected test arch {other}"),
+fn host_installer_target() -> &'static str {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => "x86_64-unknown-linux-musl",
+        ("linux", "aarch64") => "aarch64-unknown-linux-musl",
+        ("macos", "aarch64") => "aarch64-apple-darwin",
+        ("macos", "x86_64") => "x86_64-apple-darwin",
+        (os, arch) => panic!("unexpected test target {os}/{arch}"),
     }
 }
 
@@ -1255,7 +1266,7 @@ fn shell_and_powershell_installers_enforce_curl_timeouts_and_parallel_decompress
         );
     }
 
-    let target = host_linux_musl_target();
+    let target = host_installer_target();
     for product in products {
         smoke_test_shell_installer(product, target);
     }
@@ -1264,7 +1275,7 @@ fn shell_and_powershell_installers_enforce_curl_timeouts_and_parallel_decompress
 #[cfg(unix)]
 #[test]
 fn shell_installers_exit_nonzero_on_download_checksum_and_extract_failures() {
-    let target = host_linux_musl_target();
+    let target = host_installer_target();
     let products = ["collie", "foxhound"];
     for product in products {
         verify_shell_installer_rejects_failures(product, target);

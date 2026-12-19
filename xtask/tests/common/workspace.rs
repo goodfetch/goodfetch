@@ -188,9 +188,37 @@ const TOOLCHAIN_VARIABLES: [&str; 6] = [
 ];
 
 /// What Windows needs in a cleared child environment to spawn processes
-/// (Winsock, `cmd.exe` `.cmd` shims, and system paths), matching
-/// `goodfetch-test-support`'s `WINDOWS_VARIABLES`.
-const WINDOWS_VARIABLES: [&str; 5] = ["SystemRoot", "ComSpec", "PATHEXT", "SystemDrive", "WINDIR"];
+/// (Winsock, `cmd.exe` `.cmd` shims, `Path.home()` via `USERPROFILE`, and
+/// system paths), matching `goodfetch-test-support`'s `WINDOWS_VARIABLES`.
+const WINDOWS_VARIABLES: [&str; 6] = [
+    "SystemRoot",
+    "ComSpec",
+    "PATHEXT",
+    "SystemDrive",
+    "WINDIR",
+    "USERPROFILE",
+];
+
+/// Resolves the `pnpm` executable name: on Windows, an extensionless `#!/bin/sh`
+/// `pnpm` shim may sit on `PATH` ahead of `pnpm.cmd` and fail `CreateProcessW`
+/// with `os error 193`.
+fn pnpm_program() -> &'static str {
+    if cfg!(windows) {
+        if let Some(path) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path) {
+                if dir.join("pnpm.exe").is_file() {
+                    return "pnpm.exe";
+                }
+                if dir.join("pnpm.cmd").is_file() {
+                    return "pnpm.cmd";
+                }
+            }
+        }
+        "pnpm.cmd"
+    } else {
+        "pnpm"
+    }
+}
 
 /// Where an xtask built for coverage writes its profile under `just
 /// coverage` (ADR 0072): passed on, so the profile reaches cargo-llvm-cov's
@@ -357,7 +385,7 @@ impl Workspace {
         std::os::unix::fs::symlink(&node_modules, self.path().join(".toolchain")).unwrap();
         #[cfg(windows)]
         std::os::windows::fs::symlink_dir(&node_modules, self.path().join(".toolchain")).unwrap();
-        let output = Command::new("pnpm")
+        let output = Command::new(pnpm_program())
             .args(["install", "--offline"])
             .current_dir(self.path())
             .output()

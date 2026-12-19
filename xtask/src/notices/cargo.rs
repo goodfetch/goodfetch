@@ -171,14 +171,10 @@ fn source(package: &Package, root: &Path) -> String {
             .map_or(source, |(_, location)| location)
             .to_owned(),
         None => {
-            // Cargo's paths are canonical; the root may not be.
-            let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_owned());
-            let folder = package.manifest_path.parent().unwrap_or(&root);
-            folder
-                .strip_prefix(&root)
-                .unwrap_or(folder)
-                .to_string_lossy()
-                .replace('\\', "/")
+            let folder = package.manifest_path.parent().unwrap_or(root);
+            let rel = crate::tree::strip_normalized_prefix(root, folder)
+                .unwrap_or_else(|| folder.to_path_buf());
+            crate::tree::slashed(&rel)
         }
     }
 }

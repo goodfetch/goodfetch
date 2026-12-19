@@ -84,6 +84,7 @@ impl InputRecord {
         started: SystemTime,
     ) -> Result<Self> {
         let folder = workspace.folder;
+        let norm_target = crate::tree::normalize_path(workspace.target_directory);
         let mut sources = BTreeSet::new();
         for executable in executables {
             let dep_info = executable.with_extension("d");
@@ -92,9 +93,12 @@ impl InputRecord {
             let named: Vec<PathBuf> = child_cargo::dep_info_paths(&text)
                 .into_iter()
                 .map(PathBuf::from)
-                .filter(|path| !path.starts_with(workspace.target_directory))
+                .filter(|path| {
+                    !path.starts_with(workspace.target_directory)
+                        && crate::tree::strip_normalized_prefix(&norm_target, path).is_none()
+                })
                 .filter(|path| !path.components().any(|part| part.as_os_str() == ".git"))
-                .filter_map(|path| path.strip_prefix(folder).map(Path::to_owned).ok())
+                .filter_map(|path| crate::tree::strip_normalized_prefix(folder, &path))
                 .collect();
             if named.is_empty() {
                 bail!(
@@ -112,13 +116,12 @@ impl InputRecord {
         let manifests: Vec<PathBuf> = workspace
             .package_manifests
             .iter()
-            .filter_map(|manifest| manifest.strip_prefix(folder).ok())
+            .filter_map(|manifest| crate::tree::strip_normalized_prefix(folder, manifest))
             .filter(|manifest| {
                 manifest
                     .parent()
                     .is_some_and(|package| sources.iter().any(|source| source.starts_with(package)))
             })
-            .map(Path::to_owned)
             .collect();
         sources.extend(manifests);
         if !sources.is_empty() {

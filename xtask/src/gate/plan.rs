@@ -962,6 +962,10 @@ pub(crate) struct Earlier<'a> {
     pub(crate) previous: &'a [LocalAncestor],
     pub(crate) no_previous: &'a str,
     pub(crate) hosted: &'a [GateRun],
+    /// Differing host-fingerprint input keys (`host::diff_inputs`) keyed by the
+    /// prior record's host fingerprint, when its stored input digest table was
+    /// readable.
+    pub(crate) host_diffs: Option<&'a BTreeMap<String, Vec<String>>>,
 }
 
 /// Why a unit's earlier result is not reused.
@@ -1453,10 +1457,21 @@ fn judge_local(
             LocalAncestor::Record(run) => run,
         };
         if run.host != head.host {
-            return Err(Unreused::Rerun(format!(
+            let reason = format!(
                 "the host or its tools changed since the run on {}",
                 short(&run.head)
-            )));
+            );
+            let reason = match earlier
+                .host_diffs
+                .and_then(|diffs| diffs.get(&run.host))
+                .filter(|keys| !keys.is_empty())
+            {
+                Some(differing) => {
+                    format!("{reason} (differing host inputs: {})", differing.join(", "))
+                }
+                None => reason,
+            };
+            return Err(Unreused::Rerun(reason));
         }
         if !run.closed {
             return Err(Unreused::Rerun(format!(

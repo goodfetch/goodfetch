@@ -447,15 +447,21 @@ type CachedHostMetrics = (Instant, Option<u64>, Option<u64>, Option<u64>);
 struct HostResourceProbe {
     started: Instant,
     target_root: PathBuf,
+    mem_available_gib_override: Option<u64>,
     lane_psi_cache: Mutex<BTreeMap<Lane, (Instant, u32)>>,
     cached_host_sample: Mutex<Option<CachedHostMetrics>>,
 }
 
 impl HostResourceProbe {
-    fn new(started: Instant, target_root: PathBuf) -> Self {
+    fn new(
+        started: Instant,
+        target_root: PathBuf,
+        mem_available_gib_override: Option<u64>,
+    ) -> Self {
         Self {
             started,
             target_root,
+            mem_available_gib_override,
             lane_psi_cache: Mutex::new(BTreeMap::new()),
             cached_host_sample: Mutex::new(None),
         }
@@ -484,9 +490,11 @@ impl HostResourceProbe {
         {
             return (mem, root_gb, target_gb);
         }
-        let mem_available_gib = std::fs::read_to_string("/proc/meminfo")
-            .ok()
-            .and_then(|text| parse_mem_available_gib(&text));
+        let mem_available_gib = self.mem_available_gib_override.or_else(|| {
+            std::fs::read_to_string("/proc/meminfo")
+                .ok()
+                .and_then(|text| parse_mem_available_gib(&text))
+        });
         let free_root_disk_gb = free_disk_gib(Path::new("/"));
         let free_target_disk_gb = free_disk_gib(&existing_ancestor(&self.target_root));
         *guard = Some((
@@ -2215,7 +2223,7 @@ fn build_scheduled_executor(
     let expected_constrained_duration = std::fs::read_to_string(&runner.timings_file)
         .ok()
         .and_then(|raw| estimate_phase_duration_from_timings(&raw, "constrained-shuffled"));
-    let probe = HostResourceProbe::new(started, runner.target_root.clone());
+    let probe = HostResourceProbe::new(started, runner.target_root.clone(), args.mem_available_gib);
     let veto_policy = read_veto_policy(args.min_free_gb)?;
     let downgrade_cb = Arc::new(|ev: &DemandDowngradeEvent| {
         let narrowed = ev
@@ -2568,5 +2576,13 @@ mod tests {
             "fuzz-run -> fuzz-32 checkpoint must apply:\n{fcalls}"
         );
         assert!(!fuzz.exists(), "clean defer file must be removed");
+    }
+
+    #[test]
+    fn host_resource_probe_uses_mem_available_gib_override_instead_of_proc_meminfo() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = HostResourceProbe::new(Instant::now(), dir.path().to_path_buf(), Some(128));
+        let (mem_gib, _, _) = probe.read_host_metrics();
+        assert_eq!(mem_gib, Some(128));
     }
 }

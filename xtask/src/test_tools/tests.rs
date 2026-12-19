@@ -1,4 +1,17 @@
-use super::shipped_target_of;
+use super::{Tool, shipped_target_of};
+
+#[test]
+fn confinement_probe_tool_maps_to_expected_binary_and_manifest_key() {
+    assert_eq!(
+        Tool::ConfinementProbe.binary(),
+        "goodfetch-confinement-probe"
+    );
+    assert_eq!(Tool::ConfinementProbe.entry(), "confinement_probe");
+    assert_eq!(
+        Tool::of_binary("goodfetch-confinement-probe"),
+        Some(Tool::ConfinementProbe)
+    );
+}
 
 #[test]
 fn linux_ships_the_static_musl_build_of_its_architecture() {

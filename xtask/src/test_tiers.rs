@@ -287,16 +287,17 @@ fn check_vitest_workspace(root: &Path) -> Result<Vec<Finding>> {
 
     let mut tests: Vec<VitestListedTest> =
         serde_json::from_slice(&output.stdout).context("parsing Vitest test tag listing JSON")?;
-    let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let root_prefix = format!("{}/", canonical_root.to_string_lossy().replace('\\', "/"));
-    let raw_prefix = format!("{}/", root.to_string_lossy().replace('\\', "/"));
+    let canonical_root = crate::tree::normalize_path(root);
     for test in &mut tests {
-        let normalized = test.file.replace('\\', "/");
-        normalized
-            .strip_prefix(&root_prefix)
-            .or_else(|| normalized.strip_prefix(&raw_prefix))
-            .unwrap_or(&normalized)
-            .clone_into(&mut test.file);
+        let path = Path::new(&test.file);
+        let rel = if path.is_absolute() {
+            crate::tree::strip_normalized_prefix(&canonical_root, path)
+                .or_else(|| crate::tree::strip_normalized_prefix(root, path))
+                .unwrap_or_else(|| path.to_path_buf())
+        } else {
+            path.to_path_buf()
+        };
+        test.file = crate::tree::slashed(&rel);
     }
     findings.extend(check_vitest_tests(&tests, None, &[]));
     Ok(findings)

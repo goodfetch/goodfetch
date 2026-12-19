@@ -121,12 +121,26 @@ impl Fixture {
             self.stand_ins.display(),
             std::env::var("PATH").unwrap()
         );
-        let output = self
-            .workspace
-            .command("just")
-            .arg("test")
-            .args(args)
-            .env("PATH", path)
+        let outer_home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let rustup_home = std::env::var_os("RUSTUP_HOME").or_else(|| {
+            outer_home
+                .as_ref()
+                .map(|h| h.join(".rustup").into_os_string())
+        });
+        let cargo_home = std::env::var_os("CARGO_HOME").or_else(|| {
+            outer_home
+                .as_ref()
+                .map(|h| h.join(".cargo").into_os_string())
+        });
+        let mut command = self.workspace.command("just");
+        command.arg("test").args(args).env("PATH", path);
+        if let Some(rustup_home) = rustup_home {
+            command.env("RUSTUP_HOME", rustup_home);
+        }
+        if let Some(cargo_home) = cargo_home {
+            command.env("CARGO_HOME", cargo_home);
+        }
+        let output = command
             .env("HOME", self.workspace.path())
             .envs(variables.iter().copied())
             .output()

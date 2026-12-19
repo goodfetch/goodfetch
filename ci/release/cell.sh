@@ -422,6 +422,13 @@ case "$part" in
       export_musl_trybuild_env
       nextest=(env CARGO="$root/ci/musl/cargo" cargo-nextest nextest)
     fi
+    # macOS fork integration tests (`sdk::fork`, `notebooks_and_forks`) fork a
+    # multi-threaded test binary linked against Objective-C/Security frameworks;
+    # `libobjc` reads this before `main()`, while `TestEnv` clears env for
+    # spawned product children.
+    if [[ "$target" == *-apple-darwin ]]; then
+      export OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES
+    fi
     extract_dir=$(mktemp -d)
     trap '[[ -n "${extract_dir:-}" ]] && rm -rf "$extract_dir"' EXIT
     extract_dir_native=$extract_dir
@@ -494,6 +501,9 @@ case "$part" in
     ;;
   python)
     status=0
+    if [[ "$target" == *-apple-darwin ]]; then
+      export OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES
+    fi
     skip_pytest=()
     while IFS= read -r argument; do skip_pytest+=("$argument"); done < <(skip pytest)
     pytest_order=()

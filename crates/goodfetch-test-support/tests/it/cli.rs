@@ -185,6 +185,9 @@ fn a_locale_case_sets_lang_and_tz_only_for_the_child_it_runs() {
         .stdout
         .lines()
         .filter_map(|line| line.split_once("env:")?.1.split_once('='))
+        // CoreFoundation/dyld injects `__CF_USER_TEXT_ENCODING` into child
+        // processes on macOS even after `env_clear()`.
+        .filter(|(name, _)| !(cfg!(target_os = "macos") && *name == "__CF_USER_TEXT_ENCODING"))
         .map(|(name, value)| (name.to_owned(), value.to_owned()))
         .collect();
     let mut expected = env.env().clone();

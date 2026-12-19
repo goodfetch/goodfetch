@@ -119,6 +119,7 @@ async function load() {
   loading = false;
   if (next === null) {
     observer.disconnect();
+    window.removeEventListener("scroll", onScroll);
     end.textContent = "End of the feed";
   } else if (end.getBoundingClientRect().top < window.innerHeight) {
     load();
@@ -128,6 +129,10 @@ const observer = new IntersectionObserver((entries) => {
   if (entries.some((entry) => entry.isIntersecting)) load();
 });
 observer.observe(end);
+function onScroll() {
+  if (end.getBoundingClientRect().top < window.innerHeight) load();
+}
+window.addEventListener("scroll", onScroll);
 "#;
 
 /// One item, as its pages show it once their scripts have run.

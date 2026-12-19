@@ -34,6 +34,7 @@ fn a_missing_manifest_fails() {
 #[case::collie(Tool::Collie)]
 #[case::foxhound(Tool::Foxhound)]
 #[case::proving_ground(Tool::ProvingGround)]
+#[case::confinement_probe(Tool::ConfinementProbe)]
 #[case::conformance(Tool::Conformance)]
 #[case::stub_gateway(Tool::StubGateway)]
 fn a_missing_entry_fails(#[case] tool: Tool) {

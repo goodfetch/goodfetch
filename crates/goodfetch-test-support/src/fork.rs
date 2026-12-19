@@ -143,10 +143,10 @@ pub fn in_a_forked_child(report: &Path, child: impl FnOnce() -> Value) -> Value 
     serde_json::from_str(&raw).expect("invariant: forked child wrote valid JSON")
 }
 
-/// On macOS, pause briefly before `libc::fork()` so recently completed
+/// Pause briefly before `libc::fork()` on Unix targets so recently completed
 /// background worker tasks (such as `BlockingRuntime::wait` tasks) release
-/// `os_unfair_lock`-backed mutexes and park before `fork()` snapshots memory.
-#[cfg(target_os = "macos")]
+/// internal mutexes (macOS `os_unfair_lock`, musl allocator/stdio locks) and
+/// park before `fork()` snapshots memory.
 #[expect(
     clippy::disallowed_methods,
     reason = "pre-fork settle runs on the test thread outside any async worker"
@@ -154,9 +154,6 @@ pub fn in_a_forked_child(report: &Path, child: impl FnOnce() -> Value) -> Value 
 fn settle_before_fork() {
     std::thread::sleep(Duration::from_millis(50));
 }
-
-#[cfg(not(target_os = "macos"))]
-fn settle_before_fork() {}
 
 /// Writes `bytes` to `path` using raw POSIX `open`/`write`/`close` so the
 /// forked child does not touch Rust `std::fs` path machinery right before

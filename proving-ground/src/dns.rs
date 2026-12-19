@@ -15,14 +15,15 @@
 //!   their answer asynchronously without delaying any standard Proving ground
 //!   hostname.
 //!
-//! An entry is an address, `nx` (the name does not exist, `NXDOMAIN`) or
-//! `servfail` (a server failure, `SERVFAIL`). An IPv4 label is its four
-//! numbers joined by `-`; an IPv6 label is its 32 hexadecimal digits; an A
-//! query takes the IPv4 addresses and an AAAA query the IPv6 ones, and both
-//! take every `nx` and `servfail`. A label `ttl-<seconds>` gives the name's
-//! answers that TTL, and its negative answers (RFC 2308) an SOA whose TTL
-//! and minimum are that TTL, so a resolver may keep them as long. Any other
-//! name does not exist.
+//! An entry is an address, `nodata` (the name exists with no records of the
+//! queried type, `NOERROR` / RFC 1034 NODATA), `nx` (the name does not exist,
+//! `NXDOMAIN`) or `servfail` (a server failure, `SERVFAIL`). An IPv4 label is
+//! its four numbers joined by `-`; an IPv6 label is its 32 hexadecimal digits;
+//! an A query takes the IPv4 addresses and an AAAA query the IPv6 ones, and
+//! both take every `nodata`, `nx` and `servfail`. A label `ttl-<seconds>` gives
+//! the name's answers that TTL, and its negative answers (RFC 2308) an SOA
+//! whose TTL and minimum are that TTL, so a resolver may keep them as long.
+//! Any other name does not exist.
 //!
 //! Every query is recorded in the connection record with the address it
 //! came from, so a test sees which local address a resolver asked from.
@@ -98,6 +99,7 @@ impl Family {
 #[derive(Clone, Copy)]
 enum Entry {
     Address(IpAddr),
+    NoData,
     NameError,
     ServerFailure,
 }
@@ -107,7 +109,7 @@ impl Entry {
     fn answers(self, family: Family) -> bool {
         match self {
             Self::Address(address) => Family::of(address) == family,
-            Self::NameError | Self::ServerFailure => true,
+            Self::NoData | Self::NameError | Self::ServerFailure => true,
         }
     }
 }
@@ -308,6 +310,7 @@ fn declared(labels: &str) -> Option<(Vec<Entry>, u32)> {
     let mut ttl = 0;
     for label in labels.split('.') {
         match label {
+            "nodata" => entries.push(Entry::NoData),
             "nx" => entries.push(Entry::NameError),
             "servfail" => entries.push(Entry::ServerFailure),
             _ => match label.strip_prefix("ttl-") {
@@ -339,7 +342,7 @@ fn mixed(entries: &[Entry], ttl: u32) -> Reply {
             .iter()
             .filter_map(|entry| match entry {
                 Entry::Address(address) => Some(*address),
-                Entry::NameError | Entry::ServerFailure => None,
+                Entry::NoData | Entry::NameError | Entry::ServerFailure => None,
             })
             .collect(),
         ttl,
@@ -407,7 +410,7 @@ impl DnsServer {
                         observations,
                     });
                 }
-                Err(error) if error.kind() == ErrorKind::AddrInUse => {}
+                Err(error) if is_retryable_udp_bind_error(&error) => {}
                 Err(error) => {
                     return Err(error).with_context(|| {
                         format!("binding the DNS fixture's UDP socket on {bound}")
@@ -479,6 +482,20 @@ impl DnsServer {
             }
         }
     }
+}
+
+/// Whether a UDP bind failure on a freshly bound ephemeral TCP port should
+/// retry another port: `AddrInUse`, plus Windows `WSAEACCES` (`10013`) when
+/// Hyper-V / `WinNAT` excludes the ephemeral UDP port range.
+fn is_retryable_udp_bind_error(error: &std::io::Error) -> bool {
+    if error.kind() == ErrorKind::AddrInUse {
+        return true;
+    }
+    #[cfg(windows)]
+    if error.kind() == ErrorKind::PermissionDenied && error.raw_os_error() == Some(10013) {
+        return true;
+    }
+    false
 }
 
 /// Records `message` if it parses as a query and returns the zone's reply.
@@ -648,6 +665,64 @@ mod tests {
         msg.extend_from_slice(&record_type.to_be_bytes());
         msg.extend_from_slice(&1_u16.to_be_bytes());
         msg
+    }
+
+    #[test]
+    fn nodata_answers_noerror_empty_for_alternating_and_mixed_queries() {
+        let site: IpAddr = "127.0.0.1".parse().unwrap();
+        let zone = Zone::new([], site);
+        let public: IpAddr = "93.184.215.14".parse().unwrap();
+
+        let alternating = "93-184-215-14.nodata.ttl-5.alternating.dns.test";
+        assert_eq!(
+            zone.lookup(alternating, Family::V4),
+            Reply::Addresses(vec![public], 5)
+        );
+        assert_eq!(
+            zone.lookup(alternating, Family::V4),
+            Reply::Addresses(Vec::new(), 5)
+        );
+        assert_eq!(
+            zone.lookup(alternating, Family::V4),
+            Reply::Addresses(vec![public], 5)
+        );
+        // AAAA sees only `nodata` and answers NOERROR + empty (RFC 1034 NODATA)
+        // rather than NXDOMAIN so musl AF_UNSPEC keeps the A answer.
+        assert_eq!(
+            zone.lookup(alternating, Family::V6),
+            Reply::Addresses(Vec::new(), 5)
+        );
+
+        let aaaa_query = encode_query(0x4242, alternating, message::AAAA);
+        let WireResponse::Immediate(wire) = zone.respond(&aaaa_query) else {
+            panic!("expected immediate wire reply for nodata");
+        };
+        assert_eq!(wire[3] & 0x0f, Rcode::NoError as u8);
+        assert_eq!(u16::from_be_bytes([wire[6], wire[7]]), 0);
+        assert_eq!(u16::from_be_bytes([wire[8], wire[9]]), 1);
+
+        let mixed_nodata = "nodata.ttl-3.mixed.dns.test";
+        assert_eq!(
+            zone.lookup(mixed_nodata, Family::V4),
+            Reply::Addresses(Vec::new(), 3)
+        );
+        assert_eq!(
+            zone.lookup(mixed_nodata, Family::V6),
+            Reply::Addresses(Vec::new(), 3)
+        );
+    }
+
+    #[test]
+    fn retryable_udp_bind_error_retries_addr_in_use_only_on_unix() {
+        assert!(is_retryable_udp_bind_error(&std::io::Error::from(
+            ErrorKind::AddrInUse
+        )));
+        assert!(!is_retryable_udp_bind_error(&std::io::Error::from(
+            ErrorKind::AddrNotAvailable
+        )));
+        assert!(!is_retryable_udp_bind_error(&std::io::Error::from(
+            ErrorKind::PermissionDenied
+        )));
     }
 
     #[test]

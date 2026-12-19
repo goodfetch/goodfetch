@@ -62,11 +62,11 @@ pub(crate) fn held_under(root: &Path, canaries: &[(&str, &str)]) -> io::Result<V
     let mut held = Vec::new();
     for file in files(root)? {
         // A file the engine removed since the folder was listed, such as a
-        // WAL, holds nothing any more.
-        let bytes = match std::fs::read(&file) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
+        // WAL, holds nothing any more. On Windows, open with full sharing and
+        // read unlocked byte ranges so mandatory `LockFileEx` locks on live
+        // `run.lock` / SQLite `-shm`/`-wal` files do not abort the scan.
+        let Some(bytes) = read_file_for_scan(&file)? else {
+            continue;
         };
         for (name, forms) in &forms {
             for (encoding, form) in forms {
@@ -81,6 +81,147 @@ pub(crate) fn held_under(root: &Path, canaries: &[(&str, &str)]) -> io::Result<V
         }
     }
     Ok(held)
+}
+
+/// Reads `file` for canary scanning, returning `Ok(None)` if it vanished
+/// concurrently.
+#[cfg(not(windows))]
+fn read_file_for_scan(file: &Path) -> io::Result<Option<Vec<u8>>> {
+    match std::fs::read(file) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Reads `file` for canary scanning on Windows: opens with
+/// `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` so live engine
+/// handles never block opening, and falls back to reading all unlocked byte
+/// ranges when a live `run.lock` or SQLite `-shm`/`-wal` holds a mandatory
+/// `LockFileEx` byte-range lock (`ERROR_LOCK_VIOLATION` / `os error 33`).
+#[cfg(windows)]
+fn read_file_for_scan(file: &Path) -> io::Result<Option<Vec<u8>>> {
+    use std::io::Read as _;
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    // Win32 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+    const SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
+
+    let mut handle = match std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(SHARE_ALL)
+        .open(file)
+    {
+        Ok(handle) => handle,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if is_windows_lock_or_sharing_error(&error) && is_lock_metadata_file(file) => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    let mut bytes = Vec::new();
+    match handle.read_to_end(&mut bytes) {
+        Ok(_) => Ok(Some(bytes)),
+        Err(error) if is_windows_lock_error(&error) => {
+            let len = handle.metadata()?.len();
+            read_unlocked_ranges(len, |offset, buf| {
+                use std::io::{Seek as _, SeekFrom};
+                handle.seek(SeekFrom::Start(offset))?;
+                handle.read(buf)
+            })
+            .map(Some)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Win32 `ERROR_SHARING_VIOLATION` (`32`) and `ERROR_LOCK_VIOLATION` (`33`).
+#[cfg(any(windows, test))]
+const ERROR_SHARING_VIOLATION: i32 = 32;
+#[cfg(any(windows, test))]
+const ERROR_LOCK_VIOLATION: i32 = 33;
+
+#[cfg(any(windows, test))]
+fn is_windows_lock_error(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(ERROR_LOCK_VIOLATION)
+}
+
+#[cfg(any(windows, test))]
+fn is_windows_lock_or_sharing_error(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+    )
+}
+
+#[cfg(any(windows, test))]
+fn is_lock_metadata_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    name.eq_ignore_ascii_case("lock")
+        || path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("lock"))
+        || name.to_ascii_lowercase().ends_with("-shm")
+}
+
+/// Reads a file of length `len` around mandatory Windows byte-range locks
+/// (`ERROR_LOCK_VIOLATION`), such as SQLite's `-shm`/`-wal` locks, and returns
+/// the bytes it could read, in order.
+///
+/// It reads 4096-byte chunks. A chunk that hits a lock is halved down to 64
+/// bytes, then skipped 64 bytes at a time; from the fifth skip in a row, each
+/// skip doubles (128, 256, ...) up to 4096 bytes. So the scan misses each
+/// locked region, up to 63 unlocked bytes before it (the first skipped window
+/// starts at most 63 bytes before the lock), and after it at most one byte less
+/// than the last skipped window: up to 63 bytes after one of the first four
+/// skips, and never more than 4095. The next successful read starts 4096-byte
+/// chunks again.
+#[cfg(any(windows, test))]
+fn read_unlocked_ranges(
+    len: u64,
+    mut read_at: impl FnMut(u64, &mut [u8]) -> io::Result<usize>,
+) -> io::Result<Vec<u8>> {
+    const MAX_CHUNK: u64 = 4096;
+    const MIN_STEP: u64 = 64;
+
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut buf = vec![0_u8; usize::try_from(MAX_CHUNK).expect("invariant: 4096 fits usize")];
+    let mut offset = 0_u64;
+    let mut step = MAX_CHUNK;
+    let mut consecutive_skips = 0_u32;
+
+    while offset < len {
+        let to_read = step.min(len - offset);
+        let slice_len = usize::try_from(to_read).expect("invariant: to_read <= MAX_CHUNK");
+        match read_at(offset, &mut buf[..slice_len]) {
+            Ok(0) => break,
+            Ok(n) => {
+                out.extend_from_slice(&buf[..n]);
+                offset += u64::try_from(n).expect("invariant: n <= slice_len");
+                step = MAX_CHUNK;
+                consecutive_skips = 0;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if is_windows_lock_error(&error) => {
+                if step > MIN_STEP && consecutive_skips == 0 {
+                    step = (step / 2).max(MIN_STEP);
+                } else {
+                    offset = offset.saturating_add(to_read);
+                    consecutive_skips = consecutive_skips.saturating_add(1);
+                    if consecutive_skips >= 4 {
+                        step = (step.saturating_mul(2)).min(MAX_CHUNK);
+                    }
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(out)
 }
 
 /// Every regular file under `path`, or `path` itself when it is one: a

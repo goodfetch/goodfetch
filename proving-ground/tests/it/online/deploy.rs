@@ -795,8 +795,9 @@ fn cap_workers_bundle_installs_real_cap_server_and_verifies_end_to_end() {
         std::fs::copy(deploy_file(&format!("cap/{rel}")), stage.join(rel))
             .expect("copy cap bundle file");
     }
+    let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
     let npm_out = env
-        .process_command("npm")
+        .process_command(npm)
         .args(["ci", "--omit=dev", "--offline", "--no-audit", "--no-fund"])
         .current_dir(&stage)
         .env("PATH", std::env::var_os("PATH").expect("PATH is set"))

@@ -21,7 +21,8 @@ use std::time::Duration;
 
 use goodfetch_test_support::ObservedRequest;
 use goodfetch_test_support::{
-    BROWSERS_PATH_VARIABLE, ProvingGround, ReceivedRequests, TestEnv, browser_cache,
+    BROWSERS_PATH_VARIABLE, BrowserCacheError, ProvingGround, ReceivedRequests, TestEnv,
+    browser_cache,
 };
 use serde_json::{Value, json};
 
@@ -495,8 +496,53 @@ fn a_crawl_whose_blocks_retire_sessions_drops_closed_local_transports_and_bounds
 )]
 fn a_light_browser_crawl_sends_every_bridge_connection_from_the_sessions_local_address() {
     let env = TestEnv::new();
-    let cache = goodfetch_test_support::browser_cache_with_lightpanda(&env)
-        .expect("Playwright's Chrome for Testing and the tests' Lightpanda are installed");
+    let cache = match goodfetch_test_support::browser_cache_with_lightpanda(&env) {
+        Ok(cache) => cache,
+        Err(BrowserCacheError::NoBuild) => {
+            // Platforms with no Lightpanda build (Windows, musl) refuse a
+            // forced `light_browser` crawl at start with `capability_unavailable`.
+            let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+            let mut engine = crate::attached(&env);
+            let host = "tiers.test";
+            let reply = engine.call(
+                "start",
+                "crawl.start",
+                &json!({
+                    "run_id": "light-local-address",
+                    "labels": { "page": {} },
+                    "seeds": [{
+                        "url": proving_ground.url(host, "/tiers/scripted"),
+                        "label": "page",
+                    }],
+                    "settings": {
+                        "fetch": { "tier": "light_browser", "light_browser": true },
+                        "site_preferences": { "respect_robots_txt": false },
+                        "network": { "resolve": { host: [proving_ground.address().ip().to_string()] } },
+                        "egress": {
+                            "private_ranges": [host],
+                            "local_addresses": ["127.0.0.2"],
+                        },
+                    },
+                }),
+                &mut |_| None,
+            );
+            assert!(engine.finished());
+            assert_eq!(
+                (
+                    &reply["error"]["data"]["code"],
+                    &reply["error"]["data"]["kind"],
+                ),
+                (&json!("capability_unavailable"), &json!("light_browser")),
+                "{reply}"
+            );
+            return;
+        }
+        Err(other) => {
+            panic!(
+                "Playwright's Chrome for Testing and the tests' Lightpanda are installed: {other}"
+            )
+        }
+    };
     for entry in std::fs::read_dir(cache.join("browser")).unwrap() {
         let path = entry.unwrap().path();
         if path.file_name().and_then(|name| name.to_str()) != Some("lightpanda") {

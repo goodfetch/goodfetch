@@ -188,6 +188,7 @@ fn duckdb_sink_conformance_fenced_write_modes_and_unicode() {
     ));
     assert_eq!(driver.deliver(&records).unwrap(), Status::Complete);
     assert_eq!(driver.class(), Some(GuaranteeClass::Fenced));
+    drop(driver);
 
     // InsertOnly preserves first version.
     let io_sink = DuckDbSink::open(
@@ -217,6 +218,7 @@ fn duckdb_sink_conformance_fenced_write_modes_and_unicode() {
     )
     .keyed(Some(vec!["sku".to_owned()]));
     assert_eq!(io_driver.deliver(&io_recs).unwrap(), Status::Complete);
+    drop(io_driver);
 
     // History closes previous version.
     let h_sink = DuckDbSink::open(
@@ -246,6 +248,7 @@ fn duckdb_sink_conformance_fenced_write_modes_and_unicode() {
         &[json!({ "sku": "H1", "price": 25 })],
     );
     assert_eq!(h_driver.deliver(&h_recs).unwrap(), Status::Complete);
+    drop(h_driver);
 
     // Replace swaps target atomically at finish, and Epoch 2 takes over from
     // Epoch 1 while fencing out zombie Epoch 1.
@@ -272,6 +275,7 @@ fn duckdb_sink_conformance_fenced_write_modes_and_unicode() {
     assert_eq!(r_driver_e1.delivered_count(), 0);
     assert_eq!(r_driver_e1.finish(), Status::Complete);
     assert_eq!(r_driver_e1.delivered_count(), 1);
+    drop(r_driver_e1);
 
     let r_sink = DuckDbSink::open(
         &dsn,
@@ -296,6 +300,7 @@ fn duckdb_sink_conformance_fenced_write_modes_and_unicode() {
     assert_eq!(r_driver.delivered_count(), 0);
     assert_eq!(r_driver.finish(), Status::Complete);
     assert_eq!(r_driver.delivered_count(), 2);
+    drop(r_driver);
 
     let zombie = DuckDbSink::open(
         &dsn,
@@ -318,13 +323,7 @@ fn duckdb_sink_conformance_fenced_write_modes_and_unicode() {
         z_driver.deliver(&r_recs).unwrap(),
         Status::Superseded { run_epoch: 2 }
     );
-
-    drop(driver);
-    drop(r_driver_e1);
     drop(z_driver);
-    drop(io_driver);
-    drop(h_driver);
-    drop(r_driver);
 
     let conn = duckdb::Connection::open(&db_path).unwrap();
     let mut stmt = conn

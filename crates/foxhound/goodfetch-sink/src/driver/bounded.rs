@@ -20,6 +20,14 @@ use crate::throughput::write_bounded;
 
 use super::{Driver, RedeliverOutcome, RetryOutcome, Status, key_of, parse_delivery_target};
 
+/// A dead letter whose key and declared schema were pre-read from `run.sqlite`
+/// so outbound retries can run without holding a SQLite connection open.
+pub(crate) struct PreparedDeadLetter {
+    entry: DeadLetter,
+    key: Result<Option<Value>, DeadLetter>,
+    declared_schema: Option<Value>,
+}
+
 impl<S: Primitives> Driver<S> {
     /// Delivers pending Records asynchronously, bounding each write with
     /// `timeout.sink_write` on the driver's [`Clock`](goodfetch_engine::clock::Clock)
@@ -364,6 +372,142 @@ impl<S: Primitives> Driver<S> {
         })
     }
 
+    /// Pre-reads key and schema metadata for `entries` from `run_file` so
+    /// [`Self::retry_prepared_dead_letters_while`] can perform outbound retries
+    /// without holding `run.sqlite` open across network I/O.
+    pub(crate) fn prepare_dead_letters(
+        &mut self,
+        run_file: &Connection,
+        entries: Vec<DeadLetter>,
+    ) -> rusqlite::Result<Vec<PreparedDeadLetter>> {
+        let mut prepared = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let key = self.retry_key(run_file, &entry)?;
+            let declared_schema = if key.is_ok() {
+                self.declared_schema(run_file, &entry.dataset)?
+            } else {
+                None
+            };
+            prepared.push(PreparedDeadLetter {
+                entry,
+                key,
+                declared_schema,
+            });
+        }
+        Ok(prepared)
+    }
+
+    /// Retries pre-loaded dead letters without holding a SQLite connection open
+    /// across outbound network I/O, checking `should_continue` before probing
+    /// and before each entry.
+    pub(crate) fn retry_prepared_dead_letters_while(
+        &mut self,
+        entries: &[PreparedDeadLetter],
+        mut should_continue: impl FnMut() -> bool,
+    ) -> RetryOutcome {
+        if let Some((reason, failure)) = &self.paused {
+            return RetryOutcome::empty(Status::Paused {
+                reason: *reason,
+                failure: failure.clone(),
+            });
+        }
+        if entries.is_empty() || !should_continue() {
+            return RetryOutcome::empty(Status::Complete);
+        }
+        if let Err(early) = self.ensure_probed_for_retry() {
+            return RetryOutcome::empty(early);
+        }
+        let mut delivered = Vec::new();
+        let mut still_rejected = Vec::new();
+        for prepared in entries {
+            if !should_continue() {
+                break;
+            }
+            match self.retry_one_prepared_dead_letter(prepared) {
+                RetryEntryOutcome::Delivered => delivered.push(prepared.entry.delivery_id.clone()),
+                RetryEntryOutcome::StillRejected(rejected) => still_rejected.push(rejected),
+                RetryEntryOutcome::Early(status) => {
+                    return RetryOutcome {
+                        delivered,
+                        still_rejected,
+                        status,
+                    };
+                }
+            }
+        }
+        let status = if still_rejected.is_empty() {
+            Status::Complete
+        } else {
+            Status::CompleteWithRejections
+        };
+        RetryOutcome {
+            delivered,
+            still_rejected,
+            status,
+        }
+    }
+
+    fn retry_one_prepared_dead_letter(
+        &mut self,
+        prepared: &PreparedDeadLetter,
+    ) -> RetryEntryOutcome {
+        let key = match &prepared.key {
+            Ok(key) => key.clone(),
+            Err(rejected) => return RetryEntryOutcome::StillRejected(rejected.clone()),
+        };
+        self.write_retried_dead_letter(&prepared.entry, key, prepared.declared_schema.clone())
+    }
+
+    fn write_retried_dead_letter(
+        &mut self,
+        entry: &DeadLetter,
+        key: Option<Value>,
+        declared_schema: Option<Value>,
+    ) -> RetryEntryOutcome {
+        let run = if entry.run.run_id == self.run.run_id {
+            self.run.clone()
+        } else {
+            entry.run.clone()
+        };
+        let batch = Batch {
+            run: run.clone(),
+            dataset: entry.dataset.clone(),
+            declared_schema,
+            records: Arc::from([Delivered {
+                delivery_id: entry.delivery_id.clone(),
+                number: entry.number,
+                committed_at: entry.committed_at.clone(),
+                value: entry.value.clone(),
+                key,
+            }]),
+        };
+        match self.sink.write_with_timeout(&batch, self.write_timeout) {
+            Ok(Written::Delivered) => {
+                self.concurrency.record_success();
+                self.delivered_count = self.delivered_count.saturating_add(1);
+                self.count_late_deliveries(&batch.records);
+                RetryEntryOutcome::Delivered
+            }
+            Ok(Written::Superseded { run_epoch }) => {
+                RetryEntryOutcome::Early(Status::Superseded { run_epoch })
+            }
+            Err(error) => {
+                let failure = self.sink.map_failure(error);
+                if failure.kind() == FailureKind::RejectedRecords {
+                    RetryEntryOutcome::StillRejected(DeadLetter {
+                        run,
+                        reason: failure.masked_reason(&self.masks),
+                        attempts: entry.attempts.saturating_add(1),
+                        ..entry.clone()
+                    })
+                } else {
+                    self.delivered = None;
+                    RetryEntryOutcome::Early(self.handle_failure(failure))
+                }
+            }
+        }
+    }
+
     /// Retries each dead letter in `entries` one by one against the
     /// destination (ADR 0026), reading any Dataset key from `run_file`
     /// under a keyed mode. Reports which succeeded (to remove) and which
@@ -453,49 +597,8 @@ impl<S: Primitives> Driver<S> {
             Ok(key) => key,
             Err(rejected) => return Ok(RetryEntryOutcome::StillRejected(rejected)),
         };
-        let run = if entry.run.run_id == self.run.run_id {
-            self.run.clone()
-        } else {
-            entry.run.clone()
-        };
         let declared_schema = self.declared_schema(run_file, &entry.dataset)?;
-        let batch = Batch {
-            run: run.clone(),
-            dataset: entry.dataset.clone(),
-            declared_schema,
-            records: Arc::from([Delivered {
-                delivery_id: entry.delivery_id.clone(),
-                number: entry.number,
-                committed_at: entry.committed_at.clone(),
-                value: entry.value.clone(),
-                key,
-            }]),
-        };
-        match self.sink.write_with_timeout(&batch, self.write_timeout) {
-            Ok(Written::Delivered) => {
-                self.concurrency.record_success();
-                self.delivered_count = self.delivered_count.saturating_add(1);
-                self.count_late_deliveries(&batch.records);
-                Ok(RetryEntryOutcome::Delivered)
-            }
-            Ok(Written::Superseded { run_epoch }) => {
-                Ok(RetryEntryOutcome::Early(Status::Superseded { run_epoch }))
-            }
-            Err(error) => {
-                let failure = self.sink.map_failure(error);
-                if failure.kind() == FailureKind::RejectedRecords {
-                    Ok(RetryEntryOutcome::StillRejected(DeadLetter {
-                        run,
-                        reason: failure.masked_reason(&self.masks),
-                        attempts: entry.attempts.saturating_add(1),
-                        ..entry.clone()
-                    }))
-                } else {
-                    self.delivered = None;
-                    Ok(RetryEntryOutcome::Early(self.handle_failure(failure)))
-                }
-            }
-        }
+        Ok(self.write_retried_dead_letter(entry, key, declared_schema))
     }
 
     /// Backfills every committed Record of `run_file` from Record 1 into this

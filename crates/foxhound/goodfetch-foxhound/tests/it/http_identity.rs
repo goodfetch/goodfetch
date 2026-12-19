@@ -953,15 +953,16 @@ fn a_standard_sessions_http_tier_sends_the_distribution_chromiums_document_reque
             .map(PathBuf::from)
             .collect();
             let owner = TaskOwner::root(BlockingPolicy::Inline);
-            let derived = goodfetch_test_support::runtime().block_on(DocumentRequest::of_source(
-                BrowserSource::Installed {
-                    candidates,
-                    notice: None,
-                },
-                &[],
-                &owner.blocking_threads(),
-                &Clock::system(),
-            ));
+            let derived =
+                goodfetch_test_support::real_time_runtime().block_on(DocumentRequest::of_source(
+                    BrowserSource::Installed {
+                        candidates,
+                        notice: None,
+                    },
+                    &[],
+                    &owner.blocking_threads(),
+                    &Clock::system(),
+                ));
             assert!(
                 matches!(derived, Ok(Some(_))),
                 "expected distribution Chromium to derive a document request: {derived:?}"

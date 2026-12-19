@@ -342,7 +342,10 @@ fn with_jar_and_follow_reject_bare_cr_without_mutating_cookies_or_redirects(
         tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap()
     }
 
-    let rt = goodfetch_test_support::runtime();
+    // Real loopback TCP I/O with Reqwest/Wreq must run on a real-time runtime
+    // so Tokio's paused-clock auto-advance cannot trip request timeouts early
+    // under host CPU load.
+    let rt = goodfetch_test_support::real_time_runtime();
     rt.block_on(async {
         let listener = bind_loopback().await;
         let addr = listener.local_addr().unwrap();

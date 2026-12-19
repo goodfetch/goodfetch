@@ -345,7 +345,10 @@ fn strict_replay_serves_http_and_browser_subresources_refuses_misses_and_robots_
     let env = TestEnv::new();
     let cache = browser_cache(&env).expect("Playwright Chrome for Testing installed");
     let warc_dir = env.folder().join("captured-warc");
-    env.user_configuration(&format!("warc.folder = \"{}\"\n", warc_dir.display()));
+    env.user_configuration(&format!(
+        "warc.folder = {}\n",
+        toml::Value::String(warc_dir.display().to_string())
+    ));
 
     // 1. Live capture of one HTTP page + one Browser page with subresources (no robots.txt).
     let pg = ProvingGround::start(&env, 4868).expect("Proving ground starts");

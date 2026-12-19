@@ -244,6 +244,9 @@ impl CountingProxy {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                 let mut buf = [0_u8; 2048];
                 let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
                 let first_line = String::from_utf8_lossy(&buf[..n])
                     .lines()
                     .next()

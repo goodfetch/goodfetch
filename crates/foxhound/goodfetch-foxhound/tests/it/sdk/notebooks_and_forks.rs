@@ -214,17 +214,36 @@ mod unix_fork {
     use std::sync::Arc;
 
     use goodfetch_foxhound::{
-        ConnectOptions, Crawl, CrawlContext, Error, Foxhound, Seed, blocking,
+        ConnectOptions, Crawl, CrawlContext, EngineChoice, Error, Foxhound, Seed, blocking,
     };
     use goodfetch_protocol::run::Lifecycle;
     use goodfetch_test_support::{
-        ForkErrorFields, ProvingGround, TestEnv, fork_outcome_json, forked_error_json as forked,
-        in_a_forked_child, poll_at_once as at_once, real_time_runtime,
+        ForkErrorFields, ProvingGround, TestEnv, browser_cache_in_home, cli, fork_outcome_json,
+        forked_error_json as forked, in_a_forked_child, poll_at_once as at_once, real_time_runtime,
     };
     use serde_json::{Value, json};
     use tokio::sync::Notify;
 
+    use super::super::crawl_context::StopsTheDaemon;
     use super::{PRODUCT_TASK, ProductPage, SEED, product_fields, settings_from_resolve};
+
+    const FOXHOUND: &str = env!("CARGO_BIN_EXE_goodfetch-foxhound");
+
+    fn start_daemon<'env>(env: &'env TestEnv, site: &ProvingGround) -> StopsTheDaemon<'env> {
+        browser_cache_in_home(env).unwrap();
+        let config = format!(
+            "daemon.idle_timeout = 60000\n{}",
+            site.description().reaching()
+        );
+        env.user_configuration(&config);
+        let stops = StopsTheDaemon(env);
+        let started = cli(env, FOXHOUND)
+            .args(["daemon", "start", "--json"])
+            .run()
+            .unwrap();
+        assert_eq!(started.exit, Some(0), "{started}");
+        stops
+    }
 
     fn failure(used: Result<(), Error>) -> Value {
         fork_outcome_json(used, |error| ForkErrorFields {
@@ -274,13 +293,17 @@ mod unix_fork {
     fn forked_child_fails_connection_forked_on_foxhound_and_connects_its_own() {
         let (env, child_env) = (TestEnv::new(), TestEnv::new());
         let site = ProvingGround::start(&env, SEED).unwrap();
+        let _stops_parent = start_daemon(&env, &site);
+        let _stops_child = start_daemon(&child_env, &site);
         let product_url = site.start_url(PRODUCT_TASK).unwrap();
         let settings = settings_from_resolve(&site.description().resolve);
 
         let parent_opts = ConnectOptions::default()
+            .engine(EngineChoice::Daemon)
             .environment(env.env_os())
             .settings(settings.clone());
         let child_opts = ConnectOptions::default()
+            .engine(EngineChoice::Daemon)
             .environment(child_env.env_os())
             .settings(settings.clone());
 
@@ -371,13 +394,17 @@ mod unix_fork {
     fn blocking_forked_child_fails_connection_forked_on_foxhound_and_connects_its_own() {
         let (env, child_env) = (TestEnv::new(), TestEnv::new());
         let site = ProvingGround::start(&env, SEED).unwrap();
+        let _stops_parent = start_daemon(&env, &site);
+        let _stops_child = start_daemon(&child_env, &site);
         let product_url = site.start_url(PRODUCT_TASK).unwrap();
         let settings = settings_from_resolve(&site.description().resolve);
 
         let parent_opts = ConnectOptions::default()
+            .engine(EngineChoice::Daemon)
             .environment(env.env_os())
             .settings(settings.clone());
         let child_opts = ConnectOptions::default()
+            .engine(EngineChoice::Daemon)
             .environment(child_env.env_os())
             .settings(settings.clone());
 

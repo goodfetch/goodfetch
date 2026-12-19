@@ -53,7 +53,13 @@ fn a_connection_to_a_daemon_crosses_its_unix_socket() {
                 lines.next_line().await.unwrap().is_none(),
                 "closing ends the input"
             );
-            writer.shutdown().await.unwrap();
+            // On macOS/BSD, calling `shutdown()` on a Unix socket whose peer
+            // already closed after EOF returns `ENOTCONN` (`ErrorKind::NotConnected`).
+            match writer.shutdown().await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotConnected => {}
+                Err(error) => panic!("daemon shutdown failed: {error}"),
+            }
             said
         };
         let client = async {

@@ -18,6 +18,7 @@
     reason = "the OS says whether a process is sandboxed only through its C interface"
 )]
 
+use std::collections::BTreeSet;
 use std::process::Command;
 
 use goodfetch_test_support::{ProvingGround, TestEnv, browser_cache};
@@ -43,51 +44,84 @@ const UNSANDBOXED: &[&str] = &["no sandbox"];
 #[cfg(windows)]
 const UNSANDBOXED: &[&str] = &["medium", "high"];
 
-/// Each running process as its ID and command line.
+/// Each running process as `(pid, parent_pid, command_line)`.
 #[cfg(target_os = "macos")]
-fn processes() -> Vec<(u32, String)> {
+fn processes() -> Vec<(u32, u32, String)> {
     let listed = Command::new("ps")
-        .args(["-axww", "-o", "pid=,args="])
+        .args(["-axww", "-o", "pid=,ppid=,args="])
         .output()
         .unwrap();
     String::from_utf8_lossy(&listed.stdout)
         .lines()
         .filter_map(|line| {
-            let (pid, args) = line.trim_start().split_once(' ')?;
-            Some((pid.parse().ok()?, args.to_owned()))
+            let rest = line.trim_start();
+            let (pid, rest) = rest.split_once(char::is_whitespace)?;
+            let rest = rest.trim_start();
+            let (parent_pid, args) = rest.split_once(char::is_whitespace)?;
+            Some((
+                pid.parse().ok()?,
+                parent_pid.parse().ok()?,
+                args.trim_start().to_owned(),
+            ))
         })
         .collect()
 }
 
-/// Each running process as its ID and command line.
+/// Each running process as `(pid, parent_pid, command_line)`.
 #[cfg(windows)]
-fn processes() -> Vec<(u32, String)> {
+fn processes() -> Vec<(u32, u32, String)> {
     let listed = Command::new("powershell.exe")
         .args([
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }",
+            "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId) $($_.CommandLine)\" }",
         ])
         .output()
         .unwrap();
     String::from_utf8_lossy(&listed.stdout)
         .lines()
         .filter_map(|line| {
-            let (pid, args) = line.trim_start().split_once(' ')?;
-            Some((pid.parse().ok()?, args.to_owned()))
+            let rest = line.trim_start();
+            let (pid, rest) = rest.split_once(char::is_whitespace)?;
+            let rest = rest.trim_start();
+            let (parent_pid, args) = rest.split_once(char::is_whitespace)?;
+            Some((
+                pid.parse().ok()?,
+                parent_pid.parse().ok()?,
+                args.trim_start().to_owned(),
+            ))
         })
         .collect()
 }
 
-/// The test's browser processes, those whose profile is in its folder,
-/// which a command line names by the folder name's last, ASCII, part.
+/// The test's browser processes: the parent browser whose profile is in the
+/// test's folder (named by the folder name's last, ASCII, part) plus all of
+/// its descendant helper processes found by walking `ppid` (on macOS, Chromium
+/// renderer helpers do not repeat `--user-data-dir=<marker>` in their argv).
 fn browser_processes(env: &TestEnv) -> Vec<(u32, String)> {
     let name = env.folder().file_name().unwrap().to_string_lossy();
     let marker = name.rsplit(' ').next().unwrap().to_owned();
-    processes()
-        .into_iter()
-        .filter(|(_, line)| line.contains(&marker) && line.contains("--user-data-dir="))
+    let all = processes();
+    let mut family: BTreeSet<u32> = all
+        .iter()
+        .filter(|(_, _, line)| line.contains(&marker) && line.contains("--user-data-dir="))
+        .map(|(pid, _, _)| *pid)
+        .collect();
+    loop {
+        let mut grew = false;
+        for (pid, parent_pid, _) in &all {
+            if family.contains(parent_pid) && family.insert(*pid) {
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    all.into_iter()
+        .filter(|(pid, _, _)| family.contains(pid))
+        .map(|(pid, _, line)| (pid, line))
         .collect()
 }
 
@@ -222,7 +256,7 @@ fn every_renderer_of_a_launched_chromium_is_sandboxed() {
     let listed = browser_processes(&env);
     let browsers: Vec<String> = listed
         .iter()
-        .filter(|(_, line)| !line.contains("--type="))
+        .filter(|(_, line)| !line.contains("--type=") && line.contains("--user-data-dir="))
         .map(|(pid, _)| confinement_of(*pid))
         .collect();
     let renderers: Vec<(u32, String)> = listed

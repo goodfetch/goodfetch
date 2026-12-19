@@ -568,7 +568,13 @@ mod saver {
                 self.lines.next_line().await.unwrap().is_none(),
                 "closing ends the input"
             );
-            self.writer.shutdown().await.unwrap();
+            // On macOS/BSD, calling `shutdown()` on a Unix socket whose peer
+            // already closed after EOF returns `ENOTCONN` (`ErrorKind::NotConnected`).
+            match self.writer.shutdown().await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotConnected => {}
+                Err(error) => panic!("daemon shutdown failed: {error}"),
+            }
         }
     }
 

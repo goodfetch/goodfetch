@@ -108,12 +108,28 @@ function cleanEnv(home) {
 }
 
 /**
+ * Spawns `bin` with `args`, invoking `process.execPath` for Node `.mjs`/`.js`
+ * scripts and `shell: true` for Windows `.cmd`/`.bat` shims so Windows (which
+ * cannot execute shebang scripts directly and rejects `.cmd`/`.bat` without a
+ * shell since Node 20.12.2) runs every target cleanly.
+ */
+function spawnExecutable(bin, args, options = {}) {
+  if (/\.m?js$/i.test(bin)) {
+    return spawn(process.execPath, [bin, ...args], options);
+  }
+  if (process.platform === "win32" && /\.(cmd|bat)$/i.test(bin)) {
+    return spawn(bin, args, { ...options, shell: true });
+  }
+  return spawn(bin, args, options);
+}
+
+/**
  * Starts a child MCP server with `--http 127.0.0.1:0` in an isolated temp home
  * and returns `{ child, address, token, home, close }`.
  */
 async function startHttpServer(bin, args) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "goodfetch-mcp-conf-"));
-  const child = spawn(bin, args, {
+  const child = spawnExecutable(bin, args, {
     env: cleanEnv(home),
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -254,7 +270,7 @@ async function checkStrictStdio(bin, args) {
 
   const env = cleanEnv(home);
   env.RUST_LOG = "trace";
-  const child = spawn(bin, args, {
+  const child = spawnExecutable(bin, args, {
     env,
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -396,9 +412,14 @@ async function checkStrictStdio(bin, args) {
 }
 
 async function runConformanceCli(args) {
-  const bin = path.join(currentDir, "node_modules", ".bin", "conformance");
+  const bin = path.join(
+    currentDir,
+    "node_modules",
+    ".bin",
+    process.platform === "win32" ? "conformance.cmd" : "conformance",
+  );
   return new Promise((resolve) => {
-    const child = spawn(bin, args, {
+    const child = spawnExecutable(bin, args, {
       cwd: REPO_ROOT,
       stdio: "inherit",
     });

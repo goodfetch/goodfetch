@@ -14,7 +14,9 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use goodfetch_test_support::{ProvingGround, StrictStdout, Suite, TestEnv, Variables};
+use goodfetch_test_support::{
+    ProvingGround, StrictStdout, Suite, TestEnv, Variables, browser_cache_in_home,
+};
 use rmcp::ClientHandler;
 use rmcp::model::{
     CallToolRequestParams, CancelledNotificationParam, ClientConfig, ProtocolVersion,
@@ -34,6 +36,29 @@ use crate::COLLIE;
 
 const MATRIX_SEED: u64 = 416;
 const PROTOCOL_VERSION_META_KEY: &str = "io.modelcontextprotocol/protocolVersion";
+const MAX_DIAGNOSTIC_STDERR_BYTES: usize = 8 * 1024;
+
+/// Formats captured child stderr for a failure diagnostic, keeping at most the
+/// trailing [`MAX_DIAGNOSTIC_STDERR_BYTES`] bytes so trace-level logs never
+/// flood test output.
+fn format_stderr_suffix(stderr_text: &str) -> String {
+    if stderr_text.trim().is_empty() {
+        return String::new();
+    }
+    if stderr_text.len() <= MAX_DIAGNOSTIC_STDERR_BYTES {
+        return format!("\nstderr:\n{stderr_text}");
+    }
+    let mut start = stderr_text.len() - MAX_DIAGNOSTIC_STDERR_BYTES;
+    while !stderr_text.is_char_boundary(start) {
+        start += 1;
+    }
+    let tail = &stderr_text[start..];
+    format!(
+        "\nstderr (last {} of {} bytes):\n{tail}",
+        tail.len(),
+        stderr_text.len()
+    )
+}
 
 #[derive(Clone, Copy, Debug)]
 enum TransportKind {
@@ -78,33 +103,11 @@ fn parse_revision(revision: &str) -> ProtocolVersion {
 }
 
 fn write_trace_config(env: &TestEnv, pg: Option<&ProvingGround>) {
-    use std::fmt::Write as _;
-
-    let config_dir = env.home().join("0.0");
-    std::fs::create_dir_all(&config_dir).unwrap();
-    let mut text = String::from("version = \"0.1\"\n\n[settings.log]\nlevel = \"trace\"\n\n");
+    let mut config = String::from("log.level = \"trace\"\n");
     if let Some(pg) = pg {
-        let resolve = pg.description().resolve;
-        let ranges: Vec<String> = resolve
-            .keys()
-            .map(|h| serde_json::to_string(h).unwrap())
-            .collect();
-        let _ = writeln!(
-            text,
-            "[settings.egress]\nprivate_ranges = [{}]\n",
-            ranges.join(", ")
-        );
-        text.push_str("[settings.network.resolve]\n");
-        for (host, addr) in &resolve {
-            let _ = writeln!(
-                text,
-                "{} = [{}]",
-                serde_json::to_string(host).unwrap(),
-                serde_json::to_string(addr).unwrap()
-            );
-        }
+        config.push_str(&pg.description().reaching());
     }
-    std::fs::write(config_dir.join("configuration.toml"), text).unwrap();
+    env.user_configuration(&config);
 }
 
 fn validate_jsonrpc_line(line: &str) -> Result<(), String> {
@@ -449,6 +452,7 @@ fn run_rmcp_matrix_cell(
     pg: &ProvingGround,
 ) -> Result<(), String> {
     let env = TestEnv::new();
+    browser_cache_in_home(&env).expect("prepare test browser cache");
     write_trace_config(&env, Some(pg));
     let version = parse_revision(revision);
     let lifecycle = if version == ProtocolVersion::V_2026_07_28 {
@@ -527,11 +531,7 @@ fn run_rmcp_matrix_cell(
                     tasks.wait().await;
                     let strict_msg = violation.lock().await.clone();
                     let stderr_text = stderr_buf.lock().await.clone();
-                    let suffix = if stderr_text.trim().is_empty() {
-                        String::new()
-                    } else {
-                        format!("\nstderr:\n{stderr_text}")
-                    };
+                    let suffix = format_stderr_suffix(&stderr_text);
                     return Err(match strict_msg {
                         Some(reason) => cell_error(
                             transport,
@@ -552,11 +552,7 @@ fn run_rmcp_matrix_cell(
             let _ = child.kill().await;
             tasks.wait().await;
             let stderr_text = stderr_buf.lock().await.clone();
-            let suffix = if stderr_text.trim().is_empty() {
-                String::new()
-            } else {
-                format!("\nstderr:\n{stderr_text}")
-            };
+            let suffix = format_stderr_suffix(&stderr_text);
             if let Some(reason) = violation.lock().await.clone() {
                 return Err(cell_error(
                     transport,
@@ -635,13 +631,7 @@ fn run_rmcp_matrix_cell(
             let _ = process.child().kill();
             let _ = process.child().wait();
             let stderr_text = stderr_thread.join().unwrap_or_default();
-            outcome.map_err(|err| {
-                if stderr_text.trim().is_empty() {
-                    err
-                } else {
-                    format!("{err}\nstderr:\n{stderr_text}")
-                }
-            })
+            outcome.map_err(|err| format!("{err}{}", format_stderr_suffix(&stderr_text)))
         }
     }
 }
@@ -674,7 +664,9 @@ fn rmcp_client_matrix_cell(#[case] transport: TransportKind, #[case] revision: &
     let pg_env = TestEnv::new();
     let pg = ProvingGround::start(&pg_env, MATRIX_SEED).expect("start Proving ground");
     let result = run_rmcp_matrix_cell(COLLIE, &["mcp", "--attached"], transport, revision, &pg);
-    assert_eq!(result, Ok(()), "matrix cell failed: {result:?}");
+    if let Err(err) = result {
+        panic!("matrix cell failed: {err}");
+    }
 }
 
 /// Covers: story:11-233

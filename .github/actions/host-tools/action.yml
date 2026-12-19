@@ -2,7 +2,7 @@
 # VM: the Release suite's cells (ADRs 0061 and 0108) and the hosted test-health
 # jobs (ADR 0064). Every download happens here, before ADR 0043's deny:
 # the Rust toolchain of rust-toolchain.toml and the target, just, cargo-nextest,
-# cargo-insta, uv and gitleaks at the versions the CI image pins
+# cargo-insta, uv, git-cliff and gitleaks at the versions the CI image pins
 # (ci/tool-versions.sh checks they agree), pnpm, the set's runtimes,
 # then `just fetch`. A job calls it right after actions/checkout. Linux jobs
 # link with mold and Windows jobs build on a Dev Drive (spec #325).
@@ -129,10 +129,24 @@ runs:
         ci/host/runtimes.sh outputs "$SET" >>"$GITHUB_OUTPUT"
         echo "GOODFETCH_RUNTIME_SET=$SET" >>"$GITHUB_ENV"
 
-    - name: Install just, cargo-nextest, cargo-insta and uv
+    - name: Install just, cargo-nextest, cargo-insta, uv and git-cliff
       uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
       with:
-        tool: just@1.46.0,cargo-nextest@0.9.152,cargo-insta@1.49.0,uv@0.9.28
+        tool: just@1.46.0,cargo-nextest@0.9.152,cargo-insta@1.49.0,uv@0.9.28,git-cliff@2.14.2
+
+    # Politeness-store tests run a local `valkey-server` on macOS (hosted macOS
+    # runners ship no container engine).
+    - name: Install Valkey on macOS
+      if: runner.os == 'macOS'
+      shell: bash
+      run: | # zizmor: ignore[github-env] only standard Homebrew bin directories are written
+        HOMEBREW_NO_AUTO_UPDATE=1 brew install valkey
+        for dir in /opt/homebrew/bin /usr/local/bin; do
+          if [[ -d "$dir" ]]; then
+            echo "$dir" >>"$GITHUB_PATH"
+          fi
+        done
+        PATH="/opt/homebrew/bin:/usr/local/bin:$PATH" command -v valkey-server
 
     # The scan of the job's outputs before they upload (ci/leaks.sh, ADR 0067).
     - name: Install gitleaks

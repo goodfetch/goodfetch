@@ -45,7 +45,7 @@ function Copy-NewLog {
 function Invoke-Deny {
     New-Item -ItemType Directory -Force -Path $files | Out-Null
     $endpoints = Invoke-Xtask @('endpoints', '--job', $Job)
-    $resolved = foreach ($line in $endpoints) {
+    $resolved = foreach ($line in ($endpoints | Where-Object { $_ })) {
         $hostName, $port = $line -split ' '
         try {
             Resolve-DnsName -Name $hostName -Type A -ErrorAction Stop |
@@ -54,24 +54,71 @@ function Invoke-Deny {
         }
         catch { Write-Warning "$hostName did not resolve, so the job cannot reach it" }
     }
-    $resolved | Sort-Object -Unique | Set-Content -Path (Join-Path $files 'resolved.txt') -Encoding ascii
+    [System.IO.File]::WriteAllLines(
+        (Join-Path $files 'resolved.txt'),
+        [string[]]@($resolved | Where-Object { $_ } | Sort-Object -Unique),
+        [System.Text.Encoding]::ASCII
+    )
     $rules = Invoke-Xtask @('rules', '--job', $Job, '--resolved', 'target/egress/resolved.txt', '--windows')
 
-    $programs = @(Get-ChildItem -Path $root -Recurse -File -Filter '*.exe' -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -notlike (Join-Path $root '.git\*') } |
-            ForEach-Object { $_.FullName })
+    $targetLink = Join-Path $root 'target'
+    $targetReal = $null
+    if (Test-Path -LiteralPath $targetLink) {
+        $resolvedTarget = try {
+            [System.IO.DirectoryInfo]::new($targetLink).ResolveLinkTarget($true)
+        }
+        catch {
+            $null
+        }
+        if ($null -ne $resolvedTarget -and (Test-Path -LiteralPath $resolvedTarget.FullName)) {
+            $targetReal = (Resolve-Path -LiteralPath $resolvedTarget.FullName).Path
+        }
+    }
+    if (-not $targetReal -and $env:DEV_DRIVE) {
+        $devTarget = Join-Path $env:DEV_DRIVE 'target'
+        if (Test-Path -LiteralPath $devTarget) {
+            $targetReal = (Resolve-Path -LiteralPath $devTarget).Path
+        }
+    }
+    $scanRoots = @($root)
+    if ($targetReal -and ($targetReal -notlike "$root\*")) {
+        $scanRoots += $targetReal
+    }
+    $programs = @()
+    foreach ($scanRoot in $scanRoots) {
+        $programs += @(Get-ChildItem -Path $scanRoot -Recurse -File -Filter '*.exe' -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -notlike (Join-Path $root '.git\*') } |
+                ForEach-Object { $_.FullName })
+    }
     foreach ($runtime in 'node', 'bun', 'deno', 'python', 'pnpm', 'uv') {
         $programs += @(Get-Command $runtime -All -CommandType Application -ErrorAction SilentlyContinue |
                 ForEach-Object { $_.Source })
     }
     foreach ($entry in ($env:GOODFETCH_NODE_LINES -split ' ' | Where-Object { $_ })) {
-        $programs += Join-Path ($entry -split '=', 2)[1] 'node.exe'
+        $dir = ($entry -split '=', 2)[1]
+        if ($dir -match '^/([a-zA-Z])/(.*)$') {
+            $dir = "$($Matches[1].ToUpper()):\$($Matches[2] -replace '/', '\')"
+        }
+        $programs += Join-Path $dir 'node.exe'
     }
     $uvPythons = & uv python dir
     $programs += @(Get-ChildItem -Path $uvPythons -Recurse -File -Filter 'python*.exe' -ErrorAction SilentlyContinue |
             ForEach-Object { $_.FullName })
-    $programs = $programs | Where-Object { $_ -like '*.exe' -and (Test-Path $_) } |
-        ForEach-Object { (Resolve-Path $_).Path } | Sort-Object -Unique
+    $programs = @($programs | Where-Object { $_ -like '*.exe' -and (Test-Path -LiteralPath $_) } |
+        ForEach-Object {
+            $p = (Resolve-Path -LiteralPath $_).Path
+            $linkTarget = try {
+                [System.IO.FileInfo]::new($p).ResolveLinkTarget($true)
+            }
+            catch {
+                $null
+            }
+            if ($null -ne $linkTarget) { $p = $linkTarget.FullName }
+            if ($targetReal -and $p.StartsWith("$targetLink\", [System.StringComparison]::OrdinalIgnoreCase)) {
+                $p = $targetReal + $p.Substring($targetLink.Length)
+            }
+            $p
+        } | Sort-Object -Unique)
 
     Set-NetFirewallProfile -All -Enabled True -LogBlocked True -LogFileName $log -LogMaxSizeKilobytes 32767
     $start = if (Test-Path $log) { @(Get-Content -Path $log).Count } else { 0 }
@@ -94,7 +141,7 @@ function Invoke-Deny {
         }
     }
     Set-Content -Path (Join-Path $files 'denied') -Value $Job -Encoding ascii
-    Write-Output "Outbound traffic denied for $Job, $($programs.Count) programs, but to $(@($endpoints).Count) allowed endpoints."
+    Write-Output "Outbound traffic denied for $Job, $($programs.Count) programs, but to $(@($endpoints | Where-Object { $_ }).Count) allowed endpoints."
 }
 
 function Invoke-Canary {
@@ -106,9 +153,9 @@ function Invoke-Canary {
     finally { Pop-Location }
     # The firewall writes its log in the background: wait for the canary's
     # drop to reach it, then judge. A wait for a record is not a retry.
-    $canary = (Get-Content (Join-Path $root 'ci\egress\endpoints.toml') |
-            Where-Object { $_ -match '^canary = "(.*):(\d+)"' } |
-            ForEach-Object { $Matches[1] })
+    $canary = @(Get-Content (Join-Path $root 'ci\egress\endpoints.toml') |
+            ForEach-Object { if ($_ -match '^canary = "(.*):(\d+)"') { $Matches[1] } }) |
+        Select-Object -First 1
     for ($second = 0; $second -lt 30; $second++) {
         Copy-NewLog 'canary.log'
         if (Select-String -Path (Join-Path $files 'canary.log') -SimpleMatch " $canary " -Quiet) { break }

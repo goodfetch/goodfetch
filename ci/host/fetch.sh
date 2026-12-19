@@ -48,11 +48,12 @@ done
 # as users of it would.
 export UV_PYTHON=${pythons[0]}
 echo "UV_PYTHON=$UV_PYTHON" >>"$environment"
-uv sync --frozen --quiet --directory sdks/python/collie/tests/integration/mcp-frameworks
-uv sync --frozen --quiet --directory sdks/python/collie/tests/integration/google-adk
-uv sync --frozen --quiet --directory integrations/foxhound/airbyte/runtime
-uv sync --frozen --quiet --directory adapters/foxhound/llamaindex
 just fetch
+# Warm uv's Simple Index cache (`$UV_CACHE_DIR/simple-v*/`) for `$UV_PYTHON`
+# before the egress deny so offline `uv sync --offline` (e.g. Python starter
+# init tests) resolves `pytest` and Python SDK dependencies without hitting PyPI.
+uv export --frozen --no-hashes --all-packages --all-groups --no-emit-workspace --no-header --no-annotate \
+  | uv pip compile --quiet --python "$UV_PYTHON" - >/dev/null
 
 # Pull Linux container test images into rootless Podman as well whenever Podman
 # answers: under `ci/egress/under-deny.sh`'s isolated network namespace,

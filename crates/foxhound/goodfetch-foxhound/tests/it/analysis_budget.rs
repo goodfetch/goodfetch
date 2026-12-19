@@ -839,7 +839,12 @@ mod sampled_browser {
                             "max_pending_bytes": 4_096,
                         },
                     },
-                    "network": { "max_body_size": 4_096 },
+                    "network": {
+                        "max_body_size": 4_096,
+                        "resolve": { "shop.test": ["127.0.0.1"] },
+                    },
+                    "egress": { "private_ranges": ["shop.test"] },
+                    "politeness": { "domain": { "delay": 0 } },
                     "site_preferences": { "respect_robots_txt": false },
                 },
             },
@@ -877,7 +882,7 @@ mod sampled_browser {
             } else if msg["id"] == "finish" {
                 assert_eq!(
                     handled, 2,
-                    "sampled label must execute both HTTP and browser handler phases"
+                    "sampled label must execute both HTTP and browser handler phases; finish={msg}"
                 );
                 return msg;
             }
@@ -928,7 +933,8 @@ fn all_bodies_sampled_completes_http_and_browser_phases_within_budget() {
         let deps = Dependencies {
             environment: BTreeMap::new(),
             keychain: goodfetch_engine::secrets::Keychain::absent(),
-            home: Home::new(env.home().to_owned()),
+            home: Home::new(env.home().to_owned())
+                .with_browsers_path(Some(env.home().join("no-browser"))),
             clock: Clock::paused(env.start_time()),
             entropy: Entropy::seeded(env.seed()),
             blocking: BlockingPolicy::Inline,

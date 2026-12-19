@@ -235,6 +235,8 @@ async fn drive_scoped_client(
                 "settings": {
                     "dataset": { "records": keeps_records },
                     "fetch": { "tier": "http" },
+                    "network": { "resolve": { "shop.test": ["127.0.0.1"] } },
+                    "egress": { "private_ranges": ["shop.test"] },
                     "politeness": { "domain": { "delay": 0 } },
                     "crawl": { "handler": { "concurrency": 1 } },
                     "frontier": { "learning": false },
@@ -335,7 +337,8 @@ fn run_scoped_scenario(
             let dependencies = Dependencies {
                 environment,
                 keychain: goodfetch_engine::secrets::Keychain::absent(),
-                home: Home::new(env.home().to_owned()),
+                home: Home::new(env.home().to_owned())
+                    .with_browsers_path(Some(env.home().join("no-browser"))),
                 clock: Clock::paused(env.start_time()),
                 entropy: Entropy::seeded(env.seed()),
                 blocking: BlockingPolicy::Inline,
@@ -769,7 +772,8 @@ fn run_direct_page_read_and_caller_push(
             let dependencies = Dependencies {
                 environment,
                 keychain: goodfetch_engine::secrets::Keychain::absent(),
-                home: Home::new(env.home().to_owned()),
+                home: Home::new(env.home().to_owned())
+                    .with_browsers_path(Some(env.home().join("no-browser"))),
                 clock: Clock::paused(env.start_time()),
                 entropy: Entropy::seeded(env.seed()),
                 blocking: BlockingPolicy::Inline,
@@ -795,6 +799,8 @@ fn run_direct_page_read_and_caller_push(
                                 "labels": { "item": {} },
                                 "settings": {
                                     "fetch": { "tier": "http" },
+                                    "network": { "resolve": { "shop.test": ["127.0.0.1"] } },
+                                    "egress": { "private_ranges": ["shop.test"] },
                                     "politeness": { "domain": { "delay": 0 } },
                                     "crawl": { "handler": { "concurrency": 1 } },
                                     "frontier": { "learning": false },
@@ -940,7 +946,8 @@ fn run_cancelled_attempt_commits_no_evidence(secret: &str) -> TestEnv {
         let dependencies = Dependencies {
             environment,
             keychain: goodfetch_engine::secrets::Keychain::absent(),
-            home: Home::new(env.home().to_owned()),
+            home: Home::new(env.home().to_owned())
+                .with_browsers_path(Some(env.home().join("no-browser"))),
             clock: Clock::paused(env.start_time()),
             entropy: Entropy::seeded(env.seed()),
             blocking: BlockingPolicy::Inline,
@@ -963,6 +970,8 @@ fn run_cancelled_attempt_commits_no_evidence(secret: &str) -> TestEnv {
                             "labels": { "item": {} },
                             "settings": {
                                 "fetch": { "tier": "http" },
+                                "network": { "resolve": { "shop.test": ["127.0.0.1"] } },
+                                "egress": { "private_ranges": ["shop.test"] },
                                 "politeness": { "domain": { "delay": 0 } },
                                 "crawl": { "handler": { "concurrency": 1 } },
                                 "frontier": { "learning": false },
@@ -1126,7 +1135,8 @@ fn failed_value_transforms_preserve_ordered_steps_masking_and_page_read_parity()
         let dependencies = Dependencies {
             environment,
             keychain: goodfetch_engine::secrets::Keychain::absent(),
-            home: Home::new(env.home().to_owned()),
+            home: Home::new(env.home().to_owned())
+                .with_browsers_path(Some(env.home().join("no-browser"))),
             clock: Clock::paused(env.start_time()),
             entropy: Entropy::seeded(env.seed()),
             blocking: BlockingPolicy::Inline,
@@ -1433,7 +1443,7 @@ fn run_observation_crawl(
     secret: &str,
     tiers: goodfetch_fetch_tier::FetchTiers,
     extra_crawl_params: &Value,
-) -> (Vec<Value>, Value, Value) {
+) -> (Vec<Value>, Value, Value, std::time::SystemTime) {
     let version = ProductVersion::parse(env!("CARGO_PKG_VERSION")).unwrap();
     let identity = Identity {
         product: Product::Foxhound,
@@ -1466,6 +1476,14 @@ fn run_observation_crawl(
             "frontier": { "learning": false },
         },
     });
+    // Only map `shop.test` to loopback on live in-memory crawls: under
+    // `recording.mode: "replay"`, loopback `network.resolve` intentionally
+    // bypasses replay to reach a local server live (ADR 0105), whereas replay
+    // already answers from the archive before any DNS lookup.
+    if extra_crawl_params.get("recording").is_none() {
+        start_params["settings"]["network"] = json!({ "resolve": { "shop.test": ["127.0.0.1"] } });
+        start_params["settings"]["egress"] = json!({ "private_ranges": ["shop.test"] });
+    }
     if let Some(extra) = extra_crawl_params.as_object() {
         for (k, v) in extra {
             if k == "settings"
@@ -1480,11 +1498,13 @@ fn run_observation_crawl(
         }
     }
     goodfetch_test_support::runtime().block_on(async {
+        let clock = Clock::paused(wall_time);
         let dependencies = Dependencies {
             environment,
             keychain: goodfetch_engine::secrets::Keychain::absent(),
-            home: Home::new(env.home().to_owned()),
-            clock: Clock::paused(wall_time),
+            home: Home::new(env.home().to_owned())
+                .with_browsers_path(Some(env.home().join("no-browser"))),
+            clock,
             entropy: Entropy::seeded(env.seed()),
             blocking: BlockingPolicy::Inline,
             run_state_location: RunStateLocation::PerMajor,
@@ -1492,7 +1512,7 @@ fn run_observation_crawl(
             politeness: goodfetch_engine::politeness::PolitenessOptions::default(),
         };
         let (network, dialer) = transport::in_memory();
-        let (served, out) = tokio::join!(
+        let (served, (records, projected, refused)) = tokio::join!(
             engine.run_attached(Network::InMemory(network), dependencies),
             async {
                 let mut client = RpcClient::connect(dialer, version).await;
@@ -1530,7 +1550,7 @@ fn run_observation_crawl(
             }
         );
         served.unwrap();
-        out
+        (records, projected, refused, clock.wall())
     })
 }
 
@@ -1563,7 +1583,8 @@ fn run_direct_replay_page_read(
         let dependencies = Dependencies {
             environment,
             keychain: goodfetch_engine::secrets::Keychain::absent(),
-            home: Home::new(env.home().to_owned()),
+            home: Home::new(env.home().to_owned())
+                .with_browsers_path(Some(env.home().join("no-browser"))),
             clock: Clock::paused(wall_time),
             entropy: Entropy::seeded(env.seed()),
             blocking: BlockingPolicy::Inline,
@@ -1662,7 +1683,7 @@ fn assert_dated_warc_replay(
         html,
         Some("2026-01-10T08:30:00Z"),
     );
-    let (dated_records, projected, refused) = run_observation_crawl(
+    let (dated_records, projected, refused, _) = run_observation_crawl(
         env,
         "replay-dated-4900",
         shifted_wall,
@@ -1725,7 +1746,7 @@ fn assert_undated_warc_replay(
 ) {
     let warc_undated = env.home().join("undated.warc");
     write_warc_fixture(&warc_undated, "https://shop.test/item", html, None);
-    let (undated_records, _, _) = run_observation_crawl(
+    let (undated_records, _, _, _) = run_observation_crawl(
         env,
         "replay-undated-4900",
         shifted_wall,
@@ -1753,8 +1774,10 @@ fn assert_undated_warc_replay(
 fn assert_response_cache_hit(env: &TestEnv, html: &str, secret: &str) {
     let t1 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_772_000_000);
     let t2 = t1 + std::time::Duration::from_hours(2);
+    let t1_ts = jiff::Timestamp::try_from(t1).unwrap();
+    let t2_ts = jiff::Timestamp::try_from(t2).unwrap();
     let html_seed = html.to_owned();
-    let (seed_records, _, _) = run_observation_crawl(
+    let (seed_records, _, _, seed_clock_end) = run_observation_crawl(
         env,
         "cache-seed-4900",
         t1,
@@ -1765,21 +1788,29 @@ fn assert_response_cache_hit(env: &TestEnv, html: &str, secret: &str) {
         .tiers(),
         &json!({ "settings": { "cache": { "mode": "revalidate" } } }),
     );
+    let seed_end_ts = jiff::Timestamp::try_from(seed_clock_end).unwrap();
     assert_eq!(seed_records.len(), 1);
     assert!(seed_records[0]["provenance"].get("origin").is_none());
     let seed_anchor = seed_records[0]["provenance"]["value_transforms"][0]["anchor"]
         .as_str()
         .expect("live fetch must anchor localized date");
+    let seed_ts: jiff::Timestamp = seed_anchor
+        .parse()
+        .unwrap_or_else(|err| panic!("invalid RFC 3339 anchor {seed_anchor:?}: {err}"));
     assert!(
-        seed_anchor.starts_with("2026-02-25T06:13:"),
-        "live fetch anchor should reflect T1 clock, got {seed_anchor}"
+        seed_anchor.ends_with('Z')
+            && seed_anchor.starts_with("2026-02-25T")
+            && seed_ts >= t1_ts
+            && seed_ts <= seed_end_ts
+            && seed_ts < t2_ts,
+        "live fetch anchor must fall within [t1={t1_ts}, clock_end={seed_end_ts}] (< t2={t2_ts}), got {seed_anchor}"
     );
     assert_eq!(
         seed_records[0]["provenance"]["value_transforms"],
         expected_observation_transforms(Some(seed_anchor))
     );
 
-    let (hit_records, _, _) = run_observation_crawl(
+    let (hit_records, _, _, _) = run_observation_crawl(
         env,
         "cache-hit-4900",
         t2,
@@ -1802,9 +1833,17 @@ fn assert_response_cache_hit(env: &TestEnv, html: &str, secret: &str) {
     let cached_fetched_at = hit_rec["provenance"]["origin"]["fetched_at"]
         .as_str()
         .expect("cache origin must report fetched_at");
+    let cached_ts: jiff::Timestamp = cached_fetched_at
+        .parse()
+        .unwrap_or_else(|err| panic!("invalid RFC 3339 fetched_at {cached_fetched_at:?}: {err}"));
     assert!(
-        cached_fetched_at.starts_with("2026-02-25T06:13:"),
-        "cache fetched_at must stay at T1 (not T2 08:13), got {cached_fetched_at}"
+        cached_fetched_at.ends_with('Z')
+            && cached_fetched_at.starts_with("2026-02-25T")
+            && cached_ts >= t1_ts
+            && cached_ts <= seed_end_ts
+            && cached_ts <= seed_ts
+            && cached_ts < t2_ts,
+        "cache fetched_at must stay within seed window [t1={t1_ts}, seed={seed_ts}] (< t2={t2_ts}), got {cached_fetched_at}"
     );
     assert!(hit_rec["provenance"].get("wall").is_none());
     assert!(hit_rec["provenance"].get("payment").is_none());

@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
+use goodfetch_engine::browser_cache::{BrowserChoice, BrowserSource, Platform, browser_source};
 use goodfetch_foxhound::settings::{
     Settings, consent, crawl as crawl_settings, fetch, politeness, warc,
 };
@@ -540,14 +541,45 @@ fn strict_replay_refuses_missing_browser_artifact_offline_without_download() {
     );
     let _ = engine.finish();
 
-    let failed_offline = report["error"]["data"]["code"] == "artifact_unavailable_offline"
-        || outcomes
-            .iter()
-            .any(|o| o["error"]["code"] == "artifact_unavailable_offline");
-    assert!(
-        failed_offline,
-        "expected artifact_unavailable_offline, got report={report}, outcomes={outcomes:?}"
+    let installed_browser = matches!(
+        browser_source(
+            Platform::current(),
+            &BrowserChoice::Default,
+            &BTreeMap::new(),
+        ),
+        BrowserSource::Installed { .. }
     );
+    if installed_browser {
+        let is_distribution_refusal = |error: &Value, fallback_message: Option<&str>| {
+            let code = error["code"].as_str().unwrap_or_default();
+            let message = error["message"]
+                .as_str()
+                .or(fallback_message)
+                .unwrap_or_default();
+            let fix = error["details"]["fix"].as_str().unwrap_or_default();
+            code == "browser_not_installed"
+                && (fix.contains("Chromium") || message.contains("no browser"))
+        };
+        let failed_offline = is_distribution_refusal(
+            &report["error"]["data"],
+            report["error"]["message"].as_str(),
+        ) || outcomes
+            .iter()
+            .any(|o| is_distribution_refusal(&o["error"], None));
+        assert!(
+            failed_offline,
+            "expected browser_not_installed (distribution Chromium) on non-CfT Linux, got report={report}, outcomes={outcomes:?}"
+        );
+    } else {
+        let failed_offline = report["error"]["data"]["code"] == "artifact_unavailable_offline"
+            || outcomes
+                .iter()
+                .any(|o| o["error"]["code"] == "artifact_unavailable_offline");
+        assert!(
+            failed_offline,
+            "expected artifact_unavailable_offline, got report={report}, outcomes={outcomes:?}"
+        );
+    }
     assert_eq!(
         std::fs::read_dir(&empty_browsers).unwrap().count(),
         0,

@@ -41,7 +41,7 @@ for argument in "$@"; do
   [[ "$argument" == "-Cmetadata=$marker" || "$argument" == "metadata=$marker" ]] && marked=true
 done
 if ! $marked || [[ -z "${CARGO_PKG_NAME:-}" ]]; then
-  exec "${wrapper[@]}" "$@"
+  exec ${wrapper[@]+"${wrapper[@]}"} "$@"
 fi
 
 if [[ -n "${CARGO_PKG_VERSION_PRE:-}" ]]; then
@@ -69,4 +69,4 @@ while (($#)); do
   esac
   shift
 done
-exec "${wrapper[@]}" "${arguments[@]}" -C "metadata=$CARGO_PKG_NAME@$compatible"
+exec ${wrapper[@]+"${wrapper[@]}"} ${arguments[@]+"${arguments[@]}"} -C "metadata=$CARGO_PKG_NAME@$compatible"

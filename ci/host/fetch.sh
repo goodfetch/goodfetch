@@ -49,11 +49,51 @@ done
 export UV_PYTHON=${pythons[0]}
 echo "UV_PYTHON=$UV_PYTHON" >>"$environment"
 just fetch
+# Warm pnpm's offline metadata cache for the TypeScript starter so platform
+# optional dependencies (e.g. `@typescript/typescript-<os>-<arch>` packuments)
+# are cached before ADR 0043's egress deny.
+(
+  ts_starter="$root/crates/goodfetch-collie/starters/browser/typescript/package.json"
+  if [[ -f "$ts_starter" ]]; then
+    pnpm_warm_tmp=$(mktemp -d)
+    trap 'cd "$root" && rm -rf "$pnpm_warm_tmp"' EXIT
+    ts_starter_native=$ts_starter
+    if command -v cygpath >/dev/null 2>&1; then
+      ts_starter_native=$(cygpath -m "$ts_starter")
+    fi
+    cd "$pnpm_warm_tmp"
+    node -e '
+      const fs = require("node:fs");
+      const pkg = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+      const keep = (deps) => Object.fromEntries(
+        Object.entries(deps || {}).filter(([k]) => !k.startsWith("@goodfetch/"))
+      );
+      const out = {
+        name: "goodfetch-starter-cache-warm",
+        version: "0.0.0",
+        private: true,
+        dependencies: keep(pkg.dependencies),
+        devDependencies: keep(pkg.devDependencies),
+      };
+      fs.writeFileSync("package.json", JSON.stringify(out, null, 2) + "\n");
+    ' "$ts_starter_native"
+    pnpm install --ignore-scripts >/dev/null
+  fi
+)
 # Warm uv's Simple Index cache (`$UV_CACHE_DIR/simple-v*/`) for `$UV_PYTHON`
 # before the egress deny so offline `uv sync --offline` (e.g. Python starter
 # init tests) resolves `pytest` and Python SDK dependencies without hitting PyPI.
 uv export --frozen --no-hashes --all-packages --all-groups --no-emit-workspace --no-header --no-annotate \
-  | uv pip compile --quiet --python "$UV_PYTHON" - >/dev/null
+  | uv pip compile --universal --quiet --python "$UV_PYTHON" - >/dev/null
+# Warm `uv venv --seed` seed wheels (`pip`/`setuptools`/`wheel`) into
+# `$UV_CACHE_DIR` before the egress deny so offline release rehearsal and
+# Python index tests can create seeded virtual environments.
+(
+  seed_tmp=$(mktemp -d)
+  trap 'cd "$root" && rm -rf "$seed_tmp"' EXIT
+  cd "$seed_tmp"
+  uv venv --quiet --seed --python "$UV_PYTHON" venv
+)
 
 # Pull Linux container test images into rootless Podman as well whenever Podman
 # answers: under `ci/egress/under-deny.sh`'s isolated network namespace,

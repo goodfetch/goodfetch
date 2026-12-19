@@ -35,7 +35,7 @@ action_tool() { grep -E '^ *tool: ' "$action" | grep -oE "(^|[ ,])$1@[0-9][0-9.]
 image_arg() { sed -n "s/^ARG $1=//p" "$containerfile"; }
 windows_arg() { sed -n "s/^ARG $1=//p" "$windows_containerfile"; }
 
-for tool in just cargo-nextest cargo-insta git-cliff; do
+for tool in just cargo-nextest cargo-insta git-cliff cargo-semver-checks; do
   agree "$tool" "$(image_tool "$tool")" "$(action_tool "$tool")" "the CI image and the host-tools action"
 done
 agree cargo-nextest "$(image_tool cargo-nextest)" "$(windows_arg NEXTEST_VERSION)" \

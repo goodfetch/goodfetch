@@ -12,5 +12,12 @@ if [[ "$target" == *-linux-musl ]]; then
   exit 0
 fi
 variable="CARGO_TARGET_$(echo "$target" | tr 'a-z-' 'A-Z_')_RUSTFLAGS"
-echo "$variable=-Clink-arg=-fuse-ld=mold" >>"${GITHUB_ENV:?the runner sets GITHUB_ENV}"
+env_file=${GITHUB_ENV:?the runner sets GITHUB_ENV}
+echo "$variable=-Clink-arg=-fuse-ld=mold" >>"$env_file"
+rustdocflags="${RUSTDOCFLAGS:-}"
+case " $rustdocflags " in
+  *" -Clink-arg=-fuse-ld=mold "*) ;;
+  *) rustdocflags="${rustdocflags:+$rustdocflags }-Clink-arg=-fuse-ld=mold" ;;
+esac
+echo "RUSTDOCFLAGS=$rustdocflags" >>"$env_file"
 echo "$target links with $(mold --version)."

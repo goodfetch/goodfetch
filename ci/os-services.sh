@@ -278,21 +278,19 @@ EOF
   if [[ -n "${GITHUB_ENV:-}" ]]; then cat "$RUNTIME/env" >>"$GITHUB_ENV"; fi
 }
 
-# Makes the job's keychain the user's default where the default is locked.
+# Always creates and activates a dedicated, non-auto-locking job keychain in CI
+# so macOS never auto-locks or prompts mid-job on the default login keychain.
 setup_macos_keychain() {
   local keychain=$RUNTIME/goodfetch-ci.keychain-db password line listed=()
   local probe=goodfetch-os-services-check
-  [[ -n "${CI:-}" ]] || return 0
-  if security show-keychain-info >/dev/null 2>&1; then
-    echo "The default keychain is unlocked."
-    return 0
-  fi
+  [[ -n "${CI:-}" || -n "${GITHUB_ACTIONS:-}" ]] || return 0
   mkdir -p "$RUNTIME"
   security delete-keychain "$keychain" >/dev/null 2>&1 || true
   password=$(openssl rand -hex 16)
   security create-keychain -p "$password" "$keychain"
   security set-keychain-settings "$keychain"
   security unlock-keychain -p "$password" "$keychain"
+  security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null 2>&1 || true
   # The user's search list, without the earlier jobs' keychains gone since.
   while IFS= read -r line; do
     line=${line//\"/}
@@ -301,9 +299,9 @@ setup_macos_keychain() {
   done < <(security list-keychains -d user)
   security list-keychains -d user -s "$keychain" ${listed[@]+"${listed[@]}"}
   security default-keychain -d user -s "$keychain"
-  security add-generic-password -U -s "$probe" -a probe -w probe
-  security find-generic-password -s "$probe" -a probe -w >/dev/null
-  security delete-generic-password -s "$probe" -a probe >/dev/null
+  security add-generic-password -A -U -s "$probe" -a probe -w probe "$keychain"
+  security find-generic-password -s "$probe" -a probe -w "$keychain" >/dev/null
+  security delete-generic-password -s "$probe" -a probe "$keychain" >/dev/null
   echo "The job's keychain, $keychain, is the default and unlocked."
 }
 

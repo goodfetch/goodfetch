@@ -1059,6 +1059,51 @@ t3_run_cmd() {
   if [[ -n $budget_s && $budget_s =~ ^[0-9]+$ ]] && ((budget_s > 0)); then
     if [[ -n $timeout_bin ]]; then
       "$timeout_bin" --signal=TERM --kill-after="${kill_after_s}s" "${budget_s}s" "$@" &
+    elif command -v perl >/dev/null 2>&1; then
+      perl -e '
+        use strict;
+        use warnings;
+        use POSIX qw(:sys_wait_h);
+        use Time::HiRes qw(time);
+        my ($budget, $kill_after, @cmd) = @ARGV;
+        my $pid = fork();
+        die "fork: $!" unless defined $pid;
+        if ($pid == 0) {
+          setpgrp(0, 0);
+          exec @cmd;
+          exit 127;
+        }
+        my $forward = sub {
+          my ($sig) = @_;
+          kill("TERM", -$pid);
+          waitpid($pid, 0);
+          exit($sig eq "INT" ? 130 : $sig eq "HUP" ? 129 : 143);
+        };
+        $SIG{TERM} = $forward;
+        $SIG{INT}  = $forward;
+        $SIG{HUP}  = $forward;
+        my $deadline = time() + $budget;
+        while (1) {
+          my $res = waitpid($pid, WNOHANG);
+          if ($res > 0) {
+            my $st = $?;
+            exit(($st & 127) ? (128 + ($st & 127)) : ($st >> 8));
+          }
+          exit 1 if $res < 0;
+          last if time() >= $deadline;
+          select(undef, undef, undef, 0.05);
+        }
+        kill("TERM", -$pid);
+        my $kill_deadline = time() + $kill_after;
+        while (time() < $kill_deadline) {
+          my $res = waitpid($pid, WNOHANG);
+          exit 124 if $res != 0;
+          select(undef, undef, undef, 0.05);
+        }
+        kill("KILL", -$pid);
+        waitpid($pid, 0);
+        exit 124;
+      ' -- "$budget_s" "$kill_after_s" "$@" &
     else
       if [[ $mode == quiet-window && $(uname -s) == Linux ]] && ! $allow_partial; then
         echo "error: GNU timeout/gtimeout is required in Linux quiet-window mode (pass --allow-partial to run unguarded; partial runs never update t3-state.json)" >&2

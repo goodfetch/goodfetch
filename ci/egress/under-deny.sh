@@ -103,6 +103,9 @@ if [ -d "/etc/netns/$ns" ]; then
       mount --bind "$src" "/etc/$name"
     fi
   done
+  if [ -f "/etc/netns/$ns/resolv.conf" ] && [ -e /run/systemd/resolve/resolv.conf ]; then
+    mount --bind "/etc/netns/$ns/resolv.conf" /run/systemd/resolve/resolv.conf
+  fi
 fi
 exec "$@"
 EOF

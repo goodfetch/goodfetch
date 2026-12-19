@@ -39,6 +39,7 @@ if ! command -v rustup >/dev/null; then
 fi
 
 rustup toolchain install "$channel" --profile minimal --component rust-src --component llvm-tools
+rustup default "$channel"
 targets=("$target")
 for extra in x86_64-unknown-linux-musl x86_64-pc-windows-msvc; do
   if [[ "$extra" != "$target" ]]; then

@@ -540,9 +540,10 @@ pub(crate) fn prepare_in_place_profile_keychain(env: &TestEnv) {
     env.append_user_configuration("run_state.key_reference = \"secretfile:run-state-key\"\n");
 }
 
-/// No-op off macOS, where in-place Chromium profiles do not prompt a macOS
-/// login keychain dialog.
-#[cfg(not(target_os = "macos"))]
+/// No-op on non-macOS Unix targets, where in-place Chromium profiles do not
+/// prompt a macOS login keychain dialog (callers live in `#[cfg(unix)]` test
+/// modules).
+#[cfg(all(unix, not(target_os = "macos")))]
 pub(crate) fn prepare_in_place_profile_keychain(_env: &TestEnv) {}
 
 /// The real OS keychain (TESTING.md, Storage, network and OS services):

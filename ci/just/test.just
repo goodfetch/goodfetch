@@ -97,7 +97,7 @@ docs-samples-changed base="" head="":
       tools+=(--tool foxhound)
     fi
     export GOODFETCH_TEST_SUITE=pre-merge
-    {{ just_executable() }} {{ _just_xtask }} _test-tools "${tools[@]}"
+    {{ quote(just_executable()) }} {{ _just_xtask }} _test-tools "${tools[@]}"
     export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
     export GOODFETCH_DOCS_SAMPLES_FILTER="$filter_file"
     export GOODFETCH_DOCS_SAMPLES_DIR="$PWD/target/docs-samples"
@@ -327,7 +327,7 @@ older-engine product *arguments:
       rm -f "$report"
     fi
     status=0
-    {{ just_executable() }} test pre-merge goodfetch-foxhound || status=$?
+    {{ quote(just_executable()) }} test pre-merge goodfetch-foxhound || status=$?
     if [[ -n "$junit" && -f "$report" ]]; then mv "$report" "$junit/nextest.xml"; fi
     exit "$status"
 
@@ -374,7 +374,7 @@ browser-host-skew direction *arguments:
       rm -f "$report"
     fi
     status=0
-    {{ just_executable() }} test pre-merge goodfetch-conformance || status=$?
+    {{ quote(just_executable()) }} test pre-merge goodfetch-conformance || status=$?
     if [[ -n "$junit" && -f "$report" ]]; then mv "$report" "$junit/nextest.xml"; fi
     exit "$status"
 
@@ -560,7 +560,7 @@ test suite *packages:
       elif [[ "${GOODFETCH_GATE_RUNTIME_TEST_TOOLS_READY:-0}" == 1 && -f "$PWD/target/test-tools.json" ]]; then
         export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
       else
-        {{ just_executable() }} {{ _just_xtask }} _test-tools ${GOODFETCH_TEST_ENGINE:+--engine "$GOODFETCH_TEST_ENGINE"} ${tool_args[@]+"${tool_args[@]}"}
+        {{ quote(just_executable()) }} {{ _just_xtask }} _test-tools ${GOODFETCH_TEST_ENGINE:+--engine "$GOODFETCH_TEST_ENGINE"} ${tool_args[@]+"${tool_args[@]}"}
         export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
       fi
       if [[ -n "${GOODFETCH_TEST_ENGINE:-}" ]]; then
@@ -882,7 +882,7 @@ test suite *packages:
         # a Rust run starts with neither. Non-Rust-only runs leave Rust
         # records and JUnit files intact so concurrent runners never race.
         if $rust; then
-          {{ just_executable() }} _clear-exercise-records
+          {{ quote(just_executable()) }} _clear-exercise-records
         fi
         export GOODFETCH_TEST_RECORDS="$PWD/target/test-records"
         nextest_profile=ci
@@ -1140,12 +1140,12 @@ test suite *packages:
               if [[ $nextest -eq 0 ]]; then
                 unref_status=0
                 if [[ "${packages[0]}" == -p ]]; then
-                  {{ just_executable() }} {{ _just_xtask }} _test-unreferenced-snapshots "${GOODFETCH_TEST_QUARANTINE_FILE:-}" "$prebuilt_ref_dir" "${pkg_names[@]}" || unref_status=$?
+                  {{ quote(just_executable()) }} {{ _just_xtask }} _test-unreferenced-snapshots "${GOODFETCH_TEST_QUARANTINE_FILE:-}" "$prebuilt_ref_dir" "${pkg_names[@]}" || unref_status=$?
                 else
                   all_pkgs=$(jq -r '.workspace_members as $m | .packages[] | select(.id as $id | $m | index($id)) | .name' "$cargo_meta")
                   ws_pkgs=()
                   while IFS= read -r line; do [[ -z "$line" ]] || ws_pkgs+=("$line"); done <<< "$all_pkgs"
-                  {{ just_executable() }} {{ _just_xtask }} _test-unreferenced-snapshots "${GOODFETCH_TEST_QUARANTINE_FILE:-}" "$prebuilt_ref_dir" "${ws_pkgs[@]}" || unref_status=$?
+                  {{ quote(just_executable()) }} {{ _just_xtask }} _test-unreferenced-snapshots "${GOODFETCH_TEST_QUARANTINE_FILE:-}" "$prebuilt_ref_dir" "${ws_pkgs[@]}" || unref_status=$?
                 fi
                 if [[ $unref_status -ne 0 ]]; then
                   insta_status=$unref_status
@@ -1192,7 +1192,7 @@ test suite *packages:
             if $use_unified_workspace && [[ "$unreferenced" != ignore ]]; then
               if [[ $nextest -eq 0 && $insta_status -eq 0 ]]; then
                 unref_status=0
-                {{ just_executable() }} {{ _just_xtask }} _test-unreferenced-snapshots "${GOODFETCH_TEST_QUARANTINE_FILE:-}" "$unified_ref_dir" "${unified_names[@]}" || unref_status=$?
+                {{ quote(just_executable()) }} {{ _just_xtask }} _test-unreferenced-snapshots "${GOODFETCH_TEST_QUARANTINE_FILE:-}" "$unified_ref_dir" "${unified_names[@]}" || unref_status=$?
                 if [[ $unref_status -ne 0 ]]; then
                   insta_status=$unref_status
                   [[ -n "$nextest_raw" ]] || nextest_raw=0
@@ -1207,7 +1207,7 @@ test suite *packages:
               for ((i = 1; i < ${#packages[@]}; i += 2)); do doc_args+=("${packages[i]}"); done
             fi
             doc_status=0
-            {{ just_executable() }} {{ _just_xtask }} _test-doctests ${doc_args[@]+"${doc_args[@]}"} || doc_status=$?
+            {{ quote(just_executable()) }} {{ _just_xtask }} _test-doctests ${doc_args[@]+"${doc_args[@]}"} || doc_status=$?
             evidence_capture_runner doctests "$doc_status" ""
             if [[ $doc_status -ne 0 ]]; then
               mkdir -p target
@@ -1421,8 +1421,8 @@ test suite *packages:
 # Runs chosen tests `count` times each, whatever each run's result (ADR 0064).
 [positional-arguments]
 repeat count *selection:
-    {{ just_executable() }} _test-tools
-    {{ just_executable() }} _repeat "$@"
+    {{ quote(just_executable()) }} _test-tools
+    {{ quote(just_executable()) }} _repeat "$@"
 
 # `just repeat` once the test tool manifest is built: the stress run builds
 # it once for all its counts.
@@ -1590,7 +1590,7 @@ stress base="" since="" earned="" merged="" *within:
     # Vitest lists a file's tests by loading it, as a run does, so the
     # listings get the variables `just repeat` runs the tests with.
     export GOODFETCH_TEST_SUITE="${GOODFETCH_TEST_SUITE:-pre-merge}"
-    {{ just_executable() }} {{ _just_xtask }} _test-tools
+    {{ quote(just_executable()) }} {{ _just_xtask }} _test-tools
     export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
     selection=$({{ _xtask }} stress select --base "$base" \
       --tier "$tier" --saved "$target/stress-listings" --cargo-profile {{ test_profile }} \
@@ -1621,7 +1621,7 @@ stress base="" since="" earned="" merged="" *within:
       echo "Stress run: $(wc -l < "$tests" | tr -d ' ') test(s), $count times each"
       [[ -s "$tests" ]] || continue
       rm -f target/nextest/*/junit.xml
-      {{ just_executable() }} {{ _just_xtask }} _repeat "$count" --until-red --tests-file "$tests" || status=$?
+      {{ quote(just_executable()) }} {{ _just_xtask }} _repeat "$count" --until-red --tests-file "$tests" || status=$?
       folder="target/junit/repeat-$count"
       mkdir -p "$folder"
       find target/junit -maxdepth 1 -name '*.xml' -exec mv {} "$folder/" \;
@@ -1666,13 +1666,13 @@ test-affected suite *change:
     if [[ ${#packages[@]} -eq 0 ]]; then
       echo "The change needs no {{ suite }} tests."
       # So `just features-audit` reads no earlier run's records.
-      [[ "{{ suite }}" == quick ]] || {{ just_executable() }} _clear-exercise-records
+      [[ "{{ suite }}" == quick ]] || {{ quote(just_executable()) }} _clear-exercise-records
       exit 0
     fi
     if [[ "{{ suite }}" == t2 && -n "$vitest_t2_filter" ]]; then
-      GOODFETCH_VITEST_T2_TAGS_FILTER="$vitest_t2_filter" {{ just_executable() }} {{ _just_xtask }} test {{ suite }} "${packages[@]}"
+      GOODFETCH_VITEST_T2_TAGS_FILTER="$vitest_t2_filter" {{ quote(just_executable()) }} {{ _just_xtask }} test {{ suite }} "${packages[@]}"
     else
-      {{ just_executable() }} {{ _just_xtask }} test {{ suite }} "${packages[@]}"
+      {{ quote(just_executable()) }} {{ _just_xtask }} test {{ suite }} "${packages[@]}"
     fi
 
 # xtask's codegen tests (xtask/tests/it_heavy_fixtures/codegen.rs) when the change reaches
@@ -1769,7 +1769,7 @@ lazyfs-fetch:
 # while target/lazyfs/bin/ holds a build of the same pins.
 # Builds LazyFS from its pinned source archives into target/lazyfs/bin/.
 lazyfs-build:
-    {{ just_executable() }} {{ _just_xtask }} lazyfs-fetch
+    {{ quote(just_executable()) }} {{ _just_xtask }} lazyfs-fetch
     {{ _xtask }} lazyfs build
 
 # The Release suite runs them on Linux x64 (ADR 0060), and nextest's
@@ -1779,14 +1779,14 @@ lazyfs-build:
 lazyfs-test:
     #!/usr/bin/env bash
     set -euo pipefail
-    {{ just_executable() }} {{ _just_xtask }} lazyfs-fetch
+    {{ quote(just_executable()) }} {{ _just_xtask }} lazyfs-fetch
     GOODFETCH_LAZYFS=$({{ _xtask }} lazyfs build)
     if [[ "${GOODFETCH_TEST_TOOLS_PREPARED:-0}" == 1 && -f "${GOODFETCH_TEST_TOOLS:-}" ]]; then
       export GOODFETCH_TEST_TOOLS
     elif [[ "${GOODFETCH_GATE_RUNTIME_TEST_TOOLS_READY:-0}" == 1 && -f "$PWD/target/test-tools.json" ]]; then
       export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
     else
-      {{ just_executable() }} {{ _just_xtask }} _test-tools --tool proving_ground
+      {{ quote(just_executable()) }} {{ _just_xtask }} _test-tools --tool proving_ground
       export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
     fi
     export GOODFETCH_LAZYFS GOODFETCH_TEST_SUITE=release
@@ -2066,8 +2066,8 @@ _suite suite all="":
     #!/usr/bin/env bash
     set -euo pipefail
     case "{{ all }}" in
-      all) {{ just_executable() }} {{ _just_xtask }} test {{ suite }} ;;
-      "") {{ just_executable() }} {{ _just_xtask }} test-affected {{ suite }} ;;
+      all) {{ quote(just_executable()) }} {{ _just_xtask }} test {{ suite }} ;;
+      "") {{ quote(just_executable()) }} {{ _just_xtask }} test-affected {{ suite }} ;;
       *) echo "error: the only argument is \`all\`, not {{ all }}" >&2; exit 2 ;;
     esac
 
@@ -2092,7 +2092,7 @@ _kennel all="":
         ;;
       *) echo "error: the only argument is \`all\`, not {{ all }}" >&2; exit 2 ;;
     esac
-    {{ just_executable() }} kennel-check
+    {{ quote(just_executable()) }} kennel-check
 
 # Runner configs define the `visual` projects only inside the pinned image
 # (ci/visual/run.sh), so no host test command runs them.
@@ -2113,7 +2113,7 @@ t2-browser-canary:
     elif [[ "${GOODFETCH_GATE_RUNTIME_TEST_TOOLS_READY:-0}" == 1 && -f "$PWD/target/test-tools.json" ]]; then
       export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
     else
-      {{ just_executable() }} {{ _just_xtask }} _test-tools
+      {{ quote(just_executable()) }} {{ _just_xtask }} _test-tools
       export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
     fi
     export GOODFETCH_TEST_RESULT_DOCUMENTS="$PWD/target/result-documents"
@@ -2138,7 +2138,7 @@ t2-docker-sinks:
     elif [[ "${GOODFETCH_GATE_RUNTIME_TEST_TOOLS_READY:-0}" == 1 && -f "$PWD/target/test-tools.json" ]]; then
       export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
     else
-      {{ just_executable() }} {{ _just_xtask }} _test-tools
+      {{ quote(just_executable()) }} {{ _just_xtask }} _test-tools
       export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
     fi
     export GOODFETCH_TEST_RESULT_DOCUMENTS="$PWD/target/result-documents"

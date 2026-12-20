@@ -173,11 +173,11 @@ warm:
     cargo clippy --workspace --tests --benches --examples --all-features -- -D warnings -A clippy::unwrap_used -A clippy::too_many_lines -A clippy::print_stdout -A clippy::print_stderr
     cargo build --bin xtask
     cargo nextest run --workspace --profile ci --cargo-profile ci-test --no-run
-    {{ just_executable() }} _test-tools
+    {{ quote(just_executable()) }} _test-tools
     GOODFETCH_TEST_SUITE=pre-merge GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json" \
       {{ _xtask }} stress listings --cargo-profile ci-test \
       --out "$(cargo metadata --format-version 1 --no-deps | jq -r .target_directory)/stress-listings"
-    {{ just_executable() }} build ci
+    {{ quote(just_executable()) }} build ci
     cargo bench --workspace --no-run
     CARGO_TARGET_DIR="$(cargo metadata --format-version 1 --no-deps | jq -r .target_directory)/perf-base" cargo bench --workspace --no-run
     ci/msrv.sh
@@ -219,7 +219,7 @@ reports store milestone="M1":
       --listings target/journey-listings --out "$out/journeys" >"$out/journeys.md"
     {{ _xtask }} journeys report --owner-test "{{ milestone }}" \
       >"$out/journeys/journeys-to-try.md"
-    {{ just_executable() }} leaks "$out"
+    {{ quote(just_executable()) }} leaks "$out"
     cat "$out/features.txt"
     git -C "$store" add "reports/$day"
     if git -C "$store" diff --cached --quiet; then

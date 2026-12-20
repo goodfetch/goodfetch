@@ -284,7 +284,7 @@ EOF
 # Always creates and activates a dedicated, non-auto-locking job keychain in CI
 # so macOS never auto-locks or prompts mid-job on the default login keychain.
 setup_macos_keychain() {
-  local keychain=$RUNTIME/goodfetch-ci.keychain-db password line listed=()
+  local keychain=$RUNTIME/goodfetch-ci.keychain-db password
   local probe=goodfetch-os-services-check
   [[ -n "${CI:-}" || -n "${GITHUB_ACTIONS:-}" ]] || return 0
   mkdir -p "$RUNTIME"
@@ -294,13 +294,10 @@ setup_macos_keychain() {
   security set-keychain-settings "$keychain"
   security unlock-keychain -p "$password" "$keychain"
   security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null 2>&1 || true
-  # The user's search list, without the earlier jobs' keychains gone since.
-  while IFS= read -r line; do
-    line=${line//\"/}
-    line=${line#"${line%%[![:space:]]*}"}
-    [[ -e "$line" && "$line" != */goodfetch-ci.keychain-db ]] && listed+=("$line")
-  done < <(security list-keychains -d user)
-  security list-keychains -d user -s "$keychain" ${listed[@]+"${listed[@]}"}
+  # Keep only the dedicated non-auto-locking job keychain in the user search
+  # list so lookups never fall through to the runner's auto-locking
+  # login.keychain-db (matching `crates/goodfetch-collie/tests/it/secrets.rs`).
+  security list-keychains -d user -s "$keychain"
   security default-keychain -d user -s "$keychain"
   security add-generic-password -A -U -s "$probe" -a probe -w probe "$keychain"
   security find-generic-password -s "$probe" -a probe -w "$keychain" >/dev/null

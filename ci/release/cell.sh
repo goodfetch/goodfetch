@@ -158,6 +158,12 @@ shard=${SHARD:-1/1}
 root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
 
+if [[ "$target" == *-pc-windows-msvc ]]; then
+  # shellcheck source=ci/host/msvc-path.sh
+  source "$root/ci/host/msvc-path.sh"
+  ensure_windows_msvc_path
+fi
+
 archive=target/release-suite/tests.tar.zst
 rss_tools="$root/target/release-suite/rss-tools.json"
 rss_peaks=target/release-suite/rss-peaks.jsonl
@@ -190,7 +196,7 @@ skip() {
     echo "error: $exclusions is missing; run ci/release/cell.sh build first" >&2
     exit 2
   }
-  jq -r --arg runner "$1" '.[$runner][]' "$exclusions"
+  jq -r --arg runner "$1" '.[$runner][]' "$exclusions" | tr -d '\r'
 }
 
 cell_cargo=(cargo)

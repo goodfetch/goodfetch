@@ -592,6 +592,9 @@ pub(super) fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> 
 #[cfg(any(windows, test))]
 pub(super) fn resolve_windows_just_in_path(path: &OsStr) -> Option<PathBuf> {
     for dir in std::env::split_paths(path) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
         let exe = dir.join("just.exe");
         if exe.is_file() {
             return Some(exe);

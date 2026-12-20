@@ -701,3 +701,24 @@ fn resolve_windows_just_in_path_respects_path_order_for_cmd_and_exe() {
     let empty_path = std::env::join_paths([&empty_dir]).unwrap();
     assert_eq!(resolve_windows_just_in_path(&empty_path), None);
 }
+
+#[test]
+fn resolve_windows_just_in_path_skips_empty_segments() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let stand_in = dir.path().join("stand-in");
+    std::fs::create_dir_all(&stand_in).unwrap();
+    std::fs::write(stand_in.join("just.cmd"), "@echo off\r\n").unwrap();
+
+    // Completely empty PATH and empty-only segments resolve to None rather than CWD.
+    assert_eq!(resolve_windows_just_in_path(std::ffi::OsStr::new("")), None);
+    let empty_only = std::env::join_paths([Path::new(""), Path::new("")]).unwrap();
+    assert_eq!(resolve_windows_just_in_path(&empty_only), None);
+
+    // Leading, doubled, and trailing empty segments are skipped in favor of real dirs.
+    let with_empty =
+        std::env::join_paths([Path::new(""), Path::new(""), &stand_in, Path::new("")]).unwrap();
+    assert_eq!(
+        resolve_windows_just_in_path(&with_empty),
+        Some(stand_in.join("just.cmd"))
+    );
+}

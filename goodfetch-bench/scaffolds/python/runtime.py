@@ -19,15 +19,17 @@ import importlib.util
 import json
 import os
 import re
+import struct
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, TextIO, TypeVar
+from typing import TYPE_CHECKING, Any, BinaryIO, Protocol, TextIO, TypeVar
 
 if TYPE_CHECKING:
     import types
@@ -290,19 +292,211 @@ def extract_chrome_numeric_version(version_text: str) -> str | None:
     return match.group(1) if match else None
 
 
+_VS_VERSION_INFO_KEY_UTF16LE = "VS_VERSION_INFO\0".encode("utf-16-le")
+_PE_RT_VERSION = 16
+_PE_RESOURCE_SUBDIR_BIT = 0x8000_0000
+_PE_MAX_SECTIONS = 1024
+_PE_MAX_RESOURCE_ENTRIES = 4096
+_PE_MAX_VERSION_BYTES = 1_048_576
+
+
+def _read_exact_at(fh: BinaryIO, offset: int, length: int) -> bytes | None:
+    if offset < 0 or length < 0:
+        return None
+    fh.seek(offset)
+    data = fh.read(length)
+    return data if len(data) == length else None
+
+
+def _parse_vs_version_info(data: bytes) -> str | None:
+    if len(data) < 92:
+        return None
+    (_w_length, w_value_length, _w_type) = struct.unpack_from("<HHH", data, 0)
+    if w_value_length < 52 or data[6:38] != _VS_VERSION_INFO_KEY_UTF16LE:
+        return None
+    (sig, _struct_ver, file_ms, file_ls, prod_ms, prod_ls) = struct.unpack_from(
+        "<IIIIII", data, 40
+    )
+    if sig != 0xFEEF_04BD:
+        return None
+    if (file_ms | file_ls) != 0:
+        ms, ls = file_ms, file_ls
+    elif (prod_ms | prod_ls) != 0:
+        ms, ls = prod_ms, prod_ls
+    else:
+        return None
+    return f"{ms >> 16}.{ms & 0xFFFF}.{ls >> 16}.{ls & 0xFFFF}"
+
+
+def _read_pe_resource_entries(
+    fh: BinaryIO,
+    rsrc_base: int,
+    rel_offset: int,
+) -> list[tuple[bool, int, int]] | None:
+    hdr = _read_exact_at(fh, rsrc_base + rel_offset, 16)
+    if hdr is None:
+        return None
+    (named_count, id_count) = struct.unpack_from("<HH", hdr, 12)
+    total = named_count + id_count
+    if total > _PE_MAX_RESOURCE_ENTRIES:
+        return None
+    raw = _read_exact_at(fh, rsrc_base + rel_offset + 16, total * 8)
+    if raw is None:
+        return None
+    entries: list[tuple[bool, int, int]] = []
+    for idx in range(total):
+        (name_or_id, offset_to_data) = struct.unpack_from("<II", raw, idx * 8)
+        entries.append((idx < named_count, name_or_id, offset_to_data))
+    return entries
+
+
+def _rva_to_file_offset(
+    sections: Sequence[tuple[int, int, int, int]],
+    rva: int,
+    length: int,
+) -> int | None:
+    for virtual_size, virtual_addr, raw_size, raw_ptr in sections:
+        span = max(virtual_size, raw_size)
+        if rva < virtual_addr or (rva - virtual_addr) >= span:
+            continue
+        rel = rva - virtual_addr
+        if rel + length > raw_size:
+            return None
+        return raw_ptr + rel
+    return None
+
+
+def _read_pe_file_version(executable_path: str) -> str | None:
+    """Read `A.B.C.D` from a PE binary's `VS_VERSIONINFO` without executing it."""
+    try:
+        with Path(executable_path).open("rb") as fh:
+            dos = _read_exact_at(fh, 0, 64)
+            if dos is None or dos[:2] != b"MZ":
+                return None
+            (pe_off,) = struct.unpack_from("<I", dos, 0x3C)
+            pe_coff = _read_exact_at(fh, pe_off, 24)
+            if pe_coff is None or pe_coff[:4] != b"PE\0\0":
+                return None
+            (num_sections,) = struct.unpack_from("<H", pe_coff, 6)
+            (opt_size,) = struct.unpack_from("<H", pe_coff, 20)
+            if (
+                num_sections == 0
+                or num_sections > _PE_MAX_SECTIONS
+                or opt_size < 120
+                or opt_size > 4096
+            ):
+                return None
+            opt_off = pe_off + 24
+            opt = _read_exact_at(fh, opt_off, opt_size)
+            if opt is None:
+                return None
+            (magic,) = struct.unpack_from("<H", opt, 0)
+            if magic == 0x020B:
+                num_rva_off, dd_off = 108, 112
+            elif magic == 0x010B:
+                num_rva_off, dd_off = 92, 96
+            else:
+                return None
+            if len(opt) < dd_off + 24:
+                return None
+            (num_rva,) = struct.unpack_from("<I", opt, num_rva_off)
+            if num_rva <= 2:
+                return None
+            (rsrc_rva, rsrc_size) = struct.unpack_from("<II", opt, dd_off + 16)
+            if rsrc_rva == 0 or rsrc_size == 0:
+                return None
+            sec_raw = _read_exact_at(fh, opt_off + opt_size, num_sections * 40)
+            if sec_raw is None:
+                return None
+            sections: list[tuple[int, int, int, int]] = [
+                struct.unpack_from("<IIII", sec_raw, idx * 40 + 8)
+                for idx in range(num_sections)
+            ]
+            rsrc_base = _rva_to_file_offset(sections, rsrc_rva, 16)
+            if rsrc_base is None:
+                return None
+            level1 = _read_pe_resource_entries(fh, rsrc_base, 0)
+            if level1 is None:
+                return None
+            ver_offset = next(
+                (
+                    offset_to_data & 0x7FFF_FFFF
+                    for is_named, name_or_id, offset_to_data in level1
+                    if not is_named
+                    and name_or_id == _PE_RT_VERSION
+                    and (offset_to_data & _PE_RESOURCE_SUBDIR_BIT) != 0
+                ),
+                None,
+            )
+            if ver_offset is None:
+                return None
+            level2 = _read_pe_resource_entries(fh, rsrc_base, ver_offset)
+            if level2 is None:
+                return None
+            for _l2_named, _l2_id, l2_off in level2:
+                if (l2_off & _PE_RESOURCE_SUBDIR_BIT) == 0:
+                    continue
+                level3 = _read_pe_resource_entries(fh, rsrc_base, l2_off & 0x7FFF_FFFF)
+                if level3 is None:
+                    continue
+                for _l3_named, _l3_lang, l3_off in level3:
+                    if (l3_off & _PE_RESOURCE_SUBDIR_BIT) != 0:
+                        continue
+                    data_entry = _read_exact_at(fh, rsrc_base + l3_off, 16)
+                    if data_entry is None:
+                        continue
+                    (data_rva, data_size) = struct.unpack_from("<II", data_entry, 0)
+                    if data_size < 92 or data_size > _PE_MAX_VERSION_BYTES:
+                        continue
+                    data_off = _rva_to_file_offset(sections, data_rva, data_size)
+                    if data_off is None:
+                        continue
+                    raw_vi = _read_exact_at(fh, data_off, data_size)
+                    if raw_vi is None:
+                        continue
+                    parsed = _parse_vs_version_info(raw_vi)
+                    if parsed is not None:
+                        return parsed
+            return None
+    except (OSError, struct.error):
+        return None
+
+
 def probe_chrome_version(executable_path: str) -> ChromeBinaryInfo:
-    """Run `<executable_path> --version` once (cached) and parse version metadata."""
+    """Probe Chrome version once (cached), reading PE metadata without spawning."""
     cached = _CHROME_VERSION_CACHE.get(executable_path)
     if cached is not None:
         return cached
-    try:
-        proc = subprocess.run(
-            [executable_path, "--version"],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=10,
+    pe_version = _read_pe_file_version(executable_path)
+    if pe_version is not None:
+        info = ChromeBinaryInfo(
+            executable_path=executable_path,
+            version_string=pe_version,
+            numeric_version=pe_version,
         )
+        _CHROME_VERSION_CACHE[executable_path] = info
+        return info
+    try:
+        if sys.platform == "win32":
+            with tempfile.TemporaryDirectory(prefix="gf-chrome-ver-") as tmp_dir:
+                env = dict(os.environ)
+                env["CHROME_LOG_FILE"] = str(Path(tmp_dir) / "chrome.log")
+                proc = subprocess.run(
+                    [executable_path, "--version"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    env=env,
+                )
+        else:
+            proc = subprocess.run(
+                [executable_path, "--version"],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
     except (OSError, subprocess.SubprocessError) as exc:
         msg = f"failed to probe Chrome version via `{executable_path} --version`: {exc}"
         raise RuntimeError(msg) from exc

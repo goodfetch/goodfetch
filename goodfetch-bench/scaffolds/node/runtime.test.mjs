@@ -127,6 +127,90 @@ void test("resolveCanonicalChrome validates existence, version parity, and fallb
   }
 });
 
+function buildSyntheticPe64(major, minor, build, patch) {
+  const peOff = 0x80;
+  const coffOff = peOff + 4;
+  const optOff = coffOff + 20;
+  const optSize = 240;
+  const secOff = optOff + optSize;
+  const rsrcOff = 0x400;
+  const rsrcRva = 0x2000;
+  const versionRel = 0xa0;
+  const versionLen = 92;
+  const rsrcSize = versionRel + versionLen;
+  const buf = Buffer.alloc(rsrcOff + rsrcSize);
+
+  buf.write("MZ", 0, "ascii");
+  buf.writeUInt32LE(peOff, 0x3c);
+  buf.write("PE\0\0", peOff, "ascii");
+  buf.writeUInt16LE(0x8664, coffOff);
+  buf.writeUInt16LE(1, coffOff + 2);
+  buf.writeUInt16LE(optSize, coffOff + 16);
+
+  buf.writeUInt16LE(0x020b, optOff);
+  buf.writeUInt32LE(16, optOff + 108);
+  buf.writeUInt32LE(rsrcRva, optOff + 128);
+  buf.writeUInt32LE(rsrcSize, optOff + 132);
+
+  buf.write(".rsrc", secOff, "ascii");
+  buf.writeUInt32LE(rsrcSize, secOff + 8);
+  buf.writeUInt32LE(rsrcRva, secOff + 12);
+  buf.writeUInt32LE(rsrcSize, secOff + 16);
+  buf.writeUInt32LE(rsrcOff, secOff + 20);
+
+  // Level 1 (RT_VERSION=16 -> +0x40) -> Level 2 (ID=1 -> +0x60) -> Level 3 (0x0409 -> +0x80)
+  buf.writeUInt16LE(1, rsrcOff + 14);
+  buf.writeUInt32LE(16, rsrcOff + 16);
+  buf.writeUInt32LE(0x8000_0040, rsrcOff + 20);
+
+  buf.writeUInt16LE(1, rsrcOff + 0x40 + 14);
+  buf.writeUInt32LE(1, rsrcOff + 0x40 + 16);
+  buf.writeUInt32LE(0x8000_0060, rsrcOff + 0x40 + 20);
+
+  buf.writeUInt16LE(1, rsrcOff + 0x60 + 14);
+  buf.writeUInt32LE(0x0409, rsrcOff + 0x60 + 16);
+  buf.writeUInt32LE(0x80, rsrcOff + 0x60 + 20);
+
+  buf.writeUInt32LE(rsrcRva + versionRel, rsrcOff + 0x80);
+  buf.writeUInt32LE(versionLen, rsrcOff + 0x84);
+
+  const vi = rsrcOff + versionRel;
+  buf.writeUInt16LE(versionLen, vi);
+  buf.writeUInt16LE(52, vi + 2);
+  Buffer.from("VS_VERSION_INFO\0", "utf16le").copy(buf, vi + 6);
+  const ffi = vi + 40;
+  buf.writeUInt32LE(0xfeef_04bd, ffi);
+  buf.writeUInt32LE(0x0001_0000, ffi + 4);
+  const ms = ((major & 0xffff) << 16) | (minor & 0xffff);
+  const ls = ((build & 0xffff) << 16) | (patch & 0xffff);
+  buf.writeUInt32LE(ms >>> 0, ffi + 8);
+  buf.writeUInt32LE(ls >>> 0, ffi + 12);
+  buf.writeUInt32LE(ms >>> 0, ffi + 16);
+  buf.writeUInt32LE(ls >>> 0, ffi + 20);
+  return buf;
+}
+
+void test("resolveCanonicalChrome reads PE VS_VERSIONINFO without spawning or creating sibling files", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gf-node-rt-pe-"));
+  try {
+    const binDir = path.join(tmp, "files", "chrome-win64");
+    fs.mkdirSync(binDir, { recursive: true });
+    const fakeExe = path.join(binDir, "chrome.exe");
+    fs.writeFileSync(fakeExe, buildSyntheticPe64(159, 0, 8154, 6));
+
+    const info = resolveCanonicalChrome(
+      { extra: { expected_chrome_version: "159.0.8154.6" } },
+      { env: { CHROME_BIN: fakeExe } },
+    );
+    assert.equal(info.executablePath, fakeExe);
+    assert.equal(info.versionString, "159.0.8154.6");
+    assert.equal(info.numericVersion, "159.0.8154.6");
+    assert.deepEqual(fs.readdirSync(binDir), ["chrome.exe"]);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 void test("timing, viewport, lifetime, W8, and link helpers produce canonical shapes", () => {
   assert.equal(computeSteadyRatePerSec(1, 10, 20), null);
   assert.equal(computeSteadyRatePerSec(5, 100, 1100), 4);

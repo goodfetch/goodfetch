@@ -7,6 +7,7 @@ import io
 import json
 import os
 import stat
+import struct
 import sys
 import tempfile
 from pathlib import Path
@@ -108,6 +109,68 @@ def test_resolve_canonical_chrome_enforces_existence_and_version_parity() -> Non
 
         with pytest.raises(RuntimeError, match="CHROME_BIN must be set"):
             rt.resolve_canonical_chrome({}, env={})
+
+
+def _build_synthetic_pe64(major: int, minor: int, build: int, patch: int) -> bytes:
+    pe_off = 0x80
+    coff_off = pe_off + 4
+    opt_off = coff_off + 20
+    opt_size = 240
+    sec_off = opt_off + opt_size
+    rsrc_off = 0x400
+    rsrc_rva = 0x2000
+    version_rel = 0xA0
+    version_len = 92
+    rsrc_size = version_rel + version_len
+    buf = bytearray(rsrc_off + rsrc_size)
+
+    buf[0:2] = b"MZ"
+    struct.pack_into("<I", buf, 0x3C, pe_off)
+    buf[pe_off : pe_off + 4] = b"PE\0\0"
+    struct.pack_into("<HH", buf, coff_off, 0x8664, 1)
+    struct.pack_into("<H", buf, coff_off + 16, opt_size)
+
+    struct.pack_into("<H", buf, opt_off, 0x020B)
+    struct.pack_into("<I", buf, opt_off + 108, 16)
+    struct.pack_into("<II", buf, opt_off + 128, rsrc_rva, rsrc_size)
+
+    buf[sec_off : sec_off + 5] = b".rsrc"
+    struct.pack_into(
+        "<IIII", buf, sec_off + 8, rsrc_size, rsrc_rva, rsrc_size, rsrc_off
+    )
+
+    struct.pack_into("<HII", buf, rsrc_off + 14, 1, 16, 0x8000_0040)
+    struct.pack_into("<HII", buf, rsrc_off + 0x40 + 14, 1, 1, 0x8000_0060)
+    struct.pack_into("<HII", buf, rsrc_off + 0x60 + 14, 1, 0x0409, 0x80)
+    struct.pack_into("<II", buf, rsrc_off + 0x80, rsrc_rva + version_rel, version_len)
+
+    vi = rsrc_off + version_rel
+    struct.pack_into("<HH", buf, vi, version_len, 52)
+    key = "VS_VERSION_INFO\0".encode("utf-16-le")
+    buf[vi + 6 : vi + 38] = key
+    ffi = vi + 40
+    ms = ((major & 0xFFFF) << 16) | (minor & 0xFFFF)
+    ls = ((build & 0xFFFF) << 16) | (patch & 0xFFFF)
+    struct.pack_into("<IIIIII", buf, ffi, 0xFEEF_04BD, 0x0001_0000, ms, ls, ms, ls)
+    return bytes(buf)
+
+
+def test_resolve_canonical_chrome_reads_pe_version_without_spawning() -> None:
+    """Read PE VS_VERSIONINFO without executing chrome.exe or mutating its directory."""
+    with tempfile.TemporaryDirectory(prefix="gf-rt-pe-") as tmp:
+        bin_dir = Path(tmp) / "files" / "chrome-win64"
+        bin_dir.mkdir(parents=True)
+        fake_exe = bin_dir / "chrome.exe"
+        fake_exe.write_bytes(_build_synthetic_pe64(159, 0, 8154, 6))
+
+        info = rt.resolve_canonical_chrome(
+            {"extra": {"expected_chrome_version": "159.0.8154.6"}},
+            env={"CHROME_BIN": str(fake_exe)},
+        )
+        assert info.executable_path == str(fake_exe)
+        assert info.version_string == "159.0.8154.6"
+        assert info.numeric_version == "159.0.8154.6"
+        assert [p.name for p in bin_dir.iterdir()] == ["chrome.exe"]
 
 
 def test_sync_adapter_cli_cold_and_warm_protocol() -> None:

@@ -11,7 +11,8 @@
 )]
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, Write as _};
+use std::fs::File;
+use std::io::{BufRead, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
@@ -55,18 +56,130 @@ fn extract_chrome_numeric_version(version_text: &str) -> Option<String> {
     None
 }
 
+fn read_pe_version_from_rsrc(path: &Path) -> Option<String> {
+    const KEY: &[u8] = b"V\0S\0_\0V\0E\0R\0S\0I\0O\0N\0_\0I\0N\0F\0O\0\0\0";
+    const MAX_RSRC_BYTES: usize = 16 * 1024 * 1024;
+
+    let mut file = File::open(path).ok()?;
+    let mut dos = [0u8; 64];
+    file.read_exact(&mut dos).ok()?;
+    if &dos[0..2] != b"MZ" {
+        return None;
+    }
+    let pe_pos = u32::from_le_bytes(dos[0x3C..0x40].try_into().ok()?);
+    file.seek(SeekFrom::Start(u64::from(pe_pos))).ok()?;
+    let mut pe_hdr = [0u8; 24];
+    file.read_exact(&mut pe_hdr).ok()?;
+    if &pe_hdr[0..4] != b"PE\0\0" {
+        return None;
+    }
+    let sec_count = usize::from(u16::from_le_bytes(pe_hdr[6..8].try_into().ok()?));
+    let opt_len = usize::from(u16::from_le_bytes(pe_hdr[20..22].try_into().ok()?));
+    if sec_count == 0 || sec_count > 1024 || !(120..=4096).contains(&opt_len) {
+        return None;
+    }
+    let mut opt = vec![0u8; opt_len];
+    file.read_exact(&mut opt).ok()?;
+    let magic = u16::from_le_bytes(opt[0..2].try_into().ok()?);
+    let (rva_cnt_off, dd_rsrc_off) = match magic {
+        0x010B => (92usize, 112usize),
+        0x020B => (108usize, 128usize),
+        _ => return None,
+    };
+    if opt.len() < dd_rsrc_off + 8
+        || u32::from_le_bytes(opt[rva_cnt_off..rva_cnt_off + 4].try_into().ok()?) <= 2
+    {
+        return None;
+    }
+    let rsrc_rva = u32::from_le_bytes(opt[dd_rsrc_off..dd_rsrc_off + 4].try_into().ok()?);
+    let rsrc_size = u32::from_le_bytes(opt[dd_rsrc_off + 4..dd_rsrc_off + 8].try_into().ok()?);
+    if rsrc_rva == 0 || rsrc_size == 0 {
+        return None;
+    }
+    let mut sec_buf = vec![0u8; sec_count.checked_mul(40)?];
+    file.read_exact(&mut sec_buf).ok()?;
+    let (raw_off, raw_len) = sec_buf.as_chunks::<40>().0.iter().find_map(|chunk| {
+        let vsize = u32::from_le_bytes(chunk[8..12].try_into().ok()?);
+        let vaddr = u32::from_le_bytes(chunk[12..16].try_into().ok()?);
+        let rsize = u32::from_le_bytes(chunk[16..20].try_into().ok()?);
+        let rptr = u32::from_le_bytes(chunk[20..24].try_into().ok()?);
+        let span = vsize.max(rsize);
+        let rel = rsrc_rva.checked_sub(vaddr)?;
+        (rel < span && rsize > 0).then_some((u64::from(rptr), usize::try_from(rsize).ok()?))
+    })?;
+    if raw_len > MAX_RSRC_BYTES {
+        return None;
+    }
+    file.seek(SeekFrom::Start(raw_off)).ok()?;
+    let mut rsrc = vec![0u8; raw_len];
+    file.read_exact(&mut rsrc).ok()?;
+    for (idx, window) in rsrc.windows(KEY.len()).enumerate() {
+        if window != KEY || idx < 6 {
+            continue;
+        }
+        let ffi = idx + KEY.len() + 2;
+        if ffi + 24 > rsrc.len() {
+            break;
+        }
+        if u32::from_le_bytes(rsrc[ffi..ffi + 4].try_into().ok()?) != 0xFEEF_04BD {
+            continue;
+        }
+        let file_high = u32::from_le_bytes(rsrc[ffi + 8..ffi + 12].try_into().ok()?);
+        let file_low = u32::from_le_bytes(rsrc[ffi + 12..ffi + 16].try_into().ok()?);
+        let product_high = u32::from_le_bytes(rsrc[ffi + 16..ffi + 20].try_into().ok()?);
+        let product_low = u32::from_le_bytes(rsrc[ffi + 20..ffi + 24].try_into().ok()?);
+        let (high, low) = if (file_high | file_low) != 0 {
+            (file_high, file_low)
+        } else if (product_high | product_low) != 0 {
+            (product_high, product_low)
+        } else {
+            continue;
+        };
+        return Some(format!(
+            "{}.{}.{}.{}",
+            high >> 16,
+            high & 0xFFFF,
+            low >> 16,
+            low & 0xFFFF
+        ));
+    }
+    None
+}
+
 fn probe_chrome_version(executable_path: &str) -> Result<ChromeBinaryInfo, String> {
     if let Ok(cache) = chrome_version_cache().lock()
         && let Some(cached) = cache.get(executable_path)
     {
         return Ok(cached.clone());
     }
-    let output = Command::new(executable_path)
-        .arg("--version")
-        .output()
-        .map_err(|err| {
-            format!("failed to probe Chrome version via `{executable_path} --version`: {err}")
-        })?;
+    if let Some(pe_version) = read_pe_version_from_rsrc(Path::new(executable_path)) {
+        let info = ChromeBinaryInfo {
+            executable_path: executable_path.to_owned(),
+            numeric_version: Some(pe_version.clone()),
+            version_string: pe_version,
+        };
+        if let Ok(mut cache) = chrome_version_cache().lock() {
+            cache.insert(executable_path.to_owned(), info.clone());
+        }
+        return Ok(info);
+    }
+    let mut cmd = Command::new(executable_path);
+    cmd.arg("--version");
+    #[cfg(windows)]
+    let win_log_path = {
+        let log_path = std::env::temp_dir().join(format!(
+            "goodfetch-spider-chrome-ver-{}.log",
+            std::process::id()
+        ));
+        cmd.env("CHROME_LOG_FILE", &log_path);
+        log_path
+    };
+    let output_res = cmd.output();
+    #[cfg(windows)]
+    let _ = std::fs::remove_file(&win_log_path);
+    let output = output_res.map_err(|err| {
+        format!("failed to probe Chrome version via `{executable_path} --version`: {err}")
+    })?;
     if !output.status.success() {
         return Err(format!(
             "`{executable_path} --version` exited with {}",
@@ -1246,5 +1359,66 @@ Disallow: /corpus/private
             extract_rendered_viewport(br#"<ul class="pages"></ul>"#),
             None
         );
+    }
+
+    #[test]
+    fn resolve_canonical_chrome_reads_pe_version_without_spawning() {
+        let dir =
+            std::env::temp_dir().join(format!("goodfetch-spider-pe-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir temp dir");
+
+        let pe_off: usize = 0x80;
+        let coff_off = pe_off + 4;
+        let opt_off = coff_off + 20;
+        let opt_size: usize = 240;
+        let sec_off = opt_off + opt_size;
+        let rsrc_off: usize = 0x400;
+        let rsrc_rva: u32 = 0x2000;
+        let vi_rel: usize = 0x40;
+        let rsrc_size: usize = vi_rel + 92;
+        let mut buf = vec![0u8; rsrc_off + rsrc_size];
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[0x3C..0x40].copy_from_slice(&(pe_off as u32).to_le_bytes());
+        buf[pe_off..pe_off + 4].copy_from_slice(b"PE\0\0");
+        buf[coff_off..coff_off + 2].copy_from_slice(&0x8664u16.to_le_bytes());
+        buf[coff_off + 2..coff_off + 4].copy_from_slice(&1u16.to_le_bytes());
+        buf[coff_off + 16..coff_off + 18].copy_from_slice(&(opt_size as u16).to_le_bytes());
+        buf[opt_off..opt_off + 2].copy_from_slice(&0x020Bu16.to_le_bytes());
+        buf[opt_off + 108..opt_off + 112].copy_from_slice(&16u32.to_le_bytes());
+        buf[opt_off + 128..opt_off + 132].copy_from_slice(&rsrc_rva.to_le_bytes());
+        buf[opt_off + 132..opt_off + 136].copy_from_slice(&(rsrc_size as u32).to_le_bytes());
+        buf[sec_off..sec_off + 5].copy_from_slice(b".rsrc");
+        buf[sec_off + 8..sec_off + 12].copy_from_slice(&(rsrc_size as u32).to_le_bytes());
+        buf[sec_off + 12..sec_off + 16].copy_from_slice(&rsrc_rva.to_le_bytes());
+        buf[sec_off + 16..sec_off + 20].copy_from_slice(&(rsrc_size as u32).to_le_bytes());
+        buf[sec_off + 20..sec_off + 24].copy_from_slice(&(rsrc_off as u32).to_le_bytes());
+
+        let vi = rsrc_off + vi_rel;
+        buf[vi..vi + 2].copy_from_slice(&92u16.to_le_bytes());
+        buf[vi + 2..vi + 4].copy_from_slice(&52u16.to_le_bytes());
+        buf[vi + 6..vi + 38].copy_from_slice(b"V\0S\0_\0V\0E\0R\0S\0I\0O\0N\0_\0I\0N\0F\0O\0\0\0");
+        let ffi = vi + 40;
+        buf[ffi..ffi + 4].copy_from_slice(&0xFEEF_04BDu32.to_le_bytes());
+        let ms: u32 = (159 << 16) | 0;
+        let ls: u32 = (8154 << 16) | 6;
+        buf[ffi + 8..ffi + 12].copy_from_slice(&ms.to_le_bytes());
+        buf[ffi + 12..ffi + 16].copy_from_slice(&ls.to_le_bytes());
+
+        let fake_exe = dir.join("chrome.exe");
+        std::fs::write(&fake_exe, buf).expect("write fake pe");
+        let info = resolve_canonical_chrome_with(
+            Some(fake_exe.to_str().expect("utf8")),
+            Some("159.0.8154.6"),
+        )
+        .expect("PE version probe must succeed without spawning");
+        assert_eq!(info.version_string, "159.0.8154.6");
+        assert_eq!(info.numeric_version.as_deref(), Some("159.0.8154.6"));
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("chrome.exe")]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

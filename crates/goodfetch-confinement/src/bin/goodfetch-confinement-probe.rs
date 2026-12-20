@@ -11,7 +11,9 @@
 
 use std::process::ExitCode;
 
-use goodfetch_confinement::launch::{LAUNCH_VARIABLE, SHIM_COMMAND, shim};
+use goodfetch_confinement::launch::{
+    LAUNCH_VARIABLE, LaunchError, SHIM_COMMAND, format_start_error_line, shim,
+};
 
 fn main() -> ExitCode {
     if std::env::args_os()
@@ -23,7 +25,9 @@ fn main() -> ExitCode {
             reason = "a launcher reads its launch from its own environment (ADR 0033)"
         )]
         let launch = std::env::var_os(LAUNCH_VARIABLE);
-        return ExitCode::from(shim(launch.as_deref()).status());
+        let error = shim(launch.as_deref());
+        log_shim_error(&error);
+        return ExitCode::from(error.status());
     }
     #[cfg(target_os = "linux")]
     let status = linux::run();
@@ -34,6 +38,27 @@ fn main() -> ExitCode {
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let status = u8::MAX;
     ExitCode::from(status)
+}
+
+/// Logs launcher failures to stderr in this test-only probe binary so CI runs
+/// surface exact OS error codes alongside the launcher exit status (ADR 0067).
+#[expect(
+    clippy::print_stderr,
+    reason = "test-only confinement probe binary logs launcher failures to stderr for CI diagnostics (ADR 0067)"
+)]
+fn log_shim_error(error: &LaunchError) {
+    match error {
+        LaunchError::Start { step, source } => {
+            eprint!("{}", format_start_error_line(step, source));
+        }
+        LaunchError::LimitExceeded(_) => {}
+        other => {
+            eprintln!(
+                "goodfetch-confinement: launcher failed (status={}): {other}",
+                other.status()
+            );
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -93,6 +118,7 @@ mod linux {
             (Probe::KernelAbi, None) => kernel_abi(),
             (Probe::UserNamespace, None) => user_namespace(),
             (Probe::Raise { resource, to }, _) => raised(resource, to),
+            (Probe::CpuLimit { budget }, _) => cpu_limit(budget),
             (Probe::Capabilities, _) => capabilities(),
             (Probe::Mechanism, None) | (Probe::KernelAbi | Probe::UserNamespace, Some(_)) => {
                 Report::Fault(Fault::Request)
@@ -299,6 +325,58 @@ mod linux {
             return last_errno();
         }
         Report::Outcome(Outcome::Ok)
+    }
+
+    /// Verifies the launcher's `RLIMIT_CPU` contract for `budget` seconds
+    /// inside the confined child itself: reads the active `(soft, hard)` via
+    /// `prlimit64` and cumulative CPU via `CLOCK_PROCESS_CPUTIME_ID`, checks
+    /// `budget <= soft <= budget + ceil(consumed)` and `hard == soft + 1`,
+    /// confirms setting `(hard, hard)` succeeds, and returns the outcome of
+    /// attempting to raise to `(hard + 1, hard + 1)` (expected `EPERM`).
+    fn cpu_limit(budget: u64) -> Report {
+        let mut current = [0_u64; 2];
+        // SAFETY: `current` is an aligned, writable `[u64; 2]` matching Linux's
+        // `rlimit64` layout (`rlim_cur`, `rlim_max`); `new_limit` is null so
+        // the kernel only writes `current`.
+        let queried = unsafe {
+            libc::syscall(
+                libc::SYS_prlimit64,
+                0_i64,
+                i64::from(libc::RLIMIT_CPU),
+                std::ptr::null::<u64>(),
+                current.as_mut_ptr(),
+            )
+        };
+        if queried == -1 {
+            return last_errno();
+        }
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` is a valid, aligned, writable `libc::timespec` on this
+        // stack frame; `clock_gettime` is permitted by the confinement seccomp
+        // filter.
+        if unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &raw mut ts) } != 0 {
+            return last_errno();
+        }
+        let secs = u64::try_from(ts.tv_sec).unwrap_or(0);
+        let nanos = u32::try_from(ts.tv_nsec).unwrap_or(0).min(999_999_999);
+        let max_offset = secs.saturating_add(u64::from(nanos > 0));
+        let [soft, hard] = current;
+        if soft < budget {
+            return Report::Outcome(Outcome::Exit(1));
+        }
+        if soft > budget.saturating_add(max_offset) {
+            return Report::Outcome(Outcome::Exit(2));
+        }
+        if hard != soft.saturating_add(1) {
+            return Report::Outcome(Outcome::Exit(3));
+        }
+        if raised(Resource::CpuTime, hard) != Report::Outcome(Outcome::Ok) {
+            return Report::Outcome(Outcome::Exit(4));
+        }
+        raised(Resource::CpuTime, hard.saturating_add(1))
     }
 
     /// Probes that all effective, permitted and inheritable capabilities are

@@ -30,17 +30,20 @@ fn each_limit_is_its_rlimits_soft_and_hard_value(
 }
 
 /// `RLIMIT_CPU` counts cumulative CPU across `execve`, so `limit_self`
-/// offsets `cpu_time` by the launcher's consumed CPU rounded half-up at
-/// `500ms`: normal runs (`< 500ms`) keep the exact manifest budget while
-/// slower instrumented launchers (such as `ASan` debug) do not consume the
-/// Plugin's budget before `hello`.
+/// offsets `cpu_time` by the launcher's consumed CPU rounded up to whole
+/// seconds (`ceil`): the Plugin always keeps at least its full manifest
+/// `cpu_time` budget (zero budget theft even at `490ms` on `cpu_time = 1`)
+/// and strictly less than one extra second of slack.
 #[rstest]
-#[case::zero_ms(1, Duration::ZERO, 1, 2)]
-#[case::below_half_second_stays_exact(60, Duration::from_millis(499), 60, 61)]
+#[case::zero(1, Duration::ZERO, 1, 2)]
+#[case::one_nanosecond_rounds_up(1, Duration::from_nanos(1), 2, 3)]
+#[case::sub_half_second_preserves_full_budget(1, Duration::from_millis(490), 2, 3)]
 #[case::at_half_second_rounds_up(1, Duration::from_millis(500), 2, 3)]
-#[case::below_one_and_a_half_adds_one(1, Duration::from_millis(1_499), 2, 3)]
-#[case::at_one_and_a_half_adds_two(1, Duration::from_millis(1_500), 3, 4)]
+#[case::just_below_one_second_adds_one(60, Duration::from_millis(999), 61, 62)]
+#[case::exact_one_second_adds_one(1, Duration::from_secs(1), 2, 3)]
+#[case::just_above_one_second_adds_two(1, Duration::new(1, 1), 3, 4)]
 #[case::saturates_at_max(u64::MAX, Duration::from_secs(2), u64::MAX, u64::MAX)]
+#[case::duration_max_saturates(1, Duration::MAX, u64::MAX, u64::MAX)]
 fn cpu_time_limit_offsets_by_launcher_consumed_cpu(
     #[case] cpu_time: u64,
     #[case] consumed: Duration,
@@ -54,10 +57,22 @@ fn cpu_time_limit_offsets_by_launcher_consumed_cpu(
         ..Limits::default()
     };
 
-    assert_eq!(
-        Resource::CpuTime.limit(&limits, consumed),
-        Rlimit64 { soft, hard }
-    );
+    let applied = Resource::CpuTime.limit(&limits, consumed);
+    assert_eq!(applied, Rlimit64 { soft, hard });
+    if let Some(budget_end) = consumed.checked_add(Duration::from_secs(cpu_time))
+        && applied.soft < u64::MAX
+    {
+        let soft_duration = Duration::from_secs(applied.soft);
+        assert!(
+            soft_duration >= budget_end,
+            "plugin budget stolen: soft={soft_duration:?} < consumed({consumed:?}) + budget({cpu_time}s)"
+        );
+        assert!(
+            soft_duration < budget_end.saturating_add(Duration::from_secs(1)),
+            "offset exceeds tightest 1s ceiling: soft={soft_duration:?}, budget_end={budget_end:?}"
+        );
+        assert_eq!(applied.hard, applied.soft.saturating_add(1));
+    }
     assert_eq!(
         Resource::Memory.limit(&limits, consumed),
         Rlimit64::both(limits.memory)

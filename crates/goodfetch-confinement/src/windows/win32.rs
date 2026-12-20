@@ -48,7 +48,6 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, DELETE, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
     FILE_TRAVERSE, FILE_TYPE_CHAR, FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType, OPEN_EXISTING,
-    WriteFile,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Console::{
@@ -93,7 +92,7 @@ use windows_sys::Win32::System::Threading::{
 use super::broker::{BrokerRequest, BrokerResponse, DEFAULT_PIPE_NAME};
 use super::{
     ConfineError, FilterBrokerGrant, ProcessSpec, WindowsEnvBaseline, build_windows_env_block,
-    classify_job_notification, cpu_time_to_100ns, format_lp_desktop, format_start_error_line,
+    classify_job_notification, cpu_time_to_100ns, format_lp_desktop,
 };
 
 #[expect(
@@ -166,12 +165,13 @@ impl Drop for CoTaskWideString {
 ///
 /// # Safety
 ///
-/// `ptr` must be non-null, 2-byte aligned, and point to a valid NUL-terminated
-/// UTF-16 string within one allocated object alive for this call.
+/// `ptr` must be non-null, 2-byte aligned, not concurrently mutated, and point
+/// to a valid NUL-terminated UTF-16 string within one allocated object alive
+/// for this call.
 unsafe fn wide_ptr_to_string(ptr: *const u16) -> String {
     let mut len = 0_usize;
     // SAFETY: caller guarantees `ptr` points to a valid NUL-terminated UTF-16
-    // string within a single allocation.
+    // string within a single allocation and is not concurrently mutated.
     unsafe {
         while *ptr.add(len) != 0 {
             len += 1;
@@ -180,17 +180,26 @@ unsafe fn wide_ptr_to_string(ptr: *const u16) -> String {
     }
 }
 
-fn query_windows_dir_with(
-    query: unsafe extern "system" fn(*mut u16, u32) -> u32,
-) -> Option<String> {
+#[derive(Clone, Copy)]
+enum WindowsDirKind {
+    System,
+    Windows,
+}
+
+fn query_windows_dir(kind: WindowsDirKind) -> Option<String> {
     let mut buf = vec![0_u16; 260];
     for _ in 0..2 {
         let cap = u32::try_from(buf.len()).ok()?;
         // SAFETY: `buf` is a live writable UTF-16 buffer of `cap` code units;
-        // `query` writes at most `cap` units and returns either 0 on failure,
-        // `< cap` (written units excluding NUL), or `>= cap` (required units
-        // including NUL).
-        let len = unsafe { query(buf.as_mut_ptr(), cap) } as usize;
+        // `Get[System]WindowsDirectoryW` writes at most `cap` units and
+        // returns either 0 on failure, `< cap` (written units excluding NUL),
+        // or `>= cap` (required units including NUL).
+        let len = unsafe {
+            match kind {
+                WindowsDirKind::System => GetSystemWindowsDirectoryW(buf.as_mut_ptr(), cap),
+                WindowsDirKind::Windows => GetWindowsDirectoryW(buf.as_mut_ptr(), cap),
+            }
+        } as usize;
         if len == 0 {
             return None;
         }
@@ -204,44 +213,46 @@ fn query_windows_dir_with(
 }
 
 fn query_windows_directory() -> String {
-    query_windows_dir_with(GetSystemWindowsDirectoryW)
-        .or_else(|| query_windows_dir_with(GetWindowsDirectoryW))
+    query_windows_dir(WindowsDirKind::System)
+        .or_else(|| query_windows_dir(WindowsDirKind::Windows))
         .unwrap_or_else(|| r"C:\Windows".to_owned())
 }
 
-fn query_appcontainer_folder(sid: PSID) -> Option<PathBuf> {
+fn query_appcontainer_folder(profile: &AppContainerProfile) -> Option<PathBuf> {
+    let sid = profile.sid();
     if sid.is_null() {
         return None;
     }
     let mut sid_str_raw: *mut u16 = ptr::null_mut();
-    // SAFETY: `sid` is a valid non-null Win32 SID; `ConvertSidToStringSidW`
-    // allocates a NUL-terminated UTF-16 SID string freed by `_sid_guard`.
+    // SAFETY: `sid` is a valid non-null Win32 SID owned by `profile`;
+    // `ConvertSidToStringSidW` allocates a NUL-terminated UTF-16 SID string
+    // on success, freed by `_sid_guard`.
     let ok = unsafe { ConvertSidToStringSidW(sid, &raw mut sid_str_raw) };
-    let _sid_guard = LocalAllocGuard(sid_str_raw.cast());
     if ok == FALSE || sid_str_raw.is_null() {
         return None;
     }
+    let _sid_guard = LocalAllocGuard(sid_str_raw.cast());
     let mut folder_raw: *mut u16 = ptr::null_mut();
     // SAFETY: `sid_str_raw` is a valid NUL-terminated UTF-16 SID string alive
     // through `_sid_guard`; `GetAppContainerFolderPath` allocates `*folder_raw`
-    // via COM task allocator, freed by `_folder_guard`.
+    // via COM task allocator on success, freed by `_folder_guard`.
     let hr = unsafe { GetAppContainerFolderPath(sid_str_raw, &raw mut folder_raw) };
-    let _folder_guard = CoTaskWideString(folder_raw);
     if hr < 0 || folder_raw.is_null() {
         return None;
     }
+    let _folder_guard = CoTaskWideString(folder_raw);
     // SAFETY: `GetAppContainerFolderPath` succeeded and returned a non-null
     // NUL-terminated UTF-16 path alive through `_folder_guard`.
     let path_text = unsafe { wide_ptr_to_string(folder_raw) };
     (!path_text.is_empty()).then(|| PathBuf::from(path_text))
 }
 
-fn build_env_baseline(sid: PSID, folder: &Path) -> WindowsEnvBaseline {
+fn build_env_baseline(profile: &AppContainerProfile, folder: &Path) -> WindowsEnvBaseline {
     let system_root = query_windows_directory();
     let system_drive = WindowsEnvBaseline::system_drive_from_root(&system_root);
     let folder_display = folder.as_os_str().to_string_lossy();
     let folder_str = strip_windows_verbatim_prefix(&folder_display).into_owned();
-    let (local_app_data, user_profile, temp_dir) = match query_appcontainer_folder(sid) {
+    let (local_app_data, user_profile, temp_dir) = match query_appcontainer_folder(profile) {
         Some(ac) => {
             let ac_display = ac.as_os_str().to_string_lossy();
             let ac_str = strip_windows_verbatim_prefix(&ac_display).into_owned();
@@ -263,43 +274,6 @@ fn build_env_baseline(sid: PSID, folder: &Path) -> WindowsEnvBaseline {
         user_profile,
         temp_dir,
     }
-}
-
-fn write_start_error(ctx: &str, error: &io::Error) {
-    let line = format_start_error_line(ctx, error);
-    // SAFETY: retrieves this process's standard error handle without taking
-    // ownership (the handle must not be closed).
-    let stderr = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
-    if stderr.is_null() || stderr == INVALID_HANDLE_VALUE {
-        return;
-    }
-    let bytes = line.as_bytes();
-    let mut offset = 0_usize;
-    while offset < bytes.len() {
-        let remaining = &bytes[offset..];
-        let chunk_len = u32::try_from(remaining.len()).unwrap_or(u32::MAX);
-        let mut written = 0_u32;
-        // SAFETY: `stderr` is a live non-null, non-invalid handle; `remaining`
-        // is readable for `chunk_len` bytes; `written` is a valid stack out-ptr.
-        let ok = unsafe {
-            WriteFile(
-                stderr,
-                remaining.as_ptr(),
-                chunk_len,
-                &raw mut written,
-                ptr::null_mut(),
-            )
-        };
-        if ok == FALSE || written == 0 {
-            break;
-        }
-        offset = offset.saturating_add(written as usize);
-    }
-}
-
-fn start_error(ctx: &str, error: io::Error) -> ConfineError {
-    write_start_error(ctx, &error);
-    ConfineError::Start(error)
 }
 
 struct OwnedHandle(HANDLE);
@@ -463,7 +437,12 @@ impl Drop for WinStaDaclLock {
     }
 }
 
-fn query_window_station_name(winsta: HWINSTA) -> Option<String> {
+/// Queries the UTF-16 name (`UOI_NAME`) of a window station handle.
+///
+/// # Safety
+///
+/// `winsta` must be null or a valid, live Win32 `HWINSTA` handle for this call.
+unsafe fn query_window_station_name(winsta: HWINSTA) -> Option<String> {
     if winsta.is_null() {
         return None;
     }
@@ -557,7 +536,9 @@ impl<'a> AlternateDesktop<'a> {
         // current window station handle, which must never be closed via
         // `CloseWindowStation`.
         let winsta = unsafe { GetProcessWindowStation() };
-        let winsta_name = query_window_station_name(winsta);
+        // SAFETY: `winsta` is either null or the calling process's live window
+        // station handle returned by `GetProcessWindowStation` above.
+        let winsta_name = unsafe { query_window_station_name(winsta) };
         desktop.lp_desktop_wide = to_wide_nul(OsStr::new(&format_lp_desktop(
             winsta_name.as_deref(),
             &name,
@@ -715,7 +696,9 @@ impl<'a> AclGrants<'a> {
         if !path.exists() {
             return Ok(());
         }
-        apply_path_ace(path, self.profile.sid(), access, GRANT_ACCESS)?;
+        if !apply_path_ace(path, self.profile.sid(), access, GRANT_ACCESS)? {
+            return Ok(());
+        }
         let candidate_display = path.as_os_str().to_string_lossy();
         let candidate_norm = strip_windows_verbatim_prefix(&candidate_display);
         let already_tracked = self.paths.iter().any(|existing| {
@@ -743,8 +726,9 @@ impl Drop for AclGrants<'_> {
 ///
 /// # Safety
 ///
-/// `old_dacl` must be null or a valid Win32 `ACL` pointer alive for this call,
-/// and `ea.Trustee.ptstrName` must point to a valid SID alive for this call.
+/// `old_dacl` must be a valid, non-null Win32 `ACL` pointer alive for this
+/// call, and `ea.Trustee.ptstrName` must point to a valid SID alive for this
+/// call.
 unsafe fn apply_acl_entry(
     ea: &EXPLICIT_ACCESS_W,
     old_dacl: *mut ACL,
@@ -752,24 +736,28 @@ unsafe fn apply_acl_entry(
     path: &Path,
 ) -> Result<(*mut ACL, LocalAllocGuard), ConfineError> {
     let mut new_dacl: *mut ACL = ptr::null_mut();
-    // SAFETY: caller guarantees `old_dacl` is null or a live Win32 `ACL` and
+    // SAFETY: caller guarantees `old_dacl` is a live non-null Win32 `ACL` and
     // `ea` references a valid SID trustee; `guard` frees `new_dacl` via `LocalFree`.
     let err = unsafe { SetEntriesInAclW(1, ptr::from_ref(ea), old_dacl, &raw mut new_dacl) };
-    let guard = LocalAllocGuard(new_dacl.cast());
     if err != 0 {
         return Err(ConfineError::Confine(format!(
             "{label}({}) failed: win32 error {err}",
             path.display()
         )));
     }
+    let guard = LocalAllocGuard(new_dacl.cast());
     Ok((new_dacl, guard))
 }
 
-fn apply_path_ace(path: &Path, sid: PSID, access: u32, mode: i32) -> Result<(), ConfineError> {
+/// Applies one explicit ACE update on `path`, returning `Ok(true)` when the
+/// DACL was modified or `Ok(false)` when `path` has a NULL (unrestricted) DACL
+/// that must not be narrowed into a single-ACE DACL.
+fn apply_path_ace(path: &Path, sid: PSID, access: u32, mode: i32) -> Result<bool, ConfineError> {
     let mut wide = path_to_wide_nul(path);
     let mut old_dacl: *mut ACL = ptr::null_mut();
     let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
-    // SAFETY: reads existing DACL for the file or folder; `_sd_guard` frees `sd`.
+    // SAFETY: reads existing DACL for the file or folder; `_sd_guard` frees `sd`
+    // once `GetNamedSecurityInfoW` succeeds.
     let err = unsafe {
         GetNamedSecurityInfoW(
             wide.as_ptr(),
@@ -782,12 +770,18 @@ fn apply_path_ace(path: &Path, sid: PSID, access: u32, mode: i32) -> Result<(), 
             &raw mut sd,
         )
     };
-    let _sd_guard = LocalAllocGuard(sd);
     if err != 0 {
         return Err(ConfineError::Confine(format!(
             "GetNamedSecurityInfoW({}) failed: win32 error {err}",
             path.display()
         )));
+    }
+    let _sd_guard = LocalAllocGuard(sd);
+    if old_dacl.is_null() {
+        // A NULL DACL already grants unrestricted access; passing it to
+        // `SetEntriesInAclW` would replace it with a single-ACE DACL (and
+        // revoking on drop would leave an empty deny-all DACL).
+        return Ok(false);
     }
     let is_dir = path.is_dir();
     let trustee = TRUSTEE_W {
@@ -854,7 +848,7 @@ fn apply_path_ace(path: &Path, sid: PSID, access: u32, mode: i32) -> Result<(), 
             path.display()
         )));
     }
-    Ok(())
+    Ok(true)
 }
 
 struct ConfinedJob {
@@ -1042,20 +1036,20 @@ impl ConfinedJob {
 fn build_command_line(program: &Path, args: &[String]) -> Result<Vec<u16>, ConfineError> {
     let display = program.as_os_str().to_string_lossy();
     if display.contains('\0') {
-        return Err(start_error(
-            "build_command_line",
-            io::Error::new(io::ErrorKind::InvalidInput, "program contains NUL"),
-        ));
+        return Err(ConfineError::Start {
+            step: "build_command_line",
+            source: io::Error::new(io::ErrorKind::InvalidInput, "program contains NUL"),
+        });
     }
     let stripped = strip_windows_verbatim_prefix(&display);
     let mut cmd = String::new();
     push_windows_arg(&mut cmd, &stripped);
     for arg in args {
         if arg.contains('\0') {
-            return Err(start_error(
-                "build_command_line",
-                io::Error::new(io::ErrorKind::InvalidInput, "argument contains NUL"),
-            ));
+            return Err(ConfineError::Start {
+                step: "build_command_line",
+                source: io::Error::new(io::ErrorKind::InvalidInput, "argument contains NUL"),
+            });
         }
         cmd.push(' ');
         push_windows_arg(&mut cmd, arg);
@@ -1068,15 +1062,11 @@ fn build_command_line(program: &Path, args: &[String]) -> Result<Vec<u16>, Confi
 
 fn build_process_env_block(
     env: &[(&str, &str)],
-    sid: PSID,
+    profile: &AppContainerProfile,
     folder: &Path,
 ) -> Result<Vec<u16>, ConfineError> {
-    let baseline = build_env_baseline(sid, folder);
-    build_windows_env_block(env, &baseline).inspect_err(|err| {
-        if let ConfineError::Start(io_err) = err {
-            write_start_error("build_windows_env_block", io_err);
-        }
-    })
+    let baseline = build_env_baseline(profile, folder);
+    build_windows_env_block(env, &baseline)
 }
 
 /// Quotes one Windows command-line argument per Microsoft C runtime parsing
@@ -1346,7 +1336,7 @@ fn spawn_suspended_child(
     let app_wide = path_to_wide_nul(spec.program);
     let mut cmd_wide = build_command_line(spec.program, spec.args)?;
     let dir_wide = path_to_wide_nul(folder);
-    let env_block = build_process_env_block(spec.env, profile.sid(), folder)?;
+    let env_block = build_process_env_block(spec.env, profile, folder)?;
 
     // SAFETY: zero-initialized `PROCESS_INFORMATION` populated by OS.
     let mut proc_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
@@ -1389,12 +1379,21 @@ fn spawn_suspended_child(
                 spec.program.to_path_buf(),
             ));
         }
-        return Err(start_error("CreateProcessW", error));
+        return Err(ConfineError::Start {
+            step: "CreateProcessW",
+            source: error,
+        });
     }
-    let child_process = OwnedHandle::new(proc_info.hProcess)
-        .map_err(|error| start_error("OwnedHandle(hProcess)", error))?;
-    let child_thread = OwnedHandle::new(proc_info.hThread)
-        .map_err(|error| start_error("OwnedHandle(hThread)", error))?;
+    let child_process =
+        OwnedHandle::new(proc_info.hProcess).map_err(|source| ConfineError::Start {
+            step: "OwnedHandle(hProcess)",
+            source,
+        })?;
+    let child_thread =
+        OwnedHandle::new(proc_info.hThread).map_err(|source| ConfineError::Start {
+            step: "OwnedHandle(hThread)",
+            source,
+        })?;
     Ok((child_process, child_thread))
 }
 
@@ -1480,9 +1479,12 @@ pub(super) fn run_confined(spec: &ProcessSpec<'_>) -> Result<i32, ConfineError> 
     // SAFETY: resumes the confined child's main thread now that it is inside
     // its Job Object.
     if unsafe { ResumeThread(child_thread.raw()) } == u32::MAX {
-        let error = io::Error::last_os_error();
+        let source = io::Error::last_os_error();
         job.terminate();
-        return Err(start_error("ResumeThread", error));
+        return Err(ConfineError::Start {
+            step: "ResumeThread",
+            source,
+        });
     }
     drop(child_thread);
 
@@ -1497,10 +1499,13 @@ pub(super) fn run_confined(spec: &ProcessSpec<'_>) -> Result<i32, ConfineError> 
     let mut exit_code = 0_u32;
     // SAFETY: reads exit code of the exited child process.
     if unsafe { GetExitCodeProcess(child_process.raw(), &raw mut exit_code) } == FALSE {
-        let error = io::Error::last_os_error();
+        let source = io::Error::last_os_error();
         job.terminate();
         drop(broker_session);
-        return Err(start_error("GetExitCodeProcess", error));
+        return Err(ConfineError::Start {
+            step: "GetExitCodeProcess",
+            source,
+        });
     }
     job.terminate();
     drop(broker_session);

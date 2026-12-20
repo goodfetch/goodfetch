@@ -4,8 +4,9 @@
 //! environment and nothing else. The launcher's one thread confines itself
 //! to the launch's policy, then replaces itself with the Plugin, which
 //! keeps the confinement: an empty environment holding only the policy's
-//! variables and [`COOKIE_VARIABLE`], its private temporary folder as its
-//! working folder, no handle beyond stdio, and its manifest's resource
+//! variables and [`COOKIE_VARIABLE`] (plus host-derived OS baseline paths on
+//! Windows, never inherited from the shell), its private temporary folder as
+//! its working folder, no handle beyond stdio, and its manifest's resource
 //! limits (`linux::limits`).
 //!
 //! The launcher writes nothing: its stdio are the Plugin's. Before the
@@ -143,8 +144,12 @@ pub enum LaunchError {
     #[error("cannot close the handles beyond stdio: {0}")]
     Handles(io::Error),
     /// The OS refused to start the program.
-    #[error("cannot start the Plugin: {0}")]
-    Start(io::Error),
+    #[error("cannot start the Plugin ({step}): {source}")]
+    Start {
+        step: &'static str,
+        #[source]
+        source: io::Error,
+    },
     /// The OS refused one of the Plugin's resource limits.
     #[error("cannot set the Plugin's resource limits: {0}")]
     Limits(io::Error),
@@ -204,10 +209,24 @@ impl LaunchError {
             Self::Confine(_) => 249,
             Self::Folder(_) => 250,
             Self::Handles(_) => 251,
-            Self::Start(_) => 252,
+            Self::Start { .. } => 252,
             Self::Limits(_) => 253,
             Self::DisallowedProgram(_) => 254,
         }
+    }
+}
+
+/// Formats one diagnostic line for a [`LaunchError::Start`] failure, including
+/// decimal and hexadecimal OS error codes when present, for test-only probe
+/// binaries (`goodfetch-confinement-probe`).
+#[must_use]
+pub fn format_start_error_line(step: &str, error: &io::Error) -> String {
+    match error.raw_os_error() {
+        Some(code) => format!(
+            "goodfetch-confinement: {step} failed (os_error={code}, 0x{:08x}): {error}\n",
+            code.cast_unsigned()
+        ),
+        None => format!("goodfetch-confinement: {step} failed: {error}\n"),
     }
 }
 
@@ -362,12 +381,20 @@ fn start_linux(launch: &Launch, sandbox_helper: bool) -> LaunchError {
     }
     let prepared = match PreparedExec::prepare(&launch.program, &launch.args, &env) {
         Ok(prepared) => prepared,
-        Err(error) => return LaunchError::Start(error),
+        Err(source) => {
+            return LaunchError::Start {
+                step: "PreparedExec::prepare",
+                source,
+            };
+        }
     };
     if let Err(error) = crate::linux::limits::limit_self(&launch.policy.limits) {
         return LaunchError::Limits(error);
     }
-    LaunchError::Start(prepared.exec())
+    LaunchError::Start {
+        step: "execve",
+        source: prepared.exec(),
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -410,12 +437,20 @@ fn start(launch: &Launch) -> LaunchError {
     }
     let prepared = match PreparedExec::prepare(&launch.program, &launch.args, &env) {
         Ok(prepared) => prepared,
-        Err(error) => return LaunchError::Start(error),
+        Err(source) => {
+            return LaunchError::Start {
+                step: "PreparedExec::prepare",
+                source,
+            };
+        }
     };
     if let Err(error) = macos::limits::limit_self(&launch.policy.limits) {
         return LaunchError::Limits(error);
     }
-    LaunchError::Start(prepared.exec())
+    LaunchError::Start {
+        step: "execve",
+        source: prepared.exec(),
+    }
 }
 
 /// Pre-allocated `execve` payload built before `limit_self` lowers `RLIMIT_DATA`,
@@ -567,7 +602,7 @@ impl From<crate::windows::ConfineError> for LaunchError {
             ConfineError::Confine(reason) => Self::Confine(reason),
             ConfineError::Folder(error) => Self::Folder(error),
             ConfineError::Limits(error) => Self::Limits(error),
-            ConfineError::Start(error) => Self::Start(error),
+            ConfineError::Start { step, source } => Self::Start { step, source },
             ConfineError::LimitExceeded(limit) => Self::LimitExceeded(limit),
             ConfineError::BlockedBySmartAppControl(path) => Self::BlockedBySmartAppControl(path),
         }

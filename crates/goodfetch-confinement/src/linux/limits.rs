@@ -40,16 +40,17 @@ impl Resource {
     const ALL: [Self; 3] = [Self::Memory, Self::CpuTime, Self::OpenFiles];
 
     /// Its soft and hard limits under `limits`, offsetting `RLIMIT_CPU` by
-    /// `consumed_cpu` (rounded half-up at `500ms`) so CPU burned by the
-    /// launcher before `execve` (for example under `AddressSanitizer`) does not
-    /// consume the Plugin's own `cpu_time` budget.
+    /// `consumed_cpu` rounded up to whole seconds (`ceil`) so CPU burned by
+    /// the launcher before `execve` (for example under `AddressSanitizer`)
+    /// never consumes the Plugin's own `cpu_time` budget (`limits.cpu_time <=
+    /// remaining < limits.cpu_time + 1s`, with `hard = soft + 1`).
     fn limit(self, limits: &Limits, consumed_cpu: Duration) -> Rlimit64 {
         match self {
             Self::Memory => Rlimit64::both(limits.memory),
             Self::CpuTime => {
                 let offset = consumed_cpu
                     .as_secs()
-                    .saturating_add(u64::from(consumed_cpu.subsec_nanos() >= 500_000_000));
+                    .saturating_add(u64::from(consumed_cpu.subsec_nanos() > 0));
                 let soft = limits.cpu_time.saturating_add(offset);
                 Rlimit64 {
                     soft,

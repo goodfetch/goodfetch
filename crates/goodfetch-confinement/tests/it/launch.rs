@@ -164,27 +164,88 @@ fn a_launched_plugin_runs_confined_from_its_temporary_folder(
 /// unconfined may.
 #[rstest]
 #[case::memory(Resource::Memory, 64 * 1024 * 1024)]
-// One second past its `cpu_time`, so that `SIGXCPU` comes first.
-#[case::cpu_time(Resource::CpuTime, 61)]
+// `cpu_time` (`60`) is offset by `ceil(launcher_cpu)` with `hard = soft + 1`
+// so `SIGXCPU` comes first without stealing from the Plugin's budget.
+#[case::cpu_time(Resource::CpuTime, 60)]
 #[case::open_files(Resource::OpenFiles, 32)]
 fn a_launched_plugin_runs_under_each_limit_its_manifest_sets(
     #[case] resource: Resource,
-    #[case] hard: u64,
+    #[case] manifest_value: u64,
 ) {
     let plugin = Plugin::limited(&json!({
         "memory": 64 * 1024 * 1024,
         "cpu_time": 60,
         "open_files": 32,
     }));
-    let raise = |to| Probe::Raise { resource, to };
-
-    let unconfined = Plugin::unconfined(raise(hard + 1));
-    let up_to = plugin.launched(raise(hard));
-    let past = plugin.launched(raise(hard + 1));
-
     let ok = Report::Outcome(Outcome::Ok);
+    if resource == Resource::CpuTime {
+        // Positive control: unconfined process can raise `RLIMIT_CPU` past the
+        // confined range, whereas inside the launched process `soft` stays in
+        // `[budget, budget + ceil(consumed_cpu)]`, `hard == soft + 1`, raising
+        // to `hard` succeeds, and raising to `hard + 1` returns `EPERM`.
+        let unconfined = Plugin::unconfined(Probe::Raise {
+            resource,
+            to: manifest_value + 2,
+        });
+        let confined = plugin.launched(Probe::CpuLimit {
+            budget: manifest_value,
+        });
+        assert_eq!(
+            (unconfined, confined),
+            (ok, Report::Outcome(Outcome::Errno(Errno::Eperm)))
+        );
+        return;
+    }
+
+    let raise = |to| Probe::Raise { resource, to };
+    let unconfined = Plugin::unconfined(raise(manifest_value + 1));
+    let up_to = plugin.launched(raise(manifest_value));
+    let past = plugin.launched(raise(manifest_value + 1));
+
     assert_eq!(
         (unconfined, up_to, past),
         (ok, ok, Report::Outcome(Outcome::Errno(Errno::Eperm)))
+    );
+}
+
+/// The test-only `goodfetch-confinement-probe plugin-shim` binary logs
+/// `LaunchError::Start` diagnostics (step + decimal and hex OS error) to
+/// stderr while leaving stdout empty and returning exit status `252`.
+#[test]
+fn probe_shim_logs_start_error_diagnostic_to_stderr_when_program_is_missing() {
+    let plugin = Plugin::new();
+    let launch = Launch {
+        policy: plugin.policy.clone(),
+        program: plugin.layout.bundle.join("does-not-exist"),
+        args: Vec::new(),
+        folder: plugin.layout.instance.clone(),
+        proxy_relay: None,
+        proxy_loopback: None,
+        windows_broker: None,
+        reduced_confinement: false,
+    };
+
+    let output = Command::new(super::shim_probe())
+        .arg(SHIM_COMMAND)
+        .env_clear()
+        .env(LAUNCH_VARIABLE, serde_json::to_string(&launch).unwrap())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(252));
+    assert!(
+        output.stdout.is_empty(),
+        "launcher must never write stdout: {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("execve failed"),
+        "expected step context in probe stderr: {stderr:?}"
+    );
+    assert!(
+        stderr.contains("os_error=2, 0x00000002"),
+        "expected decimal+hex ENOENT in probe stderr: {stderr:?}"
     );
 }

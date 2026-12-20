@@ -13,7 +13,7 @@ use super::{
     JOB_MSG_END_OF_JOB_TIME, JOB_MSG_END_OF_PROCESS_TIME, JOB_MSG_JOB_MEMORY_LIMIT,
     JOB_MSG_PROCESS_MEMORY_LIMIT, WindowsEnvBaseline, WindowsProbeTable, build_windows_env_block,
     check_network_level, check_probes, classify_job_notification, committed_probes,
-    cpu_time_to_100ns, format_lp_desktop, format_start_error_line, rules,
+    cpu_time_to_100ns, format_lp_desktop, rules,
 };
 use crate::deny_list::{self, Host};
 use crate::probes::{Errno, Mismatch, Outcome};
@@ -388,7 +388,13 @@ fn windows_env_block_rejects_invalid_policy_entries(#[case] key: &str, #[case] v
     let baseline = sample_windows_baseline();
     let err = build_windows_env_block(&[(key, value)], &baseline).unwrap_err();
     assert!(
-        matches!(err, ConfineError::Start(ref io_err) if io_err.kind() == std::io::ErrorKind::InvalidInput),
+        matches!(
+            err,
+            ConfineError::Start {
+                step: "build_windows_env_block",
+                ref source,
+            } if source.kind() == std::io::ErrorKind::InvalidInput
+        ),
         "expected InvalidInput Start error for ({key:?}, {value:?}), got {err:?}"
     );
 }
@@ -399,7 +405,13 @@ fn windows_env_block_rejects_nul_in_baseline_value() {
     baseline.temp_dir = "C:\\Temp\0bad".to_owned();
     let err = build_windows_env_block(&[], &baseline).unwrap_err();
     assert!(
-        matches!(err, ConfineError::Start(ref io_err) if io_err.kind() == std::io::ErrorKind::InvalidInput),
+        matches!(
+            err,
+            ConfineError::Start {
+                step: "build_windows_env_block",
+                ref source,
+            } if source.kind() == std::io::ErrorKind::InvalidInput
+        ),
         "expected InvalidInput Start error, got {err:?}"
     );
 }
@@ -430,36 +442,9 @@ fn windows_system_drive_extracts_drive_prefix_or_defaults_to_c(
 #[case::missing_winsta(None, "goodfetch_desk_1_2", "goodfetch_desk_1_2")]
 #[case::empty_winsta(Some(""), "goodfetch_desk_1_2", "goodfetch_desk_1_2")]
 fn format_lp_desktop_qualifies_window_station_when_present(
-    #[case] winsta: Option<&str>,
-    #[case] desk: &str,
+    #[case] window_station: Option<&str>,
+    #[case] desktop: &str,
     #[case] expected: &str,
 ) {
-    assert_eq!(format_lp_desktop(winsta, desk), expected);
-}
-
-#[test]
-fn format_start_error_line_includes_context_os_code_and_trailing_newline() {
-    let os_err = std::io::Error::from_raw_os_error(5);
-    let line = format_start_error_line("CreateProcessW", &os_err);
-    assert!(line.ends_with('\n'), "expected trailing newline: {line:?}");
-    assert_eq!(line.lines().count(), 1, "expected single line: {line:?}");
-    assert!(line.contains("CreateProcessW"), "missing ctx: {line:?}");
-    assert!(
-        line.contains("os_error=5"),
-        "missing decimal code: {line:?}"
-    );
-    assert!(line.contains("0x00000005"), "missing hex code: {line:?}");
-
-    let custom_err = std::io::Error::new(
-        std::io::ErrorKind::InvalidInput,
-        "environment entry contains NUL",
-    );
-    let custom_line = format_start_error_line("build_windows_env_block", &custom_err);
-    assert!(
-        custom_line.ends_with('\n'),
-        "expected trailing newline: {custom_line:?}"
-    );
-    assert_eq!(custom_line.lines().count(), 1);
-    assert!(custom_line.contains("build_windows_env_block"));
-    assert!(custom_line.contains("environment entry contains NUL"));
+    assert_eq!(format_lp_desktop(window_station, desktop), expected);
 }

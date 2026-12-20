@@ -287,8 +287,12 @@ pub enum ConfineError {
     #[error("cannot set the Plugin's Job Object limits: {0}")]
     Limits(io::Error),
     /// Starting the confined executable failed.
-    #[error("cannot start the confined Plugin: {0}")]
-    Start(io::Error),
+    #[error("cannot start the confined Plugin ({step}): {source}")]
+    Start {
+        step: &'static str,
+        #[source]
+        source: io::Error,
+    },
     /// A Job Object or handle-count limit ended the confined Plugin.
     #[error("the confined Plugin exceeded its `{0:?}` Job Object limit")]
     LimitExceeded(PluginResourceLimit),
@@ -328,16 +332,22 @@ impl WindowsEnvBaseline {
 
 fn validate_windows_env_entry(key: &str, value: &str) -> Result<(), ConfineError> {
     if key.is_empty() || key.contains('=') {
-        return Err(ConfineError::Start(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "environment variable name is empty or contains `=`",
-        )));
+        return Err(ConfineError::Start {
+            step: "build_windows_env_block",
+            source: io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "environment variable name is empty or contains `=`",
+            ),
+        });
     }
     if key.contains('\0') || value.contains('\0') {
-        return Err(ConfineError::Start(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "environment entry contains NUL",
-        )));
+        return Err(ConfineError::Start {
+            step: "build_windows_env_block",
+            source: io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "environment entry contains NUL",
+            ),
+        });
     }
     Ok(())
 }
@@ -384,9 +394,6 @@ pub fn build_windows_env_block(
         block.extend(value.encode_utf16());
         block.push(0);
     }
-    if block.is_empty() {
-        block.push(0);
-    }
     block.push(0);
     Ok(block)
 }
@@ -394,23 +401,10 @@ pub fn build_windows_env_block(
 /// Formats `STARTUPINFOW::lpDesktop` as `<window_station>\<desktop>` when a
 /// non-empty window station name is known, or `<desktop>` alone otherwise.
 #[must_use]
-pub fn format_lp_desktop(winsta: Option<&str>, desk: &str) -> String {
-    match winsta.filter(|name| !name.is_empty()) {
-        Some(station) => format!(r"{station}\{desk}"),
-        None => desk.to_owned(),
-    }
-}
-
-/// Formats one diagnostic line written to stderr when starting a confined
-/// Windows child fails (`ConfineError::Start`, launcher exit 252).
-#[must_use]
-pub fn format_start_error_line(ctx: &str, err: &io::Error) -> String {
-    match err.raw_os_error() {
-        Some(code) => format!(
-            "goodfetch-confinement[windows]: {ctx} failed (os_error={code}, 0x{:08x}): {err}\n",
-            code.cast_unsigned()
-        ),
-        None => format!("goodfetch-confinement[windows]: {ctx} failed: {err}\n"),
+pub fn format_lp_desktop(window_station: Option<&str>, desktop: &str) -> String {
+    match window_station.filter(|name| !name.is_empty()) {
+        Some(station) => format!(r"{station}\{desktop}"),
+        None => desktop.to_owned(),
     }
 }
 

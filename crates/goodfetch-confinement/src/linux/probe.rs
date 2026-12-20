@@ -55,6 +55,12 @@ pub enum Probe {
     /// an unprivileged process may only where `to` is not past its hard
     /// limit: the oracle for the limits its launcher set.
     Raise { resource: Resource, to: u64 },
+    /// Verify the launcher's `RLIMIT_CPU` ceiling-offset contract for `budget`
+    /// seconds inside the same confined process: checks
+    /// `budget <= soft <= budget + ceil(consumed_cpu)`, `hard == soft + 1`,
+    /// raising to `(hard, hard)` succeeds, and returns the outcome of raising
+    /// to `(hard + 1, hard + 1)` (expected `EPERM`).
+    CpuLimit { budget: u64 },
     /// Verify every capability (effective, permitted, inheritable) is zero and
     /// `PR_GET_NO_NEW_PRIVS` is 1: returns `Outcome::Ok` when dropped and set,
     /// `Outcome::Exit(1)` when any capability bit remains set, or

@@ -3283,6 +3283,21 @@ fn loan_tab_close_failures_are_recorded_without_skipping_remaining_loan_tabs() {
         domains: None,
         exclusive: Some(false),
     };
+    // Provision an isolated file-backed run-state key so linked in-process
+    // engines on macOS never touch the runner's login keychain (`cdhash` ACL
+    // `-25308`). Explicitly configuring `run_state.key_reference` requires
+    // the secret to exist before `run.start` (`runs.rs`).
+    let run_state_key = secrecy::SecretString::from(data_encoding::BASE64.encode(&[0x42_u8; 32]));
+    goodfetch_engine::secrets::write_secret_file(
+        &env.home().join(goodfetch_protocol::home::SECRET_FILES),
+        "run-state-key",
+        &run_state_key,
+    )
+    .unwrap();
+    env.append_user_configuration(&format!(
+        "run_state.key_reference = \"{}\"\n",
+        goodfetch_protocol::secrets::KEY_REFERENCE_IN_FILE,
+    ));
     let (run_id, error_tab, false_tab, ok_tab, loan_url, loan_auth) =
         real_time_runtime().block_on(async {
             let foxhound = Foxhound::connect(super::options(&env)).await.unwrap();
@@ -4921,6 +4936,17 @@ async fn probe_running_browser_loan_tab(
 fn running_browser_sequential_and_concurrent_sessions_route_loan_tabs_to_owning_session() {
     let env = TestEnv::new();
     let mut fixture = DebuggedProvingBrowser::start(&env);
+    let run_state_key = secrecy::SecretString::from(data_encoding::BASE64.encode(&[0x42_u8; 32]));
+    goodfetch_engine::secrets::write_secret_file(
+        &env.home().join(goodfetch_protocol::home::SECRET_FILES),
+        "run-state-key",
+        &run_state_key,
+    )
+    .unwrap();
+    env.append_user_configuration(&format!(
+        "run_state.key_reference = \"{}\"\n",
+        goodfetch_protocol::secrets::KEY_REFERENCE_IN_FILE,
+    ));
     let source = fixture.running_browser_source();
     let in_scope_s2 = fixture.site.url("access.test", "/corpus/article?rb=2");
     let off_scope_s2 = fixture.site.url("1.access-policy.test", "/catalog/10");

@@ -18,9 +18,9 @@
     reason = "synchronous integration test laying out Plugin bundles, reading Run traces and running Product CLIs"
 )]
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use goodfetch_conformance::{
     PluginSuite, PluginTarget, ProvingGround as ConformanceProvingGround, run_plugin_suite,
@@ -41,7 +41,7 @@ use serde_json::{Value, json};
 use crate::code_free::crawl_read;
 use crate::fetch_tiers::settings;
 use crate::frontier::crawl_declaring;
-use crate::{FOXHOUND, attached, run_file};
+use crate::{FOXHOUND, attached, attached_with, run_file};
 
 /// The Proving ground's seed for Sink Plugin tests.
 const SEED: u64 = 1129;
@@ -400,6 +400,73 @@ fn direct_sink_plugin_first_party_runs_by_default_and_third_party_requires_appro
         "{refused}"
     );
 
+    #[cfg(windows)]
+    if goodfetch_engine::sandbox_probe::SandboxProbe::for_this_host(env.env_os())
+        .plugin_confinement(goodfetch_protocol::plugin::NetworkLevel::Direct)
+        .is_err()
+    {
+        // ADR 0033 intentionally refuses `direct` Plugins on Windows without
+        // the elevated WFP filter broker. Verify that both first-party default
+        // and Operator-policy-approved third-party `direct` Sinks pass the
+        // permission check and hit `confinement_unavailable`.
+        let first_party = engine.call(
+            "direct-first-party-unconfined",
+            "crawl.start",
+            &json!({
+                "run_id": "sink-direct-first-party",
+                "seeds": [{ "url": page_url, "label": "catalog" }],
+                "labels": { "catalog": {} },
+                "settings": direct_sink_crawl_settings(&proving_ground, "first-party-sink"),
+            }),
+            &mut |_| None,
+        );
+        assert_eq!(
+            first_party["error"]["data"]["code"],
+            json!("confinement_unavailable"),
+            "{first_party}"
+        );
+        assert!(
+            first_party["error"]["data"]["fix"]
+                .as_str()
+                .is_some_and(|fix| fix.contains("goodfetch plugins setup")),
+            "{first_party}"
+        );
+
+        let policy = HomeLayout::of(env.home()).operator_policy();
+        let written = fs::read_to_string(&policy).unwrap();
+        fs::write(
+            &policy,
+            format!("{written}\n[settings.plugins.third-party-sink.approved]\ndirect = true\n"),
+        )
+        .unwrap();
+        drop(engine);
+
+        let mut approved_engine = attached(&env);
+        let third_party = approved_engine.call(
+            "direct-third-party-unconfined",
+            "crawl.start",
+            &json!({
+                "run_id": "sink-direct-third-party-ok",
+                "seeds": [{ "url": page_url, "label": "catalog" }],
+                "labels": { "catalog": {} },
+                "settings": direct_sink_crawl_settings(&proving_ground, "third-party-sink"),
+            }),
+            &mut |_| None,
+        );
+        assert_eq!(
+            third_party["error"]["data"]["code"],
+            json!("confinement_unavailable"),
+            "{third_party}"
+        );
+        assert!(
+            third_party["error"]["data"]["fix"]
+                .as_str()
+                .is_some_and(|fix| fix.contains("goodfetch plugins setup")),
+            "{third_party}"
+        );
+        return;
+    }
+
     // 2. First-party `direct` Sink Plugin runs by default with no Operator approval.
     assert_direct_crawl_finishes(
         &mut engine,
@@ -472,7 +539,7 @@ fn hung_sink_deliver_times_out_under_timeout_sink_write() {
         },
     );
 
-    let mut engine = attached(&env);
+    let mut engine = attached_with(&env, Some(Duration::from_secs(30)), |_| {});
     let index = proving_ground.start_url(MARKDOWN_TASK).unwrap();
     let (started, records) = crawl_read(
         &mut engine,
@@ -484,7 +551,7 @@ fn hung_sink_deliver_times_out_under_timeout_sink_write() {
         &json!({ "formats": { "markdown": true }, "follow": "none" }),
         &json!({
             "fetch": { "tier": "http" },
-            "timeout": { "sink_write": 1_000 },
+            "timeout": { "sink_write": 5_000 },
             "sinks": { "hung-sink": { "datasets": ["pages"] } },
         }),
     );
@@ -519,7 +586,7 @@ fn sink_conformance_suite_passes_and_collie_refuses_foxhound_plugin_kinds() {
         manifest: PluginManifest::read(&manifest_bytes).unwrap(),
         executable: sink_bundle.join("plugin"),
         arguments: Vec::new(),
-        environment: BTreeMap::new(),
+        environment: env.env().clone(),
         folder: sink_bundle.clone(),
     };
     let doc = run_plugin_suite(&PluginSuite::sink(), &target, &conformance_pg).unwrap();

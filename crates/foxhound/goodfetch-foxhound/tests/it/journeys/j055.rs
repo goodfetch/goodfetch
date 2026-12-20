@@ -846,13 +846,13 @@ fn exercise_refusals_and_tls_endpoint_table(
     let ops_token = provision_ops_token(&tls_env, &mut canaries);
     tls_env.user_configuration(&format!(
         "daemon.idle_timeout = 60000\n\
-         daemon.tls.cert_file = \"{}\"\n\
-         daemon.tls.key_file = \"{}\"\n\
+         daemon.tls.cert_file = {}\n\
+         daemon.tls.key_file = {}\n\
          http_listener.enabled = true\n\
          http_listener.port = 0\n\
          egress.private_ranges = [\"site.test\", \"127.0.0.1\"]\n",
-        cert_file.display(),
-        key_file.display(),
+        toml::Value::String(cert_file.display().to_string()),
+        toml::Value::String(key_file.display().to_string()),
     ));
     let _stops_tls = StopsHome(tls_env.home().to_path_buf());
     json_of(&tls_env, &["daemon", "start", "--json"], &[]);

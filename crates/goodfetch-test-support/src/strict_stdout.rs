@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use crate::process::Process;
 
 /// How long [`StrictStdout`] waits for each line.
-pub const MESSAGE_DEADLINE: Duration = Duration::from_secs(10);
+pub const MESSAGE_DEADLINE: Duration = Duration::from_secs(30);
 
 /// How long a failure waits for more of the child's stderr, once nothing
 /// new has come, before showing what it has.

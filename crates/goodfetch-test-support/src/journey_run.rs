@@ -1111,7 +1111,7 @@ impl<D> Finished<D> {
         &self.failures
     }
 
-    /// Fails the test, with a [`VariantNotProved`], unless the document
+    /// Fails the test, formatted from [`VariantNotProved`], unless the document
     /// states `proved` and the run recorded no failure.
     pub fn assert_proved(&self) {
         if self.outcome.as_deref() == Some("proved") && self.failures.is_empty() {
@@ -1123,14 +1123,7 @@ impl<D> Finished<D> {
             failures: self.failures.clone(),
             document: self.path.clone(),
         };
-        #[expect(
-            clippy::print_stderr,
-            reason = "a typed panic payload prints nothing, so the failure is listed first, as TestEnv's teardown does"
-        )]
-        {
-            eprintln!("{not_proved}");
-        }
-        std::panic::panic_any(not_proved);
+        panic!("{not_proved}");
     }
 }
 
@@ -1205,14 +1198,7 @@ impl Drop for Guard {
         let unfinished = UnfinishedJourneyRun {
             variant: self.variant.clone(),
         };
-        #[expect(
-            clippy::print_stderr,
-            reason = "a typed panic payload prints nothing, so the failure is listed first, as TestEnv's teardown does"
-        )]
-        {
-            eprintln!("{unfinished}");
-        }
-        std::panic::panic_any(unfinished);
+        panic!("{unfinished}");
     }
 }
 

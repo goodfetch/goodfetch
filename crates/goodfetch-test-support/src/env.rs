@@ -683,26 +683,29 @@ impl Drop for TestEnv {
         let dumps = CrashDumps { dumps };
         #[expect(
             clippy::print_stderr,
-            reason = "a failed test lists its kept folder and the failure's reasons, since a typed panic payload prints none (ADRs 0062 and 0069)"
+            reason = "a failed test lists its kept folder and any teardown failures that occur while already unwinding (ADRs 0062 and 0069)"
         )]
         {
             if let Some(kept) = kept {
                 eprintln!("goodfetch-test-folder-kept={}", kept.display());
             }
-            if !alive.programs.is_empty() {
-                eprintln!("{alive}");
+            if panicking {
+                if !alive.programs.is_empty() {
+                    eprintln!("{alive}");
+                }
+                if !dumps.dumps.is_empty() {
+                    eprintln!("{dumps}");
+                }
+                return;
             }
-            if !dumps.dumps.is_empty() {
-                eprintln!("{dumps}");
-            }
-        }
-        if panicking {
-            return;
         }
         if alive.programs.is_empty() {
-            std::panic::panic_any(dumps);
+            panic!("{dumps}");
         }
-        std::panic::panic_any(alive);
+        if dumps.dumps.is_empty() {
+            panic!("{alive}");
+        }
+        panic!("{alive}\n{dumps}");
     }
 }
 

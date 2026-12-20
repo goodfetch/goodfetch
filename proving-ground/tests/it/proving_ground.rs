@@ -3,9 +3,14 @@
 //! the reported address, as the `resolve` setting does (ADR 0059). The client
 //! follows no redirect and keeps no cookie, so a test sees each one.
 
-use std::io::{BufRead as _, BufReader};
+use std::io::{BufRead as _, BufReader, Read as _};
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Maximum stderr bytes retained from `serve` for startup failure diagnostics
+/// while continuing to drain the pipe to EOF so the child never blocks.
+const STDERR_CAPTURE_LIMIT: usize = 64 * 1024;
 
 use goodfetch_test_support::{
     LOOPBACK_PORT_0, Observations, ROUTES, ServeLine, UNSHAPED, serve_arguments,
@@ -91,6 +96,7 @@ pub(crate) struct ProvingGround {
     child: Child,
     /// Kept open so a later write to stdout never fails.
     _stdout: BufReader<ChildStdout>,
+    stderr_drain: Option<JoinHandle<Vec<u8>>>,
     line: String,
     address: String,
     agent: ureq::Agent,
@@ -176,19 +182,51 @@ impl ProvingGround {
             .envs(variables.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::piped())
             .spawn()
             .expect("the Proving ground starts");
+        let mut stderr = child.stderr.take().expect("stderr is piped");
+        let stderr_drain = std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            loop {
+                match stderr.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => {
+                        let remaining = STDERR_CAPTURE_LIMIT.saturating_sub(captured.len());
+                        if remaining > 0 {
+                            captured.extend_from_slice(&buffer[..read.min(remaining)]);
+                        }
+                    }
+                }
+            }
+            captured
+        });
         let mut stdout = BufReader::new(child.stdout.take().expect("stdout is piped"));
         let mut line = String::new();
         stdout.read_line(&mut line).expect("stdout is readable");
-        assert!(line.ends_with('\n'), "serve printed no line: {line:?}");
-        let address = serde_json::from_str::<ServeLine>(&line)
-            .unwrap_or_else(|error| {
-                panic!("the line is not the described serve line ({error}): {line}")
-            })
-            .address
-            .to_string();
+        if !line.ends_with('\n') {
+            let status = child.wait().ok();
+            let stderr_text = stderr_drain
+                .join()
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                .unwrap_or_default();
+            panic!("serve printed no line ({line:?}, exit: {status:?}); stderr:\n{stderr_text}");
+        }
+        let address = match serde_json::from_str::<ServeLine>(&line) {
+            Ok(served) => served.address.to_string(),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let stderr_text = stderr_drain
+                    .join()
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                    .unwrap_or_default();
+                panic!(
+                    "the line is not the described serve line ({error}): {line}; stderr:\n{stderr_text}"
+                );
+            }
+        };
         let agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .max_redirects(0)
@@ -197,6 +235,7 @@ impl ProvingGround {
         Self {
             child,
             _stdout: stdout,
+            stderr_drain: Some(stderr_drain),
             line,
             address,
             agent,
@@ -589,5 +628,30 @@ impl Drop for ProvingGround {
         // The process may already have exited; either way it is reaped.
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(drain) = self.stderr_drain.take() {
+            let _ = drain.join();
+        }
     }
+}
+
+#[test]
+fn start_with_env_reports_stderr_when_serve_exits_without_printing_a_line() {
+    let args = vec![
+        "serve".to_owned(),
+        "--unknown-flag-for-stderr-test".to_owned(),
+    ];
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = ProvingGround::start_with(&args);
+    }))
+    .unwrap_err();
+    let message = failure
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| failure.downcast_ref::<&str>().copied())
+        .expect("panic message is a string");
+    assert!(
+        message.contains("serve printed no line")
+            && message.contains("--unknown-flag-for-stderr-test"),
+        "expected serve stderr in panic message, got: {message}"
+    );
 }

@@ -271,3 +271,12 @@ fn a_child_that_writes_nothing_is_quiet_and_a_line_written_meanwhile_is_kept_for
         )
     );
 }
+
+#[test]
+fn default_message_deadline_allows_slow_ci_browser_and_otlp_startups() {
+    assert!(
+        super::MESSAGE_DEADLINE >= Duration::from_secs(30),
+        "MESSAGE_DEADLINE {:?} is too tight for active browser/OTLP startup under CI load",
+        super::MESSAGE_DEADLINE
+    );
+}

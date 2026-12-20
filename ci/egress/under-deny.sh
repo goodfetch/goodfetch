@@ -134,28 +134,9 @@ EOF
     exit "$rc"
     ;;
   windows)
-    # Git for Windows' `Git\bin\bash.exe` wrapper (`git-wrapper.c`) prepends
-    # `<Git>\usr\bin` ahead of `GITHUB_PATH` on every `shell: bash` step.
-    # Re-prepend MSVC `Hostx64/x64` ahead of `/usr/bin` before execing tests so
-    # `rustc` (including inside `TestEnv`) resolves Microsoft's `link.exe`.
-    msvc_bin="${GOODFETCH_MSVC_BIN_DIR:-}"
-    if [[ -z "$msvc_bin" && -n "${VCToolsInstallDir:-}" ]]; then
-      vc_tools="${VCToolsInstallDir%\\}"
-      vc_tools="${vc_tools%/}"
-      msvc_bin="${vc_tools}\\bin\\Hostx64\\x64"
-    fi
-    if [[ -n "$msvc_bin" ]]; then
-      if command -v cygpath >/dev/null 2>&1; then
-        msvc_bin=$(cygpath -u "$msvc_bin")
-      fi
-      msvc_bin="${msvc_bin%/}"
-      if [[ -x "$msvc_bin/link.exe" ]]; then
-        case "$PATH:" in
-          "$msvc_bin:"*) ;;
-          *) export PATH="$msvc_bin:$PATH" ;;
-        esac
-      fi
-    fi
+    # shellcheck source=ci/host/msvc-path.sh
+    source "$here/../host/msvc-path.sh"
+    ensure_windows_msvc_path
     exec "$@"
     ;;
   vm)

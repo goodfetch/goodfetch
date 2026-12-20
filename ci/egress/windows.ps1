@@ -181,7 +181,7 @@ function Write-BlockedProcessDiagnostics {
     if (-not (Test-Path -LiteralPath $startFile)) { return }
     try {
         $since = [DateTime]::Parse((Get-Content -LiteralPath $startFile -Raw).Trim()).ToLocalTime()
-        $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 5157; StartTime = $since } -ErrorAction SilentlyContinue)
+        $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 5157; StartTime = $since } -Oldest -ErrorAction SilentlyContinue)
         if ($events.Count -eq 0) { return }
         $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
         Write-Warning "Windows WFP blocked-connection diagnostics (Security Event 5157, $($events.Count) events):"

@@ -88,15 +88,19 @@ runs:
         Add-Content -Path $env:GITHUB_PATH -Value $nasmDir
         & $nasm.Source -v
 
-    # Export MSVC toolchain variables (`VCINSTALLDIR`, `VCToolsInstallDir`,
-    # `VSINSTALLDIR`, `WindowsSdkDir`, `LIB`, `INCLUDE`, `GOODFETCH_MSVC_BIN_DIR`)
+    # Export allowlisted MSVC toolchain variables (`VCToolsInstallDir`,
+    # `VSINSTALLDIR`, `WindowsSdkDir`, `LIB`, `INCLUDE`,
+    # `GOODFETCH_MSVC_BIN_DIR`, `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER`)
     # and prepend MSVC `Hostx64\x64` on `GITHUB_PATH` (for `pwsh` steps).
-    # Because Git for Windows' `Git\bin\bash.exe` wrapper (`git-wrapper.c`)
-    # prepends `<Git>\usr\bin` ahead of `GITHUB_PATH` on every `shell: bash`
-    # step, `ci/egress/under-deny.sh` and `ci/release/cell.sh` also prepend
-    # `GOODFETCH_MSVC_BIN_DIR` inside bash so `rustc` (including inside
-    # `TestEnv`'s scrubbed environment) always resolves Microsoft's `link.exe`
-    # rather than GNU coreutils `/usr/bin/link.exe`.
+    # `VCINSTALLDIR` is intentionally omitted: `rustc`'s `find-msvc-tools`
+    # inspects `VCINSTALLDIR` before COM/`vswhere` and would scan `PATH` into
+    # Git Bash's `/usr/bin/link.exe` on `shell: bash` steps outside
+    # `cell.sh`/`under-deny.sh`. Setting
+    # `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER` pins MSVC's `link.exe`
+    # directly across `pwsh`, `bash`, and `just` steps while keeping
+    # COM/`vswhere` working for any unconfigured target; `ci/host/msvc-path.sh`
+    # (sourced by `ci/egress/under-deny.sh` and `ci/release/cell.sh`) also
+    # prepends `GOODFETCH_MSVC_BIN_DIR` ahead of Git Bash `/usr/bin` and `/bin`.
     - name: Configure MSVC toolchain environment
       if: runner.os == 'Windows'
       shell: pwsh
@@ -132,7 +136,6 @@ runs:
           }
         }
         $exportNames = @(
-          'VCINSTALLDIR',
           'VCToolsInstallDir',
           'VSINSTALLDIR',
           'WindowsSdkDir',
@@ -168,6 +171,7 @@ runs:
         }
         $msvcBinNorm = $msvcBin.TrimEnd('\')
         Add-Content -Path $env:GITHUB_ENV -Value "GOODFETCH_MSVC_BIN_DIR=$msvcBinNorm"
+        Add-Content -Path $env:GITHUB_ENV -Value "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$msvcLink"
         $added = [System.Collections.Generic.List[string]]::new()
         $seenAdded = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
         foreach ($entry in ($vcEnv['Path'] -split ';')) {

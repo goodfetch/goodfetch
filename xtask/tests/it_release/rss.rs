@@ -574,15 +574,35 @@ fn probe_allocation(bytes: u64) -> Outcome {
     probe_linux_tree(bytes, None)
 }
 
-/// A child that holds `bytes` of memory, touched, before it exits: `dd`
-/// reads one block of that size from `/dev/zero`.
+/// Non-Linux Unix (macOS): compiles and runs a native child that fills `bytes`
+/// with incompressible `SplitMix64` bytes (preventing macOS's VM compressor from
+/// shrinking `ri_phys_footprint` on zero/uniform pages) and holds it live past
+/// multiple 5 ms sampler ticks before exiting.
 #[cfg(all(unix, not(target_os = "linux")))]
-fn allocating(bytes: u64) -> Vec<String> {
-    ["dd", "if=/dev/zero", "of=/dev/null", "count=1"]
-        .into_iter()
-        .map(str::to_owned)
-        .chain([format!("bs={bytes}")])
-        .collect()
+fn probe_allocation(bytes: u64) -> Outcome {
+    let workspace = Workspace::from_fixture("empty");
+    workspace.write(
+        "incompressible_allocation.rs",
+        include_bytes!("rss/incompressible_allocation.rs"),
+    );
+    let built = workspace
+        .command("rustc")
+        .args([
+            "--edition=2024",
+            "-O",
+            "-Dwarnings",
+            "incompressible_allocation.rs",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let executable = workspace.path().join("incompressible_allocation");
+    let size = bytes.to_string();
+    workspace.xtask(&["rss", "probe", "--", executable.to_str().unwrap(), &size])
 }
 
 /// A child that holds `bytes` of memory, touched, before it exits: a
@@ -599,7 +619,7 @@ fn allocating(bytes: u64) -> Vec<String> {
     ]
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
 fn probe_allocation(bytes: u64) -> Outcome {
     let workspace = Workspace::from_fixture("empty");
     let command = allocating(bytes);

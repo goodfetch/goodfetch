@@ -7,13 +7,13 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use rstest::rstest;
 
 use crate::common::github::{GitHub, Request};
-use crate::common::workspace::{Outcome, Workspace, finding, node_bin, repo_root};
+use crate::common::workspace::{Outcome, Workspace, finding, repo_root};
 use crate::release_assets::product_files;
 
 /// The Node platforms each Product's npm platform packages are named
@@ -1145,14 +1145,21 @@ impl Verdaccio {
     fn start_on(mut pick: impl FnMut() -> u16) -> Self {
         /// How many times a start is tried, each on a port picked again.
         const STARTS: usize = 3;
-        let binary = repo_root()
+        // Launch Verdaccio directly via `node` rather than `.bin/verdaccio.cmd`
+        // so `self.child` is the `node` process itself (not a `cmd.exe` shim
+        // whose kill would leave `node.exe` alive and leaking handles on
+        // Windows under cargo-nextest).
+        let cli = repo_root()
             .join("test-support")
             .join("typescript")
-            .join(node_bin("verdaccio"));
+            .join("node_modules")
+            .join("verdaccio")
+            .join("bin")
+            .join("verdaccio");
         assert!(
-            binary.exists(),
+            cli.is_file(),
             "{} is missing: run `pnpm install` at the repository's root",
-            binary.display()
+            cli.display()
         );
         let folder = tempfile::tempdir().unwrap();
         let config = folder.path().join("config.yaml");
@@ -1170,11 +1177,13 @@ impl Verdaccio {
             tries += 1;
             let port = pick();
             let output = std::fs::File::create(&log).unwrap();
-            let mut child = Command::new(&binary)
+            let mut child = Command::new("node")
+                .arg(&cli)
                 .arg("--config")
                 .arg(&config)
                 .arg("--listen")
                 .arg(format!("127.0.0.1:{port}"))
+                .stdin(Stdio::null())
                 .stdout(output.try_clone().unwrap())
                 .stderr(output)
                 .spawn()
@@ -1207,8 +1216,7 @@ impl Verdaccio {
                 std::thread::sleep(Duration::from_millis(100));
             };
             if exited.is_none() {
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate_child(&mut child);
             }
             let written = std::fs::read_to_string(&log).unwrap_or_default();
             assert!(
@@ -1253,10 +1261,23 @@ fn free_port() -> u16 {
         .port()
 }
 
+fn terminate_child(child: &mut Child) {
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &child.id().to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 impl Drop for Verdaccio {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        terminate_child(&mut self.child);
     }
 }
 

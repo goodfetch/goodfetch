@@ -309,10 +309,15 @@ fn a_model_tracing_a_path_that_does_not_exist_fails_the_selection() {
 struct SimulationJustFixture {
     _dir: tempfile::TempDir,
     root: std::path::PathBuf,
+    bash_exe: std::path::PathBuf,
     fake_xtask: std::path::PathBuf,
     fake_nextest: std::path::PathBuf,
     xtask_calls: std::path::PathBuf,
     nextest_calls: std::path::PathBuf,
+}
+
+fn bash_path(path: &std::path::Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
 }
 
 fn setup_simulation_just_workspace() -> SimulationJustFixture {
@@ -320,6 +325,7 @@ fn setup_simulation_just_workspace() -> SimulationJustFixture {
         .parent()
         .expect("workspace root");
     let formal_just = repo_root.join("ci/just/formal.just");
+    let bash_exe = crate::bash_executable();
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_path_buf();
@@ -336,13 +342,14 @@ fn setup_simulation_just_workspace() -> SimulationJustFixture {
     std::fs::write(
         root.join("justfile"),
         format!(
-            "set shell := [\"bash\", \"-euo\", \"pipefail\", \"-c\"]\n\
+            "set shell := [\"{}\", \"-euo\", \"pipefail\", \"-c\"]\n\
              test_profile := \"test\"\n\
              xtask_bin := \"\"\n\
              _xtask := if xtask_bin != \"\" {{ quote(xtask_bin) }} else {{ \"cargo run --quiet --bin xtask --\" }}\n\
              _just_xtask := if xtask_bin != \"\" {{ \"xtask_bin=\" + quote(xtask_bin) }} else {{ \"\" }}\n\
              import '{}'\n",
-            formal_just.display()
+            bash_path(&bash_exe),
+            bash_path(&formal_just)
         ),
     )
     .unwrap();
@@ -360,7 +367,7 @@ fn setup_simulation_just_workspace() -> SimulationJustFixture {
         &fake_xtask,
         format!(
             "#!/usr/bin/env bash\nset -euo pipefail\nprintf '%s\\n' \"$*\" >> '{}'\n",
-            xtask_calls.display()
+            bash_path(&xtask_calls)
         ),
     )
     .unwrap();
@@ -368,16 +375,13 @@ fn setup_simulation_just_workspace() -> SimulationJustFixture {
     let fake_cargo = root.join("bin/cargo");
     std::fs::write(
         &fake_cargo,
-        format!(
-            "#!/usr/bin/env bash\n\
-             set -euo pipefail\n\
-             case \"${{1:-}}\" in\n\
-               metadata) printf '{{\"packages\":[{{\"name\":\"fake-sim\",\"manifest_path\":\"{root}/crates/fake-sim/Cargo.toml\"}}]}}\\n' ;;\n\
-               nextest) printf '{{}}\\n' ;;\n\
-               *) echo \"unexpected cargo invocation: $*\" >&2; exit 99 ;;\n\
-             esac\n",
-            root = root.display()
-        ),
+        "#!/usr/bin/env bash\n\
+         set -euo pipefail\n\
+         case \"${1:-}\" in\n\
+           metadata) jq -nc --arg manifest \"$PWD/crates/fake-sim/Cargo.toml\" '{\"packages\":[{\"name\":\"fake-sim\",\"manifest_path\":$manifest}]}' ;;\n\
+           nextest) printf '{}\\n' ;;\n\
+           *) echo \"unexpected cargo invocation: $*\" >&2; exit 99 ;;\n\
+         esac\n",
     )
     .unwrap();
 
@@ -402,7 +406,7 @@ fn setup_simulation_just_workspace() -> SimulationJustFixture {
              mkdir -p \"$GOODFETCH_MODEL_TRACES/sample\"\n\
              printf '{{\"seed\":%s}}\\n' \"$GOODFETCH_TEST_SEED\" > \"$GOODFETCH_MODEL_TRACES/sample/trace.ndjson\"\n\
              if [[ $GOODFETCH_TEST_SEED == 7 ]]; then exit 1; fi\n",
-            nextest_calls.display()
+            bash_path(&nextest_calls)
         ),
     )
     .unwrap();
@@ -418,6 +422,7 @@ fn setup_simulation_just_workspace() -> SimulationJustFixture {
     SimulationJustFixture {
         _dir: dir,
         root,
+        bash_exe,
         fake_xtask,
         fake_nextest,
         xtask_calls,
@@ -429,21 +434,28 @@ fn setup_simulation_just_workspace() -> SimulationJustFixture {
 fn formal_just_simulation_runs_parallel_seeds_in_disjoint_trace_dirs_and_uses_xtask_var() {
     let fx = setup_simulation_just_workspace();
     let root = &fx.root;
-    let path_env = format!(
-        "{}:{}",
-        root.join("bin").display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
+    let mut path_entries = vec![root.join("bin")];
+    if let Some(bash_dir) = fx
+        .bash_exe
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+    {
+        path_entries.push(bash_dir.to_path_buf());
+    }
+    if let Some(existing) = std::env::var_os("PATH") {
+        path_entries.extend(std::env::split_paths(&existing));
+    }
+    let path_env = std::env::join_paths(path_entries).unwrap();
     let out = std::process::Command::new("just")
         .current_dir(root)
         .args([
-            &format!("xtask_bin={}", fx.fake_xtask.display()),
+            &format!("xtask_bin={}", bash_path(&fx.fake_xtask)),
             "simulation",
         ])
         .env("PATH", path_env)
-        .env("GOODFETCH_REAL_CARGO_NEXTEST", &fx.fake_nextest)
+        .env("GOODFETCH_REAL_CARGO_NEXTEST", bash_path(&fx.fake_nextest))
         .env("GOODFETCH_SIMULATION_JOBS", "4")
-        .env("CARGO_TARGET_DIR", root.join("target"))
+        .env_remove("CARGO_TARGET_DIR")
         .env_remove("GOODFETCH_SWARM_T3")
         .env_remove("GOODFETCH_SWARM_BASE_SEED")
         .env_remove("GOODFETCH_TEST_QUARANTINE_FILE")

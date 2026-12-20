@@ -985,7 +985,7 @@ pub(super) fn detect_host_capacity_with_paths(
     };
     let logical_cpus = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
     let physical_memory_gib = detect_physical_memory_gib(os).unwrap_or(8);
-    let cgroup = if os == HostOs::Linux {
+    let cgroup = if os == HostOs::Linux || (cgroup_root.is_some() && proc_cgroup.is_some()) {
         let root = cgroup_root.unwrap_or_else(|| Path::new("/sys/fs/cgroup"));
         let proc_path = proc_cgroup.unwrap_or_else(|| Path::new("/proc/self/cgroup"));
         std::fs::read_to_string(proc_path)

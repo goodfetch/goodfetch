@@ -285,9 +285,140 @@ pub(crate) fn device(folder: &Path) -> Result<u64> {
         .dev())
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+#[expect(
+    unsafe_code,
+    reason = "Windows gives a volume's identifier and free space only through kernel32 Win32 APIs"
+)]
+mod windows_fs {
+    use std::path::Path;
+
+    use anyhow::{Context as _, Result, bail};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            directory_name: *const u16,
+            free_bytes_available_to_caller: *mut u64,
+            total_number_of_bytes: *mut u64,
+            total_number_of_free_bytes: *mut u64,
+        ) -> i32;
+        fn GetVolumePathNameW(
+            file_name: *const u16,
+            volume_path_name: *mut u16,
+            buffer_length: u32,
+        ) -> i32;
+        fn GetVolumeInformationW(
+            root_path_name: *const u16,
+            volume_name_buffer: *mut u16,
+            volume_name_size: u32,
+            volume_serial_number: *mut u32,
+            maximum_component_length: *mut u32,
+            file_system_flags: *mut u32,
+            file_system_name_buffer: *mut u16,
+            file_system_name_size: u32,
+        ) -> i32;
+    }
+
+    fn wide_null_path(folder: &Path) -> Result<Vec<u16>> {
+        use std::os::windows::ffi::OsStrExt as _;
+        let mut wide: Vec<u16> = folder.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            bail!("{} holds a NUL unit", folder.display());
+        }
+        wide.push(0);
+        Ok(wide)
+    }
+
+    fn fnv1a_32_ascii_lower(units: &[u16]) -> u32 {
+        let mut hash: u32 = 0x811c_9dc5;
+        for &unit in units {
+            let normalized = if (u16::from(b'A')..=u16::from(b'Z')).contains(&unit) {
+                unit + 32
+            } else {
+                unit
+            };
+            for byte in normalized.to_le_bytes() {
+                hash ^= u32::from(byte);
+                hash = hash.wrapping_mul(0x0100_0193);
+            }
+        }
+        hash
+    }
+
+    pub(super) fn device(folder: &Path) -> Result<u64> {
+        let _ =
+            std::fs::metadata(folder).with_context(|| format!("reading {}", folder.display()))?;
+        let wide = wide_null_path(folder)?;
+        let buf_len = wide.len().saturating_add(16).max(260);
+        let mut volume_root = vec![0u16; buf_len];
+        let buf_len_u32 = u32::try_from(volume_root.len())
+            .with_context(|| format!("path {} exceeds Win32 buffer limit", folder.display()))?;
+        // SAFETY: `wide` is NUL-terminated UTF-16 and `volume_root` is writable for `buf_len_u32` UTF-16 units.
+        let ok =
+            unsafe { GetVolumePathNameW(wide.as_ptr(), volume_root.as_mut_ptr(), buf_len_u32) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("resolving the volume of {}", folder.display()));
+        }
+        let mut serial: u32 = 0;
+        // SAFETY: `volume_root` is NUL-terminated UTF-16 written by `GetVolumePathNameW`,
+        // `serial` is writable, and null output buffers with size 0 are permitted by the Win32 contract.
+        let info_ok = unsafe {
+            GetVolumeInformationW(
+                volume_root.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                &raw mut serial,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if info_ok == 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("reading volume info of {}", folder.display()));
+        }
+        let nul_pos = volume_root
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(volume_root.len());
+        let root_hash = fnv1a_32_ascii_lower(&volume_root[..nul_pos]);
+        Ok((u64::from(serial) << 32) | u64::from(root_hash))
+    }
+
+    pub(super) fn free_bytes(folder: &Path) -> Result<u64> {
+        let wide = wide_null_path(folder)?;
+        let mut available: u64 = 0;
+        // SAFETY: `wide` is NUL-terminated UTF-16, `available` is a writable 8-byte aligned `u64`
+        // matching `ULARGE_INTEGER`, and optional total pointers may be null per the Win32 contract.
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &raw mut available,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("reading the free space of {}", folder.display()));
+        }
+        Ok(available)
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn device(folder: &Path) -> Result<u64> {
+    windows_fs::device(folder)
+}
+
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn device(_folder: &Path) -> Result<u64> {
-    bail!("--free-gb reads a file system's free space, which only a Unix host gives here")
+    bail!(
+        "--free-gb reads a file system's free space, which only a Unix or Windows host gives here"
+    )
 }
 
 /// The bytes free to an unprivileged user on the file system holding
@@ -314,9 +445,16 @@ pub(crate) fn free_bytes(folder: &Path) -> Result<u64> {
     Ok(wide(found.f_bavail).saturating_mul(wide(found.f_frsize)))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub(crate) fn free_bytes(folder: &Path) -> Result<u64> {
+    windows_fs::free_bytes(folder)
+}
+
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn free_bytes(_folder: &Path) -> Result<u64> {
-    bail!("--free-gb reads a file system's free space, which only a Unix host gives here")
+    bail!(
+        "--free-gb reads a file system's free space, which only a Unix or Windows host gives here"
+    )
 }
 
 /// A `statvfs` count, whose width differs by OS, as a `u64`.

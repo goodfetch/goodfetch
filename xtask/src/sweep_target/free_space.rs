@@ -463,17 +463,43 @@ fn list_profile(
     Ok(())
 }
 
+/// Opens `file` with the permissions needed to inspect metadata and update
+/// access times on every OS (including `FILE_READ_ATTRIBUTES |
+/// FILE_WRITE_ATTRIBUTES` on Windows).
+fn open_for_rearm(file: &Path) -> std::io::Result<File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+            .open(file)
+    }
+    #[cfg(not(windows))]
+    {
+        File::open(file)
+    }
+}
+
 /// Re-stats each kept fingerprint file under the profile lock and writes back
 /// its fresh access time when it still needs re-arming: the write moves the
 /// file's last change to now without rewinding any concurrent read's access
 /// time, so the next read moves the access time again.
+///
+/// On macOS APFS (without `APFS_FEATURE_STRICTATIME`), reads update `atime`
+/// strictly only when `atime < mtime` rather than `atime <= ctime`. Setting
+/// `atime` to `mtime - 1s` (leaving `mtime` untouched for Cargo freshness)
+/// arms APFS while moving `ctime` to now; if a concurrent read already
+/// advanced `atime` after our scan, re-arming is deferred so that fresh read
+/// timestamp is never rewound.
 fn rearm(fingerprint: &Fingerprint) -> Result<bool> {
     let mut rearmed_any = false;
     for (file, times) in &fingerprint.files {
         if !times.needs_rearm() {
             continue;
         }
-        let open = match File::open(file) {
+        let open = match open_for_rearm(file) {
             Ok(open) => open,
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
             Err(error) => {
@@ -487,7 +513,19 @@ fn rearm(fingerprint: &Fingerprint) -> Result<bool> {
         if !current.needs_rearm() {
             continue;
         }
-        open.set_times(FileTimes::new().set_accessed(current.accessed))
+        #[cfg(target_os = "macos")]
+        let target_atime = {
+            if current.accessed > times.accessed {
+                continue;
+            }
+            current
+                .modified
+                .checked_sub(std::time::Duration::from_secs(1))
+                .unwrap_or(SystemTime::UNIX_EPOCH)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let target_atime = current.accessed;
+        open.set_times(FileTimes::new().set_accessed(target_atime))
             .with_context(|| format!("re-arming {}", file.display()))?;
         rearmed_any = true;
     }

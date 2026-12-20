@@ -369,17 +369,18 @@ fn quick_shuffled_all_splits_single_concrete_non_rust_package() {
 #[test]
 fn stress_saved_dir_and_select_args_match_test_just() {
     let dir = tempfile::tempdir().expect("tempdir");
+    let abs_target = std::env::temp_dir().join("gf-target");
     assert_eq!(
-        resolve_stress_saved_dir(dir.path(), Some(std::ffi::OsStr::new("/var/tmp/gf-target"))),
-        PathBuf::from("/var/tmp/gf-target/stress-listings")
+        resolve_stress_saved_dir(dir.path(), Some(abs_target.as_os_str())),
+        abs_target.join("stress-listings")
     );
     assert_eq!(
         resolve_stress_saved_dir(dir.path(), Some(std::ffi::OsStr::new("custom-target"))),
-        dir.path().join("custom-target/stress-listings")
+        dir.path().join("custom-target").join("stress-listings")
     );
     assert_eq!(
         resolve_stress_saved_dir(dir.path(), None),
-        dir.path().join("target/stress-listings")
+        dir.path().join("target").join("stress-listings")
     );
 
     let earned_file = dir.path().join("head.earned");

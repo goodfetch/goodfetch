@@ -908,7 +908,7 @@ mod tests {
         let files = collect_local_junit_files(root, &[]).unwrap();
         let rels: Vec<String> = files
             .iter()
-            .map(|p| p.strip_prefix(root).unwrap().to_string_lossy().into_owned())
+            .map(|p| crate::tree::slashed(p.strip_prefix(root).unwrap()))
             .collect();
         assert_eq!(
             rels,
@@ -937,7 +937,7 @@ mod tests {
         let files = collect_local_junit_files(root, &[]).unwrap();
         let rels: Vec<String> = files
             .iter()
-            .map(|p| p.strip_prefix(root).unwrap().to_string_lossy().into_owned())
+            .map(|p| crate::tree::slashed(p.strip_prefix(root).unwrap()))
             .collect();
         assert_eq!(
             rels,
@@ -975,7 +975,7 @@ mod tests {
         let files = collect_local_junit_files(root, &[]).unwrap();
         let rels: Vec<String> = files
             .iter()
-            .map(|p| p.strip_prefix(root).unwrap().to_string_lossy().into_owned())
+            .map(|p| crate::tree::slashed(p.strip_prefix(root).unwrap()))
             .collect();
         assert_eq!(
             rels,
@@ -1031,7 +1031,7 @@ mod tests {
         let auto_files = collect_local_junit_files(root, &[]).unwrap();
         let auto_rels: Vec<String> = auto_files
             .iter()
-            .map(|p| p.strip_prefix(root).unwrap().to_string_lossy().into_owned())
+            .map(|p| crate::tree::slashed(p.strip_prefix(root).unwrap()))
             .collect();
         assert_eq!(
             auto_rels,

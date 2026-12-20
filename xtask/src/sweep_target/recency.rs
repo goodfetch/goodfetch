@@ -106,9 +106,18 @@ fn changed(metadata: &Metadata) -> Result<SystemTime> {
     Ok(SystemTime::UNIX_EPOCH + Duration::new(seconds, nanos))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn changed(metadata: &Metadata) -> Result<SystemTime> {
+    use anyhow::Context as _;
+
+    metadata
+        .modified()
+        .context("reading a file's modification time")
+}
+
+#[cfg(not(any(unix, windows)))]
 fn changed(_metadata: &Metadata) -> Result<SystemTime> {
-    anyhow::bail!("--free-gb reads a file's last change, which only a Unix host gives")
+    anyhow::bail!("--free-gb reads a file's last change, which only a Unix or Windows host gives")
 }
 
 #[cfg(test)]

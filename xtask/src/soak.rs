@@ -444,8 +444,8 @@ mod tests {
         });
         let plan = Plan::for_command(&cmd, None, &base).expect("plan builds");
         let args = plan.cargo_test_args();
-        let expected_tools = base.join("target/test-tools.json");
-        let expected_report = base.join("target/soak-collie.json");
+        let expected_tools = base.join("target").join("test-tools.json");
+        let expected_report = base.join("target").join("soak-collie.json");
         assert_eq!(plan.package, "goodfetch-collie");
         assert_eq!(plan.test_target, "it");
         assert_eq!(plan.test_name, "browser::soak::collie_browser_soak");
@@ -512,8 +512,8 @@ mod tests {
         });
 
         let unset = Plan::for_command(&cmd, None, &base).expect("unset plan builds");
-        let expected_tools = base.join("target/test-tools.json");
-        let expected_report = base.join("target/usl-report.json");
+        let expected_tools = base.join("target").join("test-tools.json");
+        let expected_report = base.join("target").join("usl-report.json");
         assert!(unset.build_test_tools);
         assert_eq!(unset.required_tools, &[Tool::Foxhound, Tool::ProvingGround]);
         assert!(unset.env_vars.contains(&(
@@ -527,7 +527,7 @@ mod tests {
 
         let preset = Plan::for_command(&cmd, Some(Path::new("custom/tools.json")), &base)
             .expect("preset plan builds");
-        let expected_custom = base.join("custom/tools.json");
+        let expected_custom = base.join("custom").join("tools.json");
         assert!(!preset.build_test_tools);
         assert_eq!(preset.test_tools_manifest, expected_custom);
         assert!(preset.env_vars.contains(&(
@@ -539,7 +539,7 @@ mod tests {
     #[test]
     fn absolute_report_path_is_preserved() {
         let base = test_base();
-        let abs_report = base.join("external/soak-abs.json");
+        let abs_report = base.join("external").join("soak-abs.json");
         let cmd = Command::Resume1m(BenchmarkArgs {
             report: Some(abs_report.clone()),
             dry_run: true,

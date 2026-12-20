@@ -504,7 +504,9 @@ pub(super) fn step_variables(variables: &str, worktree: &Path) -> String {
 /// writes the paths it gives the steps from `justfile_directory()`, the
 /// absolute path of the folder the shell is in, its links resolved.
 pub(super) fn worktree(root: &Path) -> Result<PathBuf> {
-    std::fs::canonicalize(root).with_context(|| format!("the worktree {}", root.display()))
+    std::fs::canonicalize(root)
+        .map(crate::tree::strip_verbatim_prefix)
+        .with_context(|| format!("the worktree {}", root.display()))
 }
 
 /// `line` with its value, when that is a path inside `worktree`, written
@@ -518,10 +520,10 @@ fn relative_to_worktree(line: &str, worktree: &Path) -> String {
     let Some((name, value)) = line.split_once('=') else {
         return line.to_owned();
     };
-    match Path::new(value).strip_prefix(worktree) {
-        Ok(inside) if inside.as_os_str().is_empty() => format!("{name}=<worktree>"),
-        Ok(inside) => format!("{name}=<worktree>/{}", inside.display()),
-        Err(_) => line.to_owned(),
+    match crate::tree::strip_normalized_prefix(worktree, Path::new(value)) {
+        Some(inside) if inside.as_os_str().is_empty() => format!("{name}=<worktree>"),
+        Some(inside) => format!("{name}=<worktree>/{}", crate::tree::slashed(&inside)),
+        None => line.to_owned(),
     }
 }
 

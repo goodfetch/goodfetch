@@ -413,6 +413,19 @@ def engine_environment(
     # user's socket in /run/user, exposing their keychain even with a cleared env.
     if sys.platform == "linux":
         environment["XDG_RUNTIME_DIR"] = home
+    # Windows Winsock needs SystemRoot in a cleared child environment to load
+    # service providers; without it, sockets fail with WSAEPROVIDERFAILEDINIT (10106).
+    if sys.platform == "win32":
+        system_root = next(
+            (
+                value
+                for key, value in caller.items()
+                if key.lower() == "systemroot" and value
+            ),
+            None,
+        )
+        if system_root is not None:
+            environment["SystemRoot"] = system_root
     caller_home = home_of(caller)
     cache = caller.get(BROWSERS_PATH_VARIABLE) or (
         None if caller_home is None else os.path.join(caller_home, "browsers")

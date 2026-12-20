@@ -112,7 +112,7 @@ mutants-sdks sdk="all":
     if [[ "{{ sdk }}" != typescript ]]; then
       # The tests find the commit's executables as under `just test`.
       export GOODFETCH_TEST_SUITE=pre-merge
-      {{ just_executable() }} _test-tools
+      {{ quote(just_executable()) }} _test-tools
       export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
       # The arguments that skip the quarantined tests (ADR 0064).
       exclusions=$({{ _xtask }} quarantine exclude)
@@ -179,7 +179,7 @@ snapshots *arguments:
     fi
     # The tests find the commit's executables as under `just test`.
     export GOODFETCH_TEST_SUITE=pre-merge
-    {{ just_executable() }} _test-tools
+    {{ quote(just_executable()) }} _test-tools
     export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
     case "$mode" in
       review) insta=(--review --unreferenced warn) inline=review ;;
@@ -211,7 +211,7 @@ flake-check runner test_id *args:
     runner=$1
     test_id=$2
     shift 2
-    {{ just_executable() }} _test-tools
+    {{ quote(just_executable()) }} _test-tools
     export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
     exec {{ _xtask }} flake-check \
       --runner "$runner" \
@@ -291,7 +291,7 @@ asan phase="test":
       build) ci/asan.sh build ;;
       test)
         export GOODFETCH_TEST_SUITE=release
-        {{ just_executable() }} _test-tools
+        {{ quote(just_executable()) }} _test-tools
         export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
         ci/asan.sh test
         ;;
@@ -400,7 +400,7 @@ check-issue-draft file *arguments:
 # `existing-code-sweep`. Passes any extra flags (such as `--apply`) to
 # `existing-code-sweep`; offline `just quick` and merge gates never invoke it.
 triage-sweep *arguments: load-proofs-sweep
-    {{ just_executable() }} {{ _just_xtask }} existing-code-sweep {{ arguments }}
+    {{ quote(just_executable()) }} {{ _just_xtask }} existing-code-sweep {{ arguments }}
 
 # Runs the pinned MCP conformance suite against Collie's executable and the
 # test-only fixture server for `revision` (or every supported revision when
@@ -417,7 +417,7 @@ mcp-conformance revision="":
 mcp-matrix:
     #!/usr/bin/env bash
     set -euo pipefail
-    {{ just_executable() }} _test-tools
+    {{ quote(just_executable()) }} _test-tools
     export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
     pnpm exec vitest run --project integration conformance/mcp/tests/client-matrix-*.test.ts
     uv run pytest conformance/mcp/python/tests/integration/test_client_matrix.py

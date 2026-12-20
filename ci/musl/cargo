@@ -32,7 +32,9 @@ source "$here/toolchain.sh"
 # `rust-toolchain.toml` (e.g. `sharded-slab-0.1.7`) override `rustc` to a
 # channel lacking the musl `rust-std` target (`E0463`).
 if [[ -z "${RUSTUP_TOOLCHAIN:-}" ]] && command -v rustup >/dev/null 2>&1; then
-  active_toolchain=$(rustup show active-toolchain 2>/dev/null | awk '{print $1}') || active_toolchain=""
+  active_toolchain=$(cd "$here/../.." && rustup show active-toolchain 2>/dev/null) || active_toolchain=""
+  active_toolchain=${active_toolchain%%$'\n'*}
+  active_toolchain=${active_toolchain%%[[:space:]]*}
   if [[ -n "$active_toolchain" ]]; then
     export RUSTUP_TOOLCHAIN="$active_toolchain"
   fi

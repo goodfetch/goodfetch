@@ -151,12 +151,46 @@ export_musl_trybuild_env() {
   export "AR_${target_snake}=$musl_wrappers/zig-ar"
 }
 
+# On Windows under Git Bash, `Git\bin\bash.exe` (`git-wrapper.c`) prepends
+# `<Git>\usr\bin` ahead of `GITHUB_PATH` on every `shell: bash` step, so GNU
+# `/usr/bin/link.exe` shadows MSVC's `link.exe`. Re-prepend MSVC `Hostx64/x64`
+# inside bash and fail fast if `link.exe` still resolves to `/usr/bin/link.exe`.
+ensure_windows_msvc_path() {
+  local msvc_bin="${GOODFETCH_MSVC_BIN_DIR:-}"
+  if [[ -z "$msvc_bin" && -n "${VCToolsInstallDir:-}" ]]; then
+    local vc_tools="${VCToolsInstallDir%\\}"
+    vc_tools="${vc_tools%/}"
+    msvc_bin="${vc_tools}\\bin\\Hostx64\\x64"
+  fi
+  [[ -n "$msvc_bin" ]] || return 0
+  if command -v cygpath >/dev/null 2>&1; then
+    msvc_bin=$(cygpath -u "$msvc_bin")
+  fi
+  msvc_bin="${msvc_bin%/}"
+  if [[ -x "$msvc_bin/link.exe" ]]; then
+    case "$PATH:" in
+      "$msvc_bin:"*) ;;
+      *) export PATH="$msvc_bin:$PATH" ;;
+    esac
+  fi
+  local resolved_link
+  resolved_link=$(command -v link.exe 2>/dev/null || true)
+  if [[ -z "$resolved_link" || "$resolved_link" == /usr/bin/* || "$resolved_link" == */usr/bin/link.exe ]]; then
+    echo "error: Windows MSVC link.exe is missing or shadowed on PATH (resolved: ${resolved_link:-<missing>})" >&2
+    exit 1
+  fi
+}
+
 part=${1:?usage: ci/release/cell.sh build|build-tests|build-bins|tools|size|rust|doctests|lazyfs|typescript|python|adapters-fetch|adapters|rss}
 cell=${CELL:?the job sets CELL}
 target=${TARGET:?the job sets TARGET}
 shard=${SHARD:-1/1}
 root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
+
+if [[ "$target" == *-pc-windows-msvc ]]; then
+  ensure_windows_msvc_path
+fi
 
 archive=target/release-suite/tests.tar.zst
 rss_tools="$root/target/release-suite/rss-tools.json"
@@ -190,7 +224,7 @@ skip() {
     echo "error: $exclusions is missing; run ci/release/cell.sh build first" >&2
     exit 2
   }
-  jq -r --arg runner "$1" '.[$runner][]' "$exclusions"
+  jq -r --arg runner "$1" '.[$runner][]' "$exclusions" | tr -d '\r'
 }
 
 cell_cargo=(cargo)

@@ -125,7 +125,11 @@ function Invoke-Deny {
     Set-Content -Path (Join-Path $files 'log-start.txt') -Value $start -Encoding ascii
     Set-Content -Path (Join-Path $files 'deny-start.txt') -Value ((Get-Date).ToUniversalTime().ToString('o')) -Encoding ascii
     try {
-        & auditpol.exe /set /subcategory:"Filtering Platform Connection" /failure:enable | Out-Null
+        # Subcategory GUID for `Filtering Platform Connection` (locale-independent).
+        $auditOut = & auditpol.exe /set /subcategory:'{0CCE9226-69AE-11D9-BED3-505054503030}' /failure:enable 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "Could not enable WFP Filtering Platform Connection failure auditing (exit $LASTEXITCODE): $auditOut"
+        }
     }
     catch {
         Write-Warning "Could not enable WFP Filtering Platform Connection failure auditing: $_"
@@ -183,9 +187,12 @@ function Write-BlockedProcessDiagnostics {
         Write-Warning "Windows WFP blocked-connection diagnostics (Security Event 5157, $($events.Count) events):"
         foreach ($ev in $events) {
             $xml = [xml]$ev.ToXml()
+            $eventData = $xml.SelectSingleNode('//*[local-name()="EventData"]')
+            if ($null -eq $eventData) { continue }
             $data = @{}
-            foreach ($item in $xml.Event.EventData.Data) {
-                $data[$item.Name] = $item.InnerText
+            foreach ($item in $eventData.SelectNodes('./*[local-name()="Data"]')) {
+                $name = $item.GetAttribute('Name')
+                if ($name) { $data[$name] = $item.InnerText }
             }
             if ($data['Direction'] -eq '%%14592') { continue }
             $app = $data['Application']
@@ -194,7 +201,8 @@ function Write-BlockedProcessDiagnostics {
             $proto = $data['Protocol']
             $key = "$app -> proto=$proto ${dest}:${port}"
             if ($seen.Add($key)) {
-                Write-Warning "  wfp-block: $key"
+                $ts = if ($null -ne $ev.TimeCreated) { $ev.TimeCreated.ToUniversalTime().ToString('o') } else { 'unknown' }
+                Write-Warning "  wfp-block: [$ts] $key"
             }
         }
     }

@@ -347,9 +347,9 @@ mod windows_fs {
     }
 
     pub(super) fn device(folder: &Path) -> Result<u64> {
-        let _ =
-            std::fs::metadata(folder).with_context(|| format!("reading {}", folder.display()))?;
-        let wide = wide_null_path(folder)?;
+        let canonical = std::fs::canonicalize(folder)
+            .with_context(|| format!("reading {}", folder.display()))?;
+        let wide = wide_null_path(&canonical)?;
         let buf_len = wide.len().saturating_add(16).max(260);
         let mut volume_root = vec![0u16; buf_len];
         let buf_len_u32 = u32::try_from(volume_root.len())
@@ -361,12 +361,37 @@ mod windows_fs {
             return Err(std::io::Error::last_os_error())
                 .with_context(|| format!("resolving the volume of {}", folder.display()));
         }
+        let Some(nul_pos) = volume_root.iter().position(|&unit| unit == 0) else {
+            bail!(
+                "resolving the volume of {}: Win32 returned an unterminated path",
+                folder.display()
+            );
+        };
+        let verbatim_prefix = [
+            u16::from(b'\\'),
+            u16::from(b'\\'),
+            u16::from(b'?'),
+            u16::from(b'\\'),
+        ];
+        let root_units = &volume_root[..nul_pos];
+        let hash_start = if root_units.starts_with(&verbatim_prefix)
+            && root_units.get(5) == Some(&u16::from(b':'))
+        {
+            verbatim_prefix.len()
+        } else {
+            0
+        };
+        let info_start = if hash_start > 0 && nul_pos - hash_start < 260 {
+            hash_start
+        } else {
+            0
+        };
         let mut serial: u32 = 0;
-        // SAFETY: `volume_root` is NUL-terminated UTF-16 written by `GetVolumePathNameW`,
+        // SAFETY: `volume_root[info_start..=nul_pos]` is NUL-terminated UTF-16 verified above,
         // `serial` is writable, and null output buffers with size 0 are permitted by the Win32 contract.
         let info_ok = unsafe {
             GetVolumeInformationW(
-                volume_root.as_ptr(),
+                volume_root[info_start..].as_ptr(),
                 std::ptr::null_mut(),
                 0,
                 &raw mut serial,
@@ -380,11 +405,7 @@ mod windows_fs {
             return Err(std::io::Error::last_os_error())
                 .with_context(|| format!("reading volume info of {}", folder.display()));
         }
-        let nul_pos = volume_root
-            .iter()
-            .position(|&unit| unit == 0)
-            .unwrap_or(volume_root.len());
-        let root_hash = fnv1a_32_ascii_lower(&volume_root[..nul_pos]);
+        let root_hash = fnv1a_32_ascii_lower(&root_units[hash_start..]);
         Ok((u64::from(serial) << 32) | u64::from(root_hash))
     }
 

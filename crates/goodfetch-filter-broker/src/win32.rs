@@ -61,14 +61,14 @@ use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK, FWP_VALUE0, FWP_VALUE0_0,
     FWPM_CONDITION_ALE_PACKAGE_ID, FWPM_CONDITION_IP_PROTOCOL, FWPM_CONDITION_IP_REMOTE_ADDRESS,
     FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0, FWPM_FILTER_CONDITION0,
-    FWPM_FILTER_ENUM_TEMPLATE0, FWPM_FILTER_FLAG_PERSISTENT, FWPM_FILTER0,
-    FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
-    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
-    FWPM_PROVIDER_FLAG_PERSISTENT, FWPM_PROVIDER0, FWPM_SUBLAYER_FLAG_PERSISTENT, FWPM_SUBLAYER0,
-    FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterCreateEnumHandle0,
-    FwpmFilterDeleteById0, FwpmFilterDestroyEnumHandle0, FwpmFilterEnum0, FwpmFreeMemory0,
-    FwpmProviderAdd0, FwpmProviderDeleteByKey0, FwpmSubLayerAdd0, FwpmSubLayerDeleteByKey0,
-    FwpmTransactionAbort0, FwpmTransactionBegin0, FwpmTransactionCommit0,
+    FWPM_FILTER_FLAG_PERSISTENT, FWPM_FILTER0, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+    FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, FWPM_PROVIDER_FLAG_PERSISTENT, FWPM_PROVIDER0,
+    FWPM_SUBLAYER_FLAG_PERSISTENT, FWPM_SUBLAYER0, FwpmEngineClose0, FwpmEngineOpen0,
+    FwpmFilterAdd0, FwpmFilterCreateEnumHandle0, FwpmFilterDeleteById0,
+    FwpmFilterDestroyEnumHandle0, FwpmFilterEnum0, FwpmFreeMemory0, FwpmProviderAdd0,
+    FwpmProviderDeleteByKey0, FwpmSubLayerAdd0, FwpmSubLayerDeleteByKey0, FwpmTransactionAbort0,
+    FwpmTransactionBegin0, FwpmTransactionCommit0,
 };
 use windows_sys::Win32::NetworkManagement::WindowsFirewall::{
     NetworkIsolationGetAppContainerConfig, NetworkIsolationSetAppContainerConfig,
@@ -140,6 +140,10 @@ fn to_wide_nul(text: &str) -> Vec<u16> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect()
+}
+
+fn guid_eq(a: &GUID, b: &GUID) -> bool {
+    a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
 }
 
 fn wide_ptr_to_string(ptr: *const u16) -> String {
@@ -482,21 +486,13 @@ impl WfpStore for Win32WfpStore {
 
     fn list_owned_filters(&self) -> Result<Vec<InstalledFilter>, BackendError> {
         let provider_key = GUID::from_u128(PROVIDER_GUID);
-        // SAFETY: zero-initialized enum template filtered by `PROVIDER_GUID`;
-        // `actionMask = u32::MAX` matches every action (`0` fails with
-        // `FWP_E_NEVER_MATCH`).
-        let mut template: FWPM_FILTER_ENUM_TEMPLATE0 = unsafe { std::mem::zeroed() };
-        template.providerKey = (&raw const provider_key).cast_mut();
-        template.actionMask = u32::MAX;
         let mut enum_handle: HANDLE = ptr::null_mut();
-        // SAFETY: creates filter enumeration handle scoped to our provider;
-        // `template` and `provider_key` outlive this call.
-        let status = unsafe {
-            FwpmFilterCreateEnumHandle0(self.engine, &raw const template, &raw mut enum_handle)
-        };
-        if status == FWP_E_PROVIDER_NOT_FOUND {
-            return Ok(Vec::new());
-        }
+        // SAFETY: passing a null `enumTemplate` enumerates filters across all
+        // WFP layers without requiring a single `layerKey` (a template with a
+        // zeroed `layerKey` fails with `FWP_E_LAYER_NOT_FOUND` = `0x80320004`).
+        // Ownership filtering by `PROVIDER_GUID` happens per returned entry.
+        let status =
+            unsafe { FwpmFilterCreateEnumHandle0(self.engine, ptr::null(), &raw mut enum_handle) };
         if status != 0 {
             return Err(BackendError::Wfp(format!(
                 "FwpmFilterCreateEnumHandle0 failed: 0x{status:08x}"
@@ -517,6 +513,13 @@ impl WfpStore for Win32WfpStore {
                 )
             };
             if status != 0 {
+                if !entries.is_null() {
+                    let mut raw = entries.cast::<core::ffi::c_void>();
+                    // SAFETY: frees any buffer allocated by `FwpmFilterEnum0`.
+                    unsafe {
+                        FwpmFreeMemory0(&raw mut raw);
+                    }
+                }
                 // SAFETY: cleans up enum handle on error.
                 unsafe {
                     let _ = FwpmFilterDestroyEnumHandle0(self.engine, enum_handle);
@@ -525,25 +528,44 @@ impl WfpStore for Win32WfpStore {
                     "FwpmFilterEnum0 failed: 0x{status:08x}"
                 )));
             }
-            if returned == 0 || entries.is_null() {
-                break;
-            }
-            // SAFETY: `entries` holds `returned` valid `*mut FWPM_FILTER0` pointers.
-            let slice = unsafe { std::slice::from_raw_parts(entries, returned as usize) };
-            for &entry in slice {
-                if !entry.is_null() {
-                    // SAFETY: valid `FWPM_FILTER0` returned by `FwpmFilterEnum0`.
-                    let (id, name_ptr) = unsafe { ((*entry).filterId, (*entry).displayData.name) };
-                    out.push(InstalledFilter {
-                        filter_id: id,
-                        tag: wide_ptr_to_string(name_ptr),
-                    });
+            let done = returned == 0 || entries.is_null();
+            if !done {
+                // SAFETY: `entries` holds `returned` valid `*mut FWPM_FILTER0` pointers.
+                let slice = unsafe { std::slice::from_raw_parts(entries, returned as usize) };
+                for &entry in slice {
+                    if !entry.is_null() {
+                        // SAFETY: `entry` is a valid `FWPM_FILTER0` returned by
+                        // `FwpmFilterEnum0`; when `providerKey` is non-null it
+                        // points to a valid `GUID` owned by this batch buffer.
+                        let matched = unsafe {
+                            let filter = &*entry;
+                            if !filter.providerKey.is_null()
+                                && guid_eq(&*filter.providerKey, &provider_key)
+                            {
+                                Some((filter.filterId, filter.displayData.name))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some((id, name_ptr)) = matched {
+                            out.push(InstalledFilter {
+                                filter_id: id,
+                                tag: wide_ptr_to_string(name_ptr),
+                            });
+                        }
+                    }
                 }
             }
-            let mut raw = entries.cast::<core::ffi::c_void>();
-            // SAFETY: frees the array allocated by `FwpmFilterEnum0`.
-            unsafe {
-                FwpmFreeMemory0(&raw mut raw);
+            if !entries.is_null() {
+                let mut raw = entries.cast::<core::ffi::c_void>();
+                // SAFETY: frees the array allocated by `FwpmFilterEnum0`
+                // whenever `entries` is non-null, including `returned == 0`.
+                unsafe {
+                    FwpmFreeMemory0(&raw mut raw);
+                }
+            }
+            if done {
+                break;
             }
         }
         // SAFETY: destroys enumeration handle.

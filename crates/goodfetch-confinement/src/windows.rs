@@ -34,6 +34,7 @@ pub mod probe;
 #[cfg(windows)]
 mod win32;
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -286,8 +287,12 @@ pub enum ConfineError {
     #[error("cannot set the Plugin's Job Object limits: {0}")]
     Limits(io::Error),
     /// Starting the confined executable failed.
-    #[error("cannot start the confined Plugin: {0}")]
-    Start(io::Error),
+    #[error("cannot start the confined Plugin ({step}): {source}")]
+    Start {
+        step: &'static str,
+        #[source]
+        source: io::Error,
+    },
     /// A Job Object or handle-count limit ended the confined Plugin.
     #[error("the confined Plugin exceeded its `{0:?}` Job Object limit")]
     LimitExceeded(PluginResourceLimit),
@@ -295,6 +300,112 @@ pub enum ConfineError {
     /// from starting (ADR 0039).
     #[error("Smart App Control blocked `{}` from starting", .0.display())]
     BlockedBySmartAppControl(PathBuf),
+}
+
+/// Host-derived baseline environment paths seeded into a confined Windows
+/// `AppContainer` child whenever the policy's environment does not already
+/// specify them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowsEnvBaseline {
+    pub system_root: String,
+    pub system_drive: String,
+    pub local_app_data: String,
+    pub user_profile: String,
+    pub temp_dir: String,
+}
+
+impl WindowsEnvBaseline {
+    /// Extracts the Windows drive root (such as `"C:"`) from a Windows
+    /// directory path (`C:\Windows` or `\\?\D:\Windows`), falling back to
+    /// `"C:"` when no ASCII drive prefix is present.
+    #[must_use]
+    pub fn system_drive_from_root(system_root: &str) -> String {
+        let trimmed = system_root.strip_prefix(r"\\?\").unwrap_or(system_root);
+        let bytes = trimmed.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            format!("{}:", char::from(bytes[0]).to_ascii_uppercase())
+        } else {
+            "C:".to_owned()
+        }
+    }
+}
+
+fn validate_windows_env_entry(key: &str, value: &str) -> Result<(), ConfineError> {
+    if key.is_empty() || key.contains('=') {
+        return Err(ConfineError::Start {
+            step: "build_windows_env_block",
+            source: io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "environment variable name is empty or contains `=`",
+            ),
+        });
+    }
+    if key.contains('\0') || value.contains('\0') {
+        return Err(ConfineError::Start {
+            step: "build_windows_env_block",
+            source: io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "environment entry contains NUL",
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Builds a sorted, double-NUL-terminated UTF-16 environment block suitable for
+/// `CreateProcessW` with `CREATE_UNICODE_ENVIRONMENT`.
+///
+/// Seeds `SystemRoot`, `WINDIR`, `SystemDrive`, `LOCALAPPDATA`, `USERPROFILE`,
+/// `TEMP`, and `TMP` from `baseline`, then overlays `policy_env` with ASCII
+/// case-insensitive deduplication so `policy_env` always wins and later entries
+/// override earlier ones. Entries are sorted by ASCII uppercase variable name.
+///
+/// # Errors
+///
+/// Returns [`ConfineError::Start`] (`InvalidInput`) when any key is empty or
+/// contains `'='`, or when any key or value contains an embedded NUL.
+pub fn build_windows_env_block(
+    policy_env: &[(&str, &str)],
+    baseline: &WindowsEnvBaseline,
+) -> Result<Vec<u16>, ConfineError> {
+    let mut entries: BTreeMap<String, (&str, &str)> = BTreeMap::new();
+    let seeded = [
+        ("SystemRoot", baseline.system_root.as_str()),
+        ("WINDIR", baseline.system_root.as_str()),
+        ("SystemDrive", baseline.system_drive.as_str()),
+        ("LOCALAPPDATA", baseline.local_app_data.as_str()),
+        ("USERPROFILE", baseline.user_profile.as_str()),
+        ("TEMP", baseline.temp_dir.as_str()),
+        ("TMP", baseline.temp_dir.as_str()),
+    ];
+    for (key, value) in seeded {
+        validate_windows_env_entry(key, value)?;
+        entries.insert(key.to_ascii_uppercase(), (key, value));
+    }
+    for &(key, value) in policy_env {
+        validate_windows_env_entry(key, value)?;
+        entries.insert(key.to_ascii_uppercase(), (key, value));
+    }
+
+    let mut block = Vec::new();
+    for (key, value) in entries.values() {
+        block.extend(key.encode_utf16());
+        block.push(u16::from(b'='));
+        block.extend(value.encode_utf16());
+        block.push(0);
+    }
+    block.push(0);
+    Ok(block)
+}
+
+/// Formats `STARTUPINFOW::lpDesktop` as `<window_station>\<desktop>` when a
+/// non-empty window station name is known, or `<desktop>` alone otherwise.
+#[must_use]
+pub fn format_lp_desktop(window_station: Option<&str>, desktop: &str) -> String {
+    match window_station.filter(|name| !name.is_empty()) {
+        Some(station) => format!(r"{station}\{desktop}"),
+        None => desktop.to_owned(),
+    }
 }
 
 /// Validates that `policy` and `broker_grant` can be confined on Windows:

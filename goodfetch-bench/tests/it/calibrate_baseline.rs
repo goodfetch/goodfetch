@@ -18,11 +18,13 @@ use goodfetch_bench::baseline::{
     BASELINE_0_REPORT_SCHEMA_VERSION, BASELINE_0_SMOKE_REPRODUCTION_COMMAND, Baseline0Request,
     EDIVISIVE_CHECKPOINT_SCHEMA_VERSION, EDivisiveCheckpoint, EDivisiveCheckpointKind,
     baseline_0_layer1_families, baseline_0_required_families,
-    build_baseline_0_layer3_compare_requests, build_baseline_0_release_gate_input,
-    detect_ci_image_digest, emit_edivisive_checkpoint,
-    execute_baseline_0_layer3_profiles_with_backend, extract_checkpoint_metrics,
-    extract_reproduction_command, parse_smoke_reproduction_command, run_baseline_0_self_checks,
-    run_baseline_0_with_backend,
+    build_baseline_0_layer3_compare_requests, detect_ci_image_digest, emit_edivisive_checkpoint,
+    extract_checkpoint_metrics, extract_reproduction_command, parse_smoke_reproduction_command,
+    run_baseline_0_self_checks, run_baseline_0_with_backend,
+};
+#[cfg(unix)]
+use goodfetch_bench::baseline::{
+    build_baseline_0_release_gate_input, execute_baseline_0_layer3_profiles_with_backend,
 };
 use goodfetch_bench::bricks::{all_bricks, resolve_target};
 use goodfetch_bench::calibrate::{

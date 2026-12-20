@@ -2137,6 +2137,11 @@ mod os_warm {
     }
 
     impl WarmContainment {
+        #[expect(
+            clippy::unused_self,
+            clippy::unnecessary_wraps,
+            reason = "cross-OS WarmContainment method signature matches Linux cgroup finalization"
+        )]
         pub(super) fn finalize_after_ready(
             &mut self,
             _root_pid: u32,
@@ -2162,6 +2167,10 @@ mod os_warm {
             sampler.tracker.record_snapshot(&snap, dt);
         }
 
+        #[expect(
+            clippy::unused_self,
+            reason = "cross-OS WarmContainment method signature matches Linux cgroup sampler"
+        )]
         pub(super) fn finish_trial(
             &self,
             _root_pid: u32,
@@ -2171,6 +2180,10 @@ mod os_warm {
             sampler.tracker.into_usage(wall_seconds)
         }
 
+        #[expect(
+            clippy::unused_self,
+            reason = "cross-OS WarmContainment method signature matches Linux/macOS PID tracking"
+        )]
         pub(super) fn record_live_pids(&mut self, _root_pid: u32) {}
 
         pub(super) fn count_surviving_descendants(&self, root_pid: u32) -> u32 {

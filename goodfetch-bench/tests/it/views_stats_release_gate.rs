@@ -4285,11 +4285,14 @@ mod peak_memory_cost_and_pacing {
 }
 
 mod trial_provenance {
+    #[cfg(unix)]
     use goodfetch_bench::baseline::{
         Baseline0Request, build_baseline_0_layer3_compare_requests, plan_baseline_0_campaign,
         verify_baseline_0_shipped_binaries,
     };
+    #[cfg(unix)]
     use goodfetch_bench::calibration::load_builtin_calibration;
+    #[cfg(unix)]
     use goodfetch_bench::compare::{
         ShippedBinaryBuildInfo, verify_requested_shipped_binaries, verify_shipped_binary,
     };
@@ -4305,15 +4308,18 @@ mod trial_provenance {
         ClaimsManifest, PreRegisteredClaim, PrimaryMetric, audit_spider_http_claims_primary,
     };
     use goodfetch_bench::trial_schema::Layer3TrialRecord;
+    #[cfg(unix)]
+    use goodfetch_bench::types::NetworkLatencyProfile;
     use goodfetch_bench::types::{
         ComparisonVersionTrack, DefaultPacingOverride, DocumentCacheState, ExecutableCacheEvidence,
-        ExecutionClass, NetworkLatencyProfile, PageCacheMode, ProvenanceViolationKind,
-        RecoveryCapability, SHIPPED_LINUX_MUSL_TARGET, SandboxCondition, TrialProvenance,
-        UnavoidableCleanStopWork,
+        ExecutionClass, PageCacheMode, ProvenanceViolationKind, RecoveryCapability,
+        SHIPPED_LINUX_MUSL_TARGET, SandboxCondition, TrialProvenance, UnavoidableCleanStopWork,
     };
     use goodfetch_bench::views::{audit_trials_provenance, spider_documented_primary_allocator};
 
-    use crate::common::{TrialBuilder, VERSION_COMMIT};
+    use crate::common::TrialBuilder;
+    #[cfg(unix)]
+    use crate::common::VERSION_COMMIT;
 
     #[cfg(unix)]
     fn write_stub_binary(

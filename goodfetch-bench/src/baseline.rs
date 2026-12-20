@@ -2199,12 +2199,16 @@ fn sha256_bytes(input: &[u8]) -> [u8; 32] {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "unit tests create temporary executable stubs in a TempDir to exercise shipped-binary verification"
+#[cfg_attr(
+    unix,
+    expect(
+        clippy::disallowed_methods,
+        reason = "unit tests create temporary executable stubs in a TempDir to exercise shipped-binary verification"
+    )
 )]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::compare::ShippedBinaryBuildInfo;
 
     #[cfg(unix)]

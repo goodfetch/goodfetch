@@ -12,9 +12,12 @@
 //!
 //! Size: one concern, the independent rendered lifetime and identity witness
 //! plus its deterministic unit tests.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "goodfetch-bench reads Linux /proc/<pid>/stat, /proc/<pid>/io, and /proc/sys/kernel/random/boot_id synchronously for process identity and opening read-bytes accounting (STYLE.md)"
+#![cfg_attr(
+    target_os = "linux",
+    expect(
+        clippy::disallowed_methods,
+        reason = "goodfetch-bench reads Linux /proc/<pid>/stat, /proc/<pid>/io, and /proc/sys/kernel/random/boot_id synchronously for process identity and opening read-bytes accounting (STYLE.md)"
+    )
 )]
 
 use std::collections::{BTreeMap, BTreeSet};

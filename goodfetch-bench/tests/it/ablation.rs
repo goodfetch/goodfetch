@@ -8,6 +8,7 @@ use goodfetch_bench::profiler::{
 };
 use goodfetch_bench::schema::VpmuCapabilityMask;
 use goodfetch_bench::types::{ExecutionClass, Metric};
+#[cfg(target_os = "linux")]
 use goodfetch_bench::valgrind::FOXHOUND_ABLATION_TOGGLE_COLLECT;
 use tempfile::TempDir;
 

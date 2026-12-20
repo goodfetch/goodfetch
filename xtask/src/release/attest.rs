@@ -367,7 +367,7 @@ fn openssl_verify_bytes(public_key: &Path, bytes: &[u8], signature: &[u8]) -> Re
 }
 
 /// Standard keg-only locations where OpenSSL 3 (or 1.1.1) is installed on
-/// macOS while `/usr/bin/openssl` remains LibreSSL without `pkeyutl -rawin`.
+/// macOS while `/usr/bin/openssl` remains `LibreSSL` without `pkeyutl -rawin`.
 const MACOS_OPENSSL_CANDIDATES: [&str; 7] = [
     "/opt/homebrew/opt/openssl@3/bin/openssl",
     "/usr/local/opt/openssl@3/bin/openssl",

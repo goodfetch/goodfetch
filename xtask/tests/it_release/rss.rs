@@ -575,7 +575,7 @@ fn probe_allocation(bytes: u64) -> Outcome {
 }
 
 /// Non-Linux Unix (macOS): compiles and runs a native child that fills `bytes`
-/// with incompressible SplitMix64 bytes (preventing macOS's VM compressor from
+/// with incompressible `SplitMix64` bytes (preventing macOS's VM compressor from
 /// shrinking `ri_phys_footprint` on zero/uniform pages) and holds it live past
 /// multiple 5 ms sampler ticks before exiting.
 #[cfg(all(unix, not(target_os = "linux")))]

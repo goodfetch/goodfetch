@@ -1,6 +1,6 @@
 //! Native child of the non-Linux Unix (macOS) RSS probe.
 //!
-//! Fills the requested allocation with incompressible SplitMix64 bytes so
+//! Fills the requested allocation with incompressible `SplitMix64` bytes so
 //! macOS's VM compressor cannot shrink `ri_phys_footprint` below the allocated
 //! size, and holds the buffer live across several 5 ms sampler ticks before
 //! exiting.

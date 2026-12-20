@@ -1385,7 +1385,7 @@ fn is_transient_read_error(error: &std::io::Error) -> bool {
 /// Retries `read` up to [`TRANSIENT_READ_RETRIES`] times (sleeping
 /// [`TRANSIENT_READ_DELAY`] between tries) when Windows reports a transient
 /// atomic-replace/unlink sharing error (`os error 5` or `32`).
-fn read_with_transient_retry<T>(
+pub(super) fn read_with_transient_retry<T>(
     mut read: impl FnMut() -> std::io::Result<T>,
 ) -> std::io::Result<T> {
     read_with_retry_policy(

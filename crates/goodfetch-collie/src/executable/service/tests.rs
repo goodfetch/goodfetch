@@ -14,8 +14,8 @@ use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::daemon::{InstalledService, ServiceManager};
 
-use super::super::daemon::Machine;
 use super::super::daemon::tests::{SlowDaemon, assert_unconfirmed_stop};
+use super::super::daemon::{Machine, read_with_transient_retry};
 use super::{remove_with, rotate_token};
 
 /// A rotation whose service's Daemon is still stopping at the limit has
@@ -106,12 +106,15 @@ fn task_scheduler_remove_forgets_service_and_drains_start_lock_before_before_rem
     std::thread::scope(|scope| {
         scope.spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(5);
-            while holder_files.service().unwrap().is_some() {
+            while read_with_transient_retry(|| holder_files.service())
+                .unwrap()
+                .is_some()
+            {
                 assert!(
                     Instant::now() < deadline,
                     "remove_with did not forget daemon-service.json before waiting on start_lock"
                 );
-                std::thread::yield_now();
+                std::thread::sleep(Duration::from_millis(5));
             }
             // Hold start_lock briefly after service.json disappears so a buggy
             // remove() that skips existing_start_lock() would invoke

@@ -19,10 +19,6 @@
 //! the command with the tokens already replaced, which its `fix` says.
 //! `daemon http-listener-token` prints the HTTP listener's token on stdout,
 //! the one command that prints a credential, and logs nothing of it.
-//!
-//! Size: one concern, per-user service lifecycle (`install`, `uninstall`,
-//! `rotate-token`, `http-listener-token`) kept together so service records,
-//! tokens, and Daemon stops stay coordinated.
 #![expect(
     clippy::disallowed_methods,
     reason = "the CLI writes the service's files and runs its service manager before and outside any async worker (ADR 0060)"

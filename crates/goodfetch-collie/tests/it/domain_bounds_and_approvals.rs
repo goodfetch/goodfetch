@@ -133,6 +133,9 @@ impl RunningChrome {
             .arg(format!("--user-data-dir={}", profile.display()))
             .arg("about:blank")
             .stderr(Stdio::null());
+        // Chrome 159 crbug.com/510716234: skip macOS shutdown_watchdog_mac.cc teardown crash.
+        #[cfg(target_os = "macos")]
+        command.arg("--test-type");
         let process = env.spawn(&mut command).unwrap();
         let port = reported_debugging_port(&profile);
         let file = std::fs::read_to_string(profile.join("DevToolsActivePort")).unwrap();
@@ -147,8 +150,7 @@ impl RunningChrome {
     }
 
     fn stop(self) {
-        self.process.interrupt().unwrap();
-        let _ = self.process.child().wait();
+        let _ = self.process.interrupt_and_wait(Duration::from_secs(10));
     }
 }
 
@@ -244,6 +246,7 @@ fn wait_for_approval_item(
 #[test]
 fn bound_sources_refuse_unlisted_domains_validate_registrable_domains_and_audit_login_lifecycle() {
     let env = TestEnv::new();
+    crate::secrets::prepare_in_place_profile_keychain(&env);
     let cache = browser_cache(&env).unwrap();
     let chrome = RunningChrome::start(&env, &cache, "bound-running-chrome");
     let site = Site::start();

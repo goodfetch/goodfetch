@@ -1118,7 +1118,10 @@ async fn confined_linux_plugin_resource_limits_kill_with_plugin_limit_exceeded()
         ),
         (
             "cpu_time",
-            json!({ "memory": 128 * 1024 * 1024_u64, "cpu_time": 1, "open_files": 64 }),
+            // 3s gives the confinement shim and scripted Plugin headroom to
+            // finish `hello` under CI load or ASan before the spin loop trips
+            // `RLIMIT_CPU` / `ProcGroupMonitor`.
+            json!({ "memory": 128 * 1024 * 1024_u64, "cpu_time": 3, "open_files": 64 }),
         ),
         (
             "open_files",

@@ -6,16 +6,11 @@
 //! within a Session alone. The Proving ground's `fetch-edge.test` hosts are
 //! terminated by trusting its authority for them (`tls.trusted_cas`); its
 //! observations are the oracle.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "the direct case launches the pinned build itself and waits for it on the test's own thread"
-)]
 
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
-
-use goodfetch_test_support::{ProvingGround, TestEnv, browser_cache, skipped_without_gui_session};
+use goodfetch_test_support::{
+    ProvingGround, TestEnv, browser_cache, chrome_for_testing_dumping_dom,
+    skipped_without_gui_session,
+};
 use serde_json::{Value, json};
 
 use crate::egress_relay::{Program, started};
@@ -34,9 +29,6 @@ const SIGNATURES_NOT_SENDABLE: [u64; 3] = [0x0904, 0x0905, 0x0906];
 /// #1624 drops from here once it can.
 const EXTENSIONS_LEFT_OUT: [u64; 3] = [41, 42, 0x12e0];
 
-/// How long the directly connecting build may take to load its page.
-const DIRECT_DEADLINE: Duration = Duration::from_secs(60);
-
 /// The user configuration trusting the Proving ground's authority for the
 /// `fetch-edge.test` hosts, so the relay terminates them.
 fn trusting(env: &TestEnv, proving_ground: &ProvingGround) {
@@ -52,74 +44,24 @@ fn secure(proving_ground: &ProvingGround, host: &str, path: &str) -> String {
     format!("https://{host}:{}{path}", proving_ground.address().port())
 }
 
-/// The pinned build's executable (or opt-in distribution Chromium link) in the
-/// test's Browser cache.
-fn pinned_executable(cache: &Path) -> PathBuf {
-    let names = [
-        "chrome",
-        "chrome.exe",
-        "Google Chrome for Testing",
-        "chromium",
-    ];
-    let mut folders = vec![cache.to_path_buf()];
-    while let Some(folder) = folders.pop() {
-        for entry in std::fs::read_dir(&folder).unwrap().flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                folders.push(path);
-            } else if names
-                .iter()
-                .any(|name| path.file_name().is_some_and(|file| file == *name))
-            {
-                return path;
-            }
-        }
-    }
-    let fallback = goodfetch_test_support::chrome_headless(cache);
-    if fallback.is_file() {
-        return fallback;
-    }
-    panic!(
-        "no pinned build or distribution Chromium in {}",
-        cache.display()
-    );
-}
-
 /// Loads `url` in the pinned build launched by the test, connecting to the
 /// Proving ground directly, with no relay and no engine, and told to take
 /// its certificate.
 fn load_directly(env: &TestEnv, proving_ground: &ProvingGround, url: &str) {
-    let executable = pinned_executable(&browser_cache(env).unwrap());
-    let profile = env.home().join("direct-profile");
-    let mut browser = Command::new(executable)
-        .args([
-            "--headless=new",
-            "--ignore-certificate-errors",
-            "--use-mock-keychain",
-            "--password-store=basic",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--dump-dom",
-        ])
-        .arg(format!(
-            "--host-resolver-rules=MAP *.test {}",
-            proving_ground.address().ip()
-        ))
-        .arg(format!("--user-data-dir={}", profile.display()))
-        .arg(url)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let started = Instant::now();
-    while browser.try_wait().unwrap().is_none() {
-        if started.elapsed() > DIRECT_DEADLINE {
-            let _ = browser.kill();
-            let _ = browser.wait();
-            panic!("the directly connecting build did not load {url}");
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    let status = chrome_for_testing_dumping_dom(
+        env,
+        &browser_cache(env).unwrap(),
+        ("*.test", proving_ground.address().ip()),
+        &[],
+        url,
+    )
+    .unwrap()
+    .close_stdin_and_wait()
+    .unwrap();
+    assert!(
+        status.success(),
+        "the directly connecting build exited with {status} loading {url}"
+    );
 }
 
 /// What a request shows the site of its client, compared between the
@@ -210,10 +152,9 @@ fn a_terminated_host_sees_the_fingerprint_the_build_shows_connecting_directly() 
         json!(200),
         "{answer}"
     );
-    assert_eq!(
-        (direct.len(), relayed.len(), &direct[0]["protocol"]),
-        (1, 1, &json!("h2"))
-    );
+    assert_eq!(direct.len(), 1, "direct requests: {direct:?}");
+    assert_eq!(relayed.len(), 1, "relayed requests: {relayed:?}");
+    assert_eq!(&direct[0]["protocol"], &json!("h2"));
     assert_eq!(shown(&relayed[0]), shown(&direct[0]));
 }
 

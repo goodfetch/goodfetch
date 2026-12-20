@@ -82,7 +82,7 @@ fn enterprise_policy_files_raise_remote_debugging_disabled_by_policy() {
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[test]
 fn os_file_watcher_notices_devtools_active_port_appearing_without_polling() {
-    goodfetch_test_support::runtime().block_on(async {
+    goodfetch_test_support::real_time_runtime().block_on(async {
         let dir = tempdir().unwrap();
         let data_dir = dir.path().to_path_buf();
         let port_file = data_dir.join("DevToolsActivePort");
@@ -98,7 +98,7 @@ fn os_file_watcher_notices_devtools_active_port_appearing_without_polling() {
         });
 
         let owner = goodfetch_engine::tasks::TaskOwner::root(
-            goodfetch_engine::tasks::BlockingPolicy::Inline,
+            goodfetch_engine::tasks::BlockingPolicy::Threads,
         );
         let url = watch_active_port(
             &data_dir,
@@ -111,6 +111,7 @@ fn os_file_watcher_notices_devtools_active_port_appearing_without_polling() {
         .await
         .unwrap();
         writer.await.unwrap();
+        owner.stop().await;
 
         assert_eq!(url, "ws://127.0.0.1:9333/devtools/browser/watched-1");
     });

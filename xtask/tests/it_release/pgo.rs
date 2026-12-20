@@ -1405,6 +1405,8 @@ fn validate_fails_closed_when_unified_host_lock_is_held() {
         &[
             "pgo",
             "validate",
+            "--target",
+            "x86_64-unknown-linux-musl",
             "--plain",
             "target/pgo/plain.json",
             "--guided",

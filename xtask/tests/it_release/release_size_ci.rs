@@ -290,15 +290,18 @@ fn size_manifest_covers_crates_and_five_oci_tags_and_release_suite_saves_reports
         2 * MIB,
     );
 
-    let output = Command::new("bash")
-        .arg(repo_root().join("ci/release/size-manifest.sh"))
+    let script = repo_root().join("ci/release/size-manifest.sh");
+    let output = Command::new(crate::bash_executable())
+        .arg(script.to_string_lossy().replace('\\', "/"))
         .arg(TARGET)
         .current_dir(workspace.path())
         .output()
         .expect("run size-manifest.sh");
     assert!(
         output.status.success(),
-        "{}",
+        "size-manifest.sh failed (status={}):\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
     let manifest = String::from_utf8(output.stdout).expect("utf-8 manifest");

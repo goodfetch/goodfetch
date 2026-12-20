@@ -39,8 +39,10 @@ use goodfetch_test_support::{
 use rstest::rstest;
 use serde_json::{Value, json};
 
+#[cfg(target_os = "linux")]
+use crate::FOXHOUND;
 use crate::frontier::seed_labels;
-use crate::{FOXHOUND, attached, attached_with};
+use crate::{attached, attached_with};
 
 fn seed(url: &str) -> Value {
     json!({ "url": url, "label": "page" })

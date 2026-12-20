@@ -24,6 +24,7 @@
 )]
 
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -34,17 +35,20 @@ use goodfetch_foxhound::settings::crawl::handler;
 use goodfetch_foxhound::settings::{
     Settings, crawl as crawl_settings, fetch, politeness, site_preferences, timeout,
 };
+#[cfg(unix)]
+use goodfetch_foxhound::{ConnectOptions, EngineChoice};
 use goodfetch_foxhound::{
-    ConnectOptions, Crawl, CrawlContext, Dataset, DatasetDeclaration, EngineChoice, Error,
-    ErrorCode, FetchTier, Foxhound, Label, LabelDeclaration, OutcomeKind, RunId, Seed,
-    SettingsLayer, SkipReason, error_code,
+    Crawl, CrawlContext, Dataset, DatasetDeclaration, Error, ErrorCode, FetchTier, Foxhound, Label,
+    LabelDeclaration, OutcomeKind, RunId, Seed, SettingsLayer, SkipReason, error_code,
 };
+#[cfg(unix)]
 use goodfetch_protocol::connection::DaemonEndpoint;
 use goodfetch_protocol::foxhound::block::BlockCause;
 use goodfetch_protocol::foxhound::crawl::{AttemptEndedDetails, ResponsesNotKeptDetails};
 use goodfetch_protocol::foxhound::fetch::{KeptResponseUrl, ResponseNotDocumentDetails};
 use goodfetch_protocol::foxhound::outcomes::{Ending, ResponseUnavailableDetails};
 use goodfetch_protocol::foxhound::progress::InFlightPhase;
+#[cfg(unix)]
 use goodfetch_protocol::home::DaemonFile;
 use goodfetch_protocol::page::route::UrlMatcher;
 use goodfetch_protocol::page::{
@@ -52,16 +56,19 @@ use goodfetch_protocol::page::{
     SitePreferencesRefusedDetails, TooManyRedirectsDetails,
 };
 use goodfetch_protocol::run::Lifecycle;
+#[cfg(unix)]
 use goodfetch_protocol::settings::HOME_VARIABLE;
 use goodfetch_test_client::HomeLayout;
-use goodfetch_test_support::{
-    ProvingGround, SnapshotValues, TestEnv, browser_cache_in_home, cli, real_time_runtime, redact,
-};
+use goodfetch_test_support::{ProvingGround, TestEnv, browser_cache_in_home, real_time_runtime};
+#[cfg(unix)]
+use goodfetch_test_support::{SnapshotValues, cli, redact};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+#[cfg(unix)]
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio_util::task::TaskTracker;
 
+#[cfg(unix)]
 const FOXHOUND: &str = env!("CARGO_BIN_EXE_goodfetch-foxhound");
 const SEED: u64 = 1473;
 

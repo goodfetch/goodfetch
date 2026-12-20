@@ -11,8 +11,9 @@ use super::broker::{
 use super::{
     ConfineError, FilterBrokerGrant, JOB_MSG_ACTIVE_PROCESS_LIMIT, JOB_MSG_ACTIVE_PROCESS_ZERO,
     JOB_MSG_END_OF_JOB_TIME, JOB_MSG_END_OF_PROCESS_TIME, JOB_MSG_JOB_MEMORY_LIMIT,
-    JOB_MSG_PROCESS_MEMORY_LIMIT, WindowsProbeTable, check_network_level, check_probes,
-    classify_job_notification, committed_probes, cpu_time_to_100ns, rules,
+    JOB_MSG_PROCESS_MEMORY_LIMIT, WindowsEnvBaseline, WindowsProbeTable, build_windows_env_block,
+    check_network_level, check_probes, classify_job_notification, committed_probes,
+    cpu_time_to_100ns, format_lp_desktop, format_start_error_line, rules,
 };
 use crate::deny_list::{self, Host};
 use crate::probes::{Errno, Mismatch, Outcome};
@@ -307,4 +308,158 @@ fn win32_is_the_only_windows_module_that_opts_into_unsafe() {
         }
     }
     assert_eq!(unsafe_files, vec!["windows/win32.rs".to_owned()]);
+}
+
+fn decode_utf16_env_block(block: &[u16]) -> Vec<String> {
+    assert!(
+        block.len() >= 2 && block[block.len() - 2..] == [0, 0],
+        "Windows environment block must end with double NUL"
+    );
+    let body = &block[..block.len() - 2];
+    if body.is_empty() {
+        return Vec::new();
+    }
+    body.split(|&unit| unit == 0)
+        .map(|entry| String::from_utf16(entry).unwrap())
+        .collect()
+}
+
+fn sample_windows_baseline() -> WindowsEnvBaseline {
+    WindowsEnvBaseline {
+        system_root: r"C:\Windows".to_owned(),
+        system_drive: "C:".to_owned(),
+        local_app_data: r"C:\Users\ci\AppData\Local\Packages\gf\AC".to_owned(),
+        user_profile: r"C:\Users\ci\AppData\Local\Packages\gf\AC".to_owned(),
+        temp_dir: r"C:\Users\ci\AppData\Local\Packages\gf\AC\Temp".to_owned(),
+    }
+}
+
+#[test]
+fn windows_env_block_seeds_baseline_dedups_case_insensitively_and_sorts_uppercase() {
+    let baseline = sample_windows_baseline();
+
+    let empty_policy = build_windows_env_block(&[], &baseline).unwrap();
+    assert_eq!(
+        decode_utf16_env_block(&empty_policy),
+        vec![
+            r"LOCALAPPDATA=C:\Users\ci\AppData\Local\Packages\gf\AC",
+            "SystemDrive=C:",
+            r"SystemRoot=C:\Windows",
+            r"TEMP=C:\Users\ci\AppData\Local\Packages\gf\AC\Temp",
+            r"TMP=C:\Users\ci\AppData\Local\Packages\gf\AC\Temp",
+            r"USERPROFILE=C:\Users\ci\AppData\Local\Packages\gf\AC",
+            r"WINDIR=C:\Windows",
+        ]
+    );
+
+    let policy_env = [
+        ("GOODFETCH_PLUGIN_COOKIE", "goodfetch-plugin"),
+        ("temp", r"C:\custom\tmp"),
+        ("foo", "first"),
+        ("FOO", "second"),
+        ("alpha", "1"),
+        ("EMPTY_VAL", ""),
+    ];
+    let merged = build_windows_env_block(&policy_env, &baseline).unwrap();
+    assert_eq!(
+        decode_utf16_env_block(&merged),
+        vec![
+            "alpha=1",
+            "EMPTY_VAL=",
+            "FOO=second",
+            "GOODFETCH_PLUGIN_COOKIE=goodfetch-plugin",
+            r"LOCALAPPDATA=C:\Users\ci\AppData\Local\Packages\gf\AC",
+            "SystemDrive=C:",
+            r"SystemRoot=C:\Windows",
+            r"temp=C:\custom\tmp",
+            r"TMP=C:\Users\ci\AppData\Local\Packages\gf\AC\Temp",
+            r"USERPROFILE=C:\Users\ci\AppData\Local\Packages\gf\AC",
+            r"WINDIR=C:\Windows",
+        ]
+    );
+}
+
+#[rstest]
+#[case::empty_key("", "value")]
+#[case::equals_in_key("A=B", "value")]
+#[case::nul_in_key("A\0B", "value")]
+#[case::nul_in_value("KEY", "val\0ue")]
+fn windows_env_block_rejects_invalid_policy_entries(#[case] key: &str, #[case] value: &str) {
+    let baseline = sample_windows_baseline();
+    let err = build_windows_env_block(&[(key, value)], &baseline).unwrap_err();
+    assert!(
+        matches!(err, ConfineError::Start(ref io_err) if io_err.kind() == std::io::ErrorKind::InvalidInput),
+        "expected InvalidInput Start error for ({key:?}, {value:?}), got {err:?}"
+    );
+}
+
+#[test]
+fn windows_env_block_rejects_nul_in_baseline_value() {
+    let mut baseline = sample_windows_baseline();
+    baseline.temp_dir = "C:\\Temp\0bad".to_owned();
+    let err = build_windows_env_block(&[], &baseline).unwrap_err();
+    assert!(
+        matches!(err, ConfineError::Start(ref io_err) if io_err.kind() == std::io::ErrorKind::InvalidInput),
+        "expected InvalidInput Start error, got {err:?}"
+    );
+}
+
+#[rstest]
+#[case::standard(r"C:\Windows", "C:")]
+#[case::lowercase_drive(r"d:\WinNT", "D:")]
+#[case::verbatim_prefix(r"\\?\e:\Windows", "E:")]
+#[case::no_drive_fallback(r"\Windows", "C:")]
+#[case::empty_fallback("", "C:")]
+fn windows_system_drive_extracts_drive_prefix_or_defaults_to_c(
+    #[case] system_root: &str,
+    #[case] expected: &str,
+) {
+    assert_eq!(
+        WindowsEnvBaseline::system_drive_from_root(system_root),
+        expected
+    );
+}
+
+#[rstest]
+#[case::interactive(Some("WinSta0"), "goodfetch_desk_1_2", r"WinSta0\goodfetch_desk_1_2")]
+#[case::service_winsta(
+    Some("Service-0x0-3e7$"),
+    "goodfetch_desk_1_2",
+    r"Service-0x0-3e7$\goodfetch_desk_1_2"
+)]
+#[case::missing_winsta(None, "goodfetch_desk_1_2", "goodfetch_desk_1_2")]
+#[case::empty_winsta(Some(""), "goodfetch_desk_1_2", "goodfetch_desk_1_2")]
+fn format_lp_desktop_qualifies_window_station_when_present(
+    #[case] winsta: Option<&str>,
+    #[case] desk: &str,
+    #[case] expected: &str,
+) {
+    assert_eq!(format_lp_desktop(winsta, desk), expected);
+}
+
+#[test]
+fn format_start_error_line_includes_context_os_code_and_trailing_newline() {
+    let os_err = std::io::Error::from_raw_os_error(5);
+    let line = format_start_error_line("CreateProcessW", &os_err);
+    assert!(line.ends_with('\n'), "expected trailing newline: {line:?}");
+    assert_eq!(line.lines().count(), 1, "expected single line: {line:?}");
+    assert!(line.contains("CreateProcessW"), "missing ctx: {line:?}");
+    assert!(
+        line.contains("os_error=5"),
+        "missing decimal code: {line:?}"
+    );
+    assert!(line.contains("0x00000005"), "missing hex code: {line:?}");
+
+    let custom_err = std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        "environment entry contains NUL",
+    );
+    let custom_line = format_start_error_line("build_windows_env_block", &custom_err);
+    assert!(
+        custom_line.ends_with('\n'),
+        "expected trailing newline: {custom_line:?}"
+    );
+    assert_eq!(custom_line.lines().count(), 1);
+    assert!(custom_line.contains("build_windows_env_block"));
+    assert!(custom_line.contains("environment entry contains NUL"));
 }

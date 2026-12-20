@@ -520,7 +520,19 @@ fn relative_to_worktree(line: &str, worktree: &Path) -> String {
     let Some((name, value)) = line.split_once('=') else {
         return line.to_owned();
     };
-    match crate::tree::strip_normalized_prefix(worktree, Path::new(value)) {
+    let path = Path::new(value);
+    // Relative values (e.g. `NEXTEST_PROFILE=ci`, `CARGO_TARGET_DIR=target`)
+    // must never be canonicalized against CWD into `<worktree>/...`.
+    let inside = if !path.has_root() {
+        None
+    } else if let Ok(rel) = path.strip_prefix(worktree) {
+        Some(rel.to_path_buf())
+    } else if path.is_absolute() {
+        crate::tree::strip_normalized_prefix(worktree, path)
+    } else {
+        None
+    };
+    match inside {
         Some(inside) if inside.as_os_str().is_empty() => format!("{name}=<worktree>"),
         Some(inside) => format!("{name}=<worktree>/{}", crate::tree::slashed(&inside)),
         None => line.to_owned(),

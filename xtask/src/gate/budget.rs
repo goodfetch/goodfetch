@@ -784,18 +784,18 @@ pub(super) fn resolve_host_capacity(
     let logical_cpus = logical_cpus.max(1);
     let physical_memory_gib = physical_memory_gib.max(1);
 
-    let effective_cpus = match (os, &cgroup.effective_cpus) {
-        (HostOs::Linux, Some(list)) if !list.is_empty() => list.clone(),
+    let effective_cpus = match &cgroup.effective_cpus {
+        Some(list) if !list.is_empty() => list.clone(),
         _ => (0..logical_cpus).collect(),
     };
     let cpuset_count = effective_cpus.len().max(1);
-    let total_cpus = match (os, cgroup.cpu_quota_cores) {
-        (HostOs::Linux, Some(quota)) => cpuset_count.min(quota.max(1)).max(1),
-        _ => cpuset_count,
+    let total_cpus = match cgroup.cpu_quota_cores {
+        Some(quota) => cpuset_count.min(quota.max(1)).max(1),
+        None => cpuset_count,
     };
-    let total_memory_gib = match (os, cgroup.memory_limit_gib) {
-        (HostOs::Linux, Some(limit)) => physical_memory_gib.min(limit.max(1)).max(1),
-        _ => physical_memory_gib,
+    let total_memory_gib = match cgroup.memory_limit_gib {
+        Some(limit) => physical_memory_gib.min(limit.max(1)).max(1),
+        None => physical_memory_gib,
     };
 
     HostCapacity {
@@ -1187,6 +1187,38 @@ mod tests {
             fallback_budget.isolation,
             IsolationMode::ExplicitCapsFallback { .. }
         ));
+    }
+
+    #[test]
+    fn resolve_host_capacity_honors_synthetic_cgroup_limits_on_non_linux() {
+        let limits = CgroupV2Limits {
+            effective_cpus: Some(vec![1, 2, 3, 6, 9, 10]),
+            cpu_quota_cores: Some(5),
+            memory_limit_gib: Some(6),
+        };
+        let capacity = resolve_host_capacity(HostOs::MacOs, 3, 7, &limits, true);
+        assert_eq!(capacity.os, HostOs::MacOs);
+        assert_eq!(capacity.effective_cpus, vec![1, 2, 3, 6, 9, 10]);
+        assert_eq!(capacity.total_cpus, 5);
+        assert_eq!(capacity.total_memory_gib, 6);
+        assert!(
+            !capacity.systemd_user_cgroup_v2,
+            "non-Linux host must never report Linux systemd cgroup v2 support"
+        );
+        let budget = compute_budget(&capacity, BudgetOverrides::default());
+        assert_eq!(budget.allocated_cpus, 4);
+        assert_eq!(budget.allowed_cpus_spec, "1-3,6");
+        assert_eq!(budget.memory_high_gib, 5);
+        assert!(matches!(
+            budget.isolation,
+            IsolationMode::ExplicitCapsFallback { .. }
+        ));
+
+        // Empty limits (the production macOS/Windows default) preserve host totals.
+        let empty = resolve_host_capacity(HostOs::MacOs, 3, 7, &CgroupV2Limits::default(), false);
+        assert_eq!(empty.effective_cpus, vec![0, 1, 2]);
+        assert_eq!(empty.total_cpus, 3);
+        assert_eq!(empty.total_memory_gib, 7);
     }
 
     #[test]

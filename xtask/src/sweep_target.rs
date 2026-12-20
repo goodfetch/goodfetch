@@ -81,6 +81,21 @@ const STRESS_BASE: &str = "stress-base";
 /// How long after a read `relatime` may leave a file's access time behind.
 const RELATIME_LAG: Duration = Duration::from_hours(24);
 
+/// How the target's file system records reads for `--free-gb` eviction and
+/// re-arming.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AccessTimeMode {
+    /// Reads update `atime` whenever `atime <= ctime` (Linux `relatime` /
+    /// `strictatime`), so touching `ctime` re-arms kept files and
+    /// `atime < ctime && ctime <= since` proves a file was unread since `since`.
+    CtimeRearm,
+    /// Reads do not update `atime` solely because `atime < ctime` (macOS
+    /// default APFS, which only updates `atime` when `atime < mtime`, and
+    /// Windows NTFS). Eviction relies solely on the `RELATIME_LAG` window and
+    /// skips `ctime` re-arming so `atime` is never rewound or misread.
+    LagOnly,
+}
+
 /// How deep under the target folder a profile folder is looked for: a
 /// target triple's (`<triple>/<profile>`), the MSRV's (`msrv/<profile>`),
 /// the Windows check build folder's (`windows-check/<triple>/<profile>`),
@@ -286,38 +301,42 @@ pub(crate) fn device(folder: &Path) -> Result<u64> {
 }
 
 #[cfg(windows)]
-#[expect(
-    unsafe_code,
-    reason = "Windows gives a volume's identifier and free space only through kernel32 Win32 APIs"
-)]
 mod windows_fs {
     use std::path::Path;
 
     use anyhow::{Context as _, Result, bail};
+    use windows_sys::core::{BOOL, PCWSTR, PWSTR};
 
+    // `Win32_Storage_FileSystem` is omitted from `xtask/Cargo.toml` to avoid
+    // manifest conflicts with active branches; `BOOL`, `PCWSTR`, and `PWSTR`
+    // come from the existing `windows-sys` dependency.
+    #[expect(
+        unsafe_code,
+        reason = "Windows gives a volume's identifier and free space only through kernel32 Win32 APIs"
+    )]
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetDiskFreeSpaceExW(
-            directory_name: *const u16,
+            directory_name: PCWSTR,
             free_bytes_available_to_caller: *mut u64,
             total_number_of_bytes: *mut u64,
             total_number_of_free_bytes: *mut u64,
-        ) -> i32;
+        ) -> BOOL;
         fn GetVolumePathNameW(
-            file_name: *const u16,
-            volume_path_name: *mut u16,
+            file_name: PCWSTR,
+            volume_path_name: PWSTR,
             buffer_length: u32,
-        ) -> i32;
+        ) -> BOOL;
         fn GetVolumeInformationW(
-            root_path_name: *const u16,
-            volume_name_buffer: *mut u16,
+            root_path_name: PCWSTR,
+            volume_name_buffer: PWSTR,
             volume_name_size: u32,
             volume_serial_number: *mut u32,
             maximum_component_length: *mut u32,
             file_system_flags: *mut u32,
-            file_system_name_buffer: *mut u16,
+            file_system_name_buffer: PWSTR,
             file_system_name_size: u32,
-        ) -> i32;
+        ) -> BOOL;
     }
 
     fn wide_null_path(folder: &Path) -> Result<Vec<u16>> {
@@ -346,14 +365,18 @@ mod windows_fs {
         hash
     }
 
+    #[expect(
+        unsafe_code,
+        reason = "calls GetVolumePathNameW and GetVolumeInformationW with validated UTF-16 buffers"
+    )]
     pub(super) fn device(folder: &Path) -> Result<u64> {
         let canonical = std::fs::canonicalize(folder)
             .with_context(|| format!("reading {}", folder.display()))?;
         let wide = wide_null_path(&canonical)?;
         let buf_len = wide.len().saturating_add(16).max(260);
-        let mut volume_root = vec![0u16; buf_len];
-        let buf_len_u32 = u32::try_from(volume_root.len())
+        let buf_len_u32 = u32::try_from(buf_len)
             .with_context(|| format!("path {} exceeds Win32 buffer limit", folder.display()))?;
+        let mut volume_root = vec![0u16; buf_len];
         // SAFETY: `wide` is NUL-terminated UTF-16 and `volume_root` is writable for `buf_len_u32` UTF-16 units.
         let ok =
             unsafe { GetVolumePathNameW(wide.as_ptr(), volume_root.as_mut_ptr(), buf_len_u32) };
@@ -374,6 +397,12 @@ mod windows_fs {
             u16::from(b'\\'),
         ];
         let root_units = &volume_root[..nul_pos];
+        if root_units.is_empty() {
+            bail!(
+                "resolving the volume of {}: Win32 returned an empty root path",
+                folder.display()
+            );
+        }
         let hash_start = if root_units.starts_with(&verbatim_prefix)
             && root_units.get(5) == Some(&u16::from(b':'))
         {
@@ -387,8 +416,8 @@ mod windows_fs {
             0
         };
         let mut serial: u32 = 0;
-        // SAFETY: `volume_root[info_start..=nul_pos]` is NUL-terminated UTF-16 verified above,
-        // `serial` is writable, and null output buffers with size 0 are permitted by the Win32 contract.
+        // SAFETY: `volume_root[info_start..=nul_pos]` is non-empty NUL-terminated UTF-16 verified
+        // above, `serial` is writable, and null output buffers with size 0 are permitted by Win32.
         let info_ok = unsafe {
             GetVolumeInformationW(
                 volume_root[info_start..].as_ptr(),
@@ -409,8 +438,14 @@ mod windows_fs {
         Ok((u64::from(serial) << 32) | u64::from(root_hash))
     }
 
+    #[expect(
+        unsafe_code,
+        reason = "calls GetDiskFreeSpaceExW with a validated NUL-terminated UTF-16 path"
+    )]
     pub(super) fn free_bytes(folder: &Path) -> Result<u64> {
-        let wide = wide_null_path(folder)?;
+        let canonical = std::fs::canonicalize(folder)
+            .with_context(|| format!("reading {}", folder.display()))?;
+        let wide = wide_null_path(&canonical)?;
         let mut available: u64 = 0;
         // SAFETY: `wide` is NUL-terminated UTF-16, `available` is a writable 8-byte aligned `u64`
         // matching `ULARGE_INTEGER`, and optional total pointers may be null per the Win32 contract.
@@ -485,24 +520,26 @@ fn wide<T: Into<u64>>(count: T) -> u64 {
 }
 
 /// Fails unless reading a file updates its access time here, which the
-/// sweep's verdicts rest on.
+/// sweep's verdicts rest on, and returns how the file system records reads.
 ///
 /// On Windows, default NTFS (`NtfsDisableLastAccessUpdate`) does not update
-/// last-access timestamps on reads, so time-based sweeps fall back cleanly to
-/// `max(atime, mtime)` instead of aborting.
+/// last-access timestamps on reads, so sweeps fall back cleanly to
+/// `max(atime, mtime)` (`AccessTimeMode::LagOnly`) instead of aborting.
 #[cfg(windows)]
 #[expect(
     clippy::unnecessary_wraps,
     reason = "non-Windows `records_access_times` probes the filesystem and returns `Result`"
 )]
-fn records_access_times(_target: &Path) -> Result<()> {
-    Ok(())
+fn records_access_times(_target: &Path) -> Result<AccessTimeMode> {
+    Ok(AccessTimeMode::LagOnly)
 }
 
 /// Fails unless reading a file updates its access time here, which the
-/// sweep's verdicts rest on.
+/// sweep's verdicts rest on, and probes whether reads update `atime` when
+/// `mtime < atime < ctime` (Linux `relatime`/`strictatime`) vs only when
+/// `atime < mtime` (macOS default APFS).
 #[cfg(not(windows))]
-fn records_access_times(target: &Path) -> Result<()> {
+fn records_access_times(target: &Path) -> Result<AccessTimeMode> {
     let probe = target.join(".sweep-access-probe");
     std::fs::write(&probe, b"probe").with_context(|| format!("writing {}", probe.display()))?;
     let checked = (|| {
@@ -512,16 +549,43 @@ fn records_access_times(target: &Path) -> Result<()> {
             .open(&probe)?
             .set_times(std::fs::FileTimes::new().set_accessed(old))?;
         std::fs::read(&probe)?;
-        Ok::<bool, std::io::Error>(std::fs::metadata(&probe)?.accessed()? > old)
+        if std::fs::metadata(&probe)?.accessed()? <= old {
+            return Ok::<Option<AccessTimeMode>, std::io::Error>(None);
+        }
+        // Set `mtime < atime < ctime` within `RELATIME_LAG` (5s margin avoids
+        // coarse FS timestamp rounding): Linux `relatime`/`strictatime` updates
+        // `atime` on read; default macOS APFS leaves `atime` unchanged.
+        let now = SystemTime::now();
+        let probe_modified = now
+            .checked_sub(Duration::from_secs(10))
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let probe_accessed = now
+            .checked_sub(Duration::from_secs(5))
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        File::options().write(true).open(&probe)?.set_times(
+            std::fs::FileTimes::new()
+                .set_accessed(probe_accessed)
+                .set_modified(probe_modified),
+        )?;
+        let before = std::fs::metadata(&probe)?.accessed()?;
+        std::fs::read(&probe)?;
+        let after = std::fs::metadata(&probe)?.accessed()?;
+        Ok(Some(if after > before {
+            AccessTimeMode::CtimeRearm
+        } else {
+            AccessTimeMode::LagOnly
+        }))
     })();
     std::fs::remove_file(&probe).with_context(|| format!("removing {}", probe.display()))?;
-    if !checked.with_context(|| format!("probing access times in {}", target.display()))? {
+    let Some(mode) =
+        checked.with_context(|| format!("probing access times in {}", target.display()))?
+    else {
         bail!(
             "{} records no access times (mounted noatime?): nothing swept, as no unit's last read can be told",
             target.display()
         );
-    }
-    Ok(())
+    };
+    Ok(mode)
 }
 
 /// Each folder holding a `.fingerprint/`, at most [`MAX_DEPTH`] below

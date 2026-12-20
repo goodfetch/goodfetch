@@ -16,8 +16,9 @@ use anyhow::{Context as _, Result};
 
 use super::recency::{Candidate, CandidateKind, Times, least_read_first};
 use super::{
-    HASHED, Swept, device, find_profiles, free_bytes, hash_of, last_written_if_present, lock,
-    records_access_times, remove_if_present, sorted_entries_if_present,
+    AccessTimeMode, HASHED, Swept, device, find_profiles, free_bytes, hash_of,
+    last_written_if_present, lock, records_access_times, remove_if_present,
+    sorted_entries_if_present,
 };
 
 /// A unit's fingerprint folder and its files, which the sweep re-arms
@@ -55,7 +56,7 @@ pub(crate) fn sweep_to_line(
 }
 
 struct ScanResult {
-    profiles: Vec<(usize, PathBuf)>,
+    profiles: Vec<(usize, PathBuf, AccessTimeMode)>,
     candidates: Vec<Candidate>,
     fingerprints: Vec<Fingerprint>,
     devices: Vec<Option<u64>>,
@@ -71,7 +72,7 @@ fn scan_targets(
     read_free_bytes: &impl Fn(&Path) -> Result<u64>,
     swept: &mut [Swept],
 ) -> Result<ScanResult> {
-    let mut profiles: Vec<(usize, PathBuf)> = Vec::new();
+    let mut profiles: Vec<(usize, PathBuf, AccessTimeMode)> = Vec::new();
     let mut candidates = Vec::new();
     let mut fingerprints = Vec::new();
     let mut devices = Vec::new();
@@ -82,7 +83,7 @@ fn scan_targets(
             start.push(0);
             continue;
         }
-        records_access_times(target)?;
+        let mode = records_access_times(target)?;
         devices.push(Some(device(target)?));
         start.push(read_free_bytes(target)?);
         let mut target_profiles = Vec::new();
@@ -92,12 +93,13 @@ fn scan_targets(
                 Ok(probe_locks) => {
                     drop(probe_locks);
                     let profile_idx = profiles.len();
-                    profiles.push((index, profile.clone()));
+                    profiles.push((index, profile.clone(), mode));
                     list_profile(
                         &profile,
                         index,
                         profile_idx,
                         since,
+                        mode,
                         &mut candidates,
                         &mut fingerprints,
                     )?;
@@ -175,8 +177,8 @@ pub(crate) fn sweep_to_line_with_free(
                     }
                 }
             }
-            let profile_path = &profiles[candidate.profile].1;
-            match candidate_still_evictable(candidate, profile_path, &fingerprints, since)? {
+            let (_, ref profile_path, mode) = profiles[candidate.profile];
+            match candidate_still_evictable(candidate, profile_path, mode, &fingerprints, since)? {
                 Evictability::Evictable => {}
                 Evictability::Fresh => return Ok(()),
                 Evictability::Vanished => {
@@ -221,7 +223,7 @@ pub(crate) fn sweep_to_line_with_free(
 }
 
 fn rearm_kept_profiles(
-    profiles: &[(usize, PathBuf)],
+    profiles: &[(usize, PathBuf, AccessTimeMode)],
     fingerprints: &[Fingerprint],
     skipped_profiles: &BTreeSet<usize>,
     dry_run: bool,
@@ -238,17 +240,17 @@ fn rearm_kept_profiles(
             .push(fingerprint);
     }
     for (profile_idx, kept_units) in kept_by_profile {
-        let (target_idx, ref profile_path) = profiles[profile_idx];
+        let (target_idx, ref profile_path, mode) = profiles[profile_idx];
         let any_needs_rearm = kept_units
             .iter()
-            .any(|unit| unit.files.iter().any(|(_, times)| times.needs_rearm()));
+            .any(|unit| unit.files.iter().any(|(_, times)| times.needs_rearm(mode)));
         if dry_run || !any_needs_rearm {
             let target = &mut swept[target_idx];
             target.kept += kept_units.len();
             if any_needs_rearm {
                 target.rearmed += kept_units
                     .iter()
-                    .filter(|unit| unit.files.iter().any(|(_, times)| times.needs_rearm()))
+                    .filter(|unit| unit.files.iter().any(|(_, times)| times.needs_rearm(mode)))
                     .count();
             }
             continue;
@@ -261,8 +263,8 @@ fn rearm_kept_profiles(
                     if fingerprint
                         .files
                         .iter()
-                        .any(|(_, times)| times.needs_rearm())
-                        && rearm(fingerprint)?
+                        .any(|(_, times)| times.needs_rearm(mode))
+                        && rearm(fingerprint, mode)?
                     {
                         target.rearmed += 1;
                     }
@@ -284,6 +286,7 @@ fn rearm_kept_profiles(
 fn candidate_still_evictable(
     candidate: &Candidate,
     profile: &Path,
+    mode: AccessTimeMode,
     fingerprints: &[Fingerprint],
     since: SystemTime,
 ) -> Result<Evictability> {
@@ -313,7 +316,7 @@ fn candidate_still_evictable(
                         return Err(error).with_context(|| format!("reading {}", file.display()));
                     }
                 };
-                if !Times::of(&meta)?.unread_since(since) {
+                if !Times::of(&meta)?.unread_since(since, mode) {
                     return Ok(Evictability::Fresh);
                 }
             }
@@ -360,6 +363,7 @@ fn list_profile(
     target: usize,
     profile_idx: usize,
     since: SystemTime,
+    access_mode: AccessTimeMode,
     candidates: &mut Vec<Candidate>,
     fingerprints: &mut Vec<Fingerprint>,
 ) -> Result<()> {
@@ -398,7 +402,7 @@ fn list_profile(
             };
             let times = Times::of(&meta)?;
             last = last.max(times.accessed).max(times.modified);
-            unread &= times.unread_since(since);
+            unread &= times.unread_since(since, access_mode);
             files.push((file, times));
         }
         let hash = hash.to_owned();
@@ -486,17 +490,10 @@ fn open_for_rearm(file: &Path) -> std::io::Result<File> {
 /// its fresh access time when it still needs re-arming: the write moves the
 /// file's last change to now without rewinding any concurrent read's access
 /// time, so the next read moves the access time again.
-///
-/// On macOS APFS (without `APFS_FEATURE_STRICTATIME`), reads update `atime`
-/// strictly only when `atime < mtime` rather than `atime <= ctime`. Setting
-/// `atime` to `mtime - 1s` (leaving `mtime` untouched for Cargo freshness)
-/// arms APFS while moving `ctime` to now; if a concurrent read already
-/// advanced `atime` after our scan, re-arming is deferred so that fresh read
-/// timestamp is never rewound.
-fn rearm(fingerprint: &Fingerprint) -> Result<bool> {
+fn rearm(fingerprint: &Fingerprint, mode: AccessTimeMode) -> Result<bool> {
     let mut rearmed_any = false;
     for (file, times) in &fingerprint.files {
-        if !times.needs_rearm() {
+        if !times.needs_rearm(mode) {
             continue;
         }
         let open = match open_for_rearm(file) {
@@ -510,22 +507,10 @@ fn rearm(fingerprint: &Fingerprint) -> Result<bool> {
             .metadata()
             .with_context(|| format!("re-arming {}", file.display()))?;
         let current = Times::of(&meta)?;
-        if !current.needs_rearm() {
+        if !current.needs_rearm(mode) {
             continue;
         }
-        #[cfg(target_os = "macos")]
-        let target_atime = {
-            if current.accessed > times.accessed {
-                continue;
-            }
-            current
-                .modified
-                .checked_sub(std::time::Duration::from_secs(1))
-                .unwrap_or(SystemTime::UNIX_EPOCH)
-        };
-        #[cfg(not(target_os = "macos"))]
-        let target_atime = current.accessed;
-        open.set_times(FileTimes::new().set_accessed(target_atime))
+        open.set_times(FileTimes::new().set_accessed(current.accessed))
             .with_context(|| format!("re-arming {}", file.display()))?;
         rearmed_any = true;
     }

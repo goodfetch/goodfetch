@@ -889,29 +889,43 @@ fn host_arch_name() -> &'static str {
 mod tests {
     use super::*;
 
-    #[test]
-    fn collect_local_junit_excludes_red_steps_and_deduplicates_chunked_ci_xml() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        for rel in [
-            "target/nextest/ci/junit.xml",
-            "target/t2-junit/chunk-1.xml",
-            "target/t2-junit/chunk-2.xml",
-            "target/red-steps/pre-merge/nextest/ci/junit.xml",
-            "target/junit/vitest.xml",
-        ] {
+    fn write_stub_junits(root: &Path, rels: &[&str]) {
+        for rel in rels {
             let full = root.join(rel);
             std::fs::create_dir_all(full.parent().unwrap()).unwrap();
             std::fs::write(&full, "<testsuites/>").unwrap();
         }
+    }
 
-        let files = collect_local_junit_files(root, &[]).unwrap();
-        let rels: Vec<String> = files
+    fn slashed_relatives(root: &Path, files: &[PathBuf]) -> Vec<String> {
+        files
             .iter()
             .map(|p| crate::tree::slashed(p.strip_prefix(root).unwrap()))
-            .collect();
+            .collect()
+    }
+
+    fn collect_relative_junits(root: &Path) -> Vec<String> {
+        let files = collect_local_junit_files(root, &[]).unwrap();
+        slashed_relatives(root, &files)
+    }
+
+    #[test]
+    fn collect_local_junit_excludes_red_steps_and_deduplicates_chunked_ci_xml() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_stub_junits(
+            root,
+            &[
+                "target/nextest/ci/junit.xml",
+                "target/t2-junit/chunk-1.xml",
+                "target/t2-junit/chunk-2.xml",
+                "target/red-steps/pre-merge/nextest/ci/junit.xml",
+                "target/junit/vitest.xml",
+            ],
+        );
+
         assert_eq!(
-            rels,
+            collect_relative_junits(root),
             vec![
                 "target/junit/vitest.xml",
                 "target/t2-junit/chunk-1.xml",
@@ -924,23 +938,17 @@ mod tests {
     fn collect_local_junit_includes_unchunked_t2_and_smoke_junit_xml() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        for rel in [
-            "target/nextest/t2/junit.xml",
-            "target/smoke-junit/nextest.xml",
-            "target/junit/vitest.xml",
-        ] {
-            let full = root.join(rel);
-            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
-            std::fs::write(&full, "<testsuites/>").unwrap();
-        }
+        write_stub_junits(
+            root,
+            &[
+                "target/nextest/t2/junit.xml",
+                "target/smoke-junit/nextest.xml",
+                "target/junit/vitest.xml",
+            ],
+        );
 
-        let files = collect_local_junit_files(root, &[]).unwrap();
-        let rels: Vec<String> = files
-            .iter()
-            .map(|p| crate::tree::slashed(p.strip_prefix(root).unwrap()))
-            .collect();
         assert_eq!(
-            rels,
+            collect_relative_junits(root),
             vec![
                 "target/junit/vitest.xml",
                 "target/nextest/t2/junit.xml",
@@ -972,13 +980,8 @@ mod tests {
         )
         .unwrap();
 
-        let files = collect_local_junit_files(root, &[]).unwrap();
-        let rels: Vec<String> = files
-            .iter()
-            .map(|p| crate::tree::slashed(p.strip_prefix(root).unwrap()))
-            .collect();
         assert_eq!(
-            rels,
+            collect_relative_junits(root),
             vec![
                 "target/gate-evidence/001-t2-suite-non-rust/playwright.xml",
                 "target/gate-evidence/001-t2-suite-non-rust/pytest.xml",
@@ -1029,12 +1032,8 @@ mod tests {
         .unwrap();
 
         let auto_files = collect_local_junit_files(root, &[]).unwrap();
-        let auto_rels: Vec<String> = auto_files
-            .iter()
-            .map(|p| crate::tree::slashed(p.strip_prefix(root).unwrap()))
-            .collect();
         assert_eq!(
-            auto_rels,
+            slashed_relatives(root, &auto_files),
             vec![
                 "target/gate-evidence/001-t2-suite-resumed/raw-attempts/nextest-attempt-1.xml",
                 "target/gate-evidence/001-t2-suite-resumed/raw-attempts/nextest-attempt-2.xml",

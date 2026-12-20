@@ -85,6 +85,21 @@ fn stand_in_cargo_env(stand_in_bin: &Path) -> String {
     }
 }
 
+/// Writes an executable bash stand-in script under `dir/<name>` and, on
+/// Windows, a sibling `<name>.cmd` wrapper invoking it via Git Bash so native
+/// Win32 executables (such as `xtask.exe`) can resolve it on `PATH`.
+fn write_stand_in_script(dir: &Path, name: &str, script: &str) {
+    let script_path = dir.join(name);
+    std::fs::write(&script_path, script).unwrap();
+    make_executable(&script_path);
+    #[cfg(windows)]
+    {
+        let bash = bash_executable();
+        let cmd_wrapper = format!("@echo off\r\n\"{}\" \"%~dp0{name}\" %*\r\n", bash.display());
+        std::fs::write(dir.join(format!("{name}.cmd")), cmd_wrapper).unwrap();
+    }
+}
+
 fn prepend_path(dirs: &[&Path], base_path: &str) -> std::ffi::OsString {
     std::env::join_paths(
         dirs.iter()
@@ -550,9 +565,7 @@ esac
         records = posix_path(records),
         key = posix_path(key),
     );
-    let just_path = stand_in_bin.join("just");
-    std::fs::write(&just_path, just_script).unwrap();
-    make_executable(&just_path);
+    write_stand_in_script(stand_in_bin, "just", &just_script);
 }
 
 fn write_l1_dep_info(workspace: &Workspace) {
@@ -1008,15 +1021,7 @@ fi
 exec "{real_cargo_posix}" "$@"
 "#
     );
-    let cargo_path = stand_in_bin.join("cargo");
-    std::fs::write(&cargo_path, cargo_script).unwrap();
-    make_executable(&cargo_path);
-    #[cfg(windows)]
-    {
-        let bash = bash_executable();
-        let cmd_wrapper = format!("@echo off\r\n\"{}\" \"%~dp0cargo\" %*\r\n", bash.display());
-        std::fs::write(stand_in_bin.join("cargo.cmd"), cmd_wrapper).unwrap();
-    }
+    write_stand_in_script(stand_in_bin, "cargo", &cargo_script);
 }
 
 const L2_JUST_BODY: &str = r#"
@@ -1175,9 +1180,7 @@ case "$cmd" in
     let body = L2_JUST_BODY
         .replace("__INV_LOG__", &posix_path(&fx.inventory_log))
         .replace("__TESTS_LOG__", &posix_path(&tests_log));
-    let just_path = fx.stand_in_bin.join("just");
-    std::fs::write(&just_path, format!("{header}{body}")).unwrap();
-    make_executable(&just_path);
+    write_stand_in_script(&fx.stand_in_bin, "just", &format!("{header}{body}"));
     (fx, tests_log)
 }
 
@@ -2088,7 +2091,7 @@ fn t3_n02_n18_wires_quarantine_skips_into_prebuilt_nextest_and_exports_file() {
         .join("target/t3-nextest-metadata/quarantine-exclusions.json");
     let expected_q_posix = posix_path(&expected_q_path);
     let expected_q_suffix = format!(
-        "{}/target/t3-nextest-metadata/quarantine-exclusions.json",
+        "/{}/target/t3-nextest-metadata/quarantine-exclusions.json",
         fx.root
             .file_name()
             .and_then(|n| n.to_str())

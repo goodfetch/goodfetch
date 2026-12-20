@@ -395,6 +395,17 @@ fn a_path_outside_the_worktree_stays_as_it_is(#[case] variables: &str) {
     );
 }
 
+/// Relative environment values that happen to match directory names at the
+/// repository root (`ci`, `xtask`, `target`) must never be canonicalized
+/// against CWD into `<worktree>/...` (host fingerprint regression).
+#[test]
+fn relative_env_values_matching_repo_folders_stay_unchanged() {
+    let wt = worktree(Path::new(".")).expect("the current folder");
+    let vars = "CARGO_TARGET_DIR=target\nNEXTEST_PROFILE=ci\nRUST_LOG=xtask";
+
+    assert_eq!(step_variables(vars, &wt), vars);
+}
+
 /// The fingerprint leaves `CONCURRENCY_VARIABLES` out so dynamic thread/job
 /// sizing across gate budgets never busts incremental reuse, and `ci/pre-merge.sh`
 /// must never unconditionally `unset` them (spec #4186, #4201).

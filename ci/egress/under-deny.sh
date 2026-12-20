@@ -22,7 +22,11 @@ source "$here/host.sh"
   echo "error: the deny is not in place; run ci/egress/egress.sh deny first" >&2
   exit 2
 }
-export CARGO_NET_OFFLINE=true UV_OFFLINE=1 npm_config_offline=true
+export CARGO_NET_OFFLINE=true UV_OFFLINE=1 npm_config_offline=true \
+  PIP_DISABLE_PIP_VERSION_CHECK=1 NO_UPDATE_NOTIFIER=1 \
+  npm_config_update_notifier=false \
+  PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false \
+  DENO_NO_UPDATE_CHECK=1
 
 pid_file=""
 sudo_pid=""

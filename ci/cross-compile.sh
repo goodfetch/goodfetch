@@ -276,16 +276,20 @@ run_musl_lane() {
 
 run_windows_lane() {
   if [[ $use_win_container -eq 1 ]]; then
-    local win_env=("${win_env_base[@]}")
+    local win_env=(${win_env_base[@]+"${win_env_base[@]}"})
     [[ -z "${CARGO_BUILD_JOBS:-}" ]] || win_env+=(--env "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS")
     local win_scope_args="${pkg_args[*]}"
     if [[ ${#feature_args[@]} -gt 0 ]]; then
       win_scope_args="$win_scope_args ${feature_args[*]}"
     fi
+    local win_locked_args=""
+    if [[ ${#locked[@]} -gt 0 ]]; then
+      win_locked_args="${locked[*]} "
+    fi
     run_subcheck windows compile "$engine" run --rm --init --platform linux/amd64 \
-      "${win_mounts[@]}" --workdir "$workspace" "${win_env[@]}" "$win_image" \
+      ${win_mounts[@]+"${win_mounts[@]}"} --workdir "$workspace" ${win_env[@]+"${win_env[@]}"} "$win_image" \
       bash -euo pipefail -c \
-      "trap 'sccache --stop-server >/dev/null 2>&1 || true' EXIT; source \"$here/windows/xwin-env.sh\"; eval \"\$(cargo xwin env --target $win_target)\"; cargo check ${locked[*]} --target $win_target $win_scope_args --all-targets"
+      "trap 'sccache --stop-server >/dev/null 2>&1 || true' EXIT; source \"$here/windows/xwin-env.sh\"; eval \"\$(cargo xwin env --target $win_target)\"; cargo check ${win_locked_args}--target $win_target $win_scope_args --all-targets"
   else
     run_subcheck windows compile cargo check ${locked[@]+"${locked[@]}"} \
       --target "$win_target" "${pkg_args[@]}" ${feature_args[@]+"${feature_args[@]}"} --all-targets
@@ -380,7 +384,11 @@ else
 fi
 
 if [[ $status -ne 0 ]]; then
-  echo "error: cross-compile failed in: ${failed[*]}" >&2
+  if [[ ${#failed[@]} -gt 0 ]]; then
+    echo "error: cross-compile failed in: ${failed[*]}" >&2
+  else
+    echo "error: cross-compile failed (exit $status)" >&2
+  fi
   exit "$status"
 fi
 if [[ ${#packages[@]} -gt 0 ]]; then

@@ -123,6 +123,13 @@ function Invoke-Deny {
     Set-NetFirewallProfile -All -Enabled True -LogBlocked True -LogFileName $log -LogMaxSizeKilobytes 32767
     $start = if (Test-Path $log) { @(Get-Content -Path $log).Count } else { 0 }
     Set-Content -Path (Join-Path $files 'log-start.txt') -Value $start -Encoding ascii
+    Set-Content -Path (Join-Path $files 'deny-start.txt') -Value ((Get-Date).ToUniversalTime().ToString('o')) -Encoding ascii
+    try {
+        & auditpol.exe /set /subcategory:"Filtering Platform Connection" /failure:enable | Out-Null
+    }
+    catch {
+        Write-Warning "Could not enable WFP Filtering Platform Connection failure auditing: $_"
+    }
 
     foreach ($program in $programs) {
         foreach ($rule in $rules) {
@@ -165,13 +172,50 @@ function Invoke-Canary {
     Write-Output 'The Egress canary was refused.'
 }
 
+function Write-BlockedProcessDiagnostics {
+    $startFile = Join-Path $files 'deny-start.txt'
+    if (-not (Test-Path -LiteralPath $startFile)) { return }
+    try {
+        $since = [DateTime]::Parse((Get-Content -LiteralPath $startFile -Raw).Trim()).ToLocalTime()
+        $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 5157; StartTime = $since } -ErrorAction SilentlyContinue)
+        if ($events.Count -eq 0) { return }
+        $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        Write-Warning "Windows WFP blocked-connection diagnostics (Security Event 5157, $($events.Count) events):"
+        foreach ($ev in $events) {
+            $xml = [xml]$ev.ToXml()
+            $data = @{}
+            foreach ($item in $xml.Event.EventData.Data) {
+                $data[$item.Name] = $item.InnerText
+            }
+            if ($data['Direction'] -eq '%%14592') { continue }
+            $app = $data['Application']
+            $dest = $data['DestAddress']
+            $port = $data['DestPort']
+            $proto = $data['Protocol']
+            $key = "$app -> proto=$proto ${dest}:${port}"
+            if ($seen.Add($key)) {
+                Write-Warning "  wfp-block: $key"
+            }
+        }
+    }
+    catch {
+        Write-Warning "Could not read WFP Security Event 5157 diagnostics: $_"
+    }
+}
+
 function Invoke-Check {
     if (-not (Test-Path (Join-Path $files 'denied'))) {
         Write-Output 'The deny never started, so no step ran under it.'
         return
     }
     Copy-NewLog 'firewall.log'
-    Invoke-Xtask @('report', '--firewall-log', 'target/egress/firewall.log')
+    try {
+        Invoke-Xtask @('report', '--firewall-log', 'target/egress/firewall.log')
+    }
+    catch {
+        Write-BlockedProcessDiagnostics
+        throw
+    }
     Write-Output 'The deny refused nothing but the Egress canary.'
 }
 

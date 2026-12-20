@@ -151,6 +151,44 @@ def test_the_caller_s_browsers_path_takes_the_place_of_its_home_s_cache() -> Non
     }
 
 
+def test_windows_engine_environment_forwards_system_root_case_insensitively() -> None:
+    """`win32` forwards a non-empty `SystemRoot` (any case) and keeps other vars out."""
+    caller = {
+        "GOODFETCH_HOME": "/caller/home",
+        "SYSTEMROOT": r"C:\Windows",
+        "PATH": r"C:\Windows\System32",
+        "GOODFETCH_URL": "ws://127.0.0.1:1",
+    }
+
+    win_env = testing.engine_environment(
+        caller, "/tmp/test-home", ENGINE_PATH, platform="win32"
+    )
+    assert win_env == {
+        "GOODFETCH_HOME": "/tmp/test-home",
+        "SystemRoot": r"C:\Windows",
+        "GOODFETCH_BROWSERS_PATH": os.path.join("/caller/home", "browsers"),
+    }
+
+    empty_then_set = testing.engine_environment(
+        {"systemroot": "", "SystemRoot": r"D:\Win"},
+        "/tmp/test-home",
+        ENGINE_PATH,
+        platform="win32",
+    )
+    assert empty_then_set["SystemRoot"] == r"D:\Win"
+
+    empty_only = testing.engine_environment(
+        {"SystemRoot": ""}, "/tmp/test-home", ENGINE_PATH, platform="win32"
+    )
+    assert "SystemRoot" not in empty_only
+
+    linux_env = testing.engine_environment(
+        caller, "/tmp/test-home", ENGINE_PATH, platform="linux"
+    )
+    assert "SystemRoot" not in linux_env
+    assert linux_env["XDG_RUNTIME_DIR"] == "/tmp/test-home"
+
+
 def _retry_by_code(op: Callable[[int], _T]) -> _T:
     attempt = 0
     while True:

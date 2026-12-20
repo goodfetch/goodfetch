@@ -47,7 +47,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::observation::Observations;
-use crate::sync::Mutex;
+use crate::sync::{AtomicU64, Mutex, Ordering};
 
 use self::message::{AAAA, Rcode, Refusal};
 
@@ -71,8 +71,25 @@ const ROTATION_LIMIT: usize = 100_000;
 /// The largest message read; a larger one is cut and read as malformed.
 const MESSAGE_LIMIT: usize = 4096;
 
-/// How many ephemeral TCP ports are tried while matching a free UDP port.
-const BIND_ATTEMPTS: usize = 64;
+/// How many ephemeral ports are tried in each OS-allocated phase (UDP:0->TCP(p),
+/// then TCP:0->UDP(p)) while holding failed sockets so the OS advances past
+/// excluded or busy ports.
+const EPHEMERAL_PHASE_ATTEMPTS: usize = 32;
+
+/// Start and size of the IANA dynamic/ephemeral port range (`49152..=65535`).
+const DYNAMIC_PORT_START: u16 = 49_152;
+const DYNAMIC_PORT_COUNT: usize = 16_384;
+
+/// Odd stride coprime with `DYNAMIC_PORT_COUNT` (`2^14`) and wider than
+/// Windows Hyper-V / `WinNAT` 100-port exclusion blocks.
+const DYNAMIC_PORT_STRIDE: usize = 257;
+
+/// How many strided dynamic ports Phase 3 probes after Phases 1 and 2 exhaust.
+const DYNAMIC_SCAN_ATTEMPTS: usize = 256;
+
+/// Windows Winsock `WSAEACCES` (`10013`), returned when Hyper-V / `WinNAT`
+/// excludes the requested TCP or UDP port range.
+const WSAEACCES: i32 = 10_013;
 
 /// How many times a UDP reply retries on `ErrorKind::Interrupted`.
 const UDP_SEND_ATTEMPTS: usize = 4;
@@ -394,33 +411,27 @@ impl DnsServer {
                 observations,
             });
         }
-        for _ in 0..BIND_ATTEMPTS {
-            let tcp = TcpListener::bind(address)
-                .await
-                .with_context(|| format!("binding the DNS fixture's TCP listener on {address}"))?;
-            let bound = tcp
-                .local_addr()
-                .context("reading the DNS fixture's TCP address")?;
-            match UdpSocket::bind(bound).await {
-                Ok(udp) => {
-                    return Ok(Self {
-                        udp: Arc::new(udp),
-                        tcp,
-                        zone,
-                        observations,
-                    });
-                }
-                Err(error) if is_retryable_udp_bind_error(&error) => {}
-                Err(error) => {
-                    return Err(error).with_context(|| {
-                        format!("binding the DNS fixture's UDP socket on {bound}")
-                    });
-                }
-            }
-        }
-        bail!(
-            "binding the DNS fixture on {address}: no shared TCP and UDP port free after {BIND_ATTEMPTS} attempts"
-        );
+        let (tcp, udp) = bind_shared_port(
+            address.ip(),
+            next_scan_offset(),
+            |candidate| async move {
+                let listener = TcpListener::bind(candidate).await?;
+                let bound = listener.local_addr()?;
+                Ok((listener, bound))
+            },
+            |candidate| async move {
+                let socket = UdpSocket::bind(candidate).await?;
+                let bound = socket.local_addr()?;
+                Ok((socket, bound))
+            },
+        )
+        .await?;
+        Ok(Self {
+            udp: Arc::new(udp),
+            tcp,
+            zone,
+            observations,
+        })
     }
 
     /// The bound address.
@@ -484,18 +495,131 @@ impl DnsServer {
     }
 }
 
-/// Whether a UDP bind failure on a freshly bound ephemeral TCP port should
-/// retry another port: `AddrInUse`, plus Windows `WSAEACCES` (`10013`) when
-/// Hyper-V / `WinNAT` excludes the ephemeral UDP port range.
-fn is_retryable_udp_bind_error(error: &std::io::Error) -> bool {
+/// Spreads Phase 3's starting offset across processes and repeated binds so
+/// concurrent fixtures do not probe the same dynamic port first.
+fn next_scan_offset() -> usize {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let call =
+        usize::try_from(COUNTER.fetch_add(1, Ordering::Relaxed) % (DYNAMIC_PORT_COUNT as u64))
+            .expect("invariant: remainder below DYNAMIC_PORT_COUNT fits usize");
+    let pid = usize::try_from(std::process::id()).unwrap_or(0);
+    (pid.wrapping_mul(131).wrapping_add(call.wrapping_mul(37))) % DYNAMIC_PORT_COUNT
+}
+
+/// Finds one free port shared by TCP and UDP on `ip` across three phases:
+///
+/// 1. OS-allocated `UDP:0` paired with `TCP(p)` (`EPHEMERAL_PHASE_ATTEMPTS`
+///    tries, holding failed UDP sockets so the OS advances past busy/excluded
+///    ports);
+/// 2. OS-allocated `TCP:0` paired with `UDP(p)` (`EPHEMERAL_PHASE_ATTEMPTS`
+///    tries, holding failed TCP listeners);
+/// 3. A strided scan over `49152..=65535` (stride `257`, `256` distinct ports)
+///    to jump immediately out of separate 100-port Windows Hyper-V / `WinNAT`
+///    TCP and UDP exclusion blocks.
+async fn bind_shared_port<Tcp, Udp, BindTcp, BindUdp, TcpFut, UdpFut>(
+    ip: IpAddr,
+    scan_offset: usize,
+    mut bind_tcp: BindTcp,
+    mut bind_udp: BindUdp,
+) -> Result<(Tcp, Udp)>
+where
+    BindTcp: FnMut(SocketAddr) -> TcpFut,
+    TcpFut: Future<Output = std::io::Result<(Tcp, SocketAddr)>>,
+    BindUdp: FnMut(SocketAddr) -> UdpFut,
+    UdpFut: Future<Output = std::io::Result<(Udp, SocketAddr)>>,
+{
+    let ephemeral = SocketAddr::new(ip, 0);
+
+    // Phase 1: UDP:0 -> TCP(p), holding failed UDP sockets until the phase ends.
+    let mut held_udp = Vec::with_capacity(EPHEMERAL_PHASE_ATTEMPTS);
+    for _ in 0..EPHEMERAL_PHASE_ATTEMPTS {
+        match bind_udp(ephemeral).await {
+            Ok((udp, bound)) => match bind_tcp(bound).await {
+                Ok((tcp, _)) => return Ok((tcp, udp)),
+                Err(error) if is_retryable_bind_error(&error) => held_udp.push(udp),
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("binding the DNS fixture's TCP listener on {bound}")
+                    });
+                }
+            },
+            Err(error) if is_retryable_bind_error(&error) => break,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("binding the DNS fixture's UDP socket on {ephemeral}")
+                });
+            }
+        }
+    }
+    drop(held_udp);
+
+    // Phase 2: TCP:0 -> UDP(p), holding failed TCP listeners until the phase ends.
+    let mut held_tcp = Vec::with_capacity(EPHEMERAL_PHASE_ATTEMPTS);
+    for _ in 0..EPHEMERAL_PHASE_ATTEMPTS {
+        match bind_tcp(ephemeral).await {
+            Ok((tcp, bound)) => match bind_udp(bound).await {
+                Ok((udp, _)) => return Ok((tcp, udp)),
+                Err(error) if is_retryable_bind_error(&error) => held_tcp.push(tcp),
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("binding the DNS fixture's UDP socket on {bound}")
+                    });
+                }
+            },
+            Err(error) if is_retryable_bind_error(&error) => break,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("binding the DNS fixture's TCP listener on {ephemeral}")
+                });
+            }
+        }
+    }
+    drop(held_tcp);
+
+    // Phase 3: strided scan across the dynamic port range (49152..=65535).
+    for attempt in 0..DYNAMIC_SCAN_ATTEMPTS {
+        let offset = (scan_offset.wrapping_add(attempt.wrapping_mul(DYNAMIC_PORT_STRIDE)))
+            % DYNAMIC_PORT_COUNT;
+        let port = DYNAMIC_PORT_START
+            + u16::try_from(offset).expect("invariant: dynamic port offset fits u16");
+        let candidate = SocketAddr::new(ip, port);
+        match bind_tcp(candidate).await {
+            Ok((tcp, bound)) => match bind_udp(bound).await {
+                Ok((udp, _)) => return Ok((tcp, udp)),
+                Err(error) if is_retryable_bind_error(&error) => {}
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("binding the DNS fixture's UDP socket on {bound}")
+                    });
+                }
+            },
+            Err(error) if is_retryable_bind_error(&error) => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("binding the DNS fixture's TCP listener on {candidate}")
+                });
+            }
+        }
+    }
+
+    let total_attempts = EPHEMERAL_PHASE_ATTEMPTS * 2 + DYNAMIC_SCAN_ATTEMPTS;
+    bail!(
+        "binding the DNS fixture on {ephemeral}: no shared TCP and UDP port free after {total_attempts} attempts"
+    );
+}
+
+/// Whether a TCP or UDP bind failure on a candidate port should retry another
+/// port: `AddrInUse`, plus Windows `WSAEACCES` (`10013`) when Hyper-V /
+/// `WinNAT` excludes that TCP or UDP port range.
+fn is_retryable_bind_error(error: &std::io::Error) -> bool {
+    is_retryable_bind_error_with_os(error, cfg!(windows))
+}
+
+fn is_retryable_bind_error_with_os(error: &std::io::Error, is_windows: bool) -> bool {
     if error.kind() == ErrorKind::AddrInUse {
         return true;
     }
-    #[cfg(windows)]
-    if error.kind() == ErrorKind::PermissionDenied && error.raw_os_error() == Some(10013) {
-        return true;
-    }
-    false
+    is_windows && error.raw_os_error() == Some(WSAEACCES)
 }
 
 /// Records `message` if it parses as a query and returns the zone's reply.
@@ -714,15 +838,256 @@ mod tests {
 
     #[test]
     fn retryable_udp_bind_error_retries_addr_in_use_only_on_unix() {
-        assert!(is_retryable_udp_bind_error(&std::io::Error::from(
+        assert!(is_retryable_bind_error(&std::io::Error::from(
             ErrorKind::AddrInUse
         )));
-        assert!(!is_retryable_udp_bind_error(&std::io::Error::from(
+        assert!(!is_retryable_bind_error(&std::io::Error::from(
             ErrorKind::AddrNotAvailable
         )));
-        assert!(!is_retryable_udp_bind_error(&std::io::Error::from(
+        assert!(!is_retryable_bind_error(&std::io::Error::from(
             ErrorKind::PermissionDenied
         )));
+    }
+
+    #[test]
+    fn retryable_bind_error_retries_windows_wsaeacces_only_on_windows() {
+        let wsaeacces = std::io::Error::from_raw_os_error(WSAEACCES);
+        assert!(is_retryable_bind_error_with_os(&wsaeacces, true));
+        assert!(!is_retryable_bind_error_with_os(&wsaeacces, false));
+        assert!(is_retryable_bind_error_with_os(
+            &std::io::Error::from(ErrorKind::AddrInUse),
+            true
+        ));
+        assert!(is_retryable_bind_error_with_os(
+            &std::io::Error::from(ErrorKind::AddrInUse),
+            false
+        ));
+        assert!(!is_retryable_bind_error_with_os(
+            &std::io::Error::from(ErrorKind::PermissionDenied),
+            true
+        ));
+    }
+
+    #[test]
+    fn bind_shared_port_holds_phase1_udp_sockets_and_falls_back_to_phase2_tcp() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct HeldSocket {
+            held: Rc<Cell<usize>>,
+        }
+        impl Drop for HeldSocket {
+            fn drop(&mut self) {
+                self.held.set(self.held.get() - 1);
+            }
+        }
+
+        let rt = goodfetch_test_support::runtime();
+        rt.block_on(async {
+            let ip: IpAddr = "127.0.0.1".parse().unwrap();
+            let held_udp = Rc::new(Cell::new(0_usize));
+            let peak_held_udp = Rc::new(Cell::new(0_usize));
+            let held_at_phase2 = Rc::new(Cell::new(usize::MAX));
+            let next_udp_port = Cell::new(50_000_u16);
+
+            let held_udp_for_udp = Rc::clone(&held_udp);
+            let peak_for_udp = Rc::clone(&peak_held_udp);
+            let held_udp_for_tcp = Rc::clone(&held_udp);
+            let held_at_phase2_for_tcp = Rc::clone(&held_at_phase2);
+
+            let ((tcp_port, udp_port), _udp_guard) = bind_shared_port(
+                ip,
+                0,
+                |addr| {
+                    let held_now = held_udp_for_tcp.get();
+                    let held_at_phase2 = Rc::clone(&held_at_phase2_for_tcp);
+                    async move {
+                        if addr.port() == 0 {
+                            // Phase 2: TCP:0 succeeds on port 51000 after Phase 1 sockets dropped.
+                            held_at_phase2.set(held_now);
+                            let bound = SocketAddr::new(addr.ip(), 51_000);
+                            Ok((51_000_u16, bound))
+                        } else {
+                            // Phase 1: TCP(p) is excluded on 50000..50100.
+                            Err(std::io::Error::from(ErrorKind::AddrInUse))
+                        }
+                    }
+                },
+                |addr| {
+                    let held = Rc::clone(&held_udp_for_udp);
+                    let peak = Rc::clone(&peak_for_udp);
+                    let assigned = if addr.port() == 0 {
+                        let port = next_udp_port.get();
+                        next_udp_port.set(port + 1);
+                        port
+                    } else {
+                        addr.port()
+                    };
+                    async move {
+                        let bound = SocketAddr::new(addr.ip(), assigned);
+                        if addr.port() == 0 {
+                            let now = held.get() + 1;
+                            held.set(now);
+                            peak.set(peak.get().max(now));
+                            Ok(((assigned, Some(HeldSocket { held })), bound))
+                        } else {
+                            Ok(((assigned, None), bound))
+                        }
+                    }
+                },
+            )
+            .await
+            .map(|(tcp, (udp, guard))| ((tcp, udp), guard))
+            .expect("Phase 2 should succeed when Phase 1 TCP ports are excluded");
+
+            assert_eq!(tcp_port, 51_000);
+            assert_eq!(udp_port, 51_000);
+            assert_eq!(peak_held_udp.get(), EPHEMERAL_PHASE_ATTEMPTS);
+            assert_eq!(held_at_phase2.get(), 0);
+            assert_eq!(held_udp.get(), 0);
+        });
+    }
+
+    #[test]
+    fn bind_shared_port_phase3_strided_scan_escapes_100_port_hyperv_exclusions() {
+        let rt = goodfetch_test_support::runtime();
+        rt.block_on(async {
+            let ip: IpAddr = "127.0.0.1".parse().unwrap();
+            let next_udp_ephemeral = std::cell::Cell::new(49_152_u16);
+            let next_tcp_ephemeral = std::cell::Cell::new(49_252_u16);
+
+            // Simulate Windows Hyper-V/WinNAT excluding 49152..49252 for TCP
+            // and 49252..49352 for UDP, so both Phase 1 (UDP:0) and Phase 2 (TCP:0)
+            // exhaust all 32 retries inside the opposing 100-port exclusion block.
+            let (tcp_port, udp_port) = bind_shared_port(
+                ip,
+                0,
+                |addr| {
+                    let port = if addr.port() == 0 {
+                        let p = next_tcp_ephemeral.get();
+                        next_tcp_ephemeral.set(p + 1);
+                        p
+                    } else {
+                        addr.port()
+                    };
+                    async move {
+                        if (49_152..49_252).contains(&port) {
+                            return Err(std::io::Error::from(ErrorKind::AddrInUse));
+                        }
+                        Ok((port, SocketAddr::new(addr.ip(), port)))
+                    }
+                },
+                |addr| {
+                    let port = if addr.port() == 0 {
+                        let p = next_udp_ephemeral.get();
+                        next_udp_ephemeral.set(p + 1);
+                        p
+                    } else {
+                        addr.port()
+                    };
+                    async move {
+                        if (49_252..49_352).contains(&port) {
+                            return Err(std::io::Error::from(ErrorKind::AddrInUse));
+                        }
+                        Ok((port, SocketAddr::new(addr.ip(), port)))
+                    }
+                },
+            )
+            .await
+            .expect("Phase 3 strided dynamic scan should jump past 100-port exclusions");
+
+            // Attempt 0 of Phase 3 hits 49152 (TCP excluded), attempt 1 strides +257 to 49409 (free for both).
+            assert_eq!(tcp_port, DYNAMIC_PORT_START + 257);
+            assert_eq!(udp_port, DYNAMIC_PORT_START + 257);
+        });
+    }
+
+    #[test]
+    fn bind_shared_port_aborts_immediately_on_non_retryable_error() {
+        let rt = goodfetch_test_support::runtime();
+        rt.block_on(async {
+            let ip: IpAddr = "127.0.0.1".parse().unwrap();
+            let tcp_calls = std::cell::Cell::new(0_usize);
+            let err = bind_shared_port(
+                ip,
+                0,
+                |_addr| {
+                    tcp_calls.set(tcp_calls.get() + 1);
+                    async {
+                        Err::<(u16, SocketAddr), _>(std::io::Error::from(
+                            ErrorKind::AddrNotAvailable,
+                        ))
+                    }
+                },
+                |addr| async move { Ok((50_000_u16, SocketAddr::new(addr.ip(), 50_000))) },
+            )
+            .await
+            .expect_err("non-retryable error must abort immediately");
+
+            assert_eq!(tcp_calls.get(), 1);
+            assert!(
+                err.to_string().contains("50000"),
+                "error should report bound address: {err:#}"
+            );
+        });
+    }
+
+    #[test]
+    fn bind_shared_port_phase3_probes_distinct_dynamic_ports_before_failing() {
+        let rt = goodfetch_test_support::runtime();
+        rt.block_on(async {
+            let ip: IpAddr = "127.0.0.1".parse().unwrap();
+            let phase3_ports = std::cell::RefCell::new(BTreeSet::new());
+            let udp_ephemeral_calls = std::cell::Cell::new(0_usize);
+            let tcp_ephemeral_calls = std::cell::Cell::new(0_usize);
+
+            let err = bind_shared_port(
+                ip,
+                17,
+                |addr| {
+                    if addr.port() == 0 {
+                        tcp_ephemeral_calls.set(tcp_ephemeral_calls.get() + 1);
+                    } else if addr.port() >= DYNAMIC_PORT_START {
+                        phase3_ports.borrow_mut().insert(addr.port());
+                    }
+                    async move {
+                        if addr.port() == 0 {
+                            Ok((40_000_u16, SocketAddr::new(addr.ip(), 40_000)))
+                        } else {
+                            Err(std::io::Error::from(ErrorKind::AddrInUse))
+                        }
+                    }
+                },
+                |addr| {
+                    if addr.port() == 0 {
+                        udp_ephemeral_calls.set(udp_ephemeral_calls.get() + 1);
+                    }
+                    async move {
+                        if addr.port() == 0 {
+                            Ok((30_000_u16, SocketAddr::new(addr.ip(), 30_000)))
+                        } else {
+                            Err(std::io::Error::from(ErrorKind::AddrInUse))
+                        }
+                    }
+                },
+            )
+            .await
+            .expect_err("all 3 phases exhausted should return an error");
+
+            assert_eq!(udp_ephemeral_calls.get(), EPHEMERAL_PHASE_ATTEMPTS);
+            assert_eq!(tcp_ephemeral_calls.get(), EPHEMERAL_PHASE_ATTEMPTS);
+            assert_eq!(phase3_ports.borrow().len(), DYNAMIC_SCAN_ATTEMPTS);
+            assert!(
+                phase3_ports
+                    .borrow()
+                    .iter()
+                    .all(|&port| port >= DYNAMIC_PORT_START)
+            );
+            assert!(
+                err.to_string().contains("no shared TCP and UDP port free"),
+                "{err:#}"
+            );
+        });
     }
 
     #[test]

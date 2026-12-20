@@ -2016,6 +2016,8 @@ fn the_release_cells_rust_step_skips_the_tests_and_doctests_of_the_reused_crates
             "GOODFETCH_RELEASE_REUSED",
             "goodfetch-engine goodfetch-sink-s3",
         )
+        .env_remove("GOODFETCH_SKIP_DOCTESTS")
+        .env_remove("SHARD")
         .output()
         .unwrap();
 
@@ -2520,7 +2522,10 @@ fn a_run_after_the_ignore_file_of_the_user_changed_reuses_nothing() {
     let config = user.path().join("gitconfig");
     std::fs::write(
         &config,
-        format!("[core]\n\texcludesFile = {}\n", ignore.display()),
+        format!(
+            "[core]\n\texcludesFile = {}\n",
+            ignore.to_string_lossy().replace('\\', "/")
+        ),
     )
     .unwrap();
     std::fs::write(&ignore, "*.orig\n").unwrap();

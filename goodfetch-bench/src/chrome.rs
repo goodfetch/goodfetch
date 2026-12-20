@@ -5,6 +5,8 @@
     reason = "goodfetch-bench is a synchronous host harness probing Chrome --version and reading browser cache paths (STYLE.md)"
 )]
 
+mod pe_version;
+
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -415,24 +417,35 @@ pub fn default_cache_fallback_roots() -> Vec<PathBuf> {
     fallbacks
 }
 
-/// Probes `<executable> --version` and returns its trimmed first non-empty line.
+/// Probes `executable` for its Chrome version string.
+///
+/// On Windows PE binaries (detected by PE header + `RT_VERSION` resource),
+/// reads `VS_VERSIONINFO` (`VS_FIXEDFILEINFO`) directly without spawning the
+/// binary so Chromium never creates `<exe_dir>\debug.log` inside a read-only
+/// ADR 0098 Browser cache. On non-PE binaries, falls back to executing
+/// `<executable> --version` and returning its trimmed first non-empty line
+/// (redirecting `CHROME_LOG_FILE` into a temp directory on Windows).
 ///
 /// # Errors
 ///
 /// Fails closed if spawning fails, exit status is non-zero, or output is empty.
 pub fn probe_chrome_version(executable: &Path) -> Result<String, String> {
-    let output = Command::new(executable)
-        .arg("--version")
+    if let Some(version) = pe_version::read_pe_file_version(executable) {
+        return Ok(version);
+    }
+    let mut cmd = Command::new(executable);
+    cmd.arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|err| {
-            format!(
-                "failed to execute `{} --version`: {err}",
-                executable.display()
-            )
-        })?;
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    let _win_log_dir = redirect_windows_chrome_log(&mut cmd);
+    let output = cmd.output().map_err(|err| {
+        format!(
+            "failed to execute `{} --version`: {err}",
+            executable.display()
+        )
+    })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!(
@@ -453,9 +466,20 @@ pub fn probe_chrome_version(executable: &Path) -> Result<String, String> {
     Ok(first_line.to_owned())
 }
 
-/// Asserts that `actual_version` matches `expected_raw` (either exact full
-/// `--version` string parity, or exact `A.B.C.D` numeric parity when
-/// `expected_raw` is numeric-only).
+#[cfg(windows)]
+fn redirect_windows_chrome_log(cmd: &mut Command) -> Option<tempfile::TempDir> {
+    let dir = tempfile::Builder::new()
+        .prefix("goodfetch-chrome-ver-")
+        .tempdir()
+        .ok()?;
+    cmd.env("CHROME_LOG_FILE", dir.path().join("chrome.log"));
+    Some(dir)
+}
+
+/// Asserts that `actual_version` matches `expected_raw` (exact full `--version`
+/// string parity, or exact `A.B.C.D` numeric parity when either `expected_raw`
+/// or `actual_version` is numeric-only, as produced by Windows PE probing;
+/// distinct product prefixes when both sides carry a prefix still fail closed).
 ///
 /// # Errors
 ///
@@ -469,13 +493,16 @@ pub fn assert_chrome_version_matches(
     if expected.is_empty() {
         return Ok(());
     }
+    let actual = actual_version.trim();
     let expected_numeric = extract_chrome_numeric_version(expected);
-    let actual_numeric = extract_chrome_numeric_version(actual_version);
-    let matches_full = actual_version == expected;
+    let actual_numeric = extract_chrome_numeric_version(actual);
+    let matches_full = actual == expected;
     let matches_numeric = expected_numeric
         .as_deref()
         .zip(actual_numeric.as_deref())
-        .is_some_and(|(exp_num, act_num)| expected == exp_num && act_num == exp_num);
+        .is_some_and(|(exp_num, act_num)| {
+            (expected == exp_num || actual == act_num) && act_num == exp_num
+        });
     if !matches_full && !matches_numeric {
         return Err(format!(
             "CHROME_BIN version mismatch for `{}`: expected `{expected}`, got `{actual_version}`",
@@ -532,7 +559,7 @@ pub fn ambient_expected_chrome_version() -> Option<String> {
         })
 }
 
-fn extract_chrome_numeric_version(version: &str) -> Option<String> {
+pub(crate) fn extract_chrome_numeric_version(version: &str) -> Option<String> {
     for token in version.split_whitespace() {
         let trimmed = token.trim_matches(|ch: char| !ch.is_ascii_digit() && ch != '.');
         let mut parts = trimmed.split('.');
@@ -596,11 +623,10 @@ fn canonical_cache_root(
 
 #[cfg(test)]
 mod tests {
+    use goodfetch_engine::browser_cache::content_digest;
     #[cfg(unix)]
     use goodfetch_test_support::{TestEnv, run_host_test};
-    #[cfg(unix)]
     use rstest::rstest;
-    #[cfg(unix)]
     use tempfile::TempDir;
 
     use super::*;
@@ -676,6 +702,24 @@ mod tests {
         let err2 = assert_chrome_version_matches(exe, actual, "Chromium 136.0.7103.92")
             .expect_err("different product prefix must fail closed");
         assert!(err2.contains("CHROME_BIN version mismatch"), "got: {err2}");
+
+        // Bare numeric PE actual matches a product-prefixed expected pin on exact A.B.C.D,
+        // and rejects mismatched versions.
+        assert!(
+            assert_chrome_version_matches(
+                exe,
+                "136.0.7103.92",
+                "Google Chrome for Testing 136.0.7103.92",
+            )
+            .is_ok()
+        );
+        let err3 = assert_chrome_version_matches(
+            exe,
+            "136.0.7103.92",
+            "Google Chrome for Testing 137.0.0.1",
+        )
+        .expect_err("bare PE version mismatch must fail closed");
+        assert!(err3.contains("CHROME_BIN version mismatch"), "got: {err3}");
     }
 
     #[cfg(unix)]
@@ -1004,5 +1048,232 @@ mod tests {
         )
         .expect("first-party version check must pass via opt-in chromium link");
         assert_eq!(verified, "Chromium 140.0.7339.127");
+    }
+
+    fn build_synthetic_pe(
+        pe32_plus: bool,
+        file_version: (u16, u16, u16, u16),
+        product_version: (u16, u16, u16, u16),
+    ) -> Vec<u8> {
+        let pe_off: usize = 0x80;
+        let coff_off = pe_off + 4;
+        let opt_off = coff_off + 20;
+        let opt_size: usize = if pe32_plus { 240 } else { 224 };
+        let sec_table_off = opt_off + opt_size;
+        let rsrc_sec_file_off: usize = 0x400;
+        let rsrc_sec_rva: u32 = 0x2000;
+        let rsrc_dir_pad: usize = 0x20;
+        let rsrc_dir_file_off = rsrc_sec_file_off + rsrc_dir_pad;
+        let rsrc_dir_rva = rsrc_sec_rva + u32::try_from(rsrc_dir_pad).expect("pad fits u32");
+        let version_rel: u32 = 0xA0;
+        let version_len: usize = 92;
+        let rsrc_dir_size = usize::try_from(version_rel).expect("rel fits usize") + version_len;
+        let rsrc_sec_size = rsrc_dir_pad + rsrc_dir_size;
+        let total_len = rsrc_sec_file_off + rsrc_sec_size;
+        let mut buf = vec![0u8; total_len];
+
+        // DOS header.
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[0x3C..0x40].copy_from_slice(&u32::try_from(pe_off).expect("pe_off").to_le_bytes());
+
+        // PE signature + COFF header (2 sections: .text and .rsrc).
+        buf[pe_off..pe_off + 4].copy_from_slice(b"PE\0\0");
+        let machine: u16 = if pe32_plus { 0x8664 } else { 0x014C };
+        buf[coff_off..coff_off + 2].copy_from_slice(&machine.to_le_bytes());
+        buf[coff_off + 2..coff_off + 4].copy_from_slice(&2u16.to_le_bytes());
+        buf[coff_off + 16..coff_off + 18]
+            .copy_from_slice(&u16::try_from(opt_size).expect("opt_size").to_le_bytes());
+
+        // Optional header (PE32 or PE32+) with DataDirectory[2] = Resource Directory.
+        let magic: u16 = if pe32_plus { 0x020B } else { 0x010B };
+        let num_rva_off = opt_off + if pe32_plus { 108 } else { 92 };
+        let rsrc_dd_off = opt_off + if pe32_plus { 128 } else { 112 };
+        buf[opt_off..opt_off + 2].copy_from_slice(&magic.to_le_bytes());
+        buf[num_rva_off..num_rva_off + 4].copy_from_slice(&16u32.to_le_bytes());
+        buf[rsrc_dd_off..rsrc_dd_off + 4].copy_from_slice(&rsrc_dir_rva.to_le_bytes());
+        buf[rsrc_dd_off + 4..rsrc_dd_off + 8].copy_from_slice(
+            &u32::try_from(rsrc_dir_size)
+                .expect("rsrc_dir_size")
+                .to_le_bytes(),
+        );
+
+        // Section 0: .text (non-resource section first to verify section table scan).
+        buf[sec_table_off..sec_table_off + 5].copy_from_slice(b".text");
+        buf[sec_table_off + 8..sec_table_off + 12].copy_from_slice(&0x100u32.to_le_bytes());
+        buf[sec_table_off + 12..sec_table_off + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        buf[sec_table_off + 16..sec_table_off + 20].copy_from_slice(&0x100u32.to_le_bytes());
+        buf[sec_table_off + 20..sec_table_off + 24].copy_from_slice(&0x300u32.to_le_bytes());
+
+        // Section 1: .rsrc.
+        let s1 = sec_table_off + 40;
+        buf[s1..s1 + 5].copy_from_slice(b".rsrc");
+        let rsrc_sec_size_u32 = u32::try_from(rsrc_sec_size).expect("rsrc_sec_size");
+        buf[s1 + 8..s1 + 12].copy_from_slice(&rsrc_sec_size_u32.to_le_bytes());
+        buf[s1 + 12..s1 + 16].copy_from_slice(&rsrc_sec_rva.to_le_bytes());
+        buf[s1 + 16..s1 + 20].copy_from_slice(&rsrc_sec_size_u32.to_le_bytes());
+        buf[s1 + 20..s1 + 24].copy_from_slice(
+            &u32::try_from(rsrc_sec_file_off)
+                .expect("rsrc_off")
+                .to_le_bytes(),
+        );
+
+        // Level 1 resource directory: 1 named entry + 2 ID entries (RT_ICON=3, RT_VERSION=16).
+        let l1 = rsrc_dir_file_off;
+        buf[l1 + 12..l1 + 14].copy_from_slice(&1u16.to_le_bytes());
+        buf[l1 + 14..l1 + 16].copy_from_slice(&2u16.to_le_bytes());
+        // Entry 0 (named dummy).
+        buf[l1 + 16..l1 + 20].copy_from_slice(&(0x8000_0000u32 | 0x40).to_le_bytes());
+        buf[l1 + 20..l1 + 24].copy_from_slice(&(0x8000_0000u32 | 0x40).to_le_bytes());
+        // Entry 1 (RT_ICON = 3, skipped).
+        buf[l1 + 24..l1 + 28].copy_from_slice(&3u32.to_le_bytes());
+        buf[l1 + 28..l1 + 32].copy_from_slice(&(0x8000_0000u32 | 0x40).to_le_bytes());
+        // Entry 2 (RT_VERSION = 16 -> Level 2 at +0x40).
+        buf[l1 + 32..l1 + 36].copy_from_slice(&16u32.to_le_bytes());
+        buf[l1 + 36..l1 + 40].copy_from_slice(&(0x8000_0000u32 | 0x40).to_le_bytes());
+
+        // Level 2 resource directory at +0x40: ID 1 -> Level 3 at +0x60.
+        let l2 = rsrc_dir_file_off + 0x40;
+        buf[l2 + 14..l2 + 16].copy_from_slice(&1u16.to_le_bytes());
+        buf[l2 + 16..l2 + 20].copy_from_slice(&1u32.to_le_bytes());
+        buf[l2 + 20..l2 + 24].copy_from_slice(&(0x8000_0000u32 | 0x60).to_le_bytes());
+
+        // Level 3 resource directory at +0x60: lang 0x0409 -> data entry at +0x80.
+        let l3 = rsrc_dir_file_off + 0x60;
+        buf[l3 + 14..l3 + 16].copy_from_slice(&1u16.to_le_bytes());
+        buf[l3 + 16..l3 + 20].copy_from_slice(&0x0409u32.to_le_bytes());
+        buf[l3 + 20..l3 + 24].copy_from_slice(&0x80u32.to_le_bytes());
+
+        // IMAGE_RESOURCE_DATA_ENTRY at +0x80 (OffsetToData is an RVA!).
+        let de = rsrc_dir_file_off + 0x80;
+        buf[de..de + 4].copy_from_slice(&(rsrc_dir_rva + version_rel).to_le_bytes());
+        buf[de + 4..de + 8].copy_from_slice(
+            &u32::try_from(version_len)
+                .expect("version_len")
+                .to_le_bytes(),
+        );
+
+        // VS_VERSIONINFO + VS_FIXEDFILEINFO at +0xA0.
+        let vi = rsrc_dir_file_off + usize::try_from(version_rel).expect("version_rel");
+        buf[vi..vi + 2].copy_from_slice(
+            &u16::try_from(version_len)
+                .expect("version_len u16")
+                .to_le_bytes(),
+        );
+        buf[vi + 2..vi + 4].copy_from_slice(&52u16.to_le_bytes());
+        let key: Vec<u8> = "VS_VERSION_INFO\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        buf[vi + 6..vi + 38].copy_from_slice(&key);
+        let ffi = vi + 40;
+        buf[ffi..ffi + 4].copy_from_slice(&0xFEEF_04BDu32.to_le_bytes());
+        buf[ffi + 4..ffi + 8].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        let file_high = (u32::from(file_version.0) << 16) | u32::from(file_version.1);
+        let file_low = (u32::from(file_version.2) << 16) | u32::from(file_version.3);
+        let product_high = (u32::from(product_version.0) << 16) | u32::from(product_version.1);
+        let product_low = (u32::from(product_version.2) << 16) | u32::from(product_version.3);
+        buf[ffi + 8..ffi + 12].copy_from_slice(&file_high.to_le_bytes());
+        buf[ffi + 12..ffi + 16].copy_from_slice(&file_low.to_le_bytes());
+        buf[ffi + 16..ffi + 20].copy_from_slice(&product_high.to_le_bytes());
+        buf[ffi + 20..ffi + 24].copy_from_slice(&product_low.to_le_bytes());
+
+        buf
+    }
+
+    #[rstest]
+    #[case::pe32_plus_win64(true, (136, 0, 7103, 92), (136, 0, 7103, 92), "136.0.7103.92")]
+    #[case::pe32_win32(false, (159, 0, 8154, 6), (159, 0, 8154, 6), "159.0.8154.6")]
+    #[case::product_version_fallback(true, (0, 0, 0, 0), (145, 0, 7632, 117), "145.0.7632.117")]
+    fn probe_chrome_version_reads_pe_without_spawning_and_preserves_cache_digest(
+        #[case] pe32_plus: bool,
+        #[case] file_ver: (u16, u16, u16, u16),
+        #[case] prod_ver: (u16, u16, u16, u16),
+        #[case] expected: &str,
+    ) {
+        let dir = TempDir::new().expect("tempdir");
+        let files_dir = dir.path().join("files");
+        let exe = files_dir.join("chrome-win64").join("chrome.exe");
+        std::fs::create_dir_all(exe.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&exe, build_synthetic_pe(pe32_plus, file_ver, prod_ver))
+            .expect("write synthetic pe");
+
+        let before = content_digest(&files_dir).expect("digest before probe");
+        let probed = probe_chrome_version(&exe)
+            .expect("PE VS_VERSIONINFO probe must succeed without executing chrome.exe");
+        assert_eq!(probed, expected);
+        assert!(assert_chrome_version_matches(&exe, &probed, expected).is_ok());
+
+        let after = content_digest(&files_dir).expect("digest after probe");
+        assert_eq!(
+            before, after,
+            "probe_chrome_version must leave BrowserCache files/ tree digest untouched"
+        );
+    }
+
+    #[test]
+    fn resolve_and_verify_windows_cache_with_pe_chrome_preserves_content_digest() {
+        let dir = TempDir::new().expect("tempdir");
+        let cache_root = dir.path().join("browsers");
+        let platform = BuildPlatform::WindowsX64;
+        let rel_exe = platform
+            .chrome_for_testing_executable()
+            .expect("win64 rel exe");
+        let artifact_id = pinned_chrome_for_testing_artifact(platform).expect("win64 pin");
+        let loc = CacheLocation::new(&cache_root, Some(cache_root.clone()));
+        let files_dir = loc.artifact_files(&artifact_id);
+        let entry_dir = files_dir.parent().expect("entry dir");
+        std::fs::create_dir_all(entry_dir).expect("mkdir entry");
+
+        let exe = join_rel_exe(files_dir.clone(), rel_exe);
+        std::fs::create_dir_all(exe.parent().expect("exe parent")).expect("mkdir exe parent");
+        std::fs::write(
+            &exe,
+            build_synthetic_pe(true, (159, 0, 8154, 6), (159, 0, 8154, 6)),
+        )
+        .expect("write synthetic win64 chrome.exe");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            // Executable bit satisfies Unix `validate_chrome_executable`, while a Windows PE
+            // binary still cannot execute on Unix — proving zero process spawn occurred.
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod pe");
+        }
+        let before = content_digest(&files_dir).expect("digest before");
+        let entry = serde_json::json!({
+            "format_version": "0.1",
+            "artifact": {
+                "kind": "browser",
+                "name": "chrome-for-testing",
+                "build": artifact_id.build,
+            },
+            "digest": before.to_string(),
+            "installed_at": "2026-01-05T09:00:00Z",
+            "used_at": "2026-01-05T09:00:00Z",
+        });
+        std::fs::write(entry_dir.join("entry.json"), entry.to_string()).expect("write entry.json");
+
+        let canonical = resolve_canonical_chrome_for(
+            Some(platform),
+            Some(&cache_root),
+            None,
+            Some("159.0.8154.6"),
+            None,
+            &[],
+        )
+        .expect("Windows PE cache must resolve without spawning");
+        assert_eq!(canonical.version_string, "159.0.8154.6");
+
+        let verified = verify_first_party_chrome_version_for(
+            Some(platform),
+            &cache_root,
+            Some(&canonical.version_string),
+            None,
+        )
+        .expect("first-party version check must pass against PE version");
+        assert_eq!(verified, "159.0.8154.6");
+
+        let after = content_digest(&files_dir).expect("digest after");
+        assert_eq!(before, after, "BrowserCache files/ digest must not change");
     }
 }

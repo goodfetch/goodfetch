@@ -531,7 +531,7 @@ fn a_session_driven_through_browser_host_passes_page_api_conformance_cases() {
     ];
 
     let max_concurrent = std::thread::available_parallelism()
-        .map_or(2, |n| (n.get() / 2).clamp(1, 4))
+        .map_or(2, |n| n.get().div_ceil(2).clamp(2, 4))
         .min(batches.len());
     let next_batch = AtomicUsize::new(0);
     let mut batch_results = thread::scope(|scope| {

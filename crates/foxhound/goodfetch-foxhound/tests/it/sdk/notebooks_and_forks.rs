@@ -255,7 +255,9 @@ mod unix_fork {
         })
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn run_own_product_crawl(
+        _child_env: &TestEnv,
         child_opts: ConnectOptions,
         product_url: &str,
         settings: &goodfetch_foxhound::settings::Settings,
@@ -282,6 +284,62 @@ mod unix_fork {
         own_run.run().close()?;
         own.close()?;
         Ok(report.report.lifecycle)
+    }
+
+    /// On macOS, creating a multi-thread Tokio runtime after `fork()` in a
+    /// multi-threaded parent traps with `SIGTRAP` (same constraint as Collie's
+    /// `sdk::fork`). Open a single-thread `ClientConnection` directly to the
+    /// child Daemon instead of calling `Foxhound::connect`, which builds a
+    /// multi-thread runtime.
+    #[cfg(target_os = "macos")]
+    fn run_own_product_crawl(
+        child_env: &TestEnv,
+        _child_opts: ConnectOptions,
+        _product_url: &str,
+        _settings: &goodfetch_foxhound::settings::Settings,
+    ) -> Result<Lifecycle, Error> {
+        use goodfetch_collie_client::transport::{Endpoint, Network};
+        use goodfetch_collie_client::{ClientConnection, ConnectionRuntime};
+        use goodfetch_protocol::catalog::Product;
+        use goodfetch_protocol::connection::{
+            DaemonEndpoint, HelloParams, ProductVersion, Surface,
+        };
+        use goodfetch_test_support::{DaemonEndpoint as RuntimeEndpoint, RuntimeFile};
+
+        let found = RuntimeFile::read(&RuntimeFile::path(
+            child_env.home(),
+            env!("CARGO_PKG_VERSION"),
+        ))
+        .expect("child daemon runtime file");
+        let endpoint = match found.endpoint {
+            RuntimeEndpoint::Unix(path) => DaemonEndpoint::Unix(path),
+            RuntimeEndpoint::Tcp(addr) => DaemonEndpoint::Tcp(addr),
+        };
+        let hello = HelloParams {
+            token: Some(found.token),
+            needs: Some(Product::Foxhound),
+            ..HelloParams::new(
+                Surface::Rust,
+                ProductVersion::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+            )
+        };
+        let rt = real_time_runtime();
+        rt.block_on(async {
+            let (own, _said) = ClientConnection::open(
+                ConnectionRuntime::driven(rt.handle().clone()),
+                &Network::Os,
+                &Endpoint::Daemon(endpoint),
+                hello,
+            )
+            .await?;
+            let lifecycle = match own.start().await {
+                Ok(run) => run.finish().await.map(|report| report.lifecycle),
+                Err(error) => Err(error),
+            };
+            let closed = own.close().await;
+            let lifecycle = lifecycle?;
+            closed.map(|()| lifecycle)
+        })
     }
 
     /// A forked child that uses its parent's async `Foxhound` or `CrawlRun`
@@ -354,7 +412,7 @@ mod unix_fork {
                 failure(at_once(run.run().close())),
                 failure(at_once(foxhound.close())),
             ];
-            let own = run_own_product_crawl(child_opts, &product_url, &settings);
+            let own = run_own_product_crawl(&child_env, child_opts, &product_url, &settings);
             json!({ "uses": uses, "own": format!("{own:?}") })
         });
 
@@ -444,16 +502,7 @@ mod unix_fork {
                 failure(run.run().close()),
                 failure(foxhound.close()),
             ];
-            let own = blocking::Foxhound::connect(child_opts).and_then(|own| {
-                let own_run = own
-                    .start_crawl(&crawl, [Seed::new(&product_url, &product, ())])
-                    .settings(settings.clone())
-                    .send()?;
-                let report = crawl.serve(&own_run)?;
-                own_run.run().close()?;
-                own.close()?;
-                Ok(report.report.lifecycle)
-            });
+            let own = run_own_product_crawl(&child_env, child_opts, &product_url, &settings);
             json!({ "uses": uses, "own": format!("{own:?}") })
         });
 

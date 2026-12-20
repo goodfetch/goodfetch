@@ -15,7 +15,7 @@ tlc-fetch:
 # model's own variant (ADR 0060). Needs Java 11 or later.
 # Model-checks TLA+ models with TLC: `just tlc <model>…` or `just tlc --all`.
 tlc *arguments:
-    {{ just_executable() }} {{ _just_xtask }} tlc-fetch
+    {{ quote(just_executable()) }} {{ _just_xtask }} tlc-fetch
     {{ _xtask }} tlc run {{ arguments }}
 
 # Each model's trace spec (`trace_spec` in its model.toml) checks the
@@ -25,7 +25,7 @@ tlc *arguments:
 # `--expect unmatched` expects it to fail. Needs Java 11 or later.
 # Validates traces of real runs against TLA+ models: `just tlc-validate <model>…` or `--all`.
 tlc-validate *arguments:
-    {{ just_executable() }} {{ _just_xtask }} tlc-fetch
+    {{ quote(just_executable()) }} {{ _just_xtask }} tlc-fetch
     {{ _xtask }} tlc validate {{ arguments }}
 
 # A job that passes the models is so shown able to fail, run fencing's
@@ -33,7 +33,7 @@ tlc-validate *arguments:
 # each trace validation to refuse a trace altered by hand.
 # The TLC job's self-test: the sample's broken variant and run fencing's zombie variant must fail their invariants, and a slices trace with a Slice past the Limit and a lease trace with a late commit counted must fail their validation.
 tlc-self-test:
-    {{ just_executable() }} {{ _just_xtask }} tlc-fetch
+    {{ quote(just_executable()) }} {{ _just_xtask }} tlc-fetch
     {{ _xtask }} tlc run sample --config broken --expect invariant-violated
     {{ _xtask }} tlc run run-fencing --config zombie --expect invariant-violated
     {{ _xtask }} tlc validate slices --trace test-support/models/slices/slice-past-the-limit.ndjson --expect unmatched
@@ -280,7 +280,7 @@ simulation:
     # Each trace is validated once, whatever the others' verdicts.
     unmatched=()
     if compgen -G "$traces/seed-*/*/*.ndjson" >/dev/null; then
-      ci/tool.sh java {{ just_executable() }} {{ _just_xtask }} tlc-fetch
+      ci/tool.sh java {{ quote(just_executable()) }} {{ _just_xtask }} tlc-fetch
       for trace in "$traces"/seed-*/*/*.ndjson; do
         model=$(basename "$(dirname "$trace")")
         ci/tool.sh java {{ _xtask }} tlc validate "$model" --trace "$trace" \
@@ -330,7 +330,7 @@ simulate scenario *plan:
       echo "error: no crate has the Simulation scenario {{ scenario }} (tests/it/simulation/{{ scenario }}.rs)" >&2
       exit 2
     fi
-    {{ just_executable() }} _test-tools
+    {{ quote(just_executable()) }} _test-tools
     GOODFETCH_TEST_SUITE="${GOODFETCH_TEST_SUITE:-quick}" GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json" \
       RUSTFLAGS="${RUSTFLAGS:-} --cfg tokio_unstable" CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}/simulation" \
       cargo nextest run --locked "${packages[@]}" --test it --cargo-profile {{ test_profile }} -E "$filter"

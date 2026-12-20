@@ -298,13 +298,17 @@ fn engine(holding: Arc<Mutex<Option<Holding>>>, strict_replay: bool) -> Engine {
     };
     let composition = Composition::default()
         .with(goodfetch_engine::contribution())
-        .with(Contribution::new("test").with_handler(Handler::new(
-            &HOLD_RUN,
-            move |params: Value, context: CallContext| {
-                let holding = Arc::clone(&holding);
-                async move { hold_run(&holding, params, &context, strict_replay).await }
-            },
-        )));
+        .with(
+            Contribution::new("test")
+                .with_politeness_tables(crate::cdp::provider_limits::TABLES)
+                .with_handler(Handler::new(
+                    &HOLD_RUN,
+                    move |params: Value, context: CallContext| {
+                        let holding = Arc::clone(&holding);
+                        async move { hold_run(&holding, params, &context, strict_replay).await }
+                    },
+                )),
+        );
     Engine::new(identity, &composition).unwrap()
 }
 

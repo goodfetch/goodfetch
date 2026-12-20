@@ -811,7 +811,7 @@ impl<'a> Checkout<'a> {
     /// load where they lack what is imported.
     fn install(&self) -> Result<()> {
         self.run_install(
-            Process::new("pnpm").args(["install", "--frozen-lockfile", "--prefer-offline"]),
+            Process::new(pnpm_program()).args(["install", "--frozen-lockfile", "--prefer-offline"]),
             "pnpm install",
         )?;
         // A project environment set for the head would be synced to the
@@ -908,6 +908,28 @@ fn save(root: &Path, runners: &Runners<'_>, folder: &Path) -> Result<PathBuf> {
         write_saved_listing_atomic(&out, runner, &payload)?;
     }
     Ok(out)
+}
+
+/// Resolves the `pnpm` executable name: on Windows, Corepack/npm installs
+/// `pnpm.cmd` (not `pnpm.exe`), which `Command::new("pnpm")` cannot find on
+/// `PATH`, and an extensionless `#!/bin/sh` shim would fail `CreateProcessW`
+/// with `os error 193`.
+fn pnpm_program() -> &'static str {
+    if cfg!(windows) {
+        if let Some(path) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path) {
+                if dir.join("pnpm.exe").is_file() {
+                    return "pnpm.exe";
+                }
+                if dir.join("pnpm.cmd").is_file() {
+                    return "pnpm.cmd";
+                }
+            }
+        }
+        "pnpm.cmd"
+    } else {
+        "pnpm"
+    }
 }
 
 fn canonical(path: &Path) -> Result<PathBuf> {

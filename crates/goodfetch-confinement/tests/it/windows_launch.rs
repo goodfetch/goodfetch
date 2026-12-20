@@ -60,7 +60,7 @@ impl Plugin {
         }
     }
 
-    fn run_raw(&self, probe: Probe) -> u8 {
+    fn run_raw(&self, probe: Probe) -> (u8, String) {
         let request = Request {
             probe,
             parent_pid: Some(std::process::id()),
@@ -75,14 +75,27 @@ impl Plugin {
             windows_broker: None,
             reduced_confinement: false,
         };
-        let status = Command::new(super::child_probe())
+        let output = Command::new(super::child_probe())
             .arg(SHIM_COMMAND)
             .env_clear()
             .env(LAUNCH_VARIABLE, serde_json::to_string(&launch).unwrap())
             .stdin(Stdio::null())
-            .status()
+            .output()
             .unwrap();
-        u8::try_from(status.code().unwrap()).unwrap()
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let raw_code = output.status.code().unwrap_or_else(|| {
+            panic!(
+                "plugin-shim exited without status code ({}); stderr: {stderr}",
+                output.status
+            )
+        });
+        let code = u8::try_from(raw_code).unwrap_or_else(|_| {
+            panic!(
+                "plugin-shim exit code {raw_code} (0x{:08x}) out of u8 range; stderr: {stderr}",
+                raw_code.cast_unsigned()
+            )
+        });
+        (code, stderr)
     }
 }
 
@@ -90,11 +103,11 @@ impl Plugin {
 #[test]
 fn a_windows_job_object_cpu_limit_ends_with_cpu_time_limit_exceeded() {
     let plugin = Plugin::limited(&json!({ "cpu_time": 1 }));
-    let code = plugin.run_raw(Probe::BurnCpu);
+    let (code, stderr) = plugin.run_raw(Probe::BurnCpu);
     assert_eq!(
         limit_exceeded_of_status(code),
         Some(PluginResourceLimit::CpuTime),
-        "expected CpuTime limit exit code, got {code}"
+        "expected CpuTime limit exit code, got {code}; stderr: {stderr}"
     );
 }
 
@@ -102,13 +115,13 @@ fn a_windows_job_object_cpu_limit_ends_with_cpu_time_limit_exceeded() {
 #[test]
 fn a_windows_job_object_memory_limit_ends_with_memory_limit_exceeded() {
     let plugin = Plugin::limited(&json!({ "memory": 32 * 1024 * 1024 }));
-    let code = plugin.run_raw(Probe::AllocateMemory {
+    let (code, stderr) = plugin.run_raw(Probe::AllocateMemory {
         bytes: 128 * 1024 * 1024,
     });
     assert_eq!(
         limit_exceeded_of_status(code),
         Some(PluginResourceLimit::Memory),
-        "expected Memory limit exit code, got {code}"
+        "expected Memory limit exit code, got {code}; stderr: {stderr}"
     );
 }
 
@@ -116,11 +129,11 @@ fn a_windows_job_object_memory_limit_ends_with_memory_limit_exceeded() {
 #[test]
 fn a_windows_job_object_process_limit_ends_with_processes_limit_exceeded() {
     let plugin = Plugin::limited(&json!({ "processes": 1 }));
-    let code = plugin.run_raw(Probe::SpawnChild);
+    let (code, stderr) = plugin.run_raw(Probe::SpawnChild);
     assert_eq!(
         limit_exceeded_of_status(code),
         Some(PluginResourceLimit::Processes),
-        "expected Processes limit exit code, got {code}"
+        "expected Processes limit exit code, got {code}; stderr: {stderr}"
     );
 }
 
@@ -128,13 +141,13 @@ fn a_windows_job_object_process_limit_ends_with_processes_limit_exceeded() {
 #[test]
 fn a_windows_job_object_open_files_limit_ends_with_open_files_limit_exceeded() {
     let plugin = Plugin::limited(&json!({ "open_files": 48 }));
-    let code = plugin.run_raw(Probe::HoldHandles {
+    let (code, stderr) = plugin.run_raw(Probe::HoldHandles {
         dir: plugin.layout.instance.clone(),
         count: 64,
     });
     assert_eq!(
         limit_exceeded_of_status(code),
         Some(PluginResourceLimit::OpenFiles),
-        "expected OpenFiles limit exit code, got {code}"
+        "expected OpenFiles limit exit code, got {code}; stderr: {stderr}"
     );
 }

@@ -254,3 +254,63 @@ fn rearm_does_not_rewind_atime_updated_between_scan_and_rearm() {
         "unit whose atime was freshly updated must survive a subsequent sweep"
     );
 }
+
+#[test]
+fn long_lived_recently_read_unit_survives_repeated_free_space_and_time_sweeps() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("target");
+    let profile = target.join("debug");
+    // Simulate a long-lived dependency crate compiled 48h ago and read 10m ago.
+    let hot = write_unit(&profile, "hot_dep", "0000000000000031", 48);
+    let recent_atime = SystemTime::now() - Duration::from_secs(600);
+    let original_mtime = fs::symlink_metadata(&hot[0]).unwrap().modified().unwrap();
+    File::open(&hot[0])
+        .unwrap()
+        .set_times(FileTimes::new().set_accessed(recent_atime))
+        .unwrap();
+    let expected_atime = fs::symlink_metadata(&hot[0]).unwrap().accessed().unwrap();
+
+    // Sweep 1 (under free-space line, default 2h keep window): keeps `hot` and
+    // must never rewind its recent `atime` back toward its 48h-old `mtime`.
+    let since = SystemTime::now() - Duration::from_hours(2);
+    sweep_to_line_with_free(
+        std::slice::from_ref(&target),
+        100,
+        since,
+        &[],
+        false,
+        |_path| Ok(0),
+    )
+    .unwrap();
+    assert!(hot[0].exists(), "sweep 1 must keep recently read unit");
+    let meta_after = fs::symlink_metadata(&hot[0]).unwrap();
+    assert!(
+        meta_after.accessed().unwrap() >= expected_atime,
+        "free-space sweep must not rewind atime on a long-lived unit"
+    );
+    assert_eq!(meta_after.modified().unwrap(), original_mtime);
+
+    // Sweep 2 immediately after: still inside `--keep-hours`, must stay.
+    sweep_to_line_with_free(
+        std::slice::from_ref(&target),
+        100,
+        since,
+        &[],
+        false,
+        |_path| Ok(0),
+    )
+    .unwrap();
+    assert!(
+        hot[0].exists(),
+        "sweep 2 must still keep recently read unit"
+    );
+
+    // Follow-up time-based sweep (`--unused-hours 48`): `sweep_profile` relies
+    // on intact `atime` and must also keep the unit.
+    let cutoff = SystemTime::now() - Duration::from_hours(48);
+    super::sweep(&target, cutoff, &[], false).unwrap();
+    assert!(
+        hot[0].exists(),
+        "time-based sweep must still see intact recent atime"
+    );
+}

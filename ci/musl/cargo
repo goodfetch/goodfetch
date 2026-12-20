@@ -26,6 +26,20 @@ here=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=ci/musl/toolchain.sh
 source "$here/toolchain.sh"
 
+# Pin the active workspace toolchain via `RUSTUP_TOOLCHAIN` (mirroring what the
+# `rustup` `cargo` proxy exports) so direct invocations via `cargo-nextest` /
+# `cargo-zigbuild` / `GOODFETCH_REAL_CARGO` do not let a registry crate's own
+# `rust-toolchain.toml` (e.g. `sharded-slab-0.1.7`) override `rustc` to a
+# channel lacking the musl `rust-std` target (`E0463`).
+if [[ -z "${RUSTUP_TOOLCHAIN:-}" ]] && command -v rustup >/dev/null 2>&1; then
+  active_toolchain=$(cd "$here/../.." && rustup show active-toolchain 2>/dev/null) || active_toolchain=""
+  active_toolchain=${active_toolchain%%$'\n'*}
+  active_toolchain=${active_toolchain%%[[:space:]]*}
+  if [[ -n "$active_toolchain" ]]; then
+    export RUSTUP_TOOLCHAIN="$active_toolchain"
+  fi
+fi
+
 # The real Cargo executable this wrapper stands in for: prefer an explicit
 # `GOODFETCH_REAL_CARGO`, then `rustup which cargo` or `command -v cargo`,
 # falling back to bare `cargo` under stripped-PATH test harnesses.

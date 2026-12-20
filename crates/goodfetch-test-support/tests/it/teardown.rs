@@ -12,6 +12,16 @@ use goodfetch_test_support::{
 
 use crate::{TEST_ENV, manifest, probe, shell};
 
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<String>() {
+        return message.clone();
+    }
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        return (*message).to_owned();
+    }
+    panic!("expected a formatted string panic payload, not an opaque Box<dyn Any>");
+}
+
 #[test]
 fn a_kept_folder_is_listed_on_failure() {
     let env = TestEnv::new();
@@ -165,13 +175,16 @@ fn a_child_left_alive_after_teardown_fails_the_test() {
     .unwrap_err();
 
     std::fs::remove_dir_all(folder.unwrap()).unwrap();
-    let alive = failure.downcast::<ProcessesAlive>().unwrap();
+    let message = panic_message(failure.as_ref());
     assert_eq!(
-        alive.programs,
-        [format!(
-            "goodfetch-test-env{}",
-            std::env::consts::EXE_SUFFIX
-        )]
+        message,
+        ProcessesAlive {
+            programs: vec![format!(
+                "goodfetch-test-env{}",
+                std::env::consts::EXE_SUFFIX
+            )],
+        }
+        .to_string()
     );
 }
 
@@ -218,14 +231,17 @@ fn a_process_left_running_from_the_home_is_stopped_and_fails_the_teardown() {
         child.wait().unwrap();
     }
     std::fs::remove_dir_all(folder.unwrap()).unwrap();
-    let alive = failure.unwrap_err().downcast::<ProcessesAlive>().unwrap();
+    let message = panic_message(failure.unwrap_err().as_ref());
     assert_eq!(
-        (alive.programs, ended.and_then(|status| status.signal())),
+        (message, ended.and_then(|status| status.signal())),
         (
-            vec![format!(
-                "{} (process {pid}, running from the home)",
-                sleep.file_name().unwrap().display()
-            )],
+            ProcessesAlive {
+                programs: vec![format!(
+                    "{} (process {pid}, running from the home)",
+                    sleep.file_name().unwrap().display()
+                )],
+            }
+            .to_string(),
             Some(9)
         )
     );
@@ -269,8 +285,8 @@ fn a_dump_a_child_writes_in_the_crash_dump_folder_fails_teardown_naming_it() {
     let dump = folder.join("home").join("crash-dumps").join("renderer.dmp");
     let kept = dump.is_file();
     std::fs::remove_dir_all(&folder).unwrap();
-    let dumps = failure.downcast::<CrashDumps>().unwrap();
-    assert_eq!(dumps.dumps, [dump]);
+    let message = panic_message(failure.as_ref());
+    assert_eq!(message, CrashDumps { dumps: vec![dump] }.to_string());
     assert!(kept, "the failed test's folder keeps its dump");
 }
 
@@ -290,14 +306,19 @@ fn a_dump_in_a_subfolder_of_the_crash_dump_folder_fails_teardown() {
 
     let folder = folder.unwrap();
     std::fs::remove_dir_all(&folder).unwrap();
-    let dumps = failure.downcast::<CrashDumps>().unwrap();
+    let message = panic_message(failure.as_ref());
     assert_eq!(
-        dumps.dumps,
-        [folder
-            .join("home")
-            .join("crash-dumps")
-            .join("completed")
-            .join("renderer.dmp")]
+        message,
+        CrashDumps {
+            dumps: vec![
+                folder
+                    .join("home")
+                    .join("crash-dumps")
+                    .join("completed")
+                    .join("renderer.dmp")
+            ],
+        }
+        .to_string()
     );
 }
 

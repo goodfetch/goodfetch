@@ -192,6 +192,7 @@ fn profile_directory_refuses_all_four_ac1_hazards_on_collie_executable() {
 #[test]
 fn profile_directory_persists_across_close_and_erase_and_blocks_registered_service_workers() {
     let env = TestEnv::new();
+    crate::secrets::prepare_in_place_profile_keychain(&env);
     let work = tempfile::tempdir().unwrap();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     let cache = browser_cache(&env).unwrap();

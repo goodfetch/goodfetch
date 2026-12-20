@@ -1875,7 +1875,7 @@ fn with_every_per_page_feature_off_the_crawl_fetches_and_follows_and_keeps_nothi
     let env = TestEnv::new();
     goodfetch_test_support::browser_cache_in_home(&env).unwrap();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
-    let mut engine = crate::site::engine_on(&env, &proving_ground);
+    let mut engine = crate::site::engine_on_within(&env, &proving_ground, Duration::from_secs(60));
     let index = proving_ground.start_url(MARKDOWN_TASK).unwrap();
     let switched_off = json!({
         "fetch": { "tier": "http", "block_classification": false },

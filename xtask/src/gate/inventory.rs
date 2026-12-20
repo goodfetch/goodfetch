@@ -1312,15 +1312,21 @@ mod tests {
             }
           }
         }"#;
-        let vitest_json = format!(
-            r#"[{{"name":"crawl > works","file":"{}"}},{{"name":"crawl > retries","file":"{}"}}]"#,
-            ts_file.display(),
-            ts_file.display()
-        );
-        let playwright_json = format!(
-            r#"{{"config":{{"rootDir":"{}"}},"suites":[{{"title":"website/tests/docs.spec.ts","file":"website/tests/docs.spec.ts","specs":[{{"title":"loads home"}}],"suites":[]}}]}}"#,
-            root.display()
-        );
+        let vitest_json = serde_json::json!([
+            {"name": "crawl > works", "file": ts_file},
+            {"name": "crawl > retries", "file": ts_file}
+        ])
+        .to_string();
+        let playwright_json = serde_json::json!({
+            "config": {"rootDir": root},
+            "suites": [{
+                "title": "website/tests/docs.spec.ts",
+                "file": "website/tests/docs.spec.ts",
+                "specs": [{"title": "loads home"}],
+                "suites": []
+            }]
+        })
+        .to_string();
         let pytest_txt = b"sdks/python/foxhound/tests/test_crawl.py::test_ok\n";
 
         let mut expected = BTreeMap::new();
@@ -1867,15 +1873,13 @@ tests in `` modules: skipped, empty pattern ignored\n";
         let file = root.join("sdks/typescript/collie/tests/smoke.test.ts");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, "// test").unwrap();
-        let json = format!(
-            r#"[
-              {{"name":"J-002@sdk-typescript","file":"{f}","mode":"run","tags":["J-002"]}},
-              {{"name":"filtered-out","file":"{f}","mode":"skip","tags":[]}},
-              {{"name":"planned-todo","file":"{f}","mode":"todo","tags":[]}},
-              {{"name":"legacy-no-mode","file":"{f}"}}
-            ]"#,
-            f = file.display()
-        );
+        let json = serde_json::json!([
+            {"name": "J-002@sdk-typescript", "file": file, "mode": "run", "tags": ["J-002"]},
+            {"name": "filtered-out", "file": file, "mode": "skip", "tags": []},
+            {"name": "planned-todo", "file": file, "mode": "todo", "tags": []},
+            {"name": "legacy-no-mode", "file": file}
+        ])
+        .to_string();
         let listed = parse_expected_listing(Runner::Vitest, root, json.as_bytes()).unwrap();
         let names: Vec<&str> = listed.iter().map(|t| t.test.as_str()).collect();
         assert_eq!(names, vec!["J-002@sdk-typescript", "legacy-no-mode"]);
@@ -1983,10 +1987,11 @@ tests in `` modules: skipped, empty pattern ignored\n";
         .unwrap();
         std::fs::write(
             listings_dir.join("vitest.json"),
-            format!(
-                r#"[{{"name":"home > renders","file":"{f}"}},{{"name":"home > links","file":"{f}"}}]"#,
-                f = web_file.display()
-            ),
+            serde_json::json!([
+                {"name": "home > renders", "file": web_file},
+                {"name": "home > links", "file": web_file}
+            ])
+            .to_string(),
         )
         .unwrap();
         std::fs::write(

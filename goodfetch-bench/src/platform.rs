@@ -160,3 +160,49 @@ pub fn self_cpu_time_ns() -> (u64, u64) {
         (ft_to_ns(user), ft_to_ns(kernel))
     }
 }
+
+/// Captures a pre-trial host CPU steal baseline (`/proc/stat` on Linux).
+pub(crate) fn capture_trial_cpu_steal_baseline() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/stat").ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Detects hypervisor CPU steal above the trial threshold between
+/// `before_raw` and the current `/proc/stat` snapshot (Linux only).
+pub(crate) fn detect_trial_cpu_steal_warning(
+    before_raw: Option<&str>,
+    reserved_cores: &[u32],
+) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        const MAX_TRIAL_CPU_STEAL_PERCENT: f64 = 2.0;
+
+        let before_raw = before_raw?;
+        let after_raw = std::fs::read_to_string("/proc/stat").ok()?;
+        let steal_pct = if reserved_cores.is_empty() {
+            let before = linux::parse_proc_stat_cpu(before_raw)?;
+            let after = linux::parse_proc_stat_cpu(&after_raw)?;
+            linux::compute_cpu_steal_percent(before, after)?
+        } else {
+            let before = linux::parse_proc_stat_per_cpu(before_raw);
+            let after = linux::parse_proc_stat_per_cpu(&after_raw);
+            linux::compute_reserved_cores_steal_percent(&before, &after, reserved_cores)?
+        };
+        (steal_pct > MAX_TRIAL_CPU_STEAL_PERCENT).then(|| {
+            format!(
+                "hypervisor CPU steal {steal_pct:.1}% > {MAX_TRIAL_CPU_STEAL_PERCENT:.1}% during trial"
+            )
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (before_raw, reserved_cores);
+        None
+    }
+}

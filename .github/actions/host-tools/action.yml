@@ -88,6 +88,110 @@ runs:
         Add-Content -Path $env:GITHUB_PATH -Value $nasmDir
         & $nasm.Source -v
 
+    # Export allowlisted MSVC toolchain variables (`VCToolsInstallDir`,
+    # `VSINSTALLDIR`, `WindowsSdkDir`, `LIB`, `INCLUDE`,
+    # `GOODFETCH_MSVC_BIN_DIR`, `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER`)
+    # and prepend MSVC `Hostx64\x64` on `GITHUB_PATH` (for `pwsh` steps).
+    # `VCINSTALLDIR` is intentionally omitted: `rustc`'s `find-msvc-tools`
+    # inspects `VCINSTALLDIR` before COM/`vswhere` and would scan `PATH` into
+    # Git Bash's `/usr/bin/link.exe` on `shell: bash` steps outside
+    # `cell.sh`/`under-deny.sh`. Setting
+    # `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER` pins MSVC's `link.exe`
+    # directly across `pwsh`, `bash`, and `just` steps while keeping
+    # COM/`vswhere` working for any unconfigured target; `ci/host/msvc-path.sh`
+    # (sourced by `ci/egress/under-deny.sh` and `ci/release/cell.sh`) also
+    # prepends `GOODFETCH_MSVC_BIN_DIR` ahead of Git Bash `/usr/bin` and `/bin`.
+    - name: Configure MSVC toolchain environment
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: | # zizmor: ignore[github-env] only allowlisted Visual Studio toolchain variables and directories are written
+        $ErrorActionPreference = 'Stop'
+        $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+        if (-not (Test-Path -LiteralPath $vswhere)) {
+          Write-Error "vswhere.exe not found at $vswhere"
+          exit 1
+        }
+        $vsPath = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+        if (-not $vsPath) {
+          Write-Error 'Visual Studio with Microsoft.VisualStudio.Component.VC.Tools.x86.x64 not found.'
+          exit 1
+        }
+        $vsPath = $vsPath.Trim()
+        $vcvars = Join-Path $vsPath 'VC\Auxiliary\Build\vcvars64.bat'
+        if (-not (Test-Path -LiteralPath $vcvars)) {
+          Write-Error "vcvars64.bat not found at $vcvars"
+          exit 1
+        }
+        $env:GOODFETCH_VCVARS_BAT = $vcvars
+        $envLines = & cmd.exe /d /c 'call "%GOODFETCH_VCVARS_BAT%" >nul && set'
+        if ($LASTEXITCODE -ne 0) {
+          Write-Error "vcvars64.bat failed with exit code $LASTEXITCODE"
+          exit $LASTEXITCODE
+        }
+        $vcEnv = [System.Collections.Hashtable]::new([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($line in $envLines) {
+          $sep = $line.IndexOf('=')
+          if ($sep -gt 0) {
+            $vcEnv[$line.Substring(0, $sep)] = $line.Substring($sep + 1)
+          }
+        }
+        $exportNames = @(
+          'VCToolsInstallDir',
+          'VSINSTALLDIR',
+          'WindowsSdkDir',
+          'WindowsSDKVersion',
+          'WindowsSDKLibVersion',
+          'UCRTVersion',
+          'LIB',
+          'INCLUDE',
+          'LIBPATH',
+          'VSCMD_ARG_TGT_ARCH',
+          'VSCMD_ARG_HOST_ARCH'
+        )
+        foreach ($name in $exportNames) {
+          if ($vcEnv.ContainsKey($name) -and -not [string]::IsNullOrWhiteSpace($vcEnv[$name])) {
+            Add-Content -Path $env:GITHUB_ENV -Value "$name=$($vcEnv[$name])"
+          }
+        }
+        $vcTools = $vcEnv['VCToolsInstallDir']
+        if ([string]::IsNullOrWhiteSpace($vcTools)) {
+          Write-Error 'vcvars64.bat did not export VCToolsInstallDir.'
+          exit 1
+        }
+        $msvcBin = Join-Path $vcTools 'bin\Hostx64\x64'
+        $msvcLink = Join-Path $msvcBin 'link.exe'
+        if (-not (Test-Path -LiteralPath $msvcLink)) {
+          Write-Error "MSVC link.exe not found at $msvcLink"
+          exit 1
+        }
+        $before = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($entry in ($env:Path -split ';')) {
+          $trimmed = $entry.Trim().TrimEnd('\')
+          if ($trimmed) { [void]$before.Add($trimmed) }
+        }
+        $msvcBinNorm = $msvcBin.TrimEnd('\')
+        Add-Content -Path $env:GITHUB_ENV -Value "GOODFETCH_MSVC_BIN_DIR=$msvcBinNorm"
+        Add-Content -Path $env:GITHUB_ENV -Value "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$msvcLink"
+        $added = [System.Collections.Generic.List[string]]::new()
+        $seenAdded = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($entry in ($vcEnv['Path'] -split ';')) {
+          $trimmed = $entry.Trim().TrimEnd('\')
+          if (-not $trimmed) { continue }
+          if ($trimmed.Equals($msvcBinNorm, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+          if (-not $before.Contains($trimmed) -and (Test-Path -LiteralPath $trimmed) -and $seenAdded.Add($trimmed)) {
+            $added.Add($trimmed)
+          }
+        }
+        # GitHub Actions prepends each line in GITHUB_PATH as it reads it, so
+        # writing in reverse order with `$msvcBin` last puts MSVC `Hostx64\x64`
+        # first on PATH ahead of Git Bash's `/usr/bin/link.exe`.
+        $added.Reverse()
+        foreach ($dir in $added) {
+          Add-Content -Path $env:GITHUB_PATH -Value $dir
+        }
+        Add-Content -Path $env:GITHUB_PATH -Value $msvcBinNorm
+        Write-Output "MSVC link.exe configured at $msvcLink"
+
     # Linux test builds link with mold (ci/host/mold.sh); local builds keep
     # the default linker.
     - name: Install mold
@@ -136,9 +240,10 @@ runs:
         tool: just@1.46.0,cargo-nextest@0.9.152,cargo-insta@1.49.0,uv@0.9.28,git-cliff@2.14.2,cargo-semver-checks@0.51.0
 
     # Politeness-store tests run a local `valkey-server` on macOS (hosted macOS
-    # runners ship no container engine), and `ci/musl/cargo` decompresses PGO
-    # fixtures with `zstd`.
-    - name: Install Valkey and zstd on macOS
+    # runners ship no container engine), `ci/musl/cargo` decompresses PGO
+    # fixtures with `zstd`, and `xtask` signing/attestation tests need OpenSSL 3
+    # (`pkeyutl -rawin`, absent from macOS's stock LibreSSL `/usr/bin/openssl`).
+    - name: Install Valkey, zstd and OpenSSL 3 on macOS
       if: runner.os == 'macOS'
       shell: bash
       run: | # zizmor: ignore[github-env] only standard Homebrew bin directories are written
@@ -146,13 +251,29 @@ runs:
         if ! PATH="/opt/homebrew/bin:/usr/local/bin:$PATH" command -v zstd >/dev/null 2>&1; then
           HOMEBREW_NO_AUTO_UPDATE=1 brew install zstd
         fi
-        for dir in /opt/homebrew/bin /usr/local/bin; do
+        if ! brew list --versions openssl@3 >/dev/null 2>&1; then
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install openssl@3
+        fi
+        openssl_bin="$(brew --prefix openssl@3)/bin"
+        if [[ ! -x "$openssl_bin/openssl" ]]; then
+          echo "error: Homebrew openssl@3 installed but $openssl_bin/openssl is missing" >&2
+          exit 1
+        fi
+        # Write `$openssl_bin` last so GitHub Actions prepends it ahead of
+        # `/opt/homebrew/bin`, `/usr/local/bin`, and stock `/usr/bin/openssl`.
+        for dir in /usr/local/bin /opt/homebrew/bin "$openssl_bin"; do
           if [[ -d "$dir" ]]; then
             echo "$dir" >>"$GITHUB_PATH"
           fi
         done
-        PATH="/opt/homebrew/bin:/usr/local/bin:$PATH" command -v valkey-server
-        PATH="/opt/homebrew/bin:/usr/local/bin:$PATH" command -v zstd
+        PATH="$openssl_bin:/opt/homebrew/bin:/usr/local/bin:$PATH" command -v valkey-server
+        PATH="$openssl_bin:/opt/homebrew/bin:/usr/local/bin:$PATH" command -v zstd
+        openssl_ver="$("$openssl_bin/openssl" version)"
+        echo "$openssl_ver"
+        if [[ "$openssl_ver" != OpenSSL\ 3.* ]]; then
+          echo "error: expected OpenSSL 3.x from $openssl_bin/openssl, got: $openssl_ver" >&2
+          exit 1
+        fi
 
     # The scan of the job's outputs before they upload (ci/leaks.sh, ADR 0067).
     - name: Install gitleaks

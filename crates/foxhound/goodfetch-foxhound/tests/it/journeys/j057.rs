@@ -174,10 +174,10 @@ fn foxhound_cli() {
             let pg = run.proving_ground().expect("J-057 has a Proving ground");
             let pg_ip = pg.address().ip();
             run.env().user_configuration(&format!(
-                "browser.host = {{ address = \"{}\", token_file = \"{}\" }}\n\
+                "browser.host = {{ address = \"{}\", token_file = {} }}\n\
                  egress.private_ranges = [\"{pg_ip}/32\"]\n",
                 host.ready.address,
-                token_path.display()
+                toml::Value::String(token_path.display().to_string()),
             ));
             host_default = Some(host);
         },
@@ -247,9 +247,9 @@ fn foxhound_cli() {
                 &["--allow-raw-cdp"],
             );
             run.env().user_configuration(&format!(
-                "browser.host = {{ address = \"{}\", token_file = \"{}\" }}\n",
+                "browser.host = {{ address = \"{}\", token_file = {} }}\n",
                 host_raw.ready.address,
-                token_path.display()
+                toml::Value::String(token_path.display().to_string()),
             ));
             let mut client = AttachedRpc::start(run.engine(), run.env(), &browsers);
             let _ = client.call("run.start", &json!({ "run_id": "j057-raw" }));

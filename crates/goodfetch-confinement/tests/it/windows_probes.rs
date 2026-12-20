@@ -90,12 +90,12 @@ impl Fixture {
             probe,
             parent_pid: Some(std::process::id()),
         };
-        let status = Command::new(super::child_probe())
+        let output = Command::new(super::child_probe())
             .arg(serde_json::to_string(&request).unwrap())
             .stdin(Stdio::null())
-            .status()
+            .output()
             .unwrap();
-        decode_status(status)
+        decode_output(&output)
     }
 
     fn run_confined(&self, probe: Probe) -> Result<Report, String> {
@@ -113,25 +113,32 @@ impl Fixture {
             windows_broker: None,
             reduced_confinement: false,
         };
-        let status = Command::new(super::child_probe())
+        let output = Command::new(super::child_probe())
             .arg(SHIM_COMMAND)
             .env_clear()
             .env(LAUNCH_VARIABLE, serde_json::to_string(&launch).unwrap())
             .stdin(Stdio::null())
-            .status()
+            .output()
             .unwrap();
-        decode_status(status)
+        decode_output(&output)
     }
 }
 
-fn decode_status(status: std::process::ExitStatus) -> Result<Report, String> {
-    let code = status
+fn decode_output(output: &std::process::Output) -> Result<Report, String> {
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    let suffix = if stderr.is_empty() {
+        String::new()
+    } else {
+        format!(" (stderr: {stderr})")
+    };
+    let code = output
+        .status
         .code()
-        .ok_or_else(|| format!("ended without a report: {status}"))?;
+        .ok_or_else(|| format!("ended without a report: {}{suffix}", output.status))?;
     u8::try_from(code)
         .ok()
         .and_then(Report::of_status)
-        .ok_or_else(|| format!("status {code} is no report"))
+        .ok_or_else(|| format!("status {code} is no report{suffix}"))
 }
 
 /// Covers: story:7-105

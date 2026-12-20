@@ -16,7 +16,8 @@ use tempfile::TempDir;
 use crate::backend::{HostBackend, IdentityContext};
 use crate::bricks::{BrickSpec, resolve_target};
 use crate::gate::{
-    GateDecision, GateRequest, QuietThresholds, evaluate_block_start, plan_disjoint_cores,
+    GateDecision, GateRequest, QuietThresholds, evaluate_block_start, evaluate_probe,
+    plan_disjoint_cores,
 };
 use crate::identity::{BuildMetadata, HostIdentity};
 use crate::lock::HostLockManager;
@@ -27,7 +28,7 @@ use crate::schema::{
 };
 use crate::telemetry::build_wall_metrics;
 use crate::types::{
-    CommandSpec, CoreAssignment, ExecutionClass, HostFailureStatus, NetworkShaperMode,
+    CommandSpec, CoreAssignment, ExecutionClass, HostError, HostFailureStatus, NetworkShaperMode,
     PageCacheMode, RunTermination, WorkloadKind,
 };
 use crate::valgrind::{
@@ -154,7 +155,7 @@ pub(crate) fn run_micro_with_backend_locked(
         None
     };
 
-    let (core_assignment, host_warnings, invalidated) = evaluate_gate_for_run(
+    let (core_assignment, mut host_warnings, mut invalidated) = evaluate_gate_for_run(
         backend,
         &caps,
         request,
@@ -173,9 +174,13 @@ pub(crate) fn run_micro_with_backend_locked(
         request.page_cache,
         &request.reproduction_command,
     )?;
-    if invalidated {
-        host_identity = host_identity.invalidated(HostFailureStatus::InvalidatedHost);
-    }
+
+    let steal_baseline = if needs_wall {
+        backend.refresh_mid_block_baseline();
+        crate::platform::capture_trial_cpu_steal_baseline()
+    } else {
+        None
+    };
 
     let trials = execute_brick_trials(
         &bricks,
@@ -186,6 +191,23 @@ pub(crate) fn run_micro_with_backend_locked(
         needs_counted,
         needs_wall,
     )?;
+
+    if needs_wall
+        && apply_post_trial_contention(
+            backend,
+            request,
+            execution_class,
+            logical_cpus,
+            steal_baseline.as_deref(),
+            &mut host_warnings,
+        )?
+    {
+        invalidated = true;
+    }
+
+    if invalidated {
+        host_identity = host_identity.invalidated(HostFailureStatus::InvalidatedHost);
+    }
 
     let workload = describe_bricks(&bricks, request.scale_override);
     let artifact = TrialArtifact {
@@ -375,6 +397,53 @@ fn evaluate_gate_for_run(
             Ok((cores, reasons, true))
         }
     }
+}
+
+fn apply_post_trial_contention(
+    backend: &dyn HostBackend,
+    request: &MicroRunRequest,
+    execution_class: ExecutionClass,
+    logical_cpus: usize,
+    steal_baseline: Option<&str>,
+    host_warnings: &mut Vec<String>,
+) -> Result<bool, MicroError> {
+    let allow_invalidated =
+        execution_class == ExecutionClass::DevIsolated && request.allow_invalidated_artifact;
+    let gate_req = GateRequest {
+        execution_class,
+        workload_kind: WorkloadKind::TimedWall,
+        page_cache: request.page_cache,
+        network_shaper: NetworkShaperMode::None,
+        logical_cpus,
+        reserved_quiet_cores: request.quiet_cores.clone(),
+        allow_invalidated_artifact: allow_invalidated,
+    };
+    let thresholds = QuietThresholds::default();
+    let post_probe = if execution_class == ExecutionClass::DevIsolated {
+        backend.probe_mid_block(&request.quiet_cores)?
+    } else {
+        backend.probe_mid_block(&[])?
+    };
+    let mut post_reasons = evaluate_probe(&post_probe, &gate_req, &thresholds);
+    if let Some(steal_reason) =
+        crate::platform::detect_trial_cpu_steal_warning(steal_baseline, &request.quiet_cores)
+    {
+        post_reasons.push(steal_reason);
+    }
+    if post_reasons.is_empty() {
+        return Ok(false);
+    }
+    if !allow_invalidated {
+        return Err(MicroError::Host(HostError::InvalidatedHost {
+            reasons: post_reasons,
+        }));
+    }
+    for reason in post_reasons {
+        if !host_warnings.contains(&reason) {
+            host_warnings.push(reason);
+        }
+    }
+    Ok(true)
 }
 
 fn build_run_identity(
@@ -1092,6 +1161,173 @@ mod tests {
                 .get("worker_allocator")
                 .and_then(serde_json::Value::as_str),
             Some("mimalloc")
+        );
+    }
+
+    struct PostTrialContendedBackend;
+
+    impl HostBackend for PostTrialContendedBackend {
+        fn capabilities(&self) -> crate::types::HostCapabilities {
+            use crate::types::{
+                CoreIsolationMode, HostCapabilities, OptionalCapabilities, OptionalCapabilityState,
+            };
+            HostCapabilities {
+                os: "linux".to_owned(),
+                core_isolation: CoreIsolationMode::LinuxCgroupCpuset,
+                can_evict_executable_page_cache: true,
+                can_use_tc_netem: false,
+                supports_uncached_data_reads: true,
+                optional: OptionalCapabilities {
+                    perf_event_paranoid: OptionalCapabilityState::Unavailable {
+                        reason: "test".to_owned(),
+                    },
+                    cgroup_v2: OptionalCapabilityState::Available {
+                        detail: "test".to_owned(),
+                    },
+                    tc_netem: OptionalCapabilityState::Unavailable {
+                        reason: "test".to_owned(),
+                    },
+                    valgrind: OptionalCapabilityState::Unavailable {
+                        reason: "test".to_owned(),
+                    },
+                    samply: OptionalCapabilityState::Unavailable {
+                        reason: "test".to_owned(),
+                    },
+                },
+            }
+        }
+
+        fn probe(&self) -> Result<crate::types::HostProbe, HostError> {
+            use crate::types::{HostProbe, ThermalState, TransparentHugePagesState};
+            Ok(HostProbe {
+                cpu_idle_percent: Some(99.0),
+                cpu_psi_some_avg10: Some(0.0),
+                memory_psi_some_avg10: Some(0.0),
+                memory_available_percent: Some(80.0),
+                memory_pressure_critical: false,
+                io_psi_some_avg10: Some(0.0),
+                disk_busy_percent: Some(0.0),
+                thermal_state: ThermalState::Nominal,
+                reserved_cores_idle_percent: Some(99.0),
+                thp_state: TransparentHugePagesState::Madvise,
+                active_conflicting_processes: Vec::new(),
+            })
+        }
+
+        fn probe_mid_block(
+            &self,
+            _reserved_cores: &[u32],
+        ) -> Result<crate::types::HostProbe, HostError> {
+            let mut contended = self.probe()?;
+            contended.reserved_cores_idle_percent = Some(45.0);
+            Ok(contended)
+        }
+
+        fn build_identity(&self, ctx: &IdentityContext) -> Result<HostIdentity, HostError> {
+            use crate::identity::HostSystemMetadata;
+            use crate::types::TransparentHugePagesState;
+            Ok(HostIdentity::from_parts(
+                HostSystemMetadata {
+                    hardware: "Test Node".to_owned(),
+                    os: "Linux".to_owned(),
+                    kernel: "7.0.0".to_owned(),
+                    arch: "x86_64".to_owned(),
+                    cpu_model: "Test CPU".to_owned(),
+                    cpu_stepping: None,
+                    cpu_microcode: None,
+                    logical_cpus: 4,
+                    physical_memory_bytes: Some(16 * 1024 * 1024 * 1024),
+                    smt_enabled: Some(false),
+                    numa_nodes: Some(1),
+                    cpu_governor: None,
+                    turbo_enabled: None,
+                    hostname: Some("test-host".to_owned()),
+                    captured_at: Some("2026-12-20T00:00:00Z".to_owned()),
+                    transient_notes: BTreeMap::new(),
+                },
+                self.capabilities(),
+                TransparentHugePagesState::Madvise,
+                ctx.to_build_params(),
+            ))
+        }
+
+        fn prepare_page_cache(
+            &self,
+            _executable: &Path,
+            _mode: PageCacheMode,
+        ) -> Result<(), HostError> {
+            Ok(())
+        }
+
+        fn run_workload(&self, spec: &CommandSpec) -> Result<crate::types::WorkloadRun, HostError> {
+            use crate::types::{CpuUsage, MemorySample, Metric, ProcessTreeUsage, WorkloadRun};
+            let out_idx = spec
+                .args
+                .iter()
+                .position(|a| a == "--out")
+                .expect("--out arg present");
+            let out_path = Path::new(&spec.args[out_idx + 1]);
+            execute_worker_to_file(
+                "synthetic/cpu-bound",
+                TrialMode::Wall,
+                Some(1000),
+                out_path,
+                "mimalloc",
+            )
+            .expect("worker output written");
+            Ok(WorkloadRun {
+                termination: RunTermination::Exited { code: Some(0) },
+                usage: ProcessTreeUsage {
+                    cpu: Metric::Measured(CpuUsage {
+                        user_seconds: 0.90,
+                        system_seconds: 0.02,
+                    }),
+                    peak_memory_bytes: Metric::Measured(16 * 1024 * 1024),
+                    ram_gb_seconds: Metric::Measured(0.01),
+                    memory_samples: 10,
+                    memory_sample: MemorySample::default(),
+                    processes_observed: 1,
+                    wall_seconds: 1.0,
+                },
+                surviving_children: 0,
+            })
+        }
+    }
+
+    #[test]
+    fn wall_micro_run_records_post_trial_mid_block_cpu_contention_and_fails_closed_when_strict() {
+        let dir = TempDir::new().expect("tempdir");
+        let lock_path = dir.path().join("micro.lock");
+        let mut req = test_micro_request(WorkerRebuildPolicy::FailClosed);
+        req.target = "synthetic/cpu-bound".to_owned();
+        req.mode = MeasurementMode::Wall;
+        req.allow_dev_slot = true;
+        req.allow_invalidated_artifact = true;
+        req.quiet_cores = vec![0, 1];
+        req.scale_override = Some(1000);
+        req.lock_path = Some(lock_path);
+
+        let artifact = run_micro_with_backend(&req, &PostTrialContendedBackend)
+            .expect("allow_invalidated_artifact records post-trial contention");
+        assert_eq!(
+            artifact.host_identity.host_status,
+            Some(HostFailureStatus::InvalidatedHost)
+        );
+        assert!(
+            artifact
+                .host_warnings
+                .iter()
+                .any(|w| w.contains("reserved quiet-share cores idle 45.0%")),
+            "expected post-trial reserved-core contention warning, got {:?}",
+            artifact.host_warnings
+        );
+
+        req.allow_invalidated_artifact = false;
+        let err = run_micro_with_backend(&req, &PostTrialContendedBackend)
+            .expect_err("strict run must fail closed on post-trial contention");
+        assert!(
+            matches!(err, MicroError::Host(HostError::InvalidatedHost { .. })),
+            "expected HostError::InvalidatedHost, got {err:?}"
         );
     }
 }

@@ -136,10 +136,17 @@ pub(crate) const USER_FOLDER_VARIABLES: [&str; 2] = ["HOME", "LOCALAPPDATA"];
 
 /// What a Cargo a test starts needs to find its toolchain, since the test's
 /// map clears the environment and gives `HOME` a folder of its own: the
-/// `PATH` of the running test, Cargo's and rustup's homes, and the
-/// toolchain rustup picked for the test's own build.
-pub(crate) const TOOLCHAIN_VARIABLES: [&str; 4] =
-    ["PATH", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"];
+/// `PATH` of the running test, Cargo's and rustup's homes, the toolchain
+/// rustup picked for the test's own build, and any explicit MSVC target
+/// linker overrides.
+pub(crate) const TOOLCHAIN_VARIABLES: [&str; 6] = [
+    "PATH",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "RUSTUP_TOOLCHAIN",
+    "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER",
+    "CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER",
+];
 
 /// The user's own folder on Windows, under which Cargo's and rustup's homes
 /// are when no variable names them; `HOME` on macOS and Linux.
@@ -157,20 +164,39 @@ pub(crate) const TEST_NAME_VARIABLE: &str = "NEXTEST_TEST_NAME";
 pub(crate) const COVERAGE_VARIABLE: &str = "LLVM_PROFILE_FILE";
 
 /// What Windows needs in a child's environment to start a process, locate MSVC
-/// build tools (`link.exe`, Windows SDK headers/libs), and reuse the `uv` cache
-/// without falling back to Git Bash's `/usr/bin/link.exe`.
-pub(crate) const WINDOWS_VARIABLES: [&str; 10] = [
+/// build tools (`link.exe`, COM `SetupConfiguration` / `vswhere.exe`, Windows
+/// SDK headers/libs), and reuse the `uv` cache without falling back to Git
+/// Bash's `/usr/bin/link.exe`.
+pub(crate) const WINDOWS_VARIABLES: [&str; 22] = [
     "SystemRoot",
     "ComSpec",
     "PATHEXT",
+    "ProgramData",
+    "ALLUSERSPROFILE",
+    "ProgramFiles",
     "ProgramFiles(x86)",
+    "CommonProgramFiles",
+    "CommonProgramFiles(x86)",
+    "SystemDrive",
+    "WINDIR",
+    "PROCESSOR_ARCHITECTURE",
+    "VCINSTALLDIR",
     "VCToolsInstallDir",
+    "VCToolsVersion",
     "VSINSTALLDIR",
+    "VSCMD_ARG_TGT_ARCH",
     "WindowsSdkDir",
+    "WindowsSDKVersion",
     "LIB",
     "INCLUDE",
     "UV_CACHE_DIR",
 ];
+
+/// Additional Windows variables a Cargo child needs (`TEMP`/`TMP` for
+/// `rustc`/`link.exe` scratch files and `LOCALAPPDATA` for Visual Studio /
+/// SDK discovery), forwarded only to Cargo processes so other `TestEnv`
+/// children remain isolated from the host user's temp and app-data folders.
+pub(crate) const WINDOWS_CARGO_VARIABLES: [&str; 3] = ["TEMP", "TMP", "LOCALAPPDATA"];
 
 /// The largest seed: every language reads a JSON integer up to 2^53 - 1
 /// exactly, so a seed in a description is the same number in each.
@@ -221,6 +247,7 @@ impl Variables {
         .chain(TOOLCHAIN_VARIABLES)
         .chain([WINDOWS_USER_VARIABLE])
         .chain(WINDOWS_VARIABLES)
+        .chain(WINDOWS_CARGO_VARIABLES)
         .filter_map(|name| std::env::var(name).ok().map(|value| (name, value)))
         .collect()
     }

@@ -223,9 +223,9 @@ mod native {
     };
     use crate::platform::{accumulate_ram_gb_seconds, read_through_file};
     use crate::types::{
-        CommandSpec, CpuUsage, HostCapabilities, HostError, HostProbe, MemorySample, Metric,
-        MissingReason, OptionalCapabilityState, PageCacheMode, ProcessTreeUsage, RunTermination,
-        ThermalState, TransparentHugePagesState, WorkloadRun,
+        CommandSpec, CpuUsage, HostCapabilities, HostError, HostProbe, Metric, MissingReason,
+        OptionalCapabilityState, PageCacheMode, ProcessTreeUsage, RunTermination, ThermalState,
+        TransparentHugePagesState, WorkloadRun,
     };
 
     /// Native Windows [`HostBackend`] isolating workloads in Win32 Job Objects

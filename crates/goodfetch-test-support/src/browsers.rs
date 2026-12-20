@@ -374,9 +374,7 @@ pub fn chrome_for_testing_dumping_dom(
         "--use-mock-keychain",
         "--ignore-certificate-errors",
     ]);
-    // Chrome 159 crbug.com/510716234: skip macOS shutdown_watchdog_mac.cc teardown crash.
-    #[cfg(target_os = "macos")]
-    command.arg("--test-type");
+    command.args(dumping_dom_platform_switches(std::env::consts::OS));
     command.args(switches);
     command.arg(format!(
         "--user-data-dir={}",
@@ -433,6 +431,7 @@ pub fn chrome_for_testing_debugged(
             "--password-store=basic",
             "--remote-debugging-port=0",
         ])
+        .args(debugged_platform_switches(std::env::consts::OS))
         .args(switches)
         .arg(format!("--user-data-dir={}", profile.display()))
         .arg("about:blank")
@@ -451,6 +450,34 @@ pub fn chrome_for_testing_debugged(
         port,
         url: format!("ws://127.0.0.1:{port}{path}"),
     })
+}
+
+/// Platform-specific Chromium switches added to [`chrome_for_testing_dumping_dom`].
+///
+/// On macOS:
+/// - `--test-type` skips the Chrome 159 `shutdown_watchdog_mac.cc` teardown
+///   crash (`crbug.com/510716234`);
+/// - `--disable-gpu` avoids Dawn/Metal `[Device] is lost` GPU-process crashes
+///   (exit status `8704`) during headless DOM dumps that only test TLS/DOM/fonts.
+fn dumping_dom_platform_switches(target_os: &str) -> &'static [&'static str] {
+    if target_os == "macos" {
+        &["--test-type", "--disable-gpu"]
+    } else {
+        &[]
+    }
+}
+
+/// Platform-specific Chromium switches added to [`chrome_for_testing_debugged`].
+///
+/// On macOS, `--test-type` skips the Chrome 159 `shutdown_watchdog_mac.cc`
+/// teardown crash (`crbug.com/510716234`) while leaving GPU/WebGL/WebGPU
+/// enabled for CDP probe tests (`chromium_probe_pages`).
+fn debugged_platform_switches(target_os: &str) -> &'static [&'static str] {
+    if target_os == "macos" {
+        &["--test-type"]
+    } else {
+        &[]
+    }
 }
 
 /// How long a test's own browser has to report its debugging port.

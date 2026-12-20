@@ -15,7 +15,10 @@ use goodfetch_engine::settings::SettingsFiles;
 use goodfetch_engine::{Channel, Identity};
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::ProductVersion;
-use goodfetch_protocol::daemon::{DaemonEndpoint, DaemonRuntimeFile, DaemonStopping, DaemonToken};
+use goodfetch_protocol::daemon::{
+    DaemonEndpoint, DaemonRuntimeFile, DaemonStopping, DaemonToken, InstalledService,
+    ServiceManager,
+};
 use goodfetch_protocol::formats::RUN_INDEX;
 use rstest::rstest;
 use serde_json::Value;
@@ -847,4 +850,128 @@ pub(in crate::executable) fn assert_unconfirmed_stop(failure: Failure, fix: &str
     assert_eq!(printed["error"]["group"], "unavailable");
     assert_eq!(printed["error"]["retryable"], false);
     assert_eq!(printed["error"]["fix"], fix);
+}
+
+#[test]
+fn transient_windows_read_retry_recovers_after_access_denied_and_sharing_violation() {
+    let mut attempts = 0;
+    let mut sleeps = 0;
+    let outcome = super::read_with_retry_policy(
+        || {
+            attempts += 1;
+            match attempts {
+                1 => Err(std::io::Error::from_raw_os_error(
+                    super::ERROR_ACCESS_DENIED,
+                )),
+                2 => Err(std::io::Error::from_raw_os_error(
+                    super::ERROR_SHARING_VIOLATION,
+                )),
+                _ => Ok("runtime-file"),
+            }
+        },
+        super::is_transient_windows_read_error,
+        super::TRANSIENT_READ_RETRIES,
+        |_| sleeps += 1,
+    );
+
+    assert_eq!(outcome.unwrap(), "runtime-file");
+    assert_eq!((attempts, sleeps), (3, 2));
+}
+
+#[test]
+fn transient_windows_read_retry_fails_fast_on_invalid_data() {
+    let mut attempts = 0;
+    let mut sleeps = 0;
+    let error = super::read_with_retry_policy(
+        || -> std::io::Result<()> {
+            attempts += 1;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "corrupt runtime file",
+            ))
+        },
+        super::is_transient_windows_read_error,
+        super::TRANSIENT_READ_RETRIES,
+        |_| sleeps += 1,
+    )
+    .unwrap_err();
+
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!((attempts, sleeps), (1, 0));
+}
+
+#[test]
+fn transient_windows_read_retry_stops_after_bounded_retries() {
+    let mut attempts = 0;
+    let mut sleeps = 0;
+    let error = super::read_with_retry_policy(
+        || -> std::io::Result<()> {
+            attempts += 1;
+            Err(std::io::Error::from_raw_os_error(
+                super::ERROR_ACCESS_DENIED,
+            ))
+        },
+        super::is_transient_windows_read_error,
+        super::TRANSIENT_READ_RETRIES,
+        |_| sleeps += 1,
+    )
+    .unwrap_err();
+
+    assert_eq!(error.raw_os_error(), Some(super::ERROR_ACCESS_DENIED));
+    assert_eq!(
+        (attempts, sleeps),
+        (
+            super::TRANSIENT_READ_RETRIES + 1,
+            super::TRANSIENT_READ_RETRIES
+        )
+    );
+}
+
+#[test]
+fn logon_task_exits_without_starting_pick_once_service_record_is_removed() {
+    let folder = tempfile::tempdir().unwrap();
+    let home = Home::new(folder.path().to_owned());
+    let identity = Identity {
+        product: Product::Collie,
+        product_version: ProductVersion::parse("2.6.0").unwrap(),
+        channel: Channel::CratesIo,
+    };
+    raise_the_run_index(&home, &identity.product_version, 7);
+    let settings =
+        SettingsFiles::of(&home, &identity.product_version).machine_settings(Product::Collie);
+    let environment = BTreeMap::new();
+    let executable = std::env::current_exe().unwrap();
+    let machine = Machine {
+        identity: &identity,
+        home: &home,
+        environment: &environment,
+        executable: Some(executable.clone()),
+        clock: Clock::system(),
+        settings: &settings,
+    };
+    machine.record();
+
+    // Without a service record (`daemon uninstall` already removed `service.json`),
+    // the logon task exits cleanly instead of invoking `start_pick(true)`.
+    assert_eq!(
+        super::launched::start_pick_for_logon_task(&machine),
+        std::process::ExitCode::SUCCESS
+    );
+
+    // With a service record present, it proceeds to `start_pick(true)` (which
+    // refuses here with exit 8 because of the raised Run index).
+    machine
+        .files()
+        .record_service(&InstalledService {
+            manager: ServiceManager::TaskScheduler,
+            name: "goodfetch-2".to_owned(),
+            socket: None,
+            executable,
+            files: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(
+        super::launched::start_pick_for_logon_task(&machine),
+        std::process::ExitCode::from(8)
+    );
 }

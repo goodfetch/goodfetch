@@ -7,8 +7,10 @@ import io
 import json
 import os
 import stat
+import struct
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -100,6 +102,15 @@ def test_resolve_canonical_chrome_enforces_existence_and_version_parity() -> Non
                 },
             )
 
+        with pytest.raises(RuntimeError, match="CHROME_BIN version mismatch"):
+            rt.resolve_canonical_chrome(
+                {},
+                env={
+                    "CHROME_BIN": str(fake_bin),
+                    "GOODFETCH_EXPECTED_CHROME_VERSION": "Chromium 159.0.8154.6",
+                },
+            )
+
         with pytest.raises(RuntimeError, match="injected CHROME_BIN does not exist"):
             rt.resolve_canonical_chrome(
                 {},
@@ -108,6 +119,159 @@ def test_resolve_canonical_chrome_enforces_existence_and_version_parity() -> Non
 
         with pytest.raises(RuntimeError, match="CHROME_BIN must be set"):
             rt.resolve_canonical_chrome({}, env={})
+
+
+def _build_synthetic_pe64(major: int, minor: int, build: int, patch: int) -> bytes:
+    pe_off = 0x80
+    coff_off = pe_off + 4
+    opt_off = coff_off + 20
+    opt_size = 240
+    sec_off = opt_off + opt_size
+    rsrc_off = 0x400
+    rsrc_rva = 0x2000
+    version_rel = 0xA0
+    version_len = 92
+    rsrc_size = version_rel + version_len
+    buf = bytearray(rsrc_off + rsrc_size)
+
+    buf[0:2] = b"MZ"
+    struct.pack_into("<I", buf, 0x3C, pe_off)
+    buf[pe_off : pe_off + 4] = b"PE\0\0"
+    struct.pack_into("<HH", buf, coff_off, 0x8664, 1)
+    struct.pack_into("<H", buf, coff_off + 16, opt_size)
+
+    struct.pack_into("<H", buf, opt_off, 0x020B)
+    struct.pack_into("<I", buf, opt_off + 108, 16)
+    struct.pack_into("<II", buf, opt_off + 128, rsrc_rva, rsrc_size)
+
+    buf[sec_off : sec_off + 5] = b".rsrc"
+    struct.pack_into(
+        "<IIII", buf, sec_off + 8, rsrc_size, rsrc_rva, rsrc_size, rsrc_off
+    )
+
+    struct.pack_into("<HII", buf, rsrc_off + 14, 1, 16, 0x8000_0040)
+    struct.pack_into("<HII", buf, rsrc_off + 0x40 + 14, 1, 1, 0x8000_0060)
+    struct.pack_into("<HII", buf, rsrc_off + 0x60 + 14, 1, 0x0409, 0x80)
+    struct.pack_into("<II", buf, rsrc_off + 0x80, rsrc_rva + version_rel, version_len)
+
+    vi = rsrc_off + version_rel
+    struct.pack_into("<HH", buf, vi, version_len, 52)
+    key = "VS_VERSION_INFO\0".encode("utf-16-le")
+    buf[vi + 6 : vi + 38] = key
+    ffi = vi + 40
+    ms = ((major & 0xFFFF) << 16) | (minor & 0xFFFF)
+    ls = ((build & 0xFFFF) << 16) | (patch & 0xFFFF)
+    struct.pack_into("<IIIIII", buf, ffi, 0xFEEF_04BD, 0x0001_0000, ms, ls, ms, ls)
+    return bytes(buf)
+
+
+def _build_synthetic_pe64_bomb(entries_per_level: int) -> bytes:
+    pe_off = 0x80
+    coff_off = pe_off + 4
+    opt_off = coff_off + 20
+    opt_size = 240
+    sec_off = opt_off + opt_size
+    rsrc_off = 0x400
+    rsrc_rva = 0x2000
+    l2_rel = 0x40
+    dir_bytes = 16 + entries_per_level * 8
+    l3_rel = l2_rel + dir_bytes
+    de_rel = l3_rel + dir_bytes
+    vi_rel = de_rel + 16
+    rsrc_size = vi_rel + 92
+    buf = bytearray(rsrc_off + rsrc_size)
+
+    buf[0:2] = b"MZ"
+    struct.pack_into("<I", buf, 0x3C, pe_off)
+    buf[pe_off : pe_off + 4] = b"PE\0\0"
+    struct.pack_into("<HH", buf, coff_off, 0x8664, 1)
+    struct.pack_into("<H", buf, coff_off + 16, opt_size)
+
+    struct.pack_into("<H", buf, opt_off, 0x020B)
+    struct.pack_into("<I", buf, opt_off + 108, 16)
+    struct.pack_into("<II", buf, opt_off + 128, rsrc_rva, rsrc_size)
+
+    buf[sec_off : sec_off + 5] = b".rsrc"
+    struct.pack_into(
+        "<IIII", buf, sec_off + 8, rsrc_size, rsrc_rva, rsrc_size, rsrc_off
+    )
+
+    struct.pack_into("<HII", buf, rsrc_off + 14, 1, 16, 0x8000_0000 | l2_rel)
+
+    l2 = rsrc_off + l2_rel
+    l3_ptr = 0x8000_0000 | l3_rel
+    struct.pack_into("<H", buf, l2 + 14, entries_per_level)
+    for idx in range(entries_per_level):
+        struct.pack_into("<II", buf, l2 + 16 + idx * 8, idx + 1, l3_ptr)
+
+    l3 = rsrc_off + l3_rel
+    struct.pack_into("<H", buf, l3 + 14, entries_per_level)
+    for idx in range(entries_per_level):
+        struct.pack_into("<II", buf, l3 + 16 + idx * 8, idx + 1, de_rel)
+
+    struct.pack_into("<II", buf, rsrc_off + de_rel, rsrc_rva + vi_rel, 92)
+    vi = rsrc_off + vi_rel
+    struct.pack_into("<HH", buf, vi, 92, 52)
+    buf[vi + 6 : vi + 38] = "VS_VERSION_INFO\0".encode("utf-16-le")
+    struct.pack_into("<I", buf, vi + 40, 0xFEEF_04BD)
+    return bytes(buf)
+
+
+def test_resolve_canonical_chrome_reads_pe_version_without_spawning() -> None:
+    """Read PE VS_VERSIONINFO without executing chrome.exe or mutating its directory."""
+    with tempfile.TemporaryDirectory(prefix="gf-rt-pe-") as tmp:
+        bin_dir = Path(tmp) / "files" / "chrome-win64"
+        bin_dir.mkdir(parents=True)
+        fake_exe = bin_dir / "chrome.exe"
+        fake_exe.write_bytes(_build_synthetic_pe64(159, 0, 8154, 6))
+
+        info = rt.resolve_canonical_chrome(
+            {"extra": {"expected_chrome_version": "159.0.8154.6"}},
+            env={"CHROME_BIN": str(fake_exe)},
+        )
+        assert info.executable_path == str(fake_exe)
+        assert info.version_string == "159.0.8154.6"
+        assert info.numeric_version == "159.0.8154.6"
+
+        prefixed = rt.resolve_canonical_chrome(
+            {},
+            env={
+                "CHROME_BIN": str(fake_exe),
+                "GOODFETCH_EXPECTED_CHROME_VERSION": (
+                    "Google Chrome for Testing 159.0.8154.6"
+                ),
+            },
+        )
+        assert prefixed.numeric_version == "159.0.8154.6"
+
+        with pytest.raises(RuntimeError, match="CHROME_BIN version mismatch"):
+            rt.resolve_canonical_chrome(
+                {},
+                env={
+                    "CHROME_BIN": str(fake_exe),
+                    "GOODFETCH_EXPECTED_CHROME_VERSION": (
+                        "Google Chrome for Testing 158.0.0.1"
+                    ),
+                },
+            )
+
+        assert [p.name for p in bin_dir.iterdir()] == ["chrome.exe"]
+
+
+def test_resolve_canonical_chrome_fails_closed_fast_on_self_aliasing_pe_bomb() -> None:
+    """Fail closed in milliseconds on a 4096x4096 self-aliasing RT_VERSION bomb."""
+    with tempfile.TemporaryDirectory(prefix="gf-rt-pe-bomb-") as tmp:
+        bomb_exe = Path(tmp) / "bomb.exe"
+        bomb_exe.write_bytes(_build_synthetic_pe64_bomb(4096))
+
+        started = time.monotonic()
+        with pytest.raises(RuntimeError, match="failed to probe Chrome version"):
+            rt.resolve_canonical_chrome({}, env={"CHROME_BIN": str(bomb_exe)})
+        elapsed = time.monotonic() - started
+        assert elapsed < 1.0, (
+            "4096x4096 self-aliasing PE bomb must fail closed within 1s, "
+            f"took {elapsed:.3f}s"
+        )
 
 
 def test_sync_adapter_cli_cold_and_warm_protocol() -> None:

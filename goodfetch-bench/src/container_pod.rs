@@ -18,6 +18,7 @@
 )]
 
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(target_os = "linux")]
 use std::path::Path;
 use std::process::Command;
 

@@ -151,18 +151,93 @@ fn a_failures_colour_never_carries_meaning_alone(#[case] property: ColourPropert
     assert!(checked.is_ok(), "{checked:?}");
 }
 
+/// Windows `ConPTY` re-renders the CLI's `engine info…\r\u{1b}[2K` progress
+/// erase through its screen buffer, emitting cursor-home + erase-line
+/// (`\u{1b}[H\u{1b}[K`, or explicit ECMA-48 variants with `0K` / `1;1H`) or a
+/// carriage-return clear-line sequence on the same line between the final
+/// progress text and the result (`product:`).
+fn conpty_progress_erased_before_result(text: &str) -> bool {
+    let Some(progress) = text.rfind("engine info…") else {
+        return false;
+    };
+    let after_progress = &text[progress + "engine info…".len()..];
+    let Some(result) = after_progress.find("product:") else {
+        return false;
+    };
+    let between = &after_progress[..result];
+    if between.contains('\n') {
+        return false;
+    }
+    [
+        "\u{1b}[H\u{1b}[K",
+        "\u{1b}[H\u{1b}[0K",
+        "\u{1b}[1;1H\u{1b}[K",
+        "\u{1b}[1;1H\u{1b}[0K",
+        "\r\u{1b}[2K",
+        "\r\u{1b}[K",
+        "\r\u{1b}[0K",
+    ]
+    .iter()
+    .any(|erase| between.contains(erase))
+}
+
 /// Covers: `story:11-208`, `command:engine.info`
 #[test]
 fn progress_shows_on_a_terminal_and_is_erased_before_the_result() {
     let env = without_trace_lines();
 
     let output = pty(&env, COLLIE).args(["engine", "info"]).run().unwrap();
+    let erased = if cfg!(windows) {
+        conpty_progress_erased_before_result(&output.text)
+    } else {
+        output.text.contains("engine info…\r\u{1b}[2K")
+    };
 
-    assert_eq!(
-        (output.exit, output.text.contains("engine info…\r\u{1b}[2K")),
-        (Some(0), true),
-        "{output}"
-    );
+    assert_eq!((output.exit, erased), (Some(0), true), "{output}");
+}
+
+#[test]
+fn conpty_progress_erase_check_accepts_windows_transcript_and_rejects_unerased_output() {
+    let windows_conpty = "\u{1b}[?9001h\u{1b}[?1004h\u{1b}[?25l\u{1b}[2J\u{1b}[m\u{1b}[Hengine info…\u{1b}]0;D:\\a\\goodfetch\\goodfetch\\target\\x86_64-pc-windows-msvc\\ci-test\\goodfetch-collie.exe\u{7}\u{1b}[?25h\u{1b}[?25l\u{1b}[H\u{1b}[K\u{1b}[?25h\u{1b}[?9001l\u{1b}[?1004l\u{1b}[1mproduct:\u{1b}[22m collie\u{1b}[1m\r\n";
+
+    assert!(conpty_progress_erased_before_result(windows_conpty));
+    assert!(conpty_progress_erased_before_result(
+        "engine info…\u{1b}[H\u{1b}[0Kproduct: collie\r\n"
+    ));
+    assert!(conpty_progress_erased_before_result(
+        "engine info…\u{1b}[1;1H\u{1b}[Kproduct: collie\r\n"
+    ));
+    assert!(conpty_progress_erased_before_result(
+        "engine info…\u{1b}[1;1H\u{1b}[0Kproduct: collie\r\n"
+    ));
+    assert!(conpty_progress_erased_before_result(
+        "engine info…\r\u{1b}[2Kproduct: collie\n"
+    ));
+    assert!(conpty_progress_erased_before_result(
+        "engine info…\r\u{1b}[Kproduct: collie\n"
+    ));
+    assert!(conpty_progress_erased_before_result(
+        "engine info…\r\u{1b}[0Kproduct: collie\n"
+    ));
+    assert!(!conpty_progress_erased_before_result("product: collie\n"));
+    assert!(!conpty_progress_erased_before_result(
+        "engine info…\r\nproduct: collie\n"
+    ));
+    assert!(!conpty_progress_erased_before_result(
+        "engine info…\r\n\u{1b}[2Kproduct: collie\r\n"
+    ));
+    assert!(!conpty_progress_erased_before_result(
+        "engine info…\r\n\r\u{1b}[Kproduct: collie\r\n"
+    ));
+    assert!(!conpty_progress_erased_before_result(
+        "engine info…\u{1b}[H\u{1b}[Kengine info…\r\nproduct: collie\r\n"
+    ));
+    assert!(!conpty_progress_erased_before_result(
+        "engine info…\u{1b}[2Kproduct: collie\r\n"
+    ));
+    assert!(!conpty_progress_erased_before_result(
+        "engine info…product: collie\u{1b}[2K\n"
+    ));
 }
 
 /// Covers: `story:11-208`, `command:engine.info`

@@ -196,7 +196,7 @@ impl From<&ConfineError> for Fault {
             ConfineError::Confine(_)
             | ConfineError::Folder(_)
             | ConfineError::Limits(_)
-            | ConfineError::Start(_)
+            | ConfineError::Start { .. }
             | ConfineError::LimitExceeded(_)
             | ConfineError::BlockedBySmartAppControl(_) => Self::Confine,
         }

@@ -186,8 +186,18 @@ fn toxiproxy_left_running_fails_the_teardown() {
     }))
     .unwrap_err();
 
-    let alive = failure.downcast::<ProcessesAlive>().unwrap();
+    let message = failure
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| failure.downcast_ref::<&str>().copied())
+        .expect("teardown panic carries a formatted message, not an opaque Box<dyn Any>");
     let program = program.unwrap();
     assert!(program.starts_with("toxiproxy-server"), "{program}");
-    assert_eq!(alive.programs, [program]);
+    assert_eq!(
+        message,
+        ProcessesAlive {
+            programs: vec![program],
+        }
+        .to_string()
+    );
 }

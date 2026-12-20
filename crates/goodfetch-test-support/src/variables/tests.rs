@@ -2,7 +2,10 @@ use rstest::rstest;
 
 use std::num::NonZeroUsize;
 
-use super::{CallgrindAtOnceError, SeedError, Suite, SuiteError, Variables};
+use super::{
+    CallgrindAtOnceError, SeedError, Suite, SuiteError, TOOLCHAIN_VARIABLES, Variables,
+    WINDOWS_CARGO_VARIABLES, WINDOWS_VARIABLES,
+};
 
 #[test]
 fn goodfetch_test_seed_overrides_the_seed() {
@@ -116,4 +119,52 @@ fn a_callgrind_cap_that_is_no_whole_number_of_one_or_more_is_refused(#[case] val
             value: value.to_owned()
         })
     );
+}
+
+#[test]
+fn windows_and_toolchain_variable_lists_cover_msvc_discovery_and_linkers() {
+    let missing_windows: Vec<&str> = [
+        "SystemRoot",
+        "ComSpec",
+        "PATHEXT",
+        "ProgramData",
+        "ALLUSERSPROFILE",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "CommonProgramFiles",
+        "CommonProgramFiles(x86)",
+        "SystemDrive",
+        "WINDIR",
+        "PROCESSOR_ARCHITECTURE",
+        "VCINSTALLDIR",
+        "VCToolsInstallDir",
+        "VCToolsVersion",
+        "VSINSTALLDIR",
+        "VSCMD_ARG_TGT_ARCH",
+        "WindowsSdkDir",
+        "WindowsSDKVersion",
+        "LIB",
+        "INCLUDE",
+        "UV_CACHE_DIR",
+    ]
+    .into_iter()
+    .filter(|name| !WINDOWS_VARIABLES.contains(name))
+    .collect();
+    assert_eq!(missing_windows, Vec::<&str>::new());
+
+    assert_eq!(WINDOWS_CARGO_VARIABLES, ["TEMP", "TMP", "LOCALAPPDATA"]);
+    let leaked_cargo_vars: Vec<&str> = WINDOWS_CARGO_VARIABLES
+        .into_iter()
+        .filter(|name| WINDOWS_VARIABLES.contains(name))
+        .collect();
+    assert_eq!(leaked_cargo_vars, Vec::<&str>::new());
+
+    let missing_linkers: Vec<&str> = [
+        "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER",
+        "CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER",
+    ]
+    .into_iter()
+    .filter(|name| !TOOLCHAIN_VARIABLES.contains(name))
+    .collect();
+    assert_eq!(missing_linkers, Vec::<&str>::new());
 }

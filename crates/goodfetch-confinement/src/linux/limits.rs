@@ -19,6 +19,7 @@
 //! - `concurrency` holds calls, which the engine counts.
 
 use std::io;
+use std::time::Duration;
 
 use goodfetch_protocol::plugin::Limits;
 use serde::{Deserialize, Serialize};
@@ -38,15 +39,24 @@ pub enum Resource {
 impl Resource {
     const ALL: [Self; 3] = [Self::Memory, Self::CpuTime, Self::OpenFiles];
 
-    /// Its soft and hard limits under `limits`, in the rlimit's unit:
-    /// bytes, seconds or files.
-    fn limit(self, limits: &Limits) -> Rlimit64 {
+    /// Its soft and hard limits under `limits`, offsetting `RLIMIT_CPU` by
+    /// `consumed_cpu` rounded up to whole seconds (`ceil`) so CPU burned by
+    /// the launcher before `execve` (for example under `AddressSanitizer`)
+    /// never consumes the Plugin's own `cpu_time` budget (`limits.cpu_time <=
+    /// remaining < limits.cpu_time + 1s`, with `hard = soft + 1`).
+    fn limit(self, limits: &Limits, consumed_cpu: Duration) -> Rlimit64 {
         match self {
             Self::Memory => Rlimit64::both(limits.memory),
-            Self::CpuTime => Rlimit64 {
-                soft: limits.cpu_time,
-                hard: limits.cpu_time.saturating_add(1),
-            },
+            Self::CpuTime => {
+                let offset = consumed_cpu
+                    .as_secs()
+                    .saturating_add(u64::from(consumed_cpu.subsec_nanos() > 0));
+                let soft = limits.cpu_time.saturating_add(offset);
+                Rlimit64 {
+                    soft,
+                    hard: soft.saturating_add(1),
+                }
+            }
             Self::OpenFiles => Rlimit64::both(u64::from(limits.open_files)),
         }
     }
@@ -69,9 +79,32 @@ impl Resource {
 /// When the kernel refuses one: a value above a hard limit the process
 /// already has.
 pub fn limit_self(limits: &Limits) -> io::Result<()> {
+    let consumed_cpu = process_cpu_time();
     Resource::ALL
         .into_iter()
-        .try_for_each(|resource| set(resource.number(), &resource.limit(limits)))
+        .try_for_each(|resource| set(resource.number(), &resource.limit(limits, consumed_cpu)))
+}
+
+/// Returns the calling process's cumulative CPU time (`CLOCK_PROCESS_CPUTIME_ID`),
+/// or [`Duration::ZERO`] if the kernel call fails.
+#[expect(
+    unsafe_code,
+    reason = "reading process CPU time uses raw `libc::clock_gettime`"
+)]
+fn process_cpu_time() -> Duration {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid, properly aligned, writable `libc::timespec`
+    // on this stack frame; `clock_gettime` writes only to `ts` and is
+    // permitted by the confinement seccomp filter (`seccomp.rs`).
+    if unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &raw mut ts) } != 0 {
+        return Duration::ZERO;
+    }
+    let secs = u64::try_from(ts.tv_sec).unwrap_or(0);
+    let nanos = u32::try_from(ts.tv_nsec).unwrap_or(0).min(999_999_999);
+    Duration::new(secs, nanos)
 }
 
 /// `prlimit64`'s limit pair.

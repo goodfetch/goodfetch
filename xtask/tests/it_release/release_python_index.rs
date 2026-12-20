@@ -15,6 +15,40 @@ fn repo_root() -> &'static Path {
         .expect("workspace root")
 }
 
+/// Formats an absolute filesystem path as an RFC 8089 `file://` URI
+/// (`file:///C:/...` on Windows, `file:///...` on Unix, and
+/// `file://server/share/...` for verbatim UNC paths) so `pip` and `uv`
+/// resolve local indexes and wheels cleanly on every OS.
+fn file_url(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let (prefix, body) = if let Some(unc) = raw
+        .strip_prefix("//?/UNC/")
+        .or_else(|| raw.strip_prefix("//?/unc/"))
+    {
+        ("file://", unc)
+    } else {
+        let trimmed = raw.strip_prefix("//?/").unwrap_or(&raw);
+        let prefix = if trimmed.starts_with('/') {
+            "file://"
+        } else {
+            "file:///"
+        };
+        (prefix, trimmed)
+    };
+    let mut encoded = String::with_capacity(prefix.len() + body.len());
+    encoded.push_str(prefix);
+    for ch in body.chars() {
+        match ch {
+            '%' => encoded.push_str("%25"),
+            ' ' => encoded.push_str("%20"),
+            '#' => encoded.push_str("%23"),
+            '?' => encoded.push_str("%3F"),
+            other => encoded.push(other),
+        }
+    }
+    encoded
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
 
@@ -100,9 +134,9 @@ fn seed_35_nightlies(workspace: &Workspace) -> (String, String) {
         let f_name = format!("goodfetch_foxhound-0.1.0.dev{n}-py3-none-any.whl");
         let (c_url, c_sha, f_url, f_sha) = if n == 35 {
             (
-                format!("file://{}", collie_35_path.display()),
+                file_url(&collie_35_path),
                 collie_35_sha.clone(),
-                format!("file://{}", foxhound_35_path.display()),
+                file_url(&foxhound_35_path),
                 foxhound_35_sha.clone(),
             )
         } else {
@@ -287,7 +321,7 @@ fn nightly_python_index_keeps_last_30_and_installs_with_pip_and_uv() {
         assert!(latest["provenance"].as_str().is_some());
     }
 
-    let simple_url = format!("file://{}", workspace.path().join("site/simple").display());
+    let simple_url = file_url(&workspace.path().join("site/simple"));
     verify_pip_and_uv_install(
         &workspace,
         &simple_url,
@@ -315,4 +349,26 @@ fn nightly_python_index_keeps_last_30_and_installs_with_pip_and_uv() {
         .expect("smoke-channels-linux");
     assert!(pub_pos < deploy_pos && deploy_pos < smoke_pos);
     assert!(nightly.contains("release python-index") && nightly.contains("--keep 30"));
+}
+
+#[test]
+fn file_url_formats_unix_windows_and_unc_paths_per_rfc_8089() {
+    assert_eq!(
+        file_url(Path::new("/tmp/site/simple")),
+        "file:///tmp/site/simple"
+    );
+    assert_eq!(
+        file_url(Path::new(
+            r"C:\Users\RUNNER~1\AppData\Local\Temp\site\simple"
+        )),
+        "file:///C:/Users/RUNNER~1/AppData/Local/Temp/site/simple"
+    );
+    assert_eq!(
+        file_url(Path::new(r"\\?\C:\Users\me\My Dir\a#b.whl")),
+        "file:///C:/Users/me/My%20Dir/a%23b.whl"
+    );
+    assert_eq!(
+        file_url(Path::new(r"\\?\UNC\server\share\site\simple")),
+        "file://server/share/site/simple"
+    );
 }

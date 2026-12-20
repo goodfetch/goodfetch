@@ -9,6 +9,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::sync::OnceLock;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use data_encoding::BASE64;
@@ -365,11 +366,75 @@ fn openssl_verify_bytes(public_key: &Path, bytes: &[u8], signature: &[u8]) -> Re
     openssl_verify_file(public_key, &input, &sig_file)
 }
 
+/// Standard keg-only locations where OpenSSL 3 (or 1.1.1) is installed on
+/// macOS while `/usr/bin/openssl` remains `LibreSSL` without `pkeyutl -rawin`.
+const MACOS_OPENSSL_CANDIDATES: [&str; 7] = [
+    "/opt/homebrew/opt/openssl@3/bin/openssl",
+    "/usr/local/opt/openssl@3/bin/openssl",
+    "/opt/homebrew/opt/openssl/bin/openssl",
+    "/usr/local/opt/openssl/bin/openssl",
+    "/opt/homebrew/opt/openssl@1.1/bin/openssl",
+    "/usr/local/opt/openssl@1.1/bin/openssl",
+    "/opt/local/bin/openssl",
+];
+
+fn default_openssl_candidates() -> Vec<PathBuf> {
+    let mut candidates = vec![PathBuf::from("openssl")];
+    if cfg!(target_os = "macos") {
+        candidates.extend(MACOS_OPENSSL_CANDIDATES.into_iter().map(PathBuf::from));
+    }
+    candidates
+}
+
+fn openssl_supports_rawin(program: &Path) -> bool {
+    let Ok(output) = Command::new(program).args(["pkeyutl", "-help"]).output() else {
+        return false;
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    stdout.contains("-rawin") || stderr.contains("-rawin")
+}
+
+fn select_openssl<F>(candidates: &[PathBuf], mut supports_rawin: F) -> Result<PathBuf>
+where
+    F: FnMut(&Path) -> bool,
+{
+    for candidate in candidates {
+        if candidate.is_absolute() && !candidate.is_file() {
+            continue;
+        }
+        if supports_rawin(candidate) {
+            return Ok(candidate.clone());
+        }
+    }
+    bail!(
+        "no `openssl` executable supporting `pkeyutl -rawin` found (tried {}); \
+         on macOS `/usr/bin/openssl` is LibreSSL — install OpenSSL 3 (e.g. `brew install openssl@3`)",
+        candidates
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+fn resolve_openssl() -> Result<&'static Path> {
+    static RESOLVED: OnceLock<std::result::Result<PathBuf, String>> = OnceLock::new();
+    match RESOLVED.get_or_init(|| {
+        let candidates = default_openssl_candidates();
+        select_openssl(&candidates, openssl_supports_rawin).map_err(|err| err.to_string())
+    }) {
+        Ok(path) => Ok(path.as_path()),
+        Err(message) => bail!("{message}"),
+    }
+}
+
 fn run_openssl(args: &[&str]) -> Result<()> {
-    let output = Command::new("openssl")
+    let program = resolve_openssl()?;
+    let output = Command::new(program)
         .args(args)
         .output()
-        .context("running `openssl`")?;
+        .with_context(|| format!("running `{}`", program.display()))?;
     if !output.status.success() {
         bail!(
             "`openssl {}` failed: {}",
@@ -378,4 +443,71 @@ fn run_openssl(args: &[&str]) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_openssl_falls_back_past_libressl_and_missing_paths_to_openssl_3() {
+        let dir = tempfile::tempdir().unwrap();
+        let libressl = dir.path().join("libressl");
+        let missing = dir.path().join("does-not-exist");
+        let openssl3 = dir.path().join("openssl3");
+        std::fs::write(&libressl, b"stub").unwrap();
+        std::fs::write(&openssl3, b"stub").unwrap();
+
+        let mut probed = Vec::new();
+        let chosen = select_openssl(
+            &[
+                PathBuf::from("openssl"),
+                libressl.clone(),
+                missing,
+                openssl3.clone(),
+            ],
+            |candidate| {
+                probed.push(candidate.to_path_buf());
+                candidate == openssl3
+            },
+        )
+        .unwrap();
+
+        assert_eq!(chosen, openssl3);
+        assert_eq!(probed, vec![PathBuf::from("openssl"), libressl, openssl3]);
+    }
+
+    #[test]
+    fn select_openssl_errors_when_no_candidate_supports_rawin() {
+        let err = select_openssl(&[PathBuf::from("openssl")], |_| false).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("pkeyutl -rawin"), "{message}");
+        assert!(message.contains("openssl"), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn openssl_supports_rawin_distinguishes_libressl_from_openssl_3() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let libressl = dir.path().join("libressl");
+        let openssl3 = dir.path().join("openssl3");
+        std::fs::write(
+            &libressl,
+            "#!/bin/sh\necho 'Usage: pkeyutl [options]' >&2\necho ' -sign sign' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &openssl3,
+            "#!/bin/sh\necho 'Usage: pkeyutl [options]' >&2\necho ' -rawin Indicate input is not hashed' >&2\nexit 0\n",
+        )
+        .unwrap();
+        for path in [&libressl, &openssl3] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let chosen = select_openssl(&[libressl, openssl3.clone()], openssl_supports_rawin).unwrap();
+        assert_eq!(chosen, openssl3);
+    }
 }

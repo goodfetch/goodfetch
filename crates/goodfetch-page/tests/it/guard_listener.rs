@@ -441,7 +441,8 @@ fn scroll_reobservation_and_late_iframe_stabilize_within_original_deadline() {
                             globalThis.belowClicks.push({ trusted: event.isTrusted, ready: globalThis.scrollReady });
                         });
                         window.addEventListener('scroll', () => {
-                            let x = 0;
+                            let x = 25;
+                            below.style.left = x + 'px';
                             const shift = setInterval(() => {
                                 x = (x + 25) % 150;
                                 below.style.left = x + 'px';

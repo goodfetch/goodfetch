@@ -124,6 +124,9 @@ impl Lent {
             .arg(format!("--user-data-dir={}", profile.display()))
             .arg("about:blank")
             .stderr(Stdio::null());
+        // Chrome 159 crbug.com/510716234: skip macOS shutdown_watchdog_mac.cc teardown crash.
+        #[cfg(target_os = "macos")]
+        command.arg("--test-type");
         let process = env.spawn(&mut command).unwrap();
         let port = reported_debugging_port(&profile);
         let file = std::fs::read_to_string(profile.join("DevToolsActivePort")).unwrap();
@@ -135,8 +138,7 @@ impl Lent {
     }
 
     fn stop(self) {
-        self.process.interrupt().unwrap();
-        let _ = self.process.child().wait();
+        let _ = self.process.interrupt_and_wait(Duration::from_secs(10));
     }
 }
 
@@ -2197,10 +2199,10 @@ fn start_single_slot_cdp_proxy(chrome_cdp_url: &str) -> (u16, Arc<AtomicUsize>) 
                 };
                 let t1 = std::thread::spawn(move || {
                     let _ = std::io::copy(&mut client_read, &mut upstream_write);
-                    let _ = upstream_write.shutdown(std::net::Shutdown::Write);
+                    let _ = upstream_write.shutdown(std::net::Shutdown::Both);
                 });
                 let _ = std::io::copy(&mut upstream, &mut client);
-                let _ = client.shutdown(std::net::Shutdown::Write);
+                let _ = client.shutdown(std::net::Shutdown::Both);
                 let _ = t1.join();
             });
         }
@@ -2969,4 +2971,91 @@ fn cdp_url_cross_origin_secret_header_refusal_and_tls_failed() {
     }
 
     program.finish("security-probes");
+}
+
+#[test]
+fn single_slot_cdp_proxy_releases_slot_on_client_eof_when_upstream_lingers() {
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let upstream_port = upstream.local_addr().unwrap().port();
+    let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+
+    // Stand-in upstream that reads the first request and lingers without
+    // closing its write half, matching macOS Chromium when a client disconnects
+    // abruptly without a WebSocket close frame.
+    let stop_upstream = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_for_thread = Arc::clone(&stop_upstream);
+    let upstream_thread = std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for index in 0..2 {
+            let Ok((mut stream, _)) = upstream.accept() else {
+                break;
+            };
+            if stop_for_thread.load(Ordering::SeqCst) {
+                break;
+            }
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut request_head = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !request_head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => request_head.extend_from_slice(&buf[..n]),
+                }
+            }
+            let _ = accepted_tx.send(index);
+            if index == 1 {
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                let _ = stream.flush();
+            }
+            held.push(stream);
+        }
+        let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        drop(held);
+    });
+
+    let (proxy_port, refusals_429) = start_single_slot_cdp_proxy(&format!(
+        "ws://127.0.0.1:{upstream_port}/devtools/browser/test"
+    ));
+
+    // First client opens the single slot and disconnects abruptly (EOF).
+    {
+        let mut first = TcpStream::connect(("127.0.0.1", proxy_port)).unwrap();
+        first
+            .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .unwrap();
+        first.flush().unwrap();
+        assert_eq!(accepted_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 0);
+    }
+
+    // Give the proxy thread a brief window to observe client EOF and drop ActiveSlotGuard.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let second_response = loop {
+        let mut second = TcpStream::connect(("127.0.0.1", proxy_port)).unwrap();
+        second
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        second
+            .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .unwrap();
+        second.flush().unwrap();
+        let mut buf = [0u8; 256];
+        let n = second.read(&mut buf).unwrap_or(0);
+        let response = String::from_utf8_lossy(&buf[..n]).into_owned();
+        if response.starts_with("HTTP/1.1 200") || std::time::Instant::now() >= deadline {
+            break response;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+
+    stop_upstream.store(true, Ordering::SeqCst);
+    let _ = TcpStream::connect(("127.0.0.1", upstream_port));
+    let _ = done_tx.send(());
+    let _ = upstream_thread.join();
+
+    assert!(
+        second_response.starts_with("HTTP/1.1 200"),
+        "expected slot to be released immediately after first client EOF, got: {second_response:?} (429s={})",
+        refusals_429.load(Ordering::SeqCst)
+    );
 }

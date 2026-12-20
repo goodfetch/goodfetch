@@ -9,7 +9,7 @@ use std::time::SystemTime;
 
 use anyhow::Result;
 
-use super::{RELATIME_LAG, Swept};
+use super::{AccessTimeMode, RELATIME_LAG, Swept};
 
 /// A file's times, as the free-space sweep reads them.
 #[derive(Clone, Copy, Debug)]
@@ -31,10 +31,16 @@ impl Times {
 
     /// Whether no process has read or written the file since `since`, as
     /// `relatime` records reads: a read moves the access time when it is no
-    /// later than the last change, or a day old.
-    pub(super) fn unread_since(self, since: SystemTime) -> bool {
-        // Unread since its last change, which came before `since`.
-        let armed = self.accessed < self.changed && self.changed <= since;
+    /// later than the last change (when `mode` is [`AccessTimeMode::CtimeRearm`]),
+    /// or a day old.
+    pub(super) fn unread_since(self, since: SystemTime, mode: AccessTimeMode) -> bool {
+        // Unread since its last change, which came before `since`. Only valid
+        // when the file system updates `atime` on reads while `atime <= ctime`;
+        // default macOS APFS ignores `ctime`, so `atime < ctime` does not prove
+        // unread there.
+        let armed = mode == AccessTimeMode::CtimeRearm
+            && self.accessed < self.changed
+            && self.changed <= since;
         // Any read since `since` would have found the access time a day old.
         let lagged = since
             .checked_sub(RELATIME_LAG)
@@ -43,9 +49,10 @@ impl Times {
     }
 
     /// Whether a read since the last change left the access time where the
-    /// next read may not move it for a day.
-    pub(super) fn needs_rearm(self) -> bool {
-        self.accessed >= self.changed
+    /// next read may not move it for a day (only actionable when `mode`
+    /// supports `ctime` re-arming).
+    pub(super) fn needs_rearm(self, mode: AccessTimeMode) -> bool {
+        mode == AccessTimeMode::CtimeRearm && self.accessed >= self.changed
     }
 }
 
@@ -106,9 +113,18 @@ fn changed(metadata: &Metadata) -> Result<SystemTime> {
     Ok(SystemTime::UNIX_EPOCH + Duration::new(seconds, nanos))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn changed(metadata: &Metadata) -> Result<SystemTime> {
+    use anyhow::Context as _;
+
+    metadata
+        .modified()
+        .context("reading a file's modification time")
+}
+
+#[cfg(not(any(unix, windows)))]
 fn changed(_metadata: &Metadata) -> Result<SystemTime> {
-    anyhow::bail!("--free-gb reads a file's last change, which only a Unix host gives")
+    anyhow::bail!("--free-gb reads a file's last change, which only a Unix or Windows host gives")
 }
 
 #[cfg(test)]

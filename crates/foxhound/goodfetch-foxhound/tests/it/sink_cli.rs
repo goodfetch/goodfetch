@@ -721,10 +721,39 @@ impl LocalOAuthIdp {
                             *challenge_clone.lock().unwrap() = Some(challenge);
                             let location =
                                 format!("{redirect_uri}?code=test-auth-code-1515&state={state}");
-                            let resp = format!(
-                                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                            );
-                            let _ = stream.write_all(resp.as_bytes());
+                            #[cfg(unix)]
+                            {
+                                let resp = format!(
+                                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                );
+                                let _ = stream.write_all(resp.as_bytes());
+                            }
+                            #[cfg(windows)]
+                            {
+                                // Windows runs inbox `curl.exe` as `$BROWSER` without `-L`,
+                                // so acknowledge the authorize request here and deliver the
+                                // loopback callback directly on a helper thread.
+                                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                                let _ = stream.write_all(resp.as_bytes());
+                                thread::spawn(move || {
+                                    if let Ok(parsed) = url::Url::parse(&location)
+                                        && let Some(port) = parsed.port()
+                                        && let Ok(mut cb) = TcpStream::connect(("127.0.0.1", port))
+                                    {
+                                        let target = match parsed.query() {
+                                            Some(query) => format!("{}?{query}", parsed.path()),
+                                            None => parsed.path().to_owned(),
+                                        };
+                                        let req = format!(
+                                            "GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+                                        );
+                                        let _ = cb.write_all(req.as_bytes());
+                                        let _ = cb.shutdown(std::net::Shutdown::Write);
+                                        let mut sink = [0u8; 256];
+                                        while matches!(cb.read(&mut sink), Ok(n) if n > 0) {}
+                                    }
+                                });
+                            }
                         } else if method == "POST" && path == "/token" {
                             let mut code = String::new();
                             let mut verifier = String::new();
@@ -844,24 +873,42 @@ fn auth_cli_completes_loopback_flow_at_terminal_and_refuses_non_person_calls() {
     // prints a `secretfile:` reference, and never writes any literal token.
     let idp = LocalOAuthIdp::start(ACCESS_CANARY, REFRESH_CANARY);
 
-    // Helper script standing in for the system browser: fetches the authorize URL
-    // and follows the 302 redirect back to `auth`'s loopback callback listener.
-    let browser_script = env.folder().join("fake-browser.sh");
-    std::fs::write(
-        &browser_script,
-        "#!/bin/sh\nexec python3 -c 'import sys, urllib.request; urllib.request.urlopen(sys.argv[1], timeout=10).read()' \"$1\"\n",
-    )
-    .unwrap();
+    // Helper standing in for the system browser: on Unix a small script fetches
+    // the authorize URL and follows the 302 redirect; on Windows use inbox
+    // `curl.exe` (a native PE binary, avoiding `os error 193` on `.sh` and
+    // `cmd.exe` mangling of `&` / `%3A` in `.cmd`/`.bat` wrappers).
     #[cfg(unix)]
-    {
+    let browser = {
         use std::os::unix::fs::PermissionsExt as _;
+
+        let browser_script = env.folder().join("fake-browser.sh");
+        std::fs::write(
+            &browser_script,
+            "#!/bin/sh\nexec python3 -c 'import sys, urllib.request; urllib.request.urlopen(sys.argv[1], timeout=10).read()' \"$1\"\n",
+        )
+        .unwrap();
         let mut perms = std::fs::metadata(&browser_script).unwrap().permissions();
         perms.set_mode(0o755);
         std::fs::set_permissions(&browser_script, perms).unwrap();
-    }
+        browser_script
+    };
+    #[cfg(windows)]
+    let browser = {
+        let system_root = std::env::var_os("SystemRoot")
+            .unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
+        let curl = std::path::PathBuf::from(system_root)
+            .join("System32")
+            .join("curl.exe");
+        assert!(
+            curl.is_file(),
+            "expected Windows inbox curl at {}",
+            curl.display()
+        );
+        curl
+    };
 
     let auth = pty(&env, FOXHOUND)
-        .env("BROWSER", browser_script.to_str().unwrap())
+        .env("BROWSER", browser.as_os_str())
         .args([
             "auth",
             "custom-sink",

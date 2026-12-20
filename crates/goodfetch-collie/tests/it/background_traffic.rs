@@ -230,6 +230,9 @@ fn an_engine_launched_browser_opens_no_port_while_a_debugging_port_launch_does()
         .arg(format!("--user-data-dir={}", debugging_profile.display()))
         .arg("about:blank")
         .stderr(Stdio::null());
+    // Chrome 159 crbug.com/510716234: skip macOS shutdown_watchdog_mac.cc teardown crash.
+    #[cfg(target_os = "macos")]
+    command.arg("--test-type");
     let debugging = env.spawn(&mut command).unwrap();
     let port = reported_debugging_port(&debugging_profile);
 
@@ -237,8 +240,7 @@ fn an_engine_launched_browser_opens_no_port_while_a_debugging_port_launch_does()
 
     let engines = processes_on(&env, "browser-data");
     let tests = processes_on(&env, "debugging-port-profile");
-    debugging.interrupt().unwrap();
-    let _ = debugging.child().wait();
+    let _ = debugging.interrupt_and_wait(Duration::from_secs(10));
     let _ = engine.ask(4, "run.finish", &json!({ "run_id": "piped" }));
     let _ = engine.finish();
     assert_eq!(

@@ -5,16 +5,28 @@
     reason = "unit tests run on Tokio's paused clock and Clock::paused (ADR 0059)"
 )]
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use goodfetch_cdp::generated::{browser, page};
 use goodfetch_cdp::{Failure, SessionId as TargetSession};
 use goodfetch_engine::clock::Clock;
-use serde_json::json;
+use goodfetch_engine::egress::CdpUrlOrigin;
+use goodfetch_engine::sync::{AtomicBool, Ordering};
+use goodfetch_protocol::settings::SettingsLayer;
+use goodfetch_test_support::TestEnv;
+use rstest::rstest;
+use serde_json::{Map, json};
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
-use super::{Browser, GpcDelivery, PageDriver, replay};
+use super::super::borrowed::CdpUrl;
+use super::super::provider_limits::{PermitOutcome, ProviderLimits};
+use super::{BorrowedBrowser, BorrowedSource, Browser, GpcDelivery, PageDriver, replay};
 use crate::cdp::CdpPage;
 use crate::emulation::SessionEmulation;
+use crate::live_run::LiveRun;
 
 /// `retry_when_active` bounds cumulative wait + retry time by the single
 /// caller `limit` rather than multiplying `limit` across retries (#2328).
@@ -555,4 +567,167 @@ async fn supported_set_gpc_keeps_native_path_without_extra_page_commands() {
         server,
     );
     result.unwrap();
+}
+
+#[derive(Clone, Copy, Debug)]
+enum TeardownPath {
+    ReleaseProviderPermit,
+    Stop,
+    AbortConnect,
+}
+
+/// Closing a `cdp_url` `BorrowedBrowser` (`release_provider_permit`, `stop`, or
+/// `abort_connect`) must cancel its connection and await `owner.stop()` —
+/// waiting for the WebSocket close task to finish — BEFORE releasing or
+/// abandoning its cloud-browser `ProviderPermit`, so a waiting Run cannot race
+/// the provider's concurrent-session cap with an HTTP 429.
+#[rstest]
+#[case::release_provider_permit(TeardownPath::ReleaseProviderPermit)]
+#[case::stop(TeardownPath::Stop)]
+#[case::abort_connect(TeardownPath::AbortConnect)]
+fn borrowed_browser_closes_connection_before_releasing_provider_permit(#[case] path: TeardownPath) {
+    goodfetch_test_support::runtime().block_on(async {
+        let env = TestEnv::new();
+        let mut settings = Map::new();
+        settings.insert(
+            "politeness".to_owned(),
+            json!({ "sharing": "shared" }),
+        );
+        let (live, engine) = LiveRun::start_with_settings(&env, settings).await;
+        let resolved = live
+            .run
+            .identity
+            .settings()
+            .map(goodfetch_engine::settings::RunSettings::resolved)
+            .expect("test Run has resolved settings");
+
+        let url = "wss://provider.test/connect";
+        let headers = BTreeMap::new();
+        let limits = ProviderLimits::open(
+            &live.run,
+            Some(resolved),
+            url,
+            &headers,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("ProviderLimits opens on shared Politeness");
+
+        // Learn a provider ceiling of 1: hold permit1, then refuse permit2 with 429.
+        let PermitOutcome::Granted(permit1) = limits.take().await else {
+            panic!("expected first provider permit");
+        };
+        let PermitOutcome::Granted(permit2_refused) = limits.take().await else {
+            panic!("expected second provider permit before 429");
+        };
+        permit2_refused.refused().await;
+
+        let borrowed = BorrowedBrowser::new(
+            Arc::clone(&live.run),
+            BorrowedSource::CdpUrl(CdpUrl {
+                url: url.to_owned(),
+                headers,
+                origin: CdpUrlOrigin {
+                    layer: SettingsLayer::Run,
+                    acting_for_model: false,
+                },
+                exclusive: true,
+            }),
+        );
+
+        // Stand-in for `borrowed::bridge`: waits for `close_browser` cancellation,
+        // then holds open until `allow_close_finish` before marking the WS closed.
+        let close_started = Arc::new(Notify::new());
+        let allow_close_finish = Arc::new(Notify::new());
+        let ws_closed = Arc::new(AtomicBool::new(false));
+        {
+            let close_token = borrowed.close_browser.child_token();
+            let close_started = Arc::clone(&close_started);
+            let allow_close_finish = Arc::clone(&allow_close_finish);
+            let ws_closed = Arc::clone(&ws_closed);
+            borrowed.tasks().spawn(async move {
+                close_token.cancelled().await;
+                close_started.notify_one();
+                allow_close_finish.notified().await;
+                ws_closed.store(true, Ordering::Release);
+            });
+        }
+
+        // Put permit1 into the slot (or pass it directly for `abort_connect`).
+        let abort_permit = match path {
+            TeardownPath::ReleaseProviderPermit | TeardownPath::Stop => {
+                *borrowed.provider_permit.lock() = Some(permit1);
+                None
+            }
+            TeardownPath::AbortConnect => Some(permit1),
+        };
+
+        // Start a second caller waiting for the single provider slot.
+        let waiter_limits = Arc::clone(&limits);
+        let waiter_ws_closed = Arc::clone(&ws_closed);
+        let waiter = tokio::spawn(async move {
+            let outcome = waiter_limits.take().await;
+            let closed_when_woken = waiter_ws_closed.load(Ordering::Acquire);
+            (outcome, closed_when_woken)
+        });
+        // Let the waiter register in Politeness before teardown begins.
+        tokio::task::yield_now().await;
+
+        let teardown = async {
+            match path {
+                TeardownPath::ReleaseProviderPermit => borrowed.release_provider_permit().await,
+                TeardownPath::Stop => borrowed.stop().await,
+                TeardownPath::AbortConnect => {
+                    let ((connection, _driver), _played) = replay::connected();
+                    let browser = Browser::played(connection);
+                    borrowed.abort_connect(browser, abort_permit).await;
+                }
+            }
+        };
+        tokio::pin!(teardown);
+
+        // Drive teardown until the bridge task observes cancellation (blocked on
+        // `allow_close_finish`), verifying the waiter has NOT acquired the permit
+        // while the WebSocket close is still in flight.
+        tokio::select! {
+            biased;
+            () = &mut teardown => panic!("teardown must await owner.stop() before returning"),
+            () = close_started.notified() => {}
+            () = tokio::time::sleep(Duration::from_secs(2)) => {
+                panic!("timed out waiting for close_browser cancellation");
+            }
+        }
+        // Give the waiter task multiple scheduling turns while the WS close is still blocked.
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !waiter.is_finished(),
+            "provider permit must NOT be released before WebSocket close finishes ({path:?})"
+        );
+        assert!(
+            !ws_closed.load(Ordering::Acquire),
+            "bridge task should still be awaiting close completion"
+        );
+
+        // Now let the WebSocket close finish: teardown completes and releases the permit.
+        allow_close_finish.notify_one();
+        teardown.await;
+
+        let (outcome, closed_when_woken) = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("waiter must wake after permit release")
+            .expect("waiter task succeeded");
+        assert!(
+            matches!(outcome, PermitOutcome::Granted(_)),
+            "waiter must be granted the provider permit once teardown finishes"
+        );
+        assert!(
+            closed_when_woken,
+            "WebSocket close must have completed BEFORE the waiting Run received the permit ({path:?})"
+        );
+
+        drop(live);
+        engine.await;
+    });
 }

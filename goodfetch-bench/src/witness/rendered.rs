@@ -12,9 +12,12 @@
 //!
 //! Size: one concern, the independent rendered lifetime and identity witness
 //! plus its deterministic unit tests.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "goodfetch-bench reads Linux /proc/<pid>/stat, /proc/<pid>/io, and /proc/sys/kernel/random/boot_id synchronously for process identity and opening read-bytes accounting (STYLE.md)"
+#![cfg_attr(
+    target_os = "linux",
+    expect(
+        clippy::disallowed_methods,
+        reason = "goodfetch-bench reads Linux /proc/<pid>/stat, /proc/<pid>/io, and /proc/sys/kernel/random/boot_id synchronously for process identity and opening read-bytes accounting (STYLE.md)"
+    )
 )]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -522,7 +525,13 @@ pub fn verify_required_rendered_build(req: &RenderedBuildRequirement) -> Result<
                 exe.display()
             ));
         };
-        if actual != expected && !actual.contains(expected) {
+        let matches_bare_numeric = crate::chrome::extract_chrome_numeric_version(actual)
+            .is_some_and(|act_num| {
+                actual == act_num
+                    && crate::chrome::extract_chrome_numeric_version(expected).as_deref()
+                        == Some(act_num.as_str())
+            });
+        if actual != expected && !actual.contains(expected) && !matches_bare_numeric {
             return Err(format!(
                 "required build `{}` version mismatch at `{}`: expected `{expected}`, got `{actual}`",
                 req.build_name,
@@ -1847,5 +1856,31 @@ mod tests {
             probed_version: Some("Google Chrome for Testing 135.0.7049.84".to_owned()),
         };
         assert!(verify_required_rendered_build(&non_existent).is_err());
+
+        let fake_exe = std::env::current_exe().expect("current test executable");
+
+        let bare_pe_match = RenderedBuildRequirement {
+            build_name: "canonical-chrome".to_owned(),
+            resolved_executable: Some(fake_exe.clone()),
+            required_version: Some("Google Chrome for Testing 159.0.8154.6".to_owned()),
+            probed_version: Some("159.0.8154.6".to_owned()),
+        };
+        assert!(verify_required_rendered_build(&bare_pe_match).is_ok());
+
+        let bare_pe_mismatch = RenderedBuildRequirement {
+            build_name: "canonical-chrome".to_owned(),
+            resolved_executable: Some(fake_exe.clone()),
+            required_version: Some("Google Chrome for Testing 158.0.0.1".to_owned()),
+            probed_version: Some("159.0.8154.6".to_owned()),
+        };
+        assert!(verify_required_rendered_build(&bare_pe_mismatch).is_err());
+
+        let prefixed_product_mismatch = RenderedBuildRequirement {
+            build_name: "canonical-chrome".to_owned(),
+            resolved_executable: Some(fake_exe),
+            required_version: Some("Chromium 159.0.8154.6".to_owned()),
+            probed_version: Some("Google Chrome for Testing 159.0.8154.6".to_owned()),
+        };
+        assert!(verify_required_rendered_build(&prefixed_product_mismatch).is_err());
     }
 }

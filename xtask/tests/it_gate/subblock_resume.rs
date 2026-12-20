@@ -70,6 +70,36 @@ fn bash_executable() -> PathBuf {
     PathBuf::from("bash")
 }
 
+fn posix_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn stand_in_cargo_env(stand_in_bin: &Path) -> String {
+    #[cfg(windows)]
+    {
+        stand_in_bin.join("cargo.cmd").display().to_string()
+    }
+    #[cfg(not(windows))]
+    {
+        stand_in_bin.join("cargo").display().to_string()
+    }
+}
+
+/// Writes an executable bash stand-in script under `dir/<name>` and, on
+/// Windows, a sibling `<name>.cmd` wrapper invoking it via Git Bash so native
+/// Win32 executables (such as `xtask.exe`) can resolve it on `PATH`.
+fn write_stand_in_script(dir: &Path, name: &str, script: &str) {
+    let script_path = dir.join(name);
+    std::fs::write(&script_path, script).unwrap();
+    make_executable(&script_path);
+    #[cfg(windows)]
+    {
+        let bash = bash_executable();
+        let cmd_wrapper = format!("@echo off\r\n\"{}\" \"%~dp0{name}\" %*\r\n", bash.display());
+        std::fs::write(dir.join(format!("{name}.cmd")), cmd_wrapper).unwrap();
+    }
+}
+
 fn prepend_path(dirs: &[&Path], base_path: &str) -> std::ffi::OsString {
     std::env::join_paths(
         dirs.iter()
@@ -376,7 +406,7 @@ fn write_l1_stand_in_just(
     records: &Path,
     key: &Path,
 ) {
-    let xtask = env!("CARGO_BIN_EXE_xtask");
+    let xtask = posix_path(Path::new(env!("CARGO_BIN_EXE_xtask")));
     let just_script = format!(
         r#"#!/usr/bin/env bash
 set -euo pipefail
@@ -529,15 +559,13 @@ case "$cmd" in
     ;;
 esac
 "#,
-        calls = calls_log.display(),
-        inv_log = inventory_log.display(),
+        calls = posix_path(calls_log),
+        inv_log = posix_path(inventory_log),
         xtask = xtask,
-        records = records.display(),
-        key = key.display(),
+        records = posix_path(records),
+        key = posix_path(key),
     );
-    let just_path = stand_in_bin.join("just");
-    std::fs::write(&just_path, just_script).unwrap();
-    make_executable(&just_path);
+    write_stand_in_script(stand_in_bin, "just", &just_script);
 }
 
 fn write_l1_dep_info(workspace: &Workspace) {
@@ -579,12 +607,9 @@ fn run_pre_merge_script(
         .write("runner-temp/goodfetch-os-services/env", b"");
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let script = repo_root.join("ci/pre-merge.sh");
-    let path_env = format!(
-        "{}:{}",
-        fx.stand_in_bin.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    let mut cmd = fx.workspace.command("bash");
+    let base_path = std::env::var("PATH").unwrap_or_default();
+    let path_env = prepend_path(&[&fx.stand_in_bin], &base_path);
+    let mut cmd = fx.workspace.command(bash_executable());
     cmd.arg(&script)
         .arg("--xtask")
         .arg(env!("CARGO_BIN_EXE_xtask"))
@@ -983,6 +1008,7 @@ fn goodfetch_gate_no_resume_is_host_fingerprint_invariant_and_honored_by_journal
 
 fn write_l2_stand_in_cargo(stand_in_bin: &Path) {
     let real_cargo = std::env::var("CARGO").unwrap_or_else(|_| env!("CARGO").to_owned());
+    let real_cargo_posix = real_cargo.replace('\\', "/");
     let cargo_script = format!(
         r#"#!/usr/bin/env bash
 set -euo pipefail
@@ -992,12 +1018,10 @@ if [[ "${{1:-}}" == "nextest" && "${{2:-}}" == "list" ]]; then
 JSON
   exit 0
 fi
-exec "{real_cargo}" "$@"
+exec "{real_cargo_posix}" "$@"
 "#
     );
-    let cargo_path = stand_in_bin.join("cargo");
-    std::fs::write(&cargo_path, cargo_script).unwrap();
-    make_executable(&cargo_path);
+    write_stand_in_script(stand_in_bin, "cargo", &cargo_script);
 }
 
 const L2_JUST_BODY: &str = r#"
@@ -1135,7 +1159,7 @@ fn setup_l2_workspace() -> (L1Fixture, PathBuf) {
     let ext_root = fx.records.parent().unwrap().to_path_buf();
     let tests_log = ext_root.join("l2-tests-run.log");
     write_l2_stand_in_cargo(&fx.stand_in_bin);
-    let xtask = env!("CARGO_BIN_EXE_xtask");
+    let xtask = posix_path(Path::new(env!("CARGO_BIN_EXE_xtask")));
     let header = format!(
         r#"#!/usr/bin/env bash
 set -euo pipefail
@@ -1149,16 +1173,14 @@ case "$cmd" in
   _gate-close) head="$2"; shift 2; exec "{xtask}" gate close --records "{records}" --key "{key}" --head "$head" "$@" ;;
   _gate-validate-evidence) exec "{xtask}" gate validate-evidence --dir "$2" ;;
   _gate-docs-axe) shift; exec "{xtask}" gate docs-axe "$@" ;;"#,
-        calls = fx.calls_log.display(),
-        records = fx.records.display(),
-        key = fx.key.display(),
+        calls = posix_path(&fx.calls_log),
+        records = posix_path(&fx.records),
+        key = posix_path(&fx.key),
     );
     let body = L2_JUST_BODY
-        .replace("__INV_LOG__", &fx.inventory_log.display().to_string())
-        .replace("__TESTS_LOG__", &tests_log.display().to_string());
-    let just_path = fx.stand_in_bin.join("just");
-    std::fs::write(&just_path, format!("{header}{body}")).unwrap();
-    make_executable(&just_path);
+        .replace("__INV_LOG__", &posix_path(&fx.inventory_log))
+        .replace("__TESTS_LOG__", &posix_path(&tests_log));
+    write_stand_in_script(&fx.stand_in_bin, "just", &format!("{header}{body}"));
     (fx, tests_log)
 }
 
@@ -1206,16 +1228,13 @@ fn assert_l2_results_scan_and_verify(fx: &L1Fixture) {
         "xtask results scan must flag FAIL->PASS tests t3 and t4 as flaky:\n{scan_text}"
     );
 
+    let verify_path = prepend_path(
+        &[&fx.stand_in_bin],
+        &std::env::var("PATH").unwrap_or_default(),
+    );
     let verify = Command::new(env!("CARGO_BIN_EXE_xtask"))
         .current_dir(fx.workspace.path())
-        .env(
-            "PATH",
-            format!(
-                "{}:{}",
-                fx.stand_in_bin.display(),
-                std::env::var("PATH").unwrap_or_default()
-            ),
-        )
+        .env("PATH", verify_path)
         .args([
             "gate",
             "verify",
@@ -1251,7 +1270,7 @@ fn assert_l2_results_scan_and_verify(fx: &L1Fixture) {
 #[test]
 fn l2_nextest_resume_fail_to_pass_blocks_l1_emits_audit_and_ingests_raw_attempts() {
     let (fx, tests_log) = setup_l2_workspace();
-    let fake_cargo = fx.stand_in_bin.join("cargo").display().to_string();
+    let fake_cargo = stand_in_cargo_env(&fx.stand_in_bin);
 
     // Run 1: crate-a runs all 4 tests; t3 & t4 fail (exit 100), recording attempt 1 in JournalStore.
     let (code1, out1, err1, _, _) = run_pre_merge_script(
@@ -1324,7 +1343,7 @@ fn l2_nextest_resume_fail_to_pass_blocks_l1_emits_audit_and_ingests_raw_attempts
 #[test]
 fn l2_nextest_resume_after_partial_run_promotes_to_l1_and_bypasses_on_no_resume_or_edit() {
     let (fx, tests_log) = setup_l2_workspace();
-    let fake_cargo = fx.stand_in_bin.join("cargo").display().to_string();
+    let fake_cargo = stand_in_cargo_env(&fx.stand_in_bin);
 
     // Run 1: partial run (simulating interruption where only t1,t2 completed and passed before non-zero exit).
     let (code1, out1, err1, _, _) = run_pre_merge_script(
@@ -1426,14 +1445,8 @@ fn l2_nextest_resume_after_partial_run_promotes_to_l1_and_bypasses_on_no_resume_
 #[test]
 fn t2_isolated_new_failures_up_to_two_trigger_1x_retry_pass_logs_flaky_candidate_and_blocks_l1() {
     let (fx, tests_log) = setup_l2_workspace();
-    let fake_cargo = fx.stand_in_bin.join("cargo").display().to_string();
-    let fail_once_state = fx
-        .records
-        .parent()
-        .unwrap()
-        .join("fail-once-state.txt")
-        .display()
-        .to_string();
+    let fake_cargo = stand_in_cargo_env(&fx.stand_in_bin);
+    let fail_once_state = posix_path(&fx.records.parent().unwrap().join("fail-once-state.txt"));
 
     // Single `t2` run: attempt 1 fails on 2 isolated new failures (t3, t4);
     // targeted 1x retry runs ONLY t3 & t4 and passes them.
@@ -1519,14 +1532,8 @@ fn t2_isolated_new_failures_up_to_two_trigger_1x_retry_pass_logs_flaky_candidate
 #[test]
 fn t2_three_new_failures_never_retry_and_fail_immediately() {
     let (fx, tests_log) = setup_l2_workspace();
-    let fake_cargo = fx.stand_in_bin.join("cargo").display().to_string();
-    let fail_once_state = fx
-        .records
-        .parent()
-        .unwrap()
-        .join("fail-once-three.txt")
-        .display()
-        .to_string();
+    let fake_cargo = stand_in_cargo_env(&fx.stand_in_bin);
+    let fail_once_state = posix_path(&fx.records.parent().unwrap().join("fail-once-three.txt"));
 
     // 3 new failures (t2, t3, t4) exceed the <= 2 cap -> MUST fail immediately with 0 retries.
     let (code, out, err, _, _) = run_pre_merge_script(
@@ -1563,7 +1570,7 @@ fn t2_three_new_failures_never_retry_and_fail_immediately() {
 #[test]
 fn t2_persistent_single_failure_retries_at_most_once_and_fails_immediately() {
     let (fx, tests_log) = setup_l2_workspace();
-    let fake_cargo = fx.stand_in_bin.join("cargo").display().to_string();
+    let fake_cargo = stand_in_cargo_env(&fx.stand_in_bin);
 
     // 1 persistent failure (t3) fails on attempt 1 AND attempt 2 -> at most 1x retry, then fail.
     let (code, out, err, _, _) = run_pre_merge_script(
@@ -1999,8 +2006,8 @@ fn t3_run_writes_timings_jsonl_summary_table_and_preserves_junit_on_exit_trap() 
             .join(commit)
             .join(format!("{phase}.log"));
         assert_eq!(
-            row["log_file"].as_str(),
-            Some(expected_log.to_string_lossy().as_ref()),
+            row["log_file"].as_str().map(|s| s.replace('\\', "/")),
+            Some(posix_path(&expected_log)),
             "unexpected log_file for {phase}"
         );
         assert!(
@@ -2082,8 +2089,23 @@ fn t3_n02_n18_wires_quarantine_skips_into_prebuilt_nextest_and_exports_file() {
     let expected_q_path = fx
         .root
         .join("target/t3-nextest-metadata/quarantine-exclusions.json");
+    let expected_q_posix = posix_path(&expected_q_path);
+    let expected_q_suffix = format!(
+        "/{}/target/t3-nextest-metadata/quarantine-exclusions.json",
+        fx.root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("temp root basename")
+    );
     assert!(
-        just_calls.contains(&format!("quarantine_file={}", expected_q_path.display())),
+        just_calls.lines().any(|line| {
+            line.split('\t').any(|field| {
+                field.strip_prefix("quarantine_file=").is_some_and(|val| {
+                    let norm = val.replace('\\', "/");
+                    norm == expected_q_posix || norm.ends_with(&expected_q_suffix)
+                })
+            })
+        }),
         "expected GOODFETCH_TEST_QUARANTINE_FILE exported to ts-python:\n{just_calls}"
     );
     let written = std::fs::read_to_string(&expected_q_path).unwrap();
@@ -2268,17 +2290,14 @@ while [[ $# -gt 0 ]]; do
 done
 exec "$@"
 "#,
-            timeout_log = timeout_log.display()
+            timeout_log = posix_path(&timeout_log)
         ),
     )
     .unwrap();
     make_executable(&stand_in_timeout);
-    let timeout_path = format!(
-        "{}:{}:{base_path}",
-        timeout_bin_dir.display(),
-        fx.stand_in_dir.display()
-    );
-    let out = run_real_t3_script(&fx, &[("PATH", &timeout_path)]);
+    let timeout_path = prepend_path(&[&timeout_bin_dir, &fx.stand_in_dir], base_path);
+    let timeout_path_str = timeout_path.to_string_lossy();
+    let out = run_real_t3_script(&fx, &[("PATH", timeout_path_str.as_ref())]);
     assert!(
         out.status.success(),
         "real ci/t3-run.sh with stand-in timeout failed:\nstdout:\n{}\nstderr:\n{}",

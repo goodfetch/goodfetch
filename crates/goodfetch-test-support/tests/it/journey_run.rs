@@ -11,8 +11,7 @@ use std::path::{Path, PathBuf};
 
 use goodfetch_test_support::{
     BROWSERS_PATH_VARIABLE, ENGINE_VARIABLE, JourneyRun, JourneyRunError,
-    RESULT_DOCUMENTS_VARIABLE, SEED_VARIABLE, TOOLS_VARIABLE, TestEnv, Tool, UnfinishedJourneyRun,
-    Variables, VariantNotProved, tools,
+    RESULT_DOCUMENTS_VARIABLE, SEED_VARIABLE, TOOLS_VARIABLE, TestEnv, Tool, Variables, tools,
 };
 use rstest::rstest;
 use serde_json::{Value, json};
@@ -598,10 +597,16 @@ fn a_run_dropped_unfinished_fails_the_test() {
     let dropped = catch_unwind(AssertUnwindSafe(move || drop(run)));
 
     let payload = dropped.unwrap_err();
-    let unfinished = payload.downcast_ref::<UnfinishedJourneyRun>();
+    let message = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .expect(
+            "unfinished JourneyRun panic carries a formatted message, not an opaque Box<dyn Any>",
+        );
     assert_eq!(
-        unfinished.map(|unfinished| unfinished.variant.as_str()),
-        Some("J-901@cli")
+        message,
+        "the run of Journey variant J-901@cli was dropped without `finish`, so it wrote no document"
     );
 }
 
@@ -624,11 +629,22 @@ fn assert_proved_fails_on_a_variant_its_document_does_not_prove(
     let asserted = catch_unwind(AssertUnwindSafe(|| finished.assert_proved()));
 
     let payload = asserted.err();
-    let not_proved = payload
-        .as_ref()
-        .and_then(|payload| payload.downcast_ref::<VariantNotProved>());
-    assert_eq!(
-        not_proved.map(|not_proved| not_proved.outcome.as_str()),
-        refused
-    );
+    let message = payload.as_ref().map(|payload| {
+        payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .expect("assert_proved panic carries a formatted message, not an opaque Box<dyn Any>")
+    });
+    match refused {
+        None => assert_eq!(message, None),
+        Some(expected_outcome) => {
+            let expected_header = format!(
+                "Journey variant J-901@cli is `{expected_outcome}`, not `proved` ({}):",
+                finished.path().display()
+            );
+            let message = message.expect("assert_proved panicked");
+            assert!(message.starts_with(&expected_header), "{message}");
+        }
+    }
 }

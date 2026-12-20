@@ -2,6 +2,8 @@
 //! compute token lease guards, and worktree/filesystem helpers for `dag_exec`.
 
 use std::collections::BTreeSet;
+#[cfg(any(windows, test))]
+use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
@@ -261,7 +263,7 @@ impl ProcessStepExecutor {
         args: &[String],
         extra_env: &[(&str, &str)],
     ) -> Command {
-        let mut cmd = Command::new("just");
+        let mut cmd = Command::new(just_program());
         if let Some(bin) = &self.xtask_bin {
             cmd.arg(format!("xtask_bin={}", bin.display()));
         }
@@ -584,6 +586,37 @@ pub(super) fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> 
     }
     Ok(())
 }
+/// Resolves `just.exe` or `just.cmd` in Windows `PATH` directory order so
+/// stand-in `just.cmd` wrappers earlier in `PATH` take precedence over a host
+/// `just.exe` later in `PATH` (`Command::new("just")` skips `.cmd` shims).
+#[cfg(any(windows, test))]
+pub(super) fn resolve_windows_just_in_path(path: &OsStr) -> Option<PathBuf> {
+    for dir in std::env::split_paths(path) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let exe = dir.join("just.exe");
+        if exe.is_file() {
+            return Some(exe);
+        }
+        let cmd = dir.join("just.cmd");
+        if cmd.is_file() {
+            return Some(cmd);
+        }
+    }
+    None
+}
+
+fn just_program() -> PathBuf {
+    #[cfg(windows)]
+    if let Some(path) = std::env::var_os("PATH")
+        && let Some(found) = resolve_windows_just_in_path(&path)
+    {
+        return found;
+    }
+    PathBuf::from("just")
+}
+
 pub(super) fn is_clean_git_worktree(root: &Path) -> bool {
     let inside = Command::new("git")
         .args(["rev-parse", "--is-inside-work-tree"])

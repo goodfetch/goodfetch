@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use goodfetch_protocol::plugin::{COOKIE, COOKIE_VARIABLE, Limits, NetworkLevel};
 use rstest::rstest;
 
-use super::{Launch, LaunchError, shim};
+use super::{Launch, LaunchError, format_start_error_line, shim};
 use crate::policy::Policy;
 
 fn launch(env: &[(&str, &str)]) -> Launch {
@@ -75,7 +75,10 @@ fn no_launcher_status_is_one_the_probe_reports() {
         LaunchError::Confine(String::new()),
         LaunchError::Folder(std::io::Error::other("")),
         LaunchError::Handles(std::io::Error::other("")),
-        LaunchError::Start(std::io::Error::other("")),
+        LaunchError::Start {
+            step: "execve",
+            source: std::io::Error::other(""),
+        },
         LaunchError::Limits(std::io::Error::other("")),
         LaunchError::DisallowedProgram(PathBuf::from("/tmp/other")),
     ];
@@ -237,4 +240,31 @@ fn a_launched_program_starts_with_no_signal_blocked() {
         .find_map(|line| line.strip_prefix("SigBlk:"))
         .map(str::trim);
     assert_eq!(blocked, Some("0000000000000000"), "{status_text}");
+}
+
+#[test]
+fn format_start_error_line_includes_step_os_code_and_trailing_newline() {
+    let os_err = std::io::Error::from_raw_os_error(5);
+    let line = format_start_error_line("CreateProcessW", &os_err);
+    assert!(line.ends_with('\n'), "expected trailing newline: {line:?}");
+    assert_eq!(line.lines().count(), 1, "expected single line: {line:?}");
+    assert!(line.contains("CreateProcessW"), "missing step: {line:?}");
+    assert!(
+        line.contains("os_error=5"),
+        "missing decimal code: {line:?}"
+    );
+    assert!(line.contains("0x00000005"), "missing hex code: {line:?}");
+
+    let custom_err = std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        "environment entry contains NUL",
+    );
+    let custom_line = format_start_error_line("build_windows_env_block", &custom_err);
+    assert!(
+        custom_line.ends_with('\n'),
+        "expected trailing newline: {custom_line:?}"
+    );
+    assert_eq!(custom_line.lines().count(), 1);
+    assert!(custom_line.contains("build_windows_env_block"));
+    assert!(custom_line.contains("environment entry contains NUL"));
 }

@@ -608,7 +608,8 @@ fn browser_host_spans_join_the_engines_trace_only_while_its_otlp_export_is_on(
         toml::Value::String(token_path.display().to_string())
     ));
 
-    let mut engine = Attached::start(&engine_env, COLLIE);
+    let mut engine =
+        Attached::start_with(&engine_env, COLLIE, crate::page::BROWSER_DEADLINE, |_| {});
     engine.send(&hello(Product::Collie));
     let _ = engine.next();
     engine.send(&json!({

@@ -982,3 +982,165 @@ fn guard_refuses_file_goto_for_recipe_model_and_cloud_gateway_without_sending() 
         "plain_local_sdk",
     );
 }
+
+#[test]
+fn guard_forwards_non_streaming_session_on_without_requiring_call_stream() {
+    use goodfetch_engine::{Handler, transport};
+    use goodfetch_protocol::catalog::Operation;
+    use goodfetch_protocol::page::session_pages::SESSION_ON;
+    use goodfetch_test_support::TestEnv;
+    use serde_json::Map;
+
+    static SETUP_OP: Operation = Operation {
+        name: "test.bh_session_on_setup",
+        description: "Registers a remote session on RemoteSessions for session.on guard testing.",
+        cancellable: false,
+        ..RUN_START
+    };
+
+    let env = TestEnv::new();
+    let remote = Arc::new(RemoteSessions::default());
+    let remote_for_setup = Arc::clone(&remote);
+    let peer_holder: PeerSlot = Arc::new(crate::sync::Mutex::new(None));
+    let peer_for_setup = Arc::clone(&peer_holder);
+    let run_end_holder: RunEndSlot = Arc::new(crate::sync::Mutex::new(None));
+    let run_end_for_setup = Arc::clone(&run_end_holder);
+
+    let setup_handler = Handler::new(&SETUP_OP, move |_params: Value, context| {
+        let remote = Arc::clone(&remote_for_setup);
+        let peer_holder = Arc::clone(&peer_for_setup);
+        let run_end_holder = Arc::clone(&run_end_for_setup);
+        async move {
+            let run = start_unit_test_run(&context).await?;
+            let link = BrowserHostLink::construct(
+                1,
+                HostKind::Hosted,
+                &run,
+                Map::new(),
+                context.events().clone(),
+                context.engine().clone(),
+                Arc::downgrade(&remote),
+                None,
+            );
+            let (peer_conn, link_conn) = in_memory_pair().await;
+            link.attach_connection(link_conn, Arc::clone(&remote));
+            remote.lock_state().sessions.insert(
+                SessionId("bh-session-1".to_owned()),
+                (Arc::clone(&link), SessionId("remote-session-1".to_owned())),
+            );
+            *peer_holder.lock() = Some((link, peer_conn));
+            *run_end_holder.lock() = Some(run.end);
+            Ok(json!({}))
+        }
+    });
+    // `SESSION_ON` has `OperationKind::Event` but is NOT `.streaming()` (it publishes
+    // via `context.events()`), so `context.try_stream()` is `None`.
+    let dummy_session_on =
+        Handler::new::<Value, Value, _, _>(&SESSION_ON, |_params, _context| async {
+            panic!("guard must forward remote session.on without falling through")
+        });
+    let guard = remote.guard();
+    let engine = unit_test_engine(
+        goodfetch_engine::Contribution::new("test")
+            .with_handler(setup_handler)
+            .with_handler(dummy_session_on)
+            .guarded_settling_cancellation(&guard),
+    );
+
+    goodfetch_test_support::runtime().block_on(async {
+        let deps = unit_test_deps(&env);
+        let (network, dialer) = transport::in_memory();
+        let client_fut = async move {
+            let (reader, mut writer) = dialer.connect().await.unwrap().split();
+            let mut lines = BufReader::new(reader).lines();
+            let send = async |writer: &mut transport::ConnectionWriter, msg: Value| {
+                let mut bytes = serde_json::to_vec(&msg).unwrap();
+                bytes.push(b'\n');
+                writer.write_all(&bytes).await.unwrap();
+                writer.flush().await.unwrap();
+            };
+
+            send(
+                &mut writer,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 0,
+                    "method": "hello",
+                    "params": {
+                        "protocol_version": goodfetch_protocol::catalog::PROTOCOL_VERSION.to_string(),
+                        "surface": "rust",
+                        "needs": "collie",
+                        "product_version": "1.4.0",
+                    }
+                }),
+            )
+            .await;
+            let hello: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert!(hello.get("result").is_some(), "hello={hello}");
+
+            send(
+                &mut writer,
+                json!({ "jsonrpc": "2.0", "id": 1, "method": SETUP_OP.name, "params": {} }),
+            )
+            .await;
+            let setup: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert!(setup.get("result").is_some(), "setup={setup}");
+
+            let (link, peer_conn) = peer_holder.lock().take().expect("peer");
+            let (peer_reader, mut peer_writer) = peer_conn.split();
+            let mut peer_lines = BufReader::new(peer_reader).lines();
+
+            send(
+                &mut writer,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": SESSION_ON.name,
+                    "params": { "session_id": "bh-session-1", "event": "session.page" }
+                }),
+            )
+            .await;
+
+            // Peer must receive the forwarded non-streaming `session.on` with translated session_id.
+            let peer_line = tokio::time::timeout(Duration::from_secs(2), peer_lines.next_line())
+                .await
+                .expect("peer must receive forwarded session.on without client panic")
+                .expect("peer read")
+                .expect("peer line");
+            let forwarded: Value = serde_json::from_str(&peer_line).unwrap();
+            assert_eq!(forwarded["method"], json!(SESSION_ON.name));
+            assert_eq!(forwarded["params"]["session_id"], json!("remote-session-1"));
+
+            let mut peer_reply = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": forwarded["id"],
+                "result": {}
+            }))
+            .unwrap();
+            peer_reply.push(b'\n');
+            peer_writer.write_all(&peer_reply).await.unwrap();
+            peer_writer.flush().await.unwrap();
+
+            let reply_line = tokio::time::timeout(Duration::from_secs(2), lines.next_line())
+                .await
+                .expect("client must receive session.on reply")
+                .expect("client read")
+                .expect("client line");
+            let reply: Value = serde_json::from_str(&reply_line).unwrap();
+            assert_eq!(reply["id"], json!(2));
+            assert_eq!(reply["result"], json!({}), "session.on reply={reply}");
+
+            link.shutdown().await;
+            if let Some(run_end) = run_end_holder.lock().take() {
+                run_end.end(Ending::Finished(Vec::new())).await;
+            }
+            writer.shutdown().await.unwrap();
+        };
+
+        let (served, ()) = tokio::join!(
+            engine.run_attached(transport::Network::InMemory(network), deps),
+            client_fut
+        );
+        served.unwrap();
+    });
+}

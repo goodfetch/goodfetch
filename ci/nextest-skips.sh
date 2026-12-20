@@ -17,12 +17,12 @@ exclusions=${1?usage: ci/nextest-skips.sh <the JSON xtask quarantine exclude pri
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 
-quarantine=$(jq -r '.nextest[]' <<<"$exclusions")
+quarantine=$(jq -r '.nextest[]' <<<"$exclusions" | tr -d '\r')
 [[ -z "$quarantine" ]] || printf '%s\n' "$quarantine"
 
 # The quarantine's arguments start with `--`, after which nextest passes
 # `--skip` to each test binary; with none, the service skips add it.
-services=$(ci/os-services.sh skipped target/skipped.txt)
+services=$(ci/os-services.sh skipped target/skipped.txt | tr -d '\r')
 if [[ -n "$services" ]]; then
   [[ -n "$quarantine" ]] || printf '%s\n' --
   while IFS= read -r pattern; do

@@ -43,7 +43,7 @@ lint *args:
 # a seed no Journey uses (ADR 0063). Commit what it writes. `--check` writes
 # nothing and fails on a list that differs: the Pre-merge suite's drift check.
 journeys-tasks *check:
-    {{ just_executable() }} {{ _just_xtask }} _test-tools
+    {{ quote(just_executable()) }} {{ _just_xtask }} _test-tools
     proving_ground=$({{ _xtask }} test-tools path proving_ground --manifest target/test-tools.json); {{ _xtask }} journeys tasks --proving-ground "$proving_ground" {{ check }}
 
 # ADR 0063's rule on the tests of each Journey variant, in the Pre-merge

@@ -153,10 +153,11 @@ fn a_failures_colour_never_carries_meaning_alone(#[case] property: ColourPropert
 
 /// Windows `ConPTY` re-renders the CLI's `engine info…\r\u{1b}[2K` progress
 /// erase through its screen buffer, emitting cursor-home + erase-line
-/// (`\u{1b}[H\u{1b}[K`) or another clear-line sequence between the progress
-/// text and the result (`product:`).
+/// (`\u{1b}[H\u{1b}[K`, or explicit ECMA-48 variants with `0K` / `1;1H`) or a
+/// carriage-return clear-line sequence on the same line between the final
+/// progress text and the result (`product:`).
 fn conpty_progress_erased_before_result(text: &str) -> bool {
-    let Some(progress) = text.find("engine info…") else {
+    let Some(progress) = text.rfind("engine info…") else {
         return false;
     };
     let after_progress = &text[progress + "engine info…".len()..];
@@ -164,9 +165,20 @@ fn conpty_progress_erased_before_result(text: &str) -> bool {
         return false;
     };
     let between = &after_progress[..result];
-    ["\u{1b}[H\u{1b}[K", "\u{1b}[2K", "\r\u{1b}[K"]
-        .iter()
-        .any(|erase| between.contains(erase))
+    if between.contains('\n') {
+        return false;
+    }
+    [
+        "\u{1b}[H\u{1b}[K",
+        "\u{1b}[H\u{1b}[0K",
+        "\u{1b}[1;1H\u{1b}[K",
+        "\u{1b}[1;1H\u{1b}[0K",
+        "\r\u{1b}[2K",
+        "\r\u{1b}[K",
+        "\r\u{1b}[0K",
+    ]
+    .iter()
+    .any(|erase| between.contains(erase))
 }
 
 /// Covers: `story:11-208`, `command:engine.info`
@@ -190,14 +202,38 @@ fn conpty_progress_erase_check_accepts_windows_transcript_and_rejects_unerased_o
 
     assert!(conpty_progress_erased_before_result(windows_conpty));
     assert!(conpty_progress_erased_before_result(
+        "engine info…\u{1b}[H\u{1b}[0Kproduct: collie\r\n"
+    ));
+    assert!(conpty_progress_erased_before_result(
+        "engine info…\u{1b}[1;1H\u{1b}[Kproduct: collie\r\n"
+    ));
+    assert!(conpty_progress_erased_before_result(
+        "engine info…\u{1b}[1;1H\u{1b}[0Kproduct: collie\r\n"
+    ));
+    assert!(conpty_progress_erased_before_result(
         "engine info…\r\u{1b}[2Kproduct: collie\n"
     ));
     assert!(conpty_progress_erased_before_result(
         "engine info…\r\u{1b}[Kproduct: collie\n"
     ));
+    assert!(conpty_progress_erased_before_result(
+        "engine info…\r\u{1b}[0Kproduct: collie\n"
+    ));
     assert!(!conpty_progress_erased_before_result("product: collie\n"));
     assert!(!conpty_progress_erased_before_result(
         "engine info…\r\nproduct: collie\n"
+    ));
+    assert!(!conpty_progress_erased_before_result(
+        "engine info…\r\n\u{1b}[2Kproduct: collie\r\n"
+    ));
+    assert!(!conpty_progress_erased_before_result(
+        "engine info…\r\n\r\u{1b}[Kproduct: collie\r\n"
+    ));
+    assert!(!conpty_progress_erased_before_result(
+        "engine info…\u{1b}[H\u{1b}[Kengine info…\r\nproduct: collie\r\n"
+    ));
+    assert!(!conpty_progress_erased_before_result(
+        "engine info…\u{1b}[2Kproduct: collie\r\n"
     ));
     assert!(!conpty_progress_erased_before_result(
         "engine info…product: collie\u{1b}[2K\n"

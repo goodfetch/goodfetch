@@ -305,18 +305,44 @@ fn remove(
     service: &InstalledService,
     keep_token: bool,
 ) -> Result<(), Failure> {
+    remove_with(machine, service, keep_token, |commands| {
+        run(machine, commands)
+    })
+}
+
+fn remove_with(
+    machine: &Machine<'_>,
+    service: &InstalledService,
+    keep_token: bool,
+    mut run_commands: impl FnMut(&[ManagerCommand]) -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    let files = machine.files();
+    if service.manager == ServiceManager::TaskScheduler {
+        // Forget the service record and drain any logon task holding
+        // `start_lock` BEFORE `schtasks /End` can terminate that task
+        // mid-`start_pick` (leaving a detached Daemon still booting after the
+        // lock drops). A task that already read the record finishes publishing
+        // its Daemon so the caller's follow-up stop finds it; any task taking
+        // `start_lock` afterward sees no record and exits without spawning.
+        files.forget_service().map_err(unavailable(
+            "the installed service's record cannot be removed",
+        ))?;
+        let _ = files
+            .existing_start_lock()
+            .map_err(unavailable("the Daemon's start lock cannot be taken"))?;
+    }
     let domain = launchd_domain(machine, service.manager)?;
     let unregistering = service::unregister(service, domain.as_deref());
-    run(machine, &unregistering.before_removal)?;
+    run_commands(&unregistering.before_removal)?;
     for file in &service.files {
         remove_file(file)?;
     }
-    run(machine, &unregistering.after_removal)?;
+    run_commands(&unregistering.after_removal)?;
     if let Some(socket) = &service.socket {
         remove_file(socket)?;
         // A socket outside the per-major folder had a folder of its own in
         // `/tmp`, which goes with it once empty.
-        let own = machine.files().socket();
+        let own = files.socket();
         if let Some(folder) = socket
             .parent()
             .filter(|&folder| Some(folder) != own.parent())
@@ -336,7 +362,6 @@ fn remove(
             "the list of installed executables cannot be written",
         ))?;
     }
-    let files = machine.files();
     if !keep_token {
         files
             .remove_token()

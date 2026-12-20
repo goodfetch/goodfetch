@@ -1350,11 +1350,24 @@ pub(super) fn now_of(clock: Clock) -> jiff::Timestamp {
 const TRANSIENT_READ_RETRIES: usize = 20;
 const TRANSIENT_READ_DELAY: Duration = Duration::from_millis(10);
 
+/// Windows `ERROR_ACCESS_DENIED` (returned when opening a file in pending-delete
+/// or undergoing atomic replacement).
+#[cfg(any(windows, test))]
+pub(super) const ERROR_ACCESS_DENIED: i32 = 5;
+
+/// Windows `ERROR_SHARING_VIOLATION` (returned when another handle briefly holds
+/// an incompatible share mode on the file being replaced).
+#[cfg(any(windows, test))]
+pub(super) const ERROR_SHARING_VIOLATION: i32 = 32;
+
 /// Whether `error` is one of Windows' transient file-sharing or pending-delete
-/// read errors (`ERROR_ACCESS_DENIED` = 5, `ERROR_SHARING_VIOLATION` = 32).
+/// read errors (`ERROR_ACCESS_DENIED` or `ERROR_SHARING_VIOLATION`).
 #[cfg(any(windows, test))]
 fn is_transient_windows_read_error(error: &std::io::Error) -> bool {
-    matches!(error.raw_os_error(), Some(5 | 32))
+    matches!(
+        error.raw_os_error(),
+        Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+    )
 }
 
 fn is_transient_read_error(error: &std::io::Error) -> bool {

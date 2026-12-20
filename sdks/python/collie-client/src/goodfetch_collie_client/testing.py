@@ -400,22 +400,28 @@ async def _remove_home_async(home: str, *, already_cancelled: bool) -> None:
 
 
 def engine_environment(
-    caller: Mapping[str, str], home: str, engine_path_variable: str
+    caller: Mapping[str, str],
+    home: str,
+    engine_path_variable: str,
+    *,
+    platform: str = sys.platform,
 ) -> dict[str, str]:
     """The engine's environment map, every other variable of `caller` left out.
 
     `GOODFETCH_HOME` names `home`, `GOODFETCH_BROWSERS_PATH` the Browser cache
     of `caller`, its own variable's or its Goodfetch home's, and
-    `engine_path_variable` is as `caller` sets it.
+    `engine_path_variable` is as `caller` sets it. OS runtime variables needed
+    in a cleared child environment are included (`XDG_RUNTIME_DIR` on Linux,
+    `SystemRoot` on Windows).
     """
     environment = {HOME_VARIABLE: home}
     # Without a runtime directory the Linux session bus falls back to the
     # user's socket in /run/user, exposing their keychain even with a cleared env.
-    if sys.platform == "linux":
+    if platform == "linux":
         environment["XDG_RUNTIME_DIR"] = home
     # Windows Winsock needs SystemRoot in a cleared child environment to load
     # service providers; without it, sockets fail with WSAEPROVIDERFAILEDINIT (10106).
-    if sys.platform == "win32":
+    if platform == "win32":
         system_root = next(
             (
                 value

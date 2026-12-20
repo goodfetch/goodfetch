@@ -860,8 +860,12 @@ fn transient_windows_read_retry_recovers_after_access_denied_and_sharing_violati
         || {
             attempts += 1;
             match attempts {
-                1 => Err(std::io::Error::from_raw_os_error(5)),
-                2 => Err(std::io::Error::from_raw_os_error(32)),
+                1 => Err(std::io::Error::from_raw_os_error(
+                    super::ERROR_ACCESS_DENIED,
+                )),
+                2 => Err(std::io::Error::from_raw_os_error(
+                    super::ERROR_SHARING_VIOLATION,
+                )),
                 _ => Ok("runtime-file"),
             }
         },
@@ -903,7 +907,9 @@ fn transient_windows_read_retry_stops_after_bounded_retries() {
     let error = super::read_with_retry_policy(
         || -> std::io::Result<()> {
             attempts += 1;
-            Err(std::io::Error::from_raw_os_error(5))
+            Err(std::io::Error::from_raw_os_error(
+                super::ERROR_ACCESS_DENIED,
+            ))
         },
         super::is_transient_windows_read_error,
         super::TRANSIENT_READ_RETRIES,
@@ -911,7 +917,7 @@ fn transient_windows_read_retry_stops_after_bounded_retries() {
     )
     .unwrap_err();
 
-    assert_eq!(error.raw_os_error(), Some(5));
+    assert_eq!(error.raw_os_error(), Some(super::ERROR_ACCESS_DENIED));
     assert_eq!(
         (attempts, sleeps),
         (

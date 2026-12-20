@@ -16,13 +16,16 @@
 //! installs packaged crates into one root, as `cargo install --root` does,
 //! so a test holds both Products' executables in one environment.
 
+use std::ffi::OsString;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output};
 
 use crate::env::TestEnv;
-use crate::variables::{TOOLCHAIN_VARIABLES, Variables, WINDOWS_USER_VARIABLE};
+use crate::variables::{
+    TOOLCHAIN_VARIABLES, Variables, WINDOWS_CARGO_VARIABLES, WINDOWS_USER_VARIABLE,
+};
 
 /// The consumer project's package and executable name.
 const CONSUMER: &str = "goodfetch-consumer";
@@ -247,12 +250,29 @@ pub fn cargo_command(env: &TestEnv) -> Command {
 /// the user's, where the toolchain is.
 fn cargo(env: &TestEnv, variables: &Variables) -> Command {
     let mut command = env.process_command("cargo");
+    apply_cargo_env(&mut command, variables, cfg!(windows));
+    command
+}
+
+/// Applies Cargo toolchain and platform linker variables to `command`.
+fn apply_cargo_env(command: &mut Command, variables: &Variables, is_windows: bool) {
     for name in TOOLCHAIN_VARIABLES {
         if let Some(value) = variables.get(name) {
-            command.env(name, value);
+            if is_windows && name == "PATH" {
+                command.env(name, windows_cargo_path(value, variables));
+            } else {
+                command.env(name, value);
+            }
         }
     }
-    let user = variables.get(if cfg!(windows) {
+    if is_windows {
+        for name in WINDOWS_CARGO_VARIABLES {
+            if let Some(value) = variables.get(name) {
+                command.env(name, value);
+            }
+        }
+    }
+    let user = variables.get(if is_windows {
         WINDOWS_USER_VARIABLE
     } else {
         "HOME"
@@ -264,7 +284,106 @@ fn cargo(env: &TestEnv, variables: &Variables) -> Command {
             command.env(name, Path::new(user).join(folder));
         }
     }
-    command
+}
+
+/// Sanitizes `PATH` for a Windows `cargo` child: prepends MSVC's
+/// `VCToolsInstallDir\bin\Host<arch>\<arch>` when present and demotes MSYS2 /
+/// Cygwin / Git Bash directories containing a Unix `link.exe` to the tail so
+/// `rustc` never invokes GNU `link.exe` instead of MSVC's linker.
+fn windows_cargo_path(raw_path: &str, variables: &Variables) -> OsString {
+    let vc_tools_dir = variables.get("VCToolsInstallDir").map(Path::new);
+    let msvc_arch = msvc_host_target_arch(variables);
+    let entries: Vec<PathBuf> = std::env::split_paths(raw_path).collect();
+    let sanitized = sanitize_windows_path_entries(entries, vc_tools_dir, msvc_arch);
+    std::env::join_paths(sanitized).unwrap_or_else(|_| OsString::from(raw_path))
+}
+
+fn sanitize_windows_path_entries(
+    entries: Vec<PathBuf>,
+    vc_tools_dir: Option<&Path>,
+    msvc_arch: &str,
+) -> Vec<PathBuf> {
+    let msvc_bin = vc_tools_dir.and_then(|dir| msvc_bin_dir(dir, msvc_arch));
+    let mut kept = Vec::with_capacity(entries.len());
+    let mut demoted = Vec::new();
+    for entry in entries {
+        if msvc_bin
+            .as_deref()
+            .is_some_and(|bin| paths_same_location(&entry, bin))
+        {
+            continue;
+        }
+        if is_posix_link_dir(&entry) {
+            demoted.push(entry);
+        } else {
+            kept.push(entry);
+        }
+    }
+    let mut ordered =
+        Vec::with_capacity(kept.len() + demoted.len() + usize::from(msvc_bin.is_some()));
+    if let Some(bin) = msvc_bin {
+        ordered.push(bin);
+    }
+    ordered.extend(kept);
+    ordered.extend(demoted);
+    ordered
+}
+
+fn msvc_host_target_arch(variables: &Variables) -> &'static str {
+    for name in ["VSCMD_ARG_TGT_ARCH", "PROCESSOR_ARCHITECTURE"] {
+        if let Some(value) = variables.get(name) {
+            match value.trim().to_ascii_lowercase().as_str() {
+                "arm64" | "aarch64" => return "arm64",
+                "x86" => return "x86",
+                "amd64" | "x64" | "x86_64" => return "x64",
+                _ => {}
+            }
+        }
+    }
+    if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "x64"
+    }
+}
+
+fn msvc_bin_dir(vc_tools_dir: &Path, arch: &str) -> Option<PathBuf> {
+    let native = vc_tools_dir
+        .join("bin")
+        .join(format!("Host{arch}"))
+        .join(arch);
+    if native.join("link.exe").is_file() {
+        return Some(native);
+    }
+    if arch != "x64" {
+        let cross = vc_tools_dir.join("bin").join("Hostx64").join(arch);
+        if cross.join("link.exe").is_file() {
+            return Some(cross);
+        }
+    }
+    None
+}
+
+/// Whether `dir` holds a Unix/POSIX `link.exe` (Git Bash / MSYS2 / Cygwin)
+/// rather than MSVC's linker.
+fn is_posix_link_dir(dir: &Path) -> bool {
+    if !dir.join("link.exe").is_file() {
+        return false;
+    }
+    dir.join("msys-2.0.dll").is_file()
+        || dir.join("cygwin1.dll").is_file()
+        || dir.join("cygpath.exe").is_file()
+        || (dir.join("sh.exe").is_file() && dir.join("uname.exe").is_file())
+}
+
+fn paths_same_location(left: &Path, right: &Path) -> bool {
+    if cfg!(windows) {
+        left.to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .eq_ignore_ascii_case(right.to_string_lossy().trim_end_matches(['\\', '/']))
+    } else {
+        left == right
+    }
 }
 
 /// The one `.crate` file `cargo package` wrote in `folder`.
@@ -358,4 +477,190 @@ fn write_project(
 fn lossy(bytes: Vec<u8>) -> String {
     String::from_utf8(bytes)
         .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::ffi::OsString;
+    use std::fs;
+
+    use super::*;
+
+    fn touch(path: &Path) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, b"").unwrap();
+    }
+
+    fn command_envs(command: &Command) -> BTreeMap<String, OsString> {
+        command
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_owned())))
+            .collect()
+    }
+
+    #[test]
+    fn windows_cargo_path_prepends_msvc_bin_and_demotes_posix_link_dirs() {
+        let env =
+            TestEnv::create("cargo_consumer::tests::win_path", &Variables::default()).unwrap();
+        let root = env.folder();
+
+        let git_usr_bin = root.join("git-usr-bin");
+        touch(&git_usr_bin.join("link.exe"));
+        touch(&git_usr_bin.join("msys-2.0.dll"));
+
+        let cygwin_bin = root.join("cygwin-bin");
+        touch(&cygwin_bin.join("link.exe"));
+        touch(&cygwin_bin.join("cygwin1.dll"));
+
+        let cygpath_bin = root.join("cygpath-bin");
+        touch(&cygpath_bin.join("link.exe"));
+        touch(&cygpath_bin.join("cygpath.exe"));
+
+        let sh_uname_bin = root.join("sh-uname-bin");
+        touch(&sh_uname_bin.join("link.exe"));
+        touch(&sh_uname_bin.join("sh.exe"));
+        touch(&sh_uname_bin.join("uname.exe"));
+
+        let plain_msvc_like = root.join("plain-linker-dir");
+        touch(&plain_msvc_like.join("link.exe"));
+
+        let regular_tools = root.join("regular-tools");
+        fs::create_dir_all(&regular_tools).unwrap();
+
+        let vc_tools = root.join("vc-tools");
+        let msvc_x64_bin = vc_tools.join("bin").join("Hostx64").join("x64");
+        touch(&msvc_x64_bin.join("link.exe"));
+
+        let raw_path = std::env::join_paths([
+            &git_usr_bin,
+            &cygwin_bin,
+            &plain_msvc_like,
+            &cygpath_bin,
+            &regular_tools,
+            &sh_uname_bin,
+            &msvc_x64_bin,
+        ])
+        .unwrap()
+        .into_string()
+        .unwrap();
+
+        let variables = Variables::from_iter([
+            ("PATH", raw_path.as_str()),
+            ("VCToolsInstallDir", vc_tools.to_str().unwrap()),
+            ("PROCESSOR_ARCHITECTURE", "AMD64"),
+        ]);
+
+        let sanitized = windows_cargo_path(&raw_path, &variables);
+        let ordered: Vec<PathBuf> = std::env::split_paths(&sanitized).collect();
+
+        assert_eq!(
+            ordered,
+            vec![
+                msvc_x64_bin,
+                plain_msvc_like,
+                regular_tools,
+                git_usr_bin,
+                cygwin_bin,
+                cygpath_bin,
+                sh_uname_bin,
+            ]
+        );
+    }
+
+    #[test]
+    fn windows_cargo_path_respects_arm64_target_arch() {
+        let env =
+            TestEnv::create("cargo_consumer::tests::win_arm64", &Variables::default()).unwrap();
+        let vc_tools = env.folder().join("vc-tools");
+        let msvc_arm64_bin = vc_tools.join("bin").join("Hostarm64").join("arm64");
+        touch(&msvc_arm64_bin.join("link.exe"));
+        let other = env.folder().join("other");
+        fs::create_dir_all(&other).unwrap();
+
+        let raw_path = std::env::join_paths([&other])
+            .unwrap()
+            .into_string()
+            .unwrap();
+        let variables = Variables::from_iter([
+            ("PATH", raw_path.as_str()),
+            ("VCToolsInstallDir", vc_tools.to_str().unwrap()),
+            ("VSCMD_ARG_TGT_ARCH", "arm64"),
+        ]);
+
+        let sanitized = windows_cargo_path(&raw_path, &variables);
+        let ordered: Vec<PathBuf> = std::env::split_paths(&sanitized).collect();
+
+        assert_eq!(ordered, vec![msvc_arm64_bin, other]);
+    }
+
+    #[test]
+    fn apply_cargo_env_forwards_windows_temp_localappdata_and_msvc_linkers() {
+        let env =
+            TestEnv::create("cargo_consumer::tests::cargo_env", &Variables::default()).unwrap();
+        let git_usr_bin = env.folder().join("git-usr-bin");
+        touch(&git_usr_bin.join("link.exe"));
+        touch(&git_usr_bin.join("msys-2.0.dll"));
+        let cargo_bin = env.folder().join("cargo-bin");
+        fs::create_dir_all(&cargo_bin).unwrap();
+
+        let raw_path = std::env::join_paths([&git_usr_bin, &cargo_bin])
+            .unwrap()
+            .into_string()
+            .unwrap();
+        let variables = Variables::from_iter([
+            ("PATH", raw_path.as_str()),
+            ("TEMP", "C:\\Temp"),
+            ("TMP", "C:\\Tmp"),
+            ("LOCALAPPDATA", "C:\\Users\\runner\\AppData\\Local"),
+            ("USERPROFILE", "C:\\Users\\runner"),
+            (
+                "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER",
+                "C:\\MSVC\\link.exe",
+            ),
+            (
+                "CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER",
+                "C:\\MSVC\\arm64\\link.exe",
+            ),
+        ]);
+
+        let mut win_cmd = env.process_command("cargo");
+        apply_cargo_env(&mut win_cmd, &variables, true);
+        let win_envs = command_envs(&win_cmd);
+
+        assert_eq!(win_envs.get("TEMP").unwrap(), "C:\\Temp");
+        assert_eq!(win_envs.get("TMP").unwrap(), "C:\\Tmp");
+        assert_eq!(
+            win_envs.get("LOCALAPPDATA").unwrap(),
+            "C:\\Users\\runner\\AppData\\Local"
+        );
+        assert_eq!(
+            win_envs
+                .get("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER")
+                .unwrap(),
+            "C:\\MSVC\\link.exe"
+        );
+        assert_eq!(
+            win_envs
+                .get("CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER")
+                .unwrap(),
+            "C:\\MSVC\\arm64\\link.exe"
+        );
+        let win_path: Vec<PathBuf> = std::env::split_paths(win_envs.get("PATH").unwrap()).collect();
+        assert_eq!(win_path, vec![cargo_bin.clone(), git_usr_bin.clone()]);
+
+        let mut unix_cmd = env.process_command("cargo");
+        apply_cargo_env(&mut unix_cmd, &variables, false);
+        let unix_envs = command_envs(&unix_cmd);
+
+        assert!(!unix_envs.contains_key("TEMP"));
+        assert!(!unix_envs.contains_key("TMP"));
+        assert!(!unix_envs.contains_key("LOCALAPPDATA"));
+        assert_eq!(
+            std::env::split_paths(unix_envs.get("PATH").unwrap()).collect::<Vec<_>>(),
+            vec![git_usr_bin, cargo_bin]
+        );
+    }
 }

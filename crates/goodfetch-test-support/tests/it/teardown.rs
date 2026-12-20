@@ -12,7 +12,7 @@ use goodfetch_test_support::{
 
 use crate::{TEST_ENV, manifest, probe, shell};
 
-fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(message) = payload.downcast_ref::<String>() {
         return message.clone();
     }
@@ -175,7 +175,7 @@ fn a_child_left_alive_after_teardown_fails_the_test() {
     .unwrap_err();
 
     std::fs::remove_dir_all(folder.unwrap()).unwrap();
-    let message = panic_message(failure);
+    let message = panic_message(failure.as_ref());
     assert_eq!(
         message,
         ProcessesAlive {
@@ -231,7 +231,7 @@ fn a_process_left_running_from_the_home_is_stopped_and_fails_the_teardown() {
         child.wait().unwrap();
     }
     std::fs::remove_dir_all(folder.unwrap()).unwrap();
-    let message = panic_message(failure.unwrap_err());
+    let message = panic_message(failure.unwrap_err().as_ref());
     assert_eq!(
         (message, ended.and_then(|status| status.signal())),
         (
@@ -285,7 +285,7 @@ fn a_dump_a_child_writes_in_the_crash_dump_folder_fails_teardown_naming_it() {
     let dump = folder.join("home").join("crash-dumps").join("renderer.dmp");
     let kept = dump.is_file();
     std::fs::remove_dir_all(&folder).unwrap();
-    let message = panic_message(failure);
+    let message = panic_message(failure.as_ref());
     assert_eq!(message, CrashDumps { dumps: vec![dump] }.to_string());
     assert!(kept, "the failed test's folder keeps its dump");
 }
@@ -306,7 +306,7 @@ fn a_dump_in_a_subfolder_of_the_crash_dump_folder_fails_teardown() {
 
     let folder = folder.unwrap();
     std::fs::remove_dir_all(&folder).unwrap();
-    let message = panic_message(failure);
+    let message = panic_message(failure.as_ref());
     assert_eq!(
         message,
         CrashDumps {

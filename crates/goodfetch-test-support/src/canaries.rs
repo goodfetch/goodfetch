@@ -22,6 +22,10 @@
 //! character ends with `"\+/=&`, which JSON escaping and URL encoding both
 //! change, so every encoding is its own search. A canary's `Debug` form and
 //! every hit name it by ID, never by value.
+//!
+//! Size: one concern, Secret canaries (ADR 0067) — planting values for every
+//! secret kind, encoding and scanning outputs (including Windows lock-aware
+//! file reads), and emitting the `gitleaks` rules.
 
 use std::fmt::{self, Write as _};
 use std::io;
@@ -659,10 +663,18 @@ impl Canaries {
                 }
                 Output::Path(path) => {
                     for file in files(path)? {
-                        let bytes = std::fs::read(&file).map_err(|source| CanaryError::Read {
-                            path: file.clone(),
-                            source,
-                        })?;
+                        // A file removed concurrently (such as a SQLite WAL) holds no
+                        // bytes; on Windows, open with full sharing and read unlocked
+                        // byte ranges so live `LockFileEx` locks (`daemon.lock`,
+                        // `run.lock`, SQLite `-shm`/`-wal`) do not abort the scan.
+                        let Some(bytes) =
+                            read_file_for_scan(&file).map_err(|source| CanaryError::Read {
+                                path: file.clone(),
+                                source,
+                            })?
+                        else {
+                            continue;
+                        };
                         search_bytes(&forms, &file.display().to_string(), &bytes, &mut hits);
                     }
                 }
@@ -816,6 +828,138 @@ fn occurrences<'a>(bytes: &'a [u8], form: &'a [u8]) -> impl Iterator<Item = usiz
         .enumerate()
         .filter(move |(_, window)| *window == form)
         .map(|(offset, _)| offset)
+}
+
+/// Reads `file` for canary scanning, returning `Ok(None)` if it vanished
+/// concurrently.
+#[cfg(not(windows))]
+fn read_file_for_scan(file: &Path) -> io::Result<Option<Vec<u8>>> {
+    match std::fs::read(file) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Reads `file` for canary scanning on Windows: opens with
+/// `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` so live engine
+/// handles never block opening, and falls back to reading all unlocked byte
+/// ranges when a live `daemon.lock` / `run.lock` or SQLite `-shm`/`-wal` holds
+/// a mandatory `LockFileEx` byte-range lock (`ERROR_LOCK_VIOLATION` / `os error 33`).
+#[cfg(windows)]
+fn read_file_for_scan(file: &Path) -> io::Result<Option<Vec<u8>>> {
+    use std::io::Read as _;
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    // Win32 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+    const SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
+
+    let mut handle = match std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(SHARE_ALL)
+        .open(file)
+    {
+        Ok(handle) => handle,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if is_windows_lock_or_sharing_error(&error) && is_lock_metadata_file(file) => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    let mut bytes = Vec::new();
+    match handle.read_to_end(&mut bytes) {
+        Ok(_) => Ok(Some(bytes)),
+        Err(error) if is_windows_lock_error(&error) => {
+            let len = handle.metadata()?.len();
+            read_unlocked_ranges(len, |offset, buf| {
+                use std::io::{Seek as _, SeekFrom};
+                handle.seek(SeekFrom::Start(offset))?;
+                handle.read(buf)
+            })
+            .map(Some)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Win32 `ERROR_SHARING_VIOLATION` (`32`) and `ERROR_LOCK_VIOLATION` (`33`).
+#[cfg(any(windows, test))]
+const ERROR_SHARING_VIOLATION: i32 = 32;
+#[cfg(any(windows, test))]
+const ERROR_LOCK_VIOLATION: i32 = 33;
+
+#[cfg(any(windows, test))]
+fn is_windows_lock_error(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(ERROR_LOCK_VIOLATION)
+}
+
+#[cfg(any(windows, test))]
+fn is_windows_lock_or_sharing_error(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+    )
+}
+
+#[cfg(any(windows, test))]
+fn is_lock_metadata_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    name.eq_ignore_ascii_case("lock")
+        || path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("lock"))
+        || name.to_ascii_lowercase().ends_with("-shm")
+}
+
+/// Reads a file of length `len` around mandatory Windows byte-range locks
+/// (`ERROR_LOCK_VIOLATION`), such as live `daemon.lock` / `run.lock` or
+/// SQLite `-shm`/`-wal` locks, and returns the bytes it could read, in order.
+#[cfg(any(windows, test))]
+fn read_unlocked_ranges(
+    len: u64,
+    mut read_at: impl FnMut(u64, &mut [u8]) -> io::Result<usize>,
+) -> io::Result<Vec<u8>> {
+    const MAX_CHUNK: u64 = 4096;
+    const MIN_STEP: u64 = 64;
+
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut buf = vec![0_u8; usize::try_from(MAX_CHUNK).expect("invariant: 4096 fits usize")];
+    let mut offset = 0_u64;
+    let mut step = MAX_CHUNK;
+    let mut consecutive_skips = 0_u32;
+
+    while offset < len {
+        let to_read = step.min(len - offset);
+        let slice_len = usize::try_from(to_read).expect("invariant: to_read <= MAX_CHUNK");
+        match read_at(offset, &mut buf[..slice_len]) {
+            Ok(0) => break,
+            Ok(n) => {
+                out.extend_from_slice(&buf[..n]);
+                offset += u64::try_from(n).expect("invariant: n <= slice_len");
+                step = MAX_CHUNK;
+                consecutive_skips = 0;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if is_windows_lock_error(&error) => {
+                if step > MIN_STEP && consecutive_skips == 0 {
+                    step = (step / 2).max(MIN_STEP);
+                } else {
+                    offset = offset.saturating_add(to_read);
+                    consecutive_skips = consecutive_skips.saturating_add(1);
+                    if consecutive_skips >= 4 {
+                        step = (step.saturating_mul(2)).min(MAX_CHUNK);
+                    }
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(out)
 }
 
 /// `path` itself when it is a file, else every file under it, in path

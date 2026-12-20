@@ -699,13 +699,12 @@ impl Drop for TestEnv {
                 return;
             }
         }
-        if alive.programs.is_empty() {
-            panic!("{dumps}");
+        match (alive.programs.is_empty(), dumps.dumps.is_empty()) {
+            (true, false) => panic!("{dumps}"),
+            (false, true) => panic!("{alive}"),
+            (false, false) => panic!("{alive}\n{dumps}"),
+            (true, true) => {}
         }
-        if dumps.dumps.is_empty() {
-            panic!("{alive}");
-        }
-        panic!("{alive}\n{dumps}");
     }
 }
 

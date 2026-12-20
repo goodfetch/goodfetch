@@ -1658,3 +1658,58 @@ fn daily_clean_up_cadence_scales_with_shortened_max_unused_age() {
     assert_eq!(within_cadence, None);
     assert_eq!(after_cadence.map(|report| report.deleted), Some(vec![old]));
 }
+
+/// A deletion keeps its exclusive lock until the entry has left its cache
+/// path, so a launch never takes the shared lock of an entry that is then
+/// moved into `.deleting/` and removed under it. Windows releases the lock
+/// before the move and is not covered here. The lock is released between
+/// two system calls, so each round races a reader spinning on the shared
+/// lock against one deletion; a correct deletion never loses a round.
+#[cfg(not(windows))]
+#[test]
+fn a_launch_never_takes_the_lock_of_an_entry_a_deletion_is_still_moving_out() {
+    use super::store::{self, Locking};
+
+    const ROUNDS: u32 = 300;
+    let env = TestEnv::new();
+    let cache = cache_in(&env);
+    let mut held_at_cache_path = Vec::new();
+    for round in 0..ROUNDS {
+        let folder = lay_out(&cache, &browser(&format!("race-{round}")), now(&env));
+        let Locking::Taken(lock) = store::lock_exclusive(&folder).unwrap() else {
+            panic!("a fresh entry's exclusive lock is free");
+        };
+        let (waiting, waits) = std::sync::mpsc::channel();
+        let reader_saw_its_folder = std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let mut waiting = Some(waiting);
+                loop {
+                    match store::lock_shared(&folder).unwrap() {
+                        Locking::Taken(_held) => return folder.exists(),
+                        Locking::Held => {
+                            if let Some(waiting) = waiting.take() {
+                                waiting.send(()).unwrap();
+                            }
+                        }
+                        Locking::Missing => return false,
+                    }
+                }
+            });
+            waits.recv().unwrap();
+            assert_eq!(
+                store::delete(cache.root(), &folder, Some(lock)).unwrap(),
+                store::Deleted::Gone
+            );
+            reader.join().unwrap()
+        });
+        if reader_saw_its_folder {
+            held_at_cache_path.push(round);
+        }
+        assert!(!folder.exists());
+    }
+    assert_eq!(
+        held_at_cache_path,
+        Vec::<u32>::new(),
+        "rounds where a launch took the shared lock while the entry was still at its cache path"
+    );
+}

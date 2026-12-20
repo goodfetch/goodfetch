@@ -201,30 +201,34 @@ impl LocalModel {
         cache: &Path,
     ) -> Result<Self, LocalModelError> {
         let pins = local_model_pins()?;
-        let platform = current_platform().ok_or(LocalModelError::UnsupportedPlatform)?;
         let (server_pin, subdir) = match kind {
             LocalModelKind::LlamaCpp => (&pins.llama_cpp, "llama-cpp"),
             LocalModelKind::Ollama => (&pins.ollama, "ollama"),
         };
-        let plat = server_pin
-            .platforms
-            .get(platform)
-            .ok_or(LocalModelError::UnsupportedPlatform)?;
-        let executable = cache
-            .join(subdir)
-            .join(&server_pin.version)
-            .join(&plat.binary);
-        if !executable.is_file() {
-            return Err(LocalModelError::NotFetched {
-                what: format!("{} {}", kind.name(), server_pin.version),
-                path: executable,
-            });
-        }
         let model_path = cache.join("models").join(&pins.model.file);
         if !model_path.is_file() {
             return Err(LocalModelError::NotFetched {
                 what: format!("model {}", pins.model.name),
                 path: model_path,
+            });
+        }
+        let server_dir = cache.join(subdir).join(&server_pin.version);
+        if !server_dir.is_dir() {
+            return Err(LocalModelError::NotFetched {
+                what: format!("{} {}", kind.name(), server_pin.version),
+                path: server_dir,
+            });
+        }
+        let platform = current_platform().ok_or(LocalModelError::UnsupportedPlatform)?;
+        let plat = server_pin
+            .platforms
+            .get(platform)
+            .ok_or(LocalModelError::UnsupportedPlatform)?;
+        let executable = server_dir.join(&plat.binary);
+        if !executable.is_file() {
+            return Err(LocalModelError::NotFetched {
+                what: format!("{} {}", kind.name(), server_pin.version),
+                path: executable,
             });
         }
         Self::start_with(

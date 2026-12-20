@@ -676,6 +676,7 @@ pub(super) fn start_unix_daemon_tap(
 #[test]
 fn protocol_counts_for_document_tier_request_and_records_read() {
     let env = TestEnv::new();
+    browser_cache_in_home(&env).unwrap();
     let site = ProvingGround::start(&env, SEED).unwrap();
     let config = format!(
         "daemon.idle_timeout = 60000\n{}",

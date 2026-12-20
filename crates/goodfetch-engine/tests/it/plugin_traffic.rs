@@ -115,7 +115,7 @@ fn get(url: &str) -> NetFetchParams {
 
 /// The Plugin's `net.fetch` of `url` with `GET` under `settings`.
 fn fetch(settings: &Resolved, url: &str) -> Result<NetFetchResult, CallError> {
-    goodfetch_test_support::runtime().block_on(plugin_fetch(settings).fetch(get(url)))
+    goodfetch_test_support::real_time_runtime().block_on(plugin_fetch(settings).fetch(get(url)))
 }
 
 /// The table's form of an `egress_refused`, none for another failure.
@@ -230,7 +230,7 @@ fn every_plugin_traffic_case_of_the_ssrf_table_is_refused_before_it_connects() {
 /// Covers: `story:7-57`, `error:plugin_fetch_failed`
 #[test]
 fn a_request_that_gets_no_response_fails_with_plugin_fetch_failed() {
-    let runtime = goodfetch_test_support::runtime();
+    let runtime = goodfetch_test_support::real_time_runtime();
     let listener = runtime
         .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
         .unwrap();
@@ -393,7 +393,7 @@ fn every_plugin_traffic_case_of_the_ssrf_table_is_refused_by_net_connect_before_
         let settings = case_settings(&proving_ground, case, control);
         let before = target_connections(&proving_ground);
         let outcome = match host_and_port(case, watched) {
-            Some((host, port)) => goodfetch_test_support::runtime()
+            Some((host, port)) => goodfetch_test_support::real_time_runtime()
                 .block_on(plugin_fetch(&settings).connect(&host, port, None))
                 .err()
                 .as_ref()
@@ -436,7 +436,7 @@ fn every_plugin_traffic_case_of_the_ssrf_table_is_refused_by_proxy_tcp_before_it
         let settings = case_settings(&proving_ground, case, control);
         let before = target_connections(&proving_ground);
         let observed = Arc::new(LastRefusal::default());
-        goodfetch_test_support::runtime().block_on(async {
+        goodfetch_test_support::real_time_runtime().block_on(async {
             let owner = TaskOwner::root(BlockingPolicy::Inline);
             let proxy = PluginProxy::start_loopback(
                 &owner,
@@ -620,7 +620,7 @@ async fn assert_socks5_proxy_flows(
 #[test]
 fn proxy_tcp_allows_configured_endpoint_over_http_and_socks5_refuses_others_and_uses_distinct_credentials()
  {
-    let runtime = goodfetch_test_support::runtime();
+    let runtime = goodfetch_test_support::real_time_runtime();
     runtime.block_on(async {
         let allowed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let allowed_addr = allowed_listener.local_addr().unwrap();
@@ -817,7 +817,7 @@ async fn answer_in_memory_hello(
 /// Covers: `story:7-55`, `story:7-61`
 #[test]
 fn net_connect_stream_carries_frames_under_credits_closes_with_lease_and_records_usage_and_trace() {
-    let runtime = goodfetch_test_support::runtime();
+    let runtime = goodfetch_test_support::real_time_runtime();
     runtime.block_on(async {
         let owner = TaskOwner::root(BlockingPolicy::Inline);
         let clock = Clock::system();
@@ -928,7 +928,7 @@ fn net_connect_stream_carries_frames_under_credits_closes_with_lease_and_records
 /// Covers: `story:7-55`
 #[test]
 fn net_connect_many_small_bidirectional_frames_never_deadlock_instance_loop() {
-    let runtime = goodfetch_test_support::runtime();
+    let runtime = goodfetch_test_support::real_time_runtime();
     runtime.block_on(async {
         const FRAMES: usize = 128;
         let owner = TaskOwner::root(BlockingPolicy::Inline);
@@ -1194,7 +1194,7 @@ fn hook_and_extractor_plugins_are_refused_net_connect() {
 /// refuses the target again once the call ends (ADR 0033, issue 1108).
 #[test]
 fn proxy_tcp_authorizes_open_fetch_target_and_refuses_other_destinations_or_closed_calls() {
-    goodfetch_test_support::runtime().block_on(async {
+    goodfetch_test_support::real_time_runtime().block_on(async {
         let owner = TaskOwner::root(BlockingPolicy::Inline);
 
         let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

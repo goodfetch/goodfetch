@@ -350,9 +350,9 @@ fn open_a_page_through_browser_host(
     });
 
     client_env.user_configuration(&format!(
-        "browser.host = {{ address = \"{}\", token_file = \"{}\" }}\n",
+        "browser.host = {{ address = \"{}\", token_file = {} }}\n",
         ready.address,
-        token_path.display()
+        toml::Value::String(token_path.display().to_string())
     ));
 
     let settings = json!({ "egress": { "private_ranges": [] } });
@@ -601,8 +601,8 @@ fn browser_host_connect_refuses_launches_when_operator_policy_locks_sandbox_on_a
     drop(reserved);
 
     client_env.user_configuration(&format!(
-        "browser.host = {{ address = \"{listen_addr}\", token_file = \"{}\", mode = \"personal\" }}\n",
-        token_path.display()
+        "browser.host = {{ address = \"{listen_addr}\", token_file = {}, mode = \"personal\" }}\n",
+        toml::Value::String(token_path.display().to_string())
     ));
 
     let settings = json!({ "egress": { "private_ranges": [] } });

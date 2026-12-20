@@ -53,11 +53,11 @@
 mod free_space;
 mod lock_holder;
 mod recency;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
 
 use std::collections::BTreeMap;
-use std::fs::{File, FileTimes};
+use std::fs::File;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -327,6 +327,22 @@ fn wide<T: Into<u64>>(count: T) -> u64 {
 
 /// Fails unless reading a file updates its access time here, which the
 /// sweep's verdicts rest on.
+///
+/// On Windows, default NTFS (`NtfsDisableLastAccessUpdate`) does not update
+/// last-access timestamps on reads, so time-based sweeps fall back cleanly to
+/// `max(atime, mtime)` instead of aborting.
+#[cfg(windows)]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "non-Windows `records_access_times` probes the filesystem and returns `Result`"
+)]
+fn records_access_times(_target: &Path) -> Result<()> {
+    Ok(())
+}
+
+/// Fails unless reading a file updates its access time here, which the
+/// sweep's verdicts rest on.
+#[cfg(not(windows))]
 fn records_access_times(target: &Path) -> Result<()> {
     let probe = target.join(".sweep-access-probe");
     std::fs::write(&probe, b"probe").with_context(|| format!("writing {}", probe.display()))?;
@@ -335,7 +351,7 @@ fn records_access_times(target: &Path) -> Result<()> {
         File::options()
             .write(true)
             .open(&probe)?
-            .set_times(FileTimes::new().set_accessed(old))?;
+            .set_times(std::fs::FileTimes::new().set_accessed(old))?;
         std::fs::read(&probe)?;
         Ok::<bool, std::io::Error>(std::fs::metadata(&probe)?.accessed()? > old)
     })();

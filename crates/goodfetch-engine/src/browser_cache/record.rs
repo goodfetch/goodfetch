@@ -261,8 +261,53 @@ mod platform {
         }
     }
 
+    /// Converts `path` into a NUL-terminated UTF-16 buffer with a `\\?\`
+    /// verbatim prefix so raw Win32 `CreateFileW` handles paths longer than
+    /// `MAX_PATH` (260 UTF-16 code units) without failing with
+    /// `ERROR_PATH_NOT_FOUND` (`os error 3`).
+    fn verbatim_wide(path: &Path) -> io::Result<Vec<u16>> {
+        const VERBATIM_PREFIX: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+        const DEVICE_PREFIX: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'.' as u16, b'\\' as u16];
+        let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if raw.starts_with(&VERBATIM_PREFIX) || raw.starts_with(&DEVICE_PREFIX) {
+            let mut wide = raw;
+            wide.push(0);
+            return Ok(wide);
+        }
+        // Resolve relative components lexically without following symbolic
+        // links (important because `stat` passes `FILE_FLAG_OPEN_REPARSE_POINT`).
+        let abs = std::path::absolute(path)?;
+        let mut normalized: Vec<u16> = abs
+            .as_os_str()
+            .encode_wide()
+            .map(|unit| {
+                if unit == u16::from(b'/') {
+                    u16::from(b'\\')
+                } else {
+                    unit
+                }
+            })
+            .collect();
+        if normalized.starts_with(&VERBATIM_PREFIX) || normalized.starts_with(&DEVICE_PREFIX) {
+            normalized.push(0);
+            return Ok(normalized);
+        }
+        let mut wide = Vec::with_capacity(normalized.len() + 9);
+        if normalized.starts_with(&[u16::from(b'\\'), u16::from(b'\\')]) {
+            for &byte in br"\\?\UNC\" {
+                wide.push(u16::from(byte));
+            }
+            wide.extend_from_slice(&normalized[2..]);
+        } else {
+            wide.extend_from_slice(&VERBATIM_PREFIX);
+            wide.extend_from_slice(&normalized);
+        }
+        wide.push(0);
+        Ok(wide)
+    }
+
     pub(super) fn stat(path: &Path) -> io::Result<RawStat> {
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let wide = verbatim_wide(path)?;
         // SAFETY: `wide` is NUL-terminated; `FILE_READ_ATTRIBUTES` reads only
         // metadata without opening file contents, and
         // `FILE_FLAG_OPEN_REPARSE_POINT` does not follow symbolic links.

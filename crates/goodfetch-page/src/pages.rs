@@ -3425,6 +3425,13 @@ impl Pages {
     ) -> Result<OpenPage, CallError> {
         let mut page = self.sessions.page(page_id).await?;
         if page.owner.challenge().is_active() {
+            if let Some(context) = context {
+                page.life
+                    .call(PageEvent::Read, async {
+                        check_lease(&page, context.operation().name)
+                    })
+                    .await?;
+            }
             tokio::select! {
                 biased;
                 () = page.owner.challenge().wait_until_idle() => {}
@@ -3434,6 +3441,13 @@ impl Pages {
         }
         if let Some(failure) = Self::left_failure(&page) {
             return Err(failure);
+        }
+        if let Some(context) = context {
+            page.life
+                .call(PageEvent::Read, async {
+                    check_lease(&page, context.operation().name)
+                })
+                .await?;
         }
         self.consent_verdict(page_id, &page, ConsentObserved::None, context)
             .await?;
@@ -3724,6 +3738,12 @@ impl Pages {
         }
         match recovery::judge_with_read(&judging, &response, detected).await {
             Ok(()) => {
+                page.life
+                    .call(PageEvent::Read, async {
+                        check_lease(page, waiting.unwrap_or(PAGE_GOTO.name))
+                    })
+                    .await
+                    .map_err(UnjudgedOutcome::Error)?;
                 page.owner.interception().commit_cached_navigation().await;
                 self.sessions
                     .persist_page_state(

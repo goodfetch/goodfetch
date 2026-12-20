@@ -5,34 +5,55 @@
 //! requests sent and answers and events received, while asserting wire-byte
 //! ceilings on the UTF-8 payloads after the shared snapshot redactions
 //! (`snapshot-filters.json`, ADR 0062).
-#![expect(
-    clippy::disallowed_methods,
-    reason = "integration tests spawn Collie, run a local wire-counting tap and read daemon files"
+#![cfg_attr(
+    unix,
+    expect(
+        clippy::disallowed_methods,
+        reason = "integration tests spawn Collie, run a local wire-counting tap and read daemon files"
+    )
 )]
-#![expect(
-    clippy::disallowed_types,
-    reason = "integration test runs a local Unix-socket wire-counting tap across two async tasks"
+#![cfg_attr(
+    unix,
+    expect(
+        clippy::disallowed_types,
+        reason = "integration test runs a local Unix-socket wire-counting tap across two async tasks"
+    )
 )]
 
 use std::fmt::Write as _;
+#[cfg(unix)]
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::sync::{Arc, Mutex};
 
+#[cfg(unix)]
 use goodfetch_collie::{Collie, ConnectOptions, EngineChoice};
+#[cfg(unix)]
 use goodfetch_protocol::connection::DaemonEndpoint;
+#[cfg(unix)]
 use goodfetch_protocol::home::DaemonFile;
+#[cfg(unix)]
 use goodfetch_protocol::page::{Asked, FormatsRequest};
+#[cfg(unix)]
 use goodfetch_protocol::run::Lifecycle;
+#[cfg(unix)]
 use goodfetch_protocol::settings::HOME_VARIABLE;
+#[cfg(unix)]
 use goodfetch_test_client::HomeLayout;
 use goodfetch_test_support::{
-    ProvingGround, SnapshotValues, TestEnv, browser_cache_in_home, cli, real_time_runtime, redact,
+    ProvingGround, SnapshotValues, TestEnv, browser_cache_in_home, redact,
 };
+#[cfg(unix)]
+use goodfetch_test_support::{cli, real_time_runtime};
 use serde_json::{Value, json};
+#[cfg(unix)]
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+#[cfg(unix)]
 use tokio_util::task::TaskTracker;
 
+#[cfg(unix)]
 use crate::COLLIE;
+#[cfg(unix)]
 use crate::daemon::StopsTheDaemon;
 use crate::mcp_stdio::McpStdioSession;
 
@@ -107,6 +128,7 @@ fn parse_wire_frame(
     })
 }
 
+#[cfg(unix)]
 fn record_jsonrpc_line(
     frames: &Mutex<Vec<WireFrame>>,
     direction: &'static str,
@@ -198,6 +220,7 @@ fn summarize_frames(frames: &[WireFrame]) -> FrameSummary {
 /// Prepares a test environment with a Proving ground configured for
 /// deterministic page navigation. Callers guard Daemon teardown with
 /// `StopsTheDaemon::of(&env, COLLIE)`.
+#[cfg(unix)]
 fn setup_daemon_and_proving_ground() -> (TestEnv, ProvingGround, String) {
     let env = TestEnv::new();
     browser_cache_in_home(&env).unwrap();

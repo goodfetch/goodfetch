@@ -1873,6 +1873,7 @@ fn a_code_free_start_with_an_xpath_the_engine_refuses_is_refused() {
 #[test]
 fn with_every_per_page_feature_off_the_crawl_fetches_and_follows_and_keeps_nothing_else() {
     let env = TestEnv::new();
+    goodfetch_test_support::browser_cache_in_home(&env).unwrap();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     let mut engine = crate::site::engine_on(&env, &proving_ground);
     let index = proving_ground.start_url(MARKDOWN_TASK).unwrap();

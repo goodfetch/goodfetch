@@ -130,8 +130,9 @@ pub(crate) fn rust_inputs(
     let integration_tests = integration_tests(packages);
     let test_targets = collect_test_targets(packages);
     let mut seen: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let root =
-        std::fs::canonicalize(root).with_context(|| format!("resolving {}", root.display()))?;
+    let root = crate::tree::strip_verbatim_prefix(
+        std::fs::canonicalize(root).with_context(|| format!("resolving {}", root.display()))?,
+    );
     let crates: BTreeSet<String> = members
         .all()
         .filter(|(_, kind)| *kind == Kind::Crate)
@@ -370,8 +371,9 @@ fn repository_path(root: &Path, path: &Path) -> Option<String> {
     } else {
         root.join(path)
     };
+    let relative = crate::tree::strip_normalized_prefix(root, &absolute)?;
     let mut parts: Vec<String> = Vec::new();
-    for component in absolute.strip_prefix(root).ok()?.components() {
+    for component in relative.components() {
         match component {
             Component::Normal(part) => parts.push(part.to_str()?.to_owned()),
             Component::ParentDir => {
@@ -451,8 +453,9 @@ fn try_listed_since(
     origin: &str,
     members: &WorkspaceMembers,
 ) -> Result<BTreeMap<String, String>> {
-    let canonical =
-        std::fs::canonicalize(root).with_context(|| format!("resolving {}", root.display()))?;
+    let canonical = crate::tree::strip_verbatim_prefix(
+        std::fs::canonicalize(root).with_context(|| format!("resolving {}", root.display()))?,
+    );
     let cache = listing::probe_cache(&canonical);
     let runners = [Runner::Vitest, Runner::Playwright];
     let outputs: Vec<(Runner, Result<Vec<u8>>)> = std::thread::scope(|scope| {

@@ -58,6 +58,10 @@ pub struct Tools {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "PathBuf")]
     pub scripted_plugin: Option<PathBuf>,
+    /// `goodfetch-confinement-probe`, the cross-OS confinement probe binary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PathBuf")]
+    pub confinement_probe: Option<PathBuf>,
     /// `goodfetch-conformance`, whose `read` loads a result document
     /// through `goodfetch-protocol`'s reader.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -85,6 +89,8 @@ pub enum Tool {
     ScriptedEngine,
     /// `goodfetch-scripted-plugin`.
     ScriptedPlugin,
+    /// `goodfetch-confinement-probe`.
+    ConfinementProbe,
     /// `goodfetch-conformance`.
     Conformance,
     /// `goodfetch-stub-gateway`.
@@ -100,6 +106,7 @@ impl fmt::Display for Tool {
             Self::TestEnv => "test_env",
             Self::ScriptedEngine => "scripted_engine",
             Self::ScriptedPlugin => "scripted_plugin",
+            Self::ConfinementProbe => "confinement_probe",
             Self::Conformance => "conformance",
             Self::StubGateway => "stub_gateway",
         })
@@ -268,6 +275,7 @@ impl Tools {
             Tool::TestEnv => &self.test_env,
             Tool::ScriptedEngine => &self.scripted_engine,
             Tool::ScriptedPlugin => &self.scripted_plugin,
+            Tool::ConfinementProbe => &self.confinement_probe,
             Tool::Conformance => &self.conformance,
             Tool::StubGateway => &self.stub_gateway,
         };

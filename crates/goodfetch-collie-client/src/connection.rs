@@ -1218,7 +1218,6 @@ impl BlockingRuntime {
         future: impl Future<Output = Result<T, Error>> + Send + 'static,
     ) -> Result<T, Error> {
         if !self.sender.in_opener() {
-            let _runtime = self.handle.enter();
             let mut context = Context::from_waker(Waker::noop());
             return match pin!(future).poll(&mut context) {
                 Poll::Ready(answer) => answer,

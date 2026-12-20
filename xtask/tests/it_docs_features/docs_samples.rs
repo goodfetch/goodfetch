@@ -941,7 +941,9 @@ fn extract_second_run_preserves_all_mtimes_when_inputs_unchanged() {
 
     let old = std::time::SystemTime::now() - std::time::Duration::from_hours(1);
     for rel in before.keys() {
-        std::fs::File::open(out_dir.join(rel))
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(out_dir.join(rel))
             .unwrap()
             .set_times(std::fs::FileTimes::new().set_modified(old))
             .unwrap();
@@ -987,7 +989,9 @@ fn extract_selectively_updates_and_prunes_while_preserving_untouched_mtimes() {
         .clone();
 
     for rel in initial.keys() {
-        std::fs::File::open(out_dir.join(rel))
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(out_dir.join(rel))
             .unwrap()
             .set_times(std::fs::FileTimes::new().set_modified(old))
             .unwrap();

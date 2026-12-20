@@ -494,6 +494,8 @@ fn cancelled_tool_call_reports_a_non_retryable_client_cancellation() {
     test_runtime().block_on(async {
         let (client, engine) = tokio::io::duplex(64 * 1024);
         let cancel = CancellationToken::new();
+        let cancel_observed = Arc::new(tokio::sync::Notify::new());
+        let cancel_observed_rx = Arc::clone(&cancel_observed);
         let receive = async {
             let (r, mut w) = tokio::io::split(engine);
             let mut lines = BufReader::new(r).lines();
@@ -511,6 +513,7 @@ fn cancelled_tool_call_reports_a_non_retryable_client_cancellation() {
             };
             assert_eq!(notification.method, "$/cancel");
             assert_eq!(notification.params.unwrap()["id"], json!(request.id));
+            cancel_observed.notify_one();
         };
         let call = async {
             let config = EngineLinkConfig {
@@ -535,6 +538,9 @@ fn cancelled_tool_call_reports_a_non_retryable_client_cancellation() {
                     cancel.clone(),
                 )
                 .await;
+            // Wait until the engine half has read `$/cancel` before closing the
+            // link so `link.close()` cannot race ahead of flushing `$/cancel`.
+            cancel_observed_rx.notified().await;
             link.close().await;
             reply.unwrap_err()
         };

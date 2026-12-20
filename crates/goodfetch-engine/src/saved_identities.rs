@@ -1078,6 +1078,13 @@ impl IdentityStoreFile {
 
     /// Sets mode `0600` on Unix on the SQLite store and its `-wal`/`-shm`
     /// companions so no other OS user can read the encrypted store (ADR 0035).
+    #[cfg_attr(
+        not(unix),
+        expect(
+            clippy::unused_self,
+            reason = "only Unix sets file modes; other OSes keep the same call shape"
+        )
+    )]
     fn restrict_permissions(&self) {
         #[cfg(unix)]
         {

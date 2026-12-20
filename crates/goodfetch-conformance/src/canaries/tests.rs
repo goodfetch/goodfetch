@@ -8,7 +8,10 @@ use std::collections::BTreeSet;
 use goodfetch_test_support::TestEnv;
 use serde::Deserialize;
 
-use super::held_under;
+use super::{
+    ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, held_under, is_lock_metadata_file,
+    is_windows_lock_or_sharing_error, read_unlocked_ranges,
+};
 
 /// Test support's shared canary search fixture, which its Rust, TypeScript
 /// and Python searches pass too.
@@ -113,4 +116,56 @@ fn a_missing_folder_holds_none() {
         held_under(&env.folder().join("gone"), &[("token", "value")]).unwrap(),
         Vec::new()
     );
+}
+
+#[test]
+fn unlocked_range_reader_skips_locked_region_without_missing_surrounding_bytes() {
+    let mut data = vec![b'.'; 8192];
+    let before = b"before-secret-canary";
+    let after = b"after-secret-canary";
+    data[..before.len()].copy_from_slice(before);
+    data[5000..5000 + after.len()].copy_from_slice(after);
+
+    // Simulate a SQLite `-shm` byte-range lock on bytes 120..128 (`os error 33`).
+    let scanned = read_unlocked_ranges(u64::try_from(data.len()).unwrap(), |offset, buf| {
+        let start = usize::try_from(offset).unwrap();
+        let end = (start + buf.len()).min(data.len());
+        if start < 128 && end > 120 {
+            return Err(std::io::Error::from_raw_os_error(ERROR_LOCK_VIOLATION));
+        }
+        let n = end - start;
+        buf[..n].copy_from_slice(&data[start..end]);
+        Ok(n)
+    })
+    .unwrap();
+
+    assert!(scanned.windows(before.len()).any(|w| w == before));
+    assert!(scanned.windows(after.len()).any(|w| w == after));
+
+    // Whole-file locked `run.lock` yields empty bytes rather than aborting the scan.
+    let whole_locked = read_unlocked_ranges(512, |_, _| {
+        Err(std::io::Error::from_raw_os_error(ERROR_LOCK_VIOLATION))
+    })
+    .unwrap();
+    assert_eq!(whole_locked, Vec::<u8>::new());
+
+    assert!(is_windows_lock_or_sharing_error(
+        &std::io::Error::from_raw_os_error(ERROR_SHARING_VIOLATION)
+    ));
+    assert!(is_windows_lock_or_sharing_error(
+        &std::io::Error::from_raw_os_error(ERROR_LOCK_VIOLATION)
+    ));
+    assert!(!is_windows_lock_or_sharing_error(&std::io::Error::from(
+        std::io::ErrorKind::NotFound
+    )));
+
+    assert!(is_lock_metadata_file(std::path::Path::new("run.lock")));
+    assert!(is_lock_metadata_file(std::path::Path::new("lock")));
+    assert!(is_lock_metadata_file(std::path::Path::new(
+        "runs.sqlite-shm"
+    )));
+    assert!(!is_lock_metadata_file(std::path::Path::new("run.sqlite")));
+    assert!(!is_lock_metadata_file(std::path::Path::new(
+        "run.sqlite-wal"
+    )));
 }

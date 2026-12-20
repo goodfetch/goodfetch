@@ -1779,6 +1779,7 @@ fn no_sdk_manifest_registers_request_ended_or_failed_request_handler() {
 #[test]
 fn protocol_counts_for_request_through_before_request_hook() {
     let env = TestEnv::new();
+    browser_cache_in_home(&env).unwrap();
     let site = ProvingGround::start(&env, 14832).unwrap();
     let config = format!(
         "daemon.idle_timeout = 60000\n{}",

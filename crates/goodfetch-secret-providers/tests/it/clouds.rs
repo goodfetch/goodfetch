@@ -578,11 +578,27 @@ fn no_other_program_can_take_the_unreachable_services_address() {
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, env.seed()).unwrap();
     let base = unreachable_base(&proving_ground);
+    let address = base.trim_start_matches("http://");
 
-    let other = std::net::TcpListener::bind(base.trim_start_matches("http://"));
+    #[cfg(not(target_os = "macos"))]
+    let other = std::net::TcpListener::bind(address).map(|_| ());
+    // On BSD/macOS, `std::net::TcpListener::bind` sets `SO_REUSEADDR=1`, which
+    // BSD allows over the established non-listening TCP socket `Down::hold`
+    // uses; bind with `SO_REUSEADDR=0` to verify the OS-level port reservation.
+    #[cfg(target_os = "macos")]
+    let other = {
+        let addr: std::net::SocketAddr = address.parse().unwrap();
+        let socket = if addr.is_ipv4() {
+            tokio::net::TcpSocket::new_v4().unwrap()
+        } else {
+            tokio::net::TcpSocket::new_v6().unwrap()
+        };
+        socket.set_reuseaddr(false).unwrap();
+        socket.bind(addr)
+    };
 
     assert_eq!(
-        other.map(|_| ()).map_err(|error| error.kind()),
+        other.map_err(|error| error.kind()),
         Err(std::io::ErrorKind::AddrInUse)
     );
 }

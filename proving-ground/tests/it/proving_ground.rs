@@ -164,9 +164,15 @@ impl ProvingGround {
     /// environment of `variables` alone, such as the online copy's vendor
     /// secrets.
     pub(crate) fn start_with_env(arguments: &[String], variables: &[(&str, &str)]) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_goodfetch-proving-ground"))
-            .args(arguments)
-            .env_clear()
+        let mut command = Command::new(env!("CARGO_BIN_EXE_goodfetch-proving-ground"));
+        command.args(arguments).env_clear();
+        #[cfg(windows)]
+        for name in ["SystemRoot", "SYSTEMROOT", "ComSpec"] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        let mut child = command
             .envs(variables.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

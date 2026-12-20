@@ -401,11 +401,30 @@ fn no_other_program_can_take_the_down_proxy_address() {
     let proving_ground = ProvingGround::start(SEED);
     let down = proving_ground.proxy("down");
 
-    let other = clients::listen(&down);
+    #[cfg(not(target_os = "macos"))]
+    let other = clients::listen(&down).map(|_| ());
+    // On BSD/macOS, `std::net::TcpListener::bind` sets `SO_REUSEADDR=1`, which
+    // BSD allows over the established non-listening TCP socket `Down::hold`
+    // uses (see `proving-ground/src/proxy.rs`); bind with `SO_REUSEADDR=0` to
+    // verify the OS-level port reservation.
+    #[cfg(target_os = "macos")]
+    let other = {
+        let addr: std::net::SocketAddr = down.parse().expect("valid down proxy socket address");
+        let socket = socket2::Socket::new(
+            socket2::Domain::for_address(addr),
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
+        .expect("TCP socket creates");
+        socket
+            .set_reuse_address(false)
+            .expect("SO_REUSEADDR=0 applies");
+        socket.bind(&addr.into())
+    };
     let refused = clients::connection_refused(&down);
 
     assert_eq!(
-        other.map(|_| ()).map_err(|error| error.kind()),
+        other.map_err(|error| error.kind()),
         Err(std::io::ErrorKind::AddrInUse)
     );
     assert!(refused);

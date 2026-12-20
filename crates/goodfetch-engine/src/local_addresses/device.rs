@@ -116,11 +116,6 @@ impl Device {
     /// # Errors
     ///
     /// Never fails on this OS.
-    #[expect(
-        clippy::unused_self,
-        clippy::unnecessary_wraps,
-        reason = "it binds as the other OSes' `Device` does, which reads itself and can fail"
-    )]
     pub fn bind(&self, _socket: &socket2::SockRef<'_>, _address: SocketAddr) -> io::Result<()> {
         Ok(())
     }

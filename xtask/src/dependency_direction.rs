@@ -64,6 +64,7 @@ use proc_macro2::{TokenStream, TokenTree};
 use crate::check::Finding;
 use crate::foxhound_module;
 use crate::metadata::{self, Dependency, Package};
+use crate::tree;
 
 const TEST_SUPPORT: &str = "goodfetch-test-support";
 const TEST_CLIENT: &str = "goodfetch-test-client";
@@ -94,9 +95,10 @@ const PROVING_GROUND_MANIFEST: &str = "proving-ground/Cargo.toml";
 
 pub(crate) fn check(cargo: &OsStr, root: &Path) -> Result<Vec<Finding>> {
     let packages = metadata::packages(cargo, root)?;
-    let root = root
-        .canonicalize()
-        .with_context(|| format!("resolving {}", root.display()))?;
+    let root = tree::strip_verbatim_prefix(
+        root.canonicalize()
+            .with_context(|| format!("resolving {}", root.display()))?,
+    );
     let is_member = |dependency: &Dependency| is_counted_member(dependency, &packages);
     let mut findings = Vec::new();
     for package in &packages {
@@ -296,10 +298,11 @@ fn in_unit_tests_of_its_dependencies(
                 .parse()
                 .map_err(|error| anyhow::anyhow!("reading {} as Rust: {error}", path.display()))?;
             if names_any(tokens, &names) {
-                let relative = path.strip_prefix(root).unwrap_or(&path);
+                let relative =
+                    tree::strip_normalized_prefix(root, &path).unwrap_or_else(|| path.clone());
                 findings.push(Finding::new(
                     "test-adapter-in-unit-tests-of-its-dependency",
-                    relative.to_string_lossy().replace('\\', "/"),
+                    tree::slashed(&relative),
                     format!(
                         "`{name}` names the test adapter `{adapter}` under its `src/`, which depends on `{name}`: a unit test there would link two copies of `{name}`; take it in `tests/` (ADR 0125)"
                     ),
@@ -416,7 +419,8 @@ fn takes_outside_dev(package: &Package, name: &str) -> bool {
 }
 
 fn is_proving_ground(package: &Package, root: &Path) -> bool {
-    package.manifest_path == root.join(PROVING_GROUND_MANIFEST)
+    tree::normalize_path(&package.manifest_path)
+        == tree::normalize_path(&root.join(PROVING_GROUND_MANIFEST))
 }
 
 /// Whether `dependency` names a workspace member counted by dependency-direction

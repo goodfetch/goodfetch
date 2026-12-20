@@ -1,6 +1,7 @@
 //! Saved-file publication boundary tests for Attached `checkpoint.save_as`
 //! and `trace.save_as` (#4917, ADR 0116, ADR 0140).
 
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 
 use goodfetch_counted_work::Row;
@@ -9,6 +10,7 @@ use goodfetch_protocol::catalog::{
 };
 use goodfetch_protocol::run::RunId;
 use goodfetch_test_support::TestEnv;
+#[cfg(unix)]
 use rstest::rstest;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -20,6 +22,7 @@ use crate::call_error::CallError;
 use crate::composition::{CallContext, Contribution, Handler};
 use crate::engine::Engine;
 use crate::metrics::Metrics;
+#[cfg(unix)]
 use crate::run_files::{SaveError, Saving};
 
 const RECORD_TRACE: Operation = Operation {

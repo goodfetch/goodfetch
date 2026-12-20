@@ -73,12 +73,12 @@ fn start_exposed_daemon(env: &TestEnv) -> ExposedFixture {
     let [cert_file, key_file] = cert.write_to(env.folder());
     env.user_configuration(&format!(
         "daemon.address = \"{ANY_PORT}\"\n\
-         daemon.tls.cert_file = \"{}\"\n\
-         daemon.tls.key_file = \"{}\"\n\
+         daemon.tls.cert_file = {}\n\
+         daemon.tls.key_file = {}\n\
          daemon.program_tokens = [\"env:GF_J125_PROGRAM_TOKEN\"]\n\
          daemon.setup_token = \"env:GF_J125_SETUP_TOKEN\"\n",
-        cert_file.display(),
-        key_file.display(),
+        toml::Value::String(cert_file.display().to_string()),
+        toml::Value::String(key_file.display().to_string()),
     ));
     let mut daemon = Foreground::start(
         env,

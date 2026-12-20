@@ -1768,7 +1768,8 @@ fn python_docstring_keeps_every_line_of_a_marked_entry_description() {
     codegen(&workspace);
 
     let operations = workspace
-        .read_text("sdks/python/collie-client/src/goodfetch_collie_client/generated/operations.py");
+        .read_text("sdks/python/collie-client/src/goodfetch_collie_client/generated/operations.py")
+        .replace("\r\n", "\n");
     assert!(
         operations
             .contains("\"\"\"Repeats a text\n        back to the caller.\n\n        Experimental"),
@@ -1797,8 +1798,9 @@ fn python_enum_field_defaults_to_its_member() {
 
     codegen(&workspace);
 
-    let models =
-        workspace.read_text("sdks/python/foxhound/src/goodfetch_foxhound/generated/models.py");
+    let models = workspace
+        .read_text("sdks/python/foxhound/src/goodfetch_foxhound/generated/models.py")
+        .replace("\r\n", "\n");
     assert!(
         models.contains("    follow: SampleFollow | None = SampleFollow.scope\n"),
         "{models}"

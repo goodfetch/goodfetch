@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use goodfetch_bench::adapter::{AdapterTrialOutput, AdapterTrialSpec};
-use goodfetch_bench::chrome::{CHROME_BIN_ENV, resolve_pinned_chrome_cache_and_executable};
+use goodfetch_bench::chrome::{
+    CHROME_BIN_ENV, CanonicalChrome, inject_canonical_chrome_env,
+    inject_expected_chrome_version_spec, resolve_canonical_chrome,
+};
 use goodfetch_bench::compare::collie::{
     COLLIE_ACTION_TIMEOUT_MS, COLLIE_GUARD_OFF_ARM, COLLIE_GUARD_ON_ARM, COLLIE_SCENARIO_NAME,
     CollieGuardMode, collie_actionability_tasks, collie_smoke_actionability_tasks,
@@ -226,6 +229,27 @@ fn collie_smoke_spec(
     }
 }
 
+fn resolve_staged_canonical_chrome(isolated_browsers_path: &Path) -> CanonicalChrome {
+    resolve_canonical_chrome(Some(isolated_browsers_path), None)
+        .expect("staged isolated browser cache must resolve canonical Chrome")
+}
+
+fn apply_staged_chrome_env_and_spec(
+    cmd: &mut std::process::Command,
+    spec: &mut AdapterTrialSpec,
+    isolated_browsers_path: &Path,
+) {
+    let chrome = resolve_staged_canonical_chrome(isolated_browsers_path);
+    inject_expected_chrome_version_spec(&mut spec.extra, &chrome);
+    let mut env = BTreeMap::new();
+    env.insert(
+        "GOODFETCH_BROWSERS_PATH".to_owned(),
+        isolated_browsers_path.to_string_lossy().into_owned(),
+    );
+    inject_canonical_chrome_env(&mut env, &chrome);
+    cmd.envs(&env);
+}
+
 fn run_collie_smoke_mode(
     pg: &ProvingGroundHandle,
     browsers_path: &Path,
@@ -237,19 +261,18 @@ fn run_collie_smoke_mode(
     let tmp = TempDir::new().expect("temp dir");
     let spec_path = tmp.path().join("spec.json");
     let out_path = tmp.path().join("out.json");
-    let spec = collie_smoke_spec(pg, expected_pages, plan_json.clone(), mode);
+    let mut spec = collie_smoke_spec(pg, expected_pages, plan_json.clone(), mode);
+    let mut cmd = std::process::Command::new(bench_bin());
+    cmd.args([
+        "__competitor-collie",
+        "--spec",
+        spec_path.to_str().expect("utf-8"),
+        "--out",
+        out_path.to_str().expect("utf-8"),
+    ]);
+    apply_staged_chrome_env_and_spec(&mut cmd, &mut spec, browsers_path);
     std::fs::write(&spec_path, serde_json::to_vec_pretty(&spec).expect("spec")).expect("write");
-    let output = std::process::Command::new(bench_bin())
-        .args([
-            "__competitor-collie",
-            "--spec",
-            spec_path.to_str().expect("utf-8"),
-            "--out",
-            out_path.to_str().expect("utf-8"),
-        ])
-        .env("GOODFETCH_BROWSERS_PATH", browsers_path)
-        .output()
-        .expect("spawn __competitor-collie");
+    let output = cmd.output().expect("spawn __competitor-collie");
     assert!(
         output.status.success(),
         "__competitor-collie ({mode:?}) failed: stderr={}",
@@ -259,9 +282,7 @@ fn run_collie_smoke_mode(
 }
 
 fn resolve_staged_chrome_bin(isolated_browsers_path: &Path) -> PathBuf {
-    resolve_pinned_chrome_cache_and_executable(Some(isolated_browsers_path), None, &[])
-        .map(|(_, exe)| exe)
-        .expect("staged isolated browser cache must contain pinned Chrome for Testing executable")
+    resolve_staged_canonical_chrome(isolated_browsers_path).executable
 }
 
 fn run_playwright_smoke_mode(
@@ -471,18 +492,17 @@ fn verify_live_collie_actionability_26_default_proxy(
     spec.compile_axis = CompileAxis::Peak;
     spec.guarantee_axis = GuaranteeAxis::Default;
     "peak-default".clone_into(&mut spec.profile_name);
+    let mut cmd = std::process::Command::new(bench_bin());
+    cmd.args([
+        "__competitor-collie",
+        "--spec",
+        spec_path.to_str().expect("utf-8"),
+        "--out",
+        out_path.to_str().expect("utf-8"),
+    ]);
+    apply_staged_chrome_env_and_spec(&mut cmd, &mut spec, isolated_browsers_path);
     std::fs::write(&spec_path, serde_json::to_vec_pretty(&spec).expect("spec")).expect("write");
-    let output = std::process::Command::new(bench_bin())
-        .args([
-            "__competitor-collie",
-            "--spec",
-            spec_path.to_str().expect("utf-8"),
-            "--out",
-            out_path.to_str().expect("utf-8"),
-        ])
-        .env("GOODFETCH_BROWSERS_PATH", isolated_browsers_path)
-        .output()
-        .expect("spawn __competitor-collie");
+    let output = cmd.output().expect("spawn __competitor-collie");
     assert!(
         output.status.success(),
         "__competitor-collie (peak-default, actionability/26) failed: stderr={}",

@@ -388,7 +388,9 @@ fi
 commit=$(git rev-parse --verify "$ref^{commit}")
 if [[ ${GOODFETCH_GATE_SCRIPTS_OF:-} != "$commit" ]]; then
   scripts=$(mktemp -d)
-  git archive "$commit" ci | tar -x -C "$scripts"
+  git archive "$commit" ci >"$scripts/ci.tar"
+  tar -x -f "$scripts/ci.tar" -C "$scripts"
+  rm -f "$scripts/ci.tar"
   reexec_args=()
   if [[ $fuzz_stage != all ]]; then
     reexec_args+=(--stage "$fuzz_stage")
@@ -1026,6 +1028,7 @@ wait_for_pool_slot() {
           wait "$pid" 2>/dev/null || rc=$?
           record_fuzz_worker_exit "$pid" "$rc"
           finished_pid=$pid
+          break
         fi
       done
     fi
@@ -1109,7 +1112,7 @@ for ((i = 0; i < count; i++)); do
   before=$parsed_before
   status=$parsed_status
   artifact=$(find "$night/artifacts/$key" -type f \( -name 'crash-*' -o -name 'leak-*' \
-    -o -name 'timeout-*' -o -name 'oom-*' \) 2>/dev/null | sort | head -n 1)
+    -o -name 'timeout-*' -o -name 'oom-*' \) 2>/dev/null | sort | awk 'NR == 1 { first = $0 } END { if (first != "") print first }')
   if [[ -n $artifact ]]; then
     crashed+=("$i:$artifact")
   elif ((status != 0)); then

@@ -57,18 +57,20 @@ pub(crate) enum Tool {
     TestEnv,
     ScriptedEngine,
     ScriptedPlugin,
+    ConfinementProbe,
     Conformance,
     StubGateway,
 }
 
 impl Tool {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Collie,
         Self::Foxhound,
         Self::ProvingGround,
         Self::TestEnv,
         Self::ScriptedEngine,
         Self::ScriptedPlugin,
+        Self::ConfinementProbe,
         Self::Conformance,
         Self::StubGateway,
     ];
@@ -82,6 +84,7 @@ impl Tool {
             Self::TestEnv => "goodfetch-test-env",
             Self::ScriptedEngine => "goodfetch-scripted-engine",
             Self::ScriptedPlugin => "goodfetch-scripted-plugin",
+            Self::ConfinementProbe => "goodfetch-confinement-probe",
             Self::Conformance => "goodfetch-conformance",
             Self::StubGateway => "goodfetch-stub-gateway",
         }

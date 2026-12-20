@@ -911,7 +911,9 @@ fn save(root: &Path, runners: &Runners<'_>, folder: &Path) -> Result<PathBuf> {
 }
 
 fn canonical(path: &Path) -> Result<PathBuf> {
-    std::fs::canonicalize(path).with_context(|| format!("resolving {}", path.display()))
+    std::fs::canonicalize(path)
+        .map(crate::tree::strip_verbatim_prefix)
+        .with_context(|| format!("resolving {}", path.display()))
 }
 
 /// `xtask stress`'s commands.

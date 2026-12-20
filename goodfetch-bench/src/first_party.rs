@@ -357,7 +357,11 @@ pub fn foxhound_settings_for_scenario(
 
     let mut settings_obj = serde_json::Map::new();
     settings_obj.insert("network".to_owned(), json!({ "resolve": resolve_map }));
-    settings_obj.insert("egress".to_owned(), json!({ "private_ranges": hosts }));
+    settings_obj.insert(
+        "egress".to_owned(),
+        json!({ "private_ranges": hosts, "offline": true }),
+    );
+    settings_obj.insert("browser_cache".to_owned(), json!({ "read_only": true }));
     settings_obj.insert(
         "fetch".to_owned(),
         json!({
@@ -3131,26 +3135,7 @@ fn execute_collie_inner(spec: &AdapterTrialSpec) -> Result<AdapterTrialOutput, M
 const COLLIE_EXTRACTION_RUN_ID: &str = "collie-extraction";
 
 fn build_collie_extraction_settings(ablation_row: CollieRow, site_ip: &str, host: &str) -> Value {
-    let resolved = ablation_row.resolved_settings();
-    let mut resolve = serde_json::Map::new();
-    resolve.insert(host.to_owned(), json!([site_ip]));
-    let mut settings = json!({
-        "network": { "resolve": resolve },
-        "egress": { "private_ranges": [host] },
-        "filter_lists": resolved["filter_lists"],
-        "consent": { "handling": resolved["consent.handling"] },
-        "live_view": { "hiding": resolved["live_view.hiding"] },
-        "security": {
-            "raw_cdp_egress_proxy": resolved["security.raw_cdp_egress_proxy"],
-        },
-        "action": {
-            "force": resolved["action.force"],
-        },
-    });
-    if !resolved["session.page_check"].is_null() {
-        settings["session"] = json!({ "page_check": resolved["session.page_check"] });
-    }
-    settings
+    ablation_row.run_settings_for_hosts([(host, site_ip)])
 }
 
 fn collie_extraction_urls(

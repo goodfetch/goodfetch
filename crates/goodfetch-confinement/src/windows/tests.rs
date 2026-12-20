@@ -293,7 +293,7 @@ fn win32_is_the_only_windows_module_that_opts_into_unsafe() {
                 path.strip_prefix(&root)
                     .unwrap()
                     .to_string_lossy()
-                    .into_owned(),
+                    .replace('\\', "/"),
             );
         }
     };

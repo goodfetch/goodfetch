@@ -31,8 +31,8 @@ use goodfetch_protocol::plugin::net::NetFetchBody;
 use goodfetch_protocol::result_document::Outcome;
 use goodfetch_test_client::HomeLayout;
 use goodfetch_test_support::{
-    Canaries, ProvingGround, ReceivedRequests, SecretKind, TestEnv, Tool,
-    browser_cache_with_lightpanda, tools,
+    BrowserCacheError, Canaries, ProvingGround, ReceivedRequests, SecretKind, TestEnv, Tool,
+    browser_cache, browser_cache_with_lightpanda, tools,
 };
 use serde_json::{Value, json};
 
@@ -1746,13 +1746,24 @@ fn forced_non_http_tiers_never_call_fetch_backend() {
         None,
     );
 
-    let cache = browser_cache_with_lightpanda(&env)
-        .expect("Playwright's Chrome for Testing and the tests' Lightpanda are installed");
+    let (cache, has_lightpanda) = match browser_cache_with_lightpanda(&env) {
+        Ok(cache) => (cache, true),
+        Err(BrowserCacheError::NoBuild) => (
+            browser_cache(&env).expect("Playwright's Chrome for Testing is installed"),
+            false,
+        ),
+        Err(other) => {
+            panic!(
+                "Playwright's Chrome for Testing and the tests' Lightpanda are installed: {other}"
+            )
+        }
+    };
     let mut engine = engine_on(&env, &cache);
 
-    for (run_id, fetch_settings) in [
+    for (run_id, is_light_browser, fetch_settings) in [
         (
             "forced-light-browser-no-backend",
+            true,
             json!({
                 "tier": "light_browser",
                 "light_browser": true,
@@ -1761,12 +1772,46 @@ fn forced_non_http_tiers_never_call_fetch_backend() {
         ),
         (
             "forced-browser-fetch-no-backend",
+            false,
             json!({
                 "tier": "browser_fetch",
                 "backend": "non-http-sentinel",
             }),
         ),
     ] {
+        if is_light_browser && !has_lightpanda {
+            let reply = engine.call(
+                "start-unbuilt-light-browser",
+                "crawl.start",
+                &json!({
+                    "run_id": run_id,
+                    "labels": { "catalog": {} },
+                    "seeds": [{ "url": page_url, "label": "catalog" }],
+                    "settings": settings(
+                        &proving_ground,
+                        &json!({
+                            "fetch": fetch_settings,
+                            "site_preferences": { "respect_robots_txt": false },
+                        }),
+                    ),
+                }),
+                &mut |_| None,
+            );
+            assert_eq!(
+                (
+                    &reply["error"]["data"]["code"],
+                    &reply["error"]["data"]["kind"],
+                ),
+                (&json!("capability_unavailable"), &json!("light_browser")),
+                "{run_id}: {reply}"
+            );
+            assert_eq!(
+                plugin_calls(&env, run_id),
+                Vec::<Value>::new(),
+                "{run_id}: refused light_browser start must never invoke fetch.backend"
+            );
+            continue;
+        }
         let mut request_headers = Value::Null;
         let finished = crawl_declaring(
             &mut engine,

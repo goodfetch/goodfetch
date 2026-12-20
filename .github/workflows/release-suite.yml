@@ -827,15 +827,16 @@ jobs:
         if: always()
         run: ci/egress/egress.sh check
 
-  windows-x64:
-    name: windows-x64
+  # The Windows x64 build stage: compiles tests, tools, and both Products' `ci`
+  # executables on a Dev Drive, measures sizes, and hands off the compiled
+  # archive and executables to `windows-x64` so cold-cache builds finish inside
+  # GitHub Actions' 360-minute job cap and persist the warm Rust cache (#412).
+  windows-x64-build:
+    name: windows-x64 build
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.cells), 'windows-x64')
     runs-on: windows-2025
-    # The hard cap that stops a hang (ADR 0061, amended 2026-10-23): hosted
-    # runners need cold-cache headroom past 90 minutes for this cell's steps
-    # (TESTING.md, Time budgets).
-    timeout-minutes: 300
+    timeout-minutes: 360
     permissions:
       contents: read
     defaults:
@@ -928,6 +929,196 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GOODFETCH_SIZE_MODE: ${{ github.event_name == 'merge_group' && 'increase' || 'estimate' }}
         run: ci/release/cell.sh size
+      - name: Pack the build handoff for windows-x64
+        run: |
+          entries=(
+            target/release-suite/tests.tar.zst
+            target/release-suite/test-tools.json
+            target/release-suite/rss-tools.json
+            target/release-suite/quarantine.json
+          )
+          handoff_bins=()
+          while IFS= read -r abs_path; do
+            abs_path=${abs_path%$'\r'}
+            [[ -n "$abs_path" ]] || continue
+            norm="${abs_path//\\//}"
+            if [[ "$norm" != */target/* ]]; then
+              echo "error: manifest path $abs_path has no /target/ segment" >&2
+              exit 1
+            fi
+            rel_path="target/${norm#*/target/}"
+            if [[ ! -f "$rel_path" ]]; then
+              echo "error: manifest executable missing: $rel_path" >&2
+              exit 1
+            fi
+            handoff_bins+=("$rel_path")
+          done < <(
+            jq -r '.[]' target/release-suite/test-tools.json target/release-suite/rss-tools.json \
+              | tr -d '\r' | sort -u
+          )
+          # Pack every compiled top-level executable in target/$TARGET/ci-test/
+          # (e.g. xtask, goodfetch-bench, bench_tree_fixture, plugin/probe bins)
+          # so compile-time env!("CARGO_BIN_EXE_*") resolves in Stage 2 (#412).
+          for bin_path in "target/$TARGET/ci-test/"*.exe; do
+            [[ -f "$bin_path" ]] || continue
+            handoff_bins+=("$bin_path")
+          done
+          packed_bins=0
+          while IFS= read -r rel_path; do
+            [[ -n "$rel_path" ]] || continue
+            entries+=("$rel_path")
+            packed_bins=$((packed_bins + 1))
+          done < <(printf '%s\n' "${handoff_bins[@]}" | LC_ALL=C sort -u)
+          echo "Packing $packed_bins unique binary artifact(s) into windows-x64 handoff"
+          if [[ -d target/tests/trybuild ]]; then
+            rm -rf target/tests/trybuild/target/debug/incremental
+            entries+=(target/tests/trybuild)
+          fi
+          tar -cf target/release-suite/windows-x64-handoff.tar "${entries[@]}"
+          ls -lh target/release-suite/windows-x64-handoff.tar
+      - name: Scan the job's outputs for secrets before they upload
+        id: leaks
+        if: always()
+        shell: bash
+        run: ci/leaks.sh target/release-suite/
+      - name: Upload the windows-x64 build handoff
+        if: success() && steps.leaks.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: windows-x64-handoff
+          path: target/release-suite/windows-x64-handoff.tar
+          retention-days: 1
+          compression-level: 0
+      - name: Save the size report keyed by the tested tree
+        if: always() && steps.size.outputs.save == 'true' && steps.size.outcome == 'success' && steps.leaks.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: size-report-${{ steps.size.outputs.tree }}-x86_64-pc-windows-msvc
+          path: target/release-suite/size-report-*.json
+          retention-days: 90
+      - name: Remove transient release-suite outputs before rust-cache saves
+        if: always()
+        run: rm -rf target/release-suite
+
+  # The Windows x64 test stage, running against the archive and executables
+  # built by `windows-x64-build` under ADR 0043's firewall deny (#412).
+  windows-x64:
+    name: windows-x64
+    needs: [plan, windows-x64-build]
+    if: contains(fromJSON(needs.plan.outputs.cells), 'windows-x64')
+    runs-on: windows-2025
+    timeout-minutes: 300
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      CELL: windows-x64
+      TARGET: x86_64-pc-windows-msvc
+      SHARD: 1/1
+      # Keep Cargo profile env identical to `windows-x64-build` so
+      # `Swatinem/rust-cache` restores the exact warm key for `cargo test --doc`.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_CI_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_CI_DEBUG: "0"
+      CARGO_PROFILE_CI_SPLIT_DEBUGINFO: "off"
+      CARGO_PROFILE_CI_TEST_DEBUG: "0"
+    steps:
+      # The runner's Git converts LF to CRLF on checkout, which the build
+      # scripts and tests that read a file's bytes do not expect: the tree
+      # keeps the bytes Linux and macOS check out (ADR 0067).
+      - name: Keep LF line endings on checkout
+        run: git config --global core.autocrlf false
+      - name: Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+          fetch-depth: 0
+      # Reclaim disk headroom on `windows-2025` by pruning large preinstalled
+      # SDKs/caches that the Windows Release cell never uses (matching Linux's
+      # `ci/host/free-disk.sh`), preventing ENOSPC during tests (#4387).
+      - name: Free the runner's disk
+        shell: pwsh
+        run: |
+          Write-Output "Before:"
+          Get-PSDrive -PSProvider FileSystem | Select-Object Name, @{N='UsedGB';E={[math]::Round($_.Used/1GB,1)}}, @{N='FreeGB';E={[math]::Round($_.Free/1GB,1)}}
+          $tools = if ($env:AGENT_TOOLSDIRECTORY) { $env:AGENT_TOOLSDIRECTORY } else { 'C:\hostedtoolcache\windows' }
+          $unused = @(
+            'C:\Android',
+            'C:\ghcup',
+            'C:\cabal',
+            'C:\Program Files\dotnet',
+            'C:\Strawberry',
+            'C:\Program Files\R',
+            'C:\selenium',
+            'C:\Program Files\Microsoft SDKs\Azure',
+            'C:\Program Files (x86)\Microsoft SDKs\Azure',
+            (Join-Path $tools 'CodeQL'),
+            (Join-Path $tools 'Boost'),
+            (Join-Path $tools 'go'),
+            (Join-Path $tools 'PyPy'),
+            (Join-Path $tools 'Ruby')
+          )
+          foreach ($path in $unused) {
+            if (Test-Path -LiteralPath $path) {
+              Write-Output "Removing $path"
+              Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+          Get-ChildItem -Path 'C:\' -Filter 'rtools*' -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+            Write-Output "Removing $($_.FullName)"
+            Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+          }
+          Write-Output "After:"
+          Get-PSDrive -PSProvider FileSystem | Select-Object Name, @{N='UsedGB';E={[math]::Round($_.Used/1GB,1)}}, @{N='FreeGB';E={[math]::Round($_.Free/1GB,1)}}
+      - name: Install the toolchains, tools and runtimes
+        uses: ./.github/actions/host-tools
+        with:
+          target: x86_64-pc-windows-msvc
+          runtimes: release-other
+      - name: Restore the build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-suite-windows-x64
+          save-if: false
+          cache-targets: false
+          cache-directories: ${{ env.DEV_DRIVE }}/target
+      - name: Download the windows-x64 build handoff
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-x64-handoff
+          path: target/windows-x64-handoff
+      - name: Unpack the build handoff from windows-x64-build
+        run: |
+          rm -f target/release-suite/*.inputs.json
+          tar -xf target/windows-x64-handoff/windows-x64-handoff.tar
+          rm -rf target/windows-x64-handoff
+          rm -f target/release-suite/*.inputs.json
+          if [[ ! -f "target/$TARGET/ci-test/xtask.exe" ]]; then
+            echo "error: missing target/$TARGET/ci-test/xtask.exe after unpack" >&2
+            exit 1
+          fi
+          root=$(cygpath -w "$(pwd -P)")
+          for manifest in target/release-suite/test-tools.json target/release-suite/rss-tools.json; do
+            if [[ ! -f "$manifest" ]]; then
+              echo "error: missing $manifest after unpack" >&2
+              exit 1
+            fi
+            tmp="$manifest.tmp"
+            jq --arg root "$root" \
+              'with_entries(.value |= (gsub("\\\\"; "/") | sub("^.*/target/"; ($root | gsub("\\\\"; "/")) + "/target/") | gsub("/"; "\\")))' \
+              "$manifest" >"$tmp"
+            mv "$tmp" "$manifest"
+            while IFS= read -r exe; do
+              exe=${exe%$'\r'}
+              if [[ ! -f "$exe" ]]; then
+                echo "error: missing tool from $manifest: $exe" >&2
+                exit 1
+              fi
+            done < <(jq -r '.[]' "$manifest")
+          done
       - name: Set up the OS services the tests use
         run: ci/os-services.sh setup
       - name: Deny outbound traffic
@@ -965,7 +1156,7 @@ jobs:
         id: leaks
         if: always()
         shell: bash
-        run: ci/leaks.sh target/junit/ target/release-suite/
+        run: ci/leaks.sh target/junit/
       - name: Upload the JUnit files
         if: always() && steps.leaks.outcome == 'success'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -973,20 +1164,14 @@ jobs:
           name: junit-release-dispatch-windows-x64-1
           path: target/junit/
           if-no-files-found: ignore
-      - name: Save the size report keyed by the tested tree
-        if: always() && steps.size.outputs.save == 'true' && steps.size.outcome == 'success' && steps.leaks.outcome == 'success'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: size-report-${{ steps.size.outputs.tree }}-x86_64-pc-windows-msvc
-          path: target/release-suite/size-report-*.json
-          retention-days: 90
 
   # The macOS cells, on `main` only (ADR 0108), on explicit labels of one OS
   # release, so an OS change is a visible commit (#3383).
   # The arm64 macOS build stage: compiles tests, tools, and both Products' `ci`
-  # executables on Apple Silicon, measures sizes, and hands off the compiled
-  # archive and executables to `macos-arm64` so cold-cache builds finish inside
-  # GitHub Actions' 360-minute job cap and persist the warm Rust cache (#412).
+  # executables on Apple Silicon, runs Rust doctests while compiled workspace
+  # `.rlib`s are on disk, measures sizes, and hands off the compiled archive and
+  # executables to `macos-arm64` so cold-cache builds finish inside GitHub
+  # Actions' 360-minute job cap and persist the warm Rust cache (#412).
   macos-arm64-build:
     name: macos-arm64 build
     needs: plan
@@ -1088,6 +1273,10 @@ jobs:
           cache-on-failure: true
       - name: Build the tests and both executables once
         run: ci/release/cell.sh build
+      - name: Set up the OS services the tests use
+        run: ci/os-services.sh setup
+      - name: "Test: Rust doctests"
+        run: ci/release/cell.sh doctests
       - name: Measure both Products' sizes
         id: size
         env:
@@ -1105,10 +1294,13 @@ jobs:
             target/release-suite/quarantine.json
           )
           # Pack every executable referenced by test-tools.json and rss-tools.json
-          # (`ci-test` tools and `ci` binaries for `rss`) as workspace-relative
-          # paths so none is missing when `macos-arm64` unpacks the tarball.
+          # (`ci-test` tools and `ci` binaries for `rss`) PLUS every compiled
+          # top-level executable directly inside target/$TARGET/ci-test/ (e.g.
+          # xtask, goodfetch-bench, bench_tree_fixture, plugin/probe bins) so
+          # compile-time env!("CARGO_BIN_EXE_*") resolves in Stage 2.
           # Intentionally omit `*.inputs.json` because the downstream job checks
           # out the same commit on a fresh VM with newer file/directory mtimes.
+          handoff_bins=()
           while IFS= read -r abs_path; do
             [[ -n "$abs_path" ]] || continue
             rel_path="${abs_path#"$pwd_logical/"}"
@@ -1123,11 +1315,22 @@ jobs:
               echo "error: manifest executable missing: $rel_path" >&2
               exit 1
             fi
-            entries+=("$rel_path")
+            handoff_bins+=("$rel_path")
           done < <(
             jq -r '.[]' target/release-suite/test-tools.json target/release-suite/rss-tools.json \
               | sort -u
           )
+          for bin_path in "target/$TARGET/ci-test/"*; do
+            [[ -f "$bin_path" && ! -L "$bin_path" && -x "$bin_path" ]] || continue
+            handoff_bins+=("$bin_path")
+          done
+          packed_bins=0
+          while IFS= read -r rel_path; do
+            [[ -n "$rel_path" ]] || continue
+            entries+=("$rel_path")
+            packed_bins=$((packed_bins + 1))
+          done < <(printf '%s\n' "${handoff_bins[@]}" | LC_ALL=C sort -u)
+          echo "Packing $packed_bins unique binary artifact(s) into macos-arm64 handoff"
           if [[ -d target/tests/trybuild ]]; then
             rm -rf target/tests/trybuild/target/debug/incremental
             entries+=(target/tests/trybuild)
@@ -1163,17 +1366,20 @@ jobs:
       github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
       && contains(fromJSON(needs.plan.outputs.cells), 'macos-arm64')
     runs-on: macos-15
-    timeout-minutes: 240
+    timeout-minutes: 300
     permissions:
       contents: read
     env:
       CELL: macos-arm64
       TARGET: aarch64-apple-darwin
       SHARD: 1/1
+      # Doctests already ran in `macos-arm64-build` while compiled workspace
+      # `.rlib`s were on disk (#412).
+      GOODFETCH_SKIP_DOCTESTS: "1"
       # `macos-15` confirmed a live GUI session and unlocked login keychain in
       # run 50356541560 (#3373), so `GOODFETCH_TEST_NO_GUI_SESSION` is unset.
       # Keep Cargo profile env identical to `macos-arm64-build` so
-      # `Swatinem/rust-cache` restores the exact warm key for `cargo test --doc`.
+      # `Swatinem/rust-cache` restores the exact warm key.
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_CI_CODEGEN_UNITS: "16"
       CARGO_PROFILE_CI_DEBUG: "0"
@@ -1185,6 +1391,7 @@ jobs:
         with:
           ref: ${{ needs.plan.outputs.commit }}
           persist-credentials: false
+          fetch-depth: 0
       # Reclaim disk headroom on `macos-15` by pruning large preinstalled SDKs
       # and inactive Xcode bundles that the macOS Release cells never use
       # (matching Linux's `ci/host/free-disk.sh` and `windows-x64`), preventing
@@ -1260,8 +1467,14 @@ jobs:
           path: target/macos-arm64-handoff
       - name: Unpack the build handoff from macos-arm64-build
         run: |
+          rm -f target/release-suite/*.inputs.json
           tar -xf target/macos-arm64-handoff/macos-arm64-handoff.tar
           rm -rf target/macos-arm64-handoff
+          rm -f target/release-suite/*.inputs.json
+          if [[ ! -x "target/$TARGET/ci-test/xtask" ]]; then
+            echo "error: missing or non-executable target/$TARGET/ci-test/xtask after unpack" >&2
+            exit 1
+          fi
           root=$(pwd -P)
           for manifest in target/release-suite/test-tools.json target/release-suite/rss-tools.json; do
             if [[ ! -f "$manifest" ]]; then
@@ -1316,12 +1529,14 @@ jobs:
           path: target/junit/
           if-no-files-found: ignore
 
-  # The x86-64 macOS build stage: compiles tests, tools, and both Products' `ci`
-  # executables natively on Intel, measures sizes, and hands off the compiled
-  # archive and executables to `macos-x64` so cold-cache builds finish inside
-  # GitHub Actions' 360-minute job cap and persist the warm Rust cache (#412).
-  macos-x64-build:
-    name: macos-x64 build
+  # The x86-64 macOS parallel build stages: `macos-x64-build-tests` compiles
+  # `tests.tar.zst`, `ci-test` tools, and the `trybuild` cache and runs Rust
+  # doctests while compiled workspace `.rlib`s are on disk, while
+  # `macos-x64-build-bins` compiles and sizes both Products' `ci` executables
+  # in parallel on Intel so cold-cache builds stay well inside GitHub Actions'
+  # 360-minute job cap and persist their warm Rust caches (#412).
+  macos-x64-build-tests:
+    name: macos-x64 build tests
     needs: plan
     if: >-
       github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
@@ -1417,29 +1632,183 @@ jobs:
           shared-key: release-suite-macos-x64
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
-      - name: Build the tests and both executables once
-        run: ci/release/cell.sh build
-      - name: Measure both Products' sizes
-        id: size
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GOODFETCH_SIZE_MODE: ${{ github.event_name == 'merge_group' && 'increase' || 'estimate' }}
-        run: ci/release/cell.sh size
-      - name: Pack the build handoff for macos-x64
+      - name: Build the tests and test tools once
+        run: ci/release/cell.sh build-tests
+      - name: Set up the OS services the tests use
+        run: ci/os-services.sh setup
+      - name: "Test: Rust doctests"
+        run: ci/release/cell.sh doctests
+      - name: Pack the test build handoff for macos-x64
         run: |
           pwd_logical=$(pwd)
           pwd_physical=$(pwd -P)
           entries=(
             target/release-suite/tests.tar.zst
             target/release-suite/test-tools.json
-            target/release-suite/rss-tools.json
             target/release-suite/quarantine.json
           )
-          # Pack every executable referenced by test-tools.json and rss-tools.json
-          # (`ci-test` tools and `ci` binaries for `rss`) as workspace-relative
-          # paths so none is missing when `macos-x64` unpacks the tarball.
-          # Intentionally omit `*.inputs.json` because the downstream job checks
-          # out the same commit on a fresh VM with newer file/directory mtimes.
+          # Pack every executable referenced by test-tools.json (`ci-test`
+          # tools) PLUS every compiled top-level executable directly inside
+          # target/$TARGET/ci-test/ (e.g. xtask, goodfetch-bench,
+          # bench_tree_fixture, plugin/probe bins) so compile-time
+          # env!("CARGO_BIN_EXE_*") resolves in Stage 2. Intentionally omit
+          # `*.inputs.json` because the downstream job checks out on a fresh VM.
+          handoff_bins=()
+          while IFS= read -r abs_path; do
+            [[ -n "$abs_path" ]] || continue
+            rel_path="${abs_path#"$pwd_logical/"}"
+            if [[ "$rel_path" == "$abs_path" ]]; then
+              rel_path="${abs_path#"$pwd_physical/"}"
+            fi
+            if [[ "$rel_path" == "$abs_path" ]]; then
+              echo "error: manifest path $abs_path is outside workspace $pwd_physical" >&2
+              exit 1
+            fi
+            if [[ ! -f "$rel_path" ]]; then
+              echo "error: manifest executable missing: $rel_path" >&2
+              exit 1
+            fi
+            handoff_bins+=("$rel_path")
+          done < <(
+            jq -r '.[]' target/release-suite/test-tools.json | sort -u
+          )
+          for bin_path in "target/$TARGET/ci-test/"*; do
+            [[ -f "$bin_path" && ! -L "$bin_path" && -x "$bin_path" ]] || continue
+            handoff_bins+=("$bin_path")
+          done
+          packed_bins=0
+          while IFS= read -r rel_path; do
+            [[ -n "$rel_path" ]] || continue
+            entries+=("$rel_path")
+            packed_bins=$((packed_bins + 1))
+          done < <(printf '%s\n' "${handoff_bins[@]}" | LC_ALL=C sort -u)
+          echo "Packing $packed_bins unique binary artifact(s) into macos-x64 tests handoff"
+          if [[ -d target/tests/trybuild ]]; then
+            rm -rf target/tests/trybuild/target/debug/incremental
+            entries+=(target/tests/trybuild)
+          fi
+          COPYFILE_DISABLE=1 tar -cf target/release-suite/macos-x64-tests-handoff.tar "${entries[@]}"
+          ls -lh target/release-suite/macos-x64-tests-handoff.tar
+      - name: Scan the job's outputs for secrets before they upload
+        id: leaks
+        if: always()
+        run: ci/leaks.sh target/release-suite/
+      - name: Upload the macos-x64 test build handoff
+        if: success() && steps.leaks.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: macos-x64-tests-handoff
+          path: target/release-suite/macos-x64-tests-handoff.tar
+          retention-days: 1
+          compression-level: 0
+
+  macos-x64-build-bins:
+    name: macos-x64 build bins
+    needs: plan
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+      && contains(fromJSON(needs.plan.outputs.cells), 'macos-x64')
+    runs-on: macos-15-intel
+    timeout-minutes: 360
+    permissions:
+      contents: read
+    env:
+      CELL: macos-x64
+      TARGET: x86_64-apple-darwin
+      SHARD: 1/1
+      GOODFETCH_FETCH_CLAUDE_CODE: "no"
+      GOODFETCH_FETCH_LOCAL_MODELS: "no"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_CI_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_CI_DEBUG: "0"
+      CARGO_PROFILE_CI_SPLIT_DEBUGINFO: "off"
+      CARGO_PROFILE_CI_TEST_DEBUG: "0"
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+      - name: Free the runner's disk
+        run: |
+          echo "Before:"
+          df -h /
+          active_dev=$(xcode-select -p 2>/dev/null || true)
+          active_app=""
+          if [[ -n "$active_dev" ]]; then
+            active_app="${active_dev%%/Contents/Developer*}"
+            if [[ -d "$active_app" ]]; then
+              active_app=$(cd "$active_app" && pwd -P)
+            fi
+          fi
+          if [[ -n "$active_app" ]]; then
+            for xcode_app in /Applications/Xcode*.app; do
+              [[ -e "$xcode_app" ]] || continue
+              real_app=$(cd "$xcode_app" 2>/dev/null && pwd -P || true)
+              if [[ "$real_app" == "$active_app" ]]; then
+                continue
+              fi
+              echo "Removing inactive Xcode $xcode_app"
+              sudo rm -rf "$xcode_app"
+            done
+          fi
+          tools="${AGENT_TOOLSDIRECTORY:-/Users/runner/hostedtoolcache}"
+          for path in \
+            "$HOME/Library/Android" \
+            /usr/local/lib/android \
+            /usr/local/share/dotnet \
+            "$HOME/.dotnet" \
+            "$HOME/.ghcup" \
+            "$HOME/.cabal" \
+            "$HOME/Library/Caches/Homebrew" \
+            "$tools/CodeQL" \
+            "$tools/Boost" \
+            "$tools/go" \
+            "$tools/PyPy" \
+            "$tools/Ruby"
+          do
+            if [[ -e "$path" ]]; then
+              echo "Removing $path"
+              sudo rm -rf "$path"
+            fi
+          done
+          echo "After:"
+          df -h /
+      - name: Restore uv downloads cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/uv
+            ~/Library/Caches/uv
+          key: uv-macos-x64-${{ hashFiles('uv.lock', 'ci/runtimes.toml') }}
+          restore-keys: |
+            uv-macos-x64-
+      - name: Install the toolchains, tools and runtimes
+        uses: ./.github/actions/host-tools
+        with:
+          target: x86_64-apple-darwin
+          runtimes: pre-merge
+      - name: Restore the build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-suite-macos-x64-bins
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+      - name: Build both Products' ci executables once
+        run: ci/release/cell.sh build-bins
+      - name: Measure both Products' sizes
+        id: size
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GOODFETCH_SIZE_MODE: ${{ github.event_name == 'merge_group' && 'increase' || 'estimate' }}
+        run: ci/release/cell.sh size
+      - name: Pack the binary build handoff for macos-x64
+        run: |
+          pwd_logical=$(pwd)
+          pwd_physical=$(pwd -P)
+          entries=(
+            target/release-suite/rss-tools.json
+          )
           while IFS= read -r abs_path; do
             [[ -n "$abs_path" ]] || continue
             rel_path="${abs_path#"$pwd_logical/"}"
@@ -1456,25 +1825,20 @@ jobs:
             fi
             entries+=("$rel_path")
           done < <(
-            jq -r '.[]' target/release-suite/test-tools.json target/release-suite/rss-tools.json \
-              | sort -u
+            jq -r '.[]' target/release-suite/rss-tools.json | sort -u
           )
-          if [[ -d target/tests/trybuild ]]; then
-            rm -rf target/tests/trybuild/target/debug/incremental
-            entries+=(target/tests/trybuild)
-          fi
-          COPYFILE_DISABLE=1 tar -cf target/release-suite/macos-x64-handoff.tar "${entries[@]}"
-          ls -lh target/release-suite/macos-x64-handoff.tar
+          COPYFILE_DISABLE=1 tar -cf target/release-suite/macos-x64-bins-handoff.tar "${entries[@]}"
+          ls -lh target/release-suite/macos-x64-bins-handoff.tar
       - name: Scan the job's outputs for secrets before they upload
         id: leaks
         if: always()
         run: ci/leaks.sh target/release-suite/
-      - name: Upload the macos-x64 build handoff
+      - name: Upload the macos-x64 binary build handoff
         if: success() && steps.leaks.outcome == 'success'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: macos-x64-handoff
-          path: target/release-suite/macos-x64-handoff.tar
+          name: macos-x64-bins-handoff
+          path: target/release-suite/macos-x64-bins-handoff.tar
           retention-days: 1
           compression-level: 0
       - name: Save the size report keyed by the tested tree
@@ -1486,25 +1850,29 @@ jobs:
           retention-days: 90
 
   # The x86-64 macOS test stage, running natively on Intel against the archive
-  # and executables built by `macos-x64-build` (#412).
+  # and executables built by `macos-x64-build-tests` and `macos-x64-build-bins`
+  # (#412).
   macos-x64:
     name: macos-x64
-    needs: [plan, macos-x64-build]
+    needs: [plan, macos-x64-build-tests, macos-x64-build-bins]
     if: >-
       github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
       && contains(fromJSON(needs.plan.outputs.cells), 'macos-x64')
     runs-on: macos-15-intel
-    timeout-minutes: 240
+    timeout-minutes: 300
     permissions:
       contents: read
     env:
       CELL: macos-x64
       TARGET: x86_64-apple-darwin
       SHARD: 1/1
+      # Doctests already ran in `macos-x64-build-tests` while compiled workspace
+      # `.rlib`s were on disk (#412).
+      GOODFETCH_SKIP_DOCTESTS: "1"
       # `macos-15` confirmed a live GUI session and unlocked login keychain in
       # run 50356541560 (#3373), so `GOODFETCH_TEST_NO_GUI_SESSION` is unset.
-      # Keep Cargo profile env identical to `macos-x64-build` so
-      # `Swatinem/rust-cache` restores the exact warm key for `cargo test --doc`.
+      # Keep Cargo profile env identical to `macos-x64-build-tests` so
+      # `Swatinem/rust-cache` restores the exact warm key.
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_CI_CODEGEN_UNITS: "16"
       CARGO_PROFILE_CI_DEBUG: "0"
@@ -1516,6 +1884,7 @@ jobs:
         with:
           ref: ${{ needs.plan.outputs.commit }}
           persist-credentials: false
+          fetch-depth: 0
       # Reclaim disk headroom on `macos-15-intel` (matching `macos-arm64`,
       # Linux's `ci/host/free-disk.sh`, and `windows-x64`; #412).
       - name: Free the runner's disk
@@ -1582,15 +1951,27 @@ jobs:
         with:
           shared-key: release-suite-macos-x64
           save-if: false
-      - name: Download the macos-x64 build handoff
+      - name: Download the macos-x64 test build handoff
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: macos-x64-handoff
-          path: target/macos-x64-handoff
-      - name: Unpack the build handoff from macos-x64-build
+          name: macos-x64-tests-handoff
+          path: target/macos-x64-tests-handoff
+      - name: Download the macos-x64 binary build handoff
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-x64-bins-handoff
+          path: target/macos-x64-bins-handoff
+      - name: Unpack the build handoffs from macos-x64-build-tests and macos-x64-build-bins
         run: |
-          tar -xf target/macos-x64-handoff/macos-x64-handoff.tar
-          rm -rf target/macos-x64-handoff
+          rm -f target/release-suite/*.inputs.json
+          tar -xf target/macos-x64-tests-handoff/macos-x64-tests-handoff.tar
+          tar -xf target/macos-x64-bins-handoff/macos-x64-bins-handoff.tar
+          rm -rf target/macos-x64-tests-handoff target/macos-x64-bins-handoff
+          rm -f target/release-suite/*.inputs.json
+          if [[ ! -x "target/$TARGET/ci-test/xtask" ]]; then
+            echo "error: missing or non-executable target/$TARGET/ci-test/xtask after unpack" >&2
+            exit 1
+          fi
           root=$(pwd -P)
           for manifest in target/release-suite/test-tools.json target/release-suite/rss-tools.json; do
             if [[ ! -f "$manifest" ]]; then
@@ -1891,10 +2272,12 @@ jobs:
         deploy-smoke,
         linux-arm64,
         linux-arm64-perf,
+        windows-x64-build,
         windows-x64,
         macos-arm64-build,
         macos-arm64,
-        macos-x64-build,
+        macos-x64-build-tests,
+        macos-x64-build-bins,
         macos-x64,
         visual,
         ci-image,
@@ -1945,10 +2328,12 @@ jobs:
         deploy-smoke,
         linux-arm64,
         linux-arm64-perf,
+        windows-x64-build,
         windows-x64,
         macos-arm64-build,
         macos-arm64,
-        macos-x64-build,
+        macos-x64-build-tests,
+        macos-x64-build-bins,
         macos-x64,
         visual,
         caches,

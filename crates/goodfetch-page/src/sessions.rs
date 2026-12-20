@@ -4782,6 +4782,26 @@ impl Sessions {
         Ok(Some(next))
     }
 
+    /// Admits a page the browser already opened, such as a popup, without
+    /// waiting: within the Run's share when it can; over it, the Run's
+    /// oldest Spare page gives its place, as for a page a Session waits for
+    /// (ADR 0143), and the page is admitted meanwhile.
+    fn admit_open_page(
+        &self,
+        run: &BrowserRun,
+        evicting: &EvictingSpares,
+    ) -> goodfetch_engine::governor::Permit {
+        let share = run.governor.share();
+        share.try_admit(WorkKind::BrowserPage).unwrap_or_else(|| {
+            let _ = self.evict_oldest_spare(
+                run.identity.id(),
+                spare::SpareCloseReason::SessionWaited,
+                evicting,
+            );
+            share.admit_existing(WorkKind::BrowserPage)
+        })
+    }
+
     /// Evicts the oldest Spare page across all Sessions of `run_id` with
     /// `reason`, returning `true` if one was evicted.
     fn evict_oldest_spare(

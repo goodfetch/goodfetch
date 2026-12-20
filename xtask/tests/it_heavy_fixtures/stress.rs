@@ -1173,14 +1173,26 @@ type Tests = Vec<(String, usize, usize)>;
 impl Recipes {
     /// Runs the real `just <args>` with the stand-ins first on PATH.
     fn just(&self, args: &[&str]) -> Ran {
-        let output = self
-            .workspace
-            .command("just")
-            .args(args)
-            .env("PATH", &self.path)
-            .env("HOME", self.workspace.path())
-            .output()
-            .unwrap();
+        let outer_home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let rustup_home = std::env::var_os("RUSTUP_HOME").or_else(|| {
+            outer_home
+                .as_ref()
+                .map(|h| h.join(".rustup").into_os_string())
+        });
+        let cargo_home = std::env::var_os("CARGO_HOME").or_else(|| {
+            outer_home
+                .as_ref()
+                .map(|h| h.join(".cargo").into_os_string())
+        });
+        let mut command = self.workspace.command("just");
+        command.args(args).env("PATH", &self.path);
+        if let Some(rustup_home) = rustup_home {
+            command.env("RUSTUP_HOME", rustup_home);
+        }
+        if let Some(cargo_home) = cargo_home {
+            command.env("CARGO_HOME", cargo_home);
+        }
+        let output = command.env("HOME", self.workspace.path()).output().unwrap();
         Ran {
             code: output.status.code(),
             output: format!(

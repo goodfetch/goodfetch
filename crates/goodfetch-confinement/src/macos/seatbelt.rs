@@ -133,6 +133,21 @@ pub(super) fn probe_seatbelt() -> bool {
     command.status().is_ok_and(|status| status.success())
 }
 
+/// Reads the current soft and hard rlimits for `resource` on the calling process.
+pub(super) fn get_rlimit(resource: c_int) -> io::Result<(u64, u64)> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid writable `rlimit` struct filled by the kernel.
+    let rc = unsafe { libc::getrlimit(resource, &raw mut limit) };
+    if rc == 0 {
+        Ok((limit.rlim_cur, limit.rlim_max))
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 /// Sets soft and hard rlimits for `resource` on the calling process.
 pub(super) fn set_rlimit(resource: c_int, soft: u64, hard: u64) -> io::Result<()> {
     let limit = libc::rlimit {

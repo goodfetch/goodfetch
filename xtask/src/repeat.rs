@@ -34,9 +34,9 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::path::Path;
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result, bail};
 
 use crate::environment::Environment;
 use crate::output;
@@ -64,27 +64,49 @@ pub(crate) struct Limits {
 impl Limits {
     /// Half of Linux's limit on one argument, 128 KiB (`MAX_ARG_STRLEN`;
     /// macOS has none), and half of what `getconf ARG_MAX` leaves after this
-    /// process's environment, whose variables take `environment` bytes. The
-    /// other halves cover the command's own words and the variables that
-    /// Cargo, pnpm and uv add before the runner starts.
+    /// process's environment, whose variables take `environment` bytes. On
+    /// Windows, Win32 `CreateProcessW` enforces a 32,767-character command-line
+    /// limit (independent of the environment block), so both limits are capped
+    /// at half of 32,767 to leave room for the executable path, quoting, and
+    /// wrapper arguments.
+    #[cfg_attr(
+        windows,
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "Unix `of_host` runs `getconf ARG_MAX` and returns `Result`"
+        )
+    )]
     pub(crate) fn of_host(environment: usize) -> Result<Self> {
-        let output = Command::new("getconf")
-            .arg("ARG_MAX")
-            .output()
-            .context("running `getconf ARG_MAX`")?;
-        ensure!(
-            output.status.success(),
-            "`getconf ARG_MAX` exited with {}",
-            output.status
-        );
-        let maximum: usize = String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .parse()
-            .context("reading `getconf ARG_MAX`")?;
-        Ok(Self {
-            argument: 64 * 1024,
-            command: maximum.saturating_sub(environment) / 2,
-        })
+        #[cfg(windows)]
+        {
+            const CREATE_PROCESS_W_LIMIT: usize = 32_767;
+            let _ = environment;
+            let budget = CREATE_PROCESS_W_LIMIT / 2;
+            Ok(Self {
+                argument: budget,
+                command: budget,
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let output = std::process::Command::new("getconf")
+                .arg("ARG_MAX")
+                .output()
+                .context("running `getconf ARG_MAX`")?;
+            anyhow::ensure!(
+                output.status.success(),
+                "`getconf ARG_MAX` exited with {}",
+                output.status
+            );
+            let maximum: usize = String::from_utf8_lossy(&output.stdout)
+                .trim()
+                .parse()
+                .context("reading `getconf ARG_MAX`")?;
+            Ok(Self {
+                argument: 64 * 1024,
+                command: maximum.saturating_sub(environment) / 2,
+            })
+        }
     }
 }
 

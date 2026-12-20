@@ -7,6 +7,12 @@
 #               executables with the thin-LTO `ci` profile, both Products'
 #               among them, from one invocation (ADR 0094), with the manifest
 #               the resident-memory check runs and the size report reads;
+#   build-tests before the deny: the test archive, `ci-test` test tool
+#               manifest, quarantine exclusions and `trybuild` pre-warm half
+#               of `build`, for parallel split build jobs (`macos-x64`);
+#   build-bins  before the deny: the thin-LTO `ci` executables and `rss-tools`
+#               manifest half of `build`, for parallel split build jobs
+#               (`macos-x64`);
 #   tools       before the deny, for a job that runs no Rust test (the
 #               nightly tier's free-threaded CPython, ADR 0069): the test
 #               tool manifest and the quarantine's exclusions alone;
@@ -16,8 +22,12 @@
 #               static-PIE with packed relocations (`xtask static-pie`, ADR
 #               0024);
 #   rust        one shard of the archive (`--partition hash:<k>/<n>`, never
-#               by timings), then the doctests, of every crate but those
-#               GOODFETCH_RELEASE_REUSED names;
+#               by timings), then the doctests (unless `GOODFETCH_SKIP_DOCTESTS=1`),
+#               of every crate but those GOODFETCH_RELEASE_REUSED names;
+#   doctests    the workspace doctests (`cargo test --doc`) of every crate but
+#               those GOODFETCH_RELEASE_REUSED names, for build stages that run
+#               doctests while compiled workspace `.rlib`s are still on disk
+#               (paired with `GOODFETCH_SKIP_DOCTESTS=1` in the test stage);
 #   typescript  Vitest and Playwright, `--shard <k>/<n>`, on each Node line
 #               host-tools recorded; the Bun and Deno 2 of the cell's set of
 #               ci/runtimes.toml are on PATH for the SDK smoke scripts Vitest
@@ -141,7 +151,7 @@ export_musl_trybuild_env() {
   export "AR_${target_snake}=$musl_wrappers/zig-ar"
 }
 
-part=${1:?usage: ci/release/cell.sh build|tools|size|rust|lazyfs|typescript|python|adapters-fetch|adapters|rss}
+part=${1:?usage: ci/release/cell.sh build|build-tests|build-bins|tools|size|rust|doctests|lazyfs|typescript|python|adapters-fetch|adapters|rss}
 cell=${CELL:?the job sets CELL}
 target=${TARGET:?the job sets TARGET}
 shard=${SHARD:-1/1}
@@ -188,84 +198,117 @@ if [[ "$target" == *-linux-musl ]]; then
   cell_cargo=("$root/ci/musl/cargo")
 fi
 
+build_test_archive() {
+  # A musl cell builds with the static musl toolchain (ADR 0024's note of
+  # 2026-11-06): nextest runs its Cargo, ci/musl/cargo, through `CARGO`,
+  # which `cargo nextest` would reset to Cargo itself; `test-tools` picks
+  # it for the target.
+  local nextest=(cargo nextest)
+  local real_cargo=""
+  if [[ "$target" == *-linux-musl ]]; then
+    export_musl_trybuild_env
+    real_cargo="$(rustup which cargo 2>/dev/null || command -v cargo)"
+    export GOODFETCH_REAL_CARGO="$real_cargo"
+    nextest=(env CARGO="$root/ci/musl/cargo" GOODFETCH_REAL_CARGO="$real_cargo" cargo-nextest nextest)
+  fi
+  "${nextest[@]}" archive --workspace --locked --target "$target" \
+    --profile ci --cargo-profile ci-test --archive-file "$archive"
+  # `test-tools` builds the `ci` executables itself, in one invocation of
+  # their own (ADR 0094's note), so no `cargo build --workspace` of that
+  # profile runs before it: its executables were built again and
+  # overwritten there, and its xtask never ran (6.5 of the 15 minutes the
+  # build took on the server on 2026-10-23).
+  cargo run --quiet --locked --bin xtask -- test-tools build --cargo-profile ci-test \
+    --target "$target" --out "$GOODFETCH_TEST_TOOLS"
+  if [[ "$target" == *-linux-* ]]; then
+    "${cell_cargo[@]}" build --locked --profile ci-test --target "$target" -p goodfetch-mcp-fixture-server
+  fi
+  cargo run --quiet --locked --bin xtask -- quarantine exclude >"$exclusions"
+  # Pre-warm `goodfetch-foxhound-compile-fail` and `goodfetch-collie-client`'s
+  # `target/tests/trybuild` projects once before the deny without nextest's
+  # 300s per-test kill, so heavy crates (`libduckdb-sys`, `ring`, `reqwest`,
+  # etc.) compile once during `build` and all compile-fail tests run cleanly
+  # from the warm trybuild cache under `rust` (#412).
+  (
+    if [[ "$target" == *-linux-musl ]]; then
+      export CARGO="$root/ci/musl/cargo"
+    fi
+    "${cell_cargo[@]}" test --locked --target "$target" --profile ci-test \
+      -p goodfetch-foxhound-compile-fail --test it -- \
+      --exact compile_fail::crawl::a_non_send_handler_and_a_misspelled_label_do_not_compile
+    "${cell_cargo[@]}" test --locked --target "$target" --profile ci-test \
+      -p goodfetch-collie-client --test it -- \
+      --exact compile_fail::ai_work::taking_an_answer_without_how_the_work_ended_does_not_compile
+  )
+  # Every test executable is now inside `tests.tar.zst`, and the top-level
+  # test tools live in `target/$target/ci-test/`; drop duplicate executables
+  # in `deps/` before building the `ci` profile while keeping `.rlib`/`.rmeta`
+  # and build-script outputs intact for `cargo test --doc`.
+  if [[ -d "target/$target/ci-test/deps" ]]; then
+    find "target/$target/ci-test/deps" -maxdepth 1 -type f \
+      ! -name '*.rlib' ! -name '*.rmeta' ! -name '*.a' ! -name '*.so' \
+      ! -name '*.dylib' ! -name '*.dll' ! -name '*.lib' ! -name '*.d' \
+      -delete
+    find "target/$target/ci-test/deps" -maxdepth 1 -type d -name '*.dSYM' -exec rm -rf {} +
+  fi
+  rm -rf "target/$target/ci-test/examples" "target/$target/ci-test/incremental" \
+    "target/ci-test/incremental"
+}
+
+build_ci_binaries() {
+  if [[ "$target" == *-linux-musl ]]; then
+    export_musl_trybuild_env
+    export GOODFETCH_REAL_CARGO="${GOODFETCH_REAL_CARGO:-$(rustup which cargo 2>/dev/null || command -v cargo)}"
+  fi
+  local ci_build_jobs="${CARGO_BUILD_JOBS:-}"
+  if [[ -z "$ci_build_jobs" ]]; then
+    local cpus=2
+    if command -v nproc >/dev/null 2>&1; then
+      cpus=$(nproc 2>/dev/null || echo 2)
+    elif command -v sysctl >/dev/null 2>&1; then
+      cpus=$(sysctl -n hw.ncpu 2>/dev/null || echo 2)
+    elif [[ -n "${NUMBER_OF_PROCESSORS:-}" ]]; then
+      cpus=$NUMBER_OF_PROCESSORS
+    fi
+    # Cap `*-linux-musl` (16 GiB thin-LTO RSS) and `aarch64-apple-darwin`
+    # (7 GiB `macos-15` swap-thrash prevention; `codegen-units=16` still
+    # saturates all 3 cores) at 2 parallel Cargo jobs.
+    if [[ "$target" == *-linux-musl || "$target" == aarch64-apple-darwin ]] || ((cpus <= 2)); then
+      ci_build_jobs=2
+    else
+      ci_build_jobs=3
+    fi
+  fi
+  CARGO_BUILD_JOBS="$ci_build_jobs" cargo run --quiet --locked --bin xtask -- test-tools build \
+    --cargo-profile ci --target "$target" \
+    --tool collie --tool foxhound --tool proving_ground --out "$rss_tools"
+}
+
 case "$part" in
   build)
-    # A musl cell builds with the static musl toolchain (ADR 0024's note of
-    # 2026-11-06): nextest runs its Cargo, ci/musl/cargo, through `CARGO`,
-    # which `cargo nextest` would reset to Cargo itself; `test-tools` picks
-    # it for the target.
-    nextest=(cargo nextest)
-    if [[ "$target" == *-linux-musl ]]; then
-      export_musl_trybuild_env
-      nextest=(env CARGO="$root/ci/musl/cargo" cargo-nextest nextest)
-    fi
-    "${nextest[@]}" archive --workspace --locked --target "$target" \
-      --profile ci --cargo-profile ci-test --archive-file "$archive"
-    # `test-tools` builds the `ci` executables itself, in one invocation of
-    # their own (ADR 0094's note), so no `cargo build --workspace` of that
-    # profile runs before it: its executables were built again and
-    # overwritten there, and its xtask never ran (6.5 of the 15 minutes the
-    # build took on the server on 2026-10-23).
-    cargo run --quiet --locked --bin xtask -- test-tools build --cargo-profile ci-test \
-      --target "$target" --out "$GOODFETCH_TEST_TOOLS"
-    if [[ "$target" == *-linux-* ]]; then
-      "${cell_cargo[@]}" build --locked --profile ci-test --target "$target" -p goodfetch-mcp-fixture-server
-    fi
-    cargo run --quiet --locked --bin xtask -- quarantine exclude >"$exclusions"
-    # Pre-warm `goodfetch-foxhound-compile-fail`'s `target/tests/trybuild`
-    # project once before the deny without nextest's 300s per-test kill, so
-    # `libduckdb-sys` compiles once during `build` and all 4 compile-fail tests
-    # run cleanly from the warm trybuild cache under `rust` (#412).
-    (
-      if [[ "$target" == *-linux-musl ]]; then
-        export CARGO="$root/ci/musl/cargo"
-      fi
-      "${cell_cargo[@]}" test --locked --target "$target" --profile ci-test \
-        -p goodfetch-foxhound-compile-fail --test it -- \
-        --exact compile_fail::crawl::a_non_send_handler_and_a_misspelled_label_do_not_compile
-    )
-    # Every test executable is now inside `tests.tar.zst`, and the top-level
-    # test tools live in `target/$target/ci-test/`; drop duplicate executables
-    # in `deps/` before building the `ci` profile while keeping `.rlib`/`.rmeta`
-    # and build-script outputs intact for `cargo test --doc`.
-    if [[ -d "target/$target/ci-test/deps" ]]; then
-      find "target/$target/ci-test/deps" -maxdepth 1 -type f \
-        ! -name '*.rlib' ! -name '*.rmeta' ! -name '*.a' ! -name '*.so' \
-        ! -name '*.dylib' ! -name '*.dll' ! -name '*.lib' ! -name '*.d' \
-        -delete
-      find "target/$target/ci-test/deps" -maxdepth 1 -type d -name '*.dSYM' -exec rm -rf {} +
-    fi
-    rm -rf "target/$target/ci-test/examples" "target/$target/ci-test/incremental" \
-      "target/ci-test/incremental"
-    ci_build_jobs="${CARGO_BUILD_JOBS:-}"
-    if [[ -z "$ci_build_jobs" ]]; then
-      cpus=2
-      if command -v nproc >/dev/null 2>&1; then
-        cpus=$(nproc 2>/dev/null || echo 2)
-      elif command -v sysctl >/dev/null 2>&1; then
-        cpus=$(sysctl -n hw.ncpu 2>/dev/null || echo 2)
-      elif [[ -n "${NUMBER_OF_PROCESSORS:-}" ]]; then
-        cpus=$NUMBER_OF_PROCESSORS
-      fi
-      # Cap `*-linux-musl` (16 GiB thin-LTO RSS) and `aarch64-apple-darwin`
-      # (7 GiB `macos-15` swap-thrash prevention; `codegen-units=16` still
-      # saturates all 3 cores) at 2 parallel Cargo jobs.
-      if [[ "$target" == *-linux-musl || "$target" == aarch64-apple-darwin ]] || ((cpus <= 2)); then
-        ci_build_jobs=2
-      else
-        ci_build_jobs=3
-      fi
-    fi
-    CARGO_BUILD_JOBS="$ci_build_jobs" cargo run --quiet --locked --bin xtask -- test-tools build \
-      --cargo-profile ci --target "$target" \
-      --tool collie --tool foxhound --tool proving_ground --out "$rss_tools"
+    build_test_archive
+    build_ci_binaries
     # Only the top-level `ci` executables in `target/$target/ci/` are read by
-    # `size` and `rss`; unconditionally remove `ci` intermediate build trees
-    # to maximize disk headroom before test execution.
-    rm -rf "target/$target/ci/deps" "target/$target/ci/build" \
-      "target/$target/ci/examples" "target/$target/ci/incremental" \
-      "target/$target/ci/.fingerprint" \
-      "target/ci/deps" "target/ci/build" "target/ci/incremental" "target/ci/.fingerprint"
+    # `size` and `rss`. On Unix runners, remove `ci` intermediate build trees
+    # to maximize disk headroom before test execution. On Windows
+    # (`*-pc-windows-*`), keep `ci` deps/build/incremental/.fingerprint on the
+    # 120 GB Dev Drive so `rust-cache` preserves the `[profile.ci]` build
+    # across runs (#412).
+    if [[ "$target" != *-pc-windows-* ]]; then
+      rm -rf "target/$target/ci/deps" "target/$target/ci/build" \
+        "target/$target/ci/examples" "target/$target/ci/incremental" \
+        "target/$target/ci/.fingerprint" \
+        "target/ci/deps" "target/ci/build" "target/ci/incremental" "target/ci/.fingerprint"
+    else
+      rm -rf "target/$target/ci/examples"
+    fi
+    ;;
+  build-tests)
+    build_test_archive
+    ;;
+  build-bins)
+    build_ci_binaries
+    rm -rf "target/$target/ci/examples"
     ;;
   tools)
     cargo run --quiet --locked --bin xtask -- test-tools build --cargo-profile ci-test \
@@ -420,7 +463,9 @@ case "$part" in
     nextest=(cargo nextest)
     if [[ "$target" == *-linux-musl ]]; then
       export_musl_trybuild_env
-      nextest=(env CARGO="$root/ci/musl/cargo" cargo-nextest nextest)
+      real_cargo="$(rustup which cargo 2>/dev/null || command -v cargo)"
+      export GOODFETCH_REAL_CARGO="$real_cargo"
+      nextest=(env CARGO="$root/ci/musl/cargo" GOODFETCH_REAL_CARGO="$real_cargo" cargo-nextest nextest)
     fi
     # macOS fork integration tests (`sdk::fork`, `notebooks_and_forks`) fork a
     # multi-threaded test binary linked against Objective-C/Security frameworks;
@@ -451,11 +496,27 @@ case "$part" in
     if [[ "$cell" != "linux-x64-gnu" ]]; then
       rm -f "$archive"
     fi
-    # nextest's archive holds no doctests; the first shard runs them.
-    if [[ "$shard" == 1/* ]]; then
+    # nextest's archive holds no doctests; the first shard runs them unless
+    # the build stage already ran `ci/release/cell.sh doctests`
+    # (`GOODFETCH_SKIP_DOCTESTS=1`, #412).
+    if [[ "$shard" == 1/* && "${GOODFETCH_SKIP_DOCTESTS:-0}" != "1" ]]; then
       "${cell_cargo[@]}" test --workspace ${excluded[@]+"${excluded[@]}"} --locked --doc --target "$target" --profile ci-test || status=$?
     fi
     exit "$status"
+    ;;
+  doctests)
+    excluded=()
+    for krate in ${GOODFETCH_RELEASE_REUSED:-}; do
+      excluded+=(--exclude "$krate")
+    done
+    if [[ "$target" == *-linux-musl ]]; then
+      export_musl_trybuild_env
+      export GOODFETCH_REAL_CARGO="${GOODFETCH_REAL_CARGO:-$(rustup which cargo 2>/dev/null || command -v cargo)}"
+    fi
+    if [[ "$target" == *-apple-darwin ]]; then
+      export OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES
+    fi
+    "${cell_cargo[@]}" test --workspace ${excluded[@]+"${excluded[@]}"} --locked --doc --target "$target" --profile ci-test
     ;;
   lazyfs)
     export GOODFETCH_LAZYFS="$root/target/lazyfs/bin/lazyfs"
@@ -570,7 +631,7 @@ case "$part" in
     cargo run --quiet --locked --bin xtask -- rss check --peaks "$rss_peaks" ${summary[@]+"${summary[@]}"}
     ;;
   *)
-    echo "error: the part is build, tools, size, rust, lazyfs, typescript, python, adapters-fetch, adapters or rss, not $part" >&2
+    echo "error: the part is build, build-tests, build-bins, tools, size, rust, doctests, lazyfs, typescript, python, adapters-fetch, adapters or rss, not $part" >&2
     exit 2
     ;;
 esac

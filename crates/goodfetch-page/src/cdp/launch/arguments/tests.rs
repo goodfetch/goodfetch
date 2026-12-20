@@ -6,9 +6,10 @@ use goodfetch_engine::pinned_download::{CHROMIUM_BACKGROUND_TRAFFIC_OFF, Chromiu
 #[cfg(target_os = "linux")]
 use super::shared_memory_of;
 use super::{
-    Arguments, Disposition, GlobalPrivacyControl, Launch, LaunchMode, PLAYWRIGHT_SWITCHES,
-    ProfileMode, StrictReplay, SwitchKind, Warning, arguments, host_window_user_agent,
-    host_window_user_agent_for, is_host_window_user_agent,
+    Arguments, CommandLineLimit, Disposition, GlobalPrivacyControl, Launch, LaunchMode,
+    PLAYWRIGHT_SWITCHES, ProfileMode, StrictReplay, SwitchKind, Warning, arguments, command_fits,
+    command_line_fits, host_window_user_agent, host_window_user_agent_for,
+    is_host_window_user_agent,
 };
 
 const MEBIBYTE: u64 = 1024 * 1024;
@@ -70,6 +71,25 @@ fn in_place_profile_omits_mock_keychain_and_basic_password_store_and_passes_prof
     assert!(!has(&built, "--password-store=basic"));
     assert!(has(&built, "--profile-directory=Profile 2"));
     assert!(has(&built, "--user-data-dir=/runs/r/browser-data/1"));
+}
+
+#[test]
+fn only_macos_headless_launches_pass_test_type() {
+    let standard_headless = arguments(&launch(true, None));
+    let standard_headful = arguments(&launch(false, None));
+    let stealth_headless = arguments(&stealth_launch(true));
+    let stealth_headful = arguments(&stealth_launch(false));
+
+    assert_eq!(
+        has(&standard_headless, "--test-type"),
+        cfg!(target_os = "macos")
+    );
+    assert_eq!(
+        has(&stealth_headless, "--test-type"),
+        cfg!(target_os = "macos")
+    );
+    assert!(!has(&standard_headful, "--test-type"));
+    assert!(!has(&stealth_headful, "--test-type"));
 }
 
 fn has(built: &Arguments, flag: &str) -> bool {
@@ -530,6 +550,13 @@ fn a_policy_script_reaches_the_browser_as_its_proxy_configuration() {
         ),
         (vec![script.to_owned()], Vec::new(), true, true)
     );
+    // A long Policy stays inline too: nothing moves it off the command line.
+    let long = format!("{script}\n// {}", "x".repeat(4096));
+    let held_long = arguments(&Launch {
+        proxy_script: Some(&long),
+        ..launch(true, None)
+    });
+    assert_eq!(configured(&held_long), vec![long]);
 }
 
 /// The headless shell reads WebRTC's policy from the content layer's
@@ -829,4 +856,186 @@ fn every_taken_playwright_switch_is_passed_and_every_refused_switch_stays_off() 
             (1, Vec::new(), Vec::new(), Vec::new(), Vec::new()),
         )
     );
+}
+
+/// Windows' whole command-line limit, in UTF-16 units with its NUL.
+const WINDOWS_LIMIT: CommandLineLimit = CommandLineLimit::WholeLineUtf16(32_767);
+
+/// `count` names under `.test`, then `extra`, each mapped to loopback.
+fn mapping(count: usize, extra: &[&str]) -> HostMapping {
+    let loopback: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    HostMapping::new(
+        (0..count)
+            .map(|index| format!("site-{index}.family-{}.test", index % 20))
+            .chain(extra.iter().map(|host| (*host).to_owned()))
+            .map(|host| (host, vec![loopback])),
+    )
+}
+
+/// The value of `built`'s `switch`.
+fn switch_value<'a>(built: &'a Arguments, switch: &str) -> &'a str {
+    built
+        .command_line
+        .iter()
+        .find_map(|argument| argument.strip_prefix(switch)?.strip_prefix('='))
+        .unwrap_or_else(|| panic!("{switch} is passed"))
+}
+
+/// Every host resolver rule maps one listed name, however long the mapping:
+/// Chromium never resolves a name the `resolve` setting does not list
+/// (ADR 0059), and only `.invalid` is refused by a wildcard.
+#[test]
+fn host_resolver_rules_map_only_listed_names() {
+    let resolve = mapping(716, &["www.google.com", "googleads.g.doubleclick.net"]);
+    let listed: std::collections::BTreeSet<&str> = resolve.iter().map(|(host, _)| host).collect();
+    assert!(listed.len() > 700);
+    let built = arguments(&Launch {
+        resolve: &resolve,
+        ..launch(true, None)
+    });
+
+    let rules: Vec<&str> = switch_value(&built, "--host-resolver-rules")
+        .split(',')
+        .map(str::trim)
+        .collect();
+    let patterns: Vec<&str> = rules
+        .iter()
+        .map(|rule| rule.split(' ').nth(1).unwrap())
+        .collect();
+
+    assert_eq!(rules.len(), listed.len() + 1, "{rules:?}");
+    assert_eq!(rules.last(), Some(&"MAP *.invalid ~NOTFOUND"));
+    for pattern in &patterns[..patterns.len() - 1] {
+        assert!(listed.contains(pattern), "{pattern} is not a listed name");
+    }
+}
+
+/// A launch whose command line Windows would refuse (`os error 206`) is
+/// refused before it starts, naming the limit and its largest switches.
+#[test]
+fn a_command_line_over_the_windows_limit_is_refused() {
+    let small = arguments(&Launch {
+        resolve: &mapping(50, &[]),
+        ..launch(true, None)
+    });
+    let large = arguments(&Launch {
+        resolve: &mapping(1_394, &[]),
+        ..launch(true, None)
+    });
+    let executable = Path::new(r"C:\Program Files\Chromium\chrome.exe");
+
+    assert_eq!(
+        command_line_fits(executable, &small.command_line, WINDOWS_LIMIT),
+        Ok(())
+    );
+    let refused = command_line_fits(executable, &large.command_line, WINDOWS_LIMIT).unwrap_err();
+    assert!(refused.contains("32767"), "{refused}");
+    assert!(refused.contains("--host-resolver-rules"), "{refused}");
+    // Linux limits each argument, not the whole line.
+    assert_eq!(
+        command_line_fits(
+            executable,
+            &large.command_line,
+            CommandLineLimit::EachArgumentBytes(131_072)
+        ),
+        Ok(())
+    );
+    let one_too_long = command_line_fits(
+        executable,
+        &large.command_line,
+        CommandLineLimit::EachArgumentBytes(32_768),
+    )
+    .unwrap_err();
+    assert!(
+        one_too_long.contains("--host-resolver-rules"),
+        "{one_too_long}"
+    );
+}
+
+/// The limit counts what Windows sees: the executable and each argument
+/// quoted where they hold a space, joined by spaces, with the NUL.
+#[test]
+fn the_windows_count_includes_quoting_separators_and_the_nul() {
+    let arguments = ["--a".to_owned(), "b c".to_owned(), "d\"e".to_owned()];
+    // `"x y" --a "b c" d\"e` and its NUL: 5 + 1 + 3 + 1 + 5 + 1 + 4 + 1.
+    let units = 21;
+    let executable = Path::new("x y");
+
+    assert_eq!(
+        command_line_fits(
+            executable,
+            &arguments,
+            CommandLineLimit::WholeLineUtf16(units)
+        ),
+        Ok(())
+    );
+    assert!(
+        command_line_fits(
+            executable,
+            &arguments,
+            CommandLineLimit::WholeLineUtf16(units - 1)
+        )
+        .is_err()
+    );
+}
+
+/// The check counts the command as it spawns, so the debugging pipe's
+/// switch, which Windows' start appends last, weighs in: a line that fits
+/// exactly no longer fits once the switch joins it.
+#[test]
+fn the_windows_count_includes_the_debugging_pipe_switch() {
+    let mut command = tokio::process::Command::new("x y");
+    command.args(["--a", "b c"]);
+    // `"x y" --a "b c"` and its NUL: 5 + 1 + 3 + 1 + 5 + 1.
+    let units = 16;
+    assert_eq!(
+        command_fits(command.as_std(), CommandLineLimit::WholeLineUtf16(units)),
+        Ok(())
+    );
+
+    let pipe = "--remote-debugging-io-pipes=4294967295,4294967295";
+    command.arg(pipe);
+    let with_pipe = units + 1 + pipe.len();
+    assert_eq!(
+        command_fits(
+            command.as_std(),
+            CommandLineLimit::WholeLineUtf16(with_pipe)
+        ),
+        Ok(())
+    );
+    let refused = command_fits(
+        command.as_std(),
+        CommandLineLimit::WholeLineUtf16(with_pipe - 1),
+    )
+    .unwrap_err();
+    assert!(
+        refused.contains(&format!("{with_pipe} UTF-16 units")),
+        "{refused}"
+    );
+}
+
+/// A Policy too long for the command line is refused, never moved off it:
+/// it reaches Chromium only as a `data:` URL (ADR 0014), and one of about
+/// 700 listed domains no longer fits Windows' limit.
+#[test]
+fn a_policy_too_long_for_the_command_line_is_refused_not_served() {
+    let domains: Vec<String> = (0..700)
+        .map(|index| format!("shop-{index:03}.example.com"))
+        .collect();
+    let script = goodfetch_engine::egress::Policy::new(&domains, &[] as &[&str])
+        .unwrap()
+        .proxy_script()
+        .unwrap();
+    let built = arguments(&Launch {
+        proxy_script: Some(&script),
+        ..launch(true, None)
+    });
+
+    assert!(
+        switch_value(&built, "--proxy-pac-url")
+            .starts_with("data:application/x-ns-proxy-autoconfig;base64,")
+    );
+    let refused =
+        command_line_fits(Path::new("chrome.exe"), &built.command_line, WINDOWS_LIMIT).unwrap_err();
+    assert!(refused.contains("--proxy-pac-url"), "{refused}");
 }

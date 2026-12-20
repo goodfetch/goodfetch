@@ -307,13 +307,17 @@ pub fn profile(policy: &Policy, proxy_port: Option<u16>) -> Result<String, Confi
     }
 
     // Granted executables (bundle entrypoint, runtime, manifest processes).
+    // Keep file and process operation domains in separate `(allow ...)` rules:
+    // Apple's `libsandbox` rejects/mishandles heterogeneous domains combined
+    // in a single rule.
     for path in &policy.executables {
         for variant in path_variants(path)? {
             let escaped = escape_sbpl(&path_to_utf8(&variant)?);
             let _ = writeln!(
                 out,
-                "(allow file-read* file-map-executable process-exec (subpath \"{escaped}\"))"
+                "(allow file-read* file-map-executable (subpath \"{escaped}\"))"
             );
+            let _ = writeln!(out, "(allow process-exec (subpath \"{escaped}\"))");
         }
     }
 
@@ -355,11 +359,17 @@ const SYSTEM_ANCESTORS: &[&str] = &[
     "/usr/local",
     "/System",
     "/System/Volumes",
+    "/System/Volumes/Data",
     "/System/Volumes/Preboot",
     "/Library",
     "/dev",
     "/opt",
     "/opt/homebrew",
+    "/private",
+    "/private/var",
+    "/private/var/db",
+    "/private/etc",
+    "/etc",
 ];
 
 /// Emits the read-only system runtime library, Cryptex dyld shared-cache,
@@ -373,6 +383,7 @@ fn emit_system_runtime_rules(out: &mut String) {
          \x20 (subpath \"/System/Library\")\n\
          \x20 (subpath \"/System/Cryptexes\")\n\
          \x20 (subpath \"/System/Volumes/Preboot/Cryptexes\")\n\
+         \x20 (subpath \"/private/var/db/dyld\")\n\
          \x20 (subpath \"/Library/Apple\")\n\
          \x20 (subpath \"/opt/homebrew/lib\")\n\
          \x20 (subpath \"/opt/homebrew/opt\")\n\
@@ -392,6 +403,7 @@ fn emit_system_runtime_rules(out: &mut String) {
          \x20 (subpath \"/Library\")\n\
          \x20 (subpath \"/System/Cryptexes\")\n\
          \x20 (subpath \"/System/Volumes/Preboot/Cryptexes\")\n\
+         \x20 (subpath \"/private/var/db/dyld\")\n\
          \x20 (subpath \"/opt/homebrew/lib\")\n\
          \x20 (subpath \"/opt/homebrew/opt\")\n\
          \x20 (subpath \"/opt/homebrew/Cellar\")\n\
@@ -399,8 +411,26 @@ fn emit_system_runtime_rules(out: &mut String) {
          \x20 (subpath \"/usr/local/opt\")\n\
          \x20 (subpath \"/usr/local/Cellar\"))\n",
     );
+    // macOS 15's dyld and runtime start-up read the root directory itself;
+    // without this rule the Release suite's `macos-arm64` `plugin-shim`
+    // launches aborted before the Plugin's `main` (#412). `literal` grants
+    // listing `/` only, never reading anything below it.
+    out.push_str("(allow file-read-data (literal \"/\"))\n");
     out.push_str("(allow file-write-data (literal \"/dev/null\"))\n");
-    out.push_str("(allow process-exec (literal \"/usr/lib/dyld\"))\n");
+    // Since macOS 13 the OS Cryptex (`/System/Volumes/Preboot/Cryptexes/OS`,
+    // mounted at `/System/Cryptexes/OS`) holds the dyld shared cache and
+    // system images that macOS 15's dyld execs while starting the Plugin's
+    // executable, so `process-exec` limited to `/usr/lib/dyld` made those
+    // launches fail (#412). Any image exec'd from these trees inherits this
+    // profile, and `process-fork` stays gated by the policy, so they add no
+    // capability beyond the profile itself. Narrowing them to single paths
+    // needs a macOS 15 host to check against.
+    out.push_str(
+        "(allow process-exec\n\
+         \x20 (literal \"/usr/lib/dyld\")\n\
+         \x20 (subpath \"/System/Cryptexes\")\n\
+         \x20 (subpath \"/System/Volumes/Preboot/Cryptexes\"))\n",
+    );
 }
 
 fn emit_deny_dns_mach(out: &mut String) {
@@ -651,6 +681,7 @@ mod sbpl_tests {
         let read_block = &sbpl[read_block_start..read_block_end];
         assert!(read_block.contains("(subpath \"/System/Cryptexes\")"));
         assert!(read_block.contains("(subpath \"/System/Volumes/Preboot/Cryptexes\")"));
+        assert!(read_block.contains("(subpath \"/private/var/db/dyld\")"));
         assert!(
             !read_block.contains("(subpath \"/Library\")"),
             "file-read* must stay tight on /Library/Apple and never grant /Library wholesale:\n{read_block}"
@@ -664,20 +695,42 @@ mod sbpl_tests {
         assert!(map_block.contains("(subpath \"/Library\")"));
         assert!(map_block.contains("(subpath \"/System/Cryptexes\")"));
         assert!(map_block.contains("(subpath \"/System/Volumes/Preboot/Cryptexes\")"));
+        assert!(map_block.contains("(subpath \"/private/var/db/dyld\")"));
 
-        // Plugin executables (and /var <-> /private/var variants) get file-map-executable + process-exec.
+        // Plugin executables (and /var <-> /private/var variants) split file and
+        // process operation domains into separate `(allow ...)` rules.
+        assert!(!sbpl.contains("file-map-executable process-exec"));
         assert!(sbpl.contains(
-            "(allow file-read* file-map-executable process-exec (subpath \"/var/folders/tmp/bundle/probe\"))"
+            "(allow file-read* file-map-executable (subpath \"/var/folders/tmp/bundle/probe\"))"
+        ));
+        assert!(sbpl.contains("(allow process-exec (subpath \"/var/folders/tmp/bundle/probe\"))"));
+        assert!(sbpl.contains(
+            "(allow file-read* file-map-executable (subpath \"/private/var/folders/tmp/bundle/probe\"))"
+        ));
+        assert!(
+            sbpl.contains(
+                "(allow process-exec (subpath \"/private/var/folders/tmp/bundle/probe\"))"
+            )
+        );
+        assert!(sbpl.contains(
+            "(allow file-read* file-map-executable (subpath \"/Users/alice/.goodfetch/runtimes/node-22\"))"
         ));
         assert!(sbpl.contains(
-            "(allow file-read* file-map-executable process-exec (subpath \"/private/var/folders/tmp/bundle/probe\"))"
-        ));
-        assert!(sbpl.contains(
-            "(allow file-read* file-map-executable process-exec (subpath \"/Users/alice/.goodfetch/runtimes/node-22\"))"
+            "(allow process-exec (subpath \"/Users/alice/.goodfetch/runtimes/node-22\"))"
         ));
 
-        // Ancestor metadata traversal covers Cryptex parent directories without granting reads.
+        // macOS 15 Sequoia dyld/Cryptex execution and root directory metadata/read.
+        assert!(sbpl.contains("(allow file-read-data (literal \"/\"))\n"));
+        assert!(sbpl.contains(
+            "(allow process-exec\n  (literal \"/usr/lib/dyld\")\n  (subpath \"/System/Cryptexes\")\n  (subpath \"/System/Volumes/Preboot/Cryptexes\"))\n"
+        ));
+
+        // Ancestor metadata traversal covers Cryptex and /private parent directories without granting reads.
         assert!(sbpl.contains("(literal \"/System/Volumes/Preboot\")"));
+        assert!(sbpl.contains("(literal \"/System/Volumes/Data\")"));
+        assert!(sbpl.contains("(literal \"/private/var/db\")"));
+        assert!(sbpl.contains("(literal \"/private/etc\")"));
+        assert!(sbpl.contains("(literal \"/etc\")"));
     }
 
     #[test]

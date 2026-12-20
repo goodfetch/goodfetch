@@ -295,7 +295,10 @@ fn http_crawl_writes_warc_1_1_that_replays_to_the_same_records(
 ) {
     let env = TestEnv::new();
     let warc_dir = env.folder().join("warc-out");
-    env.user_configuration(&format!("warc.folder = \"{}\"\n", warc_dir.display()));
+    env.user_configuration(&format!(
+        "warc.folder = {}\n",
+        toml::Value::String(warc_dir.display().to_string())
+    ));
 
     let mut routes = BTreeMap::new();
     routes.insert(
@@ -680,7 +683,10 @@ fn append_torn_tail(path: &Path) {
 fn failed_warc_write_stops_run_resumably_and_resume_continues_same_files() {
     let env = TestEnv::new();
     let warc_dir = env.folder().join("warc-midcrawl");
-    env.user_configuration(&format!("warc.folder = \"{}\"\n", warc_dir.display()));
+    env.user_configuration(&format!(
+        "warc.folder = {}\n",
+        toml::Value::String(warc_dir.display().to_string())
+    ));
 
     let site = two_page_site();
     let resolve = LocalHttpSite::resolve_map();
@@ -1119,8 +1125,8 @@ fn start_ops_daemon_with_warc_mount(
          governor.sample_interval = 100\n\
          daemon.address = \"127.0.0.1:0\"\n\
          ops.address = \"127.0.0.1:0\"\n\
-         warc.folder = \"{}\"\n",
-        warc_dir.display(),
+         warc.folder = {}\n",
+        toml::Value::String(warc_dir.display().to_string()),
     ));
     let mut command = tmpfs_mounted(env, warc_dir, size, FOXHOUND);
     command.args(["daemon", "run"]);
@@ -1343,7 +1349,10 @@ fn pictured_redirect_site() -> LocalHttpSite {
 fn browser_crawl_writes_warc_1_1_with_subresources_and_replays_with_zero_proving_ground_requests() {
     let env = TestEnv::new();
     let warc_dir = env.folder().join("warc-browser");
-    env.user_configuration(&format!("warc.folder = \"{}\"\n", warc_dir.display()));
+    env.user_configuration(&format!(
+        "warc.folder = {}\n",
+        toml::Value::String(warc_dir.display().to_string())
+    ));
 
     let proving_ground = ProvingGround::start(&env, 1037).expect("Proving ground starts");
     let seeds: Vec<Value> = ["/scroll/1", "/blog/1", "/pictured/1", "/products/1"]
@@ -1514,7 +1523,10 @@ fn browser_fetch_gzip_crawl_writes_warc_1_1_and_replays_offline() {
 
     let env = TestEnv::new();
     let warc_dir = env.folder().join("warc-browser-fetch");
-    env.user_configuration(&format!("warc.folder = \"{}\"\n", warc_dir.display()));
+    env.user_configuration(&format!(
+        "warc.folder = {}\n",
+        toml::Value::String(warc_dir.display().to_string())
+    ));
 
     let html = "<!doctype html><html><body><h1>Gzipped Browser Fetch</h1><p>Hello decoded world.</p></body></html>";
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
@@ -1673,7 +1685,10 @@ fn scroll_api_handler(inside: &mut crate::frontier::Inside<'_>, handle: &Value) 
 fn discovered_api_crawl_writes_warc_1_1_and_replays_with_zero_proving_ground_requests() {
     let env = TestEnv::new();
     let warc_dir = env.folder().join("warc-discovered-api");
-    env.user_configuration(&format!("warc.folder = \"{}\"\n", warc_dir.display()));
+    env.user_configuration(&format!(
+        "warc.folder = {}\n",
+        toml::Value::String(warc_dir.display().to_string())
+    ));
 
     let proving_ground = ProvingGround::start(&env, 1038).expect("Proving ground starts");
     let seeds: Vec<Value> = (1..=3)
@@ -1894,7 +1909,10 @@ fn browser_page_request_is_archived_under_warc_content_all_and_replays_offline()
     // 2. Under `warc.content: all`, `page.request` is archived and replays offline.
     let env = TestEnv::new();
     let warc_dir = env.folder().join("warc-page-request");
-    env.user_configuration(&format!("warc.folder = \"{}\"\n", warc_dir.display()));
+    env.user_configuration(&format!(
+        "warc.folder = {}\n",
+        toml::Value::String(warc_dir.display().to_string())
+    ));
 
     let mut engine = crate::fetch_tiers::engine(&env);
     let live_records = run_browser_page_request_crawl(

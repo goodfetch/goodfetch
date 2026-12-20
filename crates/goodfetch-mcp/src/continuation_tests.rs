@@ -935,23 +935,44 @@ fn delayed_call_observes_running_progress_idempotent_cursor_repeat_and_zero_inli
         assert_eq!(goto_invocations.load(Ordering::SeqCst), 1);
 
         // 3. Complete the delayed operation and read from cursor 1 to terminal output.
+        // Because progress item 2 ("document loaded") and the terminal response arrive
+        // as two sequential notifications, cursor 1 may wake on the progress item while
+        // still "running"; advance cursor until "completed" so scheduling order never races.
         release_goto.cancel();
-        let final_read = client
-            .call_tool(
-                CallToolRequestParams::new(CONTINUATION_READ_TOOL_NAME).with_arguments(obj(
-                    json!({
-                        "continuation_id": cont_id,
-                        "cursor": 1,
-                        "wait_ms": 1_000
-                    }),
-                )),
-            )
-            .await
-            .expect("read cursor 1");
-        let final_page = structured(&final_read);
+        let mut cursor = 1u64;
+        let mut observed_messages: Vec<String> = Vec::new();
+        let final_page = loop {
+            let read = client
+                .call_tool(
+                    CallToolRequestParams::new(CONTINUATION_READ_TOOL_NAME).with_arguments(obj(
+                        json!({
+                            "continuation_id": cont_id,
+                            "cursor": cursor,
+                            "wait_ms": 1_000
+                        }),
+                    )),
+                )
+                .await
+                .expect("read continuation toward completion");
+            let page = structured(&read).clone();
+            if let Some(items) = page["items"].as_array() {
+                for item in items {
+                    if let Some(msg) = item["message"].as_str() {
+                        observed_messages.push(msg.to_owned());
+                    }
+                }
+            }
+            if page["status"] == "completed" {
+                break page;
+            }
+            assert_eq!(page["status"], "running", "unexpected status: {page}");
+            let next = page["next_cursor"].as_u64().expect("next_cursor");
+            assert!(next > cursor, "cursor did not advance: {page}");
+            cursor = next;
+        };
         assert_eq!(final_page["status"], "completed");
         assert_eq!(final_page["has_more"], false);
-        assert_eq!(final_page["items"][0]["message"], "document loaded");
+        assert_eq!(observed_messages, vec!["document loaded".to_owned()]);
         assert_eq!(final_page["result"]["url"], "https://delayed.test/done");
         assert_eq!(final_page["result"]["status"], 200);
         assert_eq!(final_page["expires_at"], expires_at);
@@ -962,14 +983,14 @@ fn delayed_call_observes_running_progress_idempotent_cursor_repeat_and_zero_inli
                 CallToolRequestParams::new(CONTINUATION_READ_TOOL_NAME).with_arguments(obj(
                     json!({
                         "continuation_id": cont_id,
-                        "cursor": 1,
+                        "cursor": cursor,
                         "wait_ms": 0
                     }),
                 )),
             )
             .await
             .expect("repeat final cursor");
-        assert_eq!(structured(&final_repeat), final_page);
+        assert_eq!(structured(&final_repeat), &final_page);
         assert_eq!(goto_invocations.load(Ordering::SeqCst), 1);
 
         // 4. Continued screenshot carries image in ContentBlock::image with zero inline base64 in JSON/text.

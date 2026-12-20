@@ -14,11 +14,32 @@ const DEAD: &str = "0123456789abcdef";
 const LIVE: &str = "fedcba9876543210";
 const ORPHAN: &str = "00112233aabbccdd";
 
+/// Opens a file or folder with the permissions needed to update its timestamps
+/// on every OS (including `FILE_WRITE_ATTRIBUTES` + `FILE_FLAG_BACKUP_SEMANTICS`
+/// for directories on Windows).
+fn open_for_set_times(path: &std::path::Path) -> File {
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        options.access_mode(FILE_WRITE_ATTRIBUTES);
+        if path.is_dir() {
+            options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        options.read(true);
+    }
+    options.open(path).unwrap()
+}
+
 /// Sets a file's or a folder's access and modification times `hours` back.
 fn age(workspace: &Workspace, relative: &str, hours: u64) {
     let when = SystemTime::now() - Duration::from_hours(hours);
-    File::open(workspace.path().join(relative))
-        .unwrap()
+    open_for_set_times(&workspace.path().join(relative))
         .set_times(FileTimes::new().set_accessed(when).set_modified(when))
         .unwrap();
 }
@@ -93,8 +114,7 @@ fn a_unit_no_build_read_goes_with_its_files_and_a_unit_a_build_read_stays_whole(
     );
     let stale = workspace.path().join("target/debug/incremental/old-1abc");
     for folder in [stale.join("s-old"), stale.clone()] {
-        File::open(&folder)
-            .unwrap()
+        open_for_set_times(&folder)
             .set_times(FileTimes::new().set_modified(SystemTime::now() - Duration::from_hours(72)))
             .unwrap();
     }
@@ -366,9 +386,11 @@ fn a_unit_whose_fingerprint_a_build_has_not_written_yet_stays() {
 }
 
 /// More free bytes than any file system has: a target is always under it.
+#[cfg(unix)]
 const ALWAYS_UNDER: &str = "1000000000";
 
 /// Reads each fingerprint file of a unit, as a build checking it does.
+#[cfg(unix)]
 fn read_fingerprint(workspace: &Workspace, profile: &str, name: &str, hash: &str) {
     let folder = workspace
         .path()
@@ -382,6 +404,7 @@ fn read_fingerprint(workspace: &Workspace, profile: &str, name: &str, hash: &str
 /// loses the units no build read longest ago, keeping each one a build may
 /// have read within `--keep-hours`: with no re-arm yet, `relatime` may lag a
 /// day, so a unit read five hours ago stays as well.
+#[cfg(unix)]
 #[test]
 fn under_the_free_space_line_what_no_build_read_within_the_keep_hours_goes() {
     let workspace = Workspace::from_fixture("empty");
@@ -407,6 +430,7 @@ fn under_the_free_space_line_what_no_build_read_within_the_keep_hours_goes() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn at_or_over_the_free_space_line_nothing_goes() {
     let workspace = Workspace::from_fixture("empty");
@@ -422,6 +446,7 @@ fn at_or_over_the_free_space_line_nothing_goes() {
 /// the next read is recorded at once instead of up to a day late: a unit
 /// unread since a re-arm goes once the keep window has passed it, and one
 /// read since stays.
+#[cfg(unix)]
 #[test]
 fn a_unit_re_armed_then_unread_goes_and_one_read_since_stays() {
     let workspace = Workspace::from_fixture("empty");
@@ -451,6 +476,7 @@ fn a_unit_re_armed_then_unread_goes_and_one_read_since_stays() {
 
 /// Under the line, a profile another process holds is left whole too, and
 /// reports the actual holding PID/comm on Linux.
+#[cfg(unix)]
 #[test]
 fn under_the_free_space_line_a_profile_a_cargo_process_has_locked_is_left_whole() {
     let workspace = Workspace::from_fixture("empty");
@@ -515,6 +541,7 @@ fn nested_cross_target_profiles_are_pruned_under_time_and_free_space_sweeps() {
     }
 
     // Free-space sweep (--free-gb)
+    #[cfg(unix)]
     {
         let workspace = Workspace::from_fixture("empty");
         let mut dead = Vec::new();
@@ -547,6 +574,7 @@ fn nested_cross_target_profiles_are_pruned_under_time_and_free_space_sweeps() {
 /// Multi-target `--free-gb` sweep across an active `target/` and multiple parked
 /// target-slot pool directories removes stale units across all targets while
 /// protecting recently-read units within `--keep-hours` and `stress-base` (`TC2`, `#4366`).
+#[cfg(unix)]
 #[test]
 fn multi_target_free_space_sweep_cleans_active_and_parked_slots_while_protecting_recent_and_stress_base()
  {
@@ -601,6 +629,7 @@ fn multi_target_free_space_sweep_cleans_active_and_parked_slots_while_protecting
 
 /// Holding a lock on one target directory leaves that profile whole without
 /// blocking sweeping of unlocked sibling target directories (spec #4542 / #4544).
+#[cfg(unix)]
 #[test]
 fn a_locked_target_leaves_its_profile_whole_without_blocking_unlocked_targets() {
     let workspace = Workspace::from_fixture("empty");

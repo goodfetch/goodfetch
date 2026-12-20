@@ -252,15 +252,19 @@ async fn deliver_backlog(
         let owner_for_read = Arc::clone(&engine_owner);
         let opener = run_reader.opener();
         let delivered = run_reader
-            .read(move |run_file| {
-                if owner_for_read.is_cancelled() || !backlog_fence_matches(run_file, expected)? {
-                    return Ok(None);
-                }
-                driver_for_read
-                    .lock()
-                    .deliver_pass_while(run_file, true, || {
-                        !owner_for_read.is_cancelled() && backlog_fence_on_disk(&opener, expected)
-                    })
+            .blocking(move || {
+                driver_for_read.lock().deliver_pass_fenced(true, || {
+                    if owner_for_read.is_cancelled() {
+                        return Ok(None);
+                    }
+                    let Some(conn) = opener.open()? else {
+                        return Ok(None);
+                    };
+                    if !backlog_fence_matches(&conn, expected)? {
+                        return Ok(None);
+                    }
+                    Ok(Some(conn))
+                })
             })
             .await;
         let Ok(Some(status)) = delivered else {

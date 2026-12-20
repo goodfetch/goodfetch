@@ -114,8 +114,15 @@ const SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
 const SQLITE_SIDE_FILES: [&str; 3] = ["-wal", "-shm", "-journal"];
 
 /// A hash of what the SQLite database at `path` holds: its schema and rows,
-/// as a connection reads them through its write-ahead log.
+/// as a connection reads them through its write-ahead log, and whether the
+/// file is empty, so an empty file that becomes a database with no schema
+/// or rows still counts as a change. The length comes from the file's
+/// metadata, which a Windows lock on the database does not hide.
 fn database_hash(path: &Path) -> u64 {
+    let empty = std::fs::metadata(path)
+        .unwrap_or_else(|error| panic!("{} has no metadata: {error}", path.display()))
+        .len()
+        == 0;
     let connection = rusqlite::Connection::open_with_flags(
         path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -127,6 +134,7 @@ fn database_hash(path: &Path) -> u64 {
     let dump = sql_dump(&connection)
         .unwrap_or_else(|error| panic!("{} cannot be read: {error}", path.display()));
     let mut hasher = DefaultHasher::new();
+    empty.hash(&mut hasher);
     dump.hash(&mut hasher);
     hasher.finish()
 }
@@ -158,13 +166,33 @@ fn files(home: &Path) -> BTreeMap<PathBuf, u64> {
             if path.is_dir() {
                 folders.push(path);
             } else if !side_file {
-                let bytes = std::fs::read(&path).unwrap();
-                let hash = if bytes.starts_with(SQLITE_HEADER) {
+                let hash = if path.extension().is_some_and(|ext| ext == "sqlite") {
                     database_hash(&path)
                 } else {
-                    let mut hasher = DefaultHasher::new();
-                    bytes.hash(&mut hasher);
-                    hasher.finish()
+                    match std::fs::read(&path) {
+                        Ok(bytes) if bytes.starts_with(SQLITE_HEADER) => database_hash(&path),
+                        Ok(bytes) => {
+                            let mut hasher = DefaultHasher::new();
+                            bytes.hash(&mut hasher);
+                            hasher.finish()
+                        }
+                        // On Windows, mandatory byte-range locks (`LockFileEx`,
+                        // ERROR_LOCK_VIOLATION = 33) prevent reading lock files
+                        // such as `run.lock` while the live engine holds them;
+                        // hash the locked marker and file length so creations,
+                        // removals, and size changes are still detected.
+                        // A same-length change goes unseen there: the locked
+                        // bytes cannot be read, so length is all Windows gives.
+                        Err(error) if cfg!(windows) && error.raw_os_error() == Some(33) => {
+                            let mut hasher = DefaultHasher::new();
+                            b"windows-locked-file".hash(&mut hasher);
+                            std::fs::metadata(&path)
+                                .map_or(0, |meta| meta.len())
+                                .hash(&mut hasher);
+                            hasher.finish()
+                        }
+                        Err(error) => panic!("{} cannot be read: {error}", path.display()),
+                    }
                 };
                 let relative = path.strip_prefix(home).unwrap().to_owned();
                 files.insert(relative, hash);
@@ -172,6 +200,26 @@ fn files(home: &Path) -> BTreeMap<PathBuf, u64> {
         }
     }
     files
+}
+
+/// An empty `.sqlite` file that becomes a database holding no schema or
+/// rows is a change of the home: the files compared tell the two apart.
+#[test]
+fn an_empty_database_file_that_gets_initialised_changes_the_files_compared() {
+    let env = TestEnv::new();
+    let home = env.folder().join(env.unique_name("home"));
+    std::fs::create_dir_all(&home).unwrap();
+    let database = home.join("usage.sqlite");
+    std::fs::File::create(&database).unwrap();
+    let empty = files(&home);
+
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute_batch("CREATE TABLE gone (x); DROP TABLE gone;")
+        .unwrap();
+
+    assert!(std::fs::metadata(&database).unwrap().len() > 0);
+    assert_ne!(files(&home), empty);
 }
 
 #[test]

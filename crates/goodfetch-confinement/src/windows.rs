@@ -1,9 +1,10 @@
 //! The Windows applier (ADR 0033, issue 873): confines process Plugins via
 //! `windows-sys` using an `AppContainer` profile with zero capabilities at
-//! `none`, a restricted token (`DISABLE_MAX_PRIVILEGE`), a Job Object with
-//! memory, CPU time, active-process and UI limits plus handle-count
-//! enforcement, and an alternate desktop (`CreateDesktopW`), isolating all
-//! Win32 `unsafe` calls in `windows::win32`.
+//! `none` (whose `LowBox` token the kernel derives directly via `CreateProcessW`
+//! with `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`, stripping privileges and
+//! lowering integrity), a Job Object with memory, CPU time, active-process and
+//! UI limits plus handle-count enforcement, and an alternate desktop
+//! (`CreateDesktopW`), isolating all Win32 `unsafe` calls in `windows::win32`.
 //!
 //! ## Network levels on Windows
 //!
@@ -53,8 +54,8 @@ use broker::AllowedDestination;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mechanism {
-    /// Windows `AppContainer` + restricted token + Job Object + alternate
-    /// desktop, confirmed active on the live process via
+    /// Windows `AppContainer` `LowBox` token + Job Object + alternate desktop,
+    /// confirmed active on the live process via
     /// `GetTokenInformation(..., TokenIsAppContainer, ...) != 0`.
     AppContainer,
 }
@@ -274,8 +275,8 @@ pub enum ConfineError {
     /// (`confinement_unavailable`), never weakened.
     #[error("this Windows host cannot confine a Plugin: {0}")]
     Unavailable(String),
-    /// Confining failed while setting up `AppContainer`, ACLs, restricted token,
-    /// or alternate desktop.
+    /// Confining failed while setting up `AppContainer`, ACLs, process
+    /// attributes, or alternate desktop.
     #[error("Windows confinement failed: {0}")]
     Confine(String),
     /// The working folder cannot be resolved.
@@ -322,10 +323,10 @@ pub fn check_network_level(
     }
 }
 
-/// Runs `spec`'s program inside a Windows `AppContainer` with a restricted
-/// token, alternate desktop, minimal NTFS ACL grants, and a Job Object
-/// enforcing memory, CPU time, active-process and open-file limits, returning
-/// the child's exit code on normal exit.
+/// Runs `spec`'s program inside a Windows `AppContainer` `LowBox` token with an
+/// alternate desktop, minimal NTFS ACL grants, and a Job Object enforcing
+/// memory, CPU time, active-process and open-file limits, returning the child's
+/// exit code on normal exit.
 ///
 /// # Errors
 ///

@@ -56,7 +56,9 @@
 #     maps this user to root in a user namespace of its own. Where it
 #     restricts them, ci/apparmor/goodfetch-chrome-for-testing gives them
 #     to the pinned Chrome for Testing build too, whose sandbox needs them:
-#     without it, every browser a test launched aborted at its start.
+#     without it, every browser a test launched aborted at its start; and
+#     ci/apparmor/goodfetch-confinement-probe gives them to the confinement
+#     tests' probe, so Landlock confines it at the proxy_tcp network level.
 #   - Linux also: systemd's user manager, which `daemon install`'s tests
 #     register services with for real in the Pre-merge suite (spec #213). A
 #     host booted with systemd keeps the user's manager running through
@@ -93,9 +95,10 @@ as_root() {
 # name the same path.
 TEST_UNSHARE=/usr/local/libexec/goodfetch-test-tools/unshare
 
-# Installs the tests' `unshare`, with its AppArmor profile and Chrome for
-# Testing's where AppArmor restricts unprivileged user namespaces, and checks
-# that it maps this user to root in a user namespace of its own.
+# Installs the tests' `unshare`, with its AppArmor profile, Chrome for
+# Testing's, the distribution Chromium's and the confinement probe's where
+# AppArmor restricts unprivileged user namespaces, and checks that it maps
+# this user to root in a user namespace of its own.
 setup_user_namespaces() {
   local parser restricted=/proc/sys/kernel/apparmor_restrict_unprivileged_userns refused
   as_root install -d -m 0755 "$(dirname "$TEST_UNSHARE")"
@@ -103,7 +106,7 @@ setup_user_namespaces() {
   parser=$(PATH="$PATH:/usr/sbin:/sbin" command -v apparmor_parser || true)
   if [[ "$(cat "$restricted" 2>/dev/null)" == 1 && -n "$parser" ]]; then
     local profile
-    for profile in goodfetch-test-unshare goodfetch-chrome-for-testing goodfetch-distribution-chromium; do
+    for profile in goodfetch-test-unshare goodfetch-chrome-for-testing goodfetch-distribution-chromium goodfetch-confinement-probe; do
       as_root install -m 0644 "$root/ci/apparmor/$profile" "/etc/apparmor.d/$profile"
       as_root "$parser" --replace "/etc/apparmor.d/$profile"
     done
@@ -278,21 +281,19 @@ EOF
   if [[ -n "${GITHUB_ENV:-}" ]]; then cat "$RUNTIME/env" >>"$GITHUB_ENV"; fi
 }
 
-# Makes the job's keychain the user's default where the default is locked.
+# Always creates and activates a dedicated, non-auto-locking job keychain in CI
+# so macOS never auto-locks or prompts mid-job on the default login keychain.
 setup_macos_keychain() {
   local keychain=$RUNTIME/goodfetch-ci.keychain-db password line listed=()
   local probe=goodfetch-os-services-check
-  [[ -n "${CI:-}" ]] || return 0
-  if security show-keychain-info >/dev/null 2>&1; then
-    echo "The default keychain is unlocked."
-    return 0
-  fi
+  [[ -n "${CI:-}" || -n "${GITHUB_ACTIONS:-}" ]] || return 0
   mkdir -p "$RUNTIME"
   security delete-keychain "$keychain" >/dev/null 2>&1 || true
   password=$(openssl rand -hex 16)
   security create-keychain -p "$password" "$keychain"
   security set-keychain-settings "$keychain"
   security unlock-keychain -p "$password" "$keychain"
+  security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null 2>&1 || true
   # The user's search list, without the earlier jobs' keychains gone since.
   while IFS= read -r line; do
     line=${line//\"/}
@@ -301,9 +302,9 @@ setup_macos_keychain() {
   done < <(security list-keychains -d user)
   security list-keychains -d user -s "$keychain" ${listed[@]+"${listed[@]}"}
   security default-keychain -d user -s "$keychain"
-  security add-generic-password -U -s "$probe" -a probe -w probe
-  security find-generic-password -s "$probe" -a probe -w >/dev/null
-  security delete-generic-password -s "$probe" -a probe >/dev/null
+  security add-generic-password -A -U -s "$probe" -a probe -w probe "$keychain"
+  security find-generic-password -s "$probe" -a probe -w "$keychain" >/dev/null
+  security delete-generic-password -s "$probe" -a probe "$keychain" >/dev/null
   echo "The job's keychain, $keychain, is the default and unlocked."
 }
 

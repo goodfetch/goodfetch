@@ -87,3 +87,154 @@ fn no_launcher_status_is_one_the_probe_reports() {
 
     assert_eq!(reported, Vec::new());
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn prepared_exec_preallocates_null_terminated_argv_and_deduped_envp() {
+    use std::ffi::CString;
+    use std::path::Path;
+
+    use super::PreparedExec;
+
+    let args = vec!["--flag".to_owned(), "value".to_owned()];
+    let env = vec![
+        ("API_URL".to_owned(), "https://old.example".to_owned()),
+        ("REGION".to_owned(), "eu".to_owned()),
+        ("API_URL".to_owned(), "https://new.example".to_owned()),
+    ];
+    let prepared = PreparedExec::prepare(Path::new("/plugin/run"), &args, &env).unwrap();
+
+    assert_eq!(
+        prepared.argv_storage,
+        vec![
+            CString::new("/plugin/run").unwrap(),
+            CString::new("--flag").unwrap(),
+            CString::new("value").unwrap(),
+        ]
+    );
+    assert_eq!(prepared.argv_ptrs.len(), 4);
+    assert!(prepared.argv_ptrs.last().unwrap().is_null());
+
+    assert_eq!(
+        prepared.envp_storage,
+        vec![
+            CString::new("API_URL=https://new.example").unwrap(),
+            CString::new("REGION=eu").unwrap(),
+        ]
+    );
+    assert_eq!(prepared.envp_ptrs.len(), 3);
+    assert!(prepared.envp_ptrs.last().unwrap().is_null());
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[rstest]
+#[case::relative_program("relative/probe", &[], &[])]
+#[case::bare_program("probe", &[], &[])]
+#[case::nul_in_program("/plugin/\0run", &[], &[])]
+#[case::nul_in_arg("/plugin/run", &["bad\0arg"], &[])]
+#[case::empty_env_key("/plugin/run", &[], &[("", "v")])]
+#[case::equals_in_env_key("/plugin/run", &[], &[("A=B", "v")])]
+#[case::nul_in_env_value("/plugin/run", &[], &[("A", "bad\0val")])]
+fn prepared_exec_rejects_invalid_strings_before_limits(
+    #[case] program: &str,
+    #[case] args: &[&str],
+    #[case] env: &[(&str, &str)],
+) {
+    use std::io::ErrorKind;
+    use std::path::Path;
+
+    use super::PreparedExec;
+
+    let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+    let env: Vec<(String, String)> = env
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+    let err = PreparedExec::prepare(Path::new(program), &args, &env)
+        .err()
+        .expect("invalid execve input must fail before limits");
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn prepared_exec_returns_enoent_without_replacing_process_when_program_missing() {
+    use std::io::ErrorKind;
+    use std::path::Path;
+
+    use super::PreparedExec;
+
+    let prepared = PreparedExec::prepare(
+        Path::new("/nonexistent/goodfetch-confinement-exec-missing"),
+        &["arg1".to_owned()],
+        &[("KEY".to_owned(), "VAL".to_owned())],
+    )
+    .unwrap();
+    let err = prepared.exec();
+    assert_eq!(err.kind(), ErrorKind::NotFound);
+}
+
+/// A signal the launcher blocks stays blocked across a raw `execve` unless
+/// the launcher clears its mask, as `std::process::Command` does. The forked
+/// launcher blocks `SIGUSR1`, then `exec`s `cat /proc/self/status` into a pipe.
+#[cfg(target_os = "linux")]
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "the test forks a launcher process and blocks a signal in it with raw libc calls"
+)]
+fn a_launched_program_starts_with_no_signal_blocked() {
+    use std::io::Read as _;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::path::Path;
+
+    use super::PreparedExec;
+
+    let prepared = PreparedExec::prepare(
+        Path::new("/bin/cat"),
+        &["/proc/self/status".to_owned()],
+        &[],
+    )
+    .unwrap();
+    let mut fds = [0; 2];
+    // SAFETY: `fds` is a writable array of two `c_int`, as `pipe` requires.
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    // SAFETY: `pipe` succeeded, so both descriptors are open and owned here.
+    let (reader, writer) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    // SAFETY: the child calls only async-signal-safe functions (`sigemptyset`,
+    // `sigaddset`, `sigprocmask`, `dup2`, `signal`, `execve`, `_exit`) and
+    // allocates nothing: `prepared` was built before the fork.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork: {}", std::io::Error::last_os_error());
+    if pid == 0 {
+        // SAFETY: as above; `set` is a valid `sigset_t` on the child's stack,
+        // and `writer` stays open until `execve` or `_exit`.
+        unsafe {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&raw mut set);
+            libc::sigaddset(&raw mut set, libc::SIGUSR1);
+            libc::sigprocmask(libc::SIG_BLOCK, &raw const set, std::ptr::null_mut());
+            libc::dup2(writer.as_raw_fd(), libc::STDOUT_FILENO);
+            let _ = prepared.exec();
+            libc::_exit(127);
+        }
+    }
+    drop(writer);
+    let mut status_text = String::new();
+    std::fs::File::from(reader)
+        .read_to_string(&mut status_text)
+        .unwrap();
+    let mut wait_status = 0;
+    // SAFETY: `pid` is this process's own child, and `wait_status` is writable.
+    assert_eq!(unsafe { libc::waitpid(pid, &raw mut wait_status, 0) }, pid);
+    assert!(
+        libc::WIFEXITED(wait_status) && libc::WEXITSTATUS(wait_status) == 0,
+        "the launched program failed: {wait_status:#x}"
+    );
+
+    let blocked = status_text
+        .lines()
+        .find_map(|line| line.strip_prefix("SigBlk:"))
+        .map(str::trim);
+    assert_eq!(blocked, Some("0000000000000000"), "{status_text}");
+}

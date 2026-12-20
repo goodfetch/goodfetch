@@ -4,6 +4,7 @@
 //! intervening writer, and `E1` counted-work verification over >=3 Run endings
 //! plus an ordinary-Run control.
 
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 
 use goodfetch_counted_work::Row;
@@ -16,11 +17,13 @@ use serde_json::{Value, json};
 
 use super::super::run::call;
 use super::super::{attached_on, engine_with, hello};
+#[cfg(unix)]
 use super::hidden_in;
 use crate::call_error::CallError;
 use crate::composition::{CallContext, Contribution, Handler};
 use crate::engine::Engine;
 use crate::metrics::Metrics;
+#[cfg(unix)]
 use crate::run_files::{SaveError, Saving};
 use crate::runs::Ending;
 

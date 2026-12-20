@@ -301,8 +301,6 @@ fn start_sandbox(launch: &Launch) -> LaunchError {
 
 #[cfg(target_os = "linux")]
 fn start_linux(launch: &Launch, sandbox_helper: bool) -> LaunchError {
-    use std::os::unix::process::CommandExt as _;
-
     use crate::linux::{
         ConfineError, MechanismKind, confine_for_sandbox, confine_self_reduced,
         confine_self_with_relay,
@@ -355,9 +353,6 @@ fn start_linux(launch: &Launch, sandbox_helper: bool) -> LaunchError {
         }
         Err(error) => return LaunchError::Folder(error),
     }
-    if let Err(error) = crate::linux::limits::limit_self(&launch.policy.limits) {
-        return LaunchError::Limits(error);
-    }
     let mut env: Vec<(String, String)> = launch
         .env()
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
@@ -365,22 +360,18 @@ fn start_linux(launch: &Launch, sandbox_helper: bool) -> LaunchError {
     if let (Some(relay), Some(port)) = (&launch.proxy_relay, relay_port) {
         push_proxy_env(&mut env, &relay.username, &relay.password, port);
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the launcher's one thread replaces itself with the Plugin: no runtime runs here (ADR 0033)"
-    )]
-    let error = std::process::Command::new(&launch.program)
-        .args(&launch.args)
-        .env_clear()
-        .envs(env)
-        .exec();
-    LaunchError::Start(error)
+    let prepared = match PreparedExec::prepare(&launch.program, &launch.args, &env) {
+        Ok(prepared) => prepared,
+        Err(error) => return LaunchError::Start(error),
+    };
+    if let Err(error) = crate::linux::limits::limit_self(&launch.policy.limits) {
+        return LaunchError::Limits(error);
+    }
+    LaunchError::Start(prepared.exec())
 }
 
 #[cfg(target_os = "macos")]
 fn start(launch: &Launch) -> LaunchError {
-    use std::os::unix::process::CommandExt as _;
-
     use crate::macos::{self, ConfineError};
 
     if let Err(error) = macos::close_beyond_stdio() {
@@ -394,11 +385,10 @@ fn start(launch: &Launch) -> LaunchError {
     };
     let proxy_port = launch.proxy_loopback.as_ref().map(|proxy| proxy.port);
     match macos::confine_self(&launch.policy, proxy_port) {
-        Ok(_) => {}
         Err(ConfineError::Unavailable(reason)) if !launch.reduced_confinement => {
             return LaunchError::Unavailable(reason);
         }
-        Err(ConfineError::Unavailable(_)) => {}
+        Ok(_) | Err(ConfineError::Unavailable(_)) => {}
         Err(error) => return LaunchError::Confine(error.to_string()),
     }
     match std::env::current_dir() {
@@ -411,9 +401,6 @@ fn start(launch: &Launch) -> LaunchError {
         }
         Err(error) => return LaunchError::Folder(error),
     }
-    if let Err(error) = macos::limits::limit_self(&launch.policy.limits) {
-        return LaunchError::Limits(error);
-    }
     let mut env: Vec<(String, String)> = launch
         .env()
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
@@ -421,16 +408,143 @@ fn start(launch: &Launch) -> LaunchError {
     if let Some(proxy) = &launch.proxy_loopback {
         push_proxy_env(&mut env, &proxy.username, &proxy.password, proxy.port);
     }
+    let prepared = match PreparedExec::prepare(&launch.program, &launch.args, &env) {
+        Ok(prepared) => prepared,
+        Err(error) => return LaunchError::Start(error),
+    };
+    if let Err(error) = macos::limits::limit_self(&launch.policy.limits) {
+        return LaunchError::Limits(error);
+    }
+    LaunchError::Start(prepared.exec())
+}
+
+/// Pre-allocated `execve` payload built before `limit_self` lowers `RLIMIT_DATA`,
+/// so zero heap allocations occur between applying resource limits and
+/// replacing the process image (ADR 0033).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct PreparedExec {
+    argv_storage: Vec<std::ffi::CString>,
+    envp_storage: Vec<std::ffi::CString>,
+    argv_ptrs: Vec<*const libc::c_char>,
+    envp_ptrs: Vec<*const libc::c_char>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl PreparedExec {
+    fn prepare(program: &Path, args: &[String], env: &[(String, String)]) -> io::Result<Self> {
+        use std::collections::BTreeMap;
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        if !program.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "program path must be absolute",
+            ));
+        }
+
+        let mut argv_storage = Vec::with_capacity(args.len() + 1);
+        argv_storage
+            .push(CString::new(program.as_os_str().as_bytes()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "program contains NUL")
+            })?);
+        for arg in args {
+            argv_storage.push(CString::new(arg.as_bytes()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "argument contains NUL")
+            })?);
+        }
+
+        // Deduplicate keys with last-writer-wins semantics, matching `Command::envs`.
+        let mut dedup_env = BTreeMap::new();
+        for (key, value) in env {
+            if key.is_empty() || key.contains('=') {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "environment variable name is empty or contains `=`",
+                ));
+            }
+            dedup_env.insert(key.as_str(), value.as_str());
+        }
+        let mut envp_storage = Vec::with_capacity(dedup_env.len());
+        for (key, value) in dedup_env {
+            let mut entry = Vec::with_capacity(key.len() + 1 + value.len());
+            entry.extend_from_slice(key.as_bytes());
+            entry.push(b'=');
+            entry.extend_from_slice(value.as_bytes());
+            envp_storage.push(CString::new(entry).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "environment entry contains NUL",
+                )
+            })?);
+        }
+
+        let argv_ptrs = vec![std::ptr::null(); argv_storage.len() + 1];
+        let envp_ptrs = vec![std::ptr::null(); envp_storage.len() + 1];
+
+        Ok(Self {
+            argv_storage,
+            envp_storage,
+            argv_ptrs,
+            envp_ptrs,
+        })
+    }
+
+    /// Replaces the current single-threaded launcher process with the prepared
+    /// executable without allocating on the heap; returns only if `execve` fails.
     #[expect(
-        clippy::disallowed_methods,
-        reason = "the launcher's one thread replaces itself with the Plugin: no runtime runs here (ADR 0033)"
+        unsafe_code,
+        reason = "replacing the confined launcher after `limit_self` requires raw `libc::execve` with zero heap allocations (ADR 0033)"
     )]
-    let error = std::process::Command::new(&launch.program)
-        .args(&launch.args)
-        .env_clear()
-        .envs(env)
-        .exec();
-    LaunchError::Start(error)
+    fn exec(mut self) -> io::Error {
+        for (slot, arg) in self.argv_ptrs.iter_mut().zip(&self.argv_storage) {
+            *slot = arg.as_ptr();
+        }
+        for (slot, entry) in self.envp_ptrs.iter_mut().zip(&self.envp_storage) {
+            *slot = entry.as_ptr();
+        }
+        // SAFETY: `self.argv_storage` and `self.envp_storage` stay owned and
+        // unmoved inside `self` for the full duration of `libc::execve`. Every
+        // element is a valid NUL-terminated `CString`; `argv_storage` always
+        // contains `program` at index 0, so `self.argv_ptrs[0]` is a valid
+        // NUL-terminated path; both `argv_ptrs` and `envp_ptrs` have a trailing
+        // NULL terminator pre-allocated before `limit_self`. Resetting
+        // `SIGPIPE` to `SIG_DFL` matches `std::process::Command::exec` (Rust's
+        // runtime sets `SIG_IGN`, which raw `execve` would otherwise preserve
+        // into the Plugin), performs zero heap allocations, and uses
+        // `rt_sigaction` permitted by seccomp/Seatbelt. Emptying the signal
+        // mask also matches `Command::exec`: a signal the launcher blocks would
+        // otherwise stay blocked in the Plugin. `empty` and `prev_mask` are
+        // valid `sigset_t` values on this stack frame, `sigemptyset` and
+        // `sigprocmask` are async-signal-safe and allocate nothing. On
+        // `execve` failure we capture `errno` first, then restore the previous
+        // mask and `SIGPIPE` handler.
+        unsafe {
+            let prev_sigpipe = libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+            let mut empty: libc::sigset_t = std::mem::zeroed();
+            let mut prev_mask: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&raw mut empty);
+            let mask_set =
+                libc::sigprocmask(libc::SIG_SETMASK, &raw const empty, &raw mut prev_mask) == 0;
+            libc::execve(
+                self.argv_ptrs[0],
+                self.argv_ptrs.as_ptr(),
+                self.envp_ptrs.as_ptr(),
+            );
+            let error = io::Error::last_os_error();
+            if mask_set {
+                libc::sigprocmask(
+                    libc::SIG_SETMASK,
+                    &raw const prev_mask,
+                    std::ptr::null_mut(),
+                );
+            }
+            if prev_sigpipe != libc::SIG_ERR {
+                let _ = libc::signal(libc::SIGPIPE, prev_sigpipe);
+            }
+            error
+        }
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]

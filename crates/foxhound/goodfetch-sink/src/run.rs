@@ -1071,25 +1071,25 @@ impl Sink {
         }
     }
 
-    async fn retry_past_run_dead_letters(
+    async fn prepare_and_retry_past_run_dead_letters(
         &self,
-        past_run_id: RunId,
+        past_run_id: &RunId,
         driver: &Arc<Mutex<Driver<BuiltInSink>>>,
-        masks: &Masks,
-    ) {
-        let Ok(mut reader) = self.runs.reader(past_run_id.clone()).await else {
-            return;
-        };
+    ) -> Option<(
+        run_row::RunInstance,
+        BTreeMap<String, dead_letters::DeadLetter>,
+        RetryOutcome,
+    )> {
+        let mut reader = self.runs.reader(past_run_id.clone()).await.ok()?;
         if self.notifier.activation.ensure_live().is_err() {
-            return;
+            return None;
         }
         let sink_name = self.name.clone();
-        let driver = Arc::clone(driver);
-        let activation = Arc::clone(&self.notifier.activation);
-        let opener = reader.opener();
-        let retried = reader
+        let driver_for_read = Arc::clone(driver);
+        let activation_for_read = Arc::clone(&self.notifier.activation);
+        let (past_instance, snapshot, prepared_entries) = reader
             .read(move |run_file| {
-                if activation.ensure_live().is_err()
+                if activation_for_read.ensure_live().is_err()
                     || run_row::lifecycle(run_file)? == Lifecycle::Running
                     || !run_row::is_of_kind(run_file, RunKind::Crawl)?
                 {
@@ -1098,18 +1098,49 @@ impl Sink {
                 let Some(past_instance) = run_row::instance(run_file)? else {
                     return Ok(None);
                 };
-                let Some((snapshot, outcome)) =
-                    retry_in_while(run_file, &sink_name, &driver, || {
-                        activation.ensure_live().is_ok()
-                            && past_run_fence_on_disk(&opener, past_instance)
-                    })?
-                else {
+                let entries = dead_letters::list(run_file, &sink_name)?;
+                if entries.is_empty() || activation_for_read.ensure_live().is_err() {
                     return Ok(None);
-                };
-                Ok(Some((past_instance, snapshot, outcome)))
+                }
+                let snapshot: BTreeMap<String, dead_letters::DeadLetter> = entries
+                    .iter()
+                    .map(|entry| (entry.delivery_id.as_str().to_owned(), entry.clone()))
+                    .collect();
+                let prepared_entries = driver_for_read
+                    .lock()
+                    .prepare_dead_letters(run_file, entries)?;
+                Ok(Some((past_instance, snapshot, prepared_entries)))
             })
-            .await;
-        let Ok(Some((past_instance, snapshot, outcome))) = retried else {
+            .await
+            .ok()??;
+        let driver_for_retry = Arc::clone(driver);
+        let activation_for_retry = Arc::clone(&self.notifier.activation);
+        let opener = reader.opener();
+        let outcome = reader
+            .blocking(move || {
+                let mut should_continue = || {
+                    activation_for_retry.ensure_live().is_ok()
+                        && past_run_fence_on_disk(&opener, past_instance)
+                };
+                let outcome = driver_for_retry
+                    .lock()
+                    .retry_prepared_dead_letters_while(&prepared_entries, &mut should_continue);
+                should_continue().then_some(outcome)
+            })
+            .await?;
+        Some((past_instance, snapshot, outcome))
+    }
+
+    async fn retry_past_run_dead_letters(
+        &self,
+        past_run_id: RunId,
+        driver: &Arc<Mutex<Driver<BuiltInSink>>>,
+        masks: &Masks,
+    ) {
+        let Some((past_instance, snapshot, outcome)) = self
+            .prepare_and_retry_past_run_dead_letters(&past_run_id, driver)
+            .await
+        else {
             return;
         };
         if (outcome.delivered.is_empty() && outcome.still_rejected.is_empty())

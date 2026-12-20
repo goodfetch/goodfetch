@@ -111,7 +111,7 @@ gate_detect_host_capacity() {
   [[ $gate_total_cpus =~ ^[0-9]+$ ]] && ((gate_total_cpus >= 1)) || gate_total_cpus=4
   [[ $gate_total_mem_gb =~ ^[0-9]+$ ]] && ((gate_total_mem_gb >= 1)) || gate_total_mem_gb=8
 
-  if [[ $gate_host_os == Linux ]]; then
+  if [[ $gate_host_os == Linux || (-n ${GATE_CGROUP_ROOT:-} && -n ${GATE_PROC_CGROUP:-}) ]]; then
     local cg_root=${GATE_CGROUP_ROOT:-/sys/fs/cgroup}
     [[ $cg_root == "/" ]] || cg_root=${cg_root%/}
     local proc_cg=${GATE_PROC_CGROUP:-/proc/self/cgroup}

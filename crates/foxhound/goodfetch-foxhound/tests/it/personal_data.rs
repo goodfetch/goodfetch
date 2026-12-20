@@ -68,6 +68,7 @@ fn run_contact_crawl(
     mark_personal: bool,
 ) -> (i64, Vec<Value>, Vec<String>, Vec<Value>) {
     let env = TestEnv::new();
+    goodfetch_test_support::browser_cache_in_home(&env).unwrap();
     let site = Site::start(&env);
     let mut engine = site.engine(&env);
     let report = crawl_from(

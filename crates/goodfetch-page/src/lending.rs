@@ -52,6 +52,15 @@ const MAX_MESSAGE_BYTES: usize = 256 * 1024 * 1024;
 /// WebSocket upgrade handshake before the listener drops it (ADR 0067).
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Poll interval while waiting for Chromium to finish destroying targets closed
+/// by `Target.closeTarget` (macOS Cocoa `WebContents` teardown finishes
+/// asynchronously after `Target.closeTarget` returns `{"success": true}`).
+const TARGET_CLOSE_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Upper bound on waiting for closed loan targets to disappear from
+/// `Target.getTargets` during teardown.
+const TARGET_CLOSE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Standard CDP JSON-RPC server error code for refused commands.
 const CDP_REFUSED_CODE: i64 = -32000;
 
@@ -1146,6 +1155,7 @@ async fn close_created_targets(
         ctx_id,
         live_infos,
     );
+    let mut closed_ok = BTreeSet::new();
     for tid in &to_close {
         let error = match page
             .driver
@@ -1157,7 +1167,10 @@ async fn close_created_targets(
             )
             .await
         {
-            Ok(result) if target_close_succeeded(&result) => None,
+            Ok(result) if target_close_succeeded(&result) => {
+                closed_ok.insert(tid.as_str());
+                None
+            }
             Ok(result) => Some(if result.get("success") == Some(&Value::Bool(false)) {
                 "Target.closeTarget returned success=false".to_owned()
             } else {
@@ -1182,6 +1195,57 @@ async fn close_created_targets(
             .await;
         }
     }
+    if !closed_ok.is_empty() {
+        wait_for_targets_closed(page, &closed_ok, cleanup_call).await;
+    }
+}
+
+/// Polls `Target.getTargets` until every target in `closed_ids` has left
+/// `targetInfos` or [`TARGET_CLOSE_WAIT_TIMEOUT`] elapses on the page's
+/// clock, warning with the targets still open then. Chromium's macOS
+/// Cocoa `WebContents` destruction completes asynchronously after
+/// `Target.closeTarget` returns `{"success": true}`.
+async fn wait_for_targets_closed(
+    page: &OpenPage,
+    closed_ids: &BTreeSet<&str>,
+    cleanup_call: &Call,
+) {
+    let deadline = page.clock.now() + TARGET_CLOSE_WAIT_TIMEOUT;
+    let mut remaining: Vec<String> = closed_ids.iter().map(|&tid| tid.to_owned()).collect();
+    loop {
+        let answer = tokio::select! {
+            answer = page.driver.send_raw_cdp_unleased(
+                RawCdpTarget::Browser,
+                "Target.getTargets".to_owned(),
+                json!({}),
+                cleanup_call,
+            ) => answer,
+            () = page.clock.sleep_until(deadline) => break,
+        };
+        let Ok(answer) = answer else {
+            return;
+        };
+        let Some(infos) = answer.get("targetInfos").and_then(Value::as_array) else {
+            return;
+        };
+        remaining = infos
+            .iter()
+            .filter_map(|info| info.get("targetId").and_then(Value::as_str))
+            .filter(|tid| closed_ids.contains(tid))
+            .map(str::to_owned)
+            .collect();
+        if remaining.is_empty() {
+            return;
+        }
+        tokio::select! {
+            () = page.clock.sleep(TARGET_CLOSE_POLL_INTERVAL) => {}
+            () = page.clock.sleep_until(deadline) => break,
+        }
+    }
+    tracing::warn!(
+        target_ids = ?remaining,
+        "lent targets still open after closing them"
+    );
 }
 
 fn target_is_closable_page(info: &Value) -> bool {

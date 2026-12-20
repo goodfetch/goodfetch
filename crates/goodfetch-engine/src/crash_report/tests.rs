@@ -46,7 +46,9 @@ fn a_panic_leaves_a_crash_report_in_its_folder_on_the_machine() {
             reports[0].file_name().unwrap().to_str().unwrap().to_owned(),
             lines[0],
             lines[1],
-            lines[3].starts_with("location: crates/goodfetch-engine/src/crash_report/tests.rs:"),
+            lines[3]
+                .replace('\\', "/")
+                .starts_with("location: crates/goodfetch-engine/src/crash_report/tests.rs:"),
             lines[4],
         ),
         (

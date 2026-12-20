@@ -1832,14 +1832,49 @@ async fn pause_after_first_request(client: &mut AdmissionClient, map: &Partition
     let id = &slot.run_id;
     client.prepare(slot, map, token).await;
     let mut params = admission_params(id, token);
+    params["settings"]["fetch"] = json!({ "tier": "http" });
     params["settings"]["politeness"]["domain"]["delay"] = json!(10_000);
     let started = client.call("crawl.start", params).await;
     assert_eq!(started["result"]["started_as"], "new", "{started}");
     client.release(id, token).await.unwrap();
     client.fetched.notified().await;
+    wait_for_first_request_settled(client, id).await;
     let paused = client.call("run.pause", json!({"run_id": id})).await;
     assert_eq!(paused["result"]["usage"]["requests"], 1, "{paused}");
     assert_eq!(paused["result"]["stop_reason"]["kind"], "pause", "{paused}");
+}
+
+async fn wait_for_first_request_settled(client: &mut AdmissionClient, id: &RunId) {
+    let mut progress_params = json!({ "run_id": id });
+    for _ in 0..32 {
+        let progress = client.call("run.progress", progress_params.clone()).await;
+        let done = progress["result"]["requests"]["succeeded"]
+            .as_u64()
+            .unwrap_or(0)
+            + progress["result"]["requests"]["failed"]
+                .as_u64()
+                .unwrap_or(0);
+        if done >= 1 {
+            return;
+        }
+        assert_eq!(
+            progress["result"]["last"], false,
+            "crawl ended before request #1 completed: {progress}"
+        );
+        progress_params["after"] = progress["result"]["position"].clone();
+    }
+    panic!("request #1 did not settle before run.pause");
+}
+
+fn standalone_resume_params(id: &RunId) -> Value {
+    json!({
+        "run_id": id,
+        "settings": {
+            "fetch": { "tier": "http" },
+            "network": { "resolve": goodfetch_memory_site::resolve(["moving.test"]) },
+            "politeness": { "sharing": "run", "domain": { "concurrency": 1, "delay": 0 } }
+        }
+    })
 }
 
 #[tokio::test(start_paused = true)]
@@ -1895,7 +1930,9 @@ async fn dropped_opening_and_stale_admission_cannot_trap_later_run_resume() {
                 .lock()
                 .insert(id.clone(), Arc::clone(&previous));
         }
-        let resumed = client.call("run.resume", json!({"run_id": id})).await;
+        let resumed = client
+            .call("run.resume", standalone_resume_params(id))
+            .await;
         assert_eq!(resumed["result"]["lifecycle"], "running", "{resumed}");
         assert!(
             !previous.has_start_ticket(&super::StartTicket {
@@ -1947,7 +1984,9 @@ async fn run_resume_is_busy_during_opening_and_failed_start_preserves_unrelated_
         );
         drop(opening);
 
-        let resumed = client.call("run.resume", json!({"run_id": id})).await;
+        let resumed = client
+            .call("run.resume", standalone_resume_params(id))
+            .await;
         assert_eq!(resumed["result"]["lifecycle"], "running", "{resumed}");
 
         // A losing start's cleanup_failed_partition_start scoped to its own handle/ticket
@@ -2047,11 +2086,13 @@ async fn unprepare_member_during_opening_cancels_in_flight_start_and_allows_imme
         // Immediate retry at t + 0ms (no clock advance) must succeed cleanly.
         client.prepare(slot, &map, "t2").await;
         let mut params = admission_params(id, "t2");
+        params["settings"]["fetch"] = json!({ "tier": "http" });
         params["settings"]["politeness"]["domain"]["delay"] = json!(10_000);
         let started = client.call("crawl.start", params).await;
         assert_eq!(started["result"]["started_as"], "new", "{started}");
         client.release(id, "t2").await.unwrap();
         client.fetched.notified().await;
+        wait_for_first_request_settled(&mut client, id).await;
         let paused = client.call("run.pause", json!({"run_id": id})).await;
         assert_eq!(paused["result"]["usage"]["requests"], 1, "{paused}");
 
@@ -2103,7 +2144,9 @@ async fn unprepare_member_during_opening_cancels_in_flight_start_and_allows_imme
         assert!(!opening3.admitted(state.monotonic_now()));
         assert!(!state.registry.read().prepared.contains_key(id));
 
-        let resumed = client.call("run.resume", json!({"run_id": id})).await;
+        let resumed = client
+            .call("run.resume", standalone_resume_params(id))
+            .await;
         assert_eq!(resumed["result"]["lifecycle"], "running", "{resumed}");
         let report = client.call("run.report", json!({"run_id": id})).await;
         assert_eq!(report["result"]["usage"]["requests"], 2, "{report}");

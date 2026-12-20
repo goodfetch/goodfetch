@@ -120,6 +120,7 @@ fn playing<T>(
 /// Plays an already-adjusted corpus `script` over the relinking in-memory
 /// network (`Endpoint::Exposed`), invoking `on_entry` for every wire line
 /// recorded by the scripted engine and asserting the script finishes cleanly.
+#[cfg(unix)]
 pub(crate) fn play_corpus_in_memory<T>(
     script: &str,
     hello: HelloParams,

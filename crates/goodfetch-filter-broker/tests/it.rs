@@ -907,7 +907,12 @@ mod windows_release {
         };
         let (signer, trust) = AttestationSigner::for_root("win-release-test", [0x33; 32]);
         let current_exe = std::env::current_exe().unwrap();
-        let digest = sha256_digest(&std::fs::read(&current_exe).unwrap());
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Windows release integration test hashes its own executable synchronously"
+        )]
+        let exe_bytes = std::fs::read(&current_exe).unwrap();
+        let digest = sha256_digest(&exe_bytes);
         let att = signer
             .sign(ProvenanceStatement {
                 subject_digest: digest,

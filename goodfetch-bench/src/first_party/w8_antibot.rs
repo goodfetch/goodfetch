@@ -144,7 +144,11 @@ pub(super) fn build_w8_settings_json(
 
     let mut settings = serde_json::Map::new();
     settings.insert("network".to_owned(), json!({ "resolve": resolve }));
-    settings.insert("egress".to_owned(), json!({ "private_ranges": hosts }));
+    settings.insert(
+        "egress".to_owned(),
+        json!({ "private_ranges": hosts, "offline": true }),
+    );
+    settings.insert("browser_cache".to_owned(), json!({ "read_only": true }));
     settings.insert("filter_lists".to_owned(), resolved["filter_lists"].clone());
     settings.insert(
         "consent".to_owned(),

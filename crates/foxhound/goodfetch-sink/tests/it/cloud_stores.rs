@@ -243,6 +243,7 @@ impl Azurite {
                 "10000",
                 "--skipApiVersionCheck",
                 "--disableProductStyleUrl",
+                "--disableTelemetry",
             ],
         );
         let port = guard.published_port("10000/tcp");

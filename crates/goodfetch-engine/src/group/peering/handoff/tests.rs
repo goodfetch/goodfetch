@@ -91,7 +91,7 @@ async fn create_run_state_folder(
 /// Covers: story:3-111
 #[test]
 fn run_index_list_assigned_and_non_hijack_prevent_double_execution() {
-    goodfetch_test_support::runtime().block_on(async {
+    goodfetch_test_support::real_time_runtime().block_on(async {
         let clock = clock_at(now());
         let env = TestEnv::new();
         let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
@@ -198,7 +198,7 @@ fn run_index_list_assigned_and_non_hijack_prevent_double_execution() {
 /// Covers: story:3-111
 #[test]
 fn adopt_runs_refuses_machine_bound_run_with_session_bound_to_machine() {
-    goodfetch_test_support::runtime().block_on(async {
+    goodfetch_test_support::real_time_runtime().block_on(async {
         let clock = clock_at(now());
         let lead = loopback::lead(clock, now() + Duration::from_hours(12)).await;
 
@@ -302,7 +302,7 @@ async fn seed_adopter_home(kept: &crate::group::identity::KeptIdentity) -> TestE
 /// emits `group_member_unreachable` + Group member prose for non-Lead dials.
 #[test]
 fn adopt_peer_dials_distinguish_lead_daemon_and_group_member_unreachable() {
-    goodfetch_test_support::runtime().block_on(async {
+    goodfetch_test_support::real_time_runtime().block_on(async {
         let clock = clock_at(now());
         let lead = loopback::lead(clock, now() + Duration::from_hours(12)).await;
         let dead_lead_addr = dead_peer_address().await;

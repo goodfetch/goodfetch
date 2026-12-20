@@ -144,20 +144,15 @@ struct VitestTest {
 
 fn vitest(root: &Path, bytes: &[u8]) -> Result<Vec<JourneyTest>> {
     let listed: Vec<VitestTest> = serde_json::from_slice(bytes)?;
-    let roots = [
-        root.to_path_buf(),
-        std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()),
-    ];
+    let norm_root = crate::tree::normalize_path(root);
     Ok(listed
         .into_iter()
         .filter_map(|test| {
             let file = Path::new(&test.file);
-            let file = roots
-                .iter()
-                .find_map(|root| file.strip_prefix(root).ok())
-                .unwrap_or(file)
-                .to_string_lossy()
-                .replace('\\', "/");
+            let rel = crate::tree::strip_normalized_prefix(root, file)
+                .or_else(|| crate::tree::strip_normalized_prefix(&norm_root, file))
+                .unwrap_or_else(|| file.to_path_buf());
+            let file = crate::tree::slashed(&rel);
             Some(JourneyTest {
                 carried: tagged(&test.tags)?,
                 subject: format!("vitest {file} > {}", test.name),

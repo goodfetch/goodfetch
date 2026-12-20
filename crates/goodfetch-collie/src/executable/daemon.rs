@@ -305,7 +305,9 @@ impl Failure {
 /// handover or, on a normal stop, after its Runs end and just before
 /// it releases the lock. With the file gone, a replacement may already
 /// hold the lock without having published its own file, so no process
-/// is named.
+/// is named. On Windows, once the lock is released, a second wait of at
+/// most [`STOPPING`] follows for the Daemon process to exit; its timeout
+/// only logs a warning and never yields this failure.
 fn stop_timeout(major: &str, accepted: bool, pid: Option<u32>) -> ErrorObject {
     let limit = STOPPING.as_secs();
     let asked = if accepted {
@@ -1088,11 +1090,7 @@ pub(super) struct Connected {
 impl Connected {
     /// Close the Connection before waiting for this Daemon's serving lock.
     fn request_stop(mut self, waiting: &tokio::runtime::Runtime) -> Result<Stop<'_>, Failure> {
-        let daemon = StoppedDaemon {
-            target: self.target.clone(),
-            token: self.token.clone(),
-            pid: self.pid,
-        };
+        let daemon = StoppedDaemon::new(self.target.clone(), self.token.clone(), self.pid);
         let response = self.call(STOP.name, &serde_json::json!({}));
         self.close();
         Stop::after_response(waiting, daemon, response)

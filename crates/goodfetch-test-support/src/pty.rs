@@ -1,6 +1,6 @@
 //! The CLI helper's pseudo-terminal runs (ADRs 0069 and 0073): `pty(&env,
-//! executable)` runs the Product's executable a test gives under expectrl,
-//! on a pseudo-terminal on Linux and macOS and on `ConPTY` on Windows, with
+//! executable)` runs the Product's executable a test gives on a pseudo-terminal
+//! (expectrl on Linux and macOS, native `windows-sys` `ConPTY` on Windows), with
 //! the test's cleared environment, `COLUMNS=100` and `TERM=xterm-256color`
 //! and no `NO_COLOR`, so that colour, progress and person-only prompts show
 //! as they do to a person. A test reads the terminal with
@@ -11,12 +11,19 @@
 //! Unlike `cli`, a run here never refuses an escape byte: a terminal is
 //! where colour belongs. [`PtyOutput::stripped`] gives the transcript
 //! without its escape sequences.
+#[cfg(windows)]
+mod windows;
+
 use std::ffi::OsStr;
 use std::fmt;
+#[cfg(any(windows, test))]
+use std::io;
 use std::sync::LazyLock;
 use std::time::Duration;
 
+#[cfg(unix)]
 use expectrl::session::OsSession;
+#[cfg(unix)]
 use expectrl::{Expect as _, Session};
 use regex::bytes::Regex;
 
@@ -90,8 +97,7 @@ impl<'env> Pty<'env> {
     /// Starts the executable on its terminal.
     pub fn spawn(self) -> Result<PtyRun<'env>, PtyError> {
         let (command, arguments) = self.invocation.into_parts();
-        let mut session = Session::spawn(command).map_err(PtyError::Start)?;
-        session.set_expect_timeout(Some(DEADLINE));
+        let session = spawn_session(command, false)?;
         Ok(PtyRun {
             env: self.env,
             session,
@@ -116,24 +122,14 @@ pub fn run_command_in_pty(
     expect: Option<&str>,
     send_line: Option<&str>,
 ) -> Result<PtyOutput, PtyError> {
-    let mut session = Session::spawn(command).map_err(PtyError::Start)?;
-    session.set_expect_timeout(Some(DEADLINE));
+    let mut session = spawn_session(command, true)?;
     let mut transcript = Vec::new();
     if let Some(prompt) = expect {
-        match session.expect(prompt) {
-            Ok(found) => transcript.extend_from_slice(found.as_bytes()),
-            Err(error) => {
-                return Err(PtyError::NotShown {
-                    text: prompt.to_owned(),
-                    reason: error.to_string(),
-                });
-            }
-        }
+        let found = expect_text(&mut session, prompt)?;
+        transcript.extend_from_slice(&found);
     }
     if let Some(line) = send_line {
-        session
-            .send_line(line)
-            .map_err(|error| PtyError::Io(error.to_string()))?;
+        send_text_line(&mut session, line)?;
     }
     let (rest, exit) = end(session)?;
     transcript.extend_from_slice(&rest);
@@ -141,10 +137,15 @@ pub fn run_command_in_pty(
     Ok(PtyOutput { exit, text })
 }
 
+#[cfg(unix)]
+type PlatformSession = OsSession;
+#[cfg(windows)]
+type PlatformSession = windows::ConPtySession;
+
 /// A running executable on its pseudo-terminal.
 pub struct PtyRun<'env> {
     env: &'env TestEnv,
-    session: OsSession,
+    session: PlatformSession,
     arguments: Vec<String>,
     transcript: Vec<u8>,
 }
@@ -152,23 +153,14 @@ pub struct PtyRun<'env> {
 impl PtyRun<'_> {
     /// Waits until the terminal shows `text`, such as a prompt.
     pub fn expect(&mut self, text: &str) -> Result<(), PtyError> {
-        match self.session.expect(text) {
-            Ok(found) => {
-                self.transcript.extend_from_slice(found.as_bytes());
-                Ok(())
-            }
-            Err(error) => Err(PtyError::NotShown {
-                text: text.to_owned(),
-                reason: error.to_string(),
-            }),
-        }
+        let found = expect_text(&mut self.session, text)?;
+        self.transcript.extend_from_slice(&found);
+        Ok(())
     }
 
     /// Types `line` and Enter, as a person answering a prompt does.
     pub fn send_line(&mut self, line: &str) -> Result<(), PtyError> {
-        self.session
-            .send_line(line)
-            .map_err(|error| PtyError::Io(error.to_string()))
+        send_text_line(&mut self.session, line)
     }
 
     /// Reads the terminal until the executable ended, then appends the
@@ -187,6 +179,57 @@ impl PtyRun<'_> {
         let text = String::from_utf8(transcript).map_err(|_| PtyError::NotUtf8)?;
         Ok(PtyOutput { exit, text })
     }
+}
+
+#[cfg(unix)]
+fn spawn_session(
+    command: std::process::Command,
+    _inherit_env: bool,
+) -> Result<OsSession, PtyError> {
+    let mut session = Session::spawn(command).map_err(PtyError::Start)?;
+    session.set_expect_timeout(Some(DEADLINE));
+    Ok(session)
+}
+
+#[cfg(windows)]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "matches the Unix spawn_session signature which moves Command into expectrl::Session::spawn"
+)]
+fn spawn_session(
+    command: std::process::Command,
+    inherit_env: bool,
+) -> Result<windows::ConPtySession, PtyError> {
+    windows::ConPtySession::spawn(&command, inherit_env)
+        .map_err(|error| PtyError::Start(expectrl::Error::IO(error)))
+}
+
+#[cfg(unix)]
+fn expect_text(session: &mut OsSession, text: &str) -> Result<Vec<u8>, PtyError> {
+    match session.expect(text) {
+        Ok(found) => Ok(found.as_bytes().to_vec()),
+        Err(error) => Err(PtyError::NotShown {
+            text: text.to_owned(),
+            reason: error.to_string(),
+        }),
+    }
+}
+
+#[cfg(windows)]
+fn expect_text(session: &mut windows::ConPtySession, text: &str) -> Result<Vec<u8>, PtyError> {
+    session.expect(text, DEADLINE)
+}
+
+#[cfg(unix)]
+fn send_text_line(session: &mut OsSession, line: &str) -> Result<(), PtyError> {
+    session
+        .send_line(line)
+        .map_err(|error| PtyError::Io(error.to_string()))
+}
+
+#[cfg(windows)]
+fn send_text_line(session: &mut windows::ConPtySession, line: &str) -> Result<(), PtyError> {
+    session.send_line(line)
 }
 
 /// The rest of the transcript once the terminal's other end closed, and
@@ -213,49 +256,80 @@ fn end(mut session: OsSession) -> Result<(Vec<u8>, Option<i32>), PtyError> {
 }
 
 /// The rest of the transcript once the executable exited and its
-/// pseudo-console closed, and the exit code. `ConPTY` keeps its output open
-/// until the pseudo-console closes, and closing it may wait for that output
-/// to be read, so a second handle reads it meanwhile.
+/// pseudo-console closed, and the exit code.
 #[cfg(windows)]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "test support reads the pseudo-console on a thread of its own while it closes, outside any async worker (ADR 0062)"
-)]
-fn end(mut session: OsSession) -> Result<(Vec<u8>, Option<i32>), PtyError> {
-    use std::io::{ErrorKind, Read as _};
+fn end(session: windows::ConPtySession) -> Result<(Vec<u8>, Option<i32>), PtyError> {
+    session.finish(DEADLINE)
+}
 
-    let mut rest = Vec::new();
-    let mut buffer = [0_u8; 4096];
-    loop {
-        match session.try_read(&mut buffer) {
-            Ok(0) => break,
-            Ok(read) => rest.extend_from_slice(&buffer[..read]),
-            Err(error) if error.kind() == ErrorKind::WouldBlock => break,
-            Err(error) => return Err(PtyError::Io(error.to_string())),
+/// Appends one UTF-16 argument to a Win32 `CommandLineToArgvW`-compatible
+/// command line (`CreateProcessW` `lpCommandLine`), quoting empty arguments or
+/// arguments containing space, tab, or double quote and doubling backslashes
+/// before quotes and the closing quote.
+#[cfg(any(windows, test))]
+pub(crate) fn push_windows_arg_wide(out: &mut Vec<u16>, arg: &[u16]) {
+    const SPACE: u16 = b' ' as u16;
+    const TAB: u16 = b'\t' as u16;
+    const QUOTE: u16 = b'"' as u16;
+    const BACKSLASH: u16 = b'\\' as u16;
+
+    let needs_quotes = arg.is_empty()
+        || arg
+            .iter()
+            .any(|&unit| unit == SPACE || unit == TAB || unit == QUOTE);
+    if !needs_quotes {
+        out.extend_from_slice(arg);
+        return;
+    }
+    out.push(QUOTE);
+    let mut backslashes = 0_usize;
+    for &unit in arg {
+        if unit == BACKSLASH {
+            backslashes += 1;
+        } else if unit == QUOTE {
+            out.resize(out.len() + backslashes * 2 + 1, BACKSLASH);
+            out.push(QUOTE);
+            backslashes = 0;
+        } else {
+            out.resize(out.len() + backslashes, BACKSLASH);
+            backslashes = 0;
+            out.push(unit);
         }
     }
-    let mut output = session
-        .get_stream()
-        .try_clone()
-        .map_err(|error| PtyError::Io(error.to_string()))?;
-    let reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        output.read_to_end(&mut bytes).map(|_| bytes)
-    });
-    let deadline = u32::try_from(DEADLINE.as_millis())
-        .expect("invariant: the deadline fits in a u32 of milliseconds");
-    let code = session
-        .get_process()
-        .wait(Some(deadline))
-        .map_err(|error| PtyError::NotEnded(error.to_string()))?;
-    // Closing the pseudo-console ends its output.
-    drop(session);
-    let tail = reader
-        .join()
-        .map_err(|_| PtyError::Io("the terminal's reader panicked".to_owned()))?
-        .map_err(|error| PtyError::Io(error.to_string()))?;
-    rest.extend_from_slice(&tail);
-    Ok((rest, Some(i32::from_ne_bytes(code.to_ne_bytes()))))
+    out.resize(out.len() + backslashes * 2, BACKSLASH);
+    out.push(QUOTE);
+}
+
+/// Whether an I/O error from a Windows `ConPTY` output pipe represents a clean
+/// pseudo-console EOF (`ERROR_BROKEN_PIPE` = `109` or its `HRESULT`
+/// `0x8007006D` = `-2147024787`).
+#[cfg(any(windows, test))]
+pub(crate) fn is_conpty_eof(error: &io::Error) -> bool {
+    const ERROR_BROKEN_PIPE_CODE: i32 = 109;
+    const HRESULT_BROKEN_PIPE_CODE: i32 = -2_147_024_787;
+
+    error.kind() == io::ErrorKind::BrokenPipe
+        || matches!(
+            error.raw_os_error(),
+            Some(ERROR_BROKEN_PIPE_CODE | HRESULT_BROKEN_PIPE_CODE)
+        )
+}
+
+/// The I/O error for a failed `HRESULT` that `call` (a Win32 API such as
+/// `CreatePseudoConsole`) returned: the Win32 error code an
+/// `HRESULT_FROM_WIN32` value wraps (facility 7, `0x8007xxxx`), so the error
+/// names that Win32 error, or else the `HRESULT` itself in hexadecimal, which
+/// no Win32 error code describes.
+#[cfg(any(windows, test))]
+pub(crate) fn hresult_error(call: &str, hr: i32) -> io::Error {
+    const FACILITY_WIN32: u32 = 7;
+
+    let bits = hr.cast_unsigned();
+    if (bits >> 16) & 0x1FFF == FACILITY_WIN32 {
+        io::Error::from_raw_os_error(hr & 0xFFFF)
+    } else {
+        io::Error::other(format!("{call} failed with HRESULT {bits:#010X}"))
+    }
 }
 
 /// What a run on a pseudo-terminal showed: one transcript, since stdout
@@ -328,4 +402,58 @@ pub enum PtyError {
     /// The test's command record cannot be written.
     #[error(transparent)]
     Record(CliError),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn quote(arg: &str) -> String {
+        let mut out = Vec::new();
+        let wide: Vec<u16> = arg.encode_utf16().collect();
+        push_windows_arg_wide(&mut out, &wide);
+        String::from_utf16(&out).unwrap()
+    }
+
+    #[test]
+    fn windows_command_line_quoting_preserves_spaces_unicode_and_backslashes() {
+        assert_eq!(quote("plain"), "plain");
+        assert_eq!(quote(""), "\"\"");
+        assert_eq!(
+            quote(r"C:\Users\RUNNER~1\AppData\Local\Temp\pty é abc\goodfetch-collie.exe"),
+            r#""C:\Users\RUNNER~1\AppData\Local\Temp\pty é abc\goodfetch-collie.exe""#
+        );
+        assert_eq!(quote(r"C:\path with spaces\"), r#""C:\path with spaces\\""#);
+        assert_eq!(quote(r#"a"b"#), r#""a\"b""#);
+        assert_eq!(quote(r#"a\"b"#), r#""a\\\"b""#);
+    }
+
+    #[test]
+    fn conpty_eof_matches_broken_pipe_and_hresult_forms() {
+        assert!(is_conpty_eof(&io::Error::from(io::ErrorKind::BrokenPipe)));
+        assert!(is_conpty_eof(&io::Error::from_raw_os_error(109)));
+        assert!(is_conpty_eof(&io::Error::from_raw_os_error(-2_147_024_787)));
+        assert!(!is_conpty_eof(&io::Error::from(
+            io::ErrorKind::PermissionDenied
+        )));
+    }
+
+    #[test]
+    fn hresult_error_unwraps_win32_codes_and_names_other_hresults() {
+        // HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED = 5) is 0x80070005.
+        let win32 = hresult_error("CreatePseudoConsole", -2_147_024_891);
+        assert_eq!(win32.raw_os_error(), Some(5));
+
+        // E_INVALIDARG (0x80070057) is also FACILITY_WIN32: ERROR_INVALID_PARAMETER.
+        let invalid_arg = hresult_error("CreatePseudoConsole", -2_147_024_809);
+        assert_eq!(invalid_arg.raw_os_error(), Some(87));
+
+        // E_UNEXPECTED (0x8000FFFF) is not a Win32 code: keep the HRESULT itself.
+        let other = hresult_error("CreatePseudoConsole", -2_147_418_113);
+        assert_eq!(other.raw_os_error(), None);
+        assert_eq!(
+            other.to_string(),
+            "CreatePseudoConsole failed with HRESULT 0x8000FFFF"
+        );
+    }
 }

@@ -477,6 +477,7 @@ impl TestEnv {
 
     /// The cleared environment as `NAME=VALUE` assignments, for helpers that
     /// pass the environment through `execve` or CLI flags.
+    #[cfg(target_os = "linux")]
     pub(crate) fn env_assignments(&self) -> impl Iterator<Item = String> + '_ {
         self.env
             .iter()

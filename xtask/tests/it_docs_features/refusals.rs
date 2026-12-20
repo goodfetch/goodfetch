@@ -28,7 +28,11 @@ fn written_cases(workspace: &Workspace) -> Vec<String> {
         for case in std::fs::read_dir(format.path()).unwrap() {
             let path = case.unwrap().path();
             let case: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            let relative = path.strip_prefix(&root).unwrap().to_string_lossy();
+            let relative = path
+                .strip_prefix(&root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
             lines.push(format!("{relative}: {}", summary(&case)));
         }
     }

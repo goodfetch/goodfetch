@@ -1,8 +1,9 @@
 //! The one `unsafe` Windows confinement module (ADR 0033, STYLE.md, issue 873):
-//! RAII wrappers around Win32 `AppContainer` profiles, restricted tokens,
-//! alternate desktops, NTFS ACL grants/revocations, Job Objects with I/O
-//! Completion Ports, and `CreateProcessAsUserW` with extended process-thread
-//! attributes (`PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` and
+//! RAII wrappers around Win32 `AppContainer` profiles, alternate desktops,
+//! NTFS ACL grants/revocations, Job Objects with I/O Completion Ports, and
+//! `CreateProcessW` with extended process-thread attributes
+//! (`PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` — deriving a 1st-generation
+//! `LowBox` `AppContainer` token directly from the caller's token — and
 //! `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`).
 //!
 //! Size: one concern — isolating every Windows `unsafe` Win32 confinement call
@@ -10,11 +11,13 @@
 
 #![expect(
     unsafe_code,
-    reason = "Windows confinement calls Win32 AppContainer, restricted token, Job Object, desktop and ACL APIs via windows-sys (ADR 0033)"
+    reason = "Windows confinement calls Win32 AppContainer, Job Object, desktop and ACL APIs via windows-sys (ADR 0033)"
 )]
 
+use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::io;
+use std::marker::PhantomData;
 use std::os::windows::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -25,7 +28,7 @@ use goodfetch_protocol::plugin::{Limits, NetworkLevel, PluginResourceLimit};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, FALSE, GENERIC_READ, GENERIC_WRITE, HANDLE,
     HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation, TRUE,
-    WAIT_OBJECT_0,
+    WAIT_ABANDONED, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, GetSecurityInfo, REVOKE_ACCESS,
@@ -36,16 +39,17 @@ use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
 };
 use windows_sys::Win32::Security::{
-    ACL, CreateRestrictedToken, CreateWellKnownSid, DACL_SECURITY_INFORMATION,
-    DISABLE_MAX_PRIVILEGE, FreeSid, GetTokenInformation, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-    TOKEN_ALL_ACCESS, TOKEN_QUERY, TokenIsAppContainer, WinCapabilityInternetClientSid,
+    ACL, CreateWellKnownSid, DACL_SECURITY_INFORMATION, FreeSid, GetTokenInformation,
+    PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
+    SUB_CONTAINERS_AND_OBJECTS_INHERIT, TOKEN_QUERY, TokenIsAppContainer,
+    WinCapabilityInternetClientSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, DELETE, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, OPEN_EXISTING,
+    CreateFileW, DELETE, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    FILE_TYPE_CHAR, FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Console::{
-    GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    GetConsoleMode, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
 use windows_sys::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus};
 use windows_sys::Win32::System::JobObjects::{
@@ -63,20 +67,20 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 use windows_sys::Win32::System::StationsAndDesktops::{
-    CloseDesktop, CreateDesktopW, DESKTOP_CREATEMENU, DESKTOP_CREATEWINDOW, DESKTOP_READOBJECTS,
-    DESKTOP_WRITEOBJECTS, HDESK,
+    CloseDesktop, CreateDesktopW, DESKTOP_CREATEMENU, DESKTOP_CREATEWINDOW, DESKTOP_ENUMERATE,
+    DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS, GetProcessWindowStation, HDESK, HWINSTA,
 };
 use windows_sys::Win32::System::SystemServices::{
     JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO, SE_GROUP_ENABLED,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateMutexW, CreateProcessW,
     DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
     GetExitCodeProcess, GetProcessHandleCount, InitializeProcThreadAttributeList,
     LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess, OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
     PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION,
-    PROCESS_QUERY_LIMITED_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW,
-    UpdateProcThreadAttribute, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION, ReleaseMutex, ResumeThread, STARTF_USESTDHANDLES,
+    STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 use super::broker::{BrokerRequest, BrokerResponse, DEFAULT_PIPE_NAME};
@@ -97,12 +101,25 @@ fn to_wide_nul(text: &OsStr) -> Vec<u16> {
     text.encode_wide().chain(std::iter::once(0)).collect()
 }
 
+fn strip_windows_verbatim_prefix(display: &str) -> Cow<'_, str> {
+    let Some(rest) = display.strip_prefix(r"\\?\") else {
+        return Cow::Borrowed(display);
+    };
+    if let Some((head, tail)) = rest.split_at_checked(4)
+        && head.eq_ignore_ascii_case(r"UNC\")
+    {
+        Cow::Owned(format!(r"\\{tail}"))
+    } else {
+        Cow::Borrowed(rest)
+    }
+}
+
 fn path_to_wide_nul(path: &Path) -> Vec<u16> {
-    // Strip `\\?\` extended prefix when canonicalized so NTFS ACL APIs and
-    // working-directory calls accept the path uniformly.
+    // Strip `\\?\` / `\\?\UNC\` extended prefix when canonicalized so NTFS ACL
+    // APIs and working-directory calls accept the path uniformly.
     let display = path.as_os_str().to_string_lossy();
-    let stripped = display.strip_prefix(r"\\?\").unwrap_or(&display);
-    OsStr::new(stripped)
+    let stripped = strip_windows_verbatim_prefix(&display);
+    OsStr::new(stripped.as_ref())
         .encode_wide()
         .chain(std::iter::once(0))
         .collect()
@@ -221,21 +238,72 @@ impl Drop for AppContainerProfile {
     }
 }
 
-struct AlternateDesktop {
-    name_wide: Vec<u16>,
-    handle: HDESK,
+/// Window-station read/enumeration access rights (`WinUser.h`) granted
+/// best-effort to the `AppContainer` SID so process initialization can open
+/// the alternate desktop without granting clipboard, screen, atom, or desktop
+/// creation access.
+const WINSTA_ENUMDESKTOPS: u32 = 0x0001;
+const WINSTA_READATTRIBUTES: u32 = 0x0002;
+const WINSTA_ENUMERATE: u32 = 0x0100;
+const WINSTA_APPCONTAINER_READ_ENUM: u32 =
+    WINSTA_ENUMDESKTOPS | WINSTA_READATTRIBUTES | WINSTA_ENUMERATE;
+
+/// Session-local named mutex serializing read-modify-write DACL edits on the
+/// shared process window station across concurrent `plugin-shim` launches.
+const WINSTA_DACL_MUTEX_NAME: &str = r"Local\GoodfetchWinStaDaclLock";
+const WINSTA_DACL_LOCK_TIMEOUT_MS: u32 = 5_000;
+
+/// RAII guard holding ownership of [`WINSTA_DACL_MUTEX_NAME`]; constructed only
+/// after `WaitForSingleObject` grants ownership (`WAIT_OBJECT_0` or
+/// `WAIT_ABANDONED`).
+struct WinStaDaclLock(OwnedHandle);
+
+impl WinStaDaclLock {
+    fn acquire() -> Option<Self> {
+        let name = to_wide_nul(OsStr::new(WINSTA_DACL_MUTEX_NAME));
+        // SAFETY: `name` is NUL-terminated; creates or opens the session-local
+        // named mutex with default security attributes and initial owner FALSE.
+        let raw = unsafe { CreateMutexW(ptr::null(), FALSE, name.as_ptr()) };
+        let handle = OwnedHandle::new(raw).ok()?;
+        // SAFETY: `handle.raw()` is a live mutex handle; both `WAIT_OBJECT_0`
+        // and `WAIT_ABANDONED` grant mutex ownership to this thread.
+        let wait = unsafe { WaitForSingleObject(handle.raw(), WINSTA_DACL_LOCK_TIMEOUT_MS) };
+        if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+            Some(Self(handle))
+        } else {
+            None
+        }
+    }
 }
 
-impl AlternateDesktop {
-    fn create_unique(app_container_sid: PSID) -> Result<Self, ConfineError> {
+impl Drop for WinStaDaclLock {
+    fn drop(&mut self) {
+        // SAFETY: this thread acquired `self.0` in `acquire`; release before
+        // `OwnedHandle::drop` closes the handle.
+        unsafe {
+            let _ = ReleaseMutex(self.0.raw());
+        }
+    }
+}
+
+struct AlternateDesktop<'a> {
+    profile: &'a AppContainerProfile,
+    name_wide: Vec<u16>,
+    handle: HDESK,
+    winsta_granted: Option<HWINSTA>,
+}
+
+impl<'a> AlternateDesktop<'a> {
+    fn create_unique(profile: &'a AppContainerProfile) -> Result<Self, ConfineError> {
         let seq = INSTANCE_COUNTER.fetch_add(1, Ordering::Relaxed);
         let name = format!("goodfetch_desk_{}_{seq}", std::process::id());
         let name_wide = to_wide_nul(OsStr::new(&name));
-        let desired_access = DESKTOP_READOBJECTS
+        let desktop_access = DESKTOP_READOBJECTS
             | DESKTOP_WRITEOBJECTS
             | DESKTOP_CREATEWINDOW
             | DESKTOP_CREATEMENU
-            | 0x000F_0000; // STANDARD_RIGHTS_REQUIRED
+            | DESKTOP_ENUMERATE;
+        let desired_access = desktop_access | 0x000F_0000; // STANDARD_RIGHTS_REQUIRED
         // SAFETY: `name_wide` is NUL-terminated; creates an empty non-interactive
         // desktop on the current window station.
         let handle = unsafe {
@@ -254,13 +322,38 @@ impl AlternateDesktop {
                 io::Error::last_os_error()
             )));
         }
-        let desktop = Self { name_wide, handle };
-        grant_handle_access(
+        let mut desktop = Self {
+            profile,
+            name_wide,
+            handle,
+            winsta_granted: None,
+        };
+        let _ = modify_handle_ace(
             handle,
             SE_WINDOW_OBJECT,
-            app_container_sid,
-            DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_CREATEWINDOW | DESKTOP_CREATEMENU,
+            profile.sid(),
+            desktop_access,
+            GRANT_ACCESS,
         )?;
+        // SAFETY: `GetProcessWindowStation` returns the calling process's
+        // current window station handle, which must never be closed via
+        // `CloseWindowStation`.
+        let winsta = unsafe { GetProcessWindowStation() };
+        if !winsta.is_null()
+            && let Some(_guard) = WinStaDaclLock::acquire()
+            && matches!(
+                modify_handle_ace(
+                    winsta,
+                    SE_WINDOW_OBJECT,
+                    profile.sid(),
+                    WINSTA_APPCONTAINER_READ_ENUM,
+                    GRANT_ACCESS,
+                ),
+                Ok(true)
+            )
+        {
+            desktop.winsta_granted = Some(winsta);
+        }
         Ok(desktop)
     }
 
@@ -269,8 +362,21 @@ impl AlternateDesktop {
     }
 }
 
-impl Drop for AlternateDesktop {
+impl Drop for AlternateDesktop<'_> {
     fn drop(&mut self) {
+        if let Some(winsta) = self.winsta_granted
+            && let Some(_guard) = WinStaDaclLock::acquire()
+        {
+            // Revoke the temporary per-instance AppContainer ACE from the
+            // process window station without closing the window station handle.
+            let _ = modify_handle_ace(
+                winsta,
+                SE_WINDOW_OBJECT,
+                self.profile.sid(),
+                0,
+                REVOKE_ACCESS,
+            );
+        }
         if !self.handle.is_null() {
             // SAFETY: closes the alternate desktop handle we created.
             unsafe {
@@ -280,12 +386,16 @@ impl Drop for AlternateDesktop {
     }
 }
 
-fn grant_handle_access(
+/// Applies one explicit ACE update on `handle`, returning `Ok(true)` when the
+/// DACL was modified or `Ok(false)` when `handle` has a NULL (unrestricted)
+/// DACL that must not be narrowed into a single-ACE DACL.
+fn modify_handle_ace(
     handle: HANDLE,
     object_type: i32,
     sid: PSID,
     access: u32,
-) -> Result<(), ConfineError> {
+    mode: i32,
+) -> Result<bool, ConfineError> {
     let mut old_dacl: *mut ACL = ptr::null_mut();
     let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
     // SAFETY: reads existing DACL on the live handle.
@@ -306,9 +416,18 @@ fn grant_handle_access(
             "GetSecurityInfo failed: win32 error {err}"
         )));
     }
+    if old_dacl.is_null() {
+        // SAFETY: frees security descriptor allocated by `GetSecurityInfo`.
+        // A NULL DACL already grants unrestricted access; passing it to
+        // `SetEntriesInAclW` would replace it with a single-ACE DACL.
+        unsafe {
+            LocalFree(sd);
+        }
+        return Ok(false);
+    }
     let ea = EXPLICIT_ACCESS_W {
         grfAccessPermissions: access,
-        grfAccessMode: GRANT_ACCESS,
+        grfAccessMode: mode,
         grfInheritance: 0,
         Trustee: TRUSTEE_W {
             pMultipleTrustee: ptr::null_mut(),
@@ -319,7 +438,7 @@ fn grant_handle_access(
         },
     };
     let mut new_dacl: *mut ACL = ptr::null_mut();
-    // SAFETY: builds updated ACL with one explicit ACE for `sid`.
+    // SAFETY: builds updated ACL with one explicit entry for `sid`.
     let err = unsafe { SetEntriesInAclW(1, &raw const ea, old_dacl, &raw mut new_dacl) };
     if err != 0 {
         // SAFETY: frees security descriptor allocated by `GetSecurityInfo`.
@@ -352,19 +471,19 @@ fn grant_handle_access(
             "SetSecurityInfo failed: win32 error {set_err}"
         )));
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Tracks every path granted an `AppContainer` ACE and revokes it on drop.
-struct AclGrants {
-    sid: PSID,
+struct AclGrants<'a> {
+    profile: &'a AppContainerProfile,
     paths: Vec<PathBuf>,
 }
 
-impl AclGrants {
-    fn new(sid: PSID) -> Self {
+impl<'a> AclGrants<'a> {
+    fn new(profile: &'a AppContainerProfile) -> Self {
         Self {
-            sid,
+            profile,
             paths: Vec::new(),
         }
     }
@@ -373,16 +492,16 @@ impl AclGrants {
         if !path.exists() {
             return Ok(());
         }
-        apply_path_ace(path, self.sid, access, GRANT_ACCESS)?;
+        apply_path_ace(path, self.profile.sid(), access, GRANT_ACCESS)?;
         self.paths.push(path.to_path_buf());
         Ok(())
     }
 }
 
-impl Drop for AclGrants {
+impl Drop for AclGrants<'_> {
     fn drop(&mut self) {
         for path in self.paths.drain(..).rev() {
-            let _ = apply_path_ace(&path, self.sid, 0, REVOKE_ACCESS);
+            let _ = apply_path_ace(&path, self.profile.sid(), 0, REVOKE_ACCESS);
         }
     }
 }
@@ -410,10 +529,15 @@ fn apply_path_ace(path: &Path, sid: PSID, access: u32, mode: i32) -> Result<(), 
             path.display()
         )));
     }
+    let inheritance = if path.is_dir() {
+        SUB_CONTAINERS_AND_OBJECTS_INHERIT
+    } else {
+        0
+    };
     let ea = EXPLICIT_ACCESS_W {
         grfAccessPermissions: access,
         grfAccessMode: mode,
-        grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+        grfInheritance: inheritance,
         Trustee: TRUSTEE_W {
             pMultipleTrustee: ptr::null_mut(),
             MultipleTrusteeOperation: 0,
@@ -459,43 +583,6 @@ fn apply_path_ace(path: &Path, sid: PSID, access: u32, mode: i32) -> Result<(), 
         )));
     }
     Ok(())
-}
-
-fn create_restricted_token() -> Result<OwnedHandle, ConfineError> {
-    let mut current: HANDLE = ptr::null_mut();
-    // SAFETY: opens the calling process's primary token.
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &raw mut current) } == FALSE
-    {
-        return Err(ConfineError::Confine(format!(
-            "OpenProcessToken failed: {}",
-            io::Error::last_os_error()
-        )));
-    }
-    let current = OwnedHandle::new(current).map_err(|e| ConfineError::Confine(e.to_string()))?;
-    let mut restricted: HANDLE = ptr::null_mut();
-    // SAFETY: creates a restricted token with `DISABLE_MAX_PRIVILEGE` so every
-    // privilege is stripped while preserving the user SID needed by the kernel
-    // to synthesize the AppContainer lowbox token during `CreateProcessAsUserW`.
-    let ok = unsafe {
-        CreateRestrictedToken(
-            current.raw(),
-            DISABLE_MAX_PRIVILEGE,
-            0,
-            ptr::null(),
-            0,
-            ptr::null(),
-            0,
-            ptr::null(),
-            &raw mut restricted,
-        )
-    };
-    if ok == FALSE {
-        return Err(ConfineError::Confine(format!(
-            "CreateRestrictedToken failed: {}",
-            io::Error::last_os_error()
-        )));
-    }
-    OwnedHandle::new(restricted).map_err(|e| ConfineError::Confine(e.to_string()))
 }
 
 struct ConfinedJob {
@@ -680,17 +767,31 @@ impl ConfinedJob {
     }
 }
 
-fn build_command_line(program: &Path, args: &[String]) -> Vec<u16> {
+fn build_command_line(program: &Path, args: &[String]) -> Result<Vec<u16>, ConfineError> {
+    let display = program.as_os_str().to_string_lossy();
+    if display.contains('\0') {
+        return Err(ConfineError::Start(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "program contains NUL",
+        )));
+    }
+    let stripped = strip_windows_verbatim_prefix(&display);
     let mut cmd = String::new();
-    push_windows_arg(&mut cmd, &program.to_string_lossy());
+    push_windows_arg(&mut cmd, &stripped);
     for arg in args {
+        if arg.contains('\0') {
+            return Err(ConfineError::Start(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "argument contains NUL",
+            )));
+        }
         cmd.push(' ');
         push_windows_arg(&mut cmd, arg);
     }
-    OsStr::new(&cmd)
+    Ok(OsStr::new(&cmd)
         .encode_wide()
         .chain(std::iter::once(0))
-        .collect()
+        .collect())
 }
 
 /// Quotes one Windows command-line argument per Microsoft C runtime parsing
@@ -745,48 +846,92 @@ fn build_env_block(env: &[(&str, &str)]) -> Vec<u16> {
     block
 }
 
+fn validated_inheritable_handle(handle: HANDLE) -> Option<HANDLE> {
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: `GetFileType` queries the kernel handle type for a non-null,
+    // non-invalid handle returned by `GetStdHandle`.
+    let file_type = unsafe { GetFileType(handle) };
+    let allowed_type = match file_type {
+        FILE_TYPE_DISK | FILE_TYPE_PIPE => true,
+        FILE_TYPE_CHAR => {
+            let mut mode = 0_u32;
+            // SAFETY: `GetConsoleMode` returns `FALSE` for non-console
+            // character devices such as `NUL` (`Stdio::null()`), while
+            // succeeding for console pseudo-handles that cannot appear in
+            // `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`.
+            unsafe { GetConsoleMode(handle, &raw mut mode) == FALSE }
+        }
+        _ => false,
+    };
+    if !allowed_type {
+        return None;
+    }
+    // SAFETY: marks the validated standard handle inheritable so
+    // `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` accepts it; rejects handles the OS
+    // refuses to mark inheritable.
+    if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == FALSE {
+        return None;
+    }
+    Some(handle)
+}
+
 fn inheritable_stdio() -> (HANDLE, HANDLE, HANDLE, Vec<HANDLE>) {
     // SAFETY: reads this process's standard handles.
-    let (stdin, stdout, stderr) = unsafe {
+    let (raw_in, raw_out, raw_err) = unsafe {
         (
             GetStdHandle(STD_INPUT_HANDLE),
             GetStdHandle(STD_OUTPUT_HANDLE),
             GetStdHandle(STD_ERROR_HANDLE),
         )
     };
+    let stdin = validated_inheritable_handle(raw_in);
+    let stdout = validated_inheritable_handle(raw_out);
+    let stderr = validated_inheritable_handle(raw_err);
     let mut list = Vec::with_capacity(3);
-    for handle in [stdin, stdout, stderr] {
-        if !handle.is_null() && handle != INVALID_HANDLE_VALUE && !list.contains(&handle) {
-            // SAFETY: ensures the standard handle can be inherited by the
-            // confined child when listed in `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`.
-            unsafe {
-                let _ = SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
-            }
+    for handle in [stdin, stdout, stderr].into_iter().flatten() {
+        if !list.contains(&handle) {
             list.push(handle);
         }
     }
-    (stdin, stdout, stderr, list)
+    (
+        stdin.unwrap_or(ptr::null_mut()),
+        stdout.unwrap_or(ptr::null_mut()),
+        stderr.unwrap_or(ptr::null_mut()),
+        list,
+    )
 }
 
-struct ProcThreadAttrs {
-    _buf: Vec<u8>,
-    list: LPPROC_THREAD_ATTRIBUTE_LIST,
+struct ProcThreadAttrs<'a> {
+    buf: Vec<usize>,
+    _borrowed: PhantomData<(&'a SECURITY_CAPABILITIES, &'a [HANDLE])>,
 }
 
-impl ProcThreadAttrs {
+impl<'a> ProcThreadAttrs<'a> {
     fn new(
-        caps: &mut SECURITY_CAPABILITIES,
-        handle_list: &mut [HANDLE],
+        caps: &'a SECURITY_CAPABILITIES,
+        handle_list: &'a [HANDLE],
     ) -> Result<Self, ConfineError> {
         let attr_count = if handle_list.is_empty() { 1 } else { 2 };
         let mut attr_size = 0_usize;
-        // SAFETY: queries required byte length for `attr_count` attributes.
+        // SAFETY: queries required byte length for `attr_count` attributes;
+        // Win32 writes the required size into `attr_size`.
         unsafe {
             InitializeProcThreadAttributeList(ptr::null_mut(), attr_count, 0, &raw mut attr_size);
         }
-        let mut buf = vec![0_u8; attr_size.max(64)];
-        let list = buf.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
-        // SAFETY: initializes attribute list inside owned `buf`.
+        if attr_size == 0 {
+            return Err(ConfineError::Confine(format!(
+                "InitializeProcThreadAttributeList(size query) failed: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        let words = attr_size.div_ceil(size_of::<usize>());
+        let mut buf = vec![0_usize; words];
+        let list: LPPROC_THREAD_ATTRIBUTE_LIST = buf.as_mut_ptr().cast();
+        // SAFETY: `buf` is pointer-aligned (`Vec<usize>`) and at least
+        // `attr_size` bytes long; `list` points to its start and is destroyed
+        // by `DeleteProcThreadAttributeList` in `Drop`.
         if unsafe { InitializeProcThreadAttributeList(list, attr_count, 0, &raw mut attr_size) }
             == FALSE
         {
@@ -795,14 +940,19 @@ impl ProcThreadAttrs {
                 io::Error::last_os_error()
             )));
         }
-        let attrs = Self { _buf: buf, list };
-        // SAFETY: `caps` outlives `CreateProcessAsUserW` in the caller.
+        let mut attrs = Self {
+            buf,
+            _borrowed: PhantomData,
+        };
+        // SAFETY: `caps` is borrowed for `'a`, outliving `attrs` (and thus
+        // `CreateProcessW`), and `attrs.list_ptr()` is an initialized attribute
+        // list.
         if unsafe {
             UpdateProcThreadAttribute(
-                attrs.list,
+                attrs.list_ptr(),
                 0,
                 PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
-                ptr::from_mut(caps).cast(),
+                ptr::from_ref(caps).cast(),
                 size_of::<SECURITY_CAPABILITIES>(),
                 ptr::null_mut(),
                 ptr::null(),
@@ -815,13 +965,15 @@ impl ProcThreadAttrs {
             )));
         }
         if !handle_list.is_empty() {
-            // SAFETY: `handle_list` outlives `CreateProcessAsUserW` in the caller.
+            // SAFETY: `handle_list` is borrowed for `'a`, outliving `attrs`
+            // (and thus `CreateProcessW`), and holds only validated inheritable
+            // handles.
             if unsafe {
                 UpdateProcThreadAttribute(
-                    attrs.list,
+                    attrs.list_ptr(),
                     0,
                     PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
-                    handle_list.as_mut_ptr().cast(),
+                    handle_list.as_ptr().cast(),
                     std::mem::size_of_val(handle_list),
                     ptr::null_mut(),
                     ptr::null(),
@@ -836,22 +988,27 @@ impl ProcThreadAttrs {
         }
         Ok(attrs)
     }
+
+    fn list_ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+        self.buf.as_mut_ptr().cast()
+    }
 }
 
-impl Drop for ProcThreadAttrs {
+impl Drop for ProcThreadAttrs<'_> {
     fn drop(&mut self) {
-        // SAFETY: paired with `InitializeProcThreadAttributeList`.
+        // SAFETY: paired with `InitializeProcThreadAttributeList` on `self.buf`.
         unsafe {
-            DeleteProcThreadAttributeList(self.list);
+            DeleteProcThreadAttributeList(self.list_ptr());
         }
     }
 }
 
-fn internet_client_capability(sid_buf: &mut [u8; 68]) -> Result<SID_AND_ATTRIBUTES, ConfineError> {
-    let mut sid_len =
-        u32::try_from(sid_buf.len()).expect("invariant: SID buffer length fits in u32");
-    // SAFETY: fills `sid_buf` with the well-known `internetClient` AppContainer
-    // capability SID (`S-1-15-3-1`).
+fn internet_client_capability(sid_buf: &mut [u32; 17]) -> Result<SID_AND_ATTRIBUTES, ConfineError> {
+    let mut sid_len = u32::try_from(std::mem::size_of_val(sid_buf))
+        .expect("invariant: SID buffer byte length fits in u32");
+    // SAFETY: `sid_buf` is 4-byte aligned (`[u32; 17]`, 68 bytes) matching
+    // Win32 `struct _SID`; fills it with the well-known `internetClient`
+    // AppContainer capability SID (`S-1-15-3-1`).
     let ok = unsafe {
         CreateWellKnownSid(
             WinCapabilityInternetClientSid,
@@ -876,14 +1033,13 @@ fn spawn_suspended_child(
     spec: &ProcessSpec<'_>,
     folder: &Path,
     profile: &AppContainerProfile,
-    desktop: &mut AlternateDesktop,
-    restricted_token: &OwnedHandle,
+    desktop: &mut AlternateDesktop<'_>,
 ) -> Result<(OwnedHandle, OwnedHandle), ConfineError> {
     let use_internet_cap = matches!(
         spec.policy.network_level,
         NetworkLevel::ProxyTcp | NetworkLevel::Direct
     );
-    let mut internet_client_sid_buf = [0_u8; 68];
+    let mut internet_client_sid_buf = [0_u32; 17];
     let mut cap_attr = if use_internet_cap {
         internet_client_capability(&mut internet_client_sid_buf)?
     } else {
@@ -892,7 +1048,7 @@ fn spawn_suspended_child(
             Attributes: 0,
         }
     };
-    let mut caps = SECURITY_CAPABILITIES {
+    let caps = SECURITY_CAPABILITIES {
         AppContainerSid: profile.sid(),
         Capabilities: if use_internet_cap {
             &raw mut cap_attr
@@ -903,22 +1059,24 @@ fn spawn_suspended_child(
         Reserved: 0,
     };
 
-    let (stdin, stdout, stderr, mut handle_list) = inheritable_stdio();
-    let attrs = ProcThreadAttrs::new(&mut caps, &mut handle_list)?;
+    let (stdin, stdout, stderr, handle_list) = inheritable_stdio();
+    let mut attrs = ProcThreadAttrs::new(&caps, &handle_list)?;
 
     // SAFETY: zero-initialized `STARTUPINFOEXW` populated below.
     let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
     startup.StartupInfo.cb = u32::try_from(size_of::<STARTUPINFOEXW>())
         .expect("invariant: STARTUPINFOEXW size fits in u32");
-    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    startup.StartupInfo.hStdInput = stdin;
-    startup.StartupInfo.hStdOutput = stdout;
-    startup.StartupInfo.hStdError = stderr;
+    if !handle_list.is_empty() {
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = stdin;
+        startup.StartupInfo.hStdOutput = stdout;
+        startup.StartupInfo.hStdError = stderr;
+    }
     startup.StartupInfo.lpDesktop = desktop.lp_desktop();
-    startup.lpAttributeList = attrs.list;
+    startup.lpAttributeList = attrs.list_ptr();
 
     let app_wide = path_to_wide_nul(spec.program);
-    let mut cmd_wide = build_command_line(spec.program, spec.args);
+    let mut cmd_wide = build_command_line(spec.program, spec.args)?;
     let dir_wide = path_to_wide_nul(folder);
     let env_block = build_env_block(spec.env);
 
@@ -929,11 +1087,18 @@ fn spawn_suspended_child(
         | EXTENDED_STARTUPINFO_PRESENT
         | CREATE_UNICODE_ENVIRONMENT
         | CREATE_NO_WINDOW;
-    // SAFETY: all wide buffers, attribute list, security capabilities and
-    // token handles outlive `CreateProcessAsUserW`.
+    // SAFETY: all wide buffers (`app_wide`, `cmd_wide`, `dir_wide`),
+    // `env_block`, `startup`, `attrs`, `caps`, `cap_attr`,
+    // `internet_client_sid_buf`, `handle_list`, and `desktop.lp_desktop()`
+    // outlive `CreateProcessW`. Passing `(&raw const startup).cast()` retains
+    // pointer provenance over the full `STARTUPINFOEXW` struct when
+    // `EXTENDED_STARTUPINFO_PRESENT` is set. With
+    // `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`, the kernel
+    // (`NtCreateLowBoxToken`) derives a 1st-generation LowBox AppContainer
+    // token directly from the caller's token, stripping admin privileges and
+    // setting Low IL + `TokenIsAppContainer=1`.
     let created = unsafe {
-        CreateProcessAsUserW(
-            restricted_token.raw(),
+        CreateProcessW(
             app_wide.as_ptr(),
             cmd_wide.as_mut_ptr(),
             ptr::null(),
@@ -942,7 +1107,7 @@ fn spawn_suspended_child(
             flags,
             env_block.as_ptr().cast(),
             dir_wide.as_ptr(),
-            &raw const startup.StartupInfo,
+            (&raw const startup).cast(),
             &raw mut proc_info,
         )
     };
@@ -994,7 +1159,7 @@ fn wait_for_confined_child(
     }
 }
 
-/// Confines and runs `spec` under a Windows `AppContainer`, restricted token,
+/// Confines and runs `spec` under a Windows `AppContainer` `LowBox` token,
 /// alternate desktop, minimal NTFS ACLs, and Job Object.
 pub(super) fn run_confined(spec: &ProcessSpec<'_>) -> Result<i32, ConfineError> {
     let folder = std::fs::canonicalize(spec.folder).map_err(ConfineError::Folder)?;
@@ -1003,7 +1168,7 @@ pub(super) fn run_confined(spec: &ProcessSpec<'_>) -> Result<i32, ConfineError> 
         Some(grant) => AppContainerProfile::create_named(&grant.app_container_name)?,
         None => AppContainerProfile::create_unique()?,
     };
-    let mut grants = AclGrants::new(profile.sid());
+    let mut grants = AclGrants::new(&profile);
     for path in &spec.policy.reads {
         grants.grant(path, FILE_GENERIC_READ)?;
     }
@@ -1016,8 +1181,7 @@ pub(super) fn run_confined(spec: &ProcessSpec<'_>) -> Result<i32, ConfineError> 
     grants.grant(spec.program, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE)?;
     grants.grant(&folder, FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE)?;
 
-    let mut desktop = AlternateDesktop::create_unique(profile.sid())?;
-    let restricted_token = create_restricted_token()?;
+    let mut desktop = AlternateDesktop::create_unique(&profile)?;
     let job = ConfinedJob::new(&spec.policy.limits)?;
 
     // When `broker_grant` names a live broker pipe, register the refusing
@@ -1034,7 +1198,7 @@ pub(super) fn run_confined(spec: &ProcessSpec<'_>) -> Result<i32, ConfineError> 
     };
 
     let (child_process, child_thread) =
-        spawn_suspended_child(spec, &folder, &profile, &mut desktop, &restricted_token)?;
+        spawn_suspended_child(spec, &folder, &profile, &mut desktop)?;
 
     if let Err(error) = job.assign(child_process.raw()) {
         // SAFETY: terminates the suspended process if Job assignment failed.

@@ -996,3 +996,36 @@ fn owes_more_is_cancel_safe() {
         );
     });
 }
+
+#[test]
+fn admit_existing_adopts_popup_without_deadlocking_at_browser_page_floor_of_one() {
+    let shares = Shares::new([1, 1, 1]);
+    let run = shares.join(100);
+
+    // Opener page holds the single admitted BrowserPage permit under pressure (floor = 1).
+    let opener = run
+        .try_admit(BrowserPage)
+        .expect("opener takes the 1 available BrowserPage permit");
+    assert_eq!(run.usage(BrowserPage), (1, 1));
+    assert!(
+        run.try_admit(BrowserPage).is_none(),
+        "ordinary new_page must block when limit is 1"
+    );
+
+    // Adopting an already-open popup must succeed immediately without blocking,
+    // while still accounting for the extra page so subsequent new_page calls wait.
+    let popup = run.admit_existing(BrowserPage);
+    assert_eq!(run.usage(BrowserPage), (2, 1));
+    assert!(
+        run.try_admit(BrowserPage).is_none(),
+        "subsequent new_page must still obey governor pressure"
+    );
+
+    drop(popup);
+    assert_eq!(run.usage(BrowserPage), (1, 1));
+    assert!(run.try_admit(BrowserPage).is_none());
+
+    drop(opener);
+    assert_eq!(run.usage(BrowserPage), (0, 1));
+    assert!(run.try_admit(BrowserPage).is_some());
+}

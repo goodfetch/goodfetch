@@ -227,7 +227,10 @@ mod tests {
     /// Covers: story:3-56
     #[test]
     fn a_job_objects_memory_limit_tighter_than_the_others_is_the_allowance() {
-        let limit = physical().unwrap() / 4;
+        // Windows `SetInformationJobObject` rounds `ProcessMemoryLimit` down
+        // to the 4 KiB page boundary; align before setting so the assertion
+        // compares the exact effective limit the kernel applies.
+        let limit = (physical().unwrap() / 4) & !4095;
         // SAFETY: no pointer argument but nulls, which ask for an unnamed
         // job with default security.
         let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };

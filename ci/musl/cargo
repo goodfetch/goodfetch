@@ -26,8 +26,11 @@ here=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=ci/musl/toolchain.sh
 source "$here/toolchain.sh"
 
-# The Cargo this one stands in for: the one on PATH, never this script.
-export CARGO=cargo
+# The real Cargo executable this wrapper stands in for: prefer an explicit
+# `GOODFETCH_REAL_CARGO`, then `rustup which cargo` or `command -v cargo`,
+# falling back to bare `cargo` under stripped-PATH test harnesses.
+real_cargo="${GOODFETCH_REAL_CARGO:-$(rustup which cargo 2>/dev/null || command -v cargo 2>/dev/null || printf 'cargo')}"
+export CARGO="$real_cargo"
 
 # Adds rustc flags to the caller's, in the variable Cargo reads them from.
 add_rustflags() {
@@ -47,7 +50,18 @@ sha256() {
 # A committed file, stored as is or compressed with zstd, written to $2.
 expand() {
   if [[ -f "$1.zst" ]]; then
-    zstd -q -d -c "$1.zst" >"$2"
+    local zstd_bin=""
+    if command -v zstd >/dev/null 2>&1; then
+      zstd_bin=zstd
+    elif [[ -x /opt/homebrew/bin/zstd ]]; then
+      zstd_bin=/opt/homebrew/bin/zstd
+    elif [[ -x /usr/local/bin/zstd ]]; then
+      zstd_bin=/usr/local/bin/zstd
+    else
+      echo "error: zstd is required to decompress $1.zst" >&2
+      exit 2
+    fi
+    "$zstd_bin" -q -d -c "$1.zst" >"$2"
   else
     cp "$1" "$2"
   fi
@@ -182,5 +196,5 @@ case "${1:-}" in
     [[ "$command" == build ]] && command=zigbuild
     exec "$musl_toolchain/bin/cargo-zigbuild" "$command" ${options[@]+"${options[@]}"} "$@"
     ;;
-  *) exec cargo ${options[@]+"${options[@]}"} "$@" ;;
+  *) exec "$real_cargo" ${options[@]+"${options[@]}"} "$@" ;;
 esac

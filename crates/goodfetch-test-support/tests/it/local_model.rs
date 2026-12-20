@@ -6,19 +6,25 @@
 //! Declares no Feature (#325, Out of Scope, ambiguity 9).
 
 use std::fs;
+#[cfg(unix)]
 use std::path::PathBuf;
 
+#[cfg(unix)]
+use goodfetch_test_support::LocalModelConfig;
 use goodfetch_test_support::{
-    LOCAL_MODELS_DOWNLOADS_VARIABLE, LocalModel, LocalModelConfig, LocalModelError, LocalModelKind,
-    TestEnv, local_model_pins,
+    LOCAL_MODELS_DOWNLOADS_VARIABLE, LocalModel, LocalModelError, LocalModelKind, TestEnv,
+    local_model_pins,
 };
+#[cfg(unix)]
 use rstest::rstest;
+#[cfg(unix)]
 use sha2::{Digest as _, Sha256};
 
 /// Writes a tiny local HTTP server script (Node, zero outbound network) that
 /// mimics either `llama-server` (`--host`/`--port`/`--model`, `/health`) or
 /// `ollama serve` + `ollama create <name> -f <Modelfile>` (`OLLAMA_HOST`,
 /// `/api/version`) plus `/v1/chat/completions`.
+#[cfg(unix)]
 fn write_fixture_server(
     env: &TestEnv,
     name: &str,
@@ -90,6 +96,7 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
     script
 }
 
+#[cfg(unix)]
 fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     data_encoding::HEXLOWER.encode(&digest)

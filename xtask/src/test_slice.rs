@@ -156,13 +156,12 @@ fn load_context(
     let packages = metadata::packages(cargo, root)?;
     let mut collie_crates = BTreeSet::new();
     let mut foxhound_crates = BTreeSet::new();
+    let norm_root = crate::tree::normalize_path(root);
     for package in packages {
-        let rel = package
-            .manifest_path
-            .strip_prefix(root)
-            .unwrap_or(&package.manifest_path)
-            .to_string_lossy()
-            .replace('\\', "/");
+        let rel = crate::tree::strip_normalized_prefix(&norm_root, &package.manifest_path)
+            .or_else(|| crate::tree::strip_normalized_prefix(root, &package.manifest_path))
+            .unwrap_or_else(|| package.manifest_path.clone());
+        let rel = crate::tree::slashed(&rel);
         if rel.starts_with("crates/foxhound/") {
             foxhound_crates.insert(package.name);
         } else if rel.starts_with("crates/") || rel.starts_with("proving-ground/") {

@@ -403,6 +403,7 @@ fn reject_non_directory_target(target: &Path) -> Result<bool, FolderError> {
 /// Atomically exchanges `staging_path` and existing directory `target` where
 /// the OS supports it, falling back to a sibling `.old` swap otherwise.
 /// Disarms `cleanup` the instant `target` holds the new folder.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[expect(
     clippy::disallowed_methods,
     reason = "ADR 0140: whole-folder switch runs under its caller's blocking policy"
@@ -429,6 +430,17 @@ fn replace_existing_directory(
         ExchangeResult::Unsupported => swap_via_sibling_old(staging_path, target, cleanup),
         ExchangeResult::Io(error) => Err(classify_io(error, "switch the staged folder into place")),
     }
+}
+
+/// Replaces an existing directory via sibling `.old` swap on platforms without
+/// atomic directory exchange.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn replace_existing_directory(
+    staging_path: &Path,
+    target: &Path,
+    cleanup: &mut StagingCleanup,
+) -> Result<(), FolderError> {
+    swap_via_sibling_old(staging_path, target, cleanup)
 }
 
 /// Sibling `.old` fallback swap for filesystems/OSes without atomic directory
@@ -476,6 +488,7 @@ fn swap_via_sibling_old(
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 enum ExchangeResult {
     Swapped,
     TargetMissing,
@@ -553,11 +566,6 @@ fn atomic_exchange_dirs(staging: &Path, target: &Path) -> ExchangeResult {
         Some(libc::ENOSYS | libc::EINVAL | libc::ENOTSUP) => ExchangeResult::Unsupported,
         _ => ExchangeResult::Io(error),
     }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn atomic_exchange_dirs(_staging: &Path, _target: &Path) -> ExchangeResult {
-    ExchangeResult::Unsupported
 }
 
 #[cfg(windows)]

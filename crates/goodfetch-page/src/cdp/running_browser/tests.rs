@@ -13,7 +13,7 @@ use serde_json::json;
 use tempfile::tempdir;
 use tokio_util::sync::CancellationToken;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use super::watch_active_port;
 use super::{
     RunningBrowserRequest, check_browser_supported, check_remote_debugging_policy, discover,
@@ -79,7 +79,7 @@ fn enterprise_policy_files_raise_remote_debugging_disabled_by_policy() {
     assert_eq!(err.code(), REMOTE_DEBUGGING_DISABLED_BY_POLICY.name);
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[test]
 fn os_file_watcher_notices_devtools_active_port_appearing_without_polling() {
     goodfetch_test_support::runtime().block_on(async {

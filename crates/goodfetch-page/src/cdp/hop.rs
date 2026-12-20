@@ -147,9 +147,12 @@ impl CdpPage {
     }
 
     /// Makes the page send one request alone, as a step of opening it: its
-    /// scripts never run, no service worker answers its requests, and each
-    /// of them pauses before it leaves, the challenges the page answers
-    /// too.
+    /// scripts never run, a wide single-pixel viewport prevents Blink's
+    /// `TextDocument` `<pre>` wrapper from line-breaking multi-megabyte
+    /// plain-text bodies on the renderer main thread, no service worker
+    /// answers its requests, durable buffers keep raw bodies outside Blink,
+    /// and each request pauses before it leaves, the challenges the page
+    /// answers too.
     ///
     /// # Errors
     ///
@@ -157,6 +160,32 @@ impl CdpPage {
     pub(crate) async fn isolate_opening(&self, max_body_size: u64) -> Result<(), CallError> {
         self.page
             .opening_command(&emulation::SetScriptExecutionDisabledParams { value: true })
+            .await?;
+        // A 10,000,000×1 viewport stops Blink's TextDocument `<pre style="white-space:pre-wrap">`
+        // from running quadratic line-wrap layout on huge single-line plain-text responses
+        // (dropping >16 MiB body loads from >14s–60s to ~2s while keeping
+        // `Network.loadingFinished`, `Network.getResponseBody`, decoding errors, and cookies).
+        self.page
+            .opening_command(&emulation::SetDeviceMetricsOverrideParams {
+                width: 10_000_000,
+                height: 1,
+                device_scale_factor: 1.0,
+                mobile: false,
+                scale: None,
+                screen_width: None,
+                screen_height: None,
+                position_x: None,
+                position_y: None,
+                dont_set_visible_size: None,
+                screen_orientation: None,
+                viewport: None,
+                display_feature: None,
+                device_posture: None,
+                scrollbar_type: None,
+                screen_orientation_lock_emulation: None,
+                viewport_meta: None,
+                text_layout_mode: None,
+            })
             .await?;
         self.page
             .opening_command(&network::SetBypassServiceWorkerParams { bypass: true })

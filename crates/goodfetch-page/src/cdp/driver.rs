@@ -2623,33 +2623,37 @@ impl BorrowedBrowser {
         wait_for_owner_panic(&self.owner, stopping).await
     }
 
-    /// Ends the engine's connection to the browser, which stays open, and
-    /// answers once every task its owner started ended.
-    ///
-    /// # Cancel safety
-    ///
-    /// Dropping the future stops waiting: the connection still ends.
-    /// Releases any held cloud-browser provider Politeness Permit synchronously
-    /// (called when a `cdp_url` Session closes so waiting Runs wake immediately)
-    /// and closes the engine's connection for single-Session `cdp_url` browsers.
+    /// Closes the engine's connection for single-Session `cdp_url` browsers and
+    /// then releases any held cloud-browser provider Politeness Permit
+    /// synchronously (called when a `cdp_url` Session closes so waiting Runs
+    /// wake only after the WebSocket close finishes and cannot race the
+    /// provider's concurrent-session cap).
     pub(crate) async fn release_provider_permit(&self) {
         let permit = self.provider_permit.lock().take();
-        if let Some(permit) = permit {
-            permit.release().await;
-        }
         if matches!(self.source, BorrowedOrigin::CdpUrl(_)) {
             self.close_browser.cancel();
             self.owner.stop().await;
         }
-    }
-
-    pub(crate) async fn stop(&self) {
-        let permit = self.provider_permit.lock().take();
         if let Some(permit) = permit {
             permit.release().await;
         }
+    }
+
+    /// Ends the engine's connection to the browser, which stays open, answers
+    /// once every task its owner started ended, and then releases any held
+    /// cloud-browser provider Politeness Permit.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting: the connection still ends and any
+    /// taken Permit releases on drop.
+    pub(crate) async fn stop(&self) {
+        let permit = self.provider_permit.lock().take();
         self.close_browser.cancel();
         self.owner.stop().await;
+        if let Some(permit) = permit {
+            permit.release().await;
+        }
     }
 
     /// Canonical key of the single browser instance reached by this `cdp_url`
@@ -2708,13 +2712,13 @@ impl Connect for BorrowedBrowser {
 
 impl BorrowedBrowser {
     async fn abort_connect(&self, browser: Browser, permit: Option<ProviderPermit>) {
-        if let Some(held) = permit {
-            held.abandoned().await;
-        }
         drop(browser);
         if !matches!(self.source, BorrowedOrigin::Relayed { .. }) {
             self.close_browser.cancel();
             self.owner.stop().await;
+        }
+        if let Some(held) = permit {
+            held.abandoned().await;
         }
     }
 

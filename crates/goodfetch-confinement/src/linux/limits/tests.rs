@@ -32,7 +32,7 @@ fn each_limit_is_its_rlimits_soft_and_hard_value(
 /// `RLIMIT_CPU` counts cumulative CPU across `execve`, so `limit_self`
 /// offsets `cpu_time` by the launcher's consumed CPU rounded half-up at
 /// `500ms`: normal runs (`< 500ms`) keep the exact manifest budget while
-/// slower instrumented launchers (such as ASan debug) do not consume the
+/// slower instrumented launchers (such as `ASan` debug) do not consume the
 /// Plugin's budget before `hello`.
 #[rstest]
 #[case::zero_ms(1, Duration::ZERO, 1, 2)]

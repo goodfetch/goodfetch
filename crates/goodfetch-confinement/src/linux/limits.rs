@@ -41,7 +41,7 @@ impl Resource {
 
     /// Its soft and hard limits under `limits`, offsetting `RLIMIT_CPU` by
     /// `consumed_cpu` (rounded half-up at `500ms`) so CPU burned by the
-    /// launcher before `execve` (for example under AddressSanitizer) does not
+    /// launcher before `execve` (for example under `AddressSanitizer`) does not
     /// consume the Plugin's own `cpu_time` budget.
     fn limit(self, limits: &Limits, consumed_cpu: Duration) -> Rlimit64 {
         match self {

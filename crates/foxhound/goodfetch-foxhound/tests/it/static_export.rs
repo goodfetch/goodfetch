@@ -613,6 +613,7 @@ fn assert_missing_contains(
     );
 }
 
+#[cfg(unix)]
 fn assert_post_switch_eacces_error(details: &Value) {
     assert_eq!(details["code"], json!("file_write_failed"), "{details}");
     assert_eq!(details["retryable"], json!(false), "{details}");

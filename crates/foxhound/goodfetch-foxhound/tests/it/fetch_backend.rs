@@ -529,7 +529,7 @@ fn toy_fetch_backend_passes_transport_part_of_kind_suite_and_schema_carries_fetc
                 .unwrap()
                 .to_owned(),
             arguments: vec![script.display().to_string()],
-            environment: BTreeMap::new(),
+            environment: env.env().clone(),
             folder: env.folder().to_path_buf(),
         };
         let copy = ProvingGround::start(&env, SEED).unwrap();
@@ -2022,7 +2022,7 @@ fn run_live_fetch_process_plugin(
             .unwrap()
             .to_owned(),
         arguments: vec![script.display().to_string()],
-        environment: BTreeMap::new(),
+        environment: env.env().clone(),
         folder: env.folder().to_path_buf(),
     };
     let copy = ProvingGround::start(&env, SEED).unwrap();

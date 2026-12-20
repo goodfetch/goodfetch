@@ -427,7 +427,7 @@ async fn assert_clean_serve_drop_emits_no_warning(foxhound: &Foxhound, product_u
 }
 
 async fn disconnect_and_resume(
-    env: &TestEnv,
+    #[cfg(unix)] env: &TestEnv,
     foxhound: &Foxhound,
     listing_url: &str,
 ) -> (CrawlRunReport, StartedAs, CrawlRunReport, bool) {
@@ -538,8 +538,13 @@ fn caller_disconnect_stops_run_at_checkpoint_and_unclosed_drop_warns() {
             .unwrap();
 
         assert_clean_serve_drop_emits_no_warning(&foxhound, &product_url).await;
-        let (stopped, resumed_as, resumed_report, dropped_on_disconnect) =
-            disconnect_and_resume(&env, &foxhound, &listing_url).await;
+        let (stopped, resumed_as, resumed_report, dropped_on_disconnect) = disconnect_and_resume(
+            #[cfg(unix)]
+            &env,
+            &foxhound,
+            &listing_url,
+        )
+        .await;
 
         let dropped_id = RunId::parse("service-dropped-unclosed").unwrap();
         let (drop_sub, drop_log) = capturing(&[("goodfetch::client", Level::WARN)]);

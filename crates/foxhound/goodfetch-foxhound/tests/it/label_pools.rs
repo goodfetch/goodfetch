@@ -590,6 +590,70 @@ fn crawl_answering_pauses(
     }
 }
 
+/// Creates and unlocks an isolated per-test macOS keychain in `env`'s `HOME`
+/// so Chrome launched with `ProfileMode::InPlace` (ADR 0056, no
+/// `--use-mock-keychain`) never blocks on a modal keychain dialog, while
+/// provisioning `secretfile:run-state-key` for the engine's own run-state key.
+#[cfg(target_os = "macos")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test prepares an isolated macOS keychain in its temp HOME before starting the engine"
+)]
+fn prepare_macos_profile_keychain(env: &TestEnv) {
+    let home = std::path::Path::new(&env.env()["HOME"]);
+    let keychains = home.join("Library/Keychains");
+    std::fs::create_dir_all(&keychains).unwrap();
+    std::fs::create_dir_all(home.join("Library/Preferences")).unwrap();
+    let keychain = keychains.join("goodfetch-profile-test.keychain-db");
+    let keychain_str = keychain.to_str().unwrap();
+    let password = format!("gf-profile-{:016x}", env.seed());
+    for args in [
+        &["create-keychain", "-p", password.as_str(), keychain_str][..],
+        &["unlock-keychain", "-p", password.as_str(), keychain_str][..],
+        &["set-keychain-settings", keychain_str][..],
+        &["list-keychains", "-d", "user", "-s", keychain_str][..],
+        &["default-keychain", "-d", "user", "-s", keychain_str][..],
+    ] {
+        let out = env
+            .process_command("/usr/bin/security")
+            .args(args)
+            .output()
+            .expect("macOS has /usr/bin/security");
+        assert!(
+            out.status.success(),
+            "`security {}` failed: {}",
+            args[0],
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let default = env
+        .process_command("/usr/bin/security")
+        .args(["default-keychain", "-d", "user"])
+        .output()
+        .expect("macOS has /usr/bin/security");
+    assert!(
+        default.status.success()
+            && String::from_utf8_lossy(&default.stdout)
+                .contains("goodfetch-profile-test.keychain-db"),
+        "test keychain is not default for HOME: {}",
+        String::from_utf8_lossy(&default.stdout)
+    );
+    let key = secrecy::SecretString::from(data_encoding::BASE64.encode(&[0x42_u8; 32]));
+    goodfetch_engine::secrets::write_secret_file(
+        &env.home().join(goodfetch_protocol::home::SECRET_FILES),
+        "run-state-key",
+        &key,
+    )
+    .unwrap();
+    env.append_user_configuration(&format!(
+        "run_state.key_reference = \"{}\"\n",
+        goodfetch_protocol::secrets::KEY_REFERENCE_IN_FILE,
+    ));
+}
+
+#[cfg(not(target_os = "macos"))]
+fn prepare_macos_profile_keychain(_env: &TestEnv) {}
+
 /// A crawl Session on a Profile directory used in place (ADR 0056) is never
 /// rotated or retired — even past `max_uses` and on a 403 `ip_block` that
 /// raises a Human pause — while a non-exempt Label in the same crawl still
@@ -603,6 +667,7 @@ fn crawl_answering_pauses(
 )]
 fn profile_directory_session_is_never_rotated_and_raises_human_pause_while_other_label_rotates() {
     let env = TestEnv::new();
+    prepare_macos_profile_keychain(&env);
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     let mut engine = cli_engine(&env);
 
@@ -821,6 +886,7 @@ fn borrowed_browser_session_is_never_rotated_and_raises_human_pause_while_other_
 )]
 fn exempt_profile_directory_on_browser_fetch_escalates_retiring_block_to_human_pause() {
     let env = TestEnv::new();
+    prepare_macos_profile_keychain(&env);
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     let mut engine = cli_engine(&env);
 

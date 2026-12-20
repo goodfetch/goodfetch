@@ -24,6 +24,7 @@
 )]
 
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -34,17 +35,20 @@ use goodfetch_foxhound::settings::crawl::handler;
 use goodfetch_foxhound::settings::{
     Settings, crawl as crawl_settings, fetch, politeness, site_preferences, timeout,
 };
+#[cfg(unix)]
+use goodfetch_foxhound::{ConnectOptions, EngineChoice};
 use goodfetch_foxhound::{
-    ConnectOptions, Crawl, CrawlContext, Dataset, DatasetDeclaration, EngineChoice, Error,
-    ErrorCode, FetchTier, Foxhound, Label, LabelDeclaration, OutcomeKind, RunId, Seed,
-    SettingsLayer, SkipReason, error_code,
+    Crawl, CrawlContext, Dataset, DatasetDeclaration, Error, ErrorCode, FetchTier, Foxhound, Label,
+    LabelDeclaration, OutcomeKind, RunId, Seed, SettingsLayer, SkipReason, error_code,
 };
+#[cfg(unix)]
 use goodfetch_protocol::connection::DaemonEndpoint;
 use goodfetch_protocol::foxhound::block::BlockCause;
 use goodfetch_protocol::foxhound::crawl::{AttemptEndedDetails, ResponsesNotKeptDetails};
 use goodfetch_protocol::foxhound::fetch::{KeptResponseUrl, ResponseNotDocumentDetails};
 use goodfetch_protocol::foxhound::outcomes::{Ending, ResponseUnavailableDetails};
 use goodfetch_protocol::foxhound::progress::InFlightPhase;
+#[cfg(unix)]
 use goodfetch_protocol::home::DaemonFile;
 use goodfetch_protocol::page::route::UrlMatcher;
 use goodfetch_protocol::page::{
@@ -52,16 +56,19 @@ use goodfetch_protocol::page::{
     SitePreferencesRefusedDetails, TooManyRedirectsDetails,
 };
 use goodfetch_protocol::run::Lifecycle;
+#[cfg(unix)]
 use goodfetch_protocol::settings::HOME_VARIABLE;
 use goodfetch_test_client::HomeLayout;
-use goodfetch_test_support::{
-    ProvingGround, SnapshotValues, TestEnv, browser_cache_in_home, cli, real_time_runtime, redact,
-};
+use goodfetch_test_support::{ProvingGround, TestEnv, browser_cache_in_home, real_time_runtime};
+#[cfg(unix)]
+use goodfetch_test_support::{SnapshotValues, cli, redact};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+#[cfg(unix)]
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio_util::task::TaskTracker;
 
+#[cfg(unix)]
 const FOXHOUND: &str = env!("CARGO_BIN_EXE_goodfetch-foxhound");
 const SEED: u64 = 1473;
 
@@ -3283,6 +3290,21 @@ fn loan_tab_close_failures_are_recorded_without_skipping_remaining_loan_tabs() {
         domains: None,
         exclusive: Some(false),
     };
+    // Provision an isolated file-backed run-state key so linked in-process
+    // engines on macOS never touch the runner's login keychain (`cdhash` ACL
+    // `-25308`). Explicitly configuring `run_state.key_reference` requires
+    // the secret to exist before `run.start` (`runs.rs`).
+    let run_state_key = secrecy::SecretString::from(data_encoding::BASE64.encode(&[0x42_u8; 32]));
+    goodfetch_engine::secrets::write_secret_file(
+        &env.home().join(goodfetch_protocol::home::SECRET_FILES),
+        "run-state-key",
+        &run_state_key,
+    )
+    .unwrap();
+    env.append_user_configuration(&format!(
+        "run_state.key_reference = \"{}\"\n",
+        goodfetch_protocol::secrets::KEY_REFERENCE_IN_FILE,
+    ));
     let (run_id, error_tab, false_tab, ok_tab, loan_url, loan_auth) =
         real_time_runtime().block_on(async {
             let foxhound = Foxhound::connect(super::options(&env)).await.unwrap();
@@ -4921,6 +4943,17 @@ async fn probe_running_browser_loan_tab(
 fn running_browser_sequential_and_concurrent_sessions_route_loan_tabs_to_owning_session() {
     let env = TestEnv::new();
     let mut fixture = DebuggedProvingBrowser::start(&env);
+    let run_state_key = secrecy::SecretString::from(data_encoding::BASE64.encode(&[0x42_u8; 32]));
+    goodfetch_engine::secrets::write_secret_file(
+        &env.home().join(goodfetch_protocol::home::SECRET_FILES),
+        "run-state-key",
+        &run_state_key,
+    )
+    .unwrap();
+    env.append_user_configuration(&format!(
+        "run_state.key_reference = \"{}\"\n",
+        goodfetch_protocol::secrets::KEY_REFERENCE_IN_FILE,
+    ));
     let source = fixture.running_browser_source();
     let in_scope_s2 = fixture.site.url("access.test", "/corpus/article?rb=2");
     let off_scope_s2 = fixture.site.url("1.access-policy.test", "/catalog/10");

@@ -4,6 +4,8 @@
 //! crawls pages that answer (issue 1602: with nothing set, `auto` serves
 //! every request on a tier, and no test crawls an unreachable host).
 
+use std::time::Duration;
+
 use goodfetch_test_client::Attached;
 use goodfetch_test_support::{ProvingGround, TestEnv};
 use serde_json::{Value, json};
@@ -49,6 +51,12 @@ impl Site {
         engine_on(env, &self.0)
     }
 
+    /// [`Site::engine`], with `deadline` bounding each wait for the engine's
+    /// output (such as browser launch and teardown on loaded CI runners).
+    pub(crate) fn engine_within(&self, env: &TestEnv, deadline: Duration) -> Attached {
+        engine_on_within(env, &self.0, deadline)
+    }
+
     /// [`Site::engine`], on a Connection whose `hello` sets `settings`.
     pub(crate) fn engine_setting(&self, env: &TestEnv, settings: &Value) -> Attached {
         crate::attached_setting(env, settings).settings_by_default(&self.settings())
@@ -63,6 +71,17 @@ pub(crate) fn engine_on(env: &TestEnv, proving_ground: &ProvingGround) -> Attach
     let settings =
         crate::fetch_tiers::settings(proving_ground, &json!({ "fetch": { "tier": "http" } }));
     crate::attached(env).settings_by_default(&settings)
+}
+
+/// [`engine_on`], with `deadline` bounding each wait for the engine's output.
+pub(crate) fn engine_on_within(
+    env: &TestEnv,
+    proving_ground: &ProvingGround,
+    deadline: Duration,
+) -> Attached {
+    let settings =
+        crate::fetch_tiers::settings(proving_ground, &json!({ "fetch": { "tier": "http" } }));
+    crate::attached_with(env, Some(deadline), |_| {}).settings_by_default(&settings)
 }
 
 /// The path of `url`, a page of the site, with its query: what a handler

@@ -6,6 +6,7 @@
 )]
 
 use std::path::Path;
+use std::time::Duration;
 
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::Surface;
@@ -70,7 +71,7 @@ fn run_contact_crawl(
     let env = TestEnv::new();
     goodfetch_test_support::browser_cache_in_home(&env).unwrap();
     let site = Site::start(&env);
-    let mut engine = site.engine(&env);
+    let mut engine = site.engine_within(&env, Duration::from_secs(60));
     let report = crawl_from(
         &mut engine,
         &json!({

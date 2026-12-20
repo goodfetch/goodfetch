@@ -442,10 +442,13 @@ fn at_or_over_the_free_space_line_nothing_goes() {
     assert!(old.iter().all(|file| exists(&workspace, file)));
 }
 
-/// Each `--free-gb` run re-arms the access times of the units it keeps, so
-/// the next read is recorded at once instead of up to a day late: a unit
-/// unread since a re-arm goes once the keep window has passed it, and one
-/// read since stays.
+/// Each `--free-gb` run re-arms the access times of the units it keeps when
+/// the file system supports `ctime`-armed `relatime` (Linux), so the next read
+/// is recorded at once instead of up to a day late: a unit unread since a
+/// re-arm goes once the keep window has passed it, and one read since stays.
+/// On macOS default APFS (which only updates `atime` when `atime < mtime` and
+/// ignores `ctime`), re-arming is skipped and recent units stay safely inside
+/// the 24h lag window instead of falsely evicting live reads.
 #[cfg(unix)]
 #[test]
 fn a_unit_re_armed_then_unread_goes_and_one_read_since_stays() {
@@ -470,8 +473,29 @@ fn a_unit_re_armed_then_unread_goes_and_one_read_since_stays() {
     );
 
     assert_eq!(outcome.code, 0, "{}", outcome.stderr);
-    assert!(idle.iter().all(|file| !exists(&workspace, file)));
     assert!(busy.iter().all(|file| exists(&workspace, file)));
+    #[cfg(target_os = "linux")]
+    {
+        assert!(
+            armed.stdout.contains("re-armed 2"),
+            "expected Linux relatime to re-arm both units: {}",
+            armed.stdout
+        );
+        assert!(idle.iter().all(|file| !exists(&workspace, file)));
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if armed.stdout.contains("re-armed 2") {
+            assert!(idle.iter().all(|file| !exists(&workspace, file)));
+        } else {
+            assert!(
+                armed.stdout.contains("re-armed 0"),
+                "expected non-ctime-rearm FS (e.g. default macOS APFS) to report re-armed 0: {}",
+                armed.stdout
+            );
+            assert!(idle.iter().all(|file| exists(&workspace, file)));
+        }
+    }
 }
 
 /// Under the line, a profile another process holds is left whole too, and

@@ -94,11 +94,14 @@ const BENCH: &str = "goodfetch-bench";
 const PROVING_GROUND_MANIFEST: &str = "proving-ground/Cargo.toml";
 
 pub(crate) fn check(cargo: &OsStr, root: &Path) -> Result<Vec<Finding>> {
-    let packages = metadata::packages(cargo, root)?;
+    let mut packages = metadata::packages(cargo, root)?;
     let root = tree::strip_verbatim_prefix(
         root.canonicalize()
             .with_context(|| format!("resolving {}", root.display()))?,
     );
+    for package in &mut packages {
+        package.manifest_path = tree::normalize_path(&package.manifest_path);
+    }
     let is_member = |dependency: &Dependency| is_counted_member(dependency, &packages);
     let mut findings = Vec::new();
     for package in &packages {

@@ -1228,12 +1228,13 @@ mod tests {
             }),
             "simulation test command must enable --cfg tokio_unstable: {envs:?}"
         );
+        let expected_target_dir = Path::new("/repo").join("target").join("simulation");
         assert!(
             envs.iter().any(|(k, v)| {
-                *k == OsStr::new("CARGO_TARGET_DIR")
-                    && *v == Some(OsStr::new("/repo/target/simulation"))
+                *k == OsStr::new("CARGO_TARGET_DIR") && *v == Some(expected_target_dir.as_os_str())
             }),
-            "simulation test command must set CARGO_TARGET_DIR to /repo/target/simulation: {envs:?}"
+            "simulation test command must set CARGO_TARGET_DIR to {}: {envs:?}",
+            expected_target_dir.display()
         );
         assert!(
             envs.iter().any(|(k, v)| {

@@ -173,10 +173,23 @@ fn invocations(stdout: &str) -> Vec<Vec<String>> {
 /// Starts a program with `arguments`, as the `repeat` recipe starts each
 /// runner, so the operating system's limits on an argument list apply.
 fn starts(arguments: &[String]) -> std::io::Result<()> {
-    std::process::Command::new("true")
-        .args(arguments)
-        .status()
-        .map(drop)
+    #[cfg(windows)]
+    {
+        std::process::Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .arg("--probe-windows-cmdline-limit")
+            .args(arguments)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(drop)
+    }
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new("true")
+            .args(arguments)
+            .status()
+            .map(drop)
+    }
 }
 
 /// The gate's stress run of 2026-10-22: 3,224 new or changed nextest tests
@@ -188,14 +201,13 @@ fn nextest_starts_when_the_filterset_is_longer_than_one_argument_may_be() {
     let tests: Vec<String> = (0..1_500)
         .map(|index| {
             format!(
-                "--test=nextest=goodfetch-engine::it lifecycle::a_long_descriptive_test_name_that_says_what_the_engine_does_{index:05}"
+                "nextest=goodfetch-engine::it lifecycle::a_long_descriptive_test_name_that_says_what_the_engine_does_{index:05}"
             )
         })
         .collect();
-    let mut arguments = vec!["repeat", "--count", "20"];
-    arguments.extend(tests.iter().map(String::as_str));
+    workspace.write("selection.txt", tests.join("\n").as_bytes());
 
-    let outcome = workspace.xtask(&arguments);
+    let outcome = workspace.xtask(&["repeat", "--count", "20", "--tests-file", "selection.txt"]);
 
     assert_eq!(outcome.code, 0, "{}", outcome.stderr);
     for invocation in invocations(&outcome.stdout) {
@@ -203,18 +215,25 @@ fn nextest_starts_when_the_filterset_is_longer_than_one_argument_may_be() {
     }
 }
 
-/// The host's `getconf ARG_MAX`: the bytes one command's arguments and
-/// environment may take in all.
+/// The host's maximum command-line length: `getconf ARG_MAX` on Unix, or
+/// Win32 `CreateProcessW`'s 32,767-character limit on Windows.
 fn arg_max() -> usize {
-    let output = std::process::Command::new("getconf")
-        .arg("ARG_MAX")
-        .output()
-        .unwrap();
-    String::from_utf8(output.stdout)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap()
+    #[cfg(windows)]
+    {
+        32_767
+    }
+    #[cfg(not(windows))]
+    {
+        let output = std::process::Command::new("getconf")
+            .arg("ARG_MAX")
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
 }
 
 /// The tests that one command's arguments select, as their runner's

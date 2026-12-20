@@ -395,6 +395,17 @@ fn a_path_outside_the_worktree_stays_as_it_is(#[case] variables: &str) {
     );
 }
 
+/// Relative environment values that happen to match directory names at the
+/// repository root (`ci`, `xtask`, `target`) must never be canonicalized
+/// against CWD into `<worktree>/...` (host fingerprint regression).
+#[test]
+fn relative_env_values_matching_repo_folders_stay_unchanged() {
+    let wt = worktree(Path::new(".")).expect("the current folder");
+    let vars = "CARGO_TARGET_DIR=target\nNEXTEST_PROFILE=ci\nRUST_LOG=xtask";
+
+    assert_eq!(step_variables(vars, &wt), vars);
+}
+
 /// The fingerprint leaves `CONCURRENCY_VARIABLES` out so dynamic thread/job
 /// sizing across gate budgets never busts incremental reuse, and `ci/pre-merge.sh`
 /// must never unconditionally `unset` them (spec #4186, #4201).
@@ -7771,16 +7782,73 @@ fn multiline_env_continuation_with_equals_is_not_parsed_as_env_key() {
     );
 }
 
+#[cfg(windows)]
+fn test_bash_executable() -> std::path::PathBuf {
+    let git_rel = ["bin/bash.exe", "usr/bin/bash.exe"];
+    if let Ok(out) = std::process::Command::new("git")
+        .arg("--exec-path")
+        .output()
+        && out.status.success()
+    {
+        let raw = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        for ancestor in Path::new(&raw).ancestors() {
+            for rel in git_rel {
+                let candidate = ancestor.join(rel);
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+    }
+    if let Some(pf) = std::env::var_os("ProgramFiles") {
+        for rel in ["Git/bin/bash.exe", "Git/usr/bin/bash.exe"] {
+            let candidate = std::path::PathBuf::from(&pf).join(rel);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    for fixed in [
+        r"C:\Program Files\Git\bin\bash.exe",
+        r"C:\Program Files\Git\usr\bin\bash.exe",
+    ] {
+        let candidate = std::path::PathBuf::from(fixed);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let dir_lower = dir.to_string_lossy().to_ascii_lowercase();
+            if dir_lower.contains(r"\windows\system32") || dir_lower.contains(r"\windowsapps") {
+                continue;
+            }
+            let candidate = dir.join("bash.exe");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    std::path::PathBuf::from("bash")
+}
+
+#[cfg(not(windows))]
+fn test_bash_executable() -> std::path::PathBuf {
+    std::path::PathBuf::from("bash")
+}
+
 #[test]
 fn evidence_manifest_script_refuses_to_overwrite_existing_manifest() {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let script = repo_root.join("ci/evidence-manifest.sh");
     let dir = tempfile::tempdir().unwrap();
-    let first = std::process::Command::new("bash")
+    let dir_arg = crate::tree::slashed(dir.path());
+    let bash = test_bash_executable();
+    let first = std::process::Command::new(&bash)
         .arg(&script)
         .args([
             "--dir",
-            dir.path().to_str().unwrap(),
+            &dir_arg,
             "--invocation-id",
             "001-t2",
             "--step",
@@ -7797,11 +7865,11 @@ fn evidence_manifest_script_refuses_to_overwrite_existing_manifest() {
     );
     let original = std::fs::read_to_string(dir.path().join("manifest.json")).unwrap();
 
-    let second = std::process::Command::new("bash")
+    let second = std::process::Command::new(&bash)
         .arg(&script)
         .args([
             "--dir",
-            dir.path().to_str().unwrap(),
+            &dir_arg,
             "--invocation-id",
             "002-overwrite",
             "--step",

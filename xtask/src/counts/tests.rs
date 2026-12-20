@@ -396,14 +396,14 @@ fn every_family_harness_is_one_of_the_gates_own_files() {
                     target.name == family.target && target.kind.iter().any(|kind| kind == "example")
                 })
                 .unwrap();
-            harness
-                .src_path
-                .canonicalize()
-                .unwrap()
-                .strip_prefix(&root)
-                .unwrap()
-                .to_string_lossy()
-                .into_owned()
+            crate::tree::slashed(
+                harness
+                    .src_path
+                    .canonicalize()
+                    .unwrap()
+                    .strip_prefix(&root)
+                    .unwrap(),
+            )
         })
         .filter(|harness| !protected.is_gate_file(harness))
         .collect();

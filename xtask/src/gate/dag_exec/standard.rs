@@ -140,7 +140,8 @@ impl ProcessStepExecutor {
         let variables = self.capture_gate_variables();
         let now = jiff::Timestamp::now().as_second().to_string();
         let mut lookup_args = vec![
-            "_gate-docs-axe".to_owned(),
+            "gate".to_owned(),
+            "docs-axe".to_owned(),
             "lookup".to_owned(),
             "--records".to_owned(),
             self.records.clone(),
@@ -167,11 +168,11 @@ impl ProcessStepExecutor {
             lookup_args.push("--t3-mode".to_owned());
         }
         let out = self
-            .build_just_command(&lookup_args, &[])
+            .build_xtask_command(&lookup_args)
             .output()
             .map_err(|err| FatalGateError {
                 exit_code: 1,
-                message: format!("failed running `_gate-docs-axe lookup`: {err}"),
+                message: format!("failed running `xtask gate docs-axe lookup`: {err}"),
             })?;
         if !out.status.success() {
             if !out.stderr.is_empty() {
@@ -262,11 +263,11 @@ impl ProcessStepExecutor {
             return self.lookup_planned_docs_site_axe(missing_rel, missing_abs);
         }
         let out = self
-            .build_just_command(&["_gate-docs-axe".to_owned(), "key".to_owned()], &[])
+            .build_xtask_command(&["gate".to_owned(), "docs-axe".to_owned(), "key".to_owned()])
             .output()
             .map_err(|err| FatalGateError {
                 exit_code: 1,
-                message: format!("failed running `_gate-docs-axe key`: {err}"),
+                message: format!("failed running `xtask gate docs-axe key`: {err}"),
             })?;
         if !out.status.success() {
             if !out.stderr.is_empty() {

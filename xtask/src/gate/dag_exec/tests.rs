@@ -17,7 +17,7 @@ use super::args::{
     sanitize_non_rust_just_args, shuffled_all_fallback_packages, standard_step_args,
     standard_step_env,
 };
-use super::process::ActiveProcessGroups;
+use super::process::{ActiveProcessGroups, resolve_windows_just_in_path};
 use super::{ProcessStepExecutor, RunMode, T2SelectionFlags, needs_docs_site_build};
 use crate::runners::Runner;
 
@@ -369,17 +369,18 @@ fn quick_shuffled_all_splits_single_concrete_non_rust_package() {
 #[test]
 fn stress_saved_dir_and_select_args_match_test_just() {
     let dir = tempfile::tempdir().expect("tempdir");
+    let abs_target = std::env::temp_dir().join("gf-target");
     assert_eq!(
-        resolve_stress_saved_dir(dir.path(), Some(std::ffi::OsStr::new("/var/tmp/gf-target"))),
-        PathBuf::from("/var/tmp/gf-target/stress-listings")
+        resolve_stress_saved_dir(dir.path(), Some(abs_target.as_os_str())),
+        abs_target.join("stress-listings")
     );
     assert_eq!(
         resolve_stress_saved_dir(dir.path(), Some(std::ffi::OsStr::new("custom-target"))),
-        dir.path().join("custom-target/stress-listings")
+        dir.path().join("custom-target").join("stress-listings")
     );
     assert_eq!(
         resolve_stress_saved_dir(dir.path(), None),
-        dir.path().join("target/stress-listings")
+        dir.path().join("target").join("stress-listings")
     );
 
     let earned_file = dir.path().join("head.earned");
@@ -656,4 +657,68 @@ fn needs_docs_site_build_matches_active_docs_consumers_only() {
     // Unplanned run (no plan) with consumer present -> true; without consumers -> false.
     assert!(needs_docs_site_build(&nodes, None, None));
     assert!(!needs_docs_site_build(&[stub_dag_node("lint")], None, None));
+}
+
+#[test]
+fn resolve_windows_just_in_path_respects_path_order_for_cmd_and_exe() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let stand_in = dir.path().join("stand-in");
+    let host_bin = dir.path().join("host-bin");
+    let both = dir.path().join("both");
+    std::fs::create_dir_all(&stand_in).unwrap();
+    std::fs::create_dir_all(&host_bin).unwrap();
+    std::fs::create_dir_all(&both).unwrap();
+    std::fs::write(stand_in.join("just"), "#!/usr/bin/env bash\n").unwrap();
+    std::fs::write(stand_in.join("just.cmd"), "@echo off\r\n").unwrap();
+    std::fs::write(host_bin.join("just.exe"), b"exe").unwrap();
+    std::fs::write(both.join("just.exe"), b"exe").unwrap();
+    std::fs::write(both.join("just.cmd"), "@echo off\r\n").unwrap();
+
+    // Earlier directory's `just.cmd` beats a later directory's `just.exe`.
+    let stand_in_first = std::env::join_paths([&stand_in, &host_bin]).unwrap();
+    assert_eq!(
+        resolve_windows_just_in_path(&stand_in_first),
+        Some(stand_in.join("just.cmd"))
+    );
+
+    // Earlier directory's `just.exe` beats a later directory's `just.cmd`.
+    let host_first = std::env::join_paths([&host_bin, &stand_in]).unwrap();
+    assert_eq!(
+        resolve_windows_just_in_path(&host_first),
+        Some(host_bin.join("just.exe"))
+    );
+
+    // Within one directory, `just.exe` takes precedence over `just.cmd`.
+    let both_only = std::env::join_paths([&both]).unwrap();
+    assert_eq!(
+        resolve_windows_just_in_path(&both_only),
+        Some(both.join("just.exe"))
+    );
+
+    // Empty PATH yields None (caller falls back to `just`).
+    let empty_dir = dir.path().join("empty");
+    std::fs::create_dir_all(&empty_dir).unwrap();
+    let empty_path = std::env::join_paths([&empty_dir]).unwrap();
+    assert_eq!(resolve_windows_just_in_path(&empty_path), None);
+}
+
+#[test]
+fn resolve_windows_just_in_path_skips_empty_segments() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let stand_in = dir.path().join("stand-in");
+    std::fs::create_dir_all(&stand_in).unwrap();
+    std::fs::write(stand_in.join("just.cmd"), "@echo off\r\n").unwrap();
+
+    // Completely empty PATH and empty-only segments resolve to None rather than CWD.
+    assert_eq!(resolve_windows_just_in_path(std::ffi::OsStr::new("")), None);
+    let empty_only = std::env::join_paths([Path::new(""), Path::new("")]).unwrap();
+    assert_eq!(resolve_windows_just_in_path(&empty_only), None);
+
+    // Leading, doubled, and trailing empty segments are skipped in favor of real dirs.
+    let with_empty =
+        std::env::join_paths([Path::new(""), Path::new(""), &stand_in, Path::new("")]).unwrap();
+    assert_eq!(
+        resolve_windows_just_in_path(&with_empty),
+        Some(stand_in.join("just.cmd"))
+    );
 }

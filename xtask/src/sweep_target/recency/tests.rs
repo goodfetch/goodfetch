@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use rstest::rstest;
 
-use super::{Candidate, CandidateKind, Swept, Times, least_read_first};
+use super::{AccessTimeMode, Candidate, CandidateKind, Swept, Times, least_read_first};
 
 /// A moment, `hours` after an arbitrary origin.
 fn at(hours: u64) -> SystemTime {
@@ -23,33 +23,40 @@ fn times(accessed: u64, modified: u64, changed: u64) -> Times {
 }
 
 #[rstest]
-// Re-armed at 10 and unread since: unread since any moment after 10.
-#[case::re_armed_and_unread_since(times(5, 1, 10), 12, true)]
+// Re-armed at 10 and unread since: unread since any moment after 10 under ctime-rearm.
+#[case::re_armed_and_unread_since(times(5, 1, 10), 12, AccessTimeMode::CtimeRearm, true)]
+// On APFS/NTFS (`LagOnly`), `atime < ctime` does NOT prove unread within the lag window.
+#[case::lag_only_ignores_ctime_rearm(times(5, 1, 10), 12, AccessTimeMode::LagOnly, false)]
 // Read at 11, after its change at 10.
-#[case::read_after_its_last_change(times(11, 1, 10), 12, false)]
+#[case::read_after_its_last_change(times(11, 1, 10), 12, AccessTimeMode::CtimeRearm, false)]
 // Re-armed at 13, after the moment: a read at 12 may be unrecorded.
-#[case::re_armed_after_the_moment(times(5, 1, 13), 12, false)]
+#[case::re_armed_after_the_moment(times(5, 1, 13), 12, AccessTimeMode::CtimeRearm, false)]
 // Written at 13 by a build: changed, and in use, after the moment.
-#[case::written_after_the_moment(times(5, 13, 13), 12, false)]
+#[case::written_after_the_moment(times(5, 13, 13), 12, AccessTimeMode::CtimeRearm, false)]
 // Read and never re-armed: `relatime` records a read a day late at most.
-#[case::read_more_than_a_day_before(times(10, 1, 2), 40, true)]
-#[case::read_within_the_day_before(times(20, 1, 2), 40, false)]
+#[case::read_more_than_a_day_before(times(10, 1, 2), 40, AccessTimeMode::CtimeRearm, true)]
+#[case::lag_only_evicts_past_lag_window(times(10, 1, 2), 40, AccessTimeMode::LagOnly, true)]
+#[case::read_within_the_day_before(times(20, 1, 2), 40, AccessTimeMode::CtimeRearm, false)]
+#[case::lag_only_keeps_within_lag_window(times(20, 1, 2), 40, AccessTimeMode::LagOnly, false)]
 fn a_file_is_unread_since_a_moment_only_when_its_times_prove_it(
     #[case] file: Times,
     #[case] since: u64,
+    #[case] mode: AccessTimeMode,
     #[case] unread: bool,
 ) {
-    assert_eq!(file.unread_since(at(since)), unread);
+    assert_eq!(file.unread_since(at(since), mode), unread);
 }
 
 #[rstest]
-#[case::read_since_its_last_change(times(11, 1, 10), true)]
-#[case::unread_since_its_last_change(times(5, 1, 10), false)]
+#[case::read_since_its_last_change(times(11, 1, 10), AccessTimeMode::CtimeRearm, true)]
+#[case::unread_since_its_last_change(times(5, 1, 10), AccessTimeMode::CtimeRearm, false)]
+#[case::lag_only_never_rearms(times(11, 1, 10), AccessTimeMode::LagOnly, false)]
 fn a_file_is_re_armed_when_a_read_since_its_last_change_left_it(
     #[case] file: Times,
+    #[case] mode: AccessTimeMode,
     #[case] rearm: bool,
 ) {
-    assert_eq!(file.needs_rearm(), rearm);
+    assert_eq!(file.needs_rearm(mode), rearm);
 }
 
 fn candidate(last: u64, target: usize, name: &str) -> Candidate {

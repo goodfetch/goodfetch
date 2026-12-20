@@ -2294,11 +2294,12 @@ fn gungraun_writes_under_the_roots_target_folder() {
 
     assert_eq!(outcome.code, 0, "{}\n{}", outcome.stdout, outcome.stderr);
     let homes = workspace.read_text("gungraun-homes");
-    let expected = std::path::absolute(workspace.path().join("target/counts/gungraun")).unwrap();
+    let canonical_root = std::fs::canonicalize(workspace.path()).unwrap();
+    let expected = canonical_root.join("target/counts/gungraun");
     assert!(!homes.trim().is_empty(), "{homes}");
     assert!(
         homes.lines().all(|home| Path::new(home) == expected),
-        "{homes}"
+        "expected {expected:?}, got:\n{homes}"
     );
 }
 

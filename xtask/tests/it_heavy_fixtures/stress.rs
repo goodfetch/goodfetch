@@ -185,10 +185,24 @@ fn listing_saved_for_the_base_commit_is_read_instead_of_listing_the_base() {
     let (workspace, base) = base();
     let saved = workspace.xtask(&["stress", "listings", "--out", "saved"]);
     assert_eq!(saved.code, 0, "{}", saved.stderr);
-    workspace.edit(
-        &format!("saved/{base}/pytest.txt"),
-        "tests/test_steady.py::test_unchanged\n",
-        "",
+    let pytest_listing_path = format!("saved/{base}/pytest.txt");
+    let pytest_listing = workspace.read_text(&pytest_listing_path);
+    let target_line = "tests/test_steady.py::test_unchanged";
+    assert_eq!(
+        pytest_listing
+            .lines()
+            .filter(|line| line.trim() == target_line)
+            .count(),
+        1,
+        "{target_line:?} in {pytest_listing_path}"
+    );
+    let edited: Vec<&str> = pytest_listing
+        .lines()
+        .filter(|line| line.trim() != target_line)
+        .collect();
+    workspace.write(
+        &pytest_listing_path,
+        format!("{}\n", edited.join("\n")).as_bytes(),
     );
     change(&workspace);
 

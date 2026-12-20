@@ -160,9 +160,19 @@ const VITEST_AROUND: (&str, &str) = ("^(?:", ")$");
 /// What a Vitest exclusion pattern puts before and after its alternatives.
 const VITEST_EXCLUDE_AROUND: (&str, &str) = ("^(?!(?:", ")$)");
 
-/// A Playwright test's alternative in a pattern: its path, literal.
+/// A Playwright test's alternative in a pattern: its path, literal, matching
+/// either `/` or `\` in the file segment because Playwright's `--grep` /
+/// `--grep-invert` tests `path.relative(rootDir, file)` (which uses `\` on
+/// Windows) while [`TestId`] normalizes file paths to `/`.
 fn playwright_alternative(test: &TestId) -> String {
-    escape_regex_literal(&test.0.replace(" › ", " "))
+    match test.0.split_once(" › ") {
+        Some((file, titles)) => {
+            let file_pattern = escape_regex_literal(file).replace('/', r"[/\\]");
+            let titles_pattern = escape_regex_literal(&titles.replace(" › ", " "));
+            format!("{file_pattern} {titles_pattern}")
+        }
+        None => escape_regex_literal(&test.0),
+    }
 }
 
 /// A Vitest test's alternative in a pattern: its full name, literal.
@@ -489,10 +499,16 @@ mod tests {
     fn playwright_pattern_escapes_metacharacters_and_joins_segments() {
         let first = TestId::parse(Runner::Playwright, "e2e/home.spec.ts › Home (v1)").unwrap();
         let second = TestId::parse(Runner::Playwright, "e2e/nav.spec.ts › Go [fast]").unwrap();
+        let pattern = playwright_pattern(&[&first, &second]);
         assert_eq!(
-            playwright_pattern(&[&first, &second]),
-            r"(?:^| )(?:e2e/home\.spec\.ts Home \(v1\)|e2e/nav\.spec\.ts Go \[fast\])(?: |$)"
+            pattern,
+            r"(?:^| )(?:e2e[/\\]home\.spec\.ts Home \(v1\)|e2e[/\\]nav\.spec\.ts Go \[fast\])(?: |$)"
         );
+        let compiled = regex::Regex::new(&pattern).unwrap();
+        assert!(compiled.is_match("chromium e2e/home.spec.ts Home (v1)"));
+        assert!(compiled.is_match(r"chromium e2e\home.spec.ts Home (v1)"));
+        assert!(compiled.is_match(r"e2e\nav.spec.ts Go [fast]"));
+        assert!(!compiled.is_match(r"e2e\home.spec.ts Home (v2)"));
     }
 
     #[test]

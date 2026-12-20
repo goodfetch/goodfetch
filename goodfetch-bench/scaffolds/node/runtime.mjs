@@ -147,6 +147,7 @@ const PE_RT_VERSION = 16;
 const PE_RESOURCE_SUBDIR_BIT = 0x8000_0000;
 const PE_MAX_SECTIONS = 1024;
 const PE_MAX_RESOURCE_ENTRIES = 4096;
+const PE_MAX_VERSION_DATA_PROBES = 64;
 const PE_MAX_VERSION_BYTES = 1_048_576;
 
 function readExactAt(fd, offset, length) {
@@ -212,6 +213,136 @@ function readPeResourceEntries(fd, rsrcBase, relOffset) {
   return entries;
 }
 
+function peRvaToOffset(sections, rva, len) {
+  for (const sec of sections) {
+    const span = Math.max(sec.virtualSize, sec.sizeOfRawData);
+    if (rva < sec.virtualAddress || rva - sec.virtualAddress >= span) {
+      continue;
+    }
+    const rel = rva - sec.virtualAddress;
+    if (rel + len > sec.sizeOfRawData) {
+      return null;
+    }
+    return sec.pointerToRawData + rel;
+  }
+  return null;
+}
+
+function parsePeResourceLayout(fd, fileSize) {
+  const dos = readExactAt(fd, 0, 64);
+  if (!dos || dos[0] !== 0x4d || dos[1] !== 0x5a) {
+    return null;
+  }
+  const peOff = dos.readUInt32LE(0x3c);
+  const peCoff = readExactAt(fd, peOff, 24);
+  if (!peCoff || peCoff[0] !== 0x50 || peCoff[1] !== 0x45 || peCoff[2] !== 0 || peCoff[3] !== 0) {
+    return null;
+  }
+  const numSections = peCoff.readUInt16LE(6);
+  const optSize = peCoff.readUInt16LE(20);
+  if (numSections === 0 || numSections > PE_MAX_SECTIONS || optSize < 120 || optSize > 4096) {
+    return null;
+  }
+  const optOff = peOff + 24;
+  const opt = readExactAt(fd, optOff, optSize);
+  if (!opt) {
+    return null;
+  }
+  const magic = opt.readUInt16LE(0);
+  const numRvaOff = magic === 0x020b ? 108 : magic === 0x010b ? 92 : -1;
+  const ddOff = magic === 0x020b ? 112 : magic === 0x010b ? 96 : -1;
+  if (numRvaOff < 0 || opt.length < ddOff + 24 || opt.readUInt32LE(numRvaOff) <= 2) {
+    return null;
+  }
+  const rsrcRva = opt.readUInt32LE(ddOff + 16);
+  const rsrcSize = opt.readUInt32LE(ddOff + 20);
+  if (rsrcRva === 0 || rsrcSize === 0) {
+    return null;
+  }
+  const secTable = readExactAt(fd, optOff + optSize, numSections * 40);
+  if (!secTable) {
+    return null;
+  }
+  const sections = [];
+  for (let i = 0; i < numSections; i += 1) {
+    const base = i * 40;
+    sections.push({
+      virtualSize: secTable.readUInt32LE(base + 8),
+      virtualAddress: secTable.readUInt32LE(base + 12),
+      sizeOfRawData: secTable.readUInt32LE(base + 16),
+      pointerToRawData: secTable.readUInt32LE(base + 20),
+    });
+  }
+  const rsrcBase = peRvaToOffset(sections, rsrcRva, 16);
+  if (rsrcBase === null) {
+    return null;
+  }
+  return { fileSize, rsrcBase, sections };
+}
+
+function findPeVersionInResourceTree(fd, layout) {
+  const level1 = readPeResourceEntries(fd, layout.rsrcBase, 0);
+  if (!level1) {
+    return null;
+  }
+  const verType = level1.find(
+    (entry) =>
+      !entry.isNamed &&
+      entry.nameOrId === PE_RT_VERSION &&
+      (entry.offsetToData & PE_RESOURCE_SUBDIR_BIT) !== 0,
+  );
+  if (!verType) {
+    return null;
+  }
+  const level2 = readPeResourceEntries(fd, layout.rsrcBase, verType.offsetToData & 0x7fff_ffff);
+  if (!level2) {
+    return null;
+  }
+  let level2DirsVisited = 0;
+  let level3EntriesVisited = 0;
+  for (const idEntry of level2) {
+    if ((idEntry.offsetToData & PE_RESOURCE_SUBDIR_BIT) === 0) {
+      continue;
+    }
+    level2DirsVisited += 1;
+    if (level2DirsVisited > PE_MAX_VERSION_DATA_PROBES) {
+      return null;
+    }
+    const level3 = readPeResourceEntries(fd, layout.rsrcBase, idEntry.offsetToData & 0x7fff_ffff);
+    if (!level3) {
+      continue;
+    }
+    for (const langEntry of level3) {
+      level3EntriesVisited += 1;
+      if (level3EntriesVisited > PE_MAX_VERSION_DATA_PROBES) {
+        return null;
+      }
+      if ((langEntry.offsetToData & PE_RESOURCE_SUBDIR_BIT) !== 0) {
+        continue;
+      }
+      const dataEntry = readExactAt(fd, layout.rsrcBase + langEntry.offsetToData, 16);
+      if (!dataEntry) {
+        continue;
+      }
+      const dataRva = dataEntry.readUInt32LE(0);
+      const dataSize = dataEntry.readUInt32LE(4);
+      if (dataSize < 92 || dataSize > PE_MAX_VERSION_BYTES) {
+        continue;
+      }
+      const dataOff = peRvaToOffset(layout.sections, dataRva, dataSize);
+      if (dataOff === null || dataOff + dataSize > layout.fileSize) {
+        continue;
+      }
+      const header = readExactAt(fd, dataOff, 92);
+      const parsed = header ? parseVsVersionInfo(header) : null;
+      if (parsed) {
+        return parsed;
+      }
+    }
+  }
+  return null;
+}
+
 function readPeFileVersion(executablePath) {
   let fd;
   try {
@@ -220,118 +351,9 @@ function readPeFileVersion(executablePath) {
     return null;
   }
   try {
-    const dos = readExactAt(fd, 0, 64);
-    if (!dos || dos[0] !== 0x4d || dos[1] !== 0x5a) {
-      return null;
-    }
-    const peOff = dos.readUInt32LE(0x3c);
-    const peCoff = readExactAt(fd, peOff, 24);
-    if (!peCoff || peCoff[0] !== 0x50 || peCoff[1] !== 0x45 || peCoff[2] !== 0 || peCoff[3] !== 0) {
-      return null;
-    }
-    const numSections = peCoff.readUInt16LE(6);
-    const optSize = peCoff.readUInt16LE(20);
-    if (numSections === 0 || numSections > PE_MAX_SECTIONS || optSize < 120 || optSize > 4096) {
-      return null;
-    }
-    const optOff = peOff + 24;
-    const opt = readExactAt(fd, optOff, optSize);
-    if (!opt) {
-      return null;
-    }
-    const magic = opt.readUInt16LE(0);
-    const numRvaOff = magic === 0x020b ? 108 : magic === 0x010b ? 92 : -1;
-    const ddOff = magic === 0x020b ? 112 : magic === 0x010b ? 96 : -1;
-    if (numRvaOff < 0 || opt.length < ddOff + 24 || opt.readUInt32LE(numRvaOff) <= 2) {
-      return null;
-    }
-    const rsrcRva = opt.readUInt32LE(ddOff + 16);
-    const rsrcSize = opt.readUInt32LE(ddOff + 20);
-    if (rsrcRva === 0 || rsrcSize === 0) {
-      return null;
-    }
-    const secTable = readExactAt(fd, optOff + optSize, numSections * 40);
-    if (!secTable) {
-      return null;
-    }
-    const sections = [];
-    for (let i = 0; i < numSections; i += 1) {
-      const base = i * 40;
-      sections.push({
-        virtualSize: secTable.readUInt32LE(base + 8),
-        virtualAddress: secTable.readUInt32LE(base + 12),
-        sizeOfRawData: secTable.readUInt32LE(base + 16),
-        pointerToRawData: secTable.readUInt32LE(base + 20),
-      });
-    }
-    const rvaToOffset = (rva, len) => {
-      for (const sec of sections) {
-        const span = Math.max(sec.virtualSize, sec.sizeOfRawData);
-        if (rva < sec.virtualAddress || rva - sec.virtualAddress >= span) {
-          continue;
-        }
-        const rel = rva - sec.virtualAddress;
-        if (rel + len > sec.sizeOfRawData) {
-          return null;
-        }
-        return sec.pointerToRawData + rel;
-      }
-      return null;
-    };
-    const rsrcBase = rvaToOffset(rsrcRva, 16);
-    if (rsrcBase === null) {
-      return null;
-    }
-    const level1 = readPeResourceEntries(fd, rsrcBase, 0);
-    if (!level1) {
-      return null;
-    }
-    const verType = level1.find(
-      (entry) =>
-        !entry.isNamed &&
-        entry.nameOrId === PE_RT_VERSION &&
-        (entry.offsetToData & PE_RESOURCE_SUBDIR_BIT) !== 0,
-    );
-    if (!verType) {
-      return null;
-    }
-    const level2 = readPeResourceEntries(fd, rsrcBase, verType.offsetToData & 0x7fff_ffff);
-    if (!level2) {
-      return null;
-    }
-    for (const idEntry of level2) {
-      if ((idEntry.offsetToData & PE_RESOURCE_SUBDIR_BIT) === 0) {
-        continue;
-      }
-      const level3 = readPeResourceEntries(fd, rsrcBase, idEntry.offsetToData & 0x7fff_ffff);
-      if (!level3) {
-        continue;
-      }
-      for (const langEntry of level3) {
-        if ((langEntry.offsetToData & PE_RESOURCE_SUBDIR_BIT) !== 0) {
-          continue;
-        }
-        const dataEntry = readExactAt(fd, rsrcBase + langEntry.offsetToData, 16);
-        if (!dataEntry) {
-          continue;
-        }
-        const dataRva = dataEntry.readUInt32LE(0);
-        const dataSize = dataEntry.readUInt32LE(4);
-        if (dataSize < 92 || dataSize > PE_MAX_VERSION_BYTES) {
-          continue;
-        }
-        const dataOff = rvaToOffset(dataRva, dataSize);
-        if (dataOff === null) {
-          continue;
-        }
-        const data = readExactAt(fd, dataOff, dataSize);
-        const parsed = data ? parseVsVersionInfo(data) : null;
-        if (parsed) {
-          return parsed;
-        }
-      }
-    }
-    return null;
+    const fileSize = fs.fstatSync(fd).size;
+    const layout = parsePeResourceLayout(fd, fileSize);
+    return layout ? findPeVersionInResourceTree(fd, layout) : null;
   } catch {
     return null;
   } finally {
@@ -408,7 +430,7 @@ export function assertChromeVersionMatches(actualInfo, expectedRaw) {
   const matchesNumeric =
     expectedNumeric !== null &&
     actualInfo.numericVersion !== null &&
-    expected === expectedNumeric &&
+    (expected === expectedNumeric || actualInfo.versionString === actualInfo.numericVersion) &&
     actualInfo.numericVersion === expectedNumeric;
   if (!matchesFull && !matchesNumeric) {
     throw new Error(

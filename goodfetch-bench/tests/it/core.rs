@@ -61,18 +61,22 @@ fn synthetic_cpu_bound_reports_high_on_cpu_share_under_30s() {
         .on_cpu_share
         .copied_value()
         .expect("measured on_cpu_share");
-    // Keep the strict > 0.85 floor when the host is quiet. This dev-isolated
-    // test runs with `--allow-invalidated-artifact` inside parallel CI bursts
-    // (such as 4-vCPU ARM64 alongside `rustc`), where host contention is
-    // explicitly recorded on the artifact (`host_status` / `host_warnings`);
-    // under recorded contention, enforce a strong > 0.70 floor that still
-    // preserves a wide gap above `synthetic_async_wait` (< 0.25).
-    let host_contended =
-        artifact.host_identity.host_status.is_some() || !artifact.host_warnings.is_empty();
-    let min_on_cpu_share = if host_contended { 0.70 } else { 0.85 };
+    // Keep the strict > 0.85 floor whenever CPUs are uncontended (including when
+    // only unrelated disk I/O PSI/busy warnings occur). Under explicit CPU
+    // contention, thermal throttling, or hypervisor CPU steal recorded by pre- or
+    // post-trial host telemetry, enforce > 0.70 — still catching severe starvation
+    // and keeping a wide margin above `synthetic_async_wait` (< 0.25).
+    let cpu_contended = artifact.host_warnings.iter().any(|warning| {
+        warning.contains("cores idle")
+            || warning.contains("CPU idle")
+            || warning.contains("CPU PSI")
+            || warning.contains("CPU steal")
+            || warning.contains("thermal state")
+    });
+    let min_on_cpu_share = if cpu_contended { 0.70 } else { 0.85 };
     assert!(
         on_cpu > min_on_cpu_share,
-        "expected on_cpu_share > {min_on_cpu_share:.2} on CPU-bound fixture (host_contended={host_contended}, host_status={:?}, host_warnings={:?}), got {on_cpu:.3} (wall_ns={}, cpu_total_ns={:?})",
+        "expected on_cpu_share > {min_on_cpu_share:.2} on CPU-bound fixture (cpu_contended={cpu_contended}, host_status={:?}, host_warnings={:?}), got {on_cpu:.3} (wall_ns={}, cpu_total_ns={:?})",
         artifact.host_identity.host_status,
         artifact.host_warnings,
         wall.wall_ns,

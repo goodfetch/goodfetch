@@ -297,6 +297,7 @@ _PE_RT_VERSION = 16
 _PE_RESOURCE_SUBDIR_BIT = 0x8000_0000
 _PE_MAX_SECTIONS = 1024
 _PE_MAX_RESOURCE_ENTRIES = 4096
+_PE_MAX_VERSION_DATA_PROBES = 64
 _PE_MAX_VERSION_BYTES = 1_048_576
 
 
@@ -370,6 +371,7 @@ def _read_pe_file_version(executable_path: str) -> str | None:
     """Read `A.B.C.D` from a PE binary's `VS_VERSIONINFO` without executing it."""
     try:
         with Path(executable_path).open("rb") as fh:
+            file_size = os.fstat(fh.fileno()).st_size
             dos = _read_exact_at(fh, 0, 64)
             if dos is None or dos[:2] != b"MZ":
                 return None
@@ -433,13 +435,21 @@ def _read_pe_file_version(executable_path: str) -> str | None:
             level2 = _read_pe_resource_entries(fh, rsrc_base, ver_offset)
             if level2 is None:
                 return None
+            level2_dirs_visited = 0
+            level3_entries_visited = 0
             for _l2_named, _l2_id, l2_off in level2:
                 if (l2_off & _PE_RESOURCE_SUBDIR_BIT) == 0:
                     continue
+                level2_dirs_visited += 1
+                if level2_dirs_visited > _PE_MAX_VERSION_DATA_PROBES:
+                    return None
                 level3 = _read_pe_resource_entries(fh, rsrc_base, l2_off & 0x7FFF_FFFF)
                 if level3 is None:
                     continue
                 for _l3_named, _l3_lang, l3_off in level3:
+                    level3_entries_visited += 1
+                    if level3_entries_visited > _PE_MAX_VERSION_DATA_PROBES:
+                        return None
                     if (l3_off & _PE_RESOURCE_SUBDIR_BIT) != 0:
                         continue
                     data_entry = _read_exact_at(fh, rsrc_base + l3_off, 16)
@@ -449,9 +459,9 @@ def _read_pe_file_version(executable_path: str) -> str | None:
                     if data_size < 92 or data_size > _PE_MAX_VERSION_BYTES:
                         continue
                     data_off = _rva_to_file_offset(sections, data_rva, data_size)
-                    if data_off is None:
+                    if data_off is None or data_off + data_size > file_size:
                         continue
-                    raw_vi = _read_exact_at(fh, data_off, data_size)
+                    raw_vi = _read_exact_at(fh, data_off, 92)
                     if raw_vi is None:
                         continue
                     parsed = _parse_vs_version_info(raw_vi)
@@ -528,7 +538,10 @@ def assert_chrome_version_matches(
     matches_numeric = (
         expected_numeric is not None
         and actual.numeric_version is not None
-        and expected == expected_numeric
+        and (
+            expected == expected_numeric
+            or actual.version_string == actual.numeric_version
+        )
         and actual.numeric_version == expected_numeric
     )
     if not matches_full and not matches_numeric:

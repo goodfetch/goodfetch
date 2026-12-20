@@ -476,9 +476,10 @@ fn redirect_windows_chrome_log(cmd: &mut Command) -> Option<tempfile::TempDir> {
     Some(dir)
 }
 
-/// Asserts that `actual_version` matches `expected_raw` (either exact full
-/// `--version` string parity, or exact `A.B.C.D` numeric parity when
-/// `expected_raw` is numeric-only).
+/// Asserts that `actual_version` matches `expected_raw` (exact full `--version`
+/// string parity, or exact `A.B.C.D` numeric parity when either `expected_raw`
+/// or `actual_version` is numeric-only, as produced by Windows PE probing;
+/// distinct product prefixes when both sides carry a prefix still fail closed).
 ///
 /// # Errors
 ///
@@ -492,13 +493,16 @@ pub fn assert_chrome_version_matches(
     if expected.is_empty() {
         return Ok(());
     }
+    let actual = actual_version.trim();
     let expected_numeric = extract_chrome_numeric_version(expected);
-    let actual_numeric = extract_chrome_numeric_version(actual_version);
-    let matches_full = actual_version == expected;
+    let actual_numeric = extract_chrome_numeric_version(actual);
+    let matches_full = actual == expected;
     let matches_numeric = expected_numeric
         .as_deref()
         .zip(actual_numeric.as_deref())
-        .is_some_and(|(exp_num, act_num)| expected == exp_num && act_num == exp_num);
+        .is_some_and(|(exp_num, act_num)| {
+            (expected == exp_num || actual == act_num) && act_num == exp_num
+        });
     if !matches_full && !matches_numeric {
         return Err(format!(
             "CHROME_BIN version mismatch for `{}`: expected `{expected}`, got `{actual_version}`",
@@ -555,7 +559,7 @@ pub fn ambient_expected_chrome_version() -> Option<String> {
         })
 }
 
-fn extract_chrome_numeric_version(version: &str) -> Option<String> {
+pub(crate) fn extract_chrome_numeric_version(version: &str) -> Option<String> {
     for token in version.split_whitespace() {
         let trimmed = token.trim_matches(|ch: char| !ch.is_ascii_digit() && ch != '.');
         let mut parts = trimmed.split('.');
@@ -698,6 +702,24 @@ mod tests {
         let err2 = assert_chrome_version_matches(exe, actual, "Chromium 136.0.7103.92")
             .expect_err("different product prefix must fail closed");
         assert!(err2.contains("CHROME_BIN version mismatch"), "got: {err2}");
+
+        // Bare numeric PE actual matches a product-prefixed expected pin on exact A.B.C.D,
+        // and rejects mismatched versions.
+        assert!(
+            assert_chrome_version_matches(
+                exe,
+                "136.0.7103.92",
+                "Google Chrome for Testing 136.0.7103.92",
+            )
+            .is_ok()
+        );
+        let err3 = assert_chrome_version_matches(
+            exe,
+            "136.0.7103.92",
+            "Google Chrome for Testing 137.0.0.1",
+        )
+        .expect_err("bare PE version mismatch must fail closed");
+        assert!(err3.contains("CHROME_BIN version mismatch"), "got: {err3}");
     }
 
     #[cfg(unix)]

@@ -767,17 +767,20 @@ fn wait_for_active_port_windows(
                 "DevToolsActivePort did not appear before deadline",
             ));
         };
-        let slice_ms =
-            u32::try_from(remaining.min(Duration::from_millis(250)).as_millis()).unwrap_or(250);
+        let slice_ms = u32::try_from(remaining.min(Duration::from_millis(250)).as_millis())
+            .unwrap_or(250)
+            .max(1);
         // SAFETY: `handle` is a valid change notification handle owned by `_guard`.
         let status = unsafe { WaitForSingleObject(handle, slice_ms) };
         if status == WAIT_OBJECT_0 {
-            if let Some(url) = read_active_port_blocking(port_file) {
-                return Ok(url);
-            }
-            // SAFETY: re-arm `handle` before waiting again.
+            // Re-arm BEFORE reading so a write landing between the read and the
+            // re-arm cannot be missed (MSDN `FindNextChangeNotification` TOCTOU).
+            // SAFETY: `handle` is a valid change notification handle owned by `_guard`.
             if unsafe { FindNextChangeNotification(handle) } == 0 {
                 return Err(std::io::Error::last_os_error());
+            }
+            if let Some(url) = read_active_port_blocking(port_file) {
+                return Ok(url);
             }
         } else if status != WAIT_TIMEOUT {
             return Err(std::io::Error::last_os_error());

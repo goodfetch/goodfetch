@@ -957,7 +957,7 @@ fn out_of_window_or_wrong_sender_raises_human_pause_or_secret_unavailable() {
                             "otp": { "code_source": "inbox", "domains": [OTP_DOMAIN] }
                         }
                     },
-                    "timeout": { "human_pause": 5000 }
+                    "timeout": { "human_pause": 15_000 }
                 }))
                 .await;
             let page_id = h.open_otp_page().await;
@@ -974,10 +974,8 @@ fn out_of_window_or_wrong_sender_raises_human_pause_or_secret_unavailable() {
                 .await;
 
             // Wait until the short 150ms code_source window expires and the Human pause is active.
-            let mut answered_pause = false;
             let mut saw_engine_origin = false;
-            for _ in 0..30 {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            for _ in 0..200 {
                 let prog = h
                     .call("run.progress", json!({ "run_id": RUN }))
                     .await;
@@ -990,24 +988,28 @@ fn out_of_window_or_wrong_sender_raises_human_pause_or_secret_unavailable() {
                         "code_source pause must report engine login_recovery origin: {pauses:?}"
                     );
                     saw_engine_origin = true;
-                }
-                let ans = h
-                    .call(
-                        "page.pause_answer",
-                        json!({
-                            "page_id": page_id,
-                            "answer": "done"
-                        }),
-                    )
-                    .await;
-                if ans.get("result").and_then(|r| r.get("accepted")) == Some(&json!(true)) {
-                    answered_pause = true;
                     break;
                 }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
             assert!(
-                answered_pause && saw_engine_origin,
+                saw_engine_origin,
                 "expected Human pause with engine login_recovery origin after code_source window expired"
+            );
+
+            let ans = h
+                .call(
+                    "page.pause_answer",
+                    json!({
+                        "page_id": page_id,
+                        "answer": "done"
+                    }),
+                )
+                .await;
+            assert_eq!(
+                ans.get("result").and_then(|r| r.get("accepted")),
+                Some(&json!(true)),
+                "expected page.pause_answer to accept the active Human pause: {ans}"
             );
 
             let fill_reply = h.read_reply(fill_id).await;

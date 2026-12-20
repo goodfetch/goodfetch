@@ -15,7 +15,7 @@ use goodfetch_engine::settings::RunSettings;
 use goodfetch_engine::tasks::TaskStarter;
 use goodfetch_engine::transport;
 use goodfetch_engine::{CallContext, CallError, Guard, wire};
-use goodfetch_protocol::catalog::{Operation, OperationKind};
+use goodfetch_protocol::catalog::Operation;
 use goodfetch_protocol::daemon::DaemonEndpoint;
 use goodfetch_protocol::jsonrpc::ErrorObject;
 use goodfetch_protocol::page::browser_host::{
@@ -501,7 +501,7 @@ impl RemoteSessions {
                 return Some(Box::pin(std::future::ready(Err(error))));
             }
 
-            let is_streaming = operation.kind == OperationKind::Event;
+            let is_streaming = context.try_stream().is_some();
             let handler = if operation.name == PAGE_ROUTE.name
                 || operation.name == SESSION_ROUTE.name
                 || operation.name == PAGE_ON_DIALOG.name

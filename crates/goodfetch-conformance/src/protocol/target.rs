@@ -32,6 +32,7 @@
 )]
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fmt;
 use std::io::{self, BufRead as _, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs as _};
@@ -353,13 +354,38 @@ pub(crate) enum Next {
     Failed(io::Error),
 }
 
+/// Clears `command`'s inherited environment and applies `env`, preserving the
+/// host `SystemRoot` on Windows when `env` does not set `SystemRoot` (in any
+/// ASCII case) so Winsock initialization does not fail with
+/// `WSAEPROVIDERFAILEDINIT` (`os error 10106`).
+pub(crate) fn apply_target_environment(command: &mut Command, env: &BTreeMap<String, String>) {
+    #[cfg(windows)]
+    let host_system_root = std::env::var_os("SystemRoot");
+    #[cfg(not(windows))]
+    let host_system_root: Option<std::ffi::OsString> = None;
+    apply_target_environment_with(command, env, host_system_root.as_deref());
+}
+
+fn apply_target_environment_with(
+    command: &mut Command,
+    env: &BTreeMap<String, String>,
+    host_system_root: Option<&OsStr>,
+) {
+    command.env_clear();
+    if let Some(root) = host_system_root
+        && !env.keys().any(|key| key.eq_ignore_ascii_case("SystemRoot"))
+    {
+        command.env("SystemRoot", root);
+    }
+    command.envs(env);
+}
+
 impl Started {
     /// Starts `target` and opens its Connection, before any `hello`.
     pub(crate) fn start(target: &EngineTarget) -> Result<Self, StartError> {
         let mut command = Command::new(&target.executable);
+        apply_target_environment(&mut command, &target.environment);
         command
-            .env_clear()
-            .envs(&target.environment)
             .current_dir(&target.folder)
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -423,10 +449,10 @@ impl Started {
     /// stdio, before any `hello`: its environment holds exactly the
     /// target's variables and the plugin protocol's cookie.
     pub(crate) fn plugin(target: &PluginTarget) -> Result<Self, StartError> {
-        let mut child = Command::new(&target.executable)
-            .args(&target.arguments)
-            .env_clear()
-            .envs(&target.environment)
+        let mut command = Command::new(&target.executable);
+        command.args(&target.arguments);
+        apply_target_environment(&mut command, &target.environment);
+        let mut child = command
             .env(plugin::COOKIE_VARIABLE, plugin::COOKIE)
             .current_dir(&target.folder)
             .stdin(Stdio::piped())
@@ -913,13 +939,19 @@ fn read_lines(stream: impl Read + Send + 'static) -> Receiver<Line> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::ffi::OsStr;
     use std::net::TcpListener;
+    use std::process::Command;
     use std::time::Duration;
 
     use rstest::rstest;
     use secrecy::SecretString;
 
-    use super::{GatewayAddress, GatewayTarget, Started};
+    use super::{
+        GatewayAddress, GatewayTarget, Started, apply_target_environment,
+        apply_target_environment_with,
+    };
 
     #[rstest]
     #[case::an_https_origin("https://gateway.example", "wss://gateway.example/protocol", 443)]
@@ -977,5 +1009,107 @@ mod tests {
         let opened = Started::gateway_within(&target, Duration::from_millis(200));
 
         assert!(opened.is_err());
+    }
+
+    #[test]
+    fn apply_target_environment_preserves_host_system_root_only_when_absent() {
+        let env = BTreeMap::from([("GOODFETCH_HOME".to_owned(), "/tmp/gf".to_owned())]);
+        let mut cmd = Command::new("collie");
+        cmd.env("LEAKED", "1");
+        apply_target_environment_with(&mut cmd, &env, Some(OsStr::new("C:\\Windows")));
+        let applied: BTreeMap<_, _> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|s| s.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(applied.get("LEAKED"), None);
+        assert_eq!(
+            applied.get("SystemRoot").and_then(Option::as_deref),
+            Some("C:\\Windows")
+        );
+        assert_eq!(
+            applied.get("GOODFETCH_HOME").and_then(Option::as_deref),
+            Some("/tmp/gf")
+        );
+
+        // Case-insensitive explicit override in target env must not be duplicated or overwritten.
+        let override_env = BTreeMap::from([
+            ("SYSTEMROOT".to_owned(), "D:\\CustomWin".to_owned()),
+            ("GOODFETCH_HOME".to_owned(), "/tmp/gf".to_owned()),
+        ]);
+        let mut override_cmd = Command::new("collie");
+        apply_target_environment_with(
+            &mut override_cmd,
+            &override_env,
+            Some(OsStr::new("C:\\Windows")),
+        );
+        let override_applied: BTreeMap<_, _> = override_cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|s| s.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(override_applied.get("SystemRoot"), None);
+        assert_eq!(
+            override_applied
+                .get("SYSTEMROOT")
+                .and_then(Option::as_deref),
+            Some("D:\\CustomWin")
+        );
+
+        // Absent host SystemRoot (non-Windows) leaves only the target env.
+        let mut unix_cmd = Command::new("collie");
+        apply_target_environment_with(&mut unix_cmd, &env, None);
+        let unix_applied: BTreeMap<_, _> = unix_cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|s| s.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(unix_applied.len(), 1);
+        assert_eq!(
+            unix_applied
+                .get("GOODFETCH_HOME")
+                .and_then(Option::as_deref),
+            Some("/tmp/gf")
+        );
+
+        // Public wrapper clears inherited vars and, on Windows, preserves host SystemRoot.
+        let mut public_cmd = Command::new("collie");
+        public_cmd.env("LEAKED", "1");
+        apply_target_environment(&mut public_cmd, &env);
+        let public_applied: BTreeMap<_, _> = public_cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|s| s.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(public_applied.get("LEAKED"), None);
+        assert_eq!(
+            public_applied
+                .get("GOODFETCH_HOME")
+                .and_then(Option::as_deref),
+            Some("/tmp/gf")
+        );
+        #[cfg(windows)]
+        if let Some(expected) = std::env::var_os("SystemRoot") {
+            assert_eq!(
+                public_applied.get("SystemRoot").and_then(Option::as_deref),
+                Some(expected.to_string_lossy().as_ref())
+            );
+        }
     }
 }

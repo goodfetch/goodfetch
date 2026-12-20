@@ -350,6 +350,15 @@ impl CallContext {
         &self.connection.events
     }
 
+    /// The call's own stream of notifications when its handler was built
+    /// with [`Handler::streaming`], or `None` otherwise (including `Event`
+    /// operations that publish through [`Self::events`]).
+    pub fn try_stream(&self) -> Option<&CallStream> {
+        self.channels
+            .as_deref()
+            .and_then(|channels| channels.stream.as_ref())
+    }
+
     /// The call's own stream of notifications, which only a handler built
     /// with [`Handler::streaming`] reads.
     ///
@@ -357,9 +366,7 @@ impl CallContext {
     ///
     /// When the handler does not stream: its calls carry no stream.
     pub fn stream(&self) -> &CallStream {
-        self.channels
-            .as_deref()
-            .and_then(|channels| channels.stream.as_ref())
+        self.try_stream()
             .expect("invariant: a streaming handler's calls carry their stream")
     }
 

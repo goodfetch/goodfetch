@@ -29,7 +29,7 @@ use serde_json::{Value, json};
 
 use super::Checks;
 use crate::protocol::connection::{Connection, Gone, code_of};
-use crate::protocol::target::{DEADLINE, EngineTarget};
+use crate::protocol::target::{DEADLINE, EngineTarget, apply_target_environment};
 
 /// A conformance case for the Daemon's HTTP JSON-RPC listener.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,9 +112,9 @@ fn discover(
     ) else {
         return Ok(None);
     };
-    let output = Command::new(&target.executable)
-        .env_clear()
-        .envs(&target.environment)
+    let mut command = Command::new(&target.executable);
+    apply_target_environment(&mut command, &target.environment);
+    let output = command
         .current_dir(&target.folder)
         .args(["daemon", "http-listener-token", "--json"])
         .output();

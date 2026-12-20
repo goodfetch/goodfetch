@@ -1148,8 +1148,14 @@ pub fn resolve_dimensions_from_extra(
     let expected_major = extra
         .get("expected_chrome_version")
         .and_then(Value::as_str)
-        .and_then(claimed_browser_from_version_string)
-        .map(|(_, major)| major);
+        .and_then(|raw| {
+            claimed_browser_from_version_string(raw)
+                .map(|(_, major)| major)
+                .or_else(|| {
+                    crate::chrome::extract_chrome_numeric_version(raw)
+                        .and_then(|num| num.split('.').next()?.parse::<u32>().ok())
+                })
+        });
     default_dimensions_for_arm(arm, guarantee_axis, expected_major)
 }
 
@@ -1795,5 +1801,16 @@ mod tests {
             !hits.is_empty() && hits.iter().any(|h| h.location.ends_with(":task_id")),
             "banned task_id must be caught by validate_w8_trial_wording, got {hits:?}"
         );
+    }
+
+    #[test]
+    fn resolve_dimensions_from_extra_parses_bare_pe_chrome_version() {
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            "expected_chrome_version".to_owned(),
+            Value::String("162.0.9000.1".to_owned()),
+        );
+        let dims = resolve_dimensions_from_extra("foxhound", GuaranteeAxis::Matched, &extra);
+        assert_eq!(dims.browser_major, 162);
     }
 }

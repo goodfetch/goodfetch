@@ -36,7 +36,9 @@ pub use veth_ifb::{NetCommand, VethIfbPlan, VethIfbShaper, VethIfbTopology};
 
 use std::net::SocketAddr;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(target_os = "linux")]
+use std::process::Stdio;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};

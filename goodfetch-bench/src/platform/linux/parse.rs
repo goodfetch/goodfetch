@@ -254,6 +254,8 @@ pub fn parse_meminfo(raw: &str) -> (Option<u64>, Option<f64>) {
 pub struct ProcStatCpuTicks {
     /// Idle + iowait ticks.
     pub idle_ticks: u64,
+    /// Hypervisor CPU steal ticks (column 8 of `/proc/stat`, 0 when absent).
+    pub steal_ticks: u64,
     /// Total ticks across all states.
     pub total_ticks: u64,
 }
@@ -296,9 +298,11 @@ fn parse_cpu_tick_line(line: &str) -> Option<ProcStatCpuTicks> {
         return None;
     }
     let idle = values[3].saturating_add(values.get(4).copied().unwrap_or(0));
+    let steal = values.get(7).copied().unwrap_or(0);
     let total: u64 = values.iter().copied().sum();
     Some(ProcStatCpuTicks {
         idle_ticks: idle,
+        steal_ticks: steal,
         total_ticks: total,
     })
 }
@@ -315,6 +319,20 @@ pub fn compute_cpu_idle_percent(before: ProcStatCpuTicks, after: ProcStatCpuTick
     }
     let idle_delta = after.idle_ticks.saturating_sub(before.idle_ticks);
     Some((idle_delta as f64 / total_delta as f64) * 100.0)
+}
+
+/// Computes hypervisor CPU steal percentage between two `/proc/stat` snapshots.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "CPU tick deltas over a trial window fit comfortably inside f64"
+)]
+pub fn compute_cpu_steal_percent(before: ProcStatCpuTicks, after: ProcStatCpuTicks) -> Option<f64> {
+    let total_delta = after.total_ticks.saturating_sub(before.total_ticks);
+    if total_delta == 0 {
+        return None;
+    }
+    let steal_delta = after.steal_ticks.saturating_sub(before.steal_ticks);
+    Some((steal_delta as f64 / total_delta as f64) * 100.0)
 }
 
 /// Computes aggregate CPU idle percentage strictly across `reserved_cores` from
@@ -340,6 +358,31 @@ pub fn compute_reserved_cores_idle_percent(
         return None;
     }
     Some((idle_delta as f64 / total_delta as f64) * 100.0)
+}
+
+/// Computes aggregate hypervisor CPU steal percentage strictly across
+/// `reserved_cores` from two per-CPU `/proc/stat` snapshots.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "CPU tick deltas over a trial window fit comfortably inside f64"
+)]
+pub fn compute_reserved_cores_steal_percent(
+    before: &std::collections::BTreeMap<u32, ProcStatCpuTicks>,
+    after: &std::collections::BTreeMap<u32, ProcStatCpuTicks>,
+    reserved_cores: &[u32],
+) -> Option<f64> {
+    let mut steal_delta = 0u64;
+    let mut total_delta = 0u64;
+    for &core in reserved_cores {
+        if let (Some(b), Some(a)) = (before.get(&core), after.get(&core)) {
+            steal_delta = steal_delta.saturating_add(a.steal_ticks.saturating_sub(b.steal_ticks));
+            total_delta = total_delta.saturating_add(a.total_ticks.saturating_sub(b.total_ticks));
+        }
+    }
+    if total_delta == 0 {
+        return None;
+    }
+    Some((steal_delta as f64 / total_delta as f64) * 100.0)
 }
 
 /// Parses per-device cumulative I/O milliseconds from `/proc/diskstats`,
@@ -1237,10 +1280,11 @@ mod tests {
     use crate::platform::linux::parse::{
         CgroupCpuStat, ProcPidCpuTicks, ProcStatCpuTicks, PsiSomeMetrics,
         classify_conflicting_process, classify_thermal_millicelsius, compute_cpu_idle_percent,
-        compute_disk_busy_percent, compute_reserved_cores_idle_percent,
-        effective_external_cgroup_psi_avg10, format_allowed_cpus, is_own_goodfetch_scope_path,
-        is_same_or_descendant_cgroup, parse_cgroup_v2_path, parse_cpu_stat, parse_diskstats_io_ms,
-        parse_meminfo, parse_proc_cmdline, parse_proc_pid_stat_cpu_ticks, parse_proc_stat_cpu,
+        compute_cpu_steal_percent, compute_disk_busy_percent, compute_reserved_cores_idle_percent,
+        compute_reserved_cores_steal_percent, effective_external_cgroup_psi_avg10,
+        format_allowed_cpus, is_own_goodfetch_scope_path, is_same_or_descendant_cgroup,
+        parse_cgroup_v2_path, parse_cpu_stat, parse_diskstats_io_ms, parse_meminfo,
+        parse_proc_cmdline, parse_proc_pid_stat_cpu_ticks, parse_proc_stat_cpu,
         parse_proc_stat_per_cpu, parse_proc_stat_summary, parse_psi_some_avg10,
         parse_psi_some_metrics, parse_smaps_rollup,
     };
@@ -1290,11 +1334,24 @@ mod tests {
             before,
             ProcStatCpuTicks {
                 idle_ticks: 850,
+                steal_ticks: 0,
                 total_ticks: 1000
             }
         );
         let idle = compute_cpu_idle_percent(before, after).expect("idle pct");
         assert!((idle - 90.0).abs() < 1e-9);
+        assert!((compute_cpu_steal_percent(before, after).expect("steal pct") - 0.0).abs() < 1e-9);
+
+        let before_per_cpu = parse_proc_stat_per_cpu(
+            "cpu  100 0 50 850 0 0 0 0\ncpu0 50 0 25 425 0 0 0 0\ncpu1 50 0 25 425 0 0 0 0\n",
+        );
+        let after_per_cpu = parse_proc_stat_per_cpu(
+            "cpu  140 0 50 900 0 0 0 10\ncpu0 90 0 25 475 0 0 0 10\ncpu1 50 0 25 525 0 0 0 0\n",
+        );
+        let steal_reserved =
+            compute_reserved_cores_steal_percent(&before_per_cpu, &after_per_cpu, &[0, 1])
+                .expect("reserved steal pct");
+        assert!((steal_reserved - 5.0).abs() < 1e-9);
     }
 
     #[test]

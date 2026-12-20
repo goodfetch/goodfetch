@@ -13,6 +13,7 @@
 
 import { execFile, execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -141,22 +142,270 @@ export function extractChromeNumericVersion(versionText) {
   return match ? match[1] : null;
 }
 
+const VS_VERSION_INFO_KEY_UTF16LE = Buffer.from("VS_VERSION_INFO\0", "utf16le");
+const PE_RT_VERSION = 16;
+const PE_RESOURCE_SUBDIR_BIT = 0x8000_0000;
+const PE_MAX_SECTIONS = 1024;
+const PE_MAX_RESOURCE_ENTRIES = 4096;
+const PE_MAX_VERSION_DATA_PROBES = 64;
+const PE_MAX_VERSION_BYTES = 1_048_576;
+
+function readExactAt(fd, offset, length) {
+  if (!Number.isSafeInteger(offset) || offset < 0 || length < 0) {
+    return null;
+  }
+  const buf = Buffer.allocUnsafe(length);
+  const bytesRead = fs.readSync(fd, buf, 0, length, offset);
+  return bytesRead === length ? buf : null;
+}
+
+function parseVsVersionInfo(data) {
+  if (data.length < 92 || data.readUInt16LE(2) < 52) {
+    return null;
+  }
+  if (!data.subarray(6, 38).equals(VS_VERSION_INFO_KEY_UTF16LE)) {
+    return null;
+  }
+  if (data.readUInt32LE(40) !== 0xfeef_04bd) {
+    return null;
+  }
+  const fileMs = data.readUInt32LE(48);
+  const fileLs = data.readUInt32LE(52);
+  const prodMs = data.readUInt32LE(56);
+  const prodLs = data.readUInt32LE(60);
+  let ms;
+  let ls;
+  if ((fileMs | fileLs) !== 0) {
+    ms = fileMs;
+    ls = fileLs;
+  } else if ((prodMs | prodLs) !== 0) {
+    ms = prodMs;
+    ls = prodLs;
+  } else {
+    return null;
+  }
+  return `${ms >>> 16}.${ms & 0xffff}.${ls >>> 16}.${ls & 0xffff}`;
+}
+
+function readPeResourceEntries(fd, rsrcBase, relOffset) {
+  const hdr = readExactAt(fd, rsrcBase + relOffset, 16);
+  if (!hdr) {
+    return null;
+  }
+  const namedCount = hdr.readUInt16LE(12);
+  const idCount = hdr.readUInt16LE(14);
+  const total = namedCount + idCount;
+  if (total > PE_MAX_RESOURCE_ENTRIES) {
+    return null;
+  }
+  const raw = readExactAt(fd, rsrcBase + relOffset + 16, total * 8);
+  if (!raw) {
+    return null;
+  }
+  const entries = [];
+  for (let i = 0; i < total; i += 1) {
+    entries.push({
+      isNamed: i < namedCount,
+      nameOrId: raw.readUInt32LE(i * 8),
+      offsetToData: raw.readUInt32LE(i * 8 + 4),
+    });
+  }
+  return entries;
+}
+
+function peRvaToOffset(sections, rva, len) {
+  for (const sec of sections) {
+    const span = Math.max(sec.virtualSize, sec.sizeOfRawData);
+    if (rva < sec.virtualAddress || rva - sec.virtualAddress >= span) {
+      continue;
+    }
+    const rel = rva - sec.virtualAddress;
+    if (rel + len > sec.sizeOfRawData) {
+      return null;
+    }
+    return sec.pointerToRawData + rel;
+  }
+  return null;
+}
+
+function parsePeResourceLayout(fd, fileSize) {
+  const dos = readExactAt(fd, 0, 64);
+  if (!dos || dos[0] !== 0x4d || dos[1] !== 0x5a) {
+    return null;
+  }
+  const peOff = dos.readUInt32LE(0x3c);
+  const peCoff = readExactAt(fd, peOff, 24);
+  if (!peCoff || peCoff[0] !== 0x50 || peCoff[1] !== 0x45 || peCoff[2] !== 0 || peCoff[3] !== 0) {
+    return null;
+  }
+  const numSections = peCoff.readUInt16LE(6);
+  const optSize = peCoff.readUInt16LE(20);
+  if (numSections === 0 || numSections > PE_MAX_SECTIONS || optSize < 120 || optSize > 4096) {
+    return null;
+  }
+  const optOff = peOff + 24;
+  const opt = readExactAt(fd, optOff, optSize);
+  if (!opt) {
+    return null;
+  }
+  const magic = opt.readUInt16LE(0);
+  const numRvaOff = magic === 0x020b ? 108 : magic === 0x010b ? 92 : -1;
+  const ddOff = magic === 0x020b ? 112 : magic === 0x010b ? 96 : -1;
+  if (numRvaOff < 0 || opt.length < ddOff + 24 || opt.readUInt32LE(numRvaOff) <= 2) {
+    return null;
+  }
+  const rsrcRva = opt.readUInt32LE(ddOff + 16);
+  const rsrcSize = opt.readUInt32LE(ddOff + 20);
+  if (rsrcRva === 0 || rsrcSize === 0) {
+    return null;
+  }
+  const secTable = readExactAt(fd, optOff + optSize, numSections * 40);
+  if (!secTable) {
+    return null;
+  }
+  const sections = [];
+  for (let i = 0; i < numSections; i += 1) {
+    const base = i * 40;
+    sections.push({
+      virtualSize: secTable.readUInt32LE(base + 8),
+      virtualAddress: secTable.readUInt32LE(base + 12),
+      sizeOfRawData: secTable.readUInt32LE(base + 16),
+      pointerToRawData: secTable.readUInt32LE(base + 20),
+    });
+  }
+  const rsrcBase = peRvaToOffset(sections, rsrcRva, 16);
+  if (rsrcBase === null) {
+    return null;
+  }
+  return { fileSize, rsrcBase, sections };
+}
+
+function findPeVersionInResourceTree(fd, layout) {
+  const level1 = readPeResourceEntries(fd, layout.rsrcBase, 0);
+  if (!level1) {
+    return null;
+  }
+  const verType = level1.find(
+    (entry) =>
+      !entry.isNamed &&
+      entry.nameOrId === PE_RT_VERSION &&
+      (entry.offsetToData & PE_RESOURCE_SUBDIR_BIT) !== 0,
+  );
+  if (!verType) {
+    return null;
+  }
+  const level2 = readPeResourceEntries(fd, layout.rsrcBase, verType.offsetToData & 0x7fff_ffff);
+  if (!level2) {
+    return null;
+  }
+  let level2DirsVisited = 0;
+  let level3EntriesVisited = 0;
+  for (const idEntry of level2) {
+    if ((idEntry.offsetToData & PE_RESOURCE_SUBDIR_BIT) === 0) {
+      continue;
+    }
+    level2DirsVisited += 1;
+    if (level2DirsVisited > PE_MAX_VERSION_DATA_PROBES) {
+      return null;
+    }
+    const level3 = readPeResourceEntries(fd, layout.rsrcBase, idEntry.offsetToData & 0x7fff_ffff);
+    if (!level3) {
+      continue;
+    }
+    for (const langEntry of level3) {
+      level3EntriesVisited += 1;
+      if (level3EntriesVisited > PE_MAX_VERSION_DATA_PROBES) {
+        return null;
+      }
+      if ((langEntry.offsetToData & PE_RESOURCE_SUBDIR_BIT) !== 0) {
+        continue;
+      }
+      const dataEntry = readExactAt(fd, layout.rsrcBase + langEntry.offsetToData, 16);
+      if (!dataEntry) {
+        continue;
+      }
+      const dataRva = dataEntry.readUInt32LE(0);
+      const dataSize = dataEntry.readUInt32LE(4);
+      if (dataSize < 92 || dataSize > PE_MAX_VERSION_BYTES) {
+        continue;
+      }
+      const dataOff = peRvaToOffset(layout.sections, dataRva, dataSize);
+      if (dataOff === null || dataOff + dataSize > layout.fileSize) {
+        continue;
+      }
+      const header = readExactAt(fd, dataOff, 92);
+      const parsed = header ? parseVsVersionInfo(header) : null;
+      if (parsed) {
+        return parsed;
+      }
+    }
+  }
+  return null;
+}
+
+function readPeFileVersion(executablePath) {
+  let fd;
+  try {
+    fd = fs.openSync(executablePath, "r");
+  } catch {
+    return null;
+  }
+  try {
+    const fileSize = fs.fstatSync(fd).size;
+    const layout = parsePeResourceLayout(fd, fileSize);
+    return layout ? findPeVersionInResourceTree(fd, layout) : null;
+  } catch {
+    return null;
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // Ignore close failure on read-only probe handle.
+    }
+  }
+}
+
 export function probeChromeVersion(executablePath) {
   if (CHROME_VERSION_CACHE.has(executablePath)) {
     return CHROME_VERSION_CACHE.get(executablePath);
   }
+  // Read PE VS_VERSIONINFO without spawning on Windows PE binaries so Chromium
+  // never creates `<exe_dir>\debug.log` inside a read-only Browser cache.
+  const peVersion = readPeFileVersion(executablePath);
+  if (peVersion !== null) {
+    const info = {
+      executablePath,
+      versionString: peVersion,
+      numericVersion: peVersion,
+    };
+    CHROME_VERSION_CACHE.set(executablePath, info);
+    return info;
+  }
   let stdout;
+  let winLogDir = null;
   try {
-    stdout = execFileSync(executablePath, ["--version"], {
+    const execOpts = {
       encoding: "utf8",
       timeout: 10_000,
       stdio: ["ignore", "pipe", "pipe"],
-    });
+    };
+    if (process.platform === "win32") {
+      winLogDir = fs.mkdtempSync(path.join(os.tmpdir(), "gf-chrome-ver-"));
+      execOpts.env = {
+        ...process.env,
+        CHROME_LOG_FILE: path.join(winLogDir, "chrome.log"),
+      };
+    }
+    stdout = execFileSync(executablePath, ["--version"], execOpts);
   } catch (err) {
     throw new Error(
       `failed to probe Chrome version via \`${executablePath} --version\`: ${err instanceof Error ? err.message : String(err)}`,
       { cause: err },
     );
+  } finally {
+    if (winLogDir !== null) {
+      fs.rmSync(winLogDir, { recursive: true, force: true });
+    }
   }
   const versionString = stdout.trim();
   if (!versionString) {
@@ -181,7 +430,7 @@ export function assertChromeVersionMatches(actualInfo, expectedRaw) {
   const matchesNumeric =
     expectedNumeric !== null &&
     actualInfo.numericVersion !== null &&
-    expected === expectedNumeric &&
+    (expected === expectedNumeric || actualInfo.versionString === actualInfo.numericVersion) &&
     actualInfo.numericVersion === expectedNumeric;
   if (!matchesFull && !matchesNumeric) {
     throw new Error(

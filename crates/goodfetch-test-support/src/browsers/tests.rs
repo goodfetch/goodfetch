@@ -7,9 +7,10 @@ use crate::variables::Variables;
 
 use super::{
     BrowserCacheError, INSTALLED_BROWSER_LINK, build_copy, chrome_for_testing,
-    chrome_for_testing_at_with, chrome_headless, distribution_chromium_executable_in,
-    empty_browser_cache, lightpanda_asset_for, linux_host_is_glibc_from_ldd,
-    linux_x64_platform_folder, resolve_headless_executable,
+    chrome_for_testing_at_with, chrome_headless, debugged_platform_switches,
+    distribution_chromium_executable_in, dumping_dom_platform_switches, empty_browser_cache,
+    lightpanda_asset_for, linux_host_is_glibc_from_ldd, linux_x64_platform_folder,
+    resolve_headless_executable,
 };
 
 const PLATFORM: &str = "chrome-linux64";
@@ -205,4 +206,18 @@ fn linux_host_ldd_detection_matches_engine_platform_rules() {
         Some("lightpanda-aarch64-macos")
     );
     assert_eq!(lightpanda_asset_for("windows", "x86_64", false), None);
+}
+
+#[test]
+fn platform_switches_disable_gpu_only_for_macos_dom_dumps_and_pass_test_type_on_macos() {
+    assert_eq!(
+        dumping_dom_platform_switches("macos"),
+        &["--test-type", "--disable-gpu"]
+    );
+    assert_eq!(dumping_dom_platform_switches("linux"), [] as [&str; 0]);
+    assert_eq!(dumping_dom_platform_switches("windows"), [] as [&str; 0]);
+
+    assert_eq!(debugged_platform_switches("macos"), &["--test-type"]);
+    assert_eq!(debugged_platform_switches("linux"), [] as [&str; 0]);
+    assert_eq!(debugged_platform_switches("windows"), [] as [&str; 0]);
 }

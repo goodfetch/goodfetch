@@ -9,6 +9,7 @@
 
 use std::path::Path;
 use std::process::Stdio;
+use std::time::Duration;
 
 use goodfetch_engine::pinned_download::chromium_background_traffic_off;
 use goodfetch_protocol::catalog::Product;
@@ -399,6 +400,9 @@ impl RunningChrome {
             .arg(format!("--user-data-dir={}", profile.display()))
             .arg("about:blank")
             .stderr(Stdio::null());
+        // Chrome 159 crbug.com/510716234: skip macOS shutdown_watchdog_mac.cc teardown crash.
+        #[cfg(target_os = "macos")]
+        command.arg("--test-type");
         let process = env.spawn(&mut command).unwrap();
         let port = reported_debugging_port(&profile);
         let file = std::fs::read_to_string(profile.join("DevToolsActivePort")).unwrap();
@@ -408,8 +412,7 @@ impl RunningChrome {
     }
 
     fn stop(self) {
-        let _ = self.process.interrupt();
-        let _ = self.process.child().wait();
+        let _ = self.process.interrupt_and_wait(Duration::from_secs(10));
     }
 }
 

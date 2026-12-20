@@ -467,8 +467,8 @@ impl Machine<'_> {
 
     /// The running Daemon's runtime file.
     fn running_file(&self) -> Result<Option<DaemonRuntimeFile>, Failure> {
-        self.files()
-            .running()
+        let files = self.files();
+        read_with_transient_retry(|| files.running())
             .map_err(unavailable("the Daemon's runtime file cannot be read"))
     }
 
@@ -1342,6 +1342,64 @@ pub(super) fn describe_service(service: &InstalledService) -> String {
 /// Wall time now on `clock`.
 pub(super) fn now_of(clock: Clock) -> jiff::Timestamp {
     clock.timestamp()
+}
+
+/// How many times a read of a Daemon state file retries across Windows' brief
+/// atomic-replace/unlink sharing window (`ERROR_ACCESS_DENIED` = 5,
+/// `ERROR_SHARING_VIOLATION` = 32), and how long each retry waits.
+const TRANSIENT_READ_RETRIES: usize = 20;
+const TRANSIENT_READ_DELAY: Duration = Duration::from_millis(10);
+
+/// Whether `error` is one of Windows' transient file-sharing or pending-delete
+/// read errors (`ERROR_ACCESS_DENIED` = 5, `ERROR_SHARING_VIOLATION` = 32).
+#[cfg(any(windows, test))]
+fn is_transient_windows_read_error(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(5 | 32))
+}
+
+fn is_transient_read_error(error: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        is_transient_windows_read_error(error)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+/// Retries `read` up to [`TRANSIENT_READ_RETRIES`] times (sleeping
+/// [`TRANSIENT_READ_DELAY`] between tries) when Windows reports a transient
+/// atomic-replace/unlink sharing error (`os error 5` or `32`).
+fn read_with_transient_retry<T>(
+    mut read: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    read_with_retry_policy(
+        &mut read,
+        is_transient_read_error,
+        TRANSIENT_READ_RETRIES,
+        |_| std::thread::sleep(TRANSIENT_READ_DELAY),
+    )
+}
+
+fn read_with_retry_policy<T>(
+    mut read: impl FnMut() -> std::io::Result<T>,
+    is_transient: impl Fn(&std::io::Error) -> bool,
+    max_retries: usize,
+    mut on_retry: impl FnMut(usize),
+) -> std::io::Result<T> {
+    let mut retries = 0;
+    loop {
+        match read() {
+            Ok(value) => return Ok(value),
+            Err(error) if is_transient(&error) && retries < max_retries => {
+                retries += 1;
+                on_retry(retries);
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// A runtime of its own for a command's blocking step: what its system Clock

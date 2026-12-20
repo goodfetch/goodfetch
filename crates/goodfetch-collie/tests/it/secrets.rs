@@ -525,6 +525,26 @@ fn with_no_keychain_on_the_host_the_key_reference_defaults_to_the_encrypted_loca
     );
 }
 
+/// Prepares `env` for an in-place `profile_directory` launch on macOS: gives
+/// `env`'s `HOME` an unlocked per-test default keychain so Chromium's `OSCrypt`
+/// does not block on a modal keychain prompt (ADR 0056 keeps
+/// `--use-mock-keychain` off), while pinning `run_state.key_reference` to a
+/// provisioned encrypted local file so the engine never depends on that test
+/// keychain for its own run-state key.
+#[cfg(target_os = "macos")]
+pub(crate) fn prepare_in_place_profile_keychain(env: &TestEnv) {
+    keychain::keychain_of_its_own(env);
+    let (_, _, value) = planted(env);
+    let id = identity(env);
+    encrypt(env, "run-state-key", &value, &id);
+    env.append_user_configuration("run_state.key_reference = \"secretfile:run-state-key\"\n");
+}
+
+/// No-op off macOS, where in-place Chromium profiles do not prompt a macOS
+/// login keychain dialog.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn prepare_in_place_profile_keychain(_env: &TestEnv) {}
+
 /// The real OS keychain (TESTING.md, Storage, network and OS services):
 /// each item under a service named for its test, removed after it; on
 /// Linux the child finds the Secret Service through the session bus the
@@ -561,7 +581,7 @@ mod keychain {
     /// folder is missing, writes nothing and still succeeds, so the folder
     /// is made first and the default read back.
     #[cfg(target_os = "macos")]
-    fn keychain_of_its_own(env: &TestEnv) {
+    pub(super) fn keychain_of_its_own(env: &TestEnv) {
         let path = own_keychain(env);
         let home = std::path::Path::new(&env.env()["HOME"]);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

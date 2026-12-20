@@ -913,27 +913,42 @@ fn give_place_to_the_pick(machine: &Machine<'_>) -> Option<ExitCode> {
     Some(unavailable("the pick's versioned copy cannot start")(error).report())
 }
 
+/// The Windows logon task's body under the start lock: starts the pick only
+/// while the service is still recorded and no Daemon is already running, so a
+/// task racing with `daemon uninstall` never resurrects a Daemon after
+/// `service.json` is removed.
+#[cfg(any(not(unix), test))]
+pub(super) fn start_pick_for_logon_task(machine: &Machine<'_>) -> ExitCode {
+    let files = machine.files();
+    let start = match files.start_lock() {
+        Ok(start) => start,
+        Err(error) => {
+            return unavailable("the Daemon's start lock cannot be taken")(error).report();
+        }
+    };
+    let exit = match super::read_with_transient_retry(|| files.service())
+        .map_err(unavailable("the installed service's record cannot be read"))
+    {
+        Ok(None) => ExitCode::SUCCESS,
+        Ok(Some(_)) => match machine.running() {
+            Ok(Some(_)) => ExitCode::SUCCESS,
+            Ok(None) => match machine.start_pick(true) {
+                Ok(_) => ExitCode::SUCCESS,
+                Err(failure) => failure.report(),
+            },
+            Err(failure) => failure.report(),
+        },
+        Err(failure) => failure.report(),
+    };
+    drop(start);
+    exit
+}
+
 #[cfg(not(unix))]
 #[expect(
     clippy::unnecessary_wraps,
     reason = "on Unix the pick serves in place, here the logon task always ends: one signature serves both"
 )]
 fn give_place_to_the_pick(machine: &Machine<'_>) -> Option<ExitCode> {
-    let files = machine.files();
-    let start = match files.start_lock() {
-        Ok(start) => start,
-        Err(error) => {
-            return Some(unavailable("the Daemon's start lock cannot be taken")(error).report());
-        }
-    };
-    let exit = match machine.running() {
-        Ok(Some(_)) => ExitCode::SUCCESS,
-        Ok(None) => match machine.start_pick(true) {
-            Ok(_) => ExitCode::SUCCESS,
-            Err(failure) => failure.report(),
-        },
-        Err(failure) => failure.report(),
-    };
-    drop(start);
-    Some(exit)
+    Some(start_pick_for_logon_task(machine))
 }

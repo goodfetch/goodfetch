@@ -10,9 +10,9 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
-use goodfetch_collie::settings::{Settings, network};
+use goodfetch_collie::settings::{Settings, network, timeout};
 use goodfetch_collie::testing::{FakeError, ReconciliationAnswer, TestEngine, TestEngineOptions};
 use goodfetch_collie::{BoxError, EffectResult, Error, ErrorCode, FieldValues, RunId, StoredBytes};
 use goodfetch_protocol::catalog::{ErrorGroup, Product, Reach};
@@ -173,7 +173,11 @@ fn test_engine_reconcile_answers_uncertain_effects_for_next_start_of_same_run_id
     real_time_runtime().block_on(async {
         let options = TestEngineOptions::new()
             .env(caller)
-            .settings(Settings::new().set(network::RESOLVE, resolve));
+            .settings(
+                Settings::new()
+                    .set(network::RESOLVE, resolve)
+                    .set(timeout::CLOSE, Duration::from_secs(30)),
+            );
         let engine = TestEngine::start(options).await.unwrap();
         let run_id = RunId::parse("reconcile-run").unwrap();
 

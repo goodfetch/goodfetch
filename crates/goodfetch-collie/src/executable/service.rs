@@ -19,6 +19,10 @@
 //! the command with the tokens already replaced, which its `fix` says.
 //! `daemon http-listener-token` prints the HTTP listener's token on stdout,
 //! the one command that prints a credential, and logs nothing of it.
+//!
+//! Size: one concern, per-user service lifecycle (`install`, `uninstall`,
+//! `rotate-token`, `http-listener-token`) kept together so service records,
+//! tokens, and Daemon stops stay coordinated.
 #![expect(
     clippy::disallowed_methods,
     reason = "the CLI writes the service's files and runs its service manager before and outside any async worker (ADR 0060)"
@@ -155,9 +159,11 @@ fn installed(machine: &Machine<'_>) -> Result<(InstalledService, Option<DaemonSt
     let earlier = files
         .service()
         .map_err(unavailable("the installed service's record cannot be read"))?;
-    let stopped = machine.stop(Stop::request(&runtime()))?;
+    let mut stopped = machine.stop(Stop::request(&runtime()))?;
     if let Some(earlier) = &earlier {
         remove(machine, earlier, true)?;
+        let late_stopped = machine.stop(Stop::request(&runtime()))?;
+        stopped = stopped.or(late_stopped);
     }
     let identity = machine.identity;
     let copy = browser_cache::place_executable_copy(
@@ -223,6 +229,7 @@ fn uninstalled(machine: &Machine<'_>) -> Result<DaemonUninstallOutput, Failure> 
     };
     machine.stop(Stop::request(&runtime()))?;
     remove(machine, &service, false)?;
+    machine.stop(Stop::request(&runtime()))?;
     Ok(DaemonUninstallOutput {
         removed: Some(service),
     })

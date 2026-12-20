@@ -11,6 +11,7 @@
 )]
 
 use std::process::Stdio;
+use std::time::Duration;
 
 use goodfetch_engine::pinned_download::chromium_background_traffic_off;
 use goodfetch_protocol::page::PageId;
@@ -167,6 +168,9 @@ fn reconciled_launch_switches_pass_ipc_flood_popup_and_repost_on_pinned_chromium
         .arg(format!("--user-data-dir={}", raw_profile.display()))
         .arg("about:blank")
         .stderr(Stdio::null());
+    // Chrome 159 crbug.com/510716234: skip macOS shutdown_watchdog_mac.cc teardown crash.
+    #[cfg(target_os = "macos")]
+    command.arg("--test-type");
     let raw_chrome = env.spawn(&mut command).unwrap();
     let port = reported_debugging_port(&raw_profile);
     let active = std::fs::read_to_string(raw_profile.join("DevToolsActivePort")).unwrap();
@@ -191,8 +195,7 @@ fn reconciled_launch_switches_pass_ipc_flood_popup_and_repost_on_pinned_chromium
     let without_switches = run_cases(&mut borrowed, &raw_page.page_id, &proving_ground, 10);
     let _ = borrowed.ask(40, "run.finish", &json!({ "run_id": "without-switches" }));
     let _ = borrowed.finish();
-    raw_chrome.interrupt().unwrap();
-    let _ = raw_chrome.child().wait();
+    let _ = raw_chrome.interrupt_and_wait(Duration::from_secs(10));
 
     // With Collie's reconciled switches, all three cases pass cleanly.
     assert_eq!(

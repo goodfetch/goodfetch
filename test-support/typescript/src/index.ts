@@ -1,5 +1,6 @@
 // `@goodfetch/test-support`'s interface: the Vitest fixtures and what they
 // are built on (ADR 0062).
+export { hasChromeForTestingBuild, type BrowserPlatformInput } from "./browser-platform.ts";
 export {
   searchCanaries,
   type Canary,

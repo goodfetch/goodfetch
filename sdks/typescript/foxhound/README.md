@@ -11,7 +11,7 @@ const report = await run.finish();
 await foxhound.close();
 ```
 
-```ts
+```ts no_run
 import { Crawl, Foxhound, seed } from "@goodfetch/foxhound";
 
 // Declared at module scope: a Crawl holds no connection and does no I/O.

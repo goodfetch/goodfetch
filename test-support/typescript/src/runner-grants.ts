@@ -1,6 +1,7 @@
 // Resolves budget-derived runner grants under the reserved fingerprint-invariant
 // `GOODFETCH_GATE_RUNTIME_GRANT_*` prefix (`S2`, spec #4312 / #4329), retaining
 // bounded local defaults when invoked directly outside a gate.
+import { availableParallelism } from "node:os";
 import type { Environment } from "./visual-config.ts";
 
 export const PLAYWRIGHT_WORKERS_ENV = "GOODFETCH_GATE_RUNTIME_GRANT_PLAYWRIGHT_WORKERS";
@@ -27,28 +28,60 @@ function parsePositiveInteger(raw: string | undefined): number | undefined {
   return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : undefined;
 }
 
-/** Resolves Playwright worker count from its reserved-prefix grant or bounded local default. */
-export function resolvePlaywrightWorkers(env: Environment): number {
-  return (
-    parsePositiveInteger(env[PLAYWRIGHT_WORKERS_ENV]) ??
-    (env["CI"] ? DEFAULT_CI_PLAYWRIGHT_WORKERS : DEFAULT_LOCAL_PLAYWRIGHT_WORKERS)
-  );
+function normalizeCpuCount(cpuCount: number): number {
+  return Number.isFinite(cpuCount) && cpuCount >= 1 ? Math.floor(cpuCount) : 1;
 }
 
-/** Resolves Vitest maxWorkers from its reserved-prefix grant or bounded local default. */
-export function resolveVitestWorkers(env: Environment): number {
-  return (
-    parsePositiveInteger(env[VITEST_WORKERS_ENV]) ??
-    (env["CI"] ? DEFAULT_CI_VITEST_WORKERS : DEFAULT_LOCAL_VITEST_WORKERS)
-  );
+/** Resolves Playwright worker count from its reserved-prefix grant or CPU-bounded default. */
+export function resolvePlaywrightWorkers(
+  env: Environment,
+  cpuCount: number = availableParallelism(),
+): number {
+  const explicit = parsePositiveInteger(env[PLAYWRIGHT_WORKERS_ENV]);
+  if (explicit !== undefined) {
+    return explicit;
+  }
+  const fallback = env["CI"] ? DEFAULT_CI_PLAYWRIGHT_WORKERS : DEFAULT_LOCAL_PLAYWRIGHT_WORKERS;
+  return Math.min(fallback, normalizeCpuCount(cpuCount));
 }
 
-/** Resolves docs-site tab concurrency per Playwright worker from its grant or bounded default. */
-export function resolveDocsPageConcurrency(env: Environment): number {
-  return parsePositiveInteger(env[DOCS_PAGE_CONCURRENCY_ENV]) ?? DEFAULT_DOCS_PAGE_CONCURRENCY;
+/** Resolves Vitest maxWorkers from its reserved-prefix grant or CPU-bounded default. */
+export function resolveVitestWorkers(
+  env: Environment,
+  cpuCount: number = availableParallelism(),
+): number {
+  const explicit = parsePositiveInteger(env[VITEST_WORKERS_ENV]);
+  if (explicit !== undefined) {
+    return explicit;
+  }
+  const fallback = env["CI"] ? DEFAULT_CI_VITEST_WORKERS : DEFAULT_LOCAL_VITEST_WORKERS;
+  return Math.min(fallback, normalizeCpuCount(cpuCount));
 }
 
-/** Resolves docs-site axe tab concurrency per Playwright worker from its grant or bounded default. */
-export function resolveDocsAxeConcurrency(env: Environment): number {
-  return parsePositiveInteger(env[DOCS_AXE_CONCURRENCY_ENV]) ?? DEFAULT_DOCS_AXE_CONCURRENCY;
+/** Resolves docs-site tab concurrency per Playwright worker from its grant or CPU-bounded default. */
+export function resolveDocsPageConcurrency(
+  env: Environment,
+  cpuCount: number = availableParallelism(),
+): number {
+  const explicit = parsePositiveInteger(env[DOCS_PAGE_CONCURRENCY_ENV]);
+  if (explicit !== undefined) {
+    return explicit;
+  }
+  const cores = normalizeCpuCount(cpuCount);
+  const workers = resolvePlaywrightWorkers(env, cores);
+  return Math.min(DEFAULT_DOCS_PAGE_CONCURRENCY, Math.max(1, Math.floor(cores / workers)));
+}
+
+/** Resolves docs-site axe tab concurrency per Playwright worker from its grant or CPU-bounded default. */
+export function resolveDocsAxeConcurrency(
+  env: Environment,
+  cpuCount: number = availableParallelism(),
+): number {
+  const explicit = parsePositiveInteger(env[DOCS_AXE_CONCURRENCY_ENV]);
+  if (explicit !== undefined) {
+    return explicit;
+  }
+  const cores = normalizeCpuCount(cpuCount);
+  const workers = resolvePlaywrightWorkers(env, cores);
+  return Math.min(DEFAULT_DOCS_AXE_CONCURRENCY, Math.max(1, Math.floor(cores / workers)));
 }

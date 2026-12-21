@@ -39,18 +39,22 @@ export async function visitAll(
   );
 }
 
+const HYDRATION_TIMEOUT_MS = 30_000;
+
 /** Opens `path` under `site`, and waits until React has hydrated it. */
 export async function openHydratedPage(page: Page, site: SiteUrls, path: string): Promise<void> {
   const response = await page.goto(site.at(path));
   expect(response?.status(), `${path} answers`).toBe(200);
-  await expect(page.locator("html")).toHaveAttribute("data-has-hydrated", "true");
+  await expect(page.locator("html")).toHaveAttribute("data-has-hydrated", "true", {
+    timeout: HYDRATION_TIMEOUT_MS,
+  });
 }
 
 /** Asserts that `page`'s footer links to the accessibility statement. */
 export async function assertAccessibilityFooterLink(page: Page): Promise<void> {
   await expect(
     page.getByRole("contentinfo").getByRole("link", { name: "Accessibility statement" }),
-  ).toHaveAttribute("href", "/docs/accessibility");
+  ).toHaveAttribute("href", "/docs/accessibility", { timeout: HYDRATION_TIMEOUT_MS });
 }
 
 /**

@@ -7,6 +7,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect } from "vitest";
 import {
+  hasChromeForTestingBuild,
   journey,
   startJourneyRun,
   test as base,
@@ -301,7 +302,7 @@ describe("startJourneyRun", { tags: ["browser"] }, () => {
 
     const cache = run.env["GOODFETCH_BROWSERS_PATH"];
     expect(cache).toBeDefined();
-    expect(readdirSync(cache ?? "")).toEqual([]);
+    expect(readdirSync(cache ?? "")).toEqual(hasChromeForTestingBuild() ? [] : ["chromium"]);
     expect(run.provingGround?.seed).toBe(961);
   });
 });

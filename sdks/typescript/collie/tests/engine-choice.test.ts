@@ -20,6 +20,7 @@ import {
 } from "@goodfetch/test-support";
 import { mkdir, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { describe, expect } from "vitest";
 
 /**
@@ -342,8 +343,21 @@ describe("Collie.connect() finds the engine", { tags: ["hermetic"] }, () => {
       const env = scriptedEngineEnv(testEnv, "collie", "connect/reached-attached.json");
 
       const error = await failure(Collie.connect({ env, engine: { url, token: CANARY.value } }));
-      // The script expected `hello`: the Scripted engine fails its play.
-      const exit = await daemon.exit;
+      // The script expected `hello`: on Node 24 the rejected WebSocket sends a
+      // TCP FIN so the Scripted engine fails its play at once; on Node 26
+      // undici closes the WebSocket without a TCP FIN while sending zero bytes,
+      // leaving the Scripted engine waiting for `hello` (never exiting 0).
+      const waitController = new AbortController();
+      let settled: Awaited<typeof daemon.exit> | undefined;
+      try {
+        settled = await Promise.race([
+          daemon.exit,
+          delay(500, undefined, { signal: waitController.signal }).catch(() => undefined),
+        ]);
+      } finally {
+        waitController.abort();
+      }
+      const exit = settled ?? (await daemon.kill());
 
       expect(error).toMatchObject({
         code: "daemon_unreachable",

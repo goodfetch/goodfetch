@@ -9,6 +9,7 @@
 //! crate into one Cargo root, and runs both executables.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::Read as _;
@@ -178,9 +179,11 @@ fn foxhound_crate_binstall_metadata_points_at_release_archive() {
 #[test]
 fn foxhound_packaged_crate_consumer_and_dual_cargo_root() {
     let env = TestEnv::new();
-    let workspace_root = Path::new(WORKSPACE_ROOT)
-        .canonicalize()
-        .expect("workspace root canonicalizes");
+    let workspace_root = strip_verbatim_prefix(
+        Path::new(WORKSPACE_ROOT)
+            .canonicalize()
+            .expect("workspace root canonicalizes"),
+    );
     let work = env.folder().join("foxhound cargo consumer");
 
     let (staged_manifest, patches, profiles) = stage_publishable_foxhound(&workspace_root, &work);
@@ -216,7 +219,8 @@ fn foxhound_packaged_crate_consumer_and_dual_cargo_root() {
         // `commit_sha` and cleaning up stray `goodfetch-foxhound-consumer` outputs.
         let mut prebuilt_guard =
             PrebuiltArtifactsGuard::new(&prebuilt, work.join("prebuilt-backup"));
-        let collie_install = build_cargo(&env, &workspace_root)
+        let prebuilt_target = Some(prebuilt.target.as_str());
+        let collie_install = build_cargo(&env, &workspace_root, prebuilt_target)
             .args(["install", "--path"])
             .arg(workspace_root.join("crates/goodfetch-collie"))
             .args(["--features", "executable", "--root"])
@@ -240,7 +244,7 @@ fn foxhound_packaged_crate_consumer_and_dual_cargo_root() {
             String::from_utf8_lossy(&collie_install.stderr),
         );
 
-        let build = build_cargo(&env, &workspace_root)
+        let build = build_cargo(&env, &workspace_root, prebuilt_target)
             .arg("build")
             .arg("--manifest-path")
             .arg(consumer.join("Cargo.toml"))
@@ -275,7 +279,7 @@ fn foxhound_packaged_crate_consumer_and_dual_cargo_root() {
             .success()
             .stdout("goodfetch-foxhound-consumer ok\n");
 
-        let foxhound_install = build_cargo(&env, &workspace_root)
+        let foxhound_install = build_cargo(&env, &workspace_root, prebuilt_target)
             .args(["install", "--path"])
             .arg(&unpacked)
             .args(["--features", "executable", "--root"])
@@ -332,7 +336,7 @@ fn foxhound_packaged_crate_consumer_and_dual_cargo_root() {
     // Enabling `executable` matches step 2's `cargo install --features executable`
     // feature graph so the ~590 dependencies compile once into `foxhound_target`
     // instead of twice with incompatible `tokio`/`reqwest` feature sets.
-    let build = build_cargo(&env, &workspace_root)
+    let build = build_cargo(&env, &workspace_root, None)
         .arg("build")
         .arg("--manifest-path")
         .arg(consumer.join("Cargo.toml"))
@@ -373,7 +377,7 @@ fn foxhound_packaged_crate_consumer_and_dual_cargo_root() {
     // synced from the workspace lockfile (keeping every crates.io version pinned
     // to Step 1 so `cargo install --locked` reuses `foxhound_target` instead of
     // re-resolving and recompiling ~590 crates a third time).
-    let foxhound_install = build_cargo(&env, &workspace_root)
+    let foxhound_install = build_cargo(&env, &workspace_root, None)
         .args(["install", "--path"])
         .arg(&unpacked)
         .args(["--features", "executable", "--root"])
@@ -726,68 +730,167 @@ fn append_patch_entries(text: &mut String, patches: &BTreeMap<String, PathBuf>) 
     }
 }
 
+/// Strips Windows' `\\?\` / `\\?\UNC\` verbatim path prefix so tools such as
+/// CMake (`btls-sys`) and MSBuild (`CMD.EXE`) do not reject canonicalized
+/// workspace paths.
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(stripped)
+    } else {
+        path
+    }
+}
+
+fn should_forward_build_env(key: &str) -> bool {
+    matches!(
+        key,
+        "CARGO"
+            | "GOODFETCH_REAL_CARGO"
+            | "CARGO_TARGET_DIR"
+            | "CARGO_INCREMENTAL"
+            | "RUSTC_WRAPPER"
+            | "GOODFETCH_SCCACHE"
+            | "CARGO_BUILD_JOBS"
+            | "CMAKE_C_COMPILER_LAUNCHER"
+            | "CMAKE_CXX_COMPILER_LAUNCHER"
+            | "XDG_RUNTIME_DIR"
+            | "CARGO_ZIGBUILD_ZIG_PATH"
+            | "GOODFETCH_MUSL_LINK_TARGET"
+            | "VCINSTALLDIR"
+            | "VCToolsInstallDir"
+            | "RUSTFLAGS"
+            | "CARGO_ENCODED_RUSTFLAGS"
+            | "MACOSX_DEPLOYMENT_TARGET"
+            | "SDKROOT"
+            | "DEVELOPER_DIR"
+    ) || key.starts_with("CARGO_PROFILE_CI_TEST_")
+        || key.starts_with("CARGO_PROFILE_TEST_")
+        || key.starts_with("CARGO_PROFILE_DEV_")
+        || key.starts_with("SCCACHE_")
+        || key.starts_with("CC_")
+        || key.starts_with("CXX_")
+        || key.starts_with("AR_")
+        || key.starts_with("CFLAGS")
+        || key.starts_with("CXXFLAGS")
+        || key.starts_with("CMAKE_GENERATOR")
+        || key.starts_with("CMAKE_TOOLCHAIN_FILE")
+        || (key.starts_with("CARGO_TARGET_")
+            && (key.ends_with("_RUSTFLAGS") || key.ends_with("_LINKER")))
+}
+
+fn cc_wrapper_includes_fpic(cc_value: Option<&str>) -> bool {
+    let Some(path) = cc_value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return false;
+    };
+    std::fs::read(path)
+        .ok()
+        .is_some_and(|bytes| String::from_utf8_lossy(&bytes).contains("-fPIC"))
+}
+
+fn append_fpic_flag(existing: Option<&str>) -> String {
+    match existing.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(current)
+            if current
+                .split_whitespace()
+                .any(|flag| flag == "-fPIC" || flag == "-fpic") =>
+        {
+            current.to_owned()
+        }
+        Some(current) => format!("{current} -fPIC"),
+        None => "-fPIC".to_owned(),
+    }
+}
+
+fn compute_build_cargo_env(
+    host_env: &BTreeMap<String, String>,
+    workspace_root: &Path,
+    prebuilt_target: Option<&str>,
+) -> BTreeMap<String, OsString> {
+    let mut out = BTreeMap::new();
+    for (key, value) in host_env {
+        if should_forward_build_env(key) {
+            out.insert(key.clone(), OsString::from(value));
+        }
+    }
+    let is_prebuilt_ci_test = prebuilt_target.is_some();
+    if !is_prebuilt_ci_test {
+        // Keep incremental compilation off even on volume-backed slots:
+        // `shared_target` starts cold on a fresh worktree, and `-C incremental`
+        // bypasses `sccache` for path/workspace crates even under
+        // `SCCACHE_ALLOW_INCREMENTAL=1`.
+        out.insert("CARGO_INCREMENTAL".to_owned(), OsString::from("0"));
+        // Preserve host `CARGO_PROFILE_DEV_DEBUG` (e.g. `line-tables-only` on the
+        // gate and slot hosts) so workspace crates hit `sccache`; fall back to
+        // `0` and `split-debuginfo=off` when unset so debug binaries stay small
+        // and link quickly without generating dSYM/split-debuginfo bundles.
+        // In prebuilt `ci-test` mode we NEVER inject these defaults when unset
+        // because they invalidate the cell's `dev` build-script / proc-macro
+        // fingerprints and force cold rebuilds of `btls-sys` / `libduckdb-sys`.
+        if !host_env.contains_key("CARGO_PROFILE_DEV_DEBUG") {
+            out.insert("CARGO_PROFILE_DEV_DEBUG".to_owned(), OsString::from("0"));
+        }
+        if !host_env.contains_key("CARGO_PROFILE_DEV_SPLIT_DEBUGINFO") {
+            out.insert(
+                "CARGO_PROFILE_DEV_SPLIT_DEBUGINFO".to_owned(),
+                OsString::from("off"),
+            );
+        }
+    }
+    if let Some(target) = prebuilt_target
+        && target.ends_with("-linux-musl")
+    {
+        let target_snake = target.replace('-', "_");
+        let cc_key = format!("CC_{target_snake}");
+        if !cc_wrapper_includes_fpic(host_env.get(&cc_key).map(String::as_str)) {
+            for prefix in ["CFLAGS", "CXXFLAGS"] {
+                let key = format!("{prefix}_{target_snake}");
+                let existing = host_env.get(&key).map(String::as_str);
+                out.insert(key, OsString::from(append_fpic_flag(existing)));
+            }
+        }
+    }
+    let launcher = workspace_root.join("ci/compiler-launcher.sh");
+    if launcher.is_file() {
+        if !host_env.contains_key("CMAKE_C_COMPILER_LAUNCHER") {
+            out.insert(
+                "CMAKE_C_COMPILER_LAUNCHER".to_owned(),
+                launcher.clone().into_os_string(),
+            );
+        }
+        if !host_env.contains_key("CMAKE_CXX_COMPILER_LAUNCHER") {
+            out.insert(
+                "CMAKE_CXX_COMPILER_LAUNCHER".to_owned(),
+                launcher.into_os_string(),
+            );
+        }
+    }
+    out
+}
+
 /// Starts `cargo_command` with the running host's compiler-cache, debug-level,
 /// and linker settings so building `goodfetch-foxhound` and `goodfetch-collie`
 /// outside the checkout reuses the host's `sccache` and linker instead of
 /// compiling DuckDB and BoringSSL cold.
-fn build_cargo(env: &TestEnv, workspace_root: &Path) -> std::process::Command {
+fn build_cargo(
+    env: &TestEnv,
+    workspace_root: &Path,
+    prebuilt_target: Option<&str>,
+) -> std::process::Command {
     let mut cmd = cargo_command(env);
     for name in CARGO_RUN_VARIABLES {
         cmd.env_remove(name);
     }
-    for (key, value) in std::env::vars() {
-        let forward = matches!(
-            key.as_str(),
-            "CARGO"
-                | "RUSTC_WRAPPER"
-                | "GOODFETCH_SCCACHE"
-                | "CARGO_BUILD_JOBS"
-                | "CMAKE_C_COMPILER_LAUNCHER"
-                | "CMAKE_CXX_COMPILER_LAUNCHER"
-                | "XDG_RUNTIME_DIR"
-                | "CARGO_ZIGBUILD_ZIG_PATH"
-                | "GOODFETCH_MUSL_LINK_TARGET"
-        ) || key.starts_with("CARGO_PROFILE_CI_TEST_")
-            || key.starts_with("CARGO_PROFILE_TEST_")
-            || key.starts_with("CARGO_PROFILE_DEV_")
-            || key.starts_with("SCCACHE_")
-            || key.starts_with("CC_")
-            || key.starts_with("CXX_")
-            || key.starts_with("AR_")
-            || (key.starts_with("CARGO_TARGET_")
-                && (key.ends_with("_RUSTFLAGS") || key.ends_with("_LINKER")));
-        if forward {
-            cmd.env(key, value);
-        }
-    }
-    // Keep incremental compilation off even on volume-backed slots:
-    // `shared_target` starts cold on a fresh worktree, and `-C incremental`
-    // bypasses `sccache` for path/workspace crates even under
-    // `SCCACHE_ALLOW_INCREMENTAL=1`.
-    cmd.env("CARGO_INCREMENTAL", "0");
-    // Preserve host `CARGO_PROFILE_DEV_DEBUG` (e.g. `line-tables-only` on the
-    // gate and slot hosts) so workspace crates hit `sccache`; fall back to
-    // `0` and `split-debuginfo=off` when unset so debug binaries stay small
-    // and link quickly without generating dSYM/split-debuginfo bundles.
-    if std::env::var_os("CARGO_PROFILE_DEV_DEBUG").is_none() {
-        cmd.env("CARGO_PROFILE_DEV_DEBUG", "0");
-    }
-    if std::env::var_os("CARGO_PROFILE_DEV_SPLIT_DEBUGINFO").is_none() {
-        cmd.env("CARGO_PROFILE_DEV_SPLIT_DEBUGINFO", "off");
+    let host_env: BTreeMap<String, String> = std::env::vars().collect();
+    for (key, value) in compute_build_cargo_env(&host_env, workspace_root, prebuilt_target) {
+        cmd.env(key, value);
     }
     // `cargo_command` rewrites `HOME` into the test's temp folder and strips
     // XDG directories, hiding the host's `sccache` config (`basedirs`) and
     // disk cache unless we pass `SCCACHE_CONF` and `SCCACHE_DIR` explicitly.
     forward_sccache_host_paths(&mut cmd);
-    let launcher = workspace_root.join("ci/compiler-launcher.sh");
-    if launcher.is_file() {
-        if std::env::var_os("CMAKE_C_COMPILER_LAUNCHER").is_none() {
-            cmd.env("CMAKE_C_COMPILER_LAUNCHER", &launcher);
-        }
-        if std::env::var_os("CMAKE_CXX_COMPILER_LAUNCHER").is_none() {
-            cmd.env("CMAKE_CXX_COMPILER_LAUNCHER", &launcher);
-        }
-    }
     cmd
 }
 
@@ -816,7 +919,7 @@ fn spawn_collie_install(
     stderr_path: &Path,
 ) -> ChildGuard {
     ChildGuard::new(
-        build_cargo(env, workspace_root)
+        build_cargo(env, workspace_root, None)
             .args(["install", "--path"])
             .arg(workspace_root.join("crates/goodfetch-collie"))
             .args(["--features", "executable", "--root"])
@@ -1042,4 +1145,162 @@ fn prebuilt_artifacts_guard_restores_foxhound_binary_and_removes_stray_consumer_
         !consumer_dsym.exists(),
         "PrebuiltArtifactsGuard must remove stray goodfetch-foxhound-consumer.dSYM on drop"
     );
+}
+
+#[test]
+fn build_cargo_env_preserves_prebuilt_ci_test_fingerprints_and_handles_musl_fpic() {
+    assert_eq!(
+        strip_verbatim_prefix(PathBuf::from(r"\\?\D:\a\goodfetch\goodfetch")),
+        PathBuf::from(r"D:\a\goodfetch\goodfetch"),
+    );
+    assert_eq!(
+        strip_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\goodfetch")),
+        PathBuf::from(r"\\server\share\goodfetch"),
+    );
+    assert_eq!(
+        strip_verbatim_prefix(PathBuf::from("/home/runner/work/goodfetch")),
+        PathBuf::from("/home/runner/work/goodfetch"),
+    );
+
+    let env = TestEnv::new();
+    let ws = env.folder().join("ws");
+    std::fs::create_dir_all(ws.join("ci")).unwrap();
+    let launcher = ws.join("ci/compiler-launcher.sh");
+    std::fs::write(&launcher, "#!/bin/sh\nexec \"$@\"\n").unwrap();
+
+    let host_env = BTreeMap::from([
+        ("CARGO_PROFILE_DEV_DEBUG".to_owned(), "0".to_owned()),
+        (
+            "GOODFETCH_REAL_CARGO".to_owned(),
+            "/usr/bin/cargo".to_owned(),
+        ),
+        ("CARGO_TARGET_DIR".to_owned(), "/tmp/target".to_owned()),
+        ("VCINSTALLDIR".to_owned(), r"C:\VS\VC\".to_owned()),
+        (
+            "VCToolsInstallDir".to_owned(),
+            r"C:\VS\VC\Tools\".to_owned(),
+        ),
+        ("CMAKE_GENERATOR".to_owned(), "Ninja".to_owned()),
+        (
+            "CMAKE_TOOLCHAIN_FILE_x86_64_pc_windows_msvc".to_owned(),
+            "/tmp/tc.cmake".to_owned(),
+        ),
+        ("CFLAGS".to_owned(), "-O2".to_owned()),
+        ("CXXFLAGS".to_owned(), "-O2".to_owned()),
+        ("RUSTFLAGS".to_owned(), "-C target-cpu=native".to_owned()),
+        (
+            "CARGO_ENCODED_RUSTFLAGS".to_owned(),
+            "-C\x1fdebuginfo=0".to_owned(),
+        ),
+        ("MACOSX_DEPLOYMENT_TARGET".to_owned(), "14.0".to_owned()),
+        ("SDKROOT".to_owned(), "/Library/SDK".to_owned()),
+        (
+            "DEVELOPER_DIR".to_owned(),
+            "/Applications/Xcode.app".to_owned(),
+        ),
+    ]);
+
+    // Prebuilt ci-test mode: NEVER inject unset dev split-debuginfo or incremental.
+    let prebuilt = compute_build_cargo_env(&host_env, &ws, Some("aarch64-apple-darwin"));
+    assert_eq!(
+        prebuilt.get("CARGO_PROFILE_DEV_DEBUG"),
+        Some(&OsString::from("0"))
+    );
+    assert!(!prebuilt.contains_key("CARGO_PROFILE_DEV_SPLIT_DEBUGINFO"));
+    assert!(!prebuilt.contains_key("CARGO_INCREMENTAL"));
+    assert_eq!(
+        prebuilt.get("GOODFETCH_REAL_CARGO"),
+        Some(&OsString::from("/usr/bin/cargo"))
+    );
+    assert_eq!(
+        prebuilt.get("CARGO_TARGET_DIR"),
+        Some(&OsString::from("/tmp/target"))
+    );
+    assert_eq!(
+        prebuilt.get("VCToolsInstallDir"),
+        Some(&OsString::from(r"C:\VS\VC\Tools\"))
+    );
+    assert_eq!(
+        prebuilt.get("CMAKE_GENERATOR"),
+        Some(&OsString::from("Ninja"))
+    );
+    assert_eq!(
+        prebuilt.get("CMAKE_TOOLCHAIN_FILE_x86_64_pc_windows_msvc"),
+        Some(&OsString::from("/tmp/tc.cmake"))
+    );
+    assert_eq!(
+        prebuilt.get("SDKROOT"),
+        Some(&OsString::from("/Library/SDK"))
+    );
+    assert_eq!(
+        prebuilt.get("CMAKE_C_COMPILER_LAUNCHER"),
+        Some(&launcher.clone().into_os_string())
+    );
+    assert_eq!(
+        prebuilt.get("CMAKE_CXX_COMPILER_LAUNCHER"),
+        Some(&launcher.into_os_string())
+    );
+
+    // Prebuilt ci-test mode also does not inject CARGO_PROFILE_DEV_DEBUG when unset.
+    let prebuilt_empty =
+        compute_build_cargo_env(&BTreeMap::new(), &ws, Some("x86_64-pc-windows-msvc"));
+    assert!(!prebuilt_empty.contains_key("CARGO_PROFILE_DEV_DEBUG"));
+    assert!(!prebuilt_empty.contains_key("CARGO_PROFILE_DEV_SPLIT_DEBUGINFO"));
+    assert!(!prebuilt_empty.contains_key("CARGO_INCREMENTAL"));
+
+    // Local non-prebuilt mode keeps the fast sccache defaults.
+    let local = compute_build_cargo_env(&BTreeMap::new(), &ws, None);
+    assert_eq!(local.get("CARGO_INCREMENTAL"), Some(&OsString::from("0")));
+    assert_eq!(
+        local.get("CARGO_PROFILE_DEV_DEBUG"),
+        Some(&OsString::from("0"))
+    );
+    assert_eq!(
+        local.get("CARGO_PROFILE_DEV_SPLIT_DEBUGINFO"),
+        Some(&OsString::from("off"))
+    );
+
+    // Musl wrapper WITHOUT -fPIC: appends -fPIC to target CFLAGS/CXXFLAGS.
+    let cc_no_fpic = env.folder().join("zig-cc-no-fpic");
+    std::fs::write(&cc_no_fpic, "#!/usr/bin/env bash\nexec zig cc \"$@\"\n").unwrap();
+    let musl_without = compute_build_cargo_env(
+        &BTreeMap::from([
+            (
+                "CC_x86_64_unknown_linux_musl".to_owned(),
+                cc_no_fpic.to_string_lossy().into_owned(),
+            ),
+            (
+                "CFLAGS_x86_64_unknown_linux_musl".to_owned(),
+                "-O1".to_owned(),
+            ),
+        ]),
+        &ws,
+        Some("x86_64-unknown-linux-musl"),
+    );
+    assert_eq!(
+        musl_without.get("CFLAGS_x86_64_unknown_linux_musl"),
+        Some(&OsString::from("-O1 -fPIC"))
+    );
+    assert_eq!(
+        musl_without.get("CXXFLAGS_x86_64_unknown_linux_musl"),
+        Some(&OsString::from("-fPIC"))
+    );
+
+    // Musl wrapper WITH -fPIC: leaves target CFLAGS/CXXFLAGS untouched to avoid fingerprint busting.
+    let cc_with_fpic = env.folder().join("zig-cc-with-fpic");
+    std::fs::write(
+        &cc_with_fpic,
+        "#!/usr/bin/env bash\nexec zig cc -fPIC \"$@\"\n",
+    )
+    .unwrap();
+    let musl_with = compute_build_cargo_env(
+        &BTreeMap::from([(
+            "CC_x86_64_unknown_linux_musl".to_owned(),
+            cc_with_fpic.to_string_lossy().into_owned(),
+        )]),
+        &ws,
+        Some("x86_64-unknown-linux-musl"),
+    );
+    assert!(!musl_with.contains_key("CFLAGS_x86_64_unknown_linux_musl"));
+    assert!(!musl_with.contains_key("CXXFLAGS_x86_64_unknown_linux_musl"));
 }

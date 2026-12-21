@@ -403,3 +403,47 @@ fn a_handlers_timeout_starts_when_the_handler_call_is_sent() {
         );
     });
 }
+
+#[test]
+fn pre_handler_work_longer_than_the_lease_renews_the_lease_and_respects_release() {
+    on_paused_clock(async |leases, clock| {
+        let leases =
+            leases.handled_under(Deadline::given(&TIMEOUT_HANDLER, 1_000, SettingsLayer::Run));
+        let lease = leases.grant(request("1"), 1, Duration::from_secs(11));
+
+        // 15 s of pre-handler work (e.g. cold Chrome launch under a 30 s
+        // `timeout.launch`) outlasts the 11 s lease (1 s `timeout.handler` +
+        // 10 s margin) and completes with the lease still held.
+        let outcome = lease
+            .held_while(async {
+                clock.sleep(Duration::from_secs(15)).await;
+                "served"
+            })
+            .await;
+        assert_eq!(outcome, Ok("served"));
+        assert_eq!(lease.check(), Ok(()));
+
+        // Explicit release (run stop/abort/drain) still cancels `held_while`
+        // immediately rather than waiting for the work to finish.
+        let lease_to_release = leases.grant(request("2"), 1, Duration::from_secs(11));
+        let releaser = lease_to_release.clone();
+        let (cancelled, ()) = tokio::join!(
+            lease_to_release.held_while(std::future::pending::<()>()),
+            async move {
+                clock.sleep(Duration::from_secs(2)).await;
+                releaser.release();
+            }
+        );
+        assert_eq!(cancelled, Err(LeaseEnded::Released));
+
+        // An already-ended lease returns immediately without polling `work`.
+        let mut polled = false;
+        let already_ended = lease_to_release
+            .held_while(async {
+                polled = true;
+            })
+            .await;
+        assert_eq!(already_ended, Err(LeaseEnded::Released));
+        assert!(!polled);
+    });
+}

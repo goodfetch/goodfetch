@@ -88,8 +88,21 @@ pub(crate) fn started(
     variables: &[(&str, &str)],
 ) -> Program {
     let cache = browser_cache(env).unwrap();
+    started_on(env, &cache, proving_ground, run_id, settings, variables)
+}
+
+/// As [`started`], reusing a Browser cache `cache` already laid out for `env`
+/// so multi-engine tests do not call `browser_cache(env)` twice in one folder.
+pub(crate) fn started_on(
+    env: &TestEnv,
+    cache: &std::path::Path,
+    proving_ground: &ProvingGround,
+    run_id: &str,
+    settings: &Value,
+    variables: &[(&str, &str)],
+) -> Program {
     let settings: Map<String, Value> = settings.as_object().cloned().unwrap_or_default();
-    let engine = started_with(env, &cache, proving_ground, run_id, &settings, |command| {
+    let engine = started_with(env, cache, proving_ground, run_id, &settings, |command| {
         for (name, value) in variables {
             command.env(name, value);
         }

@@ -110,6 +110,7 @@ impl RunFile {
     /// Enqueues the synthetic links `links` found on the seed, in batches,
     /// one reused buffer holding each in turn; answers how many were added.
     fn enqueue(&mut self, links: std::ops::Range<u64>) -> u64 {
+        let encoding = goodfetch_frontier::Encoding::for_label(b"utf-8").unwrap();
         let mut href = String::new();
         let mut added = 0;
         let mut start = links.start;
@@ -124,6 +125,7 @@ impl RunFile {
                         &self.invariants,
                         &self.policy,
                         &self.base,
+                        encoding,
                         &href
                     ),
                     Enqueued::Added { .. }
@@ -175,12 +177,13 @@ fn admit_link(
     invariants: &Invariants,
     policy: &Policy,
     base: &Url,
+    encoding: &'static goodfetch_frontier::Encoding,
     href: &str,
 ) -> Enqueued {
     let candidate = Candidate::Href {
         href,
         base,
-        encoding: goodfetch_frontier::Encoding::for_label(b"utf-8").unwrap(),
+        encoding,
         from: base,
         narrowing: Narrowing::none(),
         depth: 1,
@@ -224,11 +227,13 @@ fn a_million_urls_take_at_most_half_again_the_peak_memory_of_a_hundred_thousand(
     let at_all = peak_resident_bytes().unwrap();
     let mut visited = String::new();
     synthetic(count / 2, &mut visited);
+    let encoding = goodfetch_frontier::Encoding::for_label(b"utf-8").unwrap();
     let again = admit_link(
         &file.connection,
         &file.invariants,
         &file.policy,
         &file.base,
+        encoding,
         &visited,
     );
 

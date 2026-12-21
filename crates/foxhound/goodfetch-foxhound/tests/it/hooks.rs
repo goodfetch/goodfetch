@@ -5,11 +5,12 @@
 //! request, after response and after navigation once it answered, and page
 //! ready just before the handler.
 
+use std::path::Path;
 use std::time::Duration;
 
 use goodfetch_test_support::{
     BROWSERS_PATH_VARIABLE, Canaries, Output, Placement, ProvingGround, SecretKind, TestEnv,
-    browser_cache,
+    browser_cache, chrome_for_testing_files,
 };
 use serde_json::{Map, Value, json};
 use url::Url;
@@ -282,9 +283,15 @@ fn answer_bound_secret_hook(hook: &str) -> Value {
     }
 }
 
-fn assert_no_secret_leaks(canaries: &Canaries, env: &TestEnv, replies: &[Value], stderr: &str) {
+fn assert_no_secret_leaks(
+    canaries: &Canaries,
+    env: &TestEnv,
+    excluded_dir: Option<&Path>,
+    replies: &[Value],
+    stderr: &str,
+) {
     let replies_bytes = serde_json::to_vec(replies).unwrap();
-    let files = crate::collect_files(env.folder());
+    let files = crate::collect_files_excluding(env.folder(), excluded_dir);
     let mut outputs = vec![
         Output::Bytes {
             name: "replies",
@@ -394,7 +401,7 @@ fn a_before_request_hook_secret_placeholder_reaches_bound_domain_and_later_hooks
         "expected canary in Authorization and X-Api-Key on {HOOK_ENDPOINT_HOST}, got {sightings:?}"
     );
 
-    assert_no_secret_leaks(&canaries, &env, &replies, &stderr);
+    assert_no_secret_leaks(&canaries, &env, None, &replies, &stderr);
 }
 
 /// A cross-domain redirect of a request carrying a before-request Hook's
@@ -1029,7 +1036,14 @@ fn bearer_placeholder_from_enqueue_and_hook_reaches_api_drops_cross_origin_and_n
                 .all(|s| s.placement == Placement::Planted && s.host == HOOK_ENDPOINT_HOST),
         "secret canary must only appear on {HOOK_ENDPOINT_HOST}, got {sightings:?}"
     );
-    assert_no_secret_leaks(&canaries, &env, &observed.replies, &stderr);
+    let excluded = cache.as_deref().map(chrome_for_testing_files);
+    assert_no_secret_leaks(
+        &canaries,
+        &env,
+        excluded.as_deref(),
+        &observed.replies,
+        &stderr,
+    );
 }
 
 /// Literal `Authorization` fails with `header_forbidden` on seeds, enqueues

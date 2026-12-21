@@ -3193,9 +3193,8 @@ impl On<'_> {
             opened?;
         }
         let (request, parsed_url, hand_over) = self.effective_request(hand_over).await;
-        let fetched = tokio::select! {
-            biased;
-            document = async {
+        let fetched = match lease
+            .held_while(Box::pin(async {
                 let parsed = self.parse_document_url(&request.url, parsed_url)?;
                 address_check(run.identity(), http, leased, parsed.as_url()).await?;
                 self.site_preferences_judged(Request::CrawlRequest, parsed.as_url())
@@ -3205,31 +3204,20 @@ impl On<'_> {
                     parsed_url: Some(&parsed),
                 };
                 let served: Result<PageId, Unfollowed> = if choice.tier == FetchTier::LightBrowser {
-                    run.light_in_memory(
-                        tiers,
-                        http,
-                        serve_request,
-                        &requester,
-                        choice,
-                        &hand_over,
-                    )
-                    .await
+                    run.light_in_memory(tiers, http, serve_request, &requester, choice, &hand_over)
+                        .await
                 } else {
-                    run.serve(
-                        tiers,
-                        http,
-                        serve_request,
-                        &requester,
-                        choice,
-                        &hand_over,
-                    )
-                    .await
+                    run.serve(tiers, http, serve_request, &requester, choice, &hand_over)
+                        .await
                 };
                 served.map_err(|unfollowed| {
                     self.unfollowed_to_unserved(unfollowed, choice.tier.clone())
                 })
-            } => document,
-            _ = lease.ended() => Err(Answer::LeaseEnded.into()),
+            }))
+            .await
+        {
+            Ok(document) => document,
+            Err(_) => Err(Answer::LeaseEnded.into()),
         };
         let served = Served {
             tiers,
@@ -3459,12 +3447,13 @@ impl On<'_> {
             &self.leased.crawl_request.id,
             &self.leased.waiting.key,
         );
-        let opened = tokio::select! {
-            biased;
-            opened = tiers.open_browser_session(hand_over, self.in_browser, self.context) => {
-                opened.map_err(|error| failed(&error))
-            }
-            _ = self.lease.ended() => Err(Answer::LeaseEnded),
+        let opened = match self
+            .lease
+            .held_while(tiers.open_browser_session(hand_over, self.in_browser, self.context))
+            .await
+        {
+            Ok(opened) => opened.map_err(|error| failed(&error)),
+            Err(_) => Err(Answer::LeaseEnded),
         };
         self.in_flight
             .lock()

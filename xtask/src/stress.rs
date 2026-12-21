@@ -932,7 +932,7 @@ fn create_dir_link(target: &Path, link: &Path) -> Result<()> {
         Ok(()) => Ok(()),
         Err(symlink_err) => {
             let output = Process::new("cmd")
-                .args(["/C", "mklink", "/J"])
+                .args(["/D", "/C", "mklink", "/J"])
                 .arg(link)
                 .arg(target)
                 .output()

@@ -553,3 +553,101 @@ fn musl_cargo_routes_install_through_cargo_zigbuild() {
         ]
     );
 }
+
+/// Regression test for `ci/release/cell.sh rust`: Stage 1 prebuilds
+/// `goodfetch-plugin-sink-mongodb` into `target/$target/ci-test/` after
+/// `cargo nextest archive`, so Stage 2 `rust` must export
+/// `GOODFETCH_SINK_PROCESS_DIR` (converted via `cygpath -w` on Windows
+/// `MINGW*/MSYS*/CYGWIN*`) so extracted test binaries find the prebuilt sink
+/// through `default_search_dirs()` without falling back to a cold `cargo build`.
+#[cfg(unix)]
+#[rstest]
+#[case::unix("linux-x64-gnu", "x86_64-unknown-linux-gnu", false)]
+#[case::windows("windows-x64", "x86_64-pc-windows-msvc", true)]
+fn cell_sh_rust_exports_goodfetch_sink_process_dir(
+    #[case] cell: &str,
+    #[case] target: &str,
+    #[case] simulate_windows: bool,
+) {
+    use std::path::Path;
+    use std::process::Command;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask lives under workspace root");
+    let temp = tempfile::tempdir().expect("tempdir");
+    let fake_root = std::fs::canonicalize(temp.path()).expect("canonicalize tempdir");
+
+    let fake_cell_sh = fake_root.join("ci/release/cell.sh");
+    std::fs::create_dir_all(fake_cell_sh.parent().expect("cell.sh parent"))
+        .expect("create ci/release dir");
+    std::fs::copy(repo_root.join("ci/release/cell.sh"), &fake_cell_sh).expect("copy cell.sh");
+
+    write_executable(
+        &fake_root.join("ci/order-seed.sh"),
+        "#!/usr/bin/env bash\nprintf '12345\\n'\n",
+    );
+    if simulate_windows {
+        write_executable(
+            &fake_root.join("ci/host/msvc-path.sh"),
+            "ensure_windows_msvc_path() { :; }\n",
+        );
+    }
+
+    let ci_test_dir = fake_root.join(format!("target/{target}/ci-test"));
+    std::fs::create_dir_all(&ci_test_dir).expect("create target/<target>/ci-test");
+    std::fs::create_dir_all(fake_root.join("target/release-suite"))
+        .expect("create target/release-suite");
+    std::fs::write(
+        fake_root.join("target/release-suite/quarantine.json"),
+        r#"{"nextest":[]}"#,
+    )
+    .expect("write quarantine.json");
+
+    let stub_bin = fake_root.join("stub-bin");
+    write_executable(
+        &stub_bin.join("cargo"),
+        "#!/usr/bin/env bash\nprintf 'SINK_DIR=%s\\n' \"${GOODFETCH_SINK_PROCESS_DIR:-}\"\n",
+    );
+    if simulate_windows {
+        write_executable(
+            &stub_bin.join("uname"),
+            "#!/usr/bin/env bash\nprintf 'MINGW64_NT-10.0\\n'\n",
+        );
+        write_executable(
+            &stub_bin.join("cygpath"),
+            "#!/usr/bin/env bash\nif [[ \"$1\" == \"-w\" ]]; then\n  printf 'WIN_W:%s\\n' \"$2\"\nelif [[ \"$1\" == \"-m\" ]]; then\n  printf 'WIN_M:%s\\n' \"$2\"\nelse\n  printf '%s\\n' \"$2\"\nfi\n",
+        );
+    }
+
+    let system_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned());
+    let path_env = format!("{}:{system_path}", stub_bin.display());
+
+    let output = Command::new("bash")
+        .arg(&fake_cell_sh)
+        .arg("rust")
+        .env("PATH", path_env)
+        .env("CELL", cell)
+        .env("TARGET", target)
+        .env("GOODFETCH_SKIP_DOCTESTS", "1")
+        .env_remove("GOODFETCH_SINK_PROCESS_DIR")
+        .output()
+        .expect("run ci/release/cell.sh rust");
+    assert!(
+        output.status.success(),
+        "cell.sh rust failed: stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let sink_line = std::str::from_utf8(&output.stdout)
+        .expect("utf-8 stdout")
+        .lines()
+        .find(|line| line.starts_with("SINK_DIR="))
+        .expect("stub cargo prints SINK_DIR");
+    let expected = if simulate_windows {
+        format!("SINK_DIR=WIN_W:{}", ci_test_dir.display())
+    } else {
+        format!("SINK_DIR={}", ci_test_dir.display())
+    };
+    assert_eq!(sink_line, expected);
+}

@@ -211,7 +211,7 @@ prewarm_trybuild() {
   bin=$(
     "${cell_cargo[@]}" test --no-run --locked --target "$target" --profile ci-test \
       -p "$pkg" --test it --message-format=json \
-      | jq -Rr 'fromjson? | select(.reason == "compiler-artifact" and .target.name == "it" and .executable != null) | .executable' \
+      | jq -Rr 'fromjson? | objects | select(.reason == "compiler-artifact" and .target.name == "it" and .executable != null) | .executable' \
       | tail -n 1 | tr -d '\r'
   )
   if [[ -z "$bin" ]]; then
@@ -227,7 +227,7 @@ prewarm_trybuild() {
   cp "$bin_posix" "$bin_copy"
   manifest_dir_native="$root/$manifest_rel"
   if command -v cygpath >/dev/null 2>&1; then
-    manifest_dir_native=$(cygpath -m "$manifest_dir_native")
+    manifest_dir_native=$(cygpath -w "$manifest_dir_native")
   fi
   local prewarm_env=(CARGO_MANIFEST_DIR="$manifest_dir_native")
   if [[ "$target" == *-linux-musl ]]; then
@@ -521,6 +521,22 @@ case "$part" in
     # spawned product children.
     if [[ "$target" == *-apple-darwin ]]; then
       export OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES
+    fi
+    # Stage 1 prebuilds `goodfetch-plugin-sink-mongodb` into
+    # `target/$target/ci-test/`, outside `tests.tar.zst`; export
+    # `GOODFETCH_SINK_PROCESS_DIR` so extracted nextest binaries find it via
+    # `default_search_dirs()` without falling back to a cold `cargo build`
+    # under egress deny (#412).
+    if [[ -d "$root/target/$target/ci-test" ]]; then
+      sink_process_dir="$root/target/$target/ci-test"
+      case "$(uname -s)" in
+        MINGW* | MSYS* | CYGWIN*)
+          if command -v cygpath >/dev/null 2>&1; then
+            sink_process_dir=$(cygpath -w "$sink_process_dir")
+          fi
+          ;;
+      esac
+      export GOODFETCH_SINK_PROCESS_DIR="$sink_process_dir"
     fi
     extract_dir=$(mktemp -d)
     trap '[[ -n "${extract_dir:-}" ]] && rm -rf "$extract_dir"' EXIT

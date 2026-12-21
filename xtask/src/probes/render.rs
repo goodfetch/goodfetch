@@ -137,7 +137,7 @@ fn call_template(rule: &SeccompRule) -> Result<CallTemplate> {
         "rt_sigaction" => tpl([num(0), num(0), num(0), num(8)], "EINVAL"),
         "rt_sigprocmask" => tpl([num(0), num(0), num(0), num(8)], "ok"),
         "sigaltstack" | "clock_getres" | "gettimeofday" => tpl([num(0), num(0)], "ok"),
-        "kill" => tpl([text("self"), num(0)], "ok"),
+        "kill" | "tkill" => tpl([text("self"), num(0)], "ok"),
         "tgkill" => tpl([text("self"), text("self"), num(0)], "ok"),
         "read" | "write" | "readv" | "writev" | "lseek" | "getdents64" | "sendmsg" | "recvmsg"
         | "getsockname" | "getpeername" | "bind" | "connect" | "accept" => {

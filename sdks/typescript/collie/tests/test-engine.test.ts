@@ -17,6 +17,7 @@ import { dirname, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   ArtifactUnavailableOfflineError,
+  BrowserNotInstalledError,
   Collie,
   EffectUncertainError,
   ResponseNotRecordedError,
@@ -24,6 +25,7 @@ import {
 import { TestEngine } from "@goodfetch/collie/testing";
 import {
   failure,
+  hasChromeForTestingBuild,
   provingGroundUrl,
   taskStartUrl,
   test,
@@ -297,11 +299,19 @@ describe("a test engine", () => {
           await run.finish();
           await engine.close();
 
-          expect(refused).toBeInstanceOf(ArtifactUnavailableOfflineError);
-          expect(refused).toHaveProperty(
-            "fix",
-            "Run `goodfetch-collie browser install` beforehand where the Browser cache is writable, or lift `egress.offline` where it was set",
-          );
+          if (hasChromeForTestingBuild()) {
+            expect(refused).toBeInstanceOf(ArtifactUnavailableOfflineError);
+            expect(refused).toHaveProperty(
+              "fix",
+              "Run `goodfetch-collie browser install` beforehand where the Browser cache is writable, or lift `egress.offline` where it was set",
+            );
+          } else {
+            expect(refused).toBeInstanceOf(BrowserNotInstalledError);
+            expect(refused).toHaveProperty(
+              "fix",
+              "Install the distribution's Chromium package, or name a browser by its path; Collie runs Chrome for Testing where it has a build",
+            );
+          }
           expect(await tree(cache)).toEqual({});
         },
       );

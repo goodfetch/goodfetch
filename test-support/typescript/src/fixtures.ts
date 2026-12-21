@@ -26,9 +26,11 @@
 // hosts reachable, for a program whose engine opens a page),
 // `browserDownload` (an empty Browser cache, whose missing build the
 // engine downloads from the Proving ground or cannot; a test that asks for
-// `read-only-cache` is skipped on Windows), `toolManifest` and
-// `testEnvProgram`.
+// `read-only-cache` is skipped on Windows), `requireChromeForTesting` (skips
+// at run time on platforms where Chrome for Testing has no build),
+// `toolManifest` and `testEnvProgram`.
 import { test as base, type TestAPI } from "vitest";
+import { hasChromeForTestingBuild } from "./browser-platform.ts";
 import { clientCaseRecord, type ClientCaseRecord } from "./case-log.ts";
 import { requireCostTag } from "./cost-tags.ts";
 import { daemonOf, type DaemonDescription } from "./daemon.ts";
@@ -45,6 +47,10 @@ import {
 /** Why a test that asks for a read-only Browser cache is skipped on Windows. */
 const READ_ONLY_CACHE_ON_WINDOWS =
   "`goodfetch-test-env` makes a cache read-only with its folder's mode, which a Windows folder lacks";
+
+/** Why a test that requires a pinned Chrome for Testing build is skipped on platforms without one. */
+const CHROME_FOR_TESTING_UNAVAILABLE =
+  "Chrome for Testing ships no build for this platform (`linux/arm64` and `linux-musl` use distribution Chromium)";
 
 /** What a test takes from test support's `test`. */
 export interface TestSupportFixtures {
@@ -64,6 +70,8 @@ export interface TestSupportFixtures {
   withBrowser: boolean;
   /** How the engine's first use of an empty Browser cache goes, with the Proving ground; the cache is laid out without it. */
   browserDownload: BrowserDownload | undefined;
+  /** Whether the test requires a platform with a pinned Chrome for Testing build (skips at run time otherwise). */
+  requireChromeForTesting: boolean;
   /** The test's process record. */
   processes: ProcessRecord;
   /** The test's setup, as `goodfetch-test-env` describes it. */
@@ -88,6 +96,7 @@ export const test: TestAPI<TestSupportFixtures> = base.extend<TestSupportFixture
   withHttpListener: false,
   withBrowser: false,
   browserDownload: undefined,
+  requireChromeForTesting: false,
   processes: async ({}, use) => {
     const processes = new ProcessRecord();
     await use(processes);
@@ -105,6 +114,7 @@ export const test: TestAPI<TestSupportFixtures> = base.extend<TestSupportFixture
       withHttpListener,
       withBrowser,
       browserDownload,
+      requireChromeForTesting,
       product,
     },
     use,
@@ -117,6 +127,9 @@ export const test: TestAPI<TestSupportFixtures> = base.extend<TestSupportFixture
     }
     // At run time, as a skipIf would leave the test out of the case list's
     // listing on every platform.
+    if (requireChromeForTesting && !hasChromeForTestingBuild()) {
+      skip(CHROME_FOR_TESTING_UNAVAILABLE);
+    }
     if (browserDownload === "read-only-cache" && process.platform === "win32") {
       skip(READ_ONLY_CACHE_ON_WINDOWS);
     }

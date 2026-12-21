@@ -393,6 +393,7 @@ describe(
   },
   () => {
     test.override("provingGroundSeed", FIRST_USE_SEED);
+    test.override("requireChromeForTesting", true);
 
     describe("from a mirror that serves the pinned build", () => {
       test.override("browserDownload", "served");

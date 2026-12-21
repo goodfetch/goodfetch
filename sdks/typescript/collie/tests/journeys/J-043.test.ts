@@ -14,6 +14,7 @@
 // Covers: story:4-80, story:4-81, row:SC-10
 import { Collie, type Page, type Run } from "@goodfetch/collie";
 import {
+  hasChromeForTestingBuild,
   journey,
   provingGroundObservations,
   taskStartUrl,
@@ -130,6 +131,10 @@ test(
             const downloads = (observations?.requests ?? []).filter(
               (request) => request.host === BROWSER_BUILDS_HOST,
             );
+            if (!hasChromeForTestingBuild()) {
+              expect(downloads).toEqual([]);
+              return;
+            }
             expect(
               downloads.map((request) => ({
                 method: request.method,

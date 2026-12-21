@@ -1246,20 +1246,19 @@ pub(crate) struct LendTeardownGuard {
     tx: Arc<tokio::sync::watch::Sender<usize>>,
 }
 
-/// Roll back the transition if binding fails or is cancelled. Retirement
-/// waits for publication so it never races a half-open lending listener.
+/// Roll back the transition if binding fails or is cancelled. Teardown paths
+/// (`retire`, `session.close`, and Run end) wait for publication and close any
+/// bound lend so loan cleanup finishes before pages and browsers stop.
 pub(crate) struct StartingLend {
     session: Arc<Session>,
-    publishing: Option<LendTeardownGuard>,
+    _publishing: LendTeardownGuard,
     reservation: Option<crate::page_value::LendCommit>,
     bound: bool,
 }
 
 impl StartingLend {
     pub(crate) fn bound(&mut self, close: impl Future<Output = ()> + Send + 'static) {
-        if self.publishing.is_some() {
-            *self.session.close_lend.lock() = Some(Box::pin(close));
-        }
+        *self.session.close_lend.lock() = Some(Box::pin(close));
         self.bound = true;
     }
 
@@ -1317,6 +1316,39 @@ impl LendTeardownGate {
         }
         let _ = rx.wait_for(|active| *active == 0).await;
     }
+}
+
+/// Waits for any in-flight lend publication or detach cleanup on `open`,
+/// closes an active lend handle if present, and waits until teardown completes
+/// (bounded by `timeout.close`).
+async fn drain_active_lend(open: &Session) -> Result<(), CallError> {
+    if !open.lend_teardown.active()
+        && open.was_lent.get().is_none()
+        && open.close_lend.lock().is_none()
+    {
+        return Ok(());
+    }
+    let run = &open.run.identity;
+    let deadline = Deadline::of_resolved(run.settings().map(RunSettings::resolved), &TIMEOUT_CLOSE);
+    deadline
+        .within(
+            &run.clock(),
+            WaitedFor::ANSWER,
+            drain_lend_state(&open.lend_teardown, &open.close_lend),
+        )
+        .await
+}
+
+async fn drain_lend_state(
+    gate: &LendTeardownGate,
+    close_lend: &crate::sync::Mutex<Option<crate::page_value::Opening<'static, ()>>>,
+) {
+    gate.wait().await;
+    let close = close_lend.lock().take();
+    if let Some(close) = close {
+        close.await;
+    }
+    gate.wait().await;
 }
 
 /// Decrements a page's active popup count when a popup it opened closes.
@@ -4313,20 +4345,7 @@ impl Sessions {
         let Some(open) = self.index.session(&session) else {
             return Ok(());
         };
-        if open.lend_teardown.active() || open.was_lent.get().is_some() {
-            let run = &open.run.identity;
-            let deadline =
-                Deadline::of_resolved(run.settings().map(RunSettings::resolved), &TIMEOUT_CLOSE);
-            deadline
-                .within(&run.clock(), WaitedFor::ANSWER, async {
-                    open.lend_teardown.wait().await;
-                    let close = open.close_lend.lock().take();
-                    if let Some(close) = close {
-                        close.await;
-                    }
-                })
-                .await?;
-        }
+        drain_active_lend(&open).await?;
         let effect = open.life.apply(SessionEvent::Retire, None)?;
         self.end_session(&open, &session, effect, context).await
     }
@@ -4388,6 +4407,9 @@ impl Sessions {
                 ));
             }
         };
+        if !crashed && let Err(error) = drain_active_lend(open).await {
+            tracing::warn!(%error, "timed out draining active lend during session close");
+        }
         let mut closing = Vec::new();
         // Calls in flight on its pages end first (S7, P8); a crashed page
         // releases what is left (P33).
@@ -5046,11 +5068,11 @@ impl Sessions {
         } else {
             None
         };
-        let publishing = pooled.then(|| open.lend_teardown.begin());
+        let publishing = open.lend_teardown.begin();
         open.life.apply(SessionEvent::Lend, None).map(drop)?;
         Ok(StartingLend {
             session: open,
-            publishing,
+            _publishing: publishing,
             reservation,
             bound: false,
         })
@@ -5528,6 +5550,16 @@ impl Sessions {
             for (session, open) in &ended {
                 if let Some(proxy) = &open.proxy {
                     proxy.warn_if_outlived(&open.run.warnings, session).await;
+                }
+            }
+            // Drain any active or mid-teardown page lends while pages and the
+            // browser connection (especially a Borrowed `cdp_url` browser that
+            // outlives the Run) are still alive so `Target.closeTarget` and
+            // `wait_for_targets_closed` finish before pages, owners, or pool
+            // connections close.
+            for (_, open) in &ended {
+                if let Err(error) = drain_active_lend(open).await {
+                    tracing::warn!(%error, "timed out draining active lend at run end");
                 }
             }
             // Their pages go once the index no longer names them: a page
@@ -8790,6 +8822,71 @@ mod favicon_suppression_tests {
             ));
             drop(headful_live);
             headful_engine.await;
+        });
+    }
+
+    #[test]
+    fn drain_lend_state_waits_for_publication_closes_bound_lend_and_awaits_teardown() {
+        use tokio::sync::oneshot;
+
+        let rt = goodfetch_runtime::current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let gate = super::LendTeardownGate::new();
+            let close_lend: crate::sync::Mutex<Option<crate::page_value::Opening<'static, ()>>> =
+                crate::sync::Mutex::new(None);
+            let (started_tx, mut started_rx) = oneshot::channel::<()>();
+            let (release_close_tx, release_close_rx) = oneshot::channel::<()>();
+            let (finished_tx, mut finished_rx) = oneshot::channel::<()>();
+
+            // Simulate `begin_lend` holding the publication guard while binding
+            // the lend handle (including on non-pooled / `cdp_url` sessions).
+            let publishing = gate.begin();
+            let teardown_gate = gate.clone();
+            *close_lend.lock() = Some(Box::pin(async move {
+                let _teardown = teardown_gate.begin();
+                let _ = started_tx.send(());
+                let _ = release_close_rx.await;
+                let _ = finished_tx.send(());
+            }));
+
+            let tasks = tokio_util::task::TaskTracker::new();
+            let drain = tasks.spawn({
+                let gate = gate.clone();
+                async move {
+                    super::drain_lend_state(&gate, &close_lend).await;
+                    assert!(
+                        close_lend.lock().is_none(),
+                        "drain must take and run close_lend"
+                    );
+                }
+            });
+            tasks.close();
+
+            // While `publishing` is held, drain must wait before invoking close.
+            tokio::task::yield_now().await;
+            assert!(
+                matches!(
+                    started_rx.try_recv(),
+                    Err(oneshot::error::TryRecvError::Empty)
+                ),
+                "drain must not start close_lend while publication guard is held"
+            );
+
+            drop(publishing);
+            started_rx.await.expect("close_lend starts once published");
+            assert!(!drain.is_finished());
+
+            let _ = release_close_tx.send(());
+            drain.await.expect("drain task");
+            tasks.wait().await;
+            assert!(
+                finished_rx.try_recv().is_ok(),
+                "close_lend must finish before drain returns"
+            );
+            assert!(!gate.active());
         });
     }
 }

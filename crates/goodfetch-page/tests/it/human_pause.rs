@@ -613,7 +613,7 @@ fn human_pause_stops_enclosing_clocks_holds_gestures_allows_reads_and_queues_sec
             let mut client =
                 RpcClient::connect(&dialer, "cli", json!({ "timeout": { "run": 15_000 } })).await;
             let mut settings = Map::new();
-            settings.insert("timeout".to_owned(), json!({ "action": 300 }));
+            settings.insert("timeout".to_owned(), json!({ "action": 1_500 }));
             client
                 .call("run.start", &json!({ "run_id": RUN, "settings": settings }))
                 .await;
@@ -642,7 +642,7 @@ fn human_pause_stops_enclosing_clocks_holds_gestures_allows_reads_and_queues_sec
                 )
                 .await;
 
-            // Queue a Gesture (timeout.action = 300ms) and a second pause while paused.
+            // Queue a Gesture (timeout.action = 1500ms) and a second pause while paused.
             let gesture_id = client
                 .start(
                     "page.keyboard.press",
@@ -665,8 +665,8 @@ fn human_pause_stops_enclosing_clocks_holds_gestures_allows_reads_and_queues_sec
                 .await;
             assert_eq!(eval_result["value"], json!(1));
 
-            // Sleep 500ms (> timeout.action 300ms) while paused.
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            // Sleep 1800ms (> timeout.action 1500ms) while paused.
+            tokio::time::sleep(Duration::from_millis(1_800)).await;
 
             // End first pause -> Gesture succeeds and second pause starts.
             let _ = client

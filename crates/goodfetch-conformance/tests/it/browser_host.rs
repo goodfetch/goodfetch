@@ -25,7 +25,7 @@ use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -42,6 +42,7 @@ use goodfetch_protocol::result_document::{CapabilityResult, CaseOutcome, Outcome
 use goodfetch_test_support::{
     BROWSERS_PATH_VARIABLE, ProvingGround as LocalCopy, TestEnv, Tool, browser_cache, tools,
 };
+use rstest::rstest;
 use serde_json::{Value, json};
 
 /// Visibly fake non-secret test token written to `--token-file` in tests.
@@ -461,176 +462,261 @@ fn tcp_exchange(stream: &mut TcpStream, message: &Value) -> Option<Value> {
     }
 }
 
+/// One part of the Page API conformance suite run through `browser-host`:
+/// its name (used in the kept document filename) and its capabilities.
+type BrowserHostPagePart = (&'static str, &'static [&'static str]);
+
+const BROWSER_HOST_SESSIONS: BrowserHostPagePart = (
+    "sessions",
+    &["sessions.default", "sessions", "sessions.page_check"],
+);
+const BROWSER_HOST_SESSIONS_BLOCKED: BrowserHostPagePart =
+    ("sessions-blocked", &["sessions.blocked"]);
+const BROWSER_HOST_NAVIGATION_CORE: BrowserHostPagePart = (
+    "navigation-core",
+    &[
+        "navigation",
+        "navigation.back_forward_cache",
+        "navigation.failures",
+    ],
+);
+const BROWSER_HOST_NAVIGATION_DELIVERY: BrowserHostPagePart = (
+    "navigation-delivery",
+    &[
+        "navigation.redirects",
+        "navigation.cut_documents",
+        "navigation.decoding",
+        "navigation.downloads",
+    ],
+);
+const BROWSER_HOST_FORMATS: BrowserHostPagePart = ("formats", &["formats"]);
+const BROWSER_HOST_FORMATS_EXTRACTOR: BrowserHostPagePart =
+    ("formats-extractor", &["formats.extractor"]);
+const BROWSER_HOST_LOCATORS_GUARD: BrowserHostPagePart = ("locators-guard", &["locators.guard"]);
+const BROWSER_HOST_LOCATORS_INPUT: BrowserHostPagePart = ("locators-input", &["locators.input"]);
+const BROWSER_HOST_INTERACTION_READ: BrowserHostPagePart =
+    ("interaction-read", &["dialogs", "popups", "read"]);
+const BROWSER_HOST_WAITS: BrowserHostPagePart = ("waits", &["waits"]);
+const BROWSER_HOST_ROUTES: BrowserHostPagePart =
+    ("routes", &["routes", "routes.interception_order"]);
+const BROWSER_HOST_EVENTS_BODIES: BrowserHostPagePart = ("events-bodies", &["events", "bodies"]);
+const BROWSER_HOST_PAGE_STATES: BrowserHostPagePart = (
+    "page-states",
+    &["page_states.service_workers", "page_states.prerendering"],
+);
+const BROWSER_HOST_CLEAN_UP_BLOCKING: BrowserHostPagePart = (
+    "clean-up-blocking",
+    &[
+        "clean_up.filter_lists",
+        "clean_up.never_block",
+        "clean_up.blocking_off",
+        "clean_up.block_resources",
+    ],
+);
+const BROWSER_HOST_CLEAN_UP_HIDING: BrowserHostPagePart = ("clean-up-hiding", &["clean_up.hiding"]);
+const BROWSER_HOST_CLEAN_UP_CONSENT: BrowserHostPagePart =
+    ("clean-up-consent", &["clean_up.consent"]);
+const BROWSER_HOST_CLEAN_UP_CONSENT_WALLS: BrowserHostPagePart =
+    ("clean-up-consent-walls", &["clean_up.consent_walls"]);
+const BROWSER_HOST_PAGE_REQUEST: BrowserHostPagePart = (
+    "page-request",
+    &[
+        "page_request",
+        "page_request.fetch_edge",
+        "page_request.decoding",
+    ],
+);
+const BROWSER_HOST_PAGE_FUNCTIONS: BrowserHostPagePart = ("page-functions", &["page_functions"]);
+const BROWSER_HOST_PAGE_FUNCTIONS_SCROLL: BrowserHostPagePart =
+    ("page-functions-scroll", &["page_functions.scroll_collect"]);
+
+/// All 20 balanced parts of the Page API conformance suite driven through
+/// `browser-host`, spanning every applicable capability (#753 AC1, #754 AC2).
+const BROWSER_HOST_PAGE_PARTS: [BrowserHostPagePart; 20] = [
+    BROWSER_HOST_SESSIONS,
+    BROWSER_HOST_SESSIONS_BLOCKED,
+    BROWSER_HOST_NAVIGATION_CORE,
+    BROWSER_HOST_NAVIGATION_DELIVERY,
+    BROWSER_HOST_FORMATS,
+    BROWSER_HOST_FORMATS_EXTRACTOR,
+    BROWSER_HOST_LOCATORS_GUARD,
+    BROWSER_HOST_LOCATORS_INPUT,
+    BROWSER_HOST_INTERACTION_READ,
+    BROWSER_HOST_WAITS,
+    BROWSER_HOST_ROUTES,
+    BROWSER_HOST_EVENTS_BODIES,
+    BROWSER_HOST_PAGE_STATES,
+    BROWSER_HOST_CLEAN_UP_BLOCKING,
+    BROWSER_HOST_CLEAN_UP_HIDING,
+    BROWSER_HOST_CLEAN_UP_CONSENT,
+    BROWSER_HOST_CLEAN_UP_CONSENT_WALLS,
+    BROWSER_HOST_PAGE_REQUEST,
+    BROWSER_HOST_PAGE_FUNCTIONS,
+    BROWSER_HOST_PAGE_FUNCTIONS_SCROLL,
+];
+
+/// Every applicable Page API capability expected across [`BROWSER_HOST_PAGE_PARTS`].
+const EXPECTED_BROWSER_HOST_CAPABILITIES: [&str; 37] = [
+    "bodies",
+    "clean_up.block_resources",
+    "clean_up.blocking_off",
+    "clean_up.consent",
+    "clean_up.consent_walls",
+    "clean_up.filter_lists",
+    "clean_up.hiding",
+    "clean_up.never_block",
+    "dialogs",
+    "events",
+    "formats",
+    "formats.extractor",
+    "locators.guard",
+    "locators.input",
+    "navigation",
+    "navigation.back_forward_cache",
+    "navigation.cut_documents",
+    "navigation.decoding",
+    "navigation.downloads",
+    "navigation.failures",
+    "navigation.redirects",
+    "page_functions",
+    "page_functions.scroll_collect",
+    "page_request",
+    "page_request.decoding",
+    "page_request.fetch_edge",
+    "page_states.prerendering",
+    "page_states.service_workers",
+    "popups",
+    "read",
+    "routes",
+    "routes.interception_order",
+    "sessions",
+    "sessions.blocked",
+    "sessions.default",
+    "sessions.page_check",
+    "waits",
+];
+
+#[test]
+fn browser_host_page_parts_cover_all_applicable_capabilities_once() {
+    let mut part_names: Vec<&str> = BROWSER_HOST_PAGE_PARTS
+        .iter()
+        .map(|(name, _)| *name)
+        .collect();
+    part_names.sort_unstable();
+    let unique_names = part_names.len();
+    part_names.dedup();
+    assert_eq!(
+        part_names.len(),
+        unique_names,
+        "browser-host page part names must be unique"
+    );
+
+    let mut covered: Vec<&str> = BROWSER_HOST_PAGE_PARTS
+        .iter()
+        .flat_map(|(_, capabilities)| capabilities.iter().copied())
+        .collect();
+    covered.sort_unstable();
+    assert_eq!(
+        covered,
+        EXPECTED_BROWSER_HOST_CAPABILITIES.as_slice(),
+        "browser-host page parts must cover all 37 applicable capabilities without gaps or duplicates"
+    );
+    ProtocolSuite::page()
+        .with_capabilities(&covered)
+        .expect("every browser-host capability must exist in ProtocolSuite::page()");
+}
+
 /// AC1 + AC3: Page API conformance cases run through `browser-host` on loopback
 /// when only `browser.host` is configured in user configuration.
 ///
+/// Split into 20 balanced cases so nextest schedules each group in its own
+/// process with its own ephemeral Browser host and keeps every case well under
+/// the 300s test timeout even on slower Windows/macOS runners (ADR 0064).
+///
 /// Covers: `story:5-108`, `setting:browser.host`, `command:browser-host`
-#[test]
-fn a_session_driven_through_browser_host_passes_page_api_conformance_cases() {
-    let seed_env = TestEnv::new();
-    let browsers = browser_cache(&seed_env).unwrap();
+#[rstest]
+#[case::sessions(BROWSER_HOST_SESSIONS)]
+#[case::sessions_blocked(BROWSER_HOST_SESSIONS_BLOCKED)]
+#[case::navigation_core(BROWSER_HOST_NAVIGATION_CORE)]
+#[case::navigation_delivery(BROWSER_HOST_NAVIGATION_DELIVERY)]
+#[case::formats(BROWSER_HOST_FORMATS)]
+#[case::formats_extractor(BROWSER_HOST_FORMATS_EXTRACTOR)]
+#[case::locators_guard(BROWSER_HOST_LOCATORS_GUARD)]
+#[case::locators_input(BROWSER_HOST_LOCATORS_INPUT)]
+#[case::interaction_read(BROWSER_HOST_INTERACTION_READ)]
+#[case::waits(BROWSER_HOST_WAITS)]
+#[case::routes(BROWSER_HOST_ROUTES)]
+#[case::events_bodies(BROWSER_HOST_EVENTS_BODIES)]
+#[case::page_states(BROWSER_HOST_PAGE_STATES)]
+#[case::clean_up_blocking(BROWSER_HOST_CLEAN_UP_BLOCKING)]
+#[case::clean_up_hiding(BROWSER_HOST_CLEAN_UP_HIDING)]
+#[case::clean_up_consent(BROWSER_HOST_CLEAN_UP_CONSENT)]
+#[case::clean_up_consent_walls(BROWSER_HOST_CLEAN_UP_CONSENT_WALLS)]
+#[case::page_request(BROWSER_HOST_PAGE_REQUEST)]
+#[case::page_functions(BROWSER_HOST_PAGE_FUNCTIONS)]
+#[case::page_functions_scroll(BROWSER_HOST_PAGE_FUNCTIONS_SCROLL)]
+fn a_session_driven_through_browser_host_passes_page_api_conformance_cases(
+    #[case] (part_name, capabilities): BrowserHostPagePart,
+) {
+    let env = TestEnv::new();
+    let host_env = TestEnv::new();
+    let browsers = browser_cache(&env).unwrap();
     let collie = tools().unwrap().path(Tool::Collie).unwrap().to_path_buf();
+    let copy = LocalCopy::start(&env, env.seed()).unwrap();
+    let proving_ground = ProvingGround::local(&copy.address().to_string());
 
-    // Full applicable Page API conformance capabilities through `browser-host`,
-    // spanning sessions, navigation, formats, locators & input, routes,
-    // clean-up & filter lists (#754 AC2), consent, page states, page.request,
-    // dialogs, popups, page functions, read, waits, and events (#753 AC1).
-    // Split into 6 isolated parallel batches so every capability runs through
-    // its own ephemeral Browser hosts without cross-test interference while
-    // keeping total wall-clock time well below 300s.
-    let batches: [&[&str]; 6] = [
-        &[
-            "sessions.default",
-            "sessions",
-            "sessions.page_check",
-            "sessions.blocked",
-            "dialogs",
-            "popups",
-        ],
-        &[
-            "navigation",
-            "navigation.back_forward_cache",
-            "navigation.failures",
-            "navigation.redirects",
-            "navigation.cut_documents",
-            "navigation.decoding",
-            "navigation.downloads",
-        ],
-        &[
-            "formats",
-            "formats.extractor",
-            "locators.guard",
-            "locators.input",
-            "read",
-            "waits",
-        ],
-        &[
-            "routes",
-            "routes.interception_order",
-            "events",
-            "bodies",
-            "page_states.service_workers",
-            "page_states.prerendering",
-        ],
-        &[
-            "clean_up.filter_lists",
-            "clean_up.never_block",
-            "clean_up.blocking_off",
-            "clean_up.block_resources",
-            "clean_up.hiding",
-            "clean_up.consent",
-        ],
-        &[
-            "clean_up.consent_walls",
-            "page_request",
-            "page_request.fetch_edge",
-            "page_request.decoding",
-            "page_functions",
-            "page_functions.scroll_collect",
-        ],
-    ];
+    let token_path = env.folder().join("browser-host.token");
+    std::fs::write(&token_path, TEST_TOKEN).unwrap();
+    let forwarder = PerSessionBrowserHost::start(
+        collie.clone(),
+        host_env.env().clone(),
+        browsers.clone(),
+        token_path.clone(),
+    );
 
-    let max_concurrent = std::thread::available_parallelism()
-        .map_or(2, |n| n.get().div_ceil(2).clamp(2, 4))
-        .min(batches.len());
-    let next_batch = AtomicUsize::new(0);
-    let mut batch_results = thread::scope(|scope| {
-        let handles: Vec<_> = (0..max_concurrent)
-            .map(|_| {
-                let collie = collie.clone();
-                let browsers = browsers.clone();
-                let next_batch = &next_batch;
-                let batches = &batches;
-                scope.spawn(move || {
-                    let mut completed = Vec::new();
-                    loop {
-                        let batch_index = next_batch.fetch_add(1, Ordering::Relaxed);
-                        let Some(capabilities) = batches.get(batch_index).copied() else {
-                            break;
-                        };
-                        let env = TestEnv::new();
-                        let host_env = TestEnv::new();
-                        let copy = LocalCopy::start(&env, env.seed()).unwrap();
-                        let proving_ground = ProvingGround::local(&copy.address().to_string());
+    env.user_configuration(&format!(
+        "browser.host = {{ address = \"{}\", token_file = {} }}\n",
+        forwarder.address,
+        toml_path(&token_path)
+    ));
 
-                        let token_path = env.folder().join("browser-host.token");
-                        std::fs::write(&token_path, TEST_TOKEN).unwrap();
-                        let forwarder = PerSessionBrowserHost::start(
-                            collie.clone(),
-                            host_env.env().clone(),
-                            browsers.clone(),
-                            token_path.clone(),
-                        );
+    let mut environment = env.env().clone();
+    environment.insert(
+        BROWSERS_PATH_VARIABLE.to_owned(),
+        browsers.display().to_string(),
+    );
+    let target = EngineTarget {
+        executable: collie,
+        mode: EngineMode::Attached,
+        environment,
+        folder: env.folder().to_path_buf(),
+    };
 
-                        env.user_configuration(&format!(
-                            "browser.host = {{ address = \"{}\", token_file = {} }}\n",
-                            forwarder.address,
-                            toml_path(&token_path)
-                        ));
+    let suite = ProtocolSuite::page()
+        .with_capabilities(capabilities)
+        .unwrap();
+    let document = run_protocol_suite(&suite, &target, &proving_ground).unwrap();
+    crate::keep(&document, &format!("page-collie-browser-host-{part_name}"));
+    let host_stderr = forwarder.stop_and_take_stderr();
 
-                        let mut environment = env.env().clone();
-                        environment.insert(
-                            BROWSERS_PATH_VARIABLE.to_owned(),
-                            browsers.display().to_string(),
-                        );
-                        let target = EngineTarget {
-                            executable: collie.clone(),
-                            mode: EngineMode::Attached,
-                            environment,
-                            folder: env.folder().to_path_buf(),
-                        };
-
-                        let suite = ProtocolSuite::page()
-                            .with_capabilities(capabilities)
-                            .unwrap();
-                        let document =
-                            run_protocol_suite(&suite, &target, &proving_ground).unwrap();
-                        crate::keep(
-                            &document,
-                            &format!("page-collie-browser-host-batch-{batch_index}"),
-                        );
-                        let host_stderr = forwarder.stop_and_take_stderr();
-                        completed.push((batch_index, document, host_stderr));
-                    }
-                    completed
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .flat_map(|handle| handle.join().unwrap())
-            .collect::<Vec<_>>()
-    });
-    batch_results.sort_by_key(|(batch_index, _, _)| *batch_index);
-    let batch_stderrs: Vec<String> = batch_results
+    let expected: Vec<(&str, Outcome)> = capabilities
         .iter()
-        .filter(|(_, _, stderr)| !stderr.trim().is_empty())
-        .map(|(batch_index, _, stderr)| format!("batch {batch_index} stderr:\n{stderr}"))
+        .map(|capability| (*capability, Outcome::Proved))
         .collect();
-    let documents: Vec<_> = batch_results
-        .into_iter()
-        .map(|(_, document, _)| document)
-        .collect();
-
-    let expected: Vec<(&str, Outcome)> = batches
+    let actual: Vec<(&str, Outcome)> = document
+        .capabilities()
         .iter()
-        .flat_map(|batch| batch.iter().copied())
-        .map(|capability| (capability, Outcome::Proved))
-        .collect();
-    let actual: Vec<(&str, Outcome)> = documents
-        .iter()
-        .flat_map(|document| document.capabilities().iter())
         .map(|capability| (capability.name(), capability.outcome()))
         .collect();
-    let cases: Vec<(&str, CaseOutcome)> = documents
+    let cases: Vec<(&str, CaseOutcome)> = document
+        .capabilities()
         .iter()
-        .flat_map(|document| document.capabilities().iter())
         .flat_map(CapabilityResult::cases)
         .map(|case| (case.facts().id.as_str(), case.outcome()))
         .collect();
-    let failed_checks: Vec<String> = documents
+    let failed_checks: Vec<String> = document
+        .capabilities()
         .iter()
-        .flat_map(|document| document.capabilities().iter())
         .flat_map(CapabilityResult::cases)
         .flat_map(|case| {
             case.facts().entries.iter().flat_map(|entry| {
@@ -650,10 +736,8 @@ fn a_session_driven_through_browser_host_passes_page_api_conformance_cases() {
         })
         .collect();
     assert_eq!(
-        actual,
-        expected,
-        "{cases:?}\nfailed checks: {failed_checks:#?}\nbrowser-host stderr:\n{}",
-        batch_stderrs.join("\n---\n")
+        actual, expected,
+        "{part_name}: {cases:?}\nfailed checks: {failed_checks:#?}\nbrowser-host stderr:\n{host_stderr}"
     );
 }
 

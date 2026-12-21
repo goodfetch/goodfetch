@@ -322,9 +322,16 @@ async fn serve_launched(listener: TcpListener, gate: CloseGate) {
     let mut browsers = FuturesUnordered::new();
     loop {
         tokio::select! {
-            wire = Wire::accept(&listener) => match wire {
-                Some(wire) => browsers.push(gated_browser(wire, gate.clone())),
-                None => break,
+            incoming = listener.accept() => match incoming {
+                Ok((stream, _)) => {
+                    let gate = gate.clone();
+                    browsers.push(async move {
+                        if let Some(wire) = Wire::handshake(stream).await {
+                            gated_browser(wire, gate).await;
+                        }
+                    });
+                }
+                Err(_) => break,
             },
             Some(()) = browsers.next(), if !browsers.is_empty() => {}
         }

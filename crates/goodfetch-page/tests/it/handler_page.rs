@@ -756,6 +756,17 @@ pub(crate) fn proving_ground_settings(
             }
         }
     }
+    // Cold Chrome launch on slower macOS-x64/Windows CI runners can exceed the
+    // default 30 s `timeout.launch`; default tests to 60 s without clobbering
+    // any caller-supplied timeout keys.
+    let timeout = settings
+        .entry("timeout".to_owned())
+        .or_insert_with(|| json!({}));
+    if let Some(timeout) = timeout.as_object_mut() {
+        timeout
+            .entry("launch".to_owned())
+            .or_insert_with(|| json!(60_000));
+    }
     settings
 }
 

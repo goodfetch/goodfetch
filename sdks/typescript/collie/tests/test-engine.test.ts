@@ -299,19 +299,17 @@ describe("a test engine", () => {
           await run.finish();
           await engine.close();
 
-          if (hasChromeForTestingBuild()) {
-            expect(refused).toBeInstanceOf(ArtifactUnavailableOfflineError);
-            expect(refused).toHaveProperty(
-              "fix",
-              "Run `goodfetch-collie browser install` beforehand where the Browser cache is writable, or lift `egress.offline` where it was set",
-            );
-          } else {
-            expect(refused).toBeInstanceOf(BrowserNotInstalledError);
-            expect(refused).toHaveProperty(
-              "fix",
-              "Install the distribution's Chromium package, or name a browser by its path; Collie runs Chrome for Testing where it has a build",
-            );
-          }
+          const expected = hasChromeForTestingBuild()
+            ? {
+                errorClass: ArtifactUnavailableOfflineError,
+                fix: "Run `goodfetch-collie browser install` beforehand where the Browser cache is writable, or lift `egress.offline` where it was set",
+              }
+            : {
+                errorClass: BrowserNotInstalledError,
+                fix: "Install the distribution's Chromium package, or name a browser by its path; Collie runs Chrome for Testing where it has a build",
+              };
+          expect(refused).toBeInstanceOf(expected.errorClass);
+          expect(refused).toHaveProperty("fix", expected.fix);
           expect(await tree(cache)).toEqual({});
         },
       );

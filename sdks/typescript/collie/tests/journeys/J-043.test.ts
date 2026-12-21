@@ -131,10 +131,20 @@ test(
             const downloads = (observations?.requests ?? []).filter(
               (request) => request.host === BROWSER_BUILDS_HOST,
             );
-            if (!hasChromeForTestingBuild()) {
-              expect(downloads).toEqual([]);
-              return;
-            }
+            const expectedDownloads = hasChromeForTestingBuild()
+              ? [
+                  {
+                    method: "GET",
+                    target: "<the pinned archive>",
+                    overTls: true,
+                    headers: [
+                      ["host", `${BROWSER_BUILDS_HOST}:${port}`],
+                      ["user-agent", "goodfetch-download"],
+                    ],
+                    cookies: [],
+                  },
+                ]
+              : [];
             expect(
               downloads.map((request) => ({
                 method: request.method,
@@ -145,18 +155,7 @@ test(
                 headers: request.headers.toSorted(([one], [other]) => one.localeCompare(other)),
                 cookies: request.cookies,
               })),
-            ).toEqual([
-              {
-                method: "GET",
-                target: "<the pinned archive>",
-                overTls: true,
-                headers: [
-                  ["host", `${BROWSER_BUILDS_HOST}:${port}`],
-                  ["user-agent", "goodfetch-download"],
-                ],
-                cookies: [],
-              },
-            ]);
+            ).toEqual(expectedDownloads);
           },
         );
         await run.check(

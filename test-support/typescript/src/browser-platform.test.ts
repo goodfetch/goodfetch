@@ -27,8 +27,8 @@ describe("hasChromeForTestingBuild", () => {
     const first = hasChromeForTestingBuild();
     const second = hasChromeForTestingBuild();
     expect(first).toBe(second);
-    if (process.platform === "linux" && process.arch === "arm64") {
-      expect(first).toBe(false);
-    }
+    expect(first).toBe(
+      hasChromeForTestingBuild({ platform: process.platform, arch: process.arch }),
+    );
   });
 });

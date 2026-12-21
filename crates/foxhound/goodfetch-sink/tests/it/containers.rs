@@ -1,12 +1,9 @@
 //! Shared container lifecycle guard, Unicode fixture and zstd-JSONL decoder
 //! helpers for Sink conformance integration tests (ADR 0026; issues 1152,
 //! 1156, 1159, 1162 and 1163).
-#![cfg_attr(
-    target_os = "linux",
-    expect(
-        clippy::disallowed_methods,
-        reason = "integration test container harness runs docker/podman and binds ephemeral loopback ports"
-    )
+#![expect(
+    clippy::disallowed_methods,
+    reason = "integration test container harness runs docker/podman, binds ephemeral loopback ports, and locates prebuilt sink binaries from Cargo/test env"
 )]
 #![cfg_attr(
     target_os = "linux",

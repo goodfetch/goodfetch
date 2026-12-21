@@ -785,7 +785,9 @@ fn cc_wrapper_includes_fpic(cc_value: Option<&str>) -> bool {
     let Some(path) = cc_value.map(str::trim).filter(|value| !value.is_empty()) else {
         return false;
     };
-    std::fs::read(path).is_ok_and(|bytes| String::from_utf8_lossy(&bytes).contains("-fPIC"))
+    std::fs::read(path).is_ok_and(|bytes| {
+        bytes.starts_with(b"#!") && String::from_utf8_lossy(&bytes).contains("-fPIC")
+    })
 }
 
 fn append_fpic_flag(existing: Option<&str>) -> String {
@@ -843,11 +845,15 @@ fn compute_build_cargo_env(
         let target_snake = target.replace('-', "_");
         let cc_key = format!("CC_{target_snake}");
         if !cc_wrapper_includes_fpic(host_env.get(&cc_key).map(String::as_str)) {
-            for prefix in ["CFLAGS", "CXXFLAGS"] {
-                let key = format!("{prefix}_{target_snake}");
-                let existing = host_env.get(&key).map(String::as_str);
-                out.insert(key, OsString::from(append_fpic_flag(existing)));
-            }
+            let cflags_key = format!("CFLAGS_{target_snake}");
+            let existing = host_env.get(&cflags_key).map(String::as_str);
+            out.insert(cflags_key, OsString::from(append_fpic_flag(existing)));
+        }
+        let cxx_key = format!("CXX_{target_snake}");
+        if !cc_wrapper_includes_fpic(host_env.get(&cxx_key).map(String::as_str)) {
+            let cxxflags_key = format!("CXXFLAGS_{target_snake}");
+            let existing = host_env.get(&cxxflags_key).map(String::as_str);
+            out.insert(cxxflags_key, OsString::from(append_fpic_flag(existing)));
         }
     }
     let launcher = workspace_root.join("ci/compiler-launcher.sh");
@@ -1284,21 +1290,70 @@ fn build_cargo_env_preserves_prebuilt_ci_test_fingerprints_and_handles_musl_fpic
         Some(&OsString::from("-fPIC"))
     );
 
-    // Musl wrapper WITH -fPIC: leaves target CFLAGS/CXXFLAGS untouched to avoid fingerprint busting.
+    // Musl wrappers WITH -fPIC on both CC and CXX: leaves target CFLAGS/CXXFLAGS untouched.
     let cc_with_fpic = env.folder().join("zig-cc-with-fpic");
     std::fs::write(
         &cc_with_fpic,
         "#!/usr/bin/env bash\nexec zig cc -fPIC \"$@\"\n",
     )
     .unwrap();
+    let cxx_with_fpic = env.folder().join("zig-cxx-with-fpic");
+    std::fs::write(
+        &cxx_with_fpic,
+        "#!/usr/bin/env bash\nexec zig c++ -fPIC \"$@\"\n",
+    )
+    .unwrap();
     let musl_with = compute_build_cargo_env(
-        &BTreeMap::from([(
-            "CC_x86_64_unknown_linux_musl".to_owned(),
-            cc_with_fpic.to_string_lossy().into_owned(),
-        )]),
+        &BTreeMap::from([
+            (
+                "CC_x86_64_unknown_linux_musl".to_owned(),
+                cc_with_fpic.to_string_lossy().into_owned(),
+            ),
+            (
+                "CXX_x86_64_unknown_linux_musl".to_owned(),
+                cxx_with_fpic.to_string_lossy().into_owned(),
+            ),
+        ]),
         &ws,
         Some("x86_64-unknown-linux-musl"),
     );
     assert!(!musl_with.contains_key("CFLAGS_x86_64_unknown_linux_musl"));
     assert!(!musl_with.contains_key("CXXFLAGS_x86_64_unknown_linux_musl"));
+}
+
+#[test]
+fn cc_wrapper_fpic_requires_shebang_and_checks_cc_and_cxx_independently() {
+    let env = TestEnv::new();
+    let ws = env.folder().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    // Native ELF binary containing "-fPIC" in .rodata must NOT count as a wrapper.
+    let elf_cc = env.folder().join("gcc-elf");
+    std::fs::write(&elf_cc, b"\x7fELF\x02\x01\x01\0rodata-fPIC\0").unwrap();
+    let cxx_wrapper = env.folder().join("zig-cxx");
+    std::fs::write(
+        &cxx_wrapper,
+        "#!/usr/bin/env bash\nexec zig c++ -fPIC \"$@\"\n",
+    )
+    .unwrap();
+
+    let env_map = compute_build_cargo_env(
+        &BTreeMap::from([
+            (
+                "CC_x86_64_unknown_linux_musl".to_owned(),
+                elf_cc.to_string_lossy().into_owned(),
+            ),
+            (
+                "CXX_x86_64_unknown_linux_musl".to_owned(),
+                cxx_wrapper.to_string_lossy().into_owned(),
+            ),
+        ]),
+        &ws,
+        Some("x86_64-unknown-linux-musl"),
+    );
+    assert_eq!(
+        env_map.get("CFLAGS_x86_64_unknown_linux_musl"),
+        Some(&OsString::from("-fPIC"))
+    );
+    assert!(!env_map.contains_key("CXXFLAGS_x86_64_unknown_linux_musl"));
 }

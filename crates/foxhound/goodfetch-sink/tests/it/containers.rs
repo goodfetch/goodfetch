@@ -3,7 +3,7 @@
 //! 1156, 1159, 1162 and 1163).
 #![expect(
     clippy::disallowed_methods,
-    reason = "integration test container harness runs docker/podman, binds ephemeral loopback ports, and locates prebuilt sink binaries from Cargo/test env"
+    reason = "integration test container harness runs docker/podman and locates prebuilt sink binaries from Cargo/test env"
 )]
 #![cfg_attr(
     target_os = "linux",
@@ -20,6 +20,7 @@ use std::net::TcpListener;
 #[cfg(target_os = "linux")]
 use std::process::Command;
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -33,12 +34,45 @@ use goodfetch_test_support::{
 use goodfetch_test_support::{child_cargo, unicode_record};
 use serde_json::Value;
 
-/// Infers `(target_triple, profile_dir)` from the running test executable's
-/// Cargo output path (`.../<target>/<profile>/deps/<bin>` or `.../<profile>/deps/<bin>`).
-fn exe_target_and_profile() -> (Option<String>, Option<String>) {
-    let Ok(exe) = std::env::current_exe() else {
-        return (None, None);
-    };
+const PREBUILT_PROFILES: [&str; 3] = ["ci-test", "debug", "release"];
+
+fn target_roots(workspace_root: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(dir) = std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
+        roots.push(PathBuf::from(dir));
+    }
+    let default_target = workspace_root.join("target");
+    if !roots.contains(&default_target) {
+        roots.push(default_target);
+    }
+    roots
+}
+
+fn looks_like_target_triple(name: &str) -> bool {
+    name != "target"
+        && name.bytes().filter(|&b| b == b'-').count() >= 2
+        && name.split('-').all(|segment| !segment.is_empty())
+}
+
+fn is_cargo_target_root(dir: &Path, roots: &[PathBuf]) -> bool {
+    if dir.join("CACHEDIR.TAG").is_file() {
+        return true;
+    }
+    let canonical_dir = std::fs::canonicalize(dir).ok();
+    roots.iter().any(|root| {
+        dir == root
+            || canonical_dir
+                .as_deref()
+                .zip(std::fs::canonicalize(root).ok().as_deref())
+                .is_some_and(|(lhs, rhs)| lhs == rhs)
+    })
+}
+
+/// Infers `(target_triple, profile_dir)` from a test executable's Cargo output
+/// path (`.../<target>/<profile>/deps/<bin>` or `.../<profile>/deps/<bin>`),
+/// never mistaking a hyphenated Cargo target root (such as a symlinked slot
+/// worktree target directory) for a Rust target triple.
+fn exe_target_and_profile_from(exe: &Path, roots: &[PathBuf]) -> (Option<String>, Option<String>) {
     let Some(parent) = exe.parent() else {
         return (None, None);
     };
@@ -56,42 +90,41 @@ fn exe_target_and_profile() -> (Option<String>, Option<String>) {
         .map(str::to_owned);
     let target = profile_dir
         .parent()
+        .filter(|dir| !is_cargo_target_root(dir, roots))
         .and_then(|dir| dir.file_name())
         .and_then(|name| name.to_str())
-        .filter(|name| *name != "target" && name.contains('-'))
+        .filter(|name| looks_like_target_triple(name))
         .map(str::to_owned);
     (target, profile)
+}
+
+fn exe_target_and_profile(roots: &[PathBuf]) -> (Option<String>, Option<String>) {
+    let Ok(exe) = std::env::current_exe() else {
+        return (None, None);
+    };
+    exe_target_and_profile_from(&exe, roots)
 }
 
 /// Candidate workspace/Cargo target directories that may hold a prebuilt
 /// `goodfetch-plugin-sink-mongodb` executable (including nextest archive runs
 /// where `current_exe()` lives under an extracted temp directory).
 fn prebuilt_search_dirs(
-    workspace_root: &Path,
+    roots: &[PathBuf],
     target_triple: Option<&str>,
     exe_profile: Option<&str>,
 ) -> Vec<PathBuf> {
-    let mut target_roots = Vec::new();
-    if let Some(dir) = std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
-        target_roots.push(PathBuf::from(dir));
-    }
-    let default_target = workspace_root.join("target");
-    if !target_roots.contains(&default_target) {
-        target_roots.push(default_target);
-    }
-
     let mut profiles: Vec<&str> = Vec::new();
     if let Some(profile) = exe_profile {
         profiles.push(profile);
     }
-    for profile in ["ci-test", "debug", "release"] {
+    for profile in PREBUILT_PROFILES {
         if !profiles.contains(&profile) {
             profiles.push(profile);
         }
     }
 
     let mut dirs = Vec::new();
-    for root in &target_roots {
+    for root in roots {
         if let Some(triple) = target_triple {
             for profile in &profiles {
                 dirs.push(root.join(triple).join(profile));
@@ -112,12 +145,16 @@ pub(crate) fn mongodb_sink_binary() -> PathBuf {
     BIN.get_or_init(|| {
         let spec = first_party_sink_process(SinkType::Mongodb).expect("mongodb spec");
         let filename = spec.executable_filename();
-        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .filter(|v| !v.is_empty())
+            .map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")), PathBuf::from);
+        let workspace_root = manifest_dir
             .ancestors()
             .nth(3)
             .expect("workspace root")
             .to_path_buf();
-        let (exe_target, exe_profile) = exe_target_and_profile();
+        let roots = target_roots(&workspace_root);
+        let (exe_target, exe_profile) = exe_target_and_profile(&roots);
         let target_triple = std::env::var("TARGET")
             .ok()
             .filter(|v| !v.is_empty())
@@ -132,7 +169,7 @@ pub(crate) fn mongodb_sink_binary() -> PathBuf {
             default_search_dirs()
                 .into_iter()
                 .chain(prebuilt_search_dirs(
-                    &workspace_root,
+                    &roots,
                     target_triple.as_deref(),
                     exe_profile.as_deref(),
                 ))
@@ -145,19 +182,20 @@ pub(crate) fn mongodb_sink_binary() -> PathBuf {
         }
 
         let use_ci_test = exe_profile.as_deref() == Some("ci-test")
-            || target_triple.as_deref().is_some_and(|triple| {
-                workspace_root
-                    .join("target")
-                    .join(triple)
-                    .join("ci-test")
-                    .is_dir()
-            })
-            || workspace_root.join("target/ci-test").is_dir();
+            || roots.iter().any(|root| {
+                target_triple
+                    .as_deref()
+                    .is_some_and(|triple| root.join(triple).join("ci-test").is_dir())
+                    || root.join("ci-test").is_dir()
+            });
         let use_offline = use_ci_test
             || std::env::var_os("CARGO_NET_OFFLINE").is_some_and(|v| !v.is_empty())
             || std::env::var_os("GOODFETCH_TEST_TOOLS").is_some_and(|v| !v.is_empty());
 
-        let mut cmd = child_cargo::command("cargo");
+        let cargo_bin = std::env::var_os("CARGO")
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| OsString::from("cargo"));
+        let mut cmd = child_cargo::command(cargo_bin);
         cmd.current_dir(&workspace_root).args(["build", "--locked"]);
         if use_offline {
             cmd.arg("--offline");
@@ -320,5 +358,65 @@ impl ContainerGuard {
 impl Drop for ContainerGuard {
     fn drop(&mut self) {
         force_remove_container(self.engine, &self.id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use goodfetch_test_support::TestEnv;
+
+    #[test]
+    fn exe_target_ignores_hyphenated_slot_and_configured_target_roots() {
+        let slot_exe = Path::new("/mnt/vol/agent-targets/slot-19/debug/deps/it-abc");
+        assert_eq!(
+            exe_target_and_profile_from(slot_exe, &[]),
+            (None, Some("debug".to_owned()))
+        );
+
+        let multi_hyphen_root = PathBuf::from("/tmp/my-custom-target-root");
+        let multi_hyphen_exe = multi_hyphen_root.join("debug/deps/it-abc");
+        assert_eq!(
+            exe_target_and_profile_from(&multi_hyphen_exe, &[multi_hyphen_root]),
+            (None, Some("debug".to_owned()))
+        );
+    }
+
+    #[test]
+    fn exe_target_ignores_directory_containing_cachedir_tag() {
+        let env = TestEnv::new();
+        let target_root = env.folder().join("my-custom-target-root");
+        std::fs::create_dir_all(target_root.join("debug/deps")).unwrap();
+        std::fs::write(
+            target_root.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        let exe = target_root.join("debug/deps/it-abc");
+        assert_eq!(
+            exe_target_and_profile_from(&exe, &[]),
+            (None, Some("debug".to_owned()))
+        );
+    }
+
+    #[test]
+    fn exe_target_detects_cross_target_triple() {
+        let musl_exe = Path::new("/tmp/target/x86_64-unknown-linux-musl/ci-test/deps/it-abc");
+        assert_eq!(
+            exe_target_and_profile_from(musl_exe, &[PathBuf::from("/tmp/target")]),
+            (
+                Some("x86_64-unknown-linux-musl".to_owned()),
+                Some("ci-test".to_owned()),
+            )
+        );
+
+        let win_exe = Path::new("/tmp/target/x86_64-pc-windows-msvc/ci-test/deps/it-abc.exe");
+        assert_eq!(
+            exe_target_and_profile_from(win_exe, &[PathBuf::from("/tmp/target")]),
+            (
+                Some("x86_64-pc-windows-msvc".to_owned()),
+                Some("ci-test".to_owned()),
+            )
+        );
     }
 }

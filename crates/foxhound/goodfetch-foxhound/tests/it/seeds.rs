@@ -241,7 +241,7 @@ pub(crate) fn next_for_stream(
     handler: &mut impl FnMut(&Value) -> Option<Value>,
 ) -> Came {
     loop {
-        let message = engine.next().expect("the engine closed in a stream");
+        let mut message = engine.next().expect("the engine closed in a stream");
         if message["method"] == "crawl_request.handle" {
             if let Some(mut reply) = handler(&message["params"]) {
                 reply["jsonrpc"] = json!("2.0");
@@ -251,7 +251,10 @@ pub(crate) fn next_for_stream(
         } else if message["method"] == "$/credit" && message["params"]["id"] == STREAM {
             return Came::Credit(message["params"]["credits"].as_u64().unwrap());
         } else if message["method"] == "$/enqueued" && message["params"]["id"] == STREAM {
-            return Came::Answers(message["params"]["answers"].as_array().unwrap().clone());
+            let Value::Array(answers) = message["params"]["answers"].take() else {
+                panic!("$/enqueued answers is an array: {message}");
+            };
+            return Came::Answers(answers);
         } else if message["id"] == STREAM {
             return Came::Reply(message);
         }
@@ -264,6 +267,20 @@ pub(crate) fn send_seeds(engine: &mut Attached, seeds: &[Value], end: bool) {
         "jsonrpc": "2.0", "method": "$/seeds",
         "params": { "id": STREAM, "seeds": seeds, "end": end },
     }));
+}
+
+/// Sends an owned batch of seeds on `run.add_seeds` without cloning the batch
+/// into an intermediate `json!` value (hot path for the million-seed stream test).
+pub(crate) fn send_seed_batch(engine: &mut Attached, seeds: Vec<Value>, end: bool) {
+    let mut params = serde_json::Map::with_capacity(3);
+    params.insert("id".to_owned(), Value::from(STREAM));
+    params.insert("seeds".to_owned(), Value::Array(seeds));
+    params.insert("end".to_owned(), Value::Bool(end));
+    let mut message = serde_json::Map::with_capacity(3);
+    message.insert("jsonrpc".to_owned(), Value::String("2.0".to_owned()));
+    message.insert("method".to_owned(), Value::String("$/seeds".to_owned()));
+    message.insert("params".to_owned(), Value::Object(params));
+    engine.send(&Value::Object(message));
 }
 
 /// Answers each handler request with `handler` until `done`, before the

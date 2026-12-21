@@ -717,6 +717,7 @@ numbers! {
         Call::Statx => libc::SYS_statx,
         Call::Sysinfo => libc::SYS_sysinfo,
         Call::Tgkill => libc::SYS_tgkill,
+        Call::Tkill => libc::SYS_tkill,
         Call::Uname => libc::SYS_uname,
         Call::Unlinkat => libc::SYS_unlinkat,
         Call::Unshare => libc::SYS_unshare,

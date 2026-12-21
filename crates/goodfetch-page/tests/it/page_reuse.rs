@@ -627,9 +627,16 @@ async fn serve_spy(listener: TcpListener, spy: BrowserSpy) {
     let mut browsers = FuturesUnordered::new();
     loop {
         tokio::select! {
-            wire = Wire::accept(&listener) => match wire {
-                Some(wire) => browsers.push(spy_browser(wire, spy.clone())),
-                None => break,
+            incoming = listener.accept() => match incoming {
+                Ok((stream, _)) => {
+                    let spy = spy.clone();
+                    browsers.push(async move {
+                        if let Some(wire) = Wire::handshake(stream).await {
+                            spy_browser(wire, spy).await;
+                        }
+                    });
+                }
+                Err(_) => break,
             },
             Some(()) = browsers.next(), if !browsers.is_empty() => {}
         }

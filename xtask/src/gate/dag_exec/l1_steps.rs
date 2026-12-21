@@ -18,7 +18,7 @@ use super::ProcessStepExecutor;
 use super::args::{
     QuickNonRustRecordScope, append_prebuilt_nextest_env, build_quick_partial_args,
     build_stress_select_args, quick_non_rust_record_scope, resolve_stress_saved_dir,
-    standard_step_args,
+    standard_step_args, stress_earned_path,
 };
 use super::process::{interrupted_result, resolve_existing_xml};
 use crate::runners::Runner;
@@ -606,11 +606,9 @@ impl ProcessStepExecutor {
         if !part.reused_any {
             return standard_step_args(request, &self.records);
         }
-        let earned_rel = request
-            .earned_file
-            .clone()
-            .unwrap_or_else(|| format!("{}.earned", request.planned_head));
-        let earned = format!("{}/{earned_rel}", self.records);
+        let earned = stress_earned_path(&self.records, request)
+            .to_string_lossy()
+            .into_owned();
         let since = if request.action == StepAction::Part {
             request.previous.clone()
         } else {

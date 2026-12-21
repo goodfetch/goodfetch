@@ -40,12 +40,14 @@ async function runSmoke(
   log: string,
   extraEnv: Readonly<Record<string, string>> = {},
 ): Promise<number | null> {
+  const baseEnv: NodeJS.ProcessEnv = { ...process.env };
+  delete baseEnv["GOODFETCH_SMOKE_PRIMARY_NODE"];
   const run = processes.spawn(
     process.execPath,
     [VITEST, "run", "--config", join(FIXTURE, "vitest.config.ts")],
     {
       env: {
-        ...process.env,
+        ...baseEnv,
         GOODFETCH_CASE_LOG: log,
         GOODFETCH_RUNTIME_SET: set,
         PATH: `${bin}${delimiter}${process.env["PATH"] ?? ""}`,

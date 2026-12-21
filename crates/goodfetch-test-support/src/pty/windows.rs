@@ -44,7 +44,9 @@ use windows_sys::Win32::System::Threading::{
     UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
-use super::{PtyError, hresult_error, is_conpty_eof, push_windows_arg_wide};
+use super::{
+    PtyError, conpty_timeout_message, hresult_error, is_conpty_eof, push_windows_arg_wide,
+};
 
 /// Default pseudo-console dimensions matching `COLUMNS=100` in [`super::pty`].
 const DEFAULT_COLS: i16 = 100;
@@ -312,7 +314,7 @@ impl ConPtySession {
             if remaining.is_zero() {
                 return Err(PtyError::NotShown {
                     text: text.to_owned(),
-                    reason: format!("timed out after {timeout:?}"),
+                    reason: conpty_timeout_message(timeout, &guard.buf),
                 });
             }
             let (next_guard, _) = cvar
@@ -327,9 +329,11 @@ impl ConPtySession {
             .input
             .as_mut()
             .ok_or_else(|| PtyError::Io("the terminal's input pipe is closed".to_owned()))?;
+        // Windows ConPTY reads VT terminal input where Enter is CR (`\r`), not
+        // CRLF (`\r\n` sends Enter followed by Ctrl+J).
         input
             .write_all(line.as_bytes())
-            .and_then(|()| input.write_all(b"\r\n"))
+            .and_then(|()| input.write_all(b"\r"))
             .and_then(|()| input.flush())
             .map_err(|error| PtyError::Io(error.to_string()))
     }
@@ -347,7 +351,16 @@ impl ConPtySession {
             let _ = unsafe {
                 WaitForSingleObject(self.process.as_raw_handle(), DROP_TERMINATE_WAIT_MS)
             };
-            return Err(PtyError::NotEnded(format!("timed out after {timeout:?}")));
+            let _ = self.drain_after_exit();
+            let buffered = self
+                .shared
+                .0
+                .lock()
+                .map(|mut guard| std::mem::take(&mut guard.buf))
+                .unwrap_or_default();
+            return Err(PtyError::NotEnded(conpty_timeout_message(
+                timeout, &buffered,
+            )));
         }
         if waited != WAIT_OBJECT_0 {
             return Err(PtyError::NotEnded(io::Error::last_os_error().to_string()));

@@ -68,7 +68,7 @@
     reason = "the test-only Scripted engine opens its own sockets, outside `transport` (ADRs 0060 and 0069)"
 )]
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::fs::File;
 use std::io::{self, BufRead as _, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -76,6 +76,7 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use goodfetch_test_support::{
@@ -760,6 +761,16 @@ impl Write for &HttpListener<'_> {
     }
 }
 
+/// How long [`WebSocketListener`] waits for a Client that offered only
+/// mismatched `Sec-WebSocket-Protocol` values to either close its socket or
+/// (if buggy) send a frame after receiving `101` with no subprotocol header.
+///
+/// Clients such as Node 26 `undici` fail the WebSocket on subprotocol mismatch
+/// without promptly sending a TCP FIN; bounding the post-mismatch read avoids
+/// hanging until the suite's 300s timeout while still catching clients that
+/// erroneously speak JSON-RPC after a mismatch.
+const SUBPROTOCOL_MISMATCH_CLOSE_GRACE: Duration = Duration::from_secs(1);
+
 /// The Scripted engine as an Exposed Daemon's WebSocket (ADR 0049): one
 /// JSON-RPC message per WebSocket message each way, under the subprotocol
 /// it answers when the Client offers it.
@@ -769,6 +780,9 @@ struct WebSocketListener<'a> {
     /// The Client's WebSocket, none until a step first reads or writes or
     /// once a `drop` step dropped it.
     socket: RefCell<Option<WebSocket<TcpStream>>>,
+    /// Whether the currently accepted Client offered at least one
+    /// `Sec-WebSocket-Protocol` value without offering `self.subprotocol`.
+    subprotocol_mismatch: Cell<bool>,
     /// The last message received, as one line, until the play reads it all.
     received: RefCell<io::Cursor<Vec<u8>>>,
     /// What the play wrote past its last full line.
@@ -781,6 +795,7 @@ impl<'a> WebSocketListener<'a> {
             listener,
             subprotocol,
             socket: RefCell::new(None),
+            subprotocol_mismatch: Cell::new(false),
             received: RefCell::new(io::Cursor::new(Vec::new())),
             written: RefCell::new(Vec::new()),
         }
@@ -812,6 +827,7 @@ impl<'a> WebSocketListener<'a> {
             // A Client that already went leaves nothing to shut down.
             let _ = socket.get_ref().shutdown(Shutdown::Both);
         }
+        self.subprotocol_mismatch.set(false);
         *self.received.borrow_mut() = io::Cursor::new(Vec::new());
         self.written.borrow_mut().clear();
     }
@@ -842,6 +858,7 @@ impl<'a> WebSocketListener<'a> {
             format!("http://localhost:{port}"),
         ];
         let (stream, _) = self.listener.accept()?;
+        let subprotocol_mismatch = Cell::new(false);
         #[expect(
             clippy::result_large_err,
             reason = "tungstenite's handshake callback answers its own `ErrorResponse`"
@@ -863,22 +880,48 @@ impl<'a> WebSocketListener<'a> {
                     *refused.status_mut() = http::StatusCode::FORBIDDEN;
                     return Err(refused);
                 }
-                let offered = header(http::header::SEC_WEBSOCKET_PROTOCOL).is_some_and(|offered| {
-                    offered
+                let mut offered_any = false;
+                let mut matched = false;
+                for value in request
+                    .headers()
+                    .get_all(http::header::SEC_WEBSOCKET_PROTOCOL)
+                {
+                    let Ok(text) = value.to_str() else {
+                        offered_any = true;
+                        continue;
+                    };
+                    for token in text
                         .split(',')
-                        .any(|offered| offered.trim() == self.subprotocol)
-                });
-                if offered {
+                        .map(str::trim)
+                        .filter(|token| !token.is_empty())
+                    {
+                        offered_any = true;
+                        if token == self.subprotocol {
+                            matched = true;
+                        }
+                    }
+                }
+                if matched {
                     let subprotocol = http::HeaderValue::from_str(self.subprotocol)
                         .map_err(|_| handshake::server::ErrorResponse::new(None))?;
                     response
                         .headers_mut()
                         .insert(http::header::SEC_WEBSOCKET_PROTOCOL, subprotocol);
+                } else if offered_any {
+                    subprotocol_mismatch.set(true);
                 }
                 Ok(response)
             };
-        tungstenite::accept_hdr(stream, check)
-            .map_err(|error| io::Error::new(io::ErrorKind::ConnectionRefused, error.to_string()))
+        let socket = tungstenite::accept_hdr(stream, check)
+            .map_err(|error| io::Error::new(io::ErrorKind::ConnectionRefused, error.to_string()))?;
+        let mismatch = subprotocol_mismatch.get();
+        if mismatch {
+            socket
+                .get_ref()
+                .set_read_timeout(Some(SUBPROTOCOL_MISMATCH_CLOSE_GRACE))?;
+        }
+        self.subprotocol_mismatch.set(mismatch);
+        Ok(socket)
     }
 }
 
@@ -893,6 +936,15 @@ impl Read for &WebSocketListener<'_> {
             let message = match self.with_socket(WebSocket::read)? {
                 Ok(message) => message,
                 Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
+                    return Ok(0);
+                }
+                Err(tungstenite::Error::Io(error))
+                    if self.subprotocol_mismatch.get()
+                        && matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                {
                     return Ok(0);
                 }
                 Err(tungstenite::Error::Io(error)) => return Err(error),

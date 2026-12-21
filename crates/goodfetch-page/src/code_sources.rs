@@ -1022,6 +1022,8 @@ async fn send_and_read_http<S: AsyncRead + AsyncWrite + Unpin>(
 
     let mut raw = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
+    let mut expected_total_len: Option<usize> = None;
+    let mut headers_parsed = false;
     loop {
         let n = stream
             .read(&mut chunk)
@@ -1033,6 +1035,37 @@ async fn send_and_read_http<S: AsyncRead + AsyncWrite + Unpin>(
         raw.extend_from_slice(&chunk[..n]);
         if raw.len() > MAX_HTTP_BODY_BYTES + 16_384 {
             return Err("HTTP response exceeded maximum size".to_owned());
+        }
+        if !headers_parsed && let Some(end) = find_header_end(&raw) {
+            headers_parsed = true;
+            let mut parsed_headers = [httparse::EMPTY_HEADER; 64];
+            let mut parsed_resp = httparse::Response::new(&mut parsed_headers);
+            if parsed_resp.parse(&raw[..end]).is_ok() {
+                let chunked = parsed_resp.headers.iter().any(|h| {
+                    h.name.eq_ignore_ascii_case("transfer-encoding")
+                        && std::str::from_utf8(h.value)
+                            .is_ok_and(|v| v.to_ascii_lowercase().contains("chunked"))
+                });
+                if !chunked
+                    && let Some(content_len) = parsed_resp
+                        .headers
+                        .iter()
+                        .find(|h| h.name.eq_ignore_ascii_case("content-length"))
+                        .and_then(|h| std::str::from_utf8(h.value).ok())
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                {
+                    if content_len > MAX_HTTP_BODY_BYTES {
+                        return Err("HTTP response exceeded maximum size".to_owned());
+                    }
+                    expected_total_len = end.checked_add(content_len);
+                }
+            }
+        }
+        // Stop once a non-chunked `Content-Length` body is complete so we do
+        // not issue a trailing `read()` that can hit `WSAECONNRESET` on
+        // Windows after the peer flushes and closes its socket.
+        if expected_total_len.is_some_and(|total| raw.len() >= total) {
+            break;
         }
     }
 
@@ -1048,7 +1081,8 @@ async fn send_and_read_http<S: AsyncRead + AsyncWrite + Unpin>(
             && std::str::from_utf8(h.value)
                 .is_ok_and(|v| v.to_ascii_lowercase().contains("chunked"))
     });
-    let raw_body = &raw[header_end..];
+    let body_end = expected_total_len.map_or(raw.len(), |total| total.min(raw.len()));
+    let raw_body = &raw[header_end..body_end];
     let decoded = if is_chunked {
         decode_chunked(raw_body)?
     } else {
@@ -1606,4 +1640,44 @@ fn percent_encode(input: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::send_and_read_http;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    #[test]
+    fn send_and_read_http_stops_at_content_length_without_waiting_for_eof() {
+        let rt = goodfetch_runtime::current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let (client, mut server) = tokio::io::duplex(4096);
+            let server_fut = async move {
+                let mut req = [0u8; 256];
+                let _ = server.read(&mut req).await.expect("read request");
+                let body = r#"{"code":"654321"}"#;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                server.write_all(head.as_bytes()).await.expect("write head");
+                server.write_all(body.as_bytes()).await.expect("write body");
+                server.flush().await.expect("flush");
+                // Hold the socket open without EOF to prove the client does not
+                // issue an extra read after `Content-Length` bytes arrive.
+                server
+            };
+
+            let (resp, _kept_open) = tokio::join!(
+                send_and_read_http(client, b"GET /code HTTP/1.1\r\nHost: x\r\n\r\n", None),
+                server_fut,
+            );
+            let resp = resp.expect("HTTP response");
+            assert_eq!(resp.status, 200);
+            assert_eq!(resp.body, br#"{"code":"654321"}"#);
+        });
+    }
 }

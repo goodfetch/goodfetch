@@ -89,13 +89,7 @@ impl Plugin {
             windows_broker: None,
             reduced_confinement: false,
         };
-        let status = Command::new(super::shim_probe())
-            .arg(SHIM_COMMAND)
-            .env_clear()
-            .env(LAUNCH_VARIABLE, serde_json::to_string(&launch).unwrap())
-            .stdin(Stdio::null())
-            .status()
-            .unwrap();
+        let status = shim_command(&launch).status().unwrap();
         let code = u8::try_from(status.code().unwrap()).unwrap();
         Report::of_status(code)
             .unwrap_or_else(|| panic!("the launcher started no probe: status {code}"))
@@ -125,6 +119,22 @@ impl Plugin {
             .unwrap()
             .join("elsewhere")
     }
+}
+
+/// Starts the `plugin-shim` probe with a cleared environment, forwarding host
+/// `ASAN_OPTIONS` when present so ASan-instrumented early exits keep their
+/// sanitizer flags without leaking past `execve` (which installs policy env).
+fn shim_command(launch: &Launch) -> Command {
+    let mut command = Command::new(super::shim_probe());
+    command
+        .arg(SHIM_COMMAND)
+        .env_clear()
+        .env(LAUNCH_VARIABLE, serde_json::to_string(launch).unwrap())
+        .stdin(Stdio::null());
+    if let Some(asan_options) = std::env::var_os("ASAN_OPTIONS") {
+        command.env("ASAN_OPTIONS", asan_options);
+    }
+    command
 }
 
 /// The probe reads a file `path` names, relative to its working folder or
@@ -225,13 +235,7 @@ fn probe_shim_logs_start_error_diagnostic_to_stderr_when_program_is_missing() {
         reduced_confinement: false,
     };
 
-    let output = Command::new(super::shim_probe())
-        .arg(SHIM_COMMAND)
-        .env_clear()
-        .env(LAUNCH_VARIABLE, serde_json::to_string(&launch).unwrap())
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+    let output = shim_command(&launch).output().unwrap();
 
     assert_eq!(output.status.code(), Some(252));
     assert!(

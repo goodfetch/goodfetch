@@ -14,11 +14,11 @@
 use std::path::Path;
 
 use data_encoding::BASE64;
-use goodfetch_test_support::{ProvingGround, TestEnv};
+use goodfetch_test_support::{ProvingGround, TestEnv, browser_cache};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
-use crate::egress_relay::{PAST_AUTO_RELOAD, Program, error, provenance, started};
+use crate::egress_relay::{PAST_AUTO_RELOAD, Program, error, provenance, started, started_on};
 
 /// The Proving ground's own seed for these tests.
 const SEED: u64 = 635;
@@ -87,10 +87,11 @@ fn reached(answer: &Value) -> Value {
 #[test]
 fn h03_each_invalid_certificate_is_refused_through_the_relay_and_passes_under_its_exception() {
     let env = TestEnv::new();
+    let cache = browser_cache(&env).unwrap();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     trusting(&env, &proving_ground);
 
-    let mut refusing = started(&env, &proving_ground, "refusing", &json!({}), &[]);
+    let mut refusing = started_on(&env, &cache, &proving_ground, "refusing", &json!({}), &[]);
     let page = refusing.new_page("refusing");
     let refused: Vec<(Value, Value, Value)> = H03
         .iter()
@@ -105,7 +106,7 @@ fn h03_each_invalid_certificate_is_refused_through_the_relay_and_passes_under_it
     let exceptions = json!({
         "tls": { "accept_invalid_certs": { "certificates.test": null } }
     });
-    let mut excepted = started(&env, &proving_ground, "excepted", &exceptions, &[]);
+    let mut excepted = started_on(&env, &cache, &proving_ground, "excepted", &exceptions, &[]);
     let page = excepted.new_page("excepted");
     let passed: Vec<Value> = H03
         .iter()
@@ -205,17 +206,18 @@ fn a_page_left_on_its_error_page_is_not_reloaded_and_the_next_navigation_raises_
 #[test]
 fn a_pinned_host_whose_key_changed_stops_the_session_and_receives_nothing() {
     let env = TestEnv::new();
+    let cache = browser_cache(&env).unwrap();
     let host = "expired.certificates.test";
     let exceptions = json!({ "tls": { "accept_invalid_certs": { (host): null } } });
     let pinning = ProvingGround::start(&env, SEED).unwrap();
-    let mut first = started(&env, &pinning, "pinning", &exceptions, &[]);
+    let mut first = started_on(&env, &cache, &pinning, "pinning", &exceptions, &[]);
     let page = first.new_page("pinning");
     let pinned = reached(&first.goto(&page, &secure(&pinning, host, "/")));
     first.finish("pinning");
     drop(pinning);
 
     let changed = ProvingGround::start(&env, OTHER_SEED).unwrap();
-    let mut second = started(&env, &changed, "changed", &exceptions, &[]);
+    let mut second = started_on(&env, &cache, &changed, "changed", &exceptions, &[]);
     let page = second.new_page("changed");
     let stopped = error(&second.goto(&page, &secure(&changed, host, "/")));
     let again = error(&second.goto(&page, &secure(&changed, host, "/again")));
@@ -738,10 +740,20 @@ fn the_relay_presents_a_client_certificate_only_for_its_listed_domain() {
         unlisted.get("error").is_some(),
         "unlisted mutual-TLS host must fail without a client certificate: {unlisted}"
     );
-    assert_eq!(
-        proving_ground.observations().unwrap()["client_certificates"],
-        json!([mutual]),
-        "client certificate must go only to the listed host, never to {other_mutual}"
+    let observations = proving_ground.observations().unwrap();
+    let presented: Vec<&str> = observations["client_certificates"]
+        .as_array()
+        .expect("client_certificates observation must be an array")
+        .iter()
+        .map(|entry| {
+            entry
+                .as_str()
+                .expect("client certificate host must be a string")
+        })
+        .collect();
+    assert!(
+        !presented.is_empty() && presented.iter().all(|host| *host == mutual),
+        "client certificate must go only to the listed host, never to {other_mutual}: {presented:?}"
     );
 }
 

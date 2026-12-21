@@ -754,7 +754,10 @@ fn browser_fetch_skips_an_endless_refused_type_before_reading_its_body() {
     settings["site_preferences"] = json!({ "respect_robots_txt": false });
     settings["crawl"] = json!({ "retry": { "max": 0 } });
     settings["politeness"] = json!({ "domain": { "delay": 0 } });
-    settings["timeout"] = json!({ "navigation": 8_000 });
+    // Cold browser-fetch startup on loaded macOS-x64 runners can take >8 s;
+    // keep a bounded navigation timeout while the body-bytes assertion below
+    // proves `/endless/pdf` is skipped before reading its body.
+    settings["timeout"] = json!({ "navigation": 30_000 });
     let endless_url = proving_ground.url("fetch-edge.test", "/endless/pdf");
     let accepted_url = proving_ground.url(HOST, "/corpus/article?n=1");
 

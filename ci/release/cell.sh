@@ -62,8 +62,9 @@ set -euo pipefail
 # caller-supplied `--target` / `-target` flag (e.g. `aws-lc-sys` passing
 # `--target=x86_64-unknown-linux-musl`, which Zig rejects with
 # `UnknownOperatingSystem`) before delegating to `cargo-zigbuild zig <cmd> --
-# -g -fno-sanitize=all -target "$zig_target"` (so both C/C++ builds and
-# `ci/musl/link-cc` static-PIE links work without duplicate `_start` symbols).
+# -g -fno-sanitize=all -fPIC -target "$zig_target"` (so both C/C++ builds and
+# `ci/musl/link-cc` static-PIE links, including `btls-sys`, work without
+# duplicate `_start` symbols or non-PIC relocations).
 write_zig_cc_wrapper() {
   local wrapper_path=$1 cargo_zigbuild_bin=$2 zig_bin=$3 zig_version=$4 subcommand=$5 zig_target=$6
   local omit_debug=${7:-0}
@@ -104,7 +105,7 @@ for arg in "$@"; do
       ;;
   esac
 done
-exec "$cargo_zigbuild_bin" zig "$subcommand" -- ${debug_args[@]+"${debug_args[@]}"} -fno-sanitize=all -target "$zig_target" ${args[@]+"${args[@]}"}
+exec "$cargo_zigbuild_bin" zig "$subcommand" -- ${debug_args[@]+"${debug_args[@]}"} -fno-sanitize=all -fPIC -target "$zig_target" ${args[@]+"${args[@]}"}
 EOF
   } >"$wrapper_path"
 }
@@ -204,6 +205,40 @@ if [[ "$target" == *-linux-musl ]]; then
   cell_cargo=("$root/ci/musl/cargo")
 fi
 
+prewarm_trybuild() {
+  local prewarm_dir=$1 pkg=$2 manifest_rel=$3 test_name=$4
+  local bin bin_posix bin_copy manifest_dir_native
+  bin=$(
+    "${cell_cargo[@]}" test --no-run --locked --target "$target" --profile ci-test \
+      -p "$pkg" --test it --message-format=json \
+      | jq -Rr 'fromjson? | objects | select(.reason == "compiler-artifact" and .target.name == "it" and .executable != null) | .executable' \
+      | tail -n 1 | tr -d '\r'
+  )
+  if [[ -z "$bin" ]]; then
+    echo "error: could not locate compiled test binary for $pkg (--test it)" >&2
+    return 1
+  fi
+  bin_posix=$bin
+  if command -v cygpath >/dev/null 2>&1; then
+    bin_posix=$(cygpath -u "$bin")
+  fi
+  mkdir -p "$prewarm_dir/$pkg/deps"
+  bin_copy="$prewarm_dir/$pkg/deps/$(basename "$bin_posix")"
+  cp "$bin_posix" "$bin_copy"
+  manifest_dir_native="$root/$manifest_rel"
+  if command -v cygpath >/dev/null 2>&1; then
+    manifest_dir_native=$(cygpath -w "$manifest_dir_native")
+  fi
+  local prewarm_env=(CARGO_MANIFEST_DIR="$manifest_dir_native")
+  if [[ "$target" == *-linux-musl ]]; then
+    prewarm_env+=(CARGO="$root/ci/musl/cargo")
+  fi
+  (
+    cd "$root/$manifest_rel"
+    env "${prewarm_env[@]}" "$bin_copy" --exact "$test_name"
+  )
+}
+
 build_test_archive() {
   # A musl cell builds with the static musl toolchain (ADR 0024's note of
   # 2026-11-06): nextest runs its Cargo, ci/musl/cargo, through `CARGO`,
@@ -229,22 +264,28 @@ build_test_archive() {
   if [[ "$target" == *-linux-* ]]; then
     "${cell_cargo[@]}" build --locked --profile ci-test --target "$target" -p goodfetch-mcp-fixture-server
   fi
+  "${cell_cargo[@]}" build --locked --profile ci-test --target "$target" -p goodfetch-plugin-sink-mongodb
   cargo run --quiet --locked --bin xtask -- quarantine exclude >"$exclusions"
   # Pre-warm `goodfetch-foxhound-compile-fail` and `goodfetch-collie-client`'s
   # `target/tests/trybuild` projects once before the deny without nextest's
   # 300s per-test kill, so heavy crates (`libduckdb-sys`, `ring`, `reqwest`,
   # etc.) compile once during `build` and all compile-fail tests run cleanly
   # from the warm trybuild cache under `rust` (#412).
+  # Invoke each compiled `it` binary from a fresh temporary directory with no
+  # sibling `.fingerprint` directory so `trybuild::features::find()` returns
+  # `None`, matching `cargo nextest run --archive-file --extract-to` 1-for-1
+  # (invoking via `cargo test` next to `.fingerprint` passes
+  # `--no-default-features --features ...`, causing a full cold rebuild on
+  # every OS during `rust`).
   (
-    if [[ "$target" == *-linux-musl ]]; then
-      export CARGO="$root/ci/musl/cargo"
-    fi
-    "${cell_cargo[@]}" test --locked --target "$target" --profile ci-test \
-      -p goodfetch-foxhound-compile-fail --test it -- \
-      --exact compile_fail::crawl::a_non_send_handler_and_a_misspelled_label_do_not_compile
-    "${cell_cargo[@]}" test --locked --target "$target" --profile ci-test \
-      -p goodfetch-collie-client --test it -- \
-      --exact compile_fail::ai_work::taking_an_answer_without_how_the_work_ended_does_not_compile
+    prewarm_dir=$(mktemp -d)
+    trap 'rm -rf "$prewarm_dir"' EXIT
+    prewarm_trybuild "$prewarm_dir" goodfetch-foxhound-compile-fail \
+      crates/foxhound/goodfetch-foxhound-compile-fail \
+      compile_fail::crawl::a_non_send_handler_and_a_misspelled_label_do_not_compile
+    prewarm_trybuild "$prewarm_dir" goodfetch-collie-client \
+      crates/goodfetch-collie-client \
+      compile_fail::ai_work::taking_an_answer_without_how_the_work_ended_does_not_compile
   )
   # Every test executable is now inside `tests.tar.zst`, and the top-level
   # test tools live in `target/$target/ci-test/`; drop duplicate executables
@@ -322,6 +363,7 @@ case "$part" in
     if [[ "$target" == *-linux-* ]]; then
       "${cell_cargo[@]}" build --locked --profile ci-test --target "$target" -p goodfetch-mcp-fixture-server
     fi
+    "${cell_cargo[@]}" build --locked --profile ci-test --target "$target" -p goodfetch-plugin-sink-mongodb
     cargo run --quiet --locked --bin xtask -- quarantine exclude >"$exclusions"
     ;;
   size)
@@ -479,6 +521,22 @@ case "$part" in
     # spawned product children.
     if [[ "$target" == *-apple-darwin ]]; then
       export OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES
+    fi
+    # Stage 1 prebuilds `goodfetch-plugin-sink-mongodb` into
+    # `target/$target/ci-test/`, outside `tests.tar.zst`; export
+    # `GOODFETCH_SINK_PROCESS_DIR` so extracted nextest binaries find it via
+    # `default_search_dirs()` without falling back to a cold `cargo build`
+    # under egress deny (#412).
+    if [[ -d "$root/target/$target/ci-test" ]]; then
+      sink_process_dir="$root/target/$target/ci-test"
+      case "$(uname -s)" in
+        MINGW* | MSYS* | CYGWIN*)
+          if command -v cygpath >/dev/null 2>&1; then
+            sink_process_dir=$(cygpath -w "$sink_process_dir")
+          fi
+          ;;
+      esac
+      export GOODFETCH_SINK_PROCESS_DIR="$sink_process_dir"
     fi
     extract_dir=$(mktemp -d)
     trap '[[ -n "${extract_dir:-}" ]] && rm -rf "$extract_dir"' EXIT

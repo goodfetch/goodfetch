@@ -3,8 +3,9 @@
 //! `none` (whose `LowBox` token the kernel derives directly via `CreateProcessW`
 //! with `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`, stripping privileges and
 //! lowering integrity), a Job Object with memory, CPU time, active-process and
-//! UI limits plus handle-count enforcement, and an alternate desktop
-//! (`CreateDesktopW`), isolating all Win32 `unsafe` calls in `windows::win32`.
+//! UI limits plus file-handle enforcement, and an alternate window station
+//! (`Service-0x<LUID>$`) + alternate desktop (`CreateWindowStationW` +
+//! `CreateDesktopW`), isolating all Win32 `unsafe` calls in `windows::win32`.
 //!
 //! ## Network levels on Windows
 //!
@@ -29,7 +30,6 @@
 pub mod broker;
 #[cfg(windows)]
 pub mod host;
-#[cfg(windows)]
 pub mod probe;
 #[cfg(windows)]
 mod win32;
@@ -118,8 +118,9 @@ pub enum WindowsOperation {
     NetworkInbound,
     /// Binding a TCP listening socket (`bind`).
     NetworkBind,
-    /// Opening the user's interactive `"Default"` desktop from the alternate
-    /// desktop (`OpenDesktopW`).
+    /// Attempting to reach the interactive `"WinSta0"` window station /
+    /// `"Default"` desktop from the alternate window station + alternate
+    /// desktop (`OpenWindowStationW` / `OpenDesktopW`).
     DesktopEscape,
     /// Opening the unconfined parent process with `PROCESS_TERMINATE`
     /// (`signals.outside`).
@@ -249,6 +250,54 @@ pub const fn classify_job_notification(msg_id: u32) -> Option<PluginResourceLimi
         }
         _ => None,
     }
+}
+
+/// Outcome of processing one Windows Job Object I/O Completion Port
+/// notification (draining remaining queued notifications when the job reaches
+/// zero active processes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobNotificationAction {
+    /// Continue waiting for the confined child.
+    Continue,
+    /// The job ended normally with no queued limit-exceeded notification.
+    JobEnded,
+    /// A Job Object resource limit fired; terminate the job and report it.
+    LimitExceeded(PluginResourceLimit),
+}
+
+/// Drains non-blocking Job Object notifications from `poll_nonblocking` and
+/// returns the first [`PluginResourceLimit`] observed, if any.
+#[must_use]
+pub fn drain_job_limit_notification<F>(mut poll_nonblocking: F) -> Option<PluginResourceLimit>
+where
+    F: FnMut() -> Option<u32>,
+{
+    while let Some(msg) = poll_nonblocking() {
+        if let Some(limit) = classify_job_notification(msg) {
+            return Some(limit);
+        }
+    }
+    None
+}
+
+/// Processes one Job Object notification `msg` and, when `msg` is
+/// [`JOB_MSG_ACTIVE_PROCESS_ZERO`], drains all remaining queued notifications
+/// via `poll_nonblocking` before concluding the job ended cleanly.
+#[must_use]
+pub fn handle_job_notification<F>(msg: u32, poll_nonblocking: F) -> JobNotificationAction
+where
+    F: FnMut() -> Option<u32>,
+{
+    if let Some(limit) = classify_job_notification(msg) {
+        return JobNotificationAction::LimitExceeded(limit);
+    }
+    if msg == JOB_MSG_ACTIVE_PROCESS_ZERO {
+        return match drain_job_limit_notification(poll_nonblocking) {
+            Some(limit) => JobNotificationAction::LimitExceeded(limit),
+            None => JobNotificationAction::JobEnded,
+        };
+    }
+    JobNotificationAction::Continue
 }
 
 /// Converts a manifest CPU-time limit in whole seconds into Windows Job Object
@@ -458,6 +507,14 @@ pub fn run_confined(spec: &ProcessSpec<'_>) -> Result<i32, ConfineError> {
 #[must_use]
 pub fn is_appcontainer() -> bool {
     win32::is_current_process_appcontainer()
+}
+
+/// Returns the UTF-16 name (`UOI_NAME`) of the calling process's current
+/// window station, or `None` when unavailable.
+#[cfg(windows)]
+#[must_use]
+pub fn current_window_station_name() -> Option<String> {
+    win32::current_window_station_name()
 }
 
 /// The committed Windows confinement probe table for `level` (ADR 0067,

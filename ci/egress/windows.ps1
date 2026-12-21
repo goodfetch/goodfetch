@@ -125,14 +125,32 @@ function Invoke-Deny {
     Set-Content -Path (Join-Path $files 'log-start.txt') -Value $start -Encoding ascii
     Set-Content -Path (Join-Path $files 'deny-start.txt') -Value ((Get-Date).ToUniversalTime().ToString('o')) -Encoding ascii
     try {
-        # Subcategory GUID for `Filtering Platform Connection` (locale-independent).
-        $auditOut = & auditpol.exe /set /subcategory:'{0CCE9226-69AE-11D9-BED3-505054503030}' /failure:enable 2>&1
+        # Keep at least 128 MiB of Security events so WFP block records do not
+        # wrap before end-of-job egress diagnostics run.
+        $logResizeOut = & wevtutil.exe sl Security /ms:134217728 2>&1
         if ($LASTEXITCODE -ne 0) {
-            Write-Warning "Could not enable WFP Filtering Platform Connection failure auditing (exit $LASTEXITCODE): $auditOut"
+            Write-Warning "Could not resize Security event log to 128 MiB (exit $LASTEXITCODE): $logResizeOut"
         }
     }
     catch {
-        Write-Warning "Could not enable WFP Filtering Platform Connection failure auditing: $_"
+        Write-Warning "Could not resize Security event log to 128 MiB: $_"
+    }
+    # Subcategory GUIDs (locale-independent):
+    # - {0CCE9226-...}: Filtering Platform Connection (Event 5157)
+    # - {0CCE9225-...}: Filtering Platform Packet Drop (Event 5152)
+    foreach ($subcat in @(
+        @{ Name = 'Filtering Platform Connection'; Guid = '{0CCE9226-69AE-11D9-BED3-505054503030}' },
+        @{ Name = 'Filtering Platform Packet Drop'; Guid = '{0CCE9225-69AE-11D9-BED3-505054503030}' }
+    )) {
+        try {
+            $auditOut = & auditpol.exe /set "/subcategory:$($subcat.Guid)" /failure:enable 2>&1
+            if ($LASTEXITCODE -ne 0) {
+                Write-Warning "Could not enable WFP $($subcat.Name) failure auditing (exit $LASTEXITCODE): $auditOut"
+            }
+        }
+        catch {
+            Write-Warning "Could not enable WFP $($subcat.Name) failure auditing: $_"
+        }
     }
 
     foreach ($program in $programs) {
@@ -181,10 +199,30 @@ function Write-BlockedProcessDiagnostics {
     if (-not (Test-Path -LiteralPath $startFile)) { return }
     try {
         $since = [DateTime]::Parse((Get-Content -LiteralPath $startFile -Raw).Trim()).ToLocalTime()
-        $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 5157; StartTime = $since } -Oldest -ErrorAction SilentlyContinue)
-        if ($events.Count -eq 0) { return }
+        $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = @(5157, 5152); StartTime = $since } -Oldest -ErrorAction SilentlyContinue)
+        if ($events.Count -eq 0) {
+            $logInfo = Get-WinEvent -ListLog Security -ErrorAction SilentlyContinue
+            $oldest = Get-WinEvent -LogName Security -Oldest -MaxEvents 1 -ErrorAction SilentlyContinue
+            $recordCount = if ($null -ne $logInfo) { $logInfo.RecordCount } else { 'unknown' }
+            $maxBytes = if ($null -ne $logInfo) { $logInfo.MaximumSizeInBytes } else { 'unknown' }
+            $oldestTs = if ($null -ne $oldest -and $null -ne $oldest.TimeCreated) { $oldest.TimeCreated.ToUniversalTime().ToString('o') } else { 'unknown' }
+            $auditParts = foreach ($guid in @(
+                '{0CCE9226-69AE-11D9-BED3-505054503030}',
+                '{0CCE9225-69AE-11D9-BED3-505054503030}'
+            )) {
+                try {
+                    (& auditpol.exe /get "/subcategory:$guid" 2>&1) -join ' '
+                }
+                catch {
+                    "auditpol($guid) failed: $_"
+                }
+            }
+            $auditState = $auditParts -join ' | '
+            Write-Warning "Windows WFP blocked-connection diagnostics: 0 Security Events (5157/5152) since $($since.ToUniversalTime().ToString('o')) (Security log records=$recordCount, maxBytes=$maxBytes, oldest=$oldestTs; auditpol: $auditState)"
+            return
+        }
         $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-        Write-Warning "Windows WFP blocked-connection diagnostics (Security Event 5157, $($events.Count) events):"
+        Write-Warning "Windows WFP blocked-connection diagnostics (Security Events 5157/5152, $($events.Count) events):"
         foreach ($ev in $events) {
             $xml = [xml]$ev.ToXml()
             $eventData = $xml.SelectSingleNode('//*[local-name()="EventData"]')
@@ -194,12 +232,12 @@ function Write-BlockedProcessDiagnostics {
                 $name = $item.GetAttribute('Name')
                 if ($name) { $data[$name] = $item.InnerText }
             }
-            if ($data['Direction'] -eq '%%14592') { continue }
-            $app = $data['Application']
-            $dest = $data['DestAddress']
-            $port = $data['DestPort']
-            $proto = $data['Protocol']
-            $key = "$app -> proto=$proto ${dest}:${port}"
+            if ($data.ContainsKey('Direction') -and $data['Direction'] -eq '%%14592') { continue }
+            $app = if ($data.ContainsKey('Application') -and $data['Application']) { $data['Application'] } else { '<unknown>' }
+            $dest = if ($data.ContainsKey('DestAddress')) { $data['DestAddress'] } else { '<unknown>' }
+            $port = if ($data.ContainsKey('DestPort')) { $data['DestPort'] } else { '?' }
+            $proto = if ($data.ContainsKey('Protocol')) { $data['Protocol'] } else { '?' }
+            $key = "id=$($ev.Id) $app -> proto=$proto ${dest}:${port}"
             if ($seen.Add($key)) {
                 $ts = if ($null -ne $ev.TimeCreated) { $ev.TimeCreated.ToUniversalTime().ToString('o') } else { 'unknown' }
                 Write-Warning "  wfp-block: [$ts] $key"
@@ -207,7 +245,7 @@ function Write-BlockedProcessDiagnostics {
         }
     }
     catch {
-        Write-Warning "Could not read WFP Security Event 5157 diagnostics: $_"
+        Write-Warning "Could not read WFP Security Event 5157/5152 diagnostics: $_"
     }
 }
 

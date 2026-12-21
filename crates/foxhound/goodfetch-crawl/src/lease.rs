@@ -534,6 +534,40 @@ impl WorkItemLease {
         });
     }
 
+    /// Keeps the lease renewed while `work` runs before the handler is sent
+    /// (for example launching a browser Session or serving the attempt's
+    /// document, each bounded by its own engine timeout such as
+    /// `timeout.launch` or `timeout.navigation` rather than
+    /// `timeout.handler`), while still ending immediately if the lease is
+    /// explicitly released (run stop/abort/drain).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops renewing the lease and drops `work`.
+    pub(crate) async fn held_while<F, T>(&self, work: F) -> Result<T, LeaseEnded>
+    where
+        F: Future<Output = T>,
+    {
+        self.check()?;
+        let length = self.0.length;
+        self.renew(length);
+        tokio::pin!(work);
+        let ended = self.ended();
+        tokio::pin!(ended);
+        let interval = (length / RENEWALS_PER_LENGTH).max(Duration::from_millis(1));
+        loop {
+            tokio::select! {
+                biased;
+                output = &mut work => {
+                    self.renew(length);
+                    return Ok(output);
+                }
+                ended = &mut ended => return Err(ended),
+                () = self.0.leases.clock.sleep(interval) => self.renew(length),
+            }
+        }
+    }
+
     /// Keeps the handler call `id`, sent under it, as the call enclosing
     /// the calls its handler makes from now on (ADR 0080). Renews the lease
     /// first so time spent on engine work before the handler call (fetching

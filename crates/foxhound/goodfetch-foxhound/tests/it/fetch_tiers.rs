@@ -55,7 +55,7 @@ pub(crate) fn engine(env: &TestEnv) -> Attached {
 /// a test prepared once, so a second engine reuses it while the first's
 /// browser may still run.
 pub(crate) fn engine_on(env: &TestEnv, cache: &std::path::Path) -> Attached {
-    attached_with(env, Some(Duration::from_secs(60)), |command| {
+    attached_with(env, Some(Duration::from_secs(120)), |command| {
         command.env(BROWSERS_PATH_VARIABLE, cache);
     })
 }

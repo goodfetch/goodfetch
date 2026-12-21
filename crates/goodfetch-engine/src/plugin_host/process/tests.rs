@@ -1,12 +1,15 @@
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::os::unix::process::ExitStatusExt as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 
-use goodfetch_confinement::launch::LaunchError;
-use goodfetch_protocol::plugin::PluginResourceLimit;
+use goodfetch_confinement::launch::{LAUNCH_VARIABLE, Launch, LaunchError};
+use goodfetch_confinement::policy::Policy;
+use goodfetch_protocol::plugin::{Limits, NetworkLevel, PluginResourceLimit};
 use rstest::rstest;
 
-use super::Ended;
+use super::{Ended, shim_command_with};
 
 /// The wait status of a process that exited with `code`.
 fn exited(code: i32) -> ExitStatus {
@@ -51,4 +54,61 @@ fn exited(code: i32) -> ExitStatus {
 #[case::a_signal_killed_it(ExitStatus::from_raw(9), Ended::Exited(None))]
 fn an_instance_that_ended_says_why(#[case] status: ExitStatus, #[case] expected: Ended) {
     assert_eq!(Ended::of(status), expected);
+}
+
+fn sample_launch() -> Launch {
+    Launch {
+        policy: Policy {
+            network_level: NetworkLevel::None,
+            reads: Vec::new(),
+            writes: Vec::new(),
+            executables: Vec::new(),
+            env: BTreeMap::new(),
+            limits: Limits::default(),
+        },
+        program: PathBuf::from("/usr/bin/true"),
+        args: Vec::new(),
+        folder: PathBuf::from("/tmp/goodfetch-plugin-test"),
+        proxy_relay: None,
+        proxy_loopback: None,
+        windows_broker: None,
+        reduced_confinement: false,
+    }
+}
+
+#[test]
+fn shim_command_preserves_asan_options_across_env_clear() {
+    let launch = sample_launch();
+    let command = shim_command_with(
+        Path::new("/usr/bin/goodfetch"),
+        &launch,
+        &[("GOODFETCH_TEST".to_owned(), "1".to_owned())],
+        Some(OsStr::new("detect_leaks=0:halt_on_error=0")),
+    )
+    .unwrap();
+    let envs: BTreeMap<_, _> = command
+        .as_std()
+        .get_envs()
+        .filter_map(|(k, v)| Some((k.to_os_string(), v?.to_os_string())))
+        .collect();
+    assert_eq!(
+        envs.get(OsStr::new("ASAN_OPTIONS"))
+            .map(std::ffi::OsString::as_os_str),
+        Some(OsStr::new("detect_leaks=0:halt_on_error=0"))
+    );
+    assert_eq!(
+        envs.get(OsStr::new("GOODFETCH_TEST"))
+            .map(std::ffi::OsString::as_os_str),
+        Some(OsStr::new("1"))
+    );
+    assert!(envs.contains_key(OsStr::new(LAUNCH_VARIABLE)));
+
+    let without_asan =
+        shim_command_with(Path::new("/usr/bin/goodfetch"), &launch, &[], None).unwrap();
+    let envs_without: BTreeMap<_, _> = without_asan
+        .as_std()
+        .get_envs()
+        .filter_map(|(k, v)| Some((k.to_os_string(), v?.to_os_string())))
+        .collect();
+    assert!(!envs_without.contains_key(OsStr::new("ASAN_OPTIONS")));
 }

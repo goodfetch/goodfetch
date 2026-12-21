@@ -20,6 +20,25 @@ use tungstenite::Message;
 
 use super::{CdpPipeHook, CertifiedFakeCdp, RecordedCdpCommand, WsTextOutcome};
 
+/// Generous timeout for the initial WebSocket HTTP Upgrade handshake so loaded
+/// runners (such as `macos-x64`) do not abort the upgrade and RST the TCP
+/// stream when a client takes more than 50 ms between `connect()` and sending
+/// the Upgrade request.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Short read timeout applied after `tungstenite::accept` succeeds so
+/// `serve_ws_client` wakes promptly to observe the server's `stop` flag.
+const READ_POLL_TIMEOUT: Duration = Duration::from_millis(50);
+
+fn accept_ws(stream: std::net::TcpStream) -> Option<tungstenite::WebSocket<std::net::TcpStream>> {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+    let ws = tungstenite::accept(stream).ok()?;
+    let _ = ws.get_ref().set_read_timeout(Some(READ_POLL_TIMEOUT));
+    Some(ws)
+}
+
 /// Running loopback WebSocket server for [`CertifiedFakeCdp`], matching the
 /// transport surface of `chrome_for_testing_debugged`.
 pub struct CertifiedFakeCdpWs {
@@ -119,11 +138,7 @@ impl CertifiedFakeCdpWs {
                             if let Ok(child) = thread::Builder::new()
                                 .name(format!("certified-fake-cdp-conn-{idx}"))
                                 .spawn(move || {
-                                    let _ = stream.set_nonblocking(false);
-                                    let _ = stream.set_nodelay(true);
-                                    let _ =
-                                        stream.set_read_timeout(Some(Duration::from_millis(50)));
-                                    if let Ok(mut ws) = tungstenite::accept(stream) {
+                                    if let Some(mut ws) = accept_ws(stream) {
                                         let mut cdp = cdp;
                                         let mut hook = hook;
                                         serve_ws_client(
@@ -209,10 +224,7 @@ fn serve_ws_single(
         match listener.accept() {
             Ok((stream, _)) => {
                 connections.fetch_add(1, Ordering::SeqCst);
-                let _ = stream.set_nonblocking(false);
-                let _ = stream.set_nodelay(true);
-                let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
-                if let Ok(mut ws) = tungstenite::accept(stream)
+                if let Some(mut ws) = accept_ws(stream)
                     && let Ok(mut guard) = state.lock()
                 {
                     let (cdp, hook) = &mut *guard;
@@ -284,4 +296,69 @@ fn serve_ws_client(
         }
     }
     let _ = ws.close(None);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpStream;
+    use std::time::{Duration, Instant};
+
+    use serde_json::{Value, json};
+    use tungstenite::Message;
+
+    use super::{CertifiedFakeCdp, CertifiedFakeCdpWs};
+
+    fn assert_delayed_handshake_succeeds(server: CertifiedFakeCdpWs) {
+        let url = server.url().to_owned();
+        let addr = url
+            .strip_prefix("ws://")
+            .and_then(|rest| rest.split('/').next())
+            .expect("ws://host:port/...");
+        let stream = TcpStream::connect(addr).expect("connect to fake CDP listener");
+        // Exceed the post-handshake 50ms read poll timeout before sending the
+        // HTTP Upgrade request, reproducing loaded macOS-x64 scheduling delay.
+        std::thread::sleep(Duration::from_millis(120));
+        let (mut ws, _) = tungstenite::client(url.as_str(), stream)
+            .expect("WebSocket handshake must not time out during slow upgrade");
+
+        ws.send(Message::Text(
+            json!({ "id": 1, "method": "Browser.getVersion" })
+                .to_string()
+                .into(),
+        ))
+        .expect("send Browser.getVersion");
+        let reply = ws.read().expect("read Browser.getVersion reply");
+        let Message::Text(text) = reply else {
+            panic!("expected text reply, got {reply:?}");
+        };
+        let value: Value = serde_json::from_str(text.as_str()).expect("valid JSON");
+        assert!(
+            value["result"]["product"].is_string(),
+            "expected Browser.getVersion product, got {value}"
+        );
+
+        // Server shutdown must still complete promptly while a client stays idle,
+        // proving the 50ms post-handshake read timeout was applied after accept().
+        let shutdown_started = Instant::now();
+        server.shutdown();
+        assert!(
+            shutdown_started.elapsed() < Duration::from_secs(2),
+            "shutdown took too long: {:?}",
+            shutdown_started.elapsed()
+        );
+        drop(ws);
+    }
+
+    #[test]
+    fn start_tolerates_slow_handshake_and_shuts_down_promptly() {
+        let server = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new()).expect("start ws");
+        assert_delayed_handshake_succeeds(server);
+    }
+
+    #[test]
+    fn start_factory_tolerates_slow_handshake_and_shuts_down_promptly() {
+        let server = CertifiedFakeCdpWs::start_factory(|_| (CertifiedFakeCdp::new(), None))
+            .expect("start factory ws");
+        assert_delayed_handshake_succeeds(server);
+    }
 }

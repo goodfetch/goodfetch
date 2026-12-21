@@ -381,13 +381,13 @@ fn superseding_a_gestures_uncommitted_navigation_returns_navigation_interrupted_
 fn gesture_navigation_timeout_reports_non_retryable_observed_and_same_doc_ends_cleanly() {
     let gate = RecordingGate::new();
     let mut settings = Map::new();
-    // `timeout.navigation` (3500 ms) exceeds `timeout.action + SLICE` (1300 ms)
+    // `timeout.navigation` (4500 ms) exceeds `timeout.action + SLICE` (3000 ms)
     // and stays well below `/catalog/2`'s 8 s server delay so only a settlement
     // running outside the action deadline can report `waited_for: navigation`
     // under `timeout.navigation`.
     settings.insert(
         "timeout".to_owned(),
-        json!({ "action": 300, "navigation": 3_500 }),
+        json!({ "action": 2_000, "navigation": 4_500 }),
     );
     with_handler_page(&gate, settings, async |program| {
         let start_url = program.proving_ground.url(SLOW, "/catalog/1");

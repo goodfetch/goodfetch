@@ -703,6 +703,17 @@ fn cdp_session_on_streams_events_and_effect_window_marks_mid_session_effect_unce
                 .write_all(format!("{credit}\n").as_bytes())
                 .await
                 .unwrap();
+            rpc.writer.flush().await.unwrap();
+
+            // Synchronize with a round-trip RPC so the engine has accepted
+            // `cdp_session.on` and subscribed to CDP events before triggering
+            // navigation (avoiding a `cdp_session.on` / `cdp_session.send` race).
+            let synced = rpc.call("run.progress", json!({ "run_id": RUN })).await;
+            assert!(
+                synced.get("result").is_some(),
+                "run.progress sync failed: {synced}"
+            );
+            tokio::task::yield_now().await;
 
             // Trigger a real navigation in Chromium via `Page.navigate`.
             let trigger_id = rpc.next_id;
@@ -722,22 +733,35 @@ fn cdp_session_on_streams_events_and_effect_window_marks_mid_session_effect_unce
                 .write_all(format!("{trigger}\n").as_bytes())
                 .await
                 .unwrap();
+            rpc.writer.flush().await.unwrap();
 
             let mut saw_event = false;
             let mut saw_trigger_reply = false;
             let mut buf = String::new();
             let deadline = Instant::now() + Duration::from_secs(15);
             while !(saw_event && saw_trigger_reply) {
-                assert!(
-                    Instant::now() < deadline,
-                    "timed out waiting for real Page.frameNavigated event"
-                );
                 buf.clear();
-                let n = rpc.reader.read_line(&mut buf).await.unwrap();
+                let n = tokio::time::timeout_at(
+                    deadline.into(),
+                    rpc.reader.read_line(&mut buf),
+                )
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "timed out waiting for real Page.frameNavigated event (saw_event={saw_event}, saw_trigger_reply={saw_trigger_reply})"
+                    )
+                })
+                .unwrap();
                 assert!(n > 0, "connection closed before cdp_session.event arrived");
                 let msg: Value = serde_json::from_str(&buf).unwrap();
                 if msg.get("id").and_then(Value::as_u64) == Some(trigger_id) {
+                    assert!(
+                        msg.get("error").is_none(),
+                        "cdp_session.send(Page.navigate) failed: {msg}"
+                    );
                     saw_trigger_reply = true;
+                } else if msg.get("id").and_then(Value::as_u64) == Some(sub_id) {
+                    panic!("cdp_session.on ended before Page.frameNavigated arrived: {msg}");
                 } else if msg.get("method").and_then(Value::as_str) == Some("$/events")
                     && let Some(batch) = msg["params"]["events"].as_array()
                 {

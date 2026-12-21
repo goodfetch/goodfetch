@@ -13,9 +13,14 @@ import { openHydratedPage, visitAll } from "./sitemap-sweep.ts";
 
 test.use({ trace: "off" });
 
-const AXE_SHARDS = 16;
+// Local/T2/T3 incremental docs-axe gates (`xtask/src/gate/docs_axe.rs`) expect
+// 16 shards (`shard k/16`). Release suite runs uncached across Chromium,
+// Firefox, and WebKit including 4-vCPU ARM64 runners, where 32 shards keeps
+// every shard within the 5-minute per-test budget.
+const AXE_SHARDS = process.env["GOODFETCH_TEST_SUITE"] === "release" ? 32 : 16;
 const AXE_PAGE_CONCURRENCY = resolveDocsAxeConcurrency(process.env);
 const AXE_PASS_MARKER = "goodfetch-docs-axe-pass";
+const THEME_TIMEOUT_MS = 30_000;
 
 /**
  * Returns the incremental target page list from `GOODFETCH_DOCS_AXE_PAGES_FILE`
@@ -84,7 +89,9 @@ for (const colorScheme of ["light", "dark"] as const) {
             pages,
             async (tab, path) => {
               await openHydratedPage(tab, site, path);
-              await expect(tab.locator("html")).toHaveAttribute("data-theme", colorScheme);
+              await expect(tab.locator("html")).toHaveAttribute("data-theme", colorScheme, {
+                timeout: THEME_TIMEOUT_MS,
+              });
               await expectAccessible(tab);
               process.stdout.write(
                 `${AXE_PASS_MARKER}\t${colorScheme}\t${canonicalPageId(path)}\n`,

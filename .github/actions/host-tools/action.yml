@@ -246,10 +246,25 @@ runs:
     - name: Install Valkey, zstd and OpenSSL 3 on macOS
       if: runner.os == 'macOS'
       shell: bash
-      run: | # zizmor: ignore[github-env] only standard Homebrew bin directories are written
-        HOMEBREW_NO_AUTO_UPDATE=1 brew install valkey
-        if ! PATH="/opt/homebrew/bin:/usr/local/bin:$PATH" command -v zstd >/dev/null 2>&1; then
-          HOMEBREW_NO_AUTO_UPDATE=1 brew install zstd
+      run: | # zizmor: ignore[github-env] only per-formula Homebrew bin directories are written
+        if ! brew list --versions valkey >/dev/null 2>&1; then
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install valkey
+        fi
+        valkey_bin="$(brew --prefix valkey)/bin"
+        if [[ ! -x "$valkey_bin/valkey-server" ]]; then
+          echo "error: Homebrew valkey installed but $valkey_bin/valkey-server is missing" >&2
+          exit 1
+        fi
+        zstd_bin=""
+        if ! command -v zstd >/dev/null 2>&1; then
+          if ! brew list --versions zstd >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install zstd
+          fi
+          zstd_bin="$(brew --prefix zstd)/bin"
+          if [[ ! -x "$zstd_bin/zstd" ]]; then
+            echo "error: Homebrew zstd installed but $zstd_bin/zstd is missing" >&2
+            exit 1
+          fi
         fi
         if ! brew list --versions openssl@3 >/dev/null 2>&1; then
           HOMEBREW_NO_AUTO_UPDATE=1 brew install openssl@3
@@ -259,15 +274,19 @@ runs:
           echo "error: Homebrew openssl@3 installed but $openssl_bin/openssl is missing" >&2
           exit 1
         fi
-        # Write `$openssl_bin` last so GitHub Actions prepends it ahead of
-        # `/opt/homebrew/bin`, `/usr/local/bin`, and stock `/usr/bin/openssl`.
-        for dir in /usr/local/bin /opt/homebrew/bin "$openssl_bin"; do
-          if [[ -d "$dir" ]]; then
+        # Write only per-formula Homebrew bin directories (never `/usr/local/bin`
+        # or `/opt/homebrew/bin`, which carry Homebrew's Rust and shadow rustup's
+        # pinned toolchain), with `$openssl_bin` last so GitHub Actions prepends
+        # it ahead of stock `/usr/bin/openssl`.
+        verify_path="$PATH"
+        for dir in "$valkey_bin" "$zstd_bin" "$openssl_bin"; do
+          if [[ -n "$dir" && -d "$dir" ]]; then
             echo "$dir" >>"$GITHUB_PATH"
+            verify_path="$dir:$verify_path"
           fi
         done
-        PATH="$openssl_bin:/opt/homebrew/bin:/usr/local/bin:$PATH" command -v valkey-server
-        PATH="$openssl_bin:/opt/homebrew/bin:/usr/local/bin:$PATH" command -v zstd
+        PATH="$verify_path" command -v valkey-server
+        PATH="$verify_path" command -v zstd
         openssl_ver="$("$openssl_bin/openssl" version)"
         echo "$openssl_ver"
         if [[ "$openssl_ver" != OpenSSL\ 3.* ]]; then

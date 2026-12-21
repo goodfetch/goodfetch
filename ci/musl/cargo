@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Cargo for the static musl build (ADR 0024's note of 2026-11-06): a `build`,
-# `check` or `test` runs through cargo-zigbuild, so Zig compiles the C and C++ code
+# `check`, `test` or `install` runs through cargo-zigbuild, so Zig compiles the
+# C and C++ code
 # (DuckDB, BoringSSL) against musl and links the executable, at the versions
 # ci/musl/toolchain.sh pins; any other command is Cargo's own. The musl
 # target's linker is ci/musl/link-cc, which links each executable as a
@@ -26,24 +27,54 @@ here=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=ci/musl/toolchain.sh
 source "$here/toolchain.sh"
 
+# Validates that a candidate Cargo binary is an executable file and not this
+# wrapper itself (preventing self-exec recursion).
+is_real_cargo() {
+  [[ -n "${1:-}" && -f "$1" && -x "$1" && ! "$1" -ef "$here/cargo" ]]
+}
+
 # Pin the active workspace toolchain via `RUSTUP_TOOLCHAIN` (mirroring what the
 # `rustup` `cargo` proxy exports) so direct invocations via `cargo-nextest` /
 # `cargo-zigbuild` / `GOODFETCH_REAL_CARGO` do not let a registry crate's own
 # `rust-toolchain.toml` (e.g. `sharded-slab-0.1.7`) override `rustc` to a
-# channel lacking the musl `rust-std` target (`E0463`).
-if [[ -z "${RUSTUP_TOOLCHAIN:-}" ]] && command -v rustup >/dev/null 2>&1; then
-  active_toolchain=$(cd "$here/../.." && rustup show active-toolchain 2>/dev/null) || active_toolchain=""
-  active_toolchain=${active_toolchain%%$'\n'*}
-  active_toolchain=${active_toolchain%%[[:space:]]*}
-  if [[ -n "$active_toolchain" ]]; then
-    export RUSTUP_TOOLCHAIN="$active_toolchain"
+# channel lacking the musl `rust-std` target (`E0463`). Only trust `rustup`
+# when `rustup which cargo` resolves to a real Cargo executable, so test stubs
+# or foreign shims never poison `RUSTUP_TOOLCHAIN` or `real_cargo`.
+rustup_cargo=""
+if command -v rustup >/dev/null 2>&1; then
+  rustup_cargo=$(cd "$here/../.." && rustup which cargo 2>/dev/null) || rustup_cargo=""
+  if is_real_cargo "$rustup_cargo"; then
+    if [[ -z "${RUSTUP_TOOLCHAIN:-}" ]]; then
+      active_toolchain=$(cd "$here/../.." && rustup show active-toolchain 2>/dev/null) || active_toolchain=""
+      active_toolchain=${active_toolchain%%$'\n'*}
+      active_toolchain=${active_toolchain%%[[:space:]]*}
+      if [[ -n "$active_toolchain" ]]; then
+        export RUSTUP_TOOLCHAIN="$active_toolchain"
+      fi
+    fi
+  else
+    rustup_cargo=""
   fi
 fi
 
 # The real Cargo executable this wrapper stands in for: prefer an explicit
-# `GOODFETCH_REAL_CARGO`, then `rustup which cargo` or `command -v cargo`,
-# falling back to bare `cargo` under stripped-PATH test harnesses.
-real_cargo="${GOODFETCH_REAL_CARGO:-$(rustup which cargo 2>/dev/null || command -v cargo 2>/dev/null || printf 'cargo')}"
+# `GOODFETCH_REAL_CARGO`, then validated `rustup which cargo`, `command -v cargo`,
+# `$CARGO_HOME/bin/cargo`, `$HOME/.cargo/bin/cargo`, falling back to bare
+# `cargo` under stripped-PATH test harnesses.
+path_cargo=$(command -v cargo 2>/dev/null) || path_cargo=""
+real_cargo=""
+for candidate in \
+  "${GOODFETCH_REAL_CARGO:-}" \
+  "$rustup_cargo" \
+  "$path_cargo" \
+  "${CARGO_HOME:+$CARGO_HOME/bin/cargo}" \
+  "${HOME:+$HOME/.cargo/bin/cargo}"; do
+  if is_real_cargo "$candidate"; then
+    real_cargo=$candidate
+    break
+  fi
+done
+: "${real_cargo:=cargo}"
 export CARGO="$real_cargo"
 
 # Adds rustc flags to the caller's, in the variable Cargo reads them from.
@@ -154,7 +185,7 @@ while [[ $# -gt 0 && "$1" == -* ]]; do
   shift
 done
 case "${1:-}" in
-  build | check | test)
+  build | check | test | install)
     if [[ ! -x "$musl_toolchain/bin/cargo-zigbuild" || ! -x "$musl_toolchain/zig/zig" ]]; then
       echo "error: the musl toolchain of ci/musl/toolchain.sh is not installed in $musl_toolchain: run \`just musl-toolchain\`" >&2
       exit 2

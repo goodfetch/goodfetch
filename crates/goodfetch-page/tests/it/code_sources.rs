@@ -121,6 +121,14 @@ impl Harness {
         if let Some(pg) = &self.proving_ground {
             settings = proving_ground_settings(pg, settings);
         }
+        let timeout = settings
+            .entry("timeout".to_owned())
+            .or_insert_with(|| json!({}));
+        if let Some(timeout) = timeout.as_object_mut() {
+            timeout
+                .entry("launch".to_owned())
+                .or_insert_with(|| json!(60_000));
+        }
         settings
     }
 
@@ -979,6 +987,11 @@ fn out_of_window_or_wrong_sender_raises_human_pause_or_secret_unavailable() {
                 let prog = h
                     .call("run.progress", json!({ "run_id": RUN }))
                     .await;
+                if let Some(early_reply) = h.ahead.remove(&fill_id) {
+                    panic!(
+                        "locator.fill finished early before code_source Human pause activated: {early_reply}"
+                    );
+                }
                 if let Some(pauses) = prog.pointer("/result/pauses").and_then(Value::as_array)
                     && !pauses.is_empty()
                 {

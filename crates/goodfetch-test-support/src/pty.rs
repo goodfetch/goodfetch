@@ -332,6 +332,26 @@ pub(crate) fn hresult_error(call: &str, hr: i32) -> io::Error {
     }
 }
 
+/// Formats a Windows `ConPTY` timeout reason with a bounded tail of the
+/// stripped terminal output buffered so far.
+#[cfg(any(windows, test))]
+pub(crate) fn conpty_timeout_message(timeout: Duration, buffered: &[u8]) -> String {
+    const MAX_TAIL_BYTES: usize = 2048;
+
+    let stripped = ESCAPE_SEQUENCE.replace_all(buffered, &b""[..]);
+    let text = String::from_utf8_lossy(&stripped).replace("\r\n", "\n");
+    if text.is_empty() {
+        return format!("timed out after {timeout:?} (no buffered output)");
+    }
+    let start = if text.len() > MAX_TAIL_BYTES {
+        text.ceil_char_boundary(text.len() - MAX_TAIL_BYTES)
+    } else {
+        0
+    };
+    let tail = text.get(start..).unwrap_or("");
+    format!("timed out after {timeout:?}; buffered output: {tail:?}")
+}
+
 /// What a run on a pseudo-terminal showed: one transcript, since stdout
 /// and stderr share the terminal, and the exit code.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -455,5 +475,22 @@ mod tests {
             other.to_string(),
             "CreatePseudoConsole failed with HRESULT 0x8000FFFF"
         );
+    }
+
+    #[test]
+    fn conpty_timeout_message_strips_escapes_and_bounds_multibyte_output() {
+        let timeout = Duration::from_secs(60);
+        assert_eq!(
+            conpty_timeout_message(timeout, b""),
+            "timed out after 60s (no buffered output)"
+        );
+        assert_eq!(
+            conpty_timeout_message(timeout, b"\x1b[1mThe pin was kept.\x1b[0m\r\n"),
+            "timed out after 60s; buffered output: \"The pin was kept.\\n\""
+        );
+        let huge = "é".repeat(1500);
+        let message = conpty_timeout_message(timeout, huge.as_bytes());
+        assert!(message.starts_with("timed out after 60s; buffered output: "));
+        assert!(message.len() < 3000, "{message}");
     }
 }

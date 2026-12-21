@@ -2340,6 +2340,22 @@ struct Heard {
 pub(crate) struct Wire(pub(crate) Box<WebSocketStream<TcpStream>>);
 
 impl Wire {
+    /// Completes the WebSocket upgrade on an already-accepted TCP `stream`.
+    ///
+    /// Keeping `listener.accept()` separate from the handshake lets `select!`
+    /// loops cancel only the cancellation-safe accept future while running the
+    /// WebSocket upgrade inside each per-browser task, preventing dropped
+    /// connections (`ECONNRESET` / `os error 54`) when another browser ends
+    /// mid-handshake.
+    pub(crate) async fn handshake(stream: TcpStream) -> Option<Self> {
+        // Disable Nagle's algorithm (matching Chromium's DevTools socket) so
+        // back-to-back pipelined CDP replies are never held behind Linux's
+        // delayed-ACK timer.
+        let _ = stream.set_nodelay(true);
+        let socket = tokio_tungstenite::accept_async(stream).await.ok()?;
+        Some(Self(Box::new(socket)))
+    }
+
     /// Accepts one incoming WebSocket connection on `listener`.
     #[cfg_attr(
         not(test),
@@ -2350,12 +2366,7 @@ impl Wire {
     )]
     pub(crate) async fn accept(listener: &TcpListener) -> Option<Self> {
         let (stream, _) = listener.accept().await.ok()?;
-        // Disable Nagle's algorithm (matching Chromium's DevTools socket) so
-        // back-to-back pipelined CDP replies are never held behind Linux's
-        // delayed-ACK timer.
-        let _ = stream.set_nodelay(true);
-        let socket = tokio_tungstenite::accept_async(stream).await.ok()?;
-        Some(Self(Box::new(socket)))
+        Self::handshake(stream).await
     }
 
     /// The engine's next message; `None` once it closed its end.
@@ -5115,10 +5126,10 @@ async fn browser_end(listener: TcpListener, heard: Heard, plant: Option<Plant>, 
         .accept()
         .await
         .expect("invariant: the engine connects");
-    let socket = tokio_tungstenite::accept_async(stream)
+    let wire = Wire::handshake(stream)
         .await
         .expect("invariant: the engine speaks WebSocket");
-    browser(Wire(Box::new(socket)), heard, plant, armed).await;
+    browser(wire, heard, plant, armed).await;
 }
 
 /// Accepts every loopback WebSocket connection the browser pool launches and
@@ -5139,15 +5150,14 @@ async fn pool_ends(
                     if let Some(count) = &accepted {
                         count.fetch_add(1, Ordering::SeqCst);
                     }
-                    let socket = tokio_tungstenite::accept_async(stream)
-                        .await
-                        .expect("invariant: the engine speaks WebSocket");
-                    browsers.push(browser(
-                        Wire(Box::new(socket)),
-                        heard.clone(),
-                        plant.clone(),
-                        armed,
-                    ));
+                    let heard = heard.clone();
+                    let plant = plant.clone();
+                    browsers.push(async move {
+                        let wire = Wire::handshake(stream)
+                            .await
+                            .expect("invariant: the engine speaks WebSocket");
+                        browser(wire, heard, plant, armed).await;
+                    });
                 }
                 Err(_) => break,
             },

@@ -9,6 +9,7 @@
 )]
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -39,7 +40,7 @@ use crate::partition_handoff::{
     setup_two_member_group, start_two_partition_crawl, wait_for_group_members,
     wait_for_replicated_user_setting,
 };
-use crate::seeds::{Came, STREAM, next_for_stream, seed, send_seeds, start_keep_alive_with};
+use crate::seeds::{Came, STREAM, next_for_stream, send_seed_batch, start_keep_alive_with};
 use crate::site::Site;
 use crate::{attached, on_the_daemon};
 
@@ -1093,6 +1094,9 @@ fn a_million_seeds_stream_through_add_seeds_with_the_engines_memory_bounded_by_i
         "jsonrpc": "2.0", "id": STREAM, "method": "run.add_seeds",
         "params": { "run_id": "million" },
     }));
+    let prefixes: Vec<String> = (0..64)
+        .map(|aisle| site.url("many.test", &format!("/{aisle}/")))
+        .collect();
     let mut credits = 0;
     let mut next = 1;
     let mut answered = 0;
@@ -1101,12 +1105,22 @@ fn a_million_seeds_stream_through_add_seeds_with_the_engines_memory_bounded_by_i
     let mut highest: Option<u64> = None;
     while answered < count {
         if credits > 0 && next <= count {
-            let batch: Vec<Value> = (next..(next + credits).min(count + 1))
-                .map(|n| seed(&site.url("many.test", &format!("/{}/{n}", n % 64))))
-                .collect();
-            next += batch.len() as u64;
-            credits -= batch.len() as u64;
-            send_seeds(&mut engine, &batch, next > count);
+            let batch_end = (next + credits).min(count + 1);
+            let batch_len = usize::try_from(batch_end - next).unwrap();
+            let mut batch = Vec::with_capacity(batch_len);
+            for n in next..batch_end {
+                let prefix = &prefixes[usize::try_from(n % 64).unwrap()];
+                let mut url = String::with_capacity(prefix.len() + 10);
+                url.push_str(prefix);
+                let _ = write!(url, "{n}");
+                let mut entry = serde_json::Map::with_capacity(2);
+                entry.insert("url".to_owned(), Value::String(url));
+                entry.insert("label".to_owned(), Value::String("page".to_owned()));
+                batch.push(Value::Object(entry));
+            }
+            next = batch_end;
+            credits -= batch_len as u64;
+            send_seed_batch(&mut engine, batch, next > count);
             continue;
         }
         match next_for_stream(&mut engine, &mut unanswered) {

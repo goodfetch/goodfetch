@@ -22,7 +22,7 @@ use std::process::{Command, Output, Stdio};
 
 use goodfetch_test_support::{
     CHROME_FOR_TESTING_BUILD, LIGHTPANDA_BUILD, TestEnv, browser_cache,
-    browser_cache_with_lightpanda, chrome_for_testing,
+    browser_cache_with_lightpanda, chrome_for_testing, chromium_background_traffic_switches,
 };
 use serde_json::Value;
 
@@ -91,6 +91,7 @@ fn a_second_browser_cache_while_its_browser_runs_leaves_the_running_build_in_pla
         .join("chrome-linux64")
         .join("chrome");
     let mut command = env.process_command(&chrome);
+    command.args(chromium_background_traffic_switches());
     command.args([
         "--headless=new",
         "--no-sandbox",

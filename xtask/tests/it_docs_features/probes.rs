@@ -290,3 +290,55 @@ fn the_workspace_s_committed_confinement_and_browser_sandbox_probes_pass_check()
         "stdout:\n{stdout}\nstderr:\n{stderr}"
     );
 }
+
+#[test]
+fn tkill_seccomp_rule_generates_self_zero_probe_and_passes_check() {
+    let workspace = Workspace::from_fixture("empty");
+    let policy = r#"
+os = "linux"
+
+[[levels]]
+name = "none"
+calls_only = true
+
+[[levels.seccomp]]
+name = "tkill"
+call = "tkill"
+verdict = "refuse"
+"#;
+    workspace.write("policy.toml", policy.as_bytes());
+
+    let generated = workspace.xtask(&[
+        "probes",
+        "generate",
+        "--policy",
+        "policy.toml",
+        "--out",
+        "probes",
+    ]);
+    assert_eq!(
+        generated.code, 0,
+        "{}{}",
+        generated.stdout, generated.stderr
+    );
+
+    let none_text = std::fs::read_to_string(workspace.path().join("probes/linux/none.toml"))
+        .expect("linux/none.toml generated");
+    assert!(
+        none_text.contains(
+            r#"{ rule = "tkill", call = "tkill", args = ["self", 0], unconfined = "ok", confined = "EPERM" }"#
+        ),
+        "{none_text}"
+    );
+
+    let checked = workspace.xtask(&[
+        "probes",
+        "check",
+        "--policy",
+        "policy.toml",
+        "--probes",
+        "probes",
+    ]);
+    assert_eq!(checked.code, 0, "{}{}", checked.stdout, checked.stderr);
+    assert_eq!(checked.findings(), []);
+}

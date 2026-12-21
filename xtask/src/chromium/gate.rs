@@ -481,6 +481,10 @@ fn executable_mode(path: &Path) -> Result<&'static str> {
 }
 
 #[cfg(not(unix))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the same signature as the Unix lookup, which reads file metadata"
+)]
 fn executable_mode(_path: &Path) -> Result<&'static str> {
     Ok("100644")
 }

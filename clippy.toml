@@ -34,6 +34,7 @@ disallowed-methods = [
   { path = "std::io::stdin", reason = "stdin is opened only in the transport module (ADR 0060)" },
   { path = "tokio::io::stdin", reason = "stdin is opened only in the transport module (ADR 0060)", allow-invalid = true },
   { path = "tokio::io::stdout", reason = "stdout is opened only in the transport module (ADR 0060)", allow-invalid = true },
+  { path = "windows_sys::Win32::System::Console::GetStdHandle", reason = "use tracing or the CLI output writer rather than raw Win32 stdio handles (STYLE.md)", allow-invalid = true },
   # A reqwest client opens its own sockets: only the HTTP fetch tier's transport builds one (ADR 0060).
   { path = "reqwest::ClientBuilder::build", reason = "a reqwest client opens its own sockets: only the HTTP fetch tier's transport builds one (ADR 0060)", allow-invalid = true },
   # So does a wreq client: only the stealth HTTP fetch tier's transport builds one (ADR 0060).

@@ -279,6 +279,7 @@ jobs:
       - name: Deny outbound traffic
         run: ci/egress/egress.sh deny
       - name: Refuse the Egress canary
+        id: egress-canary
         run: ci/egress/egress.sh canary
       - name: "Test: AddressSanitizer on the crates that opt into unsafe"
         if: matrix.cell == 'linux-x64-gnu'
@@ -290,15 +291,19 @@ jobs:
         if: always() && matrix.cell == 'linux-x64-gnu'
         run: rm -rf target/asan
       - name: "Test: Rust"
+        id: test-rust
+        if: (success() || failure()) && steps.egress-canary.outcome == 'success'
         env:
           GOODFETCH_RELEASE_REUSED: ${{ steps.reuse.outputs.reused }}
         run: ci/egress/under-deny.sh ci/release/cell.sh rust
       - name: "Test: TypeScript on each Node line"
+        if: (success() || failure()) && steps.egress-canary.outcome == 'success'
         run: ci/egress/under-deny.sh ci/release/cell.sh typescript
       - name: "Test: Python on each CPython line"
+        if: (success() || failure()) && steps.egress-canary.outcome == 'success'
         run: ci/egress/under-deny.sh ci/release/cell.sh python
       - name: "Test: adapter peer ranges"
-        if: matrix.cell == 'linux-x64-gnu'
+        if: (success() || failure()) && steps.egress-canary.outcome == 'success' && matrix.cell == 'linux-x64-gnu'
         run: ci/egress/under-deny.sh ci/release/cell.sh adapters
       # ADR 0072's exercise audit over the Rust tests the cell ran: every
       # test but the quarantined ones (ADR 0064), those that cannot run on
@@ -307,26 +312,28 @@ jobs:
       # `exercise_audit` at `gate`, a declaring test that never reached its
       # Feature fails it, so it is a test step (ADR 0064).
       - name: "Test: audit what each declaring test reached"
+        if: (success() || failure()) && steps.egress-canary.outcome == 'success' && steps.test-rust.outcome == 'success'
         run: ci/egress/under-deny.sh just features-audit
       # The resident-memory check on both Products' executables (ADRs 0071,
       # 0094 and 0134); it gates nothing until ci/rss-ceilings.toml exists.
       - name: "Test: resident memory"
+        if: (success() || failure()) && steps.egress-canary.outcome == 'success'
         run: ci/egress/under-deny.sh ci/release/cell.sh rss
       - name: "Test: TLC on every model"
-        if: matrix.cell == 'linux-x64-gnu'
+        if: (success() || failure()) && steps.egress-canary.outcome == 'success' && matrix.cell == 'linux-x64-gnu'
         run: ci/egress/under-deny.sh just tlc --all
       - name: "Test: the sample's broken variant fails TLC"
-        if: matrix.cell == 'linux-x64-gnu'
+        if: (success() || failure()) && steps.egress-canary.outcome == 'success' && matrix.cell == 'linux-x64-gnu'
         run: ci/egress/under-deny.sh just tlc-self-test
       # loom over the modules ci/loom.toml lists, at 2 preemptions (ADR 0060).
       - name: "Test: loom on the modules that opt in"
-        if: matrix.cell == 'linux-x64-gnu'
+        if: (success() || failure()) && steps.egress-canary.outcome == 'success' && matrix.cell == 'linux-x64-gnu'
         run: ci/egress/under-deny.sh just loom
       - name: "Test: the V8 memory-corruption scripts"
-        if: matrix.cell == 'linux-x64-gnu'
+        if: (success() || failure()) && steps.egress-canary.outcome == 'success' && matrix.cell == 'linux-x64-gnu'
         run: ci/egress/under-deny.sh just v8-corruption test
       - name: "Test: LazyFS power cuts"
-        if: matrix.cell == 'linux-x64-gnu'
+        if: (success() || failure()) && steps.egress-canary.outcome == 'success' && matrix.cell == 'linux-x64-gnu'
         run: ci/egress/under-deny.sh ci/release/cell.sh lazyfs
       - name: Check that the deny refused nothing else
         if: always()
@@ -629,12 +636,17 @@ jobs:
       - name: Deny outbound traffic
         run: ci/egress/egress.sh deny
       - name: Refuse the Egress canary
+        id: egress-canary
         run: ci/egress/egress.sh canary
       - name: "Test: Rust"
+        id: test-rust
+        if: (success() || failure()) && steps.egress-canary.outcome == 'success'
         run: ci/egress/under-deny.sh ci/release/cell.sh rust
       - name: "Test: TypeScript on each Node line"
+        if: (success() || failure()) && steps.egress-canary.outcome == 'success'
         run: ci/egress/under-deny.sh ci/release/cell.sh typescript
       - name: "Test: Python on each CPython line"
+        if: (success() || failure()) && steps.egress-canary.outcome == 'success'
         run: ci/egress/under-deny.sh ci/release/cell.sh python
       # ADR 0072's exercise audit over the Rust tests the cell ran: every
       # test but the quarantined ones (ADR 0064) and those that cannot run
@@ -642,10 +654,12 @@ jobs:
       # `exercise_audit` at `gate`, a declaring test that never reached its
       # Feature fails it, so it is a test step (ADR 0064).
       - name: "Test: audit what each declaring test reached"
+        if: (success() || failure()) && steps.egress-canary.outcome == 'success' && steps.test-rust.outcome == 'success'
         run: ci/egress/under-deny.sh just features-audit
       # The resident-memory check on both Products' executables (ADRs 0071,
       # 0094 and 0134); it gates nothing until ci/rss-ceilings.toml exists.
       - name: "Test: resident memory"
+        if: (success() || failure()) && steps.egress-canary.outcome == 'success'
         run: ci/egress/under-deny.sh ci/release/cell.sh rss
       - name: Check that the deny refused nothing else
         if: always()
@@ -1124,12 +1138,17 @@ jobs:
       - name: Deny outbound traffic
         run: ci/egress/egress.sh deny
       - name: Refuse the Egress canary
+        id: egress-canary
         run: ci/egress/egress.sh canary
       - name: "Test: Rust"
+        id: test-rust
+        if: (success() || failure()) && steps.egress-canary.outcome == 'success'
         run: ci/egress/under-deny.sh ci/release/cell.sh rust
       - name: "Test: TypeScript on each Node line"
+        if: (success() || failure()) && steps.egress-canary.outcome == 'success'
         run: ci/egress/under-deny.sh ci/release/cell.sh typescript
       - name: "Test: Python on each CPython line"
+        if: (success() || failure()) && steps.egress-canary.outcome == 'success'
         run: ci/egress/under-deny.sh ci/release/cell.sh python
       # ADR 0072's exercise audit over the Rust tests the cell ran: every
       # test but the quarantined ones (ADR 0064) and those that cannot run
@@ -1137,10 +1156,12 @@ jobs:
       # `exercise_audit` at `gate`, a declaring test that never reached its
       # Feature fails it, so it is a test step (ADR 0064).
       - name: "Test: audit what each declaring test reached"
+        if: (success() || failure()) && steps.egress-canary.outcome == 'success' && steps.test-rust.outcome == 'success'
         run: ci/egress/under-deny.sh just features-audit
       # The resident-memory check on both Products' executables (ADRs 0071,
       # 0094 and 0134); it gates nothing until ci/rss-ceilings.toml exists.
       - name: "Test: resident memory"
+        if: (success() || failure()) && steps.egress-canary.outcome == 'success'
         run: ci/egress/under-deny.sh ci/release/cell.sh rss
       - name: Check that the deny refused nothing else
         if: always()
@@ -1492,12 +1513,17 @@ jobs:
             done < <(jq -r '.[]' "$manifest")
           done
       - name: Set up the OS services the tests use
+        id: os-services
         run: ci/os-services.sh setup
       - name: "Test: Rust"
+        id: test-rust
+        if: (success() || failure()) && steps.os-services.outcome == 'success'
         run: ci/release/cell.sh rust
       - name: "Test: TypeScript on each Node line"
+        if: (success() || failure()) && steps.os-services.outcome == 'success'
         run: ci/release/cell.sh typescript
       - name: "Test: Python on each CPython line"
+        if: (success() || failure()) && steps.os-services.outcome == 'success'
         run: ci/release/cell.sh python
       # ADR 0072's exercise audit over the Rust tests the cell ran: every
       # test but the quarantined ones (ADR 0064) and those that cannot run
@@ -1505,10 +1531,12 @@ jobs:
       # `exercise_audit` at `gate`, a declaring test that never reached its
       # Feature fails it, so it is a test step (ADR 0064).
       - name: "Test: audit what each declaring test reached"
+        if: (success() || failure()) && steps.os-services.outcome == 'success' && steps.test-rust.outcome == 'success'
         run: just features-audit
       # The resident-memory check on both Products' executables (ADRs 0071,
       # 0094 and 0134); it gates nothing until ci/rss-ceilings.toml exists.
       - name: "Test: resident memory"
+        if: (success() || failure()) && steps.os-services.outcome == 'success'
         run: ci/release/cell.sh rss
       - name: Record the job's context beside its JUnit files
         if: always()
@@ -1989,12 +2017,17 @@ jobs:
             done < <(jq -r '.[]' "$manifest")
           done
       - name: Set up the OS services the tests use
+        id: os-services
         run: ci/os-services.sh setup
       - name: "Test: Rust"
+        id: test-rust
+        if: (success() || failure()) && steps.os-services.outcome == 'success'
         run: ci/release/cell.sh rust
       - name: "Test: TypeScript on each Node line"
+        if: (success() || failure()) && steps.os-services.outcome == 'success'
         run: ci/release/cell.sh typescript
       - name: "Test: Python on each CPython line"
+        if: (success() || failure()) && steps.os-services.outcome == 'success'
         run: ci/release/cell.sh python
       # ADR 0072's exercise audit over the Rust tests the cell ran: every
       # test but the quarantined ones (ADR 0064) and those that cannot run
@@ -2002,10 +2035,12 @@ jobs:
       # `exercise_audit` at `gate`, a declaring test that never reached its
       # Feature fails it, so it is a test step (ADR 0064).
       - name: "Test: audit what each declaring test reached"
+        if: (success() || failure()) && steps.os-services.outcome == 'success' && steps.test-rust.outcome == 'success'
         run: just features-audit
       # The resident-memory check on both Products' executables (ADRs 0071,
       # 0094 and 0134); it gates nothing until ci/rss-ceilings.toml exists.
       - name: "Test: resident memory"
+        if: (success() || failure()) && steps.os-services.outcome == 'success'
         run: ci/release/cell.sh rss
       - name: Record the job's context beside its JUnit files
         if: always()

@@ -4,10 +4,6 @@
 //! file by matching the file's `(major, minor, inode)` in `/proc/locks` and
 //! reading `/proc/<pid>/comm`. Falls back to a neutral message whenever procfs
 //! metadata is unavailable or on non-Linux hosts.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
-)]
 
 use std::path::Path;
 
@@ -36,6 +32,10 @@ fn format_reason(holder: Option<&Holder>, lock_name: &str) -> String {
 }
 
 #[cfg(target_os = "linux")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
+)]
 fn lookup_holder(path: &Path) -> Option<Holder> {
     use std::os::unix::fs::MetadataExt as _;
 

@@ -1608,6 +1608,10 @@ fn validated_inheritable_handle(handle: HANDLE) -> Option<HANDLE> {
     Some(handle)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reads inherited stdio handles for PROC_THREAD_ATTRIBUTE_HANDLE_LIST; does not write to stderr"
+)]
 fn inheritable_stdio() -> (HANDLE, HANDLE, HANDLE, Vec<HANDLE>) {
     // SAFETY: reads this process's standard handles.
     let (raw_in, raw_out, raw_err) = unsafe {

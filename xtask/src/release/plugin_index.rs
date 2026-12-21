@@ -894,6 +894,10 @@ fn normalize_file_permissions(path: &Path, archive_mode: u32) -> Result<()> {
 }
 
 #[cfg(not(unix))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the same signature as the Unix helper, which sets file permissions"
+)]
 fn normalize_file_permissions(_path: &Path, _archive_mode: u32) -> Result<()> {
     Ok(())
 }

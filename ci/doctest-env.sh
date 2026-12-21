@@ -59,8 +59,8 @@ if [[ -z "${GOODFETCH_DOCS_ORIGIN:-}" && -f "${GOODFETCH_TEST_TOOLS:-}" ]]; then
 fi
 
 host_triple=$(rustc -vV | awk '/^host:/ { print $2 }')
-runner_var="CARGO_TARGET_${host_triple^^}_RUNNER"
-runner_var="${runner_var//-/_}"
+host_upper=$(printf '%s' "$host_triple" | LC_ALL=C tr 'a-z-' 'A-Z_')
+runner_var="CARGO_TARGET_${host_upper}_RUNNER"
 doc_cmd_env+=("${runner_var}=${PWD}/ci/doctest-run.sh")
 
 env "${doc_cmd_env[@]}" "$@"

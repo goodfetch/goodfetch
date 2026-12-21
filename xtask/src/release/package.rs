@@ -851,6 +851,10 @@ fn set_executable_mode(path: &Path, windows: bool) -> Result<()> {
 }
 
 #[cfg(not(unix))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the same signature as the Unix helper, which sets file permissions"
+)]
 fn set_executable_mode(_path: &Path, _windows: bool) -> Result<()> {
     Ok(())
 }

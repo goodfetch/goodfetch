@@ -792,7 +792,9 @@ impl<'a> Checkout<'a> {
             _folder: folder,
             path,
         };
-        match checkout.install() {
+        let setup =
+            repair_worktree_toolchain_link(root, &checkout.path).and_then(|()| checkout.install());
+        match setup {
             Ok(()) => Ok(checkout),
             Err(error) => {
                 checkout.remove()?;
@@ -810,15 +812,22 @@ impl<'a> Checkout<'a> {
     /// tests would import the head's test support and SDKs, and fail to
     /// load where they lack what is imported.
     fn install(&self) -> Result<()> {
+        let pnpm_offline = env_flag_is_truthy(std::env::var_os("npm_config_offline").as_deref());
         self.run_install(
-            Process::new(pnpm_program()).args(["install", "--frozen-lockfile", "--prefer-offline"]),
+            Process::new(pnpm_program())
+                .args(pnpm_install_args(pnpm_offline))
+                .env("PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS", "false")
+                .env("NO_UPDATE_NOTIFIER", "1")
+                .env("npm_config_update_notifier", "false"),
             "pnpm install",
         )?;
         // A project environment set for the head would be synced to the
         // base's lockfile; the checkout's runners use its own `.venv`.
+        let uv_offline = env_flag_is_truthy(std::env::var_os("UV_OFFLINE").as_deref());
         self.run_install(
             Process::new("uv")
-                .args(["sync", "--frozen", "--all-extras"])
+                .args(uv_sync_args(uv_offline))
+                .env("PIP_DISABLE_PIP_VERSION_CHECK", "1")
                 .env_remove("UV_PROJECT_ENVIRONMENT"),
             "uv sync",
         )
@@ -853,6 +862,10 @@ impl<'a> Checkout<'a> {
     }
 
     fn remove(self) -> Result<()> {
+        #[cfg(windows)]
+        if self.root.join(".toolchain").is_dir() {
+            let _ = std::fs::remove_dir(self.path.join(".toolchain"));
+        }
         git::text(
             self.root,
             &[
@@ -865,6 +878,112 @@ impl<'a> Checkout<'a> {
         )?;
         Ok(())
     }
+}
+
+/// Repairs a fixture workspace's `.toolchain` directory link inside a freshly
+/// created `git worktree` checkout.
+///
+/// On Windows, `git worktree add` can check out a committed `.toolchain`
+/// directory symlink as a plain text file or file symlink (breaking
+/// `file:.toolchain/...` lookups in `pnpm` and Node). When `root/.toolchain`
+/// is a directory and `worktree/.toolchain` is not, replace the placeholder
+/// with a real directory symlink (falling back to an NTFS junction on Windows
+/// hosts without symlink privilege), stripping Windows' `\\?\` verbatim prefix.
+fn repair_worktree_toolchain_link(root: &Path, worktree: &Path) -> Result<()> {
+    let root_toolchain = root.join(".toolchain");
+    if !root_toolchain.is_dir() {
+        return Ok(());
+    }
+    let wt_toolchain = worktree.join(".toolchain");
+    if wt_toolchain.is_dir() {
+        return Ok(());
+    }
+    if std::fs::symlink_metadata(&wt_toolchain).is_ok()
+        && std::fs::remove_file(&wt_toolchain).is_err()
+    {
+        std::fs::remove_dir(&wt_toolchain).with_context(|| {
+            format!(
+                "removing non-directory .toolchain placeholder at {}",
+                wt_toolchain.display()
+            )
+        })?;
+    }
+    let target = crate::tree::strip_verbatim_prefix(
+        std::fs::canonicalize(&root_toolchain)
+            .with_context(|| format!("canonicalizing {}", root_toolchain.display()))?,
+    );
+    create_dir_link(&target, &wt_toolchain)
+}
+
+#[cfg(unix)]
+fn create_dir_link(target: &Path, link: &Path) -> Result<()> {
+    std::os::unix::fs::symlink(target, link).with_context(|| {
+        format!(
+            "creating .toolchain directory symlink {} -> {}",
+            link.display(),
+            target.display()
+        )
+    })
+}
+
+#[cfg(windows)]
+fn create_dir_link(target: &Path, link: &Path) -> Result<()> {
+    match std::os::windows::fs::symlink_dir(target, link) {
+        Ok(()) => Ok(()),
+        Err(symlink_err) => {
+            let output = Process::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .with_context(|| {
+                    format!(
+                        "creating .toolchain directory symlink failed ({symlink_err}); falling back to mklink /J {} -> {}",
+                        link.display(),
+                        target.display()
+                    )
+                })?;
+            if !output.status.success() {
+                bail!(
+                    "creating .toolchain directory symlink failed ({symlink_err}) and mklink /J {} -> {} failed: {}{}",
+                    link.display(),
+                    target.display(),
+                    String::from_utf8_lossy(&output.stdout).trim(),
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+fn env_flag_is_truthy(value: Option<&OsStr>) -> bool {
+    let Some(value) = value else {
+        return false;
+    };
+    let text = value.to_string_lossy();
+    let trimmed = text.trim();
+    !trimmed.is_empty()
+        && !matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        )
+}
+
+fn pnpm_install_args(offline: bool) -> Vec<&'static str> {
+    if offline {
+        vec!["install", "--frozen-lockfile", "--offline"]
+    } else {
+        vec!["install", "--frozen-lockfile", "--prefer-offline"]
+    }
+}
+
+fn uv_sync_args(offline: bool) -> Vec<&'static str> {
+    let mut args = vec!["sync", "--frozen", "--all-extras"];
+    if offline {
+        args.push("--offline");
+    }
+    args
 }
 
 fn extract_docs_samples_if_present(root: &Path, checkout: &Path) -> Result<()> {
@@ -1469,5 +1588,99 @@ reason = "Pre-existing baseline failure"
                 );
             }
         }
+    }
+
+    #[test]
+    fn repair_worktree_toolchain_link_replaces_non_dir_placeholders_with_dir_link() {
+        let temp = tempfile::tempdir().unwrap();
+        let real_store = temp.path().join("real-node-modules");
+        std::fs::create_dir_all(&real_store).unwrap();
+        std::fs::write(real_store.join("marker.txt"), b"ok").unwrap();
+
+        let root_without = temp.path().join("root-without");
+        let wt_without = temp.path().join("wt-without");
+        std::fs::create_dir_all(&root_without).unwrap();
+        std::fs::create_dir_all(&wt_without).unwrap();
+        repair_worktree_toolchain_link(&root_without, &wt_without).unwrap();
+        assert!(!wt_without.join(".toolchain").exists());
+
+        let root = temp.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        create_dir_link(&real_store, &root.join(".toolchain")).unwrap();
+
+        // Plain-file placeholder (Git for Windows symlink checkout fallback).
+        let wt_file = temp.path().join("wt-file");
+        std::fs::create_dir_all(&wt_file).unwrap();
+        std::fs::write(wt_file.join(".toolchain"), b"../real-node-modules").unwrap();
+        repair_worktree_toolchain_link(&root, &wt_file).unwrap();
+        assert!(wt_file.join(".toolchain").is_dir());
+        assert_eq!(
+            std::fs::read(wt_file.join(".toolchain/marker.txt")).unwrap(),
+            b"ok"
+        );
+
+        // Missing `.toolchain` in worktree.
+        let wt_missing = temp.path().join("wt-missing");
+        std::fs::create_dir_all(&wt_missing).unwrap();
+        repair_worktree_toolchain_link(&root, &wt_missing).unwrap();
+        assert!(wt_missing.join(".toolchain").is_dir());
+        assert_eq!(
+            std::fs::read(wt_missing.join(".toolchain/marker.txt")).unwrap(),
+            b"ok"
+        );
+
+        // Broken symlink placeholder.
+        #[cfg(unix)]
+        {
+            let wt_broken = temp.path().join("wt-broken");
+            std::fs::create_dir_all(&wt_broken).unwrap();
+            std::os::unix::fs::symlink(
+                temp.path().join("does-not-exist"),
+                wt_broken.join(".toolchain"),
+            )
+            .unwrap();
+            repair_worktree_toolchain_link(&root, &wt_broken).unwrap();
+            assert!(wt_broken.join(".toolchain").is_dir());
+            assert_eq!(
+                std::fs::read(wt_broken.join(".toolchain/marker.txt")).unwrap(),
+                b"ok"
+            );
+        }
+
+        // Already-valid directory link stays untouched (idempotent).
+        repair_worktree_toolchain_link(&root, &wt_file).unwrap();
+        assert!(wt_file.join(".toolchain").is_dir());
+    }
+
+    #[test]
+    fn checkout_install_args_respect_offline_env_flags() {
+        assert!(!env_flag_is_truthy(None));
+        assert!(!env_flag_is_truthy(Some(OsStr::new(""))));
+        assert!(!env_flag_is_truthy(Some(OsStr::new("   "))));
+        assert!(!env_flag_is_truthy(Some(OsStr::new("0"))));
+        assert!(!env_flag_is_truthy(Some(OsStr::new("false"))));
+        assert!(!env_flag_is_truthy(Some(OsStr::new("FALSE"))));
+        assert!(!env_flag_is_truthy(Some(OsStr::new("off"))));
+        assert!(env_flag_is_truthy(Some(OsStr::new("1"))));
+        assert!(env_flag_is_truthy(Some(OsStr::new("true"))));
+        assert!(env_flag_is_truthy(Some(OsStr::new("TRUE"))));
+        assert!(env_flag_is_truthy(Some(OsStr::new("yes"))));
+
+        assert_eq!(
+            pnpm_install_args(false),
+            vec!["install", "--frozen-lockfile", "--prefer-offline"]
+        );
+        assert_eq!(
+            pnpm_install_args(true),
+            vec!["install", "--frozen-lockfile", "--offline"]
+        );
+        assert_eq!(
+            uv_sync_args(false),
+            vec!["sync", "--frozen", "--all-extras"]
+        );
+        assert_eq!(
+            uv_sync_args(true),
+            vec!["sync", "--frozen", "--all-extras", "--offline"]
+        );
     }
 }

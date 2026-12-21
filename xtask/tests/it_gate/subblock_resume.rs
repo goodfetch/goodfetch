@@ -17,7 +17,7 @@ fn make_executable(_path: &Path) {}
 
 #[cfg(windows)]
 fn bash_executable() -> PathBuf {
-    let git_rel = ["bin/bash.exe", "usr/bin/bash.exe"];
+    let git_rel = ["usr/bin/bash.exe", "bin/bash.exe"];
     if let Ok(out) = Command::new("git").arg("--exec-path").output()
         && out.status.success()
     {
@@ -31,7 +31,7 @@ fn bash_executable() -> PathBuf {
             }
         }
     }
-    let program_files_rel = ["Git/bin/bash.exe", "Git/usr/bin/bash.exe"];
+    let program_files_rel = ["Git/usr/bin/bash.exe", "Git/bin/bash.exe"];
     if let Some(pf) = std::env::var_os("ProgramFiles") {
         for rel in program_files_rel {
             let candidate = PathBuf::from(&pf).join(rel);
@@ -41,8 +41,8 @@ fn bash_executable() -> PathBuf {
         }
     }
     let fixed_paths = [
-        r"C:\Program Files\Git\bin\bash.exe",
         r"C:\Program Files\Git\usr\bin\bash.exe",
+        r"C:\Program Files\Git\bin\bash.exe",
     ];
     for fixed in fixed_paths {
         let candidate = PathBuf::from(fixed);

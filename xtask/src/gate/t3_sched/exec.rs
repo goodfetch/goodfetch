@@ -353,6 +353,7 @@ fn is_scope_active(unit: &str) -> bool {
 /// Rejects system-manager scopes such as `session-*.scope` (no `/user@`
 /// ancestor) and non-scope units so `BindsTo=` is never attached to a unit
 /// unknown to `systemd --user`.
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn parse_user_scope_unit_from_proc_cgroup(text: &str) -> Option<String> {
     let path = text
         .lines()

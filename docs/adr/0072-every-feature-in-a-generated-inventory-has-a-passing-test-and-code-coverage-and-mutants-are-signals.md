@@ -175,6 +175,8 @@ A Feature with an entry in `features/exceptions.toml` is **excepted**, by its ev
 - **`just coverage`** runs it locally over what changed.
   > Agent decision, accepted by the owner on 2026-10-21 (#321): the coverage job is `.github/workflows/coverage.yml`, on Saturdays and by hand. Its tests' JUnit files carry the runtime `instrumented`, so the results store keeps them as a configuration of their own and the flaky-test scan never compares them with an uninstrumented run; its step is not a test step. cargo-llvm-cov builds into a target folder of its own, and test support passes `LLVM_PROFILE_FILE` to every executable a test starts.
   > Agent decision of 2026-11-02 (#1879, as built), under ADR 0140's `coverage.project` ratchet: a `compare` job after the coverage job, holding the issue token and running none of the product, compares the project's line coverage with the Quality register's row within 0.5 % of the row's figure, and keeps one `needs-triage` issue when it falls. It fails no check and no merge, so "no percentage in any gate" stands.
+  >
+  > Amendment (2026-12-21, code state from `019bb107b6`): `.github/workflows/coverage.yml` was archived and removed in `019bb107b6` (the Release suite is the only active GitHub Actions workflow); coverage runs locally on demand via `just coverage`.
 
 ### Mutation testing: read in review, never scored
 
@@ -199,6 +201,8 @@ A Feature with an entry in `features/exceptions.toml` is **excepted**, by its ev
 - **The daily test-health job (ADR 0064) builds it** as JSON for agents and an HTML page beside the Allure report, and writes each run's report into the `test-results` repository, so coverage has a history.
 
   > Agent decision, as built (spec #325's review, H4, 2026-10-22): while ADR 0135 keeps the test-health workflow off, `just reports <store>` builds the daily Feature report, and the Journey report with the next owner test's "Journeys to try", run daily by the server's cron on `main`'s head. It commits each day's reports into the `test-results` checkout under `reports/<date>/` and pushes them, after the secret scan.
+  >
+  > Amendment (2026-12-21, code state): server crons on the gate host have been retired (ADR 0076); `just reports` (`ci/just/release.just`) now runs on demand.
 - **Each milestone's owner test** lists its `manual` exceptions as manual steps, and links the feature, coverage and mutation reports.
 - **`just features`** runs the static Feature check locally and prints what the changed packages declare and miss.
 

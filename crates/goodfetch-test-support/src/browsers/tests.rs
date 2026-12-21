@@ -1,5 +1,6 @@
 use std::ffi::OsStr;
 use std::fs;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 
 use crate::env::TestEnv;
@@ -7,9 +8,11 @@ use crate::facts::CHROME_FOR_TESTING_BUILD;
 use crate::variables::Variables;
 
 use super::{
-    BROWSERS_PATH_VARIABLE, BrowserCacheError, INSTALLED_BROWSER_LINK, ServedBrowserSetup,
-    build_copy, chrome_for_testing, chrome_for_testing_at_with, chrome_headless,
-    debugged_platform_switches, distribution_chromium_executable_in, dumping_dom_platform_switches,
+    BACKGROUND_TRAFFIC_DISABLED_FEATURES, BACKGROUND_TRAFFIC_FLAGS, BROWSERS_PATH_VARIABLE,
+    BrowserCacheError, DISABLE_FIELD_TRIAL_CONFIG, INSTALLED_BROWSER_LINK,
+    INVALID_HOST_RESOLVER_RULE, ServedBrowserSetup, build_copy, chrome_for_testing,
+    chrome_for_testing_at_with, chrome_headless, debugged_platform_switches, debugged_switches,
+    distribution_chromium_executable_in, dumping_dom_platform_switches, dumping_dom_switches,
     empty_browser_cache, lightpanda_asset_for, linux_host_is_glibc_from_ldd,
     linux_x64_platform_folder, prepare_served_browser_download_with, resolve_headless_executable,
 };
@@ -303,5 +306,106 @@ fn prepare_served_browser_download_falls_back_to_distribution_chromium_only_on_n
     assert!(
         matches!(err, BrowserCacheError::ChromeForTestingNotFetched(ref path) if *path == missing),
         "{err:?}"
+    );
+}
+
+#[test]
+fn dumping_dom_switches_silence_background_traffic_without_disabling_field_trials_and_merge_lists()
+{
+    let switches: Vec<String> = dumping_dom_switches(
+        "linux",
+        ("1.access.test", IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        &[
+            "--disable-features=Translate,CustomFeature",
+            "--host-resolver-rules=MAP extra.test 127.0.0.2",
+            "--disable-background-networking",
+        ],
+    )
+    .into_iter()
+    .map(|arg| arg.into_string().unwrap())
+    .collect();
+
+    for flag in BACKGROUND_TRAFFIC_FLAGS {
+        assert_eq!(
+            switches.iter().filter(|arg| arg.as_str() == *flag).count(),
+            1,
+            "expected unique background-traffic flag {flag}: {switches:?}"
+        );
+    }
+    assert!(
+        !switches.iter().any(|arg| arg == DISABLE_FIELD_TRIAL_CONFIG),
+        "chrome_for_testing_dumping_dom must keep stock field-trial TLS extension 0x12e0: {switches:?}"
+    );
+
+    let disable_features: Vec<&str> = switches
+        .iter()
+        .filter_map(|arg| arg.strip_prefix("--disable-features="))
+        .collect();
+    assert_eq!(disable_features.len(), 1, "{switches:?}");
+    let features: Vec<&str> = disable_features[0].split(',').collect();
+    for expected in BACKGROUND_TRAFFIC_DISABLED_FEATURES {
+        assert_eq!(
+            features.iter().filter(|f| **f == *expected).count(),
+            1,
+            "expected unique disabled feature {expected}: {features:?}"
+        );
+    }
+    assert!(features.contains(&"CustomFeature"), "{features:?}");
+
+    let host_rules: Vec<&str> = switches
+        .iter()
+        .filter_map(|arg| arg.strip_prefix("--host-resolver-rules="))
+        .collect();
+    assert_eq!(host_rules.len(), 1, "{switches:?}");
+    assert_eq!(
+        host_rules[0],
+        format!(
+            "MAP 1.access.test 127.0.0.1, MAP extra.test 127.0.0.2, {INVALID_HOST_RESOLVER_RULE}"
+        )
+    );
+}
+
+#[test]
+fn debugged_switches_disable_field_trials_and_merge_caller_resolver_and_feature_lists() {
+    let switches: Vec<String> = debugged_switches(
+        "linux",
+        [
+            "--ignore-certificate-errors",
+            "--host-resolver-rules=MAP *.test 127.0.0.1",
+            "--disable-features=CustomFeature,MediaRouter",
+        ],
+    )
+    .into_iter()
+    .map(|arg| arg.into_string().unwrap())
+    .collect();
+
+    assert!(
+        switches.iter().any(|arg| arg == DISABLE_FIELD_TRIAL_CONFIG),
+        "chrome_for_testing_debugged must disable field-trial config: {switches:?}"
+    );
+    for flag in BACKGROUND_TRAFFIC_FLAGS {
+        assert!(
+            switches.iter().any(|arg| arg == flag),
+            "{flag}: {switches:?}"
+        );
+    }
+
+    let disable_features: Vec<&str> = switches
+        .iter()
+        .filter_map(|arg| arg.strip_prefix("--disable-features="))
+        .collect();
+    assert_eq!(disable_features.len(), 1, "{switches:?}");
+    let features: Vec<&str> = disable_features[0].split(',').collect();
+    assert!(features.contains(&"CustomFeature"), "{features:?}");
+    assert_eq!(features.iter().filter(|f| **f == "MediaRouter").count(), 1);
+
+    let host_rules: Vec<&str> = switches
+        .iter()
+        .filter_map(|arg| arg.strip_prefix("--host-resolver-rules="))
+        .collect();
+    assert_eq!(host_rules.len(), 1, "{switches:?}");
+    assert_eq!(
+        host_rules[0],
+        format!("MAP *.test 127.0.0.1, {INVALID_HOST_RESOLVER_RULE}")
     );
 }

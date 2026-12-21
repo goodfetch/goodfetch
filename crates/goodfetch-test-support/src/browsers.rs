@@ -22,7 +22,7 @@
     reason = "test support lays out the cache in the test's thread, never on an async worker"
 )]
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::net::IpAddr;
@@ -366,23 +366,17 @@ pub fn chrome_for_testing_dumping_dom(
         )
     })?;
     let mut command = env.process_command(executable);
-    command.args([
-        "--headless",
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--password-store=basic",
-        "--use-mock-keychain",
-        "--ignore-certificate-errors",
-    ]);
-    command.args(dumping_dom_platform_switches(std::env::consts::OS));
-    command.args(switches);
+    command.args(dumping_dom_switches(
+        std::env::consts::OS,
+        (host, address),
+        switches,
+    ));
     command.arg(format!(
         "--user-data-dir={}",
         env.folder()
             .join(env.unique_name("chrome-profile"))
             .display()
     ));
-    command.arg(format!("--host-resolver-rules=MAP {host} {address}"));
     command.args(["--dump-dom", url]);
     env.spawn(&mut command)
 }
@@ -424,15 +418,7 @@ pub fn chrome_for_testing_debugged(
     })?;
     let mut command = env.process_command(executable);
     command
-        .args([
-            "--headless",
-            "--no-first-run",
-            "--use-mock-keychain",
-            "--password-store=basic",
-            "--remote-debugging-port=0",
-        ])
-        .args(debugged_platform_switches(std::env::consts::OS))
-        .args(switches)
+        .args(debugged_switches(std::env::consts::OS, switches))
         .arg(format!("--user-data-dir={}", profile.display()))
         .arg("about:blank")
         .stderr(Stdio::null());
@@ -450,6 +436,181 @@ pub fn chrome_for_testing_debugged(
         port,
         url: format!("ws://127.0.0.1:{port}{path}"),
     })
+}
+
+/// Chromium flags silencing background vendor traffic (ADR 0043) shared by
+/// test-launched browsers. Keeps `--disable-field-trial-config` separate so
+/// [`chrome_for_testing_dumping_dom`] preserves Chrome's stock field-trial TLS
+/// extension (`0x12e0`) asserted by fingerprint tests.
+const BACKGROUND_TRAFFIC_FLAGS: &[&str] = &[
+    "--disable-background-networking",
+    "--disable-component-update",
+    "--disable-breakpad",
+    "--disable-sync",
+    "--disable-client-side-phishing-detection",
+    "--metrics-recording-only",
+    "--disable-component-extensions-with-background-pages",
+    "--disable-default-apps",
+    "--no-service-autorun",
+    "--gaia-url=https://gaia.invalid",
+    "--component-updater=url-source=https://components.invalid",
+];
+
+/// Chromium features disabled to silence startup and form-autofill vendor
+/// traffic on test-launched browsers.
+const BACKGROUND_TRAFFIC_DISABLED_FEATURES: &[&str] = &[
+    "OptimizationHints",
+    "NetworkTimeServiceQuerying",
+    "Translate",
+    "MediaRouter",
+    "AimEnabled",
+    "PreconnectToSearch",
+    "AutofillServerCommunication",
+];
+
+/// Field-trial switch applied to non-fingerprint test browsers
+/// ([`chrome_for_testing_debugged`] and [`chromium_background_traffic_switches`]).
+const DISABLE_FIELD_TRIAL_CONFIG: &str = "--disable-field-trial-config";
+
+/// Host resolver rule that fails `.invalid` vendor sinkholes without DNS.
+const INVALID_HOST_RESOLVER_RULE: &str = "MAP *.invalid ~NOTFOUND";
+
+/// Switches silencing Chromium background traffic for direct test-launched
+/// browsers (includes `--disable-field-trial-config`, a single merged
+/// `--disable-features=...`, and `--host-resolver-rules=MAP *.invalid ~NOTFOUND`).
+#[must_use]
+pub fn chromium_background_traffic_switches() -> Vec<String> {
+    let mut args: Vec<String> = BACKGROUND_TRAFFIC_FLAGS
+        .iter()
+        .map(|flag| (*flag).to_owned())
+        .collect();
+    args.push(DISABLE_FIELD_TRIAL_CONFIG.to_owned());
+    args.push(format!(
+        "--disable-features={}",
+        BACKGROUND_TRAFFIC_DISABLED_FEATURES.join(",")
+    ));
+    args.push(format!(
+        "--host-resolver-rules={INVALID_HOST_RESOLVER_RULE}"
+    ));
+    args
+}
+
+fn push_unique_string(values: &mut Vec<String>, candidate: &str) {
+    if !values.iter().any(|existing| existing == candidate) {
+        values.push(candidate.to_owned());
+    }
+}
+
+fn push_unique_os(values: &mut Vec<OsString>, candidate: &OsStr) {
+    if !values.iter().any(|existing| existing == candidate) {
+        values.push(candidate.to_owned());
+    }
+}
+
+fn host_resolver_mapping(host: &str, address: IpAddr) -> String {
+    match address {
+        IpAddr::V4(address) => format!("MAP {host} {address}"),
+        IpAddr::V6(address) => format!("MAP {host} [{address}]"),
+    }
+}
+
+/// Builds a Chromium switch vector with background traffic off, merging every
+/// `--disable-features=` and `--host-resolver-rules=` occurrence into a single
+/// argument each (Chromium honors only the last occurrence of each switch).
+fn build_chromium_switches(
+    base_flags: &[&str],
+    platform_flags: &[&str],
+    disable_field_trials: bool,
+    initial_host_rules: &[String],
+    caller_switches: impl IntoIterator<Item: AsRef<OsStr>>,
+) -> Vec<OsString> {
+    let mut args = Vec::new();
+    let mut disabled_features: Vec<String> = BACKGROUND_TRAFFIC_DISABLED_FEATURES
+        .iter()
+        .map(|feature| (*feature).to_owned())
+        .collect();
+    let mut host_resolver_rules: Vec<String> = initial_host_rules.to_vec();
+
+    for flag in base_flags
+        .iter()
+        .chain(platform_flags)
+        .chain(BACKGROUND_TRAFFIC_FLAGS)
+    {
+        push_unique_os(&mut args, OsStr::new(flag));
+    }
+    if disable_field_trials {
+        push_unique_os(&mut args, OsStr::new(DISABLE_FIELD_TRIAL_CONFIG));
+    }
+
+    for switch in caller_switches {
+        let os = switch.as_ref();
+        if let Some(text) = os.to_str() {
+            if let Some(features) = text.strip_prefix("--disable-features=") {
+                for feature in features.split(',').map(str::trim).filter(|f| !f.is_empty()) {
+                    push_unique_string(&mut disabled_features, feature);
+                }
+                continue;
+            }
+            if let Some(rules) = text.strip_prefix("--host-resolver-rules=") {
+                for rule in rules.split(',').map(str::trim).filter(|r| !r.is_empty()) {
+                    push_unique_string(&mut host_resolver_rules, rule);
+                }
+                continue;
+            }
+        }
+        push_unique_os(&mut args, os);
+    }
+
+    push_unique_string(&mut host_resolver_rules, INVALID_HOST_RESOLVER_RULE);
+    args.push(OsString::from(format!(
+        "--disable-features={}",
+        disabled_features.join(",")
+    )));
+    args.push(OsString::from(format!(
+        "--host-resolver-rules={}",
+        host_resolver_rules.join(", ")
+    )));
+    args
+}
+
+fn dumping_dom_switches(
+    target_os: &str,
+    (host, address): (&str, IpAddr),
+    caller_switches: &[&str],
+) -> Vec<OsString> {
+    build_chromium_switches(
+        &[
+            "--headless",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--password-store=basic",
+            "--use-mock-keychain",
+            "--ignore-certificate-errors",
+        ],
+        dumping_dom_platform_switches(target_os),
+        false,
+        &[host_resolver_mapping(host, address)],
+        caller_switches,
+    )
+}
+
+fn debugged_switches(
+    target_os: &str,
+    caller_switches: impl IntoIterator<Item: AsRef<OsStr>>,
+) -> Vec<OsString> {
+    build_chromium_switches(
+        &[
+            "--headless",
+            "--no-first-run",
+            "--use-mock-keychain",
+            "--password-store=basic",
+            "--remote-debugging-port=0",
+        ],
+        debugged_platform_switches(target_os),
+        true,
+        &[],
+        caller_switches,
+    )
 }
 
 /// Platform-specific Chromium switches added to [`chrome_for_testing_dumping_dom`].

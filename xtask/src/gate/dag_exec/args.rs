@@ -473,29 +473,32 @@ pub(super) fn build_stress_select_args(
             select_args.push("--since".to_owned());
             select_args.push(request.previous.clone());
         }
-        let earned_rel = request
-            .earned_file
-            .clone()
-            .unwrap_or_else(|| format!("{}.earned", request.planned_head));
-        let earned_path = format!("{records}/{earned_rel}");
-        if Path::new(&earned_path).is_file() {
+        let earned_path = stress_earned_path(records, request);
+        if earned_path.is_file() {
             select_args.push("--earned".to_owned());
-            select_args.push(earned_path);
+            select_args.push(earned_path.to_string_lossy().into_owned());
         }
     }
     select_args
 }
+
+pub(super) fn stress_earned_path(records: &str, request: &StepExecutionRequest) -> PathBuf {
+    let earned_rel = request
+        .earned_file
+        .as_deref()
+        .map_or_else(|| format!("{}.earned", request.planned_head), str::to_owned);
+    Path::new(records).join(earned_rel)
+}
+
 pub(in crate::gate) fn standard_step_args(
     request: &StepExecutionRequest,
     records: &str,
 ) -> Vec<String> {
     let mut args = match (request.node.name.as_str(), request.action) {
         ("stress", StepAction::Part) => {
-            let earned_rel = request
-                .earned_file
-                .clone()
-                .unwrap_or_else(|| format!("{}.earned", request.planned_head));
-            let earned = format!("{records}/{earned_rel}");
+            let earned = stress_earned_path(records, request)
+                .to_string_lossy()
+                .into_owned();
             let mut a = vec![
                 "stress".to_owned(),
                 String::new(),

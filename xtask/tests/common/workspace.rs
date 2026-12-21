@@ -187,6 +187,20 @@ const TOOLCHAIN_VARIABLES: [&str; 6] = [
     "RUSTUP_TOOLCHAIN",
 ];
 
+/// Offline and update-check suppression variables set by
+/// `ci/egress/under-deny.sh`. Forwarding them keeps fixture subprocesses
+/// offline when tests run under egress deny.
+const OFFLINE_VARIABLES: [&str; 8] = [
+    "CARGO_NET_OFFLINE",
+    "UV_OFFLINE",
+    "npm_config_offline",
+    "PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS",
+    "NO_UPDATE_NOTIFIER",
+    "npm_config_update_notifier",
+    "PIP_DISABLE_PIP_VERSION_CHECK",
+    "DENO_NO_UPDATE_CHECK",
+];
+
 /// What Windows needs in a cleared child environment to spawn processes
 /// (Winsock, `cmd.exe` `.cmd` shims, `Path.home()` via `USERPROFILE`, and
 /// system paths), matching `goodfetch-test-support`'s `WINDOWS_VARIABLES`.
@@ -387,6 +401,9 @@ impl Workspace {
         std::os::windows::fs::symlink_dir(&node_modules, self.path().join(".toolchain")).unwrap();
         let output = Command::new(pnpm_program())
             .args(["install", "--offline"])
+            .env("PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS", "false")
+            .env("NO_UPDATE_NOTIFIER", "1")
+            .env("npm_config_update_notifier", "false")
             .current_dir(self.path())
             .output()
             .unwrap();
@@ -505,6 +522,7 @@ impl Workspace {
     /// then commits everything in the workspace.
     fn commit_workspace(&self, message: &str) {
         self.git(&["init", "--quiet"]);
+        self.git(&["config", "core.symlinks", "true"]);
         self.git(&["add", "--all"]);
         self.git(&[
             "commit",
@@ -553,6 +571,7 @@ impl Workspace {
         let toolchain = TOOLCHAIN_VARIABLES
             .iter()
             .chain([&COVERAGE_VARIABLE])
+            .chain(&OFFLINE_VARIABLES)
             .chain(windows)
             .filter_map(|name| std::env::var_os(name).map(|value| (*name, value)));
         let mut command = Command::new(program);

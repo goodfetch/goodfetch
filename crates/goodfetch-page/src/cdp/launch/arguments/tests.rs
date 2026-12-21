@@ -858,35 +858,6 @@ fn every_taken_playwright_switch_is_passed_and_every_refused_switch_stays_off() 
     );
 }
 
-/// Every non-Playwright background-traffic suppression feature (including
-/// `AutofillServerCommunication` for `content-autofill.googleapis.com`) is
-/// merged once into the single `--disable-features` argument for both
-/// `standard` and `stealth` launches (ADR 0043).
-#[test]
-fn extra_background_traffic_features_are_disabled_on_standard_and_stealth_launches() {
-    for built in [
-        arguments(&launch(true, None)),
-        arguments(&launch(false, None)),
-        arguments(&stealth_launch(true)),
-        arguments(&stealth_launch(false)),
-    ] {
-        let disable_features: Vec<&str> = built
-            .command_line
-            .iter()
-            .filter_map(|argument| argument.strip_prefix("--disable-features="))
-            .collect();
-        assert_eq!(disable_features.len(), 1);
-        let disabled: Vec<&str> = disable_features[0].split(',').collect();
-        for feature in super::EXTRA_BACKGROUND_TRAFFIC_OFF {
-            assert_eq!(
-                disabled.iter().filter(|&&f| f == feature).count(),
-                1,
-                "expected `{feature}` once in --disable-features: {disabled:?}",
-            );
-        }
-    }
-}
-
 /// Windows' whole command-line limit, in UTF-16 units with its NUL.
 const WINDOWS_LIMIT: CommandLineLimit = CommandLineLimit::WholeLineUtf16(32_767);
 

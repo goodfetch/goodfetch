@@ -664,7 +664,7 @@ async function check(
       if (seen.matches) seen.matches = seen.matches.map(describe);
       return seen;
     }
-    // A frame or 20 ms (100 ms between settle frames), whichever
+    // A frame or 20 ms (100 ms between a scroll's settle frames), whichever
     // comes first: a page in the background gets no frames.
     await new Promise((resolve) => {
       let done = false;
@@ -676,7 +676,7 @@ async function check(
         resolve();
       };
       const raf = requestAnimationFrame(finish);
-      const timer = setTimeout(finish, seen.step === "stable" ? 100 : 20);
+      const timer = setTimeout(finish, action === "scroll" && seen.step === "stable" ? 100 : 20);
     });
   }
 }

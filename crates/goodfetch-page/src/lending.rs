@@ -57,6 +57,11 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// asynchronously after `Target.closeTarget` returns `{"success": true}`).
 const TARGET_CLOSE_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
+/// Re-issue `Target.closeTarget` for targets still listed after this many
+/// consecutive polls (250 ms at [`TARGET_CLOSE_POLL_INTERVAL`]) in case a
+/// previous close raced with an in-flight navigation or detach.
+const TARGET_CLOSE_REISSUE_POLLS: usize = 10;
+
 /// Upper bound on waiting for closed loan targets to disappear from
 /// `Target.getTargets` during teardown.
 const TARGET_CLOSE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1202,50 +1207,113 @@ async fn close_created_targets(
 
 /// Polls `Target.getTargets` until every target in `closed_ids` has left
 /// `targetInfos` or [`TARGET_CLOSE_WAIT_TIMEOUT`] elapses on the page's
-/// clock, warning with the targets still open then. Chromium's macOS
-/// Cocoa `WebContents` destruction completes asynchronously after
+/// clock, re-issuing `Target.closeTarget` periodically for stubborn targets
+/// and retrying transient `Target.getTargets` errors. Chromium's macOS Cocoa
+/// `WebContents` destruction completes asynchronously after
 /// `Target.closeTarget` returns `{"success": true}`.
 async fn wait_for_targets_closed(
     page: &OpenPage,
     closed_ids: &BTreeSet<&str>,
     cleanup_call: &Call,
 ) {
-    let deadline = page.clock.now() + TARGET_CLOSE_WAIT_TIMEOUT;
-    let mut remaining: Vec<String> = closed_ids.iter().map(|&tid| tid.to_owned()).collect();
+    let remaining = wait_for_targets_closed_with(
+        &page.clock,
+        closed_ids,
+        || async {
+            page.driver
+                .send_raw_cdp_unleased(
+                    RawCdpTarget::Browser,
+                    "Target.getTargets".to_owned(),
+                    json!({}),
+                    cleanup_call,
+                )
+                .await
+                .map_err(|error| matches!(error.code(), "closed" | "page_crashed"))
+        },
+        |tid| {
+            let target_id = tid.to_owned();
+            async move {
+                let _ = page
+                    .driver
+                    .send_raw_cdp_unleased(
+                        RawCdpTarget::Browser,
+                        "Target.closeTarget".to_owned(),
+                        json!({ "targetId": target_id }),
+                        cleanup_call,
+                    )
+                    .await;
+            }
+        },
+    )
+    .await;
+    if !remaining.is_empty() {
+        tracing::warn!(
+            target_ids = ?remaining,
+            "lent targets still open after closing them"
+        );
+    }
+}
+
+/// Core polling loop for [`wait_for_targets_closed`]: `get_targets` returns
+/// `Err(true)` when the browser connection itself is closed (unrecoverable)
+/// and `Err(false)` for transient errors that should be retried until
+/// [`TARGET_CLOSE_WAIT_TIMEOUT`]. Returns any targets still open at exit.
+async fn wait_for_targets_closed_with<G, GFut, C, CFut>(
+    clock: &goodfetch_engine::clock::Clock,
+    closed_ids: &BTreeSet<&str>,
+    mut get_targets: G,
+    mut close_target: C,
+) -> Vec<String>
+where
+    G: FnMut() -> GFut,
+    GFut: Future<Output = Result<Value, bool>>,
+    C: FnMut(&str) -> CFut,
+    CFut: Future<Output = ()>,
+{
+    let deadline = clock.now() + TARGET_CLOSE_WAIT_TIMEOUT;
+    let mut remaining: BTreeSet<String> = closed_ids.iter().map(|&tid| tid.to_owned()).collect();
+    let mut polls_since_reissue = 0_usize;
     loop {
         let answer = tokio::select! {
-            answer = page.driver.send_raw_cdp_unleased(
-                RawCdpTarget::Browser,
-                "Target.getTargets".to_owned(),
-                json!({}),
-                cleanup_call,
-            ) => answer,
-            () = page.clock.sleep_until(deadline) => break,
+            answer = get_targets() => answer,
+            () = clock.sleep_until(deadline) => break,
         };
-        let Ok(answer) = answer else {
-            return;
-        };
-        let Some(infos) = answer.get("targetInfos").and_then(Value::as_array) else {
-            return;
-        };
-        remaining = infos
-            .iter()
-            .filter_map(|info| info.get("targetId").and_then(Value::as_str))
-            .filter(|tid| closed_ids.contains(tid))
-            .map(str::to_owned)
-            .collect();
-        if remaining.is_empty() {
-            return;
+        match answer {
+            Ok(answer) => {
+                if let Some(infos) = answer.get("targetInfos").and_then(Value::as_array) {
+                    let live: BTreeSet<&str> = infos
+                        .iter()
+                        .filter_map(|info| info.get("targetId").and_then(Value::as_str))
+                        .collect();
+                    remaining.retain(|tid| live.contains(tid.as_str()));
+                    if remaining.is_empty() {
+                        return Vec::new();
+                    }
+                    polls_since_reissue += 1;
+                    if polls_since_reissue >= TARGET_CLOSE_REISSUE_POLLS {
+                        polls_since_reissue = 0;
+                        let stubborn: Vec<String> = remaining.iter().cloned().collect();
+                        for tid in &stubborn {
+                            let timed_out = tokio::select! {
+                                () = close_target(tid) => false,
+                                () = clock.sleep_until(deadline) => true,
+                            };
+                            if timed_out {
+                                return remaining.into_iter().collect();
+                            }
+                        }
+                    }
+                }
+            }
+            Err(true) => break,
+            Err(false) => {}
         }
         tokio::select! {
-            () = page.clock.sleep(TARGET_CLOSE_POLL_INTERVAL) => {}
-            () = page.clock.sleep_until(deadline) => break,
+            () = clock.sleep(TARGET_CLOSE_POLL_INTERVAL) => {}
+            () = clock.sleep_until(deadline) => break,
         }
     }
-    tracing::warn!(
-        target_ids = ?remaining,
-        "lent targets still open after closing them"
-    );
+    remaining.into_iter().collect()
 }
 
 fn target_is_closable_page(info: &Value) -> bool {
@@ -2623,5 +2691,65 @@ mod cleanup_tests {
             &mut ancestors,
         );
         assert_eq!(again, Vec::<Value>::new());
+    }
+
+    #[test]
+    fn wait_for_targets_closed_retries_transient_errors_and_reissues_close_for_stubborn_target() {
+        let rt = goodfetch_runtime::current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .expect("paused runtime");
+        rt.block_on(async {
+            let clock = goodfetch_engine::clock::Clock::paused(std::time::UNIX_EPOCH);
+            let closed_ids = BTreeSet::from(["tab-fast", "tab-stubborn"]);
+            let polls = std::cell::Cell::new(0_usize);
+            let reissued = std::cell::RefCell::new(Vec::<String>::new());
+
+            let remaining = wait_for_targets_closed_with(
+                &clock,
+                &closed_ids,
+                || {
+                    let poll = polls.get() + 1;
+                    polls.set(poll);
+                    let reissued_stubborn = reissued.borrow().iter().any(|t| t == "tab-stubborn");
+                    async move {
+                        // First poll hits a transient `Target.getTargets` error;
+                        // polling must continue instead of returning early.
+                        if poll == 1 {
+                            return Err(false);
+                        }
+                        if reissued_stubborn {
+                            Ok(json!({ "targetInfos": [target_info("lent-1", None, "")] }))
+                        } else {
+                            // `tab-fast` disappears immediately; `tab-stubborn`
+                            // stays open until `Target.closeTarget` is re-issued.
+                            Ok(json!({
+                                "targetInfos": [
+                                    target_info("lent-1", None, ""),
+                                    target_info("tab-stubborn", None, ""),
+                                ]
+                            }))
+                        }
+                    }
+                },
+                |tid| {
+                    reissued.borrow_mut().push(tid.to_owned());
+                    async {}
+                },
+            )
+            .await;
+
+            assert!(
+                remaining.is_empty(),
+                "expected all targets closed after transient error + reissue, remaining={remaining:?}"
+            );
+            assert_eq!(reissued.borrow().as_slice(), &["tab-stubborn"]);
+            assert!(
+                polls.get() >= TARGET_CLOSE_REISSUE_POLLS + 2,
+                "expected retry after transient error and poll after reissue, got {} polls",
+                polls.get()
+            );
+        });
     }
 }

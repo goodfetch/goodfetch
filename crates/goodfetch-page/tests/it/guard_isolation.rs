@@ -214,6 +214,19 @@ fn guard_wait_for_hidden_and_detached_do_not_false_ready_on_isolated_targets() {
         }
 
         program.goto(CLEAN_UP_HOST, "/guard-oopif").await;
+        let visible = program
+            .call(
+                "locator.wait_for",
+                &json!({
+                    "locator": { "page_id": page, "selector": "#oopif-btn" },
+                    "state": "visible"
+                }),
+            )
+            .await;
+        assert!(
+            visible.get("result").is_some(),
+            "OOPIF #oopif-btn should become visible before checking hidden/detached timeouts: {visible}"
+        );
         for state in ["hidden", "detached"] {
             let reply = program
                 .call(

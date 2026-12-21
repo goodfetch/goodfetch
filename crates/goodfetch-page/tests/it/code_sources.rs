@@ -987,6 +987,11 @@ fn out_of_window_or_wrong_sender_raises_human_pause_or_secret_unavailable() {
                 let prog = h
                     .call("run.progress", json!({ "run_id": RUN }))
                     .await;
+                if let Some(early_reply) = h.ahead.remove(&fill_id) {
+                    panic!(
+                        "locator.fill finished early before code_source Human pause activated: {early_reply}"
+                    );
+                }
                 if let Some(pauses) = prog.pointer("/result/pauses").and_then(Value::as_array)
                     && !pauses.is_empty()
                 {

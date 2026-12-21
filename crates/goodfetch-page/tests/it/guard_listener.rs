@@ -138,10 +138,10 @@ fn scripted_motion_without_animation_metadata_waits_or_refuses_while_unrelated_a
                         globalThis.runnerClicks = 0;
                         const runner = document.getElementById('runner');
                         runner.addEventListener('click', () => { globalThis.runnerClicks += 1; });
-                        let x = 0;
+                        let step = 0;
                         globalThis.runnerTimer = setInterval(() => {
-                            x = (x + 40) % 280;
-                            runner.style.left = x + 'px';
+                            step = (step + 1) % 31;
+                            runner.style.left = (step * 7) + 'px';
                         }, 16);
                     }",
                 }),
@@ -441,10 +441,10 @@ fn scroll_reobservation_and_late_iframe_stabilize_within_original_deadline() {
                             globalThis.belowClicks.push({ trusted: event.isTrusted, ready: globalThis.scrollReady });
                         });
                         window.addEventListener('scroll', () => {
-                            let x = 25;
+                            let x = 17;
                             below.style.left = x + 'px';
                             const shift = setInterval(() => {
-                                x = (x + 25) % 150;
+                                x += 17;
                                 below.style.left = x + 'px';
                             }, 16);
                             setTimeout(() => {

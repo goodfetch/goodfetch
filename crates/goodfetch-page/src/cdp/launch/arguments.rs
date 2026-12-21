@@ -415,6 +415,21 @@ const NO_AUTO_RELOAD: &str = "--disable-auto-reload";
 /// `waitForURL`, the Page check and the navigation gate (ADR 0121, #730).
 const PRERENDER_OFF: [&str; 2] = ["Prerender2", "Prerender2FallbackPrefetchSpecRules"];
 
+/// Additional non-Playwright Chromium background-traffic features disabled
+/// alongside `CHROMIUM_BACKGROUND_TRAFFIC_OFF` so form pages and idle sessions
+/// never contact Google background services (such as
+/// `content-autofill.googleapis.com` or Optimization Guide; ADR 0043). Every
+/// entry is browser-internal and invisible to sites, so it applies identically
+/// to `standard` and `stealth` launches without modifying
+/// [`PLAYWRIGHT_SWITCHES`].
+pub(super) const EXTRA_BACKGROUND_TRAFFIC_OFF: [&str; 5] = [
+    "AutofillServerCommunication",
+    "OptimizationGuideModelDownloading",
+    "OptimizationHintsFetching",
+    "InterestFeedContentSuggestions",
+    "CertificateTransparencyComponentUpdater",
+];
+
 /// Blink's automation flag off: a browser driven over its debugging pipe
 /// otherwise answers `navigator.webdriver` true in every frame, the first
 /// thing a bot check reads (story 8-1, ADR 0035's `standard` row).
@@ -647,6 +662,9 @@ fn append_base_switches(arguments: &mut Vec<String>, in_place_profile: bool, mod
     push_unique(arguments, NO_AUTO_RELOAD);
     push_unique(arguments, NO_AUTOMATION_FLAG);
     for feature in PRERENDER_OFF {
+        push_unique(&mut disabled_features, feature);
+    }
+    for feature in EXTRA_BACKGROUND_TRAFFIC_OFF {
         push_unique(&mut disabled_features, feature);
     }
     arguments.push(format!(

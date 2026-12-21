@@ -9,10 +9,11 @@
 //   not entirely covered and looks different focused and unfocused.
 //
 // A walk presses Tab, or Shift+Tab backwards, until focus leaves the page,
-// which the page sees as `document.hasFocus()` turning false. Focus on the
-// body while the page still has it means focus fell there. WebKit's Tab
-// skips links and buttons, as macOS does by default, so on WebKit a walk
-// presses Alt+Tab, which reaches them.
+// which the page sees as `document.hasFocus()` turning false (or `window`
+// firing `blur` on headless Firefox, where `document.hasFocus()` stays true).
+// Focus on the body while the page still has it means focus fell there.
+// WebKit's Tab skips links and buttons, as macOS does by default, so on
+// WebKit a walk presses Alt+Tab, which reaches them.
 import { toleratingToolIssues } from "./known-issues.ts";
 import { expect, type ElementHandle, type Page } from "@playwright/test";
 import { TestSupportError, type TestSupportErrorCode } from "./errors.ts";
@@ -131,32 +132,86 @@ async function walk(
   atStop?: AtStop,
 ): Promise<ElementHandle<Element>[]> {
   const key = tabKey(page, direction);
+  const isFirefox = browserName(page) === "firefox";
   const limit = await page.evaluate(() => 2 * document.querySelectorAll("*").length + 10);
-  const stops: ElementHandle<Element>[] = [];
-  for (let press = 0; press < limit; press += 1) {
-    await page.keyboard.press(key);
-    const stop = (await page.evaluateHandle(focusedElement)).asElement();
-    if (stop === null) {
-      if (await page.evaluate(() => document.hasFocus())) {
-        const previous = stops.at(-1);
-        const after = previous === undefined ? "the walk's start" : await describe(previous);
-        throw new TestSupportError("focus_lost", `focus fell to the body after ${after} (${key})`);
+  const blurTracker = await page.evaluateHandle(() => {
+    const state = { blurred: false };
+    const onBlur = (event: FocusEvent): void => {
+      if (event.target === window) {
+        state.blurred = true;
       }
-      return stops;
+    };
+    window.addEventListener("blur", onBlur);
+    return {
+      reset: (): void => {
+        state.blurred = false;
+      },
+      wasBlurred: (): boolean => state.blurred,
+      dispose: (): void => {
+        window.removeEventListener("blur", onBlur);
+      },
+    };
+  });
+  const stops: ElementHandle<Element>[] = [];
+  try {
+    for (let press = 0; press < limit; press += 1) {
+      await blurTracker.evaluate((tracker) => {
+        tracker.reset();
+      });
+      await page.keyboard.press(key);
+      const stop = (await page.evaluateHandle(focusedElement)).asElement();
+      const windowBlurred = await blurTracker.evaluate((tracker) => tracker.wasBlurred());
+      if (stop === null) {
+        const leftPage = !(await page.evaluate(() => document.hasFocus())) || windowBlurred;
+        if (!leftPage) {
+          const previous = stops.at(-1);
+          const after = previous === undefined ? "the walk's start" : await describe(previous);
+          throw new TestSupportError(
+            "focus_lost",
+            `focus fell to the body after ${after} (${key})`,
+          );
+        }
+        if (isFirefox) {
+          await page.evaluate(() => {
+            document.getSelection()?.removeAllRanges();
+          });
+        }
+        return stops;
+      }
+      if (isFirefox && windowBlurred) {
+        // Headless Firefox can bounce focus back to the last stop on the Tab
+        // press that crosses out of the document (`blur` on `window` followed
+        // by an immediate `focus` on `window`). Press `key` once more so focus
+        // rests outside the page before the next walk starts, and clear
+        // Selection so Firefox enters the next walk from the document edge
+        // rather than a previously focused input.
+        await page.keyboard.press(key);
+        await page.evaluate(() => {
+          document.getSelection()?.removeAllRanges();
+        });
+        return stops;
+      }
+      if (await stop.evaluate((element, seen) => seen.includes(element), stops)) {
+        throw new TestSupportError(
+          "focus_trapped",
+          `${key} came back to ${await describe(stop)} before focus left the page`,
+        );
+      }
+      stops.push(stop);
+      await atStop?.(stop);
     }
-    if (await stop.evaluate((element, seen) => seen.includes(element), stops)) {
-      throw new TestSupportError(
-        "focus_trapped",
-        `${key} came back to ${await describe(stop)} before focus left the page`,
-      );
-    }
-    stops.push(stop);
-    await atStop?.(stop);
+    throw new TestSupportError(
+      "focus_trapped",
+      `focus did not leave the page after ${limit} presses of ${key}`,
+    );
+  } finally {
+    await blurTracker
+      .evaluate((tracker) => {
+        tracker.dispose();
+      })
+      .catch(() => undefined);
+    await blurTracker.dispose().catch(() => undefined);
   }
-  throw new TestSupportError(
-    "focus_trapped",
-    `focus did not leave the page after ${limit} presses of ${key}`,
-  );
 }
 
 function tabKey(page: Page, direction: Direction): string {

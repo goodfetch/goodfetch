@@ -136,6 +136,7 @@ pub enum Call {
     Statx,
     Sysinfo,
     Tgkill,
+    Tkill,
     Uname,
     Unlink,
     Unlinkat,
@@ -297,8 +298,10 @@ const BASELINE: &[Rule] = &[
     allow("rt_sigreturn", Call::RtSigreturn),
     allow("sigaltstack", Call::Sigaltstack),
     // Signals to another process are Landlock's to refuse (ABI 6), or the
-    // PID namespace's before it.
+    // PID namespace's before it. `tkill` is allowed alongside `tgkill` so
+    // musl's `raise`/`abort` delivers `SIGABRT` (e.g. on allocation failure).
     allow("kill", Call::Kill),
+    allow("tkill", Call::Tkill),
     allow("tgkill", Call::Tgkill),
     allow("read", Call::Read),
     allow("write", Call::Write),

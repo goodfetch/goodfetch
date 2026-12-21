@@ -579,3 +579,181 @@ fn the_runtime_file_and_the_socket_are_for_their_owner_only() {
         &process,
     );
 }
+
+/// Sends a raw HTTP/1.1 WebSocket upgrade to `address` with `extra_headers`
+/// (each ending in `\r\n`), reads the response headers, and returns the
+/// kept-open stream and response head.
+fn raw_websocket_upgrade(address: &str, extra_headers: &str) -> (TcpStream, String) {
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream.set_read_timeout(Some(DEADLINE)).unwrap();
+    stream.set_write_timeout(Some(DEADLINE)).unwrap();
+    let request = format!(
+        "GET / HTTP/1.1\r\n\
+         Host: {address}\r\n\
+         Origin: http://{address}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\n\
+         {extra_headers}\r\n"
+    );
+    stream.write_all(request.as_bytes()).unwrap();
+    stream.flush().unwrap();
+    let mut response = Vec::new();
+    let mut byte = [0u8; 1];
+    while !response.ends_with(b"\r\n\r\n") {
+        let n = stream.read(&mut byte).unwrap();
+        assert!(n > 0, "unexpected EOF reading WebSocket upgrade response");
+        response.push(byte[0]);
+    }
+    (stream, String::from_utf8(response).unwrap())
+}
+
+/// Sends one masked RFC 6455 text frame over a raw upgraded TCP stream.
+fn send_masked_text_frame(stream: &mut TcpStream, text: &str) {
+    let payload = text.as_bytes();
+    let mask = [0x12u8, 0x34, 0x56, 0x78];
+    let mut frame = Vec::with_capacity(payload.len() + 8);
+    frame.push(0x81);
+    if payload.len() < 126 {
+        frame.push(0x80 | u8::try_from(payload.len()).unwrap());
+    } else {
+        frame.push(0x80 | 0x7e);
+        let len = u16::try_from(payload.len()).unwrap();
+        frame.extend_from_slice(&len.to_be_bytes());
+    }
+    frame.extend_from_slice(&mask);
+    for (index, byte) in payload.iter().enumerate() {
+        frame.push(byte ^ mask[index % 4]);
+    }
+    stream.write_all(&frame).unwrap();
+    stream.flush().unwrap();
+}
+
+/// Waits for `process` to exit within `limit`, returning its status and stderr.
+fn finish_within(process: &Process, limit: Duration) -> (ExitStatus, String) {
+    let started = std::time::Instant::now();
+    let mut child = process.child();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            started.elapsed() < limit,
+            "goodfetch-scripted-engine did not exit within {limit:?}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    (status, stderr)
+}
+
+#[test]
+fn a_websocket_subprotocol_mismatch_ends_promptly_when_client_lingers() {
+    let env = TestEnv::new();
+    let (process, reported) = start(
+        &env,
+        "websocket",
+        "daemon/hello-refused-protocol-version-unsupported.json",
+        &["--subprotocol", "goodfetch.v0"],
+    );
+    let (_lingering_stream, response) = raw_websocket_upgrade(
+        &reported.address,
+        "Sec-WebSocket-Protocol: goodfetch.v99\r\n",
+    );
+    assert!(
+        response.starts_with("HTTP/1.1 101"),
+        "expected 101 Switching Protocols, got: {response}"
+    );
+    assert!(
+        !response
+            .to_ascii_lowercase()
+            .contains("sec-websocket-protocol"),
+        "mismatched subprotocol must not be echoed: {response}"
+    );
+
+    // Keep `_lingering_stream` open without sending a Close frame or FIN,
+    // matching Node 26 undici after rejecting a subprotocol mismatch.
+    let (status, stderr) = finish_within(&process, DEADLINE);
+    assert_eq!(status.code(), Some(1), "{stderr}");
+    assert_eq!(failure(&stderr), "unused_step", "{stderr}");
+}
+
+#[test]
+fn a_websocket_subprotocol_mismatch_still_catches_a_buggy_client_sending_hello() {
+    let env = TestEnv::new();
+    let (process, reported) = start(
+        &env,
+        "websocket",
+        "daemon/hello-refused-protocol-version-unsupported.json",
+        &["--subprotocol", "goodfetch.v0"],
+    );
+    let (mut stream, response) = raw_websocket_upgrade(
+        &reported.address,
+        "Sec-WebSocket-Protocol: goodfetch.v99\r\n",
+    );
+    assert!(response.starts_with("HTTP/1.1 101"), "{response}");
+
+    let wrong_hello = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "hello",
+        "params": {
+            "protocol_version": "0.2",
+            "surface": "cli",
+            "token": "wrong-token",
+            "needs": "collie",
+            "product_version": "0.1.0",
+        },
+    });
+    send_masked_text_frame(&mut stream, &wrong_hello.to_string());
+
+    let (status, stderr) = finish_within(&process, DEADLINE);
+    assert_eq!(status.code(), Some(1), "{stderr}");
+    assert_eq!(failure(&stderr), "unexpected_message", "{stderr}");
+}
+
+#[test]
+fn a_websocket_handshake_reads_all_sec_websocket_protocol_headers() {
+    let env = TestEnv::new();
+    let (process, reported) = start(
+        &env,
+        "websocket",
+        "daemon/hello-refused-protocol-version-unsupported.json",
+        &["--subprotocol", "goodfetch.v0"],
+    );
+    let (mut stream, response) = raw_websocket_upgrade(
+        &reported.address,
+        "Sec-WebSocket-Protocol: other.v1\r\nSec-WebSocket-Protocol: goodfetch.v0\r\n",
+    );
+    assert!(response.starts_with("HTTP/1.1 101"), "{response}");
+    assert!(
+        response
+            .to_ascii_lowercase()
+            .contains("sec-websocket-protocol: goodfetch.v0"),
+        "expected matched subprotocol from second header: {response}"
+    );
+
+    let hello = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "hello",
+        "params": {
+            "protocol_version": "0.2",
+            "surface": "cli",
+            "token": TOKEN,
+            "needs": "collie",
+            "product_version": "0.1.0",
+        },
+    });
+    send_masked_text_frame(&mut stream, &hello.to_string());
+
+    let (status, stderr) = finish_within(&process, DEADLINE);
+    assert!(status.success(), "{stderr}");
+}

@@ -124,7 +124,7 @@ fn distribution_chromium_executable_in(candidates: &[&Path]) -> Option<PathBuf> 
 /// (`aarch64` and true musl hosts). Returns `None` on platforms with a pinned
 /// Chrome for Testing build (including static musl builds running on a glibc
 /// x86-64 host, matching `goodfetch-engine/src/browser_cache/platform.rs`).
-pub(crate) fn distribution_chromium_executable() -> Option<PathBuf> {
+fn distribution_chromium_executable() -> Option<PathBuf> {
     if platform_folder().is_some() {
         return None;
     }
@@ -799,7 +799,83 @@ pub fn browser_builds(env: &TestEnv) -> Result<PathBuf, BrowserCacheError> {
     Ok(root)
 }
 
-/// The Browser cache at `root` made one its engines cannot write, as a
+/// How a served browser download setup (`Browser::Downloaded` or
+/// `--browser-download=served`) supplies a browser to an engine.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ServedBrowserSetup {
+    /// `browser-builds.test` serves `builds`, and `GOODFETCH_BROWSERS_PATH`
+    /// points at the empty Browser cache at `cache`.
+    ServeBuilds {
+        /// The folder `ProvingGround::start_serving_builds` serves.
+        builds: PathBuf,
+        /// The empty Browser cache `GOODFETCH_BROWSERS_PATH` points at.
+        cache: PathBuf,
+    },
+    /// Chrome for Testing has no build for this platform (Linux `aarch64` or
+    /// musl); `cache` holds the opt-in distribution Chromium link and
+    /// `GOODFETCH_BROWSERS_PATH` points at it.
+    DistributionChromium {
+        /// The Browser cache holding the distribution Chromium link.
+        cache: PathBuf,
+    },
+}
+
+/// Prepares `env` for a test whose engine starts with a served browser
+/// download (`Browser::Downloaded` or `--browser-download=served`).
+///
+/// When [`browser_builds`] lays out the pinned Chrome for Testing archive, sets
+/// up an empty Browser cache (`GOODFETCH_BROWSERS_PATH`) and returns
+/// [`ServedBrowserSetup::ServeBuilds`]. When [`browser_builds`] reports
+/// [`BrowserCacheError::NoBuild`] and distribution Chromium is installed on
+/// this platform, lays out the opt-in distribution Chromium link in
+/// [`browser_cache`] and points `GOODFETCH_BROWSERS_PATH` at it, returning
+/// [`ServedBrowserSetup::DistributionChromium`]. Any other error—including
+/// [`BrowserCacheError::ChromeForTestingNotFetched`]—propagates unchanged.
+///
+/// # Errors
+///
+/// [`BrowserCacheError::ChromeForTestingNotFetched`] when the platform has a
+/// Chrome for Testing build whose archive has not been fetched,
+/// [`BrowserCacheError::NoBuild`] when neither Chrome for Testing nor
+/// distribution Chromium is available, or [`BrowserCacheError::Io`] on
+/// filesystem failures.
+pub fn prepare_served_browser_download(
+    env: TestEnv,
+) -> Result<(TestEnv, ServedBrowserSetup), BrowserCacheError> {
+    let builds = browser_builds(&env);
+    let distro = matches!(builds, Err(BrowserCacheError::NoBuild))
+        .then(distribution_chromium_executable)
+        .flatten();
+    prepare_served_browser_download_with(env, builds, distro.as_deref())
+}
+
+fn prepare_served_browser_download_with(
+    env: TestEnv,
+    builds: Result<PathBuf, BrowserCacheError>,
+    distribution_chromium: Option<&Path>,
+) -> Result<(TestEnv, ServedBrowserSetup), BrowserCacheError> {
+    match builds {
+        Ok(builds) => {
+            let (env, cache) = empty_browser_cache(env)?;
+            Ok((env, ServedBrowserSetup::ServeBuilds { builds, cache }))
+        }
+        Err(BrowserCacheError::NoBuild) => {
+            let Some(distro) = distribution_chromium else {
+                return Err(BrowserCacheError::NoBuild);
+            };
+            let cache = chrome_for_testing_at_with(
+                env.folder().join("browsers"),
+                tests_folder(&env),
+                &Variables::default(),
+                None,
+                Some(distro),
+            )?;
+            let env = env.with_variable(BROWSERS_PATH_VARIABLE, &cache.to_string_lossy());
+            Ok((env, ServedBrowserSetup::DistributionChromium { cache }))
+        }
+        Err(error) => Err(error),
+    }
+}
 /// read-only image's is (#3100): its folder's mode is `0o555` until the
 /// value is dropped, when it is writable again, so a test's folder holds
 /// no folder its removal cannot remove into.

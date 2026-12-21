@@ -47,8 +47,9 @@ use clap::Parser;
 use goodfetch_test_support::ReadOnlyBrowserCache;
 use goodfetch_test_support::{
     DAEMON_DEADLINE, Daemon, DaemonEndpoint, Description, PROVING_GROUND_DEADLINE, Product,
-    ProvingGround, RuntimeFile, SecretKind, TestEnv, Tool, Variables, browser_builds,
-    browser_cache_in_home, empty_browser_cache, gitleaks_rule, schemas, tools,
+    ProvingGround, RuntimeFile, SecretKind, ServedBrowserSetup, TestEnv, Tool, Variables,
+    browser_cache_in_home, empty_browser_cache, gitleaks_rule, prepare_served_browser_download,
+    schemas, tools,
 };
 
 #[derive(Parser)]
@@ -357,15 +358,23 @@ fn serve(arguments: &Arguments) -> Result<(), Failure> {
     if let Some(zone) = &arguments.time_zone {
         env = env.with_time_zone(zone)?;
     }
-    // The variable naming the empty cache is in the environment the
+    // The variable naming the Browser cache is in the environment the
     // description lists.
-    let empty_cache = match arguments.browser_download {
-        Some(_) => {
+    let (served_builds, download_cache) = match arguments.browser_download {
+        Some(BrowserDownload::Served) => {
+            let (with_cache, setup) = prepare_served_browser_download(env)?;
+            env = with_cache;
+            match setup {
+                ServedBrowserSetup::ServeBuilds { builds, cache } => (Some(builds), Some(cache)),
+                ServedBrowserSetup::DistributionChromium { cache } => (None, Some(cache)),
+            }
+        }
+        Some(BrowserDownload::NotFound | BrowserDownload::ReadOnlyCache) => {
             let (with_cache, cache) = empty_browser_cache(env)?;
             env = with_cache;
-            Some(cache)
+            (None, Some(cache))
         }
-        None => None,
+        None => (None, None),
     };
     let tools = tools()?;
     let mut description = Description::new(&env, tools.clone());
@@ -374,13 +383,13 @@ fn serve(arguments: &Arguments) -> Result<(), Failure> {
             let program = tools.path(Tool::ProvingGround)?;
             // Its process joins the TestEnv's record, which stops it if it is
             // still alive at teardown (ADR 0062).
-            let started = if arguments.browser_download == Some(BrowserDownload::Served) {
+            let started = if let Some(builds) = &served_builds {
                 ProvingGround::start_program_serving_builds(
                     &env,
                     program,
                     seed,
                     PROVING_GROUND_DEADLINE,
-                    &browser_builds(&env)?,
+                    builds,
                 )?
             } else {
                 ProvingGround::start_program(&env, program, seed, PROVING_GROUND_DEADLINE)?
@@ -399,10 +408,10 @@ fn serve(arguments: &Arguments) -> Result<(), Failure> {
             env.user_configuration(&started.reaching_configuration());
         }
     }
-    if let Some(started) = proving_ground.as_ref().filter(|_| empty_cache.is_some()) {
+    if let Some(started) = proving_ground.as_ref().filter(|_| download_cache.is_some()) {
         env.user_configuration(&started.mirroring_configuration());
     }
-    let read_only = match (&empty_cache, arguments.browser_download) {
+    let read_only = match (&download_cache, arguments.browser_download) {
         (Some(cache), Some(BrowserDownload::ReadOnlyCache)) => Some(read_only(cache)?),
         _ => None,
     };

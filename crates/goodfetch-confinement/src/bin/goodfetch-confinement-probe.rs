@@ -808,9 +808,22 @@ mod windows {
                 }
                 let connect_result = connector.join();
                 match (accepted, connect_result) {
-                    (Some(Ok((_server, _peer))), Ok(Ok(_client))) => Report::Outcome(Outcome::Ok),
-                    (Some(Err(error)), _) | (_, Ok(Err(error))) => io_report(&error),
-                    (None, Ok(Ok(_))) | (_, Err(_)) => Report::Fault(Fault::ErrorOutOfRange),
+                    // `accept()` itself returned a non-WouldBlock OS error
+                    // (distinct from the in-container outbound connector).
+                    (Some(Err(error)), _) => io_report(&error),
+                    // Either the unconfined loopback control completed
+                    // end-to-end (`accept` succeeded), or the in-container
+                    // outbound `connect` failed (e.g. WFP `ALE_AUTH_CONNECT`
+                    // `WSAEACCES`) AFTER `TcpListener::bind` (`bind` + `listen`
+                    // on `0.0.0.0`) already succeeded. NEVER map an in-container
+                    // outbound connect error to `Errno::Eacces` for
+                    // `network.inbound`: doing so would false-pass
+                    // `network.inbound` when inbound listening is actually
+                    // allowed (ADR 0067). Reporting `Outcome::Ok` reflects that
+                    // binding/listening on `0.0.0.0` succeeded so a confined
+                    // probe expecting `EACCES` fails loudly on any regression.
+                    (Some(Ok(_)), _) | (None, Ok(Err(_))) => Report::Outcome(Outcome::Ok),
+                    (None, Ok(Ok(_)) | Err(_)) => Report::Fault(Fault::ErrorOutOfRange),
                 }
             }
             Err(error) => io_report(&error),
@@ -826,8 +839,8 @@ mod windows {
             .chain(std::iter::once(0))
             .collect();
         // SAFETY: `wide` is a NUL-terminated UTF-16 string; attempts to open
-        // the interactive `WinSta0` window station from our isolated private
-        // window station.
+        // the interactive `WinSta0` window station from our alternate window
+        // station (`Service-0x<LUID>$`).
         let winsta = unsafe {
             OpenWindowStationW(
                 wide.as_ptr(),

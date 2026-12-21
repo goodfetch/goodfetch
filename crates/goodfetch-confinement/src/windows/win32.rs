@@ -28,7 +28,7 @@ use goodfetch_protocol::plugin::{Limits, NetworkLevel, PluginResourceLimit};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, FALSE, GENERIC_READ, GENERIC_WRITE, HANDLE,
     HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation, TRUE,
-    WAIT_OBJECT_0,
+    WAIT_ABANDONED, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW,
@@ -41,7 +41,7 @@ use windows_sys::Win32::Security::Isolation::{
 };
 use windows_sys::Win32::Security::{
     ACL, CreateWellKnownSid, DACL_SECURITY_INFORMATION, FreeSid, GetTokenInformation,
-    PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
+    PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
     SUB_CONTAINERS_AND_OBJECTS_INHERIT, SUB_CONTAINERS_ONLY_INHERIT, TOKEN_QUERY,
     TokenIsAppContainer, WinCapabilityInternetClientSid,
 };
@@ -82,12 +82,12 @@ use windows_sys::Win32::System::SystemServices::{
     JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO, SE_GROUP_ENABLED,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS,
+    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateMutexW, CreateProcessW, DETACHED_PROCESS,
     DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
     GetExitCodeProcess, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
     OpenProcess, OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
     PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, PROCESS_QUERY_INFORMATION,
-    ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
+    ReleaseMutex, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
     WaitForSingleObject,
 };
 
@@ -97,6 +97,7 @@ use super::{
     ProcessSpec, WindowsEnvBaseline, build_windows_env_block, cpu_time_to_100ns,
     drain_job_limit_notification, format_lp_desktop, handle_job_notification,
 };
+use crate::sync::StaticMutex;
 
 const _: () = {
     assert!(JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO == JOB_MSG_ACTIVE_PROCESS_ZERO);
@@ -145,8 +146,8 @@ impl Drop for LocalAllocGuard {
     fn drop(&mut self) {
         if !self.0.is_null() {
             // SAFETY: `self.0` was allocated by a Win32 `LocalAlloc`-backed API
-            // (`GetNamedSecurityInfoW`, `SetEntriesInAclW`, or
-            // `ConvertSidToStringSidW`) and is freed once here.
+            // (`GetSecurityInfo`, `GetNamedSecurityInfoW`, `SetEntriesInAclW`,
+            // or `ConvertSidToStringSidW`) and is freed once here.
             unsafe {
                 LocalFree(self.0);
             }
@@ -397,33 +398,86 @@ impl Drop for AppContainerProfile {
 }
 
 /// Standard and window-station access rights (`WinNT.h` / `WinUser.h`) used to
-/// create a private non-interactive window station per confined child and grant
-/// the child's `AppContainer` SID minimal read/enumeration/atom access on that
-/// isolated window station without ever mutating shared `WinSta0`.
-const STANDARD_RIGHTS_READ: u32 = 0x0002_0000;
-const STANDARD_RIGHTS_REQUIRED: u32 = 0x000F_0000;
+/// create or open the logon session's shared non-interactive alternate window
+/// station (`Service-0x<LUID>$`, shared across concurrent `plugin-shim` runs
+/// and Chromium's `CreateAltWindowStation`) and grant each child's
+/// `AppContainer` SID minimal read/enumeration/atom access without ever
+/// mutating interactive `WinSta0`.
+const READ_CONTROL: u32 = 0x0002_0000;
+const WRITE_DAC: u32 = 0x0004_0000;
 const WINSTA_ENUMDESKTOPS: u32 = 0x0001;
 const WINSTA_READATTRIBUTES: u32 = 0x0002;
+const WINSTA_CREATEDESKTOP: u32 = 0x0008;
 const WINSTA_ACCESSGLOBALATOMS: u32 = 0x0020;
 const WINSTA_ENUMERATE: u32 = 0x0100;
-const WINSTA_ALL_ACCESS: u32 = 0x037F;
-const WINSTA_PRIVATE_CREATE_ACCESS: u32 = WINSTA_ALL_ACCESS | STANDARD_RIGHTS_REQUIRED;
-const WINSTA_PRIVATE_APPCONTAINER_ACCESS: u32 = STANDARD_RIGHTS_READ
+const WINSTA_ALT_CREATE_ACCESS: u32 = WINSTA_CREATEDESKTOP
+    | WINSTA_READATTRIBUTES
+    | WINSTA_ENUMDESKTOPS
+    | WINSTA_ENUMERATE
+    | READ_CONTROL
+    | WRITE_DAC;
+const WINSTA_ALT_APPCONTAINER_ACCESS: u32 = READ_CONTROL
     | WINSTA_ENUMDESKTOPS
     | WINSTA_READATTRIBUTES
     | WINSTA_ACCESSGLOBALATOMS
     | WINSTA_ENUMERATE;
 
-/// Serializes the brief process-wide `SetProcessWindowStation` swap needed to
-/// create a desktop on a newly created private window station.
-#[expect(
-    clippy::disallowed_types,
-    reason = "serializes process-wide SetProcessWindowStation swap during private desktop creation outside loom-tested concurrency (ADR 0060)"
-)]
-static PROCESS_WINSTA_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Serializes process-wide `GetProcessWindowStation` / `SetProcessWindowStation`
+/// queries and temporary swaps to `Service-0x<LUID>$` during alternate desktop
+/// creation (ADR 0148).
+static PROCESS_WINSTA_LOCK: StaticMutex<()> = StaticMutex::new(());
 
-/// RAII guard for a private window station handle created via
-/// `CreateWindowStationW`.
+/// Session-local named mutex serializing read-modify-write DACL edits on the
+/// logon session's shared alternate window station (`Service-0x<LUID>$`)
+/// across concurrent `plugin-shim` runs.
+const ALT_WINSTA_DACL_MUTEX_NAME: &str = r"Local\goodfetch-alt-winsta-dacl-v1";
+const ALT_WINSTA_DACL_LOCK_TIMEOUT_MS: u32 = 10_000;
+
+/// RAII guard holding ownership of [`ALT_WINSTA_DACL_MUTEX_NAME`]; constructed
+/// only after `WaitForSingleObject` grants ownership (`WAIT_OBJECT_0` or
+/// `WAIT_ABANDONED`).
+struct AltWinstaDaclLock(OwnedHandle);
+
+impl AltWinstaDaclLock {
+    fn acquire() -> Result<Self, ConfineError> {
+        let name = to_wide_nul(OsStr::new(ALT_WINSTA_DACL_MUTEX_NAME));
+        // SAFETY: `name` is NUL-terminated; creates or opens the session-local
+        // named mutex with default security attributes and initial owner FALSE.
+        let raw = unsafe { CreateMutexW(ptr::null(), FALSE, name.as_ptr()) };
+        let handle = OwnedHandle::new(raw).map_err(|err| {
+            ConfineError::Confine(format!(
+                "CreateMutexW({ALT_WINSTA_DACL_MUTEX_NAME}) failed: {err}"
+            ))
+        })?;
+        // SAFETY: `handle.raw()` is a live mutex handle. Both `WAIT_OBJECT_0`
+        // and `WAIT_ABANDONED` grant ownership to this thread; the mutex only
+        // serializes atomic kernel `SetSecurityInfo` DACL updates, so an
+        // abandoned lock from a terminated sibling process leaves the station
+        // DACL intact and must still be released on drop.
+        let wait = unsafe { WaitForSingleObject(handle.raw(), ALT_WINSTA_DACL_LOCK_TIMEOUT_MS) };
+        if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+            Ok(Self(handle))
+        } else {
+            Err(ConfineError::Confine(format!(
+                "WaitForSingleObject({ALT_WINSTA_DACL_MUTEX_NAME}) failed with status 0x{wait:08x}: {}",
+                io::Error::last_os_error()
+            )))
+        }
+    }
+}
+
+impl Drop for AltWinstaDaclLock {
+    fn drop(&mut self) {
+        // SAFETY: this thread acquired ownership of `self.0` in `acquire`;
+        // release before `OwnedHandle::drop` closes the handle.
+        unsafe {
+            let _ = ReleaseMutex(self.0.raw());
+        }
+    }
+}
+
+/// RAII guard for a handle to the logon session's alternate window station
+/// (`Service-0x<LUID>$`) opened/created via `CreateWindowStationW`.
 struct OwnedWindowStation(HWINSTA);
 
 impl OwnedWindowStation {
@@ -435,8 +489,8 @@ impl OwnedWindowStation {
 impl Drop for OwnedWindowStation {
     fn drop(&mut self) {
         if !self.0.is_null() {
-            // SAFETY: `self.0` is a private window station created by
-            // `CreateWindowStationW` and owned exclusively by this guard.
+            // SAFETY: `self.0` is a handle to `Service-0x<LUID>$` returned by
+            // `CreateWindowStationW` and owned by this guard; closed once here.
             unsafe {
                 CloseWindowStation(self.0);
             }
@@ -466,7 +520,7 @@ impl Drop for OwnedDesktop {
 }
 
 /// RAII guard restoring the calling process's original window station handle
-/// after temporarily switching to a private window station for `CreateDesktopW`.
+/// after temporarily switching to `Service-0x<LUID>$` for `CreateDesktopW`.
 struct ProcessWindowStationRestore {
     orig: Option<HWINSTA>,
 }
@@ -547,23 +601,107 @@ unsafe fn query_window_station_name(winsta: HWINSTA) -> Option<String> {
 }
 
 pub(super) fn current_window_station_name() -> Option<String> {
+    let _lock = PROCESS_WINSTA_LOCK.lock_if_live()?;
     // SAFETY: `GetProcessWindowStation` returns the calling process's current
-    // borrowed window station handle (never closed via `CloseWindowStation`).
+    // borrowed window station handle (never closed via `CloseWindowStation`),
+    // stabilized for the duration of `query_window_station_name` while
+    // `PROCESS_WINSTA_LOCK` serializes `SetProcessWindowStation` transitions.
     let winsta = unsafe { GetProcessWindowStation() };
-    // SAFETY: `winsta` is null or the live handle returned above.
+    // SAFETY: `winsta` is null or the live handle returned above and remains
+    // valid until `_lock` releases.
     unsafe { query_window_station_name(winsta) }
 }
 
-struct AlternateDesktop {
-    lp_desktop_wide: Vec<u16>,
-    // Field drop order is significant: Rust drops fields top-to-bottom,
-    // closing `_desktop` (`CloseDesktop`) before `_winsta` (`CloseWindowStation`).
-    _desktop: OwnedDesktop,
-    _winsta: OwnedWindowStation,
+/// Creates or opens the logon session's shared non-interactive alternate window
+/// station (`Service-0x<LUID>$`), seeding a newly created station with a
+/// read-only copy of `orig`'s DACL (matching Chromium's
+/// `CreateAltWindowStation` so Chromium's LPAC/AppContainer GPU &
+/// `NetworkService` keep their `S-1-15-2-1` / `WinSta0` ACEs even if Goodfetch
+/// creates `Service-0x<LUID>$` first) and failing closed if its `UOI_NAME` is
+/// missing or resolves to interactive `WinSta0`.
+///
+/// # Safety
+///
+/// `orig` must be a live, non-null Win32 `HWINSTA` handle for this call.
+unsafe fn open_or_create_alt_window_station(
+    orig: HWINSTA,
+) -> Result<(OwnedWindowStation, String), ConfineError> {
+    let mut orig_dacl: *mut ACL = ptr::null_mut();
+    let mut orig_sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    // SAFETY: caller guarantees `orig` is a live window station handle;
+    // `sd_guard` frees `orig_sd` via `LocalFree`.
+    let sd_err = unsafe {
+        GetSecurityInfo(
+            orig,
+            SE_WINDOW_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &raw mut orig_dacl,
+            ptr::null_mut(),
+            &raw mut orig_sd,
+        )
+    };
+    if sd_err != 0 || orig_sd.is_null() {
+        return Err(ConfineError::Confine(format!(
+            "GetSecurityInfo(process window station) failed: win32 error {sd_err}"
+        )));
+    }
+    let sd_guard = LocalAllocGuard(orig_sd);
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>())
+            .expect("invariant: SECURITY_ATTRIBUTES size fits in u32"),
+        lpSecurityDescriptor: orig_sd,
+        bInheritHandle: FALSE,
+    };
+
+    // SAFETY: passing null name creates or opens the logon session's shared
+    // non-interactive alternate window station (`Service-0x<LUID>$`), seeding a
+    // newly created station with a read-only copy of `orig`'s DACL (`sa` /
+    // `sd_guard` outlives the call) and requesting only desktop-creation,
+    // attribute/enumeration, and DACL rights (omitting `WRITE_OWNER | DELETE`).
+    let raw_winsta =
+        unsafe { CreateWindowStationW(ptr::null(), 0, WINSTA_ALT_CREATE_ACCESS, &raw const sa) };
+    drop(sd_guard);
+    if raw_winsta.is_null() {
+        return Err(ConfineError::Confine(format!(
+            "CreateWindowStationW failed: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    let winsta = OwnedWindowStation(raw_winsta);
+
+    // SAFETY: `winsta.raw()` is a live handle to `Service-0x<LUID>$` owned by
+    // `winsta`.
+    let winsta_name = unsafe { query_window_station_name(winsta.raw()) }.ok_or_else(|| {
+        ConfineError::Confine(
+            "GetUserObjectInformationW(UOI_NAME) returned no name for alternate window station"
+                .to_owned(),
+        )
+    })?;
+    if winsta_name.eq_ignore_ascii_case("WinSta0") {
+        return Err(ConfineError::Confine(
+            "CreateWindowStationW returned WinSta0; refusing to mutate interactive window station"
+                .to_owned(),
+        ));
+    }
+    Ok((winsta, winsta_name))
 }
 
-impl AlternateDesktop {
-    fn create_unique(profile: &AppContainerProfile) -> Result<Self, ConfineError> {
+struct AlternateDesktop<'a> {
+    profile: &'a AppContainerProfile,
+    lp_desktop_wide: Vec<u16>,
+    winsta_dacl_granted: bool,
+    // Drop order is significant: `Drop::drop` runs BEFORE struct fields drop,
+    // revoking the per-instance `AppContainer` SID ACE from `winsta` while
+    // `winsta` is still live. Fields then drop top-to-bottom: `desktop`
+    // (`CloseDesktop`) before `winsta` (`CloseWindowStation`).
+    desktop: OwnedDesktop,
+    winsta: OwnedWindowStation,
+}
+
+impl<'a> AlternateDesktop<'a> {
+    fn create_unique(profile: &'a AppContainerProfile) -> Result<Self, ConfineError> {
         let seq = INSTANCE_COUNTER.fetch_add(1, Ordering::Relaxed);
         let name = format!("goodfetch_desk_{}_{seq}", std::process::id());
         let create_name_wide = to_wide_nul(OsStr::new(&name));
@@ -572,33 +710,11 @@ impl AlternateDesktop {
             | DESKTOP_CREATEWINDOW
             | DESKTOP_CREATEMENU
             | DESKTOP_ENUMERATE;
-        let desired_access = desktop_access | STANDARD_RIGHTS_REQUIRED;
+        let desired_access = desktop_access | READ_CONTROL | WRITE_DAC;
 
-        // SAFETY: passing null name creates a unique private non-interactive
-        // window station with default security attributes owned by this guard.
-        let raw_winsta = unsafe {
-            CreateWindowStationW(ptr::null(), 0, WINSTA_PRIVATE_CREATE_ACCESS, ptr::null())
-        };
-        if raw_winsta.is_null() {
-            return Err(ConfineError::Confine(format!(
-                "CreateWindowStationW failed: {}",
-                io::Error::last_os_error()
-            )));
-        }
-        let winsta = OwnedWindowStation(raw_winsta);
-
-        // SAFETY: `winsta.raw()` is a live private window station handle owned
-        // by `winsta`.
-        let winsta_name = unsafe { query_window_station_name(winsta.raw()) }.ok_or_else(|| {
-            ConfineError::Confine(
-                "GetUserObjectInformationW(UOI_NAME) returned no name for private window station"
-                    .to_owned(),
-            )
-        })?;
-
-        let desktop = {
-            let _lock = PROCESS_WINSTA_LOCK.lock().map_err(|_| {
-                ConfineError::Confine("process window station lock poisoned".to_owned())
+        let (winsta, winsta_name, desktop) = {
+            let _lock = PROCESS_WINSTA_LOCK.lock_if_live().ok_or_else(|| {
+                ConfineError::Confine("process window station lock interrupted".to_owned())
             })?;
             // SAFETY: `GetProcessWindowStation` returns the calling process's
             // current borrowed window station handle (never closed).
@@ -609,19 +725,22 @@ impl AlternateDesktop {
                     io::Error::last_os_error()
                 )));
             }
-            // SAFETY: `winsta.raw()` is a live window station handle that
-            // outlives this block; `restore` restores `orig` before `_lock`
-            // releases and before `winsta` can drop.
+            // SAFETY: `orig` is non-null and stabilized by `PROCESS_WINSTA_LOCK`.
+            let (winsta, winsta_name) = unsafe { open_or_create_alt_window_station(orig)? };
+
+            // SAFETY: `winsta.raw()` is a live handle to `Service-0x<LUID>$`
+            // declared before `restore` so `restore` always restores `orig`
+            // before `winsta` can close and before `_lock` releases.
             if unsafe { SetProcessWindowStation(winsta.raw()) } == FALSE {
                 return Err(ConfineError::Confine(format!(
-                    "SetProcessWindowStation(private) failed: {}",
+                    "SetProcessWindowStation(alternate) failed: {}",
                     io::Error::last_os_error()
                 )));
             }
             let restore = ProcessWindowStationRestore { orig: Some(orig) };
             // SAFETY: `create_name_wide` is NUL-terminated and unqualified
-            // (no `\`); creates an empty desktop on the private window station
-            // bound to this process under `PROCESS_WINSTA_LOCK`.
+            // (no `\`); creates a unique empty desktop on the logon session's
+            // `Service-0x<LUID>$` window station under `PROCESS_WINSTA_LOCK`.
             let raw_desktop = unsafe {
                 CreateDesktopW(
                     create_name_wide.as_ptr(),
@@ -638,36 +757,66 @@ impl AlternateDesktop {
                 Ok(OwnedDesktop(raw_desktop))
             };
             restore.restore()?;
-            desktop_res
-                .map_err(|err| ConfineError::Confine(format!("CreateDesktopW failed: {err}")))?
+            let desktop = desktop_res
+                .map_err(|err| ConfineError::Confine(format!("CreateDesktopW failed: {err}")))?;
+            (winsta, winsta_name, desktop)
         };
 
+        let lp_desktop_wide =
+            to_wide_nul(OsStr::new(&format_lp_desktop(Some(&winsta_name), &name)));
+        let mut alt_desktop = Self {
+            profile,
+            lp_desktop_wide,
+            winsta_dacl_granted: false,
+            desktop,
+            winsta,
+        };
+
+        let winsta_granted = {
+            let _dacl_lock = AltWinstaDaclLock::acquire()?;
+            modify_handle_ace(
+                alt_desktop.winsta.raw(),
+                SE_WINDOW_OBJECT,
+                profile.sid(),
+                WINSTA_ALT_APPCONTAINER_ACCESS,
+                GRANT_ACCESS,
+            )?
+        };
+        alt_desktop.winsta_dacl_granted = winsta_granted;
+
         let _ = modify_handle_ace(
-            winsta.raw(),
-            SE_WINDOW_OBJECT,
-            profile.sid(),
-            WINSTA_PRIVATE_APPCONTAINER_ACCESS,
-            GRANT_ACCESS,
-        )?;
-        let _ = modify_handle_ace(
-            desktop.raw(),
+            alt_desktop.desktop.raw(),
             SE_WINDOW_OBJECT,
             profile.sid(),
             desktop_access,
             GRANT_ACCESS,
         )?;
 
-        let lp_desktop_wide =
-            to_wide_nul(OsStr::new(&format_lp_desktop(Some(&winsta_name), &name)));
-        Ok(Self {
-            lp_desktop_wide,
-            _desktop: desktop,
-            _winsta: winsta,
-        })
+        Ok(alt_desktop)
     }
 
     fn lp_desktop(&mut self) -> *mut u16 {
         self.lp_desktop_wide.as_mut_ptr()
+    }
+}
+
+impl Drop for AlternateDesktop<'_> {
+    fn drop(&mut self) {
+        if self.winsta_dacl_granted
+            && let Ok(_dacl_lock) = AltWinstaDaclLock::acquire()
+        {
+            // Revoke this instance's AppContainer SID ACE from the session's
+            // shared `Service-0x<LUID>$` window station while `self.winsta` is
+            // still live so parallel `plugin-shim` runs never leak SID ACEs
+            // toward the 64 KiB ACL cap.
+            let _ = modify_handle_ace(
+                self.winsta.raw(),
+                SE_WINDOW_OBJECT,
+                self.profile.sid(),
+                0,
+                REVOKE_ACCESS,
+            );
+        }
     }
 }
 
@@ -1041,7 +1190,12 @@ impl ConfinedJob {
     /// Sums open kernel `File` handles across every live process assigned to
     /// this Job Object (used to enforce `limits.open_files` on Windows without
     /// counting non-file OS handles such as events, keys, sections, or ALPC ports).
-    fn total_file_handle_count(&self, primary_process: HANDLE, primary_pid: u32) -> u32 {
+    fn total_file_handle_count(
+        &self,
+        primary_process: HANDLE,
+        primary_pid: u32,
+        file_type_index: u32,
+    ) -> u32 {
         // Space for up to 64 PIDs in the job's process ID list.
         const MAX_PIDS: usize = 64;
         #[repr(C)]
@@ -1049,9 +1203,6 @@ impl ConfinedJob {
             header: JOBOBJECT_BASIC_PROCESS_ID_LIST,
             extra: [usize; MAX_PIDS - 1],
         }
-        let Some(file_type_index) = file_object_type_index() else {
-            return 0;
-        };
         // SAFETY: zero-initialized Win32 output buffer.
         let mut buf: PidListBuffer = unsafe { std::mem::zeroed() };
         let mut returned = 0_u32;
@@ -1291,16 +1442,16 @@ unsafe fn query_process_handle_snapshot(process: HANDLE) -> Option<ProcessHandle
 
 static FILE_OBJECT_TYPE_INDEX: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
 
-/// Learns the kernel `File` object type index once per process by opening `NUL`
-/// on `GetCurrentProcess()` and inspecting its handle snapshot entry.
-fn file_object_type_index() -> Option<u32> {
+/// Learns the kernel `File` object type index once per process by opening
+/// `\\.\NUL` on `GetCurrentProcess()` and inspecting its handle snapshot entry.
+fn file_object_type_index() -> Result<u32, io::Error> {
     if let Some(&index) = FILE_OBJECT_TYPE_INDEX.get() {
-        return Some(index);
+        return Ok(index);
     }
-    let nul_wide = to_wide_nul(OsStr::new("NUL"));
-    // SAFETY: `nul_wide` is a NUL-terminated UTF-16 device name (`NUL`);
-    // opening with access `0` obtains a kernel `File` handle with minimal
-    // rights so we can read this OS boot's `File` `ObjectTypeIndex`.
+    let nul_wide = to_wide_nul(OsStr::new(r"\\.\NUL"));
+    // SAFETY: `nul_wide` is a NUL-terminated UTF-16 Win32 device-namespace path
+    // (`\\.\NUL`); opening with access `0` obtains a kernel `File` handle with
+    // minimal rights so we can read this OS boot's `File` `ObjectTypeIndex`.
     let raw = unsafe {
         CreateFileW(
             nul_wide.as_ptr(),
@@ -1312,20 +1463,29 @@ fn file_object_type_index() -> Option<u32> {
             ptr::null_mut(),
         )
     };
-    let nul_file = OwnedHandle::new(raw).ok()?;
+    let nul_file = OwnedHandle::new(raw)?;
     let target_handle = nul_file.raw().addr();
     // SAFETY: `GetCurrentProcess()` returns the live pseudo-handle for this
     // process with full query rights; `nul_file` stays open across the query
     // so `target_handle` remains live and unique in the handle table.
-    let snapshot = unsafe { query_process_handle_snapshot(GetCurrentProcess()) }?;
+    let snapshot = unsafe { query_process_handle_snapshot(GetCurrentProcess()) }.ok_or_else(
+        || {
+            io::Error::other(
+                "NtQueryInformationProcess(ProcessHandleInformation) failed while resolving File ObjectTypeIndex",
+            )
+        },
+    )?;
     let index = snapshot
         .entries()
         .iter()
         .find(|entry| entry.handle_value == target_handle)
-        .map(|entry| entry.object_type_index)?;
+        .map(|entry| entry.object_type_index)
+        .ok_or_else(|| {
+            io::Error::other("NUL device handle missing from ProcessHandleInformation snapshot")
+        })?;
     drop(nul_file);
     let _ = FILE_OBJECT_TYPE_INDEX.set(index);
-    Some(index)
+    Ok(index)
 }
 
 /// Counts open kernel `File` handles in `process`.
@@ -1604,7 +1764,7 @@ fn spawn_suspended_child(
     spec: &ProcessSpec<'_>,
     folder: &Path,
     profile: &AppContainerProfile,
-    desktop: &mut AlternateDesktop,
+    desktop: &mut AlternateDesktop<'_>,
 ) -> Result<(OwnedHandle, OwnedHandle, u32), ConfineError> {
     let use_internet_cap = matches!(
         spec.policy.network_level,
@@ -1710,11 +1870,17 @@ fn spawn_suspended_child(
     Ok((child_process, child_thread, proc_info.dwProcessId))
 }
 
+#[derive(Clone, Copy)]
+struct OpenFilesMonitor {
+    limit: u32,
+    file_type_index: u32,
+}
+
 fn wait_for_confined_child(
     job: &ConfinedJob,
     child_process: &OwnedHandle,
     primary_pid: u32,
-    open_files_limit: u32,
+    open_files: Option<OpenFilesMonitor>,
 ) -> Option<PluginResourceLimit> {
     loop {
         if let Some(msg) = job.poll_notification(POLL_TIMEOUT_MS) {
@@ -1727,8 +1893,12 @@ fn wait_for_confined_child(
                 JobNotificationAction::Continue => {}
             }
         }
-        if open_files_limit > 0
-            && job.total_file_handle_count(child_process.raw(), primary_pid) >= open_files_limit
+        if let Some(monitor) = open_files
+            && job.total_file_handle_count(
+                child_process.raw(),
+                primary_pid,
+                monitor.file_type_index,
+            ) >= monitor.limit
         {
             job.terminate();
             return Some(PluginResourceLimit::OpenFiles);
@@ -1744,6 +1914,15 @@ fn wait_for_confined_child(
 /// alternate desktop, minimal NTFS ACLs, and Job Object.
 pub(super) fn run_confined(spec: &ProcessSpec<'_>) -> Result<i32, ConfineError> {
     let folder = std::fs::canonicalize(spec.folder).map_err(ConfineError::Folder)?;
+    let open_files = (spec.policy.limits.open_files > 0)
+        .then(|| {
+            file_object_type_index().map(|file_type_index| OpenFilesMonitor {
+                limit: spec.policy.limits.open_files,
+                file_type_index,
+            })
+        })
+        .transpose()
+        .map_err(ConfineError::Limits)?;
 
     let profile = match spec.broker_grant {
         Some(grant) => AppContainerProfile::create_named(&grant.app_container_name)?,
@@ -1800,12 +1979,7 @@ pub(super) fn run_confined(spec: &ProcessSpec<'_>) -> Result<i32, ConfineError> 
     }
     drop(child_thread);
 
-    if let Some(limit) = wait_for_confined_child(
-        &job,
-        &child_process,
-        primary_pid,
-        spec.policy.limits.open_files,
-    ) {
+    if let Some(limit) = wait_for_confined_child(&job, &child_process, primary_pid, open_files) {
         job.terminate();
         drop(broker_session);
         return Err(ConfineError::LimitExceeded(limit));

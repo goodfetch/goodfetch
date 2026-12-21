@@ -3,9 +3,9 @@
 //! `none` (whose `LowBox` token the kernel derives directly via `CreateProcessW`
 //! with `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`, stripping privileges and
 //! lowering integrity), a Job Object with memory, CPU time, active-process and
-//! UI limits plus file-handle enforcement, and a private window station +
-//! alternate desktop (`CreateWindowStationW` + `CreateDesktopW`), isolating all
-//! Win32 `unsafe` calls in `windows::win32`.
+//! UI limits plus file-handle enforcement, and an alternate window station
+//! (`Service-0x<LUID>$`) + alternate desktop (`CreateWindowStationW` +
+//! `CreateDesktopW`), isolating all Win32 `unsafe` calls in `windows::win32`.
 //!
 //! ## Network levels on Windows
 //!
@@ -119,8 +119,8 @@ pub enum WindowsOperation {
     /// Binding a TCP listening socket (`bind`).
     NetworkBind,
     /// Attempting to reach the interactive `"WinSta0"` window station /
-    /// `"Default"` desktop from the private window station + alternate desktop
-    /// (`OpenWindowStationW` / `OpenDesktopW`).
+    /// `"Default"` desktop from the alternate window station + alternate
+    /// desktop (`OpenWindowStationW` / `OpenDesktopW`).
     DesktopEscape,
     /// Opening the unconfined parent process with `PROCESS_TERMINATE`
     /// (`signals.outside`).

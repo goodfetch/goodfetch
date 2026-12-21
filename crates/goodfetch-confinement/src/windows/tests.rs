@@ -509,12 +509,9 @@ fn handle_job_notification_drains_queued_limit_before_ending_on_active_process_z
 
 #[rstest]
 #[case::access_denied(5, Report::Outcome(Outcome::Errno(Errno::Eacces)))]
-#[case::max_thrds_reached(164, Report::Outcome(Outcome::Errno(Errno::Eacces)))]
 #[case::no_safer_ui_policy(786, Report::Outcome(Outcome::Errno(Errno::Eacces)))]
 #[case::disabled_by_policy(1260, Report::Outcome(Outcome::Errno(Errno::Eacces)))]
 #[case::privilege_not_held(1314, Report::Outcome(Outcome::Errno(Errno::Eacces)))]
-#[case::no_system_resources(1450, Report::Outcome(Outcome::Errno(Errno::Eacces)))]
-#[case::commitment_limit(1455, Report::Outcome(Outcome::Errno(Errno::Eacces)))]
 #[case::not_enough_quota(1816, Report::Outcome(Outcome::Errno(Errno::Eacces)))]
 #[case::cant_access_file(1920, Report::Outcome(Outcome::Errno(Errno::Eacces)))]
 #[case::wsaeacces(10013, Report::Outcome(Outcome::Errno(Errno::Eacces)))]
@@ -529,4 +526,19 @@ fn handle_job_notification_drains_queued_limit_before_ending_on_active_process_z
 fn win32_error_maps_quota_policy_and_canonical_codes(#[case] code: i32, #[case] expected: Report) {
     assert_eq!(Report::win32_error(code), expected);
     assert_eq!(Report::of_status(expected.status()), Some(expected));
+}
+
+/// Host resource-exhaustion Win32 errors (`ERROR_MAX_THRDS_REACHED = 164`,
+/// `ERROR_NO_SYSTEM_RESOURCES = 1450`, `ERROR_COMMITMENT_LIMIT = 1455`) must
+/// never map to `Errno::Eacces` so host exhaustion cannot false-pass a
+/// fail-closed confinement probe (ADR 0067).
+#[rstest]
+#[case::max_thrds_reached(164)]
+#[case::no_system_resources(1450)]
+#[case::commitment_limit(1455)]
+fn win32_error_does_not_map_host_resource_exhaustion_to_eacces(#[case] code: i32) {
+    let report = Report::win32_error(code);
+    assert_ne!(report, Report::Outcome(Outcome::Errno(Errno::Eacces)));
+    assert_eq!(report, Report::Fault(Fault::ErrorOutOfRange));
+    assert_eq!(Report::of_status(report.status()), Some(report));
 }

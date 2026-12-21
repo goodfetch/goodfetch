@@ -246,9 +246,9 @@ fn musl_executable_that_cannot_be_read_is_an_error(#[case] contents: Vec<u8>) {
 /// `aws-lc-sys` passes `--target=x86_64-unknown-linux-musl` (and C/C++ build
 /// scripts may pass any of the four `--target` / `-target` forms), which Zig
 /// rejects with `UnknownOperatingSystem` unless stripped before delegating to
-/// `cargo-zigbuild zig <cmd> -- -g -fno-sanitize=all -target <zig_target>` (so
-/// static-PIE musl links via `ci/musl/link-cc` also pass without duplicate
-/// `_start` symbols).
+/// `cargo-zigbuild zig <cmd> -- -g -fno-sanitize=all -fPIC -target <zig_target>`
+/// (so static-PIE musl links via `ci/musl/link-cc`, including `btls-sys`, also
+/// pass without duplicate `_start` symbols or non-PIC relocations).
 #[cfg(unix)]
 #[rstest]
 #[case::cc("cc", "x86_64-linux-musl", "x86_64-unknown-linux-musl")]
@@ -335,6 +335,7 @@ fn musl_zig_cc_wrapper_strips_all_target_flag_forms_and_preserves_other_args(
             "--",
             "-g",
             "-fno-sanitize=all",
+            "-fPIC",
             "-target",
             zig_target,
             "-O2",
@@ -369,8 +370,186 @@ fn musl_zig_cc_wrapper_strips_all_target_flag_forms_and_preserves_other_args(
             "--",
             "-g",
             "-fno-sanitize=all",
+            "-fPIC",
             "-target",
             zig_target,
+        ]
+    );
+}
+
+#[cfg(unix)]
+fn write_executable(path: &std::path::Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("create parent dir");
+    }
+    std::fs::write(path, script).expect("write executable script");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod executable");
+}
+
+/// Regression tests for `ci/musl/cargo`'s `rustup` / `GOODFETCH_REAL_CARGO`
+/// validation: a stub/foreign `rustup` outputting non-executable text (e.g.
+/// `"another version"`) or empty output must neither poison `RUSTUP_TOOLCHAIN`
+/// nor become `real_cargo`, and a self-referential `GOODFETCH_REAL_CARGO`
+/// pointing at `ci/musl/cargo` must fall back to the real `cargo` binary
+/// without recursing.
+#[cfg(unix)]
+#[rstest]
+#[case::fake_rustup_bogus_text("printf 'another version\\n'", false)]
+#[case::fake_rustup_empty("if [[ \"$1\" == show ]]; then printf 'bogus-toolchain\\n'; fi", false)]
+#[case::self_loop_goodfetch_real_cargo("exit 1", true)]
+fn musl_cargo_validates_real_cargo_and_rustup_before_exporting_toolchain(
+    #[case] rustup_body: &str,
+    #[case] set_self_loop_env: bool,
+) {
+    use std::path::Path;
+    use std::process::Command;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask lives under workspace root");
+    let musl_cargo = repo_root.join("ci/musl/cargo");
+    let temp = tempfile::tempdir().expect("tempdir");
+
+    let stub_bin = temp.path().join("bin");
+    let stub_rustup = stub_bin.join("rustup");
+    write_executable(
+        &stub_rustup,
+        &format!("#!/usr/bin/env bash\n{rustup_body}\n"),
+    );
+
+    let stub_real_cargo = stub_bin.join("cargo");
+    write_executable(
+        &stub_real_cargo,
+        "#!/usr/bin/env bash\nprintf 'CARGO=%s\\n' \"${CARGO:-}\"\nprintf 'RUSTUP_TOOLCHAIN=%s\\n' \"${RUSTUP_TOOLCHAIN:-}\"\nfor arg in \"$@\"; do printf 'ARG=%s\\n' \"$arg\"; done\n",
+    );
+
+    // Keep system utilities (`dirname`, `tr`, etc.) reachable after our stub bin.
+    let system_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned());
+    let path_env = format!("{}:{system_path}", stub_bin.display());
+
+    let mut cmd = Command::new(&musl_cargo);
+    cmd.args(["metadata", "--no-deps"])
+        .env("PATH", path_env)
+        .env("HOME", temp.path())
+        .env("CARGO_HOME", temp.path().join("cargo-home"))
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .env_remove("GOODFETCH_REAL_CARGO");
+    if set_self_loop_env {
+        cmd.env("GOODFETCH_REAL_CARGO", &musl_cargo);
+    }
+
+    let output = cmd.output().expect("run ci/musl/cargo metadata");
+    assert!(
+        output.status.success(),
+        "ci/musl/cargo failed (status {:?}): stdout={:?} stderr={:?}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let lines: Vec<&str> = std::str::from_utf8(&output.stdout)
+        .expect("utf-8 output")
+        .lines()
+        .collect();
+    assert_eq!(
+        lines,
+        vec![
+            format!("CARGO={}", stub_real_cargo.display()).as_str(),
+            "RUSTUP_TOOLCHAIN=",
+            "ARG=metadata",
+            "ARG=--no-deps",
+        ]
+    );
+}
+
+/// Regression test for `ci/musl/cargo install`: `cargo install` targeting
+/// `*-linux-musl` must route through `cargo-zigbuild install` with the musl
+/// static-PIE linker env configured, rather than falling through to host
+/// `cargo` (which lacks a `*-linux-musl-gcc` linker).
+#[cfg(unix)]
+#[test]
+fn musl_cargo_routes_install_through_cargo_zigbuild() {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask lives under workspace root");
+    let musl_cargo = repo_root.join("ci/musl/cargo");
+    let toolchain_sh = repo_root.join("ci/musl/toolchain.sh");
+    let expected_linker = repo_root.join("ci/musl/link-cc");
+    let temp = tempfile::tempdir().expect("tempdir");
+
+    let xdg_data_home = temp.path().join("xdg-data");
+    let tc_probe = Command::new("bash")
+        .args([
+            "-c",
+            "source \"$1\" && printf '%s' \"$musl_toolchain\"",
+            "_",
+            toolchain_sh.to_str().expect("utf-8 path"),
+        ])
+        .env("XDG_DATA_HOME", &xdg_data_home)
+        .output()
+        .expect("probe musl_toolchain");
+    assert!(tc_probe.status.success(), "toolchain.sh failed");
+    let musl_toolchain = PathBuf::from(String::from_utf8(tc_probe.stdout).expect("utf-8"));
+
+    let stub_zigbuild = musl_toolchain.join("bin/cargo-zigbuild");
+    let stub_zig = musl_toolchain.join("zig/zig");
+    write_executable(
+        &stub_zigbuild,
+        "#!/usr/bin/env bash\nprintf 'ZIG=%s\\n' \"${CARGO_ZIGBUILD_ZIG_PATH:-}\"\nprintf 'LINK_TARGET=%s\\n' \"${GOODFETCH_MUSL_LINK_TARGET:-}\"\nprintf 'LINKER=%s\\n' \"${CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER:-}\"\nfor arg in \"$@\"; do printf 'ARG=%s\\n' \"$arg\"; done\n",
+    );
+    write_executable(&stub_zig, "#!/usr/bin/env bash\nexit 0\n");
+
+    let stub_bin = temp.path().join("bin");
+    let stub_real_cargo = stub_bin.join("cargo");
+    write_executable(
+        &stub_real_cargo,
+        "#!/usr/bin/env bash\necho 'error: install must not bypass cargo-zigbuild' >&2\nexit 99\n",
+    );
+
+    let output = Command::new(&musl_cargo)
+        .args([
+            "--color=never",
+            "install",
+            "--locked",
+            "--offline",
+            "--target",
+            MUSL_X64,
+            "--path",
+            ".",
+        ])
+        .env("XDG_DATA_HOME", &xdg_data_home)
+        .env("GOODFETCH_REAL_CARGO", &stub_real_cargo)
+        .output()
+        .expect("run ci/musl/cargo install");
+    assert!(
+        output.status.success(),
+        "ci/musl/cargo install failed: stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let lines: Vec<&str> = std::str::from_utf8(&output.stdout)
+        .expect("utf-8 output")
+        .lines()
+        .collect();
+    assert_eq!(
+        lines,
+        vec![
+            format!("ZIG={}", stub_zig.display()).as_str(),
+            format!("LINK_TARGET={MUSL_X64}").as_str(),
+            format!("LINKER={}", expected_linker.display()).as_str(),
+            "ARG=install",
+            "ARG=--color=never",
+            "ARG=--locked",
+            "ARG=--offline",
+            "ARG=--target",
+            format!("ARG={MUSL_X64}").as_str(),
+            "ARG=--path",
+            "ARG=.",
         ]
     );
 }

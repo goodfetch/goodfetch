@@ -1081,9 +1081,7 @@ async fn send_and_read_http<S: AsyncRead + AsyncWrite + Unpin>(
             && std::str::from_utf8(h.value)
                 .is_ok_and(|v| v.to_ascii_lowercase().contains("chunked"))
     });
-    let body_end = expected_total_len
-        .map(|total| total.min(raw.len()))
-        .unwrap_or(raw.len());
+    let body_end = expected_total_len.map_or(raw.len(), |total| total.min(raw.len()));
     let raw_body = &raw[header_end..body_end];
     let decoded = if is_chunked {
         decode_chunked(raw_body)?
@@ -1657,7 +1655,7 @@ mod tests {
             .expect("runtime");
         rt.block_on(async {
             let (client, mut server) = tokio::io::duplex(4096);
-            let server_task = tokio::spawn(async move {
+            let server_fut = async move {
                 let mut req = [0u8; 256];
                 let _ = server.read(&mut req).await.expect("read request");
                 let body = r#"{"code":"654321"}"#;
@@ -1671,15 +1669,15 @@ mod tests {
                 // Hold the socket open without EOF to prove the client does not
                 // issue an extra read after `Content-Length` bytes arrive.
                 server
-            });
+            };
 
-            let resp = send_and_read_http(client, b"GET /code HTTP/1.1\r\nHost: x\r\n\r\n", None)
-                .await
-                .expect("HTTP response");
+            let (resp, _kept_open) = tokio::join!(
+                send_and_read_http(client, b"GET /code HTTP/1.1\r\nHost: x\r\n\r\n", None),
+                server_fut,
+            );
+            let resp = resp.expect("HTTP response");
             assert_eq!(resp.status, 200);
             assert_eq!(resp.body, br#"{"code":"654321"}"#);
-
-            let _kept_open = server_task.await.expect("server task");
         });
     }
 }

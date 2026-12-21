@@ -2701,6 +2701,10 @@ mod cleanup_tests {
             .build()
             .expect("paused runtime");
         rt.block_on(async {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "unit test runs on Clock::paused() (ADR 0059)"
+            )]
             let clock = goodfetch_engine::clock::Clock::paused(std::time::UNIX_EPOCH);
             let closed_ids = BTreeSet::from(["tab-fast", "tab-stubborn"]);
             let polls = std::cell::Cell::new(0_usize);

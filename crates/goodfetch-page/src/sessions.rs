@@ -1341,7 +1341,7 @@ async fn drain_active_lend(open: &Session) -> Result<(), CallError> {
 
 async fn drain_lend_state(
     gate: &LendTeardownGate,
-    close_lend: &crate::sync::Mutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>>,
+    close_lend: &crate::sync::Mutex<Option<crate::page_value::Opening<'static, ()>>>,
 ) {
     gate.wait().await;
     let close = close_lend.lock().take();
@@ -5068,11 +5068,11 @@ impl Sessions {
         } else {
             None
         };
-        let _publishing = open.lend_teardown.begin();
+        let publishing = open.lend_teardown.begin();
         open.life.apply(SessionEvent::Lend, None).map(drop)?;
         Ok(StartingLend {
             session: open,
-            _publishing,
+            _publishing: publishing,
             reservation,
             bound: false,
         })
@@ -8827,7 +8827,6 @@ mod favicon_suppression_tests {
 
     #[test]
     fn drain_lend_state_waits_for_publication_closes_bound_lend_and_awaits_teardown() {
-        use std::pin::Pin;
         use tokio::sync::oneshot;
 
         let rt = goodfetch_runtime::current_thread()
@@ -8836,7 +8835,7 @@ mod favicon_suppression_tests {
             .expect("runtime");
         rt.block_on(async {
             let gate = super::LendTeardownGate::new();
-            let close_lend: crate::sync::Mutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>> =
+            let close_lend: crate::sync::Mutex<Option<crate::page_value::Opening<'static, ()>>> =
                 crate::sync::Mutex::new(None);
             let (started_tx, mut started_rx) = oneshot::channel::<()>();
             let (release_close_tx, release_close_rx) = oneshot::channel::<()>();
@@ -8853,7 +8852,8 @@ mod favicon_suppression_tests {
                 let _ = finished_tx.send(());
             }));
 
-            let drain = tokio::spawn({
+            let tasks = tokio_util::task::TaskTracker::new();
+            let drain = tasks.spawn({
                 let gate = gate.clone();
                 async move {
                     super::drain_lend_state(&gate, &close_lend).await;
@@ -8863,6 +8863,7 @@ mod favicon_suppression_tests {
                     );
                 }
             });
+            tasks.close();
 
             // While `publishing` is held, drain must wait before invoking close.
             tokio::task::yield_now().await;
@@ -8880,6 +8881,7 @@ mod favicon_suppression_tests {
 
             let _ = release_close_tx.send(());
             drain.await.expect("drain task");
+            tasks.wait().await;
             assert!(
                 finished_rx.try_recv().is_ok(),
                 "close_lend must finish before drain returns"

@@ -881,8 +881,7 @@ fn extra_background_traffic_features_are_disabled_on_standard_and_stealth_launch
             assert_eq!(
                 disabled.iter().filter(|&&f| f == feature).count(),
                 1,
-                "expected `{feature}` once in --disable-features: {:?}",
-                disabled
+                "expected `{feature}` once in --disable-features: {disabled:?}",
             );
         }
     }

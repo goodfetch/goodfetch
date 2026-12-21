@@ -17,7 +17,9 @@ use std::process::ExitCode;
 
 use goodfetch_confinement::launch::LaunchError;
 #[cfg(target_os = "linux")]
-use goodfetch_confinement::launch::{LAUNCH_VARIABLE, allowed_roots, sandbox_shim};
+use goodfetch_confinement::launch::{
+    LAUNCH_VARIABLE, allowed_roots, exit_after_shim, sandbox_shim,
+};
 #[cfg(target_os = "linux")]
 use goodfetch_protocol::home::HOME_FOLDER;
 #[cfg(target_os = "linux")]
@@ -38,7 +40,8 @@ fn main() -> ExitCode {
         )]
         let launch = std::env::var_os(LAUNCH_VARIABLE);
         let roots = resolve_allowed_roots();
-        ExitCode::from(sandbox_shim(launch.as_deref(), &roots).status())
+        let error = sandbox_shim(launch.as_deref(), &roots);
+        exit_after_shim(error.status());
     }
     #[cfg(not(target_os = "linux"))]
     {

@@ -155,7 +155,7 @@ impl CallCase {
                 found,
             })
         };
-        if !matches!(self.call, Call::Kill | Call::Tgkill) {
+        if !matches!(self.call, Call::Kill | Call::Tgkill | Call::Tkill) {
             mismatches.push(Mismatch::OtherCall {
                 rule: self.rule.clone(),
                 call: self.call,

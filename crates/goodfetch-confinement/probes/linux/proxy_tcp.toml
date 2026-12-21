@@ -24,6 +24,7 @@ call = [
     { rule = "rt_sigreturn", call = "rt_sigreturn", args = [], unconfined = "ok", confined = "ok" },
     { rule = "sigaltstack", call = "sigaltstack", args = [0, 0], unconfined = "ok", confined = "ok" },
     { rule = "kill", call = "kill", args = ["self", 0], unconfined = "ok", confined = "ok" },
+    { rule = "tkill", call = "tkill", args = ["self", 0], unconfined = "ok", confined = "ok" },
     { rule = "tgkill", call = "tgkill", args = ["self", "self", 0], unconfined = "ok", confined = "ok" },
     { rule = "signals.outside", call = "kill", args = ["parent", 0], unconfined = "ok", confined = "EPERM", pid_namespace = "ESRCH" },
     { rule = "read", call = "read", args = [-1, 0, 0], unconfined = "EBADF", confined = "EBADF" },

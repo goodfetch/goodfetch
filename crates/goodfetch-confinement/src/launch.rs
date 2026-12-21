@@ -308,6 +308,36 @@ pub fn shim(launch: Option<&OsStr>) -> LaunchError {
     start(&launch)
 }
 
+/// Terminates a failed launcher process immediately with `status`.
+///
+/// On Unix, once [`shim`] or [`sandbox_shim`] has installed seccomp and lowered
+/// `RLIMIT_DATA`, returning normally through [`std::process::ExitCode`] runs C
+/// `atexit` handlers (such as sanitizer teardown calling `fork` or `mmap`),
+/// which fail under the active confinement and replace the launcher's exit
+/// status. Calling `libc::_exit` terminates via `exit_group` with zero
+/// allocations.
+#[cfg_attr(
+    unix,
+    expect(
+        unsafe_code,
+        reason = "terminating a confined launcher without running `atexit` handlers requires `libc::_exit` (ADR 0033)"
+    )
+)]
+pub fn exit_after_shim(status: u8) -> ! {
+    #[cfg(unix)]
+    {
+        // SAFETY: terminates the calling process immediately via `exit_group`
+        // without running `atexit` handlers or touching heap memory.
+        unsafe {
+            libc::_exit(i32::from(status));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        std::process::exit(i32::from(status));
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn start(launch: &Launch) -> LaunchError {
     start_linux(launch, false)

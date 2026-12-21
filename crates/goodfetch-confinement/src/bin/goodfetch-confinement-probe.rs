@@ -12,7 +12,7 @@
 use std::process::ExitCode;
 
 use goodfetch_confinement::launch::{
-    LAUNCH_VARIABLE, LaunchError, SHIM_COMMAND, format_start_error_line, shim,
+    LAUNCH_VARIABLE, LaunchError, SHIM_COMMAND, exit_after_shim, format_start_error_line, shim,
 };
 
 fn main() -> ExitCode {
@@ -27,7 +27,7 @@ fn main() -> ExitCode {
         let launch = std::env::var_os(LAUNCH_VARIABLE);
         let error = shim(launch.as_deref());
         log_shim_error(&error);
-        return ExitCode::from(error.status());
+        exit_after_shim(error.status());
     }
     #[cfg(target_os = "linux")]
     let status = linux::run();
@@ -226,8 +226,8 @@ mod linux {
             return last_errno();
         }
         // SAFETY: sends this thread the signal whose handler was just
-        // installed, with `tgkill` as glibc's `raise` does: musl's makes
-        // `tkill`, which the list refuses.
+        // installed, calling `tgkill` directly so the probe behaves uniformly
+        // across glibc and musl.
         let raised = unsafe {
             libc::syscall(
                 libc::SYS_tgkill,

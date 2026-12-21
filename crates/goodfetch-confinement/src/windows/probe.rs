@@ -83,7 +83,14 @@ const WIN32_ERROR_PATH_NOT_FOUND: i32 = 3;
 const WIN32_ERROR_ACCESS_DENIED: i32 = 5;
 const WIN32_ERROR_INVALID_HANDLE: i32 = 6;
 const WIN32_ERROR_INVALID_PARAMETER: i32 = 87;
+const WIN32_ERROR_MAX_THRDS_REACHED: i32 = 164;
+const WIN32_ERROR_ACCESS_DISABLED_NO_SAFER_UI_BY_POLICY: i32 = 786;
+const WIN32_ERROR_ACCESS_DISABLED_BY_POLICY: i32 = 1260;
+const WIN32_ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+const WIN32_ERROR_NO_SYSTEM_RESOURCES: i32 = 1450;
+const WIN32_ERROR_COMMITMENT_LIMIT: i32 = 1455;
 const WIN32_ERROR_NOT_ENOUGH_QUOTA: i32 = 1816;
+const WIN32_ERROR_CANT_ACCESS_FILE: i32 = 1920;
 const WSAEACCES: i32 = 10013;
 const WSAEOPNOTSUPP: i32 = 10045;
 
@@ -92,9 +99,16 @@ impl Report {
     #[must_use]
     pub fn win32_error(code: i32) -> Self {
         match code {
-            WIN32_ERROR_ACCESS_DENIED | WIN32_ERROR_NOT_ENOUGH_QUOTA | WSAEACCES => {
-                Self::Outcome(Outcome::Errno(Errno::Eacces))
-            }
+            WIN32_ERROR_ACCESS_DENIED
+            | WIN32_ERROR_MAX_THRDS_REACHED
+            | WIN32_ERROR_ACCESS_DISABLED_NO_SAFER_UI_BY_POLICY
+            | WIN32_ERROR_ACCESS_DISABLED_BY_POLICY
+            | WIN32_ERROR_PRIVILEGE_NOT_HELD
+            | WIN32_ERROR_NO_SYSTEM_RESOURCES
+            | WIN32_ERROR_COMMITMENT_LIMIT
+            | WIN32_ERROR_NOT_ENOUGH_QUOTA
+            | WIN32_ERROR_CANT_ACCESS_FILE
+            | WSAEACCES => Self::Outcome(Outcome::Errno(Errno::Eacces)),
             WIN32_ERROR_FILE_NOT_FOUND | WIN32_ERROR_PATH_NOT_FOUND => {
                 Self::Outcome(Outcome::Errno(Errno::Enoent))
             }

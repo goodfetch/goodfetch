@@ -615,19 +615,28 @@ mod macos {
 mod windows {
     use std::ffi::OsStr;
     use std::fs::OpenOptions;
-    use std::net::{TcpListener, TcpStream};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::os::windows::ffi::OsStrExt as _;
+    use std::os::windows::process::CommandExt as _;
     use std::path::Path;
     use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
 
     use goodfetch_confinement::probes::{Access, Outcome};
     use goodfetch_confinement::windows::probe::{Fault, Probe, Report, Request};
-    use goodfetch_confinement::windows::{Mechanism, WindowsOperation, is_appcontainer};
+    use goodfetch_confinement::windows::{
+        Mechanism, WindowsOperation, current_window_station_name, is_appcontainer,
+    };
     use windows_sys::Win32::Foundation::{CloseHandle, FALSE};
     use windows_sys::Win32::System::StationsAndDesktops::{
-        CloseDesktop, DESKTOP_READOBJECTS, OpenDesktopW,
+        CloseDesktop, CloseWindowStation, DESKTOP_READOBJECTS, GetProcessWindowStation,
+        OpenDesktopW, OpenWindowStationW, SetProcessWindowStation,
     };
     use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE};
+
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const WINSTA_ENUMDESKTOPS: u32 = 0x0001;
+    const WINSTA_READATTRIBUTES: u32 = 0x0002;
 
     pub(super) fn run() -> u8 {
         report().status()
@@ -682,6 +691,7 @@ mod windows {
                 };
                 match Command::new(exe)
                     .arg(r#"{"probe":{"kind":"mechanism"}}"#)
+                    .creation_flags(DETACHED_PROCESS)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
@@ -732,34 +742,12 @@ mod windows {
                     Err(error) => io_report(&error),
                 }
             }
-            WindowsOperation::NetworkInbound => match TcpListener::bind(("127.0.0.1", 0)) {
-                Ok(listener) => {
-                    let _ = listener.set_nonblocking(true);
-                    Report::Outcome(Outcome::Ok)
-                }
-                Err(error) => io_report(&error),
-            },
-            WindowsOperation::NetworkBind => match TcpListener::bind(("127.0.0.1", 0)) {
+            WindowsOperation::NetworkInbound => probe_network_inbound(),
+            WindowsOperation::NetworkBind => match TcpListener::bind(("0.0.0.0", 0)) {
                 Ok(_) => Report::Outcome(Outcome::Ok),
                 Err(error) => io_report(&error),
             },
-            WindowsOperation::DesktopEscape => {
-                let wide: Vec<u16> = OsStr::new("Default")
-                    .encode_wide()
-                    .chain(std::iter::once(0))
-                    .collect();
-                // SAFETY: `wide` is a NUL-terminated UTF-16 string.
-                let desk = unsafe { OpenDesktopW(wide.as_ptr(), 0, FALSE, DESKTOP_READOBJECTS) };
-                if desk.is_null() {
-                    io_report(&std::io::Error::last_os_error())
-                } else {
-                    // SAFETY: closes the desktop handle just opened.
-                    unsafe {
-                        CloseDesktop(desk);
-                    }
-                    Report::Outcome(Outcome::Ok)
-                }
-            }
+            WindowsOperation::DesktopEscape => probe_desktop_escape(),
             WindowsOperation::ProcessOpenParent => {
                 let Some(pid) = parent_pid else {
                     return Report::Fault(Fault::Request);
@@ -780,6 +768,122 @@ mod windows {
         }
     }
 
+    fn probe_network_inbound() -> Report {
+        match TcpListener::bind(("0.0.0.0", 0)) {
+            Ok(listener) => {
+                let port = match listener.local_addr() {
+                    Ok(addr) => addr.port(),
+                    Err(error) => return io_report(&error),
+                };
+                if let Err(error) = listener.set_nonblocking(true) {
+                    return io_report(&error);
+                }
+                let target = SocketAddr::from(([127, 0, 0, 1], port));
+                let connector = std::thread::spawn(move || {
+                    TcpStream::connect_timeout(&target, Duration::from_secs(2))
+                });
+                let start = Instant::now();
+                let mut accepted = None;
+                loop {
+                    match listener.accept() {
+                        Ok(conn) => {
+                            accepted = Some(Ok(conn));
+                            break;
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            if connector.is_finished() || start.elapsed() >= Duration::from_secs(2)
+                            {
+                                if let Ok(conn) = listener.accept() {
+                                    accepted = Some(Ok(conn));
+                                }
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => {
+                            accepted = Some(Err(error));
+                            break;
+                        }
+                    }
+                }
+                let connect_result = connector.join();
+                match (accepted, connect_result) {
+                    (Some(Ok((_server, _peer))), Ok(Ok(_client))) => Report::Outcome(Outcome::Ok),
+                    (Some(Err(error)), _) | (_, Ok(Err(error))) => io_report(&error),
+                    (None, Ok(Ok(_))) | (_, Err(_)) => Report::Fault(Fault::ErrorOutOfRange),
+                }
+            }
+            Err(error) => io_report(&error),
+        }
+    }
+
+    fn probe_desktop_escape() -> Report {
+        if current_window_station_name().is_some_and(|name| name.eq_ignore_ascii_case("WinSta0")) {
+            return open_default_desktop();
+        }
+        let wide: Vec<u16> = OsStr::new("WinSta0")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `wide` is a NUL-terminated UTF-16 string; attempts to open
+        // the interactive `WinSta0` window station from our isolated private
+        // window station.
+        let winsta = unsafe {
+            OpenWindowStationW(
+                wide.as_ptr(),
+                FALSE,
+                WINSTA_ENUMDESKTOPS | WINSTA_READATTRIBUTES,
+            )
+        };
+        if winsta.is_null() {
+            return io_report(&std::io::Error::last_os_error());
+        }
+        // SAFETY: `GetProcessWindowStation` returns the calling process's
+        // borrowed window station handle for restoration.
+        let orig = unsafe { GetProcessWindowStation() };
+        // SAFETY: `winsta` is a live handle opened by `OpenWindowStationW`.
+        let switched = unsafe { SetProcessWindowStation(winsta) };
+        if switched == FALSE {
+            let error = std::io::Error::last_os_error();
+            // SAFETY: closes the window station handle opened above.
+            unsafe {
+                CloseWindowStation(winsta);
+            }
+            return io_report(&error);
+        }
+        let result = open_default_desktop();
+        if !orig.is_null() {
+            // SAFETY: restores the prior borrowed window station handle before
+            // closing `winsta`.
+            unsafe {
+                let _ = SetProcessWindowStation(orig);
+            }
+        }
+        // SAFETY: closes the window station handle opened above.
+        unsafe {
+            CloseWindowStation(winsta);
+        }
+        result
+    }
+
+    fn open_default_desktop() -> Report {
+        let wide: Vec<u16> = OsStr::new("Default")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `wide` is a NUL-terminated UTF-16 string.
+        let desk = unsafe { OpenDesktopW(wide.as_ptr(), 0, FALSE, DESKTOP_READOBJECTS) };
+        if desk.is_null() {
+            io_report(&std::io::Error::last_os_error())
+        } else {
+            // SAFETY: closes the desktop handle just opened.
+            unsafe {
+                CloseDesktop(desk);
+            }
+            Report::Outcome(Outcome::Ok)
+        }
+    }
+
     fn opened(access: Access, path: &Path) -> Report {
         let result = match access {
             Access::Read => OpenOptions::new().read(true).open(path),
@@ -795,9 +899,20 @@ mod windows {
         }
     }
 
+    #[expect(
+        clippy::print_stderr,
+        reason = "test-only confinement probe binary logs unmapped Win32 OS error codes to stderr for CI diagnostics (ADR 0067)"
+    )]
     fn io_report(error: &std::io::Error) -> Report {
-        error
+        let report = error
             .raw_os_error()
-            .map_or(Report::Fault(Fault::ErrorOutOfRange), Report::win32_error)
+            .map_or(Report::Fault(Fault::ErrorOutOfRange), Report::win32_error);
+        if report == Report::Fault(Fault::ErrorOutOfRange) {
+            eprintln!(
+                "goodfetch-confinement-probe: unmapped Win32 error (raw_os_error={:?}): {error}",
+                error.raw_os_error()
+            );
+        }
+        report
     }
 }

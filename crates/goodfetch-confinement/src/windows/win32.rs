@@ -28,7 +28,7 @@ use goodfetch_protocol::plugin::{Limits, NetworkLevel, PluginResourceLimit};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, FALSE, GENERIC_READ, GENERIC_WRITE, HANDLE,
     HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation, TRUE,
-    WAIT_ABANDONED, WAIT_OBJECT_0,
+    WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW,
@@ -47,7 +47,8 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, DELETE, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-    FILE_TRAVERSE, FILE_TYPE_CHAR, FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType, OPEN_EXISTING,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_TYPE_CHAR, FILE_TYPE_DISK,
+    FILE_TYPE_PIPE, GetFileType, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Console::{
@@ -69,9 +70,10 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 use windows_sys::Win32::System::StationsAndDesktops::{
-    CloseDesktop, CreateDesktopW, DESKTOP_CREATEMENU, DESKTOP_CREATEWINDOW, DESKTOP_ENUMERATE,
-    DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS, GetProcessWindowStation, GetUserObjectInformationW,
-    HDESK, HWINSTA, UOI_NAME,
+    CloseDesktop, CloseWindowStation, CreateDesktopW, CreateWindowStationW, DESKTOP_CREATEMENU,
+    DESKTOP_CREATEWINDOW, DESKTOP_ENUMERATE, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS,
+    GetProcessWindowStation, GetUserObjectInformationW, HDESK, HWINSTA, SetProcessWindowStation,
+    UOI_NAME,
 };
 use windows_sys::Win32::System::SystemInformation::{
     GetSystemWindowsDirectoryW, GetWindowsDirectoryW,
@@ -80,19 +82,24 @@ use windows_sys::Win32::System::SystemServices::{
     JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO, SE_GROUP_ENABLED,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateMutexW, CreateProcessW,
+    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS,
     DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
-    GetExitCodeProcess, GetProcessHandleCount, InitializeProcThreadAttributeList,
-    LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess, OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION,
-    PROCESS_QUERY_LIMITED_INFORMATION, ReleaseMutex, ResumeThread, STARTF_USESTDHANDLES,
-    STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
+    GetExitCodeProcess, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    OpenProcess, OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, PROCESS_QUERY_INFORMATION,
+    ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
+    WaitForSingleObject,
 };
 
 use super::broker::{BrokerRequest, BrokerResponse, DEFAULT_PIPE_NAME};
 use super::{
-    ConfineError, FilterBrokerGrant, ProcessSpec, WindowsEnvBaseline, build_windows_env_block,
-    classify_job_notification, cpu_time_to_100ns, format_lp_desktop,
+    ConfineError, FilterBrokerGrant, JOB_MSG_ACTIVE_PROCESS_ZERO, JobNotificationAction,
+    ProcessSpec, WindowsEnvBaseline, build_windows_env_block, cpu_time_to_100ns,
+    drain_job_limit_notification, format_lp_desktop, handle_job_notification,
+};
+
+const _: () = {
+    assert!(JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO == JOB_MSG_ACTIVE_PROCESS_ZERO);
 };
 
 #[expect(
@@ -389,50 +396,106 @@ impl Drop for AppContainerProfile {
     }
 }
 
-/// Window-station read/enumeration access rights (`WinUser.h`) granted
-/// best-effort to the `AppContainer` SID so process initialization can open
-/// the alternate desktop without granting clipboard, screen, atom, or desktop
-/// creation access.
+/// Standard and window-station access rights (`WinNT.h` / `WinUser.h`) used to
+/// create a private non-interactive window station per confined child and grant
+/// the child's `AppContainer` SID minimal read/enumeration/atom access on that
+/// isolated window station without ever mutating shared `WinSta0`.
+const STANDARD_RIGHTS_READ: u32 = 0x0002_0000;
+const STANDARD_RIGHTS_REQUIRED: u32 = 0x000F_0000;
 const WINSTA_ENUMDESKTOPS: u32 = 0x0001;
 const WINSTA_READATTRIBUTES: u32 = 0x0002;
+const WINSTA_ACCESSGLOBALATOMS: u32 = 0x0020;
 const WINSTA_ENUMERATE: u32 = 0x0100;
-const WINSTA_APPCONTAINER_READ_ENUM: u32 =
-    WINSTA_ENUMDESKTOPS | WINSTA_READATTRIBUTES | WINSTA_ENUMERATE;
+const WINSTA_ALL_ACCESS: u32 = 0x037F;
+const WINSTA_PRIVATE_CREATE_ACCESS: u32 = WINSTA_ALL_ACCESS | STANDARD_RIGHTS_REQUIRED;
+const WINSTA_PRIVATE_APPCONTAINER_ACCESS: u32 = STANDARD_RIGHTS_READ
+    | WINSTA_ENUMDESKTOPS
+    | WINSTA_READATTRIBUTES
+    | WINSTA_ACCESSGLOBALATOMS
+    | WINSTA_ENUMERATE;
 
-/// Session-local named mutex serializing read-modify-write DACL edits on the
-/// shared process window station across concurrent `plugin-shim` launches.
-const WINSTA_DACL_MUTEX_NAME: &str = r"Local\GoodfetchWinStaDaclLock";
-const WINSTA_DACL_LOCK_TIMEOUT_MS: u32 = 5_000;
+/// Serializes the brief process-wide `SetProcessWindowStation` swap needed to
+/// create a desktop on a newly created private window station.
+#[expect(
+    clippy::disallowed_types,
+    reason = "serializes process-wide SetProcessWindowStation swap during private desktop creation outside loom-tested concurrency (ADR 0060)"
+)]
+static PROCESS_WINSTA_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// RAII guard holding ownership of [`WINSTA_DACL_MUTEX_NAME`]; constructed only
-/// after `WaitForSingleObject` grants ownership (`WAIT_OBJECT_0` or
-/// `WAIT_ABANDONED`).
-struct WinStaDaclLock(OwnedHandle);
+/// RAII guard for a private window station handle created via
+/// `CreateWindowStationW`.
+struct OwnedWindowStation(HWINSTA);
 
-impl WinStaDaclLock {
-    fn acquire() -> Option<Self> {
-        let name = to_wide_nul(OsStr::new(WINSTA_DACL_MUTEX_NAME));
-        // SAFETY: `name` is NUL-terminated; creates or opens the session-local
-        // named mutex with default security attributes and initial owner FALSE.
-        let raw = unsafe { CreateMutexW(ptr::null(), FALSE, name.as_ptr()) };
-        let handle = OwnedHandle::new(raw).ok()?;
-        // SAFETY: `handle.raw()` is a live mutex handle; both `WAIT_OBJECT_0`
-        // and `WAIT_ABANDONED` grant mutex ownership to this thread.
-        let wait = unsafe { WaitForSingleObject(handle.raw(), WINSTA_DACL_LOCK_TIMEOUT_MS) };
-        if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
-            Some(Self(handle))
-        } else {
-            None
+impl OwnedWindowStation {
+    fn raw(&self) -> HWINSTA {
+        self.0
+    }
+}
+
+impl Drop for OwnedWindowStation {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is a private window station created by
+            // `CreateWindowStationW` and owned exclusively by this guard.
+            unsafe {
+                CloseWindowStation(self.0);
+            }
         }
     }
 }
 
-impl Drop for WinStaDaclLock {
+/// RAII guard for an alternate desktop handle created via `CreateDesktopW`.
+struct OwnedDesktop(HDESK);
+
+impl OwnedDesktop {
+    fn raw(&self) -> HDESK {
+        self.0
+    }
+}
+
+impl Drop for OwnedDesktop {
     fn drop(&mut self) {
-        // SAFETY: this thread acquired `self.0` in `acquire`; release before
-        // `OwnedHandle::drop` closes the handle.
-        unsafe {
-            let _ = ReleaseMutex(self.0.raw());
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is an alternate desktop created by
+            // `CreateDesktopW` and owned exclusively by this guard.
+            unsafe {
+                CloseDesktop(self.0);
+            }
+        }
+    }
+}
+
+/// RAII guard restoring the calling process's original window station handle
+/// after temporarily switching to a private window station for `CreateDesktopW`.
+struct ProcessWindowStationRestore {
+    orig: Option<HWINSTA>,
+}
+
+impl ProcessWindowStationRestore {
+    fn restore(mut self) -> Result<(), ConfineError> {
+        if let Some(orig) = self.orig.take() {
+            // SAFETY: `orig` is the calling process's prior live borrowed
+            // window station handle captured under `PROCESS_WINSTA_LOCK`.
+            if unsafe { SetProcessWindowStation(orig) } == FALSE {
+                return Err(ConfineError::Confine(format!(
+                    "SetProcessWindowStation(restore) failed: {}",
+                    io::Error::last_os_error()
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ProcessWindowStationRestore {
+    fn drop(&mut self) {
+        if let Some(orig) = self.orig.take() {
+            // SAFETY: restores the calling process's prior borrowed window
+            // station handle on error or unwind while `PROCESS_WINSTA_LOCK` is
+            // still held.
+            unsafe {
+                let _ = SetProcessWindowStation(orig);
+            }
         }
     }
 }
@@ -460,8 +523,8 @@ unsafe fn query_window_station_name(winsta: HWINSTA) -> Option<String> {
     let mut buf = vec![0_u16; word_cap];
     let byte_cap = u32::try_from(buf.len().saturating_mul(size_of::<u16>())).ok()?;
     let mut actual_bytes = 0_u32;
-    // SAFETY: `winsta` is the calling process's live window station handle;
-    // `buf` is 2-byte aligned and `byte_cap` equals its byte length.
+    // SAFETY: `winsta` is a live window station handle; `buf` is 2-byte aligned
+    // and `byte_cap` equals its byte length.
     let ok = unsafe {
         GetUserObjectInformationW(
             winsta,
@@ -483,15 +546,24 @@ unsafe fn query_window_station_name(winsta: HWINSTA) -> Option<String> {
     (end > 0).then(|| String::from_utf16_lossy(&slice[..end]))
 }
 
-struct AlternateDesktop<'a> {
-    profile: &'a AppContainerProfile,
-    lp_desktop_wide: Vec<u16>,
-    handle: HDESK,
-    winsta_granted: Option<HWINSTA>,
+pub(super) fn current_window_station_name() -> Option<String> {
+    // SAFETY: `GetProcessWindowStation` returns the calling process's current
+    // borrowed window station handle (never closed via `CloseWindowStation`).
+    let winsta = unsafe { GetProcessWindowStation() };
+    // SAFETY: `winsta` is null or the live handle returned above.
+    unsafe { query_window_station_name(winsta) }
 }
 
-impl<'a> AlternateDesktop<'a> {
-    fn create_unique(profile: &'a AppContainerProfile) -> Result<Self, ConfineError> {
+struct AlternateDesktop {
+    lp_desktop_wide: Vec<u16>,
+    // Field drop order is significant: Rust drops fields top-to-bottom,
+    // closing `_desktop` (`CloseDesktop`) before `_winsta` (`CloseWindowStation`).
+    _desktop: OwnedDesktop,
+    _winsta: OwnedWindowStation,
+}
+
+impl AlternateDesktop {
+    fn create_unique(profile: &AppContainerProfile) -> Result<Self, ConfineError> {
         let seq = INSTANCE_COUNTER.fetch_add(1, Ordering::Relaxed);
         let name = format!("goodfetch_desk_{}_{seq}", std::process::id());
         let create_name_wide = to_wide_nul(OsStr::new(&name));
@@ -500,93 +572,102 @@ impl<'a> AlternateDesktop<'a> {
             | DESKTOP_CREATEWINDOW
             | DESKTOP_CREATEMENU
             | DESKTOP_ENUMERATE;
-        let desired_access = desktop_access | 0x000F_0000; // STANDARD_RIGHTS_REQUIRED
-        // SAFETY: `create_name_wide` is NUL-terminated and unqualified (no `\`);
-        // creates an empty non-interactive desktop on the current window station.
-        let handle = unsafe {
-            CreateDesktopW(
-                create_name_wide.as_ptr(),
-                ptr::null(),
-                ptr::null(),
-                0,
-                desired_access,
-                ptr::null(),
-            )
+        let desired_access = desktop_access | STANDARD_RIGHTS_REQUIRED;
+
+        // SAFETY: passing null name creates a unique private non-interactive
+        // window station with default security attributes owned by this guard.
+        let raw_winsta = unsafe {
+            CreateWindowStationW(ptr::null(), 0, WINSTA_PRIVATE_CREATE_ACCESS, ptr::null())
         };
-        if handle.is_null() {
+        if raw_winsta.is_null() {
             return Err(ConfineError::Confine(format!(
-                "CreateDesktopW failed: {}",
+                "CreateWindowStationW failed: {}",
                 io::Error::last_os_error()
             )));
         }
-        let mut desktop = Self {
-            profile,
-            lp_desktop_wide: create_name_wide,
-            handle,
-            winsta_granted: None,
+        let winsta = OwnedWindowStation(raw_winsta);
+
+        // SAFETY: `winsta.raw()` is a live private window station handle owned
+        // by `winsta`.
+        let winsta_name = unsafe { query_window_station_name(winsta.raw()) }.ok_or_else(|| {
+            ConfineError::Confine(
+                "GetUserObjectInformationW(UOI_NAME) returned no name for private window station"
+                    .to_owned(),
+            )
+        })?;
+
+        let desktop = {
+            let _lock = PROCESS_WINSTA_LOCK.lock().map_err(|_| {
+                ConfineError::Confine("process window station lock poisoned".to_owned())
+            })?;
+            // SAFETY: `GetProcessWindowStation` returns the calling process's
+            // current borrowed window station handle (never closed).
+            let orig = unsafe { GetProcessWindowStation() };
+            if orig.is_null() {
+                return Err(ConfineError::Confine(format!(
+                    "GetProcessWindowStation failed: {}",
+                    io::Error::last_os_error()
+                )));
+            }
+            // SAFETY: `winsta.raw()` is a live window station handle that
+            // outlives this block; `restore` restores `orig` before `_lock`
+            // releases and before `winsta` can drop.
+            if unsafe { SetProcessWindowStation(winsta.raw()) } == FALSE {
+                return Err(ConfineError::Confine(format!(
+                    "SetProcessWindowStation(private) failed: {}",
+                    io::Error::last_os_error()
+                )));
+            }
+            let restore = ProcessWindowStationRestore { orig: Some(orig) };
+            // SAFETY: `create_name_wide` is NUL-terminated and unqualified
+            // (no `\`); creates an empty desktop on the private window station
+            // bound to this process under `PROCESS_WINSTA_LOCK`.
+            let raw_desktop = unsafe {
+                CreateDesktopW(
+                    create_name_wide.as_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                    desired_access,
+                    ptr::null(),
+                )
+            };
+            let desktop_res = if raw_desktop.is_null() {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(OwnedDesktop(raw_desktop))
+            };
+            restore.restore()?;
+            desktop_res
+                .map_err(|err| ConfineError::Confine(format!("CreateDesktopW failed: {err}")))?
         };
+
         let _ = modify_handle_ace(
-            handle,
+            winsta.raw(),
+            SE_WINDOW_OBJECT,
+            profile.sid(),
+            WINSTA_PRIVATE_APPCONTAINER_ACCESS,
+            GRANT_ACCESS,
+        )?;
+        let _ = modify_handle_ace(
+            desktop.raw(),
             SE_WINDOW_OBJECT,
             profile.sid(),
             desktop_access,
             GRANT_ACCESS,
         )?;
-        // SAFETY: `GetProcessWindowStation` returns the calling process's
-        // current window station handle, which must never be closed via
-        // `CloseWindowStation`.
-        let winsta = unsafe { GetProcessWindowStation() };
-        // SAFETY: `winsta` is either null or the calling process's live window
-        // station handle returned by `GetProcessWindowStation` above.
-        let winsta_name = unsafe { query_window_station_name(winsta) };
-        desktop.lp_desktop_wide = to_wide_nul(OsStr::new(&format_lp_desktop(
-            winsta_name.as_deref(),
-            &name,
-        )));
-        if !winsta.is_null()
-            && let Some(_guard) = WinStaDaclLock::acquire()
-            && matches!(
-                modify_handle_ace(
-                    winsta,
-                    SE_WINDOW_OBJECT,
-                    profile.sid(),
-                    WINSTA_APPCONTAINER_READ_ENUM,
-                    GRANT_ACCESS,
-                ),
-                Ok(true)
-            )
-        {
-            desktop.winsta_granted = Some(winsta);
-        }
-        Ok(desktop)
+
+        let lp_desktop_wide =
+            to_wide_nul(OsStr::new(&format_lp_desktop(Some(&winsta_name), &name)));
+        Ok(Self {
+            lp_desktop_wide,
+            _desktop: desktop,
+            _winsta: winsta,
+        })
     }
 
     fn lp_desktop(&mut self) -> *mut u16 {
         self.lp_desktop_wide.as_mut_ptr()
-    }
-}
-
-impl Drop for AlternateDesktop<'_> {
-    fn drop(&mut self) {
-        if let Some(winsta) = self.winsta_granted
-            && let Some(_guard) = WinStaDaclLock::acquire()
-        {
-            // Revoke the temporary per-instance AppContainer ACE from the
-            // process window station without closing the window station handle.
-            let _ = modify_handle_ace(
-                winsta,
-                SE_WINDOW_OBJECT,
-                self.profile.sid(),
-                0,
-                REVOKE_ACCESS,
-            );
-        }
-        if !self.handle.is_null() {
-            // SAFETY: closes the alternate desktop handle we created.
-            unsafe {
-                CloseDesktop(self.handle);
-            }
-        }
     }
 }
 
@@ -957,9 +1038,10 @@ impl ConfinedJob {
         }
     }
 
-    /// Sums the OS handle counts across every live process assigned to this
-    /// Job Object (used to enforce `limits.open_files` on Windows).
-    fn total_handle_count(&self) -> u32 {
+    /// Sums open kernel `File` handles across every live process assigned to
+    /// this Job Object (used to enforce `limits.open_files` on Windows without
+    /// counting non-file OS handles such as events, keys, sections, or ALPC ports).
+    fn total_file_handle_count(&self, primary_process: HANDLE, primary_pid: u32) -> u32 {
         // Space for up to 64 PIDs in the job's process ID list.
         const MAX_PIDS: usize = 64;
         #[repr(C)]
@@ -967,6 +1049,9 @@ impl ConfinedJob {
             header: JOBOBJECT_BASIC_PROCESS_ID_LIST,
             extra: [usize; MAX_PIDS - 1],
         }
+        let Some(file_type_index) = file_object_type_index() else {
+            return 0;
+        };
         // SAFETY: zero-initialized Win32 output buffer.
         let mut buf: PidListBuffer = unsafe { std::mem::zeroed() };
         let mut returned = 0_u32;
@@ -982,7 +1067,9 @@ impl ConfinedJob {
             )
         };
         if ok == FALSE {
-            return 0;
+            // SAFETY: `primary_process` is the live primary child handle created
+            // by `CreateProcessW` with `PROCESS_ALL_ACCESS`.
+            return unsafe { count_file_handles(primary_process, file_type_index) }.unwrap_or(0);
         }
         let count = usize::try_from(buf.header.NumberOfProcessIdsInList)
             .unwrap_or(0)
@@ -997,14 +1084,23 @@ impl ConfinedJob {
             let Ok(pid) = u32::try_from(pid) else {
                 continue;
             };
-            // SAFETY: opens process for handle-count query only.
-            let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) };
-            if let Ok(owned) = OwnedHandle::new(handle) {
-                let mut handles = 0_u32;
-                // SAFETY: reads process handle count into local `u32`.
-                if unsafe { GetProcessHandleCount(owned.raw(), &raw mut handles) } != FALSE {
-                    total = total.saturating_add(handles);
-                }
+            let handles = if pid == primary_pid {
+                // SAFETY: `primary_process` is the live primary child handle
+                // owned by `run_confined` with full query access.
+                unsafe { count_file_handles(primary_process, file_type_index) }
+            } else {
+                // SAFETY: opens an additional assigned process in this Job
+                // Object with `PROCESS_QUERY_INFORMATION`, required by
+                // `NtQueryInformationProcess(ProcessHandleInformation)`.
+                let handle = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, pid) };
+                OwnedHandle::new(handle).ok().and_then(|owned| {
+                    // SAFETY: `owned.raw()` is a live process handle opened
+                    // above with `PROCESS_QUERY_INFORMATION`.
+                    unsafe { count_file_handles(owned.raw(), file_type_index) }
+                })
+            };
+            if let Some(handles) = handles {
+                total = total.saturating_add(handles);
             }
         }
         total
@@ -1031,6 +1127,223 @@ impl ConfinedJob {
             None
         }
     }
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQueryInformationProcess(
+        process_handle: HANDLE,
+        process_information_class: u32,
+        process_information: *mut core::ffi::c_void,
+        process_information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+}
+
+const PROCESS_HANDLE_INFORMATION_CLASS: u32 = 51;
+const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32.cast_signed();
+const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023_u32.cast_signed();
+const HANDLE_SNAPSHOT_INITIAL_BYTES: usize = 64 * 1024;
+const HANDLE_SNAPSHOT_HEADROOM_BYTES: usize = 16 * 1024;
+const HANDLE_SNAPSHOT_MAX_BYTES: usize = 16 * 1024 * 1024;
+const HANDLE_SNAPSHOT_MAX_ATTEMPTS: usize = 10;
+
+/// Fixed prefix of NT `PROCESS_HANDLE_SNAPSHOT_INFORMATION` (`ntpsapi.h`,
+/// class `ProcessHandleInformation = 51`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ProcessHandleSnapshotHeader {
+    number_of_handles: usize,
+    reserved: usize,
+}
+
+/// Entry layout of NT `PROCESS_HANDLE_TABLE_ENTRY_INFO` (`ntpsapi.h`,
+/// class `ProcessHandleInformation = 51`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ProcessHandleTableEntryInfo {
+    handle_value: usize,
+    handle_count: usize,
+    pointer_count: usize,
+    granted_access: u32,
+    object_type_index: u32,
+    handle_attributes: u32,
+    reserved: u32,
+}
+
+const _: () = {
+    assert!(size_of::<ProcessHandleSnapshotHeader>() == 2 * size_of::<usize>());
+    assert!(align_of::<ProcessHandleSnapshotHeader>() == align_of::<usize>());
+    assert!(
+        size_of::<ProcessHandleTableEntryInfo>() == 3 * size_of::<usize>() + 4 * size_of::<u32>()
+    );
+    assert!(align_of::<ProcessHandleTableEntryInfo>() == align_of::<usize>());
+    assert!(
+        size_of::<ProcessHandleSnapshotHeader>()
+            .is_multiple_of(align_of::<ProcessHandleTableEntryInfo>())
+    );
+};
+
+struct ProcessHandleSnapshot {
+    buf: Vec<usize>,
+    entry_count: usize,
+}
+
+impl ProcessHandleSnapshot {
+    fn entries(&self) -> &[ProcessHandleTableEntryInfo] {
+        const HEADER_WORDS: usize = size_of::<ProcessHandleSnapshotHeader>() / size_of::<usize>();
+        if self.entry_count == 0 {
+            return &[];
+        }
+        // SAFETY: `self.buf` is pointer-aligned (`align_of::<usize>() ==
+        // align_of::<ProcessHandleTableEntryInfo>()`), `HEADER_WORDS *
+        // size_of::<usize>() == size_of::<ProcessHandleSnapshotHeader>()`, and
+        // `query_process_handle_snapshot` verified that
+        // `size_of::<ProcessHandleSnapshotHeader>() + self.entry_count *
+        // size_of::<ProcessHandleTableEntryInfo>() <= self.buf.len() *
+        // size_of::<usize>()`. All elements of `self.buf` are initialized and
+        // immutable for the lifetime of `&self`.
+        unsafe {
+            let base = self
+                .buf
+                .as_ptr()
+                .add(HEADER_WORDS)
+                .cast::<ProcessHandleTableEntryInfo>();
+            std::slice::from_raw_parts(base, self.entry_count)
+        }
+    }
+}
+
+/// Queries a live process handle snapshot via
+/// `NtQueryInformationProcess(ProcessHandleInformation = 51)`.
+///
+/// # Safety
+///
+/// `process` must be a live Win32 process handle (or the `GetCurrentProcess()`
+/// pseudo-handle) with `PROCESS_QUERY_INFORMATION` access.
+unsafe fn query_process_handle_snapshot(process: HANDLE) -> Option<ProcessHandleSnapshot> {
+    let mut byte_cap = HANDLE_SNAPSHOT_INITIAL_BYTES;
+    for _ in 0..HANDLE_SNAPSHOT_MAX_ATTEMPTS {
+        let word_len = byte_cap.div_ceil(size_of::<usize>());
+        let actual_bytes = word_len.checked_mul(size_of::<usize>())?;
+        if actual_bytes > HANDLE_SNAPSHOT_MAX_BYTES {
+            return None;
+        }
+        let Ok(buf_bytes_u32) = u32::try_from(actual_bytes) else {
+            return None;
+        };
+        let mut buf = vec![0_usize; word_len];
+        let mut return_length = 0_u32;
+        // SAFETY: caller guarantees `process` is a live process handle with
+        // `PROCESS_QUERY_INFORMATION`; `buf` is pointer-aligned, writable for
+        // `buf_bytes_u32` bytes, and `return_length` is a valid stack `u32`.
+        let status = unsafe {
+            NtQueryInformationProcess(
+                process,
+                PROCESS_HANDLE_INFORMATION_CLASS,
+                buf.as_mut_ptr().cast(),
+                buf_bytes_u32,
+                &raw mut return_length,
+            )
+        };
+        if status == STATUS_INFO_LENGTH_MISMATCH || status == STATUS_BUFFER_TOO_SMALL {
+            let needed = return_length as usize;
+            if needed > HANDLE_SNAPSHOT_MAX_BYTES {
+                return None;
+            }
+            let next_bytes = if needed > actual_bytes {
+                needed
+                    .saturating_add(HANDLE_SNAPSHOT_HEADROOM_BYTES)
+                    .min(HANDLE_SNAPSHOT_MAX_BYTES)
+            } else {
+                actual_bytes
+                    .saturating_mul(2)
+                    .min(HANDLE_SNAPSHOT_MAX_BYTES)
+            };
+            if next_bytes <= actual_bytes {
+                return None;
+            }
+            byte_cap = next_bytes;
+            continue;
+        }
+        if status < 0 {
+            return None;
+        }
+        let valid_bytes = if return_length == 0 {
+            actual_bytes
+        } else {
+            (return_length as usize).min(actual_bytes)
+        };
+        if valid_bytes < size_of::<ProcessHandleSnapshotHeader>() {
+            return None;
+        }
+        // SAFETY: `buf` is pointer-aligned (`align_of::<usize>() ==
+        // align_of::<ProcessHandleSnapshotHeader>()`), initialized, and
+        // `valid_bytes >= size_of::<ProcessHandleSnapshotHeader>()`.
+        let header = unsafe { buf.as_ptr().cast::<ProcessHandleSnapshotHeader>().read() };
+        let max_entries = valid_bytes.saturating_sub(size_of::<ProcessHandleSnapshotHeader>())
+            / size_of::<ProcessHandleTableEntryInfo>();
+        let entry_count = header.number_of_handles.min(max_entries);
+        return Some(ProcessHandleSnapshot { buf, entry_count });
+    }
+    None
+}
+
+static FILE_OBJECT_TYPE_INDEX: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
+/// Learns the kernel `File` object type index once per process by opening `NUL`
+/// on `GetCurrentProcess()` and inspecting its handle snapshot entry.
+fn file_object_type_index() -> Option<u32> {
+    if let Some(&index) = FILE_OBJECT_TYPE_INDEX.get() {
+        return Some(index);
+    }
+    let nul_wide = to_wide_nul(OsStr::new("NUL"));
+    // SAFETY: `nul_wide` is a NUL-terminated UTF-16 device name (`NUL`);
+    // opening with access `0` obtains a kernel `File` handle with minimal
+    // rights so we can read this OS boot's `File` `ObjectTypeIndex`.
+    let raw = unsafe {
+        CreateFileW(
+            nul_wide.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            ptr::null(),
+            OPEN_EXISTING,
+            0,
+            ptr::null_mut(),
+        )
+    };
+    let nul_file = OwnedHandle::new(raw).ok()?;
+    let target_handle = nul_file.raw().addr();
+    // SAFETY: `GetCurrentProcess()` returns the live pseudo-handle for this
+    // process with full query rights; `nul_file` stays open across the query
+    // so `target_handle` remains live and unique in the handle table.
+    let snapshot = unsafe { query_process_handle_snapshot(GetCurrentProcess()) }?;
+    let index = snapshot
+        .entries()
+        .iter()
+        .find(|entry| entry.handle_value == target_handle)
+        .map(|entry| entry.object_type_index)?;
+    drop(nul_file);
+    let _ = FILE_OBJECT_TYPE_INDEX.set(index);
+    Some(index)
+}
+
+/// Counts open kernel `File` handles in `process`.
+///
+/// # Safety
+///
+/// `process` must be a live Win32 process handle with
+/// `PROCESS_QUERY_INFORMATION` access.
+unsafe fn count_file_handles(process: HANDLE, file_type_index: u32) -> Option<u32> {
+    // SAFETY: caller guarantees `process` is a live handle with
+    // `PROCESS_QUERY_INFORMATION` access.
+    let snapshot = unsafe { query_process_handle_snapshot(process) }?;
+    let count = snapshot
+        .entries()
+        .iter()
+        .filter(|entry| entry.object_type_index == file_type_index)
+        .count();
+    Some(u32::try_from(count).unwrap_or(u32::MAX))
 }
 
 fn build_command_line(program: &Path, args: &[String]) -> Result<Vec<u16>, ConfineError> {
@@ -1291,8 +1604,8 @@ fn spawn_suspended_child(
     spec: &ProcessSpec<'_>,
     folder: &Path,
     profile: &AppContainerProfile,
-    desktop: &mut AlternateDesktop<'_>,
-) -> Result<(OwnedHandle, OwnedHandle), ConfineError> {
+    desktop: &mut AlternateDesktop,
+) -> Result<(OwnedHandle, OwnedHandle, u32), ConfineError> {
     let use_internet_cap = matches!(
         spec.policy.network_level,
         NetworkLevel::ProxyTcp | NetworkLevel::Direct
@@ -1344,7 +1657,7 @@ fn spawn_suspended_child(
     let flags = CREATE_SUSPENDED
         | EXTENDED_STARTUPINFO_PRESENT
         | CREATE_UNICODE_ENVIRONMENT
-        | CREATE_NO_WINDOW;
+        | DETACHED_PROCESS;
     // SAFETY: all wide buffers (`app_wide`, `cmd_wide`, `dir_wide`),
     // `env_block`, `startup`, `attrs`, `caps`, `cap_attr`,
     // `internet_client_sid_buf`, `handle_list`, and `desktop.lp_desktop()`
@@ -1394,36 +1707,35 @@ fn spawn_suspended_child(
             step: "OwnedHandle(hThread)",
             source,
         })?;
-    Ok((child_process, child_thread))
+    Ok((child_process, child_thread, proc_info.dwProcessId))
 }
 
 fn wait_for_confined_child(
     job: &ConfinedJob,
     child_process: &OwnedHandle,
+    primary_pid: u32,
     open_files_limit: u32,
 ) -> Option<PluginResourceLimit> {
     loop {
         if let Some(msg) = job.poll_notification(POLL_TIMEOUT_MS) {
-            if let Some(limit) = classify_job_notification(msg) {
-                job.terminate();
-                return Some(limit);
-            }
-            if msg == JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO {
-                return None;
+            match handle_job_notification(msg, || job.poll_notification(0)) {
+                JobNotificationAction::LimitExceeded(limit) => {
+                    job.terminate();
+                    return Some(limit);
+                }
+                JobNotificationAction::JobEnded => return None,
+                JobNotificationAction::Continue => {}
             }
         }
-        if open_files_limit > 0 && job.total_handle_count() >= open_files_limit {
+        if open_files_limit > 0
+            && job.total_file_handle_count(child_process.raw(), primary_pid) >= open_files_limit
+        {
             job.terminate();
             return Some(PluginResourceLimit::OpenFiles);
         }
         // SAFETY: non-blocking check whether the primary child exited.
         if unsafe { WaitForSingleObject(child_process.raw(), 0) } == WAIT_OBJECT_0 {
-            while let Some(msg) = job.poll_notification(0) {
-                if let Some(limit) = classify_job_notification(msg) {
-                    return Some(limit);
-                }
-            }
-            return None;
+            return drain_job_limit_notification(|| job.poll_notification(0));
         }
     }
 }
@@ -1466,7 +1778,7 @@ pub(super) fn run_confined(spec: &ProcessSpec<'_>) -> Result<i32, ConfineError> 
         _ => None,
     };
 
-    let (child_process, child_thread) =
+    let (child_process, child_thread, primary_pid) =
         spawn_suspended_child(spec, &folder, &profile, &mut desktop)?;
 
     if let Err(error) = job.assign(child_process.raw()) {
@@ -1488,9 +1800,12 @@ pub(super) fn run_confined(spec: &ProcessSpec<'_>) -> Result<i32, ConfineError> 
     }
     drop(child_thread);
 
-    if let Some(limit) =
-        wait_for_confined_child(&job, &child_process, spec.policy.limits.open_files)
-    {
+    if let Some(limit) = wait_for_confined_child(
+        &job,
+        &child_process,
+        primary_pid,
+        spec.policy.limits.open_files,
+    ) {
         job.terminate();
         drop(broker_session);
         return Err(ConfineError::LimitExceeded(limit));

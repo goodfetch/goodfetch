@@ -323,6 +323,13 @@ pub fn shim(launch: Option<&OsStr>) -> LaunchError {
         reason = "terminating a confined launcher without running `atexit` handlers requires `libc::_exit` (ADR 0033)"
     )
 )]
+#[cfg_attr(
+    not(unix),
+    expect(
+        clippy::exit,
+        reason = "terminates the plugin-shim launcher process with the confined exit status on non-Unix hosts (ADR 0033)"
+    )
+)]
 pub fn exit_after_shim(status: u8) -> ! {
     #[cfg(unix)]
     {

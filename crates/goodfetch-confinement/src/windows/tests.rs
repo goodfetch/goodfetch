@@ -8,12 +8,14 @@ use super::broker::{
     AllowedDestination, BrokerProtocolError, FilterAction, compile_rules, format_filter_tag,
     is_link_local_or_metadata, needs_loopback_exemption, parse_filter_tag, pipe_sddl_for_user_sid,
 };
+use super::probe::{Fault, Report};
 use super::{
     ConfineError, FilterBrokerGrant, JOB_MSG_ACTIVE_PROCESS_LIMIT, JOB_MSG_ACTIVE_PROCESS_ZERO,
     JOB_MSG_END_OF_JOB_TIME, JOB_MSG_END_OF_PROCESS_TIME, JOB_MSG_JOB_MEMORY_LIMIT,
-    JOB_MSG_PROCESS_MEMORY_LIMIT, WindowsEnvBaseline, WindowsProbeTable, build_windows_env_block,
-    check_network_level, check_probes, classify_job_notification, committed_probes,
-    cpu_time_to_100ns, format_lp_desktop, rules,
+    JOB_MSG_PROCESS_MEMORY_LIMIT, JobNotificationAction, WindowsEnvBaseline, WindowsProbeTable,
+    build_windows_env_block, check_network_level, check_probes, classify_job_notification,
+    committed_probes, cpu_time_to_100ns, drain_job_limit_notification, format_lp_desktop,
+    handle_job_notification, rules,
 };
 use crate::deny_list::{self, Host};
 use crate::probes::{Errno, Mismatch, Outcome};
@@ -447,4 +449,84 @@ fn format_lp_desktop_qualifies_window_station_when_present(
     #[case] expected: &str,
 ) {
     assert_eq!(format_lp_desktop(window_station, desktop), expected);
+}
+
+#[test]
+fn handle_job_notification_drains_queued_limit_before_ending_on_active_process_zero() {
+    let mut queued = [JOB_MSG_ACTIVE_PROCESS_LIMIT].into_iter();
+    assert_eq!(
+        handle_job_notification(JOB_MSG_ACTIVE_PROCESS_ZERO, || queued.next()),
+        JobNotificationAction::LimitExceeded(PluginResourceLimit::Processes)
+    );
+
+    let mut queued_after_lifecycle = [6, 7, JOB_MSG_END_OF_JOB_TIME].into_iter();
+    assert_eq!(
+        handle_job_notification(JOB_MSG_ACTIVE_PROCESS_ZERO, || {
+            queued_after_lifecycle.next()
+        }),
+        JobNotificationAction::LimitExceeded(PluginResourceLimit::CpuTime)
+    );
+
+    let mut queued_non_limit = [6, 7].into_iter();
+    assert_eq!(
+        handle_job_notification(JOB_MSG_ACTIVE_PROCESS_ZERO, || queued_non_limit.next()),
+        JobNotificationAction::JobEnded
+    );
+
+    assert_eq!(
+        handle_job_notification(JOB_MSG_ACTIVE_PROCESS_ZERO, || None),
+        JobNotificationAction::JobEnded
+    );
+
+    // Direct limit notification returns immediately without touching the drain closure.
+    let mut called = false;
+    assert_eq!(
+        handle_job_notification(JOB_MSG_JOB_MEMORY_LIMIT, || {
+            called = true;
+            None
+        }),
+        JobNotificationAction::LimitExceeded(PluginResourceLimit::Memory)
+    );
+    assert!(!called);
+
+    // Non-limit lifecycle notifications continue waiting without draining.
+    assert_eq!(
+        handle_job_notification(6, || {
+            called = true;
+            Some(JOB_MSG_ACTIVE_PROCESS_LIMIT)
+        }),
+        JobNotificationAction::Continue
+    );
+    assert!(!called);
+
+    let mut drained = [6, 7, JOB_MSG_PROCESS_MEMORY_LIMIT, JOB_MSG_END_OF_JOB_TIME].into_iter();
+    assert_eq!(
+        drain_job_limit_notification(|| drained.next()),
+        Some(PluginResourceLimit::Memory)
+    );
+    assert_eq!(drain_job_limit_notification(|| None), None);
+}
+
+#[rstest]
+#[case::access_denied(5, Report::Outcome(Outcome::Errno(Errno::Eacces)))]
+#[case::max_thrds_reached(164, Report::Outcome(Outcome::Errno(Errno::Eacces)))]
+#[case::no_safer_ui_policy(786, Report::Outcome(Outcome::Errno(Errno::Eacces)))]
+#[case::disabled_by_policy(1260, Report::Outcome(Outcome::Errno(Errno::Eacces)))]
+#[case::privilege_not_held(1314, Report::Outcome(Outcome::Errno(Errno::Eacces)))]
+#[case::no_system_resources(1450, Report::Outcome(Outcome::Errno(Errno::Eacces)))]
+#[case::commitment_limit(1455, Report::Outcome(Outcome::Errno(Errno::Eacces)))]
+#[case::not_enough_quota(1816, Report::Outcome(Outcome::Errno(Errno::Eacces)))]
+#[case::cant_access_file(1920, Report::Outcome(Outcome::Errno(Errno::Eacces)))]
+#[case::wsaeacces(10013, Report::Outcome(Outcome::Errno(Errno::Eacces)))]
+#[case::file_not_found(2, Report::Outcome(Outcome::Errno(Errno::Enoent)))]
+#[case::path_not_found(3, Report::Outcome(Outcome::Errno(Errno::Enoent)))]
+#[case::invalid_handle(6, Report::Outcome(Outcome::Errno(Errno::Ebadf)))]
+#[case::invalid_parameter(87, Report::Outcome(Outcome::Errno(Errno::Einval)))]
+#[case::wsaeopnotsupp(10045, Report::Outcome(Outcome::Errno(Errno::Eopnotsupp)))]
+#[case::small_other_error(32, Report::OtherError(32))]
+#[case::unmapped_out_of_range(9999, Report::Fault(Fault::ErrorOutOfRange))]
+#[case::negative_out_of_range(-1, Report::Fault(Fault::ErrorOutOfRange))]
+fn win32_error_maps_quota_policy_and_canonical_codes(#[case] code: i32, #[case] expected: Report) {
+    assert_eq!(Report::win32_error(code), expected);
+    assert_eq!(Report::of_status(expected.status()), Some(expected));
 }

@@ -36,32 +36,144 @@ use goodfetch_test_support::{
 use goodfetch_test_support::{child_cargo, unicode_record};
 use serde_json::Value;
 
+/// Infers `(target_triple, profile_dir)` from the running test executable's
+/// Cargo output path (`.../<target>/<profile>/deps/<bin>` or `.../<profile>/deps/<bin>`).
+fn exe_target_and_profile() -> (Option<String>, Option<String>) {
+    let Ok(exe) = std::env::current_exe() else {
+        return (None, None);
+    };
+    let Some(parent) = exe.parent() else {
+        return (None, None);
+    };
+    let profile_dir = if parent.file_name().is_some_and(|name| name == "deps") {
+        parent.parent()
+    } else {
+        Some(parent)
+    };
+    let Some(profile_dir) = profile_dir else {
+        return (None, None);
+    };
+    let profile = profile_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned);
+    let target = profile_dir
+        .parent()
+        .and_then(|dir| dir.file_name())
+        .and_then(|name| name.to_str())
+        .filter(|name| *name != "target" && name.contains('-'))
+        .map(str::to_owned);
+    (target, profile)
+}
+
+/// Candidate workspace/Cargo target directories that may hold a prebuilt
+/// `goodfetch-plugin-sink-mongodb` executable (including nextest archive runs
+/// where `current_exe()` lives under an extracted temp directory).
+fn prebuilt_search_dirs(
+    workspace_root: &Path,
+    target_triple: Option<&str>,
+    exe_profile: Option<&str>,
+) -> Vec<PathBuf> {
+    let mut target_roots = Vec::new();
+    if let Some(dir) = std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
+        target_roots.push(PathBuf::from(dir));
+    }
+    let default_target = workspace_root.join("target");
+    if !target_roots.contains(&default_target) {
+        target_roots.push(default_target);
+    }
+
+    let mut profiles: Vec<&str> = Vec::new();
+    if let Some(profile) = exe_profile {
+        profiles.push(profile);
+    }
+    for profile in ["ci-test", "debug", "release"] {
+        if !profiles.contains(&profile) {
+            profiles.push(profile);
+        }
+    }
+
+    let mut dirs = Vec::new();
+    for root in &target_roots {
+        if let Some(triple) = target_triple {
+            for profile in &profiles {
+                dirs.push(root.join(triple).join(profile));
+            }
+        }
+        for profile in &profiles {
+            dirs.push(root.join(profile));
+        }
+    }
+    dirs
+}
+
 /// Locates the built `goodfetch-plugin-sink-mongodb` executable beside the
-/// test binary (or builds it once via sanitized `child_cargo` if absent).
+/// test binary or in the workspace's target directories (falling back to a
+/// sanitized `child_cargo` build if absent).
 pub(crate) fn mongodb_sink_binary() -> PathBuf {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
         let spec = first_party_sink_process(SinkType::Mongodb).expect("mongodb spec");
         let filename = spec.executable_filename();
-        for dir in default_search_dirs() {
-            let candidate = dir.join(&filename);
-            if candidate.is_file() {
-                return candidate;
-            }
-        }
         let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .ancestors()
             .nth(3)
             .expect("workspace root")
             .to_path_buf();
+        let (exe_target, exe_profile) = exe_target_and_profile();
+        let target_triple = std::env::var("TARGET")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                std::env::var("CARGO_BUILD_TARGET")
+                    .ok()
+                    .filter(|v| !v.is_empty())
+            })
+            .or(exe_target);
+
+        let search_dirs = || {
+            default_search_dirs()
+                .into_iter()
+                .chain(prebuilt_search_dirs(
+                    &workspace_root,
+                    target_triple.as_deref(),
+                    exe_profile.as_deref(),
+                ))
+        };
+        for dir in search_dirs() {
+            let candidate = dir.join(&filename);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+
+        let use_ci_test = exe_profile.as_deref() == Some("ci-test")
+            || target_triple.as_deref().is_some_and(|triple| {
+                workspace_root
+                    .join("target")
+                    .join(triple)
+                    .join("ci-test")
+                    .is_dir()
+            })
+            || workspace_root.join("target/ci-test").is_dir();
+        let use_offline = use_ci_test
+            || std::env::var_os("CARGO_NET_OFFLINE").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("GOODFETCH_TEST_TOOLS").is_some_and(|v| !v.is_empty());
+
         let mut cmd = child_cargo::command("cargo");
-        cmd.current_dir(&workspace_root).args([
-            "build",
-            "-p",
-            spec.binary_name(),
-            "--bin",
-            spec.binary_name(),
-        ]);
+        cmd.current_dir(&workspace_root).args(["build", "--locked"]);
+        if use_offline {
+            cmd.arg("--offline");
+        }
+        if use_ci_test {
+            cmd.args(["--profile", "ci-test"]);
+        } else if exe_profile.as_deref() == Some("release") {
+            cmd.arg("--release");
+        }
+        if let Some(triple) = target_triple.as_deref() {
+            cmd.args(["--target", triple]);
+        }
+        cmd.args(["-p", spec.binary_name(), "--bin", spec.binary_name()]);
         let output = cmd.output().expect("spawn cargo build for mongodb sink");
         assert!(
             output.status.success(),
@@ -69,7 +181,7 @@ pub(crate) fn mongodb_sink_binary() -> PathBuf {
             spec.binary_name(),
             String::from_utf8_lossy(&output.stderr)
         );
-        for dir in default_search_dirs() {
+        for dir in search_dirs() {
             let candidate = dir.join(&filename);
             if candidate.is_file() {
                 return candidate;
@@ -78,7 +190,7 @@ pub(crate) fn mongodb_sink_binary() -> PathBuf {
         let fallback = workspace_root.join("target/debug").join(&filename);
         assert!(
             fallback.is_file(),
-            "built {} not found at {}",
+            "built {} not found in search dirs or {}",
             spec.binary_name(),
             fallback.display()
         );

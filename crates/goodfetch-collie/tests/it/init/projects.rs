@@ -130,16 +130,25 @@ fn toml_string(text: &str) -> String {
 fn succeeded(command: &mut Command) -> String {
     let output = command.output().unwrap();
     assert!(output.status.success(), "{command:?}: {output:?}");
-    String::from_utf8(output.stdout).unwrap()
+    String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
 /// What `program` prints for `args` in the repository's folder, in the
 /// running test's own environment: the user's package caches and the
 /// repository's lock.
 fn the_users(program: &str, args: &[&str]) -> String {
-    succeeded(Command::new(program).args(args).current_dir(REPOSITORY))
-        .trim()
-        .to_owned()
+    succeeded(
+        Command::new(program)
+            .args(args)
+            .current_dir(REPOSITORY)
+            .env("NO_UPDATE_NOTIFIER", "1")
+            .env("npm_config_update_notifier", "false")
+            .env("PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS", "false")
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONIOENCODING", "utf-8"),
+    )
+    .trim()
+    .to_owned()
 }
 
 /// The TypeScript starter installs with pnpm, type-checks, passes its own
@@ -156,12 +165,20 @@ fn the_typescript_starter_builds_tests_itself_and_reads_a_page() {
     project.write("package.json", &package.to_string());
     let store = the_users(PNPM, &["store", "path"]);
     let cache = the_users(PNPM, &["cache", "path"]);
+    let npm_config_offline =
+        std::env::var_os("npm_config_offline").filter(|value| !value.is_empty());
     let pnpm = |args: &[&str]| {
         let mut command = project.command(PNPM);
         command
             .args(args)
             .env("pnpm_config_store_dir", &store)
-            .env("pnpm_config_cache_dir", &cache);
+            .env("pnpm_config_cache_dir", &cache)
+            .env("NO_UPDATE_NOTIFIER", "1")
+            .env("npm_config_update_notifier", "false")
+            .env("PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS", "false");
+        if let Some(offline) = &npm_config_offline {
+            command.env("npm_config_offline", offline);
+        }
         command
     };
 
@@ -229,15 +246,22 @@ fn the_python_starter_builds_tests_itself_and_reads_a_page() {
     let cache = the_users("uv", &["cache", "dir"]);
     let pythons = the_users("uv", &["python", "dir"]);
     let uv_python = std::env::var_os("UV_PYTHON").filter(|value| !value.is_empty());
+    let uv_offline = std::env::var_os("UV_OFFLINE").filter(|value| !value.is_empty());
     let uv = |args: &[&str]| {
         let mut command = project.command("uv");
         command
             .args(args)
             .env("UV_CACHE_DIR", &cache)
             .env("UV_PYTHON_INSTALL_DIR", &pythons)
-            .env("UV_PYTHON_DOWNLOADS", "never");
+            .env("UV_PYTHON_DOWNLOADS", "never")
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONIOENCODING", "utf-8")
+            .env("PIP_DISABLE_PIP_VERSION_CHECK", "1");
         if let Some(python) = &uv_python {
             command.env("UV_PYTHON", python);
+        }
+        if let Some(offline) = &uv_offline {
+            command.env("UV_OFFLINE", offline);
         }
         command
     };

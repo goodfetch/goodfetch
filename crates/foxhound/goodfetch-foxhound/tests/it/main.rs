@@ -29,19 +29,35 @@ pub(crate) fn run_file(env: &TestEnv, run_id: &str) -> rusqlite::Connection {
 }
 
 /// Recursively collects every regular file under `root` for canary leak scans.
+pub(crate) fn collect_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    collect_files_excluding(root, None)
+}
+
+/// Recursively collects every regular file under `root` for canary leak scans,
+/// skipping `excluded` and its subtree when present (for example, Playwright's
+/// read-only Chrome for Testing bundle under `browser_cache`).
 #[expect(
     clippy::disallowed_methods,
     reason = "synchronous integration test walking its own temporary folder after the engine exits"
 )]
-pub(crate) fn collect_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+pub(crate) fn collect_files_excluding(
+    root: &std::path::Path,
+    excluded: Option<&std::path::Path>,
+) -> Vec<std::path::PathBuf> {
     let mut files = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
+        if excluded.is_some_and(|skip| dir == skip) {
+            continue;
+        }
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
             let path = entry.path();
+            if excluded.is_some_and(|skip| path == skip) {
+                continue;
+            }
             if path.is_dir() {
                 stack.push(path);
             } else if path.is_file() {

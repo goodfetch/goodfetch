@@ -111,6 +111,23 @@ and not (
 )
 """
 
+# Heavy CPU/IO/compile tests that pass within 300 s locally but exceed the
+# 300 s default cap on 2-to-4-vCPU hosted Release Suite runners when competing
+# with parallel tests (`goodfetch-frontier::it` `at_scale`,
+# `goodfetch-foxhound::it` `a_million_seeds`, and `trybuild` compile-fail
+# suites, #412): run solo at priority 100 with a 10 min cap under
+# `[profile.ci]`. Kept in `profile.ci.overrides` so local `profile.default`
+# scheduling and exclusive-override counts stay unchanged.
+[[profile.ci.overrides]]
+filter = """
+(binary_id(goodfetch-frontier::it) & test(/^at_scale::/))
+| (binary_id(goodfetch-foxhound::it) & test(=foxhound_heavy::a_million_seeds_stream_through_add_seeds_with_the_engines_memory_bounded_by_its_credits))
+| ((binary_id(goodfetch-foxhound-compile-fail::it) | binary_id(goodfetch-collie-client::it)) & test(/^compile_fail::/))
+"""
+threads-required = "num-test-threads"
+priority = 100
+slow-timeout = { period = "60s", terminate-after = 10 }
+
 # `xtask`'s tests that build a fixture crate (codegen, compat, the Feature
 # generators, perf, stress, test tools) each build into a target folder their
 # workspace holds alone (the harness's numbered slots under `fixture-target/`),

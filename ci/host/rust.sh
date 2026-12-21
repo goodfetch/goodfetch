@@ -48,6 +48,19 @@ for extra in x86_64-unknown-linux-musl x86_64-pc-windows-msvc; do
 done
 rustup target add --toolchain "$channel" "${targets[@]}"
 
+# Ensure rustup's shim directory always wins PATH ahead of system/Homebrew
+# toolchains in subsequent workflow steps (even when rustup was pre-installed).
+rustup_bin_dir=$(dirname "$(command -v rustup)")
+if [[ -n "${GITHUB_PATH:-}" ]] \
+  && [[ -x "$rustup_bin_dir/cargo" || -x "$rustup_bin_dir/cargo.exe" ]] \
+  && [[ -x "$rustup_bin_dir/rustc" || -x "$rustup_bin_dir/rustc.exe" ]]; then
+  rustup_bin_path=$rustup_bin_dir
+  if command -v cygpath >/dev/null 2>&1; then
+    rustup_bin_path=$(cygpath -w "$rustup_bin_dir")
+  fi
+  echo "$rustup_bin_path" >>"$GITHUB_PATH"
+fi
+
 # A musl target's C and C++ toolchain is Zig's (ci/musl/install.sh, the
 # action's next step), not musl-tools: it has no C++ compiler, which DuckDB
 # and BoringSSL need (ADR 0024's note of 2026-11-06).

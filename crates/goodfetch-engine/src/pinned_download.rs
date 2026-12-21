@@ -138,7 +138,7 @@ pub enum ChromiumSwitch {
 /// that no switch turns off point at `.invalid` names, which the launcher's
 /// host resolver rule fails without a DNS query. This module owns the
 /// table and the launcher applies it: [`chromium_background_traffic_off`].
-pub const CHROMIUM_BACKGROUND_TRAFFIC_OFF: [ChromiumSwitch; 15] = [
+pub const CHROMIUM_BACKGROUND_TRAFFIC_OFF: [ChromiumSwitch; 19] = [
     // Variations seed, Safe Browsing list and other periodic fetches.
     ChromiumSwitch::Flag("--disable-background-networking"),
     // Component updates on the updater's own schedule.
@@ -153,6 +153,12 @@ pub const CHROMIUM_BACKGROUND_TRAFFIC_OFF: [ChromiumSwitch; 15] = [
     ChromiumSwitch::Flag("--metrics-recording-only"),
     // The field-trial configuration built into the binary.
     ChromiumSwitch::Flag("--disable-field-trial-config"),
+    // Built-in component extensions' background pages and fetches.
+    ChromiumSwitch::Flag("--disable-component-extensions-with-background-pages"),
+    // Default web apps installed into fresh profiles.
+    ChromiumSwitch::Flag("--disable-default-apps"),
+    // OS background service autorun registration.
+    ChromiumSwitch::Flag("--no-service-autorun"),
     // The Google account endpoints, which sign-in services ask for the
     // accounts in the cookie jar at startup, signed in or not.
     ChromiumSwitch::Flag("--gaia-url=https://gaia.invalid"),
@@ -171,6 +177,8 @@ pub const CHROMIUM_BACKGROUND_TRAFFIC_OFF: [ChromiumSwitch; 15] = [
     ChromiumSwitch::DisabledFeature("AimEnabled"),
     // The default search engine's connection opened ahead of a search.
     ChromiumSwitch::DisabledFeature("PreconnectToSearch"),
+    // Autofill crowdsourcing queries to `content-autofill.googleapis.com` on pages with forms.
+    ChromiumSwitch::DisabledFeature("AutofillServerCommunication"),
 ];
 
 /// [`CHROMIUM_BACKGROUND_TRAFFIC_OFF`] as command-line arguments: its flags,
@@ -625,4 +633,42 @@ async fn send_mirrored(
             }
             EndpointFailure::Failed(_) => Failure::Network,
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CHROMIUM_BACKGROUND_TRAFFIC_OFF, ChromiumSwitch, chromium_background_traffic_off};
+
+    #[test]
+    fn background_traffic_off_disables_autofill_server_communication_without_duplicates() {
+        let args = chromium_background_traffic_off();
+        let disable_features: Vec<&str> = args
+            .iter()
+            .filter_map(|arg| arg.strip_prefix("--disable-features="))
+            .collect();
+        assert_eq!(disable_features.len(), 1, "{args:?}");
+        let features: Vec<&str> = disable_features[0].split(',').collect();
+        assert!(
+            features.contains(&"AutofillServerCommunication"),
+            "AutofillServerCommunication must be disabled: {features:?}"
+        );
+        for switch in CHROMIUM_BACKGROUND_TRAFFIC_OFF {
+            match switch {
+                ChromiumSwitch::Flag(flag) => {
+                    assert_eq!(
+                        args.iter().filter(|arg| arg.as_str() == flag).count(),
+                        1,
+                        "duplicate or missing flag {flag}: {args:?}"
+                    );
+                }
+                ChromiumSwitch::DisabledFeature(feature) => {
+                    assert_eq!(
+                        features.iter().filter(|named| **named == feature).count(),
+                        1,
+                        "duplicate or missing feature {feature}: {features:?}"
+                    );
+                }
+            }
+        }
+    }
 }

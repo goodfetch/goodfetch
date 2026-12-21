@@ -7,6 +7,7 @@
 //! protocol's pipes. Stopping the instance kills its group, waits for it
 //! and deletes its private temporary folder.
 
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -318,17 +319,53 @@ impl Ended {
     }
 }
 
+/// Host `ASAN_OPTIONS` forwarded to `plugin-shim` on Linux so sanitizer runs
+/// keep their runtime options across `.env_clear()`. Never reaches the plugin
+/// itself: `PreparedExec::exec` replaces the environment before `execve`.
+fn host_asan_options() -> Option<OsString> {
+    #[cfg(target_os = "linux")]
+    {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "preserve host ASAN_OPTIONS across env_clear for Linux sanitizer runs; PreparedExec::exec clears the plugin environment before execve"
+        )]
+        std::env::var_os("ASAN_OPTIONS")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 fn shim_command(
     launcher: &Path,
     launch: &Launch,
     launcher_env: &[(String, String)],
+) -> io::Result<Command> {
+    shim_command_with(
+        launcher,
+        launch,
+        launcher_env,
+        host_asan_options().as_deref(),
+    )
+}
+
+fn shim_command_with(
+    launcher: &Path,
+    launch: &Launch,
+    launcher_env: &[(String, String)],
+    asan_options: Option<&OsStr>,
 ) -> io::Result<Command> {
     let request = serde_json::to_string(launch).map_err(io::Error::other)?;
     let mut command = Command::new(launcher);
     command
         .arg(SHIM_COMMAND)
         .env_clear()
-        .env(LAUNCH_VARIABLE, request)
+        .env(LAUNCH_VARIABLE, request);
+    if let Some(asan_options) = asan_options {
+        command.env("ASAN_OPTIONS", asan_options);
+    }
+    command
         .envs(launcher_env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

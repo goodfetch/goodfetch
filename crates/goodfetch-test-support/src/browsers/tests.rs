@@ -1,4 +1,6 @@
+use std::ffi::OsStr;
 use std::fs;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 
 use crate::env::TestEnv;
@@ -6,11 +8,13 @@ use crate::facts::CHROME_FOR_TESTING_BUILD;
 use crate::variables::Variables;
 
 use super::{
-    BrowserCacheError, INSTALLED_BROWSER_LINK, build_copy, chrome_for_testing,
-    chrome_for_testing_at_with, chrome_headless, debugged_platform_switches,
-    distribution_chromium_executable_in, dumping_dom_platform_switches, empty_browser_cache,
-    lightpanda_asset_for, linux_host_is_glibc_from_ldd, linux_x64_platform_folder,
-    resolve_headless_executable,
+    BACKGROUND_TRAFFIC_DISABLED_FEATURES, BACKGROUND_TRAFFIC_FLAGS, BROWSERS_PATH_VARIABLE,
+    BrowserCacheError, DISABLE_FIELD_TRIAL_CONFIG, INSTALLED_BROWSER_LINK,
+    INVALID_HOST_RESOLVER_RULE, ServedBrowserSetup, build_copy, chrome_for_testing,
+    chrome_for_testing_at_with, chrome_headless, debugged_platform_switches, debugged_switches,
+    distribution_chromium_executable_in, dumping_dom_platform_switches, dumping_dom_switches,
+    empty_browser_cache, lightpanda_asset_for, linux_host_is_glibc_from_ldd,
+    linux_x64_platform_folder, prepare_served_browser_download_with, resolve_headless_executable,
 };
 
 const PLATFORM: &str = "chrome-linux64";
@@ -220,4 +224,188 @@ fn platform_switches_disable_gpu_only_for_macos_dom_dumps_and_pass_test_type_on_
     assert_eq!(debugged_platform_switches("macos"), &["--test-type"]);
     assert_eq!(debugged_platform_switches("linux"), [] as [&str; 0]);
     assert_eq!(debugged_platform_switches("windows"), [] as [&str; 0]);
+}
+
+#[test]
+fn prepare_served_browser_download_serves_builds_into_empty_cache_when_available() {
+    let env = TestEnv::create("browsers::tests::served_builds", &Variables::default()).unwrap();
+    let builds_dir = env.folder().join("browser-builds");
+
+    let (env, setup) =
+        prepare_served_browser_download_with(env, Ok(builds_dir.clone()), None).unwrap();
+
+    let expected_cache = env.folder().join("browsers");
+    assert_eq!(
+        setup,
+        ServedBrowserSetup::ServeBuilds {
+            builds: builds_dir,
+            cache: expected_cache.clone(),
+        }
+    );
+    assert!(expected_cache.is_dir());
+    assert!(!expected_cache.join(INSTALLED_BROWSER_LINK).exists());
+    assert_eq!(
+        env.env_os()
+            .get(OsStr::new(BROWSERS_PATH_VARIABLE))
+            .map(std::ffi::OsString::as_os_str),
+        Some(expected_cache.as_os_str())
+    );
+}
+
+#[test]
+fn prepare_served_browser_download_falls_back_to_distribution_chromium_only_on_no_build() {
+    let env = TestEnv::create("browsers::tests::served_distro", &Variables::default()).unwrap();
+    let fake_chromium = env.folder().join("chromium");
+    fs::write(&fake_chromium, "#!/bin/sh\n").unwrap();
+
+    let (env, setup) = prepare_served_browser_download_with(
+        env,
+        Err(BrowserCacheError::NoBuild),
+        Some(&fake_chromium),
+    )
+    .expect("NoBuild falls back to distribution Chromium when installed");
+
+    let expected_cache = env.folder().join("browsers");
+    assert_eq!(
+        setup,
+        ServedBrowserSetup::DistributionChromium {
+            cache: expected_cache.clone(),
+        }
+    );
+    assert_eq!(
+        fs::read_link(expected_cache.join(INSTALLED_BROWSER_LINK)).unwrap(),
+        fake_chromium
+    );
+    assert_eq!(
+        env.env_os()
+            .get(OsStr::new(BROWSERS_PATH_VARIABLE))
+            .map(std::ffi::OsString::as_os_str),
+        Some(expected_cache.as_os_str())
+    );
+
+    let no_distro_env =
+        TestEnv::create("browsers::tests::served_no_distro", &Variables::default()).unwrap();
+    let err =
+        prepare_served_browser_download_with(no_distro_env, Err(BrowserCacheError::NoBuild), None)
+            .map(|(_, setup)| setup)
+            .expect_err("NoBuild without distribution Chromium must fail");
+    assert!(matches!(err, BrowserCacheError::NoBuild), "{err:?}");
+
+    let unfetched_env =
+        TestEnv::create("browsers::tests::served_unfetched", &Variables::default()).unwrap();
+    let missing = unfetched_env.folder().join("missing-archive.zip");
+    let err = prepare_served_browser_download_with(
+        unfetched_env,
+        Err(BrowserCacheError::ChromeForTestingNotFetched(
+            missing.clone(),
+        )),
+        Some(&fake_chromium),
+    )
+    .map(|(_, setup)| setup)
+    .expect_err("ChromeForTestingNotFetched must never fall back to distribution Chromium");
+    assert!(
+        matches!(err, BrowserCacheError::ChromeForTestingNotFetched(ref path) if *path == missing),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn dumping_dom_switches_silence_background_traffic_without_disabling_field_trials_and_merge_lists()
+{
+    let switches: Vec<String> = dumping_dom_switches(
+        "linux",
+        ("1.access.test", IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        &[
+            "--disable-features=Translate,CustomFeature",
+            "--host-resolver-rules=MAP extra.test 127.0.0.2",
+            "--disable-background-networking",
+        ],
+    )
+    .into_iter()
+    .map(|arg| arg.into_string().unwrap())
+    .collect();
+
+    for flag in BACKGROUND_TRAFFIC_FLAGS {
+        assert_eq!(
+            switches.iter().filter(|arg| arg.as_str() == *flag).count(),
+            1,
+            "expected unique background-traffic flag {flag}: {switches:?}"
+        );
+    }
+    assert!(
+        !switches.iter().any(|arg| arg == DISABLE_FIELD_TRIAL_CONFIG),
+        "chrome_for_testing_dumping_dom must keep stock field-trial TLS extension 0x12e0: {switches:?}"
+    );
+
+    let disable_features: Vec<&str> = switches
+        .iter()
+        .filter_map(|arg| arg.strip_prefix("--disable-features="))
+        .collect();
+    assert_eq!(disable_features.len(), 1, "{switches:?}");
+    let features: Vec<&str> = disable_features[0].split(',').collect();
+    for expected in BACKGROUND_TRAFFIC_DISABLED_FEATURES {
+        assert_eq!(
+            features.iter().filter(|f| **f == *expected).count(),
+            1,
+            "expected unique disabled feature {expected}: {features:?}"
+        );
+    }
+    assert!(features.contains(&"CustomFeature"), "{features:?}");
+
+    let host_rules: Vec<&str> = switches
+        .iter()
+        .filter_map(|arg| arg.strip_prefix("--host-resolver-rules="))
+        .collect();
+    assert_eq!(host_rules.len(), 1, "{switches:?}");
+    assert_eq!(
+        host_rules[0],
+        format!(
+            "MAP 1.access.test 127.0.0.1, MAP extra.test 127.0.0.2, {INVALID_HOST_RESOLVER_RULE}"
+        )
+    );
+}
+
+#[test]
+fn debugged_switches_disable_field_trials_and_merge_caller_resolver_and_feature_lists() {
+    let switches: Vec<String> = debugged_switches(
+        "linux",
+        [
+            "--ignore-certificate-errors",
+            "--host-resolver-rules=MAP *.test 127.0.0.1",
+            "--disable-features=CustomFeature,MediaRouter",
+        ],
+    )
+    .into_iter()
+    .map(|arg| arg.into_string().unwrap())
+    .collect();
+
+    assert!(
+        switches.iter().any(|arg| arg == DISABLE_FIELD_TRIAL_CONFIG),
+        "chrome_for_testing_debugged must disable field-trial config: {switches:?}"
+    );
+    for flag in BACKGROUND_TRAFFIC_FLAGS {
+        assert!(
+            switches.iter().any(|arg| arg == flag),
+            "{flag}: {switches:?}"
+        );
+    }
+
+    let disable_features: Vec<&str> = switches
+        .iter()
+        .filter_map(|arg| arg.strip_prefix("--disable-features="))
+        .collect();
+    assert_eq!(disable_features.len(), 1, "{switches:?}");
+    let features: Vec<&str> = disable_features[0].split(',').collect();
+    assert!(features.contains(&"CustomFeature"), "{features:?}");
+    assert_eq!(features.iter().filter(|f| **f == "MediaRouter").count(), 1);
+
+    let host_rules: Vec<&str> = switches
+        .iter()
+        .filter_map(|arg| arg.strip_prefix("--host-resolver-rules="))
+        .collect();
+    assert_eq!(host_rules.len(), 1, "{switches:?}");
+    assert_eq!(
+        host_rules[0],
+        format!("MAP *.test 127.0.0.1, {INVALID_HOST_RESOLVER_RULE}")
+    );
 }

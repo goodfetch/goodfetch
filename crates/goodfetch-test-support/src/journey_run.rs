@@ -46,8 +46,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
 use crate::browsers::{
-    BROWSERS_PATH_VARIABLE, BrowserCacheError, browser_builds, browser_cache,
-    distribution_chromium_executable, empty_browser_cache,
+    BrowserCacheError, ServedBrowserSetup, browser_cache, prepare_served_browser_download,
 };
 use crate::cli::{Cli, cli};
 use crate::env::{TestEnv, command};
@@ -649,22 +648,20 @@ impl<C> JourneyRun<C> {
                     journey: journey.id,
                 });
             }
-            (Browser::Downloaded, Some(seed)) => match browser_builds(&env) {
-                Ok(builds) => {
-                    let (env, cache) = empty_browser_cache(env)?;
-                    let proving_ground = ProvingGround::start_serving_builds(&env, seed, &builds)?;
-                    env.user_configuration(&proving_ground.mirroring_configuration());
-                    (env, Some(cache), Some(proving_ground))
-                }
-                Err(BrowserCacheError::NoBuild) if distribution_chromium_executable().is_some() => {
-                    let cache = browser_cache(&env)?;
-                    let env = env.with_variable(BROWSERS_PATH_VARIABLE, &cache.to_string_lossy());
-                    let proving_ground = ProvingGround::start(&env, seed)?;
-                    env.user_configuration(&proving_ground.mirroring_configuration());
-                    (env, Some(cache), Some(proving_ground))
-                }
-                Err(error) => return Err(error.into()),
-            },
+            (Browser::Downloaded, Some(seed)) => {
+                let (env, setup) = prepare_served_browser_download(env)?;
+                let (cache, proving_ground) = match setup {
+                    ServedBrowserSetup::ServeBuilds { builds, cache } => (
+                        cache,
+                        ProvingGround::start_serving_builds(&env, seed, &builds)?,
+                    ),
+                    ServedBrowserSetup::DistributionChromium { cache } => {
+                        (cache, ProvingGround::start(&env, seed)?)
+                    }
+                };
+                env.user_configuration(&proving_ground.mirroring_configuration());
+                (env, Some(cache), Some(proving_ground))
+            }
         };
         let agent = ureq::Agent::config_builder()
             .http_status_as_error(false)

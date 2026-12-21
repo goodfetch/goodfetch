@@ -229,6 +229,7 @@ mod tests {
     #[case::launch_args_example("crates/goodfetch-page/examples/launch-arguments.rs", true)]
     #[case::launch_args_engine("crates/goodfetch-page/src/cdp/launch/arguments.rs", true)]
     #[case::fingerprint_method("crates/goodfetch-page/src/fingerprint_method.rs", true)]
+    #[case::launch_args_pinned_download("crates/goodfetch-engine/src/pinned_download.rs", true)]
     #[case::iana_registry("crates/goodfetch-engine/iana/iana-ipv4-special-registry-1.csv", true)]
     #[case::fact_dispatch_target("crates/goodfetch-engine/src/rpc.rs", true)]
     #[case::fact_collie_pins("crates/goodfetch-collie/src/pins.json", true)]

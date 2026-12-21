@@ -36,11 +36,12 @@ const PAGE_CRATE: &str = "crates/goodfetch-page";
 /// The example in `goodfetch-page` that emits the engine's launch arguments.
 pub(super) const EXAMPLE_SOURCE: &str = "crates/goodfetch-page/examples/launch-arguments.rs";
 
-/// Additional `goodfetch-page` sources whose changes alter the generated
-/// launch arguments, hashed into the digest recipe when present.
-pub(super) const ENGINE_SOURCES: [&str; 2] = [
+/// Additional engine sources whose changes alter the generated launch
+/// arguments, hashed into the digest recipe when present.
+pub(super) const ENGINE_SOURCES: [&str; 3] = [
     "crates/goodfetch-page/src/cdp/launch/arguments.rs",
     "crates/goodfetch-page/src/fingerprint_method.rs",
+    "crates/goodfetch-engine/src/pinned_download.rs",
 ];
 
 /// The file name the example writes inside the temporary folder.

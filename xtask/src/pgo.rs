@@ -5,6 +5,9 @@
 //! `check` holds a release build's `.text` to the order file, and
 //! `validate` times the profile-guided build against a plain one on the
 //! trained workloads and the held-out ones.
+//!
+//! Inside `pgo`, reuse `training` (private to `pgo`); across `xtask`, reuse
+//! `crate::rss::crawl::{Client, Site, Serving, serve}` for Proving ground and engine RPC helpers.
 #![expect(
     clippy::disallowed_methods,
     reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"

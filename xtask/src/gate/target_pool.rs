@@ -833,6 +833,10 @@ fn is_mount_point(path: &Path) -> Result<bool> {
 }
 
 #[cfg(not(target_os = "linux"))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "matches the Linux `is_mount_point` and `impl FnOnce(&Path) -> Result<bool>` signature"
+)]
 fn is_mount_point(_path: &Path) -> Result<bool> {
     Ok(false)
 }

@@ -105,8 +105,30 @@ release-ci cells="all" commit="":
     if [[ "$branch" != main ]]; then
       echo "Off main, the macOS cells do not run (ADR 0108)."
     fi
-    status=0
-    gh run watch "$run" --exit-status || status=$?
+    watch_reconnects=0
+    max_watch_reconnects=10
+    while true; do
+      status=0
+      gh run watch "$run" --exit-status || status=$?
+      if ((status == 0)); then
+        break
+      fi
+      run_state=$(gh run view "$run" --json status --jq .status 2>/dev/null || true)
+      case "$run_state" in
+        "" | queued | in_progress | waiting | pending | requested)
+          if ((watch_reconnects >= max_watch_reconnects)); then
+            echo "error: gh run watch disconnected $watch_reconnects times while run $run remained ${run_state:-unavailable}" >&2
+            break
+          fi
+          watch_reconnects=$((watch_reconnects + 1))
+          echo "gh run watch exited $status while run $run is still ${run_state:-unavailable}; reconnecting ($watch_reconnects/$max_watch_reconnects) in 5s..." >&2
+          sleep 5
+          ;;
+        *)
+          break
+          ;;
+      esac
+    done
     # A green run may hold skipped cells (the macOS ones off `main`, those not
     # asked for): the verdict names every cell not green on the commit, so
     # none passes unnoticed.

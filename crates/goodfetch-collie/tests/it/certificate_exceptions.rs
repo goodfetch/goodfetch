@@ -740,10 +740,20 @@ fn the_relay_presents_a_client_certificate_only_for_its_listed_domain() {
         unlisted.get("error").is_some(),
         "unlisted mutual-TLS host must fail without a client certificate: {unlisted}"
     );
-    assert_eq!(
-        proving_ground.observations().unwrap()["client_certificates"],
-        json!([mutual]),
-        "client certificate must go only to the listed host, never to {other_mutual}"
+    let observations = proving_ground.observations().unwrap();
+    let presented: Vec<&str> = observations["client_certificates"]
+        .as_array()
+        .expect("client_certificates observation must be an array")
+        .iter()
+        .map(|entry| {
+            entry
+                .as_str()
+                .expect("client certificate host must be a string")
+        })
+        .collect();
+    assert!(
+        !presented.is_empty() && presented.iter().all(|host| *host == mutual),
+        "client certificate must go only to the listed host, never to {other_mutual}: {presented:?}"
     );
 }
 

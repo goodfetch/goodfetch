@@ -76,6 +76,8 @@ The last record in a batch wins. "Only new or changed" delivers what change trac
 - **Delivery table:** each destination gets an `_goodfetch_deliveries` table holding the fence row and the delivery log.
 
 > Note (agent decision, not read by the owner), 2026-11-27, [#1133](https://github.com/goodfetch/goodfetch/issues/1133): the SQLite Sink's rows also carry `_goodfetch_dataset` and, under every mode, `_goodfetch_key`, the JSON array of a Record's key values, which a keyed mode makes unique per Dataset under a partial index; `null` under `append`. `replace` writes a Run's Records apart, in `<target>__goodfetch_staging` keyed per Run, and swaps them into the target in one transaction at the end of a Run that finished, whatever its completeness; a table `_goodfetch_swaps` records each swap's Run and epoch, so a second finish swaps nothing and an older copy is fenced out. A failed swap is logged and the destination keeps what it held. `history` adds a version on every delivery and closes the current one at the new Record's commit time. Until dead letters land ([#1139](https://github.com/goodfetch/goodfetch/issues/1139)), a Record without its key fields fails a keyed Sink with `rejected_records`.
+>
+> Amendment (2026-12-21, code state from `e7f89da18d` / [#1139](https://github.com/goodfetch/goodfetch/issues/1139)): rejected-batch splitting and per-Sink dead-letter persistence (`crates/foxhound/goodfetch-sink/src/dead_letters.rs`) have landed.
 
 **Failure handling.**
 - **Collection:** does not stop for a Sink unless the run opts in with `on_sink_failure: stop`. Each Sink keeps its own cursor.

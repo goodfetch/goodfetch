@@ -7,10 +7,7 @@ Every surface released together under ADR 0030 lives in one repository, public f
 ```
 crates/            Cargo workspace: the public `goodfetch` crate, internal `goodfetch-*` crates, the `goodfetch` binary
 crates/sinks/      one crate per sink process (ADR 0026)
-console/           the Console app, built and embedded in the binary (ADR 0024)
-
-> Amended by [ADR 0137](0137-the-console-leaves-both-products-and-the-engine-and-the-owners-monitoring-tool-is-designed-apart.md): no Product carries a Console. The engine behaviour this ADR describes stands and the Console's part does not; a Client reaches it.
-
+console/           the Console app, built and embedded in the binary (ADR 0024; removed under ADR 0137)
 sdks/typescript/   npm `goodfetch` and the generated per-platform packages
 sdks/python/       the `py3-none` platform wheels
 adapters/          Vercel AI SDK, LangChain/LangGraph (TypeScript and Python), Mastra (ADR 0011)
@@ -24,6 +21,8 @@ website/           the Docusaurus configuration, theme and release-notes pages
 rnd/               frozen R&D record
 ```
 
+> Amended by [ADR 0137](0137-the-console-leaves-both-products-and-the-engine-and-the-owners-monitoring-tool-is-designed-apart.md): no Product carries a Console. The engine behaviour this ADR describes stands and the Console's part does not; a Client reaches it.
+
 > Amended by [ADR 0070](0070-mcp-adapters-and-integrations-are-tested-through-their-platforms-own-clients-against-a-real-engine.md): the LangChain Dataset loaders live in the LangChain packages under `adapters/` and `integrations/` holds no TypeScript LlamaIndex loader.
 
 > Amended by [ADR 0084](0084-goodfetch-ships-two-products-collie-and-foxhound-from-one-repository-and-foxhound-contains-collie.md): the repository holds two Products, Collie and Foxhound, and `crates/` builds an executable for each, Foxhound's containing Collie's code; the crate and executable names are decided in [How the products are built, and each product's Size budget](https://github.com/goodfetch/goodfetch/issues/454) and [Product names, packages, executables and version line](https://github.com/goodfetch/goodfetch/issues/457). The tree also holds `chromium/`, the Goodfetch Chromium's build inputs and expected results (ADR 0074).
@@ -31,7 +30,7 @@ rnd/               frozen R&D record
 > Amended by [ADR 0087](0087-each-product-is-an-executable-crate-that-links-only-its-crates-and-has-its-own-size-budget.md): every crate only Foxhound links lives under `crates/foxhound/`, the sink processes included (`crates/foxhound/sinks/`, no longer `crates/sinks/`), and nothing outside it but `xtask` depends on a crate inside it; the rest of `crates/` may be linked by Collie.
 >
 > Amendment (2026-12-13, [ADR 0025](0025-benchmark-per-verified-result-on-the-proving-ground.md) 2026-11-30, [ADR 0087](0087-each-product-is-an-executable-crate-that-links-only-its-crates-and-has-its-own-size-budget.md) 2026-11-30, [ADR 0141](0141-the-kennel-is-a-tray-tool-of-its-own-workspace-that-reaches-the-daemon-as-an-observing-person-surface-and-is-published-apart-from-the-products.md), and Spec `#4187`):
-> - The rejection of a Rust benchmark harness is superseded: the unified Rust harness lives in workspace crate `goodfetch-bench/` (while `bench/` holds only `review-windows.toml`), and `goodfetch-bench` joins `xtask` as a non-product tooling exception allowed to depend on crates under `crates/foxhound/` (`deny.toml`, `xtask/src/codegen/deny.rs`).
+> - The rejection of a Rust benchmark harness is superseded: the unified Rust harness lives in workspace crate `goodfetch-bench/` (while `bench/` holds `review-windows.toml` and `layer3-reserved.json`), and `goodfetch-bench` joins `xtask` as a non-product tooling exception allowed to depend on crates under `crates/foxhound/` (`deny.toml`, `xtask/src/codegen/deny.rs`).
 > - Top-level folders now also include `goodfetch-bench/`, `kennel/` (separate workspace, ADR 0141), `xtask/`, `compat/`, `features/`, `journeys/`, `fuzz/`, `packaging/`, `scripts/`, and `vendor/`.
 > - Local merge gates operate on the `T0`–`T4` execution tiers recorded in [ADR 0061](0061-three-test-suites-each-run-by-one-just-command-under-a-time-budget.md) (`just merge` `docs`/`quick`/`t2`, event-driven `T3` via `just t3-run`/`just t3-triage`, zero server crons, and the Release suite as the only active GitHub Actions workflow).
 

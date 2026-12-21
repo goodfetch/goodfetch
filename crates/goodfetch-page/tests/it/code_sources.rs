@@ -121,6 +121,14 @@ impl Harness {
         if let Some(pg) = &self.proving_ground {
             settings = proving_ground_settings(pg, settings);
         }
+        let timeout = settings
+            .entry("timeout".to_owned())
+            .or_insert_with(|| json!({}));
+        if let Some(timeout) = timeout.as_object_mut() {
+            timeout
+                .entry("launch".to_owned())
+                .or_insert_with(|| json!(60_000));
+        }
         settings
     }
 

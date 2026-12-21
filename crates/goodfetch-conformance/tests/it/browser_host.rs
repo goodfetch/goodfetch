@@ -468,13 +468,10 @@ type BrowserHostPagePart = (&'static str, &'static [&'static str]);
 
 const BROWSER_HOST_SESSIONS: BrowserHostPagePart = (
     "sessions",
-    &[
-        "sessions.default",
-        "sessions",
-        "sessions.page_check",
-        "sessions.blocked",
-    ],
+    &["sessions.default", "sessions", "sessions.page_check"],
 );
+const BROWSER_HOST_SESSIONS_BLOCKED: BrowserHostPagePart =
+    ("sessions-blocked", &["sessions.blocked"]);
 const BROWSER_HOST_NAVIGATION_CORE: BrowserHostPagePart = (
     "navigation-core",
     &[
@@ -492,15 +489,17 @@ const BROWSER_HOST_NAVIGATION_DELIVERY: BrowserHostPagePart = (
         "navigation.downloads",
     ],
 );
-const BROWSER_HOST_FORMATS: BrowserHostPagePart = ("formats", &["formats", "formats.extractor"]);
-const BROWSER_HOST_LOCATORS: BrowserHostPagePart =
-    ("locators", &["locators.guard", "locators.input"]);
-const BROWSER_HOST_INTERACTION_WAITS: BrowserHostPagePart =
-    ("interaction-waits", &["dialogs", "popups", "read", "waits"]);
-const BROWSER_HOST_ROUTES_EVENTS: BrowserHostPagePart = (
-    "routes-events",
-    &["routes", "routes.interception_order", "events", "bodies"],
-);
+const BROWSER_HOST_FORMATS: BrowserHostPagePart = ("formats", &["formats"]);
+const BROWSER_HOST_FORMATS_EXTRACTOR: BrowserHostPagePart =
+    ("formats-extractor", &["formats.extractor"]);
+const BROWSER_HOST_LOCATORS_GUARD: BrowserHostPagePart = ("locators-guard", &["locators.guard"]);
+const BROWSER_HOST_LOCATORS_INPUT: BrowserHostPagePart = ("locators-input", &["locators.input"]);
+const BROWSER_HOST_INTERACTION_READ: BrowserHostPagePart =
+    ("interaction-read", &["dialogs", "popups", "read"]);
+const BROWSER_HOST_WAITS: BrowserHostPagePart = ("waits", &["waits"]);
+const BROWSER_HOST_ROUTES: BrowserHostPagePart =
+    ("routes", &["routes", "routes.interception_order"]);
+const BROWSER_HOST_EVENTS_BODIES: BrowserHostPagePart = ("events-bodies", &["events", "bodies"]);
 const BROWSER_HOST_PAGE_STATES: BrowserHostPagePart = (
     "page-states",
     &["page_states.service_workers", "page_states.prerendering"],
@@ -514,14 +513,11 @@ const BROWSER_HOST_CLEAN_UP_BLOCKING: BrowserHostPagePart = (
         "clean_up.block_resources",
     ],
 );
-const BROWSER_HOST_CLEAN_UP_CONSENT: BrowserHostPagePart = (
-    "clean-up-consent",
-    &[
-        "clean_up.hiding",
-        "clean_up.consent",
-        "clean_up.consent_walls",
-    ],
-);
+const BROWSER_HOST_CLEAN_UP_HIDING: BrowserHostPagePart = ("clean-up-hiding", &["clean_up.hiding"]);
+const BROWSER_HOST_CLEAN_UP_CONSENT: BrowserHostPagePart =
+    ("clean-up-consent", &["clean_up.consent"]);
+const BROWSER_HOST_CLEAN_UP_CONSENT_WALLS: BrowserHostPagePart =
+    ("clean-up-consent-walls", &["clean_up.consent_walls"]);
 const BROWSER_HOST_PAGE_REQUEST: BrowserHostPagePart = (
     "page-request",
     &[
@@ -530,26 +526,33 @@ const BROWSER_HOST_PAGE_REQUEST: BrowserHostPagePart = (
         "page_request.decoding",
     ],
 );
-const BROWSER_HOST_PAGE_FUNCTIONS: BrowserHostPagePart = (
-    "page-functions",
-    &["page_functions", "page_functions.scroll_collect"],
-);
+const BROWSER_HOST_PAGE_FUNCTIONS: BrowserHostPagePart = ("page-functions", &["page_functions"]);
+const BROWSER_HOST_PAGE_FUNCTIONS_SCROLL: BrowserHostPagePart =
+    ("page-functions-scroll", &["page_functions.scroll_collect"]);
 
-/// All 12 balanced parts of the Page API conformance suite driven through
+/// All 20 balanced parts of the Page API conformance suite driven through
 /// `browser-host`, spanning every applicable capability (#753 AC1, #754 AC2).
-const BROWSER_HOST_PAGE_PARTS: [BrowserHostPagePart; 12] = [
+const BROWSER_HOST_PAGE_PARTS: [BrowserHostPagePart; 20] = [
     BROWSER_HOST_SESSIONS,
+    BROWSER_HOST_SESSIONS_BLOCKED,
     BROWSER_HOST_NAVIGATION_CORE,
     BROWSER_HOST_NAVIGATION_DELIVERY,
     BROWSER_HOST_FORMATS,
-    BROWSER_HOST_LOCATORS,
-    BROWSER_HOST_INTERACTION_WAITS,
-    BROWSER_HOST_ROUTES_EVENTS,
+    BROWSER_HOST_FORMATS_EXTRACTOR,
+    BROWSER_HOST_LOCATORS_GUARD,
+    BROWSER_HOST_LOCATORS_INPUT,
+    BROWSER_HOST_INTERACTION_READ,
+    BROWSER_HOST_WAITS,
+    BROWSER_HOST_ROUTES,
+    BROWSER_HOST_EVENTS_BODIES,
     BROWSER_HOST_PAGE_STATES,
     BROWSER_HOST_CLEAN_UP_BLOCKING,
+    BROWSER_HOST_CLEAN_UP_HIDING,
     BROWSER_HOST_CLEAN_UP_CONSENT,
+    BROWSER_HOST_CLEAN_UP_CONSENT_WALLS,
     BROWSER_HOST_PAGE_REQUEST,
     BROWSER_HOST_PAGE_FUNCTIONS,
+    BROWSER_HOST_PAGE_FUNCTIONS_SCROLL,
 ];
 
 /// Every applicable Page API capability expected across [`BROWSER_HOST_PAGE_PARTS`].
@@ -626,24 +629,32 @@ fn browser_host_page_parts_cover_all_applicable_capabilities_once() {
 /// AC1 + AC3: Page API conformance cases run through `browser-host` on loopback
 /// when only `browser.host` is configured in user configuration.
 ///
-/// Split into 12 balanced cases so nextest schedules each group in its own
+/// Split into 20 balanced cases so nextest schedules each group in its own
 /// process with its own ephemeral Browser host and keeps every case well under
-/// the 300s test timeout (ADR 0064).
+/// the 300s test timeout even on slower Windows/macOS runners (ADR 0064).
 ///
 /// Covers: `story:5-108`, `setting:browser.host`, `command:browser-host`
 #[rstest]
 #[case::sessions(BROWSER_HOST_SESSIONS)]
+#[case::sessions_blocked(BROWSER_HOST_SESSIONS_BLOCKED)]
 #[case::navigation_core(BROWSER_HOST_NAVIGATION_CORE)]
 #[case::navigation_delivery(BROWSER_HOST_NAVIGATION_DELIVERY)]
 #[case::formats(BROWSER_HOST_FORMATS)]
-#[case::locators(BROWSER_HOST_LOCATORS)]
-#[case::interaction_waits(BROWSER_HOST_INTERACTION_WAITS)]
-#[case::routes_events(BROWSER_HOST_ROUTES_EVENTS)]
+#[case::formats_extractor(BROWSER_HOST_FORMATS_EXTRACTOR)]
+#[case::locators_guard(BROWSER_HOST_LOCATORS_GUARD)]
+#[case::locators_input(BROWSER_HOST_LOCATORS_INPUT)]
+#[case::interaction_read(BROWSER_HOST_INTERACTION_READ)]
+#[case::waits(BROWSER_HOST_WAITS)]
+#[case::routes(BROWSER_HOST_ROUTES)]
+#[case::events_bodies(BROWSER_HOST_EVENTS_BODIES)]
 #[case::page_states(BROWSER_HOST_PAGE_STATES)]
 #[case::clean_up_blocking(BROWSER_HOST_CLEAN_UP_BLOCKING)]
+#[case::clean_up_hiding(BROWSER_HOST_CLEAN_UP_HIDING)]
 #[case::clean_up_consent(BROWSER_HOST_CLEAN_UP_CONSENT)]
+#[case::clean_up_consent_walls(BROWSER_HOST_CLEAN_UP_CONSENT_WALLS)]
 #[case::page_request(BROWSER_HOST_PAGE_REQUEST)]
 #[case::page_functions(BROWSER_HOST_PAGE_FUNCTIONS)]
+#[case::page_functions_scroll(BROWSER_HOST_PAGE_FUNCTIONS_SCROLL)]
 fn a_session_driven_through_browser_host_passes_page_api_conformance_cases(
     #[case] (part_name, capabilities): BrowserHostPagePart,
 ) {

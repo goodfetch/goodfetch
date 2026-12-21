@@ -63,9 +63,13 @@ impl Case {
 }
 
 /// The answer of `operation` with `params`.
+///
+/// Uses `first_answer` (`START_DEADLINE`, 30 s) because on an Attached engine
+/// schedule operations reach the major's Daemon, whose startup on slower CI
+/// hosts can exceed the regular 10 s `DEADLINE`.
 fn answer_of(connection: &mut Connection, operation: &str, params: &Value) -> Result<Value, Gone> {
     let id = connection.request(operation, params)?;
-    Ok(connection.answer(id)?.message)
+    Ok(connection.first_answer(id)?.message)
 }
 
 /// The answer of `schedule.create` for a Schedule `id` that starts the

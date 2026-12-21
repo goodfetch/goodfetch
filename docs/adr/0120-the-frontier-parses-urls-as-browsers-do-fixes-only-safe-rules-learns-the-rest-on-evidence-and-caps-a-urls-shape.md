@@ -189,3 +189,5 @@ The not-added reasons of ADR 0093 gain `invalid_url`, `max_url_length`, `max_pat
 - **The `prototype/sdk-api` sketch** holds the four reasons, the four settings and the `equivalent_form` learned rule in each language.
 
 > Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).
+>
+> Amendment (2026-12-21, recording [#5017](https://github.com/goodfetch/goodfetch/issues/5017) / [#5077](https://github.com/goodfetch/goodfetch/pull/5077) of 2026-12-17): `goodfetch_engine::parsed_url::ParsedUrl` (`Arc<Url>` with `parse_counted`) carries each parsed URL across the Frontier, crawl, and egress hot paths under enforced Quality register row `F1.url_parses` (`≤ 1` redundant URL parse per page beyond the initial link, seed, or redirect parse; `ci/quality-register.toml`, `just counts --fast`).

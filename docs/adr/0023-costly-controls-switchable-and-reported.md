@@ -16,7 +16,7 @@ ADR 0016 made the costly security controls switchable. At the owner's request th
 | Actionability guard (ADR 0019) | actions are marked unguarded in Provenance |
 | Page check (ADR 0006) | pages are reported as unchecked |
 | Sample comparison of fetch tiers (ADR 0020) | Provenance records the forced tier |
-| Browser-fetch for identity consistency (ADR 0020), switched by `fetch.http_from` | a Session's own HTTP transport (reqwest or wreq) sends a Label's HTTP, under `learned`, the default, where its samples matched from there and under `transport` always, Provenance records `http` where it did, and the Run report's `weakened` names the setting under `transport` only ([#3106](https://github.com/goodfetch/goodfetch/issues/3106)) |
+| Browser-fetch for identity consistency (ADR 0020), switched by `fetch.http_from` | a Session's own HTTP transport (direct `hyper-util`, replacing `reqwest` in [#5018](https://github.com/goodfetch/goodfetch/issues/5018), or `wreq`) sends a Label's HTTP, under `learned`, the default, where its samples matched from there and under `transport` always, Provenance records `http` where it did, and the Run report's `weakened` names the setting under `transport` only ([#3106](https://github.com/goodfetch/goodfetch/issues/3106)) |
 | Backoff on 429, 503 and `Retry-After` (ADR 0021) | the run records that it ignored them |
 | Target fingerprint check before the first Effect (ADR 0009) | Effects are marked unverified in the Effect journal |
 | Success checks (ADR 0013) | results are `needs-review`, never a success |

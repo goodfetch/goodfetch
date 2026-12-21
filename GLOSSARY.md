@@ -49,7 +49,7 @@ The engine's one list of everything waiting for a person across every run in the
 _Avoid_: inbox, to-do list, attention list
 
 **Client**:
-Any program that drives the engine through its operations: an SDK, the CLI, the MCP server or Goodfetch Cloud. Speaking CDP to a browser does not make a program a Client.
+Any program that drives the engine through its operations: an SDK, the **CLI**, the MCP server, the **Kennel**, an **Integration**, an HTTP JSON-RPC caller or **Goodfetch Cloud**. Speaking CDP to a browser does not make a program a Client.
 _Avoid_: frontend, binding, consumer
 
 **Connection**:
@@ -183,12 +183,16 @@ The part of a page's document a person reads it for, without its navigation, asi
 _Avoid_: article body, boilerplate-free text
 
 **Extractor**:
-What finds a document's **Main content**, such as dom-smoothie (the default) or trafilatura. An Extractor **Plugin** may also convert selected file types into readable content.
+What finds a page's **Main content**, such as dom-smoothie (the default) or trafilatura, or converts a selected non-HTML document (such as a PDF, Office file, feed, archive, email or e-book) into readable content, whether built into the engine or supplied by an Extractor **Plugin** for declared content types.
 _Avoid_: content extractor
 
 **Page formats**:
-The representations requested from one observation of a document or file, such as **Main content** as Markdown. They include the supported formats of a file selected by a **Crawl**.
+The representations requested from one observation or **Document conversion** of a document or file, such as **Main content** as Markdown, cited passages, per-page Markdown or reading-order layout blocks. They include the supported formats of a file selected by a **Crawl** or converted directly from caller-supplied bytes.
 _Avoid_: scrape formats, outputs
+
+**Document conversion**:
+Offline conversion of caller-supplied document or file bytes into requested **Page formats** without a **Run**, browser, network request or saved state.
+_Avoid_: file parsing (alone), offline scrape, document import
 
 **Passage citation**:
 A reference to one occurrence of an excerpt in an identified **Extraction**, with the source version and location needed to check it.
@@ -261,7 +265,7 @@ Where a **Run** is in its work, running, stopped, finished or failed.
 _Avoid_: Verdict, Completeness, status (alone)
 
 **Run report**:
-A **Run**'s account of an ending, including its **Lifecycle**, **Verdict**, **Completeness**, **Usage**, weakened safeguards and applicable request outcomes. An interim report of a **Continuous crawl** describes current work and **Freshness**.
+A **Run**'s account of an ending, including its **Lifecycle**, **Verdict**, **Completeness**, **Usage**, weakened safeguards, warnings, applicable request outcomes and declared yield assessment. An interim report of a **Continuous crawl** describes current work and **Freshness**.
 _Avoid_: run result, summary, statistics, stats
 
 **Browser cache**:
@@ -487,7 +491,7 @@ A program's handler for the requests of a page, or of every page of a Session, w
 _Avoid_: interceptor, request handler
 
 **Interception**:
-The engine's one pipeline that every request of a page passes, in one fixed order: routes, the egress check and the domain policy, the Filter lists, the Response cache, the navigation gate and lease check, then the engine's own additions, such as the Session's cookies, which no route sees.
+The engine's one pipeline that every request of a page passes, in one fixed order: routes, the egress check and the domain policy, the Filter lists, the Response cache or a replaying Run's Response recording, the navigation gate and lease check, then the engine's own additions, such as the Session's cookies, which no route sees.
 _Avoid_: middleware, request interception (for Playwright's routing)
 
 **Navigation gate**:
@@ -535,8 +539,8 @@ A check a site's bot protection puts between a client and the content, such as a
 _Avoid_: block (for a challenge), captcha (for every kind), wall (for a challenge)
 
 **Challenge solver**:
-What completes a Challenge on a Session's behalf, whether Goodfetch's own logic, a third-party solving service or a Plugin.
-_Avoid_: unblocker, bypass, captcha solver (for every kind)
+A **Plugin** that completes a **Challenge** on a **Session**'s behalf, whether supplied by the **Private component** or another solver implementation.
+_Avoid_: unblocker, bypass, CAPTCHA solver
 
 **Egress relay**:
 The intermediary that applies a **Session**'s network policy to traffic from a browser the **Engine** launches.
@@ -587,8 +591,12 @@ The per-user store of responses that later runs may reuse instead of fetching th
 _Avoid_: HTTP cache, page cache, crawl cache
 
 **Response recording**:
-The responses one run received, kept in a WARC file the program names, from which a later run is answered instead of the network.
+The responses one run received, kept in a WARC file the program names, from which a later run is answered instead of the network, either in normal replay or in **Strict replay**.
 _Avoid_: cassette, HAR (for a recording), fixture (alone), Response cache (for a recording)
+
+**Strict replay**:
+A zero-egress **Response recording** replay that refuses outbound services, loopback mappings, unconfined **Plugins**, missing site rules and unapproved remote transfers before starting or resuming, pinning the archive and restriction digests across resumes.
+_Avoid_: offline mode (alone), airgapped replay, hermetic replay
 
 **Filter list**:
 A list of rules, published or the user's own, naming the ads, trackers and page annoyances that a run blocks, hides, or removes from what it extracts.
@@ -655,7 +663,7 @@ A declaration by a run's code of what an expected page and a login page look lik
 _Avoid_: contract, validator, assertion
 
 **Page analysis**:
-The one step in which a fetched page is parsed once, or read in one streaming pass when no reader needs a tree, and read by every reader its crawl or call needs, leaving one result that every later step shares.
+The one step in which a fetched page is parsed once (or read in one streaming pass when no reader needs a tree), or an explicitly selected non-HTML document is parsed once, and read by every reader its crawl or call needs, leaving one result that every later step shares.
 _Avoid_: parse step, pipeline stage, page processing
 
 **Dataset**:
@@ -663,7 +671,7 @@ The append-only collection of a run's Records, named by the crawl that fills it,
 _Avoid_: results table, output, items
 
 **Record**:
-One unit of structured data in a Dataset, committed once with the work that produced it.
+One unit of structured data in a **Dataset**, committed once with the work that produced it and given a monotonic position so continuing reads surface any expired or erased gap explicitly.
 _Avoid_: row, document, item (an item is a unit of work)
 
 **Dataset query**:
@@ -675,16 +683,24 @@ A run's named storage for files, blobs and the user's own state.
 _Avoid_: KVS, blob store, cache
 
 **Export**:
-A file the engine writes from a run's results in a chosen format.
+A file, or a **Static export** folder, the engine writes from a run's results in a chosen format.
 _Avoid_: dump, download
 
+**Static export**:
+A sanitized, browsable offline HTML folder built from a crawl **Run**'s retained captures, with active scripts stripped, internal links rewritten, separate source and rewritten hashes and a report of missing resources.
+_Avoid_: site mirror, offline dump, HTML dump
+
 **Saved file**:
-A complete file installed at a path the program selects, such as an **Export**, a Download, a **Checkpoint** or a screenshot. The file can already be in place while its survival through a power cut remains uncertain.
+A complete file or **Static export** folder installed at a path the program selects, such as an **Export**, a browser download, a **Response recording**, a **Checkpoint** or a screenshot. It can already be in place while its survival through a power cut remains uncertain.
 _Avoid_: atomic file, atomic save
 
 **Sink**:
 A system outside the engine that receives a run's committed Records, as rows or messages or as Export files, while the run is in progress or afterwards.
 _Avoid_: output, pipeline, connector
+
+**Bridge Sink**:
+A **Sink** **Plugin** that connects directly to a destination's own protocol or driver outside the engine's guarded HTTP and cloud-storage paths, requiring explicit **Plugin** approval before running.
+_Avoid_: raw sink, custom connector, unmanaged sink
 
 **Guarantee class**:
 How strongly a Sink keeps a delivery from being duplicated or overwritten by a stale copy of the run, probed for each deployment: Fenced, Record-fenced, Keyed or At-least-once.
@@ -752,6 +768,10 @@ _Avoid_: wrapper, toolkit, Integration
 An application that connects a model to MCP servers, such as Claude Code, VS Code or ChatGPT, and so reaches a Product through its MCP server.
 _Avoid_: MCP client (for the application), agent app
 
+**Call continuation**:
+An opt-in MCP mechanism that lets a caller poll progress and output idempotently by cursor, or cancel an eligible non-**Run** call before its fixed expiry, without replaying **Effects**.
+_Avoid_: async job (for an MCP continuation), task handle, resume token
+
 **Success check**:
 A condition the user declares for a step, request, task or whole **Run**. A minimum number of useful documents judges the whole **Crawl** independently of each request's outcome.
 _Avoid_: check (alone), assertion, judge, validator
@@ -785,7 +805,7 @@ The requirement that every extracted value appears in the page it was read from 
 _Avoid_: verification, fact-check
 
 **Value transform**:
-One of the engine's closed list of deterministic rules by which an extracted value follows from the page text it was read from, such as a number read under the locale `de-DE` or a date-time in a stated time zone, with every parameter stated and recorded in Provenance.
+One of the engine's closed list of deterministic rules by which an extracted value follows from the page text it was read from, such as a number read under the locale `de-DE` or a date-time in a stated time zone, with every parameter, observation-time anchor and attempted outcome recorded in **Provenance**.
 _Avoid_: normalizer, converter, cast
 
 **Element reference**:
@@ -811,7 +831,7 @@ Whatever turns a Secret reference into its value at the moment of use: the envir
 _Avoid_: vault (for every provider), secret store, credential manager
 
 **Provenance**:
-The evidence of how a **Record** or other result was obtained, including its source, time, **Session**, signing identity, **Extractor**, **Plan** or model and **Site preferences**. Each retained Record keeps its own evidence independently of the optional Provenance log.
+The evidence of how a **Record** or other result was obtained, including its source, time, **Session**, signing identity, **Extractor**, **Plan** or model, attempted **Value transforms**, unread-field reasons and **Site preferences**. Each retained Record keeps its own evidence independently of the optional Provenance log.
 _Avoid_: lineage, metadata, source (alone)
 
 **Purpose**:

@@ -28,3 +28,4 @@
   _Why:_ a patched environment leaks between tests and hides what a call depends on.
 - **Tests keep zero runner-level or silent retries** (outside the audited `1×` targeted retry of `1..=2` isolated failures in a `t2-suite` sub-block; [Flaky tests and Live checks](flaky-tests-and-live-checks.md)). A flaky test is quarantined the same day, with an issue, and blocks its milestone and every release.
   _Why:_ a retry turns a real race into a green run, and people stop trusting red ones.
+- **Cross-OS process, browser, shell, and sanitizer invariants:** read [Cross-OS traps](cross-os-traps.md) before writing tests or helpers that clear environments, spawn `.cmd`/browsers, touch macOS paths/Bash, or enforce Linux rlimits under `AddressSanitizer`.

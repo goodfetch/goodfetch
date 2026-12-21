@@ -731,7 +731,7 @@ fn append_patch_entries(text: &mut String, patches: &BTreeMap<String, PathBuf>) 
 }
 
 /// Strips Windows' `\\?\` / `\\?\UNC\` verbatim path prefix so tools such as
-/// CMake (`btls-sys`) and MSBuild (`CMD.EXE`) do not reject canonicalized
+/// `CMake` (`btls-sys`) and `MSBuild` (`CMD.EXE`) do not reject canonicalized
 /// workspace paths.
 fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
     let raw = path.to_string_lossy();
@@ -785,9 +785,7 @@ fn cc_wrapper_includes_fpic(cc_value: Option<&str>) -> bool {
     let Some(path) = cc_value.map(str::trim).filter(|value| !value.is_empty()) else {
         return false;
     };
-    std::fs::read(path)
-        .ok()
-        .is_some_and(|bytes| String::from_utf8_lossy(&bytes).contains("-fPIC"))
+    std::fs::read(path).is_ok_and(|bytes| String::from_utf8_lossy(&bytes).contains("-fPIC"))
 }
 
 fn append_fpic_flag(existing: Option<&str>) -> String {

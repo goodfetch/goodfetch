@@ -361,10 +361,17 @@ describe("resolvePnpmCommand", () => {
       env: { npm_execpath: "C:\\Program Files\\nodejs\\pnpm.cmd" },
       platform: "win32",
     });
+    expect(resolved.command).toBe("cmd.exe");
     expect(resolved.shell).toBe(false);
     expect(resolved.windowsVerbatimArguments).toBe(true);
     expect(resolved.args.slice(0, 5)).toEqual(["/d", "/e:on", "/v:off", "/s", "/c"]);
 
+    const probeConfig = JSON.stringify({
+      command: resolved.command,
+      winArgs: [...resolved.args.slice(0, 5), '"exit /b 0"'],
+      shell: resolved.shell,
+      windowsVerbatimArguments: resolved.windowsVerbatimArguments,
+    });
     const probe = spawnSync(
       process.execPath,
       [
@@ -372,14 +379,20 @@ describe("resolvePnpmCommand", () => {
         "-e",
         [
           'const cp = require("node:child_process");',
-          `const shell = ${JSON.stringify(resolved.shell)};`,
-          `const windowsVerbatimArguments = ${JSON.stringify(resolved.windowsVerbatimArguments)};`,
-          'const r = cp.spawnSync(process.execPath, ["-e", "process.exit(0)"], { shell, windowsVerbatimArguments, stdio: "ignore" });',
+          "const { command, winArgs, shell, windowsVerbatimArguments } = JSON.parse(process.env.GOODFETCH_PNPM_PROBE);",
+          'const isWin = process.platform === "win32";',
+          "const target = isWin ? command : process.execPath;",
+          'const targetArgs = isWin ? winArgs : ["-e", "process.exit(0)"];',
+          'const r = cp.spawnSync(target, targetArgs, { shell, windowsVerbatimArguments, stdio: "ignore" });',
           "if (r.error) throw r.error;",
           "if (r.status !== 0) process.exit(r.status ?? 1);",
         ].join(" "),
       ],
-      { encoding: "utf8", shell: false },
+      {
+        encoding: "utf8",
+        env: { ...process.env, GOODFETCH_PNPM_PROBE: probeConfig },
+        shell: false,
+      },
     );
     expect(probe.error).toBeUndefined();
     expect(probe.stderr).not.toContain("DEP0190");

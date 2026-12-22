@@ -200,6 +200,123 @@ skip() {
   jq -r --arg runner "$1" '.[$runner][]' "$exclusions" | tr -d '\r'
 }
 
+# Pre-populates a Browser cache from Playwright's installed Chrome for Testing
+# build when `GOODFETCH_BROWSERS_PATH` is unset and the host has a Chrome for
+# Testing build (Linux x86_64 glibc, macOS arm64/x64, Windows x64). Never sets
+# `GOODFETCH_BROWSERS_PATH` on Linux arm64 or musl hosts so Collie's
+# `installed_browser_candidates` keeps falling back to `/usr/bin/chromium`.
+prepare_browser_cache() {
+  if [[ -n "${GOODFETCH_BROWSERS_PATH:-}" ]]; then
+    return 0
+  fi
+  local host_os host_arch platform_key platform_folder pw_browsers pw_rev build digest
+  host_os=$(uname -s)
+  host_arch=$(uname -m)
+  platform_key=""
+  platform_folder=""
+  case "$host_os:$host_arch" in
+    Linux:x86_64)
+      if [[ -r /usr/bin/ldd ]] && grep -aq 'GNU C Library' /usr/bin/ldd && ! grep -aq 'musl' /usr/bin/ldd; then
+        platform_key="linux64"
+        platform_folder="chrome-linux64"
+      fi
+      ;;
+    Darwin:arm64)
+      platform_key="mac-arm64"
+      platform_folder="chrome-mac-arm64"
+      ;;
+    Darwin:x86_64)
+      platform_key="mac-x64"
+      platform_folder="chrome-mac-x64"
+      ;;
+    MINGW*:x86_64 | MSYS*:x86_64)
+      platform_key="win64"
+      platform_folder="chrome-win64"
+      ;;
+  esac
+  if [[ -z "$platform_key" ]]; then
+    return 0
+  fi
+
+  if [[ -n "${PLAYWRIGHT_BROWSERS_PATH:-}" ]]; then
+    pw_browsers="$PLAYWRIGHT_BROWSERS_PATH"
+    if command -v cygpath >/dev/null 2>&1; then
+      pw_browsers=$(cygpath -u "$pw_browsers")
+    fi
+  else
+    case "$host_os" in
+      Darwin) pw_browsers="${HOME:?HOME must be set}/Library/Caches/ms-playwright" ;;
+      MINGW* | MSYS*)
+        [[ -n "${LOCALAPPDATA:-}" ]] || return 0
+        pw_browsers="$(cygpath -u "$LOCALAPPDATA")/ms-playwright"
+        ;;
+      *) pw_browsers="${HOME:?HOME must be set}/.cache/ms-playwright" ;;
+    esac
+  fi
+
+  pw_rev=$(sed -n 's/^const PLAYWRIGHT_REVISION: &str = "\([^"]*\)";$/\1/p' \
+    "$root/crates/goodfetch-test-support/src/browsers.rs" | head -n 1 | tr -d '\r')
+  build=$(jq -r '.chrome_for_testing.build' \
+    "$root/crates/goodfetch-collie/src/pins.json" | tr -d '\r')
+  digest=$(jq -r --arg p "$platform_key" '.chrome_for_testing.platforms[$p].digest' \
+    "$root/crates/goodfetch-collie/src/pins.json" | tr -d '\r')
+  if [[ -z "$pw_rev" || -z "$build" || "$build" == "null" || -z "$digest" || "$digest" == "null" ]]; then
+    echo "error: could not resolve Chrome for Testing pin metadata for $platform_key" >&2
+    return 1
+  fi
+
+  local src="$pw_browsers/chromium-$pw_rev/$platform_folder"
+  if [[ ! -d "$src" ]]; then
+    return 0
+  fi
+
+  local temp_root="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
+  if command -v cygpath >/dev/null 2>&1; then
+    temp_root=$(cygpath -u "$temp_root")
+  fi
+  local cache_root="${temp_root%/}/goodfetch-browsers-cache"
+  local entry="$cache_root/browser/chrome-for-testing/$build"
+  if [[ ! -f "$entry/entry.json" || ! -d "$entry/files/$platform_folder" ]]; then
+    rm -rf "$entry"
+    mkdir -p "$entry/files"
+    if [[ "$host_os" == "Darwin" ]]; then
+      if ! cp -cR "$src" "$entry/files/$platform_folder" 2>/dev/null; then
+        rm -rf "$entry/files/$platform_folder"
+        cp -a "$src" "$entry/files/$platform_folder"
+      fi
+    else
+      if ! cp -al "$src" "$entry/files/$platform_folder" 2>/dev/null; then
+        rm -rf "$entry/files/$platform_folder"
+        cp -a "$src" "$entry/files/$platform_folder"
+      fi
+    fi
+    touch "$entry/lock"
+    local now
+    now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    jq -n \
+      --arg build "$build" \
+      --arg digest "$digest" \
+      --arg now "$now" \
+      '{
+        format_version: "0.1",
+        artifact: {
+          kind: "browser",
+          name: "chrome-for-testing",
+          build: $build
+        },
+        digest: $digest,
+        installed_at: $now,
+        used_at: $now
+      }' >"$entry/entry.json"
+  fi
+
+  local export_path="$cache_root"
+  if [[ "$host_os" == MINGW* || "$host_os" == MSYS* ]] && command -v cygpath >/dev/null 2>&1; then
+    export_path=$(cygpath -w "$cache_root")
+  fi
+  export GOODFETCH_BROWSERS_PATH="$export_path"
+}
+
 cell_cargo=(cargo)
 if [[ "$target" == *-linux-musl ]]; then
   cell_cargo=("$root/ci/musl/cargo")
@@ -596,6 +713,7 @@ case "$part" in
     exit "$status"
     ;;
   typescript)
+    prepare_browser_cache
     status=0
     skip_vitest=() skip_playwright=()
     while IFS= read -r argument; do skip_vitest+=("$argument"); done < <(skip vitest)
@@ -625,6 +743,7 @@ case "$part" in
     exit "$status"
     ;;
   python)
+    prepare_browser_cache
     status=0
     if [[ "$target" == *-apple-darwin ]]; then
       export OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES
@@ -674,6 +793,7 @@ case "$part" in
   adapters)
     # Adapter peer-range matrix (ADR 0070; issue 1382): highest peer versions,
     # pinned lowest-version TS packages, and Python uv `--resolution lowest-direct`.
+    prepare_browser_cache
     status=0
     pnpm exec vitest run \
       adapters/collie/peer-ranges.test.ts \

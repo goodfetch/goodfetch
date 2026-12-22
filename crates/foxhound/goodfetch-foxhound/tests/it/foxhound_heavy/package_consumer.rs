@@ -218,11 +218,6 @@ fn foxhound_packaged_crate_consumer_and_dual_cargo_root() {
         &staged.workspace_crates,
     );
     let host_env: BTreeMap<String, String> = std::env::vars().collect();
-    let profiles = serialize_profiles_for_workspace(
-        &staged.root_doc,
-        &unified_plan.patched_workspace_crates,
-        &host_env,
-    );
     let unified = write_unified_workspace(&UnifiedWorkspaceInputs {
         env: &env,
         unified_root: &unified_root,
@@ -231,7 +226,8 @@ fn foxhound_packaged_crate_consumer_and_dual_cargo_root() {
         prebuilt_target,
         root_doc: &staged.root_doc,
         patches: &staged.patches,
-        profiles: &profiles,
+        patched_workspace_crates: &unified_plan.patched_workspace_crates,
+        host_env: &host_env,
         unifier_deps: &unified_plan.unifier_deps,
     });
 
@@ -466,7 +462,7 @@ fn assert_installed_executables(env: &TestEnv, cargo_root: &Path) {
 struct StagedPublishableFoxhound {
     manifest_path: PathBuf,
     root_doc: toml::Table,
-    patches: BTreeMap<String, PathBuf>,
+    patches: BTreeMap<String, String>,
     workspace_crates: BTreeSet<String>,
 }
 
@@ -513,13 +509,13 @@ fn stage_publishable_foxhound(workspace_root: &Path, work: &Path) -> StagedPubli
             if let Some(table) = value.as_table_mut()
                 && let Some(rel) = table.get("path").and_then(toml::Value::as_str)
             {
-                let abs = workspace_root.join(rel);
+                let abs = join_rel_path(workspace_root, rel);
                 workspace_crates.insert(name.clone());
                 if name != "goodfetch-workspace-hack"
                     && name != "goodfetch-dev-workspace-hack"
                     && name != "goodfetch-foxhound"
                 {
-                    patches.insert(name.clone(), abs.clone());
+                    patches.insert(name.clone(), rel.to_owned());
                 }
                 table.insert(
                     "path".to_owned(),
@@ -547,15 +543,16 @@ fn stage_publishable_foxhound(workspace_root: &Path, work: &Path) -> StagedPubli
             if let Some(table) = value.as_table_mut()
                 && let Some(rel) = table.get("path").and_then(toml::Value::as_str)
             {
-                let abs = workspace_root.join(rel);
-                patches.insert(name.clone(), abs.clone());
+                let abs = join_rel_path(workspace_root, rel);
+                patches.insert(name.clone(), rel.to_owned());
                 table.insert(
                     "path".to_owned(),
                     toml::Value::String(abs.to_string_lossy().into_owned()),
                 );
             }
         }
-        for (name, abs) in &patches {
+        for (name, rel) in &patches {
+            let abs = join_rel_path(workspace_root, rel);
             let mut entry = toml::Table::new();
             entry.insert(
                 "path".to_owned(),
@@ -940,23 +937,232 @@ fn write_feature_unifier_crate(dir: &Path, deps: &[UnifierDep]) {
     std::fs::write(dir.join("src/lib.rs"), "").unwrap();
 }
 
+/// Staged build-script filename written alongside `build.rs` inside
+/// `staged_collie`:
+/// - `build.rs` is copied verbatim so `crates/goodfetch-collie/build.rs`'s
+///   `cargo::rerun-if-changed=build.rs` stays Fresh across steps 2 and 3
+///   (preventing 2x–3x `goodfetch-collie` / `goodfetch-foxhound` rebuilds).
+/// - `package.build = "staged_build.rs"` gives the staged build script a
+///   distinct Cargo unit hash from the root workspace's `crates/goodfetch-collie`
+///   `build.rs`, so its `OUT_DIR/build_info.json` never clobbers the prebuilt
+///   workspace build script's `OUT_DIR`.
+const STAGED_COLLIE_BUILD_SCRIPT: &str = "staged_build.rs";
+
+/// Parent-relative directories referenced by `include_str!` / `#[path]` inside
+/// workspace crates under `crates/`. Linked alongside `crates/` and `vendor/`
+/// so Windows (where Win32 lexically collapses `..` before traversing junctions)
+/// resolves every cross-directory include cleanly even on cold compiles.
+const ANCILLARY_WORKSPACE_DIRS: [&str; 4] =
+    ["compat", "conformance", "test-support", "proving-ground"];
+
+/// Joins a forward-slash relative path from `Cargo.toml` onto `base` using
+/// native path components so Windows paths never mix `\` and `/` (which breaks
+/// `mklink /J` and verbatim-stripped tool invocations).
+fn join_rel_path(base: &Path, rel: &str) -> PathBuf {
+    let mut out = base.to_path_buf();
+    for segment in rel.split('/').filter(|seg| !seg.is_empty()) {
+        out.push(segment);
+    }
+    out
+}
+
+/// Creates a directory link at `link` pointing to `target`, returning `true`
+/// when `link` resolves as a directory.
+///
+/// Uses Unix symlinks on Unix; on Windows tries `symlink_dir` first and falls
+/// back to an unprivileged NTFS directory junction (`cmd /D /C mklink /J`).
+/// Returns `false` if linking is unsupported or refused so the caller can fall
+/// back cleanly to absolute checkout paths.
+#[cfg(unix)]
+fn try_create_dir_link(target: &Path, link: &Path) -> bool {
+    std::os::unix::fs::symlink(target, link).is_ok() && link.is_dir()
+}
+
+#[cfg(windows)]
+fn try_create_dir_link(target: &Path, link: &Path) -> bool {
+    let target = strip_verbatim_prefix(target.to_path_buf());
+    let link = strip_verbatim_prefix(link.to_path_buf());
+    if std::os::windows::fs::symlink_dir(&target, &link).is_ok() && link.is_dir() {
+        return true;
+    }
+    // Remove any broken reparse point before falling back to `mklink /J`.
+    let _ = std::fs::remove_dir(&link);
+    let ok = std::process::Command::new("cmd")
+        .args(["/D", "/C", "mklink", "/J"])
+        .arg(&link)
+        .arg(&target)
+        .output()
+        .is_ok_and(|output| output.status.success());
+    ok && link.is_dir()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn try_create_dir_link(_target: &Path, _link: &Path) -> bool {
+    false
+}
+
+fn remove_dir_link(link: &Path) {
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(link);
+    #[cfg(windows)]
+    let _ = std::fs::remove_dir(link);
+    #[cfg(not(any(unix, windows)))]
+    let _ = link;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UnifiedWorkspaceLayout {
+    /// Checkout `crates/<member>`, `vendor`, and ancillary parent-relative
+    /// fixture dirs are linked into `unified_root` so Cargo sees the exact
+    /// same workspace-relative `crates/...` and `vendor/...` paths (and member
+    /// profiles) as the root checkout.
+    Linked {
+        linked_crate_members: Vec<String>,
+        excluded_dirs: Vec<String>,
+    },
+    /// Fallback when directory links cannot be created (e.g. a non-NTFS
+    /// Windows volume without Developer Mode): reference checkout crates and
+    /// `vendor/` by absolute path and override workspace-crate profiles.
+    AbsoluteFallback,
+}
+
+impl UnifiedWorkspaceLayout {
+    fn staged_collie_rel_dir(&self) -> &'static str {
+        match self {
+            Self::Linked { .. } => "crates/goodfetch-collie",
+            Self::AbsoluteFallback => "goodfetch-collie",
+        }
+    }
+
+    fn collie_unifier_rel_path(&self) -> &'static str {
+        match self {
+            Self::Linked { .. } => "../../feature-unifier",
+            Self::AbsoluteFallback => "../feature-unifier",
+        }
+    }
+}
+
+fn collect_linkable_workspace_crate_paths(root_doc: &toml::Table) -> Vec<String> {
+    let mut paths = BTreeSet::new();
+    if let Some(deps) = root_doc
+        .get("workspace")
+        .and_then(toml::Value::as_table)
+        .and_then(|ws| ws.get("dependencies"))
+        .and_then(toml::Value::as_table)
+    {
+        for (name, value) in deps {
+            if name == "goodfetch-collie" || name == "goodfetch-foxhound" {
+                continue;
+            }
+            if let Some(rel) = value
+                .as_table()
+                .and_then(|table| table.get("path"))
+                .and_then(toml::Value::as_str)
+            {
+                paths.insert(rel.to_owned());
+            }
+        }
+    }
+    paths.into_iter().collect()
+}
+
+fn rollback_unified_links(unified_root: &Path, links: &[PathBuf]) {
+    for link in links.iter().rev() {
+        remove_dir_link(link);
+        let mut cursor = link.parent();
+        while let Some(parent) = cursor {
+            if parent == unified_root {
+                break;
+            }
+            if std::fs::remove_dir(parent).is_err() {
+                break;
+            }
+            cursor = parent.parent();
+        }
+    }
+}
+
+fn link_unified_workspace_trees(
+    unified_root: &Path,
+    workspace_root: &Path,
+    root_doc: &toml::Table,
+) -> UnifiedWorkspaceLayout {
+    let crate_rel_paths = collect_linkable_workspace_crate_paths(root_doc);
+    let mut created_links: Vec<PathBuf> = Vec::new();
+    let mut linked_crate_members = Vec::new();
+    let mut excluded_dirs = Vec::new();
+
+    for rel in &crate_rel_paths {
+        let target = join_rel_path(workspace_root, rel);
+        if !target.is_dir() {
+            rollback_unified_links(unified_root, &created_links);
+            return UnifiedWorkspaceLayout::AbsoluteFallback;
+        }
+        let link = join_rel_path(unified_root, rel);
+        if let Some(parent) = link.parent()
+            && std::fs::create_dir_all(parent).is_err()
+        {
+            rollback_unified_links(unified_root, &created_links);
+            return UnifiedWorkspaceLayout::AbsoluteFallback;
+        }
+        if !try_create_dir_link(&target, &link) {
+            rollback_unified_links(unified_root, &created_links);
+            return UnifiedWorkspaceLayout::AbsoluteFallback;
+        }
+        created_links.push(link);
+        linked_crate_members.push(rel.clone());
+    }
+
+    let vendor_target = workspace_root.join("vendor");
+    if vendor_target.is_dir() {
+        let vendor_link = unified_root.join("vendor");
+        if !try_create_dir_link(&vendor_target, &vendor_link) {
+            rollback_unified_links(unified_root, &created_links);
+            return UnifiedWorkspaceLayout::AbsoluteFallback;
+        }
+        created_links.push(vendor_link);
+        excluded_dirs.push("vendor".to_owned());
+    }
+
+    for dir in ANCILLARY_WORKSPACE_DIRS {
+        let target = workspace_root.join(dir);
+        if !target.is_dir() {
+            continue;
+        }
+        let link = unified_root.join(dir);
+        if !try_create_dir_link(&target, &link) {
+            rollback_unified_links(unified_root, &created_links);
+            return UnifiedWorkspaceLayout::AbsoluteFallback;
+        }
+        created_links.push(link);
+        if dir == "proving-ground" {
+            excluded_dirs.push(dir.to_owned());
+        }
+    }
+
+    UnifiedWorkspaceLayout::Linked {
+        linked_crate_members,
+        excluded_dirs,
+    }
+}
+
 /// Generates a staged `goodfetch-collie` manifest inside the unified workspace
-/// whose `lib`, `bin`, and `build` paths point directly at the checkout's
-/// unmodified `crates/goodfetch-collie/` sources (so `include_str!` paths into
-/// `docs/` and `test-support/` keep resolving) while attaching the feature
-/// unifier crate so `collie`, `consumer`, and unpacked `goodfetch-foxhound`
-/// share one unified feature graph.
-fn stage_collie_manifest(collie_manifest_toml: &str, collie_src_dir: &Path) -> String {
+/// whose `lib` and `bin` paths point directly at the checkout's unmodified
+/// `crates/goodfetch-collie/` sources (so `include_str!` paths into `docs/`
+/// and `test-support/` keep resolving) while copying `build.rs` into the staged
+/// directory (so `rerun-if-changed=build.rs` stays Fresh across steps 2 and 3)
+/// and attaching the feature unifier crate so `collie`, `consumer`, and
+/// unpacked `goodfetch-foxhound` share one unified feature graph.
+fn stage_collie_manifest(
+    collie_manifest_toml: &str,
+    collie_src_dir: &Path,
+    unifier_rel_path: &str,
+) -> String {
     let mut doc: toml::Table = toml::from_str(collie_manifest_toml).unwrap();
     if let Some(pkg) = doc.get_mut("package").and_then(toml::Value::as_table_mut) {
         pkg.insert(
             "build".to_owned(),
-            toml::Value::String(
-                collie_src_dir
-                    .join("build.rs")
-                    .to_string_lossy()
-                    .into_owned(),
-            ),
+            toml::Value::String(STAGED_COLLIE_BUILD_SCRIPT.to_owned()),
         );
         pkg.remove("readme");
         pkg.insert("autobenches".to_owned(), toml::Value::Boolean(false));
@@ -968,8 +1174,7 @@ fn stage_collie_manifest(collie_manifest_toml: &str, collie_src_dir: &Path) -> S
     lib_table.insert(
         "path".to_owned(),
         toml::Value::String(
-            collie_src_dir
-                .join("src/lib.rs")
+            join_rel_path(collie_src_dir, "src/lib.rs")
                 .to_string_lossy()
                 .into_owned(),
         ),
@@ -983,7 +1188,11 @@ fn stage_collie_manifest(collie_manifest_toml: &str, collie_src_dir: &Path) -> S
             {
                 table.insert(
                     "path".to_owned(),
-                    toml::Value::String(collie_src_dir.join(rel).to_string_lossy().into_owned()),
+                    toml::Value::String(
+                        join_rel_path(collie_src_dir, rel)
+                            .to_string_lossy()
+                            .into_owned(),
+                    ),
                 );
             }
         }
@@ -1008,7 +1217,7 @@ fn stage_collie_manifest(collie_manifest_toml: &str, collie_src_dir: &Path) -> S
     let mut unifier = toml::Table::new();
     unifier.insert(
         "path".to_owned(),
-        toml::Value::String("../feature-unifier".to_owned()),
+        toml::Value::String(unifier_rel_path.to_owned()),
     );
     deps.insert(
         "goodfetch-package-consumer-unifier".to_owned(),
@@ -1025,8 +1234,9 @@ struct UnifiedWorkspaceInputs<'a> {
     workspace_root: &'a Path,
     prebuilt_target: Option<&'a str>,
     root_doc: &'a toml::Table,
-    patches: &'a BTreeMap<String, PathBuf>,
-    profiles: &'a str,
+    patches: &'a BTreeMap<String, String>,
+    patched_workspace_crates: &'a BTreeSet<String>,
+    host_env: &'a BTreeMap<String, String>,
     unifier_deps: &'a [UnifierDep],
 }
 
@@ -1035,10 +1245,119 @@ struct UnifiedWorkspace {
     staged_collie: PathBuf,
 }
 
+fn render_unified_workspace_manifest(
+    root_doc: &toml::Table,
+    workspace_root: &Path,
+    unpacked_member: &str,
+    patches: &BTreeMap<String, String>,
+    patched_workspace_crates: &BTreeSet<String>,
+    host_env: &BTreeMap<String, String>,
+    layout: &UnifiedWorkspaceLayout,
+) -> String {
+    let staged_collie_rel = layout.staged_collie_rel_dir();
+    let mut members = vec![
+        toml::Value::String("consumer".to_owned()),
+        toml::Value::String("feature-unifier".to_owned()),
+        toml::Value::String(staged_collie_rel.to_owned()),
+        toml::Value::String(unpacked_member.to_owned()),
+    ];
+    if let UnifiedWorkspaceLayout::Linked {
+        linked_crate_members,
+        ..
+    } = layout
+    {
+        for member in linked_crate_members {
+            members.push(toml::Value::String(member.clone()));
+        }
+    }
+
+    // Carry `[workspace.package]`, `[workspace.dependencies]`, and
+    // `[workspace.lints]` so `staged_collie` and linked workspace members'
+    // `.workspace = true` inheritance matches the root workspace verbatim.
+    let mut ws_table = toml::Table::new();
+    ws_table.insert("resolver".to_owned(), toml::Value::String("3".to_owned()));
+    ws_table.insert("members".to_owned(), toml::Value::Array(members));
+    if let UnifiedWorkspaceLayout::Linked { excluded_dirs, .. } = layout
+        && !excluded_dirs.is_empty()
+    {
+        ws_table.insert(
+            "exclude".to_owned(),
+            toml::Value::Array(
+                excluded_dirs
+                    .iter()
+                    .cloned()
+                    .map(toml::Value::String)
+                    .collect(),
+            ),
+        );
+    }
+
+    if let Some(root_ws) = root_doc.get("workspace").and_then(toml::Value::as_table) {
+        for key in ["package", "lints"] {
+            if let Some(val) = root_ws.get(key) {
+                ws_table.insert(key.to_owned(), val.clone());
+            }
+        }
+        if let Some(deps) = root_ws.get("dependencies").and_then(toml::Value::as_table) {
+            let mut rewritten = deps.clone();
+            for (name, value) in &mut rewritten {
+                if let Some(table) = value.as_table_mut()
+                    && let Some(rel) = table.get("path").and_then(toml::Value::as_str)
+                {
+                    let resolved = if name == "goodfetch-collie" {
+                        staged_collie_rel.to_owned()
+                    } else if name == "goodfetch-foxhound" {
+                        unpacked_member.to_owned()
+                    } else {
+                        match layout {
+                            UnifiedWorkspaceLayout::Linked { .. } => rel.to_owned(),
+                            UnifiedWorkspaceLayout::AbsoluteFallback => {
+                                join_rel_path(workspace_root, rel)
+                                    .to_string_lossy()
+                                    .into_owned()
+                            }
+                        }
+                    };
+                    table.insert("path".to_owned(), toml::Value::String(resolved));
+                }
+            }
+            ws_table.insert("dependencies".to_owned(), toml::Value::Table(rewritten));
+        }
+    }
+
+    let mut root_wrapper = toml::Table::new();
+    root_wrapper.insert("workspace".to_owned(), toml::Value::Table(ws_table));
+    let mut manifest_text = toml::to_string(&root_wrapper).unwrap();
+    manifest_text.push('\n');
+    let profiles = match layout {
+        UnifiedWorkspaceLayout::Linked { .. } => {
+            serialize_profiles_for_workspace(root_doc, &BTreeSet::new(), host_env)
+        }
+        UnifiedWorkspaceLayout::AbsoluteFallback => {
+            serialize_profiles_for_workspace(root_doc, patched_workspace_crates, host_env)
+        }
+    };
+    manifest_text.push_str(&profiles);
+    manifest_text.push_str("\n[patch.crates-io]\n");
+
+    let mut unified_patches = BTreeMap::new();
+    for (name, rel) in patches {
+        let resolved = match layout {
+            UnifiedWorkspaceLayout::Linked { .. } => rel.clone(),
+            UnifiedWorkspaceLayout::AbsoluteFallback => join_rel_path(workspace_root, rel)
+                .to_string_lossy()
+                .into_owned(),
+        };
+        unified_patches.insert(name.clone(), resolved);
+    }
+    unified_patches.insert("goodfetch-collie".to_owned(), staged_collie_rel.to_owned());
+    append_patch_entries(&mut manifest_text, &unified_patches);
+    manifest_text
+}
+
 fn write_unified_workspace(inputs: &UnifiedWorkspaceInputs<'_>) -> UnifiedWorkspace {
     let consumer_dir = inputs.unified_root.join("consumer");
     let unifier_dir = inputs.unified_root.join("feature-unifier");
-    let staged_collie = inputs.unified_root.join("goodfetch-collie");
 
     write_feature_unifier_crate(&unifier_dir, inputs.unifier_deps);
 
@@ -1070,70 +1389,36 @@ fn write_unified_workspace(inputs: &UnifiedWorkspaceInputs<'_>) -> UnifiedWorksp
     )
     .unwrap();
 
+    let layout =
+        link_unified_workspace_trees(inputs.unified_root, inputs.workspace_root, inputs.root_doc);
+
+    let staged_collie = join_rel_path(inputs.unified_root, layout.staged_collie_rel_dir());
     std::fs::create_dir_all(&staged_collie).unwrap();
-    let collie_src_dir = inputs.workspace_root.join("crates/goodfetch-collie");
+    let collie_src_dir = join_rel_path(inputs.workspace_root, "crates/goodfetch-collie");
+    let collie_build_rs = collie_src_dir.join("build.rs");
+    std::fs::copy(&collie_build_rs, staged_collie.join("build.rs")).unwrap();
+    std::fs::copy(
+        &collie_build_rs,
+        staged_collie.join(STAGED_COLLIE_BUILD_SCRIPT),
+    )
+    .unwrap();
     let collie_manifest_raw = std::fs::read_to_string(collie_src_dir.join("Cargo.toml")).unwrap();
-    let staged_collie_manifest = stage_collie_manifest(&collie_manifest_raw, &collie_src_dir);
+    let staged_collie_manifest = stage_collie_manifest(
+        &collie_manifest_raw,
+        &collie_src_dir,
+        layout.collie_unifier_rel_path(),
+    );
     std::fs::write(staged_collie.join("Cargo.toml"), staged_collie_manifest).unwrap();
 
-    // Carry `[workspace.package]`, `[workspace.dependencies]` (with absolute
-    // checkout paths), and `[workspace.lints]` so `staged_collie`'s
-    // `.workspace = true` inheritance matches the root workspace verbatim.
-    let mut ws_table = toml::Table::new();
-    ws_table.insert("resolver".to_owned(), toml::Value::String("3".to_owned()));
-    ws_table.insert(
-        "members".to_owned(),
-        toml::Value::Array(vec![
-            toml::Value::String("consumer".to_owned()),
-            toml::Value::String("feature-unifier".to_owned()),
-            toml::Value::String("goodfetch-collie".to_owned()),
-            toml::Value::String(unpacked_member),
-        ]),
+    let manifest_text = render_unified_workspace_manifest(
+        inputs.root_doc,
+        inputs.workspace_root,
+        &unpacked_member,
+        inputs.patches,
+        inputs.patched_workspace_crates,
+        inputs.host_env,
+        &layout,
     );
-    if let Some(root_ws) = inputs
-        .root_doc
-        .get("workspace")
-        .and_then(toml::Value::as_table)
-    {
-        for key in ["package", "lints"] {
-            if let Some(val) = root_ws.get(key) {
-                ws_table.insert(key.to_owned(), val.clone());
-            }
-        }
-        if let Some(deps) = root_ws.get("dependencies").and_then(toml::Value::as_table) {
-            let mut rewritten = deps.clone();
-            for (name, value) in &mut rewritten {
-                if let Some(table) = value.as_table_mut()
-                    && let Some(rel) = table.get("path").and_then(toml::Value::as_str)
-                {
-                    let resolved = if name == "goodfetch-collie" {
-                        "goodfetch-collie".to_owned()
-                    } else {
-                        inputs
-                            .workspace_root
-                            .join(rel)
-                            .to_string_lossy()
-                            .into_owned()
-                    };
-                    table.insert("path".to_owned(), toml::Value::String(resolved));
-                }
-            }
-            ws_table.insert("dependencies".to_owned(), toml::Value::Table(rewritten));
-        }
-    }
-
-    let mut root_wrapper = toml::Table::new();
-    root_wrapper.insert("workspace".to_owned(), toml::Value::Table(ws_table));
-    let mut manifest_text = toml::to_string(&root_wrapper).unwrap();
-    manifest_text.push('\n');
-    manifest_text.push_str(inputs.profiles);
-    manifest_text.push_str("\n[patch.crates-io]\n");
-    let mut unified_patches = inputs.patches.clone();
-    unified_patches.insert(
-        "goodfetch-collie".to_owned(),
-        PathBuf::from("goodfetch-collie"),
-    );
-    append_patch_entries(&mut manifest_text, &unified_patches);
 
     let manifest_path = inputs.unified_root.join("Cargo.toml");
     std::fs::write(&manifest_path, manifest_text).unwrap();
@@ -1171,9 +1456,9 @@ fn write_unified_workspace(inputs: &UnifiedWorkspaceInputs<'_>) -> UnifiedWorksp
     }
 }
 
-fn append_patch_entries(text: &mut String, patches: &BTreeMap<String, PathBuf>) {
+fn append_patch_entries(text: &mut String, patches: &BTreeMap<String, String>) {
     for (name, target) in patches {
-        let escaped = serde_json::to_string(&target.to_string_lossy()).unwrap();
+        let escaped = serde_json::to_string(target).unwrap();
         let _ = writeln!(text, "{name} = {{ path = {escaped} }}");
     }
 }
@@ -1697,24 +1982,32 @@ fn stage_collie_manifest_rewrites_entry_paths_strips_dev_deps_and_adds_feature_u
         .unwrap();
     let collie_dir = strip_verbatim_prefix(collie_dir);
     let raw = std::fs::read_to_string(collie_dir.join("Cargo.toml")).unwrap();
-    let staged = stage_collie_manifest(&raw, &collie_dir);
+    let staged = stage_collie_manifest(&raw, &collie_dir, "../../feature-unifier");
     let parsed: toml::Table = toml::from_str(&staged).unwrap();
 
     assert_eq!(
         parsed["package"]["build"].as_str(),
-        Some(collie_dir.join("build.rs").to_string_lossy().as_ref())
+        Some(STAGED_COLLIE_BUILD_SCRIPT)
     );
     assert_eq!(
         parsed["lib"]["path"].as_str(),
-        Some(collie_dir.join("src/lib.rs").to_string_lossy().as_ref())
+        Some(
+            join_rel_path(&collie_dir, "src/lib.rs")
+                .to_string_lossy()
+                .as_ref()
+        )
     );
     assert_eq!(
         parsed["bin"][0]["path"].as_str(),
-        Some(collie_dir.join("src/main.rs").to_string_lossy().as_ref())
+        Some(
+            join_rel_path(&collie_dir, "src/main.rs")
+                .to_string_lossy()
+                .as_ref()
+        )
     );
     assert_eq!(
         parsed["dependencies"]["goodfetch-package-consumer-unifier"]["path"].as_str(),
-        Some("../feature-unifier")
+        Some("../../feature-unifier")
     );
     assert!(!parsed.contains_key("dev-dependencies"));
     assert!(!parsed.contains_key("bench"));
@@ -1729,6 +2022,175 @@ fn stage_collie_manifest_rewrites_entry_paths_strips_dev_deps_and_adds_feature_u
             );
         }
     }
+}
+
+#[test]
+fn dir_link_resolves_target_and_teardown_preserves_target_contents() {
+    let env = TestEnv::new();
+    let target = env.folder().join("real-target");
+    std::fs::create_dir_all(&target).unwrap();
+    let sentinel = target.join("sentinel.txt");
+    std::fs::write(&sentinel, "do-not-delete").unwrap();
+
+    let container = env.folder().join("unified container");
+    let link = join_rel_path(&container, "crates/foxhound/goodfetch-crawl");
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+
+    assert!(
+        try_create_dir_link(&target, &link),
+        "directory link creation should succeed on host OS"
+    );
+    assert_eq!(
+        std::fs::read_to_string(link.join("sentinel.txt")).unwrap(),
+        "do-not-delete"
+    );
+
+    // Removing the container tree (as TestEnv::Drop does) must remove only the
+    // link and leave the target directory and its sentinel intact.
+    std::fs::remove_dir_all(&container).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&sentinel).unwrap(),
+        "do-not-delete",
+        "teardown of unified container must never follow links into workspace"
+    );
+}
+
+#[test]
+fn unified_workspace_manifest_uses_relative_members_when_linked_and_overrides_profiles_on_fallback()
+{
+    let root_path = strip_verbatim_prefix(
+        Path::new(WORKSPACE_ROOT)
+            .canonicalize()
+            .expect("workspace root canonicalizes"),
+    );
+    let root_text = std::fs::read_to_string(root_path.join("Cargo.toml")).unwrap();
+    let root_doc: toml::Table = toml::from_str(&root_text).unwrap();
+    let patches = BTreeMap::from([
+        (
+            "goodfetch-engine".to_owned(),
+            "crates/goodfetch-engine".to_owned(),
+        ),
+        ("reqwest".to_owned(), "vendor/reqwest".to_owned()),
+    ]);
+    let patched_crates = BTreeSet::from([
+        "goodfetch-engine".to_owned(),
+        "goodfetch-workspace-hack".to_owned(),
+    ]);
+    let ci_env = BTreeMap::from([("CARGO_PROFILE_CI_TEST_DEBUG".to_owned(), "0".to_owned())]);
+
+    let linked_layout = UnifiedWorkspaceLayout::Linked {
+        linked_crate_members: vec![
+            "crates/goodfetch-engine".to_owned(),
+            "crates/goodfetch-workspace-hack".to_owned(),
+        ],
+        excluded_dirs: vec!["vendor".to_owned(), "proving-ground".to_owned()],
+    };
+    let linked_toml = render_unified_workspace_manifest(
+        &root_doc,
+        &root_path,
+        "unpacked/goodfetch-foxhound-0.0.0",
+        &patches,
+        &patched_crates,
+        &ci_env,
+        &linked_layout,
+    );
+    let linked_doc: toml::Table = toml::from_str(&linked_toml).unwrap();
+    let members: Vec<&str> = linked_doc["workspace"]["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(toml::Value::as_str)
+        .collect();
+    assert!(members.contains(&"crates/goodfetch-collie"));
+    assert!(members.contains(&"crates/goodfetch-engine"));
+    assert!(members.contains(&"crates/goodfetch-workspace-hack"));
+    assert!(members.contains(&"unpacked/goodfetch-foxhound-0.0.0"));
+    let excluded: Vec<&str> = linked_doc["workspace"]["exclude"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(toml::Value::as_str)
+        .collect();
+    assert_eq!(excluded, vec!["vendor", "proving-ground"]);
+    assert_eq!(
+        linked_doc["workspace"]["dependencies"]["goodfetch-collie"]["path"].as_str(),
+        Some("crates/goodfetch-collie")
+    );
+    assert_eq!(
+        linked_doc["workspace"]["dependencies"]["goodfetch-foxhound"]["path"].as_str(),
+        Some("unpacked/goodfetch-foxhound-0.0.0")
+    );
+    assert_eq!(
+        linked_doc["workspace"]["dependencies"]["goodfetch-engine"]["path"].as_str(),
+        Some("crates/goodfetch-engine")
+    );
+    assert_eq!(
+        linked_doc["patch"]["crates-io"]["goodfetch-collie"]["path"].as_str(),
+        Some("crates/goodfetch-collie")
+    );
+    assert_eq!(
+        linked_doc["patch"]["crates-io"]["goodfetch-engine"]["path"].as_str(),
+        Some("crates/goodfetch-engine")
+    );
+    assert_eq!(
+        linked_doc["patch"]["crates-io"]["reqwest"]["path"].as_str(),
+        Some("vendor/reqwest")
+    );
+    // Linked workspace members inherit root workspace profiles directly without
+    // per-crate overrides.
+    let linked_ci_pkg = linked_doc["profile"]["ci-test"]["package"]
+        .as_table()
+        .unwrap();
+    assert!(!linked_ci_pkg.contains_key("goodfetch-engine"));
+    assert!(!linked_ci_pkg.contains_key("goodfetch-workspace-hack"));
+
+    // Fallback mode places staged collie at `goodfetch-collie`, uses absolute
+    // checkout paths, and overrides workspace-crate profiles to match root.
+    let fallback_toml = render_unified_workspace_manifest(
+        &root_doc,
+        &root_path,
+        "unpacked/goodfetch-foxhound-0.0.0",
+        &patches,
+        &patched_crates,
+        &ci_env,
+        &UnifiedWorkspaceLayout::AbsoluteFallback,
+    );
+    let fallback_doc: toml::Table = toml::from_str(&fallback_toml).unwrap();
+    assert!(
+        !fallback_doc["workspace"]
+            .as_table()
+            .unwrap()
+            .contains_key("exclude")
+    );
+    assert_eq!(
+        fallback_doc["patch"]["crates-io"]["goodfetch-collie"]["path"].as_str(),
+        Some("goodfetch-collie")
+    );
+    assert_eq!(
+        fallback_doc["patch"]["crates-io"]["goodfetch-engine"]["path"].as_str(),
+        Some(
+            join_rel_path(&root_path, "crates/goodfetch-engine")
+                .to_string_lossy()
+                .as_ref()
+        )
+    );
+    assert_eq!(
+        fallback_doc["patch"]["crates-io"]["reqwest"]["path"].as_str(),
+        Some(
+            join_rel_path(&root_path, "vendor/reqwest")
+                .to_string_lossy()
+                .as_ref()
+        )
+    );
+    assert_eq!(
+        fallback_doc["profile"]["ci-test"]["package"]["goodfetch-engine"]["opt-level"].as_integer(),
+        Some(0)
+    );
+    assert_eq!(
+        fallback_doc["profile"]["ci-test"]["package"]["goodfetch-workspace-hack"]["opt-level"]
+            .as_integer(),
+        Some(0)
+    );
 }
 
 #[test]

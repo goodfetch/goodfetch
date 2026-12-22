@@ -16,6 +16,7 @@
     reason = "probe tests bind a loopback TcpListener outside the engine's transport layer"
 )]
 
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{BufRead as _, BufReader, ErrorKind, Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
@@ -50,10 +51,10 @@ impl ProbeRun {
     fn format_detail(&self) -> String {
         let mut detail = format!("{:?}", self.report);
         if !self.stderr.is_empty() {
-            detail.push_str(&format!(" (stderr: {})", self.stderr));
+            let _ = write!(detail, " (stderr: {})", self.stderr);
         }
         if let Some(note) = &self.note {
-            detail.push_str(&format!(" (host: {note})"));
+            let _ = write!(detail, " (host: {note})");
         }
         detail
     }

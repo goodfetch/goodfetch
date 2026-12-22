@@ -17,7 +17,7 @@
 //! handover fallback and shutdown share one private state.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
@@ -812,16 +812,97 @@ fn version() -> ProductVersion {
         .expect("invariant: the crate's version is a Product version")
 }
 
+/// Which OS's data-folder rules [`home_for`] applies when `GOODFETCH_HOME`
+/// is unset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HomePlatform {
+    Windows,
+    MacOs,
+    Unix,
+}
+
+impl HomePlatform {
+    const CURRENT: Self = match std::env::consts::OS.as_bytes() {
+        b"windows" => Self::Windows,
+        b"macos" => Self::MacOs,
+        _ => Self::Unix,
+    };
+}
+
 /// The Goodfetch home: `GOODFETCH_HOME` when it is set, the `goodfetch`
 /// folder of the OS's usual data folder otherwise.
+///
+/// When `GOODFETCH_HOME` is unset or empty, this reads the OS data folder
+/// from `environment` first (`APPDATA` case-insensitively on Windows, `HOME`
+/// on macOS, absolute `XDG_DATA_HOME` else `HOME/.local/share` on other
+/// Unix) before falling back to `dirs::data_dir`. On Windows this honors an
+/// isolated or forwarded `APPDATA` instead of relying only on
+/// `SHGetKnownFolderPath(FOLDERID_RoamingAppData)`.
 pub(crate) fn home(environment: &BTreeMap<OsString, OsString>) -> Option<Home> {
-    let home = match deployment_variable(environment, HOME_VARIABLE) {
-        Some(home) => Home::new(home.into()),
-        None => Home::new(dirs::data_dir()?.join(goodfetch_protocol::home::HOME_FOLDER)),
+    home_for(environment, HomePlatform::CURRENT, dirs::data_dir)
+}
+
+/// Resolves the Goodfetch home from `environment` under `platform`'s data
+/// folder rules before falling back to `fallback_data_dir` (`dirs::data_dir`).
+fn home_for(
+    environment: &BTreeMap<OsString, OsString>,
+    platform: HomePlatform,
+    fallback_data_dir: impl FnOnce() -> Option<PathBuf>,
+) -> Option<Home> {
+    let root = match deployment_variable(environment, HOME_VARIABLE) {
+        Some(home) => PathBuf::from(home),
+        None => data_dir_for(environment, platform, fallback_data_dir)?
+            .join(goodfetch_protocol::home::HOME_FOLDER),
     };
-    Some(home.with_browsers_path(
+    Some(Home::new(root).with_browsers_path(
         deployment_variable(environment, BROWSERS_PATH_VARIABLE).map(Into::into),
     ))
+}
+
+/// The OS's usual data folder for `platform`, reading `environment` first
+/// before falling back to `fallback`.
+fn data_dir_for(
+    environment: &BTreeMap<OsString, OsString>,
+    platform: HomePlatform,
+    fallback: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    match platform {
+        HomePlatform::Windows => windows_variable(environment, "APPDATA")
+            .map(PathBuf::from)
+            .or_else(fallback),
+        HomePlatform::MacOs => deployment_variable(environment, "HOME")
+            .map(|home| {
+                PathBuf::from(home)
+                    .join("Library")
+                    .join("Application Support")
+            })
+            .or_else(fallback),
+        HomePlatform::Unix => deployment_variable(environment, "XDG_DATA_HOME")
+            .filter(|dir| dir.as_encoded_bytes().starts_with(b"/"))
+            .map(PathBuf::from)
+            .or_else(|| {
+                deployment_variable(environment, "HOME")
+                    .map(|home| PathBuf::from(home).join(".local").join("share"))
+            })
+            .or_else(fallback),
+    }
+}
+
+/// Non-empty value of `name` in `environment`, matching ASCII case
+/// insensitively as Windows environment variables do.
+fn windows_variable<'a>(
+    environment: &'a BTreeMap<OsString, OsString>,
+    name: &str,
+) -> Option<&'a OsStr> {
+    environment
+        .get(OsStr::new(name))
+        .or_else(|| {
+            environment
+                .iter()
+                .find_map(|(key, value)| key.eq_ignore_ascii_case(name).then_some(value))
+        })
+        .map(OsString::as_os_str)
+        .filter(|value| !value.is_empty())
 }
 
 /// What `engine()` reports of an engine of `kind`, reached at `url`, which

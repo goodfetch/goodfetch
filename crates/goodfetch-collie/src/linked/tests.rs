@@ -20,7 +20,10 @@ use goodfetch_protocol::settings::SettingInvalidDetails;
 use goodfetch_test_support::{TestEnv, real_time_runtime};
 use rstest::rstest;
 
-use super::{Composed, ConnectOptions, HomePlatform, ProductConnection, home, home_for, version};
+use super::{
+    Composed, ConnectOptions, EnvironmentSource, HomePlatform, ProductConnection, home, home_for,
+    home_in, version,
+};
 use crate::EngineChoice;
 
 fn env_map(pairs: &[(&str, &str)]) -> BTreeMap<OsString, OsString> {
@@ -76,6 +79,21 @@ fn home_reads_the_passed_environment_when_goodfetch_home_is_unset() {
 #[case::empty_goodfetch_home_uses_appdata(
     &[("GOODFETCH_HOME", ""), ("AppData", r"C:\Users\ci\AppData\Roaming")],
     r"C:\Users\ci\AppData\Roaming",
+)]
+#[case::empty_exact_appdata_does_not_shadow_mixed_case(
+    &[("APPDATA", ""), ("AppData", r"C:\Users\ci\AppData\Roaming")],
+    r"C:\Users\ci\AppData\Roaming",
+)]
+#[case::empty_earlier_case_appdata_does_not_shadow_later_case(
+    &[("AppData", ""), ("appdata", r"C:\Users\ci\AppData\Roaming")],
+    r"C:\Users\ci\AppData\Roaming",
+)]
+#[case::exact_appdata_beats_other_case_when_non_empty(
+    &[
+        ("APPDATA", r"C:\Users\exact\AppData\Roaming"),
+        ("AppData", r"C:\Users\mixed\AppData\Roaming"),
+    ],
+    r"C:\Users\exact\AppData\Roaming",
 )]
 fn windows_home_resolves_appdata_from_environment_before_os_fallback(
     #[case] pairs: &[(&str, &str)],
@@ -142,6 +160,7 @@ fn windows_home_prefers_goodfetch_home_and_preserves_browsers_path() {
 #[case::missing_appdata(&[("USERPROFILE", r"C:\Users\ci")])]
 #[case::empty_uppercase_appdata(&[("APPDATA", "")])]
 #[case::empty_mixed_case_appdata(&[("AppData", "")])]
+#[case::all_appdata_variants_empty(&[("APPDATA", ""), ("AppData", ""), ("appdata", "")])]
 fn windows_home_falls_back_when_appdata_is_absent_or_empty(#[case] pairs: &[(&str, &str)]) {
     let env = env_map(pairs);
 
@@ -203,25 +222,53 @@ fn unix_and_macos_home_resolve_from_environment_before_os_fallback(
     assert_eq!(resolved.root(), expected.as_path());
 }
 
-/// On Unix and macOS, missing or unusable environment variables fall back to
-/// the OS data folder.
+/// On Unix and macOS, missing or unusable environment variables return `None`
+/// without consulting any fallback (never leaking host `std::env`).
 #[rstest]
 #[case::unix_empty(HomePlatform::Unix, &[])]
 #[case::unix_relative_xdg_without_home(HomePlatform::Unix, &[("XDG_DATA_HOME", "relative/share")])]
 #[case::macos_empty(HomePlatform::MacOs, &[])]
 #[case::macos_empty_home(HomePlatform::MacOs, &[("HOME", "")])]
-fn unix_and_macos_home_fall_back_when_environment_names_no_data_folder(
+fn unix_and_macos_home_return_none_without_fallback_when_environment_names_no_data_folder(
     #[case] platform: HomePlatform,
     #[case] pairs: &[(&str, &str)],
 ) {
     let env = env_map(pairs);
-    let resolved = home_for(&env, platform, || Some(PathBuf::from("/fallback/data")))
-        .expect("fallback resolves a Goodfetch home");
-    assert_eq!(
-        resolved.root(),
-        PathBuf::from("/fallback/data").join("goodfetch").as_path()
-    );
-    assert_eq!(home_for(&env, platform, || None), None);
+    let resolved = home_for(&env, platform, || {
+        panic!("OS fallback must never be consulted on Unix or macOS");
+    });
+    assert_eq!(resolved, None);
+}
+
+/// Passing an empty environment map to `home()` (or `home_in()` on Unix/macOS)
+/// never leaks the host process's `$HOME`, `$XDG_DATA_HOME`, or Windows Known
+/// Folder.
+#[test]
+fn home_with_empty_environment_never_leaks_host_environment() {
+    let empty = BTreeMap::new();
+    assert_eq!(home(&empty), None);
+    assert_eq!(home_in(&empty, EnvironmentSource::Explicit), None);
+    if !cfg!(windows) {
+        assert_eq!(home_in(&empty, EnvironmentSource::Inherited), None);
+    }
+}
+
+/// Connecting with an explicit empty environment fails with `engine_exited`
+/// (`no Goodfetch home`) rather than leaking the host process's `$HOME` or
+/// `$XDG_DATA_HOME`.
+#[test]
+fn connect_with_empty_environment_fails_without_leaking_host_home() {
+    let options = ConnectOptions::default()
+        .environment(BTreeMap::new())
+        .engine(EngineChoice::Linked);
+
+    let failed =
+        real_time_runtime().block_on(ProductConnection::connect(Composed::COLLIE, options));
+
+    let Err(error) = failed else {
+        panic!("connected with an empty environment: {failed:?}");
+    };
+    assert_eq!(error.code(), ErrorCode::ENGINE_EXITED, "{error:?}");
 }
 
 /// The engine fails `hello` before any other call, with its Product and

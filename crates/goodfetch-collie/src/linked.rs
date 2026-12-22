@@ -298,9 +298,10 @@ impl ConnectOptions {
             .max_listener_queue
             .map_or(Ok(ListenerQueue::DEFAULT), ListenerQueue::new)?;
         let settings = self.settings.within(SettingScope::Connection)?;
-        let environment = self
-            .environment
-            .unwrap_or_else(|| std::env::vars_os().collect());
+        let (environment, environment_source) = match self.environment {
+            Some(environment) => (environment, EnvironmentSource::Explicit),
+            None => (std::env::vars_os().collect(), EnvironmentSource::Inherited),
+        };
         check_environment(&environment).map_err(environment_refused)?;
         let project = self.project.read()?;
         let timeout = self
@@ -308,6 +309,7 @@ impl ConnectOptions {
             .with_project(project.as_ref().and_then(Project::connect_timeout))?;
         Ok(Parts {
             environment,
+            environment_source,
             linked_keychain: self.linked_keychain,
             asked: Asked {
                 limits: self.limits,
@@ -362,9 +364,20 @@ fn environment_refused(error: SettingsError) -> Error {
     }
 }
 
+/// Whether an environment map was read from the running process or passed
+/// explicitly by the caller (ADRs 0059 and 0083).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EnvironmentSource {
+    /// Inherited from the current process (`std::env::vars_os`).
+    Inherited,
+    /// Supplied explicitly by the caller; never consults host OS fallbacks.
+    Explicit,
+}
+
 /// What a connection opens with, once checked.
 struct Parts {
     environment: BTreeMap<OsString, OsString>,
+    environment_source: EnvironmentSource,
     linked_keychain: LinkedKeychain,
     asked: Asked,
     engine: EngineChoice,
@@ -630,7 +643,7 @@ impl ProductConnection {
                     let Some(environment) = auto else {
                         return Err(refused.with_fix(fix));
                     };
-                    let dependencies = dependencies(environment, LinkedKeychain::Os)?;
+                    let dependencies = dependencies(environment, home, LinkedKeychain::Os)?;
                     let url = daemon.url();
                     let (code, message) = (refused.code(), refused.message());
                     tracing::warn!(
@@ -829,29 +842,57 @@ impl HomePlatform {
     };
 }
 
-/// The Goodfetch home: `GOODFETCH_HOME` when it is set, the `goodfetch`
-/// folder of the OS's usual data folder otherwise.
+/// The Goodfetch home named by `environment`: `GOODFETCH_HOME` when set,
+/// else the `goodfetch` folder of the OS's usual data folder from
+/// `environment` (`APPDATA` case-insensitively on Windows, `HOME` on macOS,
+/// absolute `XDG_DATA_HOME` else `HOME/.local/share` on other Unix).
 ///
-/// When `GOODFETCH_HOME` is unset or empty, this reads the OS data folder
-/// from `environment` first (`APPDATA` case-insensitively on Windows, `HOME`
-/// on macOS, absolute `XDG_DATA_HOME` else `HOME/.local/share` on other
-/// Unix) before falling back to `dirs::data_dir`. On Windows this honors an
-/// isolated or forwarded `APPDATA` instead of relying only on
-/// `SHGetKnownFolderPath(FOLDERID_RoamingAppData)`.
+/// Never reads the host process's `std::env` or OS user database (ADRs 0059
+/// and 0083).
 pub(crate) fn home(environment: &BTreeMap<OsString, OsString>) -> Option<Home> {
-    home_for(environment, HomePlatform::CURRENT, dirs::data_dir)
+    home_for(environment, HomePlatform::CURRENT, || None)
+}
+
+/// Resolves the Goodfetch home from `environment` according to `source`.
+///
+/// For [`EnvironmentSource::Explicit`], resolves strictly from `environment`
+/// (see [`home`]). For [`EnvironmentSource::Inherited`], falls back on Windows
+/// alone to `SHGetKnownFolderPath(FOLDERID_RoamingAppData)` (`dirs::data_dir`)
+/// when `GOODFETCH_HOME` and `APPDATA` are both absent; on Unix and macOS it
+/// never calls `dirs::data_dir`, which reads the host process's `std::env`.
+fn home_in(environment: &BTreeMap<OsString, OsString>, source: EnvironmentSource) -> Option<Home> {
+    match source {
+        EnvironmentSource::Explicit => home(environment),
+        EnvironmentSource::Inherited => home_for(
+            environment,
+            HomePlatform::CURRENT,
+            windows_known_folder_data_dir,
+        ),
+    }
+}
+
+/// Windows Known Folder fallback (`SHGetKnownFolderPath(FOLDERID_RoamingAppData)`),
+/// used only for inherited process environments on Windows. Never calls
+/// `dirs::data_dir` on Unix or macOS so host `std::env` is never read.
+fn windows_known_folder_data_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        dirs::data_dir()
+    } else {
+        None
+    }
 }
 
 /// Resolves the Goodfetch home from `environment` under `platform`'s data
-/// folder rules before falling back to `fallback_data_dir` (`dirs::data_dir`).
+/// folder rules; `windows_fallback` is consulted only on Windows when neither
+/// `GOODFETCH_HOME` nor a non-empty `APPDATA` is present.
 fn home_for(
     environment: &BTreeMap<OsString, OsString>,
     platform: HomePlatform,
-    fallback_data_dir: impl FnOnce() -> Option<PathBuf>,
+    windows_fallback: impl FnOnce() -> Option<PathBuf>,
 ) -> Option<Home> {
     let root = match deployment_variable(environment, HOME_VARIABLE) {
         Some(home) => PathBuf::from(home),
-        None => data_dir_for(environment, platform, fallback_data_dir)?
+        None => data_dir_for(environment, platform, windows_fallback)?
             .join(goodfetch_protocol::home::HOME_FOLDER),
     };
     Some(Home::new(root).with_browsers_path(
@@ -859,50 +900,49 @@ fn home_for(
     ))
 }
 
-/// The OS's usual data folder for `platform`, reading `environment` first
-/// before falling back to `fallback`.
+/// The OS's usual data folder for `platform`, reading `environment` alone on
+/// Unix and macOS, and on Windows reading `APPDATA` before consulting
+/// `windows_fallback`.
 fn data_dir_for(
     environment: &BTreeMap<OsString, OsString>,
     platform: HomePlatform,
-    fallback: impl FnOnce() -> Option<PathBuf>,
+    windows_fallback: impl FnOnce() -> Option<PathBuf>,
 ) -> Option<PathBuf> {
     match platform {
         HomePlatform::Windows => windows_variable(environment, "APPDATA")
             .map(PathBuf::from)
-            .or_else(fallback),
-        HomePlatform::MacOs => deployment_variable(environment, "HOME")
-            .map(|home| {
-                PathBuf::from(home)
-                    .join("Library")
-                    .join("Application Support")
-            })
-            .or_else(fallback),
+            .or_else(windows_fallback),
+        HomePlatform::MacOs => deployment_variable(environment, "HOME").map(|home| {
+            PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+        }),
         HomePlatform::Unix => deployment_variable(environment, "XDG_DATA_HOME")
             .filter(|dir| dir.as_encoded_bytes().starts_with(b"/"))
             .map(PathBuf::from)
             .or_else(|| {
                 deployment_variable(environment, "HOME")
                     .map(|home| PathBuf::from(home).join(".local").join("share"))
-            })
-            .or_else(fallback),
+            }),
     }
 }
 
 /// Non-empty value of `name` in `environment`, matching ASCII case
-/// insensitively as Windows environment variables do.
+/// insensitively as Windows environment variables do without letting an empty
+/// exact-case or earlier-sorting variant shadow a non-empty sibling.
 fn windows_variable<'a>(
     environment: &'a BTreeMap<OsString, OsString>,
     name: &str,
 ) -> Option<&'a OsStr> {
     environment
         .get(OsStr::new(name))
-        .or_else(|| {
-            environment
-                .iter()
-                .find_map(|(key, value)| key.eq_ignore_ascii_case(name).then_some(value))
-        })
         .map(OsString::as_os_str)
         .filter(|value| !value.is_empty())
+        .or_else(|| {
+            environment.iter().find_map(|(key, value)| {
+                (key.eq_ignore_ascii_case(name) && !value.is_empty()).then_some(value.as_os_str())
+            })
+        })
 }
 
 /// What `engine()` reports of an engine of `kind`, reached at `url`, which
@@ -969,6 +1009,7 @@ impl Opening {
     fn of(engine: Composed, needs: Product, options: ConnectOptions) -> Result<Self, Error> {
         let Parts {
             environment,
+            environment_source,
             linked_keychain,
             asked,
             engine: choice,
@@ -981,7 +1022,7 @@ impl Opening {
             ..hello_params(needs)
         };
         let auto = matches!(choice, EngineChoice::Auto);
-        let found = home(&environment);
+        let found = home_in(&environment, environment_source);
         let reach = engine_choice::reach(
             choice,
             &environment,
@@ -991,7 +1032,7 @@ impl Opening {
         )?;
         let (runtime, target) = match reach {
             Reach::Linked => {
-                let dependencies = dependencies(environment, linked_keychain)?;
+                let dependencies = dependencies(environment, found, linked_keychain)?;
                 // Built last, as nothing after it fails: dropping a
                 // runtime inside another one panics.
                 let runtime = production_runtime(engine.product, &dependencies.home);
@@ -1035,16 +1076,17 @@ fn production_runtime(product: Product, home: &Home) -> Runtime {
     runtime::multi_thread(Threads::of(settings.as_ref().ok()))
 }
 
-/// What a production linked engine runs on, from `environment`.
+/// What a production linked engine runs on, from `environment` and `home`.
 ///
 /// # Errors
 ///
 /// `engine_exited` with no Goodfetch home, or no entropy from the OS.
 fn dependencies(
     environment: BTreeMap<OsString, OsString>,
+    home: Option<Home>,
     keychain: LinkedKeychain,
 ) -> Result<Dependencies, Error> {
-    let home = home(&environment).ok_or_else(|| {
+    let home = home.ok_or_else(|| {
         Error::engine_failed("no Goodfetch home: set GOODFETCH_HOME, or a home folder the OS knows")
     })?;
     let entropy = Entropy::from_os().map_err(Error::engine_failed)?;

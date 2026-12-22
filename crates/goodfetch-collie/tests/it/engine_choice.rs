@@ -9,6 +9,9 @@
     reason = "the tests read the Daemon's log files in their own Goodfetch home"
 )]
 
+use std::io::ErrorKind;
+use std::time::{Duration, Instant};
+
 use goodfetch_test_support::{
     DISPATCH_TARGET, RuntimeFile, SnapshotValues, TestEnv, cli, redact, snapshot_settings,
 };
@@ -60,19 +63,54 @@ impl On {
 
 /// Whether a Daemon's log file in the home records the engine dispatching
 /// `method`: only a Daemon writes one named `daemon-<major>`.
+///
+/// The Daemon writes JSONL records asynchronously on its dedicated `"log-file"`
+/// thread (`LogFile::write`), so a record written just before a CLI command
+/// exits can still be in flight when the test checks immediately after the CLI
+/// returns. When no `daemon-*` log file exists (every `--attached` case), this
+/// returns `false` immediately; otherwise it polls up to a bounded deadline for
+/// the entry to flush.
 pub(crate) fn daemon_dispatched(env: &TestEnv, method: &str) -> bool {
-    let Ok(logs) = std::fs::read_dir(env.home().join("logs")) else {
+    const POLL_TIMEOUT: Duration = Duration::from_secs(5);
+    const POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+    let logs_dir = env.home().join("logs");
+    let daemon_logs = || -> Option<Vec<std::path::PathBuf>> {
+        let entries = std::fs::read_dir(&logs_dir).ok()?;
+        let paths: Vec<_> = entries
+            .flatten()
+            .filter(|log| log.file_name().to_string_lossy().starts_with("daemon-"))
+            .map(|log| log.path())
+            .collect();
+        (!paths.is_empty()).then_some(paths)
+    };
+
+    let Some(mut paths) = daemon_logs() else {
         return false;
     };
-    logs.flatten()
-        .filter(|log| log.file_name().to_string_lossy().starts_with("daemon-"))
-        .any(|log| {
-            std::fs::read_to_string(log.path())
-                .unwrap()
+
+    let deadline = Instant::now() + POLL_TIMEOUT;
+    loop {
+        let found = paths.iter().any(|path| {
+            let contents = match std::fs::read_to_string(path) {
+                Ok(contents) => contents,
+                Err(error) if error.kind() == ErrorKind::NotFound => return false,
+                Err(error) => panic!("failed reading Daemon log {}: {error}", path.display()),
+            };
+            contents
                 .lines()
                 .filter_map(|line| serde_json::from_str::<Value>(line).ok())
                 .any(|line| line["target"] == DISPATCH_TARGET && line["fields"]["method"] == method)
-        })
+        });
+        if found {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(POLL_INTERVAL);
+        paths = daemon_logs().unwrap_or_default();
+    }
 }
 
 /// An opener with no Daemon running starts the Daemon, where its Run goes

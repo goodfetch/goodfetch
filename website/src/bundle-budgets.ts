@@ -5,7 +5,7 @@
 // ceilings and the +5 kB Brotli delta limit.
 import { brotliCompressSync, constants as zlibConstants } from "node:zlib";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
-import { basename, join, relative, sep } from "node:path";
+import { basename, join, relative, resolve, sep } from "node:path";
 
 /** ADR 0071: a size-limit JS/CSS entry trips at +5 kB (5,000 bytes) Brotli over base. */
 export const BUNDLE_DELTA_LIMIT_BYTES: number = 5_000;
@@ -132,9 +132,50 @@ function collectChunkIds(value: unknown, out: Set<string>): void {
   }
 }
 
+export interface ToPosixPathOptions {
+  readonly filePath: string;
+  readonly pathSep?: string | undefined;
+}
+
 /** Normalizes a platform-separated relative path to POSIX `/` separators. */
-export function toPosixPath(filePath: string, pathSep: string = sep): string {
-  return filePath.split(pathSep).join("/");
+export function toPosixPath(options: ToPosixPathOptions): string {
+  return options.filePath.split(options.pathSep ?? sep).join("/");
+}
+
+export interface SizeLimitLaunch {
+  readonly command: string;
+  readonly args: readonly string[];
+}
+
+export interface ResolveSizeLimitLaunchOptions {
+  readonly repoRoot: string;
+  readonly execPath?: string | undefined;
+}
+
+/**
+ * Resolves the workspace `size-limit` CLI entrypoint from
+ * `node_modules/size-limit/package.json` for direct Node execution, avoiding
+ * Windows Node 24/26 `.cmd` shim `spawnSync EINVAL`.
+ */
+export function resolveSizeLimitLaunch(options: ResolveSizeLimitLaunchOptions): SizeLimitLaunch {
+  const execPath = options.execPath ?? process.execPath;
+  const pkgDir = join(options.repoRoot, "node_modules", "size-limit");
+  const pkgJsonPath = join(pkgDir, "package.json");
+  if (!existsSync(pkgJsonPath)) {
+    throw new Error(`Missing package manifest for size-limit: ${pkgJsonPath}`);
+  }
+  const parsed = parseJsonRecord(readFileSync(pkgJsonPath, "utf8"), pkgJsonPath);
+  const bin = parsed["bin"];
+  const rel =
+    typeof bin === "string"
+      ? bin
+      : isRecord(bin) && typeof bin["size-limit"] === "string"
+        ? bin["size-limit"]
+        : undefined;
+  if (rel === undefined || rel.length === 0) {
+    throw new Error(`Package size-limit (${pkgJsonPath}) has no "size-limit" bin entry`);
+  }
+  return { command: execPath, args: [resolve(pkgDir, rel)] };
 }
 
 function walkFiles(dir: string): string[] {
@@ -243,7 +284,7 @@ export function prepareWebsiteBudgets(options: {
     if (section === undefined) {
       continue;
     }
-    const relPath = toPosixPath(relative(buildDir, absPath));
+    const relPath = toPosixPath({ filePath: relative(buildDir, absPath) });
     const brotliBytes = brotliCompressSync(readFileSync(absPath)).length;
     searchCandidates.push({ section, relativePath: relPath, brotliBytes });
   }

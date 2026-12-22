@@ -4,9 +4,13 @@
 // against an optional `--baseline <path>` JSON report. Exits non-zero on any breach.
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { evaluateSizeLimitReport, parseSizeLimitReport } from "../src/bundle-budgets.ts";
+import {
+  evaluateSizeLimitReport,
+  parseSizeLimitReport,
+  resolveSizeLimitLaunch,
+} from "../src/bundle-budgets.ts";
 
 const repoRoot = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const args = process.argv.slice(2);
@@ -19,16 +23,12 @@ for (let i = 0; i < args.length; i += 1) {
   }
 }
 
-const bin = join(
-  repoRoot,
-  "node_modules",
-  ".bin",
-  process.platform === "win32" ? "size-limit.cmd" : "size-limit",
-);
-const result = spawnSync(bin, ["--json"], {
+const sizeLimit = resolveSizeLimitLaunch({ repoRoot });
+const result = spawnSync(sizeLimit.command, [...sizeLimit.args, "--json"], {
   cwd: repoRoot,
   encoding: "utf8",
   stdio: ["ignore", "pipe", "inherit"],
+  shell: false,
 });
 if (result.error !== undefined) {
   throw result.error;

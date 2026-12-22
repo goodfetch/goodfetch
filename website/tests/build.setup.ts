@@ -19,11 +19,19 @@ setup("build the docs site", () => {
     });
   }
   const pnpmBuild = resolvePnpmCommand(["--filter", "@goodfetch/website", "run", "build"]);
-  execFileSync(pnpmBuild.command, [...pnpmBuild.args], {
-    cwd: root,
-    stdio: "inherit",
-    shell: pnpmBuild.shell,
-  });
+  if (pnpmBuild.shell) {
+    execFileSync(pnpmBuild.command, {
+      cwd: root,
+      stdio: "inherit",
+      shell: true,
+    });
+  } else {
+    execFileSync(pnpmBuild.command, [...pnpmBuild.args], {
+      cwd: root,
+      stdio: "inherit",
+      shell: false,
+    });
+  }
   // Inside a split non-Rust gate DAG (`S4`, spec #4312 / #4333), Vitest and
   // pytest may run concurrently with Playwright while reading/writing
   // `target/docs-samples/`, and the dedicated `docs-samples-check` DAG node

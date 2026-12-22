@@ -94,9 +94,14 @@ export interface InspectorLaunch {
   readonly args: readonly string[];
 }
 
+export interface InspectorLaunchOptions {
+  readonly conformanceDir?: string | undefined;
+  readonly execPath?: string | undefined;
+}
+
 /**
  * Resolves the pinned `mcp-inspector` CLI launcher entrypoint inside
- * `conformance/mcp/node_modules`. Resolving the package's JS `bin` entrypoint
+ * `conformance/mcp/node_modules`. Resolving the package's Node `bin` entrypoint
  * lets {@link inspectorLaunch} run it directly with `process.execPath`,
  * avoiding Windows Node 24/26 `spawn EINVAL` on `.cmd` shims (CVE-2024-27980)
  * and `cmd.exe` quoting hazards on JSON `--tool-arg` flags.
@@ -104,33 +109,30 @@ export interface InspectorLaunch {
 export function inspectorBinPath(conformanceDir: string = MCP_CONFORMANCE_DIR): string {
   const pkgDir = path.join(conformanceDir, "node_modules", "@modelcontextprotocol", "inspector");
   const pkgJsonPath = path.join(pkgDir, "package.json");
-  if (fs.existsSync(pkgJsonPath)) {
-    const pkg = parseJsonOutput(fs.readFileSync(pkgJsonPath, "utf8"));
-    const bin = pkg?.["bin"];
-    const rel =
-      typeof bin === "string"
-        ? bin
-        : isRecord(bin) && typeof bin["mcp-inspector"] === "string"
-          ? bin["mcp-inspector"]
-          : undefined;
-    if (rel !== undefined && rel.length > 0) {
-      return path.resolve(pkgDir, rel);
-    }
+  if (!fs.existsSync(pkgJsonPath)) {
+    throw new Error(`Missing package manifest for @modelcontextprotocol/inspector: ${pkgJsonPath}`);
   }
-  const ext = process.platform === "win32" ? ".cmd" : "";
-  return path.join(conformanceDir, "node_modules", ".bin", `mcp-inspector${ext}`);
+  const parsed: unknown = JSON.parse(fs.readFileSync(pkgJsonPath, "utf8"));
+  const bin = isRecord(parsed) ? parsed["bin"] : undefined;
+  const rel =
+    typeof bin === "string"
+      ? bin
+      : isRecord(bin) && typeof bin["mcp-inspector"] === "string"
+        ? bin["mcp-inspector"]
+        : undefined;
+  if (rel === undefined || rel.length === 0) {
+    throw new Error(
+      `Package @modelcontextprotocol/inspector (${pkgJsonPath}) has no "mcp-inspector" bin entry`,
+    );
+  }
+  return path.resolve(pkgDir, rel);
 }
 
 /** Builds the `spawn` command + prefix args for `mcp-inspector`. */
-export function inspectorLaunch(
-  conformanceDir: string = MCP_CONFORMANCE_DIR,
-  execPath: string = process.execPath,
-): InspectorLaunch {
-  const entry = inspectorBinPath(conformanceDir);
-  if (/\.[cm]?js$/i.test(entry)) {
-    return { command: execPath, args: [entry] };
-  }
-  return { command: entry, args: [] };
+export function inspectorLaunch(options: InspectorLaunchOptions = {}): InspectorLaunch {
+  const conformanceDir = options.conformanceDir ?? MCP_CONFORMANCE_DIR;
+  const execPath = options.execPath ?? process.execPath;
+  return { command: execPath, args: [inspectorBinPath(conformanceDir)] };
 }
 
 /** Resolves the commit's built binary for a Product (`GOODFETCH_TEST_TOOLS` first). */

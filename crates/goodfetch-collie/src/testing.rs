@@ -17,7 +17,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use goodfetch_collie_client::Error;
@@ -241,12 +241,20 @@ fn engine_environment(
     engine_path_variable: &str,
 ) -> BTreeMap<OsString, OsString> {
     let mut environment = BTreeMap::from([(HOME_VARIABLE.into(), home.into())]);
-    if let Some(caller_home) = linked::home_in(caller, source) {
-        let cache = CacheLocation::new(
-            caller_home.root(),
-            caller_home.browsers_path().map(Path::to_path_buf),
+    let browsers_root = deployment_variable(caller, BROWSERS_PATH_VARIABLE)
+        .map(PathBuf::from)
+        .or_else(|| {
+            linked::home_in(caller, source).map(|caller_home| {
+                CacheLocation::new(caller_home.root(), None)
+                    .root()
+                    .to_path_buf()
+            })
+        });
+    if let Some(browsers_root) = browsers_root {
+        environment.insert(
+            BROWSERS_PATH_VARIABLE.into(),
+            browsers_root.into_os_string(),
         );
-        environment.insert(BROWSERS_PATH_VARIABLE.into(), cache.root().into());
     }
     if let Some(engine) = deployment_variable(caller, engine_path_variable) {
         environment.insert(engine_path_variable.into(), engine.to_owned());
@@ -313,6 +321,35 @@ mod tests {
                 ("GOODFETCH_BROWSERS_PATH", "/prepared/browsers"),
                 ("GOODFETCH_HOME", "/tmp/test-home"),
             ])
+        );
+    }
+
+    #[test]
+    fn explicit_browsers_path_without_caller_home_is_preserved_verbatim() {
+        let caller = map(&[("GOODFETCH_BROWSERS_PATH", "/prepared/browsers")]);
+
+        let environment = engine_environment(
+            &caller,
+            EnvironmentSource::Explicit,
+            Path::new("/tmp/test-home"),
+            COLLIE_ENGINE_PATH_VARIABLE,
+        );
+        assert_eq!(
+            environment,
+            map(&[
+                ("GOODFETCH_BROWSERS_PATH", "/prepared/browsers"),
+                ("GOODFETCH_HOME", "/tmp/test-home"),
+            ])
+        );
+
+        let options = connect_options(
+            TestEngineOptions::new().env(caller).into_parts(),
+            Path::new("/tmp/test-home"),
+            COLLIE_ENGINE_PATH_VARIABLE,
+        );
+        assert!(
+            format!("{options:?}").contains(BROWSERS_PATH_VARIABLE),
+            "explicit TestEngineOptions::env dropped GOODFETCH_BROWSERS_PATH without caller home: {options:?}"
         );
     }
 

@@ -833,7 +833,7 @@ fn sign_test_jwt(key: &ed25519_dalek::SigningKey, kid: &str, claims: &Value) -> 
 /// Covers: `story:11-221`, `setting:mcp.oauth.issuer`, `setting:mcp.oauth.audience`, `setting:daemon.tls.cert_file`, `setting:daemon.tls.key_file`
 #[test]
 fn mcp_http_remote_tls_oauth_validates_tokens_and_never_passes_through_to_scripted_engine() {
-    use std::io::{BufRead as _, BufReader};
+    use std::io::{BufRead as _, BufReader, Read as _};
 
     use goodfetch_test_support::{SCRIPTED_DAEMON_TOKEN, Tool};
     use rmcp::transport::StreamableHttpClientTransport;
@@ -937,6 +937,13 @@ fn mcp_http_remote_tls_oauth_validates_tokens_and_never_passes_through_to_script
         .stderr(Stdio::piped());
     let scripted_proc = env.spawn(&mut scripted_cmd).unwrap();
     let mut scripted_stdout = BufReader::new(scripted_proc.child().stdout.take().unwrap());
+    let scripted_stderr = scripted_proc.child().stderr.take().unwrap();
+    let scripted_stderr_thread = std::thread::spawn(move || {
+        let mut buf = String::new();
+        let mut reader = BufReader::new(scripted_stderr);
+        let _ = reader.read_to_string(&mut buf);
+        buf
+    });
     let mut ready_line = String::new();
     assert!(
         scripted_stdout.read_line(&mut ready_line).unwrap() > 0,
@@ -977,6 +984,13 @@ fn mcp_http_remote_tls_oauth_validates_tokens_and_never_passes_through_to_script
         .stderr(Stdio::piped());
     let mcp_proc = env.spawn(&mut mcp_cmd).unwrap();
     let mut mcp_stdout = BufReader::new(mcp_proc.child().stdout.take().unwrap());
+    let mcp_stderr = mcp_proc.child().stderr.take().unwrap();
+    let mcp_stderr_thread = std::thread::spawn(move || {
+        let mut buf = String::new();
+        let mut reader = BufReader::new(mcp_stderr);
+        let _ = reader.read_to_string(&mut buf);
+        buf
+    });
     let mut startup_line = String::new();
     assert!(
         mcp_stdout.read_line(&mut startup_line).unwrap() > 0,
@@ -1096,14 +1110,49 @@ fn mcp_http_remote_tls_oauth_validates_tokens_and_never_passes_through_to_script
         let _ = client.cancel().await;
     });
 
-    // 5. Stop MCP server and verify the Scripted engine exited cleanly and
-    // NEVER received any part of the OAuth bearer token in `hello` or tool calls.
-    let _ = mcp_proc.child().kill();
-    let _ = mcp_proc.child().wait();
-    let scripted_status = scripted_proc.child().wait().unwrap();
+    // 5. Stop MCP server gracefully so `BoundHttpServer::serve` closes its
+    // stateless `EngineLink` with TCP FIN (avoiding `TerminateProcess` -> TCP
+    // RST -> `WSAECONNRESET` in the Scripted engine on Windows), and verify
+    // the Scripted engine exited cleanly and NEVER received any part of the
+    // OAuth bearer token in `hello` or tool calls.
+    #[cfg(unix)]
+    mcp_proc
+        .terminate()
+        .expect("signal remote MCP server with SIGTERM");
+    #[cfg(windows)]
+    mcp_proc
+        .interrupt()
+        .expect("signal remote MCP server with CTRL_BREAK_EVENT");
+    let Some(mcp_status) = mcp_proc
+        .wait_within(Duration::from_secs(15))
+        .expect("wait for graceful remote MCP server shutdown")
+    else {
+        let _ = mcp_proc.stop();
+        let mcp_stderr = mcp_stderr_thread.join().unwrap_or_default();
+        let scripted_stderr = scripted_stderr_thread.join().unwrap_or_default();
+        panic!(
+            "remote MCP server did not exit gracefully within 15s\n--- mcp stderr ---\n{mcp_stderr}\n--- scripted stderr ---\n{scripted_stderr}"
+        );
+    };
+    let mcp_stderr = mcp_stderr_thread.join().unwrap_or_default();
+    let Some(scripted_status) = scripted_proc
+        .wait_within(Duration::from_secs(15))
+        .expect("wait for scripted engine exit")
+    else {
+        let _ = scripted_proc.stop();
+        let scripted_stderr = scripted_stderr_thread.join().unwrap_or_default();
+        panic!(
+            "scripted engine did not exit within 15s after graceful MCP stop (mcp_status={mcp_status})\n--- mcp stderr ---\n{mcp_stderr}\n--- scripted stderr ---\n{scripted_stderr}"
+        );
+    };
+    let scripted_stderr = scripted_stderr_thread.join().unwrap_or_default();
+    assert!(
+        mcp_status.success(),
+        "remote MCP server must exit cleanly on graceful shutdown: {mcp_status}\n--- mcp stderr ---\n{mcp_stderr}\n--- scripted stderr ---\n{scripted_stderr}"
+    );
     assert!(
         scripted_status.success(),
-        "scripted engine must play hello + run.start cleanly: {scripted_status}"
+        "scripted engine must play hello + run.start cleanly: {scripted_status}\n--- mcp stderr ---\n{mcp_stderr}\n--- scripted stderr ---\n{scripted_stderr}"
     );
     let _ = stop_stub.send(());
 

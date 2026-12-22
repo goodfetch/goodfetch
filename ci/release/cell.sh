@@ -29,11 +29,15 @@
 #               doctests while compiled workspace `.rlib`s are still on disk
 #               (paired with `GOODFETCH_SKIP_DOCTESTS=1` in the test stage);
 #   typescript  Vitest and Playwright, `--shard <k>/<n>`, on each Node line
-#               host-tools recorded; the Bun and Deno 2 of the cell's set of
-#               ci/runtimes.toml are on PATH for the SDK smoke scripts Vitest
-#               spawns on the primary Node line only
+#               host-tools recorded (excluding docs-site projects, which run in
+#               the dedicated `docs-site` part); the Bun and Deno 2 of the
+#               cell's set of ci/runtimes.toml are on PATH for the SDK smoke
+#               scripts Vitest spawns on the primary Node line only
 #               (`GOODFETCH_SMOKE_PRIMARY_NODE=1` on the first line, `0` on
 #               secondary lines so Bun and Deno run once per cell, ADR 0069);
+#   docs-site   Playwright's docs-site projects (`docs-site`,
+#               `docs-site-firefox`, `docs-site-webkit`), `--shard <k>/<n>`,
+#               against a prebuilt docs site (`GOODFETCH_DOCS_SITE_PREBUILT=1`);
 #   python      pytest on each CPython host-tools recorded, split across
 #               processes by pytest-xdist, with `PYTHON_GIL=0` on free-threaded
 #               (`*t`) builds (ADR 0069);
@@ -152,7 +156,7 @@ export_musl_trybuild_env() {
   export "AR_${target_snake}=$musl_wrappers/zig-ar"
 }
 
-part=${1:?usage: ci/release/cell.sh build|build-tests|build-bins|tools|size|rust|doctests|lazyfs|typescript|python|adapters-fetch|adapters|rss}
+part=${1:?usage: ci/release/cell.sh build|build-tests|build-bins|tools|size|rust|doctests|lazyfs|typescript|docs-site|python|adapters-fetch|adapters|rss}
 cell=${CELL:?the job sets CELL}
 target=${TARGET:?the job sets TARGET}
 shard=${SHARD:-1/1}
@@ -735,11 +739,26 @@ case "$part" in
         pnpm exec vitest run --shard="$shard" "${vitest_order[@]}" \
         --outputFile.junit="target/junit/vitest-node$line.xml" \
         ${skip_vitest[@]+"${skip_vitest[@]}"} || status=$?
-      PATH="$folder:$PATH" PLAYWRIGHT_JUNIT_OUTPUT_FILE="target/junit/playwright-node$line.xml" \
+      PATH="$folder:$PATH" GOODFETCH_EXCLUDE_DOCS_SITE=1 \
+        PLAYWRIGHT_JUNIT_OUTPUT_FILE="target/junit/playwright-node$line.xml" \
         pnpm exec playwright test --shard="$shard" --pass-with-no-tests "${playwright_order[@]}" \
         ${skip_playwright[@]+"${skip_playwright[@]}"} || status=$?
       primary_node=0
     done
+    exit "$status"
+    ;;
+  docs-site)
+    status=0
+    skip_playwright=()
+    while IFS= read -r argument; do skip_playwright+=("$argument"); done < <(skip playwright)
+    playwright_order=()
+    while IFS= read -r argument; do playwright_order+=("$argument"); done < <(ci/order-arguments.sh playwright)
+    GOODFETCH_DOCS_SITE_PREBUILT=1 \
+      PLAYWRIGHT_JUNIT_OUTPUT_FILE="target/junit/playwright-docs-site-${shard%%/*}.xml" \
+      pnpm exec playwright test \
+      --project=docs-site --project=docs-site-firefox --project=docs-site-webkit \
+      --shard="$shard" --pass-with-no-tests "${playwright_order[@]}" \
+      ${skip_playwright[@]+"${skip_playwright[@]}"} || status=$?
     exit "$status"
     ;;
   python)
@@ -815,7 +834,7 @@ case "$part" in
     cargo run --quiet --locked --bin xtask -- rss check --peaks "$rss_peaks" ${summary[@]+"${summary[@]}"}
     ;;
   *)
-    echo "error: the part is build, build-tests, build-bins, tools, size, rust, doctests, lazyfs, typescript, python, adapters-fetch, adapters or rss, not $part" >&2
+    echo "error: the part is build, build-tests, build-bins, tools, size, rust, doctests, lazyfs, typescript, docs-site, python, adapters-fetch, adapters or rss, not $part" >&2
     exit 2
     ;;
 esac

@@ -65,8 +65,18 @@ reason = "It builds both Products' ci executables on Linux x64 to estimate sizes
 # namespace the pinned Playwright image's container shares (ci/egress/egress.sh,
 # ci/hosted/visual.sh). The macOS cells run outside the deny (ADR 0043's
 # amendment of 2026-11-22).
+[[outside]]
+job = "release-suite.yml#linux-x64-build"
+reason = "Builds and sizes the linux-x64 test archive and executables on ubuntu-24.04 without running product tests, splitting cold builds from the 300m linux-x64 test job (#412)."
+
 [[deny]]
 job = "release-suite.yml#linux-x64"
+
+[[deny]]
+job = "release-suite.yml#linux-x64-asan"
+
+[[deny]]
+job = "release-suite.yml#linux-x64-docs-site"
 
 [[deny]]
 job = "release-suite.yml#linux-x64-perf"
@@ -76,6 +86,10 @@ job = "release-suite.yml#skew"
 
 [[deny]]
 job = "release-suite.yml#deploy-smoke"
+
+[[outside]]
+job = "release-suite.yml#linux-arm64-build"
+reason = "Builds and sizes the linux-arm64 test archive and executables on ubuntu-24.04-arm without running product tests, splitting cold builds from the 300m linux-arm64 test job (#412)."
 
 [[deny]]
 job = "release-suite.yml#linux-arm64"

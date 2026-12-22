@@ -130,9 +130,154 @@ jobs:
           echo "::error::No hosted cell started: the run needs $NEEDED minutes that bill, past the ceiling of 600; the month turns on $MONTH_TURNS (ADR 0108)."
           exit 1
 
+  # The Linux x64 build stage: compiles `tests.tar.zst`, `ci-test` tools,
+  # `trybuild` cache, and both Products' `ci` executables, measures sizes, and
+  # hands off the build artifacts to `linux-x64` and `linux-x64-asan` so cold
+  # builds never eat into the 300-minute test job (#412).
+  linux-x64-build:
+    name: ${{ matrix.cell }} build
+    needs: plan
+    if: needs.plan.outputs.linux-x64 != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.linux-x64) }}
+    env:
+      CELL: ${{ matrix.cell }}
+      TARGET: ${{ matrix.target }}
+      SHARD: 1/1
+      GOODFETCH_FETCH_CLAUDE_CODE: "no"
+      GOODFETCH_FETCH_LOCAL_MODELS: "no"
+      # Omit debuginfo for `dev` (`xtask` and `target/tests/trybuild`), `ci`,
+      # and `ci-test` binaries and parallelize `[profile.ci]` codegen to keep
+      # cold builds well inside hosted caps (matching Windows/macOS splits).
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_CI_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_CI_DEBUG: "0"
+      CARGO_PROFILE_CI_SPLIT_DEBUGINFO: "off"
+      CARGO_PROFILE_CI_TEST_DEBUG: "0"
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+      - name: Free the runner's disk
+        run: ci/host/free-disk.sh
+      # The tests' copy of the pinned Chrome for Testing build, which `just
+      # fetch` downloads on a miss; saved below on `main` only, for these
+      # cells and the pull-request tier's Pre-merge jobs (#3380).
+      - name: Read the pinned Chrome for Testing build
+        id: chrome-for-testing
+        run: echo "build=$(jq -r .chrome_for_testing.build crates/goodfetch-collie/src/pins.json)" >>"$GITHUB_OUTPUT"
+      - name: Restore the tests' copy of Chrome for Testing
+        id: chrome-for-testing-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/goodfetch/chrome-for-testing
+          key: chrome-for-testing-${{ steps.chrome-for-testing.outputs.build }}-linux64
+      - name: Install the toolchains, tools and runtimes
+        uses: ./.github/actions/host-tools
+        with:
+          target: ${{ matrix.target }}
+          runtimes: pre-merge
+      - name: Save the tests' copy of Chrome for Testing
+        if: github.ref == 'refs/heads/main' && steps.chrome-for-testing-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/goodfetch/chrome-for-testing
+          key: chrome-for-testing-${{ steps.chrome-for-testing.outputs.build }}-linux64
+      - name: Restore the build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-suite-${{ matrix.cell }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+      - name: Build the tests and both executables once
+        run: ci/release/cell.sh build
+      - name: Measure both Products' sizes
+        id: size
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GOODFETCH_SIZE_MODE: ${{ github.event_name == 'merge_group' && 'increase' || 'estimate' }}
+        run: ci/release/cell.sh size
+      - name: Pack the build handoff for ${{ matrix.cell }}
+        run: |
+          pwd_logical=$(pwd)
+          pwd_physical=$(pwd -P)
+          entries=(
+            target/release-suite/tests.tar.zst
+            target/release-suite/test-tools.json
+            target/release-suite/rss-tools.json
+            target/release-suite/quarantine.json
+          )
+          handoff_bins=()
+          while IFS= read -r abs_path; do
+            [[ -n "$abs_path" ]] || continue
+            rel_path="${abs_path#"$pwd_logical/"}"
+            if [[ "$rel_path" == "$abs_path" ]]; then
+              rel_path="${abs_path#"$pwd_physical/"}"
+            fi
+            if [[ "$rel_path" == "$abs_path" ]]; then
+              echo "error: manifest path $abs_path is outside workspace $pwd_physical" >&2
+              exit 1
+            fi
+            if [[ ! -f "$rel_path" ]]; then
+              echo "error: manifest executable missing: $rel_path" >&2
+              exit 1
+            fi
+            handoff_bins+=("$rel_path")
+          done < <(
+            jq -r '.[]' target/release-suite/test-tools.json target/release-suite/rss-tools.json \
+              | sort -u
+          )
+          for bin_path in "target/$TARGET/ci-test/"*; do
+            [[ -f "$bin_path" && ! -L "$bin_path" && -x "$bin_path" ]] || continue
+            handoff_bins+=("$bin_path")
+          done
+          packed_bins=0
+          while IFS= read -r rel_path; do
+            [[ -n "$rel_path" ]] || continue
+            entries+=("$rel_path")
+            packed_bins=$((packed_bins + 1))
+          done < <(printf '%s\n' "${handoff_bins[@]}" | LC_ALL=C sort -u)
+          echo "Packing $packed_bins unique binary artifact(s) into $CELL handoff"
+          if [[ -d target/tests/trybuild ]]; then
+            rm -rf target/tests/trybuild/target/debug/incremental
+            entries+=(target/tests/trybuild)
+          fi
+          tar -cf "target/release-suite/${CELL}-handoff.tar" "${entries[@]}"
+          ls -lh "target/release-suite/${CELL}-handoff.tar"
+      - name: Scan the job's outputs for secrets before they upload
+        id: leaks
+        if: always()
+        run: ci/leaks.sh target/release-suite/
+      - name: Upload the ${{ matrix.cell }} build handoff
+        if: success() && steps.leaks.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ matrix.cell }}-handoff
+          path: target/release-suite/${{ matrix.cell }}-handoff.tar
+          retention-days: 1
+          compression-level: 0
+      - name: Save the size report keyed by the tested tree
+        if: always() && steps.size.outputs.save == 'true' && steps.size.outcome == 'success' && steps.leaks.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: size-report-${{ steps.size.outputs.tree }}-${{ matrix.target }}
+          path: target/release-suite/size-report-*.json
+          retention-days: 90
+      - name: Remove transient release-suite outputs before rust-cache saves
+        if: always()
+        run: rm -rf target/release-suite
+
   linux-x64:
     name: ${{ matrix.cell }}
-    needs: plan
+    needs: [plan, linux-x64-build]
     if: needs.plan.outputs.linux-x64 != '[]'
     runs-on: ubuntu-24.04
     # The hard cap that stops a hang (ADR 0061, amended 2026-10-23): hosted
@@ -159,35 +304,28 @@ jobs:
       # The image's kernel (7.0) has Landlock ABI 6, which confines a
       # Plugin alone (issue 813); declared, a fallback fails.
       GOODFETCH_TEST_CONFINEMENT: landlock
-      # Omit debuginfo for `dev` (`xtask` and `target/tests/trybuild`) and
-      # `ci-test` binaries to avoid ~12-18 GiB trybuild debuginfo and shrink
-      # `tests.tar.zst` / `/tmp/nextest-archive-*`; keep ASan's `test` profile
-      # at line-tables-only for symbolized stack traces.
+      # Keep Cargo profile env identical to `linux-x64-build` so
+      # `Swatinem/rust-cache` restores the exact warm key for `cargo test --doc`.
       CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_CI_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_CI_DEBUG: "0"
+      CARGO_PROFILE_CI_SPLIT_DEBUGINFO: "off"
       CARGO_PROFILE_CI_TEST_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - name: Check out the commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.plan.outputs.commit }}
           persist-credentials: false
-          # `xtask perf`'s base is the commit's first parent, and its
-          # reference build the older commit or release tag
-          # ci/perf-reference.toml pins: the whole history, with its tags.
           fetch-depth: 0
       # The runner's disk holds toolchains the suite never uses, and the
-      # cell's builds need the room (ci/host/free-disk.sh).
+      # cell's tests need the room (ci/host/free-disk.sh).
       - name: Free the runner's disk
         run: ci/host/free-disk.sh
-      # The tests' copy of the pinned Chrome for Testing build, which `just
-      # fetch` downloads on a miss; saved below on `main` only, for these
-      # cells and the pull-request tier's Pre-merge jobs (#3380).
       - name: Read the pinned Chrome for Testing build
         id: chrome-for-testing
         run: echo "build=$(jq -r .chrome_for_testing.build crates/goodfetch-collie/src/pins.json)" >>"$GITHUB_OUTPUT"
       - name: Restore the tests' copy of Chrome for Testing
-        id: chrome-for-testing-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/goodfetch/chrome-for-testing
@@ -197,26 +335,42 @@ jobs:
         with:
           target: ${{ matrix.target }}
           runtimes: ${{ matrix.runtimes }}
-      - name: Save the tests' copy of Chrome for Testing
-        if: github.ref == 'refs/heads/main' && steps.chrome-for-testing-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/goodfetch/chrome-for-testing
-          key: chrome-for-testing-${{ steps.chrome-for-testing.outputs.build }}-linux64
       - name: Restore the build cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: release-suite-${{ matrix.cell }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
-      - name: Build the tests and both executables once
-        run: ci/release/cell.sh build
-      - name: Measure both Products' sizes
-        id: size
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GOODFETCH_SIZE_MODE: ${{ github.event_name == 'merge_group' && 'increase' || 'estimate' }}
-        run: ci/release/cell.sh size
+          save-if: false
+      - name: Download the ${{ matrix.cell }} build handoff
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ matrix.cell }}-handoff
+          path: target/${{ matrix.cell }}-handoff
+      - name: Unpack the build handoff from linux-x64-build
+        run: |
+          rm -f target/release-suite/*.inputs.json
+          tar -xf "target/${CELL}-handoff/${CELL}-handoff.tar"
+          rm -rf "target/${CELL}-handoff"
+          rm -f target/release-suite/*.inputs.json
+          if [[ ! -x "target/$TARGET/ci-test/xtask" ]]; then
+            echo "error: missing or non-executable target/$TARGET/ci-test/xtask after unpack" >&2
+            exit 1
+          fi
+          root=$(pwd -P)
+          for manifest in target/release-suite/test-tools.json target/release-suite/rss-tools.json; do
+            if [[ ! -f "$manifest" ]]; then
+              echo "error: missing $manifest after unpack" >&2
+              exit 1
+            fi
+            tmp="$manifest.tmp"
+            jq --arg root "$root" 'with_entries(.value |= sub("^.*/target/"; $root + "/target/"))' "$manifest" >"$tmp"
+            mv "$tmp" "$manifest"
+            while IFS= read -r exe; do
+              if [[ ! -x "$exe" ]]; then
+                echo "error: missing or non-executable tool from $manifest: $exe" >&2
+                exit 1
+              fi
+            done < <(jq -r '.[]' "$manifest")
+          done
       # TLC on every TLA+ model (ADR 0060), on one cell: its outcome does
       # not depend on the target. The runner's own Java runs it.
       - name: Fetch the pinned TLA+ tools
@@ -224,21 +378,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: just tlc-fetch
-      # ADR 0067's Release-suite security jobs, on Linux x64 glibc: the
-      # AddressSanitizer run of every crate that opts into `unsafe`, on the
-      # nightly of ci/sanitizer-toolchain.toml (its standard library rebuilt,
-      # so its build fetches before the deny); the V8 memory-corruption
-      # scripts on the test V8 build fetched by digest, a slot until its
-      # subject exists (ci/v8-corruption.sh).
-      - name: Install the sanitizer toolchain
-        if: matrix.cell == 'linux-x64-gnu'
-        run: >-
-          rustup toolchain install
-          "$(sed -n 's/^toolchain = "\(.*\)"$/\1/p' ci/sanitizer-toolchain.toml)"
-          --profile minimal --component rust-src
-      - name: Build the AddressSanitizer tests
-        if: matrix.cell == 'linux-x64-gnu'
-        run: just asan build
+      # V8 memory-corruption scripts on the test V8 build fetched by digest
+      # (ADR 0067; ci/v8-corruption.sh).
       - name: Fetch the test V8 build by its digest
         if: matrix.cell == 'linux-x64-gnu'
         run: just v8-corruption fetch
@@ -281,15 +422,6 @@ jobs:
       - name: Refuse the Egress canary
         id: egress-canary
         run: ci/egress/egress.sh canary
-      - name: "Test: AddressSanitizer on the crates that opt into unsafe"
-        if: matrix.cell == 'linux-x64-gnu'
-        env:
-          GOODFETCH_TEST_SUITE: release
-          GOODFETCH_TEST_TOOLS: ${{ github.workspace }}/target/release-suite/test-tools.json
-        run: ci/egress/under-deny.sh ci/asan.sh test
-      - name: Reclaim AddressSanitizer build artifacts
-        if: always() && matrix.cell == 'linux-x64-gnu'
-        run: rm -rf target/asan
       - name: "Test: Rust"
         id: test-rust
         if: (success() || failure()) && steps.egress-canary.outcome == 'success'
@@ -348,7 +480,7 @@ jobs:
       - name: Scan the job's outputs for secrets before they upload
         id: leaks
         if: always()
-        run: ci/leaks.sh target/junit/ target/release-suite/
+        run: ci/leaks.sh target/junit/
       - name: Upload the JUnit files
         if: always() && steps.leaks.outcome == 'success'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -356,19 +488,220 @@ jobs:
           name: junit-release-dispatch-${{ matrix.cell }}-1
           path: target/junit/
           if-no-files-found: ignore
-      - name: Save the size report keyed by the tested tree
-        if: always() && steps.size.outputs.save == 'true' && steps.size.outcome == 'success' && steps.leaks.outcome == 'success'
+
+  # ADR 0067's AddressSanitizer security job for linux-x64-gnu: runs every
+  # crate that opts into `unsafe` on the nightly of `ci/sanitizer-toolchain.toml`
+  # in parallel with `linux-x64` after `linux-x64-build` produces `test-tools.json`.
+  # Named under `linux-x64-gnu ` so `xtask release-suite verdict` counts it in
+  # that cell. Never caches `target/asan`.
+  linux-x64-asan:
+    name: linux-x64-gnu asan
+    needs: [plan, linux-x64-build]
+    if: contains(fromJSON(needs.plan.outputs.cells), 'linux-x64-gnu')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    env:
+      CELL: linux-x64-gnu
+      TARGET: x86_64-unknown-linux-gnu
+      SHARD: 1/1
+      GOODFETCH_TEST_DNS_NAMESPACE: sudo
+      GOODFETCH_TEST_CONFINEMENT: landlock
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Free the runner's disk
+        run: ci/host/free-disk.sh
+      - name: Read the pinned Chrome for Testing build
+        id: chrome-for-testing
+        run: echo "build=$(jq -r .chrome_for_testing.build crates/goodfetch-collie/src/pins.json)" >>"$GITHUB_OUTPUT"
+      - name: Restore the tests' copy of Chrome for Testing
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/goodfetch/chrome-for-testing
+          key: chrome-for-testing-${{ steps.chrome-for-testing.outputs.build }}-linux64
+      - name: Install the toolchains, tools and runtimes
+        uses: ./.github/actions/host-tools
+        with:
+          target: x86_64-unknown-linux-gnu
+          runtimes: pre-merge
+      - name: Restore the build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-suite-plan
+          save-if: false
+      - name: Download the linux-x64-gnu build handoff
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-x64-gnu-handoff
+          path: target/linux-x64-gnu-handoff
+      - name: Unpack the build handoff from linux-x64-build
+        run: |
+          rm -f target/release-suite/*.inputs.json
+          tar -xf target/linux-x64-gnu-handoff/linux-x64-gnu-handoff.tar
+          rm -rf target/linux-x64-gnu-handoff
+          rm -f target/release-suite/*.inputs.json
+          root=$(pwd -P)
+          for manifest in target/release-suite/test-tools.json target/release-suite/rss-tools.json; do
+            if [[ ! -f "$manifest" ]]; then
+              echo "error: missing $manifest after unpack" >&2
+              exit 1
+            fi
+            tmp="$manifest.tmp"
+            jq --arg root "$root" 'with_entries(.value |= sub("^.*/target/"; $root + "/target/"))' "$manifest" >"$tmp"
+            mv "$tmp" "$manifest"
+            while IFS= read -r exe; do
+              if [[ ! -x "$exe" ]]; then
+                echo "error: missing or non-executable tool from $manifest: $exe" >&2
+                exit 1
+              fi
+            done < <(jq -r '.[]' "$manifest")
+          done
+      - name: Install the sanitizer toolchain
+        run: >-
+          rustup toolchain install
+          "$(sed -n 's/^toolchain = "\(.*\)"$/\1/p' ci/sanitizer-toolchain.toml)"
+          --profile minimal --component rust-src
+      - name: Build the AddressSanitizer tests
+        run: just asan build
+      - name: Set up the OS services the tests use
+        run: ci/os-services.sh setup
+      - name: Deny outbound traffic
+        run: ci/egress/egress.sh deny
+      - name: Refuse the Egress canary
+        id: egress-canary
+        run: ci/egress/egress.sh canary
+      - name: "Test: AddressSanitizer on the crates that opt into unsafe"
+        if: (success() || failure()) && steps.egress-canary.outcome == 'success'
+        env:
+          GOODFETCH_TEST_SUITE: release
+          GOODFETCH_TEST_TOOLS: ${{ github.workspace }}/target/release-suite/test-tools.json
+        run: ci/egress/under-deny.sh ci/asan.sh test
+      - name: Reclaim AddressSanitizer build artifacts
+        if: always()
+        run: rm -rf target/asan
+      - name: Check that the deny refused nothing else
+        if: always()
+        run: ci/egress/egress.sh check
+      - name: Record the job's context beside its JUnit files
+        if: always()
+        shell: bash
+        run: ci/junit-context.sh
+      - name: Summarize the failed tests
+        if: always()
+        run: ci/junit-summary.sh
+      - name: Scan the job's outputs for secrets before they upload
+        id: leaks
+        if: always()
+        run: ci/leaks.sh target/junit/
+      - name: Upload the JUnit files
+        if: always() && steps.leaks.outcome == 'success'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: size-report-${{ steps.size.outputs.tree }}-${{ matrix.target }}
-          path: target/release-suite/size-report-*.json
-          retention-days: 90
+          name: junit-release-dispatch-linux-x64-gnu-asan-1
+          path: target/junit/
+          if-no-files-found: ignore
 
-  # The counted performance gates for linux-x64-gnu (ADR 0071), sharded by
-  # crate across 5 parallel jobs so each shard stays well inside hosted runner
-  # memory and wall-clock caps while `resolve_base_targets` never splits one
-  # crate across shards. Named under `linux-x64-gnu ` so `xtask release-suite
-  # verdict` counts every shard in that cell.
+  # Dedicated 4-shard docs-site Playwright job for linux-x64-gnu (Chromium,
+  # Firefox, and WebKit against a prebuilt docs site), offloading docs-site
+  # tests from every cell's per-Node `typescript` step (#412). Named under
+  # `linux-x64-gnu ` so `xtask release-suite verdict` counts every shard in
+  # that cell.
+  linux-x64-docs-site:
+    name: linux-x64-gnu docs-site ${{ matrix.shard }}/${{ matrix.shards }}
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.cells), 'linux-x64-gnu')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+        shards: [4]
+    env:
+      CELL: linux-x64-gnu
+      TARGET: x86_64-unknown-linux-gnu
+      SHARD: ${{ matrix.shard }}/${{ matrix.shards }}
+      GOODFETCH_FETCH_CLAUDE_CODE: "no"
+      GOODFETCH_FETCH_LOCAL_MODELS: "no"
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+      - name: Free the runner's disk
+        run: ci/host/free-disk.sh
+      - name: Read the pinned Chrome for Testing build
+        id: chrome-for-testing
+        run: echo "build=$(jq -r .chrome_for_testing.build crates/goodfetch-collie/src/pins.json)" >>"$GITHUB_OUTPUT"
+      - name: Restore the tests' copy of Chrome for Testing
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/goodfetch/chrome-for-testing
+          key: chrome-for-testing-${{ steps.chrome-for-testing.outputs.build }}-linux64
+      - name: Install the toolchains, tools and runtimes
+        uses: ./.github/actions/host-tools
+        with:
+          target: x86_64-unknown-linux-gnu
+          runtimes: pre-merge
+      - name: Restore the build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-suite-plan
+          save-if: false
+      - name: Build the docs site
+        run: just docs-site-build
+      - name: Export quarantine exclusions
+        run: |
+          mkdir -p target/release-suite
+          cargo run --quiet --locked --bin xtask -- quarantine exclude >target/release-suite/quarantine.json
+      - name: Set up the OS services the tests use
+        run: ci/os-services.sh setup
+      - name: Deny outbound traffic
+        run: ci/egress/egress.sh deny
+      - name: Refuse the Egress canary
+        id: egress-canary
+        run: ci/egress/egress.sh canary
+      - name: "Test: docs-site"
+        if: (success() || failure()) && steps.egress-canary.outcome == 'success'
+        run: ci/egress/under-deny.sh ci/release/cell.sh docs-site
+      - name: Check that the deny refused nothing else
+        if: always()
+        run: ci/egress/egress.sh check
+      - name: Record the job's context beside its JUnit files
+        if: always()
+        shell: bash
+        run: ci/junit-context.sh
+      - name: Summarize the failed tests
+        if: always()
+        run: ci/junit-summary.sh
+      - name: Scan the job's outputs for secrets before they upload
+        id: leaks
+        if: always()
+        run: ci/leaks.sh target/junit/
+      - name: Upload the JUnit files
+        if: always() && steps.leaks.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: junit-release-dispatch-linux-x64-gnu-docs-site-${{ matrix.shard }}
+          path: target/junit/
+          if-no-files-found: ignore
+
+  # The counted performance gates for linux-x64-gnu (ADR 0071), sharded across
+  # 6 parallel jobs so `goodfetch-foxhound/startup` runs on its own shard
+  # (shard 3) and each shard stays well inside hosted runner memory and
+  # wall-clock caps (`--all-head-targets` preserves ADR 0134 removal checks).
+  # Named under `linux-x64-gnu ` so `xtask release-suite verdict` counts every
+  # shard in that cell.
   linux-x64-perf:
     name: ${{ matrix.cell }} perf ${{ matrix.shard }}/${{ matrix.shards }}
     needs: plan
@@ -384,8 +717,8 @@ jobs:
       fail-fast: false
       matrix:
         cell: [linux-x64-gnu]
-        shard: [1, 2, 3, 4, 5]
-        shards: [5]
+        shard: [1, 2, 3, 4, 5, 6]
+        shards: [6]
     env:
       CELL: ${{ matrix.cell }}
       TARGET: x86_64-unknown-linux-gnu
@@ -417,6 +750,11 @@ jobs:
           shared-key: release-suite-${{ matrix.cell }}-perf-${{ matrix.shard }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
+      - name: Install Valgrind and gungraun's runner
+        run: ci/host/perf-tools.sh
+      - name: Compute perf reference cache host fingerprint key
+        id: perf-ref-key
+        run: ci/release/perf.sh cache-key >>"$GITHUB_OUTPUT"
       # Restored separately and saved via `actions/cache/save` under `if: always()`
       # before `Remove transient perf base and reference artifacts` so reference
       # measurements survive a later benchmark failure without relying on
@@ -426,9 +764,10 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/perf-reference-cache.json
-          key: perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}-${{ hashFiles('ci/perf-reference.toml', 'ci/release/perf.sh') }}
-      - name: Install Valgrind and gungraun's runner
-        run: ci/host/perf-tools.sh
+          key: perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}of${{ matrix.shards }}-${{ hashFiles('ci/perf-reference.toml', 'ci/release/perf.sh') }}-${{ steps.perf-ref-key.outputs.fp }}-${{ needs.plan.outputs.commit }}
+          restore-keys: |
+            perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}of${{ matrix.shards }}-${{ hashFiles('ci/perf-reference.toml', 'ci/release/perf.sh') }}-${{ steps.perf-ref-key.outputs.fp }}-
+            perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}of${{ matrix.shards }}-${{ hashFiles('ci/perf-reference.toml', 'ci/release/perf.sh') }}-
       - name: Build the base's and the commit's benchmarks
         run: ci/release/perf.sh build
       - name: Read the merging pull request's Performance change section
@@ -460,11 +799,11 @@ jobs:
           path: target/junit/
           if-no-files-found: ignore
       - name: Save perf reference measurements
-        if: always() && steps.perf-ref-cache.outputs.cache-hit != 'true' && hashFiles('target/perf-reference-cache.json') != ''
+        if: always() && steps.perf-ref-cache.outputs.cache-hit != 'true' && steps.perf-ref-key.outputs.fp != '' && hashFiles('target/perf-reference-cache.json') != ''
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/perf-reference-cache.json
-          key: perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}-${{ hashFiles('ci/perf-reference.toml', 'ci/release/perf.sh') }}
+          key: perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}of${{ matrix.shards }}-${{ hashFiles('ci/perf-reference.toml', 'ci/release/perf.sh') }}-${{ steps.perf-ref-key.outputs.fp }}-${{ needs.plan.outputs.commit }}
       - name: Remove transient perf base and reference artifacts before rust-cache saves
         if: always()
         run: rm -rf target/perf-base-tree target/perf-base target/perf-reference target/perf/reference
@@ -556,9 +895,133 @@ jobs:
           path: target/junit/
           if-no-files-found: ignore
 
+  # The Linux arm64 build stage: compiles `tests.tar.zst`, `ci-test` tools,
+  # `trybuild` cache, and both Products' `ci` executables, measures sizes, and
+  # hands off the build artifacts to `linux-arm64` so cold builds never eat
+  # into the 300-minute test job (#412).
+  linux-arm64-build:
+    name: ${{ matrix.cell }} build
+    needs: plan
+    if: needs.plan.outputs.linux-arm64 != '[]'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 300
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.linux-arm64) }}
+    env:
+      CELL: ${{ matrix.cell }}
+      TARGET: ${{ matrix.target }}
+      SHARD: 1/1
+      GOODFETCH_FETCH_CLAUDE_CODE: "no"
+      GOODFETCH_FETCH_LOCAL_MODELS: "no"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_CI_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_CI_DEBUG: "0"
+      CARGO_PROFILE_CI_SPLIT_DEBUGINFO: "off"
+      CARGO_PROFILE_CI_TEST_DEBUG: "0"
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+      - name: Free the runner's disk
+        run: ci/host/free-disk.sh
+      - name: Install the toolchains, tools and runtimes
+        uses: ./.github/actions/host-tools
+        with:
+          target: ${{ matrix.target }}
+          runtimes: pre-merge
+      - name: Restore the build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-suite-${{ matrix.cell }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+      - name: Build the tests and both executables once
+        run: ci/release/cell.sh build
+      - name: Measure both Products' sizes
+        id: size
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GOODFETCH_SIZE_MODE: ${{ github.event_name == 'merge_group' && 'increase' || 'estimate' }}
+        run: ci/release/cell.sh size
+      - name: Pack the build handoff for ${{ matrix.cell }}
+        run: |
+          pwd_logical=$(pwd)
+          pwd_physical=$(pwd -P)
+          entries=(
+            target/release-suite/tests.tar.zst
+            target/release-suite/test-tools.json
+            target/release-suite/rss-tools.json
+            target/release-suite/quarantine.json
+          )
+          handoff_bins=()
+          while IFS= read -r abs_path; do
+            [[ -n "$abs_path" ]] || continue
+            rel_path="${abs_path#"$pwd_logical/"}"
+            if [[ "$rel_path" == "$abs_path" ]]; then
+              rel_path="${abs_path#"$pwd_physical/"}"
+            fi
+            if [[ "$rel_path" == "$abs_path" ]]; then
+              echo "error: manifest path $abs_path is outside workspace $pwd_physical" >&2
+              exit 1
+            fi
+            if [[ ! -f "$rel_path" ]]; then
+              echo "error: manifest executable missing: $rel_path" >&2
+              exit 1
+            fi
+            handoff_bins+=("$rel_path")
+          done < <(
+            jq -r '.[]' target/release-suite/test-tools.json target/release-suite/rss-tools.json \
+              | sort -u
+          )
+          for bin_path in "target/$TARGET/ci-test/"*; do
+            [[ -f "$bin_path" && ! -L "$bin_path" && -x "$bin_path" ]] || continue
+            handoff_bins+=("$bin_path")
+          done
+          packed_bins=0
+          while IFS= read -r rel_path; do
+            [[ -n "$rel_path" ]] || continue
+            entries+=("$rel_path")
+            packed_bins=$((packed_bins + 1))
+          done < <(printf '%s\n' "${handoff_bins[@]}" | LC_ALL=C sort -u)
+          echo "Packing $packed_bins unique binary artifact(s) into $CELL handoff"
+          if [[ -d target/tests/trybuild ]]; then
+            rm -rf target/tests/trybuild/target/debug/incremental
+            entries+=(target/tests/trybuild)
+          fi
+          tar -cf "target/release-suite/${CELL}-handoff.tar" "${entries[@]}"
+          ls -lh "target/release-suite/${CELL}-handoff.tar"
+      - name: Scan the job's outputs for secrets before they upload
+        id: leaks
+        if: always()
+        run: ci/leaks.sh target/release-suite/
+      - name: Upload the ${{ matrix.cell }} build handoff
+        if: success() && steps.leaks.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ matrix.cell }}-handoff
+          path: target/release-suite/${{ matrix.cell }}-handoff.tar
+          retention-days: 1
+          compression-level: 0
+      - name: Save the size report keyed by the tested tree
+        if: always() && steps.size.outputs.save == 'true' && steps.size.outcome == 'success' && steps.leaks.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: size-report-${{ steps.size.outputs.tree }}-${{ matrix.target }}
+          path: target/release-suite/size-report-*.json
+          retention-days: 90
+      - name: Remove transient release-suite outputs before rust-cache saves
+        if: always()
+        run: rm -rf target/release-suite
+
   linux-arm64:
     name: ${{ matrix.cell }}
-    needs: plan
+    needs: [plan, linux-arm64-build]
     if: needs.plan.outputs.linux-arm64 != '[]'
     runs-on: ubuntu-24.04-arm
     # The hard cap that stops a hang (ADR 0061, amended 2026-10-23): hosted
@@ -582,25 +1045,22 @@ jobs:
       # The image's kernel (6.14) has Landlock ABI 6, which confines a
       # Plugin alone (issue 813); declared, a fallback fails.
       GOODFETCH_TEST_CONFINEMENT: landlock
-      # Omit debuginfo for `dev` (`xtask` and `target/tests/trybuild`) and
-      # `ci-test` binaries to avoid ~12-18 GiB trybuild debuginfo and shrink
-      # `tests.tar.zst` / `/tmp/nextest-archive-*`; keep ASan's `test` profile
-      # at line-tables-only for symbolized stack traces.
+      # Keep Cargo profile env identical to `linux-arm64-build` so
+      # `Swatinem/rust-cache` restores the exact warm key for `cargo test --doc`.
       CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_CI_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_CI_DEBUG: "0"
+      CARGO_PROFILE_CI_SPLIT_DEBUGINFO: "off"
       CARGO_PROFILE_CI_TEST_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - name: Check out the commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.plan.outputs.commit }}
           persist-credentials: false
-          # `xtask perf`'s base is the commit's first parent, and its
-          # reference build the older commit or release tag
-          # ci/perf-reference.toml pins: the whole history, with its tags.
           fetch-depth: 0
       # The runner's disk holds toolchains the suite never uses, and the
-      # cell's builds need the room (ci/host/free-disk.sh).
+      # cell's tests need the room (ci/host/free-disk.sh).
       - name: Free the runner's disk
         run: ci/host/free-disk.sh
       - name: Install the toolchains, tools and runtimes
@@ -612,16 +1072,38 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: release-suite-${{ matrix.cell }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
-      - name: Build the tests and both executables once
-        run: ci/release/cell.sh build
-      - name: Measure both Products' sizes
-        id: size
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GOODFETCH_SIZE_MODE: ${{ github.event_name == 'merge_group' && 'increase' || 'estimate' }}
-        run: ci/release/cell.sh size
+          save-if: false
+      - name: Download the ${{ matrix.cell }} build handoff
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ matrix.cell }}-handoff
+          path: target/${{ matrix.cell }}-handoff
+      - name: Unpack the build handoff from linux-arm64-build
+        run: |
+          rm -f target/release-suite/*.inputs.json
+          tar -xf "target/${CELL}-handoff/${CELL}-handoff.tar"
+          rm -rf "target/${CELL}-handoff"
+          rm -f target/release-suite/*.inputs.json
+          if [[ ! -x "target/$TARGET/ci-test/xtask" ]]; then
+            echo "error: missing or non-executable target/$TARGET/ci-test/xtask after unpack" >&2
+            exit 1
+          fi
+          root=$(pwd -P)
+          for manifest in target/release-suite/test-tools.json target/release-suite/rss-tools.json; do
+            if [[ ! -f "$manifest" ]]; then
+              echo "error: missing $manifest after unpack" >&2
+              exit 1
+            fi
+            tmp="$manifest.tmp"
+            jq --arg root "$root" 'with_entries(.value |= sub("^.*/target/"; $root + "/target/"))' "$manifest" >"$tmp"
+            mv "$tmp" "$manifest"
+            while IFS= read -r exe; do
+              if [[ ! -x "$exe" ]]; then
+                echo "error: missing or non-executable tool from $manifest: $exe" >&2
+                exit 1
+              fi
+            done < <(jq -r '.[]' "$manifest")
+          done
       - name: Set up the OS services the tests use
         run: ci/os-services.sh setup
       # Issue #2556: install the distribution's Chromium on linux-arm64-gnu
@@ -674,7 +1156,7 @@ jobs:
       - name: Scan the job's outputs for secrets before they upload
         id: leaks
         if: always()
-        run: ci/leaks.sh target/junit/ target/release-suite/
+        run: ci/leaks.sh target/junit/
       - name: Upload the JUnit files
         if: always() && steps.leaks.outcome == 'success'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -682,16 +1164,9 @@ jobs:
           name: junit-release-dispatch-${{ matrix.cell }}-1
           path: target/junit/
           if-no-files-found: ignore
-      - name: Save the size report keyed by the tested tree
-        if: always() && steps.size.outputs.save == 'true' && steps.size.outcome == 'success' && steps.leaks.outcome == 'success'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: size-report-${{ steps.size.outputs.tree }}-${{ matrix.target }}
-          path: target/release-suite/size-report-*.json
-          retention-days: 90
 
-  # The counted performance gates for linux-arm64-gnu (ADR 0071), sharded by
-  # crate across 5 parallel jobs beside the linux-arm64 cell.
+  # The counted performance gates for linux-arm64-gnu (ADR 0071), sharded
+  # across 6 parallel jobs beside the linux-arm64 cell.
   linux-arm64-perf:
     name: ${{ matrix.cell }} perf ${{ matrix.shard }}/${{ matrix.shards }}
     needs: plan
@@ -707,8 +1182,8 @@ jobs:
       fail-fast: false
       matrix:
         cell: [linux-arm64-gnu]
-        shard: [1, 2, 3, 4, 5]
-        shards: [5]
+        shard: [1, 2, 3, 4, 5, 6]
+        shards: [6]
     env:
       CELL: ${{ matrix.cell }}
       TARGET: aarch64-unknown-linux-gnu
@@ -740,6 +1215,11 @@ jobs:
           shared-key: release-suite-${{ matrix.cell }}-perf-${{ matrix.shard }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
+      - name: Install Valgrind and gungraun's runner
+        run: ci/host/perf-tools.sh
+      - name: Compute perf reference cache host fingerprint key
+        id: perf-ref-key
+        run: ci/release/perf.sh cache-key >>"$GITHUB_OUTPUT"
       # Restored separately and saved via `actions/cache/save` under `if: always()`
       # before `Remove transient perf base and reference artifacts` so reference
       # measurements survive a later benchmark failure without relying on
@@ -749,9 +1229,10 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/perf-reference-cache.json
-          key: perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}-${{ hashFiles('ci/perf-reference.toml', 'ci/release/perf.sh') }}
-      - name: Install Valgrind and gungraun's runner
-        run: ci/host/perf-tools.sh
+          key: perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}of${{ matrix.shards }}-${{ hashFiles('ci/perf-reference.toml', 'ci/release/perf.sh') }}-${{ steps.perf-ref-key.outputs.fp }}-${{ needs.plan.outputs.commit }}
+          restore-keys: |
+            perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}of${{ matrix.shards }}-${{ hashFiles('ci/perf-reference.toml', 'ci/release/perf.sh') }}-${{ steps.perf-ref-key.outputs.fp }}-
+            perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}of${{ matrix.shards }}-${{ hashFiles('ci/perf-reference.toml', 'ci/release/perf.sh') }}-
       - name: Build the base's and the commit's benchmarks
         run: ci/release/perf.sh build
       - name: Read the merging pull request's Performance change section
@@ -783,11 +1264,11 @@ jobs:
           path: target/junit/
           if-no-files-found: ignore
       - name: Save perf reference measurements
-        if: always() && steps.perf-ref-cache.outputs.cache-hit != 'true' && hashFiles('target/perf-reference-cache.json') != ''
+        if: always() && steps.perf-ref-cache.outputs.cache-hit != 'true' && steps.perf-ref-key.outputs.fp != '' && hashFiles('target/perf-reference-cache.json') != ''
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/perf-reference-cache.json
-          key: perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}-${{ hashFiles('ci/perf-reference.toml', 'ci/release/perf.sh') }}
+          key: perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}of${{ matrix.shards }}-${{ hashFiles('ci/perf-reference.toml', 'ci/release/perf.sh') }}-${{ steps.perf-ref-key.outputs.fp }}-${{ needs.plan.outputs.commit }}
       - name: Remove transient perf base and reference artifacts before rust-cache saves
         if: always()
         run: rm -rf target/perf-base-tree target/perf-base target/perf-reference target/perf/reference
@@ -2301,10 +2782,14 @@ jobs:
     needs:
       [
         plan,
+        linux-x64-build,
         linux-x64,
+        linux-x64-asan,
+        linux-x64-docs-site,
         linux-x64-perf,
         skew,
         deploy-smoke,
+        linux-arm64-build,
         linux-arm64,
         linux-arm64-perf,
         windows-x64-build,
@@ -2357,10 +2842,14 @@ jobs:
     needs:
       [
         plan,
+        linux-x64-build,
         linux-x64,
+        linux-x64-asan,
+        linux-x64-docs-site,
         linux-x64-perf,
         skew,
         deploy-smoke,
+        linux-arm64-build,
         linux-arm64,
         linux-arm64-perf,
         windows-x64-build,

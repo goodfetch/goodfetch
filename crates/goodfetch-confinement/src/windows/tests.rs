@@ -8,7 +8,10 @@ use super::broker::{
     AllowedDestination, BrokerProtocolError, FilterAction, compile_rules, format_filter_tag,
     is_link_local_or_metadata, needs_loopback_exemption, parse_filter_tag, pipe_sddl_for_user_sid,
 };
-use super::probe::{Fault, Report};
+use super::probe::{
+    Fault, HOST_BLOCKED_SIGNAL, HostSignal, Report, WSAETIMEDOUT, classify_host_signal,
+    finalize_inbound_probe, format_ready_line, parse_ready_line,
+};
 use super::{
     ConfineError, FilterBrokerGrant, JOB_MSG_ACTIVE_PROCESS_LIMIT, JOB_MSG_ACTIVE_PROCESS_ZERO,
     JOB_MSG_END_OF_JOB_TIME, JOB_MSG_END_OF_PROCESS_TIME, JOB_MSG_JOB_MEMORY_LIMIT,
@@ -541,4 +544,110 @@ fn win32_error_does_not_map_host_resource_exhaustion_to_eacces(#[case] code: i32
     assert_ne!(report, Report::Outcome(Outcome::Errno(Errno::Eacces)));
     assert_eq!(report, Report::Fault(Fault::ErrorOutOfRange));
     assert_eq!(Report::of_status(report.status()), Some(report));
+}
+
+/// `WSAETIMEDOUT` (`10060`) stays out-of-range in generic `Report::win32_error`
+/// so non-network probes never treat arbitrary timeouts as access-denied, while
+/// `Report::outbound_connect_error` classifies both immediate `WSAEACCES`
+/// (`10013`) and WFP silent-drop timeouts (`WSAETIMEDOUT` / `ErrorKind::TimedOut`)
+/// as `Errno::Eacces` and fails closed on `WSAECONNREFUSED` (`10061`) or host
+/// resource-exhaustion errors (ADR 0067).
+#[test]
+fn outbound_connect_error_classifies_wfp_blocks_and_rejects_refused_or_exhaustion() {
+    use std::io::{self, ErrorKind};
+
+    // Generic `win32_error` must keep `WSAETIMEDOUT` strict.
+    assert_eq!(
+        Report::win32_error(WSAETIMEDOUT),
+        Report::Fault(Fault::ErrorOutOfRange)
+    );
+
+    // Synchronous WFP / AppContainer block (`WSAEACCES = 10013`).
+    let wsaeacces = io::Error::from_raw_os_error(10013);
+    assert_eq!(
+        Report::outbound_connect_error(&wsaeacces),
+        Report::Outcome(Outcome::Errno(Errno::Eacces))
+    );
+
+    // Silent WFP SYN drop completing the OS retransmission window (`WSAETIMEDOUT = 10060`).
+    let wsaetimedout = io::Error::from_raw_os_error(WSAETIMEDOUT);
+    assert_eq!(
+        Report::outbound_connect_error(&wsaetimedout),
+        Report::Outcome(Outcome::Errno(Errno::Eacces))
+    );
+
+    // `TcpStream::connect_timeout` hitting its bounded deadline on silent WFP SYN drop.
+    let select_timeout = io::Error::new(ErrorKind::TimedOut, "connection timed out");
+    assert_eq!(
+        Report::outbound_connect_error(&select_timeout),
+        Report::Outcome(Outcome::Errno(Errno::Eacces))
+    );
+
+    // Closed listener (`WSAECONNREFUSED = 10061`), host exhaustion (`WSAENOBUFS = 10055`,
+    // `ERROR_NO_SYSTEM_RESOURCES = 1450`), and unrelated synthetic errors MUST fail closed.
+    for code in [10061, 10055, 10024, 1450] {
+        let err = io::Error::from_raw_os_error(code);
+        assert_eq!(
+            Report::outbound_connect_error(&err),
+            Report::Fault(Fault::ErrorOutOfRange),
+            "code {code} must not map to EACCES"
+        );
+    }
+    let synthetic_other = io::Error::other("unexpected");
+    assert_eq!(
+        Report::outbound_connect_error(&synthetic_other),
+        Report::Fault(Fault::ErrorOutOfRange)
+    );
+}
+
+#[test]
+fn inbound_handshake_ready_line_and_signal_state_machine_fail_closed() {
+    use std::io;
+
+    let line = format_ready_line(54_321);
+    assert_eq!(parse_ready_line(&line), Some(54_321));
+    assert_eq!(
+        parse_ready_line(&format!("{}\r\n", line.trim_end())),
+        Some(54_321)
+    );
+    assert_eq!(parse_ready_line("GOODFETCH_PROBE_READY 0\n"), None);
+    assert_eq!(parse_ready_line("GOODFETCH_PROBE_READY abc\n"), None);
+    assert_eq!(parse_ready_line("READY 54321\n"), None);
+    assert_eq!(parse_ready_line(""), None);
+
+    assert_eq!(
+        classify_host_signal(Some(HOST_BLOCKED_SIGNAL)),
+        HostSignal::HostBlocked
+    );
+    assert_eq!(classify_host_signal(None), HostSignal::ClosedOrInvalid);
+    assert_eq!(
+        classify_host_signal(Some(b'X')),
+        HostSignal::ClosedOrInvalid
+    );
+
+    // Any accepted inbound connection/datagram reports `Outcome::Ok` regardless of signal.
+    assert_eq!(
+        finalize_inbound_probe(Some(Ok(())), HostSignal::HostBlocked),
+        Report::Outcome(Outcome::Ok)
+    );
+    // An OS error from `accept`/`recv_from` delegates to `win32_error`.
+    let denied = io::Error::from_raw_os_error(10013);
+    assert_eq!(
+        finalize_inbound_probe(Some(Err(&denied)), HostSignal::Pending),
+        Report::Outcome(Outcome::Errno(Errno::Eacces))
+    );
+    // Only an explicit host-blocked signal with zero accepted traffic yields `Eacces`.
+    assert_eq!(
+        finalize_inbound_probe(None, HostSignal::HostBlocked),
+        Report::Outcome(Outcome::Errno(Errno::Eacces))
+    );
+    // Missing/EOF handshake or safety deadline fails closed — never fakes `Eacces`.
+    assert_eq!(
+        finalize_inbound_probe(None, HostSignal::ClosedOrInvalid),
+        Report::Fault(Fault::Request)
+    );
+    assert_eq!(
+        finalize_inbound_probe(None, HostSignal::Pending),
+        Report::Fault(Fault::ErrorOutOfRange)
+    );
 }

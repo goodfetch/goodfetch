@@ -10,9 +10,11 @@
 //! ## Network levels on Windows
 //!
 //! - [`NetworkLevel::None`]: an `AppContainer` with zero network capabilities,
-//!   so Windows' default outbound rule blocks all sockets (`WSAEACCES`), and
-//!   minimal NTFS ACL grants on the policy's read, write and executable paths
-//!   alone.
+//!   so Windows Firewall / WFP blocks outbound connections at
+//!   `FWPM_LAYER_ALE_AUTH_CONNECT_V4/V6` (synchronous `WSAEACCES` or silent
+//!   `SYN` drop) and inbound TCP/UDP delivery at
+//!   `FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4/V6`, alongside minimal NTFS ACL grants
+//!   on the policy's read, write and executable paths alone.
 //! - [`NetworkLevel::ProxyTcp`] and [`NetworkLevel::Direct`]: require the
 //!   Windows filter broker (`goodfetch-filter-broker`, issue 879) to install
 //!   persistent Windows Filtering Platform filters scoped to the instance's
@@ -114,9 +116,12 @@ pub enum WindowsOperation {
     NetworkOutboundPrivate,
     /// Outgoing IPv4 TCP connection (`connect`).
     NetworkOutboundIp,
-    /// Incoming TCP connection acceptance / listening socket (`listen`).
+    /// Incoming TCP connection acceptance on a bound listening socket
+    /// (`FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4` / `listen` + `accept`).
     NetworkInbound,
-    /// Binding a TCP listening socket (`bind`).
+    /// Bound UDP socket receiving incoming datagrams from outside the
+    /// `AppContainer` (ADR 0033: no bound UDP socket waits for incoming
+    /// datagrams; enforced at `FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4` / `bind`).
     NetworkBind,
     /// Attempting to reach the interactive `"WinSta0"` window station /
     /// `"Default"` desktop from the alternate window station + alternate

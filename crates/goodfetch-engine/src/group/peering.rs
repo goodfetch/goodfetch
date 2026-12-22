@@ -87,11 +87,6 @@ use self::wire::{Lines, too_large, write};
 /// The most peer links open at once; the listener closes one past them.
 const OPEN_AT_MOST: usize = 64;
 
-/// Maximum time a peer listener holds a refused TLS link open in half-closed
-/// state while draining unread client bytes so the peer receives the fatal TLS
-/// alert instead of a TCP RST (`WSAECONNRESET` on Windows).
-const REFUSAL_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
-
 /// Maximum unread bytes drained from a refused TLS link before closing it.
 const REFUSAL_DRAIN_LIMIT: usize = 32 * 1024;
 
@@ -1296,7 +1291,8 @@ impl Peering {
                 if let Some(reason) = handshake_refusal(&error) {
                     self.record_refusal(reason).await;
                 }
-                close_after_handshake_failure(stream, self.clock).await;
+                close_after_handshake_failure(stream, self.clock, self.waits().connection_linger)
+                    .await;
                 return;
             }
         };
@@ -1916,6 +1912,7 @@ fn peer_tls_refusal(inner: &rustls::Error) -> Option<RefusalReason> {
 async fn close_after_handshake_failure(
     mut stream: impl AsyncRead + AsyncWrite + Unpin,
     clock: Clock,
+    linger_for: Duration,
 ) {
     let _ = stream.flush().await;
     let _ = stream.shutdown().await;
@@ -1932,7 +1929,7 @@ async fn close_after_handshake_failure(
     };
     tokio::select! {
         () = drain => {}
-        () = clock.sleep(REFUSAL_DRAIN_TIMEOUT) => {}
+        () = clock.sleep(linger_for) => {}
     }
 }
 

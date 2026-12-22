@@ -389,9 +389,7 @@ fn revoked_peer_writing_immediately_still_receives_certificate_revoked_alert() {
 fn close_after_handshake_failure_half_closes_and_bounds_drain() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-    use super::{
-        REFUSAL_DRAIN_LIMIT, REFUSAL_DRAIN_TIMEOUT, close_after_handshake_failure, loopback,
-    };
+    use super::{REFUSAL_DRAIN_LIMIT, close_after_handshake_failure, loopback};
 
     let runtime = goodfetch_runtime::current_thread()
         .enable_all()
@@ -400,11 +398,12 @@ fn close_after_handshake_failure_half_closes_and_bounds_drain() {
         .unwrap();
     runtime.block_on(async {
         let clock = crate::clock::Clock::paused(loopback::now());
+        let linger_for = crate::waits::Waits::catalog_defaults().connection_linger;
 
         // Cooperative peer: receives FIN (EOF) and closes its write half after
         // sending unread request bytes; server drains and returns immediately.
         let (server, mut client) = tokio::io::duplex(4096);
-        let server_task = tokio::spawn(close_after_handshake_failure(server, clock));
+        let server_task = tokio::spawn(close_after_handshake_failure(server, clock, linger_for));
         client.write_all(&[b'a'; 128]).await.unwrap();
         client.shutdown().await.unwrap();
         let mut eof_buf = [0u8; 16];
@@ -417,17 +416,17 @@ fn close_after_handshake_failure_half_closes_and_bounds_drain() {
             .write_all(&vec![b'b'; REFUSAL_DRAIN_LIMIT + 1024])
             .await
             .unwrap();
-        close_after_handshake_failure(server, clock).await;
+        close_after_handshake_failure(server, clock, linger_for).await;
         let mut eof_buf = [0u8; 16];
         assert_eq!(client.read(&mut eof_buf).await.unwrap(), 0);
 
-        // Stalled peer: server emits FIN immediately and exits at the drain timeout.
+        // Stalled peer: server emits FIN immediately and exits at the linger timeout.
         let (server, mut client) = tokio::io::duplex(1024);
         let before = clock.now();
-        let server_task = tokio::spawn(close_after_handshake_failure(server, clock));
+        let server_task = tokio::spawn(close_after_handshake_failure(server, clock, linger_for));
         let mut eof_buf = [0u8; 16];
         assert_eq!(client.read(&mut eof_buf).await.unwrap(), 0);
         server_task.await.unwrap();
-        assert!(clock.now().duration_since(before) >= REFUSAL_DRAIN_TIMEOUT);
+        assert!(clock.now().duration_since(before) >= linger_for);
     });
 }

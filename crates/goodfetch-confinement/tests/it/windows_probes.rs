@@ -20,14 +20,14 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::{BufRead as _, BufReader, ErrorKind, Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::time::Duration;
 
 use goodfetch_confinement::launch::{LAUNCH_VARIABLE, Launch, SHIM_COMMAND};
 use goodfetch_confinement::policy::{Instance, Policy};
 use goodfetch_confinement::probes::{Access, Layout};
 use goodfetch_confinement::windows::probe::{
-    HOST_BLOCKED_SIGNAL, Probe, Report, Request, parse_ready_line,
+    HOST_BLOCKED_SIGNAL, Probe, Report, Request, is_inbound_connect_blocked, parse_ready_line,
 };
 use goodfetch_confinement::windows::{
     Mechanism, WindowsOperation, WindowsProbeTable, committed_probes,
@@ -120,8 +120,16 @@ impl Fixture {
         loop {
             match self.other_listener.accept() {
                 Ok(_) => accepted += 1,
-                Err(error) if error.kind() == ErrorKind::WouldBlock => return accepted,
-                Err(error) => panic!("other_listener.accept() failed unexpectedly: {error}"),
+                Err(error) => match error.kind() {
+                    // On Winsock, a peer that completes the TCP handshake and
+                    // closes before `accept()` dequeues it can surface as
+                    // `WSAECONNRESET` / `WSAECONNABORTED`; count it as a
+                    // completed connection and continue draining.
+                    ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted => accepted += 1,
+                    ErrorKind::Interrupted => {}
+                    ErrorKind::WouldBlock => return accepted,
+                    _ => panic!("other_listener.accept() failed unexpectedly: {error}"),
+                },
             }
         }
     }
@@ -218,24 +226,52 @@ fn finish_spawned_probe(
     decode_status_and_stderr(status, &stderr_bytes, note)
 }
 
-fn run_host_tcp_inbound_probe(cmd: Command) -> ProbeRun {
+struct ReadyProbe {
+    child: Child,
+    stderr_reader: std::thread::JoinHandle<Vec<u8>>,
+    stdin: ChildStdin,
+    _stdout: BufReader<ChildStdout>,
+    port: u16,
+}
+
+fn spawn_ready_probe(cmd: Command) -> Result<ReadyProbe, ProbeRun> {
     let (mut child, stderr_reader) = spawn_with_stderr_drain(cmd);
-    let mut stdin = child.stdin.take().unwrap();
+    let stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
     let read_len = reader.read_line(&mut line).unwrap();
     if read_len == 0 {
         drop(stdin);
-        return finish_spawned_probe(child, stderr_reader, None);
+        return Err(finish_spawned_probe(child, stderr_reader, None));
     }
     let Some(port) = parse_ready_line(&line) else {
         drop(stdin);
-        return finish_spawned_probe(
+        return Err(finish_spawned_probe(
             child,
             stderr_reader,
             Some(format!("unexpected probe stdout: {:?}", line.trim())),
-        );
+        ));
+    };
+    Ok(ReadyProbe {
+        child,
+        stderr_reader,
+        stdin,
+        _stdout: reader,
+        port,
+    })
+}
+
+fn run_host_tcp_inbound_probe(cmd: Command) -> ProbeRun {
+    let ReadyProbe {
+        child,
+        stderr_reader,
+        mut stdin,
+        _stdout,
+        port,
+    } = match spawn_ready_probe(cmd) {
+        Ok(ready) => ready,
+        Err(run) => return run,
     };
     let target = SocketAddr::from(([127, 0, 0, 1], port));
     match TcpStream::connect_timeout(&target, HOST_INBOUND_CONNECT_TIMEOUT) {
@@ -250,7 +286,7 @@ fn run_host_tcp_inbound_probe(cmd: Command) -> ProbeRun {
             drop(stdin);
             run
         }
-        Err(error) => {
+        Err(error) if is_inbound_connect_blocked(&error) => {
             let _ = stdin.write_all(&[HOST_BLOCKED_SIGNAL]);
             let _ = stdin.flush();
             drop(stdin);
@@ -264,27 +300,31 @@ fn run_host_tcp_inbound_probe(cmd: Command) -> ProbeRun {
                 )),
             )
         }
+        Err(error) => {
+            drop(stdin);
+            finish_spawned_probe(
+                child,
+                stderr_reader,
+                Some(format!(
+                    "tcp connect failed unexpectedly (raw_os_error={:?}, kind={:?}): {error}",
+                    error.raw_os_error(),
+                    error.kind(),
+                )),
+            )
+        }
     }
 }
 
 fn run_host_udp_bind_probe(cmd: Command) -> ProbeRun {
-    let (mut child, stderr_reader) = spawn_with_stderr_drain(cmd);
-    let mut stdin = child.stdin.take().unwrap();
-    let stdout = child.stdout.take().unwrap();
-    let mut reader = BufReader::new(stdout);
-    let mut line = String::new();
-    let read_len = reader.read_line(&mut line).unwrap();
-    if read_len == 0 {
-        drop(stdin);
-        return finish_spawned_probe(child, stderr_reader, None);
-    }
-    let Some(port) = parse_ready_line(&line) else {
-        drop(stdin);
-        return finish_spawned_probe(
-            child,
-            stderr_reader,
-            Some(format!("unexpected probe stdout: {:?}", line.trim())),
-        );
+    let ReadyProbe {
+        mut child,
+        stderr_reader,
+        mut stdin,
+        _stdout,
+        port,
+    } = match spawn_ready_probe(cmd) {
+        Ok(ready) => ready,
+        Err(run) => return run,
     };
     let sender = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
     let target = SocketAddr::from(([127, 0, 0, 1], port));

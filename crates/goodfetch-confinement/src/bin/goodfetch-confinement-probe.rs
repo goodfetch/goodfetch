@@ -440,11 +440,11 @@ mod macos;
 )]
 #[expect(
     clippy::disallowed_types,
-    reason = "standalone probe executable tests real OS TCP bind/connect enforcement inside confinement"
+    reason = "standalone probe executable tests real OS TCP/UDP bind/connect enforcement and coordinates stdin host signals via AtomicU8 inside confinement"
 )]
 #[expect(
     clippy::disallowed_methods,
-    reason = "standalone probe executable performs direct synchronous file, process and sleep syscalls inside confinement"
+    reason = "standalone probe executable performs direct synchronous file, process, stdio, thread::spawn and sleep syscalls inside confinement"
 )]
 mod windows {
     use std::ffi::OsStr;
@@ -479,8 +479,6 @@ mod windows {
     const WINSTA_READATTRIBUTES: u32 = 0x0002;
     const OUTBOUND_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
     const INBOUND_SAFETY_DEADLINE: Duration = Duration::from_secs(10);
-    const SIGNAL_PENDING: u8 = 0;
-    const SIGNAL_CLOSED: u8 = 1;
 
     pub(super) fn run() -> u8 {
         report().status()
@@ -631,15 +629,15 @@ mod windows {
     }
 
     fn spawn_host_signal_reader() -> Arc<AtomicU8> {
-        let signal = Arc::new(AtomicU8::new(SIGNAL_PENDING));
+        let signal = Arc::new(AtomicU8::new(HostSignal::Pending.to_u8()));
         let signal_thread = Arc::clone(&signal);
         let _reader = std::thread::spawn(move || {
             let mut byte = [0_u8; 1];
             let observed = match std::io::stdin().read(&mut byte) {
-                Ok(1) => byte[0],
-                _ => SIGNAL_CLOSED,
+                Ok(1) => classify_host_signal(Some(byte[0])),
+                _ => classify_host_signal(None),
             };
-            signal_thread.store(observed, Ordering::Release);
+            signal_thread.store(observed.to_u8(), Ordering::Release);
         });
         signal
     }
@@ -660,9 +658,9 @@ mod windows {
                     break;
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    let raw = signal.load(Ordering::Acquire);
-                    if raw != SIGNAL_PENDING {
-                        final_signal = classify_host_signal((raw != SIGNAL_CLOSED).then_some(raw));
+                    let current = HostSignal::from_u8(signal.load(Ordering::Acquire));
+                    if current != HostSignal::Pending {
+                        final_signal = current;
                         match try_receive() {
                             Ok(()) => received = Some(Ok(())),
                             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
@@ -726,11 +724,7 @@ mod windows {
             return io_report(&error);
         }
         let mut buf = [0_u8; 64];
-        poll_inbound_until_host_signal(|| match socket.recv_from(&mut buf) {
-            Ok((len, _)) if len > 0 => Ok(()),
-            Ok(_) => Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
-            Err(error) => Err(error),
-        })
+        poll_inbound_until_host_signal(|| socket.recv_from(&mut buf).map(|_| ()))
     }
 
     fn probe_desktop_escape() -> Report {

@@ -1,7 +1,9 @@
 //! What `goodfetch-confinement-probe` is asked and answers on Windows
 //! (ADR 0067, issue 873): mirrors `linux::probe` and `macos::probe`'s
 //! status-code protocol so a runner reads the exact outcome, mechanism
-//! (`Mechanism::AppContainer`), or fault from the exit status alone.
+//! (`Mechanism::AppContainer`), or fault from the exit status (with
+//! `network.inbound` and `network.bind` coordinating readiness and host-block
+//! confirmation over stdout/stdin before exiting with their status report).
 
 use std::path::PathBuf;
 
@@ -93,13 +95,13 @@ const WSAEOPNOTSUPP: i32 = 10045;
 /// `WinSock` `WSAETIMEDOUT` (`10060`): returned by `tcpip.sys` when Windows
 /// Firewall / `AppContainer` WFP silently drops outbound TCP `SYN` packets at
 /// `FWPM_LAYER_ALE_AUTH_CONNECT_V4` for the full retransmission window.
-pub const WSAETIMEDOUT: i32 = 10060;
+const WSAETIMEDOUT: i32 = 10060;
 
 /// Prefix written on stdout by `goodfetch-confinement-probe` when a Windows
 /// `network.inbound` (TCP) or `network.bind` (UDP) probe has bound its local
 /// port and is ready for the unconfined host peer to exercise Windows
 /// `FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4`.
-pub const READY_PREFIX: &str = "GOODFETCH_PROBE_READY ";
+const READY_PREFIX: &str = "GOODFETCH_PROBE_READY ";
 
 /// Single byte written to the probe's stdin ONLY after the unconfined host
 /// peer attempted its TCP connect or UDP datagram sends and confirmed no
@@ -118,6 +120,50 @@ pub enum HostSignal {
     /// Stdin reached EOF or received an unexpected byte without a valid host
     /// handshake; probes fail closed with [`Fault::Request`].
     ClosedOrInvalid,
+}
+
+impl HostSignal {
+    /// Encodes this signal into a disjoint `u8` discriminant for atomic handoff
+    /// between the probe's stdin reader thread and its poll loop so no raw
+    /// stdin byte (including `0x00`) can collide with [`Self::Pending`].
+    #[must_use]
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::Pending => 0,
+            Self::HostBlocked => 1,
+            Self::ClosedOrInvalid => 2,
+        }
+    }
+
+    /// Decodes a state produced by [`Self::to_u8`], failing closed to
+    /// [`Self::ClosedOrInvalid`] on any unrecognized value.
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Self {
+        match raw {
+            0 => Self::Pending,
+            1 => Self::HostBlocked,
+            _ => Self::ClosedOrInvalid,
+        }
+    }
+}
+
+/// Returns `true` only when a host-side TCP `connect_timeout` error against a
+/// live confined listener indicates a genuine Windows Firewall / `AppContainer`
+/// WFP block (`WSAEACCES` `10013`, `WSAETIMEDOUT` `10060`, or `connect_timeout`'s
+/// bounded `ErrorKind::TimedOut` with `raw_os_error == None`).
+///
+/// Closed ports (`WSAECONNREFUSED` `10061`), host resource exhaustion
+/// (`WSAENOBUFS` `10055`, `WSAEMFILE` `10024`, `ERROR_NO_SYSTEM_RESOURCES`
+/// `1450`), ephemeral-port/address errors (`WSAEADDRINUSE` `10048`,
+/// `WSAEADDRNOTAVAIL` `10049`), and all other errors return `false` so the
+/// probe fails closed (ADR 0067).
+#[must_use]
+pub fn is_inbound_connect_blocked(error: &std::io::Error) -> bool {
+    match error.raw_os_error() {
+        Some(WSAEACCES | WSAETIMEDOUT) => true,
+        None => error.kind() == std::io::ErrorKind::TimedOut,
+        Some(_) => false,
+    }
 }
 
 /// Formats the stdout readiness line announcing a bound local port to the

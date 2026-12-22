@@ -6,7 +6,6 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createServer, type IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
-import { pathToFileURL } from "node:url";
 import { playScript, test } from "@goodfetch/test-support";
 import { Collie } from "@goodfetch/collie";
 import { connectOver as connectOverCollie } from "@goodfetch/collie/testing";
@@ -482,10 +481,8 @@ describe("Foxhound on edge runtimes", { tags: ["story:13-43"] }, () => {
   test("honors held non-edge isolation on Foxhound.connect({ env: {} }) while direct refuseHandlersOnEdge detects process.env.VERCEL=1", async () => {
     const server = await startHelloWebSocket();
     try {
-      const foxhoundUrl = pathToFileURL(new URL("./index.ts", import.meta.url).pathname).href;
-      const runtimeUrl = pathToFileURL(
-        new URL("../../collie-client/src/runtime.ts", import.meta.url).pathname,
-      ).href;
+      const foxhoundUrl = new URL("./index.ts", import.meta.url).href;
+      const runtimeUrl = new URL("../../collie-client/src/runtime.ts", import.meta.url).href;
       const script = `
         globalThis.Deno = { env: { get: (k) => (k === "DENO_DEPLOYMENT_ID" ? "dep-1" : undefined) } };
         const { Crawl, Foxhound, LabelUnhandledError, EdgeHandlersUnsupportedError, seed } = await import(${JSON.stringify(foxhoundUrl)});

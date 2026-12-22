@@ -3,7 +3,7 @@
 // over the Daemon's protocol socket (as a person surface, so `politeness.domain.delay: 0`
 // is allowed) to commit 100 real `products` Records for the HTTP Integration
 // actions (`get-records`, `export-dataset`) and oracle checks.
-import { createConnection } from "node:net";
+import { createConnection, type Socket } from "node:net";
 import {
   taskStartUrl,
   type DaemonDescription,
@@ -56,6 +56,20 @@ const CATALOG_DECLARATION = {
   },
 };
 
+const LOOPBACK_TCP_RE = /^(?:\[(::1)\]|(127\.\d+\.\d+\.\d+|localhost)):(\d+)$/;
+
+function connectDaemonSocket(endpoint: string): Socket {
+  const match = LOOPBACK_TCP_RE.exec(endpoint);
+  if (match !== null) {
+    const host = match[1] ?? match[2];
+    const portText = match[3];
+    if (host !== undefined && portText !== undefined) {
+      return createConnection({ host, port: Number.parseInt(portText, 10) });
+    }
+  }
+  return createConnection(endpoint);
+}
+
 export async function runCatalogCrawlOnDaemon(options: {
   readonly daemon: DaemonDescription;
   readonly provingGround: ProvingGroundDescription;
@@ -66,7 +80,7 @@ export async function runCatalogCrawlOnDaemon(options: {
   };
 }): Promise<string> {
   const startUrl = await taskStartUrl(options.provingGround, CATALOG_TASK);
-  const socket = createConnection(options.daemon.socket);
+  const socket = connectDaemonSocket(options.daemon.socket);
   socket.setEncoding("utf8");
 
   let buffer = "";

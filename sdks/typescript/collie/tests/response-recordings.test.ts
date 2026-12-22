@@ -6,10 +6,12 @@
 // - `response-recordings-daemon` (Scripted engine, attached and daemon):
 //   replay reads file and sends `recording_bytes`, and `saveRecording` streams
 //   `$/chunk` bytes atomically on Run and RunView.
+import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import {
   Collie,
   PathNotWritableError,
@@ -57,7 +59,27 @@ function scriptWithRecordingPaths(folder: string, script: string, work: string):
   const file = join(folder, "recording-scripts", script);
   mkdirSync(dirname(file), { recursive: true });
   writeFileSync(file, text);
-  return file;
+  return pathToFileURL(file).href;
+}
+
+async function denyDirectoryWrite(dir: string): Promise<void> {
+  if (process.platform === "win32") {
+    // POSIX `chmod(dir, 0o555)` is ignored on Windows NTFS directories; add an
+    // explicit non-inheriting Deny ACE for adding files/subfolders (`WD,AD`) so
+    // `existing.warc` stays readable while sibling `.partial` creation fails
+    // with `ERROR_ACCESS_DENIED` (`path_not_writable`).
+    execFileSync("icacls.exe", [dir, "/deny", "*S-1-1-0:(WD,AD)"], { stdio: "pipe" });
+    return;
+  }
+  await chmod(dir, 0o555);
+}
+
+async function restoreDirectoryWrite(dir: string): Promise<void> {
+  if (process.platform === "win32") {
+    execFileSync("icacls.exe", [dir, "/remove:d", "*S-1-1-0"], { stdio: "pipe" });
+    return;
+  }
+  await chmod(dir, 0o755);
 }
 
 describe("Response recordings (Scripted engine)", { tags: ["hermetic"] }, () => {
@@ -304,7 +326,7 @@ describe("Response recordings (Proving ground + TestEngine)", { tags: ["browser"
         await mkdir(roDir);
         const existingWarc = join(roDir, "existing.warc");
         await writeFile(existingWarc, "sentinel-existing-warc");
-        await chmod(roDir, 0o555);
+        await denyDirectoryWrite(roDir);
         try {
           await using roRun = await collie.start({
             recording: { mode: "record", path: existingWarc },
@@ -318,7 +340,7 @@ describe("Response recordings (Proving ground + TestEngine)", { tags: ["browser"
             expect(await readFile(existingWarc, "utf8")).toBe("sentinel-existing-warc");
           });
         } finally {
-          await chmod(roDir, 0o755);
+          await restoreDirectoryWrite(roDir);
         }
 
         const recovered = join(work, "recovered.warc");

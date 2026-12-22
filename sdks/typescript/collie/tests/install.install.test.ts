@@ -6,7 +6,6 @@
 // package manager (npm in Pre-merge; npm, pnpm, Yarn, Bun and Deno in the
 // Release suite) into a path holding a space and a non-ASCII letter, with
 // the release-age gate on and passed through ADR 0030's exclusion snippet.
-import { execFileSync } from "node:child_process";
 import {
   chmodSync,
   copyFileSync,
@@ -32,6 +31,7 @@ import {
   type PackageManager,
   type Registry,
 } from "@goodfetch/test-support/install";
+import { execPnpmSync } from "../../collie-client/tests/helpers/pnpm.ts";
 
 const PREVIOUS = "0.1.0";
 const PACKED = "0.2.0";
@@ -75,8 +75,7 @@ function readJsonRecord(filePath: string): Record<string, unknown> {
 
 function compilePackage(packageFolder: string, outDir: string): void {
   const sourceDir = join(SDKS_TS, packageFolder);
-  execFileSync(
-    "pnpm",
+  execPnpmSync(
     [
       "exec",
       "tsc",
@@ -314,7 +313,7 @@ function stageRelease(
       ["@goodfetch/foxhound", join(releaseDir, "foxhound")],
     ] as const) {
       const dest = mkdtempSync(join(packDir, "pack-"));
-      execFileSync("pnpm", ["pack", "--pack-destination", dest], { cwd: dir, stdio: "pipe" });
+      execPnpmSync(["pack", "--pack-destination", dest], { cwd: dir, stdio: "pipe" });
       const [tarball] = readdirSync(dest);
       if (tarball === undefined) {
         throw new Error(`pnpm pack wrote no tarball for ${name}`);
@@ -380,6 +379,7 @@ const test = base
       [
         'import { strict as assert } from "node:assert";',
         'import { readFileSync } from "node:fs";',
+        'import { createRequire } from "node:module";',
         'import { dirname, join } from "node:path";',
         'import { fileURLToPath } from "node:url";',
         "const [expected, ...packages] = process.argv.slice(2);",
@@ -391,7 +391,10 @@ const test = base
         '  if (name === "@goodfetch/foxhound") {',
         '    assert.equal(typeof mod.Foxhound?.connect, "function", "Foxhound.connect exported");',
         "  }",
-        "  const entry = fileURLToPath(import.meta.resolve(name));",
+        "  const resolved = import.meta.resolve(name);",
+        '  const entry = resolved.startsWith("file:")',
+        "    ? fileURLToPath(resolved)",
+        "    : createRequire(import.meta.url).resolve(name);",
         '  const manifest = JSON.parse(readFileSync(join(dirname(entry), "..", "package.json"), "utf8"));',
         "  assert.equal(manifest.version, expected, `${name} version`);",
         "}",
@@ -448,11 +451,11 @@ describe("packed npm SDK tarballs", { tags: ["registry", "story:11-1"] }, () => 
       if (tarball === undefined) {
         throw new Error(`missing packed tarball for ${name}`);
       }
-      execFileSync("pnpm", ["exec", "publint", "--strict", tarball], {
+      execPnpmSync(["exec", "publint", "--strict", tarball], {
         cwd: REPO_ROOT,
         stdio: "pipe",
       });
-      execFileSync("pnpm", ["exec", "attw", tarball, "--profile", "esm-only"], {
+      execPnpmSync(["exec", "attw", tarball, "--profile", "esm-only"], {
         cwd: REPO_ROOT,
         stdio: "pipe",
       });

@@ -14,7 +14,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve, sep } from "node:path";
+import { dirname, join, posix, resolve, win32 } from "node:path";
 import { createRequire } from "node:module";
 
 const REPO_ROOT = resolve(import.meta.dirname, "../../../../..");
@@ -259,24 +259,73 @@ function parseTscDiagnostics(output: string): {
   return { diagnostics, unexpectedLines };
 }
 
-function isOwnedDiagnosticFile(
-  rawPath: string,
-  projectDir: string,
-  realProjectDir: string,
-): boolean {
-  const normalized = rawPath.replaceAll("\\", "/").replace(/^\.\//, "");
-  if (normalized === "consumer.ts" || normalized.startsWith("node_modules/@goodfetch/")) {
+/** Inputs for {@link isOwnedDiagnosticFile}. */
+export interface OwnedDiagnosticFileOptions {
+  readonly rawPath: string;
+  readonly projectDir: string;
+  readonly realProjectDir: string;
+  readonly platform?: NodeJS.Platform;
+  readonly resolveRealPath?: ((filePath: string) => string) | undefined;
+}
+
+function normalizePathForCompare(filePath: string, platform: NodeJS.Platform): string {
+  const slashes = filePath.replaceAll("\\", "/");
+  if (platform === "win32") {
+    return slashes
+      .replace(/^\/\/\?\/UNC\//i, "//")
+      .replace(/^\/\/\?\//, "")
+      .toLowerCase();
+  }
+  return slashes;
+}
+
+/**
+ * Reports whether a `tsc` diagnostic file path belongs to the isolated
+ * consumer (`consumer.ts`) or any staged `@goodfetch/*` declaration under
+ * `projectDir` / `realProjectDir`, handling Windows 8.3 short paths
+ * (`RUNNER~1` vs `runneradmin`), verbatim prefixes (`\\?\` / `\\?\UNC\`),
+ * drive-letter casing, and `/` vs `\` slashes.
+ */
+export function isOwnedDiagnosticFile(options: OwnedDiagnosticFileOptions): boolean {
+  const { rawPath, projectDir, realProjectDir } = options;
+  const platform = options.platform ?? process.platform;
+  const resolveRealPath = options.resolveRealPath ?? realpathSync.native;
+  const pathImpl = platform === "win32" ? win32 : posix;
+
+  const normalizedRel = normalizePathForCompare(rawPath, platform).replace(/^\.\//, "");
+  if (normalizedRel === "consumer.ts" || normalizedRel.startsWith("node_modules/@goodfetch/")) {
     return true;
   }
-  const absFromProject = resolve(projectDir, rawPath);
-  const consumerAbs = resolve(projectDir, "consumer.ts");
-  const ownedPrefix = `${resolve(projectDir, "node_modules", "@goodfetch")}${sep}`;
-  if (absFromProject === consumerAbs || absFromProject.startsWith(ownedPrefix)) {
-    return true;
+
+  const candidateBases = new Set<string>([projectDir, realProjectDir]);
+  for (const base of [projectDir, realProjectDir]) {
+    try {
+      candidateBases.add(resolveRealPath(base));
+    } catch {
+      // Base may be synthetic in unit tests or unavailable on disk.
+    }
   }
-  const realConsumerAbs = resolve(realProjectDir, "consumer.ts");
-  const realOwnedPrefix = `${resolve(realProjectDir, "node_modules", "@goodfetch")}${sep}`;
-  return absFromProject === realConsumerAbs || absFromProject.startsWith(realOwnedPrefix);
+  const candidates = new Set<string>();
+  for (const base of candidateBases) {
+    const absPath = pathImpl.resolve(base, rawPath);
+    candidates.add(normalizePathForCompare(absPath, platform));
+    try {
+      candidates.add(normalizePathForCompare(resolveRealPath(absPath), platform));
+    } catch {
+      // Path may not exist on disk (e.g. synthetic unit-test paths or virtual TS paths).
+    }
+  }
+
+  for (const base of candidateBases) {
+    const consumerAbs = normalizePathForCompare(pathImpl.resolve(base, "consumer.ts"), platform);
+    const ownedPrefix = `${normalizePathForCompare(pathImpl.resolve(base, "node_modules", "@goodfetch"), platform)}/`;
+    for (const candidate of candidates) {
+      if (candidate === consumerAbs || candidate.startsWith(ownedPrefix)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 /**
@@ -318,10 +367,11 @@ function verifyOwnedDeclarations(projectDir: string, tsconfigPath: string): void
     .filter((part) => part.length > 0)
     .join("\n");
   const { diagnostics, unexpectedLines } = parseTscDiagnostics(combined);
-  const realProjectDir = realpathSync(projectDir);
+  const realProjectDir = realpathSync.native(projectDir);
   const owned = diagnostics.filter(
     (diag) =>
-      diag.file === undefined || isOwnedDiagnosticFile(diag.file, projectDir, realProjectDir),
+      diag.file === undefined ||
+      isOwnedDiagnosticFile({ rawPath: diag.file, projectDir, realProjectDir }),
   );
 
   if (owned.length > 0) {
@@ -349,7 +399,8 @@ export function compileIsolatedConsumer(
   projectDir: string,
   options?: CompileIsolatedConsumerOptions,
 ): void {
-  const tsconfigPath = join(projectDir, "tsconfig.json");
+  const canonicalProjectDir = realpathSync.native(projectDir);
+  const tsconfigPath = join(canonicalProjectDir, "tsconfig.json");
   writeFileSync(
     tsconfigPath,
     JSON.stringify(
@@ -377,8 +428,8 @@ export function compileIsolatedConsumer(
     "utf8",
   );
 
-  runTsc(["-p", tsconfigPath], projectDir);
-  verifyOwnedDeclarations(projectDir, tsconfigPath);
+  runTsc(["-p", tsconfigPath], canonicalProjectDir);
+  verifyOwnedDeclarations(canonicalProjectDir, tsconfigPath);
 }
 
 /**
@@ -390,7 +441,9 @@ export function compileIsolatedConsumer(
 export function runIsolatedLowestPeerConsumer(
   spec: IsolatedLowestPeerSpec,
 ): IsolatedConsumerResult {
-  const tempDir = mkdtempSync(join(tmpdir(), `goodfetch-lowest-${spec.product}-${spec.adapter}-`));
+  const tempDir = realpathSync.native(
+    mkdtempSync(join(tmpdir(), `goodfetch-lowest-${spec.product}-${spec.adapter}-`)),
+  );
   try {
     const nodeModulesDir = join(tempDir, "node_modules");
     mkdirSync(nodeModulesDir, { recursive: true });

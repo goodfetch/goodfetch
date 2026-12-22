@@ -3,7 +3,6 @@
 // Collie catalog Error code mapping, P10 `RecipeStartParams` alignment,
 // refused token and protocol version errors, S2 fail-closed webhook trigger
 // verification + idempotent re-subscribe + single-fire dedup, and `n8n-scanner`.
-import { execFileSync } from "node:child_process";
 import { createHash, createHmac, generateKeyPair, sign } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -30,6 +29,7 @@ import {
 } from "n8n-workflow";
 import { describe, expect, test } from "vitest";
 import { runN8nScanner, validatePublishedManifest } from "../../../../ci/live/n8n-scanner.ts";
+import { execPnpmSync } from "../../../../sdks/typescript/collie-client/tests/helpers/pnpm.ts";
 import {
   rpcErrorCases,
   webhookCases,
@@ -130,7 +130,7 @@ describe("@goodfetch/n8n-nodes-collie", () => {
       // `eslint-plugin-n8n-nodes-base` mocks filenames when `NODE_ENV=test` (Vitest).
       const lintEnv: NodeJS.ProcessEnv = { ...process.env };
       delete lintEnv["NODE_ENV"];
-      execFileSync("pnpm", ["--dir", N8N_PACKAGE_ROOT, "run", "lint"], {
+      execPnpmSync(["--dir", N8N_PACKAGE_ROOT, "run", "lint"], {
         stdio: "pipe",
         timeout: 60_000,
         env: lintEnv,

@@ -8,7 +8,7 @@
 //! installs both `goodfetch-collie` and the unpacked `goodfetch-foxhound`
 //! crate into one Cargo root, and runs both executables.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs::File;
@@ -20,6 +20,21 @@ use goodfetch_test_support::{TestEnv, cargo_command, command};
 
 const WORKSPACE_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
 const FOXHOUND_MANIFEST: &str = include_str!("../../../Cargo.toml");
+
+/// Workspace packages whose binaries `xtask test-tools build` compiles in one
+/// unified invocation (`xtask/src/test_tools.rs`). Unifying `staged_collie`,
+/// `consumer`, and unpacked `goodfetch-foxhound` against this exact target
+/// feature graph keeps prebuilt `target/$TARGET/ci-test` third-party crates
+/// 100% Fresh and lets local runs share one target directory.
+const TEST_TOOLS_PACKAGES: [&str; 7] = [
+    "goodfetch-collie",
+    "goodfetch-foxhound",
+    "goodfetch-proving-ground",
+    "goodfetch-test-support",
+    "goodfetch-conformance",
+    "goodfetch-stub-gateway",
+    "goodfetch-confinement",
+];
 
 /// Environment variables Cargo sets for build scripts / tests that would
 /// invalidate `rerun-if-env-changed` fingerprints when inherited by a child
@@ -76,13 +91,15 @@ impl PrebuiltArtifactsGuard {
 
     fn for_dir(ci_test_dir: PathBuf, backup_dir: PathBuf) -> Self {
         std::fs::create_dir_all(&backup_dir).expect("create prebuilt backup directory");
-        let exe_name = format!("goodfetch-foxhound{}", std::env::consts::EXE_SUFFIX);
         let mut backed_up = Vec::new();
-        let src = ci_test_dir.join(&exe_name);
-        if src.is_file() {
-            std::fs::copy(&src, backup_dir.join(&exe_name))
-                .expect("back up prebuilt goodfetch-foxhound executable");
-            backed_up.push(exe_name);
+        for binary in ["goodfetch-collie", "goodfetch-foxhound"] {
+            let exe_name = format!("{binary}{}", std::env::consts::EXE_SUFFIX);
+            let src = ci_test_dir.join(&exe_name);
+            if src.is_file() {
+                std::fs::copy(&src, backup_dir.join(&exe_name))
+                    .unwrap_or_else(|err| panic!("back up prebuilt {exe_name}: {err}"));
+                backed_up.push(exe_name);
+            }
         }
         Self {
             ci_test_dir,
@@ -185,10 +202,14 @@ fn foxhound_packaged_crate_consumer_and_dual_cargo_root() {
             .expect("workspace root canonicalizes"),
     );
     let work = env.folder().join("foxhound cargo consumer");
+    let prebuilt = detect_prebuilt_ci_test(&workspace_root);
+    let prebuilt_target = prebuilt.as_ref().map(|item| item.target.as_str());
 
-    let (staged_manifest, patches, profiles) = stage_publishable_foxhound(&workspace_root, &work);
-    let crate_file = package_crate(&env, &staged_manifest, &work.join("package target"));
-    let unpacked = unpack_crate(&crate_file, &work.join("unpacked"));
+    let staged = stage_publishable_foxhound(&workspace_root, &work);
+    let crate_file = package_crate(&env, &staged.manifest_path, &work.join("package target"));
+
+    let unified_root = work.join("unified");
+    let unpacked = unpack_crate(&crate_file, &unified_root.join("unpacked"));
 
     for required in [
         "Cargo.toml",
@@ -205,24 +226,47 @@ fn foxhound_packaged_crate_consumer_and_dual_cargo_root() {
         );
     }
 
-    let cargo_root = work.join("cargo root");
-    let consumer = work.join("consumer");
-    write_consumer_project(&consumer, &unpacked, &workspace_root, &patches, &profiles);
-    write_unpacked_install_workspace(&env, &unpacked, &workspace_root, &patches, &profiles);
+    let unified_plan = resolve_unified_feature_plan(
+        &env,
+        &workspace_root,
+        prebuilt_target,
+        &staged.workspace_crates,
+    );
+    let host_env: BTreeMap<String, String> = std::env::vars().collect();
+    let profiles = serialize_profiles_for_workspace(
+        &staged.root_doc,
+        &unified_plan.patched_workspace_crates,
+        &host_env,
+    );
+    let unified = write_unified_workspace(&UnifiedWorkspaceInputs {
+        env: &env,
+        unified_root: &unified_root,
+        unpacked: &unpacked,
+        workspace_root: &workspace_root,
+        prebuilt_target,
+        root_doc: &staged.root_doc,
+        patches: &staged.patches,
+        profiles: &profiles,
+        unifier_deps: &unified_plan.unifier_deps,
+    });
 
-    if let Some(prebuilt) = detect_prebuilt_ci_test(&workspace_root) {
+    let cargo_root = work.join("cargo root");
+
+    if let Some(prebuilt) = prebuilt {
         // Release suite cells keep `target/$TARGET/ci-test/{deps,build,.fingerprint}`
         // warm from the cell's `build` step (`ci/release/cell.sh`). Reuse it
-        // sequentially so ~590 crates (including `libduckdb-sys` and `aws-lc-sys`)
-        // do not cold-build twice on 2-vCPU runners without `sccache`, while
-        // preserving the prebuilt `goodfetch-foxhound` binary's real git
-        // `commit_sha` and cleaning up stray `goodfetch-foxhound-consumer` outputs.
+        // sequentially inside one unified workspace matching `xtask test-tools`
+        // features and workspace-member `opt-level = 0` so ~590 third-party
+        // crates stay Fresh, while preserving the prebuilt `goodfetch-collie`
+        // and `goodfetch-foxhound` binaries' real git `commit_sha` and cleaning
+        // up stray `goodfetch-foxhound-consumer` outputs.
         let mut prebuilt_guard =
             PrebuiltArtifactsGuard::new(&prebuilt, work.join("prebuilt-backup"));
-        let prebuilt_target = Some(prebuilt.target.as_str());
-        let collie_install = build_cargo(&env, &workspace_root, prebuilt_target)
+        let target_arg = Some(prebuilt.target.as_str());
+
+        let collie_install = build_cargo(&env, &workspace_root, target_arg)
             .args(["install", "--path"])
-            .arg(workspace_root.join("crates/goodfetch-collie"))
+            .arg(&unified.staged_collie)
             .args(["--features", "executable", "--root"])
             .arg(&cargo_root)
             .args([
@@ -244,12 +288,15 @@ fn foxhound_packaged_crate_consumer_and_dual_cargo_root() {
             String::from_utf8_lossy(&collie_install.stderr),
         );
 
-        let build = build_cargo(&env, &workspace_root, prebuilt_target)
+        let build = build_cargo(&env, &workspace_root, target_arg)
             .arg("build")
             .arg("--manifest-path")
-            .arg(consumer.join("Cargo.toml"))
+            .arg(&unified.manifest_path)
             .args([
+                "-p",
+                "goodfetch-foxhound-consumer",
                 "--offline",
+                "--locked",
                 "--profile",
                 "ci-test",
                 "--target",
@@ -279,7 +326,7 @@ fn foxhound_packaged_crate_consumer_and_dual_cargo_root() {
             .success()
             .stdout("goodfetch-foxhound-consumer ok\n");
 
-        let foxhound_install = build_cargo(&env, &workspace_root, prebuilt_target)
+        let foxhound_install = build_cargo(&env, &workspace_root, target_arg)
             .args(["install", "--path"])
             .arg(&unpacked)
             .args(["--features", "executable", "--root"])
@@ -308,40 +355,42 @@ fn foxhound_packaged_crate_consumer_and_dual_cargo_root() {
         return;
     }
 
-    // Keep the compiled artifacts under `CARGO_TARGET_TMPDIR` (matching
-    // `goodfetch-collie`'s `init::projects` Rust starter test) so the ~590
-    // dependencies stay warm across runs and match the workspace's `sccache`
-    // profile flags instead of rebuilding DuckDB and BoringSSL from scratch.
-    // `goodfetch-collie` and `goodfetch-foxhound` resolve distinct `libc`
-    // feature sets (`nix` enables `libc/extra_traits` for Foxhound only), so
-    // give each its own target subdir and run the independent `collie` install
-    // concurrently with the consumer build instead of paying both serial chains
-    // back to back.
-    let shared_target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("foxhound-package-consumer");
-    let foxhound_target = shared_target.join("foxhound");
-    let collie_target = shared_target.join("collie");
+    // Keep compiled artifacts in ONE shared target subdir under
+    // `CARGO_TARGET_TMPDIR` so `goodfetch-collie`, `consumer`, and unpacked
+    // `goodfetch-foxhound` share one unified feature graph and compile each
+    // dependency and `goodfetch-foxhound`'s library target at most once.
+    let unified_target = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("foxhound-package-consumer")
+        .join("unified");
 
-    let collie_stdout_path = work.join("collie-install.stdout");
-    let collie_stderr_path = work.join("collie-install.stderr");
-    let collie_child = spawn_collie_install(
-        &env,
-        &workspace_root,
-        &cargo_root,
-        &collie_target,
-        &collie_stdout_path,
-        &collie_stderr_path,
+    let collie_install = build_cargo(&env, &workspace_root, None)
+        .args(["install", "--path"])
+        .arg(&unified.staged_collie)
+        .args(["--features", "executable", "--root"])
+        .arg(&cargo_root)
+        .args(["--offline", "--locked", "--debug", "--target-dir"])
+        .arg(&unified_target)
+        .output()
+        .expect("cargo install goodfetch-collie runs");
+    assert!(
+        collie_install.status.success(),
+        "cargo install goodfetch-collie failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&collie_install.stdout),
+        String::from_utf8_lossy(&collie_install.stderr),
     );
 
-    // 1. Build and run a temporary consumer project against the unpacked `.crate`.
-    // Enabling `executable` matches step 2's `cargo install --features executable`
-    // feature graph so the ~590 dependencies compile once into `foxhound_target`
-    // instead of twice with incompatible `tokio`/`reqwest` feature sets.
     let build = build_cargo(&env, &workspace_root, None)
         .arg("build")
         .arg("--manifest-path")
-        .arg(consumer.join("Cargo.toml"))
-        .args(["--offline", "--target-dir"])
-        .arg(&foxhound_target)
+        .arg(&unified.manifest_path)
+        .args([
+            "-p",
+            "goodfetch-foxhound-consumer",
+            "--offline",
+            "--locked",
+            "--target-dir",
+        ])
+        .arg(&unified_target)
         .output()
         .expect("cargo build consumer runs");
     assert!(
@@ -351,7 +400,7 @@ fn foxhound_packaged_crate_consumer_and_dual_cargo_root() {
         String::from_utf8_lossy(&build.stderr),
     );
 
-    let consumer_bin = foxhound_target.join("debug").join(format!(
+    let consumer_bin = unified_target.join("debug").join(format!(
         "goodfetch-foxhound-consumer{}",
         std::env::consts::EXE_SUFFIX
     ));
@@ -360,30 +409,13 @@ fn foxhound_packaged_crate_consumer_and_dual_cargo_root() {
         .success()
         .stdout("goodfetch-foxhound-consumer ok\n");
 
-    // 2. Finish installing `goodfetch-collie` and then install unpacked
-    // `goodfetch-foxhound` into the same Cargo root, reusing `foxhound_target`.
-    let collie_status = collie_child
-        .wait()
-        .expect("cargo install goodfetch-collie completes");
-    assert!(
-        collie_status.success(),
-        "cargo install goodfetch-collie failed:\nstdout: {}\nstderr: {}",
-        std::fs::read_to_string(&collie_stdout_path).unwrap_or_default(),
-        std::fs::read_to_string(&collie_stderr_path).unwrap_or_default(),
-    );
-
-    // Enclose the unmodified unpacked `.crate` in a temporary workspace carrying
-    // `[patch.crates-io]`, `[profile.dev]`/`[profile.ci-test]`, and a `Cargo.lock`
-    // synced from the workspace lockfile (keeping every crates.io version pinned
-    // to Step 1 so `cargo install --locked` reuses `foxhound_target` instead of
-    // re-resolving and recompiling ~590 crates a third time).
     let foxhound_install = build_cargo(&env, &workspace_root, None)
         .args(["install", "--path"])
         .arg(&unpacked)
         .args(["--features", "executable", "--root"])
         .arg(&cargo_root)
         .args(["--offline", "--locked", "--debug", "--target-dir"])
-        .arg(&foxhound_target)
+        .arg(&unified_target)
         .output()
         .expect("cargo install goodfetch-foxhound runs");
     assert!(
@@ -446,21 +478,25 @@ fn assert_installed_executables(env: &TestEnv, cargo_root: &Path) {
     }
 }
 
+struct StagedPublishableFoxhound {
+    manifest_path: PathBuf,
+    root_doc: toml::Table,
+    patches: BTreeMap<String, PathBuf>,
+    workspace_crates: BTreeSet<String>,
+}
+
 /// Stages a temporary single-member publishable workspace holding a copy of
-/// `goodfetch-foxhound`, returning its manifest path, the `[patch.crates-io]`
-/// map needed by standalone consumers and `cargo install`, and the workspace's
-/// serialized `[profile.dev]` section.
-fn stage_publishable_foxhound(
-    workspace_root: &Path,
-    work: &Path,
-) -> (PathBuf, BTreeMap<String, PathBuf>, String) {
+/// `goodfetch-foxhound`, returning its manifest path, parsed root `Cargo.toml`,
+/// the `[patch.crates-io]` map needed by the unified workspace, and the set of
+/// workspace-member crate names.
+fn stage_publishable_foxhound(workspace_root: &Path, work: &Path) -> StagedPublishableFoxhound {
     let staged_ws = work.join("staged workspace");
     let staged_crate = staged_ws.join("goodfetch-foxhound");
     std::fs::create_dir_all(&staged_crate).unwrap();
 
     let root_text = std::fs::read_to_string(workspace_root.join("Cargo.toml")).unwrap();
-    let mut root_doc: toml::Table = toml::from_str(&root_text).unwrap();
-    let profiles = serialize_profiles(&root_doc);
+    let original_root_doc: toml::Table = toml::from_str(&root_text).unwrap();
+    let mut root_doc = original_root_doc.clone();
 
     let workspace = root_doc
         .get_mut("workspace")
@@ -483,6 +519,7 @@ fn stage_publishable_foxhound(
         .to_owned();
 
     let mut patches = BTreeMap::new();
+    let mut workspace_crates = BTreeSet::new();
     if let Some(deps) = workspace
         .get_mut("dependencies")
         .and_then(toml::Value::as_table_mut)
@@ -492,6 +529,7 @@ fn stage_publishable_foxhound(
                 && let Some(rel) = table.get("path").and_then(toml::Value::as_str)
             {
                 let abs = workspace_root.join(rel);
+                workspace_crates.insert(name.clone());
                 if name != "goodfetch-workspace-hack"
                     && name != "goodfetch-dev-workspace-hack"
                     && name != "goodfetch-foxhound"
@@ -555,7 +593,12 @@ fn stage_publishable_foxhound(
 
     let manifest_path = stage_foxhound_crate_sources(workspace_root, &staged_crate);
 
-    (manifest_path, patches, profiles)
+    StagedPublishableFoxhound {
+        manifest_path,
+        root_doc: original_root_doc,
+        patches,
+        workspace_crates,
+    }
 }
 
 fn stage_foxhound_crate_sources(workspace_root: &Path, staged_crate: &Path) -> PathBuf {
@@ -597,6 +640,28 @@ fn stage_foxhound_crate_sources(workspace_root: &Path, staged_crate: &Path) -> P
 }
 
 fn serialize_profiles(root_doc: &toml::Table) -> String {
+    serialize_profiles_for_workspace(root_doc, &BTreeSet::new(), &BTreeMap::new())
+}
+
+fn parse_cargo_debug_value(raw: &str) -> toml::Value {
+    match raw.trim() {
+        "0" | "false" | "none" => toml::Value::Boolean(false),
+        "1" => toml::Value::Integer(1),
+        "2" | "true" => toml::Value::Integer(2),
+        other => toml::Value::String(other.to_owned()),
+    }
+}
+
+/// Serializes `[profile.dev]`, `[profile.test]`, and `[profile.ci-test]` from
+/// the root manifest, overriding `opt-level = 0` (and matching `debug`) for
+/// every patched workspace `goodfetch-*` crate so they match root-workspace
+/// member builds instead of inheriting `[profile.ci-test.package."*"]`
+/// (`opt-level = 1`, `debug = false`).
+fn serialize_profiles_for_workspace(
+    root_doc: &toml::Table,
+    patched_workspace_crates: &BTreeSet<String>,
+    host_env: &BTreeMap<String, String>,
+) -> String {
     let Some(profiles) = root_doc.get("profile").and_then(toml::Value::as_table) else {
         return String::new();
     };
@@ -609,6 +674,57 @@ fn serialize_profiles(root_doc: &toml::Table) -> String {
     if profile_table.is_empty() {
         return String::new();
     }
+
+    if !patched_workspace_crates.is_empty() {
+        if let Some(ci_test) = profile_table
+            .get_mut("ci-test")
+            .and_then(toml::Value::as_table_mut)
+        {
+            let effective_ci_debug = host_env
+                .get("CARGO_PROFILE_CI_TEST_DEBUG")
+                .map(|raw| parse_cargo_debug_value(raw))
+                .or_else(|| ci_test.get("debug").cloned())
+                .unwrap_or(toml::Value::Boolean(false));
+            let pkg_table = ci_test
+                .entry("package".to_owned())
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                .as_table_mut()
+                .expect("profile.ci-test.package is a table");
+            for name in patched_workspace_crates {
+                let entry = pkg_table
+                    .entry(name.clone())
+                    .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                    .as_table_mut()
+                    .expect("profile.ci-test.package.<crate> is a table");
+                entry.insert("opt-level".to_owned(), toml::Value::Integer(0));
+                entry.insert("debug".to_owned(), effective_ci_debug.clone());
+            }
+        }
+
+        if let Some(dev_debug_raw) = host_env.get("CARGO_PROFILE_DEV_DEBUG") {
+            let effective_dev_debug = parse_cargo_debug_value(dev_debug_raw);
+            if effective_dev_debug != toml::Value::Boolean(false)
+                && let Some(dev) = profile_table
+                    .get_mut("dev")
+                    .and_then(toml::Value::as_table_mut)
+            {
+                let pkg_table = dev
+                    .entry("package".to_owned())
+                    .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                    .as_table_mut()
+                    .expect("profile.dev.package is a table");
+                for name in patched_workspace_crates {
+                    let entry = pkg_table
+                        .entry(name.clone())
+                        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                        .as_table_mut()
+                        .expect("profile.dev.package.<crate> is a table");
+                    entry.insert("debug".to_owned(), effective_dev_debug.clone());
+                }
+            }
+        }
+    }
+
     let mut wrapper = toml::Table::new();
     wrapper.insert("profile".to_owned(), toml::Value::Table(profile_table));
     toml::to_string(&wrapper).unwrap()
@@ -651,26 +767,308 @@ fn package_crate(env: &TestEnv, manifest: &Path, target_dir: &Path) -> PathBuf {
     crates[0].clone()
 }
 
-fn write_consumer_project(
-    folder: &Path,
-    unpacked: &Path,
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct CrateId {
+    name: String,
+    version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UnifierDep {
+    name: String,
+    version_req: String,
+    features: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UnifiedFeaturePlan {
+    unifier_deps: Vec<UnifierDep>,
+    patched_workspace_crates: BTreeSet<String>,
+}
+
+fn parse_cargo_tree_normal_features(stdout: &str) -> BTreeMap<CrateId, BTreeSet<String>> {
+    let mut map: BTreeMap<CrateId, BTreeSet<String>> = BTreeMap::new();
+    for line in stdout.lines() {
+        let Some((left, right)) = line.split_once(" | ") else {
+            continue;
+        };
+        let pkg_spec = left.trim().split(" (").next().unwrap_or("").trim();
+        let Some((name, raw_ver)) = pkg_spec.split_once(" v") else {
+            continue;
+        };
+        let crate_id = CrateId {
+            name: name.trim().to_owned(),
+            version: raw_ver.trim().to_owned(),
+        };
+        let mut feats_raw = right.trim();
+        if let Some(stripped) = feats_raw.strip_suffix(" (*)") {
+            feats_raw = stripped.trim();
+        } else if feats_raw == "(*)" {
+            feats_raw = "";
+        }
+        let entry = map.entry(crate_id).or_default();
+        for feat in feats_raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            entry.insert(feat.to_owned());
+        }
+    }
+    map
+}
+
+fn exact_version_req_without_build_metadata(version: &str) -> String {
+    let base = version.split('+').next().unwrap_or(version).trim();
+    format!("={base}")
+}
+
+fn compute_unified_feature_plan(
+    tools_graph: &BTreeMap<CrateId, BTreeSet<String>>,
+    foxhound_graph: &BTreeMap<CrateId, BTreeSet<String>>,
+    collie_graph: &BTreeMap<CrateId, BTreeSet<String>>,
+    workspace_crates: &BTreeSet<String>,
+) -> UnifiedFeaturePlan {
+    let mut unifier_deps = Vec::new();
+    let mut patched_workspace_crates = BTreeSet::new();
+
+    let mut relevant_ids: BTreeSet<&CrateId> = BTreeSet::new();
+    relevant_ids.extend(foxhound_graph.keys());
+    relevant_ids.extend(collie_graph.keys());
+
+    for id in relevant_ids {
+        if workspace_crates.contains(&id.name) {
+            if id.name != "goodfetch-foxhound"
+                && id.name != "goodfetch-collie"
+                && id.name != "goodfetch-workspace-hack"
+                && id.name != "goodfetch-dev-workspace-hack"
+            {
+                patched_workspace_crates.insert(id.name.clone());
+            }
+            continue;
+        }
+        let Some(target_features) = tools_graph.get(id) else {
+            continue;
+        };
+        if target_features.is_empty() {
+            continue;
+        }
+        let collie_differs = collie_graph
+            .get(id)
+            .is_some_and(|feats| feats != target_features);
+        let foxhound_differs = foxhound_graph
+            .get(id)
+            .is_some_and(|feats| feats != target_features);
+        if collie_differs || foxhound_differs {
+            unifier_deps.push(UnifierDep {
+                name: id.name.clone(),
+                version_req: exact_version_req_without_build_metadata(&id.version),
+                features: target_features.iter().cloned().collect(),
+            });
+        }
+    }
+
+    UnifiedFeaturePlan {
+        unifier_deps,
+        patched_workspace_crates,
+    }
+}
+
+fn query_cargo_tree_normal_features(
+    env: &TestEnv,
     workspace_root: &Path,
-    patches: &BTreeMap<String, PathBuf>,
-    dev_profile: &str,
-) {
-    std::fs::create_dir_all(folder.join("src")).unwrap();
-    let unpacked_str = serde_json::to_string(&unpacked.to_string_lossy()).unwrap();
-    let mut manifest = format!(
-        "[package]\nname = \"goodfetch-foxhound-consumer\"\nversion = \"0.0.0\"\n\
-         edition = \"2024\"\npublish = false\n\n\
-         [dependencies]\ngoodfetch-foxhound = {{ path = {unpacked_str}, features = [\"executable\"] }}\n\n\
-         [workspace]\n\n{dev_profile}\n[patch.crates-io]\n"
+    target: Option<&str>,
+    packages: &[&str],
+) -> BTreeMap<CrateId, BTreeSet<String>> {
+    let mut cmd = build_cargo(env, workspace_root, target);
+    cmd.args(["tree", "--offline", "--locked", "--manifest-path"])
+        .arg(workspace_root.join("Cargo.toml"))
+        .args([
+            "-e",
+            "normal,no-proc-macro",
+            "--prefix",
+            "none",
+            "-f",
+            "{p} | {f}",
+        ]);
+    if let Some(triple) = target {
+        cmd.args(["--target", triple]);
+    }
+    for pkg in packages {
+        cmd.args(["-p", pkg]);
+    }
+    cmd.args(["--features", "executable"]);
+    let output = cmd.output().expect("cargo tree runs offline");
+    assert!(
+        output.status.success(),
+        "cargo tree failed for {packages:?}:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
     );
-    append_patch_entries(&mut manifest, patches);
-    std::fs::write(folder.join("Cargo.toml"), manifest).unwrap();
-    std::fs::copy(workspace_root.join("Cargo.lock"), folder.join("Cargo.lock")).unwrap();
+    parse_cargo_tree_normal_features(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn resolve_unified_feature_plan(
+    env: &TestEnv,
+    workspace_root: &Path,
+    target: Option<&str>,
+    workspace_crates: &BTreeSet<String>,
+) -> UnifiedFeaturePlan {
+    let tools_graph =
+        query_cargo_tree_normal_features(env, workspace_root, target, &TEST_TOOLS_PACKAGES);
+    let foxhound_graph =
+        query_cargo_tree_normal_features(env, workspace_root, target, &["goodfetch-foxhound"]);
+    let collie_graph =
+        query_cargo_tree_normal_features(env, workspace_root, target, &["goodfetch-collie"]);
+    compute_unified_feature_plan(
+        &tools_graph,
+        &foxhound_graph,
+        &collie_graph,
+        workspace_crates,
+    )
+}
+
+fn write_feature_unifier_crate(dir: &Path, deps: &[UnifierDep]) {
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let mut manifest = String::from(
+        "[package]\nname = \"goodfetch-package-consumer-unifier\"\nversion = \"0.0.0\"\n\
+         edition = \"2024\"\npublish = false\n\n[dependencies]\n",
+    );
+    for (index, dep) in deps.iter().enumerate() {
+        let pkg = serde_json::to_string(&dep.name).unwrap();
+        let ver = serde_json::to_string(&dep.version_req).unwrap();
+        let feats = serde_json::to_string(&dep.features).unwrap();
+        let _ = writeln!(
+            manifest,
+            "dep_{index:03} = {{ package = {pkg}, version = {ver}, default-features = false, features = {feats} }}"
+        );
+    }
+    std::fs::write(dir.join("Cargo.toml"), manifest).unwrap();
+    std::fs::write(dir.join("src/lib.rs"), "").unwrap();
+}
+
+/// Generates a staged `goodfetch-collie` manifest inside the unified workspace
+/// whose `lib`, `bin`, and `build` paths point directly at the checkout's
+/// unmodified `crates/goodfetch-collie/` sources (so `include_str!` paths into
+/// `docs/` and `test-support/` keep resolving) while attaching the feature
+/// unifier crate so `collie`, `consumer`, and unpacked `goodfetch-foxhound`
+/// share one unified feature graph.
+fn stage_collie_manifest(collie_manifest_toml: &str, collie_src_dir: &Path) -> String {
+    let mut doc: toml::Table = toml::from_str(collie_manifest_toml).unwrap();
+    if let Some(pkg) = doc.get_mut("package").and_then(toml::Value::as_table_mut) {
+        pkg.insert(
+            "build".to_owned(),
+            toml::Value::String(
+                collie_src_dir
+                    .join("build.rs")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+        );
+        pkg.remove("readme");
+        pkg.insert("autobenches".to_owned(), toml::Value::Boolean(false));
+        pkg.insert("autoexamples".to_owned(), toml::Value::Boolean(false));
+        pkg.insert("autotests".to_owned(), toml::Value::Boolean(false));
+    }
+
+    let mut lib_table = toml::Table::new();
+    lib_table.insert(
+        "path".to_owned(),
+        toml::Value::String(
+            collie_src_dir
+                .join("src/lib.rs")
+                .to_string_lossy()
+                .into_owned(),
+        ),
+    );
+    doc.insert("lib".to_owned(), toml::Value::Table(lib_table));
+
+    if let Some(bins) = doc.get_mut("bin").and_then(toml::Value::as_array_mut) {
+        for bin in bins {
+            if let Some(table) = bin.as_table_mut()
+                && let Some(rel) = table.get("path").and_then(toml::Value::as_str)
+            {
+                table.insert(
+                    "path".to_owned(),
+                    toml::Value::String(collie_src_dir.join(rel).to_string_lossy().into_owned()),
+                );
+            }
+        }
+    }
+
+    doc.remove("dev-dependencies");
+    doc.remove("bench");
+    doc.remove("example");
+    if let Some(targets) = doc.get_mut("target").and_then(toml::Value::as_table_mut) {
+        for (_, target_entry) in targets.iter_mut() {
+            if let Some(table) = target_entry.as_table_mut() {
+                table.remove("dev-dependencies");
+            }
+        }
+    }
+
+    let deps = doc
+        .entry("dependencies".to_owned())
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+        .as_table_mut()
+        .expect("goodfetch-collie [dependencies] is a table");
+    let mut unifier = toml::Table::new();
+    unifier.insert(
+        "path".to_owned(),
+        toml::Value::String("../feature-unifier".to_owned()),
+    );
+    deps.insert(
+        "goodfetch-package-consumer-unifier".to_owned(),
+        toml::Value::Table(unifier),
+    );
+
+    toml::to_string(&doc).unwrap()
+}
+
+struct UnifiedWorkspaceInputs<'a> {
+    env: &'a TestEnv,
+    unified_root: &'a Path,
+    unpacked: &'a Path,
+    workspace_root: &'a Path,
+    prebuilt_target: Option<&'a str>,
+    root_doc: &'a toml::Table,
+    patches: &'a BTreeMap<String, PathBuf>,
+    profiles: &'a str,
+    unifier_deps: &'a [UnifierDep],
+}
+
+struct UnifiedWorkspace {
+    manifest_path: PathBuf,
+    staged_collie: PathBuf,
+}
+
+fn write_unified_workspace(inputs: &UnifiedWorkspaceInputs<'_>) -> UnifiedWorkspace {
+    let consumer_dir = inputs.unified_root.join("consumer");
+    let unifier_dir = inputs.unified_root.join("feature-unifier");
+    let staged_collie = inputs.unified_root.join("goodfetch-collie");
+
+    write_feature_unifier_crate(&unifier_dir, inputs.unifier_deps);
+
+    let unpacked_stem = inputs
+        .unpacked
+        .file_name()
+        .expect("unpacked crate has folder name")
+        .to_string_lossy();
+    let unpacked_member = format!("unpacked/{unpacked_stem}");
+
+    std::fs::create_dir_all(consumer_dir.join("src")).unwrap();
+    let consumer_dep_path = serde_json::to_string(&format!("../{unpacked_member}")).unwrap();
     std::fs::write(
-        folder.join("src/main.rs"),
+        consumer_dir.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"goodfetch-foxhound-consumer\"\nversion = \"0.0.0\"\n\
+             edition = \"2024\"\npublish = false\n\n\
+             [dependencies]\ngoodfetch-foxhound = {{ path = {consumer_dep_path}, features = [\"executable\"] }}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        consumer_dir.join("src/main.rs"),
         "fn main() {\n\
          \x20   let _crawl = goodfetch_foxhound::Crawl::new();\n\
          \x20   let _options = goodfetch_foxhound::ConnectOptions::default();\n\
@@ -678,33 +1076,85 @@ fn write_consumer_project(
          }\n",
     )
     .unwrap();
-}
 
-fn write_unpacked_install_workspace(
-    env: &TestEnv,
-    unpacked: &Path,
-    workspace_root: &Path,
-    patches: &BTreeMap<String, PathBuf>,
-    dev_profile: &str,
-) {
-    let parent = unpacked.parent().expect("unpacked crate has parent");
-    let member = unpacked
-        .file_name()
-        .expect("unpacked crate has folder name")
-        .to_string_lossy();
-    let member_escaped = serde_json::to_string(&member).unwrap();
-    let mut text = format!(
-        "[workspace]\nresolver = \"3\"\nmembers = [{member_escaped}]\n\n{dev_profile}\n[patch.crates-io]\n"
+    std::fs::create_dir_all(&staged_collie).unwrap();
+    let collie_src_dir = inputs.workspace_root.join("crates/goodfetch-collie");
+    let collie_manifest_raw = std::fs::read_to_string(collie_src_dir.join("Cargo.toml")).unwrap();
+    let staged_collie_manifest = stage_collie_manifest(&collie_manifest_raw, &collie_src_dir);
+    std::fs::write(staged_collie.join("Cargo.toml"), staged_collie_manifest).unwrap();
+
+    // Carry `[workspace.package]`, `[workspace.dependencies]` (with absolute
+    // checkout paths), and `[workspace.lints]` so `staged_collie`'s
+    // `.workspace = true` inheritance matches the root workspace verbatim.
+    let mut ws_table = toml::Table::new();
+    ws_table.insert("resolver".to_owned(), toml::Value::String("3".to_owned()));
+    ws_table.insert(
+        "members".to_owned(),
+        toml::Value::Array(vec![
+            toml::Value::String("consumer".to_owned()),
+            toml::Value::String("feature-unifier".to_owned()),
+            toml::Value::String("goodfetch-collie".to_owned()),
+            toml::Value::String(unpacked_member),
+        ]),
     );
-    append_patch_entries(&mut text, patches);
-    let manifest_path = parent.join("Cargo.toml");
-    std::fs::write(&manifest_path, text).unwrap();
-    std::fs::copy(workspace_root.join("Cargo.lock"), parent.join("Cargo.lock")).unwrap();
-    // Reconcile the copied workspace `Cargo.lock` for the stripped
-    // `goodfetch-foxhound` manifest (no `goodfetch-workspace-hack` or
-    // `dev-dependencies`) while preserving every locked crates.io version so
-    // `cargo install --locked` succeeds and shares `foxhound_target` with step 1.
-    let metadata = cargo_command(env)
+    if let Some(root_ws) = inputs
+        .root_doc
+        .get("workspace")
+        .and_then(toml::Value::as_table)
+    {
+        for key in ["package", "lints"] {
+            if let Some(val) = root_ws.get(key) {
+                ws_table.insert(key.to_owned(), val.clone());
+            }
+        }
+        if let Some(deps) = root_ws.get("dependencies").and_then(toml::Value::as_table) {
+            let mut rewritten = deps.clone();
+            for (name, value) in &mut rewritten {
+                if let Some(table) = value.as_table_mut()
+                    && let Some(rel) = table.get("path").and_then(toml::Value::as_str)
+                {
+                    let resolved = if name == "goodfetch-collie" {
+                        "goodfetch-collie".to_owned()
+                    } else {
+                        inputs
+                            .workspace_root
+                            .join(rel)
+                            .to_string_lossy()
+                            .into_owned()
+                    };
+                    table.insert("path".to_owned(), toml::Value::String(resolved));
+                }
+            }
+            ws_table.insert("dependencies".to_owned(), toml::Value::Table(rewritten));
+        }
+    }
+
+    let mut root_wrapper = toml::Table::new();
+    root_wrapper.insert("workspace".to_owned(), toml::Value::Table(ws_table));
+    let mut manifest_text = toml::to_string(&root_wrapper).unwrap();
+    manifest_text.push('\n');
+    manifest_text.push_str(inputs.profiles);
+    manifest_text.push_str("\n[patch.crates-io]\n");
+    let mut unified_patches = inputs.patches.clone();
+    unified_patches.insert(
+        "goodfetch-collie".to_owned(),
+        PathBuf::from("goodfetch-collie"),
+    );
+    append_patch_entries(&mut manifest_text, &unified_patches);
+
+    let manifest_path = inputs.unified_root.join("Cargo.toml");
+    std::fs::write(&manifest_path, manifest_text).unwrap();
+    std::fs::copy(
+        inputs.workspace_root.join("Cargo.lock"),
+        inputs.unified_root.join("Cargo.lock"),
+    )
+    .unwrap();
+
+    // Reconcile the copied workspace `Cargo.lock` once for the unified
+    // workspace (adding `consumer`, `feature-unifier`, and the unpacked
+    // `goodfetch-foxhound` package while preserving every locked crates.io
+    // version) so all three `--offline --locked` commands share one lockfile.
+    let metadata = build_cargo(inputs.env, inputs.workspace_root, inputs.prebuilt_target)
         .args([
             "metadata",
             "--offline",
@@ -714,13 +1164,18 @@ fn write_unpacked_install_workspace(
         ])
         .arg(&manifest_path)
         .output()
-        .expect("cargo metadata reconciles unpacked Cargo.lock");
+        .expect("cargo metadata reconciles unified Cargo.lock");
     assert!(
         metadata.status.success(),
-        "cargo metadata failed for unpacked workspace:\nstdout: {}\nstderr: {}",
+        "cargo metadata failed for unified workspace:\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&metadata.stdout),
         String::from_utf8_lossy(&metadata.stderr),
     );
+
+    UnifiedWorkspace {
+        manifest_path,
+        staged_collie,
+    }
 }
 
 fn append_patch_entries(text: &mut String, patches: &BTreeMap<String, PathBuf>) {
@@ -914,56 +1369,6 @@ fn forward_sccache_host_paths(cmd: &mut std::process::Command) {
     }
 }
 
-fn spawn_collie_install(
-    env: &TestEnv,
-    workspace_root: &Path,
-    cargo_root: &Path,
-    collie_target: &Path,
-    stdout_path: &Path,
-    stderr_path: &Path,
-) -> ChildGuard {
-    ChildGuard::new(
-        build_cargo(env, workspace_root, None)
-            .args(["install", "--path"])
-            .arg(workspace_root.join("crates/goodfetch-collie"))
-            .args(["--features", "executable", "--root"])
-            .arg(cargo_root)
-            .args(["--offline", "--locked", "--debug", "--target-dir"])
-            .arg(collie_target)
-            .stdout(std::process::Stdio::from(
-                File::create(stdout_path).unwrap(),
-            ))
-            .stderr(std::process::Stdio::from(
-                File::create(stderr_path).unwrap(),
-            ))
-            .spawn()
-            .expect("cargo install goodfetch-collie spawns"),
-    )
-}
-
-/// Kills and reaps a background child process if the test unwinds early.
-struct ChildGuard(Option<std::process::Child>);
-
-impl ChildGuard {
-    fn new(child: std::process::Child) -> Self {
-        Self(Some(child))
-    }
-
-    fn wait(mut self) -> std::io::Result<std::process::ExitStatus> {
-        let mut child = self.0.take().expect("child guard holds child until wait");
-        child.wait()
-    }
-}
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
 fn sccache_config_candidates(home: Option<&std::ffi::OsStr>) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
@@ -1117,6 +1522,7 @@ fn prebuilt_artifacts_guard_restores_foxhound_binary_and_removes_stray_consumer_
     let env = TestEnv::new();
     let ci_test_dir = env.folder().join("ci-test");
     std::fs::create_dir_all(&ci_test_dir).unwrap();
+    let collie_bin = ci_test_dir.join(format!("goodfetch-collie{}", std::env::consts::EXE_SUFFIX));
     let foxhound_bin = ci_test_dir.join(format!(
         "goodfetch-foxhound{}",
         std::env::consts::EXE_SUFFIX
@@ -1126,16 +1532,23 @@ fn prebuilt_artifacts_guard_restores_foxhound_binary_and_removes_stray_consumer_
         std::env::consts::EXE_SUFFIX
     ));
     let consumer_dsym = ci_test_dir.join("goodfetch-foxhound-consumer.dSYM");
+    std::fs::write(&collie_bin, b"real-git-commit-sha-collie").unwrap();
     std::fs::write(&foxhound_bin, b"real-git-commit-sha-binary").unwrap();
 
     {
         let _guard =
             PrebuiltArtifactsGuard::for_dir(ci_test_dir.clone(), env.folder().join("backup"));
+        std::fs::write(&collie_bin, b"clobbered-staged-collie").unwrap();
         std::fs::write(&foxhound_bin, b"clobbered-unpacked-binary").unwrap();
         std::fs::write(&consumer_bin, b"stray-consumer").unwrap();
         std::fs::create_dir_all(&consumer_dsym).unwrap();
     }
 
+    assert_eq!(
+        std::fs::read(&collie_bin).unwrap(),
+        b"real-git-commit-sha-collie",
+        "PrebuiltArtifactsGuard must restore the original prebuilt collie executable on drop"
+    );
     assert_eq!(
         std::fs::read(&foxhound_bin).unwrap(),
         b"real-git-commit-sha-binary",
@@ -1149,6 +1562,168 @@ fn prebuilt_artifacts_guard_restores_foxhound_binary_and_removes_stray_consumer_
         !consumer_dsym.exists(),
         "PrebuiltArtifactsGuard must remove stray goodfetch-foxhound-consumer.dSYM on drop"
     );
+}
+
+#[test]
+fn serialize_profiles_sets_opt_level_zero_only_for_patched_workspace_crates_and_tracks_debug_env() {
+    let root_text = std::fs::read_to_string(Path::new(WORKSPACE_ROOT).join("Cargo.toml")).unwrap();
+    let root_doc: toml::Table = toml::from_str(&root_text).unwrap();
+    let patched = BTreeSet::from(["goodfetch-engine".to_owned(), "goodfetch-page".to_owned()]);
+
+    // CI Release suite sets CARGO_PROFILE_CI_TEST_DEBUG=0: patched workspace
+    // crates get opt-level = 0 and debug = false while vendor/third-party keep
+    // package."*" (opt-level = 1) and explicit opt-level = 3 overrides.
+    let ci_env = BTreeMap::from([("CARGO_PROFILE_CI_TEST_DEBUG".to_owned(), "0".to_owned())]);
+    let ci_toml = serialize_profiles_for_workspace(&root_doc, &patched, &ci_env);
+    let ci_parsed: toml::Table = toml::from_str(&ci_toml).unwrap();
+    let ci_pkg = ci_parsed["profile"]["ci-test"]["package"]
+        .as_table()
+        .unwrap();
+    assert_eq!(ci_pkg["*"]["opt-level"].as_integer(), Some(1));
+    assert_eq!(
+        ci_pkg["goodfetch-engine"]["opt-level"].as_integer(),
+        Some(0)
+    );
+    assert_eq!(ci_pkg["goodfetch-engine"]["debug"].as_bool(), Some(false));
+    assert_eq!(ci_pkg["goodfetch-page"]["opt-level"].as_integer(), Some(0));
+    assert!(!ci_pkg.contains_key("reqwest"));
+    assert!(!ci_pkg.contains_key("libduckdb-sys"));
+
+    // Without CARGO_PROFILE_CI_TEST_DEBUG, patched workspace crates inherit
+    // [profile.ci-test].debug ("line-tables-only"), and local dev hosts with
+    // CARGO_PROFILE_DEV_DEBUG=line-tables-only mirror it onto dev.package.<crate>.
+    let local_env = BTreeMap::from([(
+        "CARGO_PROFILE_DEV_DEBUG".to_owned(),
+        "line-tables-only".to_owned(),
+    )]);
+    let local_toml = serialize_profiles_for_workspace(&root_doc, &patched, &local_env);
+    let local_parsed: toml::Table = toml::from_str(&local_toml).unwrap();
+    assert_eq!(
+        local_parsed["profile"]["ci-test"]["package"]["goodfetch-engine"]["debug"].as_str(),
+        Some("line-tables-only")
+    );
+    assert_eq!(
+        local_parsed["profile"]["dev"]["package"]["goodfetch-engine"]["debug"].as_str(),
+        Some("line-tables-only")
+    );
+    assert_eq!(
+        local_parsed["profile"]["dev"]["package"]["*"]["debug"].as_bool(),
+        Some(false)
+    );
+}
+
+#[test]
+fn parse_cargo_tree_and_compute_unified_features_strips_build_metadata_and_dedups_versions() {
+    let tools_stdout = "\
+goodfetch-foxhound v0.0.0 (/ws/crates/foxhound/goodfetch-foxhound) | executable\n\
+goodfetch-collie v0.0.0 (/ws/crates/goodfetch-collie) | executable\n\
+goodfetch-engine v0.0.0 (/ws/crates/goodfetch-engine) | \n\
+goodfetch-workspace-hack v0.0.0 (/ws/crates/goodfetch-workspace-hack) | \n\
+libc v0.2.191 | default,extra_traits,std (*)\n\
+zstd-sys v2.1.2+zstd.1.5.7 | legacy,std,zdict_builder\n\
+bytes v1.12.1 | default,serde,std\n\
+only-in-proving-ground v0.1.0 | full\n";
+    let foxhound_stdout = "\
+goodfetch-foxhound v0.0.0 (/ws/crates/foxhound/goodfetch-foxhound) | executable\n\
+goodfetch-collie v0.0.0 (/ws/crates/goodfetch-collie) | executable\n\
+goodfetch-engine v0.0.0 (/ws/crates/goodfetch-engine) | \n\
+goodfetch-workspace-hack v0.0.0 (/ws/crates/goodfetch-workspace-hack) | \n\
+libc v0.2.191 | default,extra_traits,std\n\
+zstd-sys v2.1.2+zstd.1.5.7 | legacy,std,zdict_builder\n\
+bytes v1.12.1 | default,std\n";
+    let collie_stdout = "\
+goodfetch-collie v0.0.0 (/ws/crates/goodfetch-collie) | executable\n\
+goodfetch-engine v0.0.0 (/ws/crates/goodfetch-engine) | \n\
+libc v0.2.191 | default,std (*)\n\
+zstd-sys v2.1.2+zstd.1.5.7 | std\n\
+bytes v1.12.1 | default,std\n";
+
+    let tools = parse_cargo_tree_normal_features(tools_stdout);
+    let foxhound = parse_cargo_tree_normal_features(foxhound_stdout);
+    let collie = parse_cargo_tree_normal_features(collie_stdout);
+    let workspace_crates = BTreeSet::from([
+        "goodfetch-foxhound".to_owned(),
+        "goodfetch-collie".to_owned(),
+        "goodfetch-engine".to_owned(),
+        "goodfetch-workspace-hack".to_owned(),
+    ]);
+
+    let plan = compute_unified_feature_plan(&tools, &foxhound, &collie, &workspace_crates);
+    assert_eq!(
+        plan.patched_workspace_crates,
+        BTreeSet::from(["goodfetch-engine".to_owned()]),
+        "patched_workspace_crates must exclude workspace members and workspace-hack"
+    );
+    assert_eq!(
+        plan.unifier_deps,
+        vec![
+            UnifierDep {
+                name: "bytes".to_owned(),
+                version_req: "=1.12.1".to_owned(),
+                features: vec!["default".to_owned(), "serde".to_owned(), "std".to_owned()],
+            },
+            UnifierDep {
+                name: "libc".to_owned(),
+                version_req: "=0.2.191".to_owned(),
+                features: vec![
+                    "default".to_owned(),
+                    "extra_traits".to_owned(),
+                    "std".to_owned(),
+                ],
+            },
+            UnifierDep {
+                name: "zstd-sys".to_owned(),
+                version_req: "=2.1.2".to_owned(),
+                features: vec![
+                    "legacy".to_owned(),
+                    "std".to_owned(),
+                    "zdict_builder".to_owned(),
+                ],
+            },
+        ],
+    );
+}
+
+#[test]
+fn stage_collie_manifest_rewrites_entry_paths_strips_dev_deps_and_adds_feature_unifier() {
+    let collie_dir = Path::new(WORKSPACE_ROOT)
+        .join("crates/goodfetch-collie")
+        .canonicalize()
+        .unwrap();
+    let collie_dir = strip_verbatim_prefix(collie_dir);
+    let raw = std::fs::read_to_string(collie_dir.join("Cargo.toml")).unwrap();
+    let staged = stage_collie_manifest(&raw, &collie_dir);
+    let parsed: toml::Table = toml::from_str(&staged).unwrap();
+
+    assert_eq!(
+        parsed["package"]["build"].as_str(),
+        Some(collie_dir.join("build.rs").to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        parsed["lib"]["path"].as_str(),
+        Some(collie_dir.join("src/lib.rs").to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        parsed["bin"][0]["path"].as_str(),
+        Some(collie_dir.join("src/main.rs").to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        parsed["dependencies"]["goodfetch-package-consumer-unifier"]["path"].as_str(),
+        Some("../feature-unifier")
+    );
+    assert!(!parsed.contains_key("dev-dependencies"));
+    assert!(!parsed.contains_key("bench"));
+    assert!(!parsed.contains_key("example"));
+    if let Some(targets) = parsed.get("target").and_then(toml::Value::as_table) {
+        for (cfg, entry) in targets {
+            assert!(
+                entry
+                    .as_table()
+                    .is_none_or(|table| !table.contains_key("dev-dependencies")),
+                "target {cfg} still had dev-dependencies in staged collie manifest"
+            );
+        }
+    }
 }
 
 #[test]

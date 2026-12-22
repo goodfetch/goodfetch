@@ -908,5 +908,6 @@ mod tests {
             assert!(resolve_page_html(&build, "escape").is_err());
             assert!(existing_normalized(&build, "", "escape.html").is_none());
         }
+        drop(dir);
     }
 }

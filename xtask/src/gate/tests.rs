@@ -1582,6 +1582,7 @@ fn codegen_tests_recipe_uses_prebuilt_nextest_when_metadata_env_set() {
     );
 }
 
+#[cfg(unix)]
 fn run_codegen_tests_hermetic(
     just_args: &[String],
     path_env: &str,

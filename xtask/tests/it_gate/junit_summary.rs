@@ -161,3 +161,78 @@ fn page_lists_at_most_a_hundred_failed_tests_and_counts_the_rest() {
         Some("3 more failed tests are in the JUnit files the job uploads.")
     );
 }
+
+#[test]
+fn giant_single_line_failure_is_utf8_safely_truncated() {
+    let workspace = Workspace::from_fixture("junit-summary");
+    // 4-byte UTF-8 glyphs repeated past 2048 bytes so naive byte slicing would split a char.
+    let huge_utf8_line = format!("prefix-{}", "🦀".repeat(20_000));
+    let xml = format!(
+        r#"<testsuites><testsuite name="vitest"><testcase name="huge_line" classname="suite"><failure message="boom">{huge_utf8_line}</failure></testcase></testsuite></testsuites>"#
+    );
+    workspace.write("huge-line/vitest.xml", xml.as_bytes());
+
+    let outcome = summarize(&workspace, "huge-line");
+
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    let summary = workspace.read_text(SUMMARY);
+    let truncated_line = summary
+        .lines()
+        .find(|line| line.starts_with("prefix-"))
+        .expect("truncated failure line present");
+    assert!(
+        truncated_line.len() <= 2048,
+        "expected line <= 2048 bytes, got {} bytes",
+        truncated_line.len()
+    );
+    let tail_start = truncated_line.floor_char_boundary(truncated_line.len().saturating_sub(16));
+    assert!(
+        truncated_line.ends_with('…'),
+        "expected truncated line to end with ellipsis, got tail {:?}",
+        &truncated_line[tail_start..]
+    );
+}
+
+#[test]
+fn summary_stays_under_512_kib_with_truncation_footer_and_bounded_malformed_section() {
+    let workspace = Workspace::from_fixture("junit-summary");
+    // 100 failed tests × 15 lines × 3000 bytes would exceed 512 KiB even after per-line capping.
+    let mut cases = String::new();
+    let long_line = "x".repeat(3000);
+    let body = vec![long_line.as_str(); 15].join("\n");
+    for n in 0..100 {
+        let _ = write!(
+            cases,
+            r#"<testcase name="massive_{n}" classname="vitest"><failure message="failed_{n}">{body}</failure></testcase>"#
+        );
+    }
+    let huge_xml =
+        format!(r#"<testsuites><testsuite name="vitest">{cases}</testsuite></testsuites>"#);
+    workspace.write("oversized/vitest.xml", huge_xml.as_bytes());
+    // Also add 150 malformed JUnit files to ensure the malformed section is preserved and bounded.
+    for n in 0..150 {
+        workspace.write(&format!("oversized/bad-{n:03}.xml"), b"<testsuites>");
+    }
+
+    let outcome = summarize(&workspace, "oversized");
+
+    assert_eq!(outcome.code, 1, "malformed files must still fail command");
+    let summary = workspace.read_text(SUMMARY);
+    assert!(
+        summary.len() <= 512 * 1024,
+        "summary must stay <= 512 KiB, got {} bytes",
+        summary.len()
+    );
+    assert!(
+        summary.contains("omitted from this summary"),
+        "expected size-truncation footer in summary"
+    );
+    assert!(
+        summary.contains("### Malformed JUnit files\n\n"),
+        "malformed JUnit section must be preserved even when failed tests hit the byte cap"
+    );
+    assert!(
+        summary.contains("more malformed JUnit"),
+        "expected malformed-section omission footer when many malformed files exist"
+    );
+}

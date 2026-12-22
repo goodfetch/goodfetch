@@ -1707,9 +1707,8 @@ impl<'a> SchedulerState<'a> {
         Ok(self.handle_non_running_plan_action(i, action, why))
     }
 
-    fn admit_ready_in_stage(&mut self, stage: Stage) -> Result<(bool, bool), FatalGateError> {
-        let mut admitted_any = false;
-        let mut deferred_any = false;
+    fn admit_ready_in_stage(&mut self, stage: Stage) -> Result<StageAdmission, FatalGateError> {
+        let mut admission = StageAdmission::default();
 
         // First drain ready non-executing nodes (`Reuse`/`Skipped`/`NotReached`/etc.)
         // to a fixed point so unblocked critical-path steps become ready immediately
@@ -1729,7 +1728,7 @@ impl<'a> SchedulerState<'a> {
                     continue;
                 }
                 if self.resolve_non_executing_candidate(i)? {
-                    admitted_any = true;
+                    admission.admitted_any = true;
                     resolved_any = true;
                 }
             }
@@ -1750,15 +1749,23 @@ impl<'a> SchedulerState<'a> {
             let (action, members, why) =
                 resolve_plan_for_node(&self.nodes[i], self.config.plan.as_ref())?;
             if self.handle_non_running_plan_action(i, action, why) {
-                admitted_any = true;
+                admission.admitted_any = true;
                 continue;
             }
-            if !self.try_admit_node(i, action, members, admitted_any, &mut deferred_any) {
-                continue;
+            match self.try_admit_node(
+                i,
+                action,
+                members,
+                admission.admitted_any,
+                admission.deferred_any,
+            ) {
+                NodeAdmission::Admitted => admission.admitted_any = true,
+                NodeAdmission::Deferred => admission.deferred_any = true,
+                NodeAdmission::ContendedOnPool => admission.contended_on_pool = true,
+                NodeAdmission::Blocked => {}
             }
-            admitted_any = true;
         }
-        Ok((admitted_any, deferred_any))
+        Ok(admission)
     }
 
     fn effective_reservation(
@@ -1786,33 +1793,38 @@ impl<'a> SchedulerState<'a> {
         action: StepAction,
         members: Vec<String>,
         admitted_any: bool,
-        deferred_any: &mut bool,
-    ) -> bool {
+        deferred_any: bool,
+    ) -> NodeAdmission {
         let extras = self.executor.extra_exclusives(&self.nodes[idx]);
-        let can_acquire = {
+        let precheck = {
             let pool = self
                 .pool
                 .lock()
                 .expect("invariant: token pool lock not poisoned");
             let (reserve_cpu, reserve_mem) =
-                self.effective_reservation(idx, &pool, admitted_any, *deferred_any);
-            pool.can_acquire_with_reservation(
+                self.effective_reservation(idx, &pool, admitted_any, deferred_any);
+            if pool.can_acquire_with_reservation(
                 self.nodes[idx].demand,
                 &extras,
                 reserve_cpu,
                 reserve_mem,
-            )
+            ) {
+                None
+            } else if pool.has_used_compute() {
+                Some(NodeAdmission::ContendedOnPool)
+            } else {
+                Some(NodeAdmission::Blocked)
+            }
         };
-        if !can_acquire {
-            return false;
+        if let Some(rejection) = precheck {
+            return rejection;
         }
         if self
             .executor
             .check_admission(&self.nodes[idx], self.running_count)
             == AdmissionDecision::Defer
         {
-            *deferred_any = true;
-            return false;
+            return NodeAdmission::Deferred;
         }
         let held = {
             let mut pool = self
@@ -1820,14 +1832,18 @@ impl<'a> SchedulerState<'a> {
                 .lock()
                 .expect("invariant: token pool lock not poisoned");
             let (reserve_cpu, reserve_mem) =
-                self.effective_reservation(idx, &pool, admitted_any, *deferred_any);
+                self.effective_reservation(idx, &pool, admitted_any, deferred_any);
             if !pool.can_acquire_with_reservation(
                 self.nodes[idx].demand,
                 &extras,
                 reserve_cpu,
                 reserve_mem,
             ) {
-                return false;
+                return if pool.has_used_compute() {
+                    NodeAdmission::ContendedOnPool
+                } else {
+                    NodeAdmission::Blocked
+                };
             }
             pool.acquire_with_extras(self.nodes[idx].demand, &extras);
             let (cpu, mem) = pool.effective(self.nodes[idx].demand);
@@ -1839,7 +1855,7 @@ impl<'a> SchedulerState<'a> {
         };
         self.held_demands[idx] = Some((held, extras));
         self.spawn_step(idx, action, members);
-        true
+        NodeAdmission::Admitted
     }
 
     fn handle_non_running_plan_action(
@@ -2120,8 +2136,8 @@ impl<'a> SchedulerState<'a> {
 
             self.apply_cpu_downgrades();
 
-            let (admitted_any, deferred_any) = match self.admit_ready_in_stage(stage) {
-                Ok(pair) => pair,
+            let admission = match self.admit_ready_in_stage(stage) {
+                Ok(admission) => admission,
                 Err(fatal) => {
                     self.abort_running();
                     return Err(fatal);
@@ -2133,28 +2149,54 @@ impl<'a> SchedulerState<'a> {
                     self.abort_running();
                     return Err(fatal);
                 }
-            } else if !admitted_any {
-                if deferred_any
-                    || self
-                        .pool
-                        .lock()
-                        .expect("invariant: token pool lock not poisoned")
-                        .has_used_compute()
-                {
-                    std::thread::sleep(Duration::from_millis(25));
-                    continue;
-                }
+            } else if !admission.admitted_any
+                && let Err(fatal) = self.handle_idle_unadmitted(admission)
+            {
                 self.abort_running();
-                return Err(FatalGateError {
-                    exit_code: 1,
-                    message: "gate step DAG deadlocked: no pending step could be admitted"
-                        .to_owned(),
-                });
+                return Err(fatal);
             }
         }
 
         Ok(self.take_summary(None))
     }
+
+    fn handle_idle_unadmitted(&self, admission: StageAdmission) -> Result<(), FatalGateError> {
+        let pool_busy = self
+            .pool
+            .lock()
+            .expect("invariant: token pool lock not poisoned")
+            .has_used_compute();
+        if admission.deferred_any || pool_busy {
+            std::thread::sleep(Duration::from_millis(25));
+            return Ok(());
+        }
+        if admission.contended_on_pool {
+            // A sibling held compute on the shared pool during
+            // `admit_ready_in_stage` and released it before the
+            // `pool_busy` check above; re-attempt immediately instead
+            // of declaring a false deadlock.
+            return Ok(());
+        }
+        Err(FatalGateError {
+            exit_code: 1,
+            message: "gate step DAG deadlocked: no pending step could be admitted".to_owned(),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct StageAdmission {
+    admitted_any: bool,
+    deferred_any: bool,
+    contended_on_pool: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NodeAdmission {
+    Admitted,
+    Deferred,
+    ContendedOnPool,
+    Blocked,
 }
 
 fn outcome_from_execution(
@@ -4451,5 +4493,186 @@ smoke-journeys.action=run\n";
             !started.iter().any(|s| s == "cross-compile"),
             "red audit in PreFilter must halt before QuickAndLint: {started:?}"
         );
+    }
+
+    struct ToctouPoolReleaseExecutor {
+        pool: Arc<Mutex<TokenPool>>,
+        sibling_demand: ResourceDemand,
+        release_on_node: &'static str,
+        return_parent_exclusive_forever: bool,
+        calls: AtomicUsize,
+        completed: Mutex<Vec<String>>,
+    }
+
+    impl StepExecutor for ToctouPoolReleaseExecutor {
+        fn extra_exclusives(&self, node: &DagNode) -> Vec<ExclusiveToken> {
+            if node.name == self.release_on_node {
+                let call = self.calls.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    self.pool
+                        .lock()
+                        .unwrap()
+                        .release_with_extras(self.sibling_demand, &[]);
+                    return vec![ExclusiveToken::SharedCargoTarget];
+                }
+                if self.return_parent_exclusive_forever {
+                    return vec![ExclusiveToken::SharedCargoTarget];
+                }
+            }
+            Vec::new()
+        }
+
+        fn execute(
+            &self,
+            request: &StepExecutionRequest,
+        ) -> Result<RawExecutionResult, FatalGateError> {
+            self.completed
+                .lock()
+                .unwrap()
+                .push(request.node.name.clone());
+            Ok(ok_raw_result())
+        }
+    }
+
+    fn simple_node(
+        name: &str,
+        cpu_tokens: usize,
+        memory_gib_tokens: u64,
+        exclusive: Option<ExclusiveToken>,
+        depends_on: Vec<&str>,
+    ) -> DagNode {
+        DagNode {
+            name: name.to_owned(),
+            kind: Kind::Step,
+            stage: Stage::T2Integration,
+            just: vec![name.to_owned()],
+            depends_on: depends_on.into_iter().map(str::to_owned).collect(),
+            skip_if_failed: Vec::new(),
+            pre_skipped_reason: None,
+            env_overrides: Vec::new(),
+            junit_path: None,
+            demand: ResourceDemand {
+                cpu_tokens,
+                memory_gib_tokens,
+                exclusive,
+            },
+        }
+    }
+
+    fn shared_pool_with_parent_and_sibling() -> (Arc<Mutex<TokenPool>>, ResourceDemand) {
+        let pool = Arc::new(Mutex::new(TokenPool::new(4, 16)));
+        let parent_demand = ResourceDemand {
+            cpu_tokens: 4,
+            memory_gib_tokens: 4,
+            exclusive: Some(ExclusiveToken::SharedCargoTarget),
+        };
+        let sibling_demand = ResourceDemand {
+            cpu_tokens: 2,
+            memory_gib_tokens: 2,
+            exclusive: None,
+        };
+        {
+            let mut guard = pool.lock().unwrap();
+            guard.acquire_with_extras(parent_demand, &[]);
+            guard.release_compute(parent_demand);
+            guard.acquire_with_extras(sibling_demand, &[]);
+        }
+        (pool, sibling_demand)
+    }
+
+    #[test]
+    fn shared_pool_sibling_release_between_admit_and_deadlock_check_retries_instead_of_deadlocking()
+    {
+        let (pool, sibling_demand) = shared_pool_with_parent_and_sibling();
+        let nodes = vec![
+            simple_node("step-a", 3, 2, None, vec![]),
+            simple_node("step-b", 1, 1, None, vec![]),
+        ];
+        let exec_impl = Arc::new(ToctouPoolReleaseExecutor {
+            pool: Arc::clone(&pool),
+            sibling_demand,
+            release_on_node: "step-b",
+            return_parent_exclusive_forever: false,
+            calls: AtomicUsize::new(0),
+            completed: Mutex::new(Vec::new()),
+        });
+        let exec: Arc<dyn StepExecutor> = Arc::clone(&exec_impl) as Arc<dyn StepExecutor>;
+        let cfg = SchedulerConfig {
+            total_cpu: 4,
+            total_memory_gib: 16,
+            fail_fast: true,
+            only: None,
+            plan: None,
+            plan_header: PlanHeader::default(),
+        };
+
+        let summary = schedule_dag_with_pool(&nodes, &cfg, &exec, Arc::clone(&pool))
+            .expect("sibling compute release mid-admission must retry instead of deadlocking");
+        assert_eq!(summary.red, []);
+        let mut completed = exec_impl.completed.lock().unwrap().clone();
+        completed.sort();
+        assert_eq!(completed, vec!["step-a".to_owned(), "step-b".to_owned()]);
+        assert!(
+            exec_impl.calls.load(Ordering::SeqCst) >= 2,
+            "step-b should be attempted again after retry"
+        );
+    }
+
+    #[test]
+    fn real_cycle_and_parent_exclusive_deadlocks_still_fail_closed() {
+        // 1. Cycle deadlock with an idle pool.
+        let cycle_nodes = vec![
+            simple_node("cycle-a", 1, 1, None, vec!["cycle-b"]),
+            simple_node("cycle-b", 1, 1, None, vec!["cycle-a"]),
+        ];
+        let fake: Arc<dyn StepExecutor> = Arc::new(FakeExecutor::new(0));
+        let cfg = SchedulerConfig {
+            total_cpu: 4,
+            total_memory_gib: 16,
+            fail_fast: true,
+            only: None,
+            plan: None,
+            plan_header: PlanHeader::default(),
+        };
+        let cycle_err =
+            schedule_dag(&cycle_nodes, &cfg, &fake).expect_err("cycle must fail closed");
+        assert!(
+            cycle_err.message.contains("deadlocked"),
+            "unexpected cycle error: {}",
+            cycle_err.message
+        );
+
+        // 2. Real exclusive deadlock after a sibling releases compute: pass #1
+        //    sees sibling compute contention and retries once, pass #2 sees no
+        //    used compute and both nodes permanently blocked on parent's
+        //    SharedCargoTarget, so it must still fail closed.
+        let (pool, sibling_demand) = shared_pool_with_parent_and_sibling();
+        let blocked_nodes = vec![
+            simple_node(
+                "blocked-a",
+                3,
+                2,
+                Some(ExclusiveToken::SharedCargoTarget),
+                vec![],
+            ),
+            simple_node("blocked-b", 1, 1, None, vec![]),
+        ];
+        let exec_impl = Arc::new(ToctouPoolReleaseExecutor {
+            pool: Arc::clone(&pool),
+            sibling_demand,
+            release_on_node: "blocked-b",
+            return_parent_exclusive_forever: true,
+            calls: AtomicUsize::new(0),
+            completed: Mutex::new(Vec::new()),
+        });
+        let exec: Arc<dyn StepExecutor> = Arc::clone(&exec_impl) as Arc<dyn StepExecutor>;
+        let exclusive_err = schedule_dag_with_pool(&blocked_nodes, &cfg, &exec, Arc::clone(&pool))
+            .expect_err("permanent parent-exclusive deadlock must fail closed");
+        assert!(
+            exclusive_err.message.contains("deadlocked"),
+            "unexpected exclusive deadlock error: {}",
+            exclusive_err.message
+        );
+        assert_eq!(exec_impl.completed.lock().unwrap().len(), 0);
     }
 }

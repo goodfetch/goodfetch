@@ -555,6 +555,10 @@ jobs:
       # (goodfetch_test_support.install), pulled by its digest before the deny.
       - name: Pull the install harness's Alpine image
         run: ci/alpine/fetch.sh
+      # Adapter lowest-direct Python wheelhouse (ADR 0070; issue 1382),
+      # downloaded before ADR 0043's deny for the offline peer-range tests.
+      - name: Fetch adapter lowest-version wheelhouse
+        run: ci/release/cell.sh adapters-fetch
       - name: Deny outbound traffic
         run: ci/egress/egress.sh deny
       - name: Refuse the Egress canary
@@ -1129,6 +1133,10 @@ jobs:
       # (goodfetch_test_support.install), pulled by its digest before the deny.
       - name: Pull the install harness's Alpine image
         run: ci/alpine/fetch.sh
+      # Adapter lowest-direct Python wheelhouse (ADR 0070; issue 1382),
+      # downloaded before ADR 0043's deny for the offline peer-range tests.
+      - name: Fetch adapter lowest-version wheelhouse
+        run: ci/release/cell.sh adapters-fetch
       - name: Deny outbound traffic
         run: ci/egress/egress.sh deny
       - name: Refuse the Egress canary
@@ -1307,6 +1315,10 @@ jobs:
         run: ci/host/distribution-chromium.sh
       - name: Pull the install harness's Alpine image
         run: ci/alpine/fetch.sh
+      # Adapter lowest-direct Python wheelhouse (ADR 0070; issue 1382),
+      # downloaded before ADR 0043's deny for the offline peer-range tests.
+      - name: Fetch adapter lowest-version wheelhouse
+        run: ci/release/cell.sh adapters-fetch
       - name: Deny outbound traffic
         run: ci/egress/egress.sh deny
       - name: Refuse the Egress canary
@@ -1801,6 +1813,10 @@ jobs:
           done
       - name: Set up the OS services the tests use
         run: ci/os-services.sh setup
+      # Adapter lowest-direct Python wheelhouse (ADR 0070; issue 1382),
+      # downloaded before ADR 0043's deny for the offline peer-range tests.
+      - name: Fetch adapter lowest-version wheelhouse
+        run: ci/release/cell.sh adapters-fetch
       - name: Deny outbound traffic
         run: ci/egress/egress.sh deny
       - name: Refuse the Egress canary
@@ -2178,6 +2194,10 @@ jobs:
               fi
             done < <(jq -r '.[]' "$manifest")
           done
+      # Adapter lowest-direct Python wheelhouse (ADR 0070; issue 1382),
+      # downloaded before the test steps for the offline peer-range tests.
+      - name: Fetch adapter lowest-version wheelhouse
+        run: ci/release/cell.sh adapters-fetch
       - name: Set up the OS services the tests use
         id: os-services
         run: ci/os-services.sh setup
@@ -2682,6 +2702,10 @@ jobs:
               fi
             done < <(jq -r '.[]' "$manifest")
           done
+      # Adapter lowest-direct Python wheelhouse (ADR 0070; issue 1382),
+      # downloaded before the test steps for the offline peer-range tests.
+      - name: Fetch adapter lowest-version wheelhouse
+        run: ci/release/cell.sh adapters-fetch
       - name: Set up the OS services the tests use
         id: os-services
         run: ci/os-services.sh setup

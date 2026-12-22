@@ -330,6 +330,46 @@ prepare_browser_cache() {
   export GOODFETCH_BROWSERS_PATH="$export_path"
 }
 
+to_native_path() {
+  local path=$1
+  case "$(uname -s)" in
+    MINGW* | MSYS* | CYGWIN*)
+      if command -v cygpath >/dev/null 2>&1; then
+        cygpath -w "$path"
+        return
+      fi
+      ;;
+  esac
+  printf '%s\n' "$path"
+}
+
+adapter_wheelhouse_native() {
+  to_native_path "$root/target/release-suite/adapter-wheelhouse"
+}
+
+fetch_adapter_wheels() {
+  local wheelhouse=$1 wheelhouse_native=$2 python=${3:-}
+  local locked="$wheelhouse/locked.txt"
+  local external="$wheelhouse/external.txt"
+  local locked_native external_native
+  locked_native=$(to_native_path "$locked")
+  external_native=$(to_native_path "$external")
+  local py_args=()
+  if [[ -n "$python" ]]; then
+    py_args=(--python "$python")
+  fi
+  # Resolve full transitive closure pinning the lowest direct langchain-core.
+  uv pip compile --resolution lowest-direct --quiet --no-header --no-annotate \
+    ${py_args[@]+"${py_args[@]}"} -o "$locked_native" \
+    adapters/collie/langchain/pyproject.toml
+  tr -d '\r' <"$locked" \
+    | grep -v -E '^(goodfetch[-_]collie|goodfetch[-_]collie[-_]client|goodfetch[-_]collie[-_]langchain|-e |file:|#|[[:space:]]*$)' \
+    >"$external"
+  uv run --frozen ${py_args[@]+"${py_args[@]}"} python -m pip download --quiet --only-binary=:all: \
+    --dest "$wheelhouse_native" -r "$external_native"
+  rm -f "$locked" "$external"
+}
+
 cell_cargo=(cargo)
 if [[ "$target" == *-linux-musl ]]; then
   cell_cargo=("$root/ci/musl/cargo")
@@ -772,6 +812,10 @@ case "$part" in
     ;;
   python)
     prepare_browser_cache
+    if [[ -z "${GOODFETCH_ADAPTER_WHEELHOUSE:-}" && -d "$root/target/release-suite/adapter-wheelhouse" ]]; then
+      GOODFETCH_ADAPTER_WHEELHOUSE=$(adapter_wheelhouse_native)
+      export GOODFETCH_ADAPTER_WHEELHOUSE
+    fi
     status=0
     if [[ "$target" == *-apple-darwin ]]; then
       export OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES
@@ -781,6 +825,7 @@ case "$part" in
     pytest_order=()
     while IFS= read -r argument; do pytest_order+=("$argument"); done < <(ci/order-arguments.sh pytest)
     for python in ${GOODFETCH_PYTHONS:?host-tools sets GOODFETCH_PYTHONS}; do
+      python=${python%$'\r'}
       echo "CPython $python"
       # pytest exits 5 when it collects no test, as before any Python test exists.
       code=0
@@ -799,24 +844,48 @@ case "$part" in
   adapters-fetch)
     # Prepare the offline wheelhouse for `goodfetch-collie-langchain`'s
     # lowest-direct peer-range check before ADR 0043's deny (ADR 0070;
-    # issue 1382).
+    # issue 1382). Download wheels for every non-free-threaded CPython line in
+    # GOODFETCH_PYTHONS so ABI-specific wheels (cp311, cp314, etc.) are present
+    # for every line tested in `python` and `adapters`.
     wheelhouse="$root/target/release-suite/adapter-wheelhouse"
+    wheelhouse_native=$(adapter_wheelhouse_native)
     rm -rf "$wheelhouse"
     mkdir -p "$wheelhouse"
     for pkg in sdks/python/collie-client sdks/python/collie adapters/collie/langchain; do
-      uv build --wheel --no-build-isolation --out-dir "$wheelhouse" "$pkg"
+      uv build --wheel --no-build-isolation --out-dir "$wheelhouse_native" "$pkg"
     done
-    req_file="$wheelhouse/lowest-direct.txt"
-    uv pip compile --resolution lowest-direct --no-deps --quiet -o "$req_file" \
-      adapters/collie/langchain/pyproject.toml
-    # Resolve full transitive closure pinning the lowest direct langchain-core.
-    uv pip compile --resolution lowest-direct --quiet -o "$wheelhouse/locked.txt" \
-      adapters/collie/langchain/pyproject.toml
-    grep -v -E '^(goodfetch-collie|goodfetch-collie-client|goodfetch-collie-langchain|-e |file:)' \
-      "$wheelhouse/locked.txt" >"$wheelhouse/external.txt"
-    uv run --frozen python -m pip download --quiet --only-binary=:all: \
-      --dest "$wheelhouse" -r "$wheelhouse/external.txt"
-    rm -f "$req_file" "$wheelhouse/locked.txt" "$wheelhouse/external.txt"
+    adapter_pythons=()
+    uv_python_clean=${UV_PYTHON:-}
+    uv_python_clean=${uv_python_clean%$'\r'}
+    uv_python_deferred=""
+    for python in ${GOODFETCH_PYTHONS:-}; do
+      python=${python%$'\r'}
+      case "$python" in
+        "" | *t) continue ;;
+      esac
+      # Run UV_PYTHON last so the workspace `.venv` stays synced to UV_PYTHON.
+      if [[ -n "$uv_python_clean" && "$python" == "$uv_python_clean" ]]; then
+        uv_python_deferred=$python
+      else
+        adapter_pythons+=("$python")
+      fi
+    done
+    if [[ -n "$uv_python_deferred" ]]; then
+      adapter_pythons+=("$uv_python_deferred")
+    fi
+    if [[ ${#adapter_pythons[@]} -eq 0 && -n "$uv_python_clean" && "$uv_python_clean" != *t ]]; then
+      adapter_pythons+=("$uv_python_clean")
+    fi
+    if [[ ${#adapter_pythons[@]} -gt 0 ]]; then
+      for python in "${adapter_pythons[@]}"; do
+        fetch_adapter_wheels "$wheelhouse" "$wheelhouse_native" "$python"
+      done
+    else
+      fetch_adapter_wheels "$wheelhouse" "$wheelhouse_native" ""
+    fi
+    if [[ -n "${GITHUB_ENV:-}" ]]; then
+      printf 'GOODFETCH_ADAPTER_WHEELHOUSE=%s\n' "$wheelhouse_native" >>"$GITHUB_ENV"
+    fi
     ;;
   adapters)
     # Adapter peer-range matrix (ADR 0070; issue 1382): highest peer versions,
@@ -829,7 +898,7 @@ case "$part" in
       adapters/collie/langchain/tests/lowest-version/peer-range.test.ts \
       adapters/collie/mastra/tests/lowest-version/peer-range.test.ts \
       --outputFile.junit="target/junit/vitest-adapters-peer-ranges.xml" || status=$?
-    GOODFETCH_ADAPTER_WHEELHOUSE="$root/target/release-suite/adapter-wheelhouse" \
+    GOODFETCH_ADAPTER_WHEELHOUSE="${GOODFETCH_ADAPTER_WHEELHOUSE:-$(adapter_wheelhouse_native)}" \
       uv run --frozen pytest \
       adapters/collie/langchain/tests/integration/test_peer_range_integration.py \
       --junitxml="target/junit/pytest-adapters-peer-ranges.xml" || status=$?

@@ -1111,21 +1111,29 @@ async fn confined_crashing_plugin_retries_under_lease_and_quarantines_with_audit
 #[tokio::test]
 async fn confined_linux_plugin_resource_limits_kill_with_plugin_limit_exceeded() {
     let root = TaskOwner::root(BlockingPolicy::Threads);
+    // Under AddressSanitizer, `goodfetch-collie` in `plugin-shim` mode has
+    // ~170 MiB baseline RSS (~340 MiB summed across parent + child in
+    // `ProcGroupMonitor` during `fork`->`execve` on kernels without Landlock
+    // ABI 6, where the waiting shim stays in the process group). Give all
+    // cases 512 MiB so startup never trips `memory` (which would quarantine
+    // the Plugin during `hello`); the scripted `"memory"` loop allocates
+    // 1 MiB/iter unboundedly and still trips `memory` within ~200 ms.
+    let memory_limit = 512 * 1024 * 1024_u64;
     let cases = [
         (
             "memory",
-            json!({ "memory": 32 * 1024 * 1024_u64, "cpu_time": 30, "open_files": 64 }),
+            json!({ "memory": memory_limit, "cpu_time": 30, "open_files": 64 }),
         ),
         (
             "cpu_time",
             // 3s gives the confinement shim and scripted Plugin headroom to
             // finish `hello` under CI load or ASan before the spin loop trips
             // `RLIMIT_CPU` / `ProcGroupMonitor`.
-            json!({ "memory": 128 * 1024 * 1024_u64, "cpu_time": 3, "open_files": 64 }),
+            json!({ "memory": memory_limit, "cpu_time": 3, "open_files": 64 }),
         ),
         (
             "open_files",
-            json!({ "memory": 128 * 1024 * 1024_u64, "cpu_time": 30, "open_files": 16 }),
+            json!({ "memory": memory_limit, "cpu_time": 30, "open_files": 16 }),
         ),
     ];
 

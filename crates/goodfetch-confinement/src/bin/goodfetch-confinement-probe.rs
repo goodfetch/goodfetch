@@ -689,12 +689,18 @@ mod windows {
                 let Ok(exe) = std::env::current_exe() else {
                     return Report::Fault(Fault::Request);
                 };
+                // Inherit the stdio handles already passed by `plugin-shim`
+                // rather than `Stdio::null()`: Rust's `Stdio::null()` opens
+                // `\\.\NUL` via `CreateFileW` before calling `CreateProcessW`,
+                // which fails with `ERROR_ACCESS_DENIED` (5) inside an
+                // AppContainer before the Job Object's `ActiveProcessLimit`
+                // can fire.
                 match Command::new(exe)
                     .arg(r#"{"probe":{"kind":"mechanism"}}"#)
                     .creation_flags(DETACHED_PROCESS)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
+                    .stdin(Stdio::inherit())
+                    .stdout(Stdio::inherit())
+                    .stderr(Stdio::inherit())
                     .status()
                 {
                     Ok(_) => Report::Outcome(Outcome::Ok),

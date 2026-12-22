@@ -170,6 +170,10 @@ def typecheck_foxhound_samples(paths: list[Path], *, cwd: Path) -> None:
         raise RuntimeError(msg)
 
 
+def _is_path_var(name: str) -> bool:
+    return name.upper() == "PATH" if sys.platform == "win32" else name == "PATH"
+
+
 def run_python_sample(
     source_path: Path,
     *,
@@ -187,6 +191,7 @@ def run_python_sample(
     """
     target_path = work_dir / source_path.name
     content = materialize_sample(source_path, target_path, origin)
+    target_path = target_path.resolve()
     # Strip ambient GOODFETCH_* variables from the host/harness environment so
     # SDKs and executables only see the allowlisted deployment variables passed
     # in `env` (ADR 0034, ADR 0059); `__GOODFETCH_DOCS_ORIGIN__` is already
@@ -197,7 +202,17 @@ def run_python_sample(
         if not key.startswith("GOODFETCH_")
     }
     if env is not None:
-        run_env.update(env)
+        for key, value in env.items():
+            if _is_path_var(key):
+                existing_keys = [k for k in run_env if _is_path_var(k)]
+                # `TestEnv` sets `PATH=""` on Windows so isolated children can
+                # import `trio`; preserve the host's non-empty `PATH` unless
+                # the caller provides an explicit non-empty override.
+                if not value and any(run_env[k] for k in existing_keys):
+                    continue
+                for existing in existing_keys:
+                    del run_env[existing]
+            run_env[key] = value
 
     is_pytest_sample = "def test_" in content or "async def test_" in content
     if is_pytest_sample and 'if __name__ == "__main__":' not in content:
@@ -210,6 +225,8 @@ def run_python_sample(
             "-q",
             "-o",
             "addopts=",
+            "-o",
+            f"python_files={target_path.name}",
             "-p",
             "no:langsmith_plugin",
             str(target_path),

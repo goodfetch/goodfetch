@@ -144,6 +144,8 @@ def test_mutmut_kills_each_mutant_only_a_tests_child_reaches(test_env: TestEnv) 
 
     `sample` is installed nowhere: the child imports it from the mutated copy.
     """
+    if sys.platform == "win32":
+        pytest.skip("mutmut requires fork() and does not run on Windows (ADR 0072)")
     # The test's folder is the project: `mutmut run` runs where its
     # `pyproject.toml` is, as `just mutants-sdks` runs it.
     project = test_env.folder
@@ -158,10 +160,12 @@ def test_mutmut_kills_each_mutant_only_a_tests_child_reaches(test_env: TestEnv) 
 
     run = test_env.start([sys.executable, "-m", "mutmut", "run"], env=environ)
     output, _ = run.communicate()
+    assert run.returncode == 0, output.decode(errors="replace")
     stats = test_env.start(
         [sys.executable, "-m", "mutmut", "export-cicd-stats"], env=environ
     )
-    stats.communicate()
+    stats_output, _ = stats.communicate()
+    assert stats.returncode == 0, stats_output.decode(errors="replace")
 
     counts = json.loads(
         (project / "mutants" / "mutmut-cicd-stats.json").read_text("utf-8")
